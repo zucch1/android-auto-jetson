@@ -3397,3 +3397,215 @@ TEST(WiredReceiver, PhonePacingRestartsWithTheStreamAndKeepsTheHoldCap) {
 }
 
 } // namespace
+
+// #257: no keyframe request while a keyframe of the current stream is held.
+namespace {
+
+struct HeldKeyframe final {
+    std::chrono::steady_clock::time_point now{std::chrono::seconds{1500}};
+    std::size_t nudges{};
+    std::size_t transitions{};
+    std::vector<std::string> logs{};
+    VideoOutlet outlet{[this](const std::string& line) { logs.push_back(line); }};
+    std::optional<videotest::Pair> pair{};
+    bool blocked{};
+    std::uint64_t generation{1};
+    std::uint64_t sequence{};
+    p::VideoProfile profile{1920, 1080, 60, p::VideoCodec::h265};
+
+    HeldKeyframe() {
+        VideoOutlet::IdrRecoveryHooks hooks;
+        hooks.projecting = [] { return true; };
+        hooks.request_idr_with_mode = [this](bool transition) -> aa::core::Result<void> {
+            ++(transition ? transitions : nudges);
+            return {};
+        };
+        hooks.clock = [this] { return now; };
+        outlet.set_idr_recovery(std::move(hooks));
+        install();
+        outlet.set_presentation_delay(std::chrono::milliseconds{120});
+    }
+    void install() {
+        auto made = videotest::make_pair({});
+        if (!made) { std::abort(); }
+        made.value().producer.set_datagram_send_for_test(
+            [this](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+                if (blocked) { out_errno = EAGAIN; return -1; }
+                const auto sent = ::send(fd, buf, len, flags);
+                out_errno = (sent < 0) ? errno : 0;
+                return sent;
+            });
+        outlet.install(std::move(made.value().producer));
+        pair.emplace(std::move(made.value()));
+    }
+    void frame(bool idr, std::size_t bytes = 1024) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        p::MessageHeader header{p::ChannelRole::video, ++sequence, aa::core::Nanoseconds{ns}};
+        header.video_profile = profile;
+        header.video_session = 1;
+        header.video_generation = generation;
+        ASSERT_TRUE(outlet.on_message({header, make_h265_au(idr, bytes, std::byte{0x22})}));
+    }
+    void advance(std::int64_t ms, bool service = true) {
+        for (std::int64_t n = 0; n < ms; ++n) {
+            now += std::chrono::milliseconds{1};
+            ASSERT_TRUE(service ? outlet.service_pending() : outlet.release_held());
+        }
+    }
+    [[nodiscard]] std::size_t requests() const { return nudges + transitions; }
+};
+
+// The live smoke of 2026-11-28: three nudges, the keyframe arrives, and before
+// its 120 ms hold ends the fourth request would have been a focus transition.
+TEST(WiredReceiver, AHeldKeyframeStopsStartupRequestsAndTheEscalation) {
+    for (const bool timer_path : {false, true}) {
+        HeldKeyframe f;
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_NO_FATAL_FAILURE(f.advance(694));
+        ASSERT_EQ(f.nudges, 3U);
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        ASSERT_NO_FATAL_FAILURE(f.frame(false));
+        ASSERT_NO_FATAL_FAILURE(f.advance(119)); // past the fourth request's time
+        EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), false);
+        EXPECT_EQ(f.requests(), 3U);
+        EXPECT_EQ(f.outlet.delayed_units(), 2U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(1, !timer_path));
+        ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
+        ASSERT_NO_FATAL_FAILURE(f.advance(2'000));
+        EXPECT_EQ(f.nudges, 3U);
+        EXPECT_EQ(f.transitions, 0U);
+        // The wait still ends at the dispatch: 694 + 120 ms.
+        EXPECT_NE(std::find_if(f.logs.begin(), f.logs.end(), [](const std::string& line) {
+            return line.find("\"event\":\"idr_recovered\"") != std::string::npos
+                && line.find("814") != std::string::npos;
+        }), f.logs.end());
+    }
+}
+
+// A keyframe already held when a wait opens ends it: what the consumer lost had
+// left before the keyframe will.
+TEST(WiredReceiver, AKeyframeHeldBeforeAConsumerLossEndsItsWait) {
+    HeldKeyframe f;
+    ASSERT_NO_FATAL_FAILURE(f.frame(true));
+    EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), false);
+    ASSERT_NO_FATAL_FAILURE(f.advance(120));
+    EXPECT_EQ(f.requests(), 0U);
+    EXPECT_NE(std::find_if(f.logs.begin(), f.logs.end(), [](const std::string& line) {
+        return line.find("\"event\":\"idr_recovered\"") != std::string::npos;
+    }), f.logs.end());
+    // Once it has left it ends nothing: a later loss is requested.
+    EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), true);
+    EXPECT_EQ(f.requests(), 1U);
+}
+
+TEST(WiredReceiver, OnlyAHeldKeyframeStopsRequests) {
+    HeldKeyframe f;
+    ASSERT_TRUE(f.outlet.request_startup_idr());
+    for (int n = 0; n < 8; ++n) {
+        ASSERT_NO_FATAL_FAILURE(f.frame(false));
+        ASSERT_NO_FATAL_FAILURE(f.advance(100));
+    }
+    EXPECT_EQ(f.nudges, 3U);
+    EXPECT_EQ(f.transitions, 1U);
+}
+
+// Whatever drops the held keyframe, requests go on.
+TEST(WiredReceiver, RequestsResumeWhenTheHeldKeyframeIsDropped) {
+    { // consumer replaced
+        HeldKeyframe f;
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_NO_FATAL_FAILURE(f.advance(249));
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        ASSERT_NO_FATAL_FAILURE(f.advance(50));
+        EXPECT_EQ(f.requests(), 1U);
+        f.install();
+        ASSERT_NO_FATAL_FAILURE(f.advance(1));
+        EXPECT_EQ(f.requests(), 2U);
+    }
+    { // consumer disconnected, and back
+        HeldKeyframe f;
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        f.outlet.clear_producer();
+        ASSERT_NO_FATAL_FAILURE(f.advance(300));
+        f.install();
+        ASSERT_TRUE(f.outlet.request_idr_external("consumer_ipc"));
+        EXPECT_EQ(f.requests(), 2U);
+    }
+    { // session reset
+        HeldKeyframe f;
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        f.now += std::chrono::milliseconds{250};
+        f.outlet.reset();
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        EXPECT_EQ(f.requests(), 2U);
+    }
+    { // backpressure overflow takes the held frames: the timer's deferred
+      // request goes out at the next service
+        HeldKeyframe f;
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        ASSERT_NO_FATAL_FAILURE(f.advance(130));
+        f.blocked = true;
+        for (int n = 0; n < 8; ++n) { ASSERT_NO_FATAL_FAILURE(f.frame(false, 100 * 1024)); }
+        ASSERT_NO_FATAL_FAILURE(f.advance(100));
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        ASSERT_NO_FATAL_FAILURE(f.advance(20, false));
+        EXPECT_EQ(f.outlet.delayed_units(), 0U);
+        ASSERT_TRUE(f.outlet.service_pending());
+        EXPECT_EQ(f.requests(), 1U);
+    }
+}
+
+// The old stream's held keyframe does not answer for a new one: neither from
+// the new stream's start on, nor (no start hook: wired) from its first frame.
+TEST(WiredReceiver, AHeldKeyframeOfTheStreamBeforeDoesNotStopRequests) {
+    {
+        HeldKeyframe f;
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        EXPECT_EQ(f.requests(), 1U);
+    }
+    {
+        HeldKeyframe f;
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        ++f.generation;
+        ASSERT_NO_FATAL_FAILURE(f.frame(false));
+        EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), true);
+        ASSERT_NO_FATAL_FAILURE(f.advance(50));
+        ASSERT_NO_FATAL_FAILURE(f.frame(true)); // the new one's does
+        ASSERT_NO_FATAL_FAILURE(f.advance(60));
+        EXPECT_EQ(f.requests(), 1U);
+    }
+}
+
+// AV1 keyframes are told by the sequence header before them; classified once,
+// on the way in, a held stream reads like a direct one.
+TEST(WiredReceiver, AHeldAv1KeyframeIsClassifiedInArrivalOrder) {
+    for (const bool held : {false, true}) {
+        HeldKeyframe f;
+        f.profile.codec = p::VideoCodec::av1;
+        if (!held) { f.outlet.set_presentation_delay(std::chrono::milliseconds{0}); }
+        const auto send = [&](std::vector<std::byte> payload) {
+            p::MessageHeader header{p::ChannelRole::video, ++f.sequence, aa::core::Nanoseconds{1}};
+            header.video_profile = f.profile;
+            header.video_session = 1;
+            header.video_generation = 1;
+            ASSERT_TRUE(f.outlet.on_message({header, payload}));
+        };
+        // Reduced-still sequence header, then a frame that is a keyframe only
+        // under it; the stream's new generation forgets it.
+        ASSERT_NO_FATAL_FAILURE(send({std::byte{0x0a}, std::byte{1}, std::byte{0x08},
+                                      std::byte{0x32}, std::byte{1}, std::byte{0xff}}));
+        ASSERT_NO_FATAL_FAILURE(send({std::byte{0x32}, std::byte{1}, std::byte{0xff}}));
+        ASSERT_NO_FATAL_FAILURE(f.advance(120));
+        for (int n = 0; n < 2; ++n) {
+            const auto received = f.pair->consumer.receive(aa::core::Milliseconds{0});
+            ASSERT_TRUE(received);
+            ASSERT_EQ(received.value(), aa::ipc::ReceiveStatus::complete);
+            EXPECT_TRUE(f.pair->consumer.access_unit().idr) << held << n;
+        }
+    }
+}
+
+} // namespace

@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <poll.h>
+#include <span>
 #include <string>
 #include <string_view>
 #include <new>
@@ -28,7 +29,7 @@
 
 namespace aa::wired_receiver {
 
-inline bool is_idr_au(const std::vector<std::uint8_t>& payload, protocol::VideoCodec codec = protocol::VideoCodec::h264, bool* av1_reduced = nullptr) {
+inline bool is_idr_au(std::span<const std::uint8_t> payload, protocol::VideoCodec codec = protocol::VideoCodec::h264, bool* av1_reduced = nullptr) {
     // VP9 uncompressed-header syntax (WebM bitstream specification section 6.2).
     if (codec == protocol::VideoCodec::vp9) {
         std::size_t bit = 0;
@@ -94,6 +95,10 @@ inline bool is_idr_au(const std::vector<std::uint8_t>& payload, protocol::VideoC
         }
     }
     return false;
+}
+
+inline bool is_idr_au(const std::vector<std::uint8_t>& payload, protocol::VideoCodec codec = protocol::VideoCodec::h264, bool* av1_reduced = nullptr) {
+    return is_idr_au(std::span<const std::uint8_t>{payload}, codec, av1_reduced);
 }
 
 class VideoOutlet final : public protocol::MessageSink {
@@ -239,6 +244,8 @@ public:
     [[nodiscard]] core::Result<void> request_startup_idr() {
         std::unique_lock lock(mutex_);
         const DeferredMedia logs{*this, lock};
+        // What is held belongs to the stream before this one.
+        for (auto& held : delayed_) { held.idr = false; }
         if (!has_idr_request_hook_locked() || !projecting_locked()) { return {}; }
         startup_idr_wait_ = true;
         return maybe_request_idr_locked(lock, "video_start");
@@ -351,7 +358,7 @@ public:
         profile_.reset();
         session_.reset();
         generation_.reset();
-        av1_reduced_ = false;
+        forget_classified_locked();
         if (pacing_) { pacing_->reset(); }
         role_delay_.clear();
     }
@@ -376,6 +383,7 @@ public:
             return deliver_locked(lock, message);
         }
         DelayedMessage held{message.header, {message.payload.begin(), message.payload.end()}, now, now, now};
+        held.idr = held.keyframe = classify_locked(message);
         if (pacing_) { pace_locked(held); }
         delayed_bytes_ += message.payload.size();
         delayed_.push_back(std::move(held));
@@ -387,7 +395,8 @@ public:
 private:
     [[nodiscard]] core::Result<void> deliver_locked(std::unique_lock<std::mutex>& lock,
                                                     const protocol::MessageView& message,
-                                                    bool released = false) {
+                                                    std::optional<bool> classified = {}) {
+        const bool released = classified.has_value(); // from the hold
         if (!producer_.has_value()) {
             ++dropped_before_consumer_;
             record_drop("no_consumer", frame_cadence(message.header.video_profile));
@@ -403,7 +412,6 @@ private:
             profile_ = message.header.video_profile;
             session_ = message.header.video_session;
             generation_ = message.header.video_generation;
-            av1_reduced_ = false;
             if (profile_) {
                 defer_media({}, "{\"event\":\"video_profile\",\"width\":" + std::to_string(profile_->width)
                     + ",\"height\":" + std::to_string(profile_->height) + ",\"fps\":" + std::to_string(profile_->fps)
@@ -432,8 +440,7 @@ private:
         for (const std::byte byte : message.payload) {
             payload.push_back(std::to_integer<std::uint8_t>(byte));
         }
-        const bool is_idr = is_idr_au(
-            payload, profile_ ? profile_->codec : protocol::VideoCodec::h264, &av1_reduced_);
+        const bool is_idr = classified ? *classified : classify_locked(message);
         const std::uint64_t frame_id = ++sequence_;
         const std::uint64_t timestamp_ns =
             static_cast<std::uint64_t>(message.header.timestamp.count);
@@ -583,7 +590,47 @@ private:
         std::chrono::steady_clock::time_point content{};
         // What the cap counts from with phone pacing: the session's arrival.
         std::chrono::steady_clock::time_point ingress{};
+        bool keyframe{};
+        bool idr{}; // a keyframe of the current stream (#257)
     };
+
+    // Whether the access unit is a keyframe. Once per unit, in arrival order:
+    // AV1's answer depends on the sequence headers before it.
+    [[nodiscard]] bool classify_locked(const protocol::MessageView& message) {
+        const auto& header = message.header;
+        if (header.video_profile != classified_profile_ || header.video_session != classified_session_ ||
+            header.video_generation != classified_generation_) {
+            classified_profile_ = header.video_profile;
+            classified_session_ = header.video_session;
+            classified_generation_ = header.video_generation;
+            av1_reduced_ = false;
+        }
+        return is_idr_au(std::span{reinterpret_cast<const std::uint8_t*>(message.payload.data()), message.payload.size()},
+                         header.video_profile ? header.video_profile->codec : protocol::VideoCodec::h264,
+                         &av1_reduced_);
+    }
+
+    void forget_classified_locked() noexcept {
+        classified_profile_.reset();
+        classified_session_.reset();
+        classified_generation_.reset();
+        av1_reduced_ = false;
+    }
+
+    // #257: a keyframe of the current stream is on its way through the hold.
+    // Its release ends any wait open now: frames leave in order, so whatever was
+    // lost to open it (on the socket, in the consumer, before the first frame)
+    // had left before the keyframe will. Losses that take held frames with them
+    // (disconnect, replacement, overflow, reset) clear delayed_, and a newer
+    // stream's start or first frame makes its keyframe not count.
+    [[nodiscard]] bool keyframe_held_locked() const {
+        if (delayed_.empty()) { return false; }
+        const auto& newest = delayed_.back().header;
+        return std::any_of(delayed_.begin(), delayed_.end(), [&](const DelayedMessage& held) {
+            return held.idr && held.header.video_session == newest.video_session &&
+                   held.header.video_generation == newest.video_generation;
+        });
+    }
 
     void pace_locked(DelayedMessage& held) {
         auto& header = held.header;
@@ -681,7 +728,7 @@ private:
         delayed_bytes_ -= item.payload.size();
         note_released_locked(item, applied.hold);
         try {
-            return deliver_locked(lock, protocol::MessageView{item.header, item.payload}, /*released=*/true);
+            return deliver_locked(lock, protocol::MessageView{item.header, item.payload}, item.keyframe);
         } catch (const std::bad_alloc&) {
             record_drop("release_error", frame_cadence(profile_));
             throw;
@@ -1169,6 +1216,9 @@ private:
         std::unique_lock<std::mutex>& lock,
         std::chrono::steady_clock::time_point now,
         std::string_view reason) {
+        // Every reason comes through here. A request now could only restart
+        // the phone's encoder, or its video, for a keyframe already here.
+        if (keyframe_held_locked()) { return false; }
         const auto step = idr_coordinator_.try_request_step(now, projecting_locked());
         if (step == ipc::IdrRecoveryStep::none) {
             return false;
@@ -1223,7 +1273,10 @@ private:
     std::optional<protocol::VideoProfile> profile_;
     std::optional<std::int32_t> session_;
     std::optional<std::uint64_t> generation_;
-    bool av1_reduced_{};
+    bool av1_reduced_{}; // of the classified stream
+    std::optional<protocol::VideoProfile> classified_profile_;
+    std::optional<std::int32_t> classified_session_;
+    std::optional<std::uint64_t> classified_generation_;
     bool had_producer_{};
     bool replaced_consumer_{};
     bool had_backpressure_{};
