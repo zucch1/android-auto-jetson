@@ -8,8 +8,8 @@
 
 ``--transport wired|wireless`` (default wired) is passed to every stage as the
 launcher's ``--mode``; a wireless chain needs ``--phone-id``, ``--store``,
-``--phone-serial`` as the phone's hardware serial (bound over the AP link by
-its ro.serialno), the cable unplugged and a wireless drive smoke for the same
+``--phone-serial`` (USB-cabled in MTP+adb, never AOA; AP session peer verified
+against the phone's wlan IPv4), a wireless drive smoke for the same
 phone id, and ``--ap-interface`` (plus ``--ap-channel`` when not 36): the
 helper's root-only ap.conf is never read (tools/perf/aa_transport.py). The stages, gates and
 interference rules are the same for both transports.

@@ -33,10 +33,11 @@ failed or unverified connect or disconnect exits 1.
 
 Without it, every attempt expires as
 `wireless_admission_expired` with `reason` `no_bluetooth_link` ("waiting for HFP
-(owned by infotainment)"). Also unplug the phone's USB cable from the Jetson
-first: Android Auto suppresses wireless setup while it believes a USB head unit
-is attached ("Ignoring wireless setup event because of USB accessory device
-attached", window 3, 2026-11-18).
+(owned by infotainment)"). Keeping the phone USB-cabled in MTP+adb works for
+wireless projection (measured in two live A26 runs on 2026-11-28, including
+straight after a wired session; the phone charges over USB). A phone in AOA
+accessory mode (`18d1:2d00`-`2d05`) was not tested and is refused by the
+wireless harness.
 
 ## Wireless audio: credit window + playout (owner decision 2026-11-20)
 

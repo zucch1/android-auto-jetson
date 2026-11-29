@@ -25,11 +25,14 @@ def wireless_result(name: str, provenance: dict, stamp: str, *, scoped: bool = F
     seconds, duration = DURATIONS[name]
     # A sparse synthetic series still exercises every signed A/V gate.
     raw = capture_v3(seconds, provenance, pair_interval_ns=500_000_000)
-    usb = {'readable': True, 'phone_attached': False, 'aoa_attached': False}
+    usb = {'readable': True, 'phone_attached': True, 'aoa_attached': False}
+    power = {'usb_powered': True, 'level': 85, 'status': 2, 'temperature_c': 29.5}
     snapshot = {'wifi': {'connected': True, 'channel': 36, 'frequency_mhz': 5180}}
     raw.update(mode='wireless', ap_channel=36, ap_interface='wlan0',
                build={'build_type': 'Release', 'build_dir': 'synthetic', 'verified_on': 'target'},
-               link={'adb_bound': True, 'before': snapshot, 'after': snapshot,
+               link={'phone_usb_cabled': True, 'adb_bound': True, 'adb_bound_after': True,
+                     'before': snapshot, 'after': snapshot,
+                     'phone_power': {'before': power, 'after': power},
                      'host_usb': {'before': usb, 'during': [usb], 'after': usb}})
     if scoped:
         raw['thermal_policy'] = asdict(NANO_THERMAL_POLICY)
@@ -201,7 +204,11 @@ class WirelessTests(unittest.TestCase):
             file = self.root / f'{name}.json'
             cases = (
                 (('ap_channel',), 44), (('ap_interface',), 'wlan1'), (('mode',), 'wired'),
-                (('link', 'adb_bound'), False), (('link', 'host_usb', 'during'), []),
+                (('link', 'phone_usb_cabled'), False),
+                (('link', 'adb_bound'), False), (('link', 'adb_bound_after'), False),
+                (('link', 'phone_power', 'after'), None),
+                (('link', 'host_usb', 'during'), []),
+                (('link', 'host_usb', 'before', 'phone_attached'), False),
                 (('link', 'host_usb', 'after', 'aoa_attached'), True),
                 (('duration_requested',), '10s'), (('duration_seconds',), seconds - 1),
                 (('run_status', 'active_projection_seconds'), seconds - 1),

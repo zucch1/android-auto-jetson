@@ -106,13 +106,19 @@ print('{"kind":"session_state_changed","session":1,"mono_ns":%d,"to_state":"acti
       % time.monotonic_ns(), flush=True)
 print('{"event":"video_profile","width":1280,"height":720,"fps":30,"codec":"h264"}', flush=True)
 if os.environ.get("FAKE_USB_PLUG_AFTER_S"):
-    # The operator plugs the phone's cable in during the drive (an AOA device appears).
+    # An AOA device appears on USB during the drive.
     time.sleep(float(os.environ["FAKE_USB_PLUG_AFTER_S"]))
     device = os.path.join(os.environ["FAKE_USB"], "1-9")
     os.makedirs(device)
     for name, value in (("idVendor", "18d1"), ("idProduct", "2d01")):
         with open(os.path.join(device, name), "w") as handle:
             handle.write(value + "\\n")
+if os.environ.get("FAKE_USB_UNPLUG_AFTER_S"):
+    # The cabled phone vanishes from USB mid-run.
+    import shutil as _shutil
+    time.sleep(float(os.environ["FAKE_USB_UNPLUG_AFTER_S"]))
+    for entry in os.listdir(os.environ["FAKE_USB"]):
+        _shutil.rmtree(os.path.join(os.environ["FAKE_USB"], entry), ignore_errors=True)
 if os.environ.get("FAKE_RECEIVER_DIE_AFTER_ACTIVE"):
     sys.exit(7)
 if os.environ.get("FAKE_READMIT"):
@@ -197,17 +203,32 @@ class TransportUnitTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             usb_device(root, "1-1", "0bda", "8153", "OTHER")  # an unrelated device
-            clean = transport.host_usb_evidence(PHONE, root)
-            self.assertEqual(clean, {"readable": True, "phone_attached": False, "aoa_attached": False})
-            self.assertIsNone(transport.host_usb_refusal(clean))
-            usb_device(root, "1-2", "04e8", "6860", PHONE)  # the phone, plain mtp
-            self.assertEqual(transport.host_usb_refusal(transport.host_usb_evidence(PHONE, root)),
-                             "usb_attached:phone_on_usb")
+            no_phone = transport.host_usb_evidence(PHONE, root)
+            self.assertEqual(no_phone, {"readable": True, "phone_attached": False, "aoa_attached": False})
+            self.assertEqual(transport.host_usb_refusal(no_phone), "phone_not_on_usb")
+            usb_device(root, "1-2", "04e8", "6860", PHONE)  # the phone, plain mtp+adb
+            cabled = transport.host_usb_evidence(PHONE, root)
+            self.assertEqual(cabled, {"readable": True, "phone_attached": True, "aoa_attached": False})
+            self.assertIsNone(transport.host_usb_refusal(cabled))
             usb_device(root, "1-3", "18d1", "2d01")  # any AOA device, any port
             self.assertEqual(transport.host_usb_refusal(transport.host_usb_evidence(PHONE, root)),
-                             "usb_attached:usb_in_aoa")
+                             "usb_in_aoa")
         missing = transport.host_usb_evidence(PHONE, Path(directory) / "gone")
         self.assertEqual(transport.host_usb_refusal(missing), "usb_state_unreadable")
+        self.assertEqual(
+            transport.host_usb_refusal({"readable": True, "phone_attached": None, "aoa_attached": False}),
+            "usb_state_unreadable")
+
+    def test_battery_status_keeps_only_numbers_and_booleans(self) -> None:
+        text = ("Current Battery Service state:\n"
+                "  AC powered: false\n  USB powered: true\n  status: 2\n"
+                "  level: 85\n  temperature: 295\n  technology: Li-ion\n")
+        parsed = transport.parse_battery_status(text)
+        self.assertEqual(parsed, {"usb_powered": True, "level": 85, "status": 2, "temperature_c": 29.5})
+        self.assertTrue(transport.phone_power_valid(parsed))
+        self.assertNotIn("Li-ion", json.dumps(parsed))
+        self.assertFalse(transport.phone_power_valid(transport.parse_battery_status("")))
+        self.assertFalse(transport.phone_power_valid(transport.parse_battery_status("level: 101\n")))
 
     def test_station_addresses_never_return_macs(self) -> None:
         leases = "1763500000 02:00:00:00:00:01 10.42.0.23 phone 01:02:00:00:00:00:01\n"
@@ -229,29 +250,37 @@ class TransportUnitTests(unittest.TestCase):
             self.assertNotIn("ap.conf\")", Path(tool.__file__).read_text())
         self.assertNotIn("/etc/android-auto-receiver/ap.conf", Path(transport.__file__).read_text())
 
-    def test_bind_adb_by_device_serial(self) -> None:
-        calls: list[tuple] = []
+    def test_verify_phone_session_via_wlan_ipv4(self) -> None:
+        self.assertFalse(hasattr(transport, "bind_adb"))
+        self.assertFalse(hasattr(transport, "ADB_TCP_PORT"))
+        oneline = (
+            "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n"
+            "20: rmnet_data0    inet 10.1.2.3/32 scope global rmnet_data0\n"
+            "25: swlan0    inet 192.168.43.1/24 scope global swlan0\n"
+            "28: wlan0    inet 10.42.0.23/24 brd 10.42.0.255 scope global wlan0\n"
+            "29: wlan1    inet 192.168.10.5/24 scope global wlan1\n"
+        )
+        self.assertEqual(transport.parse_wlan_ipv4_addresses(oneline), ["10.42.0.23", "192.168.10.5"])
+        multiline = (
+            "1: lo: <LOOPBACK,UP>\n    inet 127.0.0.1/8 scope host lo\n"
+            "28: wlan0: <BROADCAST,UP>\n    inet 10.42.0.23/24 brd 10.42.0.255 scope global wlan0\n"
+        )
+        self.assertEqual(transport.parse_wlan_ipv4_addresses(multiline), ["10.42.0.23"])
+        self.assertEqual(transport.parse_wlan_ipv4_addresses(""), [])
+        self.assertEqual(transport.parse_wlan_ipv4_addresses("garbage"), [])
 
-        def adb(*args):
-            # As the real adb: get-serialno is the host's transport serial, which
-            # for TCP is the endpoint; only the device knows its hardware serial.
-            calls.append(args)
-            target = args[1] if args[0] == "-s" else args[-1]
-            if args[0] == "connect":
-                return subprocess.CompletedProcess(args, 0, f"connected to {target}\n", "")
-            if args[-1] == "get-serialno":
-                return subprocess.CompletedProcess(args, 0, target + "\n", "")
-            if args[2:] == ("shell", "getprop", "ro.serialno"):
-                return subprocess.CompletedProcess(
-                    args, 0, (PHONE if target.startswith("10.42.0.23") else "OTHERPHONE") + "\n", "")
-            return subprocess.CompletedProcess(args, 0, "", "")
-        self.assertEqual(transport.bind_adb(PHONE, ["10.42.0.99", "10.42.0.23"], adb),
-                         ("10.42.0.23:5555", None))
-        self.assertIn(("disconnect", "10.42.0.99:5555"), calls)  # the other phone is dropped
-        self.assertEqual(transport.bind_adb(PHONE, ["10.42.0.99"], adb), (None, "adb_phone_mismatch"))
-        self.assertEqual(transport.bind_adb(PHONE, [], adb), (None, "adb_unreachable"))
-        refused = lambda *a: subprocess.CompletedProcess(a, 1, "failed to connect to x", "")  # noqa: E731
-        self.assertEqual(transport.bind_adb(PHONE, ["10.42.0.23"], refused), (None, "adb_unreachable"))
+        ok_adb = lambda *a: subprocess.CompletedProcess(a, 0, oneline, "")  # noqa: E731
+        self.assertEqual(transport.verify_phone_session("10.42.0.23", ok_adb), (True, None))
+        self.assertEqual(transport.verify_phone_session("10.42.0.99", ok_adb), (False, "adb_phone_mismatch"))
+        empty_adb = lambda *a: subprocess.CompletedProcess(a, 0, "", "")  # noqa: E731
+        self.assertEqual(transport.verify_phone_session("10.42.0.23", empty_adb),
+                         (False, "adb_phone_wlan_unreadable"))
+        lo_only = lambda *a: subprocess.CompletedProcess(a, 0, "1: lo    inet 127.0.0.1/8\n", "")  # noqa: E731
+        self.assertEqual(transport.verify_phone_session("10.42.0.23", lo_only),
+                         (False, "adb_phone_wlan_unreadable"))
+        fail_adb = lambda *a: subprocess.CompletedProcess(a, 1, "", "error: offline")  # noqa: E731
+        self.assertEqual(transport.verify_phone_session("10.42.0.23", fail_adb),
+                         (False, "adb_unreachable"))
 
     def test_session_peers_from_real_procfs(self) -> None:
         # The parser against this kernel's own /proc (byte order, fd links).
@@ -330,21 +359,6 @@ class TransportUnitTests(unittest.TestCase):
         self.assertEqual(transport._proc_address("0100007F:14A5" if sys.byteorder == "little"
                                                  else "7F000001:14A5"), "127.0.0.1")
 
-    def test_adb_connect_output_must_say_connected(self) -> None:
-        # Neon P3-10: "disconnected"/"failed to authenticate" are no connection,
-        # and the failed transport is dropped again.
-        for answer in ("failed to authenticate to 10.42.0.23:5555", "disconnected 10.42.0.23:5555",
-                       "not connected", "cannot connect to 10.42.0.23:5555: refused"):
-            calls: list[tuple] = []
-
-            def adb(*args, answer=answer):
-                calls.append(args)
-                return subprocess.CompletedProcess(args, 0, answer + "\n", "")
-            self.assertEqual(transport.bind_adb(PHONE, ["10.42.0.23"], adb), (None, "adb_unreachable"),
-                             answer)
-            self.assertEqual(calls, [("connect", "10.42.0.23:5555"), ("disconnect", "10.42.0.23:5555")],
-                             answer)
-
     def test_session_candidate(self) -> None:
         stations = ["10.42.0.23", "10.42.0.99"]
         self.assertEqual(transport.session_candidate(["10.42.0.99"], stations), ("10.42.0.99", None))
@@ -422,10 +436,13 @@ class GateTransportTests(unittest.TestCase):
                                   transport_name=name, phone_id=phone_id,
                                   ap_interface=ap_interface)[0]
 
-    CLEAN = {"readable": True, "phone_attached": False, "aoa_attached": False}
+    CLEAN = {"readable": True, "phone_attached": True, "aoa_attached": False}
+    POWER = {"usb_powered": True, "level": 85, "status": 2, "temperature_c": 29.5}
 
     def link(self, **fields) -> dict:
-        link = {"adb_bound": True, "before": None, "after": None,
+        link = {"phone_usb_cabled": True, "adb_bound": True, "adb_bound_after": True,
+                "before": None, "after": None,
+                "phone_power": {"before": self.POWER, "after": self.POWER},
                 "host_usb": {"before": self.CLEAN, "during": [self.CLEAN], "after": self.CLEAN}}
         link.update(fields)
         return link
@@ -447,21 +464,32 @@ class GateTransportTests(unittest.TestCase):
         self.assertEqual(self.check(self.wireless(display_exit=3), "wireless", 1),
                          "drive_smoke_not_passed")
 
-    def test_wireless_pass_needs_bound_cable_out_link_evidence(self) -> None:
-        dirty = dict(self.CLEAN, phone_attached=True)
+    def test_wireless_pass_needs_bound_cabled_link_evidence(self) -> None:
+        missing_phone = dict(self.CLEAN, phone_attached=False)
         aoa = dict(self.CLEAN, aoa_attached=True)
         unreadable = {"readable": False, "phone_attached": None, "aoa_attached": None}
+        old_uncabled = {"adb_bound": True, "before": None, "after": None,
+                        "host_usb": {"before": missing_phone, "during": [missing_phone],
+                                     "after": missing_phone}}
         cases = {
             "no link": self.record(transport="wireless", phone_id=1, ap_interface="wlan0",
                                    ap_channel=36),
             "link not an object": self.wireless(link=[]),
+            "old uncabled record": self.wireless(link=old_uncabled),
+            "phone_usb_cabled false": self.wireless(link=self.link(phone_usb_cabled=False)),
             "adb unbound": self.wireless(link=self.link(adb_bound=False)),
             "adb_bound not a bool": self.wireless(link=self.link(adb_bound="yes")),
+            "adb_bound_after false": self.wireless(link=self.link(adb_bound_after=False)),
+            "no phone_power": self.wireless(link=self.link(phone_power=None)),
+            "phone_power after missing": self.wireless(
+                link=self.link(phone_power={"before": self.POWER, "after": None})),
             "no host_usb": self.wireless(link=self.link(host_usb=None)),
             "no samples during": self.wireless(link=self.link(
                 host_usb={"before": self.CLEAN, "during": [], "after": self.CLEAN})),
-            "phone on USB before": self.wireless(link=self.link(
-                host_usb={"before": dirty, "during": [self.CLEAN], "after": self.CLEAN})),
+            "phone missing before": self.wireless(link=self.link(
+                host_usb={"before": missing_phone, "during": [self.CLEAN], "after": self.CLEAN})),
+            "phone vanished during": self.wireless(link=self.link(
+                host_usb={"before": self.CLEAN, "during": [self.CLEAN, missing_phone], "after": self.CLEAN})),
             "AOA during": self.wireless(link=self.link(
                 host_usb={"before": self.CLEAN, "during": [self.CLEAN, aoa], "after": self.CLEAN})),
             "unreadable after": self.wireless(link=self.link(
@@ -496,9 +524,11 @@ class GateTransportTests(unittest.TestCase):
 
 
 class WirelessRunnerTests(unittest.TestCase):
-    """The real runner, --transport wireless, against fakes (cable out, adb over the AP)."""
+    """The real runner, --transport wireless, against fakes (USB-cabled non-AOA, adb over USB)."""
 
-    def run_smoke(self, root: Path, *, attached: tuple = (), store: str | None = None,
+    DEFAULT_ATTACHED = (("04e8", "6860", PHONE),)
+
+    def run_smoke(self, root: Path, *, attached: tuple = DEFAULT_ATTACHED, store: str | None = None,
                   **env_extra: str) -> tuple[int, str]:
         build, bin_dir, usb = root / "build", root / "bin", root / "usb"
         build.mkdir()
@@ -562,24 +592,29 @@ class WirelessRunnerTests(unittest.TestCase):
         # The bare active diagnostic (main's shape) started the drive.
         self.assertEqual(run["active_marker"], "diag_active", output)
         self.assertGreater(run["drive_from_ns"], run["active_ns"])
-        # adb to the receiver's session peer, bound by the device's ro.serialno first.
-        target = f"{STATION}:5555"
-        self.assertEqual(adb[:2], [f"connect {target}", f"-s {target} shell getprop ro.serialno"], adb)
+        # adb goes over USB (-s PHONE); first command verifies the AP session peer
+        # matches the phone's own wlan IPv4 address. Never connect/disconnect/5555/setFunctions.
+        self.assertEqual(adb[0], f"-s {PHONE} shell ip -4 -o addr show", adb)
+        self.assertTrue(all(line.startswith(f"-s {PHONE} ") for line in adb), adb)
         self.assertFalse([line for line in adb if "setFunctions" in line], adb)
-        self.assertEqual(adb[-1], f"disconnect {target}", adb)
+        self.assertFalse([line for line in adb if "connect" in line or "5555" in line], adb)
         # The player is stopped and verified before the session is torn down.
-        self.assertIn(f"-s {target} shell am force-stop org.example.player", adb)
+        self.assertIn(f"-s {PHONE} shell am force-stop org.example.player", adb)
         self.assertEqual((result["transport"], result["phone_id"], result["phone_serial"]),
                          ("wireless", 7, PHONE))
         link = result["link"]
+        self.assertTrue(link["phone_usb_cabled"])
         self.assertTrue(link["adb_bound"])
-        clean = {"readable": True, "phone_attached": False, "aoa_attached": False}
-        self.assertEqual(link["host_usb"]["before"], clean)
-        self.assertEqual(link["host_usb"]["after"], clean)
+        self.assertTrue(link["adb_bound_after"])
+        cabled = {"readable": True, "phone_attached": True, "aoa_attached": False}
+        self.assertEqual(link["host_usb"]["before"], cabled)
+        self.assertEqual(link["host_usb"]["after"], cabled)
         self.assertTrue(link["host_usb"]["during"])
         for moment in ("before", "after"):
             self.assertEqual(link[moment]["wifi"], {"connected": True, "frequency_mhz": 5180,
                                                     "channel": 36, "rssi_dbm": -48})
+            self.assertEqual(link["phone_power"][moment],
+                             {"usb_powered": True, "level": 85, "status": 2, "temperature_c": 29.5})
         self.assertNotIn("02:00:00", json.dumps(result))  # no MAC anywhere in the record
         self.assertEqual(result["cleanup_failures"], [], output)
         # The same criteria judge it over a real drive window that starts with a
@@ -595,48 +630,56 @@ class WirelessRunnerTests(unittest.TestCase):
         self.assertTrue(base.criterion(result, "no_session_drop")["passed"], output)
         self.assertEqual((code, result["verdict"]), (1, "FAIL"), output)
 
-    def test_a_cabled_phone_blocks_before_launch(self) -> None:
-        for attached, reason in ((("04e8", "6860", PHONE),), "usb_attached:phone_on_usb"), \
-                                ((("18d1", "2d00", None),), "usb_attached:usb_in_aoa"):
+    def test_missing_phone_aoa_or_unreadable_usb_blocks_before_launch(self) -> None:
+        cases = (
+            ((), {}, "phone_not_on_usb"),
+            ((("04e8", "6860", PHONE), ("18d1", "2d00", None)), {}, "usb_in_aoa"),
+            ((("04e8", "6860", PHONE),), {"FAKE_USB": "/nonexistent/usb/bus"}, "usb_state_unreadable"),
+        )
+        for attached, env_extra, reason in cases:
             with self.subTest(reason=reason), \
                     tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-usb-") as directory:
                 root = Path(directory)
-                code, output = self.run_smoke(root, attached=attached)
+                code, output = self.run_smoke(root, attached=attached, **env_extra)
                 result = json.loads((root / "out" / "result.json").read_text())
                 launched = (root / "receiver.argv").exists()
                 self.assertEqual((code, result["verdict"], result["blocked_on"]),
                                  (3, "BLOCKED", reason), output)
                 self.assertFalse(launched)
 
-    def test_unreachable_adb_blocks_and_sends_nothing(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-adb-") as directory:
-            root = Path(directory)
-            code, output = self.run_smoke(root, FAKE_ADB_CONNECT="fail")
-            result = json.loads((root / "out" / "result.json").read_text())
-            adb = (root / "adb.log").read_text().splitlines()
-        self.assertEqual((code, result["verdict"], result["blocked_on"]),
-                         (3, "BLOCKED", "adb_unreachable"), output)
-        self.assertFalse([line for line in adb if " shell " in line], adb)
+    def test_unreachable_empty_or_mismatched_wlan_blocks_and_sends_nothing(self) -> None:
+        cases = (
+            ({"FAKE_ADB_WLAN_FAIL": "1"}, "adb_unreachable"),
+            ({"FAKE_ADB_WLAN_ADDR": ""}, "adb_phone_wlan_unreadable"),
+            ({"FAKE_ADB_WLAN_ADDR": "28: wlan0    inet 10.42.0.99/24 scope global wlan0"},
+             "adb_phone_mismatch"),
+        )
+        for env_extra, reason in cases:
+            with self.subTest(reason=reason), \
+                    tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-adb-") as directory:
+                root = Path(directory)
+                code, output = self.run_smoke(root, **env_extra)
+                result = json.loads((root / "out" / "result.json").read_text())
+                adb = (root / "adb.log").read_text().splitlines()
+                self.assertEqual((code, result["verdict"], result["blocked_on"]),
+                                 (3, "BLOCKED", reason), output)
+                self.assertFalse([line for line in adb if "am start" in line or "setFunctions" in line], adb)
 
-    def test_another_phone_on_the_ap_blocks(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-other-") as directory:
-            root = Path(directory)
-            code, output = self.run_smoke(root, FAKE_ADB_SERIALNO="SOMEONEELSE")
-            result = json.loads((root / "out" / "result.json").read_text())
-        self.assertEqual((code, result["blocked_on"]), (3, "adb_phone_mismatch"), output)
-
-    def test_cable_plugged_in_during_the_drive_never_passes(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-plug-") as directory:
-            root = Path(directory)
-            code, output = self.run_smoke(root, FAKE_USB_PLUG_AFTER_S="1.0")
-            result = json.loads((root / "out" / "result.json").read_text())
-        during = result["link"]["host_usb"]["during"]
-        self.assertTrue(any(sample["aoa_attached"] for sample in during), during)
-        self.assertTrue(result["link"]["host_usb"]["after"]["aoa_attached"])
-        self.assertTrue([f for f in result["cleanup_failures"] if f.startswith("usb_attached")],
-                        result["cleanup_failures"])
-        self.assertNotEqual(result["verdict"], "PASS", output)
-        self.assertEqual(transport.link_gap(result["link"]), "wireless_usb_in_aoa_during")
+    def test_aoa_or_phone_vanishing_during_drive_never_passes(self) -> None:
+        cases = (
+            ({"FAKE_USB_PLUG_AFTER_S": "1.0"}, "usb_in_aoa_during", "wireless_usb_in_aoa_during"),
+            ({"FAKE_USB_UNPLUG_AFTER_S": "1.0"}, "phone_not_on_usb_during", "wireless_phone_not_on_usb_during"),
+        )
+        for env_extra, failure_prefix, expected_gap in cases:
+            with self.subTest(gap=expected_gap), \
+                    tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-midrun-") as directory:
+                root = Path(directory)
+                code, output = self.run_smoke(root, **env_extra)
+                result = json.loads((root / "out" / "result.json").read_text())
+                self.assertTrue([f for f in result["cleanup_failures"] if f.startswith(failure_prefix)],
+                                result["cleanup_failures"])
+                self.assertNotEqual(result["verdict"], "PASS", output)
+                self.assertEqual(transport.link_gap(result["link"]), expected_gap)
 
     def test_a_receiver_that_dies_before_the_bind_fails_not_blocks(self) -> None:
         # Neon P3-8: a receiver crash is a product FAIL, not an adb harness block.
@@ -660,14 +703,21 @@ class WirelessRunnerTests(unittest.TestCase):
 
     def test_adb_binds_the_receivers_session_peer_not_any_station(self) -> None:
         # P1: two stations on the AP; the receiver's session is with 10.42.0.99.
+        # Only a phone whose wlan IPv4 owns 10.42.0.99 binds; 10.42.0.23 is refused.
         neigh = "10.42.0.23 lladdr 02:00:00:00:00:01 REACHABLE\n10.42.0.99 lladdr 02:00:00:00:00:09 REACHABLE"
-        with tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-peer-") as directory:
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-peer-ok-") as directory:
             root = Path(directory)
-            self.run_smoke(root, FAKE_NEIGH=neigh, FAKE_SESSION_PEERS="10.42.0.99")
-            adb = (root / "adb.log").read_text().splitlines()
-        self.assertEqual(adb[:2], ["connect 10.42.0.99:5555",
-                                   "-s 10.42.0.99:5555 shell getprop ro.serialno"], adb)
-        self.assertFalse([line for line in adb if "10.42.0.23" in line], adb)
+            self.run_smoke(root, FAKE_NEIGH=neigh, FAKE_SESSION_PEERS="10.42.0.99",
+                           FAKE_ADB_WLAN_ADDR="28: wlan0    inet 10.42.0.99/24 scope global wlan0")
+            result = json.loads((root / "out" / "result.json").read_text())
+            self.assertTrue(result["link"]["adb_bound"])
+            self.assertTrue(result["link"]["adb_bound_after"])
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-peer-bad-") as directory:
+            root = Path(directory)
+            code, output = self.run_smoke(root, FAKE_NEIGH=neigh, FAKE_SESSION_PEERS="10.42.0.99",
+                                          FAKE_ADB_WLAN_ADDR="28: wlan0    inet 10.42.0.23/24 scope global wlan0")
+            result = json.loads((root / "out" / "result.json").read_text())
+            self.assertEqual((code, result["blocked_on"]), (3, "adb_phone_mismatch"), output)
 
     def test_no_or_foreign_session_peer_blocks_before_adb(self) -> None:
         for peers, reason in (("", "adb_session_peer_unknown"),
@@ -789,9 +839,11 @@ while True:
 
 
 class CollectorWirelessRunTests(unittest.TestCase):
-    """The real collector, --transport wireless, with fakes (cable out, adb over the AP)."""
+    """The real collector, --transport wireless, with fakes (USB-cabled non-AOA, adb over USB)."""
 
-    def collect(self, root: Path, attached: tuple = (), **env_extra: str):
+    DEFAULT_ATTACHED = (("04e8", "6860", PHONE),)
+
+    def collect(self, root: Path, attached: tuple = DEFAULT_ATTACHED, **env_extra: str):
         from unittest.mock import patch
         import aa_moving_map as mm
         bin_dir, usb = root / "bin", root / "usb"
@@ -850,40 +902,53 @@ class CollectorWirelessRunTests(unittest.TestCase):
         # duration 3 + startup 10 + 10, plus the (patched, 2 s) bind and the headroom.
         self.assertEqual(int(argv[argv.index("--duration-ms") + 1]),
                          (3 + 10 + 10 + 2 + collect._WIRELESS_PREPARE_HEADROOM_SECONDS) * 1000)
-        target = f"{STATION}:5555"
-        self.assertEqual(adb[:2], [f"connect {target}", f"-s {target} shell getprop ro.serialno"], adb)
+        self.assertEqual(adb[0], f"-s {PHONE} shell ip -4 -o addr show", adb)
+        self.assertTrue(all(line.startswith(f"-s {PHONE} ") for line in adb), adb)
         self.assertFalse([line for line in adb if "setFunctions" in line], adb)
+        self.assertFalse([line for line in adb if "connect" in line or "5555" in line], adb)
         self.assertEqual(term, "restored-before-teardown")
-        self.assertEqual(adb[-1], f"disconnect {target}", adb)
         self.assertEqual((capture["mode"], capture["startup_basis"]),
                          ("wireless", "harness_launch_to_active"))
         self.assertIsInstance(capture["events"]["startup_ms"], int)
         link = capture["link"]
+        self.assertTrue(link["phone_usb_cabled"])
         self.assertTrue(link["adb_bound"])
+        self.assertTrue(link["adb_bound_after"])
+        self.assertEqual(link["phone_power"]["before"]["usb_powered"], True)
+        self.assertEqual(link["phone_power"]["after"]["level"], 85)
         self.assertTrue(link["host_usb"]["during"])
         self.assertIsNone(report.wireless_link_gap(capture))
         self.assertEqual(capture["workload"]["cleanup_failures"], [])
         self.assertTrue(capture["workload"]["stimulus_started"])
 
-    def test_wireless_stage_refused_when_the_cable_is_in(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="collect-wireless-usb-") as directory:
-            root = Path(directory)
-            with self.assertRaises(collect.PhoneSetupError) as raised:
-                self.collect(root, attached=(("18d1", "2d01", None),))
-            launched = (root / "rx.argv").exists()
-        self.assertTrue(str(raised.exception).startswith("usb_attached:usb_in_aoa"))
-        self.assertFalse(launched)
+    def test_wireless_stage_refused_when_phone_missing_or_aoa(self) -> None:
+        for attached, reason in (((), "phone_not_on_usb"),
+                                 ((("04e8", "6860", PHONE), ("18d1", "2d01", None)), "usb_in_aoa")):
+            with self.subTest(reason=reason), \
+                    tempfile.TemporaryDirectory(prefix="collect-wireless-usb-") as directory:
+                root = Path(directory)
+                with self.assertRaises(collect.PhoneSetupError) as raised:
+                    self.collect(root, attached=attached)
+                launched = (root / "rx.argv").exists()
+                self.assertTrue(str(raised.exception).startswith(reason), raised.exception)
+                self.assertFalse(launched)
 
     def test_wireless_stage_refused_when_adb_cannot_bind(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="collect-wireless-adb-") as directory:
-            root = Path(directory)
-            with self.assertRaises(collect.PhoneSetupError) as raised:
-                self.collect(root, FAKE_ADB_SERIALNO="SOMEONEELSE")
-            adb = (root / "adb.log").read_text().splitlines()
-        self.assertTrue(str(raised.exception).startswith("adb_phone_mismatch"), raised.exception)
-        # Only the identity query reached the other phone: nothing was driven.
-        self.assertFalse([line for line in adb if " shell " in line
-                          and not line.endswith("shell getprop ro.serialno")], adb)
+        for env_extra, reason in (
+            ({"FAKE_ADB_WLAN_ADDR": "28: wlan0    inet 10.42.0.99/24 scope global wlan0"},
+             "adb_phone_mismatch"),
+            ({"FAKE_ADB_WLAN_ADDR": ""}, "adb_phone_wlan_unreadable"),
+        ):
+            with self.subTest(reason=reason), \
+                    tempfile.TemporaryDirectory(prefix="collect-wireless-adb-") as directory:
+                root = Path(directory)
+                with self.assertRaises(collect.PhoneSetupError) as raised:
+                    self.collect(root, **env_extra)
+                adb = (root / "adb.log").read_text().splitlines()
+                self.assertTrue(str(raised.exception).startswith(reason), raised.exception)
+                # Only the wlan address query ran: nothing was driven.
+                self.assertFalse([line for line in adb if " shell " in line
+                                  and not line.endswith("shell ip -4 -o addr show")], adb)
 
 
     def test_a_receiver_that_dies_during_the_bind_is_an_early_exit(self) -> None:
@@ -916,7 +981,8 @@ BLOCKED_CAPTURE = {
 
 
 class ReporterTransportTests(unittest.TestCase):
-    host = {"readable": True, "phone_attached": False, "aoa_attached": False}
+    host = {"readable": True, "phone_attached": True, "aoa_attached": False}
+    power = {"usb_powered": True, "level": 85, "status": 2, "temperature_c": 29.5}
 
     def test_blocked_and_malformed_wireless_captures_still_write_valid_v3(self) -> None:
         # Neon P1-2: a missing or malformed link must never crash the reporter.
@@ -924,6 +990,7 @@ class ReporterTransportTests(unittest.TestCase):
         links = {"no link": None, "link null": {"link": None},
                  "during null": {"link": {"adb_bound": True, "host_usb": {"during": None}}},
                  "garbage": {"link": {"adb_bound": "yes", "before": [1], "after": {"wifi": 3},
+                                      "phone_power": {"before": "bad", "after": {"level": "x"}},
                                       "host_usb": {"before": {"readable": "x"}, "during": [7, None],
                                                    "after": "y"}}}}
         for name, extra in links.items():
@@ -941,7 +1008,9 @@ class ReporterTransportTests(unittest.TestCase):
             self.assertFalse(doc["link"]["adb_bound"] if name != "during null" else False, name)
 
     def capture(self, **link) -> dict:
-        value = {"phone_id": 7, "adb_bound": True, "before": None, "after": None,
+        value = {"phone_id": 7, "phone_usb_cabled": True, "adb_bound": True, "adb_bound_after": True,
+                 "before": None, "after": None,
+                 "phone_power": {"before": self.power, "after": self.power},
                  "host_usb": {"before": self.host, "during": [self.host], "after": self.host}}
         value.update(link)
         return {"mode": "wireless", "link": value}
@@ -951,11 +1020,16 @@ class ReporterTransportTests(unittest.TestCase):
         self.assertIsNone(gap({"mode": "wired"}))
         self.assertEqual(gap({"mode": "wireless"}), "wireless_link_unrecorded")
         self.assertIsNone(gap(self.capture()))
+        self.assertEqual(gap(self.capture(phone_usb_cabled=False)), "wireless_usb_cabled_unrecorded")
         self.assertEqual(gap(self.capture(adb_bound=False)), "wireless_adb_unbound")
-        attached = dict(self.host, phone_attached=True)
-        self.assertEqual(gap(self.capture(host_usb={"before": self.host, "during": [attached],
+        self.assertEqual(gap(self.capture(adb_bound_after=False)), "wireless_adb_unbound_after")
+        self.assertEqual(gap(self.capture(phone_power=None)), "wireless_phone_power_unrecorded")
+        self.assertEqual(gap(self.capture(phone_power={"before": self.power, "after": None})),
+                         "wireless_phone_power_after_unrecorded")
+        missing = dict(self.host, phone_attached=False)
+        self.assertEqual(gap(self.capture(host_usb={"before": self.host, "during": [missing],
                                                     "after": self.host})),
-                         "wireless_phone_on_usb_during")
+                         "wireless_phone_not_on_usb_during")
         aoa = dict(self.host, aoa_attached=True)
         self.assertEqual(gap(self.capture(host_usb={"before": self.host, "during": [self.host],
                                                     "after": aoa})), "wireless_usb_in_aoa_after")
@@ -1081,9 +1155,15 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
         capture["active_projection_seconds"] = 30.0
         capture["link"] = {
             "phone_id": 7,
+            "phone_usb_cabled": True,
             "adb_bound": True,
+            "adb_bound_after": True,
             "before": None,
             "after": None,
+            "phone_power": {
+                "before": GateTransportTests.POWER,
+                "after": GateTransportTests.POWER,
+            },
             "host_usb": {
                 "before": GateTransportTests.CLEAN,
                 "during": [GateTransportTests.CLEAN],
@@ -1210,7 +1290,7 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
                         spawned[0].stdout.write(block + "\n")
                         spawned[0].stdout.flush()
 
-            clean_usb = {"readable": True, "phone_attached": False, "aoa_attached": False}
+            clean_usb = {"readable": True, "phone_attached": True, "aoa_attached": False}
             with tempfile.TemporaryDirectory(prefix="wireless-post-tcp-") as directory:
                 root = Path(directory)
                 args = argparse.Namespace(
@@ -1232,9 +1312,10 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
                       unittest.mock.patch.object(transport, "host_usb_evidence", return_value=clean_usb),
                       unittest.mock.patch.object(transport, "receiver_session_peers", return_value=[STATION]),
                       unittest.mock.patch.object(transport, "read_ap_stations", return_value=[STATION]),
-                      unittest.mock.patch.object(transport, "bind_adb", return_value=(f"{STATION}:5555", None)),
-                      unittest.mock.patch.object(transport, "link_snapshot", return_value={"wifi": {"channel": 44}}),
-                      unittest.mock.patch.object(collect, "_host_adb")):
+                      unittest.mock.patch.object(transport, "verify_phone_session", return_value=(True, None)),
+                      unittest.mock.patch.object(transport, "phone_power_snapshot",
+                                                 return_value=GateTransportTests.POWER),
+                      unittest.mock.patch.object(transport, "link_snapshot", return_value={"wifi": {"channel": 44}})):
                     return collect.collect(args)
 
         old_floor_capture = run_with_startup(85)
@@ -1308,7 +1389,7 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
             flush_due()
             return True
 
-        clean_usb = {"readable": True, "phone_attached": False, "aoa_attached": False}
+        clean_usb = {"readable": True, "phone_attached": True, "aoa_attached": False}
         with tempfile.TemporaryDirectory(prefix="wireless-sol-recheck-") as directory:
             root = Path(directory)
             args = argparse.Namespace(
@@ -1331,9 +1412,10 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
                   unittest.mock.patch.object(transport, "host_usb_evidence", return_value=clean_usb),
                   unittest.mock.patch.object(transport, "receiver_session_peers", return_value=[STATION]),
                   unittest.mock.patch.object(transport, "read_ap_stations", return_value=[STATION]),
-                  unittest.mock.patch.object(transport, "bind_adb", return_value=(f"{STATION}:5555", None)),
-                  unittest.mock.patch.object(transport, "link_snapshot", return_value={"wifi": {"channel": 44}}),
-                  unittest.mock.patch.object(collect, "_host_adb")):
+                  unittest.mock.patch.object(transport, "verify_phone_session", return_value=(True, None)),
+                  unittest.mock.patch.object(transport, "phone_power_snapshot",
+                                             return_value=GateTransportTests.POWER),
+                  unittest.mock.patch.object(transport, "link_snapshot", return_value={"wifi": {"channel": 44}})):
                 return collect.collect(args)
 
     @staticmethod
@@ -1733,6 +1815,7 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
             build.mkdir()
             bin_dir.mkdir()
             usb.mkdir()
+            usb_device(usb, "1-1", "04e8", "6860", PHONE)
             (build / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n")
             rx_deterministic = (
                 "#!/usr/bin/env python3\nimport os, signal, sys, time\n"

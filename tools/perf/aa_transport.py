@@ -17,34 +17,34 @@ existing #137 flow).
 
 Wireless: ``aa-wireless-receiver`` admits the approved phone through the system
 helper's AP and Bluetooth bootstrap; the harness never touches Wi-Fi, Bluetooth,
-NetworkManager or the helper itself. Android Auto does not start a wireless
-session while the phone is attached over USB, so the phone's cable must be
-**unplugged**: the Jetson's own USB bus (sysfs, ``host_usb_evidence``) must show
-no device with the phone's serial and no Google AOA device (18d1:2d00-2d05)
-on any port, before, during and after the run (``usb_attached``).
+NetworkManager or the helper itself. The phone stays **USB-cabled** in MTP+adb
+(never AOA) so adb runs directly over USB (`adb -s SERIAL`), and the helper's
+AP firewall stays unchanged: the Jetson's own USB bus (sysfs,
+``host_usb_evidence``) must show the phone with ``--phone-serial`` present and
+no Google AOA device (18d1:2d00-2d05) on any port, before, during and after the
+run (``phone_not_on_usb``, ``usb_in_aoa``, ``usb_state_unreadable``). Wireless
+stages never run ``svc usb setFunctions``.
 
-adb (the moving-map stimulus) then runs over the helper's AP link: the operator
-runs ``adb tcpip 5555`` once beforehand while the phone is cabled (runbook).
 The phone adb drives must be the phone the receiver admitted under
-``--phone-id``, so the harness does not pick "some station on the AP". It
-takes the peer address of the receiver's own ESTABLISHED TCP session
-(``receiver_session_peers``: the receiver process's socket inodes matched in
-its ``/proc/PID/net/tcp``), requires exactly one such peer and that it is a
-station of the AP (DHCP lease or neighbour on the AP interface; IPv4 only,
-MACs, the PSK and the SSID are never read into the record or printed). The AP
-interface is given by the operator (``--ap-interface``): the helper's
-``ap.conf`` is root-only (0600) and sits beside the AP credentials, so the
-harness never reads it. The harness then runs
-``adb connect <peer>:5555`` and binds only when the device itself answers
-``getprop ro.serialno`` with the expected phone serial (``bind_adb``).
-``adb get-serialno`` is not used: it is a host query that, for a TCP
-transport, returns the endpoint ``<ip>:5555``. The chain is: the receiver
+``--phone-id``, so the harness does not assume "some station on the AP" is the
+cabled phone. It takes the peer address of the receiver's own ESTABLISHED TCP
+session (``receiver_session_peers``: the receiver process's socket inodes
+matched in its ``/proc/PID/net/tcp``), requires exactly one such IPv4 peer and
+that it is a station of the AP (DHCP lease or neighbour on the AP interface;
+IPv4 only, MACs, the PSK and the SSID are never read into the record or
+printed). The AP interface is given by the operator (``--ap-interface``): the
+helper's ``ap.conf`` is root-only (0600) and sits beside the AP credentials, so
+the harness never reads it. The harness then reads the phone's own ``wlan*``
+IPv4 address(es) over ``adb -s SERIAL shell`` (``verify_phone_session``) and
+binds only when the session peer is one of them. The chain is: the receiver
 admits only ``--phone-id``'s stored wireless identity, the session socket's
-peer is the phone holding that admitted session, and adb reaches that same
-address and reports the expected hardware serial. Anything else BLOCKS the
-run (``adb_session_*``, ``adb_unreachable``, ``adb_phone_mismatch``). The
-phone's own link state (USB functions, Wi-Fi frequency/channel/RSSI,
-Bluetooth) is then read over that adb into the record.
+peer is the phone holding that admitted session, and the cabled phone at
+``--phone-serial`` owns that exact wlan IPv4 address. Anything else BLOCKS the
+run (``adb_session_*``, ``adb_unreachable``, ``adb_phone_wlan_unreadable``,
+``adb_phone_mismatch``). The same binding is verified again before teardown.
+The phone's own link state (USB functions, Wi-Fi frequency/channel/RSSI,
+Bluetooth) and battery/charging state (``phone_power`` from ``dumpsys battery``)
+are read over ``adb -s SERIAL`` before and after the run.
 
 A result records ``transport``. A gate asked for one transport refuses a record
 of the other, and a record without the field is wired (every record before this
@@ -132,6 +132,53 @@ def _stdout(result: object) -> str | None:
     return out if isinstance(out, str) else None
 
 
+_USB_POWERED = re.compile(r"^\s*USB powered:\s*(true|false)\s*$", re.IGNORECASE | re.MULTILINE)
+_BATTERY_LEVEL = re.compile(r"^\s*level:\s*(\d+)\s*$", re.MULTILINE)
+_BATTERY_STATUS = re.compile(r"^\s*status:\s*(\d+)\s*$", re.MULTILINE)
+_BATTERY_TEMP = re.compile(r"^\s*temperature:\s*(-?\d+)\s*$", re.MULTILINE)
+
+
+def parse_battery_status(text: str | None) -> dict:
+    """Battery/charging fields from ``adb shell dumpsys battery``; numbers/booleans only.
+
+    Records ``usb_powered`` (bool), ``level`` (0-100), ``status`` (Android
+    BatteryManager status code), and ``temperature_c`` (tenths of C converted
+    to degrees C). Anything missing or out of range is null.
+    """
+    text = text or ""
+    usb_match = _USB_POWERED.search(text)
+    level_match = _BATTERY_LEVEL.search(text)
+    status_match = _BATTERY_STATUS.search(text)
+    temp_match = _BATTERY_TEMP.search(text)
+    usb_powered = (usb_match.group(1).lower() == "true") if usb_match else None
+    level = int(level_match.group(1)) if level_match else None
+    if level is not None and not 0 <= level <= 100:
+        level = None
+    status = int(status_match.group(1)) if status_match else None
+    if status is not None and status < 0:
+        status = None
+    temp_raw = int(temp_match.group(1)) if temp_match else None
+    temperature_c = round(temp_raw / 10.0, 1) if temp_raw is not None and -400 <= temp_raw <= 1200 else None
+    return {"usb_powered": usb_powered, "level": level, "status": status,
+            "temperature_c": temperature_c}
+
+
+def phone_power_snapshot(adb: Callable[..., object]) -> dict:
+    """Battery/charging state read from the phone over ``adb -s SERIAL``."""
+    return parse_battery_status(_stdout(adb("shell", "dumpsys", "battery")))
+
+
+def phone_power_valid(reading: object) -> bool:
+    """True when ``reading`` has valid typed numbers/booleans for all battery fields."""
+    if not isinstance(reading, dict):
+        return False
+    return (isinstance(reading.get("usb_powered"), bool)
+            and type(reading.get("level")) is int and 0 <= reading["level"] <= 100
+            and type(reading.get("status")) is int and reading["status"] >= 0
+            and isinstance(reading.get("temperature_c"), (int, float))
+            and not isinstance(reading.get("temperature_c"), bool))
+
+
 def link_snapshot(adb: Callable[..., object]) -> dict:
     """What the phone says about its links, read over adb (read-only).
 
@@ -163,7 +210,7 @@ def diag_kind(event: dict) -> str | None:
     return None
 
 
-# ---- Jetson-side USB evidence (the cable is out) ----------------------------
+# ---- Jetson-side USB evidence (cabled in non-AOA mode) ----------------------
 
 GOOGLE_VID = "18d1"
 AOA_PIDS = frozenset(f"2d0{n}" for n in range(6))  # 18d1:2d00-2d05, every AOA mode
@@ -200,20 +247,28 @@ def host_usb_evidence(phone_serial: str, root: Path | None = None) -> dict:
 
 
 def host_usb_refusal(evidence: dict | None) -> str | None:
-    """``usb_attached`` (with its sub-reason) or ``usb_state_unreadable``; None when the cable is out."""
+    """Distinct named refusal when host USB does not show cabled phone without AOA, or None.
+
+    - ``usb_state_unreadable``: sysfs could not be read or a field is missing/non-bool;
+    - ``usb_in_aoa``: a Google AOA device (18d1:2d00-2d05) is present on any port;
+    - ``phone_not_on_usb``: the phone with ``--phone-serial`` is not present on USB.
+    """
     if not isinstance(evidence, dict) or evidence.get("readable") is not True:
         return "usb_state_unreadable"
-    if evidence.get("aoa_attached") is not False:
-        return "usb_attached:usb_in_aoa"
-    if evidence.get("phone_attached") is not False:
-        return "usb_attached:phone_on_usb"
+    aoa = evidence.get("aoa_attached")
+    phone = evidence.get("phone_attached")
+    if not isinstance(aoa, bool) or not isinstance(phone, bool):
+        return "usb_state_unreadable"
+    if aoa:
+        return "usb_in_aoa"
+    if not phone:
+        return "phone_not_on_usb"
     return None
 
 
-# ---- adb over the helper's AP link ------------------------------------------
+# ---- AP session peer verification against cabled USB adb --------------------
 
 NM_LEASES = "/var/lib/NetworkManager/dnsmasq-{interface}.leases"
-ADB_TCP_PORT = 5555
 _INTERFACE = re.compile(r"[A-Za-z0-9_.-]{1,15}")
 # Non-DFS UNII-1 channels aa-wireless-receiver and the helper accept (--ap-channel).
 AP_CHANNELS = (36, 40, 44, 48)
@@ -399,17 +454,32 @@ def session_candidate(peers: list[str] | None, stations: list[str]) -> tuple[str
 
 
 def link_gap(link: object) -> str | None:
-    """Why a wireless link record does not prove a bound, cable-out session; None if it does.
+    """Why a wireless link record does not prove a cabled, AP-bound session; None if it does.
 
-    adb must have been bound (``adb_bound`` true) and this host's USB bus must
-    have been readable and clean (no phone, no AOA device) before, at every
-    sample during (at least one), and after the run. Shared by the drive
-    smoke's soak gate and the perf reporter.
+    The record must show:
+    - ``phone_usb_cabled`` is True (explicit cabled-phone marker; refuses old records);
+    - ``adb_bound`` and ``adb_bound_after`` are True (the receiver's sole AP session
+      peer matched one of the phone's own wlan IPv4 addresses over USB adb both after
+      active and before teardown);
+    - ``phone_power`` before and after carry valid battery/charging readings;
+    - ``host_usb`` was readable with the phone present and no AOA device before,
+      at every sample during (at least one), and after the run.
+    Shared by the drive smoke's soak gate, the perf reporter, and the qualification checker.
     """
     if not isinstance(link, dict):
         return "wireless_link_unrecorded"
+    if link.get("phone_usb_cabled") is not True:
+        return "wireless_usb_cabled_unrecorded"
     if link.get("adb_bound") is not True:
         return "wireless_adb_unbound"
+    if link.get("adb_bound_after") is not True:
+        return "wireless_adb_unbound_after"
+    power = link.get("phone_power")
+    if not isinstance(power, dict):
+        return "wireless_phone_power_unrecorded"
+    for moment in ("before", "after"):
+        if not phone_power_valid(power.get(moment)):
+            return f"wireless_phone_power_{moment}_unrecorded"
     host = link.get("host_usb")
     if not isinstance(host, dict) or not isinstance(host.get("during"), list) or not host["during"]:
         return "wireless_host_usb_unrecorded"
@@ -417,42 +487,69 @@ def link_gap(link: object) -> str | None:
                              + [("after", host.get("after"))]):
         refusal = host_usb_refusal(evidence)
         if refusal:
-            return f"wireless_{refusal.split(':')[-1]}_{moment}"
+            return f"wireless_{refusal}_{moment}"
     return None
 
 
-# `adb connect` success: "connected to T" or "already connected to T", nothing else
-# ("disconnected", "failed to connect", "failed to authenticate", "cannot ...").
-_CONNECTED = re.compile(r"(?:already )?connected to \S+$")
+_WLAN_IFACE = re.compile(r"wlan\d+")
+_IP_ONELINE = re.compile(r"^\s*\d+:\s+([A-Za-z0-9_.-]+)(?:@\S+)?\s+inet\s+(\d+(?:\.\d+){3})(?:/\d+)?\b")
+_IP_HEADER = re.compile(r"^\s*\d+:\s+([A-Za-z0-9_.-]+?)(?:@[^:\s]+)?:\s")
+_IP_INET = re.compile(r"^\s+inet\s+(\d+(?:\.\d+){3})(?:/\d+)?\b")
 
 
-def bind_adb(expected_serial: str, candidates: list[str],
-             adb: Callable[..., object]) -> tuple[str | None, str | None]:
-    """Connect adb to the candidate that is the expected phone: (adb target, None) or (None, reason).
+def parse_wlan_ipv4_addresses(text: str | None) -> list[str]:
+    """Private IPv4 addresses on the phone's ``wlan*`` interfaces from ``ip -4 [-o] addr show``.
 
-    ``adb(*args)`` runs one bounded host adb command. Each candidate is tried as
-    ``<ip>:5555``; it is bound only when the device answers ``shell getprop
-    ro.serialno`` with ``expected_serial``. (``adb -s <ip>:5555 get-serialno``
-    asks the host server and returns the endpoint itself for a TCP transport,
-    so it proves nothing.) A candidate that answers with another serial is
-    disconnected again. Reasons: ``adb_unreachable`` (no candidate, or none
-    answered), ``adb_phone_mismatch`` (only other phones answered).
+    Accepts both one-line (``ip -4 -o addr show``) and multi-line (``ip -4 addr show``)
+    iproute2 output. Ignores non-wlan interfaces (lo, rmnet, rndis, swlan, tun, etc.),
+    loopback, link-local and non-private addresses. Empty or unparsable input returns ``[]``.
     """
-    other = False
-    for address in candidates:
-        target = f"{address}:{ADB_TCP_PORT}"
-        connected = adb("connect", target)
-        text = getattr(connected, "stdout", "") or ""
-        if getattr(connected, "returncode", 1) != 0 or not _CONNECTED.match(text.strip()):
-            # "failed to connect", "failed to authenticate" (adb exits 0 for
-            # some of these) and the like: drop whatever transport it left.
-            adb("disconnect", target)
+    if not isinstance(text, str) or not text.strip():
+        return []
+    found: list[str] = []
+    current_iface: str | None = None
+    for line in text.splitlines():
+        oneline = _IP_ONELINE.match(line)
+        if oneline:
+            current_iface = None
+            iface, candidate = oneline.group(1), oneline.group(2)
+        else:
+            header = _IP_HEADER.match(line)
+            if header:
+                current_iface = header.group(1)
+                continue
+            inet = _IP_INET.match(line) if current_iface else None
+            if not inet:
+                continue
+            iface, candidate = current_iface, inet.group(1)
+        if not _WLAN_IFACE.fullmatch(iface):
             continue
-        answer = adb("-s", target, "shell", "getprop", "ro.serialno")
-        serial = (getattr(answer, "stdout", "") or "").strip() if getattr(answer, "returncode", 1) == 0 else ""
-        if serial and serial == expected_serial:
-            return target, None
-        if serial:
-            other = True
-        adb("disconnect", target)
-    return None, "adb_phone_mismatch" if other else "adb_unreachable"
+        try:
+            address = ipaddress.IPv4Address(candidate)
+        except ValueError:
+            continue
+        if (address.is_private and not address.is_loopback and not address.is_link_local
+                and not address.is_unspecified and str(address) not in found):
+            found.append(str(address))
+    return found
+
+
+def verify_phone_session(peer: str, adb: Callable[..., object]) -> tuple[bool, str | None]:
+    """Verify over USB ``adb -s SERIAL`` that the phone's wlan IPv4 owns ``peer``.
+
+    ``adb(*args)`` runs one bounded ``adb -s SERIAL`` command. Returns
+    ``(True, None)`` when ``peer`` is among the phone's ``wlan*`` IPv4
+    addresses, else ``(False, reason)``:
+    - ``adb_unreachable``: the adb shell command failed (nonzero exit);
+    - ``adb_phone_wlan_unreadable``: empty or unparsable wlan IPv4 output;
+    - ``adb_phone_mismatch``: wlan IPv4 addresses were read, but none is ``peer``.
+    """
+    result = adb("shell", "ip", "-4", "-o", "addr", "show")
+    if getattr(result, "returncode", 1) != 0:
+        return False, "adb_unreachable"
+    addresses = parse_wlan_ipv4_addresses(_stdout(result))
+    if not addresses:
+        return False, "adb_phone_wlan_unreadable"
+    if peer not in addresses:
+        return False, "adb_phone_mismatch"
+    return True, None

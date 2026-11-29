@@ -349,7 +349,8 @@ def test_an_acknowledged_stop_relays_the_collectors_cleanup_failures() -> None:
     assert "cleanup_not_reported" in seen["output"], seen["output"]
 
 
-def forced_restore(stall: bool = False, **knobs: str) -> tuple[subprocess.CompletedProcess, list[str], bool]:
+def forced_restore(stall: bool = False, *, transport: str | None = None,
+                   **knobs: str) -> tuple[subprocess.CompletedProcess, list[str], bool]:
     """The fallback restore alone: the recorded collector is already gone.
 
     With ``stall`` every adb call of the stop hangs until its own timeout."""
@@ -365,7 +366,9 @@ def forced_restore(stall: bool = False, **knobs: str) -> tuple[subprocess.Comple
         subprocess.run([str(bin_dir / "adb"), "-s", PHONE, "shell", "am", "start", "-d", "x",
                         "-n", "org.example.player/.Play"], env=env, check=True)
         run_file = root / "run"
-        run_file.write_text(f"collector 999999999 1\nphone {PHONE}\nmedia_package org.example.player\n")
+        transport_line = f"transport {transport}\n" if transport else ""
+        run_file.write_text(
+            f"collector 999999999 1\n{transport_line}phone {PHONE}\nmedia_package org.example.player\n")
         if stall:
             (root / "stall").touch()
             env["FAKE_ADB_STALL_FILE"] = str(root / "stall")
@@ -705,6 +708,18 @@ def test_stop_script_never_signals_a_reused_pid_and_reports_no_run() -> None:
         finally:
             bystander.kill()
             bystander.wait()
+
+
+def test_wireless_forced_restore_stops_media_without_usb_switch() -> None:
+    # Wireless kill-path restore reaches the cabled phone over USB adb, stops
+    # and verifies the media package, and NEVER runs `svc usb setFunctions`.
+    stop, adb, running = forced_restore(transport="wireless")
+    assert stop.returncode == 0, (stop.returncode, stop.stdout, stop.stderr)
+    assert stop.stdout.strip() == "remote-stop: forced", stop.stdout
+    assert not running
+    assert any(line == f"-s {PHONE} shell am force-stop org.example.player" for line in adb), adb
+    assert any(line == f"-s {PHONE} shell pidof org.example.player" for line in adb), adb
+    assert not [line for line in adb if "setFunctions" in line], adb
 
 
 if __name__ == "__main__":

@@ -43,19 +43,22 @@ the approved ``--phone-id``; the receiver brings the session up through the
 system helper's AP and Bluetooth bootstrap when the display asks to project,
 and tears it down when it stops. The criteria are the same.
 
-* The phone's USB cable must be out: the Jetson's USB bus must show neither the
-  phone (``--serial``) nor an AOA device before, during and after the drive.
-* adb runs over the AP link to the phone the receiver admitted: after the
-  session is active the runner takes the peer of the receiver's own TCP session
-  (it must be the only one and a station of the AP on ``--ap-interface``, which
-  the operator names: the helper's ap.conf is root-only and never read; pass
-  ``--ap-channel`` when ap.conf names a channel other than 36), connects to it on 5555 and
-  binds it only when the device's ``getprop ro.serialno`` is ``--serial``; only
-  then does it prepare the phone (wake, media, Maps) and start the drive clock
-  (``drive_from_ns``: the drive is the first paint after it). Otherwise:
-  BLOCKED ``adb_session_*`` / ``adb_unreachable`` / ``adb_phone_mismatch``.
-  The media player is stopped and verified before the session is torn down,
-  while adb still reaches the phone.
+* The phone stays USB-cabled in MTP+adb (never AOA): the Jetson's USB bus must
+  show the phone (``--serial``) and no AOA device before, during and after the
+  drive. Wireless never resets or switches USB mode (``svc usb setFunctions``).
+* adb runs over USB (``adb -s SERIAL``) and the session is still proven to be
+  on the helper's AP and owned by this phone: after the session is active the
+  runner takes the peer of the receiver's own TCP session (it must be the only
+  one and a station of the AP on ``--ap-interface``, which the operator names:
+  the helper's ap.conf is root-only and never read; pass ``--ap-channel`` when
+  ap.conf names a channel other than 36), reads the phone's own ``wlan*`` IPv4
+  address(es) over ``adb -s SERIAL shell``, and binds only when the session
+  peer is one of them; only then does it prepare the phone (wake, media, Maps)
+  and start the drive clock (``drive_from_ns``: the drive is the first paint
+  after it). Otherwise: BLOCKED ``adb_session_*`` / ``adb_unreachable`` /
+  ``adb_phone_wlan_unreadable`` / ``adb_phone_mismatch``. The binding and
+  link/power snapshots are verified again before teardown, and the media player
+  is stopped and verified without switching USB mode.
 * Wireless has no ``active`` line: the receiver's own ``session_state_changed``
   to ``active`` diagnostic (``--diagnostics``, bare on main, wrapped as
   ``"event":"diag"`` after #163) is the marker. A session drop is also any
@@ -844,13 +847,6 @@ ADB_BIND_TIMEOUT_S = 20.0
 HOST_USB_PERIOD_S = 10.0
 
 
-def _host_adb(*args: str) -> subprocess.CompletedProcess:
-    """Host-level ``adb`` (connect/disconnect), bounded like every phone command."""
-    # The same hard bound (TERM, KILL, abandoned pipes) as every phone command:
-    # `adb connect` may start the adb server, which would hold a captured pipe.
-    return moving_map.run_adb(["adb", *args])
-
-
 def _adb(serial: str, *args: str) -> subprocess.CompletedProcess:
     """``adb -s SERIAL`` bounded at 20 s; a timeout or missing adb is a failed result."""
     return moving_map.adb_runner(serial)(*args)
@@ -986,9 +982,11 @@ def _run_cli(args) -> int:
     if any(name in PROCESS_NAMES for name in _comms()):
         return _blocked(out, base, "projection_process_running")
     if wireless:
-        # Android Auto suppresses wireless while the phone is on USB: the cable
-        # must be out, shown from this host's own USB bus, not over adb.
-        base["link"] = {"adb_bound": False, "before": None, "after": None,
+        # Wireless runs with the phone USB-cabled in non-AOA mode, verified
+        # from this host's own USB bus (sysfs) before, during and after.
+        base["link"] = {"phone_usb_cabled": True, "adb_bound": False, "adb_bound_after": False,
+                        "before": None, "after": None,
+                        "phone_power": {"before": None, "after": None},
                         "host_usb": {"before": transport.host_usb_evidence(args.serial),
                                      "during": [], "after": None}}
         refusal = transport.host_usb_refusal(base["link"]["host_usb"]["before"])
@@ -1003,8 +1001,8 @@ def _run_cli(args) -> int:
             return _blocked(out, base, "phone_absent_on_port")
         base["phone_model"] = _adb(args.serial, "shell", "getprop", "ro.product.model").stdout.strip()
     # The soak gate binds to this phone. The record is a local file and must not
-    # be committed or exported (runbook, Privacy). Wireless: the expected serial,
-    # proven over the AP link (ro.serialno of the receiver's session peer) first.
+    # be committed or exported (runbook, Privacy). Wireless: the cabled adb serial,
+    # whose wlan IPv4 must match the receiver's AP session peer before preparation.
     base["phone_serial"] = args.serial
     store_before = sha256(store) if store.exists() else None
 
@@ -1050,14 +1048,11 @@ def _run_cli(args) -> int:
     previous = {sig: signal.signal(sig, stop) for sig in STOP_SIGNALS}
     stamped = (out / "idr-events.jsonl").open("w")
 
-    # Wired: adb by the USB serial. Wireless: the <ip>:5555 bound after `active`;
-    # until then nothing is sent to the phone.
-    adb_target = {"serial": None if wireless else args.serial}
-
+    # Both transports talk to the phone over USB `adb -s SERIAL`. In wireless
+    # mode no workload command is sent until the AP session peer is proven to
+    # match this phone's wlan IPv4 address.
     def phone_adb(*a: str) -> subprocess.CompletedProcess:
-        if adb_target["serial"] is None:
-            return subprocess.CompletedProcess(["adb", *a], 1, "", "adb not bound to the phone")
-        return _adb(adb_target["serial"], *a)
+        return _adb(args.serial, *a)
 
     workload = moving_map.MovingMap(phone_adb, media_uri=args.media_uri,
                                     media_type=args.media_type,
@@ -1065,7 +1060,7 @@ def _run_cli(args) -> int:
                                     usb_reset=not wireless)
 
     def bind_phone(receiver: subprocess.Popen) -> bool:
-        """Wireless: adb to the receiver's admitted phone over the AP link, then its link state."""
+        """Wireless: prove the receiver's AP session peer belongs to this cabled phone."""
         interface = args.ap_interface
         deadline, reason = time.monotonic() + ADB_BIND_TIMEOUT_S, "adb_unreachable"
         while not stop and time.monotonic() < deadline:
@@ -1075,13 +1070,13 @@ def _run_cli(args) -> int:
                 return False
             candidate, reason = transport.session_candidate(
                 transport.receiver_session_peers(receiver.pid), transport.read_ap_stations(interface))
-            bound = None
+            matched = False
             if candidate:
-                bound, reason = transport.bind_adb(args.serial, [candidate], _host_adb)
-            if bound:
-                adb_target["serial"] = bound
+                matched, reason = transport.verify_phone_session(candidate, phone_adb)
+            if matched:
                 base["link"]["adb_bound"] = True
                 base["link"]["before"] = transport.link_snapshot(phone_adb)
+                base["link"]["phone_power"]["before"] = transport.phone_power_snapshot(phone_adb)
                 base["phone_model"] = phone_adb("shell", "getprop", "ro.product.model").stdout.strip()
                 return True
             stop.sleep(1.0)
@@ -1161,27 +1156,41 @@ def _run_cli(args) -> int:
     finally:
         # The single cleanup, reached by normal flow (signals only set the flag)
         # or by an exception: every registered child's group, then the phone.
-        # Wireless restores the phone first: adb reaches it only while the
-        # session (and so the AP link) is up. Nothing was sent before the bind.
+        # Wireless verifies the AP session binding and captures link/power state
+        # while the session is still up, and restores media without touching USB.
         if wireless:
-            run["cleanup_failures"] = (workload.restore_phone() if adb_target["serial"]
-                                       else [])
-            if adb_target["serial"]:
+            if base["link"]["adb_bound"]:
+                receiver_proc = children[0] if children else None
+                if receiver_proc is not None and receiver_proc.poll() is None:
+                    peer, reason = transport.session_candidate(
+                        transport.receiver_session_peers(receiver_proc.pid),
+                        transport.read_ap_stations(args.ap_interface))
+                    if peer:
+                        ok, reason = transport.verify_phone_session(peer, phone_adb)
+                    else:
+                        ok = False
+                else:
+                    ok, reason = False, "adb_session_peer_unknown"
+                base["link"]["adb_bound_after"] = ok
                 base["link"]["after"] = transport.link_snapshot(phone_adb)
+                base["link"]["phone_power"]["after"] = transport.phone_power_snapshot(phone_adb)
+                run["cleanup_failures"] = workload.restore_phone()
+                if not ok:
+                    run["cleanup_failures"].append(f"adb_binding_after: {reason}")
+            else:
+                run["cleanup_failures"] = []
         for process in reversed(children):
             _stop(process)
         for logger in loggers:
             logger.join(timeout=5)
         stamped.close()
         if wireless:
-            if adb_target["serial"]:
-                _host_adb("disconnect", adb_target["serial"])
             host = base["link"]["host_usb"]
             host["after"] = transport.host_usb_evidence(args.serial)
             for moment, evidence in [("during", e) for e in host["during"]] + [("after", host["after"])]:
                 refusal = transport.host_usb_refusal(evidence)
                 if refusal:
-                    run["cleanup_failures"].append(f"{refusal.split(':')[0]}_{moment}: {refusal}")
+                    run["cleanup_failures"].append(f"{refusal}_{moment}: {refusal}")
                     break
         else:
             # Media stopped and verified first, USB mode last (it re-enumerates USB).
@@ -1208,8 +1217,8 @@ def _run_cli(args) -> int:
                display_exit=display.returncode if display else None)
     (out / "run.json").write_text(json.dumps(run, indent=2) + "\n")
     if run.get("adb_failure"):
-        # Wireless: adb never reached the expected phone over the AP link, so
-        # the workload could not run on the projected phone. Fail closed.
+        # Wireless: the receiver's AP session peer could not be matched to this
+        # cabled phone's wlan IPv4 over USB adb. Fail closed.
         reason = run["adb_failure"].split(":")[0]
         print(f"drive smoke: {run['adb_failure']}", file=sys.stderr)
         for sig, handler in previous.items():
@@ -1242,6 +1251,10 @@ def _run_cli(args) -> int:
         # The phone was not shown restored (the player still running, or USB not
         # reset): never a PASS, so the soak gate refuses it. A FAIL stays a FAIL.
         result.update(verdict="BLOCKED", blocked_on=",".join(cleanup))
+    if wireless and result["verdict"] == "PASS":
+        gap = transport.link_gap(result.get("link"))
+        if gap:
+            result.update(verdict="BLOCKED", blocked_on=gap)
     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     _print_summary(result)
     for sig, handler in previous.items():
@@ -1264,8 +1277,7 @@ def main(argv: list[str]) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="drive the smoke on the phone (live)")
     run.add_argument("--serial", required=True,
-                     help="the phone's serial: its adb serial when wired; wireless: the hardware "
-                          "serial (getprop ro.serialno) the phone must answer with over the AP link")
+                     help="the phone's USB adb serial (wired and wireless)")
     run.add_argument("--transport", choices=transport.TRANSPORTS, default=transport.DEFAULT_TRANSPORT,
                      help="session transport (default wired); a result counts only for its own")
     run.add_argument("--phone-id", type=int,

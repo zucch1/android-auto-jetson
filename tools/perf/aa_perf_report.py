@@ -752,13 +752,14 @@ def _signed_av(capture: dict, window: Window | None, *, invalid: bool) -> tuple[
 
 
 def wireless_link_gap(capture: dict) -> str | None:
-    """Why a wireless capture does not prove a wireless-only session on the bound phone, or None.
+    """Why a wireless capture does not prove a cabled, AP-bound session on the soak phone, or None.
 
-    Wired: None. Wireless: adb must have been bound to the soak phone over the
-    AP link, and this host's USB bus must have been readable and shown neither
-    the phone nor an AOA device before, at every sample during, and after the
-    stage (tools/perf/aa_transport.py). The phone's own USB functions are
-    recorded but prove nothing about the cable.
+    Wired: None. Wireless: the record must show the phone was USB-cabled
+    (``phone_usb_cabled``), the AP session peer matched the phone's own wlan
+    IPv4 over USB adb after active and before teardown (``adb_bound``,
+    ``adb_bound_after``), ``phone_power`` before and after were recorded, and
+    this host's USB bus was readable with the phone present and no AOA device
+    before, at every sample during, and after the stage (tools/perf/aa_transport.py).
     """
     if capture.get("mode") != "wireless":
         return None
@@ -771,6 +772,22 @@ def _bool_or_none(value: object) -> bool | None:
 
 def _int_or_none(value: object) -> int | None:
     return value if type(value) is int else None
+
+
+def _float_or_none(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _phone_power_reading(value: object) -> dict | None:
+    """One battery/charging snapshot in the schema's shape, or None when malformed."""
+    if not isinstance(value, dict):
+        return None
+    return {"usb_powered": _bool_or_none(value.get("usb_powered")),
+            "level": _int_or_none(value.get("level")),
+            "status": _int_or_none(value.get("status")),
+            "temperature_c": _float_or_none(value.get("temperature_c"))}
 
 
 def _host_evidence(value: object) -> dict | None:
@@ -810,8 +827,13 @@ def _result_link(link: object) -> dict:
     link = link if isinstance(link, dict) else {}
     host = link.get("host_usb") if isinstance(link.get("host_usb"), dict) else {}
     during = host.get("during") if isinstance(host.get("during"), list) else []
-    return {"adb_bound": link.get("adb_bound") is True,
+    power = link.get("phone_power") if isinstance(link.get("phone_power"), dict) else {}
+    return {"phone_usb_cabled": link.get("phone_usb_cabled") is True,
+            "adb_bound": link.get("adb_bound") is True,
+            "adb_bound_after": link.get("adb_bound_after") is True,
             "before": _phone_snapshot(link.get("before")), "after": _phone_snapshot(link.get("after")),
+            "phone_power": {"before": _phone_power_reading(power.get("before")),
+                            "after": _phone_power_reading(power.get("after"))},
             "host_usb": {"before": _host_evidence(host.get("before")),
                          "during": [_host_evidence(e) or {"readable": False, "phone_attached": None,
                                                           "aoa_attached": None} for e in during],

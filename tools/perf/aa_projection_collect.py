@@ -57,17 +57,22 @@ With ``--transport wireless`` (default wired) the collector launches
 ``aa-wireless-receiver --store-dir DIR --phone-id N --diagnostics`` instead:
 the receiver brings the session up through the system helper's AP and
 Bluetooth bootstrap when the display asks to project and releases them when it
-stops (tools/perf/aa_transport.py). The phone's cable must be out: this host's
-USB bus must show neither the phone (``--phone-serial``) nor an AOA device
-before (else the stage is refused before launch), during and after the stage
-(else BLOCKED ``cleanup:usb_attached``). adb runs over the AP link: once the
-session is active the collector takes the peer of the receiver's own TCP
-session (the only one, and a station of the AP), connects to it on 5555 and
-binds it only when the device's ``getprop ro.serialno`` is ``--phone-serial``;
-otherwise the stage is refused (``phone_setup_failed: adb_session_*`` /
-``adb_unreachable`` / ``adb_phone_mismatch``, nothing measured). Only then is the phone prepared and
-the measurement window allowed to start (samples count as active only after
-it), and the phone is restored before the session is torn down. The wireless
+stops (tools/perf/aa_transport.py). The phone stays USB-cabled in MTP+adb
+(never AOA): this host's USB bus must show the phone (``--phone-serial``) and
+no AOA device before (else the stage is refused before launch), during and
+after the stage (else BLOCKED ``cleanup:phone_not_on_usb`` /
+``cleanup:usb_in_aoa`` / ``cleanup:usb_state_unreadable``). Wireless never
+switches USB mode (``svc usb setFunctions``). adb runs over USB
+(``adb -s SERIAL``): once the session is active the collector takes the peer of
+the receiver's own TCP session (the only one, and a station of the AP), reads
+the phone's own ``wlan*`` IPv4 address(es) over ``adb -s SERIAL shell``, and
+binds only when the session peer is one of them; otherwise the stage is refused
+(``phone_setup_failed: adb_session_*`` / ``adb_unreachable`` /
+``adb_phone_wlan_unreadable`` / ``adb_phone_mismatch``, nothing measured). Only
+then is the phone prepared and the measurement window allowed to start (samples
+count as active only after it), and before teardown the binding and link/power
+snapshots are verified again and the media player is stopped without touching
+USB mode. The wireless
 receiver logs no ``active`` line; its ``session_state_changed`` diagnostic to
 ``active`` (bare on main, wrapped after #163) is the marker, ``startup_ms`` is
 measured by the harness from launch to it (``startup_basis``), and a
@@ -221,13 +226,6 @@ _ADB_BIND_TIMEOUT_SECONDS = 20.0
 _WIRELESS_PREPARE_HEADROOM_SECONDS = 120
 _RECEIVER_MAX_LIFETIME_MS = 86_400_000  # aa-wireless-receiver's --duration-ms limit
 _HOST_USB_PERIOD_SECONDS = 10.0
-
-
-def _host_adb(*args: str) -> subprocess.CompletedProcess:
-    """Host-level ``adb`` (connect/disconnect over the AP link), bounded."""
-    # The same hard bound (TERM, KILL, abandoned pipes) as every phone command:
-    # `adb connect` may start the adb server, which would hold a captured pipe.
-    return moving_map.run_adb(["adb", *args])
 
 
 class PhoneSetupError(RuntimeError):
@@ -1186,13 +1184,13 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     # the display's test control channel, media kept playing for the stage.
     workload = None
     stimulus: moving_map.SoakStimulus | None = None
-    # Wired: adb by the USB serial. Wireless: the <ip>:5555 bound after active.
-    adb_target = {"serial": None if wireless else phone_serial}
-
+    # Both transports talk to the phone over USB `adb -s SERIAL`. In wireless
+    # mode no workload command is sent until the AP session peer is proven to
+    # match this phone's wlan IPv4 address.
     def phone_adb(*a: str) -> subprocess.CompletedProcess:
-        if adb_target["serial"] is None:
-            return subprocess.CompletedProcess(["adb", *a], 1, "", "adb not bound to the phone")
-        return moving_map.adb_runner(adb_target["serial"])(*a)
+        if not phone_serial:
+            return subprocess.CompletedProcess(["adb", *a], 1, "", "no phone serial")
+        return moving_map.adb_runner(phone_serial)(*a)
     prepared = not wireless
     if getattr(args, "workload", "none") == "moving-map":
         workload = moving_map.MovingMap(
@@ -1268,7 +1266,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     host_usb_due = 0.0
 
     def bind_and_prepare() -> bool:
-        """Wireless, once active: adb to the expected phone over the AP, then its setup.
+        """Wireless, once active: prove AP session peer matches this phone's wlan IPv4, then setup.
 
         False when the receiver exited meanwhile: the caller's early-exit path
         then judges the stage (a product failure, not an adb block).
@@ -1277,22 +1275,22 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         began = time.monotonic()
         interface = args.ap_interface
         reason = "adb_unreachable"
+        matched = False
         while time.monotonic() - began < _ADB_BIND_TIMEOUT_SECONDS:
             if receiver.poll() is not None:
                 return False
             candidate, reason = transport.session_candidate(
                 transport.receiver_session_peers(receiver.pid), transport.read_ap_stations(interface))
-            bound = None
             if candidate:
-                bound, reason = transport.bind_adb(phone_serial, [candidate], _host_adb)
-            if bound:
-                adb_target["serial"] = bound
-                break
+                matched, reason = transport.verify_phone_session(candidate, phone_adb)
+                if matched:
+                    break
             time.sleep(1.0)
-        if adb_target["serial"] is None:
-            raise PhoneSetupError(f"{reason}: adb did not reach --phone-serial over the AP link")
+        if not matched:
+            raise PhoneSetupError(f"{reason}: AP session peer did not match --phone-serial wlan IPv4")
         link["adb_bound"] = True
         link["before"] = transport.link_snapshot(phone_adb)
+        link["phone_power"]["before"] = transport.phone_power_snapshot(phone_adb)
         if workload is not None and not workload.prepare_phone(
                 lambda seconds: (time.sleep(seconds), True)[1]):
             raise PhoneSetupError(workload.phone_failure or "phone setup did not complete")
@@ -1307,14 +1305,18 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
 
     try:
         if wireless:
-            # The cable must be out, shown from this host's USB bus (aa_transport.py).
-            link = {"phone_id": args.phone_id, "adb_bound": False, "before": None, "after": None,
+            # Wireless runs with the phone USB-cabled in non-AOA mode, verified
+            # from this host's USB bus (aa_transport.py).
+            link = {"phone_id": args.phone_id, "phone_usb_cabled": True,
+                    "adb_bound": False, "adb_bound_after": False,
+                    "before": None, "after": None,
+                    "phone_power": {"before": None, "after": None},
                     "host_usb": {"before": transport.host_usb_evidence(phone_serial),
                                  "during": [], "after": None}}
             refusal = transport.host_usb_refusal(link["host_usb"]["before"])
             if refusal:
-                raise PhoneSetupError(f"{refusal}: the phone's USB cable must be unplugged "
-                                      f"for a wireless stage")
+                raise PhoneSetupError(f"{refusal}: wireless stage requires --phone-serial on USB "
+                                      f"and no AOA device")
         if workload is not None and not wireless:
             if not workload.prepare_phone(lambda seconds: (time.sleep(seconds), True)[1]):
                 # Nothing is launched; the finally restores the phone.
@@ -1522,12 +1524,30 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
                 parser.terminal_errors.append({"event": "err", "code": stimulus.failure})
         if display is not None and display.poll() is not None:
             display_survived = False
-        if wireless and workload is not None:
-            # adb reaches the phone only while the session (the AP link) is up.
-            if adb_target["serial"] is not None:
+        if wireless and link is not None and link.get("adb_bound"):
+            # Verify AP session binding and capture end-of-session link/power
+            # while the receiver is still up, then stop media without touching USB.
+            if receiver is not None and receiver.poll() is None:
+                peer, reason = transport.session_candidate(
+                    transport.receiver_session_peers(receiver.pid),
+                    transport.read_ap_stations(args.ap_interface))
+                if peer:
+                    ok, reason = transport.verify_phone_session(peer, phone_adb)
+                else:
+                    ok = False
+            else:
+                ok, reason = False, "adb_session_peer_unknown"
+            link["adb_bound_after"] = ok
+            link["after"] = transport.link_snapshot(phone_adb)
+            link["phone_power"]["after"] = transport.phone_power_snapshot(phone_adb)
+            if workload is not None:
                 for failure in workload.restore_phone():
                     print(f"cleanup failure: {failure}", file=sys.stderr)
-                link["after"] = transport.link_snapshot(phone_adb)
+                if not ok:
+                    workload.cleanup_failures.append(f"adb_binding_after: {reason}")
+                    print(f"cleanup failure: adb_binding_after: {reason}", file=sys.stderr)
+                args.cleanup_failures = list(workload.cleanup_failures)
+        elif wireless and workload is not None:
             args.cleanup_failures = list(workload.cleanup_failures)
         for name, proc in (("display", display), ("receiver", receiver)):
             cleanup = _terminate(proc)
@@ -1538,15 +1558,13 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         if disp_file is not None:
             disp_file.close()
         if wireless and link is not None:
-            if adb_target["serial"] is not None:
-                _host_adb("disconnect", adb_target["serial"])
             if receiver is not None:
                 host = link["host_usb"]
                 host["after"] = transport.host_usb_evidence(phone_serial)
                 for moment, evidence in [("during", e) for e in host["during"]] + [("after", host["after"])]:
                     refusal = transport.host_usb_refusal(evidence)
                     if refusal and workload is not None:
-                        workload.cleanup_failures.append(f"{refusal.split(':')[0]}_{moment}: {refusal}")
+                        workload.cleanup_failures.append(f"{refusal}_{moment}: {refusal}")
                         print(f"cleanup failure: {refusal}", file=sys.stderr)
                         break
                 if workload is not None:
@@ -1734,6 +1752,7 @@ def _cli(argv: list[str]) -> int:
             return 2
         args.run_file_record.process("collector", os.getpid())
         args.run_file_record.line("group", str(os.getpgid(0)), str(os.getsid(0)))
+        args.run_file_record.line("transport", args.transport)
         if args.phone_serial:
             args.run_file_record.line("phone", args.phone_serial)
         if args.media_component:

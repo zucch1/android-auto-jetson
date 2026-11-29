@@ -31,8 +31,9 @@
 #
 # Every restore here and in the collector has the same order: no more intents,
 # force-stop the media package and verify with pidof (bounded retries), then
-# and only then `svc usb setFunctions mtp`, which re-enumerates USB and
-# breaks adb for a moment (a force-stop sent after it is lost).
+# (wired only) `svc usb setFunctions mtp`, which re-enumerates USB and breaks
+# adb for a moment (a force-stop sent after it is lost). Wireless runs record
+# "transport wireless" in RUN_FILE and never switch USB mode.
 #
 # Prints one line and exits 0 for "remote-stop: no-run", "remote-stop:
 # finished" (the run had already ended cleanly; its report is relayed),
@@ -170,6 +171,7 @@ fi
 
 collector_pid="$(field collector 2)"
 collector_start="$(field collector 3)"
+transport="$(field transport 2)"
 serial="$(field phone 2)"
 package="$(field media_package 2)"
 if same_process "$collector_pid" "$collector_start"; then
@@ -220,18 +222,21 @@ if same_process "$collector_pid" "$collector_start" \
     survivors+=("$collector_pid")
 fi
 # The restore, within RESTORE_BUDGET_S: media first, verified; the USB function
-# change last. A media-stop attempt (and its pause) starts only while it and the
-# USB restore still fit; the USB restore always has its ADB_CALL_S.
+# change last (wired only: wireless runs never switch USB mode). A media-stop
+# attempt (and its pause) starts only while it and any USB restore still fit;
+# wired always reserves ADB_CALL_S for the USB restore.
 problems=()
 ((${#survivors[@]})) && problems+=("survivors ${survivors[*]}")
 restore_deadline=$(( $(now_us) + RESTORE_BUDGET_S * 1000000 ))
 fits() { (( $(seconds_left "$restore_deadline") >= $1 )); }
+usb_reset=1
+[[ "$transport" == "wireless" ]] && usb_reset=0
 if [[ -n "$serial" ]]; then
     if [[ -n "$package" ]]; then
         media_stopped=0 attempts=0 why="restore budget exhausted before an attempt"
         for attempt in 1 2 3; do
             pause=$(( attempt > 1 ? MEDIA_RETRY_S : 0 ))
-            if ! fits $(( pause + 3 * ADB_CALL_S )); then
+            if ! fits $(( pause + (2 + usb_reset) * ADB_CALL_S )); then
                 why="restore budget exhausted; last: ${why}"
                 break
             fi
@@ -257,8 +262,10 @@ if [[ -n "$serial" ]]; then
     else
         problems+=("media_stop_unavailable: no media package recorded")
     fi
-    adb_bounded -s "$serial" shell svc usb setFunctions mtp >/dev/null 2>&1 \
-        || problems+=("usb_reset_failed")
+    if ((usb_reset)); then
+        adb_bounded -s "$serial" shell svc usb setFunctions mtp >/dev/null 2>&1 \
+            || problems+=("usb_reset_failed")
+    fi
 fi
 rm -f -- "$run_file" "$cleanup_report"
 if ((${#problems[@]})); then

@@ -20,10 +20,11 @@
 #
 # --mode wireless (live stages only) launches aa-wireless-receiver (default
 # /opt/aa/aa-wireless-receiver) for --phone-id N, approved in --store
-# DIR/approved-phones.json (required). The phone's USB cable must be unplugged
-# (checked on the target's USB bus); adb reaches it over the helper's AP after
-# admission (`adb tcpip 5555` once beforehand), bound by ro.serialno to
-# --phone-serial (its hardware serial). The drive smoke must be a wireless one
+# DIR/approved-phones.json (required). The phone stays USB-cabled in MTP+adb
+# (never AOA; checked on the target's USB bus), and adb runs over USB
+# (`adb -s --phone-serial`) without ever switching USB mode. After admission the
+# collector verifies the receiver's sole AP session peer matches one of the
+# phone's own wlan IPv4 addresses. The drive smoke must be a wireless one
 # for the same --phone-id (aa_drive_smoke.py check --transport wireless). Pass
 # --ap-interface IFACE (required) and --ap-channel N (when ap.conf names a
 # channel other than 36): the helper's ap.conf is root-only and never read. The
@@ -561,12 +562,16 @@ display_sha="$(remote_sha256 "$DISPLAY_BIN")"
 # gate blocks with drive_smoke_phone_unverified.
 verified_serial=""
 if [[ "$PHONE_SERIAL" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+    devices="$(remote "adb devices -l" 2>/dev/null || true)"
     if [[ "$MODE" == "wireless" ]]; then
-        # The cable is out, so adb cannot see the phone yet: the collector binds
-        # adb to this serial over the AP link (ro.serialno) or refuses the stage.
-        verified_serial="$PHONE_SERIAL"
+        # Wireless uses adb over USB (no fixed --port required); the collector
+        # also checks host USB sysfs (no AOA) and matches the AP session peer
+        # to the phone's own wlan IPv4 address.
+        if awk -v serial="$PHONE_SERIAL" '$1 == serial && $2 == "device" { found = 1 }
+                END { exit found ? 0 : 1 }' <<<"$devices"; then
+            verified_serial="$PHONE_SERIAL"
+        fi
     else
-        devices="$(remote "adb devices -l" 2>/dev/null || true)"
         if awk -v serial="$PHONE_SERIAL" -v port="usb:${PORT}" '
                 $1 == serial && $2 == "device" { for (i = 3; i <= NF; i++) if ($i == port) found = 1 }
                 END { exit found ? 0 : 1 }' <<<"$devices"; then

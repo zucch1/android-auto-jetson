@@ -200,12 +200,16 @@ CLEANUP_REASONS = {
     "media_stop_unavailable": "cleanup:media_not_stopped",
     "usb_reset_failed": "cleanup:usb_not_restored",
     "phone_restore_not_reached": "cleanup:phone_restore_not_reached",
-    # Wireless (tools/perf/aa_transport.py): the Jetson's USB bus showed the
-    # phone or an AOA device during or after the run, or could not be read.
-    "usb_attached_during": "cleanup:usb_attached",
-    "usb_attached_after": "cleanup:usb_attached",
+    # Wireless (tools/perf/aa_transport.py): the Jetson's USB bus did not show
+    # the cabled phone in non-AOA mode during or after the run, or the AP
+    # session binding did not hold before teardown.
+    "usb_in_aoa_during": "cleanup:usb_in_aoa",
+    "usb_in_aoa_after": "cleanup:usb_in_aoa",
+    "phone_not_on_usb_during": "cleanup:phone_not_on_usb",
+    "phone_not_on_usb_after": "cleanup:phone_not_on_usb",
     "usb_state_unreadable_during": "cleanup:usb_state_unreadable",
     "usb_state_unreadable_after": "cleanup:usb_state_unreadable",
+    "adb_binding_after": "cleanup:adb_binding_after",
 }
 
 
@@ -269,8 +273,8 @@ class MovingMap:
         self.geo_uri = geo_uri
         # Wired sessions reset the phone's USB to mtp before and after the run
         # (the wired receiver puts it in AOA). A wireless session runs with the
-        # cable unplugged and adb over the AP link, so its workload leaves USB
-        # alone (tools/perf/aa_transport.py).
+        # phone USB-cabled in MTP+adb and never resets or switches USB mode
+        # (tools/perf/aa_transport.py).
         self.usb_reset = usb_reset
         self.media_relaunches = 0
         self.drags = 0
