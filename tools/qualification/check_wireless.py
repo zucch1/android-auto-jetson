@@ -97,9 +97,19 @@ def check_run(result: Document, stage: Document, ap: Document, receipt: Document
     result.equal('startup_basis', 'harness_launch_to_active')
     result.equal('ap_channel', ap.integer('channel'))
     result.equal('ap_interface', ap.text('interface'))
-    active = result.child('run_status').number('active_projection_seconds')
-    require(link_gap(result.get('link'), window_seconds=max(float(seconds), float(active))) is None,
-            'WIRELESS_LINK')
+    run_status = result.child('run_status')
+    active = run_status.number('active_projection_seconds')
+    startup_wait = run_status.number('startup_wait_seconds')
+    window_seconds = max(float(seconds), float(active))
+    require(
+        link_gap(
+            result.get('link'),
+            window_seconds=window_seconds,
+            window_start_s=float(startup_wait),
+            window_end_s=float(startup_wait) + window_seconds,
+        ) is None,
+        'WIRELESS_LINK',
+    )
     check_ap_observations(result, receipt)
     build = result.child('build')
     build.equal('build_type', 'Release')

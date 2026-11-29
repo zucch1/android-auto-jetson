@@ -852,6 +852,9 @@ def _adb(serial: str, *args: str) -> subprocess.CompletedProcess:
     return moving_map.adb_runner(serial)(*args)
 
 
+_DEFAULT_ADB = _adb
+
+
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
@@ -1051,7 +1054,12 @@ def _run_cli(args) -> int:
     # Both transports talk to the phone over USB `adb -s SERIAL`. In wireless
     # mode no workload command is sent until the AP session peer is proven to
     # match this phone's wlan IPv4 address.
+    workload: moving_map.MovingMap | None = None
+
     def phone_adb(*a: str) -> subprocess.CompletedProcess:
+        if _adb is _DEFAULT_ADB:
+            cancel = lambda: bool(stop) and (workload is None or not workload.is_closed)
+            return moving_map.adb_runner(args.serial, cancel=cancel)(*a)
         return _adb(args.serial, *a)
 
     def deadline_adb(probe_deadline: float):
@@ -1091,11 +1099,12 @@ def _run_cli(args) -> int:
 
     def drive() -> None:
         nonlocal usb_sampler
-        if not wireless and (not workload.prepare_phone(stop.sleep) or stop):
+        if not wireless and (not workload.prepare_phone(stop.sleep, stopped=lambda: bool(stop)) or stop):
             return
         if wireless:
             usb_sampler = transport.HostUsbSampler(args.serial, period_s=HOST_USB_PERIOD_S)
             usb_sampler.start()
+            run["usb_sampler_origin_ns"] = usb_sampler.origin_ns
         receiver = _spawn(children, receiver_cmd, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, env=env, text=True)
         loggers.append(Logger(receiver.stdout, out / "receiver.log", stamped, lock, "receiver"))
@@ -1121,7 +1130,7 @@ def _run_cli(args) -> int:
         if wireless:
             if not bind_phone(receiver) or stop:
                 return
-            if not workload.prepare_phone(stop.sleep) or stop:
+            if not workload.prepare_phone(stop.sleep, stopped=lambda: bool(stop)) or stop:
                 return
             run["drive_from_ns"] = time.monotonic_ns()
             dx.pop("first_paint", None)  # the drive is the first paint after preparation
@@ -1147,6 +1156,8 @@ def _run_cli(args) -> int:
             if outcome == "phone_failed":
                 break  # workload.phone_failure: BLOCKED below
             time.sleep(0.1)
+        if "first_paint" in dx:
+            run["first_paint_ns"] = dx["first_paint"]
         run["window_end_ns"] = time.monotonic_ns()
         run["receiver_alive_at_end"] = receiver.poll() is None
         run["display_alive_at_end"] = display.poll() is None
@@ -1191,6 +1202,17 @@ def _run_cli(args) -> int:
             first_refusal = usb_sampler.first_refusal if usb_sampler is not None else None
             host = base["link"]["host_usb"]
             host["during"] = during_samples
+            sampler_origin_ns = usb_sampler.origin_ns if usb_sampler is not None else None
+            win_start_ns = run.get("first_paint_ns") or run.get("drive_from_ns")
+            win_end_ns = (win_start_ns + int(args.duration * 1e9)
+                          if win_start_ns is not None else run.get("window_end_ns"))
+            if sampler_origin_ns is not None and win_start_ns is not None and win_end_ns is not None:
+                host["window_start_s"] = round(max(0.0, (win_start_ns - sampler_origin_ns) / 1e9), 3)
+                host["window_end_s"] = round(
+                    max(host["window_start_s"], (win_end_ns - sampler_origin_ns) / 1e9), 3)
+            else:
+                host["window_start_s"] = None
+                host["window_end_s"] = None
             host["after"] = transport.host_usb_evidence(args.serial)
             after_refusal = transport.host_usb_refusal(host["after"])
             if first_refusal:
@@ -1257,7 +1279,13 @@ def _run_cli(args) -> int:
         # reset): never a PASS, so the soak gate refuses it. A FAIL stays a FAIL.
         result.update(verdict="BLOCKED", blocked_on=",".join(cleanup))
     if wireless and result["verdict"] == "PASS":
-        gap = transport.link_gap(result.get("link"), window_seconds=args.duration)
+        host = (result.get("link") or {}).get("host_usb") if isinstance(result.get("link"), dict) else None
+        gap = transport.link_gap(
+            result.get("link"),
+            window_seconds=args.duration,
+            window_start_s=host.get("window_start_s") if isinstance(host, dict) else None,
+            window_end_s=host.get("window_end_s") if isinstance(host, dict) else None,
+        )
         if gap:
             result.update(verdict="BLOCKED", blocked_on=gap)
     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")

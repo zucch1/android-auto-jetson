@@ -2333,6 +2333,179 @@ class ReviewPR254RegressionTests(unittest.TestCase):
                 "usb_powered": False, "level": 80, "status": 5, "temperature_c": ok_temp,
             }), ok_temp)
 
+    def test_r2_p2_usb_samples_validated_against_both_window_edges(self) -> None:
+        clean = {"readable": True, "phone_attached": True, "aoa_attached": False}
+        power = {"usb_powered": True, "level": 80, "status": 2, "temperature_c": 29.0}
+
+        def make_link(during: list[dict], *, w_start: float | None = 10.0, w_end: float | None = 1810.0) -> dict:
+            host: dict = {"before": clean, "during": during, "after": clean}
+            if w_start is not None:
+                host["window_start_s"] = w_start
+            if w_end is not None:
+                host["window_end_s"] = w_end
+            return {"phone_usb_cabled": True, "adb_bound": True, "adb_bound_after": True,
+                    "phone_power": {"before": power, "after": power}, "host_usb": host}
+
+        # Aligned 30-minute samples covering [10, 1810] pass.
+        aligned = [{"t_s": float(t), **clean} for t in range(0, 1821, 10)]
+        self.assertIsNone(transport.link_gap(make_link(aligned), window_seconds=1800,
+                                             window_start_s=10.0, window_end_s=1810.0))
+
+        # Shifted forward by 1800 s (same count, ordering, gaps, span) MUST be refused.
+        shifted = [{"t_s": float(t + 1800), **clean} for t in range(0, 1821, 10)]
+        self.assertEqual(
+            transport.link_gap(make_link(shifted), window_seconds=1800,
+                               window_start_s=10.0, window_end_s=1810.0),
+            "wireless_host_usb_coverage_gap")
+
+        # Missing start edge (first sample > window_start_s + 30 s) MUST be refused.
+        late_start = [{"t_s": float(t), **clean} for t in range(41, 1851, 10)]
+        self.assertEqual(
+            transport.link_gap(make_link(late_start), window_seconds=1800,
+                               window_start_s=10.0, window_end_s=1810.0),
+            "wireless_host_usb_coverage_gap")
+
+        # Missing end edge (last sample < window_end_s - 30 s) MUST be refused.
+        early_end = [{"t_s": float(t), **clean} for t in range(0, 1779, 10)]
+        self.assertEqual(
+            transport.link_gap(make_link(early_end), window_seconds=1800,
+                               window_start_s=10.0, window_end_s=1810.0),
+            "wireless_host_usb_coverage_gap")
+
+        # Mismatched host_usb window bounds vs caller window MUST be refused.
+        self.assertEqual(
+            transport.link_gap(make_link(shifted, w_start=1810.0, w_end=3610.0), window_seconds=1800,
+                               window_start_s=10.0, window_end_s=1810.0),
+            "wireless_host_usb_coverage_gap")
+
+        # Perf reporter also refuses shifted USB samples on a wireless v3 capture.
+        import aa_perf_report as reporter
+        sys.path.insert(0, str(ROOT / "tests" / "qualification"))
+        import synthetic_capture
+        provenance = {
+            "source_digest": "a" * 64, "build_artifact_digest": "b" * 64,
+            "configuration_digest": "c" * 64,
+            "service_definitions": [{"name": "svc", "digest": "d" * 64}],
+            "dependency_versions": {"python": "3.12"},
+            "target_hardware_state": {"model": "Jetson"},
+        }
+        raw = synthetic_capture.capture_v3(60, provenance, pair_interval_ns=500_000_000)
+        raw.update(
+            mode="wireless", ap_channel=36, ap_interface="wlan0",
+            startup_basis="harness_launch_to_active",
+            build={"build_type": "Release", "build_dir": "synthetic", "verified_on": "target"},
+            link=make_link([{"t_s": float(t + 1800), **clean} for t in range(0, 61, 10)],
+                           w_start=1.0, w_end=61.0),
+        )
+        doc = reporter.build_result(
+            raw, duration_requested="60s", now="2026-11-28T00:00:00Z",
+            capture_path=None, capture_sha256=None)
+        self.assertEqual(doc["verdict"], "BLOCKED")
+        self.assertIn("wireless_host_usb_coverage_gap", doc["blocked_on"] or "")
+
+    def test_r2_p2_final_binding_rechecks_socket_after_second_station_lookup(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="proc-recheck-station-") as directory:
+            namespace: dict = {"os": os}
+            exec(FAKE_SESSION, namespace)
+            with unittest.mock.patch.dict(os.environ, {"FAKE_PROC": directory,
+                                                       "FAKE_SESSION_PEERS": STATION}):
+                namespace["fake_session"]()
+            proc = Path(directory)
+            # Case 1: Socket closes DURING the second AP station lookup (after phone WLAN check).
+            station_calls = [0]
+
+            def stations_closing_socket(_iface, timeout=5.0):
+                station_calls[0] += 1
+                if station_calls[0] == 2:
+                    (proc / str(os.getpid()) / "net" / "tcp").write_text("sl local rem st\n")
+                return [STATION]
+
+            def ok_adb(*_args):
+                return subprocess.CompletedProcess(["adb"], 0,
+                                                   f"3: wlan0    inet {STATION}/24 scope global wlan0\n", "")
+
+            with unittest.mock.patch.object(transport, "read_ap_stations",
+                                            side_effect=stations_closing_socket):
+                ok, reason = transport.verify_bound_session(os.getpid(), "wlan0", ok_adb, proc=proc)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "adb_session_peer_unknown")
+
+            # Case 2: Socket inode changes DURING the second AP station lookup.
+        with tempfile.TemporaryDirectory(prefix="proc-recheck-inode-") as directory2:
+            proc2 = Path(directory2)
+            with unittest.mock.patch.dict(os.environ, {"FAKE_PROC": directory2,
+                                                       "FAKE_SESSION_PEERS": STATION}):
+                namespace["fake_session"]()
+            station_calls = [0]
+
+            def stations_swapping_inode(_iface, timeout=5.0):
+                station_calls[0] += 1
+                if station_calls[0] == 2:
+                    fd_dir = proc2 / str(os.getpid()) / "fd"
+                    (fd_dir / "10").unlink()
+                    os.symlink("socket:[999999]", fd_dir / "10")
+                    tcp = proc2 / str(os.getpid()) / "net" / "tcp"
+                    tcp.write_text(tcp.read_text().replace(" 600 ", " 999999 "))
+                return [STATION]
+
+            with unittest.mock.patch.object(transport, "read_ap_stations",
+                                            side_effect=stations_swapping_inode):
+                ok2, reason2 = transport.verify_bound_session(os.getpid(), "wlan0", ok_adb, proc=proc2)
+            self.assertFalse(ok2)
+            self.assertEqual(reason2, "adb_session_changed")
+
+    def test_r2_p3_usb_sampler_worker_exception_and_join_timeout_fail_closed(self) -> None:
+        import threading
+        clean = {"readable": True, "phone_attached": True, "aoa_attached": False}
+        power = {"usb_powered": True, "level": 80, "status": 2, "temperature_c": 29.0}
+
+        # 1. Worker exception on a subsequent tick latches usb_state_unreadable.
+        calls = [0]
+
+        def exploding_probe() -> dict:
+            calls[0] += 1
+            if calls[0] >= 2:
+                raise RuntimeError("injected sysfs worker error")
+            return clean
+
+        sampler = transport.HostUsbSampler(PHONE, period_s=0.05, probe=exploding_probe)
+        sampler.start()
+        time_sleep(0.2)
+        samples = sampler.stop()
+        self.assertEqual(sampler.first_refusal, "usb_state_unreadable")
+        self.assertTrue(any(transport.host_usb_refusal(s) == "usb_state_unreadable" for s in samples), samples)
+        link = {"phone_usb_cabled": True, "adb_bound": True, "adb_bound_after": True,
+                "phone_power": {"before": power, "after": power},
+                "host_usb": {"before": clean, "during": samples, "after": clean}}
+        self.assertEqual(transport.link_gap(link), "wireless_usb_state_unreadable_during")
+
+        # 2. Join timeout latches usb_state_unreadable and freezes exported evidence.
+        entered = threading.Event()
+        release = threading.Event()
+        block_calls = [0]
+
+        def stalling_probe() -> dict:
+            block_calls[0] += 1
+            if block_calls[0] >= 2:
+                entered.set()
+                release.wait(timeout=5.0)
+                return {"readable": True, "phone_attached": False, "aoa_attached": False}
+            return clean
+
+        sampler2 = transport.HostUsbSampler(PHONE, period_s=0.05, probe=stalling_probe)
+        sampler2.start()
+        self.assertTrue(entered.wait(timeout=2.0), "stalling probe never entered")
+        try:
+            snap = sampler2.stop(timeout=0.1)
+            self.assertEqual(sampler2.first_refusal, "usb_state_unreadable")
+            self.assertTrue(any(transport.host_usb_refusal(s) == "usb_state_unreadable" for s in snap), snap)
+        finally:
+            release.set()
+        time_sleep(0.15)
+        # Releasing the stalled worker afterward must NOT mutate the frozen snapshot or refusal.
+        self.assertEqual(sampler2.first_refusal, "usb_state_unreadable")
+        self.assertEqual(sampler2.samples(), snap)
+
 
 if __name__ == "__main__":
     unittest.main()

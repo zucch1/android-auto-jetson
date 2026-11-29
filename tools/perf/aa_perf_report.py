@@ -675,7 +675,7 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         result["av_contract"] = av_block
         result["workload"] = _workload_record(capture.get("workload"), window)
         if capture["mode"] == "wireless":
-            result["link"] = _result_link(capture.get("link"))
+            result["link"] = _result_link(capture.get("link"), window=window)
             raw_iface = capture.get("ap_interface")
             raw_ch = capture.get("ap_channel")
             result["ap_interface"] = raw_iface if transport.valid_interface(raw_iface) else None
@@ -764,7 +764,11 @@ def wireless_link_gap(capture: dict, *, window: Window | None = None) -> str | N
     if capture.get("mode") != "wireless":
         return None
     window_seconds: float | None = None
+    window_start_s: float | None = None
+    window_end_s: float | None = None
     if window is not None and window.end_ns >= window.start_ns:
+        window_start_s = window.start_ns / 1e9
+        window_end_s = window.end_ns / 1e9
         window_seconds = (window.end_ns - window.start_ns) / 1e9
     else:
         for key in ("active_projection_seconds", "duration_seconds"):
@@ -772,7 +776,16 @@ def wireless_link_gap(capture: dict, *, window: Window | None = None) -> str | N
             if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
                 window_seconds = float(val)
                 break
-    return transport.link_gap(capture.get("link"), window_seconds=window_seconds)
+        startup = _float_or_none(capture.get("startup_wait_seconds"))
+        if startup is not None and startup >= 0 and window_seconds is not None and window_seconds >= 0:
+            window_start_s = startup
+            window_end_s = startup + window_seconds
+    return transport.link_gap(
+        capture.get("link"),
+        window_seconds=window_seconds,
+        window_start_s=window_start_s,
+        window_end_s=window_end_s,
+    )
 
 
 def _bool_or_none(value: object) -> bool | None:
@@ -829,7 +842,7 @@ def _phone_snapshot(value: object) -> dict | None:
             "bluetooth_on": _bool_or_none(value.get("bluetooth_on"))}
 
 
-def _result_link(link: object) -> dict:
+def _result_link(link: object, *, window: Window | None = None) -> dict:
     """The result's link record: the capture's, without the phone id (privacy).
 
     Always schema-valid, so a blocked or malformed wireless capture still
@@ -841,6 +854,16 @@ def _result_link(link: object) -> dict:
     host = link.get("host_usb") if isinstance(link.get("host_usb"), dict) else {}
     during = host.get("during") if isinstance(host.get("during"), list) else []
     power = link.get("phone_power") if isinstance(link.get("phone_power"), dict) else {}
+    win_start = _float_or_none(host.get("window_start_s"))
+    win_end = _float_or_none(host.get("window_end_s"))
+    if win_start is not None and win_start < 0:
+        win_start = None
+    if win_end is not None and win_end < 0:
+        win_end = None
+    if "window_start_s" not in host and window is not None:
+        win_start = round(window.start_ns / 1e9, 3)
+    if "window_end_s" not in host and window is not None:
+        win_end = round(window.end_ns / 1e9, 3)
     return {"phone_usb_cabled": link.get("phone_usb_cabled") is True,
             "adb_bound": link.get("adb_bound") is True,
             "adb_bound_after": link.get("adb_bound_after") is True,
@@ -850,7 +873,9 @@ def _result_link(link: object) -> dict:
             "host_usb": {"before": _host_evidence(host.get("before")),
                          "during": [_host_evidence(e) or {"readable": False, "phone_attached": None,
                                                           "aoa_attached": None} for e in during],
-                         "after": _host_evidence(host.get("after"))}}
+                         "after": _host_evidence(host.get("after")),
+                         "window_start_s": win_start,
+                         "window_end_s": win_end}}
 
 
 def workload_gap(raw: object, window: Window | None) -> str | None:

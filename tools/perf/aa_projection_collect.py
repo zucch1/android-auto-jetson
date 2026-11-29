@@ -1302,6 +1302,19 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     usb_sampler: transport.HostUsbSampler | None = None
     args.cleanup_complete = False
 
+    def term_received() -> bool:
+        state = getattr(args, "_term_state", None)
+        return bool(isinstance(state, dict) and state.get("received"))
+
+    def setup_sleep(seconds: float) -> bool:
+        end_at = time.monotonic() + seconds
+        while not term_received():
+            rem = end_at - time.monotonic()
+            if rem <= 0:
+                return True
+            time.sleep(min(0.1, rem))
+        return False
+
     def bind_and_prepare() -> bool:
         """Wireless, once active: prove AP session peer matches this phone's wlan IPv4, then setup.
 
@@ -1315,6 +1328,8 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         reason = "adb_unreachable"
         matched = False
         while time.monotonic() < bind_deadline:
+            if term_received():
+                raise SystemExit(3)
             if receiver.poll() is not None:
                 return False
             matched, reason = transport.verify_bound_session(
@@ -1324,11 +1339,16 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             time.sleep(1.0)
         if not matched:
             raise PhoneSetupError(f"{reason}: AP session peer did not match --phone-serial wlan IPv4")
+        if term_received():
+            raise SystemExit(3)
         link["adb_bound"] = True
         link["before"] = transport.link_snapshot(phone_adb)
         link["phone_power"]["before"] = transport.phone_power_snapshot(phone_adb)
-        if workload is not None and not workload.prepare_phone(
-                lambda seconds: (time.sleep(seconds), True)[1]):
+        if term_received():
+            raise SystemExit(3)
+        if workload is not None and not workload.prepare_phone(setup_sleep, stopped=term_received):
+            if term_received():
+                raise SystemExit(3)
             raise PhoneSetupError(workload.phone_failure or "phone setup did not complete")
         deadline += time.monotonic() - began  # the phone setup is not startup budget
         return True
@@ -1348,10 +1368,12 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
                 raise PhoneSetupError(f"{refusal}: wireless stage requires --phone-serial on USB "
                                       f"and no AOA device")
             usb_sampler = transport.HostUsbSampler(
-                phone_serial, period_s=_HOST_USB_PERIOD_SECONDS)
+                phone_serial, period_s=_HOST_USB_PERIOD_SECONDS, origin_ns=origin_ns)
             usb_sampler.start()
         if workload is not None and not wireless:
-            if not workload.prepare_phone(lambda seconds: (time.sleep(seconds), True)[1]):
+            if not workload.prepare_phone(setup_sleep, stopped=term_received):
+                if term_received():
+                    raise SystemExit(3)
                 # Nothing is launched; the finally restores the phone.
                 raise PhoneSetupError(workload.phone_failure or "phone setup did not complete")
             # The phone setup is not part of the startup budget.
@@ -1600,6 +1622,12 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             first_refusal = usb_sampler.first_refusal if usb_sampler is not None else None
             host = link["host_usb"]
             host["during"] = during_samples
+            if progress.started_ns is not None:
+                host["window_start_s"] = round(progress.started_ns / 1e9, 3)
+                host["window_end_s"] = round(progress.last_ns / 1e9, 3)
+            else:
+                host["window_start_s"] = None
+                host["window_end_s"] = None
             if receiver is not None:
                 host["after"] = transport.host_usb_evidence(phone_serial)
                 after_refusal = transport.host_usb_refusal(host["after"])
@@ -1891,8 +1919,9 @@ def _run(args: argparse.Namespace) -> int:
     args._term_state = term_state
 
     def _on_term(_signum: int, _frame: object) -> None:
+        already = term_state["received"]
         term_state["received"] = True
-        if not term_state["in_teardown"]:
+        if not term_state["in_teardown"] and not already:
             sys.exit(3)
 
     old_handler = signal.getsignal(signal.SIGTERM)

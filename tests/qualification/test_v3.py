@@ -45,7 +45,8 @@ class V3PackageTests(PackageTest):
         link = {'phone_usb_cabled': True, 'adb_bound': True, 'adb_bound_after': True,
                 'before': snapshot, 'after': snapshot,
                 'phone_power': {'before': power, 'after': power},
-                'host_usb': {'before': host, 'during': host_during, 'after': host}}
+                'host_usb': {'before': host, 'during': host_during, 'after': host,
+                             'window_start_s': 1.0, 'window_end_s': 7201.0}}
         for field in ('perf_30m', 'soak_2h'):
             with self.subTest(field=field):
                 self.restore()

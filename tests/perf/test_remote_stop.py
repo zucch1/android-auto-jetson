@@ -547,7 +547,8 @@ def test_the_real_collector_acknowledges_a_remote_stop_after_its_cleanup() -> No
             assert not run_file.exists()
             assert not [pid for pid in children if alive(pid)], children
             adb = (root / "adb.log").read_text().splitlines()
-            assert adb[-3:] == [f"-s {PHONE} shell am force-stop org.example.player",
+            assert adb[-4:] == [f"-s {PHONE} shell am force-stop org.example.player",
+                                f"-s {PHONE} shell pidof org.example.player",
                                 f"-s {PHONE} shell pidof org.example.player",
                                 f"-s {PHONE} shell svc usb setFunctions mtp"], adb
         finally:
@@ -796,6 +797,96 @@ def test_phone_restore_not_reached_triggers_fallback_cleanup() -> None:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+
+
+def test_term_during_setup_reaps_in_flight_adb_and_rechecks_after_settle() -> None:
+    # P1 regression: TERM arriving during setup while `am start` (media launch)
+    # is in flight must terminate/reap the host adb child BEFORE restore begins
+    # and re-check after a short settle (~2 s) so a late launch cannot leave
+    # media running after the real stopper acknowledges cleanup.
+    with tempfile.TemporaryDirectory(prefix="remote-stop-setup-term-") as directory:
+        root = Path(directory)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        state_dir = root / "phone"
+        state_dir.mkdir()
+        adb_log = root / "adb.log"
+        in_flight_marker = root / "am-start.pid"
+        fake_adb = bin_dir / "adb"
+        fake_adb.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -u\n"
+            f"log='{adb_log}'\n"
+            f"state='{state_dir}'\n"
+            f"marker='{in_flight_marker}'\n"
+            "printf '%s\\n' \"$*\" >> \"$log\"\n"
+            "case \"$*\" in\n"
+            "  *'am start'*'fixture.opus'*)\n"
+            "    echo $$ > \"$marker\"\n"
+            "    sleep 2\n"
+            "    touch \"$state/running.org.example.player\"\n"
+            "    exit 0 ;;\n"
+            "  *'am force-stop org.example.player'*)\n"
+            "    rm -f \"$state/running.org.example.player\"\n"
+            "    # Simulate a remote am start that was already delivered to Android\n"
+            "    # and brings media back 0.8 s after the FIRST force-stop only.\n"
+            "    if [[ ! -f \"$state/respawned_once\" ]]; then\n"
+            "      touch \"$state/respawned_once\"\n"
+            "      ( sleep 0.8; touch \"$state/running.org.example.player\" ) >/dev/null 2>&1 &\n"
+            "    fi\n"
+            "    exit 0 ;;\n"
+            "  *'pidof org.example.player'*)\n"
+            "    if [[ -f \"$state/running.org.example.player\" ]]; then\n"
+            "      echo 42424\n"
+            "      exit 0\n"
+            "    fi\n"
+            "    exit 1 ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+        fake_adb.chmod(0o755)
+        (bin_dir / "fake-display").write_text(DISPLAY)
+        (bin_dir / "fake-display").chmod(0o755)
+        (bin_dir / "xrandr").write_text(XRANDR)
+        (bin_dir / "xrandr").chmod(0o755)
+        run_file = root / "run"
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+        collector = subprocess.Popen(
+            [sys.executable, "-B", str(COLLECTOR_DIR / "aa_projection_collect.py"),
+             "--receiver", str(FAKE_RECEIVER), "--display", str(bin_dir / "fake-display"),
+             "--port", "1-2.1", "--duration-seconds", "120", "--interval", "1",
+             "--state-dir", str(root / "state"), "--allow-unoptimized-build",
+             "--phone-serial", PHONE, "--workload", "moving-map",
+             "--media-uri", "file:///sdcard/Music/fixture.opus",
+             "--media-component", "org.example.player/.Play", "--run-file", str(run_file)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            start_new_session=True)
+        try:
+            assert wait_for(lambda: in_flight_marker.exists() and in_flight_marker.read_text().strip(), 30), \
+                collector.stderr.read() if collector.poll() is not None else "am start never launched"
+            in_flight_pid = int(in_flight_marker.read_text().strip())
+            # Send the real remote stopper while `am start` is still sleeping.
+            stop = subprocess.run(["bash", str(STOP), str(run_file), "30", "5"],
+                                  capture_output=True, text=True, timeout=90, env=env)
+            assert stop.returncode == 0, (stop.stdout, stop.stderr)
+            assert stop.stdout.strip() in ("remote-stop: acknowledged", "remote-stop: finished"), \
+                (stop.stdout, stop.stderr)
+            assert collector.wait(timeout=15) == 3
+            assert not alive(in_flight_pid), "in-flight am start adb client survived TERM"
+            # Wait past the original 2 s delay to confirm media never comes back.
+            time.sleep(2.5)
+            assert not (state_dir / "running.org.example.player").exists(), \
+                "media was running after remote-stop acknowledged cleanup"
+            adb = adb_log.read_text().splitlines()
+            force_stops = [line for line in adb if "am force-stop org.example.player" in line]
+            assert len(force_stops) >= 2, (
+                "settle re-check should have caught the 0.8 s respawn and issued a second force-stop", adb
+            )
+            assert not any("com.google.android.apps.maps" in line for line in adb), adb
+        finally:
+            if collector.poll() is None:
+                os.killpg(collector.pid, signal.SIGKILL)
+                collector.wait()
 
 
 if __name__ == "__main__":

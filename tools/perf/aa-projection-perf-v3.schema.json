@@ -1576,6 +1576,20 @@
                   "type": "null"
                 }
               ]
+            },
+            "window_start_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "window_end_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0
             }
           }
         }
@@ -1688,8 +1702,20 @@
                     },
                     "after": {
                       "$ref": "#/$defs/host_usb_evidence_clean"
+                    },
+                    "window_start_s": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "window_end_s": {
+                      "type": "number",
+                      "minimum": 0
                     }
-                  }
+                  },
+                  "required": [
+                    "window_start_s",
+                    "window_end_s"
+                  ]
                 }
               }
             }

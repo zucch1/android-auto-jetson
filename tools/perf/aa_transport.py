@@ -288,6 +288,7 @@ class HostUsbSampler:
         root: Path | None = None,
         probe: Callable[[], dict] | None = None,
         max_samples: int = HOST_USB_MAX_SAMPLES,
+        origin_ns: int | None = None,
     ) -> None:
         self._phone_serial = phone_serial
         self._period_s = max(0.05, float(period_s))
@@ -298,51 +299,87 @@ class HostUsbSampler:
         self._stop_event = threading.Event()
         self._samples: list[dict] = []
         self._first_refusal: str | None = None
+        self._origin_ns: int | None = origin_ns
         self._origin = 0.0
+        self._frozen = False
         self._thread: threading.Thread | None = None
 
-    def _take_one(self) -> None:
-        if self._probe is not None:
-            raw = self._probe()
-        else:
-            raw = host_usb_evidence(self._phone_serial, self._root)
-        ev = dict(raw) if isinstance(raw, dict) else {"readable": False, "phone_attached": None, "aoa_attached": None}
-        ev["t_s"] = round(max(0.0, time.monotonic() - self._origin), 3)
+    @property
+    def origin_ns(self) -> int | None:
+        return self._origin_ns
+
+    def _now_t_s(self) -> float:
+        if self._origin_ns is not None:
+            return round(max(0.0, (time.monotonic_ns() - self._origin_ns) / 1e9), 3)
+        return round(max(0.0, time.monotonic() - self._origin), 3)
+
+    def _record_locked(self, ev: dict) -> None:
+        if self._frozen:
+            return
         refusal = host_usb_refusal(ev)
+        if refusal and self._first_refusal is None:
+            self._first_refusal = refusal
+        if len(self._samples) < self._max_samples:
+            self._samples.append(ev)
+        elif refusal and not any(host_usb_refusal(s) for s in self._samples):
+            self._samples[-1] = ev
+
+    def _unreadable_sample(self) -> dict:
+        return {"readable": False, "phone_attached": None, "aoa_attached": None,
+                "t_s": self._now_t_s()}
+
+    def _take_one(self) -> None:
+        try:
+            if self._probe is not None:
+                raw = self._probe()
+            else:
+                raw = host_usb_evidence(self._phone_serial, self._root)
+        except Exception:
+            raw = None
+        ev = dict(raw) if isinstance(raw, dict) else {"readable": False, "phone_attached": None, "aoa_attached": None}
+        ev["t_s"] = self._now_t_s()
         with self._lock:
-            if refusal and self._first_refusal is None:
-                self._first_refusal = refusal
-            if len(self._samples) < self._max_samples:
-                self._samples.append(ev)
-            elif refusal and not any(host_usb_refusal(s) for s in self._samples):
-                self._samples[-1] = ev
+            self._record_locked(ev)
 
     def _loop(self) -> None:
-        next_at = self._origin + self._period_s
-        while not self._stop_event.is_set():
-            wait_s = next_at - time.monotonic()
-            if wait_s > 0 and self._stop_event.wait(wait_s):
-                break
-            if self._stop_event.is_set():
-                break
-            self._take_one()
-            now = time.monotonic()
-            next_at = max(next_at + self._period_s, now)
+        try:
+            next_at = time.monotonic() + self._period_s
+            while not self._stop_event.is_set():
+                wait_s = next_at - time.monotonic()
+                if wait_s > 0 and self._stop_event.wait(wait_s):
+                    break
+                if self._stop_event.is_set():
+                    break
+                self._take_one()
+                now = time.monotonic()
+                next_at = max(next_at + self._period_s, now)
+        except Exception:
+            with self._lock:
+                self._record_locked(self._unreadable_sample())
 
     def start(self) -> None:
-        if self._thread is not None:
+        if self._thread is not None or self._frozen:
             return
-        self._origin = time.monotonic()
+        if self._origin_ns is None:
+            self._origin_ns = time.monotonic_ns()
+        self._origin = self._origin_ns / 1e9
         self._take_one()
         self._thread = threading.Thread(target=self._loop, name="aa-host-usb-sampler", daemon=True)
         self._thread.start()
 
     def stop(self, timeout: float = 5.0) -> list[dict]:
         self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-            self._thread = None
-        return self.samples()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=timeout)
+        with self._lock:
+            if not self._frozen:
+                if thread is not None and thread.is_alive():
+                    self._record_locked(self._unreadable_sample())
+                self._frozen = True
+            if thread is not None and not thread.is_alive():
+                self._thread = None
+            return [dict(item) for item in self._samples]
 
     def samples(self) -> list[dict]:
         with self._lock:
@@ -660,10 +697,10 @@ def verify_bound_session(
     ok, reason = verify_phone_session(peer, adb)
     if not ok:
         return False, reason
+    stations_after = _read_stations()
     sockets_after, peers_after, _ = _read_sockets()
     if track_inodes and sockets_after is not None and len(sockets_after) > 1:
         return False, "adb_session_ambiguous"
-    stations_after = _read_stations()
     peer_after, reason_after = session_candidate(peers_after, stations_after)
     if not peer_after:
         return False, reason_after
@@ -672,7 +709,19 @@ def verify_bound_session(
     return True, None
 
 
-def link_gap(link: object, *, window_seconds: float | None = None) -> str | None:
+def _finite_nonneg(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return None
+
+
+def link_gap(
+    link: object,
+    *,
+    window_seconds: float | None = None,
+    window_start_s: float | None = None,
+    window_end_s: float | None = None,
+) -> str | None:
     """Why a wireless link record does not prove a cabled, AP-bound session; None if it does.
 
     The record must show:
@@ -683,7 +732,8 @@ def link_gap(link: object, *, window_seconds: float | None = None) -> str | None
     - ``phone_power`` before and after carry valid battery/charging readings;
     - ``host_usb`` was readable with the phone present and no AOA device before,
       at every sample during (at least one per 30 s of the measured window with no
-      gap above 30 s), and after the run.
+      gap above 30 s, and covering both edges ``[window_start_s, window_end_s]``
+      on the same monotonic base), and after the run.
     Shared by the drive smoke's soak gate, the perf reporter, and the qualification checker.
     """
     if not isinstance(link, dict):
@@ -711,17 +761,47 @@ def link_gap(link: object, *, window_seconds: float | None = None) -> str | None
     times: list[float] = []
     for sample in host["during"]:
         t_s = sample.get("t_s") if isinstance(sample, dict) else None
-        if not isinstance(t_s, (int, float)) or isinstance(t_s, bool) or not math.isfinite(t_s) or t_s < 0:
+        t_val = _finite_nonneg(t_s)
+        if t_val is None:
             return "wireless_host_usb_coverage_gap"
-        t_val = float(t_s)
         if times and (t_val < times[-1] or t_val - times[-1] > HOST_USB_MAX_GAP_S):
             return "wireless_host_usb_coverage_gap"
         times.append(t_val)
-    if window_seconds is not None and window_seconds > 0:
-        required = max(1, math.ceil(window_seconds / HOST_USB_MAX_GAP_S))
+    has_host_bounds = "window_start_s" in host or "window_end_s" in host
+    both_host_none = (host.get("window_start_s") is None and host.get("window_end_s") is None)
+    h_start = _finite_nonneg(host.get("window_start_s")) if has_host_bounds else None
+    h_end = _finite_nonneg(host.get("window_end_s")) if has_host_bounds else None
+    if has_host_bounds and not both_host_none and (h_start is None or h_end is None or h_end < h_start):
+        return "wireless_host_usb_coverage_gap"
+    w_start: float | None = None
+    w_end: float | None = None
+    if window_start_s is not None or window_end_s is not None:
+        w_start = _finite_nonneg(window_start_s)
+        w_end = _finite_nonneg(window_end_s)
+        if w_start is None or w_end is None or w_end < w_start:
+            return "wireless_host_usb_coverage_gap"
+        if has_host_bounds:
+            if h_start is None or h_end is None or abs(h_start - w_start) > 1.0 or abs(h_end - w_end) > 1.0:
+                return "wireless_host_usb_coverage_gap"
+    elif has_host_bounds:
+        if both_host_none:
+            if window_seconds is not None and window_seconds > 0:
+                return "wireless_host_usb_coverage_gap"
+        else:
+            w_start, w_end = h_start, h_end
+            if window_seconds is not None and window_seconds > 0 and (w_end - w_start) + 1.0 < window_seconds:
+                return "wireless_host_usb_coverage_gap"
+    if w_start is not None and w_end is not None:
+        if times[0] > w_start + HOST_USB_MAX_GAP_S or times[-1] < w_end - HOST_USB_MAX_GAP_S:
+            return "wireless_host_usb_coverage_gap"
+    eff_dur = window_seconds if (window_seconds is not None and window_seconds > 0) else None
+    if w_start is not None and w_end is not None and w_end > w_start:
+        eff_dur = max(eff_dur or 0.0, w_end - w_start)
+    if eff_dur is not None and eff_dur > 0:
+        required = max(1, math.ceil(eff_dur / HOST_USB_MAX_GAP_S))
         if len(times) < required:
             return "wireless_host_usb_coverage_gap"
-        if window_seconds > HOST_USB_MAX_GAP_S and (times[-1] - times[0]) < (window_seconds - HOST_USB_MAX_GAP_S):
+        if eff_dur > HOST_USB_MAX_GAP_S and (times[-1] - times[0]) < (eff_dur - HOST_USB_MAX_GAP_S):
             return "wireless_host_usb_coverage_gap"
     return None
 

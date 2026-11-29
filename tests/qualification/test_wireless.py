@@ -210,6 +210,11 @@ class WirelessTests(unittest.TestCase):
                 (('link', 'phone_power', 'after'), None),
                 (('link', 'host_usb', 'during'), []),
                 (('link', 'host_usb', 'during'), [{'t_s': 0.0, 'readable': True, 'phone_attached': True, 'aoa_attached': False}]),
+                (('link', 'host_usb', 'during'), [
+                    {'t_s': float(t + 1800), 'readable': True, 'phone_attached': True, 'aoa_attached': False}
+                    for t in range(0, seconds + 1, 30)
+                ]),
+                (('link', 'host_usb', 'window_start_s'), 1801.0),
                 (('link', 'host_usb', 'before', 'phone_attached'), False),
                 (('link', 'host_usb', 'after', 'aoa_attached'), True),
                 (('duration_requested',), '10s'), (('duration_seconds',), seconds - 1),
@@ -312,10 +317,15 @@ class WirelessTests(unittest.TestCase):
                                      '^PERF_STARTUP_GRACE$')
                 self.assert_rejected(path, ('startup_basis',), 'receiver',
                                      '^INVALID_FIELD:startup_basis$')
-        for stage in DURATIONS:
+        for stage, (seconds, _) in DURATIONS.items():
             path = self.root / f'{stage}.json'
             result = load(path)
             result.child('run_status').values['startup_wait_seconds'] = 90
+            host_usb = result.child('link').child('host_usb').values
+            host_usb['window_start_s'] = 90.0
+            host_usb['window_end_s'] = 90.0 + seconds
+            usb = {'readable': True, 'phone_attached': True, 'aoa_attached': False}
+            host_usb['during'] = [{'t_s': float(t), **usb} for t in range(0, seconds + 91, 30)]
             self.install_stage_file(stage, 'result', path, result.values)
         check(self.manifest)
 
