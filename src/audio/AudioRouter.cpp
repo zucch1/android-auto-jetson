@@ -2828,12 +2828,17 @@ core::Result<RenderStep> AudioRouter::render_step() {
             const auto pcm = std::span<const std::byte>{run.pcm}.subspan(
                 static_cast<std::size_t>(run.trimmed + run.consumed) * frame_bytes,
                 static_cast<std::size_t>(frames) * frame_bytes);
-            if (at == cursor) {
-                share.pcm = pcm;
-                if (role == role_index(Role::media) && run.header.peer_timestamp_us != 0) {
+            if (role == role_index(Role::media)) {
+                // A fresh stream re-anchors, and a part without a phone time hides a cut.
+                if (run.header.peer_timestamp_us == 0 || (run.stream_start && run.consumed == 0)) {
+                    media_phone_ns = 0;
+                } else if (at == cursor) {
                     media_phone_ns = run.header.peer_timestamp_us * 1'000
                         + static_cast<std::uint64_t>(impl_->frames_to_ns(run.trimmed + run.consumed).count);
                 }
+            }
+            if (at == cursor) {
+                share.pcm = pcm;
             } else {
                 if (share.joined.empty()) { share.joined.assign(share.pcm.begin(), share.pcm.end()); }
                 share.joined.insert(share.joined.end(), pcm.begin(), pcm.end());

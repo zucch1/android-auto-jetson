@@ -36,9 +36,9 @@ against the audio write of the same phone timestamp, has the median -26 ms.
 
 A window is judged on the mean of its offsets, as the pairs' mean is (each
 record covers about a second of frames). It is not judged, and counts against
-the coverage, when one of its offsets is null or the next one after it is
-(that record's interval covers the window's end, so a restart between its
-samples withholds it too), or when no record follows it.
+the coverage, when one of its offsets is null, the last one before it or the
+next one after it is (frames of the record before can be painted in the window;
+the record after covers its end), or when no record follows it.
 
 What it cannot separate: a constant difference between the timestamps the phone
 itself gives its two streams looks like a link delay and is part of the
@@ -139,8 +139,10 @@ def evaluate(pairs: Sequence[tuple[int, float]], samples: Sequence[tuple[int, fl
             values = [v for _, v in samples[first:after]]
             if len(inside) < MIN_WINDOW_PAIRS or not values:
                 continue
-            # The next record's interval covers this window's end.
-            if None in values or after == len(samples) or samples[after][1] is None:
+            # The next record's interval covers this window's end; frames of the
+            # record before can still be painted inside it.
+            if (None in values or after == len(samples) or samples[after][1] is None
+                    or (first > 0 and samples[first - 1][1] is None)):
                 withheld += 1
                 continue
             judged_after_grace += after_grace

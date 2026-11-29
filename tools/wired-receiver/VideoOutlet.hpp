@@ -644,9 +644,9 @@ private:
         std::chrono::steady_clock::time_point ingress{};
         bool keyframe{};
         bool idr{}; // a keyframe of the current stream that starts any decoder (#257)
-        // Phone pacing: its stamp does not continue the mapping of the frame
-        // before it (a VideoContentClock restart, or no phone time).
-        bool remapped{};
+        // Phone pacing: counts the stamps that did not continue the mapping of
+        // the frame before (a VideoContentClock restart, or no phone time).
+        std::uint64_t mapping{};
     };
 
     // Whether the access unit is a keyframe. Once per unit, in arrival order:
@@ -702,7 +702,8 @@ private:
         const auto room = std::chrono::nanoseconds{max_delay_} - requested_delay_locked(header.timestamp);
         const auto paced = pacing_->stats().paced;
         header.timestamp = {pacing_->map(header.peer_timestamp_us, arrival, room.count())};
-        held.remapped = pacing_->stats().paced == paced; // only a continued mapping counts
+        if (pacing_->stats().paced == paced) { ++mapping_; } // only a continued mapping counts
+        held.mapping = mapping_;
         // Absolute, not from `now`: the time from the session to here differs
         // from frame to frame and must not move (or reorder) the deadlines.
         const auto point = [](std::int64_t ns) {
@@ -1041,7 +1042,10 @@ private:
         auto& m = video_mapping_;
         const auto mapped = static_cast<std::uint64_t>(item.header.timestamp.count)
             - item.header.peer_timestamp_us * 1'000;
-        if (item.remapped) {
+        // Compared with the last release: the frame that restarted the mapping
+        // may have been dropped from the hold.
+        if (m.mapping != item.mapping) {
+            m.mapping = item.mapping;
             m.broken = true;
             m.last.reset();
         }
@@ -1400,6 +1404,7 @@ private:
         std::uint32_t count{};
         bool broken{true};               // the first interval after a (re)start
         std::optional<std::uint64_t> last{}; // the newest value of a continued mapping
+        std::uint64_t mapping{};             // the newest released frame's
     };
     static constexpr std::uint32_t kMinMappedFrames = 10;
     // A record interval over which the video mapping moved more is withheld
@@ -1409,6 +1414,7 @@ private:
     // about a fifth of this there.
     static constexpr std::int64_t kMaxMappingMoveNs = 10'000'000;
     RoleMapping video_mapping_{};
+    std::uint64_t mapping_{};
     std::uint64_t role_offset_reports_{};
     std::string role_offset_{"null"};
     std::function<std::optional<std::uint64_t>()> audio_mapping_source_{};

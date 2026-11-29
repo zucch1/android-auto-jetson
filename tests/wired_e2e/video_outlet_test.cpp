@@ -3370,6 +3370,22 @@ TEST(WiredReceiver, VideoSentReportsTheRoleOffsetOfTheStampsAndNullAcrossARestar
         EXPECT_EQ(after.back(), "80") << restart;
         EXPECT_GE(f.outlet.pacing_stats()->resets, static_cast<std::uint64_t>(restart) + 1) << restart;
     }
+    // The frame that restarted the mapping is dropped from the hold with the
+    // consumer, and the new mapping is only 2 ms from the old one.
+    ASSERT_NO_FATAL_FAILURE(run(45));
+    ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+    ASSERT_NO_FATAL_FAILURE(f.frame(phone - 2'000));
+    phone += 33'000;
+    auto replacement = videotest::make_pair({});
+    ASSERT_TRUE(replacement);
+    f.pair.emplace(std::move(replacement.value()));
+    f.outlet.install(std::move(f.pair->producer));
+    ASSERT_NO_FATAL_FAILURE(f.advance(33));
+    ASSERT_NO_FATAL_FAILURE(run(90));
+    const auto dropped = since();
+    ASSERT_GE(dropped.size(), 2U);
+    EXPECT_EQ(dropped.front(), "null");
+    EXPECT_EQ(dropped.back(), "80");
     // reset(): the next interval is withheld.
     f.outlet.reset();
     ASSERT_NO_FATAL_FAILURE(run(90));

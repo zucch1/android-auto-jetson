@@ -433,7 +433,8 @@ struct RouterConfig final {
     // Just before each on_write_completed, on the same thread: the phone time
     // (ns) of the write's first media sample, its chunk's peer timestamp plus
     // the frames of it played before; 0 when the write does not start with
-    // media audio or its chunk had no peer timestamp. Telemetry only
+    // media audio, one of its media chunks had no peer timestamp or it starts a
+    // fresh media stream. Telemetry only
     // (av_role_offset_ms, #256).
     std::function<void(std::uint64_t media_phone_ns)> on_write_media_phone{};
     // Lossless playout only, on the render_step() thread, before every write

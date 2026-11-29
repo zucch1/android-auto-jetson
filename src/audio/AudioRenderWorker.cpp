@@ -532,10 +532,10 @@ bool AudioRenderWorker::coalesce_locked(const protocol::MessageView& message,
     if (!last->parts) {
         last->parts = std::make_shared<std::vector<Part>>();
         last->parts->push_back({last->header.sequence, last->id.sequence, last->header.timestamp,
-                                last->receiver_input_at, last->pcm.size()});
+                                last->header.peer_timestamp_us, last->receiver_input_at, last->pcm.size()});
     }
     last->parts->push_back({message.header.sequence, id.sequence, message.header.timestamp,
-                           receiver_input_at, reservation.bytes});
+                           message.header.peer_timestamp_us, receiver_input_at, reservation.bytes});
     last->pcm.insert(last->pcm.end(), message.payload.begin(), message.payload.end());
     last->reservation.bytes += reservation.bytes;
     last->reservation.units += reservation.units;
@@ -1365,6 +1365,7 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
                         auto header = job.header;
                         header.sequence = part.message_sequence;
                         header.timestamp = part.timestamp;
+                        header.peer_timestamp_us = part.peer_timestamp_us;
                         submitted = local_router.submit(
                             {header, std::span{job.pcm}.subspan(offset, part.bytes)},
                             part.receiver_input_at, &part != &job.parts->back());

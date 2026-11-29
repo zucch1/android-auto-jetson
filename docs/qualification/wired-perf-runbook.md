@@ -216,9 +216,9 @@ Live A26 at `ba947b7a`: pair means 14.3–19.4 ms, offsets 31–37 ms, estimates
   about a fifth of that), or had fewer than 10 frames or 3 writes. The first
   record is always null.
 - **Judged windows** hold at least `MIN_WINDOW_PAIRS` = 30 pairs (a second of
-  30 fps video) and one offset, and neither a null offset nor a null next one
-  (that record's interval covers the window's end); a window no record follows
-  is not judged either. At least `WINDOW_COVERAGE_MIN` = 80 % of the windows
+  30 fps video) and one offset, and no null offset in them, just before or just
+  after (frames of the record before can be painted in the window; the record
+  after covers its end); a window no record follows is not judged either. At least `WINDOW_COVERAGE_MIN` = 80 % of the windows
   after the first 10 s must be judged: audio may be absent for 10 % of the
   drive, and a silence or re-anchor also costs the windows its nulls touch. The
   archived #256 live A26 drive (10 min) had no pacing reset, `envelope_us`

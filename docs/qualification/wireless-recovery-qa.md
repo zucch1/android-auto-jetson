@@ -419,7 +419,7 @@ contract alone cannot see it: it pairs each role on that role's own content
 clock, so an audio-only delay moves the audio and its stamps together. The
 drive smoke's `av_same_content` criterion covers it: in each 5 s window the
 mean signed pair skew minus the mean `av_role_offset_ms` must be within 40 ms,
-and a window with a null offset, or a null next one, is not judged and counts
+and a window with a null offset in it or next to it is not judged and counts
 against its 80 % coverage (the subtraction turns the pairs into video against the
 audio of the same phone time; the replay tests measure that directly and it
 agrees). The soak report does not have it yet (see the runbook). #58 (physical

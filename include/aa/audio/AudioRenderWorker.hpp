@@ -187,6 +187,7 @@ private:
         std::uint64_t message_sequence;
         std::uint64_t delivery_sequence;
         core::Nanoseconds timestamp;
+        std::uint64_t peer_timestamp_us;
         core::Nanoseconds receiver_input_at;
         std::size_t bytes;
     };

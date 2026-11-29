@@ -1496,14 +1496,14 @@ class SameContentTests(unittest.TestCase):
         result, same = self.result(self.build(
             lambda at_s: None if at_s < 6 or 40 <= at_s < 50 else 34))
         self.assertEqual(result["verdict"], "PASS", same)
-        # Withheld: 0 and 5, 40 and 45, and 35, which the null at 40 ends.
-        self.assertEqual((same["judged_windows"], same["withheld_windows"], same["null_offsets"]), (19, 5, 16))
-        self.assertAlmostEqual(same["window_coverage"], 19 / 22)
+        # Withheld: 0 and 5, 40 and 45, and 35 and 50, which touch the nulls at 40 and 49.
+        self.assertEqual((same["judged_windows"], same["withheld_windows"], same["null_offsets"]), (18, 6, 16))
+        self.assertAlmostEqual(same["window_coverage"], 18 / 22)
 
-    def test_a_null_in_a_window_or_right_after_it_withholds_it(self) -> None:
+    def test_a_null_in_a_window_or_next_to_it_withholds_it(self) -> None:
         # #256 review P2: a restart in the interval of any record that covers the
         # window. Its pairs then mix two mappings the offsets do not describe.
-        for null_at, withheld in ((52, [50]), (50, [45, 50]), (55, [50, 55])):
+        for null_at, withheld in ((52, [50]), (50, [45, 50]), (54, [50, 55]), (55, [50, 55])):
             with self.subTest(null_at=null_at):
                 # Over the limit but withheld, so it fails nothing.
                 result, same = self.result(self.build(
@@ -1528,10 +1528,10 @@ class SameContentTests(unittest.TestCase):
 
     def test_too_much_of_the_drive_unjudged_is_blocked(self) -> None:
         # 22 windows after the grace: 18 judged is 82 %, 17 is 77 % (nulls from
-        # 40 s withhold the window before too).
-        ok, _ = self.result(self.build(lambda at_s: None if 40 <= at_s < 55 else 34))
+        # 40 s withhold the windows before and after too).
+        ok, _ = self.result(self.build(lambda at_s: None if 40 <= at_s < 50 else 34))
         self.assertEqual(ok["verdict"], "PASS")
-        same = self.blocked(self.build(lambda at_s: None if 40 <= at_s < 60 else 34), "window_coverage")
+        same = self.blocked(self.build(lambda at_s: None if 40 <= at_s < 55 else 34), "window_coverage")
         self.assertIsNone(same["passed"])
         # A failing window is a failure however little was judged.
         result, _ = self.result(self.build(lambda at_s: None if 40 <= at_s else 134))
