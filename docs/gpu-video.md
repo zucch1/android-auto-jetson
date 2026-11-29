@@ -241,17 +241,23 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   1. Open a new handle with a new `capture_generation`. Submit the built-in known IDR that matches the held AU's
      codec, profile, bit depth, coded size and DPB parameters. The `SOURCE_CHANGE` it causes is the only one allowed.
      Allocate the capture pool and record its buffer identities (inode and size).
-  2. Decode it into that pool, sample it through the real import path with the allowlist entry's layout, and check a
-     small region. Its identity is reserved: it never reaches the mailbox, pacing, presentation telemetry, startup
-     credit or a decoded-frame callback.
-  3. Retire that lease (§4). Then drain with `V4L2_DEC_CMD_STOP` until `V4L2_BUF_FLAG_LAST`, and flush by
-     `STREAMOFF` and `STREAMON` on OUTPUT and CAPTURE. There is no `REQBUFS`, so the pool stays allocated.
-  4. Reset the parser and the output-identity mapping. No reference or parameter set from the known IDR may serve a
-     real AU; the held AU carries its own.
-  5. Submit the held AU. Publish a picture only if its buffer belongs to the recorded pool.
-  - **A `SOURCE_CHANGE` after step 2 means the validated pool is being replaced.** Nothing from the new pool is
-    published and the handle is closed. If it was the held AU itself that caused it, this configuration cannot be
-    validated this way: refuse it with `layout_unqualified` (cause `pool_replaced`), without retrying the same probe.
+  2. With both queues streaming, issue `V4L2_DEC_CMD_STOP` after queuing the known IDR (a decoder may hold a picture
+     back until it drains). Service both queues until CAPTURE returns `V4L2_BUF_FLAG_LAST` **and** every pre-STOP
+     OUTPUT buffer has come back; only then is the drain complete. Take the identified non-empty picture, sample it
+     through the real import path with the allowlist entry's layout, and check a small region. Its identity is
+     reserved: it never reaches the mailbox, pacing, presentation telemetry, startup credit or a decoded-frame
+     callback.
+  3. Complete its retirement (§4). `STREAMOFF` both queues, which empties them. Keep the same indexed CAPTURE
+     allocations and plane identities: no `REQBUFS`. Requeue the CAPTURE buffers that are safe, then `STREAMON` both.
+  4. Restarting is a seek and does not clear the driver's parameter sets. The held AU must therefore carry every
+     active header itself. An open whose headers cannot be shown to replace the known IDR's is refused
+     (`layout_unqualified`, cause `header_transition`). Reset the worker's parser and output-identity mapping.
+  5. Submit the held AU. Publish only error-free output that matches a real input and whose buffer is one of the
+     recorded allocations.
+  - **A `SOURCE_CHANGE` after the known IDR's own refuses the handle**, before anything after it is published. It may
+    report a colour or crop change with the same backing; refusing those too is a choice of this contract. If
+    the held AU itself caused it, this configuration cannot be validated this way: `layout_unqualified` (cause
+    `pool_replaced`), without retrying the same probe.
   - **Deadline:** 1 s from open to step 5, else `layout_unqualified` (cause `validation_timeout`). AUs that wait count
     against §7's byte and age limits. When those run out, the held AUs are dropped and counted, and one recovery
     keyframe is requested through the existing rate-limited coordinator.
@@ -266,14 +272,18 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   - **Detected before submission (the normal case).** The worker compares each AU's decoder configuration with the
     running one. Parameter sets may arrive before the IDR, so detection is codec-neutral, not "parse the SPS of each
     IDR". The changed AU and its parameter sets are held and nothing of them reaches the old handle. The old handle
-    is drained and its pictures go to the mailbox in order. Then §9's healthy shutdown runs and a new handle opens with
+    is drained (STOP, then LAST and all OUTPUT buffers back) and its pictures go to the mailbox in order. Then
+    §9's healthy shutdown runs and a new handle opens with
     the held AU. No AU is lost if this fits §7's limits.
   - **Missed, so the running V4L2 handle raises `SOURCE_CHANGE`.** Compressed input and references may already span
-    the boundary, so nothing is injected into that handle and its capture queue is not reallocated. Close admission.
-    Dequeue to `V4L2_BUF_FLAG_LAST`, and publish or count the old pictures. Then `STREAMOFF` OUTPUT: every AU queued
-    there is dropped and counted as `dropped_stream_change`. Close the handle (§9). AUs not yet submitted are kept only
-    from the first self-configuring random-access AU onwards. If there is none, one recovery keyframe is requested.
-    Reopen at that AU, as above.
+    the boundary, so nothing is injected into that handle and its capture queue is not reallocated. Stop submissions
+    to it and keep the bounded intake for recovery. Leave OUTPUT streaming through the implicit CAPTURE drain to
+    `V4L2_BUF_FLAG_LAST` (an empty LAST buffer is not a picture), then `STREAMOFF` OUTPUT and abandon the change.
+    - Reconcile **all accepted AUs** against codec-aware output dispositions: those whose OUTPUT buffers had already
+      returned without their picture, those still queued, and unsubmitted ones discarded before the recovery key. Each
+      loss is counted once, as `dropped_stream_change`.
+    - Close the handle under §9's retirement and fault bounds. Resume at the first unsubmitted self-configuring
+      random-access AU. If there is none, request one recovery keyframe. Reopen at that AU, as above.
   - **Bounds.** One reopen per change. From detection to the first published new picture: 2 s after an eligible AU is
     available. If none arrives within the existing five-second retention, or the new open fails, the result is a typed
     fault, then §14's path rules. A second change during a reopen restarts it at the newest eligible AU and counts as
@@ -331,7 +341,7 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
 | `software` (A) | OpenH264, CPU conversion, raster paint. Today's qualified baseline | today's CPU copies |
 | `nvdec_cpu` (B) | NVDEC → system memory, CPU conversion, raster paint. Today's `nvidia` backend | today's CPU copies |
 | `gpu_upload` (C) | NVDEC → `nvvidconv` → system memory → GL texture upload; YUV→RGB in a shader. It samples no decoder allocation, so it needs **no layout, no DMA-BUF import and no §15 decision** | every CPU copy and every GL upload, counted per frame |
-| `gpu_zero_copy`, presented `direct` (D) | `QSGRenderNode` samples the decoder's exported allocation | no application decoded-pixel map, copy, upload or readback in production |
+| `gpu_zero_copy`, presented `direct` (D) | `QSGRenderNode` samples the decoder's exported allocation | zero decoded-pixel maps, CPU copies, uploads and readbacks **of real stream frames**. The known-frame readback at each open (§8) is recorded separately, with its latency |
 | `gpu_blit` (D with a GPU copy) | Samples the **same** allocation as direct, so it needs the same layout and import, writes an RGBA8 target, which a `QSGSimpleTextureNode` draws | one GPU copy per blit performed, **including a blit discarded before swap**; reported by unique frame and reason |
 
 - **`gpu_blit` is not #85's mode C.** It exists for Qt compositing. `gpu_upload` is the issue's comparator, and the GPU
@@ -504,8 +514,10 @@ investigate if the owner prefers a reported layout. **The owner decides:**
    The qualification harness also records:
    - capture fd, inode and plane identity;
    - map address, length and result.
-   Pixel readback stays in separate correctness runs. Direct mode must show no application decoded-pixel map, copy,
-   upload or readback. Blit and upload count as in §10. Driver and engine evidence, and matched EMC/VIC/GPU load where
+   Pixel readback stays in separate correctness runs. Direct presentation of real stream frames must show no application
+   decoded-pixel map, copy, upload or readback: the per-frame CPU-copy counter is reported and is 0, and EMC load under
+   matched conditions is consistent with that. §8's known-frame readback is recorded apart. Blit and upload count
+   as in §10. Driver and engine evidence, and matched EMC/VIC/GPU load where
    readable, are recorded.
 3. **Lifetime, with injected faults.**
    - Injected cases: unused drop; bind or draw failure after submission; destruction without retirement; fence
@@ -518,7 +530,8 @@ investigate if the owner prefers a reported layout. **The owner decides:**
    - A pending fence or a blocked detach: one typed fault within 1 s, no reuse, bounded resources.
    - Healthy teardown in ≤ 1 s. The report says which case ran.
 5. **Reopens.** 100 same-size reopens and every §8 change case, with §8's validation running in each.
-   The first frame of each passes gate 1, and the
+   The first frame of each successful open passes gate 1. A case whose
+   expected outcome is a refusal passes on the expected typed fault and zero publication from the refused pool. The
    resource counters return to their baseline.
 6. **Choices.** An explicit path or profile that cannot run is refused with its typed reason and never falls back.
 7. **Telemetry.** Ordered stages for every matched frame, and a disposition for every frame that misses a stage
@@ -567,6 +580,9 @@ investigate if the owner prefers a reported layout. **The owner decides:**
 - **Recorded per cell:** decode p50/p95/max; schedule-to-present p50/p99/max on the dual endpoints of §11; received,
   painted and dropped frames; display CPU per thread and RSS; GPU, NVDEC, VIC and EMC load where readable; CPU copies,
   copied bytes and GL uploads per frame; VDD_IN and peak temperature.
+- **Also required.** The display test suites pass for each implemented path, with the result in the table. #76's fix (no
+  silent loss on a slow first decode; closed) must hold on every path, and PR 8's cold-start results must be in
+  before B, C or D qualifies. 1080p60 live is added when the phone is offered it and accepts it.
 - **Who runs it.** PR 9 fills the synthetic rows; PR 10 fills the live rows. Their results and the recommendation go to
   #85 as one table. #79's further profiles add rows; they remove none.
 
