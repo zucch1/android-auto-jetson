@@ -785,17 +785,20 @@ by name.
 - the run file's appearance (15 s on a signal, 0 after an exit) and the
   acknowledgement (`AA_REMOTE_STOP_ACK_S`, 30 s);
 - `GROUP_WAIT_S` (10 s) for all the KILLed groups together;
-- `RESTORE_BUDGET_S` (60 s) for the media stop and the USB restore, with
+- `RESTORE_BUDGET_S` (85 s) for the media stop and the USB restore, with
   `ADB_COMMAND_S` (15 s) per adb command;
 - `REPORT_RESERVE_S` (2 s).
 
-The worst case is the sum of those, 117 s on a signal. The script prints it
+The worst case is the sum of those, 142 s on a signal. The script prints it
 with `--worst-case ACK APPEAR`, run locally. The launcher bounds the stop's
 ssh at that plus `REMOTE_STOP_SSH_MARGIN_S` (15 s: the 10 s connect timeout
 plus 5 s), so its limit is strictly larger. The chain's 180 s grace covers the
-132 s.
+157 s.
 
-A media-stop attempt starts only while it and the USB restore fit in what is
+A media-stop attempt is a force-stop, a `pidof` that finds no player, and a
+second one `MEDIA_SETTLE_S` (2 s) later: an `am start` already delivered to
+the phone survives the KILLed host adb and may launch the player late. An
+attempt starts only while it and the USB restore fit in what is
 left of `RESTORE_BUDGET_S`. Otherwise the script goes straight to the USB
 restore and reports the media stop as not done (`media_stop_unverified: ...
 restore budget exhausted`, which is `cleanup:media_not_stopped`). So even
@@ -841,41 +844,53 @@ the soak chain (`aa_soak_chain.py --transport wireless --phone-id N
 criteria, A/V contract, gates and interference rules as wired. Only the
 session setup differs (tools/perf/aa_transport.py).
 
-**Physical setup.** Android Auto does not start a wireless session while the
-phone is attached over USB, so the phone's cable must be **unplugged** for the
-whole run. The harness checks this from the Jetson's own USB bus (sysfs): no
-device with the phone's serial and no Google AOA device (`18d1:2d00`-`2d05`)
-on any port, before the launch (otherwise BLOCKED `usb_attached:phone_on_usb`,
-`usb_attached:usb_in_aoa` or `usb_state_unreadable`, and nothing is launched),
-every 10 s during the run, and after it (otherwise `cleanup:usb_attached`).
+**Physical setup.** Keep the phone **USB-cabled** in MTP+adb (never AOA). Two
+live runs on 2026-11-28 (A26) showed that wireless projection starts and runs
+normally while cabled in MTP+adb, including straight after a wired session with
+its accessory record still present. A phone in AOA accessory mode
+(`18d1:2d00`-`2d05`) was not tested and is still refused. Because the phone
+stays USB-cabled during these runs, wireless results record USB power and
+battery/charging state as sampled (USB power can be present while charging is
+paused).
 
-**adb over the AP link (once per phone boot).** The moving-map stimulus needs
-adb, and with the cable out adb has to use TCP:
+The harness checks the Jetson's own USB bus (sysfs) before launch, every 10 s
+during the run, and after teardown: the phone with `--phone-serial` (`--serial`
+in the drive smoke) **must** be present, and **no** Google AOA device
+(`18d1:2d00`-`2d05`) may be present on any port. Before launch, a violation
+BLOCKS the run (`phone_not_on_usb`, `usb_in_aoa` or `usb_state_unreadable`)
+without launching anything; during or after the run it fails cleanup
+(`cleanup:phone_not_on_usb`, `cleanup:usb_in_aoa`,
+`cleanup:usb_state_unreadable`), including if the phone vanishes mid-run.
+Wireless stages never reset or switch USB mode (`svc usb setFunctions`), at
+setup, restore, or forced-stop cleanup.
 
-1. While the phone is still cabled, run `adb -s SERIAL tcpip 5555` once. The
-   phone keeps listening on 5555 until it reboots.
-2. Unplug the cable.
-3. During the run, once the session is `active` (the phone has joined the
-   receiver's AP), the harness binds adb to the phone the receiver admitted
-   under `--phone-id`, not to any station:
-   - it takes the peer address of the receiver's own ESTABLISHED TCP session
-     (its socket inodes in `/proc/PID/fd` matched in `/proc/PID/net/tcp`);
-     there must be exactly one;
-   - that address must be a station of the AP: a DHCP lease
-     (`/var/lib/NetworkManager/dnsmasq-IFACE.leases`) or neighbour
-     (`ip -4 neigh show dev IFACE`). IFACE is `--ap-interface`, which the
-     operator passes (the interface the helper's `ap.conf` names). The harness
-     never reads `/etc/android-auto-receiver/ap.conf`: it is root-only (0600)
-     and sits beside the AP credentials;
-   - there must be exactly one IPv4 peer: a second peer, or any native IPv6
-     session socket, is `adb_session_ambiguous`, and a `/proc` table that
-     cannot be read is `adb_session_unreadable`, never "no peer";
-   - it runs `adb connect IP:5555`, and the device itself must answer
-     `adb -s IP:5555 shell getprop ro.serialno` with `SERIAL` (for example
-     `R5CY30E2JSH` for the A26). `adb get-serialno` is not used: for a TCP
-     transport the adb server answers with the endpoint `IP:5555`.
+**adb over USB and AP session binding.** Every phone command runs over the USB
+cable (`adb -s SERIAL`), so the helper's AP firewall does not need to change.
+To prove the wireless session is over the helper's AP and belongs to this
+cabled phone:
+
+1. Once the session is `active` (the phone has joined the receiver's AP), the
+   harness takes the peer address of the receiver's own ESTABLISHED TCP session
+   (its socket inodes in `/proc/PID/fd` matched in `/proc/PID/net/tcp`); there
+   must be exactly one IPv4 peer.
+2. That address must be a station of the AP: a DHCP lease
+   (`/var/lib/NetworkManager/dnsmasq-IFACE.leases`) or neighbour
+   (`ip -4 neigh show dev IFACE`). IFACE is `--ap-interface`, which the
+   operator passes (the interface the helper's `ap.conf` names). The harness
+   never reads `/etc/android-auto-receiver/ap.conf`: it is root-only (0600)
+   and sits beside the AP credentials. A second peer, or any native IPv6
+   session socket, is `adb_session_ambiguous`, and a `/proc` table that cannot
+   be read is `adb_session_unreadable`, never "no peer".
+3. The harness reads the phone's own `wlan*` IPv4 address(es) over
+   `adb -s SERIAL shell ip -4 -o addr show` and binds only when the session
+   peer is one of them. Empty or unparsable output is
+   `adb_phone_wlan_unreadable`; a mismatch is `adb_phone_mismatch`.
 4. Only then is the phone prepared (wake, media, Maps) and the drive clock or
    measurement window started.
+5. Before teardown, while the session is still up, the harness verifies the
+   same AP-peer-to-phone-wlan binding again (`adb_bound_after`), captures the
+   end-of-session link and battery/charging snapshots, and stops and verifies
+   the media player (without switching USB mode).
 
 Pass `--ap-channel N` too when `ap.conf` names a channel other than 36 (the
 receiver's default); the helper refuses an AP request for any other channel.
@@ -887,41 +902,39 @@ first `active` are startup; only those after it are a session drop.
 
 No session peer, several, or one that is not on the AP means BLOCKED
 (`adb_session_peer_unknown`, `adb_session_ambiguous`, `adb_session_not_on_ap`,
-`adb_session_unreadable`); a peer adb cannot reach, or one that reports
-another serial, means BLOCKED (`adb_unreachable`, `adb_phone_mismatch`). Never
-a PASS. The media player is stopped and verified
-before the session is torn down, while adb still reaches the phone. Only IPv4
-addresses are read: MACs, the PSK and the SSID are never recorded or printed.
-
-**Known blocker: the helper firewall drops adb replies on the AP interface.**
-The helper's AP firewall (`src/helper/nm/Commands.cpp` `firewall()`) ends its
-input chain with `iifname IFACE drop`, after accepting only DHCP and the
-projection port, and it has no `ct state established` accept. The phone's
-replies to `adb connect` arrive on that interface as input to the Jetson, so
-they are dropped, and step 3 is BLOCKED `adb_unreachable` with the current
-helper. Allowing it (for example, established/related input from the bound
-station, or a tightly scoped 5555 rule) is a helper change and needs an owner
-decision. This PR doesn't make it.
+`adb_session_unreadable`); an unreachable phone, empty/unparsable wlan output,
+or a peer that does not match the phone's wlan IPv4 means BLOCKED
+(`adb_unreachable`, `adb_phone_wlan_unreadable`, `adb_phone_mismatch`). Never
+a PASS. Only IPv4 addresses are read: MACs, the PSK and the SSID are never
+recorded or printed.
 
 **Record.** The smoke record carries `transport`, `phone_id`, `phone_serial`
 (local file only, see Privacy) and `link`:
-- `adb_bound`;
+- `phone_usb_cabled` (`true` for cabled wireless runs);
+- `adb_bound` (after active) and `adb_bound_after` (verified again before
+  teardown);
 - the phone's own USB functions, Wi-Fi frequency, channel and RSSI (numbers
-  only) and `bluetooth_on`, read over the bound adb after binding and before
+  only) and `bluetooth_on`, read over `adb -s SERIAL` after binding and before
   teardown;
-- `host_usb` before, during and after.
+- `phone_power` (`usb_powered`, `level`, `status`, `temperature_c`; numbers
+  and booleans only, from `dumpsys battery`) before and after, recording USB
+  power and charging state as sampled;
+- `host_usb` before, during and after (phone present, no AOA device).
 
 `check --transport wireless --phone-id N` refuses a smoke of the other
 transport (`drive_smoke_transport_mismatch`) or of another approved phone
 (`drive_smoke_phone_mismatch`), and a wireless smoke whose `link` does not show
-adb bound and a readable, clean host USB bus before, during and after
-(`drive_smoke_link_unproven`). A record without `transport` is wired. A soak
-result's `mode` is its transport. A wireless result carries `link` (without
-the phone id) and `startup_basis: harness_launch_to_active`: its `startup_ms`
-is measured by the harness from the receiver's launch to the active
-diagnostic, and includes the AP, the Bluetooth bootstrap and TLS. Never compare
-it with a wired `startup_ms`. `tools/qualification/check_wired.py` accepts only
-`mode: wired` results.
+`phone_usb_cabled`, `adb_bound`, `adb_bound_after`, `phone_power` before and
+after, and a readable host USB bus with the phone present and no AOA device
+before, during and after (`drive_smoke_link_unproven`). Earlier uncabled
+records are refused rather than silently accepted. A record without
+`transport` is wired. A soak result's `mode` is its transport. A wireless
+result carries `link` (without the phone id) and
+`startup_basis: harness_launch_to_active`: its `startup_ms` is measured by the
+harness from the receiver's launch to the active diagnostic, and includes the
+AP, the Bluetooth bootstrap and TLS. Never compare it with a wired
+`startup_ms`. `tools/qualification/check_wired.py` accepts only `mode: wired`
+results.
 
 **Markers.** The wireless receiver logs no `active` line. The marker is its
 `session_state_changed` diagnostic to `active` (`--diagnostics`), which is bare
@@ -935,15 +948,7 @@ A wireless session drop is:
 Any running receiver (wired or wireless) or display blocks either transport
 (`projection_process_running`).
 
-**Known gap: no A/V telemetry yet, so a wireless run cannot PASS on main.** The
-wireless receiver does play audio (`AudioRouter` to pulsesink). What is
-missing is its `audio_write_completed` playback-slot telemetry, so the A/V
-contract's coverage clause fails closed. #159 / PR #163 add that telemetry.
-After #163, rate-limited media telemetry (`media_telemetry_dropped`) on a
-wireless stage is the named gap `run_evidence:media_telemetry_dropped`, not
-just an A/V miss. The forced-stop path (`aa_remote_stop.sh`) still restores
-the phone by its USB serial, which a wireless stage cannot reach: its restore
-report then names the failure, as for any unreachable phone.
+Wireless A/V telemetry (`audio_write_completed`, merged in #163) is emitted on `main`; rate-limited media telemetry (`media_telemetry_dropped`) is reported as `run_evidence:media_telemetry_dropped`, and forced-stop (`aa_remote_stop.sh`) stops and verifies media over USB adb without switching USB mode unless wired transport is confirmed.
 
 ## Exact invocations
 

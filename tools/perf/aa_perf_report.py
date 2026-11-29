@@ -539,8 +539,8 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
             # before the next stage. Named BLOCKED reasons (cleanup:*).
             unavailable.extend(cleanup_gaps(capture.get("workload")))
             # A wireless stage must show the phone's USB in plain mtp (not AOA)
-            # before and after: otherwise it may have projected over the cable.
-            gap = wireless_link_gap(capture)
+            # before, throughout, and after: otherwise it may have projected over the cable.
+            gap = wireless_link_gap(capture, window=window)
             if gap is not None:
                 unavailable.append("run_evidence:" + gap)
             if capture.get("mode") == "wireless":
@@ -675,7 +675,7 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         result["av_contract"] = av_block
         result["workload"] = _workload_record(capture.get("workload"), window)
         if capture["mode"] == "wireless":
-            result["link"] = _result_link(capture.get("link"))
+            result["link"] = _result_link(capture.get("link"), window=window)
             raw_iface = capture.get("ap_interface")
             raw_ch = capture.get("ap_channel")
             result["ap_interface"] = raw_iface if transport.valid_interface(raw_iface) else None
@@ -751,18 +751,41 @@ def _signed_av(capture: dict, window: Window | None, *, invalid: bool) -> tuple[
     return block, metrics
 
 
-def wireless_link_gap(capture: dict) -> str | None:
-    """Why a wireless capture does not prove a wireless-only session on the bound phone, or None.
+def wireless_link_gap(capture: dict, *, window: Window | None = None) -> str | None:
+    """Why a wireless capture does not prove a cabled, AP-bound session on the soak phone, or None.
 
-    Wired: None. Wireless: adb must have been bound to the soak phone over the
-    AP link, and this host's USB bus must have been readable and shown neither
-    the phone nor an AOA device before, at every sample during, and after the
-    stage (tools/perf/aa_transport.py). The phone's own USB functions are
-    recorded but prove nothing about the cable.
+    Wired: None. Wireless: the record must show the phone was USB-cabled
+    (``phone_usb_cabled``), the AP session peer matched the phone's own wlan
+    IPv4 over USB adb after active and before teardown (``adb_bound``,
+    ``adb_bound_after``), ``phone_power`` before and after were recorded, and
+    this host's USB bus was readable with the phone present and no AOA device
+    before, throughout the measured window, and after the stage (tools/perf/aa_transport.py).
     """
     if capture.get("mode") != "wireless":
         return None
-    return transport.link_gap(capture.get("link"))
+    window_seconds: float | None = None
+    window_start_s: float | None = None
+    window_end_s: float | None = None
+    if window is not None and window.end_ns >= window.start_ns:
+        window_start_s = window.start_ns / 1e9
+        window_end_s = window.end_ns / 1e9
+        window_seconds = (window.end_ns - window.start_ns) / 1e9
+    else:
+        for key in ("active_projection_seconds", "duration_seconds"):
+            val = capture.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                window_seconds = float(val)
+                break
+        startup = _float_or_none(capture.get("startup_wait_seconds"))
+        if startup is not None and startup >= 0 and window_seconds is not None and window_seconds >= 0:
+            window_start_s = startup
+            window_end_s = startup + window_seconds
+    return transport.link_gap(
+        capture.get("link"),
+        window_seconds=window_seconds,
+        window_start_s=window_start_s,
+        window_end_s=window_end_s,
+    )
 
 
 def _bool_or_none(value: object) -> bool | None:
@@ -773,14 +796,34 @@ def _int_or_none(value: object) -> int | None:
     return value if type(value) is int else None
 
 
+def _float_or_none(value: object) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _phone_power_reading(value: object) -> dict | None:
+    """One battery/charging snapshot in the schema's shape, or None when malformed."""
+    if not isinstance(value, dict):
+        return None
+    return {"usb_powered": _bool_or_none(value.get("usb_powered")),
+            "level": _int_or_none(value.get("level")),
+            "status": _int_or_none(value.get("status")),
+            "temperature_c": _float_or_none(value.get("temperature_c"))}
+
+
 def _host_evidence(value: object) -> dict | None:
     """One host USB reading in the schema's shape; anything malformed is unreadable."""
     if not isinstance(value, dict):
         return None
     if not isinstance(value.get("readable"), bool):
         return {"readable": False, "phone_attached": None, "aoa_attached": None}
-    return {"readable": value["readable"], "phone_attached": _bool_or_none(value.get("phone_attached")),
-            "aoa_attached": _bool_or_none(value.get("aoa_attached"))}
+    out: dict = {"readable": value["readable"], "phone_attached": _bool_or_none(value.get("phone_attached")),
+                 "aoa_attached": _bool_or_none(value.get("aoa_attached"))}
+    t_s = _float_or_none(value.get("t_s"))
+    if t_s is not None and t_s >= 0:
+        out["t_s"] = t_s
+    return out
 
 
 def _phone_snapshot(value: object) -> dict | None:
@@ -799,7 +842,7 @@ def _phone_snapshot(value: object) -> dict | None:
             "bluetooth_on": _bool_or_none(value.get("bluetooth_on"))}
 
 
-def _result_link(link: object) -> dict:
+def _result_link(link: object, *, window: Window | None = None) -> dict:
     """The result's link record: the capture's, without the phone id (privacy).
 
     Always schema-valid, so a blocked or malformed wireless capture still
@@ -810,12 +853,29 @@ def _result_link(link: object) -> dict:
     link = link if isinstance(link, dict) else {}
     host = link.get("host_usb") if isinstance(link.get("host_usb"), dict) else {}
     during = host.get("during") if isinstance(host.get("during"), list) else []
-    return {"adb_bound": link.get("adb_bound") is True,
+    power = link.get("phone_power") if isinstance(link.get("phone_power"), dict) else {}
+    win_start = _float_or_none(host.get("window_start_s"))
+    win_end = _float_or_none(host.get("window_end_s"))
+    if win_start is not None and win_start < 0:
+        win_start = None
+    if win_end is not None and win_end < 0:
+        win_end = None
+    if "window_start_s" not in host and window is not None:
+        win_start = round(window.start_ns / 1e9, 3)
+    if "window_end_s" not in host and window is not None:
+        win_end = round(window.end_ns / 1e9, 3)
+    return {"phone_usb_cabled": link.get("phone_usb_cabled") is True,
+            "adb_bound": link.get("adb_bound") is True,
+            "adb_bound_after": link.get("adb_bound_after") is True,
             "before": _phone_snapshot(link.get("before")), "after": _phone_snapshot(link.get("after")),
+            "phone_power": {"before": _phone_power_reading(power.get("before")),
+                            "after": _phone_power_reading(power.get("after"))},
             "host_usb": {"before": _host_evidence(host.get("before")),
                          "during": [_host_evidence(e) or {"readable": False, "phone_attached": None,
                                                           "aoa_attached": None} for e in during],
-                         "after": _host_evidence(host.get("after"))}}
+                         "after": _host_evidence(host.get("after")),
+                         "window_start_s": win_start,
+                         "window_end_s": win_end}}
 
 
 def workload_gap(raw: object, window: Window | None) -> str | None:

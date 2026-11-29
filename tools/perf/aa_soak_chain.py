@@ -8,8 +8,8 @@
 
 ``--transport wired|wireless`` (default wired) is passed to every stage as the
 launcher's ``--mode``; a wireless chain needs ``--phone-id``, ``--store``,
-``--phone-serial`` as the phone's hardware serial (bound over the AP link by
-its ro.serialno), the cable unplugged and a wireless drive smoke for the same
+``--phone-serial`` (USB-cabled in MTP+adb, never AOA; AP session peer verified
+against the phone's wlan IPv4), a wireless drive smoke for the same
 phone id, and ``--ap-interface`` (plus ``--ap-channel`` when not 36): the
 helper's root-only ap.conf is never read (tools/perf/aa_transport.py). The stages, gates and
 interference rules are the same for both transports.
@@ -82,8 +82,8 @@ WATCH_PERIOD_S = 5
 # On a stop, the stage's process group gets TERM, then KILL after this grace,
 # which the whole group gets, whether or not its leader has already exited. The
 # launcher's TERM handler stops the collector on the target over its own ssh,
-# bounded at aa_remote_stop.sh --worst-case 30 15 (117 s) plus its 15 s
-# connect margin: 132 s. The grace covers that with margin (a test checks it).
+# bounded at aa_remote_stop.sh --worst-case 30 15 (142 s) plus its 15 s
+# connect margin: 157 s. The grace covers that with margin (a test checks it).
 STOP_GRACE_S = 180.0
 COUNTER_FIRST_S = 120.0  # the first in-stage ERR sample (the receiver's stream exists by then)
 COUNTER_PERIOD_S = 300.0

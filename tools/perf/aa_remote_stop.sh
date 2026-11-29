@@ -30,9 +30,12 @@
 #     and session, and, if a process leads it, the recorded leader (start time).
 #
 # Every restore here and in the collector has the same order: no more intents,
-# force-stop the media package and verify with pidof (bounded retries), then
-# and only then `svc usb setFunctions mtp`, which re-enumerates USB and
-# breaks adb for a moment (a force-stop sent after it is lost).
+# force-stop the media package and verify with pidof, twice, MEDIA_SETTLE_S
+# apart (an `am start` already delivered to the phone outlives the KILLed host
+# adb and may launch the player late; bounded retries), then
+# (wired only) `svc usb setFunctions mtp`, which re-enumerates USB and breaks
+# adb for a moment (a force-stop sent after it is lost). Wireless runs record
+# "transport wireless" in RUN_FILE and never switch USB mode.
 #
 # Prints one line and exits 0 for "remote-stop: no-run", "remote-stop:
 # finished" (the run had already ended cleanly; its report is relayed),
@@ -64,8 +67,9 @@ ADB_KILL_GRACE_S=2    # then KILL: a TERM-resistant command still ends
 ADB_CALL_S=$((ADB_COMMAND_S + ADB_KILL_GRACE_S))  # the most one adb command can take
 MONOTONIC_SOURCE=/proc/uptime  # seconds since boot (centiseconds); never stepped
 GROUP_WAIT_S=10       # all the waits for KILLed groups (and the collector) together
-RESTORE_BUDGET_S=60   # media stop (attempts of force-stop + pidof) and the USB restore
+RESTORE_BUDGET_S=85   # media stop (attempts of force-stop + pidof + settled pidof), USB restore
 MEDIA_RETRY_S=1       # pause before a further media-stop attempt
+MEDIA_SETTLE_S=2      # then pidof again: a late remote `am start` (MEDIA_STOP_SETTLE_S)
 REPORT_RESERVE_S=2    # removing the run file and printing the outcome
 
 if [[ "${1:-}" == --worst-case ]]; then
@@ -73,9 +77,10 @@ if [[ "${1:-}" == --worst-case ]]; then
     exit 0
 fi
 
-run_file="${1:?usage: aa_remote_stop.sh RUN_FILE [ACK_SECONDS] [APPEAR_SECONDS]}"
+run_file="${1:?usage: aa_remote_stop.sh RUN_FILE [ACK_SECONDS] [APPEAR_SECONDS] [TRANSPORT]}"
 ack_seconds="${2:-30}"
 appear_seconds="${3:-15}"
+caller_transport="${4:-}"
 
 # The fallback's signal. Fixed: nothing in the environment can weaken it. The
 # survivor test runs a copy of this script with this one line rewritten.
@@ -134,6 +139,19 @@ now_us() {  # microseconds on MONOTONIC_SOURCE (a builtin read: no fork)
     frac="${frac}000000"
     echo $(( 10#$whole * 1000000 + 10#${frac:0:6} ))
 }
+# player_gone: one pidof of $package on the phone; pidof_result says what it saw.
+# Into a file, not $(...): a lingering grandchild holding the pipe cannot then
+# outlive the bound.
+pidof_result=""
+player_gone() {
+    local rc pids
+    adb_bounded -s "$serial" shell pidof "$package" >"${run_file}.pidof" 2>&1
+    rc=$?
+    pids="$(<"${run_file}.pidof")"
+    rm -f -- "${run_file}.pidof"
+    pidof_result="pidof rc ${rc}: ${pids:0:80}"
+    ((rc == 1)) && [[ -z "$pids" ]]
+}
 adb_bounded() { timeout -k "$ADB_KILL_GRACE_S" "$ADB_COMMAND_S" adb "$@"; }
 # wait_until SECONDS COMMAND...: poll every 0.1 s until COMMAND succeeds or the
 # deadline (wall clock, so slow polls cannot stretch it) passes.
@@ -170,39 +188,69 @@ fi
 
 collector_pid="$(field collector 2)"
 collector_start="$(field collector 3)"
+group_pgid="$(field group 2)"
+group_sid="$(field group 3)"
+receiver_pid="$(field receiver 2)"
+receiver_start="$(field receiver 3)"
+display_pid="$(field display 2)"
+display_start="$(field display 3)"
+transport="$(field transport 2)"
 serial="$(field phone 2)"
 package="$(field media_package 2)"
 if same_process "$collector_pid" "$collector_start"; then
     kill -TERM "$collector_pid" 2>/dev/null
     if wait_until "$ack_seconds" gone; then
         # The collector's own restore: relay what it could not do or verify.
+        # If the collector reported phone_restore_not_reached, fall through to
+        # the independent fallback so receiver/display and phone media are still
+        # stopped and verified.
         failures=()
+        need_fallback=0
         if [[ -f "$cleanup_report" ]]; then
             mapfile -t failures < "$cleanup_report"
             rm -f -- "$cleanup_report"
+            for item in "${failures[@]}"; do
+                if [[ "$item" == *phone_restore_not_reached* ]]; then
+                    need_fallback=1
+                    break
+                fi
+            done
         elif [[ -n "$serial" ]]; then
             failures=("cleanup_not_reported: the collector removed its run file without a report")
         fi
-        if ((${#failures[@]})); then
-            echo "remote-stop: failed: acknowledged with cleanup failures: $(IFS=';'; echo "${failures[*]}")"
-            exit 1
+        if ((need_fallback == 0)); then
+            if ((${#failures[@]})); then
+                echo "remote-stop: failed: acknowledged with cleanup failures: $(IFS=';'; echo "${failures[*]}")"
+                exit 1
+            fi
+            echo "remote-stop: acknowledged"
+            exit 0
         fi
-        echo "remote-stop: acknowledged"
-        exit 0
     fi
 fi
 
-# Fallback: the collector did not confirm its cleanup in time.
+# Fallback: the collector did not confirm its cleanup in time (or reported
+# phone_restore_not_reached). Refresh process records if the run file still
+# exists (receiver/display may have been appended after our initial read).
+if [[ -e "$run_file" ]]; then
+    val="$(field group 2)"; [[ -n "$val" ]] && group_pgid="$val"
+    val="$(field group 3)"; [[ -n "$val" ]] && group_sid="$val"
+    val="$(field receiver 2)"; [[ -n "$val" ]] && receiver_pid="$val"
+    val="$(field receiver 3)"; [[ -n "$val" ]] && receiver_start="$val"
+    val="$(field display 2)"; [[ -n "$val" ]] && display_pid="$val"
+    val="$(field display 3)"; [[ -n "$val" ]] && display_start="$val"
+    val="$(field transport 2)"; [[ -n "$val" ]] && transport="$val"
+    val="$(field phone 2)"; [[ -n "$val" ]] && serial="$val"
+    val="$(field media_package 2)"; [[ -n "$val" ]] && package="$val"
+fi
 # The collector's group (its adb children too), then the receiver's and the
 # display's (each leads its own session: PGID = SID = PID).
-kill_group "$(field group 2)" "$(field group 3)" "$collector_start"
+kill_group "$group_pgid" "$group_sid" "$collector_start"
 if same_process "$collector_pid" "$collector_start"; then  # also without a group record
     kill "-$kill_signal" "$collector_pid" 2>/dev/null
 fi
-for role in receiver display; do
-    pid="$(field "$role" 2)"
-    kill_group "$pid" "$pid" "$(field "$role" 3)"
-done
+kill_group "$receiver_pid" "$receiver_pid" "$receiver_start"
+kill_group "$display_pid" "$display_pid" "$display_start"
 # Nothing of those groups may outlive the restore: wait until each is empty,
 # all of it within one GROUP_WAIT_S deadline.
 survivors=()
@@ -220,18 +268,27 @@ if same_process "$collector_pid" "$collector_start" \
     survivors+=("$collector_pid")
 fi
 # The restore, within RESTORE_BUDGET_S: media first, verified; the USB function
-# change last. A media-stop attempt (and its pause) starts only while it and the
-# USB restore still fit; the USB restore always has its ADB_CALL_S.
+# change last (wired only: wireless runs never switch USB mode, and an unknown
+# or missing transport in the run file never switches USB unless the caller
+# explicitly passed wired). A media-stop attempt (and its pause) starts only
+# while it and any USB restore still fit; wired always reserves ADB_CALL_S for
+# the USB restore.
 problems=()
 ((${#survivors[@]})) && problems+=("survivors ${survivors[*]}")
 restore_deadline=$(( $(now_us) + RESTORE_BUDGET_S * 1000000 ))
 fits() { (( $(seconds_left "$restore_deadline") >= $1 )); }
+usb_reset=0
+if [[ "$transport" == "wired" && "$caller_transport" != "wireless" ]]; then
+    usb_reset=1
+elif [[ "$transport" != "wireless" && "$caller_transport" == "wired" ]]; then
+    usb_reset=1
+fi
 if [[ -n "$serial" ]]; then
     if [[ -n "$package" ]]; then
         media_stopped=0 attempts=0 why="restore budget exhausted before an attempt"
         for attempt in 1 2 3; do
             pause=$(( attempt > 1 ? MEDIA_RETRY_S : 0 ))
-            if ! fits $(( pause + 3 * ADB_CALL_S )); then
+            if ! fits $(( pause + MEDIA_SETTLE_S + (3 + usb_reset) * ADB_CALL_S )); then
                 why="restore budget exhausted; last: ${why}"
                 break
             fi
@@ -241,24 +298,26 @@ if [[ -n "$serial" ]]; then
                 why="force-stop failed"
                 continue
             fi
-            # Into a file, not $(...): a lingering grandchild holding the pipe
-            # cannot then outlive the bound.
-            adb_bounded -s "$serial" shell pidof "$package" >"${run_file}.pidof" 2>&1
-            rc=$?
-            pids="$(<"${run_file}.pidof")"
-            rm -f -- "${run_file}.pidof"
-            if ((rc == 1)) && [[ -z "$pids" ]]; then
+            if ! player_gone; then
+                why="still running or unverified (${pidof_result})"
+                continue
+            fi
+            # The player must also stay gone: see MEDIA_SETTLE_S.
+            sleep "$MEDIA_SETTLE_S"
+            if player_gone; then
                 media_stopped=1
                 break
             fi
-            why="still running or unverified (pidof rc ${rc}: ${pids:0:80})"
+            why="reappeared or unverified after settle (${pidof_result})"
         done
         ((media_stopped)) || problems+=("media_stop_unverified: ${package} after ${attempts} attempts: ${why}")
     else
         problems+=("media_stop_unavailable: no media package recorded")
     fi
-    adb_bounded -s "$serial" shell svc usb setFunctions mtp >/dev/null 2>&1 \
-        || problems+=("usb_reset_failed")
+    if ((usb_reset)); then
+        adb_bounded -s "$serial" shell svc usb setFunctions mtp >/dev/null 2>&1 \
+            || problems+=("usb_reset_failed")
+    fi
 fi
 rm -f -- "$run_file" "$cleanup_report"
 if ((${#problems[@]})); then

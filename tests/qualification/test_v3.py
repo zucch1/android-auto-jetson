@@ -39,9 +39,14 @@ class V3PackageTests(PackageTest):
         # PR #158 review P1-1: a schema-valid wireless v3 PASS in place of a wired stage.
         snapshot = {'usb_functions': ['mtp', 'adb'], 'usb_aoa': False, 'bluetooth_on': True,
                     'wifi': {'connected': True, 'frequency_mhz': 5180, 'channel': 36, 'rssi_dbm': -48}}
-        host = {'readable': True, 'phone_attached': False, 'aoa_attached': False}
-        link = {'adb_bound': True, 'before': snapshot, 'after': snapshot,
-                'host_usb': {'before': host, 'during': [host], 'after': host}}
+        host = {'readable': True, 'phone_attached': True, 'aoa_attached': False}
+        host_during = [{'t_s': float(t), **host} for t in range(0, 7201, 30)]
+        power = {'usb_powered': True, 'level': 85, 'status': 2, 'temperature_c': 29.5}
+        link = {'phone_usb_cabled': True, 'adb_bound': True, 'adb_bound_after': True,
+                'before': snapshot, 'after': snapshot,
+                'phone_power': {'before': power, 'after': power},
+                'host_usb': {'before': host, 'during': host_during, 'after': host,
+                             'window_start_s': 1.0, 'window_end_s': 7201.0}}
         for field in ('perf_30m', 'soak_2h'):
             with self.subTest(field=field):
                 self.restore()

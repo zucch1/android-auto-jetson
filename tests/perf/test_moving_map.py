@@ -80,8 +80,9 @@ def test_prepare_and_restore_the_phone() -> None:
     assert not workload(stopped).prepare_phone(lambda seconds: False)
     assert stopped.intents(mm.MAPS_PACKAGE) == 0
     assert work.restore_phone() == []
-    # Media stopped and verified first; the USB function change last.
-    assert adb.calls[-3:] == [("shell", "am", "force-stop", "org.example.player"),
+    # Media stopped and verified (initial + settle re-check) first; the USB function change last.
+    assert adb.calls[-4:] == [("shell", "am", "force-stop", "org.example.player"),
+                              ("shell", "pidof", "org.example.player"),
                               ("shell", "pidof", "org.example.player"),
                               ("shell", "svc", "usb", "setFunctions", "mtp")]
 
@@ -133,14 +134,15 @@ def test_restore_stops_and_verifies_media_before_the_usb_switch() -> None:
     failures, adb, running = phone_restore()
     assert failures == [] and not running, (failures, adb)
     assert restore_order(adb) == ["am force-stop", "pidof org.example.player",
-                                  "svc usb"], adb
+                                  "pidof org.example.player", "svc usb"], adb
     assert adb[-1] == "-s TESTPHONE01 shell svc usb setFunctions mtp", adb
 
 
 def test_restore_retries_a_player_that_respawns() -> None:
     failures, adb, running = phone_restore(FAKE_ADB_RESPAWN="org.example.player:2")
     assert failures == [] and not running, (failures, adb)
-    assert restore_order(adb) == ["am force-stop", "pidof org.example.player"] * 3 + ["svc usb"], adb
+    assert restore_order(adb) == (["am force-stop", "pidof org.example.player"] * 3
+                                  + ["pidof org.example.player", "svc usb"]), adb
 
 
 def test_restore_records_a_media_stop_it_cannot_verify() -> None:
@@ -225,7 +227,8 @@ def test_restore_budget_ignores_wall_clock_jumps() -> None:
                 patch.object(mm.time, "time_ns", lambda: int(jumping() * 1e9)):
             failures = work.restore_phone(sleep=lambda seconds: None)
         assert failures == [], (step, failures)
-        assert adb.calls[-3:] == [("shell", "am", "force-stop", "org.example.player"),
+        assert adb.calls[-4:] == [("shell", "am", "force-stop", "org.example.player"),
+                                  ("shell", "pidof", "org.example.player"),
                                   ("shell", "pidof", "org.example.player"),
                                   ("shell", "svc", "usb", "setFunctions", "mtp")], adb.calls
     # The default clock is the monotonic one.
@@ -390,6 +393,7 @@ def test_failed_setup_command_stops_the_setup() -> None:
         work.restore_phone()
         assert adb.calls[calls:] == [("shell", "am", "force-stop", "org.example.player"),
                                      ("shell", "pidof", "org.example.player"),
+                                     ("shell", "pidof", "org.example.player"),
                                      ("shell", "svc", "usb", "setFunctions", "mtp")]
 
 
@@ -533,8 +537,9 @@ def test_collector_runs_the_workload_for_the_stage() -> None:
     # receiver logs no audio), and the capture is v3 with the workload record.
     assert all(line.startswith("-s TESTPHONE01 ") for line in adb), adb
     assert adb[0] == "-s TESTPHONE01 shell svc usb setFunctions mtp", adb
-    # The restore: media force-stopped and verified gone, then the USB switch.
-    assert adb[-3:] == ["-s TESTPHONE01 shell am force-stop org.example.player",
+    # The restore: media force-stopped and verified gone (with settle re-check), then the USB switch.
+    assert adb[-4:] == ["-s TESTPHONE01 shell am force-stop org.example.player",
+                        "-s TESTPHONE01 shell pidof org.example.player",
                         "-s TESTPHONE01 shell pidof org.example.player",
                         "-s TESTPHONE01 shell svc usb setFunctions mtp"], adb
     assert any(mm.MAPS_PACKAGE in line for line in adb), adb
@@ -589,6 +594,113 @@ def test_collector_refuses_a_workload_without_its_inputs() -> None:
                   "--display", "d", "--media-component", "player"]):
         code = collector._cli(["--receiver", "r", "--port", "1-2.1", "--duration-seconds", "1", *argv])
         assert code == 2, (argv, code)
+
+
+def test_restore_settle_recheck_catches_late_media_respawn() -> None:
+    # Given a remote `am start` already in flight on the phone that brings the
+    # player back during the settle window after the first force-stop.
+    pidof_count = [0]
+    sleeps: list[float] = []
+    calls: list[tuple[str, ...]] = []
+
+    def late_respawn_adb(*args: str) -> subprocess.CompletedProcess:
+        calls.append(args)
+        if args[:2] == ("shell", "pidof"):
+            pidof_count[0] += 1
+            # 1st pidof: gone; 2nd pidof (after settle): came back!
+            # 3rd & 4th pidof (after 2nd force-stop): gone and stays gone.
+            if pidof_count[0] == 2:
+                return subprocess.CompletedProcess(args, 0, "31337\n", "")
+            return subprocess.CompletedProcess(args, 1, "", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    work = workload(late_respawn_adb)
+    failures = work.restore_phone(sleep=lambda s: sleeps.append(s))
+    assert failures == [], failures
+    assert mm.MEDIA_STOP_SETTLE_S in sleeps, sleeps
+    force_stops = [c for c in calls if c[:3] == ("shell", "am", "force-stop")]
+    assert len(force_stops) == 2, calls
+
+    # If the player keeps reappearing after every settle, restore fails closed.
+    pidof_count2 = [0]
+
+    def perpetual_respawn_adb(*args: str) -> subprocess.CompletedProcess:
+        if args[:2] == ("shell", "pidof"):
+            pidof_count2[0] += 1
+            if pidof_count2[0] % 2 == 0:
+                return subprocess.CompletedProcess(args, 0, "31337\n", "")
+            return subprocess.CompletedProcess(args, 1, "", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    work2 = workload(perpetual_respawn_adb)
+    failures2 = work2.restore_phone(sleep=lambda s: None)
+    assert len(failures2) == 1 and failures2[0].startswith("media_stop_unverified:"), failures2
+
+
+def test_run_adb_terminates_and_reaps_child_on_signal_exception_and_cancel() -> None:
+    import signal
+    import threading
+    with tempfile.TemporaryDirectory(prefix="moving-map-term-") as directory:
+        root = Path(directory)
+        marker = root / "child.pid"
+        fake = root / "adb"
+        fake.write_text(f"#!/usr/bin/env bash\necho $$ > {marker}\nexec sleep 60\n")
+        fake.chmod(0o755)
+        with patch.dict(os.environ, {"PATH": f"{root}:{os.environ['PATH']}"}):
+            # 1. Cancel flag terminates and reaps the in-flight adb child promptly.
+            cancel = [False]
+
+            def trigger_cancel() -> None:
+                for _ in range(50):
+                    if marker.exists() and marker.read_text().strip():
+                        break
+                    REAL_SLEEP(0.02)
+                cancel[0] = True
+
+            t = threading.Thread(target=trigger_cancel, daemon=True)
+            t.start()
+            result = mm.adb_runner("TESTPHONE01", timeout=30.0, cancel=lambda: cancel[0])("shell", "true")
+            t.join(timeout=5)
+            child_pid = int(marker.read_text().strip())
+            assert result.returncode == 1 and "cancelled" in result.stderr, result
+            try:
+                os.kill(child_pid, 0)
+                alive_after = True
+            except ProcessLookupError:
+                alive_after = False
+            assert not alive_after, f"adb child {child_pid} survived cancel"
+
+            # 2. Signal exception (SystemExit) inside communicate() terminates and reaps child.
+            marker.unlink()
+
+            def send_alarm() -> None:
+                for _ in range(50):
+                    if marker.exists() and marker.read_text().strip():
+                        break
+                    REAL_SLEEP(0.02)
+                os.kill(os.getpid(), signal.SIGALRM)
+
+            old_alrm = signal.getsignal(signal.SIGALRM)
+            signal.signal(signal.SIGALRM, lambda *_: sys.exit(3))
+            t2 = threading.Thread(target=send_alarm, daemon=True)
+            t2.start()
+            try:
+                caught = None
+                try:
+                    mm.adb_runner("TESTPHONE01", timeout=30.0)("shell", "true")
+                except SystemExit as exc:
+                    caught = exc.code
+            finally:
+                signal.signal(signal.SIGALRM, old_alrm)
+                t2.join(timeout=5)
+            child_pid2 = int(marker.read_text().strip())
+            assert caught == 3, caught
+            try:
+                os.kill(child_pid2, 0)
+                alive_after2 = True
+            except ProcessLookupError:
+                alive_after2 = False
+            assert not alive_after2, f"adb child {child_pid2} survived SystemExit"
 
 
 if __name__ == "__main__":

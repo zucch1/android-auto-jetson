@@ -1348,21 +1348,148 @@
             "boolean",
             "null"
           ]
+        },
+        "t_s": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "host_usb_evidence_clean": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "readable",
+        "phone_attached",
+        "aoa_attached"
+      ],
+      "properties": {
+        "readable": {
+          "const": true
+        },
+        "phone_attached": {
+          "const": true
+        },
+        "aoa_attached": {
+          "const": false
+        },
+        "t_s": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "host_usb_evidence_clean_during": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "readable",
+        "phone_attached",
+        "aoa_attached",
+        "t_s"
+      ],
+      "properties": {
+        "readable": {
+          "const": true
+        },
+        "phone_attached": {
+          "const": true
+        },
+        "aoa_attached": {
+          "const": false
+        },
+        "t_s": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    },
+    "phone_power_reading_valid": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "usb_powered",
+        "level",
+        "status",
+        "temperature_c"
+      ],
+      "properties": {
+        "usb_powered": {
+          "type": "boolean"
+        },
+        "level": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "status": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "temperature_c": {
+          "type": "number",
+          "minimum": -40.0,
+          "maximum": 120.0
+        }
+      }
+    },
+    "phone_power_reading": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "usb_powered",
+        "level",
+        "status",
+        "temperature_c"
+      ],
+      "properties": {
+        "usb_powered": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "level": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "temperature_c": {
+          "type": [
+            "number",
+            "null"
+          ]
         }
       }
     },
     "wireless_link": {
       "type": "object",
       "additionalProperties": false,
-      "description": "wireless only (tools/perf/aa_transport.py): whether adb was bound to the soak phone over the AP link, the phone's own link state read over that adb, and the Jetson's USB bus before, during and after the stage (no identifiers: the phone id and serial stay in the local capture and drive-smoke record)",
+      "description": "wireless only (tools/perf/aa_transport.py): whether the phone was USB-cabled in non-AOA mode, whether the AP session peer matched the phone's wlan IPv4 over USB adb after active and before teardown, the phone's link and battery/charging state before and after, and the Jetson's USB bus before, during and after the stage (no identifiers: the phone id and serial stay in the local capture and drive-smoke record)",
       "required": [
+        "phone_usb_cabled",
         "adb_bound",
+        "adb_bound_after",
         "before",
         "after",
+        "phone_power",
         "host_usb"
       ],
       "properties": {
+        "phone_usb_cabled": {
+          "type": "boolean"
+        },
         "adb_bound": {
+          "type": "boolean"
+        },
+        "adb_bound_after": {
           "type": "boolean"
         },
         "before": {
@@ -1384,6 +1511,36 @@
               "type": "null"
             }
           ]
+        },
+        "phone_power": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "before",
+            "after"
+          ],
+          "properties": {
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/phone_power_reading"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/phone_power_reading"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
         },
         "host_usb": {
           "type": "object",
@@ -1419,6 +1576,20 @@
                   "type": "null"
                 }
               ]
+            },
+            "window_start_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "window_end_s": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "minimum": 0
             }
           }
         }
@@ -1492,6 +1663,61 @@
                 44,
                 48
               ]
+            },
+            "link": {
+              "type": "object",
+              "properties": {
+                "phone_usb_cabled": {
+                  "const": true
+                },
+                "adb_bound": {
+                  "const": true
+                },
+                "adb_bound_after": {
+                  "const": true
+                },
+                "phone_power": {
+                  "type": "object",
+                  "properties": {
+                    "before": {
+                      "$ref": "#/$defs/phone_power_reading_valid"
+                    },
+                    "after": {
+                      "$ref": "#/$defs/phone_power_reading_valid"
+                    }
+                  }
+                },
+                "host_usb": {
+                  "type": "object",
+                  "properties": {
+                    "before": {
+                      "$ref": "#/$defs/host_usb_evidence_clean"
+                    },
+                    "during": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "$ref": "#/$defs/host_usb_evidence_clean_during"
+                      }
+                    },
+                    "after": {
+                      "$ref": "#/$defs/host_usb_evidence_clean"
+                    },
+                    "window_start_s": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "window_end_s": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  },
+                  "required": [
+                    "window_start_s",
+                    "window_end_s"
+                  ]
+                }
+              }
             }
           },
           "required": [

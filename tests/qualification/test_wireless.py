@@ -25,12 +25,16 @@ def wireless_result(name: str, provenance: dict, stamp: str, *, scoped: bool = F
     seconds, duration = DURATIONS[name]
     # A sparse synthetic series still exercises every signed A/V gate.
     raw = capture_v3(seconds, provenance, pair_interval_ns=500_000_000)
-    usb = {'readable': True, 'phone_attached': False, 'aoa_attached': False}
+    usb = {'readable': True, 'phone_attached': True, 'aoa_attached': False}
+    usb_during = [{'t_s': float(t), **usb} for t in range(0, seconds + 1, 30)]
+    power = {'usb_powered': True, 'level': 85, 'status': 2, 'temperature_c': 29.5}
     snapshot = {'wifi': {'connected': True, 'channel': 36, 'frequency_mhz': 5180}}
     raw.update(mode='wireless', ap_channel=36, ap_interface='wlan0',
                build={'build_type': 'Release', 'build_dir': 'synthetic', 'verified_on': 'target'},
-               link={'adb_bound': True, 'before': snapshot, 'after': snapshot,
-                     'host_usb': {'before': usb, 'during': [usb], 'after': usb}})
+               link={'phone_usb_cabled': True, 'adb_bound': True, 'adb_bound_after': True,
+                     'before': snapshot, 'after': snapshot,
+                     'phone_power': {'before': power, 'after': power},
+                     'host_usb': {'before': usb, 'during': usb_during, 'after': usb}})
     if scoped:
         raw['thermal_policy'] = asdict(NANO_THERMAL_POLICY)
         raw['target_hardware_state'] = provenance['target_hardware_state']
@@ -201,7 +205,17 @@ class WirelessTests(unittest.TestCase):
             file = self.root / f'{name}.json'
             cases = (
                 (('ap_channel',), 44), (('ap_interface',), 'wlan1'), (('mode',), 'wired'),
-                (('link', 'adb_bound'), False), (('link', 'host_usb', 'during'), []),
+                (('link', 'phone_usb_cabled'), False),
+                (('link', 'adb_bound'), False), (('link', 'adb_bound_after'), False),
+                (('link', 'phone_power', 'after'), None),
+                (('link', 'host_usb', 'during'), []),
+                (('link', 'host_usb', 'during'), [{'t_s': 0.0, 'readable': True, 'phone_attached': True, 'aoa_attached': False}]),
+                (('link', 'host_usb', 'during'), [
+                    {'t_s': float(t + 1800), 'readable': True, 'phone_attached': True, 'aoa_attached': False}
+                    for t in range(0, seconds + 1, 30)
+                ]),
+                (('link', 'host_usb', 'window_start_s'), 1801.0),
+                (('link', 'host_usb', 'before', 'phone_attached'), False),
                 (('link', 'host_usb', 'after', 'aoa_attached'), True),
                 (('duration_requested',), '10s'), (('duration_seconds',), seconds - 1),
                 (('run_status', 'active_projection_seconds'), seconds - 1),
@@ -303,10 +317,15 @@ class WirelessTests(unittest.TestCase):
                                      '^PERF_STARTUP_GRACE$')
                 self.assert_rejected(path, ('startup_basis',), 'receiver',
                                      '^INVALID_FIELD:startup_basis$')
-        for stage in DURATIONS:
+        for stage, (seconds, _) in DURATIONS.items():
             path = self.root / f'{stage}.json'
             result = load(path)
             result.child('run_status').values['startup_wait_seconds'] = 90
+            host_usb = result.child('link').child('host_usb').values
+            host_usb['window_start_s'] = 90.0
+            host_usb['window_end_s'] = 90.0 + seconds
+            usb = {'readable': True, 'phone_attached': True, 'aoa_attached': False}
+            host_usb['during'] = [{'t_s': float(t), **usb} for t in range(0, seconds + 91, 30)]
             self.install_stage_file(stage, 'result', path, result.values)
         check(self.manifest)
 

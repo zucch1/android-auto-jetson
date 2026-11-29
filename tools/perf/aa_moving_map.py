@@ -67,9 +67,13 @@ MIN_DRAG_RATE_HZ = 0.25
 # which the aggregate MIN_DRAG_RATE_HZ alone cannot.
 MAX_DRAG_GAP_S = 10.0
 # The media force-stop is verified with ``pidof``; on a failed command or a
-# still-running player it is retried this many times, this far apart.
+# still-running player it is retried this many times, this far apart. After
+# ``pidof`` first shows the player gone, wait MEDIA_STOP_SETTLE_S and re-check
+# once more so a remote ``am start`` that was already in flight on the phone
+# cannot bring media back after cleanup is acknowledged.
 MEDIA_STOP_ATTEMPTS = 3
 MEDIA_STOP_RETRY_S = 1.0
+MEDIA_STOP_SETTLE_S = 2.0
 # Every adb command's bound (adb_runner): TERM at ADB_TIMEOUT_S, KILL
 # ADB_KILL_GRACE_S later, then at most ADB_REAP_S to collect its output, so one
 # command takes at most ADB_CALL_S even if it ignores TERM.
@@ -87,24 +91,8 @@ DEFAULT_GEO_URI = "geo:0,0?q=Atlanta"
 AUDIO_LINE = b'{"event":"audio_write_completed"'
 
 
-def run_adb(command: list[str], timeout: float = ADB_TIMEOUT_S) -> subprocess.CompletedProcess:
-    """Run one adb command with a hard bound; a missing or hung adb never raises.
-
-    A timeout or a missing adb comes back as a failed CompletedProcess (exit 1).
-    Shared by the per-phone runner and the host-level adb (connect/disconnect).
-    """
-    try:
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True)
-    except OSError as error:
-        return subprocess.CompletedProcess(command, 1, "", str(error))
-    try:
-        out, err = process.communicate(timeout=timeout)
-        return subprocess.CompletedProcess(command, process.returncode, out, err)
-    except subprocess.TimeoutExpired:
-        pass
-    # Hard bound: TERM, KILL after the grace, then a bounded reap. A pipe a
-    # lingering grandchild still holds is abandoned, never waited on.
+def _terminate_and_reap(process: subprocess.Popen) -> None:
+    """Hard-bounded TERM, KILL after grace, close pipes, and reap."""
     for sig, wait in ((signal.SIGTERM, ADB_KILL_GRACE_S), (signal.SIGKILL, ADB_REAP_S)):
         try:
             process.send_signal(sig)
@@ -115,24 +103,75 @@ def run_adb(command: list[str], timeout: float = ADB_TIMEOUT_S) -> subprocess.Co
         except OSError:
             break
     for pipe in (process.stdout, process.stderr):
-        try:
-            pipe.close()
-        except OSError:
-            pass
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
     try:
         process.wait(timeout=ADB_REAP_S)
     except subprocess.TimeoutExpired:
         pass
+
+
+def run_adb(
+    command: list[str],
+    timeout: float = ADB_TIMEOUT_S,
+    *,
+    cancel: Callable[[], bool] | None = None,
+) -> subprocess.CompletedProcess:
+    """Run one adb command with a hard bound; a missing or hung adb never raises.
+
+    A timeout, cancellation, or a missing adb comes back as a failed
+    CompletedProcess (exit 1). If interrupted by a signal exception (e.g.
+    SystemExit from SIGTERM), the child is terminated and reaped before
+    re-raising so no in-flight adb mutation can outlive teardown.
+    """
+    if cancel is not None and cancel():
+        return subprocess.CompletedProcess(command, 1, "", "cancelled")
+    try:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True)
+    except OSError as error:
+        return subprocess.CompletedProcess(command, 1, "", str(error))
+    try:
+        if cancel is None:
+            out, err = process.communicate(timeout=timeout)
+            return subprocess.CompletedProcess(command, process.returncode, out, err)
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancel():
+                _terminate_and_reap(process)
+                return subprocess.CompletedProcess(command, 1, "", "cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                out, err = process.communicate(timeout=min(0.1, remaining))
+                return subprocess.CompletedProcess(command, process.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                continue
+    except subprocess.TimeoutExpired:
+        pass
+    except BaseException:
+        _terminate_and_reap(process)
+        raise
+    _terminate_and_reap(process)
     return subprocess.CompletedProcess(command, 1, "", f"timed out after {timeout} s")
 
 
-def adb_runner(serial: str, timeout: float = ADB_TIMEOUT_S) -> Callable[..., subprocess.CompletedProcess]:
+def adb_runner(
+    serial: str,
+    timeout: float = ADB_TIMEOUT_S,
+    *,
+    cancel: Callable[[], bool] | None = None,
+) -> Callable[..., subprocess.CompletedProcess]:
     """``adb -s SERIAL ...`` with a bound; a missing or hung adb never raises.
 
     A timeout or a missing adb comes back as a failed CompletedProcess (exit 1).
     """
     def run(*args: str) -> subprocess.CompletedProcess:
-        return run_adb(["adb", "-s", serial, *args], timeout)
+        return run_adb(["adb", "-s", serial, *args], timeout, cancel=cancel)
     return run
 
 
@@ -200,12 +239,16 @@ CLEANUP_REASONS = {
     "media_stop_unavailable": "cleanup:media_not_stopped",
     "usb_reset_failed": "cleanup:usb_not_restored",
     "phone_restore_not_reached": "cleanup:phone_restore_not_reached",
-    # Wireless (tools/perf/aa_transport.py): the Jetson's USB bus showed the
-    # phone or an AOA device during or after the run, or could not be read.
-    "usb_attached_during": "cleanup:usb_attached",
-    "usb_attached_after": "cleanup:usb_attached",
+    # Wireless (tools/perf/aa_transport.py): the Jetson's USB bus did not show
+    # the cabled phone in non-AOA mode during or after the run, or the AP
+    # session binding did not hold before teardown.
+    "usb_in_aoa_during": "cleanup:usb_in_aoa",
+    "usb_in_aoa_after": "cleanup:usb_in_aoa",
+    "phone_not_on_usb_during": "cleanup:phone_not_on_usb",
+    "phone_not_on_usb_after": "cleanup:phone_not_on_usb",
     "usb_state_unreadable_during": "cleanup:usb_state_unreadable",
     "usb_state_unreadable_after": "cleanup:usb_state_unreadable",
+    "adb_binding_after": "cleanup:adb_binding_after",
 }
 
 
@@ -269,8 +312,8 @@ class MovingMap:
         self.geo_uri = geo_uri
         # Wired sessions reset the phone's USB to mtp before and after the run
         # (the wired receiver puts it in AOA). A wireless session runs with the
-        # cable unplugged and adb over the AP link, so its workload leaves USB
-        # alone (tools/perf/aa_transport.py).
+        # phone USB-cabled in MTP+adb and never resets or switches USB mode
+        # (tools/perf/aa_transport.py).
         self.usb_reset = usb_reset
         self.media_relaunches = 0
         self.drags = 0
@@ -308,19 +351,29 @@ class MovingMap:
         return self._phone("maps", "shell", "am", "start", "-a", "android.intent.action.VIEW",
                            "-d", self.geo_uri, "-p", MAPS_PACKAGE)
 
-    def prepare_phone(self, sleep: Callable[[float], bool]) -> bool:
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def prepare_phone(
+        self,
+        sleep: Callable[[float], bool],
+        stopped: Callable[[], bool] = lambda: False,
+    ) -> bool:
         """USB reset, wake, media, then Maps in front.
 
-        False if ``sleep`` was stopped or a command failed (``phone_failure``).
+        False if ``stopped``/``sleep`` was stopped or a command failed (``phone_failure``).
         """
+        if stopped():
+            return False
         if self.usb_reset and (not self._phone("usb_reset", "shell", "svc", "usb", "setFunctions",
-                                                "mtp") or not sleep(3)):
+                                                "mtp") or stopped() or not sleep(3)):
             return False
-        if not self._phone("wake", "shell", "input", "keyevent", "KEYCODE_WAKEUP"):
+        if stopped() or not self._phone("wake", "shell", "input", "keyevent", "KEYCODE_WAKEUP"):
             return False
-        if not self.start_media() or not sleep(4):
+        if stopped() or not self.start_media() or stopped() or not sleep(4):
             return False
-        if not self.start_maps():
+        if stopped() or not self.start_maps():
             return False
         self._relaunched_ns = time.monotonic_ns()
         return True
@@ -353,9 +406,20 @@ class MovingMap:
             self.cleanup_failures = failures
             return list(failures)
 
+    def _pidof_stopped(self) -> tuple[bool, str]:
+        check = self.adb("shell", "pidof", self.media_package)
+        if not isinstance(check, subprocess.CompletedProcess):
+            return False, "pidof: no result"
+        output = (check.stdout or "").strip()
+        if check.returncode == 1 and not output and not (check.stderr or "").strip():
+            return True, ""
+        return False, (f"still running (pid {output})" if check.returncode == 0 and output
+                       else f"pidof: {command_failure(check) or 'unexpected output ' + output[:80]}")
+
     def _stop_media(self, sleep: Callable[[float], object], clock: Callable[[], float],
                     deadline: float) -> str | None:
-        """Force-stop the media package until ``pidof`` shows no process.
+        """Force-stop the media package until ``pidof`` shows no process and stays
+        stopped after MEDIA_STOP_SETTLE_S (catching a late remote ``am start``).
 
         Bounded by MEDIA_STOP_ATTEMPTS and by ``deadline`` (RESTORE_BUDGET_S,
         on the monotonic clock), always leaving the USB switch its ADB_CALL_S.
@@ -374,15 +438,18 @@ class MovingMap:
             if stop is not None:
                 why = f"force-stop {stop}"
                 continue
-            check = self.adb("shell", "pidof", self.media_package)
-            if not isinstance(check, subprocess.CompletedProcess):
-                why = "pidof: no result"
+            gone, check_why = self._pidof_stopped()
+            if not gone:
+                why = check_why
                 continue
-            output = (check.stdout or "").strip()
-            if check.returncode == 1 and not output and not (check.stderr or "").strip():
-                return None  # pidof found no process: the player is gone
-            why = (f"still running (pid {output})" if check.returncode == 0 and output
-                   else f"pidof: {command_failure(check) or 'unexpected output ' + output[:80]}")
+            if deadline - clock() < MEDIA_STOP_SETTLE_S + 2 * ADB_CALL_S:
+                why = f"restore budget exhausted before settle re-check; last: {why}"
+                break
+            sleep(MEDIA_STOP_SETTLE_S)
+            still_gone, recheck_why = self._pidof_stopped()
+            if still_gone:
+                return None  # player gone and stayed gone after settle
+            why = f"reappeared after settle ({recheck_why})"
         return (f"media_stop_unverified: {self.media_package} after {attempts} "
                 f"attempts: {why}"[:300])
 

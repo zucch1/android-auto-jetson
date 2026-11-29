@@ -24,9 +24,8 @@
 #                             then hangs (until the caller's timeout kills it)
 #   FAKE_ADB_USB_CONFIG       `getprop sys.usb.config` (default mtp,adb)
 #   FAKE_ADB_WIFI_STATUS      `cmd wifi status` text; FAKE_ADB_BT_ON bluetooth_on (1)
-#   FAKE_ADB_CONNECT=fail     `adb connect IP:5555` fails (adb unreachable over the AP)
-#   FAKE_ADB_SERIALNO         the device's `getprop ro.serialno` (default FAKESERIAL);
-#                             `-s T get-serialno` answers T, as the real adb server does
+#   FAKE_ADB_WLAN_ADDR        `ip -4 -o addr show` output (default wlan0 10.42.0.23/24)
+#   FAKE_ADB_BATTERY          `dumpsys battery` output (default USB powered, 85%, 29.5 C)
 #   FAKE_ADB_IGNORE_TERM=1    such a hung command also ignores TERM (only KILL
 #                             ends it)
 set -u
@@ -60,17 +59,15 @@ case "$args" in
     "devices -l")
         printf 'List of devices attached\n%s\n' \
             "${FAKE_ADB_DEVICE_LINE:-FAKESERIAL device usb:9-9 model:FAKE}" ;;
-    "connect "*)
-        # adb over the AP link (wireless): FAKE_ADB_CONNECT=fail refuses it.
-        if [ "${FAKE_ADB_CONNECT:-ok}" = fail ]; then echo "failed to connect to ${args#connect }"; exit 1; fi
-        echo "connected to ${args#connect }" ;;
-    "disconnect "*)
-        echo "disconnected ${args#disconnect }" ;;
-    "-s "*" get-serialno")
-        # The host server's transport serial: for a TCP transport, the endpoint.
-        target="${args#-s }"; echo "${target%% *}" ;;
-    *"getprop ro.serialno"*)
-        echo "${FAKE_ADB_SERIALNO:-FAKESERIAL}" ;;
+    *"ip -4 -o addr show"*)
+        if [ "${FAKE_ADB_WLAN_FAIL:-0}" = 1 ]; then echo "error: device offline" >&2; exit 1; fi
+        printf '%s\n' "${FAKE_ADB_WLAN_ADDR-28: wlan0    inet 10.42.0.23/24 brd 10.42.0.255 scope global wlan0}" ;;
+    *"dumpsys battery"*)
+        printf '%s\n' "${FAKE_ADB_BATTERY-Current Battery Service state:
+  USB powered: true
+  status: 2
+  level: 85
+  temperature: 295}" ;;
     *"getprop sys.usb.config"*)
         echo "${FAKE_ADB_USB_CONFIG-mtp,adb}" ;;
     *"cmd wifi status"*)

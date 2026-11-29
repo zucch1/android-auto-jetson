@@ -1259,8 +1259,9 @@ class RunnerSignalTests(unittest.TestCase):
             adb = (root / "adb.log").read_text().splitlines()
             result = json.loads((root / "out" / "result.json").read_text())
             running = (root / "adb.log.phone" / "running.org.example.player").exists()
-        # Then the player was force-stopped and verified gone, then USB switched.
-        self.assertEqual(adb[-3:], ["-s FAKESERIAL shell am force-stop org.example.player",
+        # Then the player was force-stopped and verified gone (with settle re-check), then USB switched.
+        self.assertEqual(adb[-4:], ["-s FAKESERIAL shell am force-stop org.example.player",
+                                    "-s FAKESERIAL shell pidof org.example.player",
                                     "-s FAKESERIAL shell pidof org.example.player",
                                     "-s FAKESERIAL shell svc usb setFunctions mtp"], output)
         self.assertFalse(running, adb)
