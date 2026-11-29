@@ -181,11 +181,18 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   wired; #255): the A26's video leaves the link in bunches of 4-6, but its own
   timestamps are evenly spaced. Each held frame is stamped with its content
   time, the phone timestamp plus the least arrival delay of the last 4 s
-  (`VideoContentClock`), and leaves at content time + hold, never later than
-  arrival + hold. A frame that arrives after that leaves at once, in order
-  (`missed_slots`). A missing, backward or implausible timestamp, a new stream
-  or 4 s without video restarts the mapping (`pacing_resets`) and that frame
-  keeps its arrival time. Audio is untouched: its reported schedule already is
+  (`VideoContentClock`), and leaves at content time + hold on the steady clock,
+  never more than the hold cap after its arrival; how long it took from the
+  session to the outlet does not move that slot. A frame that arrives after its
+  slot leaves at once, in order (`missed_slots`). A missing or backward
+  timestamp, one over 2 s late, a forward step of the phone's clock (a frame
+  over 100 ms earlier than any of the last 4 s), a new stream or 4 s without
+  video restarts the mapping at that frame's arrival (`pacing_resets`). When it
+  was itself late (the oldest of a burst) the frames behind it are placed up to
+  250 ms after their arrivals, at three quarters of the phone's cadence or less
+  (squeezed further as the 250 ms, or what the cap leaves, fills up), so the
+  burst does not leave in one instant; the extra hold is gone about a second later.
+  Audio is untouched: its reported schedule already is
   an on-time content clock (slot minus the offset of the least-delayed chunk of
   4 s), so content-stamped video pairs with it like for like. An arrival stamp
   on a late frame hid that lateness from the pairs: replaying the 186 s #255
@@ -394,8 +401,17 @@ number: the fixed hold, or the hold before the first playout write, and
 `video_pacing` "phone" or "arrival"). With phone pacing `video_sent` (about once
 a second) carries `paced`, `missed_slots` and `pacing_resets` (totals),
 `lateness_ms` and `lateness_peak_ms` (how late the link delivered the newest
-frame, and the worst since the last record) and `envelope_us` (the least delay's
-movement since the mapping started). And
+frame, and the worst since the last record), `envelope_us` (the least delay's
+movement since the mapping started) and `av_role_offset_ms`: the media audio
+link's least delay minus the video link's, both arrival - phone timestamp over
+the last 4 s, i.e. how much later audio arrives than video for equal phone times
+(positive: audio later, video shown early by about that much); null until both
+roles have had 4 s, and after 4 s without one. It includes any difference
+between the phone's two timestamp origins, which the receiver cannot tell apart
+from a delay. The signed A/V contract cannot see it: it pairs each role on that
+role's own least delay, so an audio-only delay moves the audio and its stamps
+together. It gates nothing; #58 (physical sync) judges what is heard and seen.
+And
 `media_timing` carries `frames_trimmed`, `frames_silence`, `frames_skipped`,
 `frames_padded`, `frames_shed`, `playout_depth_ms`, `playout_depth_min_ms`,
 `playout_depth_max_ms`, `playout_offset_ms` (the router's target),
@@ -428,8 +444,10 @@ What a live window should check:
    span; that is the real delay, and the video hold follows
    `playout_reported_offset_ms`. No `video_hold_capped` (the cap is 700 ms)
    and no `audio_stall_bypass`. `video_pacing` is "phone", `missed_slots` stays
-   under about 0.5% of `units` and `pacing_resets` only grows with a new stream
-   or a long video gap.
+   under about 0.5% of `units` and `pacing_resets` only grows with a new stream,
+   a long video gap or a phone clock step. `av_role_offset_ms` is steady (about
+   35 in the #255 capture); one that moves and stays is an A/V offset the signed
+   criterion below does not see.
 4. No `late` failure and no `audio_sink_failure`; the session outlasts the
    ~33.5 s of window 9.
 5. The drive smoke's signed A/V criterion, judged on the run's own records

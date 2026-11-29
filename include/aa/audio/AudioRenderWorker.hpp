@@ -8,6 +8,7 @@
 #include <aa/channels/AvSink.hpp>
 #include <aa/core/Deadline.hpp>
 #include <aa/core/Error.hpp>
+#include <aa/core/LeastDelayWindow.hpp>
 #include <aa/core/Result.hpp>
 #include <aa/core/Time.hpp>
 #include <aa/diagnostics/QueueRejection.hpp>
@@ -104,6 +105,9 @@ public:
     // write returns: the value then keeps that content's due just ahead of now.
     // The newest write's end offset (0 when none).
     [[nodiscard]] std::chrono::nanoseconds current_playout_offset() const;
+    // Media audio's least (arrival - phone time) of the 4 s before `now`
+    // (core::RoleDelayWindow; av_role_offset_ms, #255). Any thread.
+    [[nodiscard]] std::optional<std::uint64_t> least_media_delay(core::Nanoseconds now) const;
     // Lossless playout (both receivers' default since #230): the video hold may
     // follow it further than the arrival-model cap (tools/media_playout_options.hpp).
     [[nodiscard]] bool lossless() const noexcept { return lossless_; }
@@ -432,6 +436,7 @@ private:
     static constexpr std::int64_t kContentRoundingNs = 50'000;
     // Guards playout_writes_ only (never held with mutex_ the other way round).
     mutable std::mutex playout_mutex_;
+    core::RoleDelayWindow media_delay_{}; // under playout_mutex_
     std::deque<PlayoutWrite> playout_writes_{};
     const std::int64_t playout_depth_ns_;
     const std::int64_t emergency_backlog_ns_;

@@ -95,9 +95,9 @@ struct MessageHeader final {
     std::optional<VideoProfile> video_profile{};
     std::optional<std::int32_t> video_session{};
     std::optional<std::uint64_t> video_generation{};
-    // The phone's own timestamp of a video message, microseconds (AvSink);
+    // The phone's own timestamp of an A/V message, microseconds (AvSink);
     // 0: none. Not an optional: audio queues a header per packet (Job).
-    std::uint64_t video_peer_timestamp_us{};
+    std::uint64_t peer_timestamp_us{};
 };
 
 // Non-owning view; the payload is valid only for the duration of the call.

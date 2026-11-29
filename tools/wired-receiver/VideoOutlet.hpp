@@ -3,6 +3,7 @@
 
 #include "VideoContentClock.hpp"
 
+#include <aa/core/LeastDelayWindow.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
 #include <aa/ipc/VideoChannel.hpp>
 #include <aa/protocol/Protocol.hpp>
@@ -159,13 +160,22 @@ public:
     }
 
     // #255: held frames are stamped with and released by the phone's cadence
-    // (VideoContentClock) instead of their arrival: content time + hold. A
-    // frame that arrives after that leaves at once, in order. Off keeps the
-    // arrival stamps. Without a hold nothing is paced.
+    // (VideoContentClock) instead of their arrival: content time + hold, on
+    // the steady clock the session stamps arrivals with. A frame admitted after
+    // that leaves at once, in order; none is held longer than the cap after its
+    // arrival. Off keeps the arrival stamps. Without a hold nothing is paced.
     void set_phone_pacing(bool enabled) {
         std::lock_guard lock(mutex_);
         if (enabled) { pacing_.emplace(); } else { pacing_.reset(); }
+        role_delay_.clear();
         last_released_.reset();
+    }
+
+    // Media audio's least delay (AudioRenderWorker::least_media_delay), for the
+    // av_role_offset_ms of video_sent. Called under the outlet's lock.
+    void set_audio_delay_source(std::function<std::optional<std::uint64_t>(core::Nanoseconds now)> source) {
+        std::lock_guard lock(mutex_);
+        audio_delay_source_ = std::move(source);
     }
 
     // Frames that arrived after their paced slot and left at once.
@@ -177,6 +187,12 @@ public:
     [[nodiscard]] std::optional<VideoContentClock::Stats> pacing_stats() const {
         std::lock_guard lock(mutex_);
         return pacing_ ? std::optional{pacing_->stats()} : std::nullopt;
+    }
+
+    // av_role_offset_ms as video_sent would report it now ("null": unknown).
+    [[nodiscard]] std::string role_offset_ms() const {
+        std::lock_guard lock(mutex_);
+        return role_offset_locked();
     }
 
     [[nodiscard]] std::uint64_t late_releases() const {
@@ -337,6 +353,7 @@ public:
         generation_.reset();
         av1_reduced_ = false;
         if (pacing_) { pacing_->reset(); }
+        role_delay_.clear();
     }
 
     [[nodiscard]] core::Result<void> on_message(const protocol::MessageView& message) override {
@@ -358,9 +375,9 @@ public:
             }
             return deliver_locked(lock, message);
         }
-        delayed_bytes_ += message.payload.size();
-        DelayedMessage held{message.header, {message.payload.begin(), message.payload.end()}, now, now};
+        DelayedMessage held{message.header, {message.payload.begin(), message.payload.end()}, now, now, now};
         if (pacing_) { pace_locked(held); }
+        delayed_bytes_ += message.payload.size();
         delayed_.push_back(std::move(held));
         release_cv_.notify_all();
         // A zero hold releases it at once, still in order.
@@ -560,13 +577,15 @@ private:
     struct DelayedMessage final {
         protocol::MessageHeader header{};
         std::vector<std::byte> payload{};
-        std::chrono::steady_clock::time_point arrived{};
-        // What the hold counts from: the arrival, or with phone pacing the
-        // content time (never later), which header.timestamp then carries.
+        std::chrono::steady_clock::time_point arrived{}; // here
+        // What the hold counts from: `arrived`, or with phone pacing the
+        // content time, which header.timestamp then carries.
         std::chrono::steady_clock::time_point content{};
+        // What the cap counts from with phone pacing: the session's arrival.
+        std::chrono::steady_clock::time_point ingress{};
     };
 
-    void pace_locked(DelayedMessage& held) noexcept {
+    void pace_locked(DelayedMessage& held) {
         auto& header = held.header;
         if (header.video_session != paced_session_ || header.video_generation != paced_generation_) {
             paced_session_ = header.video_session;
@@ -574,8 +593,19 @@ private:
             pacing_->reset();
         }
         const auto arrival = header.timestamp.count;
-        header.timestamp = {pacing_->map(header.video_peer_timestamp_us, arrival)};
-        held.content -= std::chrono::nanoseconds{std::max<std::int64_t>(0, arrival - header.timestamp.count)};
+        role_delay_.note(header.peer_timestamp_us, arrival);
+        // The lead a restarted mapping may take is what the cap leaves.
+        const auto room = std::chrono::nanoseconds{max_delay_} - requested_delay_locked(header.timestamp);
+        header.timestamp = {pacing_->map(header.peer_timestamp_us, arrival, room.count())};
+        // Absolute, not from `now`: the time from the session to here differs
+        // from frame to frame and must not move (or reorder) the deadlines.
+        const auto point = [](std::int64_t ns) {
+            return std::chrono::steady_clock::time_point{
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds{ns})};
+        };
+        held.ingress = std::min(point(arrival), held.arrived);
+        held.content = std::min(point(header.timestamp.count),
+                                held.arrived + std::chrono::nanoseconds{VideoContentClock::kMaxLeadNs});
     }
 
     // Above the cap the hold is clipped (and logged). The default bounds touch
@@ -608,6 +638,12 @@ private:
             const auto spacing = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 front.content - last_released_->content);
             hold = std::max(hold, last_released_->hold - std::max(std::chrono::nanoseconds{0}, spacing) / 2);
+        }
+        if (pacing_) {
+            // Both bounds only rise from frame to frame, so the slot does too.
+            const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                front.ingress + max_delay_ - front.content);
+            hold = std::max(std::chrono::nanoseconds{0}, std::min(hold, left));
         }
         return {hold, requested};
     }
@@ -887,7 +923,19 @@ private:
                ",\"pacing_resets\":" + std::to_string(stats.resets) +
                ",\"lateness_ms\":" + std::to_string(stats.lateness_ns / 1'000'000) +
                ",\"lateness_peak_ms\":" + std::to_string(peak / 1'000'000) +
-               ",\"envelope_us\":" + std::to_string(stats.drift_ns / 1'000);
+               ",\"envelope_us\":" + std::to_string(stats.drift_ns / 1'000) +
+               ",\"av_role_offset_ms\":" + role_offset_locked();
+    }
+
+    // How much later (positive) the link delivers media audio than video for
+    // equal phone times: the difference of the two roles' least delays of the
+    // last 4 s. "null" until both have a whole window.
+    [[nodiscard]] std::string role_offset_locked() const {
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(now_locked().time_since_epoch()).count();
+        const auto video = role_delay_.least(now);
+        const auto audio = audio_delay_source_ ? audio_delay_source_(core::Nanoseconds{now}) : std::nullopt;
+        if (!video || !audio) { return "null"; }
+        return std::to_string(static_cast<std::int64_t>(*audio - *video) / 1'000'000);
     }
 
     [[nodiscard]] bool handle_transport_error_locked(const Error& err, std::size_t extra_drops) {
@@ -1192,6 +1240,8 @@ private:
     };
     std::optional<ReleasedHold> last_released_{};
     std::optional<VideoContentClock> pacing_{}; // absent: arrival pacing
+    core::RoleDelayWindow role_delay_{};
+    std::function<std::optional<std::uint64_t>(core::Nanoseconds)> audio_delay_source_{};
     std::optional<std::int32_t> paced_session_;
     std::optional<std::uint64_t> paced_generation_;
     std::uint64_t missed_slots_{0};

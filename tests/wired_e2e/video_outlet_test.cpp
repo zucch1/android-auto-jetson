@@ -2898,6 +2898,7 @@ constexpr std::int64_t kFrameUs = 33'333;
 // A phone clock `ppm` fast of the receiver's over five minutes, frames
 // delivered in bunches of five: after the warm-up the content time keeps the
 // phone's cadence, is never after the arrival, and the envelope tracks the drift.
+// The first bunch starts the mapping late and is worked off within the bound.
 TEST(VideoContentClock, TracksDriftThroughBunchedArrivals) {
     for (const std::int64_t ppm : {-100, 0, 100}) {
         VideoContentClock clock;
@@ -2908,8 +2909,9 @@ TEST(VideoContentClock, TracksDriftThroughBunchedArrivals) {
             const auto arrival = 7'000 * kMs + (n / 5 * 5 + 4) * kFrameUs * 1'000 + n % 5;
             const auto phone = 131'170'409'245 + n * kFrameUs + n * kFrameUs * ppm / 1'000'000;
             const auto content = clock.map(static_cast<std::uint64_t>(phone), arrival);
-            ASSERT_LE(content, arrival);
+            ASSERT_LE(content, arrival + VideoContentClock::kMaxLeadNs);
             if (n > 300) {
+                ASSERT_LE(content, arrival);
                 worst = std::max(worst, std::abs(content - ideal));
                 ASSERT_NEAR(static_cast<double>(content - previous), kFrameUs * 1e3, 1e6) << n;
             }
@@ -2921,7 +2923,7 @@ TEST(VideoContentClock, TracksDriftThroughBunchedArrivals) {
     }
 }
 
-// A late first frame is worked off at half rate, and a path that becomes slower
+// A late first frame is worked off at a quarter rate or more, and a path that becomes slower
 // for good is followed once the window has passed.
 TEST(VideoContentClock, RecoversFromALateStartAndFollowsASlowerPath) {
     VideoContentClock clock;
@@ -2966,7 +2968,9 @@ TEST(VideoContentClock, UntrustedTimestampsFallBackToTheArrival) {
         const auto before = steady(clock, kPhone, kArrival);
         const auto arrival = kArrival + 59 * kFrameUs * 1'000 + c.arrival;
         const auto content = clock.map(c.phone, arrival);
-        EXPECT_EQ(content, arrival);
+        // (A step keeps the phone's spacing after the frame before it.)
+        EXPECT_GE(content, arrival);
+        EXPECT_LE(content, arrival + (c.phone == last + 2'000'000 ? kMs : 0));
         EXPECT_GT(content, before);
         EXPECT_EQ(clock.stats().resets, 1U);
         // The next frames are paced again.
@@ -3005,6 +3009,127 @@ TEST(VideoContentClock, PhoneCounterWrapAndEqualArrivalsKeepOrder) {
     }
 }
 
+// The stamps a steady 2 s stream, then `burst` frames in one arrival, then 8 s
+// of on-time frames get. The burst starts `silence` after the last frame, its
+// first phone time `jump` after the last one's.
+struct Reanchor final {
+    std::vector<std::int64_t> gaps{}; // of the burst and what follows
+    std::int64_t lead{};              // the most content - arrival after the steady part
+    std::int64_t settled{};           // after 3 s, the most |content - arrival|
+    std::uint64_t resets{};
+};
+[[nodiscard]] Reanchor reanchor(std::int64_t frame_us, int burst, std::int64_t silence_ms, std::int64_t jump_us) {
+    VideoContentClock clock;
+    Reanchor out;
+    std::uint64_t phone = 5'000'000'000;
+    std::int64_t arrival = 9'000 * kMs;
+    std::int64_t previous = 0;
+    for (std::int64_t n = 0; n * frame_us < 2'000'000; ++n) {
+        previous = clock.map(phone, arrival);
+        phone += static_cast<std::uint64_t>(frame_us);
+        arrival += frame_us * 1'000;
+    }
+    arrival += (silence_ms * 1'000 - frame_us) * 1'000;
+    phone += static_cast<std::uint64_t>(jump_us - frame_us);
+    const auto start = arrival;
+    for (std::int64_t n = 0; n * frame_us < 8'000'000; ++n) {
+        const auto content = clock.map(phone, arrival);
+        out.gaps.push_back(content - previous);
+        out.lead = std::max(out.lead, content - arrival);
+        if (arrival - start > 3'000 * kMs) { out.settled = std::max(out.settled, std::abs(content - arrival)); }
+        previous = content;
+        phone += static_cast<std::uint64_t>(frame_us);
+        if (n + 1 >= burst) { arrival += frame_us * 1'000; }
+    }
+    out.resets = clock.stats().resets;
+    return out;
+}
+
+// A burst that ends a silence longer than the window, or that a forward step of
+// the phone's clock precedes, restarts the mapping and keeps most of the phone's
+// spacing; the extra delay is bounded and gone within 3 s.
+TEST(VideoContentClock, ReanchoredBurstsKeepACadenceAndTheDelayGoesAway) {
+    for (const std::int64_t frame : {16'667, 33'333}) {
+        for (const int burst : {1, 6, 60}) {
+            for (const auto& r : {reanchor(frame, burst, 4'200, frame),            // late video after a drought
+                                  reanchor(frame, burst, 4'200, 4'200'000),        // on-time silence
+                                  reanchor(frame, burst, 5, 450'000 + frame)}) { // the phone's clock steps
+                EXPECT_EQ(r.resets, 1U);
+                EXPECT_LE(r.lead, VideoContentClock::kMaxLeadNs);
+                EXPECT_LE(r.settled, kMs);
+                for (std::size_t i = 1; i < r.gaps.size(); ++i) {
+                    EXPECT_LE(r.gaps[i], frame * 1'000 * 9 / 8 + 1) << i;
+                    if (burst <= 6) { EXPECT_GE(r.gaps[i], frame * 1'000 / 3) << i; }
+                    else { EXPECT_GT(r.gaps[i], 1) << i; } // squeezed, not collapsed
+                }
+            }
+        }
+    }
+    // A step alone: no hitch at all.
+    for (const auto gap : reanchor(33'333, 1, 33, 483'333).gaps) { EXPECT_LE(std::abs(gap - 33'333'000), 400'000); }
+}
+
+// A path that becomes 180 ms slower for good: when the window expires the
+// content moves over at the bounded rate, at 60 fps never by a visible step.
+TEST(VideoContentClock, ASlowerPathIsFollowedAtABoundedRate) {
+    VideoContentClock clock;
+    std::int64_t previous = 0;
+    std::int64_t widest = 0;
+    std::int64_t late = 0;
+    for (std::int64_t n = 0; n < 900; ++n) {
+        const auto arrival = 1'000 * kMs + n * 16'667'000 + (n < 200 ? 0 : 180 * kMs);
+        const auto content = clock.map(static_cast<std::uint64_t>(1'000'000 + n * 16'667), arrival);
+        if (n > 0) { widest = std::max(widest, content - previous); }
+        previous = content;
+        late = arrival - content;
+    }
+    EXPECT_GT(widest, 18 * kMs);
+    EXPECT_LE(widest, 16'667'000 * 9 / 8 + 1);
+    EXPECT_LE(late, kMs);
+    EXPECT_EQ(clock.stats().resets, 0U);
+}
+
+TEST(RoleDelayWindow, IsTheLeastOfAWholeWindowAndForgetsSilencesAndSteps) {
+    aa::core::RoleDelayWindow video;
+    aa::core::RoleDelayWindow audio;
+    std::int64_t now = 50'000 * kMs;
+    std::uint64_t phone = 131'000'000'000;
+    const auto run = [&](std::int64_t ms, std::int64_t audio_late, bool play) {
+        for (std::int64_t n = 0; n < ms; n += 20) {
+            now += 20 * kMs;
+            phone += 20'000;
+            // Bunches: every fifth sample is on time.
+            video.note(phone - static_cast<std::uint64_t>(n % 100) * 1'000, now);
+            if (play) { audio.note(phone - static_cast<std::uint64_t>(audio_late + n % 60) * 1'000, now); }
+        }
+    };
+    const auto offset = [&] {
+        const auto v = video.least(now);
+        const auto a = audio.least(now);
+        return v && a ? std::optional{static_cast<std::int64_t>(*a - *v) / kMs} : std::nullopt;
+    };
+    audio.note(0, now); // missing
+    run(3'900, 35, true);
+    EXPECT_FALSE(offset());
+    run(200, 35, true);
+    EXPECT_EQ(offset(), 35);
+    run(4'300, 115, true); // audio alone becomes 80 ms later
+    EXPECT_EQ(offset(), 115);
+    run(4'300, 0, false);
+    EXPECT_FALSE(offset());
+    run(2'000, 35, true);
+    EXPECT_FALSE(offset());
+    run(2'200, 35, true);
+    EXPECT_EQ(offset(), 35);
+    phone += 10'000'000; // the phone's clock steps: both start over
+    run(100, 35, true);
+    EXPECT_FALSE(offset());
+    run(4'200, 35, true);
+    EXPECT_EQ(offset(), 35);
+    audio.clear();
+    EXPECT_FALSE(offset());
+}
+
 struct PacedOutlet final {
     std::chrono::steady_clock::time_point now{std::chrono::seconds{900}};
     std::vector<std::string> media{};
@@ -3036,11 +3161,12 @@ struct PacedOutlet final {
             released.emplace_back(static_cast<std::int64_t>(pair->consumer.access_unit().timestamp_ns), ns());
         }
     }
-    void frame(std::uint64_t phone_us) {
-        p::MessageHeader header{p::ChannelRole::video, ++sequence, aa::core::Nanoseconds{ns()}};
+    // `dispatch_ns`: how long ago the session stamped it.
+    void frame(std::uint64_t phone_us, std::int64_t dispatch_ns = 0) {
+        p::MessageHeader header{p::ChannelRole::video, ++sequence, aa::core::Nanoseconds{ns() - dispatch_ns}};
         header.video_session = 3;
         header.video_generation = generation;
-        header.video_peer_timestamp_us = phone_us;
+        header.peer_timestamp_us = phone_us;
         ASSERT_TRUE(outlet.on_message({header, wiredtest::kVideoIdr}));
         drain();
     }
@@ -3140,6 +3266,107 @@ TEST(WiredReceiver, PhonePacingReleasesFramesPastTheirSlotAtOnce) {
     f.now += 300ms;
     ASSERT_TRUE(f.outlet.release_held());
     EXPECT_EQ(f.outlet.late_releases(), 1U);
+}
+
+// #256 review: the time a frame takes from the session to the outlet does not
+// move its slot. The middle frame is admitted 45 ms after its arrival, the last
+// one at once: both leave at their own slots, not together at 262 ms.
+TEST(WiredReceiver, PhonePacingDeadlinesIgnoreTheDispatchDelay) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    f.outlet.set_presentation_delay(200ms);
+    const auto start = f.ns();
+    ASSERT_NO_FATAL_FAILURE(f.frame(50'000'000));
+    ASSERT_NO_FATAL_FAILURE(f.advance(62));
+    ASSERT_NO_FATAL_FAILURE(f.frame(50'016'667, 45 * kMs)); // arrived 17 ms
+    ASSERT_NO_FATAL_FAILURE(f.frame(50'033'334));
+    ASSERT_NO_FATAL_FAILURE(f.advance(200));
+    ASSERT_EQ(f.released.size(), 3U);
+    EXPECT_EQ(f.released[0].second - start, 200 * kMs);
+    EXPECT_EQ(f.released[1].second - start, 217 * kMs);
+    EXPECT_EQ(f.released[2].second - start, 234 * kMs);
+    EXPECT_EQ(f.outlet.missed_slots(), 0U);
+    // One admitted past its slot leaves then, and the order holds.
+    ASSERT_NO_FATAL_FAILURE(f.advance(50));
+    ASSERT_NO_FATAL_FAILURE(f.frame(50'050'001, 250 * kMs));
+    EXPECT_EQ(f.released.size(), 4U);
+    EXPECT_EQ(f.outlet.missed_slots(), 1U);
+}
+
+// The same re-anchored bursts through the outlet: separate releases, none held
+// past the cap, the ordinary hold again within 3 s. With a hold that leaves the
+// cap no room the burst leaves together at the cap, as without a lead.
+TEST(WiredReceiver, PhonePacingSpreadsReanchoredBurstsWithinTheHoldCap) {
+    using namespace std::chrono_literals;
+    for (const auto hold : {200ms, 350ms, 400ms}) {
+        for (const bool step : {false, true}) {
+            PacedOutlet f{true};
+            f.outlet.set_presentation_delay(hold);
+            std::uint64_t phone = 50'000'000;
+            std::vector<std::int64_t> arrivals;
+            const auto send = [&] {
+                arrivals.push_back(f.ns());
+                f.frame(phone);
+                phone += 17'000;
+            };
+            for (int n = 0; n < 120; ++n) {
+                ASSERT_NO_FATAL_FAILURE(send());
+                ASSERT_NO_FATAL_FAILURE(f.advance(17));
+            }
+            if (step) { phone += 450'000; }
+            else { ASSERT_NO_FATAL_FAILURE(f.advance(4'200)); }
+            for (int n = 0; n < 6; ++n) { ASSERT_NO_FATAL_FAILURE(send()); }
+            for (int n = 0; n < 300; ++n) {
+                ASSERT_NO_FATAL_FAILURE(f.advance(17));
+                ASSERT_NO_FATAL_FAILURE(send());
+            }
+            ASSERT_NO_FATAL_FAILURE(f.advance(500));
+            ASSERT_EQ(f.released.size(), arrivals.size());
+            EXPECT_EQ(f.outlet.pacing_stats()->resets, 1U);
+            std::size_t together = 0;
+            for (std::size_t i = 121; i < f.released.size(); ++i) {
+                const auto held = f.released[i].second - arrivals[i];
+                EXPECT_LE(held, 400 * kMs) << i; // kMaxPresentationDelay
+                EXPECT_GT(f.released[i].first, f.released[i - 1].first);
+                together += f.released[i].second == f.released[i - 1].second ? 1U : 0U;
+                if (hold == 200ms) { EXPECT_GE(f.released[i].second - f.released[i - 1].second, 7 * kMs) << i; }
+                if (i > 120 + 6 + 180) { EXPECT_LE(held, std::chrono::nanoseconds{hold}.count() + kMs) << i; }
+            }
+            EXPECT_EQ(together, hold == 400ms ? 5U : 0U);
+            EXPECT_EQ(f.outlet.late_releases(), 0U);
+        }
+    }
+}
+
+TEST(WiredReceiver, VideoSentReportsTheRoleOffset) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    f.outlet.set_presentation_delay(50ms);
+    aa::core::RoleDelayWindow audio;
+    f.outlet.set_audio_delay_source([&](aa::core::Nanoseconds now) { return audio.least(now.count); });
+    const auto field = [&] {
+        for (auto it = f.media.rbegin(); it != f.media.rend(); ++it) {
+            if (const auto at = it->find(",\"av_role_offset_ms\":"); at != std::string::npos) {
+                return it->substr(at + 21);
+            }
+        }
+        return std::string{"absent"};
+    };
+    std::uint64_t phone = 50'000'000;
+    const auto run = [&](int frames, bool play) {
+        for (int n = 0; n < frames; ++n) {
+            f.frame(phone);
+            if (play) { audio.note(phone - 80'000, f.ns()); }
+            f.advance(33);
+            phone += 33'000;
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(run(60, true));
+    EXPECT_EQ(field(), "null}");
+    ASSERT_NO_FATAL_FAILURE(run(120, true));
+    EXPECT_EQ(field(), "80}");
+    ASSERT_NO_FATAL_FAILURE(run(180, false)); // audio stopped
+    EXPECT_EQ(field(), "null}");
 }
 
 // A restarted stream (generation) and reset() restart the mapping: no phone

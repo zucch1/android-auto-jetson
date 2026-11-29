@@ -142,6 +142,9 @@ inline void configure_video_hold(wired_receiver::VideoOutlet& video,
     video_hold_out = video_delay(options.video_delay_ms, options.audio_playout_ms);
     follow_out = !options.video_delay_ms && options.audio_playout_ms > 0;
     video.set_phone_pacing(options.video_pacing);
+    if (options.video_pacing) {
+        video.set_audio_delay_source([&audio](core::Nanoseconds now) { return audio.least_media_delay(now); });
+    }
     if (follow_out) {
         if (audio.lossless()) { video.set_max_presentation_delay(kLosslessVideoHoldCap); }
         match_video_to_audio(video, audio, video_hold_out);

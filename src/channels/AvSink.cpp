@@ -238,7 +238,7 @@ core::Result<void> AvSink::data(const protocol::MessageView& message) {
         header.video_profile = selected_profile_;
         header.video_session = session_;
         header.video_generation = generation_;
-        if (video) { header.video_peer_timestamp_us = *peer_timestamp_; }
+        header.peer_timestamp_us = *peer_timestamp_;
         auto media = body;
         if (!combined.empty()) {
             const auto cached_size = combined.size();

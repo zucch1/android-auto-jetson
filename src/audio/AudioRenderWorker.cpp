@@ -297,6 +297,11 @@ std::chrono::nanoseconds AudioRenderWorker::current_playout_offset() const {
     return std::chrono::nanoseconds{playout_writes_.empty() ? 0 : playout_writes_.back().end_offset};
 }
 
+std::optional<std::uint64_t> AudioRenderWorker::least_media_delay(core::Nanoseconds now) const {
+    std::lock_guard lock(playout_mutex_);
+    return media_delay_.least(now.count);
+}
+
 void AudioRenderWorker::clear_playout_writes() {
     std::lock_guard lock(playout_mutex_);
     playout_writes_.clear();
@@ -347,6 +352,10 @@ SinkReport AudioRenderWorker::sink_report() {
 core::Result<void>
 AudioRenderWorker::submit(const protocol::MessageView& message, channels::AvDeliveryId id) {
     const auto receiver_input_at = idle_clock_();
+    if (message.header.channel == protocol::ChannelRole::media_audio) {
+        std::lock_guard lock(playout_mutex_);
+        media_delay_.note(message.header.peer_timestamp_us, message.header.timestamp.count);
+    }
     SettlementDiagnostics diagnostics{telemetry_};
     std::unique_lock lock(mutex_);
     cv_.wait(lock, [&] {
@@ -596,6 +605,10 @@ void AudioRenderWorker::begin_session() {
     stream_end_pending_ = {};
     router_parents_ = {};
     clear_playout_writes();
+    {
+        std::lock_guard playout_lock(playout_mutex_);
+        media_delay_.clear();
+    }
     last_queue_rejection_.reset();
     frozen_rejection_.reset();
     credit_ledger_.reset();

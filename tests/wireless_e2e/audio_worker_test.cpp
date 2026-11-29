@@ -1917,9 +1917,12 @@ struct PacedReplay final {
     std::uint64_t late_releases{};
     std::uint64_t capped{};
     std::size_t sent{};
+    std::string role_offset_ms{};
 };
 
-[[nodiscard]] PacedReplay replay_capture(bool pacing) {
+// `audio_late_ns` is added to every audio arrival; `rows` limits the capture.
+[[nodiscard]] PacedReplay replay_capture(bool pacing, std::int64_t audio_late_ns = 0,
+                                         std::size_t rows = std::size(kA26WifiCapture)) {
     using SteadyPoint = std::chrono::steady_clock::time_point;
     PacedReplay replay;
     auto gate = std::make_shared<SinkGate>();
@@ -1957,14 +1960,26 @@ struct PacedReplay final {
             now_ns = std::min(until, now_ns + 1'000'000);
         }
     };
-    std::int64_t arrival = now_ns;
-    std::uint64_t phone_us = 131'170'409'245;
+    struct Message final {
+        bool video;
+        std::uint64_t phone_us;
+        std::int64_t arrival;
+    };
+    std::vector<Message> messages;
+    Message next{false, 131'170'409'245, now_ns};
     for (const auto& row : kA26WifiCapture) {
-        arrival += row.arrival_step_us * 1'000;
-        phone_us += static_cast<std::uint64_t>(row.phone_step_us);
+        if (messages.size() == rows) { break; }
+        next.video = row.role == 0;
+        next.phone_us += static_cast<std::uint64_t>(row.phone_step_us);
+        next.arrival += row.arrival_step_us * 1'000;
+        messages.push_back(next);
+        if (!next.video) { messages.back().arrival += audio_late_ns; }
+    }
+    std::stable_sort(messages.begin(), messages.end(),
+                     [](const Message& a, const Message& b) { return a.arrival < b.arrival; });
+    for (const auto& [video, phone_us, arrival] : messages) {
         if (!step_to(arrival)) { replay.failure = aa::ErrorCode::internal; break; }
         h.clock.set(aa::core::Nanoseconds{arrival});
-        const bool video = row.role == 0;
         const auto sent = h.send_service(video ? 99 : 100,
                                          av_data_message(phone_us, video ? wiredtest::kVideoIdr : chunk));
         if (!sent) { replay.failure = sent.error().code(); break; }
@@ -1975,6 +1990,7 @@ struct PacedReplay final {
             break;
         }
     }
+    replay.role_offset_ms = media.video.role_offset_ms();
     if (!replay.failure && !step_to(now_ns + 1'000'000'000)) { replay.failure = aa::ErrorCode::internal; }
     replay.pacing = media.video.pacing_stats();
     replay.missed_slots = media.video.missed_slots();
@@ -2063,8 +2079,10 @@ TEST(WirelessAudioWorker, PhonePacingSmoothsARealWifiCaptureAndLeavesTheAudioAlo
     ASSERT_EQ(phone.releases.size(), phone.sent);
     for (std::size_t i = 0; i < phone.releases.size(); ++i) {
         if (i > 0) { EXPECT_GT(phone.releases[i].stamp, phone.releases[i - 1].stamp) << i; }
-        // Pacing only ever takes time off the hold (1 ms: the replay's step).
-        EXPECT_LE(phone.releases[i].at, arrival.releases[i].at + 1'000'000) << i;
+        // Once the first bunch's lead is gone (it started the mapping late), pacing
+        // only takes time off the hold (1 ms: the replay's step).
+        EXPECT_LE(phone.releases[i].at, arrival.releases[i].at
+                  + (i < 30 ? aa::wired_receiver::VideoContentClock::kMaxLeadNs : 1'000'000)) << i;
     }
     EXPECT_EQ(phone.late_releases, 0U);
     EXPECT_EQ(phone.capped, 0U);
@@ -2086,6 +2104,22 @@ TEST(WirelessAudioWorker, PhonePacingSmoothsARealWifiCaptureAndLeavesTheAudioAlo
         ASSERT_EQ(phone.completions[i].playout_offset, arrival.completions[i].playout_offset) << i;
     }
     EXPECT_TRUE(phone.pcm == arrival.pcm);
+    EXPECT_EQ(arrival.role_offset_ms, "null"); // not tracked with arrival pacing
+}
+
+// #256 review P1: audio delayed by the link and video not is invisible to the
+// signed pairs (each role's clock has its own origin); av_role_offset_ms shows it.
+TEST(WirelessAudioWorker, RoleOffsetShowsAnAudioOnlyLinkDelay) {
+    const auto captured = replay_capture(true, 0, 1'200);
+    const auto delayed = replay_capture(true, 80'000'000, 1'200);
+    ASSERT_FALSE(captured.failure);
+    ASSERT_FALSE(delayed.failure);
+    ASSERT_NE(captured.role_offset_ms, "null");
+    ASSERT_NE(delayed.role_offset_ms, "null");
+    EXPECT_NEAR(std::stod(captured.role_offset_ms), 35, 5);
+    EXPECT_NEAR(std::stod(delayed.role_offset_ms), std::stod(captured.role_offset_ms) + 80, 2);
+    const auto skew = summarize(delayed);
+    EXPECT_LE(std::max(std::abs(skew.skew_p1), std::abs(skew.skew_p99)), 50'000);
 }
 
 
