@@ -3438,13 +3438,22 @@ struct HeldKeyframe final {
         outlet.install(std::move(made.value().producer));
         pair.emplace(std::move(made.value()));
     }
-    void frame(bool idr, std::size_t bytes = 1024) {
+    // A keyframe comes with its parameter sets unless `bare`.
+    void frame(bool idr, std::size_t bytes = 1024, bool bare = false) {
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
         p::MessageHeader header{p::ChannelRole::video, ++sequence, aa::core::Nanoseconds{ns}};
         header.video_profile = profile;
         header.video_session = 1;
         header.video_generation = generation;
-        ASSERT_TRUE(outlet.on_message({header, make_h265_au(idr, bytes, std::byte{0x22})}));
+        auto payload = make_h265_au(idr, bytes, std::byte{0x22});
+        if (idr && !bare) {
+            for (const unsigned type : {34U, 33U, 32U}) {
+                const std::array<std::byte, 7> nal{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1},
+                                                   static_cast<std::byte>(type << 1U), std::byte{1}, std::byte{0x40}};
+                payload.insert(payload.begin(), nal.begin(), nal.end());
+            }
+        }
+        ASSERT_TRUE(outlet.on_message({header, payload}));
     }
     void advance(std::int64_t ms, bool service = true) {
         for (std::int64_t n = 0; n < ms; ++n) {
@@ -3507,6 +3516,43 @@ TEST(WiredReceiver, OnlyAHeldKeyframeStopsRequests) {
     }
     EXPECT_EQ(f.nudges, 3U);
     EXPECT_EQ(f.transitions, 1U);
+}
+
+// A keyframe without its decoder configuration cannot start a consumer that
+// attached late, so it stops no request. Every codec.
+TEST(WiredReceiver, AHeldKeyframeWithoutDecoderConfigurationDoesNotStopRequests) {
+    {
+        HeldKeyframe f;
+        ASSERT_NO_FATAL_FAILURE(f.frame(true, 1024, true));
+        EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), true);
+    }
+    using Bytes = std::vector<std::byte>;
+    const auto bytes = [](std::initializer_list<unsigned> values) {
+        Bytes out;
+        for (const auto value : values) { out.push_back(static_cast<std::byte>(value)); }
+        return out;
+    };
+    struct Case final { p::VideoCodec codec; Bytes unit; bool starts; };
+    const std::vector<Case> cases{
+        {p::VideoCodec::h264, bytes({0,0,0,1,0x67,1,0,0,0,1,0x68,1,0,0,1,0x65,1}), true},
+        {p::VideoCodec::h264, bytes({0,0,0,1,0x67,1,0,0,1,0x65,1}), false}, // no PPS
+        {p::VideoCodec::h264, bytes({0,0,0,1,0x65,1,0,0,1,0x67,1,0,0,1,0x68,1}), false}, // too late
+        {p::VideoCodec::h265, bytes({0,0,1,0x42,1,0,0,1,0x44,1,0,0,1,0x26,1}), false}, // no VPS
+        // Temporal delimiter, sequence header, key frame; and the frame alone.
+        {p::VideoCodec::av1, bytes({0x12,0, 0x0a,1,0x00, 0x32,1,0x10}), true},
+        {p::VideoCodec::av1, bytes({0x12,0, 0x32,1,0x10}), false},
+    };
+    for (const auto& c : cases) {
+        HeldKeyframe f;
+        f.profile.codec = c.codec;
+        p::MessageHeader header{p::ChannelRole::video, ++f.sequence, aa::core::Nanoseconds{1}};
+        header.video_profile = f.profile;
+        header.video_session = 1;
+        header.video_generation = 1;
+        ASSERT_TRUE(f.outlet.on_message({header, c.unit}));
+        EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), !c.starts)
+            << static_cast<int>(c.codec) << " " << c.unit.size();
+    }
 }
 
 // Whatever drops the held keyframe, requests go on.

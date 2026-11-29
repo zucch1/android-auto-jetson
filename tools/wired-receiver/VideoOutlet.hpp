@@ -101,6 +101,53 @@ inline bool is_idr_au(const std::vector<std::uint8_t>& payload, protocol::VideoC
     return is_idr_au(std::span<const std::uint8_t>{payload}, codec, av1_reduced);
 }
 
+// Whether a keyframe also carries what a fresh decoder needs before it: the
+// parameter sets (H.264, H.265) or the sequence header (AV1). A phone's first
+// keyframe of a stream does (AvSink puts the codec configuration in front); a
+// later one may not. VP9 keyframes need nothing. Stops at the first picture.
+inline bool carries_decoder_start(std::span<const std::uint8_t> payload, protocol::VideoCodec codec) {
+    if (codec == protocol::VideoCodec::vp9) { return true; }
+    if (codec == protocol::VideoCodec::av1) {
+        for (std::size_t pos = 0; pos < payload.size();) {
+            const auto header = payload[pos++];
+            const auto type = (header >> 3U) & 15U;
+            if (type == 1U) { return true; }
+            if (type == 3U || type == 6U || (header & 2U) == 0) { return false; }
+            if (header & 4U) { ++pos; }
+            std::size_t length = 0;
+            bool complete = false;
+            for (unsigned i = 0; i < 8 && pos < payload.size() && !complete; ++i) {
+                const auto byte = payload[pos++];
+                length |= static_cast<std::size_t>(byte & 127U) << (i * 7U);
+                complete = (byte & 128U) == 0;
+            }
+            if (!complete || length > payload.size() - pos) { return false; }
+            pos += length;
+        }
+        return false;
+    }
+    bool vps = codec == protocol::VideoCodec::h264;
+    bool sps = false;
+    bool pps = false;
+    for (std::size_t i = 0; i + 3 < payload.size(); ++i) {
+        if (payload[i] != 0 || payload[i + 1] != 0 || payload[i + 2] != 1) { continue; }
+        const auto byte = payload[i + 3];
+        if (codec == protocol::VideoCodec::h264) {
+            const auto type = byte & 0x1FU;
+            if (type >= 1U && type <= 5U) { break; }
+            sps = sps || type == 7U;
+            pps = pps || type == 8U;
+        } else {
+            const auto type = (byte >> 1U) & 0x3FU;
+            if (type < 32U) { break; }
+            vps = vps || type == 32U;
+            sps = sps || type == 33U;
+            pps = pps || type == 34U;
+        }
+    }
+    return vps && sps && pps;
+}
+
 class VideoOutlet final : public protocol::MessageSink {
 public:
     using MediaLog = std::function<void(std::string_view kind, const std::string&)>;
@@ -383,7 +430,10 @@ public:
             return deliver_locked(lock, message);
         }
         DelayedMessage held{message.header, {message.payload.begin(), message.payload.end()}, now, now, now};
-        held.idr = held.keyframe = classify_locked(message);
+        held.keyframe = classify_locked(message);
+        held.idr = held.keyframe && carries_decoder_start(
+            std::span{reinterpret_cast<const std::uint8_t*>(message.payload.data()), message.payload.size()},
+            message.header.video_profile ? message.header.video_profile->codec : protocol::VideoCodec::h264);
         if (pacing_) { pace_locked(held); }
         delayed_bytes_ += message.payload.size();
         delayed_.push_back(std::move(held));
@@ -591,7 +641,7 @@ private:
         // What the cap counts from with phone pacing: the session's arrival.
         std::chrono::steady_clock::time_point ingress{};
         bool keyframe{};
-        bool idr{}; // a keyframe of the current stream (#257)
+        bool idr{}; // a keyframe of the current stream that starts any decoder (#257)
     };
 
     // Whether the access unit is a keyframe. Once per unit, in arrival order:
@@ -618,7 +668,9 @@ private:
     }
 
     // #257: a keyframe of the current stream is on its way through the hold.
-    // Its release ends any wait open now: frames leave in order, so whatever was
+    // It carries its own decoder configuration (one that does not may mean
+    // nothing to a consumer that attached late, so it stops no request), and
+    // its release ends any wait open now: frames leave in order, so whatever was
     // lost to open it (on the socket, in the consumer, before the first frame)
     // had left before the keyframe will. Losses that take held frames with them
     // (disconnect, replacement, overflow, reset) clear delayed_, and a newer
@@ -627,7 +679,8 @@ private:
         if (delayed_.empty()) { return false; }
         const auto& newest = delayed_.back().header;
         return std::any_of(delayed_.begin(), delayed_.end(), [&](const DelayedMessage& held) {
-            return held.idr && held.header.video_session == newest.video_session &&
+            return held.idr && held.header.video_profile == newest.video_profile &&
+                   held.header.video_session == newest.video_session &&
                    held.header.video_generation == newest.video_generation;
         });
     }
