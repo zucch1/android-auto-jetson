@@ -548,6 +548,7 @@ const char *const kUsage =
     "                         [--screen-<field> N]... [--screen-experimental-geometry]\n"
     "                         [--audio-sink pulse|pipewire|automatic]\n"
     "                         [--audio-playout-ms N] [--video-delay-ms N|match]\n"
+    "                         [--video-pacing on|off]\n"
     "                         [--audio-catch-up-watermark-ms N]\n"
     "                         [--require-usb-serial SERIAL]\n"
     "  runs the wired session over USB/AOA with TrustStore admission;\n"
@@ -576,6 +577,8 @@ const char *const kUsage =
     "  aligned with audio (default match: follow the audio playout offset,\n"
     "  starting at --audio-playout-ms; N: fixed 0..180, needs --audio-playout-ms\n"
     "  > 0 when N > 0).\n"
+    "  --video-pacing on|off: release held video by the phone's timestamps\n"
+    "  instead of its arrival times (default off).\n"
     "  --audio-catch-up-watermark-ms N: post-stall catch-up watermark in ms\n"
     "  (0 disables catch-up, default 0; else 20..200; needs --audio-playout-ms 0).\n"
     "  --screen-<field> N describes the panel in service discovery. Fields:\n"
@@ -705,6 +708,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                    index + 1 < argc) {
             if (!aa::tools::parse_audio_catch_up_watermark_ms(
                     argv[++index], playout.audio_catch_up_watermark_ms)) {
+                std::fputs(kUsage, stderr);
+                return 2;
+            }
+        } else if (std::strcmp(argv[index], "--video-pacing") == 0 && index + 1 < argc) {
+            if (!aa::tools::parse_video_pacing(argv[++index], playout.video_pacing)) {
                 std::fputs(kUsage, stderr);
                 return 2;
             }

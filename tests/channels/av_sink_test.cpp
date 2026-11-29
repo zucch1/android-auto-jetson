@@ -106,6 +106,7 @@ TEST_F(AvSinkWire, DataRequiresStartStripsTimestampAndPreservesLocalHeader) {
     EXPECT_EQ(raw.header.sequence, 42u);
     EXPECT_EQ(raw.header.timestamp, aa::core::Nanoseconds{123});
     EXPECT_EQ(sink.peer_timestamp(), 0x5555555555555555ULL);
+    EXPECT_EQ(raw.header.video_peer_timestamp_us, 0U); // video only
     ASSERT_EQ(sent.size(), 2u);
     EXPECT_EQ(sent.back(), p::encode_av_sink_ack(-7).value());
 }
@@ -228,6 +229,7 @@ TEST_F(AvSinkWire, VideoStagingDuplicateStartAndNewSessionCacheRules) {
     EXPECT_EQ(raw.received.back(), combined);
     EXPECT_EQ(raw.header.sequence, 8u);
     EXPECT_EQ(raw.header.timestamp, aa::core::Nanoseconds{321});
+    EXPECT_EQ(raw.header.video_peer_timestamp_us, 0x5555555555555555ULL);
     ASSERT_TRUE(call(data()));
     EXPECT_EQ(raw.received.back().size(), 4u);
     ASSERT_TRUE(call(config()));

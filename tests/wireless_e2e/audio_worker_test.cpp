@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <iostream>
 #include <regex>
 #include <sstream>
 #include <string>
@@ -1888,6 +1889,203 @@ TEST(WirelessAudioWorker, VideoHoldIsTheOffsetOfTheAudioItPairsWithWhileTheOffse
     EXPECT_LE(worst, 2'000'000) << "hold differs from the paired audio's reported offset";
     // The offset really moved (by three chunk periods).
     EXPECT_GT(highest - lowest, 100'000'000);
+}
+
+// #255: a real A26 Wi-Fi capture (phone timestamps and receiver arrivals of its
+// video and media audio) through the production session, AvSink, audio worker
+// and router and VideoOutlet, with arrival pacing and with phone pacing.
+struct CaptureRow final {
+    int role;
+    std::int64_t phone_step_us;
+    std::int64_t arrival_step_us;
+};
+constexpr CaptureRow kA26WifiCapture[] = {
+#include "a26_wifi_pts.inc"
+};
+
+struct PacedReplay final {
+    std::optional<aa::ErrorCode> failure{};
+    struct Release final {
+        std::int64_t stamp;
+        std::int64_t at;
+    };
+    std::vector<Release> releases{};
+    std::vector<audio::WriteCompletion> completions{};
+    std::vector<std::vector<std::byte>> pcm{};
+    std::optional<aa::wired_receiver::VideoContentClock::Stats> pacing{};
+    std::uint64_t missed_slots{};
+    std::uint64_t late_releases{};
+    std::uint64_t capped{};
+    std::size_t sent{};
+};
+
+[[nodiscard]] PacedReplay replay_capture(bool pacing) {
+    using SteadyPoint = std::chrono::steady_clock::time_point;
+    PacedReplay replay;
+    auto gate = std::make_shared<SinkGate>();
+    auto completions = std::make_shared<std::vector<audio::WriteCompletion>>();
+    auto config = quiet_wireless_config();
+    config.on_write_completed = [completions](const audio::WriteCompletion& c) { completions->push_back(c); };
+    audio::AudioRenderWorker audio{config, {}, fake_router(gate), audio::AudioRenderWorker::monotonic_now,
+                                   audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout,
+                                   audio::AudioCreditPolicy{audio::kWirelessCreditWindow}};
+    wr::Media media{audio};
+    std::int64_t now_ns = 1'000'000'000;
+    aa::wired_receiver::VideoOutlet::IdrRecoveryHooks hooks;
+    hooks.clock = [&] { return SteadyPoint{std::chrono::nanoseconds{now_ns}}; };
+    media.video.set_idr_recovery(std::move(hooks));
+    std::chrono::milliseconds fallback{};
+    bool follow = false;
+    aa::tools::configure_video_hold(media.video, audio,
+        {audio::kWirelessPlayoutDepth.count / 1'000'000, 0, std::nullopt, pacing}, follow, fallback);
+    auto pair = videotest::make_pair(ipc::NegotiatedLimits{});
+    if (!audio.ready() || !pair) { replay.failure = aa::ErrorCode::internal; return replay; }
+    media.video.install(std::move(pair.value().producer));
+    SessionHarness h;
+    h.start(media);
+    const auto chunk = pcm_chunk_2048();
+    const auto step_to = [&](std::int64_t until) {
+        for (;;) {
+            if (auto released = media.video.release_held(); !released) { return false; }
+            for (;;) {
+                const auto received = pair.value().consumer.receive(aa::core::Milliseconds{0});
+                if (!received || received.value() != ipc::ReceiveStatus::complete) { break; }
+                replay.releases.push_back({static_cast<std::int64_t>(pair.value().consumer.access_unit().timestamp_ns),
+                                           now_ns});
+            }
+            if (now_ns >= until) { return true; }
+            now_ns = std::min(until, now_ns + 1'000'000);
+        }
+    };
+    std::int64_t arrival = now_ns;
+    std::uint64_t phone_us = 131'170'409'245;
+    for (const auto& row : kA26WifiCapture) {
+        arrival += row.arrival_step_us * 1'000;
+        phone_us += static_cast<std::uint64_t>(row.phone_step_us);
+        if (!step_to(arrival)) { replay.failure = aa::ErrorCode::internal; break; }
+        h.clock.set(aa::core::Nanoseconds{arrival});
+        const bool video = row.role == 0;
+        const auto sent = h.send_service(video ? 99 : 100,
+                                         av_data_message(phone_us, video ? wiredtest::kVideoIdr : chunk));
+        if (!sent) { replay.failure = sent.error().code(); break; }
+        if (video) { ++replay.sent; continue; }
+        if (!audio.wait_idle(std::chrono::steady_clock::now() + std::chrono::seconds{2})
+            || !app::service_audio_completions(h.session, audio)) {
+            replay.failure = aa::ErrorCode::timeout;
+            break;
+        }
+    }
+    if (!replay.failure && !step_to(now_ns + 1'000'000'000)) { replay.failure = aa::ErrorCode::internal; }
+    replay.pacing = media.video.pacing_stats();
+    replay.missed_slots = media.video.missed_slots();
+    replay.late_releases = media.video.late_releases();
+    replay.capped = media.video.capped_holds();
+    audio.stop();
+    if (!audio.finish() && !replay.failure) { replay.failure = aa::ErrorCode::internal; }
+    replay.completions = *completions;
+    replay.pcm = gate->pcm;
+    return replay;
+}
+
+struct PacingSummary final {
+    std::int64_t gap_p50{}, gap_p90{}, gap_p99{}, gap_max{}; // us
+    std::size_t gaps_over_100ms{};
+    std::size_t frames{}, unpainted{};
+    std::int64_t skew_p1{}, skew_p50{}, skew_p99{}, skew_min{}, skew_max{}; // us
+    std::size_t pairs{};
+};
+
+// After the first 10 s. A frame is never painted when the next one leaves
+// within the same 60 Hz refresh. The pairs are aa_drive_smoke.av_pairs': a
+// painted frame against the write whose content interval holds its stamp, with
+// the paint (9 ms) and sink (2 ms) times of test_playout_av_alignment.py.
+[[nodiscard]] PacingSummary summarize(const PacedReplay& replay) {
+    PacingSummary out;
+    constexpr std::int64_t kFrom = 11'000'000'000;
+    constexpr std::int64_t kRefresh = 16'666'667;
+    std::vector<std::int64_t> gaps;
+    std::vector<std::int64_t> skews;
+    const auto rank = [](std::vector<std::int64_t>& v, std::size_t per_mille) {
+        std::sort(v.begin(), v.end());
+        return v.empty() ? 0 : v[std::min(v.size() - 1, v.size() * per_mille / 1000)] / 1'000;
+    };
+    for (std::size_t i = 1; i < replay.releases.size(); ++i) {
+        const auto& frame = replay.releases[i];
+        if (frame.at < kFrom) { continue; }
+        ++out.frames;
+        const auto gap = frame.at - replay.releases[i - 1].at;
+        gaps.push_back(gap);
+        out.gaps_over_100ms += gap > 100'000'000 ? 1U : 0U;
+        if (i + 1 < replay.releases.size() && replay.releases[i + 1].at / kRefresh == frame.at / kRefresh) {
+            ++out.unpainted;
+            continue;
+        }
+        const auto next = std::upper_bound(replay.completions.begin(), replay.completions.end(), frame.stamp,
+            [](std::int64_t t, const audio::WriteCompletion& c) {
+                return t < c.scheduled.count - c.playout_offset.count;
+            });
+        if (next == replay.completions.begin()) { continue; }
+        const auto& write = *(next - 1);
+        if (frame.stamp >= write.scheduled_end.count - write.playout_end_offset.count) { continue; }
+        skews.push_back((frame.at + 9'000'000 - frame.stamp) - (write.playout_offset.count + 2'000'000));
+    }
+    out.pairs = skews.size();
+    out.gap_p50 = rank(gaps, 500);
+    out.gap_p90 = rank(gaps, 900);
+    out.gap_p99 = rank(gaps, 990);
+    out.gap_max = rank(gaps, 1000);
+    out.skew_p1 = rank(skews, 10);
+    out.skew_p50 = rank(skews, 500);
+    out.skew_p99 = rank(skews, 990);
+    out.skew_min = rank(skews, 0);
+    out.skew_max = rank(skews, 1000);
+    return out;
+}
+
+std::ostream& operator<<(std::ostream& out, const PacingSummary& s) {
+    return out << "release gap us p50/p90/p99/max " << s.gap_p50 << '/' << s.gap_p90 << '/' << s.gap_p99 << '/'
+               << s.gap_max << ", over 100 ms " << s.gaps_over_100ms << ", unpainted " << s.unpainted << " of "
+               << s.frames << ", A/V pairs " << s.pairs << " us min/p1/p50/p99/max " << s.skew_min << '/'
+               << s.skew_p1 << '/' << s.skew_p50 << '/' << s.skew_p99 << '/' << s.skew_max;
+}
+
+TEST(WirelessAudioWorker, PhonePacingSmoothsARealWifiCaptureAndLeavesTheAudioAlone) {
+    const auto arrival = replay_capture(false);
+    const auto phone = replay_capture(true);
+    ASSERT_FALSE(arrival.failure) << aa::to_string(*arrival.failure);
+    ASSERT_FALSE(phone.failure) << aa::to_string(*phone.failure);
+    const auto before = summarize(arrival);
+    const auto after = summarize(phone);
+    std::cout << "arrival: " << before << "\nphone:   " << after << ", missed slots " << phone.missed_slots
+              << ", resets " << phone.pacing->resets << '\n';
+    // Nothing is dropped, every release is in order and none is a late release.
+    EXPECT_EQ(arrival.releases.size(), arrival.sent);
+    ASSERT_EQ(phone.releases.size(), phone.sent);
+    for (std::size_t i = 0; i < phone.releases.size(); ++i) {
+        if (i > 0) { EXPECT_GT(phone.releases[i].stamp, phone.releases[i - 1].stamp) << i; }
+        // Pacing only ever takes time off the hold (1 ms: the replay's step).
+        EXPECT_LE(phone.releases[i].at, arrival.releases[i].at + 1'000'000) << i;
+    }
+    EXPECT_EQ(phone.late_releases, 0U);
+    EXPECT_EQ(phone.capped, 0U);
+    EXPECT_EQ(phone.pacing->resets, 0U);
+    EXPECT_LT(phone.missed_slots, phone.sent / 100);
+    EXPECT_GT(before.gap_p99, 100'000);
+    EXPECT_GT(before.unpainted, before.frames / 20);
+    EXPECT_LE(after.gap_p99, 50'000);
+    EXPECT_LE(after.unpainted, after.frames / 200);
+    // The signed contract's limits, on truthful pairs.
+    EXPECT_GT(after.pairs, after.frames * 9 / 10);
+    EXPECT_LE(std::max(std::abs(after.skew_p1), std::abs(after.skew_p99)), 50'000);
+    EXPECT_LE(std::max(std::abs(after.skew_min), std::abs(after.skew_max)), 90'000);
+    EXPECT_LE(std::abs(after.skew_p50 - before.skew_p50), 3'000);
+    // The audio is the same audio at the same times.
+    ASSERT_EQ(phone.completions.size(), arrival.completions.size());
+    for (std::size_t i = 0; i < phone.completions.size(); ++i) {
+        ASSERT_EQ(phone.completions[i].scheduled, arrival.completions[i].scheduled) << i;
+        ASSERT_EQ(phone.completions[i].playout_offset, arrival.completions[i].playout_offset) << i;
+    }
+    EXPECT_TRUE(phone.pcm == arrival.pcm);
 }
 
 

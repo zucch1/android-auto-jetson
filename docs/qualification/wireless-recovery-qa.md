@@ -177,8 +177,30 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   model (with `--audio-max-unacked 1`, exactly #180's behaviour). Playout
   also requires the drift policy itself (`live_pcm_drift.enabled`); the
   router refuses to open without it.
+- **Video pacing** (`--video-pacing on|off`, default on for wireless, off for
+  wired; #255): the A26's video leaves the link in bunches of 4-6, but its own
+  timestamps are evenly spaced. Each held frame is stamped with its content
+  time, the phone timestamp plus the least arrival delay of the last 4 s
+  (`VideoContentClock`), and leaves at content time + hold, never later than
+  arrival + hold. A frame that arrives after that leaves at once, in order
+  (`missed_slots`). A missing, backward or implausible timestamp, a new stream
+  or 4 s without video restarts the mapping (`pacing_resets`) and that frame
+  keeps its arrival time. Audio is untouched: its reported schedule already is
+  an on-time content clock (slot minus the offset of the least-delayed chunk of
+  4 s), so content-stamped video pairs with it like for like. An arrival stamp
+  on a late frame hid that lateness from the pairs: replaying the 186 s #255
+  capture through the production audio path, painted video against the audio
+  slot of the same phone time was p1/p50/p99/max -27/-21/+103/+227 ms with
+  arrival stamps and -29/-26/-22/+35 ms paced, while the pairs read
+  +6.9/+7.5/+8.0/+8.4 ms before and +6.9/+7.5/+8.0/+68.9 ms after: the few
+  frames late past their slot now show. (The constant -26 ms is this capture's
+  audio arriving about 35 ms later than video for equal phone timestamps; as
+  before, the two roles' least delays are not equalized.) Release gaps went
+  from p50/p90/p99 31/73/152 to 33/34/42 ms, frames released within the same
+  60 Hz refresh as the next from 1047 to 0 of 5223. The live run must confirm it.
 - **Video** (`--video-delay-ms`, default `match`): the receiver holds every
-  video access unit, still stamped with its arrival time, for **the playout
+  video access unit, stamped with its content time (its arrival time with
+  `--video-pacing off`), for **the playout
   offset `audio_write_completed` reported for that frame's own timestamp**:
   the delay the audio it pairs with really plays with. The hold is decided
   when the frame is checked for release, from the writes made by then, and
@@ -367,8 +389,13 @@ withheld credit once its scaled reservation was full (about 500-680 ms of
 queued media) and bypassed 250 ms later.
 
 Telemetry for the next live window: `{"event":"wireless_media_policy",...}` at
-startup (`video_hold` "match" or "fixed", and `video_delay_ms`, always a
-number: the fixed hold, or the hold before the first playout write), and
+startup (`video_hold` "match" or "fixed", `video_delay_ms`, always a
+number: the fixed hold, or the hold before the first playout write, and
+`video_pacing` "phone" or "arrival"). With phone pacing `video_sent` (about once
+a second) carries `paced`, `missed_slots` and `pacing_resets` (totals),
+`lateness_ms` and `lateness_peak_ms` (how late the link delivered the newest
+frame, and the worst since the last record) and `envelope_us` (the least delay's
+movement since the mapping started). And
 `media_timing` carries `frames_trimmed`, `frames_silence`, `frames_skipped`,
 `frames_padded`, `frames_shed`, `playout_depth_ms`, `playout_depth_min_ms`,
 `playout_depth_max_ms`, `playout_offset_ms` (the router's target),
@@ -400,7 +427,9 @@ What a live window should check:
    above 0. `playout_offset_ms` sits above 120 ms by about the phone's group
    span; that is the real delay, and the video hold follows
    `playout_reported_offset_ms`. No `video_hold_capped` (the cap is 700 ms)
-   and no `audio_stall_bypass`.
+   and no `audio_stall_bypass`. `video_pacing` is "phone", `missed_slots` stays
+   under about 0.5% of `units` and `pacing_resets` only grows with a new stream
+   or a long video gap.
 4. No `late` failure and no `audio_sink_failure`; the session outlasts the
    ~33.5 s of window 9.
 5. The drive smoke's signed A/V criterion, judged on the run's own records
