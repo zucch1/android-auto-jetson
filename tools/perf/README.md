@@ -320,7 +320,8 @@ rate), so
 `presented_ns - scheduled_ns` includes the playout buffer and the A/V pairing
 matches a video frame with the audio that arrived with it (with phone pacing,
 wireless's default since #255, the video stamp is the time an undelayed link
-would have delivered the frame, as the audio schedule already is). Both receivers
+would have delivered the frame, as the audio schedule already is; a delay only
+one stream gets is therefore judged separately, `av_same_content`). Both receivers
 hold video for the reported offset (`--video-delay-ms match`), so the
 signed A/V contract is unchanged (`aa-wired-receiver` logs `wired_media_policy`
 and `aa-wireless-receiver` logs `wireless_media_policy` at startup). Records on

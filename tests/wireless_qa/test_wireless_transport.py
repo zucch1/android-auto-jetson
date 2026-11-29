@@ -587,7 +587,7 @@ class WirelessRunnerTests(unittest.TestCase):
         # never got there). The A/V contract fails: this fake plays no audio. A
         # 2 s drive has no full 10 s fps window, so that criterion cannot pass
         # here, but it was judged on post-preparation paints.
-        failed = sorted(c["name"] for c in result["criteria"] if not c["passed"])
+        failed = sorted(c["name"] for c in result["criteria"] if c["passed"] is False)
         self.assertEqual(failed, ["av_signed_contract", "painted_fps_per_window"], output)
         fps = base.criterion(result, "painted_fps_per_window")
         self.assertIn("expected_windows", fps, output)
@@ -1773,7 +1773,7 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
                 timeout=int(smoke.READY_TIMEOUT_S + transport.WIRELESS_STARTUP_BUDGET_S + 30))
             result = json.loads((root / "out" / "result.json").read_text())
             run_doc = json.loads((root / "out" / "run.json").read_text())
-            failed = sorted(c["name"] for c in result["criteria"] if not c["passed"])
+            failed = sorted(c["name"] for c in result["criteria"] if c["passed"] is False)
             self.assertEqual((rc, result["verdict"], failed),
                              (1, "FAIL", ["av_signed_contract", "painted_fps_per_window"]),
                              combined)

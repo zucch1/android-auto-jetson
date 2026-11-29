@@ -175,6 +175,43 @@ constants in the tool:
 | `AV_P99_ABS_MAX_MS` = 50 | (b) the nearest-rank 99th percentile of \|skew\| is <= 50 ms |
 | `AV_MAX_ABS_MS` = 90 | (c) the maximum \|skew\| is <= 90 ms |
 | `AV_COVERAGE_MIN` = 0.90 | audio covers >= 90 % of the drive; no audio, or too little, is a FAIL, never `n/a` |
+| `aa_av_same_content`: `SAME_CONTENT_MAX_ABS_MS` = 40, `WINDOW_S` = 5 (both the window-mean clause's) | `av_same_content`, only when the receiver paces video by the phone's timestamps (wireless default): in every judged 5 s window, \|mean signed skew − median `av_role_offset_ms`\| <= 40 ms. See below |
+
+### Same-content A/V with phone pacing (#255, #256)
+
+An added check; the signed contract below, its formula and its limits are
+unchanged. With phone pacing each stream is stamped on its own content clock
+(phone time + that role's least link delay of 4 s: V for video, A for audio), so
+a delay only one role gets moves that role's stamps too and the signed pairs do
+not see it. `video_sent` reports `av_role_offset_ms` = A − V. For one phone
+time, video shown − audio heard = signed pair skew − (A − V), so the criterion
+(tools/perf/aa_av_same_content.py) subtracts it, per 5 s window of the drive
+[first paint, first paint + duration]. On the #255 capture: pairs +7.5 ms,
+offset 35 ms, and the skew measured at equal phone timestamps is −26 ms; with
+audio alone 100 ms later the pairs stay at +7.6 ms, the offset is 134 ms and the
+measured skew −127 ms (`OneRoleDelayChangeMovesTheRoleOffsetAndNotThePairs`).
+Live A26 at `ba947b7a`: pair means 14.3–19.4 ms, offsets 31–37 ms, estimates
+−22.7..−11.6 ms.
+
+- **Applies** when the receiver's media policy says `video_pacing` "phone", or
+  without a policy record when `video_sent` carries the field. Otherwise (pacing
+  off, zero hold, wired default) it is recorded with `applicable: false`
+  and does not count.
+- **Judged windows** hold at least `MIN_WINDOW_PAIRS` = 30 pairs (a second of
+  30 fps video) and one offset. Nulls (first seconds, after a silence of 4 s) are
+  skipped. At least `WINDOW_COVERAGE_MIN` = 80 % of the windows after the first
+  10 s must be judged: audio may be absent for 10 % of the drive, and a silence
+  also costs the window it ends in and the 4 s until the offset is known again.
+- **Verdict:** one judged window over the limit is a FAIL. No offset at all, no
+  usable window after 10 s, too few judged windows, a malformed or untimed
+  offset, lost media telemetry or an incomplete display log is BLOCKED, never a
+  PASS. The time of a `video_sent` is its `emit_ns`, or, on wireless (which does
+  not stamp it), the `observed_ns` of the `video_ipc_send` logged before it.
+- **Cannot separate** a constant difference between the timestamps the phone
+  gives its two streams from a link delay: both are in the offset. #58 does.
+- **Soak stages do not have this criterion**: the capture keeps no
+  `av_role_offset_ms` series and the v3 report schema is closed. They are gated
+  by a smoke of the same build and phone.
 
 ### Signed A/V contract (owner decision 2026-11-16)
 

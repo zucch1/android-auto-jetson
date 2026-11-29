@@ -1410,6 +1410,181 @@ class RunnerSignalTests(unittest.TestCase):
                 self.assertEqual(runner.returncode, 1, output)
 
 
+class SameContentTests(unittest.TestCase):
+    """av_same_content: a delay of one stream only, which the signed pairs cannot see."""
+
+    def build(self, offset=lambda at_s: 34, *, pair_ms: float = 17.0, duration: int = 120,
+              policy: str | None = "phone", transport: str = "wireless", field: bool = True) -> Run:
+        # The A26 at ba947b7a: pair window means 14.3-19.4 ms, offsets 31-37 ms.
+        run = Run(duration=duration).skew(lambda at_s: pair_ms)
+        if transport == "wireless":
+            run.run["transport"] = "wireless"
+            run.receiver[2] = {"event": "diag", "kind": "session_state_changed", "session": 1, "to_state": "active",
+                               "mono_ns": ACTIVE}
+        if policy is not None:
+            run.receiver.append({"event": f"{transport}_media_policy", "video_pacing": policy})
+        # One record a second, just behind its frame's send record, as the outlet logs them.
+        for k in range(duration + 1):
+            at = run.first + k * S
+            run.receiver.append({"event": "video_ipc_send", "observed_ns": at})
+            record = {"event": "video_sent", "units": 1 + 30 * k}
+            if field:
+                record["av_role_offset_ms"] = offset(k)
+            run.receiver.append(record)
+        return run
+
+    def result(self, run: Run) -> tuple[dict, dict]:
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-") as directory:
+            result = smoke.analyze_dir(run.write(Path(directory)))
+        # Whatever it says, the signed contract is judged as before.
+        self.assertTrue(criterion(result, "av_signed_contract")["passed"])
+        return result, criterion(result, "av_same_content")
+
+    def blocked(self, run: Run, why: str) -> dict:
+        result, same = self.result(run)
+        self.assertEqual(result["verdict"], "BLOCKED", same)
+        self.assertEqual(result["blocked_on"], f"av_same_content:{why}")
+        self.assertEqual(same["inconclusive"], why)
+        return same
+
+    def test_the_live_shape_passes(self) -> None:
+        result, same = self.result(self.build(lambda at_s: 31 + at_s % 7))
+        self.assertEqual(result["verdict"], "PASS", result["criteria"])
+        self.assertIs(same["passed"], True)
+        self.assertEqual((same["windows"], same["judged_windows"], same["window_coverage"]), (24, 24, 1.0))
+        self.assertGreaterEqual(same["estimate_min_ms"], -20.0)
+        self.assertLessEqual(same["estimate_max_ms"], -14.0)
+        # The sign: audio's link 34 ms later than video's shows the video early.
+        _, flat = self.result(self.build())
+        self.assertAlmostEqual(flat["estimate_min_ms"], 17.0 - 34.0, places=3)
+
+    def test_an_audio_only_delay_fails_while_the_pairs_pass(self) -> None:
+        for added in (80, 100):
+            with self.subTest(added=added):
+                # From the first minute on: audio's own stamps move with it.
+                result, same = self.result(self.build(lambda at_s, d=added: 34 + (d if at_s >= 60 else 0)))
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertIs(same["passed"], False)
+                self.assertAlmostEqual(same["estimate_min_ms"], 17.0 - 34.0 - added, places=3)
+                self.assertEqual([w["offset_s"] for w in same["failing_windows"]], list(range(60, 120, 5)))
+
+    def test_a_video_only_delay_fails_too(self) -> None:
+        _, same = self.result(self.build(lambda at_s: -66))
+        self.assertIs(same["passed"], False)
+        self.assertAlmostEqual(same["estimate_max_ms"], 83.0, places=3)
+
+    def test_the_limit_is_the_signed_contracts_window_mean(self) -> None:
+        self.assertEqual(smoke.av_same_content.SAME_CONTENT_MAX_ABS_MS, smoke.AV_MEAN_MAX_ABS_MS)
+        for offset, passed in ((57, True), (58, False), (-23, True), (-24, False)):
+            with self.subTest(offset=offset):
+                # 17 - 57 = -40 exactly, 17 + 23 = 40 exactly.
+                self.assertIs(self.result(self.build(lambda at_s, o=offset: o))[1]["passed"], passed)
+
+    def test_one_bad_window_fails_the_drive(self) -> None:
+        _, same = self.result(self.build(lambda at_s: 134 if 50 <= at_s < 55 else 34))
+        self.assertEqual([w["offset_s"] for w in same["failing_windows"]], [50])
+
+    def test_a_window_uses_the_median_of_its_offsets(self) -> None:
+        # One odd record a window decides nothing.
+        _, same = self.result(self.build(lambda at_s: 500 if at_s % 5 == 4 else 34))
+        self.assertIs(same["passed"], True)
+
+    def test_nulls_at_startup_and_after_a_silence_are_skipped(self) -> None:
+        result, same = self.result(self.build(
+            lambda at_s: None if at_s < 6 or 40 <= at_s < 50 else 34))
+        self.assertEqual(result["verdict"], "PASS", same)
+        self.assertEqual((same["judged_windows"], same["null_offsets"]), (21, 16))
+        self.assertAlmostEqual(same["window_coverage"], 20 / 22)
+
+    def test_a_bad_window_inside_the_grace_counts(self) -> None:
+        self.assertIs(self.result(self.build(lambda at_s: 134 if 5 <= at_s < 10 else 34))[1]["passed"], False)
+
+    def test_too_much_of_the_drive_unjudged_is_blocked(self) -> None:
+        # 22 windows after the grace: 18 judged is 82 %, 17 is 77 %.
+        ok, _ = self.result(self.build(lambda at_s: None if 40 <= at_s < 60 else 34))
+        self.assertEqual(ok["verdict"], "PASS")
+        same = self.blocked(self.build(lambda at_s: None if 40 <= at_s < 65 else 34), "window_coverage")
+        self.assertIsNone(same["passed"])
+        # A failing window is a failure however little was judged.
+        result, _ = self.result(self.build(lambda at_s: None if 40 <= at_s else 134))
+        self.assertEqual(result["verdict"], "FAIL")
+
+    def test_phone_pacing_without_usable_offsets_is_blocked(self) -> None:
+        self.blocked(self.build(lambda at_s: None), "no_role_offset")  # all null
+        self.blocked(self.build(field=False), "no_role_offset")  # the field is missing
+        self.blocked(self.build(lambda at_s: 34 if at_s < 10 else None), "no_usable_window")
+        self.blocked(self.build(lambda at_s: "34"), "no_role_offset")  # not numbers
+        self.blocked(self.build(lambda at_s: True if at_s == 30 else 34), "role_offset_unusable")
+        self.blocked(self.build(lambda at_s: float("nan") if at_s == 30 else 34), "role_offset_unusable")
+        run = self.build()
+        run.receiver = [e for e in run.receiver
+                        if not (isinstance(e, dict) and e.get("event") == "video_sent")]
+        self.blocked(run, "no_role_offset")
+        untimed = self.build()
+        untimed.receiver = [e for e in untimed.receiver
+                            if not (isinstance(e, dict) and e.get("event") == "video_ipc_send")]
+        self.blocked(untimed, "no_role_offset")
+
+    def test_a_window_with_hardly_any_pairs_is_not_judged(self) -> None:
+        run = self.build(lambda at_s: 134 if 50 <= at_s < 55 else 34)
+        lo, hi = run.first + 50 * S, run.first + 55 * S
+        kept = [t for t in run.paints if lo <= t < hi]
+        for count, judged in ((29, 23), (30, 24)):
+            run.paints = [t for t in run.paints if not lo <= t < hi or t in kept[:count]]
+            self.assertEqual(self.sparse(run)["judged_windows"], judged)
+            run.paints = sorted({*run.paints, *kept})
+
+    def sparse(self, run: Run) -> dict:
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-") as directory:
+            return criterion(smoke.analyze_dir(run.write(Path(directory))), "av_same_content")
+
+    def test_not_applicable_without_phone_pacing(self) -> None:
+        for name, run in (("pacing off", self.build(policy="arrival", field=False)),
+                          # The zero-hold run reports the field and paces nothing.
+                          ("zero hold", self.build(lambda at_s: None, policy="arrival")),
+                          ("wired", self.build(policy="arrival", field=False, transport="wired")),
+                          ("before #255", self.build(policy=None, field=False))):
+            with self.subTest(name):
+                result, same = self.result(run)
+                self.assertEqual(result["verdict"], "PASS", result.get("blocked_on"))
+                self.assertIsNone(same["passed"])
+                self.assertIs(same["applicable"], False)
+                self.assertEqual(same["reason"], "phone_pacing_off")
+        # The field alone says it paces (the policy line is not needed).
+        self.assertIs(self.result(self.build(lambda at_s: 134, policy=None))[1]["passed"], False)
+
+    def test_lost_records_block_either_way(self) -> None:
+        for offset in (34, 134):
+            run = self.build(lambda at_s, o=offset: o)
+            run.receiver_tail = [dict(LOG_COMPLETE, media_backpressure=1)]
+            result, same = self.result(run)
+            self.assertEqual(result["verdict"], "BLOCKED")
+            self.assertEqual(same["inconclusive"], "media_telemetry_lost")
+        run = self.build()
+        run.display_tail = []
+        self.assertIn("av_same_content:display_log_incomplete", self.result(run)[0]["blocked_on"])
+        # Without the policy line, a lost one may be what made it applicable.
+        run = self.build(policy=None, field=False)
+        run.receiver_tail = [dict(LOG_COMPLETE, state_overflow=1, runtime_dropped=1)]
+        self.assertIn("av_same_content:receiver_state_log_lost", self.result(run)[0]["blocked_on"])
+
+    def test_an_unstamped_active_blocks_it(self) -> None:
+        run = self.build()
+        run.receiver[2] = {"event": "diag", "kind": "session_state_changed", "session": 1, "to_state": "active"}
+        self.assertIn("av_same_content:active_unstamped", self.result(run)[0]["blocked_on"])
+
+    def test_a_wired_receivers_own_stamp_times_the_offset(self) -> None:
+        run = self.build(policy="phone", transport="wired")
+        at = run.first
+        for event in run.receiver:
+            if isinstance(event, dict) and event.get("event") == "video_sent":
+                event["emit_ns"], at = at, at + S
+        run.receiver = [e for e in run.receiver
+                        if not (isinstance(e, dict) and e.get("event") == "video_ipc_send")]
+        result, same = self.result(run)
+        self.assertEqual((result["verdict"], same["judged_windows"]), ("PASS", 24), result["criteria"])
+
+
 class SendControlTests(unittest.TestCase):
     def test_full_pipe_returns_stalled_or_stopped_without_blocking(self) -> None:
         read_fd, write_fd = os.pipe()

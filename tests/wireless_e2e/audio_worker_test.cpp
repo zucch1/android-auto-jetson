@@ -1918,10 +1918,19 @@ struct PacedReplay final {
     std::uint64_t capped{};
     std::size_t sent{};
     std::string role_offset_ms{};
+    // For the independent same-peer-time skew: what the phone said, per frame
+    // and per audio chunk, and the offset reported a second apart.
+    std::vector<std::uint64_t> video_phone_us{};
+    std::vector<std::uint64_t> audio_phone_us{};
+    std::vector<std::pair<std::int64_t, std::string>> role_offsets{};
 };
 
-// `audio_late_ns` is added to every audio arrival; `rows` limits the capture.
-[[nodiscard]] PacedReplay replay_capture(bool pacing, std::int64_t audio_late_ns = 0,
+// What the link does to a captured audio chunk arriving `at` ns into the
+// capture: its extra delay, or nothing (it never arrives).
+using AudioLink = std::function<std::optional<std::int64_t>(std::int64_t at)>;
+
+// `rows` limits the capture.
+[[nodiscard]] PacedReplay replay_capture(bool pacing, const AudioLink& audio_link = {},
                                          std::size_t rows = std::size(kA26WifiCapture)) {
     using SteadyPoint = std::chrono::steady_clock::time_point;
     PacedReplay replay;
@@ -1966,23 +1975,37 @@ struct PacedReplay final {
         std::int64_t arrival;
     };
     std::vector<Message> messages;
+    std::size_t used = 0;
+    std::int64_t last_audio = 0;
     Message next{false, 131'170'409'245, now_ns};
     for (const auto& row : kA26WifiCapture) {
-        if (messages.size() == rows) { break; }
+        if (used++ == rows) { break; }
         next.video = row.role == 0;
         next.phone_us += static_cast<std::uint64_t>(row.phone_step_us);
         next.arrival += row.arrival_step_us * 1'000;
-        messages.push_back(next);
-        if (!next.video) { messages.back().arrival += audio_late_ns; }
+        auto message = next;
+        if (!next.video && audio_link) {
+            const auto late = audio_link(next.arrival - 1'000'000'000);
+            if (!late) { continue; }
+            // One role's stream is in order.
+            message.arrival = last_audio = std::max(last_audio, next.arrival + *late);
+        }
+        messages.push_back(message);
     }
     std::stable_sort(messages.begin(), messages.end(),
                      [](const Message& a, const Message& b) { return a.arrival < b.arrival; });
+    std::int64_t last_sample = now_ns;
     for (const auto& [video, phone_us, arrival] : messages) {
         if (!step_to(arrival)) { replay.failure = aa::ErrorCode::internal; break; }
         h.clock.set(aa::core::Nanoseconds{arrival});
         const auto sent = h.send_service(video ? 99 : 100,
                                          av_data_message(phone_us, video ? wiredtest::kVideoIdr : chunk));
         if (!sent) { replay.failure = sent.error().code(); break; }
+        if (arrival - last_sample >= 1'000'000'000) {
+            replay.role_offsets.emplace_back(arrival, media.video.role_offset_ms());
+            last_sample = arrival;
+        }
+        (video ? replay.video_phone_us : replay.audio_phone_us).push_back(phone_us);
         if (video) { ++replay.sent; continue; }
         if (!audio.wait_idle(std::chrono::steady_clock::now() + std::chrono::seconds{2})
             || !app::service_audio_completions(h.session, audio)) {
@@ -2110,8 +2133,8 @@ TEST(WirelessAudioWorker, PhonePacingSmoothsARealWifiCaptureAndLeavesTheAudioAlo
 // #256 review P1: audio delayed by the link and video not is invisible to the
 // signed pairs (each role's clock has its own origin); av_role_offset_ms shows it.
 TEST(WirelessAudioWorker, RoleOffsetShowsAnAudioOnlyLinkDelay) {
-    const auto captured = replay_capture(true, 0, 1'200);
-    const auto delayed = replay_capture(true, 80'000'000, 1'200);
+    const auto captured = replay_capture(true, {}, 1'200);
+    const auto delayed = replay_capture(true, [](std::int64_t) { return std::optional{80'000'000L}; }, 1'200);
     ASSERT_FALSE(captured.failure);
     ASSERT_FALSE(delayed.failure);
     ASSERT_NE(captured.role_offset_ms, "null");
@@ -2120,6 +2143,128 @@ TEST(WirelessAudioWorker, RoleOffsetShowsAnAudioOnlyLinkDelay) {
     EXPECT_NEAR(std::stod(delayed.role_offset_ms), std::stod(captured.role_offset_ms) + 80, 2);
     const auto skew = summarize(delayed);
     EXPECT_LE(std::max(std::abs(skew.skew_p1), std::abs(skew.skew_p99)), 50'000);
+}
+
+// Over releases in [from, to) s of the replay, in ms: the signed pairs' mean,
+// the reported offset's median and, independent of every stamp, the median of
+// (video shown - audio heard) for equal phone timestamps. An audio chunk is
+// written whole, in order, so the k-th write holds the k-th chunk; a frame
+// whose phone time no chunk covers has no audio to compare with.
+struct SameContent final {
+    double pair_mean{}, pair_max{}, offset{}, skew{};
+    std::size_t pairs{}, frames{}, offsets{}, nulls{};
+};
+[[nodiscard]] SameContent same_content(const PacedReplay& replay, double from, double to) {
+    SameContent out;
+    const auto seconds = [](std::int64_t ns) { return static_cast<double>(ns - 1'000'000'000) / 1e9; };
+    std::vector<double> skews, offsets;
+    double sum = 0;
+    for (std::size_t i = 0; i < replay.releases.size(); ++i) {
+        const auto& frame = replay.releases[i];
+        if (seconds(frame.at) < from || seconds(frame.at) >= to) { continue; }
+        const auto shown = frame.at + 9'000'000;
+        const auto next = std::upper_bound(replay.completions.begin(), replay.completions.end(), frame.stamp,
+            [](std::int64_t t, const audio::WriteCompletion& c) {
+                return t < c.scheduled.count - c.playout_offset.count;
+            });
+        if (next != replay.completions.begin()
+            && frame.stamp < (next - 1)->scheduled_end.count - (next - 1)->playout_end_offset.count) {
+            const auto skew = static_cast<double>((shown - frame.stamp)
+                - ((next - 1)->playout_offset.count + 2'000'000)) / 1e6;
+            sum += skew;
+            out.pair_max = std::max(out.pair_max, std::abs(skew));
+            ++out.pairs;
+        }
+        const auto phone = replay.video_phone_us[i];
+        const auto chunk = std::upper_bound(replay.audio_phone_us.begin(), replay.audio_phone_us.end(), phone);
+        if (chunk == replay.audio_phone_us.begin()) { continue; }
+        const auto into_us = static_cast<std::int64_t>(phone - *(chunk - 1));
+        if (into_us >= 42'667) { continue; }
+        const auto k = static_cast<std::size_t>(chunk - replay.audio_phone_us.begin() - 1);
+        if (k >= replay.completions.size()) { continue; }
+        skews.push_back(static_cast<double>(shown - (replay.completions[k].scheduled.count + 2'000'000
+                                                     + into_us * 1'000)) / 1e6);
+    }
+    for (const auto& [at, text] : replay.role_offsets) {
+        if (seconds(at) < from || seconds(at) >= to) { continue; }
+        if (text == "null") { ++out.nulls; } else { offsets.push_back(std::stod(text)); }
+    }
+    const auto median = [](std::vector<double>& v) {
+        if (v.empty()) { return 0.0; }
+        std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(v.size() / 2), v.end());
+        return v[v.size() / 2];
+    };
+    out.frames = skews.size();
+    out.offsets = offsets.size();
+    out.pair_mean = out.pairs ? sum / static_cast<double>(out.pairs) : 0;
+    out.offset = median(offsets);
+    out.skew = median(skews);
+    return out;
+}
+
+std::ostream& operator<<(std::ostream& out, const SameContent& s) {
+    return out << "pairs " << s.pairs << " mean " << s.pair_mean << " max " << s.pair_max << ", offset " << s.offset
+               << " (" << s.offsets << ", null " << s.nulls << "), same phone time " << s.skew << " over " << s.frames;
+}
+
+// #256 review: audio's link alone becomes 100 ms slower for 25 s and then
+// recovers. Equal phone times end up 100 ms further apart and the signed pairs
+// do not move; av_role_offset_ms does, and pair mean - offset (the smoke's
+// av_same_content) is the skew measured at equal phone times, throughout.
+TEST(WirelessAudioWorker, OneRoleDelayChangeMovesTheRoleOffsetAndNotThePairs) {
+    const auto replay = replay_capture(true, [](std::int64_t at) {
+        return std::optional<std::int64_t>{at >= 25'000'000'000 && at < 50'000'000'000 ? 100'000'000 : 0};
+    });
+    ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
+    ASSERT_EQ(replay.releases.size(), replay.video_phone_us.size());
+    ASSERT_EQ(replay.completions.size(), replay.audio_phone_us.size()); // one write a chunk
+    const auto before = same_content(replay, 12, 25);
+    const auto during = same_content(replay, 35, 50);
+    const auto after = same_content(replay, 60, 74);
+    std::cout << "before: " << before << "\nduring: " << during << "\nafter:  " << after << '\n';
+    for (const auto* part : {&before, &during, &after}) {
+        EXPECT_GT(part->pairs, 100U);
+        EXPECT_GT(part->frames, 100U);
+        EXPECT_GE(part->offsets, 5U);
+        EXPECT_EQ(part->nulls, 0U);
+        // The signed contract's limits hold in every part...
+        EXPECT_LE(std::abs(part->pair_mean), 40);
+        EXPECT_LE(part->pair_max, 90);
+        // ...and the estimate is what is really shown against what is heard.
+        EXPECT_NEAR(part->pair_mean - part->offset, part->skew, 3);
+    }
+    // And over the whole replay, the two steps included.
+    const auto whole = summarize(replay);
+    std::cout << "whole:  " << whole << '\n';
+    EXPECT_LE(std::max(std::abs(whole.skew_p1), std::abs(whole.skew_p99)), 50'000);
+    EXPECT_LE(std::max(std::abs(whole.skew_min), std::abs(whole.skew_max)), 90'000);
+    EXPECT_NEAR(during.pair_mean, before.pair_mean, 3);
+    EXPECT_NEAR(during.offset - before.offset, 100, 5);
+    EXPECT_NEAR(after.offset, before.offset, 5);
+    EXPECT_LE(std::abs(before.pair_mean - before.offset), 40); // av_same_content: pass, FAIL, pass
+    EXPECT_GT(std::abs(during.pair_mean - during.offset), 80);
+    EXPECT_LE(std::abs(after.pair_mean - after.offset), 40);
+}
+
+// One role starts over: audio pauses for 6 s and comes back. No offset is
+// reported while there is none, nor until 4 s after; then it is the same again.
+TEST(WirelessAudioWorker, OneRoleResetIsReportedAsNullAndTheRoleOffsetRecovers) {
+    const auto replay = replay_capture(true, [](std::int64_t at) {
+        return at >= 25'000'000'000 && at < 31'000'000'000 ? std::nullopt : std::optional<std::int64_t>{0};
+    });
+    ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
+    const auto before = same_content(replay, 12, 25);
+    const auto silent = same_content(replay, 29.5, 35);
+    const auto after = same_content(replay, 45, 74);
+    std::cout << "before: " << before << "\nsilent: " << silent << "\nafter:  " << after << '\n';
+    EXPECT_EQ(silent.offsets, 0U);
+    EXPECT_GE(silent.nulls, 4U);
+    EXPECT_EQ(after.nulls, 0U);
+    EXPECT_GE(after.offsets, 20U);
+    EXPECT_NEAR(after.offset, before.offset, 5);
+    EXPECT_LE(after.pair_max, 90);
+    ASSERT_EQ(replay.completions.size(), replay.audio_phone_us.size());
+    EXPECT_NEAR(after.pair_mean - after.offset, after.skew, 3);
 }
 
 

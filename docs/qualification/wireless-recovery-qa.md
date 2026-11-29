@@ -200,7 +200,7 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   slot of the same phone time was p1/p50/p99/max -27/-21/+103/+227 ms with
   arrival stamps and -29/-26/-22/+35 ms paced, while the pairs read
   +6.9/+7.5/+8.0/+8.4 ms before and +6.9/+7.5/+8.0/+68.9 ms after: the few
-  frames late past their slot now show. (The constant -26 ms is this capture's
+  frames late past their slot now show. (The constant -26 ms, +7.5 ms of the pairs minus the 35 ms role offset, is this capture's
   audio arriving about 35 ms later than video for equal phone timestamps; as
   before, the two roles' least delays are not equalized.) Release gaps went
   from p50/p90/p99 31/73/152 to 33/34/42 ms, frames released within the same
@@ -408,10 +408,14 @@ the last 4 s, i.e. how much later audio arrives than video for equal phone times
 (positive: audio later, video shown early by about that much); null until both
 roles have had 4 s, and after 4 s without one. It includes any difference
 between the phone's two timestamp origins, which the receiver cannot tell apart
-from a delay. The signed A/V contract cannot see it: it pairs each role on that
-role's own least delay, so an audio-only delay moves the audio and its stamps
-together. It gates nothing; #58 (physical sync) judges what is heard and seen.
-And
+from a delay. The signed A/V contract alone cannot see it: it pairs each role on
+that role's own least delay, so an audio-only delay moves the audio and its
+stamps together. The drive smoke's `av_same_content` criterion covers it: in
+each 5 s window the mean signed pair skew minus the median `av_role_offset_ms`
+must be within 40 ms (the subtraction turns the pairs into video against the
+audio of the same phone time; the replay tests measure that directly and it
+agrees). The soak report does not have it yet (see the runbook). #58 (physical
+sync) judges what is heard and seen. And
 `media_timing` carries `frames_trimmed`, `frames_silence`, `frames_skipped`,
 `frames_padded`, `frames_shed`, `playout_depth_ms`, `playout_depth_min_ms`,
 `playout_depth_max_ms`, `playout_offset_ms` (the router's target),
@@ -447,7 +451,7 @@ What a live window should check:
    under about 0.5% of `units` and `pacing_resets` only grows with a new stream,
    a long video gap or a phone clock step. `av_role_offset_ms` is steady (about
    35 in the #255 capture); one that moves and stays is an A/V offset the signed
-   criterion below does not see.
+   criterion below does not see, and `av_same_content` does.
 4. No `late` failure and no `audio_sink_failure`; the session outlasts the
    ~33.5 s of window 9.
 5. The drive smoke's signed A/V criterion, judged on the run's own records

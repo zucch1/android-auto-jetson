@@ -89,6 +89,7 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(TOOLS / "perf"))
 import aa_av_contract as av_contract  # noqa: E402
+import aa_av_same_content as av_same_content  # noqa: E402
 import aa_log_integrity as integrity  # noqa: E402
 import aa_moving_map as moving_map  # noqa: E402
 import aa_transport as transport  # noqa: E402
@@ -300,7 +301,7 @@ def av_pairs(presented: list[dict], valid_audio: list[dict]) -> list[tuple[int, 
 
 
 def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | None, run: dict) -> dict:
-    """Evaluate the four #137 criteria over one run. ``run`` is the runner's record.
+    """Evaluate the #137 criteria (and, phone-paced, the same-content A/V one) over one run. ``run`` is the runner's record.
 
     Every time comes from the records' own source stamps (#90 review 4): the
     drive is anchored at the ``active`` record's ``emit_ns`` and IDR episodes at
@@ -411,11 +412,29 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                      and isinstance(e.get("scheduled_ns"), int)]
     audio = [e for e in receiver if e.get("event") == "audio_write_completed"]
     valid_audio, invalid_audio = _valid_audio(audio)
-    av = av_contract.evaluate(av_pairs(window_paints, valid_audio),
+    pairs = av_pairs(window_paints, valid_audio)
+    av = av_contract.evaluate(pairs,
                               [(slot["scheduled_ns"], slot["scheduled_end_ns"]) for slot in valid_audio],
                               start_ns, end_ns, max_clause="cap")  # the smoke keeps max <= 90 ms
     criteria.append(_criterion("av_signed_contract", av.pop("passed"), limits=av_contract.LIMITS,
                                invalid_audio_slots=invalid_audio, **av))
+
+    # 5. Same-content A/V (tools/perf/aa_av_same_content.py): what those pairs
+    # cannot see, a delay of one stream only. Only phone pacing reports it.
+    same_applies = av_same_content.phone_pacing(receiver)
+    same_taint = None
+    if same_applies:
+        samples, nulls, unusable = av_same_content.offsets(receiver)
+        same = av_same_content.evaluate(pairs, samples, start_ns, end_ns)
+        if same["passed"] is True and unusable:
+            same.update(passed=None, reason="role_offset_unusable")
+        if same["passed"] is None:
+            same_taint = same["reason"]  # inconclusive is never a pass
+        criteria.append(_criterion("av_same_content", same.pop("passed"), limits=av_same_content.LIMITS,
+                                   offsets=len(samples), null_offsets=nulls, unusable_offsets=unusable, **same))
+    else:
+        criteria.append(_criterion("av_same_content", None, applicable=False,
+                                   reason=av_same_content.NOT_APPLICABLE))
 
     # #90 review: a record that was lost (or a log never proven complete) can
     # fake or hide a result. A criterion whose inputs may be incomplete is
@@ -468,10 +487,19 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     # Pairing a subset of slots or frames can move the signed contract either way.
     if receiver_media or display_lost:
         tainted["av_signed_contract"] = "media_telemetry_lost" if receiver_media else "display_log_incomplete"
+    if same_applies:
+        if receiver_media or display_lost:
+            same_taint = "media_telemetry_lost" if receiver_media else "display_log_incomplete"
+    elif wireless and receiver_state:
+        same_taint = "receiver_state_log_lost"  # the policy that says it applies may be what was lost
+    if same_taint:
+        tainted["av_same_content"] = same_taint
     if anchor_issue:
         # Without the source-stamped activation the window itself is unknown.
         for name in ("painted_fps_per_window", "waiting_idr_max", "av_signed_contract"):
             tainted[name] = anchor_issue
+        if same_applies:
+            tainted["av_same_content"] = anchor_issue
     confirmed_fail = [c["name"] for c in criteria if c["passed"] is False and c["name"] not in tainted]
     blocked_on = None
     if confirmed_fail:
@@ -1255,7 +1283,8 @@ def _print_summary(result: dict) -> None:
         state = {True: "pass", False: "FAIL", None: "n/a"}[c["passed"]]
         extra = {k: v for k, v in c.items() if k in (
             "min_fps", "floor_fps", "longest_s", "pairs", "reason", "windows", "clauses",
-            "coverage", "abs_p99_ms", "abs_max_ms", "worst_window_mean_ms")}
+            "coverage", "abs_p99_ms", "abs_max_ms", "worst_window_mean_ms",
+            "judged_windows", "estimate_min_ms", "estimate_max_ms")}
         print(f"  {state:4} {c['name']} {json.dumps(extra)}")
 
 
