@@ -54,7 +54,9 @@ receiver ──(unchanged wire: encoded AUs over SOCK_SEQPACKET)──► consum
 
 ```cpp
 namespace aa::consumer {
-enum class VideoPath : std::uint8_t { automatic, gpu_zero_copy, gpu_copy, cpu };
+enum class VideoPath : std::uint8_t {
+    automatic, gpu_zero_copy, gpu_blit, gpu_upload, nvdec_cpu, software   // §10 maps them to #85's modes
+};
 class SyncFd;            // owning sync_file fd; never -1
 class ContextFinished;   // proof that glFinish returned without error on a live context that used the allocation
 class FrameLease {       // move-only; owns the backend allocation until it is retired
@@ -91,15 +93,15 @@ that allocation. Any check that fails is a typed refusal.
    and NVIDIA multimedia package versions, decoder backend, codec, bit depth and coded-size class.
    - Each entry fixes the modifier and how offsets and pitches are derived.
    - Every new capture pool is checked against its entry: plane count, allocation size and offsets.
-   - Every new capture pool also passes a **known-frame validation** before stream data reaches it. A built-in IDR
-     of that codec and size class is decoded into the pool, sampled through the real import path, and checked on a
-     small region. It is then discarded, and the stream starts at its own self-configuring IDR.
+   - Every new capture pool also passes a **known-frame validation** on its own decoder handle, before any stream AU
+     is submitted to that handle. The sequence is in §8 ("Opening a qualified-layout handle"). The result belongs to
+     that pool only: another handle, another REQBUFS or another pool inherits nothing from it.
 3. **Anything else is refused.** Unknown configuration, failed check or changed platform fingerprint: typed refusal
    `layout_unqualified`.
    - The fingerprint covers L4T revision, package versions, EGL vendor and version, and kernel release.
    - `automatic` then uses the next qualified path, with the cause recorded.
-4. **Start-up check.** The known-frame check at backend start only guards against regressions inside a qualified
-   configuration. It never qualifies a new one.
+4. **What the check proves.** A known-frame check, per pool or at start-up, only guards against regressions
+   inside a qualified configuration. It never qualifies a new one.
 
 How a layout is derived matters: size, offsets and pitch are constraints, and more than one layout fits them. The
 EGL modifier query names what the importer accepts, not how a buffer was allocated [M: E3]. An allowlist entry
@@ -234,21 +236,61 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   (#259: an old keyframe must not end a new stream's wait).
 - **Output identity** follows codec-specific parsing and framing, including reordered, hidden and multiple outputs.
   Reference AUs are never skipped to pace display.
+- **Opening a qualified-layout handle** (first open, and every reopen). The first real self-configuring random-access
+  AU is **held by the worker, not submitted**, until step 5.
+  1. Open a new handle with a new `capture_generation`. Submit the built-in known IDR that matches the held AU's
+     codec, profile, bit depth, coded size and DPB parameters. The `SOURCE_CHANGE` it causes is the only one allowed.
+     Allocate the capture pool and record its buffer identities (inode and size).
+  2. Decode it into that pool, sample it through the real import path with the allowlist entry's layout, and check a
+     small region. Its identity is reserved: it never reaches the mailbox, pacing, presentation telemetry, startup
+     credit or a decoded-frame callback.
+  3. Retire that lease (§4). Then drain with `V4L2_DEC_CMD_STOP` until `V4L2_BUF_FLAG_LAST`, and flush by
+     `STREAMOFF` and `STREAMON` on OUTPUT and CAPTURE. There is no `REQBUFS`, so the pool stays allocated.
+  4. Reset the parser and the output-identity mapping. No reference or parameter set from the known IDR may serve a
+     real AU; the held AU carries its own.
+  5. Submit the held AU. Publish a picture only if its buffer belongs to the recorded pool.
+  - **A `SOURCE_CHANGE` after step 2 means the validated pool is being replaced.** Nothing from the new pool is
+    published and the handle is closed. If it was the held AU itself that caused it, this configuration cannot be
+    validated this way: refuse it with `layout_unqualified` (cause `pool_replaced`), without retrying the same probe.
+  - **Deadline:** 1 s from open to step 5, else `layout_unqualified` (cause `validation_timeout`). AUs that wait count
+    against §7's byte and age limits. When those run out, the held AUs are dropped and counted, and one recovery
+    keyframe is requested through the existing rate-limited coordinator.
+  - **Not measured yet:** whether the decoder keeps its pool from the known IDR to a real IDR with other parameter
+    sets, and whether steps 3-4 leave it clean. PR 4 measures this **first**, for each allowlist class. If no class
+    keeps its pool, route A has no acceptable validation and stays unavailable until the owner approves another rule
+    for §3. The per-pool check is not dropped silently.
 - **Profile change.** A new `unit.profile` with an IDR (`docs/INTEGRATION-CONTRACT.md` §4) gives a new stream: the
-  old one goes through §9's healthy shutdown, then a new one opens.
-- **In-stream configuration change** (not expected from Android Auto; inferred, not measured):
-  - **Descriptor route:** it stalls the decoder [M: E10]. That route therefore detects any change of decoder
-    configuration before submission and reopens. Parameter sets may arrive before the IDR, so detection is
-    codec-neutral, not "parse the SPS of each IDR".
-  - **V4L2 route:** on `SOURCE_CHANGE`, dequeue capture until `V4L2_BUF_FLAG_LAST`. Old pictures are published or
-    counted as dropped. Keep OUTPUT streaming.
-    - Free the capture queue (`REQBUFS(0)`) only when every old-generation lease is retired; then reallocate on the
-      same handle, which starts a new `capture_generation`.
-    - If any old buffer is quarantined, a same-handle reallocation is forbidden. Open a new handle and resume from a
-      self-configuring random-access AU, or request one.
-    - [M] Reallocation with no outstanding leases worked in four cases (E10). A serial fixture says nothing about
-      overlapping handles or retired pools, so PR 4 tests those.
-  - Any change the route has not qualified: fail typed and use the existing rate-limited recovery coordinator.
+  old one goes through §9's healthy shutdown, then a new one opens as above.
+- **In-stream configuration change** (not expected from Android Auto; inferred, not measured). Both routes handle it by
+  **reopening, not by reallocating on a live handle**:
+  - **Detected before submission (the normal case).** The worker compares each AU's decoder configuration with the
+    running one. Parameter sets may arrive before the IDR, so detection is codec-neutral, not "parse the SPS of each
+    IDR". The changed AU and its parameter sets are held and nothing of them reaches the old handle. The old handle
+    is drained and its pictures go to the mailbox in order. Then §9's healthy shutdown runs and a new handle opens with
+    the held AU. No AU is lost if this fits §7's limits.
+  - **Missed, so the running V4L2 handle raises `SOURCE_CHANGE`.** Compressed input and references may already span
+    the boundary, so nothing is injected into that handle and its capture queue is not reallocated. Close admission.
+    Dequeue to `V4L2_BUF_FLAG_LAST`, and publish or count the old pictures. Then `STREAMOFF` OUTPUT: every AU queued
+    there is dropped and counted as `dropped_stream_change`. Close the handle (§9). AUs not yet submitted are kept only
+    from the first self-configuring random-access AU onwards. If there is none, one recovery keyframe is requested.
+    Reopen at that AU, as above.
+  - **Bounds.** One reopen per change. From detection to the first published new picture: 2 s after an eligible AU is
+    available. If none arrives within the existing five-second retention, or the new open fails, the result is a typed
+    fault, then §14's path rules. A second change during a reopen restarts it at the newest eligible AU and counts as
+    one attempt; three attempts without a published picture are a fault.
+  - **Old buffers.** A quarantined lease forbids reuse of its handle. The new handle is admitted only within §9's
+    budget for live pools.
+  - **Descriptor route.** It must detect the change before submission, because the decoder stalls otherwise
+    [M: E10]. Its layout is reported per allocation, so it opens without the known-frame sequence (§3 rule 1 applies).
+  - [M] V4L2 reallocation on one handle with no outstanding leases worked in four cases (E10). It stays evidence only:
+    no shipped path uses it while §3 rule 2 applies.
+  Any change the route has not qualified: fail typed and use the existing rate-limited recovery coordinator.
+- **PR 4 tests**, with the validation itself running, on real hardware: size changes in both directions per codec,
+  with at least four AUs queued on OUTPUT and reordered pictures pending, both detected before submission and forced
+  through the missed path. Also: a retained and a quarantined old lease; a new IDR with the same size and other
+  parameter sets; a failed and a timed-out validation; a `SOURCE_CHANGE` injected after step 2; a second change
+  during the reopen; overlapping old and new pools. Pass: no picture from an unvalidated pool is published, the
+  first published picture passes the pixel gate, every AU is delivered or counted, and the bounds hold.
 
 ## 9. Healthy shutdown and fault handling [P]
 
@@ -282,13 +324,29 @@ Healthy teardown has a **1 s** deadline.
 
 ## 10. Presentation modes and default eligibility [P]
 
-| Mode | What runs | Copies |
-|---|---|---|
-| `direct` | `QSGRenderNode` samples the decoder's exported allocation | no application decoded-pixel map, copy, upload or readback in production |
-| `blit` | Samples the allocation, writes an RGBA8 target, which a `QSGSimpleTextureNode` draws | one GPU copy per blit performed, **including a blit discarded before swap**; reported by unique frame and reason |
+Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick item.
 
-- **Environment.** Both need the OpenGL RHI and EGL on X11 [M: the import failed under GLX in the tested
-  configuration, E11].
+| Path (#85 mode) | What runs | Copies |
+|---|---|---|
+| `software` (A) | OpenH264, CPU conversion, raster paint. Today's qualified baseline | today's CPU copies |
+| `nvdec_cpu` (B) | NVDEC → system memory, CPU conversion, raster paint. Today's `nvidia` backend | today's CPU copies |
+| `gpu_upload` (C) | NVDEC → `nvvidconv` → system memory → GL texture upload; YUV→RGB in a shader. It samples no decoder allocation, so it needs **no layout, no DMA-BUF import and no §15 decision** | every CPU copy and every GL upload, counted per frame |
+| `gpu_zero_copy`, presented `direct` (D) | `QSGRenderNode` samples the decoder's exported allocation | no application decoded-pixel map, copy, upload or readback in production |
+| `gpu_blit` (D with a GPU copy) | Samples the **same** allocation as direct, so it needs the same layout and import, writes an RGBA8 target, which a `QSGSimpleTextureNode` draws | one GPU copy per blit performed, **including a blit discarded before swap**; reported by unique frame and reason |
+
+- **`gpu_blit` is not #85's mode C.** It exists for Qt compositing. `gpu_upload` is the issue's comparator, and the GPU
+  presentation left when the DMA-BUF layout or import is not qualified.
+- **`gpu_upload` rules.** Planes are uploaded as separate 2D textures, with stride handled on upload. The shader uses
+  the stream's matrix and range (§3, "Colour"). Frames come from the CPU adapter, so §4's fence rules apply only to
+  its textures and upload buffers: none is rewritten until its last draw is covered. The pixel, telemetry and
+  scene gates are the same as for the other GPU paths. 8-bit only in v1; 10-bit is refused (`codec_unsupported`).
+- **Flags.** `--video-path=automatic|gpu_zero_copy|gpu_blit|gpu_upload|nvdec_cpu|software`, one value per row.
+  - The existing `--decoder-backend` keeps its meaning when `--video-path` is absent: `software` is A, `nvidia` is B,
+    and `automatic` is today's rule.
+  - Giving both with conflicting values is a usage error.
+  - Every log, report and telemetry record carries the effective path, so a comparison never mixes rows.
+- **Environment.** All three GPU paths need the OpenGL RHI; `gpu_zero_copy` and `gpu_blit` also need EGL on
+  X11 [M: the import failed under GLX in the tested configuration, E11].
 - **Qt builds.** 6.4.2 for the reference display; 6.8.3 or 6.11.3 for infotainment. The spike ran standalone builds
   of all three (E11).
 - **Becoming the default.** A mode becomes eligible for `automatic` only after the synthetic gates (§16), the
@@ -300,7 +358,8 @@ Healthy teardown has a **1 s** deadline.
   - the touch rectangle; the effects the mode supports;
   - the map's cadence within 10% of a reproducible animation baseline under the same workload;
   - one hour with fd, import and quarantine counters back at their baseline.
-  If `direct` fails something `blit` passes, `blit` is the candidate.
+  If `gpu_zero_copy` fails something `gpu_blit` passes, `gpu_blit` is the candidate; the same holds for `gpu_upload` after
+  `gpu_blit`.
 
 ## 11. Telemetry and presentation identity [P]
 
@@ -373,7 +432,8 @@ compatible, in the existing `a{ss}` style.
 
 - **The two axes are independent.** An automatic path never changes an explicit profile, and an automatic profile
   never changes an explicit path.
-- **Automatic ranking** is explicit and deterministic: qualified paths first, `gpu_zero_copy`, `gpu_copy`, `cpu`.
+- **Automatic ranking** is explicit and deterministic: qualified paths only, in the order
+  `gpu_zero_copy`, `gpu_blit`, `gpu_upload`, `nvdec_cpu`, `software`.
   The profile is the highest qualified one the phone accepts, with 1080p60 as the 1080p panel's target. 1440p60
   stays selectable where it is locally supported, downscaled on a 1080p panel.
 - **Explicit values never fall back.** An explicit profile is enforced through offer and index validation; a phone
@@ -445,7 +505,7 @@ investigate if the owner prefers a reported layout. **The owner decides:**
    - capture fd, inode and plane identity;
    - map address, length and result.
    Pixel readback stays in separate correctness runs. Direct mode must show no application decoded-pixel map, copy,
-   upload or readback. Blit counts as in §10. Driver and engine evidence, and matched EMC/VIC/GPU load where
+   upload or readback. Blit and upload count as in §10. Driver and engine evidence, and matched EMC/VIC/GPU load where
    readable, are recorded.
 3. **Lifetime, with injected faults.**
    - Injected cases: unused drop; bind or draw failure after submission; destruction without retirement; fence
@@ -457,7 +517,8 @@ investigate if the owner prefers a reported layout. **The owner decides:**
      fixture's expected outputs are decoded meanwhile.
    - A pending fence or a blocked detach: one typed fault within 1 s, no reuse, bounded resources.
    - Healthy teardown in ≤ 1 s. The report says which case ran.
-5. **Reopens.** 100 same-size reopens and every §8 change case. The first frame of each passes gate 1, and the
+5. **Reopens.** 100 same-size reopens and every §8 change case, with §8's validation running in each.
+   The first frame of each passes gate 1, and the
    resource counters return to their baseline.
 6. **Choices.** An explicit path or profile that cannot run is refused with its typed reason and never falls back.
 7. **Telemetry.** Ordered stages for every matched frame, and a disposition for every frame that misses a stage
@@ -468,8 +529,7 @@ investigate if the owner prefers a reported layout. **The owner decides:**
   codec, profile and bit depth that NVDEC decodes.
 - Pinned: warm-up, input window, drain, window and percentile definitions, sampling of CPU, RSS and power, and the
   display and driver builds.
-- The CPU software path, the existing NVDEC-to-CPU path, GPU blit and direct are compared under matched conditions.
-  A mode that is blocked is reported with its measured reason.
+- All five paths of §10 are compared under matched conditions, at each rate the path can run.
 - A miss is reported with its cause. These targets block `automatic` eligibility, not a merge.
 
 | Target | Value |
@@ -482,6 +542,33 @@ investigate if the owner prefers a reported layout. **The owner decides:**
 | VDD_IN at 1080p60 | ≤ 7.5 W |
 | fence observation p99 after the drawing pass | ≤ 33 ms |
 | 30-minute run | no errored fence, quarantine or import failure; RSS stable over a defined post-warm-up window |
+
+**#85 comparison matrix (mandatory before the issue closes; additional to the 60 fps targets, not replaced by them).**
+
+| Rows (H.264, like for like) | `software` (A, baseline) | `nvdec_cpu` (B) | `gpu_upload` (C) | `gpu_zero_copy` (D) | `gpu_blit` |
+|---|---|---|---|---|---|
+| 720p30 synthetic, 1800 s | required | required | required | required | required |
+| 1080p30 synthetic, 1800 s | required | required | required | required | required |
+| 720p30 live phone, 1800 s | required | required | required | required | required |
+| 1080p30 live phone, 1800 s | required | required | required | required | required |
+
+- **Each cell ends as one of three outcomes:** `PASS`; `FAIL` with the failed gate and its measured cause; or `BLOCKED`
+  with the reason and the evidence. There are no empty cells.
+  - `BLOCKED` means the path is not implemented, or cannot run on the platform, or the phone refused the profile
+    (`phone_rejected`). "Not run" is not an outcome.
+  - A live 1080p30 cell blocked by the phone does not excuse its synthetic cell. It stays open until a phone that
+    accepts the profile is available, or the owner accepts it as blocked.
+  - Every implemented path must have a live 1800 s `PASS` or `FAIL` at 720p30. That is #85's acceptance, and it cannot
+    be blocked by the phone.
+- **Conditions.** Within a row, all cells use the same build commit, input (the same stream for synthetic rows; the same
+  phone, tone and screen content for live rows), Qt, display, power mode and warm-up. A is run first and again last, so
+  drift shows. Live cells run under #85's unchanged gates (A/V, audio latency, receiver CPU, RSS and growth, crashes),
+  as tightened by the live contract below.
+- **Recorded per cell:** decode p50/p95/max; schedule-to-present p50/p99/max on the dual endpoints of §11; received,
+  painted and dropped frames; display CPU per thread and RSS; GPU, NVDEC, VIC and EMC load where readable; CPU copies,
+  copied bytes and GL uploads per frame; VDD_IN and peak temperature.
+- **Who runs it.** PR 9 fills the synthetic rows; PR 10 fills the live rows. Their results and the recommendation go to
+  #85 as one table. #79's further profiles add rows; they remove none.
 
 **Live gates (#79).** The existing signed A/V contract (`tools/perf/aa_av_contract.py`) applies unchanged, on the
 approved endpoint (§11):
@@ -504,14 +591,15 @@ operator flags stay.
 | 2 | Decode worker on the existing CPU path (§7) | 1 |
 | 3 | Large AUs over the real IPC (§13) | 1 |
 | 4 | GPU backend, descriptor, layout qualification, leases and faults (§3-§9) | 1, 2, the owner's §15 decision |
-| 5 | Shared Qt Quick item; prototype on a mocked lease, then integrate in the reference display and the real scene (§5, §10, §11) | prototype: 1; integration: 4 |
+| 5 | Shared Qt Quick item; prototype on a mocked lease, then `gpu_upload`, then integrate the GPU backend, in the reference display and the real scene (§5, §10, §11) | prototype: 1; `gpu_upload`: 2; integration: 4 |
 | 6 | Profile negotiation and user settings (#79, #221, §14) | control-API contract: 1; implementation: 4, 5 |
 | 7 | Pacing (§12) | 1, #256 |
 | 8 | Cold start on the GPU path (#76/#77 behaviour unchanged unless the owner changes it). Measures first eligible key, first valid decode and scene presentation, warm controls and genuinely cold conditions, separately from startup wait and IDR expiry | 4 |
-| 9 | Synthetic qualification (§16) against an explicit provisional offer manifest | 3, 4, 5, 7, 8 |
-| 10 | Phone runs. The qualified path becomes `automatic`'s choice, from final capability and qualification results | 6, 9 |
+| 9 | Synthetic qualification (§16), including the matrix's synthetic rows, against an explicit provisional offer manifest | 3, 4, 5, 7, 8 |
+| 10 | Phone runs, including the matrix's live rows. The qualified path becomes `automatic`'s choice, from final capability and qualification results | 6, 9 |
 
-After this PR, 2, 3, 7, 5's prototype and 6's contract can proceed in parallel. 4 waits for the owner. 8 can run
+After this PR, 2, 3, 7, 5's prototype and 6's contract can proceed in parallel, and `gpu_upload` follows 2.
+4 waits for the owner. 8 can run
 alongside 5's integration.
 
 ## A. Evidence appendix [M]
