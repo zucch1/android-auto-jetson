@@ -26,6 +26,7 @@ def wireless_result(name: str, provenance: dict, stamp: str, *, scoped: bool = F
     # A sparse synthetic series still exercises every signed A/V gate.
     raw = capture_v3(seconds, provenance, pair_interval_ns=500_000_000)
     usb = {'readable': True, 'phone_attached': True, 'aoa_attached': False}
+    usb_during = [{'t_s': float(t), **usb} for t in range(0, seconds + 1, 30)]
     power = {'usb_powered': True, 'level': 85, 'status': 2, 'temperature_c': 29.5}
     snapshot = {'wifi': {'connected': True, 'channel': 36, 'frequency_mhz': 5180}}
     raw.update(mode='wireless', ap_channel=36, ap_interface='wlan0',
@@ -33,7 +34,7 @@ def wireless_result(name: str, provenance: dict, stamp: str, *, scoped: bool = F
                link={'phone_usb_cabled': True, 'adb_bound': True, 'adb_bound_after': True,
                      'before': snapshot, 'after': snapshot,
                      'phone_power': {'before': power, 'after': power},
-                     'host_usb': {'before': usb, 'during': [usb], 'after': usb}})
+                     'host_usb': {'before': usb, 'during': usb_during, 'after': usb}})
     if scoped:
         raw['thermal_policy'] = asdict(NANO_THERMAL_POLICY)
         raw['target_hardware_state'] = provenance['target_hardware_state']
@@ -208,6 +209,7 @@ class WirelessTests(unittest.TestCase):
                 (('link', 'adb_bound'), False), (('link', 'adb_bound_after'), False),
                 (('link', 'phone_power', 'after'), None),
                 (('link', 'host_usb', 'during'), []),
+                (('link', 'host_usb', 'during'), [{'t_s': 0.0, 'readable': True, 'phone_attached': True, 'aoa_attached': False}]),
                 (('link', 'host_usb', 'before', 'phone_attached'), False),
                 (('link', 'host_usb', 'after', 'aoa_attached'), True),
                 (('duration_requested',), '10s'), (('duration_seconds',), seconds - 1),

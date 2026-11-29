@@ -74,9 +74,10 @@ if [[ "${1:-}" == --worst-case ]]; then
     exit 0
 fi
 
-run_file="${1:?usage: aa_remote_stop.sh RUN_FILE [ACK_SECONDS] [APPEAR_SECONDS]}"
+run_file="${1:?usage: aa_remote_stop.sh RUN_FILE [ACK_SECONDS] [APPEAR_SECONDS] [TRANSPORT]}"
 ack_seconds="${2:-30}"
 appear_seconds="${3:-15}"
+caller_transport="${4:-}"
 
 # The fallback's signal. Fixed: nothing in the environment can weaken it. The
 # survivor test runs a copy of this script with this one line rewritten.
@@ -171,6 +172,12 @@ fi
 
 collector_pid="$(field collector 2)"
 collector_start="$(field collector 3)"
+group_pgid="$(field group 2)"
+group_sid="$(field group 3)"
+receiver_pid="$(field receiver 2)"
+receiver_start="$(field receiver 3)"
+display_pid="$(field display 2)"
+display_start="$(field display 3)"
 transport="$(field transport 2)"
 serial="$(field phone 2)"
 package="$(field media_package 2)"
@@ -178,33 +185,56 @@ if same_process "$collector_pid" "$collector_start"; then
     kill -TERM "$collector_pid" 2>/dev/null
     if wait_until "$ack_seconds" gone; then
         # The collector's own restore: relay what it could not do or verify.
+        # If the collector reported phone_restore_not_reached, fall through to
+        # the independent fallback so receiver/display and phone media are still
+        # stopped and verified.
         failures=()
+        need_fallback=0
         if [[ -f "$cleanup_report" ]]; then
             mapfile -t failures < "$cleanup_report"
             rm -f -- "$cleanup_report"
+            for item in "${failures[@]}"; do
+                if [[ "$item" == *phone_restore_not_reached* ]]; then
+                    need_fallback=1
+                    break
+                fi
+            done
         elif [[ -n "$serial" ]]; then
             failures=("cleanup_not_reported: the collector removed its run file without a report")
         fi
-        if ((${#failures[@]})); then
-            echo "remote-stop: failed: acknowledged with cleanup failures: $(IFS=';'; echo "${failures[*]}")"
-            exit 1
+        if ((need_fallback == 0)); then
+            if ((${#failures[@]})); then
+                echo "remote-stop: failed: acknowledged with cleanup failures: $(IFS=';'; echo "${failures[*]}")"
+                exit 1
+            fi
+            echo "remote-stop: acknowledged"
+            exit 0
         fi
-        echo "remote-stop: acknowledged"
-        exit 0
     fi
 fi
 
-# Fallback: the collector did not confirm its cleanup in time.
+# Fallback: the collector did not confirm its cleanup in time (or reported
+# phone_restore_not_reached). Refresh process records if the run file still
+# exists (receiver/display may have been appended after our initial read).
+if [[ -e "$run_file" ]]; then
+    val="$(field group 2)"; [[ -n "$val" ]] && group_pgid="$val"
+    val="$(field group 3)"; [[ -n "$val" ]] && group_sid="$val"
+    val="$(field receiver 2)"; [[ -n "$val" ]] && receiver_pid="$val"
+    val="$(field receiver 3)"; [[ -n "$val" ]] && receiver_start="$val"
+    val="$(field display 2)"; [[ -n "$val" ]] && display_pid="$val"
+    val="$(field display 3)"; [[ -n "$val" ]] && display_start="$val"
+    val="$(field transport 2)"; [[ -n "$val" ]] && transport="$val"
+    val="$(field phone 2)"; [[ -n "$val" ]] && serial="$val"
+    val="$(field media_package 2)"; [[ -n "$val" ]] && package="$val"
+fi
 # The collector's group (its adb children too), then the receiver's and the
 # display's (each leads its own session: PGID = SID = PID).
-kill_group "$(field group 2)" "$(field group 3)" "$collector_start"
+kill_group "$group_pgid" "$group_sid" "$collector_start"
 if same_process "$collector_pid" "$collector_start"; then  # also without a group record
     kill "-$kill_signal" "$collector_pid" 2>/dev/null
 fi
-for role in receiver display; do
-    pid="$(field "$role" 2)"
-    kill_group "$pid" "$pid" "$(field "$role" 3)"
-done
+kill_group "$receiver_pid" "$receiver_pid" "$receiver_start"
+kill_group "$display_pid" "$display_pid" "$display_start"
 # Nothing of those groups may outlive the restore: wait until each is empty,
 # all of it within one GROUP_WAIT_S deadline.
 survivors=()
@@ -222,15 +252,21 @@ if same_process "$collector_pid" "$collector_start" \
     survivors+=("$collector_pid")
 fi
 # The restore, within RESTORE_BUDGET_S: media first, verified; the USB function
-# change last (wired only: wireless runs never switch USB mode). A media-stop
-# attempt (and its pause) starts only while it and any USB restore still fit;
-# wired always reserves ADB_CALL_S for the USB restore.
+# change last (wired only: wireless runs never switch USB mode, and an unknown
+# or missing transport in the run file never switches USB unless the caller
+# explicitly passed wired). A media-stop attempt (and its pause) starts only
+# while it and any USB restore still fit; wired always reserves ADB_CALL_S for
+# the USB restore.
 problems=()
 ((${#survivors[@]})) && problems+=("survivors ${survivors[*]}")
 restore_deadline=$(( $(now_us) + RESTORE_BUDGET_S * 1000000 ))
 fits() { (( $(seconds_left "$restore_deadline") >= $1 )); }
-usb_reset=1
-[[ "$transport" == "wireless" ]] && usb_reset=0
+usb_reset=0
+if [[ "$transport" == "wired" && "$caller_transport" != "wireless" ]]; then
+    usb_reset=1
+elif [[ "$transport" != "wireless" && "$caller_transport" == "wired" ]]; then
+    usb_reset=1
+fi
 if [[ -n "$serial" ]]; then
     if [[ -n "$package" ]]; then
         media_stopped=0 attempts=0 why="restore budget exhausted before an attempt"

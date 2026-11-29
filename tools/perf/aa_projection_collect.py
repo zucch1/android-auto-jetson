@@ -168,14 +168,35 @@ _BUILD_RECORDS_LIMIT = 256
 class RunFile:
     """The remote-stop record (``--run-file``): one ``ROLE VALUE [START]`` line each.
 
-    Created exclusively (0600, never through an existing path); removed by the
-    collector after its cleanup and phone restore, which acknowledges a stop.
+    Published atomically via a private temp file (0600) + rename so a concurrent
+    remote-stop never sees partial initial metadata; removed by the collector
+    only after its cleanup and phone restore complete, which acknowledges a stop.
     """
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, initial_lines: Iterable[tuple[str, ...]] = ()) -> None:
         self.path = Path(path)
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        self._handle = os.fdopen(fd, "w", encoding="utf-8")
+        if os.path.lexists(self.path):
+            raise FileExistsError(f"run file already exists: {self.path}")
+        tmp_path = self.path.parent / f".{self.path.name}.tmp.{os.getpid()}"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        try:
+            for fields in initial_lines:
+                if not any(not field or any(c.isspace() for c in field) for field in fields):
+                    handle.write(" ".join(fields) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            if os.path.lexists(self.path):
+                raise FileExistsError(f"run file already exists: {self.path}")
+            os.replace(tmp_path, self.path)
+        except Exception:
+            handle.close()
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+        self._handle = handle
 
     def process(self, role: str, pid: int) -> None:
         self.line(role, str(pid), str(proc_starttime(pid)))
@@ -187,11 +208,16 @@ class RunFile:
         self._handle.flush()
         os.fsync(self._handle.fileno())
 
+    def close(self) -> None:
+        """Close without removing the run file (leaves it for forced-stop fallback)."""
+        if not self._handle.closed:
+            self._handle.close()
+
     def remove(self, cleanup_failures: list[str] | None = None) -> None:
         """Remove the run file (the stop's acknowledgement). With a moving-map
         workload, first write ``PATH.cleanup``: one line per restore step that
         could not be done or verified (empty: a clean restore)."""
-        self._handle.close()
+        self.close()
         if cleanup_failures is not None:
             try:
                 fd = os.open(f"{self.path}.cleanup",
@@ -1191,6 +1217,16 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         if not phone_serial:
             return subprocess.CompletedProcess(["adb", *a], 1, "", "no phone serial")
         return moving_map.adb_runner(phone_serial)(*a)
+
+    def deadline_adb(probe_deadline: float):
+        def _run_adb(*a: str) -> subprocess.CompletedProcess:
+            if not phone_serial:
+                return subprocess.CompletedProcess(["adb", *a], 1, "", "no phone serial")
+            remaining = probe_deadline - time.monotonic()
+            if remaining <= 0:
+                return subprocess.CompletedProcess(["adb", *a], 1, "", "teardown probe deadline expired")
+            return moving_map.adb_runner(phone_serial, timeout=remaining)(*a)
+        return _run_adb
     prepared = not wireless
     if getattr(args, "workload", "none") == "moving-map":
         workload = moving_map.MovingMap(
@@ -1263,7 +1299,8 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     concurrent_builds: list[dict] = []
     own_processes = ancestors()
     link: dict | None = None
-    host_usb_due = 0.0
+    usb_sampler: transport.HostUsbSampler | None = None
+    args.cleanup_complete = False
 
     def bind_and_prepare() -> bool:
         """Wireless, once active: prove AP session peer matches this phone's wlan IPv4, then setup.
@@ -1273,18 +1310,17 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         """
         nonlocal deadline
         began = time.monotonic()
+        bind_deadline = began + _ADB_BIND_TIMEOUT_SECONDS
         interface = args.ap_interface
         reason = "adb_unreachable"
         matched = False
-        while time.monotonic() - began < _ADB_BIND_TIMEOUT_SECONDS:
+        while time.monotonic() < bind_deadline:
             if receiver.poll() is not None:
                 return False
-            candidate, reason = transport.session_candidate(
-                transport.receiver_session_peers(receiver.pid), transport.read_ap_stations(interface))
-            if candidate:
-                matched, reason = transport.verify_phone_session(candidate, phone_adb)
-                if matched:
-                    break
+            matched, reason = transport.verify_bound_session(
+                receiver.pid, interface, phone_adb, deadline=bind_deadline)
+            if matched:
+                break
             time.sleep(1.0)
         if not matched:
             raise PhoneSetupError(f"{reason}: AP session peer did not match --phone-serial wlan IPv4")
@@ -1296,12 +1332,6 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             raise PhoneSetupError(workload.phone_failure or "phone setup did not complete")
         deadline += time.monotonic() - began  # the phone setup is not startup budget
         return True
-
-    def sample_host_usb() -> None:
-        nonlocal host_usb_due
-        if wireless and time.monotonic() >= host_usb_due and len(link["host_usb"]["during"]) < 1000:
-            link["host_usb"]["during"].append(transport.host_usb_evidence(phone_serial))
-            host_usb_due = time.monotonic() + _HOST_USB_PERIOD_SECONDS
 
     try:
         if wireless:
@@ -1317,6 +1347,9 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             if refusal:
                 raise PhoneSetupError(f"{refusal}: wireless stage requires --phone-serial on USB "
                                       f"and no AOA device")
+            usb_sampler = transport.HostUsbSampler(
+                phone_serial, period_s=_HOST_USB_PERIOD_SECONDS)
+            usb_sampler.start()
         if workload is not None and not wireless:
             if not workload.prepare_phone(lambda seconds: (time.sleep(seconds), True)[1]):
                 # Nothing is launched; the finally restores the phone.
@@ -1466,7 +1499,6 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
                 break
             if parser.terminal_errors:
                 break
-            sample_host_usb()
             if (workload is not None and stimulus is None and display is not None
                     and display.stdin is not None and parser.projection_active):
                 stimulus = moving_map.SoakStimulus(workload, display.stdin.fileno(), receiver_log,
@@ -1512,6 +1544,11 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     except FileNotFoundError as exc:
         raise SystemExit(f"error: cannot launch receiver: {exc}") from exc
     finally:
+        # Once teardown starts, defer SIGTERM so final probes, media force-stop,
+        # and child termination always run to completion before exiting.
+        term_state = getattr(args, "_term_state", None)
+        if isinstance(term_state, dict):
+            term_state["in_teardown"] = True
         parser.video_measurements.frozen = True
         if parser.cutoff_ns is None:
             parser.cutoff_ns = origin_ns + progress.last_ns
@@ -1526,20 +1563,21 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             display_survived = False
         if wireless and link is not None and link.get("adb_bound"):
             # Verify AP session binding and capture end-of-session link/power
-            # while the receiver is still up, then stop media without touching USB.
-            if receiver is not None and receiver.poll() is None:
-                peer, reason = transport.session_candidate(
-                    transport.receiver_session_peers(receiver.pid),
-                    transport.read_ap_stations(args.ap_interface))
-                if peer:
-                    ok, reason = transport.verify_phone_session(peer, phone_adb)
-                else:
-                    ok = False
-            else:
-                ok, reason = False, "adb_session_peer_unknown"
-            link["adb_bound_after"] = ok
-            link["after"] = transport.link_snapshot(phone_adb)
-            link["phone_power"]["after"] = transport.phone_power_snapshot(phone_adb)
+            # within one short shared deadline so diagnostic probes cannot eat
+            # the phone restore budget, then stop media without touching USB.
+            probe_deadline = time.monotonic() + transport.TEARDOWN_PROBE_BUDGET_S
+            probe_adb = deadline_adb(probe_deadline)
+            ok, reason = False, "adb_session_peer_unknown"
+            try:
+                if receiver is not None and receiver.poll() is None:
+                    ok, reason = transport.verify_bound_session(
+                        receiver.pid, args.ap_interface, probe_adb, deadline=probe_deadline)
+                link["adb_bound_after"] = ok
+                link["after"] = transport.link_snapshot(probe_adb)
+                link["phone_power"]["after"] = transport.phone_power_snapshot(probe_adb)
+            except Exception as exc:  # pragma: no cover - defensive: never skip restore
+                ok, reason = False, f"probe_error:{exc}"
+                link["adb_bound_after"] = False
             if workload is not None:
                 for failure in workload.restore_phone():
                     print(f"cleanup failure: {failure}", file=sys.stderr)
@@ -1558,15 +1596,19 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         if disp_file is not None:
             disp_file.close()
         if wireless and link is not None:
+            during_samples = usb_sampler.stop() if usb_sampler is not None else []
+            first_refusal = usb_sampler.first_refusal if usb_sampler is not None else None
+            host = link["host_usb"]
+            host["during"] = during_samples
             if receiver is not None:
-                host = link["host_usb"]
                 host["after"] = transport.host_usb_evidence(phone_serial)
-                for moment, evidence in [("during", e) for e in host["during"]] + [("after", host["after"])]:
-                    refusal = transport.host_usb_refusal(evidence)
-                    if refusal and workload is not None:
-                        workload.cleanup_failures.append(f"{refusal}_{moment}: {refusal}")
-                        print(f"cleanup failure: {refusal}", file=sys.stderr)
-                        break
+                after_refusal = transport.host_usb_refusal(host["after"])
+                if first_refusal and workload is not None:
+                    workload.cleanup_failures.append(f"{first_refusal}_during: {first_refusal}")
+                    print(f"cleanup failure: {first_refusal}", file=sys.stderr)
+                elif after_refusal and workload is not None:
+                    workload.cleanup_failures.append(f"{after_refusal}_after: {after_refusal}")
+                    print(f"cleanup failure: {after_refusal}", file=sys.stderr)
                 if workload is not None:
                     args.cleanup_failures = list(workload.cleanup_failures)
         elif workload is not None:
@@ -1577,6 +1619,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         parser.poll(str(receiver_log), final=True)
         if display is not None:
             parser.poll(str(display_log), final=True)
+        args.cleanup_complete = True
 
     # In-window records read after the cutoff count at their emission time
     # (#90 review 4): merged into the frozen export, or the metric is invalid.
@@ -1726,6 +1769,7 @@ def _cli(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     args.run_file_record = None
     args.cleanup_failures = []  # nothing has touched the phone yet
+    args.cleanup_complete = True
     if args.transport == "wireless" and (not args.phone_id or args.phone_id <= 0 or not args.store
                                          or Path(args.store).name != "approved-phones.json"
                                          or not args.phone_serial
@@ -1745,24 +1789,30 @@ def _cli(argv: list[str]) -> int:
         if os.getpgid(0) != os.getpid():
             print("error: --run-file: cannot lead a process group of our own", file=sys.stderr)
             return 2
+        initial_lines: list[tuple[str, ...]] = [
+            ("collector", str(os.getpid()), str(proc_starttime(os.getpid()))),
+            ("group", str(os.getpgid(0)), str(os.getsid(0))),
+            ("transport", args.transport),
+        ]
+        if args.phone_serial:
+            initial_lines.append(("phone", args.phone_serial))
+        if args.media_component:
+            initial_lines.append(("media_package", args.media_component.split("/")[0]))
         try:
-            args.run_file_record = RunFile(args.run_file)
+            args.run_file_record = RunFile(args.run_file, initial_lines=initial_lines)
         except OSError as exc:
             print(f"error: cannot create --run-file: {exc}", file=sys.stderr)
             return 2
-        args.run_file_record.process("collector", os.getpid())
-        args.run_file_record.line("group", str(os.getpgid(0)), str(os.getsid(0)))
-        args.run_file_record.line("transport", args.transport)
-        if args.phone_serial:
-            args.run_file_record.line("phone", args.phone_serial)
-        if args.media_component:
-            args.run_file_record.line("media_package", args.media_component.split("/")[0])
     try:
         return _run(args)
     finally:
-        # After collect()'s own cleanup and phone restore: the stop's acknowledgement.
+        # Remove the run file (the stop's acknowledgement) only once collect()'s
+        # cleanup and phone restore actually completed.
         if args.run_file_record is not None:
-            args.run_file_record.remove(getattr(args, "cleanup_failures", None))
+            if getattr(args, "cleanup_complete", True):
+                args.run_file_record.remove(getattr(args, "cleanup_failures", None))
+            else:
+                args.run_file_record.close()
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -1837,10 +1887,20 @@ def _run(args: argparse.Namespace) -> int:
     for role, entry in sorted(build.get("binaries", {}).items()):
         print(f"build binary: {role} {entry['verified']} {entry['build_path']}", file=sys.stderr)
 
+    term_state = {"in_teardown": False, "received": False}
+    args._term_state = term_state
+
+    def _on_term(_signum: int, _frame: object) -> None:
+        term_state["received"] = True
+        if not term_state["in_teardown"]:
+            sys.exit(3)
+
     old_handler = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
+    signal.signal(signal.SIGTERM, _on_term)
     try:
         capture = collect(args, build=build)
+        if term_state["received"]:
+            sys.exit(3)
     except PhoneSetupError as exc:
         print(f"{PHONE_SETUP_PREFIX} {exc}; the phone was restored and nothing was measured",
               file=sys.stderr)

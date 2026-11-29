@@ -35,7 +35,7 @@ Without it, every attempt expires as
 `wireless_admission_expired` with `reason` `no_bluetooth_link` ("waiting for HFP
 (owned by infotainment)"). Keeping the phone USB-cabled in MTP+adb works for
 wireless projection (measured in two live A26 runs on 2026-11-28, including
-straight after a wired session; the phone charges over USB). A phone in AOA
+straight after a wired session; USB power and charging state are sampled). A phone in AOA
 accessory mode (`18d1:2d00`-`2d05`) was not tested and is refused by the
 wireless harness.
 

@@ -53,11 +53,14 @@ field existed came from the wired receiver).
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import re
 import socket
 import struct
 import subprocess
+import threading
+import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
@@ -136,6 +139,8 @@ _USB_POWERED = re.compile(r"^\s*USB powered:\s*(true|false)\s*$", re.IGNORECASE 
 _BATTERY_LEVEL = re.compile(r"^\s*level:\s*(\d+)\s*$", re.MULTILINE)
 _BATTERY_STATUS = re.compile(r"^\s*status:\s*(\d+)\s*$", re.MULTILINE)
 _BATTERY_TEMP = re.compile(r"^\s*temperature:\s*(-?\d+)\s*$", re.MULTILINE)
+BATTERY_TEMP_MIN_C = -40.0
+BATTERY_TEMP_MAX_C = 120.0
 
 
 def parse_battery_status(text: str | None) -> dict:
@@ -158,7 +163,9 @@ def parse_battery_status(text: str | None) -> dict:
     if status is not None and status < 0:
         status = None
     temp_raw = int(temp_match.group(1)) if temp_match else None
-    temperature_c = round(temp_raw / 10.0, 1) if temp_raw is not None and -400 <= temp_raw <= 1200 else None
+    temp_c = round(temp_raw / 10.0, 1) if temp_raw is not None else None
+    temperature_c = (temp_c if temp_c is not None and BATTERY_TEMP_MIN_C <= temp_c <= BATTERY_TEMP_MAX_C
+                     else None)
     return {"usb_powered": usb_powered, "level": level, "status": status,
             "temperature_c": temperature_c}
 
@@ -169,14 +176,15 @@ def phone_power_snapshot(adb: Callable[..., object]) -> dict:
 
 
 def phone_power_valid(reading: object) -> bool:
-    """True when ``reading`` has valid typed numbers/booleans for all battery fields."""
+    """True when ``reading`` has valid typed numbers/booleans within range for all battery fields."""
     if not isinstance(reading, dict):
         return False
+    temp = reading.get("temperature_c")
     return (isinstance(reading.get("usb_powered"), bool)
             and type(reading.get("level")) is int and 0 <= reading["level"] <= 100
             and type(reading.get("status")) is int and reading["status"] >= 0
-            and isinstance(reading.get("temperature_c"), (int, float))
-            and not isinstance(reading.get("temperature_c"), bool))
+            and isinstance(temp, (int, float)) and not isinstance(temp, bool)
+            and math.isfinite(temp) and BATTERY_TEMP_MIN_C <= temp <= BATTERY_TEMP_MAX_C)
 
 
 def link_snapshot(adb: Callable[..., object]) -> dict:
@@ -215,6 +223,11 @@ def diag_kind(event: dict) -> str | None:
 GOOGLE_VID = "18d1"
 AOA_PIDS = frozenset(f"2d0{n}" for n in range(6))  # 18d1:2d00-2d05, every AOA mode
 USB_DEVICES = Path("/sys/bus/usb/devices")
+_USB_HEX4 = re.compile(r"^[0-9a-fA-F]{4}$")
+HOST_USB_PERIOD_S = 10.0
+HOST_USB_MAX_GAP_S = 30.0
+HOST_USB_MAX_SAMPLES = 4096
+TEARDOWN_PROBE_BUDGET_S = 15.0
 
 
 def _read(path: Path) -> str | None:
@@ -227,23 +240,118 @@ def _read(path: Path) -> str | None:
 def host_usb_evidence(phone_serial: str, root: Path | None = None) -> dict:
     """Whether the Jetson sees the phone, or any AOA device, on its USB bus.
 
-    Read-only sysfs. ``readable`` is False when the bus cannot be listed; then
-    both answers are unknown (None) and the run is BLOCKED (fail closed).
-    The serial is compared, never recorded here.
+    Read-only sysfs. ``readable`` is False when the bus cannot be listed or when
+    any USB device node (non-interface entry) has an unreadable or malformed
+    ``idVendor``/``idProduct``; then both answers are unknown (None) and the run
+    is BLOCKED (fail closed). Interfaces (names containing ':') and legitimate
+    serial-less hubs are accepted. The serial is compared, never recorded here.
     """
     root = USB_DEVICES if root is None else root
     try:
-        devices = [entry for entry in root.iterdir() if (entry / "idVendor").exists()]
+        entries = list(root.iterdir())
     except OSError:
         return {"readable": False, "phone_attached": None, "aoa_attached": None}
     phone = aoa = False
-    for device in devices:
-        vendor, product = _read(device / "idVendor"), _read(device / "idProduct")
-        if vendor == GOOGLE_VID and product in AOA_PIDS:
+    for entry in entries:
+        if ":" in entry.name:
+            continue  # USB interface, not a device node
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            return {"readable": False, "phone_attached": None, "aoa_attached": None}
+        vendor, product = _read(entry / "idVendor"), _read(entry / "idProduct")
+        if (vendor is None or product is None
+                or not _USB_HEX4.fullmatch(vendor) or not _USB_HEX4.fullmatch(product)):
+            return {"readable": False, "phone_attached": None, "aoa_attached": None}
+        if vendor.lower() == GOOGLE_VID and product.lower() in AOA_PIDS:
             aoa = True
-        if phone_serial and _read(device / "serial") == phone_serial:
+        if phone_serial and _read(entry / "serial") == phone_serial:
             phone = True
     return {"readable": True, "phone_attached": phone, "aoa_attached": aoa}
+
+
+class HostUsbSampler:
+    """Monotonic background sampler for host USB bus state during wireless runs.
+
+    Started before launch and stopped after teardown so startup, preparation,
+    measurement, and slow display/adb calls are all sampled at ``period_s``.
+    Latches the first refusal and retains monotonic-offset timestamps bounded
+    at ``max_samples`` (4096, well above a 2 h stage's ~720 samples).
+    """
+
+    def __init__(
+        self,
+        phone_serial: str,
+        *,
+        period_s: float = HOST_USB_PERIOD_S,
+        root: Path | None = None,
+        probe: Callable[[], dict] | None = None,
+        max_samples: int = HOST_USB_MAX_SAMPLES,
+    ) -> None:
+        self._phone_serial = phone_serial
+        self._period_s = max(0.05, float(period_s))
+        self._root = root
+        self._probe = probe
+        self._max_samples = max(1, int(max_samples))
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._samples: list[dict] = []
+        self._first_refusal: str | None = None
+        self._origin = 0.0
+        self._thread: threading.Thread | None = None
+
+    def _take_one(self) -> None:
+        if self._probe is not None:
+            raw = self._probe()
+        else:
+            raw = host_usb_evidence(self._phone_serial, self._root)
+        ev = dict(raw) if isinstance(raw, dict) else {"readable": False, "phone_attached": None, "aoa_attached": None}
+        ev["t_s"] = round(max(0.0, time.monotonic() - self._origin), 3)
+        refusal = host_usb_refusal(ev)
+        with self._lock:
+            if refusal and self._first_refusal is None:
+                self._first_refusal = refusal
+            if len(self._samples) < self._max_samples:
+                self._samples.append(ev)
+            elif refusal and not any(host_usb_refusal(s) for s in self._samples):
+                self._samples[-1] = ev
+
+    def _loop(self) -> None:
+        next_at = self._origin + self._period_s
+        while not self._stop_event.is_set():
+            wait_s = next_at - time.monotonic()
+            if wait_s > 0 and self._stop_event.wait(wait_s):
+                break
+            if self._stop_event.is_set():
+                break
+            self._take_one()
+            now = time.monotonic()
+            next_at = max(next_at + self._period_s, now)
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._origin = time.monotonic()
+        self._take_one()
+        self._thread = threading.Thread(target=self._loop, name="aa-host-usb-sampler", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout: float = 5.0) -> list[dict]:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=timeout)
+            self._thread = None
+        return self.samples()
+
+    def samples(self) -> list[dict]:
+        with self._lock:
+            return [dict(item) for item in self._samples]
+
+    @property
+    def first_refusal(self) -> str | None:
+        with self._lock:
+            return self._first_refusal
 
 
 def host_usb_refusal(evidence: dict | None) -> str | None:
@@ -338,32 +446,61 @@ def _ipv4s(tokens: Iterable[str]) -> list[str]:
     return out
 
 
-def ap_station_addresses(interface: str, leases_text: str | None, neigh_text: str | None) -> list[str]:
+_VALID_NEIGH_STATES = frozenset({"REACHABLE", "STALE", "DELAY", "PROBE", "PERMANENT", "NOARP"})
+_BAD_NEIGH_STATES = frozenset({"FAILED", "INCOMPLETE"})
+
+
+def ap_station_addresses(interface: str, leases_text: str | None, neigh_text: str | None,
+                         *, now: float | None = None) -> list[str]:
     """IPv4 addresses of the AP's stations: DHCP leases first, then reachable neighbours.
 
-    Lease lines are ``expiry MAC IP host client-id``; only field 3 is kept.
-    Neighbour lines are ``IP lladdr MAC STATE``; only the address of a
-    non-FAILED entry is kept. MACs are never returned.
+    Lease lines are ``expiry MAC IP host client-id``; expiry must be 0 (infinite)
+    or >= ``now`` (non-expired), and only field 3 is kept.
+    Neighbour lines are ``IP lladdr MAC STATE``; only entries with a valid NUD
+    state and no FAILED/INCOMPLETE state are kept. MACs are never returned.
     """
-    leases = _ipv4s(line.split()[2] for line in (leases_text or "").splitlines()
-                    if len(line.split()) >= 3)
-    neigh = _ipv4s(line.split()[0] for line in (neigh_text or "").splitlines()
-                   if line.split() and line.split()[-1] not in ("FAILED", "INCOMPLETE"))
+    current_time = time.time() if now is None else now
+    lease_tokens: list[str] = []
+    for line in (leases_text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            expiry = int(parts[0])
+        except ValueError:
+            continue
+        if expiry < 0 or (expiry != 0 and expiry < current_time):
+            continue
+        lease_tokens.append(parts[2])
+    leases = _ipv4s(lease_tokens)
+    neigh_tokens: list[str] = []
+    for line in (neigh_text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        rest = set(parts[1:])
+        if _BAD_NEIGH_STATES & rest:
+            continue
+        if not (_VALID_NEIGH_STATES & rest):
+            continue
+        neigh_tokens.append(parts[0])
+    neigh = _ipv4s(neigh_tokens)
     return leases + [address for address in neigh if address not in leases]
 
 
 def read_ap_stations(interface: str | None,
-                     run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> list[str]:
+                     run: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+                     *, timeout: float = 5.0, now: float | None = None) -> list[str]:
     """Read the lease file and ``ip -4 neigh show dev IFACE`` (read-only)."""
-    if not interface:
+    if not interface or timeout <= 0:
         return []
     leases = _read(Path(NM_LEASES.format(interface=interface)))  # module attribute: test seam
     try:
         neigh = run(["ip", "-4", "neigh", "show", "dev", interface], capture_output=True,
-                    text=True, timeout=5).stdout
+                    text=True, timeout=min(5.0, timeout)).stdout
     except (OSError, subprocess.SubprocessError):
         neigh = None
-    return ap_station_addresses(interface, leases, neigh)
+    return ap_station_addresses(interface, leases, neigh, now=now)
 
 
 PROC = Path("/proc")
@@ -390,13 +527,11 @@ def _proc_address(hex_address: str) -> str | None:
     return None
 
 
-def receiver_session_peers(pid: int, proc: Path | None = None) -> list[str] | None:
-    """IPv4 peers of the ESTABLISHED TCP sockets process ``pid`` owns; None if unreadable.
+def receiver_session_sockets(pid: int, proc: Path | None = None) -> list[tuple[str, str]] | None:
+    """``(inode, peer)`` for each ESTABLISHED TCP socket process ``pid`` owns; None if unreadable.
 
     Read-only procfs: the socket inodes of ``/proc/PID/fd`` matched against
     ``/proc/PID/net/tcp`` and ``tcp6`` (the process's own network namespace).
-    The receiver's only TCP sockets are its Android Auto session (its IPC and
-    the helper are Unix sockets), so its peer is the admitted phone.
     """
     proc = PROC if proc is None else proc  # module attribute: test seam
     base = proc / str(pid)
@@ -411,7 +546,7 @@ def receiver_session_peers(pid: int, proc: Path | None = None) -> list[str] | No
                 inodes.add(match.group(1))
     except OSError:
         return None
-    peers: list[str] = []
+    sockets: list[tuple[str, str]] = []
     for table in ("tcp", "tcp6"):
         try:
             lines = (base / "net" / table).read_text().splitlines()[1:]
@@ -428,9 +563,31 @@ def receiver_session_peers(pid: int, proc: Path | None = None) -> list[str] | No
             peer = _proc_address(fields[2])
             if peer is None:
                 return None  # a session socket we cannot decode: unknown, not absent
-            if peer not in peers:
-                peers.append(peer)
+            pair = (fields[9], peer)
+            if pair not in sockets:
+                sockets.append(pair)
+    return sockets
+
+
+def receiver_session_peers(pid: int, proc: Path | None = None) -> list[str] | None:
+    """IPv4 peers of the ESTABLISHED TCP sockets process ``pid`` owns; None if unreadable.
+
+    Read-only procfs: the socket inodes of ``/proc/PID/fd`` matched against
+    ``/proc/PID/net/tcp`` and ``tcp6`` (the process's own network namespace).
+    The receiver's only TCP sockets are its Android Auto session (its IPC and
+    the helper are Unix sockets), so its peer is the admitted phone.
+    """
+    sockets = receiver_session_sockets(pid, proc=proc)
+    if sockets is None:
+        return None
+    peers: list[str] = []
+    for _, peer in sockets:
+        if peer not in peers:
+            peers.append(peer)
     return peers
+
+
+_DEFAULT_RECEIVER_SESSION_PEERS = receiver_session_peers
 
 
 def session_candidate(peers: list[str] | None, stations: list[str]) -> tuple[str | None, str | None]:
@@ -453,7 +610,69 @@ def session_candidate(peers: list[str] | None, stations: list[str]) -> tuple[str
     return peers[0], None
 
 
-def link_gap(link: object) -> str | None:
+def verify_bound_session(
+    pid: int,
+    interface: str | None,
+    adb: Callable[..., object],
+    *,
+    proc: Path | None = None,
+    deadline: float | None = None,
+) -> tuple[bool, str | None]:
+    """Prove the receiver's sole AP session socket matches this phone's wlan IPv4,
+    and re-verify the exact same unique socket and AP station membership after
+    the phone query so a socket that closed or changed mid-check is never certified.
+    """
+    def _remaining() -> float:
+        return 5.0 if deadline is None else max(0.0, deadline - time.monotonic())
+
+    def _read_sockets() -> tuple[list[tuple[str | None, str]] | None, list[str] | None, bool]:
+        if receiver_session_peers is _DEFAULT_RECEIVER_SESSION_PEERS:
+            raw = receiver_session_sockets(pid, proc=proc)
+            if raw is None:
+                return None, None, True
+            peers = []
+            for _, peer in raw:
+                if peer not in peers:
+                    peers.append(peer)
+            return [(inode, peer) for inode, peer in raw], peers, True
+        peers = receiver_session_peers(pid)
+        if peers is None:
+            return None, None, False
+        return [(None, peer) for peer in peers], peers, False
+
+    def _read_stations() -> list[str]:
+        rem = _remaining()
+        if deadline is not None and rem <= 0:
+            return []
+        try:
+            return read_ap_stations(interface, timeout=rem)
+        except TypeError:
+            # Test seam that monkeypatched read_ap_stations(interface) without timeout kwarg.
+            return read_ap_stations(interface)
+
+    sockets_before, peers_before, track_inodes = _read_sockets()
+    if track_inodes and sockets_before is not None and len(sockets_before) > 1:
+        return False, "adb_session_ambiguous"
+    stations_before = _read_stations()
+    peer, reason = session_candidate(peers_before, stations_before)
+    if not peer:
+        return False, reason
+    ok, reason = verify_phone_session(peer, adb)
+    if not ok:
+        return False, reason
+    sockets_after, peers_after, _ = _read_sockets()
+    if track_inodes and sockets_after is not None and len(sockets_after) > 1:
+        return False, "adb_session_ambiguous"
+    stations_after = _read_stations()
+    peer_after, reason_after = session_candidate(peers_after, stations_after)
+    if not peer_after:
+        return False, reason_after
+    if peer_after != peer or (track_inodes and sockets_after != sockets_before):
+        return False, "adb_session_changed"
+    return True, None
+
+
+def link_gap(link: object, *, window_seconds: float | None = None) -> str | None:
     """Why a wireless link record does not prove a cabled, AP-bound session; None if it does.
 
     The record must show:
@@ -463,7 +682,8 @@ def link_gap(link: object) -> str | None:
       active and before teardown);
     - ``phone_power`` before and after carry valid battery/charging readings;
     - ``host_usb`` was readable with the phone present and no AOA device before,
-      at every sample during (at least one), and after the run.
+      at every sample during (at least one per 30 s of the measured window with no
+      gap above 30 s), and after the run.
     Shared by the drive smoke's soak gate, the perf reporter, and the qualification checker.
     """
     if not isinstance(link, dict):
@@ -488,21 +708,39 @@ def link_gap(link: object) -> str | None:
         refusal = host_usb_refusal(evidence)
         if refusal:
             return f"wireless_{refusal}_{moment}"
+    times: list[float] = []
+    for sample in host["during"]:
+        t_s = sample.get("t_s") if isinstance(sample, dict) else None
+        if not isinstance(t_s, (int, float)) or isinstance(t_s, bool) or not math.isfinite(t_s) or t_s < 0:
+            return "wireless_host_usb_coverage_gap"
+        t_val = float(t_s)
+        if times and (t_val < times[-1] or t_val - times[-1] > HOST_USB_MAX_GAP_S):
+            return "wireless_host_usb_coverage_gap"
+        times.append(t_val)
+    if window_seconds is not None and window_seconds > 0:
+        required = max(1, math.ceil(window_seconds / HOST_USB_MAX_GAP_S))
+        if len(times) < required:
+            return "wireless_host_usb_coverage_gap"
+        if window_seconds > HOST_USB_MAX_GAP_S and (times[-1] - times[0]) < (window_seconds - HOST_USB_MAX_GAP_S):
+            return "wireless_host_usb_coverage_gap"
     return None
 
 
 _WLAN_IFACE = re.compile(r"wlan\d+")
-_IP_ONELINE = re.compile(r"^\s*\d+:\s+([A-Za-z0-9_.-]+)(?:@\S+)?\s+inet\s+(\d+(?:\.\d+){3})(?:/\d+)?\b")
+_IP_ONELINE = re.compile(r"^\s*\d+:\s+([A-Za-z0-9_.-]+)(?:@\S+)?\s+inet\s+(\S+)(?:\s|$)")
 _IP_HEADER = re.compile(r"^\s*\d+:\s+([A-Za-z0-9_.-]+?)(?:@[^:\s]+)?:\s")
-_IP_INET = re.compile(r"^\s+inet\s+(\d+(?:\.\d+){3})(?:/\d+)?\b")
+_IP_INET = re.compile(r"^\s+inet\s+(\S+)(?:\s|$)")
+_IPV4_PREFIX_TOKEN = re.compile(r"^(\d+(?:\.\d+){3})(?:/(\d+))?$")
 
 
 def parse_wlan_ipv4_addresses(text: str | None) -> list[str]:
     """Private IPv4 addresses on the phone's ``wlan*`` interfaces from ``ip -4 [-o] addr show``.
 
     Accepts both one-line (``ip -4 -o addr show``) and multi-line (``ip -4 addr show``)
-    iproute2 output. Ignores non-wlan interfaces (lo, rmnet, rndis, swlan, tun, etc.),
-    loopback, link-local and non-private addresses. Empty or unparsable input returns ``[]``.
+    iproute2 output. Rejects malformed tokens (requires full IPv4 or IPv4/prefix match
+    with prefix in 0..32). Ignores non-wlan interfaces (lo, rmnet, rndis, swlan, tun,
+    etc.), loopback, link-local and non-private addresses. Empty or unparsable input
+    returns ``[]``.
     """
     if not isinstance(text, str) or not text.strip():
         return []
@@ -512,7 +750,7 @@ def parse_wlan_ipv4_addresses(text: str | None) -> list[str]:
         oneline = _IP_ONELINE.match(line)
         if oneline:
             current_iface = None
-            iface, candidate = oneline.group(1), oneline.group(2)
+            iface, token = oneline.group(1), oneline.group(2)
         else:
             header = _IP_HEADER.match(line)
             if header:
@@ -521,8 +759,14 @@ def parse_wlan_ipv4_addresses(text: str | None) -> list[str]:
             inet = _IP_INET.match(line) if current_iface else None
             if not inet:
                 continue
-            iface, candidate = current_iface, inet.group(1)
+            iface, token = current_iface, inet.group(1)
         if not _WLAN_IFACE.fullmatch(iface):
+            continue
+        tok_match = _IPV4_PREFIX_TOKEN.fullmatch(token)
+        if not tok_match:
+            continue
+        candidate, prefix = tok_match.group(1), tok_match.group(2)
+        if prefix is not None and not 0 <= int(prefix) <= 32:
             continue
         try:
             address = ipaddress.IPv4Address(candidate)

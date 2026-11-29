@@ -845,9 +845,10 @@ session setup differs (tools/perf/aa_transport.py).
 live runs on 2026-11-28 (A26) showed that wireless projection starts and runs
 normally while cabled in MTP+adb, including straight after a wired session with
 its accessory record still present. A phone in AOA accessory mode
-(`18d1:2d00`-`2d05`) was not tested and is still refused. The phone charges
-over the USB cable during these runs, so wireless results are measured with a
-charging phone and record battery/charging state honestly.
+(`18d1:2d00`-`2d05`) was not tested and is still refused. Because the phone
+stays USB-cabled during these runs, wireless results record USB power and
+battery/charging state as sampled (USB power can be present while charging is
+paused).
 
 The harness checks the Jetson's own USB bus (sysfs) before launch, every 10 s
 during the run, and after teardown: the phone with `--phone-serial` (`--serial`
@@ -913,8 +914,8 @@ recorded or printed.
   only) and `bluetooth_on`, read over `adb -s SERIAL` after binding and before
   teardown;
 - `phone_power` (`usb_powered`, `level`, `status`, `temperature_c`; numbers
-  and booleans only, from `dumpsys battery`) before and after, recording that
-  the phone was charging on USB during the run;
+  and booleans only, from `dumpsys battery`) before and after, recording USB
+  power and charging state as sampled;
 - `host_usb` before, during and after (phone present, no AOA device).
 
 `check --transport wireless --phone-id N` refuses a smoke of the other
@@ -944,15 +945,7 @@ A wireless session drop is:
 Any running receiver (wired or wireless) or display blocks either transport
 (`projection_process_running`).
 
-**Known gap: no A/V telemetry yet, so a wireless run cannot PASS on main.** The
-wireless receiver does play audio (`AudioRouter` to pulsesink). What is
-missing is its `audio_write_completed` playback-slot telemetry, so the A/V
-contract's coverage clause fails closed. #159 / PR #163 add that telemetry.
-After #163, rate-limited media telemetry (`media_telemetry_dropped`) on a
-wireless stage is the named gap `run_evidence:media_telemetry_dropped`, not
-just an A/V miss. The forced-stop path (`aa_remote_stop.sh`) reaches the cabled
-phone by its USB serial, stops and verifies the media package, and skips
-`svc usb setFunctions mtp` when the run file records `transport wireless`.
+Wireless A/V telemetry (`audio_write_completed`, merged in #163) is emitted on `main`; rate-limited media telemetry (`media_telemetry_dropped`) is reported as `run_evidence:media_telemetry_dropped`, and forced-stop (`aa_remote_stop.sh`) stops and verifies media over USB adb without switching USB mode unless wired transport is confirmed.
 
 ## Exact invocations
 

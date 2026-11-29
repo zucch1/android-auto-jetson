@@ -350,6 +350,7 @@ def test_an_acknowledged_stop_relays_the_collectors_cleanup_failures() -> None:
 
 
 def forced_restore(stall: bool = False, *, transport: str | None = None,
+                   caller_transport: str | None = None,
                    **knobs: str) -> tuple[subprocess.CompletedProcess, list[str], bool]:
     """The fallback restore alone: the recorded collector is already gone.
 
@@ -375,9 +376,11 @@ def forced_restore(stall: bool = False, *, transport: str | None = None,
         # Under the launcher's own bound for this call (its worst case + 15 s).
         limit = int(subprocess.run(["bash", str(STOP), "--worst-case", "1", "1"], capture_output=True,
                                    text=True, check=True).stdout) + 15
+        cmd = ["timeout", str(limit), "bash", str(STOP), str(run_file), "1", "1"]
+        if caller_transport is not None:
+            cmd.append(caller_transport)
         started = time.monotonic()
-        stop = subprocess.run(["timeout", str(limit), "bash", str(STOP), str(run_file), "1", "1"],
-                              capture_output=True, text=True, timeout=limit + 30, env=env)
+        stop = subprocess.run(cmd, capture_output=True, text=True, timeout=limit + 30, env=env)
         stop.elapsed, stop.limit = time.monotonic() - started, limit
         running = (root / "adb.log.phone" / "running.org.example.player").exists()
         return stop, log.read_text().splitlines()[1:], running
@@ -385,9 +388,9 @@ def forced_restore(stall: bool = False, *, transport: str | None = None,
 
 def test_every_adb_call_stalling_still_restores_usb_and_reports_within_the_limit() -> None:
     # Sol's reproduction: every adb call hangs until its own timeout. With the
-    # production budgets, the stop still issues the USB restore last and
-    # reports, inside its own worst case (so strictly inside the launcher's).
-    stop, adb, running = forced_restore(stall=True)
+    # production budgets and explicit wired context, the stop still issues the
+    # USB restore last and reports, inside its own worst case (so strictly inside the launcher's).
+    stop, adb, running = forced_restore(stall=True, caller_transport="wired")
     worst = stop.limit - 15
     assert stop.returncode == 1, (stop.returncode, stop.stdout, stop.stderr, stop.elapsed)
     assert stop.elapsed < worst, (stop.elapsed, worst)
@@ -400,10 +403,10 @@ def test_every_adb_call_stalling_still_restores_usb_and_reports_within_the_limit
 
 def test_a_term_resistant_adb_is_killed_and_the_restore_still_completes() -> None:
     # Sol's reproduction: every adb call hangs and ignores TERM (only KILL ends
-    # it). With the production budgets, each call is KILLed ADB_KILL_GRACE_S after
-    # its TERM, the USB restore is still issued last and the outcome reported,
-    # inside the script's own worst case.
-    stop, adb, running = forced_restore(stall=True, FAKE_ADB_IGNORE_TERM="1")
+    # it). With the production budgets and explicit wired context, each call is
+    # KILLed ADB_KILL_GRACE_S after its TERM, the USB restore is still issued last
+    # and the outcome reported, inside the script's own worst case.
+    stop, adb, running = forced_restore(stall=True, caller_transport="wired", FAKE_ADB_IGNORE_TERM="1")
     worst = stop.limit - 15
     assert stop.returncode == 1 and stop.elapsed < worst, (stop.returncode, stop.elapsed, worst, stop.stdout)
     assert adb[-1] == f"-s {PHONE} shell svc usb setFunctions mtp", adb
@@ -474,18 +477,18 @@ def test_the_launcher_bounds_its_stop_above_the_scripts_worst_case() -> None:
 
 
 def test_the_fallback_stops_and_verifies_media_before_the_usb_switch() -> None:
-    stop, adb, running = forced_restore()
+    stop, adb, running = forced_restore(caller_transport="wired")
     assert stop.returncode == 0 and stop.stdout.strip() == "remote-stop: forced", stop
     assert not running
     assert adb == [f"-s {PHONE} shell am force-stop org.example.player",
                    f"-s {PHONE} shell pidof org.example.player",
                    f"-s {PHONE} shell svc usb setFunctions mtp"], adb
     # A player that re-spawns is stopped again (bounded), still before the switch.
-    stop, adb, running = forced_restore(FAKE_ADB_RESPAWN="org.example.player:1")
+    stop, adb, running = forced_restore(caller_transport="wired", FAKE_ADB_RESPAWN="org.example.player:1")
     assert stop.returncode == 0 and not running, stop
     assert [line.split()[3] for line in adb] == ["am", "pidof", "am", "pidof", "svc"], adb
     # One that never goes away is a named failure (rc 1), the USB switch still last.
-    stop, adb, running = forced_restore(FAKE_ADB_STUCK="org.example.player")
+    stop, adb, running = forced_restore(caller_transport="wired", FAKE_ADB_STUCK="org.example.player")
     assert stop.returncode == 1 and running, stop
     assert stop.stdout.startswith("remote-stop: failed: forced: media_stop_unverified: "
                                   "org.example.player after 3 attempts"), stop.stdout
@@ -720,6 +723,79 @@ def test_wireless_forced_restore_stops_media_without_usb_switch() -> None:
     assert any(line == f"-s {PHONE} shell am force-stop org.example.player" for line in adb), adb
     assert any(line == f"-s {PHONE} shell pidof org.example.player" for line in adb), adb
     assert not [line for line in adb if "setFunctions" in line], adb
+
+
+def test_untyped_or_unknown_transport_never_switches_usb_unless_caller_wired() -> None:
+    # Finding 6: missing or unknown transport in a run file must NEVER trigger
+    # `svc usb setFunctions mtp` unless the caller explicitly says wired.
+    for transport in (None, "unknown-mode"):
+        stop, adb, running = forced_restore(transport=transport)
+        assert stop.returncode == 0 and stop.stdout.strip() == "remote-stop: forced", (transport, stop)
+        assert not running
+        assert not [line for line in adb if "setFunctions" in line], (transport, adb)
+    # Explicit wired caller context preserves legacy wired USB restore.
+    stop, adb, running = forced_restore(transport=None, caller_transport="wired")
+    assert stop.returncode == 0 and not running, stop
+    assert adb[-1] == f"-s {PHONE} shell svc usb setFunctions mtp", adb
+    # Explicit wireless caller overrides even a conflicting run file safely.
+    stop, adb, running = forced_restore(transport="wired", caller_transport="wireless")
+    assert stop.returncode == 0 and not running, stop
+    assert not [line for line in adb if "setFunctions" in line], adb
+
+
+def test_phone_restore_not_reached_triggers_fallback_cleanup() -> None:
+    # Finding 1: if a collector exits on TERM and writes `phone_restore_not_reached`
+    # while leaving a receiver running and media playing, aa_remote_stop.sh must
+    # still run its own fallback to kill the receiver and stop media over adb.
+    with tempfile.TemporaryDirectory(prefix="remote-stop-fallback-") as directory:
+        root = Path(directory)
+        bin_dir = root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "adb").write_text(ADB)
+        (bin_dir / "adb").chmod(0o755)
+        log = root / "adb.log"
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_ADB_LOG": str(log)}
+        subprocess.run([str(bin_dir / "adb"), "-s", PHONE, "shell", "am", "start", "-d", "x",
+                        "-n", "org.example.player/.Play"], env=env, check=True)
+        receiver = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        collector_script = root / "bad_collector.py"
+        collector_script.write_text(
+            "import os, signal, sys, time\n"
+            "run_file = sys.argv[1]\n"
+            "def on_term(*_):\n"
+            "    with open(run_file + '.cleanup', 'w') as h: h.write('phone_restore_not_reached\\n')\n"
+            "    os.unlink(run_file)\n"
+            "    sys.exit(3)\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "time.sleep(60)\n"
+        )
+        collector = subprocess.Popen([sys.executable, "-B", str(collector_script), str(root / "run")],
+                                     start_new_session=True)
+        try:
+            c_start = Path(f"/proc/{collector.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            r_start = Path(f"/proc/{receiver.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+            run_file = root / "run"
+            run_file.write_text(
+                f"collector {collector.pid} {c_start}\n"
+                f"group {os.getpgid(collector.pid)} {os.getsid(collector.pid)}\n"
+                f"transport wireless\n"
+                f"phone {PHONE}\n"
+                f"media_package org.example.player\n"
+                f"receiver {receiver.pid} {r_start}\n"
+            )
+            stop = subprocess.run(["bash", str(STOP), str(run_file), "5", "1", "wireless"],
+                                  capture_output=True, text=True, timeout=60, env=env)
+            assert stop.returncode == 0 and stop.stdout.strip() == "remote-stop: forced", stop
+            assert not alive(receiver.pid), "receiver survived phone_restore_not_reached fallback"
+            assert not (root / "adb.log.phone" / "running.org.example.player").exists()
+            adb = log.read_text().splitlines()[1:]
+            assert f"-s {PHONE} shell am force-stop org.example.player" in adb, adb
+            assert not [line for line in adb if "setFunctions" in line], adb
+        finally:
+            for proc in (receiver, collector):
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
 
 
 if __name__ == "__main__":

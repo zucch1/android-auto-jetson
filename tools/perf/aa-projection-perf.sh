@@ -663,7 +663,7 @@ remote_stop() {
     remote_stop_rc=0
     worst="$(bash "$TOOL_DIR/aa_remote_stop.sh" --worst-case "$REMOTE_STOP_ACK_S" "$1")"
     timeout -k "$SSH_KILL_GRACE_S" $((worst + REMOTE_STOP_SSH_MARGIN_S)) ssh "${SSH_OPTS[@]}" "$HOST" \
-        "bash -s -- '${RUN_FILE}' ${REMOTE_STOP_ACK_S} $1" <"$TOOL_DIR/aa_remote_stop.sh" \
+        "bash -s -- '${RUN_FILE}' ${REMOTE_STOP_ACK_S} $1 '${MODE}'" <"$TOOL_DIR/aa_remote_stop.sh" \
         >"$out" 2>&1 || remote_stop_rc=$?
     remote_stop_line="$(grep -m1 '^remote-stop: ' "$out" || echo "remote-stop: no answer (rc ${remote_stop_rc})")"
     [[ "$remote_stop_line" == "remote-stop: no answer"* ]] && remote_stop_rc=$((remote_stop_rc ? remote_stop_rc : 1))

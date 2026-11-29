@@ -97,14 +97,15 @@ def check_run(result: Document, stage: Document, ap: Document, receipt: Document
     result.equal('startup_basis', 'harness_launch_to_active')
     result.equal('ap_channel', ap.integer('channel'))
     result.equal('ap_interface', ap.text('interface'))
-    require(link_gap(result.get('link')) is None, 'WIRELESS_LINK')
+    active = result.child('run_status').number('active_projection_seconds')
+    require(link_gap(result.get('link'), window_seconds=max(float(seconds), float(active))) is None,
+            'WIRELESS_LINK')
     check_ap_observations(result, receipt)
     build = result.child('build')
     build.equal('build_type', 'Release')
     require(build.get('verified_on') in ('target', 'host'), 'UNVERIFIED_RELEASE')
     build.equal('allow_unoptimized_build', False)
     build.equal('non_qualifying', None)
-    active = result.child('run_status').number('active_projection_seconds')
     require(stage.number('ap_uptime_seconds') >= active, 'AP_UPTIME')
     # The current native reporter always emits a null helper RSS metric. This
     # auxiliary measurement covers the same active window as the native result.
