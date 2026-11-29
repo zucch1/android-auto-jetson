@@ -297,15 +297,51 @@ std::chrono::nanoseconds AudioRenderWorker::current_playout_offset() const {
     return std::chrono::nanoseconds{playout_writes_.empty() ? 0 : playout_writes_.back().end_offset};
 }
 
-std::optional<std::uint64_t> AudioRenderWorker::least_media_delay(core::Nanoseconds now) const {
+std::optional<std::uint64_t> AudioRenderWorker::take_media_mapping() {
     std::lock_guard lock(playout_mutex_);
-    return media_delay_.least(now.count);
+    auto& m = media_mapping_;
+    const auto interval = m;
+    m.sum = 0;
+    m.count = 0;
+    m.broken = !m.output_end; // a write that follows on starts the next one valid
+    m.offset_low = m.offset_high = m.offset_end;
+    if (interval.broken || interval.count < kMinMappedWrites
+        || interval.offset_high - interval.offset_low > kMaxMappedOffsetMoveNs) {
+        return std::nullopt;
+    }
+    return interval.reference + static_cast<std::uint64_t>(interval.sum / interval.count);
+}
+
+void AudioRenderWorker::note_media_mapping_locked(const WriteCompletion& value, std::uint64_t phone) {
+    auto& m = media_mapping_;
+    const auto previous = std::exchange(m.output_end, std::nullopt);
+    if (phone == 0) {
+        m.broken = true;
+        return;
+    }
+    const auto skipped = static_cast<std::int64_t>(phone - m.phone_end);
+    if (!previous || *previous != value.scheduled.count || skipped > kMappedPhoneJumpNs
+        || skipped < -kMappedPhoneJumpNs) {
+        m.broken = true;
+        m.offset_low = m.offset_high = value.playout_offset.count;
+    }
+    m.output_end = value.scheduled_end.count;
+    m.phone_end = phone + static_cast<std::uint64_t>(value.scheduled_end.count - value.scheduled.count);
+    m.offset_end = value.playout_end_offset.count;
+    m.offset_low = std::min({m.offset_low, value.playout_offset.count, value.playout_end_offset.count});
+    m.offset_high = std::max({m.offset_high, value.playout_offset.count, value.playout_end_offset.count});
+    const auto mapped = static_cast<std::uint64_t>(value.scheduled.count - value.playout_offset.count) - phone;
+    if (m.count == 0) { m.reference = mapped; }
+    m.sum += static_cast<std::int64_t>(mapped - m.reference);
+    ++m.count;
 }
 
 void AudioRenderWorker::clear_playout_writes() {
     std::lock_guard lock(playout_mutex_);
     playout_writes_.clear();
     write_in_flight_.reset();
+    media_mapping_.broken = true;
+    media_mapping_.output_end.reset();
 }
 
 std::uint64_t AudioRenderWorker::max_unacked_held() const {
@@ -352,10 +388,6 @@ SinkReport AudioRenderWorker::sink_report() {
 core::Result<void>
 AudioRenderWorker::submit(const protocol::MessageView& message, channels::AvDeliveryId id) {
     const auto receiver_input_at = idle_clock_();
-    if (message.header.channel == protocol::ChannelRole::media_audio) {
-        std::lock_guard lock(playout_mutex_);
-        media_delay_.note(message.header.peer_timestamp_us, message.header.timestamp.count);
-    }
     SettlementDiagnostics diagnostics{telemetry_};
     std::unique_lock lock(mutex_);
     cv_.wait(lock, [&] {
@@ -605,10 +637,6 @@ void AudioRenderWorker::begin_session() {
     stream_end_pending_ = {};
     router_parents_ = {};
     clear_playout_writes();
-    {
-        std::lock_guard playout_lock(playout_mutex_);
-        media_delay_.clear();
-    }
     last_queue_rejection_.reset();
     frozen_rejection_.reset();
     credit_ledger_.reset();
@@ -1130,6 +1158,8 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
         };
     const auto completed = config.on_write_completed;
     const bool playout = config.playout.enabled;
+    // Only the render thread runs both, this one first.
+    config.on_write_media_phone = [this](std::uint64_t phone) { write_media_phone_ = phone; };
     config.on_write_completed = [this, playout](const auto& value) {
         std::lock_guard lock(mutex_);
         if (active_step_epoch_ == session_epoch_) {
@@ -1152,6 +1182,7 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
                 if (playout_writes_.size() > (lossless_ ? kLosslessPlayoutHistory : kPlayoutHistory)) {
                     playout_writes_.pop_front();
                 }
+                note_media_mapping_locked(value, std::exchange(write_media_phone_, 0));
             }
         }
     };

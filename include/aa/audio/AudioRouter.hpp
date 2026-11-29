@@ -430,6 +430,12 @@ struct RouterConfig final {
     // remote and prove the degraded typed path against the real element.
     std::string sink_remote{};
     std::function<void(const WriteCompletion&)> on_write_completed{};
+    // Just before each on_write_completed, on the same thread: the phone time
+    // (ns) of the write's first media sample, its chunk's peer timestamp plus
+    // the frames of it played before; 0 when the write does not start with
+    // media audio or its chunk had no peer timestamp. Telemetry only
+    // (av_role_offset_ms, #256).
+    std::function<void(std::uint64_t media_phone_ns)> on_write_media_phone{};
     // Lossless playout only, on the render_step() thread, before every write
     // (synthesized silence included).
     std::function<void(const WriteStart&)> on_write_started{};

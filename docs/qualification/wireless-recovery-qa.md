@@ -402,17 +402,25 @@ number: the fixed hold, or the hold before the first playout write, and
 a second) carries `paced`, `missed_slots` and `pacing_resets` (totals),
 `lateness_ms` and `lateness_peak_ms` (how late the link delivered the newest
 frame, and the worst since the last record), `envelope_us` (the least delay's
-movement since the mapping started) and `av_role_offset_ms`: the media audio
-link's least delay minus the video link's, both arrival - phone timestamp over
-the last 4 s, i.e. how much later audio arrives than video for equal phone times
-(positive: audio later, video shown early by about that much); null until both
-roles have had 4 s, and after 4 s without one. It includes any difference
-between the phone's two timestamp origins, which the receiver cannot tell apart
-from a delay. The signed A/V contract alone cannot see it: it pairs each role on
-that role's own least delay, so an audio-only delay moves the audio and its
-stamps together. The drive smoke's `av_same_content` criterion covers it: in
-each 5 s window the mean signed pair skew minus the median `av_role_offset_ms`
-must be within 40 ms (the subtraction turns the pairs into video against the
+movement since the mapping started) and `av_role_offset_ms`: how much later
+media audio is stamped than video for equal phone times over the interval since
+the record before (#256), as the stamps really had it: the mean of (content
+start − phone time) of the media audio writes completed in it, content start
+being scheduled − playout_offset as the signed pairs use it, minus the mean of
+(stamp − phone time) of the frames released in it (positive: audio later, video
+shown early by about that much). Null when the interval is not one mapping:
+either restarted in it (a VideoContentClock restart, a frame without a phone
+time, a new session or generation; an audio output gap, re-anchor, new stream
+or cleared history), moved by more than 10 ms in it (the envelope or the
+playout offset slewing), or had fewer than 10 frames or 3 writes; the first
+record is null. It includes any difference between the phone's two timestamp
+origins, which the receiver cannot tell apart from a delay. The signed A/V
+contract alone cannot see it: it pairs each role on that role's own content
+clock, so an audio-only delay moves the audio and its stamps together. The
+drive smoke's `av_same_content` criterion covers it: in each 5 s window the
+mean signed pair skew minus the mean `av_role_offset_ms` must be within 40 ms,
+and a window with a null offset, or a null next one, is not judged and counts
+against its 80 % coverage (the subtraction turns the pairs into video against the
 audio of the same phone time; the replay tests measure that directly and it
 agrees). The soak report does not have it yet (see the runbook). #58 (physical
 sync) judges what is heard and seen. And
@@ -450,7 +458,7 @@ What a live window should check:
    and no `audio_stall_bypass`. `video_pacing` is "phone", `missed_slots` stays
    under about 0.5% of `units` and `pacing_resets` only grows with a new stream,
    a long video gap or a phone clock step. `av_role_offset_ms` is steady (about
-   35 in the #255 capture); one that moves and stays is an A/V offset the signed
+   33 in the #255 capture) and null only around those; one that moves and stays is an A/V offset the signed
    criterion below does not see, and `av_same_content` does.
 4. No `late` failure and no `audio_sink_failure`; the session outlasts the
    ~33.5 s of window 9.

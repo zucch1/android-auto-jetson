@@ -3089,47 +3089,6 @@ TEST(VideoContentClock, ASlowerPathIsFollowedAtABoundedRate) {
     EXPECT_EQ(clock.stats().resets, 0U);
 }
 
-TEST(RoleDelayWindow, IsTheLeastOfAWholeWindowAndForgetsSilencesAndSteps) {
-    aa::core::RoleDelayWindow video;
-    aa::core::RoleDelayWindow audio;
-    std::int64_t now = 50'000 * kMs;
-    std::uint64_t phone = 131'000'000'000;
-    const auto run = [&](std::int64_t ms, std::int64_t audio_late, bool play) {
-        for (std::int64_t n = 0; n < ms; n += 20) {
-            now += 20 * kMs;
-            phone += 20'000;
-            // Bunches: every fifth sample is on time.
-            video.note(phone - static_cast<std::uint64_t>(n % 100) * 1'000, now);
-            if (play) { audio.note(phone - static_cast<std::uint64_t>(audio_late + n % 60) * 1'000, now); }
-        }
-    };
-    const auto offset = [&] {
-        const auto v = video.least(now);
-        const auto a = audio.least(now);
-        return v && a ? std::optional{static_cast<std::int64_t>(*a - *v) / kMs} : std::nullopt;
-    };
-    audio.note(0, now); // missing
-    run(3'900, 35, true);
-    EXPECT_FALSE(offset());
-    run(200, 35, true);
-    EXPECT_EQ(offset(), 35);
-    run(4'300, 115, true); // audio alone becomes 80 ms later
-    EXPECT_EQ(offset(), 115);
-    run(4'300, 0, false);
-    EXPECT_FALSE(offset());
-    run(2'000, 35, true);
-    EXPECT_FALSE(offset());
-    run(2'200, 35, true);
-    EXPECT_EQ(offset(), 35);
-    phone += 10'000'000; // the phone's clock steps: both start over
-    run(100, 35, true);
-    EXPECT_FALSE(offset());
-    run(4'200, 35, true);
-    EXPECT_EQ(offset(), 35);
-    audio.clear();
-    EXPECT_FALSE(offset());
-}
-
 struct PacedOutlet final {
     std::chrono::steady_clock::time_point now{std::chrono::seconds{900}};
     std::vector<std::string> media{};
@@ -3338,35 +3297,87 @@ TEST(WiredReceiver, PhonePacingSpreadsReanchoredBurstsWithinTheHoldCap) {
     }
 }
 
-TEST(WiredReceiver, VideoSentReportsTheRoleOffset) {
+// #256 review: av_role_offset_ms is the audio mapping minus the mean (stamp -
+// phone time) of the frames released since the record before, and "null" for
+// an interval in which either mapping restarted or had too little data.
+TEST(WiredReceiver, VideoSentReportsTheRoleOffsetOfTheStampsAndNullAcrossARestart) {
     using namespace std::chrono_literals;
     PacedOutlet f{true};
     f.outlet.set_presentation_delay(50ms);
-    aa::core::RoleDelayWindow audio;
-    f.outlet.set_audio_delay_source([&](aa::core::Nanoseconds now) { return audio.least(now.count); });
+    std::optional<std::uint64_t> audio;
+    std::size_t asked = 0;
+    f.outlet.set_audio_mapping_source([&] { ++asked; return audio; });
+    std::vector<std::string> records;
     const auto field = [&] {
-        for (auto it = f.media.rbegin(); it != f.media.rend(); ++it) {
-            if (const auto at = it->find(",\"av_role_offset_ms\":"); at != std::string::npos) {
-                return it->substr(at + 21);
+        records.clear();
+        for (const auto& line : f.media) {
+            if (const auto at = line.find(",\"av_role_offset_ms\":"); at != std::string::npos) {
+                records.push_back(line.substr(at + 21, line.size() - at - 22));
             }
         }
-        return std::string{"absent"};
+        return records.empty() ? std::string{"absent"} : records.back();
     };
     std::uint64_t phone = 50'000'000;
-    const auto run = [&](int frames, bool play) {
+    std::size_t from = 0;
+    const auto run = [&](int frames, std::uint64_t step_us = 33'000) {
+        from = f.media.size();
         for (int n = 0; n < frames; ++n) {
             f.frame(phone);
-            if (play) { audio.note(phone - 80'000, f.ns()); }
             f.advance(33);
-            phone += 33'000;
+            phone += step_us;
         }
     };
-    ASSERT_NO_FATAL_FAILURE(run(60, true));
-    EXPECT_EQ(field(), "null}");
-    ASSERT_NO_FATAL_FAILURE(run(120, true));
-    EXPECT_EQ(field(), "80}");
-    ASSERT_NO_FATAL_FAILURE(run(180, false)); // audio stopped
-    EXPECT_EQ(field(), "null}");
+    // Only the records of the last run.
+    const auto since = [&] {
+        std::vector<std::string> out;
+        for (std::size_t i = from; i < f.media.size(); ++i) {
+            if (const auto at = f.media[i].find(",\"av_role_offset_ms\":"); at != std::string::npos) {
+                out.push_back(f.media[i].substr(at + 21, f.media[i].size() - at - 22));
+            }
+        }
+        return out;
+    };
+    ASSERT_NO_FATAL_FAILURE(run(2));
+    ASSERT_FALSE(f.released.empty());
+    // Every frame arrives on time: its stamp is its arrival.
+    const auto video = static_cast<std::uint64_t>(f.released.front().first) - 50'000'000ULL * 1'000;
+    audio = video + 80'000'000;
+    ASSERT_NO_FATAL_FAILURE(run(120));
+    EXPECT_EQ(field(), "80");
+    EXPECT_EQ(records.front(), "null"); // the first interval starts the mapping
+    EXPECT_EQ(asked, records.size()); // every record starts the audio's next interval too
+    audio.reset();
+    ASSERT_NO_FATAL_FAILURE(run(60));
+    EXPECT_EQ(field(), "null");
+    audio = video + 80'000'000;
+    ASSERT_NO_FATAL_FAILURE(run(60));
+    EXPECT_EQ(field(), "80");
+    // Each restart of the video mapping withholds the interval it falls in and
+    // no other: a new generation, a missing, a repeated and a backward phone time.
+    for (const auto restart : {0, 1, 2, 3}) {
+        ASSERT_NO_FATAL_FAILURE(run(45));
+        if (restart == 0) { f.generation = *f.generation + 1; }
+        if (restart == 1) { ASSERT_NO_FATAL_FAILURE(f.frame(0)); }
+        if (restart == 2) { ASSERT_NO_FATAL_FAILURE(f.frame(phone - 33'000)); }
+        if (restart == 3) { ASSERT_NO_FATAL_FAILURE(f.frame(phone - 500'000)); }
+        ASSERT_NO_FATAL_FAILURE(f.advance(33));
+        phone += 33'000; // the frames after it keep the phone's cadence
+        ASSERT_NO_FATAL_FAILURE(run(90));
+        const auto after = since();
+        ASSERT_GE(after.size(), 2U) << restart;
+        EXPECT_EQ(after.front(), "null") << restart;
+        // The restarted mapping keeps the stamps on their arrivals here.
+        EXPECT_EQ(after.back(), "80") << restart;
+        EXPECT_GE(f.outlet.pacing_stats()->resets, static_cast<std::uint64_t>(restart) + 1) << restart;
+    }
+    // reset(): the next interval is withheld.
+    f.outlet.reset();
+    ASSERT_NO_FATAL_FAILURE(run(90));
+    const auto after = since();
+    ASSERT_GE(after.size(), 2U);
+    EXPECT_EQ(after.front(), "null");
+    EXPECT_EQ(after.back(), "80");
+    EXPECT_EQ(f.outlet.role_offset_ms(), "80");
 }
 
 // A restarted stream (generation) and reset() restart the mapping: no phone

@@ -3,7 +3,6 @@
 
 #include "VideoContentClock.hpp"
 
-#include <aa/core/LeastDelayWindow.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
 #include <aa/ipc/VideoChannel.hpp>
 #include <aa/protocol/Protocol.hpp>
@@ -219,15 +218,16 @@ public:
     void set_phone_pacing(bool enabled) {
         std::lock_guard lock(mutex_);
         if (enabled) { pacing_.emplace(); } else { pacing_.reset(); }
-        role_delay_.clear();
+        video_mapping_ = {};
         last_released_.reset();
     }
 
-    // Media audio's least delay (AudioRenderWorker::least_media_delay), for the
+    // Media audio's content clock minus phone time over the interval since the
+    // last call (AudioRenderWorker::take_media_mapping), for the
     // av_role_offset_ms of video_sent. Called under the outlet's lock.
-    void set_audio_delay_source(std::function<std::optional<std::uint64_t>(core::Nanoseconds now)> source) {
+    void set_audio_mapping_source(std::function<std::optional<std::uint64_t>()> source) {
         std::lock_guard lock(mutex_);
-        audio_delay_source_ = std::move(source);
+        audio_mapping_source_ = std::move(source);
     }
 
     // Frames that arrived after their paced slot and left at once.
@@ -241,11 +241,13 @@ public:
         return pacing_ ? std::optional{pacing_->stats()} : std::nullopt;
     }
 
-    // av_role_offset_ms as video_sent would report it now ("null": unknown).
-    [[nodiscard]] std::string role_offset_ms() const {
+    // The av_role_offset_ms of the newest video_sent ("null": unknown, or none
+    // yet) and how many video_sent records carried one.
+    [[nodiscard]] std::pair<std::uint64_t, std::string> role_offset_report() const {
         std::lock_guard lock(mutex_);
-        return role_offset_locked();
+        return {role_offset_reports_, role_offset_};
     }
+    [[nodiscard]] std::string role_offset_ms() const { return role_offset_report().second; }
 
     [[nodiscard]] std::uint64_t late_releases() const {
         std::lock_guard lock(mutex_);
@@ -407,7 +409,7 @@ public:
         generation_.reset();
         forget_classified_locked();
         if (pacing_) { pacing_->reset(); }
-        role_delay_.clear();
+        video_mapping_ = {};
     }
 
     [[nodiscard]] core::Result<void> on_message(const protocol::MessageView& message) override {
@@ -642,6 +644,9 @@ private:
         std::chrono::steady_clock::time_point ingress{};
         bool keyframe{};
         bool idr{}; // a keyframe of the current stream that starts any decoder (#257)
+        // Phone pacing: its stamp does not continue the mapping of the frame
+        // before it (a VideoContentClock restart, or no phone time).
+        bool remapped{};
     };
 
     // Whether the access unit is a keyframe. Once per unit, in arrival order:
@@ -693,10 +698,11 @@ private:
             pacing_->reset();
         }
         const auto arrival = header.timestamp.count;
-        role_delay_.note(header.peer_timestamp_us, arrival);
         // The lead a restarted mapping may take is what the cap leaves.
         const auto room = std::chrono::nanoseconds{max_delay_} - requested_delay_locked(header.timestamp);
+        const auto paced = pacing_->stats().paced;
         header.timestamp = {pacing_->map(header.peer_timestamp_us, arrival, room.count())};
+        held.remapped = pacing_->stats().paced == paced; // only a continued mapping counts
         // Absolute, not from `now`: the time from the session to here differs
         // from frame to frame and must not move (or reorder) the deadlines.
         const auto point = [](std::int64_t ns) {
@@ -780,6 +786,7 @@ private:
         delayed_.pop_front();
         delayed_bytes_ -= item.payload.size();
         note_released_locked(item, applied.hold);
+        if (pacing_) { note_mapping_locked(item); }
         try {
             return deliver_locked(lock, protocol::MessageView{item.header, item.payload}, item.keyframe);
         } catch (const std::bad_alloc&) {
@@ -1027,15 +1034,55 @@ private:
                ",\"av_role_offset_ms\":" + role_offset_locked();
     }
 
-    // How much later (positive) the link delivers media audio than video for
-    // equal phone times: the difference of the two roles' least delays of the
-    // last 4 s. "null" until both have a whole window.
-    [[nodiscard]] std::string role_offset_locked() const {
-        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(now_locked().time_since_epoch()).count();
-        const auto video = role_delay_.least(now);
-        const auto audio = audio_delay_source_ ? audio_delay_source_(core::Nanoseconds{now}) : std::nullopt;
-        if (!video || !audio) { return "null"; }
-        return std::to_string(static_cast<std::int64_t>(*audio - *video) / 1'000'000);
+    // #256: a released frame's stamp (the content time the signed A/V pairs
+    // use) minus its phone time, over the frames released since the last
+    // video_sent.
+    void note_mapping_locked(const DelayedMessage& item) noexcept {
+        auto& m = video_mapping_;
+        const auto mapped = static_cast<std::uint64_t>(item.header.timestamp.count)
+            - item.header.peer_timestamp_us * 1'000;
+        if (item.remapped) {
+            m.broken = true;
+            m.last.reset();
+        }
+        if (m.count == 0) {
+            // The range counts from the interval before's last frame.
+            m.reference = m.last.value_or(mapped);
+            m.low = m.high = 0;
+        }
+        const auto value = static_cast<std::int64_t>(mapped - m.reference);
+        m.sum += value;
+        m.low = std::min(m.low, value);
+        m.high = std::max(m.high, value);
+        m.last = mapped;
+        ++m.count;
+    }
+
+    // How much later (positive) media audio is stamped than video for equal
+    // phone times, over the interval since the last video_sent: the mean of
+    // (audio content - phone time) of its writes minus that of (stamp - phone
+    // time) of its released frames, i.e. what the signed pairs of that
+    // interval assume. "null" when either mapping restarted in the interval
+    // (a VideoContentClock restart, a frame without a phone time, a new
+    // session or generation, reset(); an audio gap, re-anchor or clear), moved
+    // by more than kMaxMappingMoveNs in it (counted from the interval before's
+    // last value: the envelope slewing after a step or re-anchor), or too
+    // little was released or written. Starts the next interval.
+    [[nodiscard]] std::string role_offset_locked() {
+        const auto video = video_mapping_;
+        video_mapping_.sum = 0;
+        video_mapping_.count = 0;
+        video_mapping_.broken = false;
+        const auto audio = audio_mapping_source_ ? audio_mapping_source_() : std::nullopt;
+        ++role_offset_reports_;
+        if (video.broken || video.count < kMinMappedFrames || video.high - video.low > kMaxMappingMoveNs
+            || !audio) {
+            role_offset_ = "null";
+        } else {
+            const auto mean = video.reference + static_cast<std::uint64_t>(video.sum / video.count);
+            role_offset_ = std::to_string(static_cast<std::int64_t>(*audio - mean) / 1'000'000);
+        }
+        return role_offset_;
     }
 
     [[nodiscard]] bool handle_transport_error_locked(const Error& err, std::size_t extra_drops) {
@@ -1346,8 +1393,25 @@ private:
     };
     std::optional<ReleasedHold> last_released_{};
     std::optional<VideoContentClock> pacing_{}; // absent: arrival pacing
-    core::RoleDelayWindow role_delay_{};
-    std::function<std::optional<std::uint64_t>(core::Nanoseconds)> audio_delay_source_{};
+    struct RoleMapping final {
+        std::uint64_t reference{};       // the first value of the range
+        std::int64_t sum{};              // of the interval's value - reference
+        std::int64_t low{}, high{};      // range of value - reference
+        std::uint32_t count{};
+        bool broken{true};               // the first interval after a (re)start
+        std::optional<std::uint64_t> last{}; // the newest value of a continued mapping
+    };
+    static constexpr std::uint32_t kMinMappedFrames = 10;
+    // A record interval over which the video mapping moved more is withheld
+    // (#256; audio: AudioRenderWorker::kMaxMappedOffsetMoveNs): video_sent
+    // comes every second of frames and the gate's 5 s windows take whole
+    // records, so the one straddling each edge of a window misplaces at most
+    // about a fifth of this there.
+    static constexpr std::int64_t kMaxMappingMoveNs = 10'000'000;
+    RoleMapping video_mapping_{};
+    std::uint64_t role_offset_reports_{};
+    std::string role_offset_{"null"};
+    std::function<std::optional<std::uint64_t>()> audio_mapping_source_{};
     std::optional<std::int32_t> paced_session_;
     std::optional<std::uint64_t> paced_generation_;
     std::uint64_t missed_slots_{0};

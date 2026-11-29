@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <iostream>
 #include <regex>
 #include <sstream>
@@ -1918,12 +1919,22 @@ struct PacedReplay final {
     std::uint64_t capped{};
     std::size_t sent{};
     std::string role_offset_ms{};
-    // For the independent same-peer-time skew: what the phone said, per frame
-    // and per audio chunk, and the offset reported a second apart.
+    // For the independent same-peer-time skew: the phone time of each frame's
+    // and each audio chunk's content (a frame's even when the link sent another
+    // or none), and every av_role_offset_ms the outlet logged, when it did.
     std::vector<std::uint64_t> video_phone_us{};
     std::vector<std::uint64_t> audio_phone_us{};
     std::vector<std::pair<std::int64_t, std::string>> role_offsets{};
 };
+
+// What the link does to a captured video frame arriving `at` ns into the capture.
+struct VideoHop final {
+    bool arrives{true};
+    std::int64_t late{};                  // extra delay
+    std::optional<std::uint64_t> phone_us{}; // the timestamp it carries instead
+    bool new_session{};                   // AvSinkStart of a new session before it
+};
+using VideoLink = std::function<VideoHop(std::int64_t at, std::uint64_t phone_us)>;
 
 // What the link does to a captured audio chunk arriving `at` ns into the
 // capture: its extra delay, or nothing (it never arrives).
@@ -1931,7 +1942,8 @@ using AudioLink = std::function<std::optional<std::int64_t>(std::int64_t at)>;
 
 // `rows` limits the capture.
 [[nodiscard]] PacedReplay replay_capture(bool pacing, const AudioLink& audio_link = {},
-                                         std::size_t rows = std::size(kA26WifiCapture)) {
+                                         std::size_t rows = std::size(kA26WifiCapture),
+                                         const VideoLink& video_link = {}) {
     using SteadyPoint = std::chrono::steady_clock::time_point;
     PacedReplay replay;
     auto gate = std::make_shared<SinkGate>();
@@ -1956,9 +1968,16 @@ using AudioLink = std::function<std::optional<std::int64_t>(std::int64_t at)>;
     SessionHarness h;
     h.start(media);
     const auto chunk = pcm_chunk_2048();
+    std::uint64_t reports = 0;
+    const auto sample = [&] {
+        auto [count, value] = media.video.role_offset_report();
+        if (count != reports) { replay.role_offsets.emplace_back(now_ns, std::move(value)); }
+        reports = count;
+    };
     const auto step_to = [&](std::int64_t until) {
         for (;;) {
             if (auto released = media.video.release_held(); !released) { return false; }
+            sample();
             for (;;) {
                 const auto received = pair.value().consumer.receive(aa::core::Milliseconds{0});
                 if (!received || received.value() != ipc::ReceiveStatus::complete) { break; }
@@ -1973,10 +1992,13 @@ using AudioLink = std::function<std::optional<std::int64_t>(std::int64_t at)>;
         bool video;
         std::uint64_t phone_us;
         std::int64_t arrival;
+        std::uint64_t sent_us{};
+        bool new_session{};
     };
     std::vector<Message> messages;
     std::size_t used = 0;
     std::int64_t last_audio = 0;
+    std::int64_t last_video = 0;
     Message next{false, 131'170'409'245, now_ns};
     for (const auto& row : kA26WifiCapture) {
         if (used++ == rows) { break; }
@@ -1984,27 +2006,37 @@ using AudioLink = std::function<std::optional<std::int64_t>(std::int64_t at)>;
         next.phone_us += static_cast<std::uint64_t>(row.phone_step_us);
         next.arrival += row.arrival_step_us * 1'000;
         auto message = next;
+        message.sent_us = next.phone_us;
         if (!next.video && audio_link) {
             const auto late = audio_link(next.arrival - 1'000'000'000);
             if (!late) { continue; }
             // One role's stream is in order.
             message.arrival = last_audio = std::max(last_audio, next.arrival + *late);
         }
+        if (next.video && video_link) {
+            const auto hop = video_link(next.arrival - 1'000'000'000, next.phone_us);
+            if (!hop.arrives) { continue; }
+            message.arrival = last_video = std::max(last_video, next.arrival + hop.late);
+            message.sent_us = hop.phone_us.value_or(next.phone_us);
+            message.new_session = hop.new_session;
+        }
         messages.push_back(message);
     }
     std::stable_sort(messages.begin(), messages.end(),
                      [](const Message& a, const Message& b) { return a.arrival < b.arrival; });
-    std::int64_t last_sample = now_ns;
-    for (const auto& [video, phone_us, arrival] : messages) {
+    std::int32_t video_session = 1;
+    for (const auto& [video, phone_us, arrival, sent_us, new_session] : messages) {
         if (!step_to(arrival)) { replay.failure = aa::ErrorCode::internal; break; }
         h.clock.set(aa::core::Nanoseconds{arrival});
-        const auto sent = h.send_service(video ? 99 : 100,
-                                         av_data_message(phone_us, video ? wiredtest::kVideoIdr : chunk));
-        if (!sent) { replay.failure = sent.error().code(); break; }
-        if (arrival - last_sample >= 1'000'000'000) {
-            replay.role_offsets.emplace_back(arrival, media.video.role_offset_ms());
-            last_sample = arrival;
+        if (new_session
+            && !h.send_service(99, proto::encode(proto::AvSinkStart{++video_session, 0}).value())) {
+            replay.failure = aa::ErrorCode::internal;
+            break;
         }
+        const auto sent = h.send_service(video ? 99 : 100,
+                                         av_data_message(sent_us, video ? wiredtest::kVideoIdr : chunk));
+        if (!sent) { replay.failure = sent.error().code(); break; }
+        sample();
         (video ? replay.video_phone_us : replay.audio_phone_us).push_back(phone_us);
         if (video) { ++replay.sent; continue; }
         if (!audio.wait_idle(std::chrono::steady_clock::now() + std::chrono::seconds{2})
@@ -2146,7 +2178,7 @@ TEST(WirelessAudioWorker, RoleOffsetShowsAnAudioOnlyLinkDelay) {
 }
 
 // Over releases in [from, to) s of the replay, in ms: the signed pairs' mean,
-// the reported offset's median and, independent of every stamp, the median of
+// the logged offsets' mean and, independent of every stamp, the median of
 // (video shown - audio heard) for equal phone timestamps. An audio chunk is
 // written whole, in order, so the k-th write holds the k-th chunk; a frame
 // whose phone time no chunk covers has no audio to compare with.
@@ -2197,9 +2229,87 @@ struct SameContent final {
     out.frames = skews.size();
     out.offsets = offsets.size();
     out.pair_mean = out.pairs ? sum / static_cast<double>(out.pairs) : 0;
-    out.offset = median(offsets);
+    out.offset = offsets.empty() ? 0 : std::accumulate(offsets.begin(), offsets.end(), 0.0)
+        / static_cast<double>(offsets.size());
     out.skew = median(skews);
     return out;
+}
+
+// aa_av_same_content.evaluate's 5 s windows of the replay, from `from_s` on:
+// the pairs' mean minus the logged offsets' mean, judged only when the window
+// has 30 pairs and an offset, and neither one of its offsets nor the next one
+// (whose interval covers the window's end) is null. Beside it the truth: the
+// mean of (video shown - audio heard) of its frames for equal phone times.
+struct SmokeWindow final {
+    double start_s{};
+    bool judged{};
+    double estimate{}, truth{};
+    std::size_t pairs{}, frames{};
+};
+[[nodiscard]] std::vector<SmokeWindow> smoke_windows(const PacedReplay& replay, double from_s, double to_s) {
+    std::vector<SmokeWindow> out;
+    const auto seconds = [](std::int64_t ns) { return static_cast<double>(ns - 1'000'000'000) / 1e9; };
+    for (double lo = from_s; lo + 5 <= to_s; lo += 5) {
+        SmokeWindow window{lo};
+        double pair_sum = 0, truth_sum = 0;
+        for (std::size_t i = 0; i < replay.releases.size(); ++i) {
+            const auto& frame = replay.releases[i];
+            if (seconds(frame.at) < lo || seconds(frame.at) >= lo + 5) { continue; }
+            const auto shown = frame.at + 9'000'000;
+            const auto next = std::upper_bound(replay.completions.begin(), replay.completions.end(), frame.stamp,
+                [](std::int64_t t, const audio::WriteCompletion& c) {
+                    return t < c.scheduled.count - c.playout_offset.count;
+                });
+            if (next != replay.completions.begin()
+                && frame.stamp < (next - 1)->scheduled_end.count - (next - 1)->playout_end_offset.count) {
+                pair_sum += static_cast<double>((shown - frame.stamp)
+                    - ((next - 1)->playout_offset.count + 2'000'000)) / 1e6;
+                ++window.pairs;
+            }
+            const auto phone = replay.video_phone_us[i];
+            const auto chunk = std::upper_bound(replay.audio_phone_us.begin(), replay.audio_phone_us.end(), phone);
+            if (chunk == replay.audio_phone_us.begin()) { continue; }
+            const auto into_us = static_cast<std::int64_t>(phone - *(chunk - 1));
+            const auto k = static_cast<std::size_t>(chunk - replay.audio_phone_us.begin() - 1);
+            if (into_us >= 42'667 || k >= replay.completions.size()) { continue; }
+            truth_sum += static_cast<double>(shown - (replay.completions[k].scheduled.count + 2'000'000
+                                                      + into_us * 1'000)) / 1e6;
+            ++window.frames;
+        }
+        double offset_sum = 0;
+        std::size_t offsets = 0;
+        bool withheld = false, covered = false;
+        for (const auto& [at, text] : replay.role_offsets) {
+            if (seconds(at) < lo) { continue; }
+            withheld = withheld || text == "null";
+            if (seconds(at) >= lo + 5) { covered = true; break; }
+            offset_sum += text == "null" ? 0 : std::stod(text);
+            offsets += text == "null" ? 0U : 1U;
+        }
+        window.judged = window.pairs >= 30 && offsets > 0 && !withheld && covered;
+        if (window.judged) {
+            window.estimate = pair_sum / static_cast<double>(window.pairs) - offset_sum / static_cast<double>(offsets);
+        }
+        window.truth = window.frames ? truth_sum / static_cast<double>(window.frames) : 0;
+        out.push_back(window);
+    }
+    return out;
+}
+
+// Every judged window's estimate is the truth within `tolerance_ms`; returns
+// how many were judged.
+std::size_t expect_windows_true(const std::vector<SmokeWindow>& windows, double tolerance_ms) {
+    std::size_t judged = 0;
+    for (const auto& w : windows) {
+        std::cout << "  window " << w.start_s << " s: " << (w.judged ? "judged" : "withheld") << " estimate "
+                  << w.estimate << " truth " << w.truth << " (pairs " << w.pairs << ", frames " << w.frames
+                  << ")\n";
+        if (!w.judged) { continue; }
+        ++judged;
+        EXPECT_GE(w.frames, 30U) << w.start_s;
+        EXPECT_NEAR(w.estimate, w.truth, tolerance_ms) << w.start_s;
+    }
+    return judged;
 }
 
 std::ostream& operator<<(std::ostream& out, const SameContent& s) {
@@ -2247,15 +2357,16 @@ TEST(WirelessAudioWorker, OneRoleDelayChangeMovesTheRoleOffsetAndNotThePairs) {
 }
 
 // One role starts over: audio pauses for 6 s and comes back. No offset is
-// reported while there is none, nor until 4 s after; then it is the same again.
+// reported while there is none, nor for the interval it restarts in; then it
+// is the same again.
 TEST(WirelessAudioWorker, OneRoleResetIsReportedAsNullAndTheRoleOffsetRecovers) {
     const auto replay = replay_capture(true, [](std::int64_t at) {
         return at >= 25'000'000'000 && at < 31'000'000'000 ? std::nullopt : std::optional<std::int64_t>{0};
     });
     ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
     const auto before = same_content(replay, 12, 25);
-    const auto silent = same_content(replay, 29.5, 35);
-    const auto after = same_content(replay, 45, 74);
+    const auto silent = same_content(replay, 26.5, 31); // what had arrived plays until ~25.3 s
+    const auto after = same_content(replay, 34, 74);
     std::cout << "before: " << before << "\nsilent: " << silent << "\nafter:  " << after << '\n';
     EXPECT_EQ(silent.offsets, 0U);
     EXPECT_GE(silent.nulls, 4U);
@@ -2265,6 +2376,75 @@ TEST(WirelessAudioWorker, OneRoleResetIsReportedAsNullAndTheRoleOffsetRecovers) 
     EXPECT_LE(after.pair_max, 90);
     ASSERT_EQ(replay.completions.size(), replay.audio_phone_us.size());
     EXPECT_NEAR(after.pair_mean - after.offset, after.skew, 3);
+    ASSERT_EQ(replay.completions.size(), replay.audio_phone_us.size());
+    std::cout << "smoke windows:\n";
+    EXPECT_GE(expect_windows_true(smoke_windows(replay, 10, 75), 3), 10U);
+}
+
+// #256 review P2: a video-only step. Video's link alone is 100 ms slower from
+// 25 s to 50 s, and its content clock (an envelope that slews) follows it. Every
+// 5 s window the smoke judges, those with the transitions included, is the
+// skew at equal phone times.
+TEST(WirelessAudioWorker, VideoOnlyStepKeepsEveryJudgedWindowTrue) {
+    const auto replay = replay_capture(true, {}, std::size(kA26WifiCapture), [](std::int64_t at, std::uint64_t) {
+        return VideoHop{true, at >= 25'000'000'000 && at < 50'000'000'000 ? 100'000'000 : 0};
+    });
+    ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
+    ASSERT_EQ(replay.releases.size(), replay.video_phone_us.size());
+    ASSERT_EQ(replay.completions.size(), replay.audio_phone_us.size());
+    std::cout << "video step, pacing resets " << replay.pacing->resets << ":\n";
+    const auto windows = smoke_windows(replay, 10, 70); // the last has no record after it
+    // Over 80 % of them judged, and every one true.
+    EXPECT_GE(expect_windows_true(windows, 3) * 10, windows.size() * 8);
+}
+
+// #256 review P2: video-only re-anchors. A 6 s video gap that ends in a
+// late-first-frame burst (the restarted mapping leads its arrivals), then a
+// frame without a phone time, a repeated one, one 200 ms back, and a new video
+// session. Each window is either withheld or the skew at equal phone times.
+TEST(WirelessAudioWorker, VideoOnlyReanchorsAreWithheldOrTrue) {
+    std::uint64_t previous = 0;
+    std::array<bool, 4> done{};
+    const auto replay = replay_capture(true, {}, std::size(kA26WifiCapture),
+                                       [&](std::int64_t at, std::uint64_t phone) {
+        VideoHop hop;
+        hop.arrives = at < 20'000'000'000 || at >= 26'000'000'000;
+        if (at >= 26'000'000'000 && at < 26'400'000'000) { hop.late = 26'400'000'000 - at; }
+        // The first frame from `when` on.
+        const auto once = [&](std::size_t event, std::int64_t when) {
+            return at >= when && !std::exchange(done[event], true);
+        };
+        if (once(0, 36'000'000'000)) { hop.phone_us = 0; }
+        if (once(1, 46'000'000'000)) { hop.phone_us = previous; }
+        if (once(2, 56'000'000'000)) { hop.phone_us = phone - 200'000; }
+        hop.new_session = once(3, 66'000'000'000);
+        previous = phone;
+        return hop;
+    });
+    ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
+    ASSERT_EQ(replay.releases.size(), replay.video_phone_us.size());
+    ASSERT_EQ(replay.completions.size(), replay.audio_phone_us.size());
+    std::cout << "video re-anchors, pacing resets " << replay.pacing->resets << ":\n";
+    const auto windows = smoke_windows(replay, 10, 75);
+    expect_windows_true(windows, 3);
+    EXPECT_GE(replay.pacing->resets, 5U);
+    // Each re-anchor withholds its window and no other; the gap's: the one
+    // before it too (the next record, after the gap, covers its end), the one
+    // without frames and the one the burst restarts in.
+    for (const double withheld : {15.0, 20.0, 25.0, 35.0, 45.0, 55.0, 65.0}) {
+        const auto w = std::find_if(windows.begin(), windows.end(), [&](const SmokeWindow& x) {
+            return x.start_s == withheld;
+        });
+        ASSERT_NE(w, windows.end());
+        EXPECT_FALSE(w->judged) << withheld;
+    }
+    for (const double judged : {10.0, 30.0, 40.0, 50.0, 60.0, 70.0}) {
+        const auto w = std::find_if(windows.begin(), windows.end(), [&](const SmokeWindow& x) {
+            return x.start_s == judged;
+        });
+        ASSERT_NE(w, windows.end());
+        EXPECT_TRUE(w->judged) << judged;
+    }
 }
 
 

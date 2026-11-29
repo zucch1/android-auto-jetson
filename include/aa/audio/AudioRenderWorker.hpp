@@ -8,7 +8,6 @@
 #include <aa/channels/AvSink.hpp>
 #include <aa/core/Deadline.hpp>
 #include <aa/core/Error.hpp>
-#include <aa/core/LeastDelayWindow.hpp>
 #include <aa/core/Result.hpp>
 #include <aa/core/Time.hpp>
 #include <aa/diagnostics/QueueRejection.hpp>
@@ -105,9 +104,24 @@ public:
     // write returns: the value then keeps that content's due just ahead of now.
     // The newest write's end offset (0 when none).
     [[nodiscard]] std::chrono::nanoseconds current_playout_offset() const;
-    // Media audio's least (arrival - phone time) of the 4 s before `now`
-    // (core::RoleDelayWindow; av_role_offset_ms, #255). Any thread.
-    [[nodiscard]] std::optional<std::uint64_t> least_media_delay(core::Nanoseconds now) const;
+    // Media audio's content clock as the signed A/V pairs use it (#256): the
+    // mean, over the writes completed since the last call, of each one's
+    // content start (scheduled - playout_offset) minus the phone time of its
+    // first media sample, modulo 2^64 (av_role_offset_ms). Absent when since
+    // the last call fewer than kMinMappedWrites were written, a write did not
+    // start with media audio that has a phone time, or did not continue the
+    // one before it (an output gap: underrun, re-anchor, pause or bypass; a
+    // phone time more than kMappedPhoneJumpNs off where the last write ended:
+    // a new stream or a step of the phone's clock), the history was cleared
+    // (new session, cancel), or the reported offset moved by more than
+    // kMaxMappedOffsetMoveNs, from the last write before on (slewing after a
+    // step or re-anchor). The phone's audio timestamps themselves jitter (by
+    // up to 19 ms on the A26 capture), so only the mean is meaningful. Any
+    // thread; takes only the playout lock.
+    [[nodiscard]] std::optional<std::uint64_t> take_media_mapping();
+    static constexpr std::uint32_t kMinMappedWrites = 3;
+    static constexpr std::int64_t kMappedPhoneJumpNs = 40'000'000;
+    static constexpr std::int64_t kMaxMappedOffsetMoveNs = 10'000'000;
     // Lossless playout (both receivers' default since #230): the video hold may
     // follow it further than the arrival-model cap (tools/media_playout_options.hpp).
     [[nodiscard]] bool lossless() const noexcept { return lossless_; }
@@ -436,7 +450,20 @@ private:
     static constexpr std::int64_t kContentRoundingNs = 50'000;
     // Guards playout_writes_ only (never held with mutex_ the other way round).
     mutable std::mutex playout_mutex_;
-    core::RoleDelayWindow media_delay_{}; // under playout_mutex_
+    // take_media_mapping()'s interval, under playout_mutex_.
+    struct MediaMapping final {
+        std::uint64_t reference{}; // the interval's first value
+        std::int64_t sum{};        // of value - reference
+        std::uint32_t count{};
+        bool broken{true};
+        std::int64_t offset_low{}, offset_high{};  // reported offsets, the last before included
+        std::optional<std::int64_t> output_end{}; // of the last write
+        std::uint64_t phone_end{};                // its phone time + its length
+        std::int64_t offset_end{};                // its end offset
+    };
+    MediaMapping media_mapping_{};
+    std::uint64_t write_media_phone_{}; // render thread: RouterConfig::on_write_media_phone
+    void note_media_mapping_locked(const WriteCompletion& value, std::uint64_t phone);
     std::deque<PlayoutWrite> playout_writes_{};
     const std::int64_t playout_depth_ns_;
     const std::int64_t emergency_backlog_ns_;

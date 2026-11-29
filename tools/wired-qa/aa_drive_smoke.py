@@ -431,7 +431,7 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
         if same["passed"] is None:
             same_taint = same["reason"]  # inconclusive is never a pass
         criteria.append(_criterion("av_same_content", same.pop("passed"), limits=av_same_content.LIMITS,
-                                   offsets=len(samples), null_offsets=nulls, unusable_offsets=unusable, **same))
+                                   offsets=len(samples) - nulls, null_offsets=nulls, unusable_offsets=unusable, **same))
     else:
         criteria.append(_criterion("av_same_content", None, applicable=False,
                                    reason=av_same_content.NOT_APPLICABLE))

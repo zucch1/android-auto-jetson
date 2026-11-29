@@ -175,21 +175,30 @@ constants in the tool:
 | `AV_P99_ABS_MAX_MS` = 50 | (b) the nearest-rank 99th percentile of \|skew\| is <= 50 ms |
 | `AV_MAX_ABS_MS` = 90 | (c) the maximum \|skew\| is <= 90 ms |
 | `AV_COVERAGE_MIN` = 0.90 | audio covers >= 90 % of the drive; no audio, or too little, is a FAIL, never `n/a` |
-| `aa_av_same_content`: `SAME_CONTENT_MAX_ABS_MS` = 40, `WINDOW_S` = 5 (both the window-mean clause's) | `av_same_content`, only when the receiver paces video by the phone's timestamps (wireless default): in every judged 5 s window, \|mean signed skew − median `av_role_offset_ms`\| <= 40 ms. See below |
+| `aa_av_same_content`: `SAME_CONTENT_MAX_ABS_MS` = 40, `WINDOW_S` = 5 (both the window-mean clause's) | `av_same_content`, only when the receiver paces video by the phone's timestamps (wireless default): in every judged 5 s window, \|mean signed skew − mean `av_role_offset_ms`\| <= 40 ms. See below |
 
 ### Same-content A/V with phone pacing (#255, #256)
 
 An added check; the signed contract below, its formula and its limits are
 unchanged. With phone pacing each stream is stamped on its own content clock
-(phone time + that role's least link delay of 4 s: V for video, A for audio), so
-a delay only one role gets moves that role's stamps too and the signed pairs do
-not see it. `video_sent` reports `av_role_offset_ms` = A − V. For one phone
-time, video shown − audio heard = signed pair skew − (A − V), so the criterion
-(tools/perf/aa_av_same_content.py) subtracts it, per 5 s window of the drive
-[first paint, first paint + duration]. On the #255 capture: pairs +7.5 ms,
-offset 35 ms, and the skew measured at equal phone timestamps is −26 ms; with
-audio alone 100 ms later the pairs stay at +7.6 ms, the offset is 134 ms and the
-measured skew −127 ms (`OneRoleDelayChangeMovesTheRoleOffsetAndNotThePairs`).
+(phone time + a link delay of that role's own: V for video, VideoContentClock's
+slewed envelope; A for audio, the playout's scheduled − playout_offset), so a
+delay only one role gets moves that role's stamps too and the signed pairs do
+not see it. `video_sent` reports `av_role_offset_ms` = A − V as the stamps
+really had it over the interval since the `video_sent` before (#256): the mean
+(content start − phone time) of the media audio writes completed in it minus
+the mean (stamp − phone time) of the frames released in it. For one phone time,
+video shown − audio heard = signed pair skew − (A − V), so the criterion
+(tools/perf/aa_av_same_content.py) subtracts the mean of a window's offsets
+from the mean of its pairs, per 5 s window of the drive [first paint, first
+paint + duration]. On the #255 capture: pairs +7.5 ms, offset 33 ms, and the
+skew measured at equal phone timestamps is −26 ms; with audio alone 100 ms
+later the pairs stay at +7.6 ms, the offset is 134 ms and the measured skew
+−127 ms (`OneRoleDelayChangeMovesTheRoleOffsetAndNotThePairs`). With video alone
+100 ms later, or re-anchored (a 6 s gap ending in a late-first-frame burst, a
+missing, repeated or backward phone time, a new session), every judged window
+is the skew at equal phone times within 1 ms and the transitions are withheld
+(`VideoOnlyStepKeepsEveryJudgedWindowTrue`, `VideoOnlyReanchorsAreWithheldOrTrue`).
 Live A26 at `ba947b7a`: pair means 14.3–19.4 ms, offsets 31–37 ms, estimates
 −22.7..−11.6 ms.
 
@@ -197,11 +206,25 @@ Live A26 at `ba947b7a`: pair means 14.3–19.4 ms, offsets 31–37 ms, estimates
   without a policy record when `video_sent` carries the field. Otherwise (pacing
   off, zero hold, wired default) it is recorded with `applicable: false`
   and does not count.
+- **Null** `av_role_offset_ms`: the interval's mapping is not one mapping. The
+  receiver withholds it when either restarted in it (a VideoContentClock
+  restart: a missing, repeated or backward phone time, a silence, a new session
+  or generation, an outlet reset; an audio output gap, re-anchor, new stream or
+  cleared history), moved by more than 10 ms in it (counted from the interval
+  before's last value: the envelope or the playout offset slewing after a step
+  or re-anchor; a record that straddles a window edge then misplaces at most
+  about a fifth of that), or had fewer than 10 frames or 3 writes. The first
+  record is always null.
 - **Judged windows** hold at least `MIN_WINDOW_PAIRS` = 30 pairs (a second of
-  30 fps video) and one offset. Nulls (first seconds, after a silence of 4 s) are
-  skipped. At least `WINDOW_COVERAGE_MIN` = 80 % of the windows after the first
-  10 s must be judged: audio may be absent for 10 % of the drive, and a silence
-  also costs the window it ends in and the 4 s until the offset is known again.
+  30 fps video) and one offset, and neither a null offset nor a null next one
+  (that record's interval covers the window's end); a window no record follows
+  is not judged either. At least `WINDOW_COVERAGE_MIN` = 80 % of the windows
+  after the first 10 s must be judged: audio may be absent for 10 % of the
+  drive, and a silence or re-anchor also costs the windows its nulls touch. The
+  archived #256 live A26 drive (10 min) had no pacing reset, `envelope_us`
+  moving at most 3.7 ms between records and the playout offset more than 10 ms
+  in one second only in its first: an estimate of nothing withheld after the
+  grace (the records show the envelope once a second, not between).
 - **Verdict:** one judged window over the limit is a FAIL. No offset at all, no
   usable window after 10 s, too few judged windows, a malformed or untimed
   offset, lost media telemetry or an incomplete display log is BLOCKED, never a
