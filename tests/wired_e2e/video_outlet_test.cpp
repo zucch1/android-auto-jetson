@@ -3354,12 +3354,19 @@ TEST(WiredReceiver, VideoSentReportsTheRoleOffsetOfTheStampsAndNullAcrossARestar
     EXPECT_EQ(field(), "80");
     // Each restart of the video mapping withholds the interval it falls in and
     // no other: a new generation, a missing, a repeated and a backward phone time.
-    for (const auto restart : {0, 1, 2, 3}) {
+    // Last, a step of 2^60 us (2^63 ns modulo 2^64: two of them overflow a sum),
+    // which the phone then keeps.
+    for (const auto restart : {0, 1, 2, 3, 4}) {
         ASSERT_NO_FATAL_FAILURE(run(45));
         if (restart == 0) { f.generation = *f.generation + 1; }
         if (restart == 1) { ASSERT_NO_FATAL_FAILURE(f.frame(0)); }
         if (restart == 2) { ASSERT_NO_FATAL_FAILURE(f.frame(phone - 33'000)); }
         if (restart == 3) { ASSERT_NO_FATAL_FAILURE(f.frame(phone - 500'000)); }
+        if (restart == 4) {
+            phone += std::uint64_t{1} << 60;
+            audio = *audio - (std::uint64_t{1} << 60) * 1'000;
+            ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+        }
         ASSERT_NO_FATAL_FAILURE(f.advance(33));
         phone += 33'000; // the frames after it keep the phone's cadence
         ASSERT_NO_FATAL_FAILURE(run(90));

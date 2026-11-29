@@ -1940,10 +1940,14 @@ using VideoLink = std::function<VideoHop(std::int64_t at, std::uint64_t phone_us
 // capture: its extra delay, or nothing (it never arrives).
 using AudioLink = std::function<std::optional<std::int64_t>(std::int64_t at)>;
 
+// The phone time a captured audio chunk carries instead.
+using AudioPhone = std::function<std::uint64_t(std::int64_t at, std::uint64_t phone_us)>;
+
 // `rows` limits the capture.
 [[nodiscard]] PacedReplay replay_capture(bool pacing, const AudioLink& audio_link = {},
                                          std::size_t rows = std::size(kA26WifiCapture),
-                                         const VideoLink& video_link = {}) {
+                                         const VideoLink& video_link = {},
+                                         const AudioPhone& audio_phone = {}) {
     using SteadyPoint = std::chrono::steady_clock::time_point;
     PacedReplay replay;
     auto gate = std::make_shared<SinkGate>();
@@ -2012,6 +2016,9 @@ using AudioLink = std::function<std::optional<std::int64_t>(std::int64_t at)>;
             if (!late) { continue; }
             // One role's stream is in order.
             message.arrival = last_audio = std::max(last_audio, next.arrival + *late);
+        }
+        if (!next.video && audio_phone) {
+            message.sent_us = audio_phone(next.arrival - 1'000'000'000, next.phone_us);
         }
         if (next.video && video_link) {
             const auto hop = video_link(next.arrival - 1'000'000'000, next.phone_us);
@@ -2396,6 +2403,27 @@ TEST(WirelessAudioWorker, VideoOnlyStepKeepsEveryJudgedWindowTrue) {
     const auto windows = smoke_windows(replay, 10, 70); // the last has no record after it
     // Over 80 % of them judged, and every one true.
     EXPECT_GE(expect_windows_true(windows, 3) * 10, windows.size() * 8);
+}
+
+// The phone's audio times are its own: a step of 2^60 us (2^63 ns modulo 2^64, so
+// two of them overflow a signed sum; run it under UBSan) is withheld and played
+// like any other audio.
+TEST(WirelessAudioWorker, AnExtremeAudioTimestampStepIsWithheldAndPlays) {
+    const auto plain = replay_capture(true, {}, 1'600);
+    const auto replay = replay_capture(true, {}, 1'600, {}, [](std::int64_t at, std::uint64_t phone_us) {
+        // Steps there, and back 2 s later.
+        return phone_us + (at >= 12'000'000'000 && at < 14'000'000'000 ? std::uint64_t{1} << 60 : 0);
+    });
+    ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
+    EXPECT_TRUE(replay.pcm == plain.pcm);
+    ASSERT_EQ(replay.completions.size(), plain.completions.size());
+    const auto stepped = same_content(replay, 11.5, 15.5);
+    EXPECT_GE(stepped.nulls, 2U);
+    const auto before = same_content(replay, 6, 11.5);
+    const auto after = same_content(replay, 16, 20);
+    EXPECT_GE(after.offsets, 2U);
+    EXPECT_EQ(after.nulls, 0U);
+    EXPECT_NEAR(after.offset, before.offset, 5);
 }
 
 // #256 review P2: video-only re-anchors. A 6 s video gap that ends in a

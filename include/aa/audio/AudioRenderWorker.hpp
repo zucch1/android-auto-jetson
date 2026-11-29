@@ -115,13 +115,14 @@ public:
     // a new stream or a step of the phone's clock), the history was cleared
     // (new session, cancel), or the reported offset moved by more than
     // kMaxMappedOffsetMoveNs, from the last write before on (slewing after a
-    // step or re-anchor). The phone's audio timestamps themselves jitter (by
+    // step or re-anchor), or a value is over kMaxMappedSpanNs from the first. The phone's audio timestamps themselves jitter (by
     // up to 19 ms on the A26 capture), so only the mean is meaningful. Any
     // thread; takes only the playout lock.
     [[nodiscard]] std::optional<std::uint64_t> take_media_mapping();
     static constexpr std::uint32_t kMinMappedWrites = 3;
     static constexpr std::int64_t kMappedPhoneJumpNs = 40'000'000;
     static constexpr std::int64_t kMaxMappedOffsetMoveNs = 10'000'000;
+    static constexpr std::int64_t kMaxMappedSpanNs = 1'000'000'000;
     // Lossless playout (both receivers' default since #230): the video hold may
     // follow it further than the arrival-model cap (tools/media_playout_options.hpp).
     [[nodiscard]] bool lossless() const noexcept { return lossless_; }

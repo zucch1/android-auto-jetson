@@ -1047,18 +1047,25 @@ private:
         if (m.mapping != item.mapping) {
             m.mapping = item.mapping;
             m.broken = true;
-            m.last.reset();
         }
+        const auto previous = std::exchange(m.last, mapped);
+        // A broken interval is not summed: the phone's times are arbitrary, and
+        // the next one starts from this frame's value.
+        if (m.broken) { return; }
         if (m.count == 0) {
             // The range counts from the interval before's last frame.
-            m.reference = m.last.value_or(mapped);
+            m.reference = previous.value_or(mapped);
             m.low = m.high = 0;
         }
         const auto value = static_cast<std::int64_t>(mapped - m.reference);
-        m.sum += value;
         m.low = std::min(m.low, value);
         m.high = std::max(m.high, value);
-        m.last = mapped;
+        // Withheld anyway; and within the bound no sum can overflow.
+        if (value < -kMaxMappingMoveNs || value > kMaxMappingMoveNs) {
+            m.broken = true;
+            return;
+        }
+        m.sum += value;
         ++m.count;
     }
 

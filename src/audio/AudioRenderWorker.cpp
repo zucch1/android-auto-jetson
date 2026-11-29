@@ -330,9 +330,17 @@ void AudioRenderWorker::note_media_mapping_locked(const WriteCompletion& value, 
     m.offset_end = value.playout_end_offset.count;
     m.offset_low = std::min({m.offset_low, value.playout_offset.count, value.playout_end_offset.count});
     m.offset_high = std::max({m.offset_high, value.playout_offset.count, value.playout_end_offset.count});
+    // A broken interval is not summed: the phone's times are arbitrary.
+    if (m.broken) { return; }
     const auto mapped = static_cast<std::uint64_t>(value.scheduled.count - value.playout_offset.count) - phone;
     if (m.count == 0) { m.reference = mapped; }
-    m.sum += static_cast<std::int64_t>(mapped - m.reference);
+    const auto moved = static_cast<std::int64_t>(mapped - m.reference);
+    // Beyond what jitter and drift explain, and no sum within it can overflow.
+    if (moved < -kMaxMappedSpanNs || moved > kMaxMappedSpanNs) {
+        m.broken = true;
+        return;
+    }
+    m.sum += moved;
     ++m.count;
 }
 
