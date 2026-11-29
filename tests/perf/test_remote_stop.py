@@ -220,6 +220,7 @@ def test_a_hung_remote_collector_is_killed_and_the_phone_restored_anyway() -> No
     # Media force-stopped and verified first, the USB switch last.
     assert seen["adb"] == [f"-s {PHONE} shell am force-stop org.example.player",
                            f"-s {PHONE} shell pidof org.example.player",
+                           f"-s {PHONE} shell pidof org.example.player",
                            f"-s {PHONE} shell svc usb setFunctions mtp"], seen["adb"]
     assert seen["outcome"] == "terminated" and seen["rc"] == 143, seen
 
@@ -243,7 +244,7 @@ def short_budget_launcher(root: Path, stop_budgets: bool = False) -> Path:
         stop = tools / "perf/aa_remote_stop.sh"
         text = stop.read_text()
         for line, short in (("ADB_COMMAND_S=15 ", "ADB_COMMAND_S=2 "), ("GROUP_WAIT_S=10 ", "GROUP_WAIT_S=2 "),
-                            ("RESTORE_BUDGET_S=60 ", "RESTORE_BUDGET_S=8 ")):
+                            ("RESTORE_BUDGET_S=85 ", "RESTORE_BUDGET_S=20 ")):
             assert text.count(line) == 1, line
             text = text.replace(line, short)
         stop.write_text(text)
@@ -327,6 +328,7 @@ def test_an_adb_cleanup_stall_past_the_budget_is_killed_and_the_phone_restored()
     assert "remote-stop: forced" in seen["output"], seen["output"]
     assert not seen["remote_alive"] and not seen["adb_child_alive"], seen
     assert seen["adb"][1:] == [f"-s {PHONE} shell am force-stop org.example.player",
+                               f"-s {PHONE} shell pidof org.example.player",
                                f"-s {PHONE} shell pidof org.example.player",
                                f"-s {PHONE} shell svc usb setFunctions mtp"], seen["adb"]
     assert seen["rc"] == 3 and seen["result"]["blocked_on"] == "collector_timeout", seen
@@ -482,17 +484,74 @@ def test_the_fallback_stops_and_verifies_media_before_the_usb_switch() -> None:
     assert not running
     assert adb == [f"-s {PHONE} shell am force-stop org.example.player",
                    f"-s {PHONE} shell pidof org.example.player",
+                   f"-s {PHONE} shell pidof org.example.player",
                    f"-s {PHONE} shell svc usb setFunctions mtp"], adb
     # A player that re-spawns is stopped again (bounded), still before the switch.
     stop, adb, running = forced_restore(caller_transport="wired", FAKE_ADB_RESPAWN="org.example.player:1")
     assert stop.returncode == 0 and not running, stop
-    assert [line.split()[3] for line in adb] == ["am", "pidof", "am", "pidof", "svc"], adb
+    assert [line.split()[3] for line in adb] == ["am", "pidof", "am", "pidof", "pidof", "svc"], adb
     # One that never goes away is a named failure (rc 1), the USB switch still last.
     stop, adb, running = forced_restore(caller_transport="wired", FAKE_ADB_STUCK="org.example.player")
     assert stop.returncode == 1 and running, stop
     assert stop.stdout.startswith("remote-stop: failed: forced: media_stop_unverified: "
                                   "org.example.player after 3 attempts"), stop.stdout
     assert [line.split()[3] for line in adb] == ["am", "pidof"] * 3 + ["svc"], adb
+
+
+LATE_START_ADB = r"""#!/usr/bin/env bash
+# A phone with one `am start` already delivered: the player is absent for the
+# first pidof after a force-stop and appears before the second, LATE_STARTS times.
+printf '%s\n' "$*" >> "$FAKE_ADB_LOG"
+state="$FAKE_ADB_LOG"
+case "$*" in
+    *'am force-stop'*) rm -f "$state.running" "$state.probed" ;;
+    *pidof*)
+        [[ -e "$state.running" ]] && { echo 42424; exit 0; }
+        if [[ ! -e "$state.probed" ]]; then
+            touch "$state.probed"
+            late="$(cat "$state.late" 2>/dev/null || echo 0)"
+            if ((late < LATE_STARTS)); then
+                echo $((late + 1)) > "$state.late"
+                touch "$state.running"
+            fi
+        fi
+        exit 1 ;;
+esac
+exit 0
+"""
+
+
+def late_start_restore(late_starts: int) -> tuple[subprocess.CompletedProcess, list[str], bool]:
+    with tempfile.TemporaryDirectory(prefix="remote-stop-late-") as directory:
+        root = Path(directory)
+        (root / "adb").write_text(LATE_START_ADB)
+        (root / "adb").chmod(0o755)
+        log = root / "adb.log"
+        run_file = root / "run"
+        run_file.write_text(f"collector 999999999 1\ntransport wired\nphone {PHONE}\n"
+                            "media_package org.example.player\n")
+        stop = subprocess.run(["bash", str(STOP), str(run_file), "1", "1", "wired"],
+                              capture_output=True, text=True, timeout=60,
+                              env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                                   "FAKE_ADB_LOG": str(log), "LATE_STARTS": str(late_starts)})
+        return stop, [line.split()[3] for line in log.read_text().splitlines()], \
+            Path(f"{log}.running").exists()
+
+
+def test_the_fallback_catches_a_player_launched_after_the_first_pidof() -> None:
+    # Given an `am start` the phone already had when the host adb was KILLed:
+    # the first pidof is empty, the next sees the late player.
+    stop, adb, running = late_start_restore(1)
+    # Then it is stopped again before the stop reports and before the USB switch.
+    assert stop.returncode == 0 and stop.stdout.strip() == "remote-stop: forced", stop
+    assert not running
+    assert adb == ["am", "pidof", "pidof", "am", "pidof", "pidof", "svc"], adb
+    # A player that keeps coming back is a named failure, the USB switch still last.
+    stop, adb, running = late_start_restore(9)
+    assert stop.returncode == 1 and running, stop
+    assert stop.stdout.startswith("remote-stop: failed: forced: media_stop_unverified: org.example.player "
+                                  "after 3 attempts: reappeared or unverified after settle"), stop.stdout
+    assert adb == ["am", "pidof", "pidof"] * 3 + ["svc"], adb
 
 
 DISPLAY = """#!/usr/bin/env python3
@@ -605,7 +664,8 @@ def test_a_forced_stop_kills_an_in_flight_adb_command_before_restoring() -> None
             # And nothing reaches the phone after the restore, then or later.
             time.sleep(5)  # past the moment the adb child would have landed
             adb = adb_log.read_text().splitlines()
-            assert adb[-3:] == [f"-s {PHONE} shell am force-stop org.example.player",
+            assert adb[-4:] == [f"-s {PHONE} shell am force-stop org.example.player",
+                                f"-s {PHONE} shell pidof org.example.player",
                                 f"-s {PHONE} shell pidof org.example.player",
                                 f"-s {PHONE} shell svc usb setFunctions mtp"], adb
             assert len(adb) == restored_at and not any("fixture.opus" in line for line in adb), adb

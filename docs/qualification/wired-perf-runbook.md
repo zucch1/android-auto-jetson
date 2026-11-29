@@ -785,17 +785,20 @@ by name.
 - the run file's appearance (15 s on a signal, 0 after an exit) and the
   acknowledgement (`AA_REMOTE_STOP_ACK_S`, 30 s);
 - `GROUP_WAIT_S` (10 s) for all the KILLed groups together;
-- `RESTORE_BUDGET_S` (60 s) for the media stop and the USB restore, with
+- `RESTORE_BUDGET_S` (85 s) for the media stop and the USB restore, with
   `ADB_COMMAND_S` (15 s) per adb command;
 - `REPORT_RESERVE_S` (2 s).
 
-The worst case is the sum of those, 117 s on a signal. The script prints it
+The worst case is the sum of those, 142 s on a signal. The script prints it
 with `--worst-case ACK APPEAR`, run locally. The launcher bounds the stop's
 ssh at that plus `REMOTE_STOP_SSH_MARGIN_S` (15 s: the 10 s connect timeout
 plus 5 s), so its limit is strictly larger. The chain's 180 s grace covers the
-132 s.
+157 s.
 
-A media-stop attempt starts only while it and the USB restore fit in what is
+A media-stop attempt is a force-stop, a `pidof` that finds no player, and a
+second one `MEDIA_SETTLE_S` (2 s) later: an `am start` already delivered to
+the phone survives the KILLed host adb and may launch the player late. An
+attempt starts only while it and the USB restore fit in what is
 left of `RESTORE_BUDGET_S`. Otherwise the script goes straight to the USB
 restore and reports the media stop as not done (`media_stop_unverified: ...
 restore budget exhausted`, which is `cleanup:media_not_stopped`). So even

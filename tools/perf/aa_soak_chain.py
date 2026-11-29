@@ -82,8 +82,8 @@ WATCH_PERIOD_S = 5
 # On a stop, the stage's process group gets TERM, then KILL after this grace,
 # which the whole group gets, whether or not its leader has already exited. The
 # launcher's TERM handler stops the collector on the target over its own ssh,
-# bounded at aa_remote_stop.sh --worst-case 30 15 (117 s) plus its 15 s
-# connect margin: 132 s. The grace covers that with margin (a test checks it).
+# bounded at aa_remote_stop.sh --worst-case 30 15 (142 s) plus its 15 s
+# connect margin: 157 s. The grace covers that with margin (a test checks it).
 STOP_GRACE_S = 180.0
 COUNTER_FIRST_S = 120.0  # the first in-stage ERR sample (the receiver's stream exists by then)
 COUNTER_PERIOD_S = 300.0

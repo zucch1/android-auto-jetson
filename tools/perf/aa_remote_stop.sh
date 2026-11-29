@@ -30,7 +30,9 @@
 #     and session, and, if a process leads it, the recorded leader (start time).
 #
 # Every restore here and in the collector has the same order: no more intents,
-# force-stop the media package and verify with pidof (bounded retries), then
+# force-stop the media package and verify with pidof, twice, MEDIA_SETTLE_S
+# apart (an `am start` already delivered to the phone outlives the KILLed host
+# adb and may launch the player late; bounded retries), then
 # (wired only) `svc usb setFunctions mtp`, which re-enumerates USB and breaks
 # adb for a moment (a force-stop sent after it is lost). Wireless runs record
 # "transport wireless" in RUN_FILE and never switch USB mode.
@@ -65,8 +67,9 @@ ADB_KILL_GRACE_S=2    # then KILL: a TERM-resistant command still ends
 ADB_CALL_S=$((ADB_COMMAND_S + ADB_KILL_GRACE_S))  # the most one adb command can take
 MONOTONIC_SOURCE=/proc/uptime  # seconds since boot (centiseconds); never stepped
 GROUP_WAIT_S=10       # all the waits for KILLed groups (and the collector) together
-RESTORE_BUDGET_S=60   # media stop (attempts of force-stop + pidof) and the USB restore
+RESTORE_BUDGET_S=85   # media stop (attempts of force-stop + pidof + settled pidof), USB restore
 MEDIA_RETRY_S=1       # pause before a further media-stop attempt
+MEDIA_SETTLE_S=2      # then pidof again: a late remote `am start` (MEDIA_STOP_SETTLE_S)
 REPORT_RESERVE_S=2    # removing the run file and printing the outcome
 
 if [[ "${1:-}" == --worst-case ]]; then
@@ -135,6 +138,19 @@ now_us() {  # microseconds on MONOTONIC_SOURCE (a builtin read: no fork)
     [[ "$up" == *.* ]] || frac=0
     frac="${frac}000000"
     echo $(( 10#$whole * 1000000 + 10#${frac:0:6} ))
+}
+# player_gone: one pidof of $package on the phone; pidof_result says what it saw.
+# Into a file, not $(...): a lingering grandchild holding the pipe cannot then
+# outlive the bound.
+pidof_result=""
+player_gone() {
+    local rc pids
+    adb_bounded -s "$serial" shell pidof "$package" >"${run_file}.pidof" 2>&1
+    rc=$?
+    pids="$(<"${run_file}.pidof")"
+    rm -f -- "${run_file}.pidof"
+    pidof_result="pidof rc ${rc}: ${pids:0:80}"
+    ((rc == 1)) && [[ -z "$pids" ]]
 }
 adb_bounded() { timeout -k "$ADB_KILL_GRACE_S" "$ADB_COMMAND_S" adb "$@"; }
 # wait_until SECONDS COMMAND...: poll every 0.1 s until COMMAND succeeds or the
@@ -272,7 +288,7 @@ if [[ -n "$serial" ]]; then
         media_stopped=0 attempts=0 why="restore budget exhausted before an attempt"
         for attempt in 1 2 3; do
             pause=$(( attempt > 1 ? MEDIA_RETRY_S : 0 ))
-            if ! fits $(( pause + (2 + usb_reset) * ADB_CALL_S )); then
+            if ! fits $(( pause + MEDIA_SETTLE_S + (3 + usb_reset) * ADB_CALL_S )); then
                 why="restore budget exhausted; last: ${why}"
                 break
             fi
@@ -282,17 +298,17 @@ if [[ -n "$serial" ]]; then
                 why="force-stop failed"
                 continue
             fi
-            # Into a file, not $(...): a lingering grandchild holding the pipe
-            # cannot then outlive the bound.
-            adb_bounded -s "$serial" shell pidof "$package" >"${run_file}.pidof" 2>&1
-            rc=$?
-            pids="$(<"${run_file}.pidof")"
-            rm -f -- "${run_file}.pidof"
-            if ((rc == 1)) && [[ -z "$pids" ]]; then
+            if ! player_gone; then
+                why="still running or unverified (${pidof_result})"
+                continue
+            fi
+            # The player must also stay gone: see MEDIA_SETTLE_S.
+            sleep "$MEDIA_SETTLE_S"
+            if player_gone; then
                 media_stopped=1
                 break
             fi
-            why="still running or unverified (pidof rc ${rc}: ${pids:0:80})"
+            why="reappeared or unverified after settle (${pidof_result})"
         done
         ((media_stopped)) || problems+=("media_stop_unverified: ${package} after ${attempts} attempts: ${why}")
     else
