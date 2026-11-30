@@ -101,7 +101,9 @@ struct DecodeReport final {
     std::uint64_t frames_lost_capacity{};
     std::uint64_t frames_lost_eos{};
     // Accepted AUs still undelivered at close(): teardown or a mid-stream
-    // decoder replacement. Counted only; close() cannot fail a pump.
+    // decoder replacement. Counted only; close() cannot fail a pump. While
+    // worker_fault is restart_required the owner is still live and all loss
+    // counters are lower bounds.
     std::uint64_t frames_lost_close{};
     // Non-IDR AUs discarded by submit() (ipc_consumer_rejected) while
     // awaiting a recovery IDR. Never accepted, so not "lost", but counted so

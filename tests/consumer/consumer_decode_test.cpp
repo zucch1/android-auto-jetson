@@ -15,6 +15,7 @@
 #include "DecodeSessionState.hpp" // GStreamer-free admission + timestamp state
 #include "DecodeTestAccess.hpp"   // internal clock injection for pump integration
 #include "DecodeArrivalProbe.hpp"
+#include "../../tools/dummy-display/decode_loss.hpp"
 #include "discovery.hpp"          // tools/aa-decode-probe: runtime detection oracle
 
 #include <algorithm>
@@ -1916,6 +1917,75 @@ TEST(ConsumerDecodeWorkerFault, CloseDuringColdStartIsBoundedAndQuarantineClears
     EXPECT_EQ(refused.error().code(), ErrorCode::restart_required);
     EXPECT_TRUE(replacement);
     EXPECT_NE(helper.report().worker_fault, ErrorCode::restart_required);
+}
+
+// A submit interrupted by close() is accepted only after close() gave up on the
+// worker: the loss totals the display printed for that session are not final.
+TEST(ConsumerDecodeWorkerFault, SubmitAcceptedAfterCloseDeadlineMarksLossIncomplete) {
+    class Session final : public aa::display::DecodeSession {
+    public:
+        explicit Session(DecodeHelper& helper) : helper_(helper) {}
+        [[nodiscard]] aa::core::Result<void> submit(const VideoAccessUnit& unit) override {
+            return helper_.submit(unit);
+        }
+        [[nodiscard]] aa::core::Result<void> end_of_stream() override { return helper_.end_of_stream(); }
+        [[nodiscard]] aa::core::Result<std::size_t> pump(Milliseconds wait) override {
+            return helper_.pump(wait);
+        }
+        [[nodiscard]] const DecodeReport& report() const noexcept override { return helper_.report(); }
+        void close() noexcept override { helper_.close(); }
+
+    private:
+        DecodeHelper& helper_;
+    };
+    struct BackendGate final {
+        std::latch in_submit{1};
+        std::latch release{1};
+    };
+    const std::string marker{"{\"event\":\"decode_loss_incomplete\",\"reason\":\"worker_detached\"}"};
+    const auto units = parse_annexb_units(read_file(fixture_path()));
+    ASSERT_FALSE(units.empty());
+    for (const bool stuck : {false, true}) {
+        SCOPED_TRACE(stuck ? "stuck past the close deadline" : "returns within the deadline");
+        auto gate = std::make_shared<BackendGate>();
+        DecodeWorkerTestHooks hooks;
+        hooks.before_submit = [gate](const VideoAccessUnit&) {
+            gate->in_submit.count_down();
+            gate->release.wait();
+        };
+        auto decoder = DecodeHelperTestAccess::open(worker_config(), DecodeSessionState::Clock::now, hooks);
+        ASSERT_TRUE(decoder);
+        auto& helper = decoder.value();
+        std::vector<std::string> lines;
+        aa::display::DecodeLossTelemetry loss;
+        aa::display::LossReportingDecodeSession session(
+            std::make_unique<Session>(helper), loss,
+            [&lines](std::string line) { lines.push_back(std::move(line)); });
+        std::jthread closer{[&] { gate->in_submit.wait(); session.close(); }};
+        std::jthread releaser{[&] {
+            gate->in_submit.wait();
+            if (!stuck) { gate->release.count_down(); }
+        }};
+        const auto submitted = session.submit({0, 100, kTimestampBaseNs, true, units[0].data});
+        closer.join();
+        releaser.join();
+        const auto printed = helper.report().frames_lost_close;
+        if (!stuck) {
+            EXPECT_EQ(printed, 1U);
+            EXPECT_EQ(std::count(lines.begin(), lines.end(), marker), 0);
+            continue;
+        }
+        gate->release.count_down();
+        const auto deadline = DecodeSessionState::Clock::now() + 5s;
+        while (helper.report().worker_fault && DecodeSessionState::Clock::now() < deadline) {
+            std::this_thread::sleep_for(5ms);
+        }
+        EXPECT_FALSE(submitted);
+        EXPECT_EQ(printed, 0U);
+        EXPECT_EQ(helper.report().frames_lost_close, 1U); // accepted after the display's last look
+        ASSERT_EQ(std::count(lines.begin(), lines.end(), marker), 1);
+        EXPECT_EQ(lines.back(), marker);
+    }
 }
 
 // First decode slower than retention, observed by the BLOCKING PULL: the clock
