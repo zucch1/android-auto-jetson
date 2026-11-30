@@ -232,8 +232,9 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
     after reallocation, E10].
 - **Before a replacement starts**, the old stream's intake, pending IPC fragments, mailbox entries, wake-ups and
   telemetry are flushed or fenced off. Old releases clean up only their own generation.
-- **Startup credit** goes only to a current-stream random-access AU that carries the decoder configuration
-  (#259: an old keyframe must not end a new stream's wait).
+- **Startup credit** goes only to a current-stream random-access AU that carries the decoder configuration, or was
+  completed from the stream's retained headers (in-stream change, below). #259: an old keyframe must not end a new
+  stream's wait.
 - **Output identity** follows codec-specific parsing and framing, including reordered, hidden and multiple outputs.
   Reference AUs are never skipped to pace display.
 - **Opening a qualified-layout handle** (first open, and every reopen). The first real self-configuring random-access
@@ -271,10 +272,27 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   **reopening, not by reallocating on a live handle**:
   - **Detected before submission (the normal case).** The worker compares each AU's decoder configuration with the
     running one. Parameter sets may arrive before the IDR, so detection is codec-neutral, not "parse the SPS of each
-    IDR". The changed AU and its parameter sets are held and nothing of them reaches the old handle. The old handle
-    is drained (STOP, then LAST and all OUTPUT buffers back) and its pictures go to the mailbox in order. Then
-    §9's healthy shutdown runs and a new handle opens with
-    the held AU. No AU is lost if this fits §7's limits.
+    IDR". From the changed AU on, nothing reaches the old handle. The old handle is drained (STOP, then LAST and
+    all OUTPUT buffers back) and its pictures go to the mailbox in order. Then §9's healthy shutdown runs. What opens
+    the new handle depends on the changed AU:
+    - **It is an eligible random-access AU** (**Eligible** and the leading-picture rule below apply). It
+      becomes the held AU. Apart from its own undecodable leading pictures, no AU is lost if this fits §7's limits.
+    - **It is not** (parameter sets alone, or with a dependent picture such as a changed PPS and a P picture). It is
+      not an entry point and no handle opens at it.
+      - The worker keeps the new **active header set**: the latest content per parameter-set ID, on top of the old
+        set's unchanged ones, bounded in bytes. Later header changes update this set. They are not a second change,
+        because no reopen has started.
+      - Headers sent just ahead of their IDR need no request. One recovery keyframe is requested through the existing
+        rate-limited coordinator when the first AU with a picture that is not eligible arrives, or 500 ms after
+        detection, whichever is first.
+      - The changed AU's picture and every later AU with a picture are dropped until an eligible AU arrives. Each is
+        counted once, as `dropped_stream_change`. An AU with parameter sets only updates the set and counts as
+        consumed, not as a lost picture.
+      - **Eligible:** a random-access AU of this stream with every header it references either in it or in the active
+        header set. The missing ones are placed in front of it (its own win), so it is self-configuring when it
+        becomes the held AU. One that still lacks a header is dropped and counted, and the wait goes on.
+      - Pictures after the held AU that still reference pictures before it (leading pictures after an open-GOP
+        random-access AU) are dropped and counted the same way.
   - **Missed, so the running V4L2 handle raises `SOURCE_CHANGE`.** Compressed input and references may already span
     the boundary, so nothing is injected into that handle and its capture queue is not reallocated. Stop submissions
     to it and keep the bounded intake for recovery. Leave OUTPUT streaming through the implicit CAPTURE drain to
@@ -282,12 +300,15 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
     - Reconcile **all accepted AUs** against codec-aware output dispositions: those whose OUTPUT buffers had already
       returned without their picture, those still queued, and unsubmitted ones discarded before the recovery key. Each
       loss is counted once, as `dropped_stream_change`.
-    - Close the handle under §9's retirement and fault bounds. Resume at the first unsubmitted self-configuring
-      random-access AU. If there is none, request one recovery keyframe. Reopen at that AU, as above.
+    - Close the handle under §9's retirement and fault bounds. Resume at the first unsubmitted
+      eligible random-access AU, by the same eligibility, retained-header and drop rules. If there is none, request
+      one recovery keyframe. Reopen at that AU, as above.
   - **Bounds.** One reopen per change. From detection to the first published new picture: 2 s after an eligible AU is
-    available. If none arrives within the existing five-second retention, or the new open fails, the result is a typed
-    fault, then §14's path rules. A second change during a reopen restarts it at the newest eligible AU and counts as
-    one attempt; three attempts without a published picture are a fault.
+    available. The existing five-second retention runs from detection, in **both** branches above: if no eligible AU
+    arrives in it, the result is a typed fault (cause `stream_change_key_timeout`), then §14's path rules. Headers
+    and dropped AUs that arrive meanwhile do not restart it. A failed new open is a typed fault too. A second change
+    during a reopen restarts it at the newest eligible AU and counts as one attempt; three attempts without a
+    published picture are a fault.
   - **Old buffers.** A quarantined lease forbids reuse of its handle. The new handle is admitted only within §9's
     budget for live pools.
   - **Descriptor route.** It must detect the change before submission, because the decoder stalls otherwise
@@ -297,10 +318,17 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   Any change the route has not qualified: fail typed and use the existing rate-limited recovery coordinator.
 - **PR 4 tests**, with the validation itself running, on real hardware: size changes in both directions per codec,
   with at least four AUs queued on OUTPUT and reordered pictures pending, both detected before submission and forced
-  through the missed path. Also: a retained and a quarantined old lease; a new IDR with the same size and other
-  parameter sets; a failed and a timed-out validation; a `SOURCE_CHANGE` injected after step 2; a second change
-  during the reopen; overlapping old and new pools. Pass: no picture from an unvalidated pool is published, the
-  first published picture passes the pixel gate, every AU is delivered or counted, and the bounds hold.
+  through the missed path. Also:
+  - a retained and a quarantined old lease; a new IDR with the same size and other parameter sets;
+  - changed headers ahead of the eligible random-access AU, which does not repeat them (correct pixels in each case):
+    headers alone, directly followed by an IDR (no keyframe request, nothing lost); and headers alone or in an AU with
+    a dependent picture, followed by more dependent pictures before the IDR (exact drop counts, one request);
+  - the same with no random-access AU for five seconds (typed fault; the drained old pictures are still delivered);
+  - a failed and a timed-out validation; a `SOURCE_CHANGE` injected after step 2; a second change during the reopen;
+    overlapping old and new pools.
+
+  Pass: no picture from an unvalidated pool is published, the first published picture passes the pixel gate, every AU
+  is delivered or counted, and the bounds hold.
 
 ## 9. Healthy shutdown and fault handling [P]
 
