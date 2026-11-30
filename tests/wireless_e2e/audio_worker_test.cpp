@@ -584,7 +584,7 @@ TEST(WirelessAudioWorker, TelemetryEventParityWithCollectorAndSmokeContracts) {
     }
 
     EXPECT_NE(output.find(
-                  "{\"event\":\"diag\",\"kind\":\"session_state_changed\",\"mono_ns\":10,\"to_state\":\"active\"}"),
+                  "{\"event\":\"diag\",\"kind\":\"session_state_changed\",\"mono_ns\":10,\"to_state\":\"active\",\"emit_ns\":"),
               std::string::npos) << output;
     EXPECT_NE(output.find(
                   "{\"event\":\"audio_sink_selected\",\"origin\":\"open\",\"requested\":\"pulse\","),
@@ -594,7 +594,7 @@ TEST(WirelessAudioWorker, TelemetryEventParityWithCollectorAndSmokeContracts) {
               std::string::npos) << output;
     EXPECT_NE(output.find("\"scheduled_end_ns\":"), std::string::npos) << output;
     EXPECT_NE(output.find("\"completed_ns\":"), std::string::npos) << output;
-    EXPECT_NE(output.find("\"presented_ns\":null,\"playback_slot_absence\":\"unavailable\"}"),
+    EXPECT_NE(output.find("\"presented_ns\":null,\"playback_slot_absence\":\"unavailable\",\"emit_ns\":"),
               std::string::npos) << output;
     EXPECT_NE(output.find("{\"event\":\"audio_chunks\",\"count\":"),
               std::string::npos) << output;
@@ -978,7 +978,7 @@ TEST(WirelessAudioWorker, NormalCoalescedBurstIsNotTrimmedAndPostStallBurstCatch
         EXPECT_FALSE(report->render_failure.has_value());
         EXPECT_GT(report->stats.frames_caught_up, 0U);
         const std::regex catch_up{
-            R"(\{"event":"audio_catch_up","frames":([0-9]+),"frames_total":([0-9]+),"rate":48000,"events_lifetime":([0-9]+),"frames_lifetime":([0-9]+)\})"};
+            R"(\{"event":"audio_catch_up","frames":([0-9]+),"frames_total":([0-9]+),"rate":48000,"events_lifetime":([0-9]+),"frames_lifetime":([0-9]+),"emit_ns":[0-9]+\})"};
         std::uint64_t logged = 0;
         std::uint64_t last_total = 0;
         std::size_t events = 0;
@@ -1071,7 +1071,7 @@ TEST(WirelessAudioWorker, CatchUpLifetimeTotalsSurviveRealSinkReopen) {
         std::uint64_t frames_lifetime;
     };
     const std::regex catch_up{
-        R"(\{"event":"audio_catch_up","frames":([0-9]+),"frames_total":([0-9]+),"rate":48000,"events_lifetime":([0-9]+),"frames_lifetime":([0-9]+)\})"};
+        R"(\{"event":"audio_catch_up","frames":([0-9]+),"frames_total":([0-9]+),"rate":48000,"events_lifetime":([0-9]+),"frames_lifetime":([0-9]+),"emit_ns":[0-9]+\})"};
     std::vector<Record> records;
     for (auto it = std::sregex_iterator(output.begin(), output.end(), catch_up);
          it != std::sregex_iterator{}; ++it) {
@@ -2609,6 +2609,27 @@ TEST(WirelessAudioWorker, PlayoutWriteCompletesWhenCancelledRoleHasAnAnchoredPee
     audio.invalidate(media, 1);
     EXPECT_EQ(audio.playout_offset_at(overlay).count(), 0);
     EXPECT_TRUE(audio.finish());
+}
+
+// #266: the collector places a record read after its window by this stamp alone.
+TEST(WirelessAudioWorker, NonBlockingRecordsCarryTheirEmissionTime) {
+    const auto now = [] {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    const auto before = now();
+    StdoutCapture capture;
+    wr::log_media("media_timing", "{\"event\":\"media_timing\"}");
+    wr::log_line_nonblocking("{\"event\":\"decode_stats\",\"frame_drops\":0}");
+    const auto output = capture.stop();
+    const auto after = now();
+    const std::regex stamped{
+        R"(\{"event":"media_timing","emit_ns":([0-9]+)\}\n\{"event":"decode_stats","frame_drops":0,"emit_ns":([0-9]+)\}\n)"};
+    std::smatch match;
+    ASSERT_TRUE(std::regex_match(output, match, stamped)) << output;
+    EXPECT_LE(before, std::stoll(match[1].str()));
+    EXPECT_LE(std::stoll(match[1].str()), std::stoll(match[2].str()));
+    EXPECT_LE(std::stoll(match[2].str()), after);
 }
 
 } // namespace
