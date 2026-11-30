@@ -192,26 +192,42 @@ std::uint32_t recommended_socket_buffer_bytes(const protocol::VideoProfile& prof
 
 VideoBackpressureBudget
 recommended_backpressure_budget(const std::optional<protocol::VideoProfile>& profile) noexcept {
-    // Transient backpressure hold bounds (#144):
+    // Transient backpressure hold bounds (#144, #85 PR 3):
     // - Age: ~2 frame intervals (ceil(2000 / fps) ms), clamped to [50 ms, 100 ms]
-    //   (50 ms at 60 fps, 67 ms at 30 fps). On Jetson 1440p60 GUI presentation
-    //   (~36 painted fps = ~28 ms paint cycle) with a 5 ms display pump timer,
-    //   50 ms rides out one paint/drain cycle + jitter without masking real
-    //   stalls or exceeding the 50-100 ms interactive latency / A/V skew range.
-    // - Bytes: ~1/4 of recommended_socket_buffer_bytes(profile) (~62.5 ms at
-    //   0.5 bpp, matching the ~50-67 ms age bound), clamped to [256 KiB, 1 MiB]
-    //   (256 KiB at <=1080p30, ~486 KB at 1080p60, ~864 KB at 1440p60, 1 MiB at
-    //   4K60). Even on stock Jetson wmem_max = 212,992 B, this accommodates a
-    //   full ~214-306 KB recovery IDR plus trailing P-frames while capping
-    //   userspace buffering strictly at <= 1 MiB.
+    //   (50 ms at 60 fps, 67 ms at 30 fps). Owner-approved hold window; unchanged.
+    // - Bytes (multi-AU queue policy, scaled by frame pixel count independent of
+    //   fps and orientation):
+    //     * unknown / <= 480p (384,000 px):   256 KiB (262,144 B)
+    //     * <= 720p           (921,600 px):   512 KiB (524,288 B)
+    //     * <= 1080p        (2,073,600 px): 1,024 KiB (1,048,576 B; margin over 728 KiB fixture)
+    //     * <= 1440p        (3,686,400 px): 1,536 KiB (1,572,864 B; margin over 863 KiB fixture)
+    //     * > 1440p (4K)    (8,294,400 px): 2,048 KiB (2,097,152 B)
+    //   Together with VideoOutlet's empty-queue single-AU admission (up to
+    //   negotiated max_access_unit_bytes <= kMaxAccessUnitBytes), pending AU
+    //   payload bytes stay bounded at <= max(tier, negotiated AU cap) <= 4 MiB.
     const std::uint32_t fps = (profile && profile->fps > 0) ? profile->fps : 30U;
     const std::uint32_t two_frames_ms = (2000U + fps - 1U) / fps;
     const auto max_age = std::chrono::milliseconds{std::clamp<std::uint32_t>(two_frames_ms, 50U, 100U)};
-    constexpr std::size_t kMaxHoldBytes = 1024U * 1024U;
     std::size_t max_bytes = kMinSocketBufferBytes;
     if (profile && profile->width > 0 && profile->height > 0 && profile->fps > 0) {
-        const auto quarter_socket = static_cast<std::size_t>(recommended_socket_buffer_bytes(*profile)) / 4U;
-        max_bytes = std::clamp<std::size_t>(quarter_socket, kMinSocketBufferBytes, kMaxHoldBytes);
+        const auto pixels = static_cast<std::uint64_t>(profile->width) *
+                            static_cast<std::uint64_t>(profile->height);
+        constexpr std::uint64_t k480pPixels = 800ULL * 480ULL;
+        constexpr std::uint64_t k720pPixels = 1280ULL * 720ULL;
+        constexpr std::uint64_t k1080pPixels = 1920ULL * 1080ULL;
+        constexpr std::uint64_t k1440pPixels = 2560ULL * 1440ULL;
+        constexpr std::size_t kKiB = 1024U;
+        if (pixels <= k480pPixels) {
+            max_bytes = 256U * kKiB;
+        } else if (pixels <= k720pPixels) {
+            max_bytes = 512U * kKiB;
+        } else if (pixels <= k1080pPixels) {
+            max_bytes = 1024U * kKiB;
+        } else if (pixels <= k1440pPixels) {
+            max_bytes = 1536U * kKiB;
+        } else {
+            max_bytes = 2048U * kKiB;
+        }
     }
     return {max_bytes, max_age};
 }
