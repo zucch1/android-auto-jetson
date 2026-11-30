@@ -2804,6 +2804,7 @@ core::Result<RenderStep> AudioRouter::render_step() {
     std::array<RolePiece, kRoleCount> shares{};
     std::array<bool, kRoleCount> active{};
     std::optional<std::int64_t> oldest;
+    std::uint64_t media_phone_ns = 0;
     for (std::size_t role = 0; role < kRoleCount; ++role) {
         active[role] = heads[role] && heads[role]->start_frame <= cursor;
     }
@@ -2827,6 +2828,15 @@ core::Result<RenderStep> AudioRouter::render_step() {
             const auto pcm = std::span<const std::byte>{run.pcm}.subspan(
                 static_cast<std::size_t>(run.trimmed + run.consumed) * frame_bytes,
                 static_cast<std::size_t>(frames) * frame_bytes);
+            if (role == role_index(Role::media)) {
+                // A fresh stream re-anchors, and a part without a phone time hides a cut.
+                if (run.header.peer_timestamp_us == 0 || (run.stream_start && run.consumed == 0)) {
+                    media_phone_ns = 0;
+                } else if (at == cursor) {
+                    media_phone_ns = run.header.peer_timestamp_us * 1'000
+                        + static_cast<std::uint64_t>(impl_->frames_to_ns(run.trimmed + run.consumed).count);
+                }
+            }
             if (at == cursor) {
                 share.pcm = pcm;
             } else {
@@ -2999,6 +3009,7 @@ core::Result<RenderStep> AudioRouter::render_step() {
                     plays_to += over + std::min(kHoldLeadNs, impl_->config.playout.depth.count / 2);
                 }
             }
+            if (impl_->config.on_write_media_phone) { impl_->config.on_write_media_phone(media_phone_ns); }
             impl_->config.on_write_completed(WriteCompletion{core::Nanoseconds{scheduled_ns},
                 core::Nanoseconds{end_ns}, core::Nanoseconds{done}, presented,
                 impl_->sink->last_playback_slot_absence(),

@@ -178,8 +178,37 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   model (with `--audio-max-unacked 1`, exactly #180's behaviour). Playout
   also requires the drift policy itself (`live_pcm_drift.enabled`); the
   router refuses to open without it.
+- **Video pacing** (`--video-pacing on|off`, default on for wireless, off for
+  wired; #255): the A26's video leaves the link in bunches of 4-6, but its own
+  timestamps are evenly spaced. Each held frame is stamped with its content
+  time, the phone timestamp plus the least arrival delay of the last 4 s
+  (`VideoContentClock`), and leaves at content time + hold on the steady clock,
+  never more than the hold cap after its arrival; how long it took from the
+  session to the outlet does not move that slot. A frame that arrives after its
+  slot leaves at once, in order (`missed_slots`). A missing or backward
+  timestamp, one over 2 s late, a forward step of the phone's clock (a frame
+  over 100 ms earlier than any of the last 4 s), a new stream or 4 s without
+  video restarts the mapping at that frame's arrival (`pacing_resets`). When it
+  was itself late (the oldest of a burst) the frames behind it are placed up to
+  250 ms after their arrivals, at three quarters of the phone's cadence or less
+  (squeezed further as the 250 ms, or what the cap leaves, fills up), so the
+  burst does not leave in one instant; the extra hold is gone about a second later.
+  Audio is untouched: its reported schedule already is
+  an on-time content clock (slot minus the offset of the least-delayed chunk of
+  4 s), so content-stamped video pairs with it like for like. An arrival stamp
+  on a late frame hid that lateness from the pairs: replaying the 186 s #255
+  capture through the production audio path, painted video against the audio
+  slot of the same phone time was p1/p50/p99/max -27/-21/+103/+227 ms with
+  arrival stamps and -29/-26/-22/+35 ms paced, while the pairs read
+  +6.9/+7.5/+8.0/+8.4 ms before and +6.9/+7.5/+8.0/+68.9 ms after: the few
+  frames late past their slot now show. (The constant -26 ms, +7.5 ms of the pairs minus the 35 ms role offset, is this capture's
+  audio arriving about 35 ms later than video for equal phone timestamps; as
+  before, the two roles' least delays are not equalized.) Release gaps went
+  from p50/p90/p99 31/73/152 to 33/34/42 ms, frames released within the same
+  60 Hz refresh as the next from 1047 to 0 of 5223. The live run must confirm it.
 - **Video** (`--video-delay-ms`, default `match`): the receiver holds every
-  video access unit, still stamped with its arrival time, for **the playout
+  video access unit, stamped with its content time (its arrival time with
+  `--video-pacing off`), for **the playout
   offset `audio_write_completed` reported for that frame's own timestamp**:
   the delay the audio it pairs with really plays with. The hold is decided
   when the frame is checked for release, from the writes made by then, and
@@ -368,8 +397,34 @@ withheld credit once its scaled reservation was full (about 500-680 ms of
 queued media) and bypassed 250 ms later.
 
 Telemetry for the next live window: `{"event":"wireless_media_policy",...}` at
-startup (`video_hold` "match" or "fixed", and `video_delay_ms`, always a
-number: the fixed hold, or the hold before the first playout write), and
+startup (`video_hold` "match" or "fixed", `video_delay_ms`, always a
+number: the fixed hold, or the hold before the first playout write, and
+`video_pacing` "phone" or "arrival"). With phone pacing `video_sent` (about once
+a second) carries `paced`, `missed_slots` and `pacing_resets` (totals),
+`lateness_ms` and `lateness_peak_ms` (how late the link delivered the newest
+frame, and the worst since the last record), `envelope_us` (the least delay's
+movement since the mapping started) and `av_role_offset_ms`: how much later
+media audio is stamped than video for equal phone times over the interval since
+the record before (#256), as the stamps really had it: the mean of (content
+start − phone time) of the media audio writes completed in it, content start
+being scheduled − playout_offset as the signed pairs use it, minus the mean of
+(stamp − phone time) of the frames released in it (positive: audio later, video
+shown early by about that much). Null when the interval is not one mapping:
+either restarted in it (a VideoContentClock restart, a frame without a phone
+time, a new session or generation; an audio output gap, re-anchor, new stream
+or cleared history), moved by more than 10 ms in it (the envelope or the
+playout offset slewing), or had fewer than 10 frames or 3 writes; the first
+record is null. It includes any difference between the phone's two timestamp
+origins, which the receiver cannot tell apart from a delay. The signed A/V
+contract alone cannot see it: it pairs each role on that role's own content
+clock, so an audio-only delay moves the audio and its stamps together. The
+drive smoke's `av_same_content` criterion covers it: in each 5 s window the
+mean signed pair skew minus the mean `av_role_offset_ms` must be within 40 ms,
+and a window with a null offset in it or next to it is not judged and counts
+against its 80 % coverage (the subtraction turns the pairs into video against the
+audio of the same phone time; the replay tests measure that directly and it
+agrees). The soak report does not have it yet (see the runbook). #58 (physical
+sync) judges what is heard and seen. And
 `media_timing` carries `frames_trimmed`, `frames_silence`, `frames_skipped`,
 `frames_padded`, `frames_shed`, `playout_depth_ms`, `playout_depth_min_ms`,
 `playout_depth_max_ms`, `playout_offset_ms` (the router's target),
@@ -401,7 +456,11 @@ What a live window should check:
    above 0. `playout_offset_ms` sits above 120 ms by about the phone's group
    span; that is the real delay, and the video hold follows
    `playout_reported_offset_ms`. No `video_hold_capped` (the cap is 700 ms)
-   and no `audio_stall_bypass`.
+   and no `audio_stall_bypass`. `video_pacing` is "phone", `missed_slots` stays
+   under about 0.5% of `units` and `pacing_resets` only grows with a new stream,
+   a long video gap or a phone clock step. `av_role_offset_ms` is steady (about
+   33 in the #255 capture) and null only around those; one that moves and stays is an A/V offset the signed
+   criterion below does not see, and `av_same_content` does.
 4. No `late` failure and no `audio_sink_failure`; the session outlasts the
    ~33.5 s of window 9.
 5. The drive smoke's signed A/V criterion, judged on the run's own records

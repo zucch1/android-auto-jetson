@@ -40,6 +40,7 @@ struct PlayoutOptions final {
     std::int64_t audio_playout_ms{};
     std::int64_t audio_catch_up_watermark_ms{0};
     std::optional<std::int64_t> video_delay_ms{}; // absent: match audio playout offset
+    bool video_pacing{false}; // release held video by the phone's timestamps (#255)
 };
 
 [[nodiscard]] inline bool parse_uint64_strict(std::string_view value, std::uint64_t& out) noexcept {
@@ -93,6 +94,12 @@ struct PlayoutOptions final {
     return true;
 }
 
+[[nodiscard]] inline bool parse_video_pacing(std::string_view value, bool& out) noexcept {
+    if (value != "on" && value != "off") { return false; }
+    out = value == "on";
+    return true;
+}
+
 [[nodiscard]] inline bool validate_playout_options(const PlayoutOptions& options) noexcept {
     // Catch-up trims audio the playout buffer exists to keep: it applies only
     // to the legacy arrival model (--audio-playout-ms 0).
@@ -134,6 +141,10 @@ inline void configure_video_hold(wired_receiver::VideoOutlet& video,
                                  std::chrono::milliseconds& video_hold_out) {
     video_hold_out = video_delay(options.video_delay_ms, options.audio_playout_ms);
     follow_out = !options.video_delay_ms && options.audio_playout_ms > 0;
+    video.set_phone_pacing(options.video_pacing);
+    if (options.video_pacing) {
+        video.set_audio_mapping_source([&audio] { return audio.take_media_mapping(); });
+    }
     if (follow_out) {
         if (audio.lossless()) { video.set_max_presentation_delay(kLosslessVideoHoldCap); }
         match_video_to_audio(video, audio, video_hold_out);
@@ -151,7 +162,10 @@ inline void configure_video_hold(wired_receiver::VideoOutlet& video,
            std::to_string(options.audio_playout_ms) +
            ",\"audio_max_unacked\":" + std::to_string(audio_max_unacked) +
            ",\"video_hold\":\"" + (follow ? "match" : "fixed") +
-           "\",\"video_delay_ms\":" + std::to_string(video_hold.count()) + "}";
+           "\",\"video_delay_ms\":" + std::to_string(video_hold.count()) +
+           // Without a hold there is nothing to pace.
+           ",\"video_pacing\":\"" +
+           (options.video_pacing && (follow || video_hold.count() > 0) ? "phone" : "arrival") + "\"}";
 }
 
 } // namespace aa::tools

@@ -297,10 +297,59 @@ std::chrono::nanoseconds AudioRenderWorker::current_playout_offset() const {
     return std::chrono::nanoseconds{playout_writes_.empty() ? 0 : playout_writes_.back().end_offset};
 }
 
+std::optional<std::uint64_t> AudioRenderWorker::take_media_mapping() {
+    std::lock_guard lock(playout_mutex_);
+    auto& m = media_mapping_;
+    const auto interval = m;
+    m.sum = 0;
+    m.count = 0;
+    m.broken = !m.output_end; // a write that follows on starts the next one valid
+    m.offset_low = m.offset_high = m.offset_end;
+    if (interval.broken || interval.count < kMinMappedWrites
+        || interval.offset_high - interval.offset_low > kMaxMappedOffsetMoveNs) {
+        return std::nullopt;
+    }
+    return interval.reference + static_cast<std::uint64_t>(interval.sum / interval.count);
+}
+
+void AudioRenderWorker::note_media_mapping_locked(const WriteCompletion& value, std::uint64_t phone) {
+    auto& m = media_mapping_;
+    const auto previous = std::exchange(m.output_end, std::nullopt);
+    if (phone == 0) {
+        m.broken = true;
+        return;
+    }
+    const auto skipped = static_cast<std::int64_t>(phone - m.phone_end);
+    if (!previous || *previous != value.scheduled.count || skipped > kMappedPhoneJumpNs
+        || skipped < -kMappedPhoneJumpNs) {
+        m.broken = true;
+        m.offset_low = m.offset_high = value.playout_offset.count;
+    }
+    m.output_end = value.scheduled_end.count;
+    m.phone_end = phone + static_cast<std::uint64_t>(value.scheduled_end.count - value.scheduled.count);
+    m.offset_end = value.playout_end_offset.count;
+    m.offset_low = std::min({m.offset_low, value.playout_offset.count, value.playout_end_offset.count});
+    m.offset_high = std::max({m.offset_high, value.playout_offset.count, value.playout_end_offset.count});
+    // A broken interval is not summed: the phone's times are arbitrary.
+    if (m.broken) { return; }
+    const auto mapped = static_cast<std::uint64_t>(value.scheduled.count - value.playout_offset.count) - phone;
+    if (m.count == 0) { m.reference = mapped; }
+    const auto moved = static_cast<std::int64_t>(mapped - m.reference);
+    // Beyond what jitter and drift explain, and no sum within it can overflow.
+    if (moved < -kMaxMappedSpanNs || moved > kMaxMappedSpanNs) {
+        m.broken = true;
+        return;
+    }
+    m.sum += moved;
+    ++m.count;
+}
+
 void AudioRenderWorker::clear_playout_writes() {
     std::lock_guard lock(playout_mutex_);
     playout_writes_.clear();
     write_in_flight_.reset();
+    media_mapping_.broken = true;
+    media_mapping_.output_end.reset();
 }
 
 std::uint64_t AudioRenderWorker::max_unacked_held() const {
@@ -491,10 +540,10 @@ bool AudioRenderWorker::coalesce_locked(const protocol::MessageView& message,
     if (!last->parts) {
         last->parts = std::make_shared<std::vector<Part>>();
         last->parts->push_back({last->header.sequence, last->id.sequence, last->header.timestamp,
-                                last->receiver_input_at, last->pcm.size()});
+                                last->header.peer_timestamp_us, last->receiver_input_at, last->pcm.size()});
     }
     last->parts->push_back({message.header.sequence, id.sequence, message.header.timestamp,
-                           receiver_input_at, reservation.bytes});
+                           message.header.peer_timestamp_us, receiver_input_at, reservation.bytes});
     last->pcm.insert(last->pcm.end(), message.payload.begin(), message.payload.end());
     last->reservation.bytes += reservation.bytes;
     last->reservation.units += reservation.units;
@@ -1117,6 +1166,8 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
         };
     const auto completed = config.on_write_completed;
     const bool playout = config.playout.enabled;
+    // Only the render thread runs both, this one first.
+    config.on_write_media_phone = [this](std::uint64_t phone) { write_media_phone_ = phone; };
     config.on_write_completed = [this, playout](const auto& value) {
         std::lock_guard lock(mutex_);
         if (active_step_epoch_ == session_epoch_) {
@@ -1139,6 +1190,7 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
                 if (playout_writes_.size() > (lossless_ ? kLosslessPlayoutHistory : kPlayoutHistory)) {
                     playout_writes_.pop_front();
                 }
+                note_media_mapping_locked(value, std::exchange(write_media_phone_, 0));
             }
         }
     };
@@ -1321,6 +1373,7 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
                         auto header = job.header;
                         header.sequence = part.message_sequence;
                         header.timestamp = part.timestamp;
+                        header.peer_timestamp_us = part.peer_timestamp_us;
                         submitted = local_router.submit(
                             {header, std::span{job.pcm}.subspan(offset, part.bytes)},
                             part.receiver_input_at, &part != &job.parts->back());

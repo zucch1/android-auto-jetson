@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "VideoContentClock.hpp"
+
 #include <aa/ipc/IdrRecovery.hpp>
 #include <aa/ipc/VideoChannel.hpp>
 #include <aa/protocol/Protocol.hpp>
@@ -16,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <poll.h>
+#include <span>
 #include <string>
 #include <string_view>
 #include <new>
@@ -25,7 +28,7 @@
 
 namespace aa::wired_receiver {
 
-inline bool is_idr_au(const std::vector<std::uint8_t>& payload, protocol::VideoCodec codec = protocol::VideoCodec::h264, bool* av1_reduced = nullptr) {
+inline bool is_idr_au(std::span<const std::uint8_t> payload, protocol::VideoCodec codec = protocol::VideoCodec::h264, bool* av1_reduced = nullptr) {
     // VP9 uncompressed-header syntax (WebM bitstream specification section 6.2).
     if (codec == protocol::VideoCodec::vp9) {
         std::size_t bit = 0;
@@ -93,6 +96,57 @@ inline bool is_idr_au(const std::vector<std::uint8_t>& payload, protocol::VideoC
     return false;
 }
 
+inline bool is_idr_au(const std::vector<std::uint8_t>& payload, protocol::VideoCodec codec = protocol::VideoCodec::h264, bool* av1_reduced = nullptr) {
+    return is_idr_au(std::span<const std::uint8_t>{payload}, codec, av1_reduced);
+}
+
+// Whether a keyframe also carries what a fresh decoder needs before it: the
+// parameter sets (H.264, H.265) or the sequence header (AV1). A phone's first
+// keyframe of a stream does (AvSink puts the codec configuration in front); a
+// later one may not. VP9 keyframes need nothing. Stops at the first picture.
+inline bool carries_decoder_start(std::span<const std::uint8_t> payload, protocol::VideoCodec codec) {
+    if (codec == protocol::VideoCodec::vp9) { return true; }
+    if (codec == protocol::VideoCodec::av1) {
+        for (std::size_t pos = 0; pos < payload.size();) {
+            const auto header = payload[pos++];
+            const auto type = (header >> 3U) & 15U;
+            if (type == 1U) { return true; }
+            if (type == 3U || type == 6U || (header & 2U) == 0) { return false; }
+            if (header & 4U) { ++pos; }
+            std::size_t length = 0;
+            bool complete = false;
+            for (unsigned i = 0; i < 8 && pos < payload.size() && !complete; ++i) {
+                const auto byte = payload[pos++];
+                length |= static_cast<std::size_t>(byte & 127U) << (i * 7U);
+                complete = (byte & 128U) == 0;
+            }
+            if (!complete || length > payload.size() - pos) { return false; }
+            pos += length;
+        }
+        return false;
+    }
+    bool vps = codec == protocol::VideoCodec::h264;
+    bool sps = false;
+    bool pps = false;
+    for (std::size_t i = 0; i + 3 < payload.size(); ++i) {
+        if (payload[i] != 0 || payload[i + 1] != 0 || payload[i + 2] != 1) { continue; }
+        const auto byte = payload[i + 3];
+        if (codec == protocol::VideoCodec::h264) {
+            const auto type = byte & 0x1FU;
+            if (type >= 1U && type <= 5U) { break; }
+            sps = sps || type == 7U;
+            pps = pps || type == 8U;
+        } else {
+            const auto type = (byte >> 1U) & 0x3FU;
+            if (type < 32U) { break; }
+            vps = vps || type == 32U;
+            sps = sps || type == 33U;
+            pps = pps || type == 34U;
+        }
+    }
+    return vps && sps && pps;
+}
+
 class VideoOutlet final : public protocol::MessageSink {
 public:
     using MediaLog = std::function<void(std::string_view kind, const std::string&)>;
@@ -156,6 +210,45 @@ public:
         max_delay_ = std::max(std::chrono::milliseconds{0}, cap);
     }
 
+    // #255: held frames are stamped with and released by the phone's cadence
+    // (VideoContentClock) instead of their arrival: content time + hold, on
+    // the steady clock the session stamps arrivals with. A frame admitted after
+    // that leaves at once, in order; none is held longer than the cap after its
+    // arrival. Off keeps the arrival stamps. Without a hold nothing is paced.
+    void set_phone_pacing(bool enabled) {
+        std::lock_guard lock(mutex_);
+        if (enabled) { pacing_.emplace(); } else { pacing_.reset(); }
+        video_mapping_ = {};
+        last_released_.reset();
+    }
+
+    // Media audio's content clock minus phone time over the interval since the
+    // last call (AudioRenderWorker::take_media_mapping), for the
+    // av_role_offset_ms of video_sent. Called under the outlet's lock.
+    void set_audio_mapping_source(std::function<std::optional<std::uint64_t>()> source) {
+        std::lock_guard lock(mutex_);
+        audio_mapping_source_ = std::move(source);
+    }
+
+    // Frames that arrived after their paced slot and left at once.
+    [[nodiscard]] std::uint64_t missed_slots() const {
+        std::lock_guard lock(mutex_);
+        return missed_slots_;
+    }
+
+    [[nodiscard]] std::optional<VideoContentClock::Stats> pacing_stats() const {
+        std::lock_guard lock(mutex_);
+        return pacing_ ? std::optional{pacing_->stats()} : std::nullopt;
+    }
+
+    // The av_role_offset_ms of the newest video_sent ("null": unknown, or none
+    // yet) and how many video_sent records carried one.
+    [[nodiscard]] std::pair<std::uint64_t, std::string> role_offset_report() const {
+        std::lock_guard lock(mutex_);
+        return {role_offset_reports_, role_offset_};
+    }
+    [[nodiscard]] std::string role_offset_ms() const { return role_offset_report().second; }
+
     [[nodiscard]] std::uint64_t late_releases() const {
         std::lock_guard lock(mutex_);
         return late_releases_;
@@ -200,6 +293,8 @@ public:
     [[nodiscard]] core::Result<void> request_startup_idr() {
         std::unique_lock lock(mutex_);
         const DeferredMedia logs{*this, lock};
+        // What is held belongs to the stream before this one.
+        for (auto& held : delayed_) { held.idr = false; }
         if (!has_idr_request_hook_locked() || !projecting_locked()) { return {}; }
         startup_idr_wait_ = true;
         return maybe_request_idr_locked(lock, "video_start");
@@ -312,7 +407,9 @@ public:
         profile_.reset();
         session_.reset();
         generation_.reset();
-        av1_reduced_ = false;
+        forget_classified_locked();
+        if (pacing_) { pacing_->reset(); }
+        video_mapping_ = {};
     }
 
     [[nodiscard]] core::Result<void> on_message(const protocol::MessageView& message) override {
@@ -334,9 +431,14 @@ public:
             }
             return deliver_locked(lock, message);
         }
+        DelayedMessage held{message.header, {message.payload.begin(), message.payload.end()}, now, now, now};
+        held.keyframe = classify_locked(message);
+        held.idr = held.keyframe && carries_decoder_start(
+            std::span{reinterpret_cast<const std::uint8_t*>(message.payload.data()), message.payload.size()},
+            message.header.video_profile ? message.header.video_profile->codec : protocol::VideoCodec::h264);
+        if (pacing_) { pace_locked(held); }
         delayed_bytes_ += message.payload.size();
-        delayed_.push_back(DelayedMessage{message.header,
-            {message.payload.begin(), message.payload.end()}, now});
+        delayed_.push_back(std::move(held));
         release_cv_.notify_all();
         // A zero hold releases it at once, still in order.
         return release_due_locked(lock, now, "arrival");
@@ -345,7 +447,8 @@ public:
 private:
     [[nodiscard]] core::Result<void> deliver_locked(std::unique_lock<std::mutex>& lock,
                                                     const protocol::MessageView& message,
-                                                    bool released = false) {
+                                                    std::optional<bool> classified = {}) {
+        const bool released = classified.has_value(); // from the hold
         if (!producer_.has_value()) {
             ++dropped_before_consumer_;
             record_drop("no_consumer", frame_cadence(message.header.video_profile));
@@ -361,7 +464,6 @@ private:
             profile_ = message.header.video_profile;
             session_ = message.header.video_session;
             generation_ = message.header.video_generation;
-            av1_reduced_ = false;
             if (profile_) {
                 defer_media({}, "{\"event\":\"video_profile\",\"width\":" + std::to_string(profile_->width)
                     + ",\"height\":" + std::to_string(profile_->height) + ",\"fps\":" + std::to_string(profile_->fps)
@@ -390,8 +492,7 @@ private:
         for (const std::byte byte : message.payload) {
             payload.push_back(std::to_integer<std::uint8_t>(byte));
         }
-        const bool is_idr = is_idr_au(
-            payload, profile_ ? profile_->codec : protocol::VideoCodec::h264, &av1_reduced_);
+        const bool is_idr = classified ? *classified : classify_locked(message);
         const std::uint64_t frame_id = ++sequence_;
         const std::uint64_t timestamp_ns =
             static_cast<std::uint64_t>(message.header.timestamp.count);
@@ -535,8 +636,85 @@ private:
     struct DelayedMessage final {
         protocol::MessageHeader header{};
         std::vector<std::byte> payload{};
-        std::chrono::steady_clock::time_point arrived{};
+        std::chrono::steady_clock::time_point arrived{}; // here
+        // What the hold counts from: `arrived`, or with phone pacing the
+        // content time, which header.timestamp then carries.
+        std::chrono::steady_clock::time_point content{};
+        // What the cap counts from with phone pacing: the session's arrival.
+        std::chrono::steady_clock::time_point ingress{};
+        bool keyframe{};
+        bool idr{}; // a keyframe of the current stream that starts any decoder (#257)
+        // Phone pacing: counts the stamps that did not continue the mapping of
+        // the frame before (a VideoContentClock restart, or no phone time).
+        std::uint64_t mapping{};
     };
+
+    // Whether the access unit is a keyframe. Once per unit, in arrival order:
+    // AV1's answer depends on the sequence headers before it.
+    [[nodiscard]] bool classify_locked(const protocol::MessageView& message) {
+        const auto& header = message.header;
+        if (header.video_profile != classified_profile_ || header.video_session != classified_session_ ||
+            header.video_generation != classified_generation_) {
+            classified_profile_ = header.video_profile;
+            classified_session_ = header.video_session;
+            classified_generation_ = header.video_generation;
+            av1_reduced_ = false;
+        }
+        return is_idr_au(std::span{reinterpret_cast<const std::uint8_t*>(message.payload.data()), message.payload.size()},
+                         header.video_profile ? header.video_profile->codec : protocol::VideoCodec::h264,
+                         &av1_reduced_);
+    }
+
+    void forget_classified_locked() noexcept {
+        classified_profile_.reset();
+        classified_session_.reset();
+        classified_generation_.reset();
+        av1_reduced_ = false;
+    }
+
+    // #257: a keyframe of the current stream is on its way through the hold.
+    // It carries its own decoder configuration (one that does not may mean
+    // nothing to a consumer that attached late, so it stops no request), and
+    // its release ends any wait open now: frames leave in order, so whatever was
+    // lost to open it (on the socket, in the consumer, before the first frame)
+    // had left before the keyframe will. Losses that take held frames with them
+    // (disconnect, replacement, overflow, reset) clear delayed_, and a newer
+    // stream's start or first frame makes its keyframe not count.
+    [[nodiscard]] bool keyframe_held_locked() const {
+        if (delayed_.empty()) { return false; }
+        const auto& newest = delayed_.back().header;
+        return std::any_of(delayed_.begin(), delayed_.end(), [&](const DelayedMessage& held) {
+            return held.idr && held.header.video_profile == newest.video_profile &&
+                   held.header.video_session == newest.video_session &&
+                   held.header.video_generation == newest.video_generation;
+        });
+    }
+
+    void pace_locked(DelayedMessage& held) {
+        auto& header = held.header;
+        if (header.video_session != paced_session_ || header.video_generation != paced_generation_) {
+            paced_session_ = header.video_session;
+            paced_generation_ = header.video_generation;
+            pacing_->reset();
+        }
+        const auto arrival = header.timestamp.count;
+        // The lead a restarted mapping may take is what the cap leaves.
+        const auto room = std::chrono::nanoseconds{max_delay_} - requested_delay_locked(header.timestamp);
+        const auto paced = pacing_->stats().paced;
+        header.timestamp = {pacing_->map(header.peer_timestamp_us, arrival, room.count())};
+        if (pacing_->stats().paced == paced) { ++mapping_; } // only a continued mapping counts
+        held.mapping = mapping_;
+        // Absolute, not from `now`: the time from the session to here differs
+        // from frame to frame and must not move (or reorder) the deadlines.
+        const auto point = [](std::int64_t ns) {
+            return std::chrono::steady_clock::time_point{
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds{ns})};
+        };
+        held.ingress = std::min(point(arrival), held.arrived);
+        held.content = std::min(point(header.timestamp.count),
+                                held.arrived + std::chrono::nanoseconds{VideoContentClock::kMaxLeadNs});
+    }
+
     // Above the cap the hold is clipped (and logged). The default bounds touch
     // latency and keeps 600 ms of the drive smoke's 1.0 s waiting_idr budget;
     // the drift rules shed a backlog above 350 ms so the audio offset stays
@@ -552,8 +730,8 @@ private:
     // The hold of the frame at the front of the queue, decided when it is
     // checked for release (the audio it pairs with may have been written
     // since it arrived: a phone delivering in groups is up to a group late).
-    // It never falls faster than half the arrival spacing below the hold of
-    // the frame released before it, so arrival + hold only ever rises.
+    // It never falls faster than half the content spacing below the hold of
+    // the frame released before it, so content + hold only ever rises.
     // `requested` is the source's value before the cap and the slew: one
     // lookup per check, so the cap accounting uses the hold applied.
     struct FrontHold final {
@@ -565,14 +743,20 @@ private:
         auto hold = std::min(requested, std::chrono::nanoseconds{max_delay_});
         if (last_released_) {
             const auto spacing = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                front.arrived - last_released_->arrived);
+                front.content - last_released_->content);
             hold = std::max(hold, last_released_->hold - std::max(std::chrono::nanoseconds{0}, spacing) / 2);
+        }
+        if (pacing_) {
+            // Both bounds only rise from frame to frame, so the slot does too.
+            const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                front.ingress + max_delay_ - front.content);
+            hold = std::max(std::chrono::nanoseconds{0}, std::min(hold, left));
         }
         return {hold, requested};
     }
 
     void note_released_locked(const DelayedMessage& front, std::chrono::nanoseconds hold) {
-        last_released_ = ReleasedHold{front.arrived, hold};
+        last_released_ = ReleasedHold{front.content, hold};
     }
 
     // Counts and logs a frame whose requested hold the cap clips (once per
@@ -603,8 +787,9 @@ private:
         delayed_.pop_front();
         delayed_bytes_ -= item.payload.size();
         note_released_locked(item, applied.hold);
+        if (pacing_) { note_mapping_locked(item); }
         try {
-            return deliver_locked(lock, protocol::MessageView{item.header, item.payload}, /*released=*/true);
+            return deliver_locked(lock, protocol::MessageView{item.header, item.payload}, item.keyframe);
         } catch (const std::bad_alloc&) {
             record_drop("release_error", frame_cadence(profile_));
             throw;
@@ -616,9 +801,13 @@ private:
                                                         const char* by) {
         while (!delayed_.empty() && !idr_dispatching_.load(std::memory_order_acquire)) {
             const auto hold = front_hold_locked(delayed_.front());
-            const auto due = delayed_.front().arrived
+            const auto slot = delayed_.front().content
                 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(hold.hold);
-            if (due > now) { break; }
+            if (slot > now) { break; }
+            // A paced frame can arrive after its slot: that is the link's
+            // lateness, counted apart from a late release.
+            const auto due = std::max(slot, delayed_.front().arrived);
+            if (pacing_ && slot < delayed_.front().arrived) { ++missed_slots_; }
             // Count and log any release more than 20 ms after its due, with
             // the path that released it and how long ago the owner's
             // checkpoint last ran (windows 13 and 14). Logged after the
@@ -711,7 +900,7 @@ private:
             // failure on the session thread just like a delivery error.
             try {
                 const auto now = now_locked();
-                const auto due = delayed_.front().arrived
+                const auto due = delayed_.front().content
                     + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                           front_hold_locked(delayed_.front()).hold);
                 if (due > now) {
@@ -825,9 +1014,86 @@ private:
         if (!has_sent_report_ || units_ - last_sent_report_unit_ >= frame_cadence(profile_)) {
             has_sent_report_ = true;
             last_sent_report_unit_ = units_;
-            defer_media("video_sent", "{\"event\":\"video_sent\",\"units\":" + std::to_string(units_) + "}");
+            defer_media("video_sent", "{\"event\":\"video_sent\",\"units\":" + std::to_string(units_) +
+                                          pacing_json_locked() + "}");
             emit_drops(false);
         }
+    }
+
+    // Totals since start, the link lateness of the newest frame and the worst
+    // since the last record, and the envelope's movement since it (re)started.
+    [[nodiscard]] std::string pacing_json_locked() {
+        if (!pacing_) { return {}; }
+        const auto peak = pacing_->take_peak();
+        const auto& stats = pacing_->stats();
+        return ",\"paced\":" + std::to_string(stats.paced) +
+               ",\"missed_slots\":" + std::to_string(missed_slots_) +
+               ",\"pacing_resets\":" + std::to_string(stats.resets) +
+               ",\"lateness_ms\":" + std::to_string(stats.lateness_ns / 1'000'000) +
+               ",\"lateness_peak_ms\":" + std::to_string(peak / 1'000'000) +
+               ",\"envelope_us\":" + std::to_string(stats.drift_ns / 1'000) +
+               ",\"av_role_offset_ms\":" + role_offset_locked();
+    }
+
+    // #256: a released frame's stamp (the content time the signed A/V pairs
+    // use) minus its phone time, over the frames released since the last
+    // video_sent.
+    void note_mapping_locked(const DelayedMessage& item) noexcept {
+        auto& m = video_mapping_;
+        const auto mapped = static_cast<std::uint64_t>(item.header.timestamp.count)
+            - item.header.peer_timestamp_us * 1'000;
+        // Compared with the last release: the frame that restarted the mapping
+        // may have been dropped from the hold.
+        if (m.mapping != item.mapping) {
+            m.mapping = item.mapping;
+            m.broken = true;
+        }
+        const auto previous = std::exchange(m.last, mapped);
+        // A broken interval is not summed: the phone's times are arbitrary, and
+        // the next one starts from this frame's value.
+        if (m.broken) { return; }
+        if (m.count == 0) {
+            // The range counts from the interval before's last frame.
+            m.reference = previous.value_or(mapped);
+            m.low = m.high = 0;
+        }
+        const auto value = static_cast<std::int64_t>(mapped - m.reference);
+        m.low = std::min(m.low, value);
+        m.high = std::max(m.high, value);
+        // Withheld anyway; and within the bound no sum can overflow.
+        if (value < -kMaxMappingMoveNs || value > kMaxMappingMoveNs) {
+            m.broken = true;
+            return;
+        }
+        m.sum += value;
+        ++m.count;
+    }
+
+    // How much later (positive) media audio is stamped than video for equal
+    // phone times, over the interval since the last video_sent: the mean of
+    // (audio content - phone time) of its writes minus that of (stamp - phone
+    // time) of its released frames, i.e. what the signed pairs of that
+    // interval assume. "null" when either mapping restarted in the interval
+    // (a VideoContentClock restart, a frame without a phone time, a new
+    // session or generation, reset(); an audio gap, re-anchor or clear), moved
+    // by more than kMaxMappingMoveNs in it (counted from the interval before's
+    // last value: the envelope slewing after a step or re-anchor), or too
+    // little was released or written. Starts the next interval.
+    [[nodiscard]] std::string role_offset_locked() {
+        const auto video = video_mapping_;
+        video_mapping_.sum = 0;
+        video_mapping_.count = 0;
+        video_mapping_.broken = false;
+        const auto audio = audio_mapping_source_ ? audio_mapping_source_() : std::nullopt;
+        ++role_offset_reports_;
+        if (video.broken || video.count < kMinMappedFrames || video.high - video.low > kMaxMappingMoveNs
+            || !audio) {
+            role_offset_ = "null";
+        } else {
+            const auto mean = video.reference + static_cast<std::uint64_t>(video.sum / video.count);
+            role_offset_ = std::to_string(static_cast<std::int64_t>(*audio - mean) / 1'000'000);
+        }
+        return role_offset_;
     }
 
     [[nodiscard]] bool handle_transport_error_locked(const Error& err, std::size_t extra_drops) {
@@ -1061,6 +1327,9 @@ private:
         std::unique_lock<std::mutex>& lock,
         std::chrono::steady_clock::time_point now,
         std::string_view reason) {
+        // Every reason comes through here. A request now could only restart
+        // the phone's encoder, or its video, for a keyframe already here.
+        if (keyframe_held_locked()) { return false; }
         const auto step = idr_coordinator_.try_request_step(now, projecting_locked());
         if (step == ipc::IdrRecoveryStep::none) {
             return false;
@@ -1115,7 +1384,10 @@ private:
     std::optional<protocol::VideoProfile> profile_;
     std::optional<std::int32_t> session_;
     std::optional<std::uint64_t> generation_;
-    bool av1_reduced_{};
+    bool av1_reduced_{}; // of the classified stream
+    std::optional<protocol::VideoProfile> classified_profile_;
+    std::optional<std::int32_t> classified_session_;
+    std::optional<std::uint64_t> classified_generation_;
     bool had_producer_{};
     bool replaced_consumer_{};
     bool had_backpressure_{};
@@ -1127,10 +1399,35 @@ private:
     std::chrono::milliseconds max_delay_{kMaxPresentationDelay};
     std::function<std::chrono::nanoseconds(core::Nanoseconds)> delay_source_{};
     struct ReleasedHold final {
-        std::chrono::steady_clock::time_point arrived;
+        std::chrono::steady_clock::time_point content;
         std::chrono::nanoseconds hold;
     };
     std::optional<ReleasedHold> last_released_{};
+    std::optional<VideoContentClock> pacing_{}; // absent: arrival pacing
+    struct RoleMapping final {
+        std::uint64_t reference{};       // the first value of the range
+        std::int64_t sum{};              // of the interval's value - reference
+        std::int64_t low{}, high{};      // range of value - reference
+        std::uint32_t count{};
+        bool broken{true};               // the first interval after a (re)start
+        std::optional<std::uint64_t> last{}; // the newest value of a continued mapping
+        std::uint64_t mapping{};             // the newest released frame's
+    };
+    static constexpr std::uint32_t kMinMappedFrames = 10;
+    // A record interval over which the video mapping moved more is withheld
+    // (#256; audio: AudioRenderWorker::kMaxMappedOffsetMoveNs): video_sent
+    // comes every second of frames and the gate's 5 s windows take whole
+    // records, so the one straddling each edge of a window misplaces at most
+    // about a fifth of this there.
+    static constexpr std::int64_t kMaxMappingMoveNs = 10'000'000;
+    RoleMapping video_mapping_{};
+    std::uint64_t mapping_{};
+    std::uint64_t role_offset_reports_{};
+    std::string role_offset_{"null"};
+    std::function<std::optional<std::uint64_t>()> audio_mapping_source_{};
+    std::optional<std::int32_t> paced_session_;
+    std::optional<std::uint64_t> paced_generation_;
+    std::uint64_t missed_slots_{0};
     std::uint64_t capped_holds_{0};
     static constexpr std::chrono::milliseconds kLateRelease{20};
     std::uint64_t late_releases_{0};

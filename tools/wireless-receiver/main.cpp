@@ -72,7 +72,8 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     Media media{audio_sink};
     const aa::tools::PlayoutOptions playout_options{options.audio_playout_ms,
                                                     options.audio_catch_up_watermark_ms,
-                                                    options.video_delay_ms};
+                                                    options.video_delay_ms,
+                                                    options.video_pacing};
     std::chrono::milliseconds video_hold{};
     bool follow = false;
     aa::tools::configure_video_hold(media.video, media.audio, playout_options, follow, video_hold);

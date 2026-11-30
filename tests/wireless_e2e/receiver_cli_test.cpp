@@ -59,6 +59,28 @@ TEST(WirelessReceiverCli, CatchUpWatermarkAcceptsOnlyEffectiveValues) {
     EXPECT_EQ(options->audio_catch_up_watermark_ms, 0);
 }
 
+// #255: wireless paces video by the phone's timestamps unless told not to.
+TEST(WirelessReceiverCli, VideoPacingIsOnByDefaultAndReportedByThePolicy) {
+    const auto parse = [](auto... extra) {
+        const std::array argv{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1", extra...};
+        return wr::parse_options(static_cast<int>(argv.size()), argv.data());
+    };
+    ASSERT_TRUE(parse());
+    EXPECT_TRUE(parse()->video_pacing);
+    EXPECT_TRUE(parse("--video-pacing", "on")->video_pacing);
+    EXPECT_FALSE(parse("--video-pacing", "off")->video_pacing);
+    EXPECT_FALSE(parse("--video-pacing", "1"));
+    EXPECT_FALSE(parse("--video-pacing"));
+    const auto policy = [](bool pacing, bool follow, int hold) {
+        return aa::tools::media_policy_json("wireless_media_policy", {120, 0, std::nullopt, pacing}, 4,
+                                            follow, std::chrono::milliseconds{hold});
+    };
+    EXPECT_NE(policy(true, true, 120).find("\"video_pacing\":\"phone\"}"), std::string::npos);
+    EXPECT_NE(policy(false, true, 120).find("\"video_pacing\":\"arrival\"}"), std::string::npos);
+    EXPECT_NE(policy(true, false, 0).find("\"video_pacing\":\"arrival\"}"), std::string::npos);
+    EXPECT_FALSE(aa::tools::PlayoutOptions{}.video_pacing); // the wired default
+}
+
 #if defined(AA_WIRELESS_ALLOW_HELPER_BUS_ADDRESS) && AA_WIRELESS_ALLOW_HELPER_BUS_ADDRESS
 
 TEST(WirelessReceiverCli, TestBuildAllowsHelperBusAddressOverride) {

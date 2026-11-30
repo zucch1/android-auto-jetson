@@ -52,6 +52,8 @@ inline constexpr const char *usage =
     "                       with audio (default match: follow the audio playout\n"
     "                       offset, starting at --audio-playout-ms; N: fixed 0..180,\n"
     "                       needs --audio-playout-ms > 0 when N > 0)\n"
+    "  --video-pacing on|off  release held video by the phone's timestamps instead of\n"
+    "                       its arrival times (default on)\n"
     "  --diagnostics        emit redacted diagnostic JSON to stdout\n"
     "  --duration-ms N      bounded run (1..86400000 ms; omitted: until signal)\n"
     "  --ap-channel N       AP channel; must equal ap.conf (36, 40, 44 or 48; default 36)\n"
@@ -78,6 +80,7 @@ struct Options final {
     std::int64_t audio_playout_ms{120};
     std::uint32_t audio_max_unacked{audio::kWirelessCreditWindow};
     std::optional<std::int64_t> video_delay_ms{}; // absent: match the audio playout
+    bool video_pacing{true};
     std::int64_t duration_ms{};
     std::uint32_t ap_channel{36};
     bool exact_video_profiles{};
@@ -162,6 +165,9 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
             options.audio_max_unacked = static_cast<std::uint32_t>(number);
         } else if (arg == "--video-delay-ms") {
             if (!aa::tools::parse_video_delay_ms(value, options.video_delay_ms))
+                return std::nullopt;
+        } else if (arg == "--video-pacing") {
+            if (!aa::tools::parse_video_pacing(value, options.video_pacing))
                 return std::nullopt;
         } else if (arg == "--ap-channel") {
             std::uint32_t number{};
