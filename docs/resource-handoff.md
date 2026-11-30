@@ -63,9 +63,14 @@ cleanup then runs asynchronously [V]. A completed wireless eligibility path has 
 - **G5 Deadline.** The deadline is absolute on the monotonic clock, fixed when the revoke is accepted. A second
   revoke of the same grant can only shorten it. A repeated identical revoke returns the current state and extends
   nothing.
-- **G6 Barrier.** `ReleaseAll` revokes everything. Until `ResumeGrants` it refuses new grants and fences new starts
-  and transport retries on every transport, wired included. It reports one aggregate result: all `released`, or the
-  list still `revoking` or `unproven`.
+- **G6 Barrier.** `ReleaseAll` revokes everything and raises a barrier with its own increasing generation, which it
+  returns. Until `ResumeGrants` for exactly that generation, new grants, new starts and transport retries are refused
+  on every transport, wired included.
+  - `ReleaseAll` under a raised barrier returns the same generation and can only shorten the deadline.
+    `ResumeGrants` for a lowered generation changes nothing; for any other it fails `Error.StaleState`.
+  - A managed receiver starts with a barrier raised, so a restart during sleep never opens it. Infotainment reads the
+    generation from `GetResources` and lowers it.
+  - One aggregate result is reported: all `released`, or the list still `revoking` or `unproven`.
 - **G7 Conditional decisions.** `Grant` names the `want_id` it answers (0 for an unsolicited grant) and the grant it
   replaces (0 for none). `Refuse` names the `want_id`. If either no longer matches, the call fails `Error.StaleState`.
   Replacement terms take effect only after the old hold is proven released.
@@ -149,12 +154,13 @@ These are consumer-only additions to `org.custom.AndroidAutoReceiver1` (at `1.3.
 
 | Member | In → Out |
 |---|---|
-| `GetResources` | → `a{ss}`: per resource `state`, `grant`, `want_id`, `reason`, `deadline_ms_left` |
+| `GetResources` | → `a{ss}`: per resource `state`, `grant`, `want_id`, `reason`, `deadline_ms_left`; the raised `barrier`; the `screen` attachment generation |
 | `GrantResource` | `t incarnation`, `s resource`, `t want_id`, `t replaces`, `a{ss} terms` → `t number` |
 | `RefuseResource` | `t incarnation`, `s resource`, `t want_id`, `s reason` |
 | `RevokeResource` | `t incarnation`, `s resource`, `t number`, `u deadline_ms`, `s reason` |
 | `GetGrant` | `t incarnation`, `s resource`, `t number` → `a{ss}` final state and reason |
-| `ReleaseAll` / `ResumeGrants` | `t incarnation`, `u deadline_ms`, `s reason` / `t incarnation` |
+| `ReleaseAll` / `ResumeGrants` | `t incarnation`, `u deadline_ms`, `s reason` → `t barrier` / `t incarnation`, `t barrier` |
+| `ConfirmScreenRetired` | `t incarnation`, `t number`, `t attachment` (§4.4) |
 | `StartSession` | `t incarnation`, `s transport`, `t phone_id` (§3.1) |
 | `ListAttachedPhones` | → `aa{ss}`: approved phones AA can see now, with transport |
 | `ResourceChanged`, `PhonesChanged` (signals) | `s resource`, `t number`, `s state`, `s reason` / none. No identifiers. |
@@ -199,7 +205,8 @@ The infotainment repository already runs two processes [V]: `infotainmentd` (per
 | Video consumer | `infotainment-ui` | `video.sock` and `input.sock` only; no D-Bus registration |
 
 - Losing the registration ends every grant.
-- Losing the video connection only closes the screen gate (§4.4).
+- Losing the video connection only closes the screen gate (§4.4). The next attachment waits until the old one is
+  proven retired.
 - Today's single consumer (the reference display, older infotainment builds) keeps working in standalone mode,
   unchanged.
 
@@ -217,7 +224,13 @@ The infotainment repository already runs two processes [V]: `infotainmentd` (per
   - Compatibility queries are allowed before operational calls.
   - Row 2 picks the mechanism.
   - Standalone with old and new versions in any mix behaves as today.
-- **Default:** `standalone`. Switching means stopping both services, editing the file and starting them again.
+- **Default:** `standalone`. **Switching is a serialized handoff**, in both directions:
+  1. The mode file is durably set to `switching`. In that state, also after a rollback or power loss, AA may only
+     clean up and prove: it acquires nothing, requests no profile and registers no agent.
+  2. The outgoing owner fences its operations and proves cleanup (§2.3): AA for what it holds, infotainment for the
+     adapter, agent, uplink, output and GPU work that overlap. Stopping units is not proof (G4).
+  3. Only with every proof in hand is the new mode written and startup allowed. A missing or ambiguous proof leaves
+     `switching`, visible to the operator.
 - **Managed guarantees:**
   - no `pulsesink`;
   - no agent, `Pairable` or `Discoverable` change ever, and no profile change outside a `bluetooth` grant or the
@@ -326,8 +339,10 @@ phone link is up), stops delivery and accounts for every queued frame. The AAP s
    - A terminal summary reconciles submitted with presented, discarded and unknown.
    - A range lost with a process is recorded as `unknown`.
    - A jump in phone timestamps is a *suspected* gap until a calibration tells capture loss from pause or reset.
-6. **Bounds are infotainment's policy.** Queue bounds and what happens on revoke or timeout are terms of the
-   `audio` grant. A contract-written automatic discard would still be a policy, so AA picks none.
+6. **No-loss binds the grant terms.** While a grant is live, no term may allow a discard in steady state or in stall
+   recovery: that needs #247 and the owner. Accounting for a discard does not make it lossless. Cancelling what is
+   queued is allowed only on an explicit revoke or at session end, and is accounted for. Within that, queue bounds
+   and timeouts are infotainment's terms, and AA picks none. The protocol document keeps this rule.
 7. **Focus is scoped.** Requests and replies are scoped to the live session and the `audio` grant, so a late gain
    cannot undo a revoke. The phone's request names only a focus type (`include/aa/protocol/Messages.hpp:110`) [V],
    so the stream is `unknown` unless a source for it is defined.
@@ -372,6 +387,10 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
   - **When it opens:**
     - AA sends projected focus and requests an IDR;
     - forwarding starts at the first IDR after the open.
+  - **Attachments are serialized.** Each video attachment has an increasing generation. After one ends (EOF, a UI
+    crash, or a UI that is disconnected but alive), the next stays inactive and the gate closed until `infotainmentd`
+    calls `ConfirmScreenRetired` for the old generation: its decoder and GPU work is finished or released. Process
+    death alone is not enough (G4). The AAP session and the audio go on meanwhile.
   - Toggle escalation runs only while the gate is open. A failed restore while it is closed does not end the session.
 - **The supervised wired child** gets explicit pause and resume from the supervisor. A managed session starts with
   the gate closed and no video consumer, on either transport. That is the start path a connect-automatically setting
@@ -407,7 +426,7 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
 | NetworkManager or BlueZ owner change | Existing helper quarantine or invalidation [V]; resource `unproven` until baseline |
 | Revoke deadline passes | `unproven(deadline_missed)`; cleanup keeps going; no new grant of it |
 | Phone ignores native focus | Units dropped by the gate, acknowledged, counted |
-| Consumer stops reading audio | The `audio` terms decide; every frame accounted for |
+| Consumer stops reading audio | Backpressure to the phone's credits; infotainment may revoke on its timeout; no discard while the grant lives |
 | Stale, duplicate or foreign call | G1, G5, G7, G8 errors; no state change |
 | Mode or version mismatch | Refused at startup, before side effects (§3.3) |
 
@@ -433,14 +452,14 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 | # | PR | Minor | Live A26 check |
 |---|---|---|---|
 | 1 | This design | — | — |
-| 2 | Mode file, unit-level managed boundary, startup checks in all binaries, mixed-version refusal | receiver, helper | Standalone smoke. Install, restart and rollback. An old client pairs and projects in standalone. |
+| 2 | Mode file, unit-level managed boundary, serialized mode switch, startup checks in all binaries, mixed-version refusal | receiver, helper | Standalone smoke. Install, restart and rollback. Switch both ways with delayed and ambiguous cleanup, and power loss while `switching`. An old client pairs and projects in standalone. |
 | 3 | Grant core (G1-G8, states, proof hooks) and a test-only grantor tool | receiver | — (host tests: tables, stale, foreign and duplicate calls, deadline shortening, barrier) |
 | 4 | `StartSession`, `ListAttachedPhones`, `PhonesChanged`; no arbitration or auto-start in managed | receiver | A known USB phone plugged in during a wireless wait does not start |
-| 5 | Screen gate on both transports; start without a video consumer; two consumers | receiver | Hide and show, and kill the UI 10 times: same AAP session, no transport or audio reset, no decode or input while hidden, fresh frames on return |
+| 5 | Screen gate on both transports; start without a video consumer; two consumers | receiver | Hide and show, and kill the UI 10 times: same AAP session, no transport or audio reset, no decode or input while hidden, fresh frames on return. A disconnected but live UI, and a crash with GPU work pending: the new attachment waits for the confirmation |
 | 6 | `wifi` grant, `release_ap`, proof, `GetBaselineV1` | receiver, helper | Revoke at 1, 5 and 30 min: time to proof; uplink return; re-grant bootstrap |
 | 7 | Bluetooth managed: no agent or quiet, named observation, adoption, `LookupPhone` | receiver, helper | An infotainment-paired A26 adopted; a second bonded device present; profile unregister during a session |
 | 8 | Audio bench, then the audio document, then the audio implementation | receiver, audio ABI | The bench criteria of §4.3 |
-| 9 | `ReleaseAll`, `ResumeGrants`, sleep | receiver | Suspend and resume with a live session |
+| 9 | `ReleaseAll`, `ResumeGrants`, sleep | receiver | Suspend and resume with a live session; consecutive sleep and abort cycles; a delayed old `ResumeGrants`; a receiver restart under the barrier |
 | 10 | Allow managed in production | — | Full managed run with infotainment |
 
 **Reference tools.** Standalone, the default, keeps every tool and runbook as it is. In managed mode the reference
