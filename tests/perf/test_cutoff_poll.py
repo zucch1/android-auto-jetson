@@ -58,11 +58,16 @@ def frame(index: int, skew_ms: int = 10) -> list[tuple[str, int, dict]]:
 
 
 def run(mode: str, *, lag: dict[str, int] | None = None, extra: dict | None = None,
-        edit=lambda log, at, record: record, frames: int = 200) -> dict:
+        edit=lambda log, at, record: record, frames: int = 200,
+        raw: dict[int, tuple[str, str]] | None = None, complete: bool = True,
+        last_probe: int = 0) -> dict:
     """One collector run; ``lag`` delays a log, ``extra``/``edit`` change its records.
 
     ``extra`` maps an offset to the window end (ns) to (log, record): the offset
     is resolved from the known virtual schedule, so both transports agree.
+    ``raw`` does the same for bytes written as they are (a part of a line).
+    Without ``complete`` the writers add no completion record, and
+    ``last_probe`` is the display probe's time after the last sample.
     """
     lag = lag or {}
     clock, spawned, taken = [0], [], []
@@ -80,6 +85,9 @@ def run(mode: str, *, lag: dict[str, int] | None = None, extra: dict | None = No
         def terminate(self) -> None:
             name = "receiver" if self is spawned[0] else "display"
             deliver(drain=name)  # the writer drains its queue, then completes
+            if not complete:
+                self.returncode = 0
+                return
             line = ({"event": "telemetry_complete"} if name == "display" else
                     {"event": "log_complete", "runtime_dropped": 0, "state_overflow": 0,
                      "media_rate_limited": 0, "media_backpressure": 0, "shutdown_dropped": 0,
@@ -120,6 +128,10 @@ def run(mode: str, *, lag: dict[str, int] | None = None, extra: dict | None = No
     for offset, (log, record) in (extra or {}).items():
         put(log, END[mode] + offset, record)
 
+    for offset, (log, text) in (raw or {}).items():
+        heapq.heappush(queue, (END[mode] + offset, len(taken), log, END[mode] + offset, text))
+        taken.append(text)
+
     def deliver(drain: str | None = None) -> None:
         kept = []
         while queue and (queue[0][0] <= clock[0] or drain):
@@ -127,7 +139,8 @@ def run(mode: str, *, lag: dict[str, int] | None = None, extra: dict | None = No
             index = 0 if log == "receiver" else 1
             if len(spawned) > index and (due <= clock[0] or (log == drain and at <= clock[0])):
                 if spawned[index].returncode is None:
-                    spawned[index].stdout.write(json.dumps(record) + "\n")
+                    spawned[index].stdout.write(record if isinstance(record, str)
+                                                else json.dumps(record) + "\n")
                     spawned[index].stdout.flush()
             else:
                 kept.append((due, order, log, at, record))
@@ -142,6 +155,11 @@ def run(mode: str, *, lag: dict[str, int] | None = None, extra: dict | None = No
         advance(SAMPLE_COST)  # reading the zones, after the log poll
         return ()
 
+    def probe() -> bool:
+        if last_probe and clock[0] == END[mode]:
+            advance(last_probe)
+        return True
+
     clean_usb = {"readable": True, "phone_attached": True, "aoa_attached": False}
     with tempfile.TemporaryDirectory(prefix="perf-cutoff-") as tmp:
         args = args_ns(duration_seconds=6, interval=1, startup_timeout_seconds=6, state_dir=tmp)
@@ -153,7 +171,7 @@ def run(mode: str, *, lag: dict[str, int] | None = None, extra: dict | None = No
               patch.object(collector.time, "monotonic", side_effect=lambda: clock[0] / SECOND),
               patch.object(collector.time, "sleep", side_effect=lambda s: advance(int(s * SECOND))),
               patch.object(collector.subprocess, "Popen", Process),
-              patch.object(collector, "_display_connected", return_value=True),
+              patch.object(collector, "_display_connected", side_effect=probe),
               patch.object(collector, "_thermal_zones", side_effect=zones),
               patch.object(collector, "_rss_mb", return_value=10.0),
               patch.object(collector, "_cpu_ticks", return_value=0),
@@ -297,6 +315,95 @@ def test_missing_truncated_or_dropped_evidence_still_invalidates() -> None:
         assert "display_log_incomplete" in capture["invalid_telemetry"], mode
         capture = run(mode, extra={100 * MS: ("receiver", {"event": "err", "code": "fixture"})})
         assert {"event": "err", "code": "fixture"} in capture["terminal_errors"], mode
+
+
+CATCH_UP = ("audio_catch_up_events", "audio_catch_up_frames", "audio_catch_up_ms")
+LOSSY = {"event": "audio_catch_up", "frames": 480, "frames_total": 480, "rate": 48000,
+         "events_lifetime": 1, "frames_lifetime": 480}
+
+
+def line(record: dict, at: int) -> str:
+    return json.dumps(record | {"emit_ns": at}) + "\n"
+
+
+def test_an_unplaced_catch_up_record_leaves_the_totals_unknown() -> None:
+    for mode in END:
+        late = {600 * MS: ("receiver", line(LOSSY, END[mode] - 50 * MS))}  # after the freeze
+        unstamped = {-50 * MS: ("receiver", json.dumps(LOSSY) + "\n")}  # in the cutoff poll
+        for raw in (late, unstamped):
+            capture = run(mode, raw=raw)
+            assert set(capture["invalid_telemetry"]) == {*CATCH_UP, "late_in_window_telemetry"}, (
+                mode, capture["invalid_telemetry"])
+            assert [capture["events"][key] for key in CATCH_UP] == [None] * 3, (mode, capture["events"])
+        # And: a healthy run, or a loss after the window, keeps the exact totals.
+        for raw in ({}, {600 * MS: ("receiver", line(LOSSY, END[mode] + 1))}):
+            capture = run(mode, raw=raw)
+            assert [capture["events"][key] for key in CATCH_UP] == [0, 0, 0.0], (mode, capture["events"])
+
+
+def test_a_line_cut_by_the_cutoff_poll_is_read_whole_later() -> None:
+    for mode in END:
+        quiet = END[mode] - 100 * MS
+        at = END[mode] - 50 * MS
+        timing = line({"event": "media_timing", "audio_latency_ms": 260}, at)
+        painted = json.dumps({"event": "video_presented", "scheduled_ns": at - 10 * MS,
+                              "completed_ns": at}) + "\n"
+        for log, text in (("receiver", timing), ("display", painted)):
+            # Given: the writer is halfway through an in-window line at the cutoff poll.
+            capture = run(mode, raw={-40 * MS: (log, text[:20]), 600 * MS: (log, text[20:])},
+                          edit=lambda name, t, r, log=log: None if name == log and t > quiet else r)
+            # Then: the whole record counts (a peak) or invalidates (a pair).
+            if log == "receiver":
+                assert capture["events"]["audio_latency_ms"] == 260, (mode, capture["events"])
+                assert "audio_latency_ms" not in capture["invalid_telemetry"], mode
+            else:
+                assert "av_sync_ms" in capture["invalid_telemetry"], (mode, capture["invalid_telemetry"])
+
+
+def test_a_post_window_record_after_the_single_completion_is_incomplete() -> None:
+    for mode in END:
+        stop = END[mode] + 50 * MS
+        done = {"receiver": {"event": "log_complete", "runtime_dropped": 0, "state_overflow": 0,
+                             "media_rate_limited": 0, "media_backpressure": 0, "shutdown_dropped": 0,
+                             "max_delivery_lag_ms": 1}, "display": {"event": "telemetry_complete"}}
+        after = {"receiver": {"event": "media_timing", "audio_latency_ms": 1, "emit_ns": stop + 3},
+                 "display": {"event": "video_presented", "scheduled_ns": stop, "completed_ns": stop + 3}}
+        both = {50 * MS + i: (log, json.dumps(done[log]) + "\n") for i, log in enumerate(done)}
+        # Given: each log ends with its one completion record, then one gets a metric record.
+        for log, issue in (("receiver", "receiver_log_incomplete"), ("display", "display_log_incomplete"),
+                           (None, None)):
+            raw = both | ({600 * MS: (log, json.dumps(after[log]) + "\n")} if log else {})
+            capture = run(mode, complete=False, raw=raw,
+                          edit=lambda name, t, r: None if t > stop - 10 * MS else r)
+            incomplete = {i for i in capture["invalid_telemetry"] if i.endswith("_log_incomplete")}
+            assert incomplete == ({issue} if issue else set()), (mode, log, capture["invalid_telemetry"])
+
+
+def test_stall_records_count_only_inside_the_window() -> None:
+    stall = {"event": "audio_stall_bypass", "phase": "begin"}
+    for mode in END:
+        unrecovered = lambda raw: (lambda c: (c["events"]["audio_stall_unrecovered"],  # noqa: E731
+                                              "audio_stall_unrecovered" in c["invalid_telemetry"]))(run(mode, raw=raw))
+        at = END[mode]
+        assert unrecovered({-50 * MS: ("receiver", line(stall, at - 50 * MS))}) == (1, False), mode
+        assert unrecovered({1 * MS: ("receiver", line(stall, at + 1 * MS))}) == (0, False), mode
+        assert unrecovered({600 * MS: ("receiver", line(stall, at - 50 * MS))})[1], mode
+        assert unrecovered({-50 * MS: ("receiver", json.dumps(stall) + "\n")})[1], mode
+
+
+def test_a_record_at_the_window_end_is_inside() -> None:
+    for mode in END:
+        capture = run(mode, extra={0: ("receiver", {"event": "media_timing", "audio_latency_ms": 260})})
+        assert capture["events"]["audio_latency_ms"] == 260, (mode, capture["events"])
+
+
+def test_the_settle_counts_from_the_window_end() -> None:
+    # Given: the display probe after the last sample already took 0.3 s of it.
+    for mode in END:
+        raw = {600 * MS: ("receiver", line(LOSSY, END[mode] - 50 * MS))}
+        capture = run(mode, raw=raw, last_probe=300 * MS)
+        # Then: the poll is at 0.5 s, not 0.8 s, and a record after it is late.
+        assert "late_in_window_telemetry" in capture["invalid_telemetry"], mode
 
 
 def test_the_settle_is_bounded_and_the_window_is_not_moved() -> None:

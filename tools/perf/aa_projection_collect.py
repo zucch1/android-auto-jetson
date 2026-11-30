@@ -542,6 +542,7 @@ class ProjectionProgress:
         self.last_ns = stamp
 
 
+_CATCH_UP_KEYS = ("audio_catch_up_events", "audio_catch_up_frames", "audio_catch_up_ms")
 _STALL_SURVIVED = frozenset({"write_returned", "sink_reopened"})
 
 
@@ -909,7 +910,7 @@ class EventParser:
         if envelope == "audio_stall_bypass":
             targets |= {"audio_stall_dropouts", "audio_stall_dropped_chunks", "audio_stall_unrecovered"}
         if envelope == "audio_catch_up":
-            targets |= {"audio_catch_up_events", "audio_catch_up_frames", "audio_catch_up_ms"}
+            targets |= set(_CATCH_UP_KEYS)
         return targets
 
     def _admit_after_cutoff(self, event: dict, envelope: object, kind: object) -> bool:
@@ -1684,12 +1685,15 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     if parser.late_targets:
         invalid_telemetry = sorted(set(invalid_telemetry) | parser.late_targets
                                    | {"late_in_window_telemetry"})
-    if catch_up_doubts_at_cutoff is not None and parser.catch_up_doubts != catch_up_doubts_at_cutoff:
-        # #154: the catch-up totals froze at the cutoff, but a drop notice is
+    if (parser.late_targets.intersection(_CATCH_UP_KEYS)
+            or (catch_up_doubts_at_cutoff is not None
+                and parser.catch_up_doubts != catch_up_doubts_at_cutoff)):
+        # A catch-up record that could not be placed or came after the freeze
+        # (#266) leaves the totals unknown. #154: the catch-up totals froze at the cutoff, but a drop notice is
         # reported only with a later media record - up to the receiver's stop
         # (SIGTERM). One read only in this final poll may stand for a catch-up
         # record from before the cutoff: the frozen totals are unconfirmed.
-        for key in ("audio_catch_up_events", "audio_catch_up_frames", "audio_catch_up_ms"):
+        for key in _CATCH_UP_KEYS:
             events[key] = None
     if receiver is not None:
         receiver_exit = receiver.returncode
