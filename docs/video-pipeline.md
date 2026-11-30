@@ -104,6 +104,7 @@ live in one validated `PipelineOptions` structure:
 | `--decoder` | software, hardware, auto | Runtime element/caps admission; existing decoder adapter |
 | `--presentation` | cpu, gpu, zerocopy | CPU implemented; GPU/zero-copy follow in later PRs |
 | `--media-thread` | gui, worker | GUI implemented; worker follows in a later PR |
+| `--decode-worker` | flag | Opt into a dedicated backend owner for CPU presentation |
 
 On this laptop without NVIDIA, hardware, GPU and zero-copy return a clear
 “not available on this host” error naming `nvv4l2decoder`. On a host with the
@@ -112,6 +113,13 @@ zero-copy additionally requires an explicit hardware decoder. Worker pulling
 is “not yet implemented”. Unsupported selections never silently downgrade.
 The pre-existing NVIDIA-to-system-memory adapter is reused, with no new
 hardware implementation or Jetson qualification claimed here.
+
+With `--decode-worker`, the decode helper owns the CPU-output backend on a
+dedicated thread. Its frame and completion callbacks still run on the caller of
+`pump()`, which is the GUI thread in the reference display. The default is
+synchronous execution. This flag is independent of `--media-thread`, which
+selects where the display pipeline is driven. When `--video-path` is available,
+the option applies to the CPU-output paths `software` and `nvdec_cpu`.
 
 `--decoder-backend` retains its original lazy semantics: software/nvidia/
 automatic select the existing DecodeHelper policies only when projection

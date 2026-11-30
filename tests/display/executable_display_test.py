@@ -184,6 +184,8 @@ def drain_stderr(driver):
 def start_display(args, video, input_sock, autostart, env, decoder_backend: str | None = None):
     argv = [args.display, "--test-only-control-stdin", "--video-socket", video,
             "--input-socket", input_sock]
+    if args.decode_worker:
+        argv.append("--decode-worker")
     if autostart:
         argv.append("--test-only-autostart")
     if decoder_backend is not None:
@@ -847,16 +849,69 @@ def case_sigterm(args):
         assert sum(1 for e in events if e.get("event") == "telemetry_complete") == 1, events[-5:]
 
 
+def case_worker_fault(args):
+    kind = args.case
+    mode = {"slow-stop": "slow", "slow-quit": "slow", "open-wedge": "open", "warm-wedge": "warm"}[kind]
+    with tempfile.TemporaryDirectory(prefix="aa-exec-decode-fault-") as runtime, ExitStack() as children:
+        receiver, video, input_sock = start_receiver(args, runtime)
+        children.callback(receiver.stop, False)
+        marker = os.path.join(runtime, "decode-marker")
+        env = dict(os.environ, LD_PRELOAD=args.fault_shim, AA_TEST_DECODE_FAULT=mode,
+                   AA_TEST_DECODE_MARKER=marker)
+        display = start_display(args, video, input_sock, False, env, decoder_backend="software")
+        children.callback(display.stop)
+        display.await_status(lambda status: status["state"] == "idle")
+        display.send("start")
+
+        if kind == "open-wedge":
+            display.await_output(lambda event: event == {
+                "event": "display_error", "stage": "start", "code": "channel_decode_timeout"
+            }, timeout=30)
+            # Give the outstanding open its one-second quarantine grace.
+            time.sleep(1.1)
+        else:
+            display.await_status(lambda status: status["frames_presented"] == 90)
+            if kind == "slow-quit":
+                assert display.stop() == 0
+                return
+            if kind == "slow-stop":
+                display.send("stop")
+                display.await_status(lambda status: status["state"] == "idle")
+                until = time.monotonic() + 5
+                while not os.path.exists(marker) and time.monotonic() < until:
+                    time.sleep(0.05)
+                assert os.path.exists(marker), "the delayed decoder teardown did not return"
+                assert display.proc.poll() is None
+                assert display.stop() == 0
+                return
+            with open(marker, "w", encoding="utf-8"):
+                pass
+            display.await_output(lambda event: event == {
+                "event": "display_error", "stage": "pump", "code": "channel_decode_timeout"
+            }, timeout=10)
+            display.await_status(lambda status: status["state"] == "idle", timeout=10)
+
+        assert display.proc.poll() is None, "the first worker fault must leave the display running"
+        display.send("start")
+        display.await_output(lambda event: event == {
+            "event": "display_error", "stage": "start", "code": "restart_required"
+        }, timeout=10)
+        assert display.proc.wait(timeout=10) == 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--display", required=True)
     parser.add_argument("--receiver", required=True)
     parser.add_argument("--fixture", required=True)
+    parser.add_argument("--decode-worker", action="store_true")
+    parser.add_argument("--fault-shim")
     parser.add_argument("--case", required=True,
                         choices=("replay", "flow", "absent", "stalled", "stopfail",
                                  "stopreject", "diagnostics-bootstrap", "diagnostics-factory",
                                  "diagnostics-connect", "sigterm", "reattach",
-                                 "owner-swap", "owner-signal-burst", "owner-bus-restart"))
+                                 "owner-swap", "owner-signal-burst", "owner-bus-restart",
+                                 "slow-stop", "slow-quit", "open-wedge", "warm-wedge"))
     args = parser.parse_args()
     {"replay": case_replay, "flow": case_flow, "absent": case_absent,
      "stalled": case_stalled, "stopfail": case_stopfail,
@@ -864,7 +919,9 @@ def main():
      "diagnostics-factory": case_diagnostics, "diagnostics-connect": case_diagnostics,
      "sigterm": case_sigterm, "reattach": case_reattach,
      "owner-swap": case_owner_swap, "owner-signal-burst": case_owner_signal_burst,
-     "owner-bus-restart": case_owner_bus_restart}[args.case](args)
+     "owner-bus-restart": case_owner_bus_restart,
+     "slow-stop": case_worker_fault, "slow-quit": case_worker_fault,
+     "open-wedge": case_worker_fault, "warm-wedge": case_worker_fault}[args.case](args)
     print(f"PASS: {args.case}")
     return 0
 

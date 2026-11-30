@@ -218,6 +218,17 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   - Tests: reentrant callbacks, close with work queued, close racing a release, loss and IDR recovery, repeated
     setup and reconnect.
   - CPU baseline parity at 720p30 under the existing gates.
+- **CPU worker opt-in:** set `DecodeConfig::execution = DecodeExecution::worker` or use
+  `aa-dummy-display --decode-worker`. Submission waits for acknowledgement of the whole AU at
+  the existing 4 MiB backend feed queue. The five-second correlation retention includes the
+  handoff delay and uses the existing drop-to-IDR policy. At most one AU is copied into the
+  handoff at a time. The worker returns one I420 frame at a time so the next correlation is
+  checked after the current callback. A callback can submit, signal EOS or close. A nested pump
+  returns zero while the outer pump owns publication.
+- **CPU worker faults and close:** see §9. Close counts accepted AUs that were never handed
+  to a callback or otherwise reported lost. `cancelled` or `channel_decode_timeout` from an
+  in-flight submit can precede its backend acknowledgement. Close counts that AU if the
+  backend accepted it. A detached owner can update its final tally when it returns.
 - **GPU paths** (PR 4) add the one-slot latest-wins mailbox with a `superseded` counter. Fences are polled off the
   GUI and render threads.
 
@@ -344,13 +355,27 @@ A retired pool can be reclaimed only after both GPU use and import ownership, an
 Healthy teardown has a **1 s** deadline.
 
 **Faults:**
-- **Watchdog.** Render progress is watched whenever work is expected, including before detach and before any fence
-  exists. The watchdog tells apart: paused or hidden, renderer blocked, fence unsignalled, decoder call blocked.
+- **Cold decoder start.** Opening the CPU worker has a **20 s** deadline covering GStreamer
+  initialization, probing and pipeline startup. Until the first matched output, open and outstanding backend
+  handoffs charge the 20-second cold budget. Each handoff retains a **500 ms** minimum allowance.
+  Time waiting for input, including a pump's requested wait, or between handoffs is outside the budget. A responsive decoder with no output uses
+  the existing five-second AU retention, loss and IDR recovery rules. A stalled call returns
+  `channel_decode_timeout`.
+- **Warm watchdog.** After the first matched output, CPU worker handoffs have a **500 ms** limit while a
+  backend call is outstanding. This stays in effect through subsequent IDR recovery.
+  Render progress is watched whenever work is expected, including before detach and before any fence exists.
+  The watchdog tells apart: paused or hidden, renderer blocked, fence unsignalled, decoder call blocked.
 - **On timeout** (500 ms of no progress where progress is expected):
   - stop admitting work;
   - issue **one typed fault within 1 s**;
   - keep unsafe resources, and forbid requeue and same-handle reallocation.
 - **Replacement.** Admitted only while adapter isolation and the total budget for live pools and bytes allow it.
+  A closing or timed-out CPU worker whose backend has yet to return stays quarantined. New CPU worker opens
+  return `channel_decode_quarantined` for the first **1 s** after the owner is stopped.
+  An open still refused after that interval returns `restart_required`. Both refusals clear when
+  the owner returns and releases the backend. The reference display exits with status 1 on an open
+  refusal of `restart_required`, so process supervision can relaunch it. An operator quit preserves
+  its exit status even if close reaches its deadline.
 - **Restart.** If teardown is stuck, or a second fault would exceed the budget, the GPU path stops and reports
   `restart_required`. Recovery then goes to process supervision. Wedged-worker recovery is tested separately, under
   supervision.

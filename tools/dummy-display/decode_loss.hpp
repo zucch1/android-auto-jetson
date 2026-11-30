@@ -171,11 +171,21 @@ private:
         }
         flushed_ = true;
         try {
-            for (auto& line :
-                 loss_.end_session(inner_->report(), DecodeLossTelemetry::Clock::now())) {
+            const auto& report = inner_->report();
+            const bool incomplete = report.worker_fault == ErrorCode::restart_required;
+            if (incomplete && sink_) {
+                sink_("{\"event\":\"display_error\",\"stage\":\"decode_close\","
+                      "\"code\":\"restart_required\"}");
+            }
+            for (auto& line : loss_.end_session(report, DecodeLossTelemetry::Clock::now())) {
                 if (sink_) {
                     sink_(std::move(line));
                 }
+            }
+            // A detached worker can still settle an interrupted submit that
+            // nobody will read: this session's totals are lower bounds.
+            if (incomplete && sink_) {
+                sink_("{\"event\":\"decode_loss_incomplete\",\"reason\":\"worker_detached\"}");
             }
         } catch (...) {
         }

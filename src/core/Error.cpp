@@ -9,6 +9,7 @@ std::string_view Error::message() const noexcept {
     case ErrorCode::cancelled: return "operation cancelled";
     case ErrorCode::timeout: return "operation timed out";
     case ErrorCode::internal: return "internal error";
+    case ErrorCode::restart_required: return "process restart required";
 
     case ErrorCode::transport_unavailable: return "transport unavailable";
     case ErrorCode::transport_closed: return "transport closed";
@@ -38,6 +39,8 @@ std::string_view Error::message() const noexcept {
     case ErrorCode::channel_decode_unavailable: return "decode backend unavailable";
     case ErrorCode::channel_decode_failed: return "decode pipeline failure";
     case ErrorCode::channel_focus_restore_failed: return "video focus restore failed after native transition";
+    case ErrorCode::channel_decode_timeout: return "decode deadline expired";
+    case ErrorCode::channel_decode_quarantined: return "decode worker teardown in progress";
 
     case ErrorCode::ipc_consumer_rejected: return "ipc consumer rejected";
     case ErrorCode::ipc_peer_unauthorized: return "ipc peer unauthorized";
@@ -76,6 +79,7 @@ std::string_view to_string(ErrorCode code) noexcept {
     case ErrorCode::cancelled: return "cancelled";
     case ErrorCode::timeout: return "timeout";
     case ErrorCode::internal: return "internal";
+    case ErrorCode::restart_required: return "restart_required";
 
     case ErrorCode::transport_unavailable: return "transport_unavailable";
     case ErrorCode::transport_closed: return "transport_closed";
@@ -105,6 +109,8 @@ std::string_view to_string(ErrorCode code) noexcept {
     case ErrorCode::channel_decode_unavailable: return "channel_decode_unavailable";
     case ErrorCode::channel_decode_failed: return "channel_decode_failed";
     case ErrorCode::channel_focus_restore_failed: return "channel_focus_restore_failed";
+    case ErrorCode::channel_decode_timeout: return "channel_decode_timeout";
+    case ErrorCode::channel_decode_quarantined: return "channel_decode_quarantined";
 
     case ErrorCode::ipc_consumer_rejected: return "ipc_consumer_rejected";
     case ErrorCode::ipc_peer_unauthorized: return "ipc_peer_unauthorized";

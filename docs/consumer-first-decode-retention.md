@@ -51,6 +51,13 @@ Two more counters close the remaining paths that had no count:
   report stays readable after `close()`; the display's teardown flush now runs
   after the inner close so this count is emitted.
 
+With the worker, `close()` can return while its thread is still inside the
+backend. A submit interrupted there can be accepted later, when no report is
+read any more. The display then ends the session's loss lines with
+`{"event":"decode_loss_incomplete","reason":"worker_detached"}`: the totals of
+that session are lower bounds, and no measurement may use them as a complete
+count.
+
 The dummy display reads these live counters after every controller pump. Its
 existing telemetry writer emits a `decode_loss` JSON line for each changed loss
 reason (`expiry`, `capacity`, `end_of_stream`, `session_closed`, or

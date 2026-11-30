@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <cstdio>
+#include <string_view>
 
 namespace {
 void log_line(const std::string& line) {
@@ -17,7 +18,8 @@ void log_line(const std::string& line) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) {
+    const bool worker = argc == 3 && std::string_view{argv[2]} == "--decode-worker";
+    if (argc != 2 && !worker) {
         return 2;
     }
     std::ifstream input(argv[1], std::ios::binary);
@@ -36,6 +38,7 @@ int main(int argc, char** argv) {
     aa::consumer::DecodeConfig config{};
     config.caps = {1280, 720, 30};
     config.backend = aa::consumer::DecodeBackend::software;
+    if (worker) { config.execution = aa::consumer::DecodeExecution::worker; }
     config.on_completion = [](const aa::consumer::DecodeCompletion& event) {
         log_line(aa::consumer::decode_completion_json(event));
     };
