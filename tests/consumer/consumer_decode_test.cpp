@@ -1961,30 +1961,33 @@ TEST(ConsumerDecodeWorkerFault, SubmitAcceptedAfterCloseDeadlineMarksLossIncompl
         aa::display::LossReportingDecodeSession session(
             std::make_unique<Session>(helper), loss,
             [&lines](std::string line) { lines.push_back(std::move(line)); });
-        std::jthread closer{[&] { gate->in_submit.wait(); session.close(); }};
-        std::jthread releaser{[&] {
-            gate->in_submit.wait();
-            if (!stuck) { gate->release.count_down(); }
-        }};
+        // The raw helper closes while submit is inside the backend. The wrapper's
+        // close, which reads the report, comes after submit has returned.
+        std::jthread closer{[&] { gate->in_submit.wait(); helper.close(); }};
         const auto submitted = session.submit({0, 100, kTimestampBaseNs, true, units[0].data});
+        if (!stuck) { gate->release.count_down(); }
         closer.join();
-        releaser.join();
-        const auto printed = helper.report().frames_lost_close;
+        session.close();
+        ASSERT_FALSE(submitted);
+        EXPECT_EQ(submitted.error().code(), ErrorCode::cancelled);
         if (!stuck) {
-            EXPECT_EQ(printed, 1U);
-            EXPECT_EQ(std::count(lines.begin(), lines.end(), marker), 0);
+            EXPECT_EQ(lines, (std::vector<std::string>{
+                "{\"event\":\"decode_loss\",\"reason\":\"session_closed\",\"count\":1,"
+                "\"awaiting_idr\":false}"}));
             continue;
         }
+        EXPECT_EQ(std::count_if(lines.begin(), lines.end(), [](const std::string& line) {
+            return line.find("\"event\":\"decode_loss\"") != std::string::npos;
+        }), 0);
+        ASSERT_EQ(std::count(lines.begin(), lines.end(), marker), 1);
+        EXPECT_EQ(lines.back(), marker);
+        EXPECT_EQ(helper.report().frames_lost_close, 0U);
         gate->release.count_down();
         const auto deadline = DecodeSessionState::Clock::now() + 5s;
         while (helper.report().worker_fault && DecodeSessionState::Clock::now() < deadline) {
             std::this_thread::sleep_for(5ms);
         }
-        EXPECT_FALSE(submitted);
-        EXPECT_EQ(printed, 0U);
         EXPECT_EQ(helper.report().frames_lost_close, 1U); // accepted after the display's last look
-        ASSERT_EQ(std::count(lines.begin(), lines.end(), marker), 1);
-        EXPECT_EQ(lines.back(), marker);
     }
 }
 
