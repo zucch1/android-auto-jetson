@@ -16,8 +16,9 @@ inline constexpr std::chrono::milliseconds kIdrFailureBackoffCap{2000};
 inline constexpr std::chrono::milliseconds kIdrEscalationDelay{1000};
 inline constexpr std::uint64_t kIdrEscalationMaxNudges{3};
 inline constexpr std::chrono::milliseconds kIdrTransitionCooldown{5000};
-// After a video start the phone needs 0.4-0.8 s for its first keyframe. A focus
-// transition in that time restarts its video instead of helping (#260).
+// The earliest automatic focus transition after a video start. On the A26 the
+// first keyframe comes up to ~0.76 s after it, and a transition at ~0.78 s
+// probably restarts video that was about to flow (#260).
 inline constexpr std::chrono::milliseconds kIdrStartupEscalationDelay{1500};
 inline constexpr std::chrono::milliseconds kIdrStartupGrace{1000};
 inline constexpr std::chrono::milliseconds kVideoSelectionWarningTimeout{5000};
@@ -133,9 +134,12 @@ public:
         }
     }
 
-    // `auto` only: until `until`, requests are nudges however many went out. It
-    // ends with the next delivered IDR or reset(), so it cannot outlive its start.
-    void defer_escalation(Clock::time_point until) noexcept { escalation_deferred_until_ = until; }
+    // `auto` only: until `until`, requests are nudges however many went out. One
+    // per unrecovered wait: only a delivered IDR or reset() lets a later start
+    // defer again, so starts without a keyframe cannot put escalation off forever.
+    void defer_escalation(Clock::time_point until) noexcept {
+        if (!escalation_deferred_until_.has_value()) { escalation_deferred_until_ = until; }
+    }
 
     [[nodiscard]] IdrRecoveryStep try_request_step(Clock::time_point now,
                                                     bool projecting) noexcept {

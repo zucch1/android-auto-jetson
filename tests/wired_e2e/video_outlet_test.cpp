@@ -3572,11 +3572,22 @@ TEST(WiredReceiver, StartupEscalationDeferralEndsWithItsStart) {
         ASSERT_NO_FATAL_FAILURE(f.advance(250));
         ASSERT_TRUE(f.outlet.request_startup_idr());
         EXPECT_EQ(f.nudges, 4U); // the old wait's fourth request
-        ASSERT_NO_FATAL_FAILURE(f.advance(250));
-        EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), false); // just requested
+        f.now += std::chrono::milliseconds{250}; // unserviced: the consumer asks first
+        EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), true);
+        EXPECT_EQ(f.nudges, 5U);
         ASSERT_NO_FATAL_FAILURE(f.advance(1'249));
         EXPECT_EQ(f.transitions, 0U);
         ASSERT_NO_FATAL_FAILURE(f.advance(1));
+        EXPECT_EQ(f.transitions, 1U);
+    }
+    { // starts without a keyframe do not put the escalation off
+        HeldKeyframe f;
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_NO_FATAL_FAILURE(f.advance(1'000));
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_NO_FATAL_FAILURE(f.advance(499));
+        EXPECT_EQ(f.transitions, 0U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(251));
         EXPECT_EQ(f.transitions, 1U);
     }
     {
