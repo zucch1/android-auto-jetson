@@ -90,7 +90,7 @@ def phone_pacing(receiver: Iterable[dict]) -> bool:
 def offsets(receiver: Iterable[dict]) -> tuple[list[tuple[int, float | None]], int, int]:
     """``([(monotonic ns, offset ms or None)], nulls, unusable)`` of one receiver log.
 
-    The wireless receiver does not stamp its records (#158). The outlet logs
+    A wireless receiver from before #266 did not stamp its records. The outlet logs
     ``video_sent`` right after the ``video_ipc_send`` of the frame that made it,
     in order, so that record's ``observed_ns`` is its time.
     """

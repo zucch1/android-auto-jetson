@@ -153,6 +153,11 @@ _COLLECTOR_INTERFERENCE_SECONDS = 7
 # receiver is still reported, and a bounded addition to the observed gap.
 _COLLECTOR_LOG_GRACE_SECONDS = 5.0
 _COLLECTOR_LOG_POLL_SECONDS = 0.25
+# How long after the window end the collector waits before its one cutoff poll
+# (#266): both writers queue their records, and a delivery beyond
+# aa_log_integrity.LATE_DELIVERY_MS (100) is already late. A record later than
+# this stays fail-closed (_admit_after_cutoff).
+_CUTOFF_LOG_SETTLE_SECONDS = 0.5
 # Receiver err code for a link from another phone than --phone-serial, and the
 # stderr marker the launcher maps to BLOCKED phone_identity_mismatch.
 PHONE_MISMATCH_CODE = "phone_serial_mismatch"
@@ -537,6 +542,7 @@ class ProjectionProgress:
         self.last_ns = stamp
 
 
+_CATCH_UP_KEYS = ("audio_catch_up_events", "audio_catch_up_frames", "audio_catch_up_ms")
 _STALL_SURVIVED = frozenset({"write_returned", "sink_reopened"})
 
 
@@ -552,7 +558,9 @@ class EventParser:
         # set when the sampling loop ends (#90 review 4). A metric record read
         # after it is admitted at its own emission time when that falls inside
         # the window, ignored when after it, and invalidates the metric it
-        # feeds when its time is unknown or it can no longer be admitted.
+        # feeds when its time is unknown or it can no longer be admitted. The
+        # cutoff poll (#266) reads before the metrics freeze, so it admits the
+        # window's tail into the live reducers; the final poll reads after.
         self.cutoff_ns: int | None = None
         self.late_targets: set[str] = set()
         # Peak/cumulative values of in-window records read after the cutoff,
@@ -901,17 +909,21 @@ class EventParser:
             targets.add("frame_drops")
         if envelope == "audio_stall_bypass":
             targets |= {"audio_stall_dropouts", "audio_stall_dropped_chunks", "audio_stall_unrecovered"}
+        if envelope == "audio_catch_up":
+            targets |= set(_CATCH_UP_KEYS)
         return targets
 
     def _admit_after_cutoff(self, event: dict, envelope: object, kind: object) -> bool:
-        """Handle a record read after the window closed; True for a non-metric record.
+        """Whether a record read after the window closed feeds the live reducers.
 
-        A metric record is never fed into the live parser state after the
-        cutoff (the exported metrics stay frozen). One emitted inside the
-        window is counted at its emission time: its peak and cumulative values
-        are kept in ``late_values`` and merged into the frozen export. When its
-        emission time is unknown, or its metric cannot be merged (the A/V
-        pairing, video summaries, stall bookkeeping), the metric is invalid.
+        A non-metric record always does. A metric record emitted inside the
+        window does so until the metrics freeze (the cutoff poll, #266). Once
+        they froze (the final poll) it is counted at its emission time: its
+        peak and cumulative values are kept in ``late_values`` and merged into
+        the frozen export, and a metric that cannot be merged (the A/V pairing,
+        video summaries, stall and catch-up bookkeeping) is invalid. In both
+        polls a record emitted after the window is ignored, and one whose
+        emission time is unknown invalidates its metric.
         """
         targets = self._metric_targets(event, envelope, kind)
         if not targets:
@@ -931,6 +943,8 @@ class EventParser:
             return False
         if stamp > self.cutoff_ns:
             return False  # emitted after the window: not part of the measurement
+        if not self.video_measurements.frozen:
+            return True  # the cutoff poll: in order, before the metrics freeze
         mergeable = {"audio_scheduling_skew_ms": "audio_scheduling_skew_ms",
                      "audio_latency_ms": "audio_latency_ms", "frame_drops": "frame_drops"}
         if kind == "decode_stats":
@@ -1005,6 +1019,17 @@ class EventParser:
         # a bare event line names its kind in "event" itself.
         inner = event.get("kind")
         kind = inner if isinstance(inner, str) else envelope
+        if envelope == "err":
+            self.terminal_errors.append({"event": "err", "code": str(event.get("code", "unknown"))})
+        if self._source is not None:
+            records = self.integrity.setdefault(self._source, [])
+            if envelope in aa_log_integrity.RELEVANT_EVENTS:
+                records.append(event)
+            elif any(r.get("event") in ("log_complete", "telemetry_complete") for r in records[-1:]):
+                # A record after the completion record: the log was not proven complete.
+                records.append({"event": aa_log_integrity.AFTER_COMPLETION})
+        if self.cutoff_ns is not None and not self._admit_after_cutoff(event, envelope, kind):
+            return
         if envelope in ("video_ipc_send", "video_ipc_receive") and not self.video_measurements.frozen:
             endpoint = IpcEndpoint.parse(event)
             if endpoint is not None:
@@ -1024,17 +1049,6 @@ class EventParser:
             else:
                 for target in _DECODE_KEYS.values():
                     self._number({"invalid": None}, "invalid", target)
-        if envelope == "err":
-            self.terminal_errors.append({"event": "err", "code": str(event.get("code", "unknown"))})
-        if self._source is not None:
-            records = self.integrity.setdefault(self._source, [])
-            if envelope in aa_log_integrity.RELEVANT_EVENTS:
-                records.append(event)
-            elif any(r.get("event") in ("log_complete", "telemetry_complete") for r in records[-1:]):
-                # A record after the completion record: the log was not proven complete.
-                records.append({"event": aa_log_integrity.AFTER_COMPLETION})
-        if self.cutoff_ns is not None and not self._admit_after_cutoff(event, envelope, kind):
-            return
         # A sink stall (#60) is an audio output gap, never a silent one. Only a
         # resumed sink counts as survived; a failed reopen, a stop during
         # recovery or a bypass still open at the end is unrecovered.
@@ -1533,17 +1547,30 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             if not take_sample():
                 break
 
-        video_evidence = parser.video_measurements.finish(progress.last_ns)
-        # The window closes at the last accepted sample; records still in flight
-        # are admitted by their own emission time after the final read.
+        observed_duration = (time.monotonic_ns() - origin_ns) / 1e9
+        # The progress counters stay the last sample's: their records are not
+        # metrics, and the window is already judged on the samples.
+        counters = {"video_units": parser.video_units, "audio_chunks": parser.audio_chunks,
+                    "startup_ms": parser.startup_ms}
+        # The window closes at the last accepted sample. That sample is stamped
+        # after its log poll, so the logs already hold window records it did not
+        # read, and the writers hold a few more: after one bounded settle, read
+        # both logs once before the metrics freeze, admitting each record by its
+        # own emission time (#266). What arrives later is judged at the final read.
         parser.cutoff_ns = origin_ns + progress.last_ns
+        if progress.started_ns is not None:
+            settle_ns = parser.cutoff_ns + int(_CUTOFF_LOG_SETTLE_SECONDS * 1e9) - time.monotonic_ns()
+            if settle_ns > 0:
+                time.sleep(settle_ns / 1e9)
+            parser.poll(str(receiver_log))
+            if display is not None:
+                parser.poll(str(display_log))
+        video_evidence = parser.video_measurements.finish(progress.last_ns)
         events = {key: value for key, value in parser.metrics.items()
                   if key not in {*_DECODE_KEYS.values(), *_IPC_KEYS.values()}}
         catch_up_doubts_at_cutoff = parser.catch_up_doubts
         events["helper_rss_mb"] = None
-        events["video_units"] = parser.video_units
-        events["audio_chunks"] = parser.audio_chunks
-        events["startup_ms"] = parser.startup_ms
+        events.update(counters)
         av_series = parser.av_series(origin_ns)
         invalid_telemetry = sorted(set(parser.invalid_telemetry) | set(parser.video_measurements.issues))
         video_telemetry = {
@@ -1555,7 +1582,6 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             "ipc_pending_receive": len(parser.video_measurements.receives),
             "decode_samples_retained": len(parser.video_measurements.decode_samples),
         }
-        observed_duration = (time.monotonic_ns() - origin_ns) / 1e9
         if display is not None and display_survived is None:
             display_survived = display.poll() is None
         if receiver.poll() is None:
@@ -1659,12 +1685,15 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     if parser.late_targets:
         invalid_telemetry = sorted(set(invalid_telemetry) | parser.late_targets
                                    | {"late_in_window_telemetry"})
-    if catch_up_doubts_at_cutoff is not None and parser.catch_up_doubts != catch_up_doubts_at_cutoff:
-        # #154: the catch-up totals froze at the cutoff, but a drop notice is
+    if (parser.late_targets.intersection(_CATCH_UP_KEYS)
+            or (catch_up_doubts_at_cutoff is not None
+                and parser.catch_up_doubts != catch_up_doubts_at_cutoff)):
+        # A catch-up record that could not be placed or came after the freeze
+        # (#266) leaves the totals unknown. #154: the catch-up totals froze at the cutoff, but a drop notice is
         # reported only with a later media record - up to the receiver's stop
         # (SIGTERM). One read only in this final poll may stand for a catch-up
         # record from before the cutoff: the frozen totals are unconfirmed.
-        for key in ("audio_catch_up_events", "audio_catch_up_frames", "audio_catch_up_ms"):
+        for key in _CATCH_UP_KEYS:
             events[key] = None
     if receiver is not None:
         receiver_exit = receiver.returncode

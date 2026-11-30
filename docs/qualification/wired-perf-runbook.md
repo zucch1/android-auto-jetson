@@ -228,8 +228,8 @@ Live A26 at `ba947b7a`: pair means 14.3–19.4 ms, offsets 31–37 ms, estimates
 - **Verdict:** one judged window over the limit is a FAIL. No offset at all, no
   usable window after 10 s, too few judged windows, a malformed or untimed
   offset, lost media telemetry or an incomplete display log is BLOCKED, never a
-  PASS. The time of a `video_sent` is its `emit_ns`, or, on wireless (which does
-  not stamp it), the `observed_ns` of the `video_ipc_send` logged before it.
+  PASS. The time of a `video_sent` is its `emit_ns`, or, on wireless before #266
+  (unstamped), the `observed_ns` of the `video_ipc_send` logged before it.
 - **Cannot separate** a constant difference between the timestamps the phone
   gives its two streams from a link delay: both are in the offset. #58 does.
 - **Soak stages do not have this criterion**: the capture keeps no
@@ -1157,13 +1157,18 @@ loadable (falling back to `interference[*].logged_progress` when present).
 
 ### Measurement cutoff and cleanup diagnostics
 
-Immediately after `VideoMeasurements.finish(last_sample)`, before receiver grace
-wait, termination and the final log drain, all exported event measurements are
-snapshotted: scalar metrics, counters, startup timing and `helper_rss_mb: null`,
-invalid-measurement markers and all `video_telemetry`. Existing samples, sealed
-video evidence and progress are unchanged. An event first consumed after that
-cutoff cannot update measurements even if its completion timestamp is backdated
-into the prior window. No sealed interval reopens or gains late coverage.
+The window ends at the last accepted sample, which is stamped after that
+sample's log poll. 0.5 s after it (`_CUTOFF_LOG_SETTLE_SECONDS`, for the writers'
+lag), before the workload stops, the collector reads both logs once more: a
+metric record emitted inside the window is reduced in log order like any other,
+one emitted after it is ignored, and one without an emission time invalidates
+its metric (#266). Then `VideoMeasurements.finish(last_sample)` runs and, before
+receiver grace wait, termination and the final log drain, all exported event
+measurements are snapshotted: scalar metrics, counters (those of the last
+sample), startup timing and `helper_rss_mb: null`, invalid-measurement markers
+and all `video_telemetry`. An in-window record first consumed after that can
+still raise an exported peak (audio latency/skew, frame drops); every other
+metric it feeds becomes invalid. No sealed interval reopens or gains late coverage.
 
 Scalar peaks (audio latency/skew and matched A/V included), drops and counters
 remain **run-cumulative observations admitted through the measurement cutoff**,
@@ -1175,7 +1180,7 @@ The final drain still preserves terminal `err` records and lifecycle diagnostics
 Crashes, actual exit status, early exit, unexpected display death and unsuccessful
 bounded cleanup remain genuine failure information through cleanup. Raw logs may
 contain shutdown numbers, including final cumulative media-timing/drop flushes;
-these are diagnostic only when first consumed after the cutoff, not eligible
+these are diagnostic only when emitted after the cutoff, not eligible
 measurements. A pre-cutoff over-budget observation still yields FAIL. A
 shutdown-only over-budget value changes neither metrics nor verdict, whereas a
 genuine failure during cleanup can still produce FAIL.

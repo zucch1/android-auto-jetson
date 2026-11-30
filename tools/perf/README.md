@@ -231,7 +231,7 @@ receiver input before decode to handoff-confirmed write completion at the
 routing element). Both are run-cumulative peaks (worst observed in events
 admitted through the measurement cutoff), not startup-exclusive active-window
 peaks. The receiver flushes a final cumulative event before router teardown,
-including orderly early exits; if first consumed after the cutoff it is raw-log
+including orderly early exits; emitted after the cutoff it is raw-log
 diagnostic information only.
 
 `media_timing` also carries the router's loss and silence accounting

@@ -43,7 +43,10 @@ inline void log_line(const std::string& line) {
     write_stdout_line(line);
 }
 
-inline void log_media(std::string_view kind, const std::string& line) {
+// The non-blocking records carry their emission time (emit_ns), as the wired
+// receiver's do: the collector admits a late record only by it (#90, #266).
+inline void log_media(std::string_view kind, const std::string& json) {
+    const auto line = diagnostics::with_emit_ns(json);
     if (auto* writer = diagnostics::active_stdout_log.load()) {
         if (writer->submit_media(kind, line)) { running.store(false); }
         return;
@@ -51,7 +54,8 @@ inline void log_media(std::string_view kind, const std::string& line) {
     write_stdout_line(line);
 }
 
-inline void log_line_nonblocking(const std::string& line) {
+inline void log_line_nonblocking(const std::string& json) {
+    const auto line = diagnostics::with_emit_ns(json);
     if (auto* writer = diagnostics::active_stdout_log.load()) {
         if (writer->submit_pending(line)) { running.store(false); }
         return;

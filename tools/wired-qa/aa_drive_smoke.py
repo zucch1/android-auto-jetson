@@ -316,8 +316,8 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     wireless = run.get("transport") == "wireless"
     stamped = idr_records(receiver, display)
     if wireless:
-        # #158: the wireless receiver does not stamp emit_ns on its lines yet, so
-        # its IDR lines are timed by the runner's sidecar (observed_ns), as before.
+        # A wireless receiver from before #266 did not stamp emit_ns: the IDR lines
+        # of such a run are timed by the runner's sidecar (observed_ns).
         _attach_observed(stamped, sidecar)
     if wireless:
         # #158: no `active` line; the receiver's session_state_changed -> active
