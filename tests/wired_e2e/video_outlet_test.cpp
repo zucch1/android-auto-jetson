@@ -3613,6 +3613,36 @@ TEST(WiredReceiver, StartupEscalationDeferralEndsWithItsStart) {
     }
 }
 
+// A keyframe of the stream before, delivered after a new start, neither ends the
+// new start's wait nor its escalation deferral: the new encoder may stay silent.
+TEST(WiredReceiver, AnOldKeyframeDeliveredAfterANewStartDoesNotEndItsWait) {
+    for (const bool was_blocked : {false, true}) {
+        SCOPED_TRACE(was_blocked ? "blocked in the send queue" : "in the playout delay");
+        HeldKeyframe f;
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        if (was_blocked) {
+            f.blocked = true;
+            ASSERT_NO_FATAL_FAILURE(f.advance(120)); // due, and held by the full socket
+            ASSERT_EQ(f.outlet.pending_units(), 1U);
+        } else {
+            ASSERT_NO_FATAL_FAILURE(f.advance(100));
+        }
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_EQ(f.nudges, 1U);
+        f.blocked = false;
+        ASSERT_NO_FATAL_FAILURE(f.advance(30));
+        ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value()); // the old keyframe
+        EXPECT_TRUE(std::none_of(f.logs.begin(), f.logs.end(), [](const std::string& line) {
+            return line.find("\"event\":\"idr_recovered\"") != std::string::npos;
+        }));
+        ASSERT_NO_FATAL_FAILURE(f.advance(1'469));
+        EXPECT_EQ(f.nudges, 6U); // 250 ms apart from the new start on
+        EXPECT_EQ(f.transitions, 0U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(1));
+        EXPECT_EQ(f.transitions, 1U);
+    }
+}
+
 // A keyframe without its decoder configuration cannot start a consumer that
 // attached late, so it stops no request. Every codec.
 TEST(WiredReceiver, AHeldKeyframeWithoutDecoderConfigurationDoesNotStopRequests) {
