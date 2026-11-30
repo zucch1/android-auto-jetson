@@ -234,8 +234,9 @@ occurs mid-AU without breaking `VideoReassembler`'s monotonic sequence contract)
     empty, `VideoOutlet` admits one valid AU up to the negotiated
     `max_access_unit_bytes` (`<= kMaxAccessUnitBytes = 4 MiB`) if it hits
     `EAGAIN`, rather than dropping a valid large keyframe solely because it met
-    a full socket. If that admitted AU exceeds `budget.max_bytes` and a later AU
-    of the same stream epoch arrives while it is still draining within `max_age`,
+    a full socket. If that admitted AU exceeds `budget.max_bytes` and an AU of
+    the active stream epoch arrives while it is still draining within `max_age`
+    (even when the draining AU is an older stream's, after a warm restart),
     the admitted AU keeps its `max_age` window to complete: the incoming picture
     is dropped and counted once (`backpressure`), an IDR is requested, and
     epoch-bound resync (`waiting_idr`) is armed once that in-flight AU finishes

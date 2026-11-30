@@ -564,10 +564,13 @@ private:
                     // An admitted above-tier AU is in flight within its hold
                     // window: keep it eligible to complete, drop the incoming
                     // picture, and schedule resync after the in-flight AU finishes
-                    // only when both AUs belong to the active stream epoch.
+                    // when the dropped AU belongs to the active stream. The in-flight
+                    // AU may be a stale one from before a same-metadata restart: if it
+                    // is a key, completing it reopens the producer, so the active
+                    // stream's lost reference must still gate what follows. A dropped
+                    // stale AU arms nothing.
                     record_drop("backpressure", frame_cadence(profile_));
-                    if (au_epoch == stream_epoch_ &&
-                        pending_queue_.front().stream_epoch == stream_epoch_) {
+                    if (au_epoch == stream_epoch_) {
                         resync_after_pending_epoch_ = stream_epoch_;
                         had_backpressure_ = true;
                         return maybe_request_idr_locked(lock, "backpressure");
@@ -1281,11 +1284,10 @@ private:
                 const std::uint64_t front_epoch = front.stream_epoch;
                 pending_bytes_ -= front.payload.size();
                 pending_queue_.pop_front();
-                const bool resync_for_front =
+                const bool resync_due =
                     resync_after_pending_epoch_.has_value() &&
-                    *resync_after_pending_epoch_ == front_epoch &&
-                    front_epoch == stream_epoch_;
-                const bool credit_ok = !resync_for_front;
+                    *resync_after_pending_epoch_ == stream_epoch_;
+                const bool credit_ok = !resync_due;
                 note_au_sent_locked(was_idr && credit_ok, front_epoch, now);
                 if (pending_queue_.empty()) {
                     const auto held_units = hold_episode_units_;
@@ -1300,7 +1302,7 @@ private:
                           ipc::video_backpressure_released_json(
                               held_units, held_bytes, age_ms));
                     resync_after_pending_epoch_.reset();
-                    if (resync_for_front && producer_.has_value()) {
+                    if (resync_due && producer_.has_value()) {
                         producer_->abandon_partial_send();
                     }
                 }

@@ -4776,6 +4776,86 @@ TEST(WiredReceiver, AboveTierKeyKeepsHoldWhenDependentFrameArrivesAndResyncsAfte
     }
 }
 
+// #263: on a warm restart with unchanged metadata, stream A's above-tier key is
+// still draining when stream B's first key arrives and has to be dropped. A's key
+// reopens the producer when it completes, so B's loss must still gate B's
+// dependent frames until B's next key.
+TEST(WiredReceiver, ActiveStreamKeyDroppedBehindStaleAboveTierKeyStillResyncs) {
+    auto t = std::chrono::steady_clock::time_point{std::chrono::seconds{1780}};
+    std::size_t reqs = 0;
+    std::vector<std::string> logs;
+    VideoOutlet o{[&](const std::string& line) { logs.push_back(line); }};
+    o.set_idr_recovery({[] { return true; },
+                        [&reqs]() -> aa::core::Result<void> { ++reqs; return {}; },
+                        [&t] { return t; }});
+    aa::ipc::NegotiatedLimits limits{};
+    limits.max_access_unit_bytes = 1536U * 1024U;
+    auto pair = videotest::make_pair(limits);
+    ASSERT_TRUE(pair);
+    bool blocked = true;
+    pair.value().producer.set_datagram_send_for_test(
+        [&blocked](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+            if (blocked) { out_errno = EAGAIN; return -1; }
+            const auto sent = ::send(fd, buf, len, flags);
+            out_errno = (sent < 0) ? errno : 0;
+            return sent;
+        });
+    o.install(std::move(pair.value().producer));
+    const auto recovered = [&logs] {
+        return std::count_if(logs.begin(), logs.end(), [](const std::string& s) {
+            return s.find("\"event\":\"idr_recovered\"") != std::string::npos;
+        });
+    };
+
+    const p::VideoProfile profile{1920, 1080, 60, p::VideoCodec::h264};
+    p::MessageHeader h{p::ChannelRole::video, 1, {100'000'000}};
+    h.video_profile = profile;
+    h.video_session = 1;
+    h.video_generation = 1;
+    // Stream A's above-tier key is in flight on a blocked socket.
+    const auto a_key = aa::videotest::make_padded_keyframe(p::VideoCodec::h264, 1536UL * 1024UL);
+    ASSERT_TRUE(o.on_message({h, aa::videotest::to_std_bytes(a_key)}));
+    ASSERT_EQ(o.pending_units(), 1U);
+
+    // Stream B starts with the same profile, session and generation; its key has
+    // to be dropped behind A's.
+    ASSERT_TRUE(o.request_startup_idr());
+    EXPECT_EQ(reqs, 1U);
+    t += std::chrono::milliseconds{10};
+    const auto b_key = aa::videotest::make_padded_keyframe(p::VideoCodec::h264, 64UL * 1024UL);
+    h.sequence = 2;
+    ASSERT_TRUE(o.on_message({h, aa::videotest::to_std_bytes(b_key)}));
+    ASSERT_EQ(o.pending_units(), 1U);
+
+    // A's key completes inside its window. It credits nothing for B.
+    blocked = false;
+    t += std::chrono::milliseconds{5};
+    const auto got_a = drain_outlet_and_consumer(o, pair.value().consumer, t, 1U,
+                                                 std::chrono::milliseconds{0});
+    ASSERT_EQ(got_a.size(), 1U);
+    EXPECT_EQ(got_a[0].payload, a_key);
+    EXPECT_EQ(recovered(), 0);
+
+    // B's dependent frame must not be spliced onto A's key.
+    h.sequence = 3;
+    ASSERT_TRUE(o.on_message({h, make_p_frame(p::VideoCodec::h264, 8 * 1024, std::byte{0x6b})}));
+    EXPECT_FALSE(pair.value().consumer.receive(Milliseconds{0}));
+    EXPECT_EQ(recovered(), 0);
+
+    // B's next key is delivered, ends the wait, and dependents flow again.
+    t += std::chrono::milliseconds{40};
+    const auto b_key2 = aa::videotest::make_padded_keyframe(p::VideoCodec::h264, 32UL * 1024UL);
+    h.sequence = 4;
+    ASSERT_TRUE(o.on_message({h, aa::videotest::to_std_bytes(b_key2)}));
+    const auto got_b = receive_complete_au(pair.value().consumer);
+    ASSERT_TRUE(got_b.has_value());
+    EXPECT_EQ(got_b->payload, b_key2);
+    EXPECT_EQ(recovered(), 1);
+    h.sequence = 5;
+    ASSERT_TRUE(o.on_message({h, make_p_frame(p::VideoCodec::h264, 8 * 1024, std::byte{0x6c})}));
+    EXPECT_TRUE(receive_complete_au(pair.value().consumer).has_value());
+}
+
 // Item 7: Positive four-codec startup through real WiredSession/AvSink/VideoOutlet/IPC
 // at both 0 ms and 120 ms presentation delay.
 TEST(WiredReceiver, FourCodecsStartupThroughRealAvSinkAtZeroAndHeldDelay) {
