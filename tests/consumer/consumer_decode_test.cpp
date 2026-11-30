@@ -1479,6 +1479,32 @@ TEST(ConsumerDecodeWorker, BlockedColdCallUsesRemainingBudgetAfterIdle) {
     EXPECT_TRUE(decoder.value().closed());
 }
 
+TEST(ConsumerDecodeWorker, RequestedPumpWaitDoesNotChargeTheColdBudget) {
+    WorkerClock clock;
+    std::chrono::milliseconds work{0};
+    DecodeWorkerTestHooks hooks;
+    hooks.clock = [&] { return clock.now(); };
+    hooks.before_pull = [&](DecodeHelper&, Milliseconds wait) {
+        clock.advance(std::chrono::milliseconds{wait.count} + work);
+    };
+    auto decoder = DecodeHelperTestAccess::open(worker_config(), [&] { return clock.now(); }, hooks);
+    ASSERT_TRUE(decoder);
+    // One slow backend call leaves 1 s of the 20 s cold budget.
+    work = 19s;
+    ASSERT_TRUE(decoder.value().pump(Milliseconds{0}));
+    // Waiting 700 ms for input that never comes costs none of it...
+    work = 0ms;
+    ASSERT_TRUE(decoder.value().pump(Milliseconds{700}));
+    // ...so a backend call longer than the 500 ms floor still fits.
+    work = 800ms;
+    ASSERT_TRUE(decoder.value().pump(Milliseconds{0}));
+    // Backend time is charged: 200 ms are left, under the 500 ms floor.
+    work = 600ms;
+    const auto exhausted = decoder.value().pump(Milliseconds{0});
+    ASSERT_FALSE(exhausted);
+    EXPECT_EQ(exhausted.error().code(), ErrorCode::channel_decode_timeout);
+}
+
 TEST(ConsumerDecodeWorker, OversizeIntakeRejectsWithoutCopyingPayload) {
     DecodeWorkerTestHooks hooks;
     hooks.before_submit = [](const VideoAccessUnit& unit) { EXPECT_TRUE(unit.payload.empty()); };

@@ -358,7 +358,7 @@ Healthy teardown has a **1 s** deadline.
 - **Cold decoder start.** Opening the CPU worker has a **20 s** deadline covering GStreamer
   initialization, probing and pipeline startup. Until the first matched output, open and outstanding backend
   handoffs charge the 20-second cold budget. Each handoff retains a **500 ms** minimum allowance.
-  Time waiting for input or between handoffs is outside the budget. A responsive decoder with no output uses
+  Time waiting for input, including a pump's requested wait, or between handoffs is outside the budget. A responsive decoder with no output uses
   the existing five-second AU retention, loss and IDR recovery rules. A stalled call returns
   `channel_decode_timeout`.
 - **Warm watchdog.** After the first matched output, CPU worker handoffs have a **500 ms** limit while a

@@ -273,8 +273,11 @@ struct DecodeHelper::Worker::State final {
             if (!stop_at && finished_at >= work.deadline) { time_out(); }
             if (!stop_at) {
                 if (!warm) {
-                    cold_remaining = std::max(Clock::duration::zero(),
-                                              cold_remaining - (finished_at - work.started_at));
+                    // The wait a pump asked for is idle time, not backend work.
+                    const Clock::duration asked = std::chrono::milliseconds{work.wait.count};
+                    const auto spent = std::max(Clock::duration::zero(),
+                                                finished_at - work.started_at - asked);
+                    cold_remaining = std::max(Clock::duration::zero(), cold_remaining - spent);
                 }
                 warm = warm || result.output.has_value();
                 reply = std::move(result);
