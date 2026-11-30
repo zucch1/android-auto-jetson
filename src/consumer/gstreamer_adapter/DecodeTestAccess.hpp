@@ -16,16 +16,29 @@
 
 namespace aa::consumer {
 
+struct DecodeWorkerTestHooks final {
+    std::function<std::chrono::steady_clock::time_point()> clock;
+    std::function<void(std::optional<ErrorCode>)> after_open;
+    std::function<void()> before_submit;
+    std::function<void(DecodeHelper&, core::Milliseconds)> before_pull;
+};
+
 class DecodeHelperTestAccess final {
 public:
     [[nodiscard]] static core::Result<DecodeHelper> open(DecodeConfig config, DecodeHelper::Now now) {
         return DecodeHelper::open_with_clock(std::move(config), std::move(now));
     }
 
+    [[nodiscard]] static core::Result<DecodeHelper> open(DecodeConfig config, DecodeHelper::Now now,
+                                                         const DecodeWorkerTestHooks& hooks) {
+        return DecodeHelper::open_with_clock(std::move(config), std::move(now), &hooks);
+    }
+
     // Queue a pipeline ERROR message as a decoder failure arriving "now", so a
     // test can land it at an exact point inside pump() (via the injected
     // clock) instead of racing a real decoder error.
     static void post_pipeline_error(DecodeHelper& helper);
+    static bool sample_arrived(DecodeHelper& helper, std::uint64_t pts);
 };
 
 } // namespace aa::consumer

@@ -84,6 +84,7 @@ struct DisplayController::Impl final {
     // queueing later units, and this AU's metadata remains untouched.
     std::optional<ipc::VideoAccessUnit> pending_unit{};
     bool saw_video_unit{false};
+    bool profile_reopen_pending{false};
     std::optional<std::chrono::steady_clock::time_point> projection_started_at{};
     ipc::IdrRecoveryCoordinator idr_recovery{};
 
@@ -116,8 +117,9 @@ struct DisplayController::Impl final {
         const bool socket_waiting =
             video.has_value() && video->waiting_idr() &&
             (saw_video_unit || video->rejected() > 0 || video->suppressed() > 0 || past_startup_grace);
-        if (awaiting || socket_waiting) {
-            const char* reason = awaiting ? "decode_awaiting_idr" : "video_consumer_waiting_idr";
+        if (awaiting || socket_waiting || profile_reopen_pending) {
+            const char* reason = profile_reopen_pending ? "profile_reopen_failed"
+                : awaiting ? "decode_awaiting_idr" : "video_consumer_waiting_idr";
             if (!idr_recovery.waiting()) {
                 emit_diagnostic(ipc::idr_wait_started_json("consumer", reason));
             }
@@ -153,6 +155,7 @@ struct DisplayController::Impl final {
     void release_media() noexcept {
         pending_unit.reset();
         saw_video_unit = false;
+        profile_reopen_pending = false;
         projection_started_at.reset();
         idr_recovery.reset();
         if (session) {
@@ -400,13 +403,25 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
         impl_->saw_video_unit = true;
         const auto& unit = impl_->video->access_unit();
         if (unit.profile && *unit.profile != impl_->active_caps) {
-            if (!unit.idr) { return Error{ErrorCode::channel_caps_unsupported}; }
+            if (!unit.idr) {
+                if (impl_->profile_reopen_pending) { impl_->observe_idr_recovery(); }
+                return Error{ErrorCode::channel_caps_unsupported};
+            }
             consumer::DecodeConfig config{};
             config.caps = *unit.profile;
             config.on_completion = impl_->config.on_decode_completion;
             config.on_frame = [impl = impl_.get()](const consumer::DecodedFrame& frame) { impl->on_decoded(frame); };
             auto opened = impl_->decode_sessions(config);
-            if (!opened) { return opened.error(); }
+            if (!opened) {
+                const auto code = opened.error().code();
+                if (code == ErrorCode::channel_decode_timeout ||
+                    code == ErrorCode::channel_decode_quarantined) {
+                    impl_->profile_reopen_pending = true;
+                    impl_->observe_idr_recovery();
+                }
+                return opened.error();
+            }
+            impl_->profile_reopen_pending = false;
             impl_->session->close();
             impl_->session = std::move(opened.value());
             impl_->active_caps = *unit.profile;

@@ -117,7 +117,9 @@ hardware implementation or Jetson qualification claimed here.
 With `--decode-worker`, the decode helper owns the CPU-output backend on a
 dedicated thread. Its frame and completion callbacks still run on the caller of
 `pump()`, which is the GUI thread in the reference display. The default is
-synchronous execution.
+synchronous execution. This flag is independent of `--media-thread`, which
+selects where the display pipeline is driven. When `--video-path` is available,
+the option applies to the CPU-output paths `software` and `nvdec_cpu`.
 
 `--decoder-backend` retains its original lazy semantics: software/nvidia/
 automatic select the existing DecodeHelper policies only when projection

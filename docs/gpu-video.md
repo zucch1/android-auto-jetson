@@ -220,19 +220,15 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   - CPU baseline parity at 720p30 under the existing gates.
 - **CPU worker opt-in:** set `DecodeConfig::execution = DecodeExecution::worker` or use
   `aa-dummy-display --decode-worker`. Submission waits for acknowledgement of the whole AU at
-  the existing 4 MiB backend feed queue. The five-second correlation retention includes
-  the handoff delay and uses the existing drop-to-IDR policy. At most one AU is copied into
-  the handoff at a time. The
-  worker returns at most four decoded I420 frames per handoff, in backend dequeue order.
-  Callbacks run on the pump caller after the worker releases them. A callback can submit,
-  signal EOS or close. A nested pump returns zero while the outer pump owns publication.
-  Close cancels the handoff, counts accepted AUs that were never published or otherwise
-  reported lost, and joins the worker on healthy teardown.
-- **CPU worker faults:** a backend handoff that fails to make progress for 500 ms returns
-  `timeout` and stops admission and publication. Startup reports progress between backend
-  discovery steps and pipeline construction. The owner retains backend resources until it
-  can tear down. If teardown misses the one-second deadline, the close report records
-  `restart_required` and further worker opens require a process restart.
+  the existing 4 MiB backend feed queue. The five-second correlation retention includes the
+  handoff delay and uses the existing drop-to-IDR policy. At most one AU is copied into the
+  handoff at a time. The worker returns one I420 frame at a time so the next correlation is
+  checked after the current callback. A callback can submit, signal EOS or close. A nested pump
+  returns zero while the outer pump owns publication.
+- **CPU worker faults and close:** see §9. Close counts accepted AUs that were never handed
+  to a callback or otherwise reported lost. `cancelled` or `channel_decode_timeout` from an
+  in-flight submit can precede its backend acknowledgement. Close counts that AU if the
+  backend accepted it. A detached owner can update its final tally when it returns.
 - **GPU paths** (PR 4) add the one-slot latest-wins mailbox with a `superseded` counter. Fences are polled off the
   GUI and render threads.
 
@@ -359,13 +355,24 @@ A retired pool can be reclaimed only after both GPU use and import ownership, an
 Healthy teardown has a **1 s** deadline.
 
 **Faults:**
-- **Watchdog.** Render progress is watched whenever work is expected, including before detach and before any fence
-  exists. The watchdog tells apart: paused or hidden, renderer blocked, fence unsignalled, decoder call blocked.
+- **Cold decoder start.** One **20 s** deadline starts before opening the CPU worker and spans GStreamer
+  initialization, probing, pipeline startup, first submissions and the first matched decoded output. A cold
+  backend can need several seconds before progress is observable. The five-second correlation retention still
+  applies to individual AUs. An expired cold deadline reports `channel_decode_timeout`.
+- **Warm watchdog.** After the first matched output, CPU worker handoffs are expected to make progress within
+  **500 ms**. A warm backend handoff that exceeds that deadline reports `channel_decode_timeout`.
+  Render progress is watched whenever work is expected, including before detach and before any fence exists.
+  The watchdog tells apart: paused or hidden, renderer blocked, fence unsignalled, decoder call blocked.
 - **On timeout** (500 ms of no progress where progress is expected):
   - stop admitting work;
   - issue **one typed fault within 1 s**;
   - keep unsafe resources, and forbid requeue and same-handle reallocation.
 - **Replacement.** Admitted only while adapter isolation and the total budget for live pools and bytes allow it.
+  A closing or timed-out CPU worker whose backend has yet to return stays quarantined. New CPU worker opens
+  return `channel_decode_quarantined` while that owner winds down. A teardown still stuck after **1 s**
+  reports `restart_required` while the thread remains live. Both refusals clear when the owner returns
+  and releases the backend. The reference display exits with status 1 when it observes `restart_required`
+  so process supervision can relaunch it.
 - **Restart.** If teardown is stuck, or a second fault would exceed the budget, the GPU path stops and reports
   `restart_required`. Recovery then goes to process supervision. Wedged-worker recovery is tested separately, under
   supervision.

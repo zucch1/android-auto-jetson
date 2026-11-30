@@ -308,7 +308,13 @@ int display_main(int argc, char** argv) {
     bool contract_pairing_outcomes = false;
     bool contract_projection_mode = false;
     aa::display::DecodeLossTelemetry decode_loss;
-    auto factory = [errors, decoder_backend, decode_worker, &decode_loss, &telemetry,
+    bool decode_restart = false;
+    const auto restart_display = [&] {
+        if (decode_restart) { return; }
+        decode_restart = true;
+        QTimer::singleShot(0, &app, [&app] { app.exit(1); });
+    };
+    auto factory = [errors, decoder_backend, decode_worker, &decode_loss, &telemetry, restart_display,
                     inner = aa::display::helper_decode_sessions()](
                        const aa::consumer::DecodeConfig& decode_config)
         -> aa::core::Result<std::unique_ptr<aa::display::DecodeSession>> {
@@ -320,6 +326,7 @@ int display_main(int argc, char** argv) {
         }
         auto opened = inner(effective_config);
         if (!opened.has_value()) {
+            if (opened.error().code() == aa::ErrorCode::restart_required) { restart_display(); }
             return opened;
         }
         for (auto& line : decode_loss.begin_session()) {
@@ -330,7 +337,7 @@ int display_main(int argc, char** argv) {
                 std::move(opened.value()), decode_loss,
                 [&telemetry](std::string line) {
                     static_cast<void>(telemetry.enqueue(std::move(line)));
-                }));
+                }, restart_display));
     };
 
     const aa::ipc::VideoSocketPath video_path{video_socket};
@@ -476,7 +483,7 @@ int display_main(int argc, char** argv) {
 
     QObject::connect(&pump_timer, &QTimer::timeout,
                      [errors, &telemetry, &widget, &decode_loss, &controller, &client,
-                      &contract_pairing_outcomes, &contract_projection_mode,
+                      &contract_pairing_outcomes, &contract_projection_mode, restart_display,
                       telemetry_reported = false]() mutable {
         // A full queue or failed write loses measurement events: show it once.
         // Only on screen: a stream write here could block on the same stdout
@@ -519,7 +526,8 @@ int display_main(int argc, char** argv) {
             const auto pumped = controller->pump(aa::core::Milliseconds{0});
             if (!pumped.has_value()) {
                 const auto code = pumped.error().code();
-                if ((code != aa::ErrorCode::timeout || controller->decode_report().worker_fault) &&
+                if (code == aa::ErrorCode::restart_required) { restart_display(); }
+                if (code != aa::ErrorCode::timeout &&
                     code != aa::ErrorCode::transport_queue_full &&
                     code != aa::ErrorCode::session_illegal_transition) {
                     errors->report("pump", code);
@@ -556,7 +564,7 @@ int display_main(int argc, char** argv) {
     }
     widget.set_telemetry_writer(nullptr);
     errors->attach(nullptr);
-    return aa::display::shutdown::finish(outcome, diagnostics, telemetry,
+    return aa::display::shutdown::finish(decode_restart ? 1 : outcome, diagnostics, telemetry,
                                          [](const std::string& line) {
                                              std::fputs(line.c_str(), stderr);
                                          });

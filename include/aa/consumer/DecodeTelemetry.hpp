@@ -5,8 +5,15 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace aa::consumer {
+
+enum class DecodeExecution { synchronous, worker };
+
+[[nodiscard]] constexpr std::string_view to_string(DecodeExecution execution) noexcept {
+    return execution == DecodeExecution::worker ? "worker" : "synchronous";
+}
 
 struct DecodeCompletion final {
     std::uint64_t session_ns{};
@@ -21,6 +28,7 @@ struct DecodeCompletion final {
     std::optional<std::uint64_t> sink_pad_observed_arrival_ns{};
     std::optional<std::uint64_t> pull_returned_ns{};
     std::optional<std::uint64_t> map_copy_started_ns{};
+    DecodeExecution execution{DecodeExecution::synchronous};
 };
 
 using DecodeCompletionObserver = std::function<void(const DecodeCompletion&)>;
@@ -38,7 +46,8 @@ inline std::string decode_completion_json(const DecodeCompletion& event) {
         optional_ns(event.push_returned_ns) + ",\"sink_pad_observed_arrival_ns\":" +
         optional_ns(event.sink_pad_observed_arrival_ns) + ",\"pull_returned_ns\":" +
         optional_ns(event.pull_returned_ns) + ",\"map_copy_started_ns\":" +
-        optional_ns(event.map_copy_started_ns) + "}";
+        optional_ns(event.map_copy_started_ns) + ",\"execution\":\"" +
+        std::string{to_string(event.execution)} + "\"}";
 }
 
 } // namespace aa::consumer

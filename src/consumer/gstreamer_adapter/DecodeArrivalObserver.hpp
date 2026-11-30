@@ -61,6 +61,16 @@ public:
         return std::nullopt;
     }
 
+#ifdef AA_DECODE_HELPER_TEST_CLOCK
+    [[nodiscard]] bool has_observation(std::uint64_t pts) noexcept {
+        const std::lock_guard lock{mutex_};
+        for (const auto& entry : entries_) {
+            if (entry.occupied && entry.pts == pts) { return true; }
+        }
+        return false;
+    }
+#endif
+
     void clear() noexcept {
         const std::lock_guard lock{mutex_};
         entries_ = {};

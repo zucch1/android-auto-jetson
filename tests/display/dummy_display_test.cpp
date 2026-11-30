@@ -1737,6 +1737,7 @@ private:
 struct BackpressureDecoderState final {
     int queue_full_rejections{0};
     std::optional<ErrorCode> next_rejection{};
+    std::optional<ErrorCode> next_open_error{};
     std::size_t pumps{0};
     std::size_t closes{0};
     std::size_t live_sessions{0};
@@ -1795,6 +1796,7 @@ DecodeSessionFactory backpressure_factory(BackpressureDecoderState& state) {
     return [&state](const aa::consumer::DecodeConfig& config)
                -> aa::core::Result<std::unique_ptr<DecodeSession>> {
         state.opened_configs.push_back(config);
+        if (auto error = std::exchange(state.next_open_error, {})) { return aa::Error{*error}; }
         return std::unique_ptr<DecodeSession>(std::make_unique<BackpressureSession>(state));
     };
 }
@@ -3188,6 +3190,31 @@ TEST(DummyDisplayBackpressure, PhoneProfileCrossesVideoSocketAndReconfiguresDeco
     ASSERT_EQ(fixture.decoder.accepted.size(),1u);
     EXPECT_EQ(fixture.decoder.accepted.front().profile,unit.profile);
 }
+TEST(DummyDisplayBackpressure, ProfileReopenTimeoutIsVisibleAndRequestsAFreshIdr) {
+    BackpressureFixture fixture;
+    ASSERT_TRUE(fixture.attach("ProfileReopenTimeout"));
+    aa::ipc::VideoAccessUnit idr{7, 70, kTimestampBaseNs, true, {0, 0, 1, 0x65, 0x11}};
+    idr.profile = VideoProfile{1920, 1080, 60};
+    ASSERT_TRUE(fixture.start({idr}, /*keep_open=*/true));
+    ASSERT_TRUE(fixture.finish_feeding());
+    fixture.decoder.next_open_error = ErrorCode::channel_decode_timeout;
+    const auto failed = fixture.controller->pump(Milliseconds{50});
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error().code(), ErrorCode::channel_decode_timeout);
+    EXPECT_FALSE(fixture.controller->decode_report().worker_fault);
+    EXPECT_TRUE(fixture.decoder.accepted.empty());
+    EXPECT_EQ(fixture.decoder.closes, 0U);
+    EXPECT_TRUE(fixture.service->service->service().consume_idr_recovery_request());
+
+    ASSERT_TRUE(fixture.live_producer->send_access_unit(
+        {8, kTimestampBaseNs + 1, true, idr.payload, idr.profile}));
+    ASSERT_TRUE(fixture.controller->pump(Milliseconds{50}));
+    ASSERT_EQ(fixture.decoder.accepted.size(), 1U);
+    EXPECT_EQ(fixture.decoder.accepted.front().frame, 8U);
+    EXPECT_EQ(fixture.decoder.opened_configs.size(), 3U);
+    EXPECT_EQ(fixture.decoder.closes, 1U);
+}
+
 TEST(DummyDisplayContractRender, NegotiatedFrameDimensionsReplaceLegacyDisplaySize) {
     static_cast<void>(qt_app());
     CountingInputSink input;

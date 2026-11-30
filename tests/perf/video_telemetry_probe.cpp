@@ -38,12 +38,7 @@ int main(int argc, char** argv) {
     aa::consumer::DecodeConfig config{};
     config.caps = {1280, 720, 30};
     config.backend = aa::consumer::DecodeBackend::software;
-    if (worker) {
-        // Match the display's startup preflight. This gate measures the real
-        // endpoint stream after discovery, including on hosts with cold plugins.
-        static_cast<void>(aa::consumer::DecodeHelper::probe_backends(config.caps.codec));
-        config.execution = aa::consumer::DecodeExecution::worker;
-    }
+    if (worker) { config.execution = aa::consumer::DecodeExecution::worker; }
     config.on_completion = [](const aa::consumer::DecodeCompletion& event) {
         log_line(aa::consumer::decode_completion_json(event));
     };

@@ -224,6 +224,9 @@ def real_endpoints(probe: str, *options: str) -> None:
     assert parser.metrics["decode_frames"] == 90, parser.metrics
     assert len(sent_identity) == 90
     assert sent_identity == received_identity == decoded_identity
+    assert {event["execution"] for event in events if event["event"] == "video_decode_completed"} == {
+        "worker" if "--decode-worker" in options else "synchronous"
+    }
     for key in ("decode_p50_ms", "decode_p95_ms", "decode_fps", "ipc_throughput_mbps",
                 "ipc_p95_added_latency_ms"):
         assert parser.metrics[key] > 0, (key, parser.metrics)

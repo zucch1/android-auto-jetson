@@ -317,6 +317,10 @@ DecodeHelper::DecodeHelper(std::unique_ptr<Impl> impl) noexcept : impl_(std::mov
 DecodeHelper::DecodeHelper(std::unique_ptr<Worker> worker) noexcept : worker_(std::move(worker)) {}
 
 #ifdef AA_DECODE_HELPER_TEST_CLOCK
+bool DecodeHelperTestAccess::sample_arrived(DecodeHelper& helper, std::uint64_t pts) {
+    return helper.impl_->arrivals.has_observation(pts);
+}
+
 void DecodeHelperTestAccess::post_pipeline_error(DecodeHelper& helper) {
     GError* error = g_error_new_literal(GST_STREAM_ERROR, GST_STREAM_ERROR_FAILED, "injected");
     gst_element_post_message(helper.impl_->pipeline,
@@ -481,12 +485,13 @@ core::Result<DecodeHelper> DecodeHelper::open(DecodeConfig config) {
     return open_with_clock(std::move(config), DecodeSessionState::Clock::now);
 }
 
-core::Result<DecodeHelper> DecodeHelper::open_with_clock(DecodeConfig config, Now now) {
+core::Result<DecodeHelper> DecodeHelper::open_with_clock(DecodeConfig config, Now now,
+                                                        const DecodeWorkerTestHooks* hooks) {
     if (config.execution == DecodeExecution::worker) {
         return Worker::open(std::move(config), [now = std::move(now)](DecodeConfig backend,
                                                                   const OpenProgress& progress) {
             return open_local(std::move(backend), now, progress);
-        });
+        }, hooks);
     }
     return open_local(std::move(config), std::move(now));
 }
@@ -514,6 +519,7 @@ core::Result<DecodeHelper> DecodeHelper::open_local(DecodeConfig config,
     DecodeReport report = std::move(*detected);
     if (!report.software_path_available) { return Error{ErrorCode::channel_decode_unavailable}; }
     report.requested = config.backend;
+    report.execution = config.execution;
 
     BackendSelection selection = select_backend(report, config.backend);
     if (!selection.usable) {
@@ -672,6 +678,8 @@ core::Result<std::size_t> DecodeHelper::pump(core::Milliseconds wait) {
     if (worker_) { return worker_->pump(wait); }
     return pump_local(wait, std::numeric_limits<std::size_t>::max());
 }
+
+DecodeReport DecodeHelper::take_backend_report() noexcept { return std::move(impl_->report); }
 
 bool DecodeHelper::backend_drained() const noexcept { return impl_->eos_drained; }
 
@@ -853,6 +861,7 @@ core::Result<std::size_t> DecodeHelper::pump_local(core::Milliseconds wait, std:
                 }
                 event.pull_returned_ns = steady_ns(pull_returned);
                 event.map_copy_started_ns = steady_ns(map_copy_started);
+                event.execution = impl_->report.execution;
                 impl_->on_completion(event);
             }
             if (impl_->on_worker_frame) {

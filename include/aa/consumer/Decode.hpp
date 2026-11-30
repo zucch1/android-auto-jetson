@@ -52,7 +52,9 @@ namespace aa::consumer {
 // Runtime element discovery decides codec availability. Observed output
 // dimensions must match the selected profile; no throughput limit is imposed.
 
-enum class DecodeExecution { synchronous, worker };
+#ifdef AA_DECODE_HELPER_TEST_CLOCK
+struct DecodeWorkerTestHooks;
+#endif
 
 // Decoder backend selection policy for open().
 enum class DecodeBackend {
@@ -111,6 +113,7 @@ struct DecodeReport final {
     std::optional<protocol::VideoCodec> codec{};
     // Worker watchdog/teardown fault, readable after close().
     std::optional<ErrorCode> worker_fault{};
+    DecodeExecution execution{DecodeExecution::synchronous};
 };
 
 // Pure output-path policy (no GStreamer calls): a READY-viable NVMM-only
@@ -183,6 +186,9 @@ public:
     // channel_caps_unsupported: caps outside the channel budget profile.
     // channel_decode_unavailable: no viable decoder backend for `config.backend`.
     // channel_decode_failed: the GStreamer pipeline could not be started.
+    // Worker mode: channel_decode_timeout when the cold-start deadline expires,
+    // channel_decode_quarantined while an earlier owner is winding down, or
+    // restart_required while an earlier teardown has exceeded its deadline.
     [[nodiscard]] static core::Result<DecodeHelper> open(DecodeConfig config);
 
     ~DecodeHelper();
@@ -219,16 +225,24 @@ public:
     //    non-increasing/duplicate timestamp, GST_CLOCK_TIME_NONE, use after
     //    close/end_of_stream) and is not retryable with the same arguments.
     //  - channel_decode_failed: the pipeline rejected the data.
+    //  - Worker mode: cancelled when close interrupts the handoff, or
+    //    channel_decode_timeout on the cold/warm deadline. The backend may have
+    //    accepted an in-flight AU before acknowledging it. Do not retry it.
+    //    restart_required means teardown is still past its deadline.
     [[nodiscard]] core::Result<void> submit(const ipc::VideoAccessUnit& access_unit);
 
     // Signal end of encoded input (drain is completed by pump()). If EOS
     // strands accepted AUs that can never produce output, the observing pump
     // returns ipc_consumer_rejected once and records frames_lost_eos. This is
     // intentional loss reporting, not a terminal pipeline failure.
+    // Worker mode may also return cancelled, channel_decode_timeout, or
+    // restart_required with the same meanings as submit().
     [[nodiscard]] core::Result<void> end_of_stream();
 
     // Pull decoded frames and deliver them to the frame callback. `wait` bounds
     // the first pull; the rest drain non-blocking. Returns frames delivered.
+    // A worker handoff has its own deadline. It may also return cancelled,
+    // channel_decode_timeout, or restart_required as described under submit().
     // channel_caps_unsupported: observed output dimensions differ from the
     // negotiated caps. channel_decode_failed: pipeline error on the bus.
     // ipc_consumer_rejected: accepted AUs were lost to retention/capacity or
@@ -247,7 +261,9 @@ public:
 
     // Idempotent teardown; the destructor runs the same release. Accepted AUs
     // still undelivered are counted in report().frames_lost_close, which
-    // stays readable after close().
+    // stays readable after close(). Worker close waits at most one second for
+    // teardown. A detached owner can settle its final counters later. Read
+    // report() again after close to refresh the caller's snapshot.
     void close() noexcept;
 
     [[nodiscard]] bool closed() const noexcept;
@@ -266,7 +282,8 @@ private:
     // AA_DECODE_HELPER_TEST_CLOCK, so no seam exists there (no data member,
     // no indirection, no symbol).
     using Now = std::function<std::chrono::steady_clock::time_point()>;
-    [[nodiscard]] static core::Result<DecodeHelper> open_with_clock(DecodeConfig config, Now now);
+    [[nodiscard]] static core::Result<DecodeHelper> open_with_clock(
+        DecodeConfig config, Now now, const DecodeWorkerTestHooks* hooks = nullptr);
     [[nodiscard]] static core::Result<DecodeHelper> open_local(DecodeConfig config, Now now,
                                                             const OpenProgress& progress = {});
     friend class DecodeHelperTestAccess;
@@ -283,6 +300,7 @@ private:
     [[nodiscard]] core::Result<std::size_t> pump_local(core::Milliseconds wait,
                                                        std::size_t max_frames);
     [[nodiscard]] bool backend_drained() const noexcept;
+    [[nodiscard]] DecodeReport take_backend_report() noexcept;
     void move_worker_frames_to(std::function<void(DecodedFrame&&)> sink);
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<Worker> worker_;

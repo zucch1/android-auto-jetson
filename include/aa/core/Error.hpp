@@ -58,6 +58,8 @@ enum class ErrorCode : std::uint16_t {
     channel_decode_unavailable = 404,
     channel_decode_failed = 405,
     channel_focus_restore_failed = 406,
+    channel_decode_timeout = 407,
+    channel_decode_quarantined = 408,
 
     // ipc
     ipc_consumer_rejected = 500,

@@ -10,7 +10,11 @@ class DecodeHelper::Worker final {
 public:
     using OpenBackend = std::function<core::Result<DecodeHelper>(DecodeConfig, const OpenProgress&)>;
 
-    [[nodiscard]] static core::Result<DecodeHelper> open(DecodeConfig config, OpenBackend open_backend);
+    [[nodiscard]] static core::Result<DecodeHelper> open(DecodeConfig config, OpenBackend open_backend
+#ifdef AA_DECODE_HELPER_TEST_CLOCK
+        , const DecodeWorkerTestHooks* hooks = nullptr
+#endif
+    );
     ~Worker();
 
     [[nodiscard]] core::Result<void> submit(const ipc::VideoAccessUnit& unit);
