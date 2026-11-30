@@ -16,6 +16,10 @@ inline constexpr std::chrono::milliseconds kIdrFailureBackoffCap{2000};
 inline constexpr std::chrono::milliseconds kIdrEscalationDelay{1000};
 inline constexpr std::uint64_t kIdrEscalationMaxNudges{3};
 inline constexpr std::chrono::milliseconds kIdrTransitionCooldown{5000};
+// The earliest automatic focus transition after a video start. On the A26 the
+// first keyframe comes up to ~0.76 s after it, and a transition at ~0.78 s
+// probably restarts video that was about to flow (#260).
+inline constexpr std::chrono::milliseconds kIdrStartupEscalationDelay{1500};
 inline constexpr std::chrono::milliseconds kIdrStartupGrace{1000};
 inline constexpr std::chrono::milliseconds kVideoSelectionWarningTimeout{5000};
 
@@ -130,6 +134,13 @@ public:
         }
     }
 
+    // `auto` only: until `until`, requests are nudges however many went out. One
+    // per unrecovered wait: only a delivered IDR or reset() lets a later start
+    // defer again, so starts without a keyframe cannot put escalation off forever.
+    void defer_escalation(Clock::time_point until) noexcept {
+        if (!escalation_deferred_until_.has_value()) { escalation_deferred_until_ = until; }
+    }
+
     [[nodiscard]] IdrRecoveryStep try_request_step(Clock::time_point now,
                                                     bool projecting) noexcept {
         if (!waiting_ || !projecting) {
@@ -162,7 +173,10 @@ public:
                 first_nudge_at_.has_value() &&
                 (now - *first_nudge_at_) >= config_.escalation_delay;
             const bool nudges_exceeded = episode_nudges_ >= config_.escalation_max_nudges;
-            if (episode_nudges_ > 0 && (elapsed_exceeded || nudges_exceeded) && transition_ready) {
+            const bool deferred =
+                escalation_deferred_until_.has_value() && now < *escalation_deferred_until_;
+            if (episode_nudges_ > 0 && (elapsed_exceeded || nudges_exceeded) && transition_ready &&
+                !deferred) {
                 chosen = IdrRecoveryStep::focus_transition;
             } else {
                 chosen = IdrRecoveryStep::nudge;
@@ -238,6 +252,7 @@ public:
         pending_attempt_.reset();
         consecutive_failures_ = 0;
         retry_after_.reset();
+        escalation_deferred_until_.reset();
         if (!waiting_) {
             return {};
         }
@@ -264,6 +279,7 @@ public:
         episode_requests_ = 0;
         episode_nudges_ = 0;
         escalated_ = false;
+        escalation_deferred_until_.reset();
         pending_attempt_.reset();
         consecutive_failures_ = 0;
         retry_after_.reset();
@@ -300,6 +316,7 @@ private:
     std::optional<Clock::time_point> first_nudge_at_{};
     std::optional<Clock::time_point> last_transition_at_{};
     std::optional<Clock::time_point> retry_after_{};
+    std::optional<Clock::time_point> escalation_deferred_until_{};
     std::optional<PendingAttempt> pending_attempt_{};
     std::uint64_t episode_requests_{0};
     std::uint64_t episode_nudges_{0};

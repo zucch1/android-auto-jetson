@@ -3147,6 +3147,58 @@ TEST(ConsumerDecodeCaps, InstalledSoftwareCodecsDecodeSyntheticSingleFrame) {
     }
 }
 
+#include "../video_socket/large_au_fixture.hpp"
+TEST(ConsumerDecodeCaps, FillerPaddedLargeKeyframesDecodeAt1080pAnd1440p) {
+    struct Case final {
+        aa::protocol::VideoProfile profile;
+        std::size_t target_bytes;
+    };
+    const Case cases[] = {
+        {{1920, 1080, 60, aa::protocol::VideoCodec::h264}, aa::videotest::kLargeAu1080pMinBytes},
+        {{2560, 1440, 60, aa::protocol::VideoCodec::h265}, aa::videotest::kLargeAu1440pMinBytes},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::to_string(c.profile.width) + "x" + std::to_string(c.profile.height) +
+                     ":" + aa::protocol::codec_name(c.profile.codec));
+        auto payload = aa::videotest::make_padded_keyframe(c.profile.codec, c.target_bytes);
+        ASSERT_EQ(payload.size(), c.target_bytes);
+        const auto parsed = aa::videotest::parse_and_verify_annex_b(payload, c.profile.codec);
+        ASSERT_TRUE(parsed.ok);
+        ASSERT_EQ(parsed.filler_nals, 1U);
+
+        const auto report = DecodeHelper::probe_backends(c.profile.codec);
+        DecodeConfig config;
+        config.caps = c.profile;
+        config.backend = aa::consumer::DecodeBackend::software;
+        unsigned frames = 0;
+        config.on_frame = [&](const aa::consumer::DecodedFrame& frame) {
+            ++frames;
+            EXPECT_EQ(frame.width, c.profile.width);
+            EXPECT_EQ(frame.height, c.profile.height);
+            EXPECT_EQ(frame.fps, c.profile.fps);
+            EXPECT_EQ(frame.i420.size(),
+                      static_cast<std::size_t>(c.profile.width) * c.profile.height * 3U / 2U);
+        };
+        auto helper = DecodeHelper::open(config);
+        const bool available =
+            report.software_path_available &&
+            aa::consumer::select_backend(report, config.backend).usable;
+        ASSERT_EQ(helper.has_value(), available);
+        if (!available) {
+            EXPECT_EQ(helper.error().code(), ErrorCode::channel_decode_unavailable);
+            continue;
+        }
+        ASSERT_TRUE(helper.value().submit(VideoAccessUnit{1, 1, 1, true, std::move(payload), c.profile}));
+        ASSERT_TRUE(helper.value().end_of_stream());
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (frames == 0 && std::chrono::steady_clock::now() < until) {
+            auto result = helper.value().pump(Milliseconds{20});
+            ASSERT_TRUE(result) << aa::to_string(result.error().code());
+        }
+        EXPECT_EQ(frames, 1U);
+    }
+}
+
 #include "../../tools/video_capabilities.hpp"
 TEST(ConsumerDecodeCaps, RuntimeCodecAdmissionNamesMissingElementsAndHonorsSelection) {
     const std::pair<aa::protocol::VideoCodec,const char*> codecs[] = {
