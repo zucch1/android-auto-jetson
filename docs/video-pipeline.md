@@ -220,14 +220,69 @@ occurs mid-AU without breaking `VideoReassembler`'s monotonic sequence contract)
 
 - **Bounds (`aa::ipc::recommended_backpressure_budget`)**:
   - **Age (`max_age`)**: `clamp(ceil(2000 / fps), 50 ms, 100 ms)` — `50 ms` at 60 fps,
-    `67 ms` at 30 fps, capped at `100 ms`. This rides out one display pump + paint
-    jitter window (~33 ms on Jetson at ~36 fps) while keeping worst-case queueing
-    bounded before escalating to keyframe recovery.
-  - **Bytes (`max_bytes`)**: `clamp(recommended_socket_buffer_bytes(profile) / 4, 256 KiB, 1 MiB)`
-    (`256 KiB` up to 1080p30, `486,000 B` at 1080p60, `864,000 B` at 1440p60, `1 MiB`
-    at 4K60, `256 KiB` when profile metadata is absent) — roughly one recovery
-    keyframe / ~3–4 P-frames so memory stays strictly bounded and cannot absorb a
-    sustained downstream stall.
+    `67 ms` at 30 fps, capped at `100 ms` (owner-approved hold window; unchanged).
+    This rides out one display pump + paint jitter window while keeping worst-case
+    queueing bounded before escalating to keyframe recovery.
+  - **Bytes (`max_bytes`)**: scaled by frame pixel count (`width * height`,
+    independent of orientation and frame rate since keyframes scale with frame
+    pixels rather than fps) so every active profile admits at least one maximum
+    profile keyframe plus trailing P-frames:
+    - unknown / `<= 800x480` (480p): `256 KiB` (`262,144 B`)
+    - `<= 1280x720` / `720x1280` (720p): `512 KiB` (`524,288 B`)
+    - `<= 1920x1080` / `1080x1920` (1080p, 30 or 60 fps): `1,024 KiB` (`1,048,576 B`)
+    - `<= 2560x1440` / `1440x2560` (1440p, 30 or 60 fps): `1,536 KiB` (`1,572,864 B`)
+    - `> 2560x1440` (`3840x2160` / `2160x3840`, 4K, 30 or 60 fps): `2,048 KiB` (`2,097,152 B`)
+  - **Single-AU admission**: when `pending_queue_` is empty, `VideoOutlet` always
+    admits one valid AU up to the negotiated `max_access_unit_bytes`
+    (`<= kMaxAccessUnitBytes = 4 MiB`) if it hits `EAGAIN`, rather than dropping
+    a valid large keyframe solely because it met a full socket. Subsequent AUs
+    arriving while an AU is held still enforce `pending_bytes_ + payload.size() <=
+    budget.max_bytes` and `age < budget.max_age`. Over-limit AUs (`> negotiated
+    max_access_unit_bytes`) are always rejected typed (`transport_oversize_frame`).
+  - **Resulting IPC memory bound**: `pending_queue_` payload memory is strictly
+    bounded at `<= max(budget.max_bytes, negotiated max_access_unit_bytes) <=
+    kMaxAccessUnitBytes` (`4 MiB`), with multi-AU queueing capped at `budget.max_bytes`
+    (`<= 2 MiB`) and queueing time capped at `max_age` (`50 ms` at 60 fps, `67 ms`
+    at 30 fps). Together with `VideoConsumer`'s single `VideoReassembler` slot
+    (`<= 4 MiB`) and two `16,440 B` datagram scratch buffers, total steady-state
+    IPC userspace memory is strictly bounded at `<= 8 MiB + ~32 KiB` (plus the
+    kernel socket buffer grant; `VideoOutlet::delayed_` playout hold remains
+    separately bounded at `64` units / `32 MiB`).
+- **Stale-keyframe startup credit (#259)**: `request_startup_idr()` and incoming
+  stream transitions (`profile`/`session`/`generation`) retire recovery credit on
+  all older-stream AUs in `delayed_` and `pending_queue_`, and startup waits
+  require a current-stream keyframe that carries its decoder configuration
+  (`carries_decoder_start`) at dispatch before clearing `startup_idr_wait_` or
+  emitting `idr_recovered`.
+
+### Large access units and replay profile (#85 PR 3)
+
+Existing wire framing (`56`-byte header, `16 KiB` `kMaxDatagramPayload`,
+`256 KiB` nominal `kSocketBudgetBytes`, `4 MiB` `kMaxAccessUnitBytes`) is
+unchanged.
+
+| Profile class (landscape or portrait, 30 or 60 fps) | Multi-AU pending budget (`max_bytes`) | Verified large-keyframe fixture | Single-AU admission cap | Hold window (`max_age`) |
+| --- | --- | --- | --- | --- |
+| `800x480` (480p) / no profile | `256 KiB` | — | Negotiated `max_access_unit_bytes` (`<= 4 MiB`) | `67 ms` @ 30 fps, `50 ms` @ 60 fps |
+| `1280x720`, `720x1280` (720p) | `512 KiB` | — | Negotiated `max_access_unit_bytes` (`<= 4 MiB`) | `67 ms` @ 30 fps, `50 ms` @ 60 fps |
+| `1920x1080`, `1080x1920` (1080p) | `1,024 KiB` (`1 MiB`) | `600 KiB`, `728 KiB` (H.264), `1.5 MiB` custom boundary | Negotiated `max_access_unit_bytes` (`<= 4 MiB`) | `67 ms` @ 30 fps, `50 ms` @ 60 fps |
+| `2560x1440`, `1440x2560` (1440p) | `1,536 KiB` (`1.5 MiB`) | `600 KiB`, `863 KiB` (H.265), `4 MiB` wire boundary | Negotiated `max_access_unit_bytes` (`<= 4 MiB`) | `67 ms` @ 30 fps, `50 ms` @ 60 fps |
+| `3840x2160`, `2160x3840` (4K) | `2,048 KiB` (`2 MiB`) | — | Negotiated `max_access_unit_bytes` (`<= 4 MiB`) | `67 ms` @ 30 fps, `50 ms` @ 60 fps |
+
+- **Replay profile**: deterministic host IPC harness over the real `VideoOutlet`,
+  `VideoProducer`, and `VideoConsumer` (`tests/wired_e2e/video_outlet_test.cpp`,
+  `tests/video_socket/large_au_fixture.hpp`) using a constrained `AF_UNIX
+  SOCK_SEQPACKET` send buffer (`setsockopt(SO_SNDBUF, 64 KiB)`, verified
+  `< 600 KiB` via `getsockopt`), deterministic `EAGAIN` before fragment 0 and
+  mid-AU after prefix fragments, and a fake steady clock. Real 1-frame Annex-B
+  base keyframes (`tests/fixtures/media/h264_1080p60_gray_1f.h264`,
+  `h265_1440p60_gray_1f.hevc`) are padded at runtime with spec-compliant Filler
+  Data NAL units (H.264 type `12` / H.265 type `38`), verified by Annex-B
+  parsing and software `DecodeHelper` decode (`tests/consumer/consumer_decode_test.cpp`).
+  Covers byte-identical in-order delivery within `50 ms`, over-limit rejection
+  (`transport_oversize_frame`), `50 ms` fragment expiry and resync on the next
+  eligible large key, repeated recovery keys, mid-AU disconnect/reconnect, and
+  stale-keyframe startup credit (#259).
 - **Draining**: Held frames flush in strict FIFO order on the next incoming AU
   (`VideoOutlet::on_message`) and periodically via `VideoOutlet::service_pending()`
   under the existing outbound-message and `idr_dispatching` guards. On wired USB,

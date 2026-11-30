@@ -2,6 +2,7 @@
 #include "../../tools/wired-receiver/VideoOutlet.hpp"
 #include "harness.hpp"
 #include "../session/Fakes.hpp"
+#include "../video_socket/large_au_fixture.hpp"
 #include "../video_socket/pair.hpp"
 
 #include <gtest/gtest.h>
@@ -71,7 +72,11 @@ TEST(WiredReceiver, WirelessStartupIdrIsRequestedAtVideoStartBeforeActive) {
     ASSERT_FALSE(session.video_projecting());
     EXPECT_EQ(outlet.idr_snapshot().total_requests, 0u);
     const auto before = transport.sent_count();
-    ASSERT_NO_FATAL_FAILURE(receive({std::byte{0}, std::byte{1}})); // staged codec config
+    ASSERT_NO_FATAL_FAILURE(receive({
+        std::byte{0}, std::byte{1},
+        std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x67}, std::byte{0x42},
+        std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x68}, std::byte{0xce},
+    })); // staged H.264 SPS+PPS codec config
     EXPECT_EQ(transport.sent_count(), before);
 
     // No VideoProducer, consumer IPC, or media data has arrived yet.
@@ -1828,7 +1833,7 @@ TEST(WiredReceiver, VideoOutletSustainedBackpressureOverflowEntersWaitingIdrAndR
     outlet.install(std::move(pair.value().producer));
 
     const auto profile = p::VideoProfile{1920, 1080, 60, p::VideoCodec::h265};
-    const auto budget = aa::ipc::recommended_backpressure_budget(profile); // 486,000 B, 50 ms
+    const auto budget = aa::ipc::recommended_backpressure_budget(profile); // 1 MiB, 50 ms
     const auto idr = make_h265_au(true, 16 * 1024, std::byte{0x10});
     p::MessageHeader hdr{p::ChannelRole::video, 1, {100}};
     hdr.video_profile = profile;
@@ -1840,18 +1845,20 @@ TEST(WiredReceiver, VideoOutletSustainedBackpressureOverflowEntersWaitingIdrAndR
     // Stall socket indefinitely and push 100 KB P-frames until byte budget overflows.
     force_would_block = true;
     const auto chunk = make_h265_au(false, 100 * 1024, std::byte{0x22});
+    const std::size_t max_chunks = budget.max_bytes / chunk.size();
+    ASSERT_GT(max_chunks, 0U);
     std::uint64_t seq = 2;
-    for (int i = 0; i < 4; ++i) {
+    for (std::size_t i = 0; i < max_chunks; ++i) {
         hdr.sequence = seq++;
         hdr.timestamp = aa::core::Nanoseconds{static_cast<std::int64_t>(seq) * 16'000'000};
         ASSERT_TRUE(outlet.on_message({hdr, chunk}));
         EXPECT_LE(outlet.pending_bytes(), budget.max_bytes);
         EXPECT_EQ(idr_requests, 0U);
     }
-    EXPECT_EQ(outlet.pending_units(), 4U);
-    EXPECT_EQ(outlet.pending_bytes(), 400U * 1024U);
+    EXPECT_EQ(outlet.pending_units(), max_chunks);
+    EXPECT_EQ(outlet.pending_bytes(), max_chunks * chunk.size());
 
-    // 5th 100 KB P-frame exceeds 486,000 B bound -> drop, backpressure IDR request, waiting_idr.
+    // Next 100 KB P-frame exceeds budget.max_bytes -> drop, backpressure IDR request, waiting_idr.
     hdr.sequence = seq++;
     hdr.timestamp = aa::core::Nanoseconds{static_cast<std::int64_t>(seq) * 16'000'000};
     ASSERT_TRUE(outlet.on_message({hdr, chunk}));
@@ -3685,6 +3692,648 @@ TEST(WiredReceiver, AHeldAv1KeyframeIsClassifiedInArrivalOrder) {
             ASSERT_EQ(received.value(), aa::ipc::ReceiveStatus::complete);
             EXPECT_TRUE(f.pair->consumer.access_unit().idr) << held << n;
         }
+    }
+}
+
+// --- PR 3 (#85, docs/gpu-video.md §13): large access units over real IPC ---
+
+namespace {
+
+// Constrain the real AF_UNIX SOCK_SEQPACKET send buffer to a reproducible small
+// grant (smaller than any large AU) so multi-fragment AUs genuinely exercise
+// socket backpressure and incremental consumer draining.
+void constrain_socket_send_buffer(int fd, int requested_bytes = 64 * 1024) {
+    ASSERT_EQ(::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &requested_bytes, sizeof(requested_bytes)), 0);
+    int granted = 0;
+    socklen_t len = sizeof(granted);
+    ASSERT_EQ(::getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &granted, &len), 0);
+    ASSERT_GT(granted, 0);
+    ASSERT_LT(static_cast<std::size_t>(granted), aa::videotest::kLargeAu600KiB);
+}
+
+// Pumps consumer fragments and outlet service_pending() on a fake clock until
+// `expected_count` complete AUs arrive or the step bound is hit. Returns all
+// received AUs in order.
+std::vector<aa::ipc::VideoAccessUnit> drain_outlet_and_consumer(
+    VideoOutlet& outlet,
+    aa::ipc::VideoConsumer& consumer,
+    std::chrono::steady_clock::time_point& clock,
+    std::size_t expected_count,
+    std::chrono::milliseconds step_ms = std::chrono::milliseconds{1}) {
+    std::vector<aa::ipc::VideoAccessUnit> received;
+    for (int iter = 0; iter < 4096 && received.size() < expected_count; ++iter) {
+        // Drain every datagram currently queued in the kernel socket.
+        for (;;) {
+            auto r = consumer.receive(Milliseconds{0});
+            if (!r) {
+                EXPECT_EQ(r.error().code(), aa::ErrorCode::timeout)
+                    << aa::to_string(r.error().code());
+                break;
+            }
+            if (r.value() == aa::ipc::ReceiveStatus::complete) {
+                received.push_back(consumer.access_unit());
+            }
+        }
+        if (received.size() >= expected_count) {
+            break;
+        }
+        if (!outlet.has_pending()) {
+            break;
+        }
+        clock += step_ms;
+        const auto serviced = outlet.service_pending();
+        EXPECT_TRUE(serviced) << aa::to_string(serviced.error().code());
+    }
+    return received;
+}
+
+std::vector<std::byte> make_p_frame(p::VideoCodec codec, std::size_t bytes, std::byte fill) {
+    std::vector<std::byte> out(bytes, fill);
+    out[0] = std::byte{0x00};
+    out[1] = std::byte{0x00};
+    out[2] = std::byte{0x00};
+    out[3] = std::byte{0x01};
+    if (codec == p::VideoCodec::h264) {
+        out[4] = std::byte{0x41}; // non-IDR slice
+    } else {
+        out[4] = std::byte{0x02}; // HEVC TRAIL_R (type 1)
+        out[5] = std::byte{0x01};
+    }
+    return out;
+}
+
+} // namespace
+
+TEST(WiredReceiver, LargeAuFixturePadsAndParsesExactSizes) {
+    struct Case final {
+        p::VideoCodec codec;
+        std::size_t size;
+    };
+    const std::vector<Case> cases{
+        {p::VideoCodec::h264, aa::videotest::kLargeAu600KiB},
+        {p::VideoCodec::h264, aa::videotest::kLargeAu1080pMinBytes},
+        {p::VideoCodec::h264, aa::ipc::kMaxAccessUnitBytes},
+        {p::VideoCodec::h264, aa::ipc::kMaxAccessUnitBytes + 1U},
+        {p::VideoCodec::h265, aa::videotest::kLargeAu600KiB},
+        {p::VideoCodec::h265, aa::videotest::kLargeAu1440pMinBytes},
+        {p::VideoCodec::h265, aa::ipc::kMaxAccessUnitBytes},
+        {p::VideoCodec::h265, aa::ipc::kMaxAccessUnitBytes + 1U},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::string{p::codec_name(c.codec)} + ":" + std::to_string(c.size));
+        const auto au = aa::videotest::make_padded_keyframe(c.codec, c.size);
+        ASSERT_EQ(au.size(), c.size);
+        const auto parsed = aa::videotest::parse_and_verify_annex_b(au, c.codec);
+        EXPECT_TRUE(parsed.ok);
+        EXPECT_EQ(parsed.filler_nals, 1U);
+        EXPECT_TRUE(aa::wired_receiver::is_idr_au(au, c.codec));
+        EXPECT_TRUE(aa::wired_receiver::carries_decoder_start(au, c.codec));
+    }
+}
+
+TEST(WiredReceiver, LargeAusTraverseRealOutletAndConsumerUnderConstrainedSocketAndEagain) {
+    struct Case final {
+        p::VideoProfile profile;
+        std::size_t key_bytes;
+        std::uint32_t negotiated_max_au;
+        bool inject_eagain_before_frag0;
+        bool queue_trailing_p_frame;
+    };
+    const std::vector<Case> cases{
+        // 600 KiB cases (both 1080p H.264 and 1440p H.265)
+        {{1920, 1080, 60, p::VideoCodec::h264}, aa::videotest::kLargeAu600KiB, aa::ipc::kMaxAccessUnitBytes, true, true},
+        {{2560, 1440, 60, p::VideoCodec::h265}, aa::videotest::kLargeAu600KiB, aa::ipc::kMaxAccessUnitBytes, false, true},
+        // 728 KiB at 1080p60 and 1080p30
+        {{1920, 1080, 60, p::VideoCodec::h264}, aa::videotest::kLargeAu1080pMinBytes, aa::ipc::kMaxAccessUnitBytes, true, true},
+        {{1920, 1080, 30, p::VideoCodec::h264}, aa::videotest::kLargeAu1080pMinBytes, aa::ipc::kMaxAccessUnitBytes, false, true},
+        // 863 KiB at 1440p60 and 1440p30
+        {{2560, 1440, 60, p::VideoCodec::h265}, aa::videotest::kLargeAu1440pMinBytes, aa::ipc::kMaxAccessUnitBytes, true, true},
+        {{2560, 1440, 30, p::VideoCodec::h265}, aa::videotest::kLargeAu1440pMinBytes, aa::ipc::kMaxAccessUnitBytes, false, true},
+        // Custom negotiated boundary (1.5 MiB) and full 4 MiB negotiated boundary
+        {{1920, 1080, 60, p::VideoCodec::h264}, 1536UL * 1024UL, 1536U * 1024U, true, false},
+        {{2560, 1440, 60, p::VideoCodec::h265}, aa::ipc::kMaxAccessUnitBytes, aa::ipc::kMaxAccessUnitBytes, true, false},
+    };
+
+    for (const auto& c : cases) {
+        SCOPED_TRACE(std::to_string(c.profile.width) + "x" + std::to_string(c.profile.height) +
+                     "@" + std::to_string(c.profile.fps) + ":" + p::codec_name(c.profile.codec) +
+                     " bytes=" + std::to_string(c.key_bytes));
+        auto steady_now = std::chrono::steady_clock::time_point{std::chrono::seconds{1000}};
+        std::size_t idr_requests = 0;
+        std::vector<std::string> logs;
+        VideoOutlet outlet{[&](const std::string& line) { logs.push_back(line); }};
+        outlet.set_idr_recovery({
+            [] { return true; },
+            [&idr_requests]() -> aa::core::Result<void> { ++idr_requests; return {}; },
+            [&steady_now] { return steady_now; },
+        });
+
+        aa::ipc::NegotiatedLimits limits{};
+        limits.max_access_unit_bytes = c.negotiated_max_au;
+        auto pair = videotest::make_pair(limits);
+        ASSERT_TRUE(pair);
+        ASSERT_NO_FATAL_FAILURE(constrain_socket_send_buffer(pair.value().producer.native_handle()));
+
+        // Inject deterministic EAGAIN before fragment 0 (when requested) and
+        // after fragment 2 (mid-AU) in addition to real kernel socket EAGAIN.
+        std::size_t send_attempts = 0;
+        bool injected_pre = !c.inject_eagain_before_frag0;
+        bool injected_mid = false;
+        std::size_t real_or_injected_eagains = 0;
+        pair.value().producer.set_datagram_send_for_test(
+            [&](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+                ++send_attempts;
+                if (!injected_pre) {
+                    injected_pre = true;
+                    ++real_or_injected_eagains;
+                    out_errno = EAGAIN;
+                    return -1;
+                }
+                if (!injected_mid && send_attempts == 4) {
+                    injected_mid = true;
+                    ++real_or_injected_eagains;
+                    out_errno = EAGAIN;
+                    return -1;
+                }
+                const auto sent = ::send(fd, buf, len, flags);
+                out_errno = (sent < 0) ? errno : 0;
+                if (sent < 0 && (out_errno == EAGAIN || out_errno == EWOULDBLOCK)) {
+                    ++real_or_injected_eagains;
+                }
+                return sent;
+            });
+        outlet.install(std::move(pair.value().producer));
+
+        const auto key_u8 = aa::videotest::make_padded_keyframe(c.profile.codec, c.key_bytes);
+        ASSERT_EQ(key_u8.size(), c.key_bytes);
+        const auto key_bytes = aa::videotest::to_std_bytes(key_u8);
+
+        p::MessageHeader hdr{p::ChannelRole::video, 1, {100'000'000}};
+        hdr.video_profile = c.profile;
+        hdr.video_session = 1;
+        hdr.video_generation = 1;
+        ASSERT_TRUE(outlet.on_message({hdr, key_bytes}));
+        EXPECT_TRUE(outlet.has_pending());
+        EXPECT_EQ(outlet.pending_bytes(), c.key_bytes);
+        EXPECT_GT(real_or_injected_eagains, 0U);
+
+        std::vector<std::uint8_t> expected_p_u8;
+        std::size_t expected_aus = 1U;
+        if (c.queue_trailing_p_frame) {
+            // Trailing P-frame arrives 16 ms later while keyframe is still held.
+            steady_now += std::chrono::milliseconds{16};
+            const auto p_bytes = make_p_frame(c.profile.codec, 32 * 1024, std::byte{0x5a});
+            expected_p_u8.reserve(p_bytes.size());
+            for (const auto b : p_bytes) { expected_p_u8.push_back(std::to_integer<std::uint8_t>(b)); }
+            hdr.sequence = 2;
+            hdr.timestamp = {116'666'667};
+            ASSERT_TRUE(outlet.on_message({hdr, p_bytes}));
+            EXPECT_EQ(outlet.pending_units(), 2U);
+            expected_aus = 2U;
+        }
+
+        // Drain within the 50 ms hold window (1 ms per step; even 4 MiB / ~64 KiB
+        // takes ~64 kernel cycles, so use 250 us steps? Fake clock steps of 1 ms
+        // only advance when service_pending() runs after consumer drains the
+        // entire kernel buffer, so let's advance 1 ms every 4 drain rounds to
+        // stay well inside 50 ms even for 4 MiB on a 64 KiB socket).
+        std::vector<aa::ipc::VideoAccessUnit> received;
+        for (int round = 0; round < 512 && received.size() < expected_aus; ++round) {
+            for (;;) {
+                auto r = pair.value().consumer.receive(Milliseconds{0});
+                if (!r) { break; }
+                if (r.value() == aa::ipc::ReceiveStatus::complete) {
+                    received.push_back(pair.value().consumer.access_unit());
+                }
+            }
+            if (received.size() >= expected_aus || !outlet.has_pending()) { break; }
+            if (round % 4 == 3) { steady_now += std::chrono::milliseconds{1}; }
+            ASSERT_TRUE(outlet.service_pending());
+        }
+
+        ASSERT_EQ(received.size(), expected_aus);
+        EXPECT_TRUE(received[0].idr);
+        EXPECT_EQ(received[0].payload, key_u8);
+        EXPECT_EQ(received[0].profile, c.profile);
+        if (c.queue_trailing_p_frame) {
+            EXPECT_FALSE(received[1].idr);
+            EXPECT_EQ(received[1].payload, expected_p_u8);
+            EXPECT_GT(received[1].frame, received[0].frame);
+            EXPECT_GT(received[1].sequence, received[0].sequence);
+        }
+        EXPECT_FALSE(outlet.has_pending());
+        EXPECT_EQ(outlet.pending_bytes(), 0U);
+        EXPECT_EQ(idr_requests, 0U);
+        EXPECT_EQ(pair.value().consumer.rejected(), 0U);
+        EXPECT_EQ(pair.value().consumer.suppressed(), 0U);
+        EXPECT_NE(std::find_if(logs.begin(), logs.end(), [](const std::string& s) {
+            return s.find("\"event\":\"video_backpressure_held\"") != std::string::npos;
+        }), logs.end());
+        EXPECT_NE(std::find_if(logs.begin(), logs.end(), [](const std::string& s) {
+            return s.find("\"event\":\"video_backpressure_released\"") != std::string::npos;
+        }), logs.end());
+        EXPECT_EQ(std::count_if(logs.begin(), logs.end(), [](const std::string& s) {
+            return s.find("\"event\":\"video_dropped\"") != std::string::npos;
+        }), 0);
+    }
+}
+
+TEST(WiredReceiver, LargeAuOverNegotiatedLimitIsRejectedTyped) {
+    auto steady_now = std::chrono::steady_clock::time_point{std::chrono::seconds{1100}};
+    std::vector<std::string> logs;
+    VideoOutlet outlet{[&](const std::string& line) { logs.push_back(line); }};
+    outlet.set_idr_recovery({[] { return true; }, {}, [&steady_now] { return steady_now; }});
+
+    aa::ipc::NegotiatedLimits limits{};
+    limits.max_access_unit_bytes = 1024U * 1024U; // custom 1 MiB negotiated limit
+    auto pair = videotest::make_pair(limits);
+    ASSERT_TRUE(pair);
+    bool force_eagain = false;
+    pair.value().producer.set_datagram_send_for_test(
+        [&force_eagain](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+            if (force_eagain) { out_errno = EAGAIN; return -1; }
+            const auto sent = ::send(fd, buf, len, flags);
+            out_errno = (sent < 0) ? errno : 0;
+            return sent;
+        });
+    outlet.install(std::move(pair.value().producer));
+
+    const p::VideoProfile profile{1920, 1080, 60, p::VideoCodec::h264};
+    p::MessageHeader hdr{p::ChannelRole::video, 1, {100'000'000}};
+    hdr.video_profile = profile;
+    hdr.video_session = 1;
+    hdr.video_generation = 1;
+
+    // 1) Over-limit AU on empty pending queue -> typed transport_oversize_frame.
+    const auto over_custom = aa::videotest::to_std_bytes(
+        aa::videotest::make_padded_keyframe(p::VideoCodec::h264, limits.max_access_unit_bytes + 1U));
+    const auto rejected_empty = outlet.on_message({hdr, over_custom});
+    ASSERT_FALSE(rejected_empty);
+    EXPECT_EQ(rejected_empty.error().code(), aa::ErrorCode::transport_oversize_frame);
+    EXPECT_FALSE(outlet.has_pending());
+
+    // 2) Over-limit AU while another AU is pending -> still transport_oversize_frame
+    //    (must not be misclassified as backpressure overflow).
+    force_eagain = true;
+    const auto valid_key_u8 =
+        aa::videotest::make_padded_keyframe(p::VideoCodec::h264, aa::videotest::kLargeAu1080pMinBytes);
+    hdr.sequence = 2;
+    ASSERT_TRUE(outlet.on_message({hdr, aa::videotest::to_std_bytes(valid_key_u8)}));
+    ASSERT_EQ(outlet.pending_units(), 1U);
+
+    hdr.sequence = 3;
+    const auto rejected_pending = outlet.on_message({hdr, over_custom});
+    ASSERT_FALSE(rejected_pending);
+    EXPECT_EQ(rejected_pending.error().code(), aa::ErrorCode::transport_oversize_frame);
+    EXPECT_EQ(outlet.pending_units(), 1U);
+
+    // 3) Unblock socket and verify the valid 728 KiB keyframe still completes cleanly.
+    force_eagain = false;
+    const auto received = drain_outlet_and_consumer(outlet, pair.value().consumer, steady_now, 1U);
+    ASSERT_EQ(received.size(), 1U);
+    EXPECT_EQ(received[0].payload, valid_key_u8);
+}
+
+TEST(WiredReceiver, LargeAuBeyondHoldDeadlineExpiresFragmentsAndResyncsOnNextEligibleKey) {
+    auto steady_now = std::chrono::steady_clock::time_point{std::chrono::seconds{1200}};
+    std::size_t idr_requests = 0;
+    std::vector<std::string> logs;
+    VideoOutlet outlet{[&](const std::string& line) { logs.push_back(line); }};
+    outlet.set_idr_recovery({
+        [] { return true; },
+        [&idr_requests]() -> aa::core::Result<void> { ++idr_requests; return {}; },
+        [&steady_now] { return steady_now; },
+    });
+
+    auto pair = videotest::make_pair({});
+    ASSERT_TRUE(pair);
+    ASSERT_NO_FATAL_FAILURE(constrain_socket_send_buffer(pair.value().producer.native_handle()));
+
+    bool stall_after_prefix = false;
+    std::size_t prefix_sent = 0;
+    pair.value().producer.set_datagram_send_for_test(
+        [&](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+            if (stall_after_prefix && prefix_sent >= 3) {
+                out_errno = EAGAIN;
+                return -1;
+            }
+            const auto sent = ::send(fd, buf, len, flags);
+            out_errno = (sent < 0) ? errno : 0;
+            if (sent > 0 && stall_after_prefix) { ++prefix_sent; }
+            return sent;
+        });
+    outlet.install(std::move(pair.value().producer));
+
+    const p::VideoProfile profile{2560, 1440, 60, p::VideoCodec::h265};
+    p::MessageHeader hdr{p::ChannelRole::video, 1, {100'000'000}};
+    hdr.video_profile = profile;
+    hdr.video_session = 1;
+    hdr.video_generation = 1;
+
+    // Start with a healthy 863 KiB keyframe so the stream is active.
+    const auto key1_u8 =
+        aa::videotest::make_padded_keyframe(p::VideoCodec::h265, aa::videotest::kLargeAu1440pMinBytes);
+    ASSERT_TRUE(outlet.on_message({hdr, aa::videotest::to_std_bytes(key1_u8)}));
+    const auto got1 = drain_outlet_and_consumer(outlet, pair.value().consumer, steady_now, 1U,
+                                                std::chrono::milliseconds{0});
+    ASSERT_EQ(got1.size(), 1U);
+    EXPECT_EQ(got1[0].payload, key1_u8);
+    EXPECT_FALSE(pair.value().consumer.waiting_idr());
+
+    // Now stall after 3 prefix fragments of a second 863 KiB keyframe.
+    stall_after_prefix = true;
+    prefix_sent = 0;
+    hdr.sequence = 2;
+    hdr.timestamp = {116'666'667};
+    ASSERT_TRUE(outlet.on_message({hdr, aa::videotest::to_std_bytes(key1_u8)}));
+    ASSERT_EQ(prefix_sent, 3U);
+    ASSERT_EQ(outlet.pending_units(), 1U);
+
+    // At 49 ms (< 50 ms hold window): still held, no drop, no IDR request.
+    steady_now += std::chrono::milliseconds{49};
+    ASSERT_TRUE(outlet.service_pending());
+    EXPECT_TRUE(outlet.has_pending());
+    EXPECT_EQ(idr_requests, 0U);
+
+    // At 50 ms (== max_age): fragment expiry, bounded loss, waiting_idr, IDR request.
+    steady_now += std::chrono::milliseconds{1};
+    ASSERT_TRUE(outlet.service_pending());
+    EXPECT_FALSE(outlet.has_pending());
+    EXPECT_EQ(outlet.pending_bytes(), 0U);
+    EXPECT_EQ(idr_requests, 1U);
+    EXPECT_NE(std::find_if(logs.begin(), logs.end(), [](const std::string& s) {
+        return s.find("\"event\":\"video_dropped\",\"reason\":\"backpressure\"") != std::string::npos;
+    }), logs.end());
+
+    // Unblock socket: consumer consumes the 3 orphaned prefix fragments, then a
+    // non-IDR P-frame is suppressed on the producer side (waiting_idr).
+    stall_after_prefix = false;
+    hdr.sequence = 3;
+    hdr.timestamp = {133'333'333};
+    ASSERT_TRUE(outlet.on_message({hdr, make_p_frame(p::VideoCodec::h265, 16 * 1024, std::byte{0x44})}));
+    const auto during_loss = drain_outlet_and_consumer(outlet, pair.value().consumer, steady_now, 1U,
+                                                       std::chrono::milliseconds{0});
+    EXPECT_TRUE(during_loss.empty());
+
+    // Next eligible large recovery key (863 KiB) resyncs both producer and consumer.
+    steady_now += std::chrono::milliseconds{20};
+    const auto recovery_u8 =
+        aa::videotest::make_padded_keyframe(p::VideoCodec::h265, aa::videotest::kLargeAu1440pMinBytes);
+    hdr.sequence = 4;
+    hdr.timestamp = {150'000'000};
+    ASSERT_TRUE(outlet.on_message({hdr, aa::videotest::to_std_bytes(recovery_u8)}));
+    const auto recovered = drain_outlet_and_consumer(outlet, pair.value().consumer, steady_now, 1U,
+                                                     std::chrono::milliseconds{0});
+    ASSERT_EQ(recovered.size(), 1U);
+    EXPECT_TRUE(recovered[0].idr);
+    EXPECT_EQ(recovered[0].payload, recovery_u8);
+    EXPECT_FALSE(pair.value().consumer.waiting_idr());
+    EXPECT_GE(pair.value().consumer.resyncs(), 2U); // initial + post-expiry resync
+    EXPECT_NE(std::find_if(logs.begin(), logs.end(), [](const std::string& s) {
+        return s.find("\"event\":\"idr_recovered\"") != std::string::npos;
+    }), logs.end());
+}
+
+TEST(WiredReceiver, RepeatedLargeRecoveryKeysAndDisconnectReconnect) {
+    auto steady_now = std::chrono::steady_clock::time_point{std::chrono::seconds{1300}};
+    std::size_t idr_requests = 0;
+    std::vector<std::string> logs;
+    VideoOutlet outlet{[&](const std::string& line) { logs.push_back(line); }};
+    outlet.set_idr_recovery({
+        [] { return true; },
+        [&idr_requests]() -> aa::core::Result<void> { ++idr_requests; return {}; },
+        [&steady_now] { return steady_now; },
+    });
+
+    auto pair1 = videotest::make_pair({});
+    ASSERT_TRUE(pair1);
+    ASSERT_NO_FATAL_FAILURE(constrain_socket_send_buffer(pair1.value().producer.native_handle()));
+    bool block_all = false;
+    pair1.value().producer.set_datagram_send_for_test(
+        [&block_all](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+            if (block_all) { out_errno = EAGAIN; return -1; }
+            const auto sent = ::send(fd, buf, len, flags);
+            out_errno = (sent < 0) ? errno : 0;
+            return sent;
+        });
+    outlet.install(std::move(pair1.value().producer));
+
+    const p::VideoProfile profile{1920, 1080, 60, p::VideoCodec::h264};
+    const auto key_u8 =
+        aa::videotest::make_padded_keyframe(p::VideoCodec::h264, aa::videotest::kLargeAu1080pMinBytes);
+    const auto key_bytes = aa::videotest::to_std_bytes(key_u8);
+
+    p::MessageHeader hdr{p::ChannelRole::video, 0, {100'000'000}};
+    hdr.video_profile = profile;
+    hdr.video_session = 1;
+    hdr.video_generation = 1;
+
+    // 1) Three repeated overflow -> large recovery key cycles.
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        block_all = true;
+        hdr.sequence += 1;
+        hdr.timestamp.count += 16'666'667;
+        ASSERT_TRUE(outlet.on_message({hdr, key_bytes}));
+        ASSERT_EQ(outlet.pending_bytes(), key_u8.size());
+        steady_now += std::chrono::milliseconds{50};
+        ASSERT_TRUE(outlet.service_pending());
+        EXPECT_FALSE(outlet.has_pending());
+        EXPECT_EQ(outlet.pending_bytes(), 0U);
+
+        block_all = false;
+        steady_now += std::chrono::milliseconds{300};
+        hdr.sequence += 1;
+        hdr.timestamp.count += 16'666'667;
+        ASSERT_TRUE(outlet.on_message({hdr, key_bytes}));
+        const auto got = drain_outlet_and_consumer(outlet, pair1.value().consumer, steady_now, 1U,
+                                                   std::chrono::milliseconds{0});
+        ASSERT_EQ(got.size(), 1U) << "cycle=" << cycle;
+        EXPECT_EQ(got[0].payload, key_u8) << "cycle=" << cycle;
+    }
+
+    // 2) Disconnect mid-large-AU hold, then reconnect a fresh consumer and
+    //    verify the next large recovery key arrives byte-identical.
+    {
+        std::vector<std::string> disc_logs;
+        VideoOutlet disc_outlet{[&](const std::string& line) { disc_logs.push_back(line); }};
+        disc_outlet.set_idr_recovery({[] { return true; }, {}, [&steady_now] { return steady_now; }});
+        auto pair_disc = videotest::make_pair({});
+        ASSERT_TRUE(pair_disc);
+        ASSERT_NO_FATAL_FAILURE(constrain_socket_send_buffer(pair_disc.value().producer.native_handle()));
+        bool disc_block = true;
+        pair_disc.value().producer.set_datagram_send_for_test(
+            [&disc_block](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+                if (disc_block) { out_errno = EAGAIN; return -1; }
+                const auto sent = ::send(fd, buf, len, flags);
+                out_errno = (sent < 0) ? errno : 0;
+                return sent;
+            });
+        disc_outlet.install(std::move(pair_disc.value().producer));
+
+        hdr.sequence += 1;
+        hdr.timestamp.count += 16'666'667;
+        ASSERT_TRUE(disc_outlet.on_message({hdr, key_bytes}));
+        ASSERT_EQ(disc_outlet.pending_units(), 1U);
+
+        pair_disc.value().consumer.close();
+        disc_block = false;
+        ASSERT_TRUE(disc_outlet.service_pending());
+        EXPECT_FALSE(disc_outlet.has_pending());
+        EXPECT_EQ(disc_outlet.pending_bytes(), 0U);
+        EXPECT_NE(std::find_if(disc_logs.begin(), disc_logs.end(), [](const std::string& s) {
+            return s.find("\"event\":\"video_dropped\",\"reason\":\"consumer_disconnected\"") != std::string::npos;
+        }), disc_logs.end());
+
+        auto pair2 = videotest::make_pair({});
+        ASSERT_TRUE(pair2);
+        ASSERT_NO_FATAL_FAILURE(constrain_socket_send_buffer(pair2.value().producer.native_handle()));
+        disc_outlet.install(std::move(pair2.value().producer));
+
+        const auto key2_u8 =
+            aa::videotest::make_padded_keyframe(p::VideoCodec::h265, aa::videotest::kLargeAu1440pMinBytes);
+        hdr.video_profile = p::VideoProfile{2560, 1440, 60, p::VideoCodec::h265};
+        hdr.sequence += 1;
+        hdr.timestamp.count += 16'666'667;
+        ASSERT_TRUE(disc_outlet.on_message({hdr, aa::videotest::to_std_bytes(key2_u8)}));
+        const auto got2 = drain_outlet_and_consumer(disc_outlet, pair2.value().consumer, steady_now, 1U,
+                                                    std::chrono::milliseconds{0});
+        ASSERT_EQ(got2.size(), 1U);
+        EXPECT_EQ(got2[0].payload, key2_u8);
+        EXPECT_EQ(got2[0].profile, hdr.video_profile);
+    }
+}
+
+// #259: an old stream's held or pending keyframe, or a keyframe without its
+// decoder configuration, must never end a new stream's startup IDR wait.
+TEST(WiredReceiver, StaleKeyframeCreditDoesNotEndNewStreamStartupWait) {
+    const auto count_event = [](const std::vector<std::string>& logs, std::string_view needle) {
+        return static_cast<std::size_t>(std::count_if(logs.begin(), logs.end(), [&](const std::string& s) {
+            return s.find(needle) != std::string::npos;
+        }));
+    };
+
+    // Case A: Stream A's keyframe is held in delayed_ (120 ms); Stream B starts
+    // with a silent encoder. Releasing Stream A's keyframe 120 ms later must NOT
+    // credit Stream B's startup wait or stop Stream B's IDR requests.
+    {
+        HeldKeyframe f;
+        ASSERT_NO_FATAL_FAILURE(f.frame(true)); // Stream A keyframe held for 120 ms
+        ASSERT_TRUE(f.outlet.request_startup_idr()); // Stream B starts
+        EXPECT_EQ(f.requests(), 1U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(120)); // Stream A keyframe dispatches onto socket
+        ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
+        EXPECT_EQ(count_event(f.logs, "\"event\":\"idr_recovered\""), 0U);
+        // Requests for Stream B must keep firing at +250 ms (total 120 + 130 ms).
+        ASSERT_NO_FATAL_FAILURE(f.advance(130));
+        EXPECT_EQ(f.requests(), 2U);
+        // Stream B's own self-configuring keyframe ends the wait once dispatched.
+        ++f.generation;
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        ASSERT_NO_FATAL_FAILURE(f.advance(120));
+        EXPECT_EQ(count_event(f.logs, "\"event\":\"idr_recovered\""), 1U);
+    }
+
+    // Case B: Stream A's large keyframe is held in pending_queue_ under EAGAIN;
+    // Stream B calls request_startup_idr(). Draining Stream A's pending keyframe
+    // must NOT credit Stream B's startup wait.
+    {
+        auto steady_now = std::chrono::steady_clock::time_point{std::chrono::seconds{1400}};
+        std::size_t idr_requests = 0;
+        std::vector<std::string> logs;
+        VideoOutlet outlet{[&](const std::string& line) { logs.push_back(line); }};
+        outlet.set_idr_recovery({
+            [] { return true; },
+            [&idr_requests]() -> aa::core::Result<void> { ++idr_requests; return {}; },
+            [&steady_now] { return steady_now; },
+        });
+        auto pair = videotest::make_pair({});
+        ASSERT_TRUE(pair);
+        bool force_eagain = true;
+        pair.value().producer.set_datagram_send_for_test(
+            [&force_eagain](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+                if (force_eagain) { out_errno = EAGAIN; return -1; }
+                const auto sent = ::send(fd, buf, len, flags);
+                out_errno = (sent < 0) ? errno : 0;
+                return sent;
+            });
+        outlet.install(std::move(pair.value().producer));
+
+        const p::VideoProfile profile{1920, 1080, 60, p::VideoCodec::h264};
+        const auto key_u8 =
+            aa::videotest::make_padded_keyframe(p::VideoCodec::h264, aa::videotest::kLargeAu1080pMinBytes);
+        p::MessageHeader hdr{p::ChannelRole::video, 1, {100'000'000}};
+        hdr.video_profile = profile;
+        hdr.video_session = 1;
+        hdr.video_generation = 1;
+        ASSERT_TRUE(outlet.on_message({hdr, aa::videotest::to_std_bytes(key_u8)}));
+        ASSERT_EQ(outlet.pending_units(), 1U);
+
+        // Stream B starts while Stream A's large keyframe is still pending.
+        ASSERT_TRUE(outlet.request_startup_idr());
+        EXPECT_EQ(idr_requests, 1U);
+
+        // Unblock socket and drain Stream A's pending keyframe within 50 ms.
+        force_eagain = false;
+        const auto drained = drain_outlet_and_consumer(outlet, pair.value().consumer, steady_now, 1U,
+                                                       std::chrono::milliseconds{1});
+        ASSERT_EQ(drained.size(), 1U);
+        EXPECT_EQ(count_event(logs, "\"event\":\"idr_recovered\""), 0U);
+
+        // At +250 ms, Stream B's startup wait is still open and requests again.
+        steady_now += aa::ipc::kIdrRequestMinInterval;
+        ASSERT_TRUE(outlet.service_pending());
+        EXPECT_EQ(idr_requests, 2U);
+    }
+
+    // Case C: A keyframe WITHOUT decoder configuration dispatched during a
+    // startup wait must NOT end the wait; a subsequent self-configuring keyframe
+    // DOES end it.
+    {
+        auto steady_now = std::chrono::steady_clock::time_point{std::chrono::seconds{1500}};
+        std::size_t idr_requests = 0;
+        std::vector<std::string> logs;
+        VideoOutlet outlet{[&](const std::string& line) { logs.push_back(line); }};
+        outlet.set_idr_recovery({
+            [] { return true; },
+            [&idr_requests]() -> aa::core::Result<void> { ++idr_requests; return {}; },
+            [&steady_now] { return steady_now; },
+        });
+        auto pair = videotest::make_pair({});
+        ASSERT_TRUE(pair);
+        outlet.install(std::move(pair.value().producer));
+
+        ASSERT_TRUE(outlet.request_startup_idr());
+        EXPECT_EQ(idr_requests, 1U);
+
+        const p::VideoProfile profile{1920, 1080, 60, p::VideoCodec::h264};
+        p::MessageHeader hdr{p::ChannelRole::video, 1, {100'000'000}};
+        hdr.video_profile = profile;
+        hdr.video_session = 1;
+        hdr.video_generation = 1;
+
+        // Bare H.264 IDR slice without SPS/PPS -> dispatched, but does NOT credit startup wait.
+        ASSERT_TRUE(outlet.on_message({hdr, wiredtest::kVideoIdr}));
+        ASSERT_TRUE(receive_complete_au(pair.value().consumer).has_value());
+        EXPECT_EQ(count_event(logs, "\"event\":\"idr_recovered\""), 0U);
+
+        steady_now += aa::ipc::kIdrRequestMinInterval;
+        ASSERT_TRUE(outlet.service_pending());
+        EXPECT_EQ(idr_requests, 2U);
+
+        // Self-configuring 728 KiB keyframe (SPS+PPS+IDR+filler) -> ends startup wait.
+        const auto good_key = aa::videotest::to_std_bytes(
+            aa::videotest::make_padded_keyframe(p::VideoCodec::h264, aa::videotest::kLargeAu1080pMinBytes));
+        hdr.sequence = 2;
+        hdr.timestamp = {116'666'667};
+        ASSERT_TRUE(outlet.on_message({hdr, good_key}));
+        const auto got = drain_outlet_and_consumer(outlet, pair.value().consumer, steady_now, 1U,
+                                                   std::chrono::milliseconds{0});
+        ASSERT_EQ(got.size(), 1U);
+        EXPECT_EQ(count_event(logs, "\"event\":\"idr_recovered\""), 1U);
+
+        steady_now += aa::ipc::kIdrRequestMinInterval;
+        ASSERT_TRUE(outlet.service_pending());
+        EXPECT_EQ(idr_requests, 2U);
     }
 }
 
