@@ -7,7 +7,7 @@ infotainment checklist together.
 Tags:
 - **[V]** read in this repository's code or docs (file references given);
 - **[M]** measured, with the source named;
-- **[A]** assumed, not yet checked; each has a named check in §8 or a question in §9;
+- **[A]** assumed, not yet checked; each has a live check in §7 or a question in §8;
 - **[P]** proposed by this design.
 
 The owner's decisions in #269 are fixed:
@@ -35,8 +35,9 @@ What AA does today with each resource, and what happens when the registered cons
 | Microphone | Endpoint advertised, capture a disabled seam (`include/aa/audio/Microphone.hpp:46`) [V]. | — |
 | Power | No sleep handling or inhibitor in AA [V]. | — |
 
-The registration is the root of everything. Losing its bus name tears everything down within a second
-(`src/ipc/ControlService.cpp:108`) [V]. A completed wireless eligibility path has a 10 s grace
+The registration is the root of everything. The receiver checks its owner about once a second and tears down when the
+name is gone (`src/ipc/ControlService.cpp:108`, `src/ipc/dbus_adapter/ControlBusService.cpp:151`); the helper's
+cleanup then runs asynchronously [V]. A completed wireless eligibility path has a 10 s grace
 (`src/app/HandoffEligibility.cpp:250`), but the supervisor drops the request anyway [V].
 
 ## 2. The grant model [P]
@@ -49,25 +50,25 @@ The registration is the root of everything. Losing its bus name tears everything
   - The *number* is per resource and strictly increasing.
   - Every grant call names the incarnation it expects. A call for another incarnation fails `Error.StaleIncarnation`
     and changes nothing.
-- **G2 Revoke closes admission at once.** From the moment a revoke is accepted:
-  - no new effect starts under that grant;
-  - every in-flight operation is fenced by (incarnation, registration, grant, operation number);
-  - a late completion under a retired grant changes no state, and if it created an effect it starts that effect's
-    cleanup.
-  This keeps the helper's existing operation generations and its treatment of ambiguous replies.
+- **G2 Revoke closes admission at once.** Acquiring and using a resource need a live grant. After a revoke, the only
+  work allowed is retirement of the closing hold: AP teardown, profile unregister, focus loss, stream close. Every
+  in-flight operation stays fenced by (incarnation, registration, grant, operation number) until it is quiescent. A
+  late completion changes no state, and starts its own effect's cleanup.
 - **G3 Proof.** A resource is `released` only on proof of backend cleanup for this incarnation (§2.3). Until then it
   is `revoking`. When the deadline passes, or the proof source is lost, it is `unproven`. No new grant of a resource
   is accepted while it is `revoking` or `unproven`.
 - **G4 Process death is never proof.** Not of the receiver, the helper, the daemon or the screen app. Stopping
   `aa-receiver.service` (a user unit, so infotainment's user can stop it) ends the receiver's work. It proves
-  nothing. Proof comes only from the backend's owner, as in §2.3.
+  nothing. Proof comes only from the proof owner named in §2.3.
 - **G5 Deadline.** The deadline is absolute on the monotonic clock, fixed when the revoke is accepted. A second
   revoke of the same grant can only shorten it. A repeated identical revoke returns the current state and extends
   nothing.
-- **G6 Barrier.** `ReleaseAll` revokes everything and refuses new grants until `ResumeGrants`. It reports one
-  aggregate result: all `released`, or the list of resources still `revoking` or `unproven`.
+- **G6 Barrier.** `ReleaseAll` revokes everything. Until `ResumeGrants` it refuses new grants and fences new starts
+  and transport retries on every transport, wired included. It reports one aggregate result: all `released`, or the
+  list still `revoking` or `unproven`.
 - **G7 Conditional decisions.** `Grant` names the `want_id` it answers (0 for an unsolicited grant) and the grant it
   replaces (0 for none). `Refuse` names the `want_id`. If either no longer matches, the call fails `Error.StaleState`.
+  Replacement terms take effect only after the old hold is proven released.
 - **G8 Outcomes.** These cases are kept apart:
   - old incarnation: `StaleIncarnation`;
   - another registration's grant: `PeerUnauthorized`;
@@ -93,6 +94,7 @@ The registration is the root of everything. Losing its bus name tears everything
 idle ─need─► wanted ─Refuse─► refused
 idle|wanted|refused ─Grant─► granted ─use─► acquiring ─confirmed─► active ─done─► (cleanup) granted
 granted|acquiring|active ─Revoke / registration ends / ReleaseAll / hardware lost─► revoking
+granted|active ─Grant(replaces)─► revoking (old hold) ─proof─► granted (new terms)
 revoking ─proof─► released ─► idle          revoking ─deadline or proof source lost─► unproven
 unproven ─proof (late)─► released ─► idle
 ```
@@ -101,15 +103,17 @@ Going from `active` back to `granted` (the session ended) also waits for proof b
 
 ### 2.3 What counts as proof
 
-| Resource | Proof of cleanup, for this incarnation |
-|---|---|
-| `wifi` | The helper reports for this receiver binding: no acquire pending, the AA AP profile inactive under the pinned NetworkManager owner, no credential release outstanding, and its firewall table removed. A known quarantine is reported as `unproven:quarantine` and blocks the uplink restore (§4.1). |
-| `bluetooth` | No bootstrap authority open, and the AA profile unregistered with an acknowledged reply. An ambiguous register or unregister reply is `unproven`. |
-| `audio` | Streams closed, every queued frame accounted for (§4.3), focus loss sent to the phone. |
-| `screen` | Gate closed (§4.4), queued units and input dropped and counted, no unit forwarded since. Decoder and GPU release happen in infotainment's own process, and infotainment confirms them there. |
+Each part has one proof owner. Anything ambiguous stays `unproven` until resolved.
 
-After the receiver restarts, every resource begins `unproven` until the helper reports a clean baseline for the new
-binding. The helper needs a small read-only member for that (sketch `GetBaselineV1`).
+| Resource | Owner | Proof of cleanup, for this incarnation |
+|---|---|---|
+| `wifi` | helper | No acquire pending, the AA AP profile inactive under the pinned NetworkManager owner, no credential release outstanding, firewall table removed. A known quarantine is `unproven:quarantine` and blocks the uplink restore (§4.1). |
+| `bluetooth` | helper | No bootstrap authority open, and the AA profile unregistered with an acknowledged reply. If the profile was never registered or its BlueZ owner vanished, proof is its verified absence on the current owner. |
+| `audio` | infotainment, receiver | Infotainment reports its output drained or cancelled. The receiver proves its own fences: streams closed, every queued frame accounted for (§4.3), focus loss sent if the phone link is up. A link already gone needs no focus message. |
+| `screen` | infotainment, receiver | The receiver: gate closed (§4.4), queued units and input dropped and counted, no unit forwarded since. Infotainment: decoder and GPU released in its own process. |
+
+After the receiver restarts, every resource begins `unproven` until its proof owners report a clean baseline for the
+new binding. For the helper part that needs a small read-only member (sketch `GetBaselineV1`).
 
 ### 2.4 Authorization
 
@@ -178,7 +182,8 @@ Keys: `resources.mode`, `resources.incarnation`, `resources.control`, `resources
 - Changing, clearing or forgetting the named phone while work is pending fences that work, as a revoke does (G2).
 - Infotainment's defaults implement owner decisions:
   - start on click, with connect-automatically as a user setting;
-  - for a known USB phone, "Open Android Auto?", and nothing starts until the user accepts.
+  - for a known USB phone, "Open Android Auto?", and nothing starts until the user accepts. The user can change this
+    default.
   "In use", "use the cable" and "connect anyway" are infotainment's decisions too.
 - Infotainment's phone list is the product authority. AA's approval and bond records are an admission cache under it
   (§4.2).
@@ -202,23 +207,24 @@ The infotainment repository already runs two processes [V]: `infotainmentd` (per
 
 - **One mode per installation.** It is set in a root-owned, world-readable file next to `ap.conf`, with the same path
   rules. The file also names the managed consumer's bus name.
-- **Checked before any side effect.** Each of these refuses to start on a mismatch, and nothing falls back:
-  - the helper, before it requests a profile, registers an agent or touches the adapter;
-  - `aa-wireless-receiver`, `aa-wired-receiver` and the supervised wired child, before any helper call, sink or
-    listener.
-  Today's `--ap-channel` check runs on acquire, so it is no precedent for this.
-- **Mixed versions fail closed.** The receiver calls a new helper member (sketch `GetModeV1`) first:
-  - an old helper without that member: a managed receiver stops;
-  - a managed helper refuses every privileged action until a receiver has made that call, so an old receiver is
-    refused.
-  Standalone with old and new versions in any mix behaves as today.
+- **Checked before any side effect.** The helper checks before it requests a profile, registers an agent or touches
+  the adapter. `aa-wireless-receiver`, `aa-wired-receiver` and the supervised wired child check before any helper
+  call, sink or listener. On a mismatch each refuses to start, and nothing falls back.
+- **Mixed versions fail closed.** A query is not the guard, because an old helper or an old wired binary acts before
+  any query.
+  - Managed mode is a deployment boundary at unit level, checked before any AA binary runs, so a binary without
+    managed support cannot start in managed mode. That also holds after a rollback or a partial upgrade.
+  - Compatibility queries are allowed before operational calls.
+  - Row 2 picks the mechanism.
+  - Standalone with old and new versions in any mix behaves as today.
 - **Default:** `standalone`. Switching means stopping both services, editing the file and starting them again.
 - **Managed guarantees:**
   - no `pulsesink`;
-  - no profile, agent, `Pairable` or `Discoverable` change outside a `bluetooth` grant, including on cleanup and when
-    BlueZ's owner reappears;
+  - no agent, `Pairable` or `Discoverable` change ever, and no profile change outside a `bluetooth` grant or the
+    retirement of its closing hold, including on cleanup and when BlueZ's owner reappears;
   - no AA pairing window;
-  - every hardware effect goes through one gate that requires `acquiring` under a live grant.
+  - every hardware effect goes through one gate: acquire and use need a live grant; retirement is the only other
+    effect allowed (G2).
 - **Standalone:** today's behaviour. Infotainment, seeing `standalone`, grants nothing and runs no Bluetooth agent
   or Wi-Fi uplink against it.
 
@@ -244,9 +250,9 @@ The infotainment repository already runs two processes [V]: `infotainmentd` (per
   - check association, address, route and DNS separately from AA's release.
 - **Measured** on the A26 (#73 retest, window 18) [M]: the helper raised the AP on channel 36 13 s after the uplink
   dropped. After AP teardown the Jetson re-associated at once, but DHCP failed 8 times and the uplink took about
-  3.5 min to return. That record is not yet explained.
+  3.5 min to return. The cause is open and stays a separate #73 follow-up.
 - **One radio.** AP and station together are unsupported by this deployment and unproven on this module (the helper
-  rejects any second `iw` interface [V]). See §9 Q3.
+  rejects any second `iw` interface [V]). See §8 Q3.
 
 ### 4.2 Bluetooth
 
@@ -263,15 +269,18 @@ whatever AA trusts or revokes.
 **Adoption of a phone infotainment paired.** Infotainment calls `AdoptBondedPhone(address, adapter)` after its own
 user prompt. The transaction:
 
-| Step | Durable change | Recovery if it stops here |
+| Step | Change | If it stops here |
 |---|---|---|
-| `prepared` | none | The helper verified that the exact device is `Paired` and `Bonded` under its current BlueZ object incarnation. The prepare is single-use, expires after 60 s, and is bound to sender, registration, request, device, adapter and incarnation. Expiry, a changed incarnation, a helper restart or a forget all end it: outcome `failed`, nothing kept. |
-| `admitted` | The helper moves the identity into `managed-bonds` (from `revoked-bonds` too, only inside a live prepare). | Admission without a trust row grants nothing: reconnect needs both [V: `BusClient::reconnect` looks up the store first]. The next `ReconcileBondsV1` demotes it, because the trust store is the bond authority [V]. Outcome `failed`, and revoked history wins. |
-| `stored` | The receiver writes the trust row durably. | Done. A lost reply is answered by `GetPairingOutcome` or `LookupPhone`. |
+| `prepared` | The helper verified that the exact device is `Paired` and `Bonded` under its current BlueZ object incarnation. Single use, 60 s, bound to sender, registration, request, device, adapter and incarnation. | Nothing kept; outcome `failed`. |
+| `provisional` | The helper records the identity as provisional for this adoption. It is not in `managed-bonds`, a `revoked-bonds` entry stays, and nothing can authorize a reconnect. | Reconciliation drops the provisional entry; revoked history stays. |
+| `stored` | The receiver durably writes the trust row with a marker tied to this adoption. | Not admitted. An older approved row without this marker never satisfies the commit. |
+| `committed` | The helper admits the identity to `managed-bonds` and clears any revocation, but only if the stored marker matches this adoption. | Done. |
 
-- This reverses today's enrolment order (trust write, then commit). The reason: an external bond has no comparison
-  window or lease, and this order makes every interruption fall back to "not adopted".
-- `ForgetPhone`, or a `bluetooth` revoke, during adoption ends the transaction at whichever step it reached.
+- A crash at any step before `committed` falls back to "not adopted". A stale approved row, or a revocation cleared
+  by an earlier run, never admits. Row 7 fixes the journal layout.
+- `ForgetPhone` or a `bluetooth` revoke before `committed` wins. The transaction ends, the provisional entry is
+  dropped, and any row already written is retracted. After `committed`, the same calls are an ordinary forget or
+  revoke of an admitted phone.
 - Removing a bond stays infotainment's. Order: `ForgetPhone` first, then infotainment's `RemoveDevice`.
 - `LookupPhone(address, adapter)` returns the `phone_id` of a phone AA already approved, so infotainment can attach
   its list to AA's cache without AA giving out addresses.
@@ -287,8 +296,8 @@ after the bench test below. Shared memory, track metadata and the microphone sta
 AA does not mix, duck, resample or rate-correct. Its `pulsesink` path, the sink-side hold, retime and rate correction
 of #229 and #243, and #232, #236 and #247 stay with standalone.
 
-**Grant.** `audio` lets AA deliver PCM and accept phone focus requests. Revoking it means AA sends focus loss to the
-phone, stops delivery and accounts for every queued frame. The AAP session stays.
+**Grant.** `audio` lets AA deliver PCM and accept phone focus requests. Revoking it means AA sends focus loss (if the
+phone link is up), stops delivery and accounts for every queued frame. The AAP session stays.
 
 **What AA must deliver:**
 - every advertised stream separately, decoded to 16-bit PCM at its own rate (three today, 256,000 bytes/s in total
@@ -385,8 +394,9 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
   infotainment's own bus.
 - **Sleep:**
   - infotainment calls `ReleaseAll(deadline, "sleep")`;
-  - AA ends the session (bounded `ByeByeRequest`, then the transport) and revokes every resource under G2-G5;
-  - AA reports the aggregate result; infotainment sleeps on all `released`, or handles the list it gets back.
+  - AA ends the session (bounded `ByeByeRequest`, then the transport), revokes every resource under G2-G5, and fences
+    new starts and retries on every transport until `ResumeGrants` (G6);
+  - infotainment sleeps only on all `released`. On a partial result it waits, recovers, or aborts sleep.
   AA takes no inhibitor. A wired USB session will usually not survive sleep [A].
 
 ## 5. Failures beyond §2.5
@@ -404,11 +414,9 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
 ## 6. Security and privacy
 
 - Infotainment gets no new privileged surface. Proof of cleanup comes from the helper, never from process death.
-- Raw Bluetooth addresses cross the session bus only as arguments of the consumer-only `AdoptBondedPhone` and
-  `LookupPhone`, never in signals or logs.
-  - `GetPairingComparison` already returns raw `address` and `adapter` to the registered consumer [V], so "replies
-    are redacted" is not the baseline.
-  - `ListPhones` stays redacted.
+- In managed mode, raw Bluetooth addresses cross the session bus only as arguments of the consumer-only
+  `AdoptBondedPhone` and `LookupPhone`, never in signals or logs. Standalone keeps today's `GetPairingComparison`,
+  which returns raw `address` and `adapter` to the registered consumer [V]. `ListPhones` stays redacted.
 - Adoption admits only a bond that is paired and bonded at that moment, and only within a live prepare. The human
   approval moves to infotainment's UI. Nothing is auto-approved.
 - PCM can hold speech. AA never writes or logs it. Infotainment's lighting keeps it in memory only. `.pcm` dumps stay
@@ -425,7 +433,7 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 | # | PR | Minor | Live A26 check |
 |---|---|---|---|
 | 1 | This design | — | — |
-| 2 | Mode file, startup checks in all three binaries, `GetModeV1`, mixed-version refusal | receiver, helper | Standalone smoke. Install, restart and rollback. An old client pairs and projects in standalone. |
+| 2 | Mode file, unit-level managed boundary, startup checks in all binaries, mixed-version refusal | receiver, helper | Standalone smoke. Install, restart and rollback. An old client pairs and projects in standalone. |
 | 3 | Grant core (G1-G8, states, proof hooks) and a test-only grantor tool | receiver | — (host tests: tables, stale, foreign and duplicate calls, deadline shortening, barrier) |
 | 4 | `StartSession`, `ListAttachedPhones`, `PhonesChanged`; no arbitration or auto-start in managed | receiver | A known USB phone plugged in during a wireless wait does not start |
 | 5 | Screen gate on both transports; start without a video consumer; two consumers | receiver | Hide and show, and kill the UI 10 times: same AAP session, no transport or audio reset, no decode or input while hidden, fresh frames on return |
@@ -439,15 +447,7 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 display runs only together with the test grantor. `aa-wired-enrol` is unaffected. The qualification checks get
 managed-mode inputs in row 8.
 
-## 8. Checks for the assumptions
-
-Every [A] above maps to a live check in §7:
-- phone video rate in native focus, audio reaction to native focus, and time to IDR: row 5;
-- profile unregister during an established session: row 7;
-- USB state after sleep: row 9;
-- speaker timing and phone-gap calibration: row 8.
-
-## 9. Open owner questions
+## 8. Open owner questions
 
 Q2 of the first draft is settled: no-loss is the rule, and a change goes through #247.
 
@@ -466,7 +466,7 @@ after the uplink dropped, and the uplink once took about 3.5 min to come back (#
 - (b) Add a second Wi-Fi adapter for the internet connection. The helper would need a check limited to the AP's radio.
 - (c) Investigate running both on the onboard radio.
 
-Recommendation: (a) for v1, plus a separate ticket for the slow uplink return.
+Recommendation: (a) for v1. The slow uplink return stays a separate #73 follow-up.
 
 **Q4. Should Android Auto voice (the microphone) be in v1?**
 - (a) No, keep the microphone off.
