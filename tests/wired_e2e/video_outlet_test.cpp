@@ -3893,7 +3893,7 @@ TEST(WiredReceiver, LargeAusTraverseRealOutletAndConsumerUnderConstrainedSocketA
         ASSERT_TRUE(outlet.on_message({hdr, key_bytes}));
         EXPECT_TRUE(constraint_reapplied);
         EXPECT_GT(constrained_raw_grant, 0);
-        EXPECT_LT(static_cast<std::size_t>(constrained_raw_grant), aa::videotest::kLargeAu600KiB);
+        EXPECT_LE(static_cast<std::size_t>(constrained_raw_grant), 128UL * 1024UL);
         EXPECT_TRUE(outlet.has_pending());
         EXPECT_EQ(outlet.pending_bytes(), c.key_bytes);
         if (c.inject_eagain_before_frag0) {
@@ -4387,12 +4387,17 @@ TEST(WiredReceiver, StaleKeyframeCreditDoesNotEndNewStreamStartupWait) {
         EXPECT_EQ(idr_requests, 1U);
     }
 
-    // Case D (wired metadata transition #1): Stream A's keyframe in delayed_
-    // becomes due right as Stream B's first AU arrives (no request_startup_idr).
-    // Stream A's due keyframe released during B's intake must NOT credit B's
-    // recovery wait.
+    // Case D (wired metadata transition #1 + open wait across boundary):
+    // Open the wait BEFORE admitting or releasing Stream A's old due key. When
+    // Stream B's first AU arrives at A's due time, A's released key must NOT
+    // close the open wait; Stream B's own dispatched key MUST close it (one
+    // opener, one closer).
     {
         HeldKeyframe f;
+        EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), true);
+        EXPECT_EQ(f.requests(), 1U);
+        EXPECT_EQ(count_event(f.logs, "\"event\":\"idr_wait_started\""), 1U);
+
         ASSERT_NO_FATAL_FAILURE(f.frame(true)); // Stream A keyframe held for 120 ms
         // Advance right to the due time of Stream A's keyframe.
         f.now += std::chrono::milliseconds{120};
@@ -4401,10 +4406,13 @@ TEST(WiredReceiver, StaleKeyframeCreditDoesNotEndNewStreamStartupWait) {
         ++f.generation;
         ASSERT_NO_FATAL_FAILURE(f.frame(false));
         ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value()); // Stream A's due keyframe left
-        // Open a wired-style consumer recovery wait on Stream B: must fire.
-        EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), true);
-        EXPECT_EQ(f.requests(), 1U);
         EXPECT_EQ(count_event(f.logs, "\"event\":\"idr_recovered\""), 0U);
+
+        // Stream B's own keyframe dispatches and closes the single open wait.
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        ASSERT_NO_FATAL_FAILURE(f.advance(120));
+        EXPECT_EQ(count_event(f.logs, "\"event\":\"idr_wait_started\""), 1U);
+        EXPECT_EQ(count_event(f.logs, "\"event\":\"idr_recovered\""), 1U);
     }
 
     // Case E (wired metadata transition #2): Stream A's keyframe is in
@@ -4434,6 +4442,34 @@ TEST(WiredReceiver, StaleKeyframeCreditDoesNotEndNewStreamStartupWait) {
         ASSERT_NO_FATAL_FAILURE(f.frame(true));
         ASSERT_NO_FATAL_FAILURE(f.advance(120));
         EXPECT_EQ(count_event(f.logs, "\"event\":\"idr_recovered\""), 1U);
+    }
+
+    // Case F: Two distinct startup requests 1 ms apart after a failed send hook
+    // still honour the coordinator's 250 ms failure retry floor (boundary does
+    // not reset failure backoff).
+    {
+        auto steady_now = std::chrono::steady_clock::time_point{std::chrono::seconds{1550}};
+        std::size_t hook_attempts = 0;
+        std::vector<std::string> logs;
+        VideoOutlet outlet{[&](const std::string& line) { logs.push_back(line); }};
+        outlet.set_idr_recovery({
+            [] { return true; },
+            [&hook_attempts]() -> aa::core::Result<void> {
+                ++hook_attempts;
+                return aa::Error{aa::ErrorCode::transport_io};
+            },
+            [&steady_now] { return steady_now; },
+        });
+        ASSERT_TRUE(outlet.request_startup_idr());
+        EXPECT_EQ(hook_attempts, 1U);
+
+        steady_now += std::chrono::milliseconds{1};
+        ASSERT_TRUE(outlet.request_startup_idr());
+        EXPECT_EQ(hook_attempts, 1U) << "250 ms failure retry floor must hold across starts";
+
+        steady_now += aa::ipc::kIdrRequestMinInterval - std::chrono::milliseconds{1};
+        ASSERT_TRUE(outlet.request_startup_idr());
+        EXPECT_EQ(hook_attempts, 2U);
     }
 }
 
@@ -4536,6 +4572,10 @@ TEST(WiredReceiver, OverCapAuWhileBlockedKeepsAvSinkAckAndRecoversOnNextKey) {
         if (plain.value() == expected_ack) { saw_ack = true; }
     }
     EXPECT_TRUE(saw_ack) << "AAP AvSinkAck must be sent for the recovered over-cap AU";
+    EXPECT_EQ(outlet.idr_snapshot().total_requests, 1U);
+    EXPECT_NE(std::find_if(logs.begin(), logs.end(), [](const std::string& s) {
+        return s.find("\"event\":\"idr_requested\",\"source\":\"producer\",\"reason\":\"oversize_access_unit\"") != std::string::npos;
+    }), logs.end());
     EXPECT_NE(std::find_if(logs.begin(), logs.end(), [](const std::string& s) {
         return s.find("\"event\":\"video_oversize_access_unit\"") != std::string::npos &&
                s.find("\"code\":\"transport_oversize_frame\"") != std::string::npos;
@@ -4551,6 +4591,11 @@ TEST(WiredReceiver, OverCapAuWhileBlockedKeepsAvSinkAckAndRecoversOnNextKey) {
                                                std::chrono::milliseconds{0});
     ASSERT_EQ(got.size(), 1U);
     EXPECT_EQ(got[0].payload, next_key);
+
+    // Final decode_stats must account for exactly 2 drops (1 pending + 1 over-cap).
+    outlet.close();
+    EXPECT_NE(std::find(logs.begin(), logs.end(), "{\"event\":\"decode_stats\",\"frame_drops\":2}"),
+              logs.end());
 }
 
 // Item 5: An admitted above-tier keyframe keeps its 50 ms hold window to
@@ -4643,6 +4688,92 @@ TEST(WiredReceiver, AboveTierKeyKeepsHoldWhenDependentFrameArrivesAndResyncsAfte
     EXPECT_EQ(std::count_if(logs.begin(), logs.end(), [](const std::string& s) {
         return s.find("\"event\":\"idr_recovered\"") != std::string::npos;
     }), 1);
+
+    // 6) Cross-stream presentation-hold orderings: deferred resync from Stream A
+    //    must NEVER arm producer waiting_idr for Stream B or suppress Stream B's
+    //    header-only (non-IDR) config AU.
+    const std::vector<std::byte> b_headers{
+        std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x67}, std::byte{0x42},
+        std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x68}, std::byte{0xce},
+    };
+    std::vector<std::uint8_t> b_headers_u8;
+    for (const auto b : b_headers) { b_headers_u8.push_back(std::to_integer<std::uint8_t>(b)); }
+
+    for (const bool b_arrives_before_a_p_due : {false, true}) {
+        SCOPED_TRACE(b_arrives_before_a_p_due ? "ordering2_b_before_a_p_due" : "ordering1_a_p_arms_before_b");
+        auto t = std::chrono::steady_clock::time_point{std::chrono::seconds{1760}};
+        std::size_t reqs = 0;
+        VideoOutlet o{[](const std::string&) {}};
+        o.set_idr_recovery({[] { return true; }, [&reqs]() -> aa::core::Result<void> { ++reqs; return {}; }, [&t] { return t; }});
+        o.set_presentation_delay(std::chrono::milliseconds{120});
+        auto p_pair = videotest::make_pair(limits);
+        ASSERT_TRUE(p_pair);
+        bool hold_a = true;
+        p_pair.value().producer.set_datagram_send_for_test(
+            [&hold_a](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+                if (hold_a) { out_errno = EAGAIN; return -1; }
+                const auto sent = ::send(fd, buf, len, flags);
+                out_errno = (sent < 0) ? errno : 0;
+                return sent;
+            });
+        o.install(std::move(p_pair.value().producer));
+
+        p::MessageHeader h{p::ChannelRole::video, 1, {100'000'000}};
+        h.video_profile = profile;
+        h.video_session = 1;
+        h.video_generation = 1;
+        // t=0: A's 1.5 MiB key enters delayed_ (due at t=120).
+        ASSERT_TRUE(o.on_message({h, aa::videotest::to_std_bytes(k1_u8)}));
+        // t=16: A's trailing P-frame enters delayed_ (due at t=136).
+        t += std::chrono::milliseconds{16};
+        h.sequence = 2;
+        ASSERT_TRUE(o.on_message({h, make_p_frame(p::VideoCodec::h264, 32 * 1024, std::byte{0x5a})}));
+        // t=120: A's 1.5 MiB key becomes due -> moves into pending_queue_ (enqueued at t=120).
+        t += std::chrono::milliseconds{104};
+        ASSERT_TRUE(o.service_pending());
+        ASSERT_EQ(o.pending_units(), 1U);
+
+        if (b_arrives_before_a_p_due) {
+            // Ordering 2: at t=130 (BEFORE A's P-frame is due at t=136), Stream B's
+            // header-only AU arrives into delayed_ (due at t=250), advancing stream_epoch_.
+            t += std::chrono::milliseconds{10};
+            h.sequence = 3;
+            h.video_generation = 2;
+            ASSERT_TRUE(o.on_message({h, b_headers}));
+            // t=136: A's stale P-frame becomes due and hits byte pressure -> must NOT
+            // arm resync or request recovery for Stream B.
+            t += std::chrono::milliseconds{6};
+            ASSERT_TRUE(o.service_pending());
+            EXPECT_EQ(reqs, 0U);
+        } else {
+            // Ordering 1: at t=136, A's P-frame becomes due -> drops and arms resync for A.
+            t += std::chrono::milliseconds{16};
+            ASSERT_TRUE(o.service_pending());
+            EXPECT_EQ(reqs, 1U);
+            // t=140: Stream B's header-only AU arrives into delayed_ (due at t=260),
+            // advancing stream_epoch_ and clearing A's deferred resync.
+            t += std::chrono::milliseconds{4};
+            h.sequence = 3;
+            h.video_generation = 2;
+            ASSERT_TRUE(o.on_message({h, b_headers}));
+        }
+
+        // t=145 (25 ms into A's 50 ms window): unblock and drain A's key.
+        t += std::chrono::milliseconds{5};
+        hold_a = false;
+        const auto got_a = drain_outlet_and_consumer(o, p_pair.value().consumer, t, 1U,
+                                                     std::chrono::milliseconds{0});
+        ASSERT_EQ(got_a.size(), 1U);
+        EXPECT_EQ(got_a[0].payload, k1_u8);
+
+        // Advance to Stream B's due time: Stream B's header-only (non-IDR) AU MUST
+        // reach the consumer unsuppressed!
+        t += std::chrono::milliseconds{120};
+        ASSERT_TRUE(o.service_pending());
+        const auto got_b_hdr = receive_complete_au(p_pair.value().consumer);
+        ASSERT_TRUE(got_b_hdr.has_value()) << "Stream B's header-only AU must not be suppressed";
+        EXPECT_EQ(got_b_hdr->payload, b_headers_u8);
+    }
 }
 
 // Item 7: Positive four-codec startup through real WiredSession/AvSink/VideoOutlet/IPC

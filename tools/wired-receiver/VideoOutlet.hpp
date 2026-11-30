@@ -294,12 +294,11 @@ public:
         std::unique_lock lock(mutex_);
         const DeferredMedia logs{*this, lock};
         // Advance stream identity so any older held or pending AU cannot suppress
-        // requests or credit this new stream's startup wait (#259). Reset only
-        // per-episode state; phone-wide request/transition cooldowns stay intact.
+        // requests, credit this new stream's startup wait, or arm deferred resync
+        // (#259). Leave coordinator episode, failure backoff, and cooldowns intact.
         ++stream_epoch_;
         ingress_stream_.reset();
-        idr_coordinator_.reset();
-        deferred_idr_reason_.reset();
+        resync_after_pending_epoch_.reset();
         if (!has_idr_request_hook_locked() || !projecting_locked()) { return {}; }
         startup_idr_wait_ = true;
         return maybe_request_idr_locked(lock, "video_start");
@@ -428,9 +427,7 @@ public:
             message.header.video_profile, message.header.video_session, message.header.video_generation};
         if (ingress_stream_.has_value() && *ingress_stream_ != ingress_key) {
             ++stream_epoch_;
-            idr_coordinator_.reset();
-            deferred_idr_reason_.reset();
-            startup_idr_wait_ = false;
+            resync_after_pending_epoch_.reset();
         }
         ingress_stream_ = ingress_key;
         const std::uint64_t au_epoch = stream_epoch_;
@@ -566,11 +563,16 @@ private:
                 if (pending_bytes_ > budget.max_bytes) {
                     // An admitted above-tier AU is in flight within its hold
                     // window: keep it eligible to complete, drop the incoming
-                    // picture, and schedule resync after the in-flight AU finishes.
+                    // picture, and schedule resync after the in-flight AU finishes
+                    // only when both AUs belong to the active stream epoch.
                     record_drop("backpressure", frame_cadence(profile_));
-                    resync_after_pending_ = true;
-                    had_backpressure_ = true;
-                    return maybe_request_idr_locked(lock, "backpressure");
+                    if (au_epoch == stream_epoch_ &&
+                        pending_queue_.front().stream_epoch == stream_epoch_) {
+                        resync_after_pending_epoch_ = stream_epoch_;
+                        had_backpressure_ = true;
+                        return maybe_request_idr_locked(lock, "backpressure");
+                    }
+                    return {};
                 }
                 return overflow_backpressure_locked(lock, /*extra_drops=*/1);
             }
@@ -1024,7 +1026,7 @@ private:
     void reset_pending_state_locked() noexcept {
         pending_queue_.clear();
         pending_bytes_ = 0;
-        resync_after_pending_ = false;
+        resync_after_pending_epoch_.reset();
         hold_episode_started_at_ = {};
         hold_peak_bytes_ = 0;
         hold_episode_units_ = 0;
@@ -1268,6 +1270,7 @@ private:
                 pending_queue_.pop_front();
                 record_drop("waiting_idr", frame_cadence(profile_));
                 if (pending_queue_.empty()) {
+                    resync_after_pending_epoch_.reset();
                     hold_episode_units_ = 0;
                     hold_peak_bytes_ = 0;
                     hold_episode_started_at_ = {};
@@ -1278,7 +1281,11 @@ private:
                 const std::uint64_t front_epoch = front.stream_epoch;
                 pending_bytes_ -= front.payload.size();
                 pending_queue_.pop_front();
-                const bool credit_ok = !resync_after_pending_;
+                const bool resync_for_front =
+                    resync_after_pending_epoch_.has_value() &&
+                    *resync_after_pending_epoch_ == front_epoch &&
+                    front_epoch == stream_epoch_;
+                const bool credit_ok = !resync_for_front;
                 note_au_sent_locked(was_idr && credit_ok, front_epoch, now);
                 if (pending_queue_.empty()) {
                     const auto held_units = hold_episode_units_;
@@ -1292,11 +1299,9 @@ private:
                     defer_media("video_backpressure_released",
                           ipc::video_backpressure_released_json(
                               held_units, held_bytes, age_ms));
-                    if (resync_after_pending_) {
-                        resync_after_pending_ = false;
-                        if (producer_.has_value()) {
-                            producer_->abandon_partial_send();
-                        }
+                    resync_after_pending_epoch_.reset();
+                    if (resync_for_front && producer_.has_value()) {
+                        producer_->abandon_partial_send();
                     }
                 }
                 break;
@@ -1531,7 +1536,7 @@ private:
     std::deque<DelayedMessage> delayed_{};
     std::size_t delayed_bytes_{0};
     std::size_t pending_bytes_{0};
-    bool resync_after_pending_{false};
+    std::optional<std::uint64_t> resync_after_pending_epoch_{};
     std::uint64_t stream_epoch_{1};
     std::optional<StreamKey> ingress_stream_{};
     std::chrono::steady_clock::time_point hold_episode_started_at_{};

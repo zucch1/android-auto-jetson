@@ -235,20 +235,25 @@ occurs mid-AU without breaking `VideoReassembler`'s monotonic sequence contract)
     `max_access_unit_bytes` (`<= kMaxAccessUnitBytes = 4 MiB`) if it hits
     `EAGAIN`, rather than dropping a valid large keyframe solely because it met
     a full socket. If that admitted AU exceeds `budget.max_bytes` and a later AU
-    arrives while it is still draining within `max_age`, the admitted AU keeps
-    its `max_age` window to complete: the incoming picture is dropped and
-    counted once (`backpressure`), an IDR is requested, and resync (`waiting_idr`)
-    is armed once the in-flight AU finishes sending so subsequent dependent
-    frames are suppressed. For in-tier multi-AU holds (`pending_bytes_ <=
+    of the same stream epoch arrives while it is still draining within `max_age`,
+    the admitted AU keeps its `max_age` window to complete: the incoming picture
+    is dropped and counted once (`backpressure`), an IDR is requested, and
+    epoch-bound resync (`waiting_idr`) is armed once that in-flight AU finishes
+    sending so subsequent dependent frames are suppressed. Stale-epoch releases
+    never arm resync or request recovery for a newer stream, and deferred resync
+    is cleared on any stream boundary, reset, consumer replacement, expiry, or
+    `dropped_waiting_idr` drain. For in-tier multi-AU holds (`pending_bytes_ <=
     budget.max_bytes`), exceeding `budget.max_bytes` or `max_age` overflows the
     pending and delayed queues as before.
   - **Over-cap AUs (`> negotiated max_access_unit_bytes`)**: checked before
     advancing the local frame counter or copying the payload. On an idle
-    producer (`pending_queue_` empty), `deliver_locked` returns
-    `transport_oversize_frame` as before. On a blocked producer (`pending_queue_`
-    non-empty), `VideoOutlet` emits `video_oversize_access_unit`
-    (`code: "transport_oversize_frame"`), counts the rejected AU once, retires
-    the broken reference chain (`pending_queue_`, `delayed_`, `waiting_idr`),
+    producer (`pending_queue_` empty — including when a pending AU expires
+    during the pre-check drain attempt), `deliver_locked` returns
+    `transport_oversize_frame` without an AAP data ACK, matching `main`. While
+    an AU remains pending after the drain attempt, `VideoOutlet` emits
+    `video_oversize_access_unit` (`code: "transport_oversize_frame"`), counts
+    the rejected AU once, retires the pending queue and whole presentation hold
+    (`delayed_`, matching `main`'s byte-overflow behavior) into `waiting_idr`,
     and requests a recovery key without failing the phone session or suppressing
     the AAP `AvSinkAck`.
   - **Pending payload bound and exclusions**: `VideoOutlet::pending_queue_`
@@ -265,13 +270,13 @@ occurs mid-AU without breaking `VideoReassembler`'s monotonic sequence contract)
   `stream_epoch_` to every held (`delayed_`) and pending (`pending_queue_`) AU.
   `stream_epoch_` advances on `request_startup_idr()`, on any
   `profile`/`session`/`generation` change seen at ingress in `on_message()`
-  **before** releasing any due older AU, and on `reset()`. At each boundary,
-  per-episode `IdrRecoveryCoordinator` state is reset while preserving
-  phone-wide request and focus-transition cooldowns. Older-epoch AUs never
-  suppress requests in `keyframe_held_locked()` and never credit recovery or
-  close `startup_idr_wait_` when dispatched or drained; current-stream keyframes
-  (including warm same-profile restarts where headers crossed earlier) still
-  close the wait on dispatch.
+  **before** releasing any due older AU, and on `reset()`. Coordinator episode
+  state, failure backoff, and phone-wide cooldowns are unchanged at stream
+  boundaries (matching `main`); `stream_epoch_` gates held-key suppression in
+  `keyframe_held_locked()`, dispatch recovery credit, and deferred above-tier
+  resync. Older-epoch AUs never suppress requests or credit recovery when
+  dispatched or drained; current-stream keyframes (including warm same-profile
+  restarts where headers crossed earlier) still close the wait on dispatch.
 
 ### Large access units and replay profile (#85 PR 3)
 
