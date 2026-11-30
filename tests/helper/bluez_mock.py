@@ -40,6 +40,9 @@ class MockBluez(ProfileSockets):
         self.remove_attempts = 0
         self.device_info = None
         self.registered_extras: set[str] = set()
+        # The last inventory with extras: hundreds of them take Python longer to build on a slow host
+        # than the helper waits (150 ms), so an "extra-" command builds the answer before it returns.
+        self.built: tuple[object, GLib.Variant] | None = None
         self.hide_extras = False
         self.fail_set = False
         self.slow_inventory = False
@@ -112,6 +115,13 @@ class MockBluez(ProfileSockets):
         return ADAPTER + "/dev_" + address.replace(":", "_"), address
 
     def inventory(self) -> GLib.Variant:
+        key = (self.observed_device, self.present, self.multiple, self.paired, self.bonded, self.connected,
+               self.hide_extras, tuple(self.extras), frozenset(self.extra_links))
+        if self.built is None or self.built[0] != key:
+            self.built = (key, self.build_inventory())
+        return self.built[1]
+
+    def build_inventory(self) -> GLib.Variant:
         objects = {ADAPTER: {"org.bluez.Adapter1": {"Address": GLib.Variant("s", "02:00:00:00:00:AA")}}}
         paths = ([self.observed_device] if self.present else []) + ([OTHER] if self.multiple else [])
         for path in paths:
@@ -295,6 +305,7 @@ class MockBluez(ProfileSockets):
                     self.bus.register_object(path, self.device_info, self.method, None, None)
                     self.registered_extras.add(path)
                 self.extras[path] = address
+            self.inventory()
             return "ok"
         if text.split()[0] in ("extra-link", "extra-unlink", "extra-drop", "extra-recreate", "extra-connected-false"):
             # extra-<op> <index>: one extra bond's link goes up or down (inventory only), goes down
@@ -312,6 +323,7 @@ class MockBluez(ProfileSockets):
             else:
                 self.bus.emit_signal(None, "/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved",
                                      GLib.Variant("(oas)", (path, ["org.bluez.Device1"])))
+            self.inventory()
             return "ok"
         if text.startswith("comparison-start"):
             self.comparison_result = "pending"

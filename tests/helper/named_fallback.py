@@ -68,7 +68,8 @@ def utss(error: int, value: int, address: str = "", adapter: str = "") -> GLib.V
 CASES: list[tuple[str, Reply, int, bool]] = [
     ("a 1.5 helper's unknown member", ut(1002, 0), 0, True),
     ("a normal 1.6 answer", utss(0, 7, PHONE, ADAPTER), 0, False),
-    ("a normal 1.6 refusal", utss(1001, 0), 1001, False),
+    ("a 1.6 refusal", utss(1001, 0), 1001, False),
+    ("a phone the helper does not admit", utss(0, 0), 1001, False),
     ("an unavailable 1.6 helper", utss(1000, 0), 1000, False),
     ("a 1.6 protocol mismatch", utss(1002, 0), 1002, False),
     ("an unknown error code", utss(9999, 0), 1002, False),
@@ -108,13 +109,13 @@ def run(helper: FakeHelper, receiver: subprocess.Popen[bytes]) -> None:
 # whether RequestAddPhone may enrol the phone (0), refuses it, or fails with the query's own error.
 PREPARE: list[tuple[str, Reply, int]] = [
     ("an admitted phone", utss(0, 7, PHONE, ADAPTER), 1001),
-    ("a phone that is not admitted", utss(1001, 0), 0),
+    ("a phone that is not admitted", utss(0, 0), 0),
+    ("a refusal", utss(1001, 0), 1001),
     ("a 1.5 helper's unknown member", ut(1002, 0), 0),
     ("an unavailable helper", utss(1000, 0), 1000),
     ("a 1.6 protocol mismatch", utss(1002, 0), 1002),
     ("a refusal with the wrong signature", ut(1001, 0), 1002),
-    ("a refusal that names a phone", utss(1001, 0, PHONE, ADAPTER), 1002),
-    ("a refusal with a handle", utss(1001, 7), 1002),
+    ("a handle without a phone", utss(0, 7), 1002),
     ("another phone", utss(0, 7, "02:00:00:00:00:05", ADAPTER), 1002),
     ("a zero handle", utss(0, 0, PHONE, ADAPTER), 1002),
     ("an oversized address", utss(0, 7, "A" * 65, ADAPTER), 1002),

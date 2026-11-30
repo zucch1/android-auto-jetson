@@ -279,7 +279,7 @@ the helper does not expose Introspectable). Methods:
 | Invalidate | `tt` generation, source | `ut` error, reserved zero | Zero selects all generations/sources |
 | RevokeAP1 | `t` committed forgotten phone ID | `ut` error, reserved zero | Shared AP rotation/eviction, same authenticated receiver binding |
 | PollPeerV1 | empty | `utss` error, handle, address, adapter identity | One helper-observed public BR/EDR device chosen by the unnamed rule (Peer selection below), otherwise reject |
-| PollNamedPeerV1 | `ss` bond address, adapter identity | `utss` error, handle, address, adapter identity | 1.6.0 (#244): the named phone only (Peer selection below), otherwise reject |
+| PollNamedPeerV1 | `ss` bond address, adapter identity | `utss` error, handle, address, adapter identity | 1.6.0 (#244): the named phone only; handle 0 and empty strings: not admitted (Peer selection below) |
 | BindPeerV1 | `ttt` generation, request source, observed handle | `ut` error, zero | Snapshot binding before confirmation, no radio exposure |
 | ReconnectPeerV1 | `t` observed handle | `ut` error, state | Store-owner exact lookup followed by helper actual-bond check |
 | RevokePeerV1 | `ss` immutable removed address, adapter identity | `ut` error, zero | Only an admitted, revoked or journalled (`pending-removals`) exact identity; demotes an admitted bond to `revoked-bonds` and releases a journal entry, reporting success only once both are durable; never removes, cancels or disconnects a pairing: the bond stays paired and refused (#136). The fast path of ForgetPhone: reconciliation resolves a bond leg it could not complete |
@@ -322,10 +322,12 @@ in range or not, and the adapter is shared (#136), so each eligible device is so
 | otherwise | refused |
 
 `PollNamedPeerV1` observes the named phone, connected or not, while it is listed, bonded and
-admitted, and refuses everything else; other devices never matter. Refusals are 1001 and logged
-without identifiers; by name, 1001 means only that (an admitted phone with no observation slot
-left is 1000). Observation never relaxes a later check: `exact()` compares the device's
-object path, adapter, identity and generations at every use, and admission rechecks revocation.
+admitted; other devices never matter. For any other phone it answers error 0 with handle 0 and
+empty strings (not admitted); a 1001 there is a refusal that says nothing about the phone, such as
+a receiver that did not authenticate or no free observation slot. Neither lets a reconnect through,
+and no log line carries an identifier. Observation never relaxes a later check: `exact()` compares
+the device's object path, adapter, identity and generations at every use, and admission rechecks
+revocation.
 A newer observation of a device replaces an older one that nobody bound or used, so a receiver that
 polls again after refusing an answer holds one of the 16 observation slots, not all of them.
 
@@ -336,7 +338,7 @@ when infotainment pairs phones (resource-handoff.md §4.2, row 7):
   receiver then refuses `RequestAddPhone` at once, with no `PairingRequest` and no grant, so a
   second phone cannot be added until the first one's Bluetooth link is down. (An approval the
   helper does not admit can still be enrolled again; beside one, the receiver asks the helper about
-  the observed phone with `PollNamedPeerV1`, and any answer but 1001 or admitted fails the request.
+  the observed phone with `PollNamedPeerV1`, and any failure, 1001 included, fails the request.
   A 1.5 helper cannot say, so there that phone is refused only at `ConfirmPhonePairing`.)
 - A new phone must be the only unadmitted device listed. A phone whose earlier enrolment is still
   journalled is not counted, so an unrelated device can be observed beside it; that device still

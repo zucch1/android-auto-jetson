@@ -117,6 +117,7 @@ core::Result<ObservedPeer> BluezBackend::Impl::select(const PeerIdentity* named)
     if (!ensure()) return Error{ErrorCode::helper_unavailable};
     std::vector<Device> devices;
     if (!inventory(devices)) return Error{ErrorCode::helper_unavailable};
+    if (observations.size() >= 16) return Error{ErrorCode::helper_rejected};
     const Device* chosen{};
     const char* refusal{};
     if (named) {
@@ -147,14 +148,12 @@ core::Result<ObservedPeer> BluezBackend::Impl::select(const PeerIdentity* named)
     }
     if (!chosen) {
         std::cerr << "system-helper: no phone observed: " << refusal << '\n';
+        // By name this is an answer, not a failure: no handle, no identity (BusClient::admits()).
+        if (named) return ObservedPeer{};
         return Error{ErrorCode::helper_rejected};
     }
-    // By name, 1001 says the phone is not admitted (BusClient relies on it); a failure to hand out
-    // an observation of an admitted one is 1000.
-    const auto failed = named ? ErrorCode::helper_unavailable : ErrorCode::helper_rejected;
-    if (observations.size() >= 16) return Error{failed};
     const auto id = crypto_adapter::random_id();
-    if (!id || !id.value() || observations.contains(id.value())) return Error{failed};
+    if (!id || !id.value() || observations.contains(id.value())) return Error{ErrorCode::helper_rejected};
     observations.emplace(id.value(), Observation{*chosen, owner, now() + std::chrono::seconds(60), owner_epoch,
         incarnations[chosen->path], incarnations[chosen->adapter_path]});
     return ObservedPeer{id.value(), chosen->identity};

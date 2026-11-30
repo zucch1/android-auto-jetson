@@ -12,6 +12,7 @@ import tempfile
 from gi.repository import Gio, GLib
 from bluez_runtime import Surface, command, control, wait
 from comparison_cases import affirmative
+from private_bus import line, process
 
 ADAPTER = "02:00:00:00:00:AA"
 
@@ -43,6 +44,10 @@ with tempfile.TemporaryDirectory(prefix="several-bonds-", dir=build) as director
             assert error == 1001, f"observation failed with {error} instead of being refused"
             return "refused"
 
+        def unadmitted(address: str, adapter: str = ADAPTER) -> bool:
+            # Success, no handle, no identity: the helper's answer for a phone it does not admit.
+            return command(surface.receiver, f"named {address} {adapter}").split() == ["0", "0", "-"]
+
         def mock(text: str) -> None:
             assert command(surface.mock, text) == "ok", text
 
@@ -71,8 +76,8 @@ with tempfile.TemporaryDirectory(prefix="several-bonds-", dir=build) as director
         mock("extra-link 2")        # the revoked bond connects
         mock("extra-link 3")        # the unrelated paired device connects
         assert observed() == extra(0), "a revoked or unrelated connected device blocked or won"
-        assert peek(f"named {extra(2)} {ADAPTER}")[0] == 1001, "a revoked bond was observed by name"
-        assert peek(f"named {extra(3)} {ADAPTER}")[0] == 1001, "an unmanaged bond was observed by name"
+        assert unadmitted(extra(2)), "a revoked bond was observed by name"
+        assert unadmitted(extra(3)), "an unmanaged bond was observed by name"
 
         # Two approved phones connected: refused (no order says which one the owner means) ...
         mock("extra-link 1")
@@ -82,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix="several-bonds-", dir=build) as director
         assert (error, address) == (0, extra(1)), "the named phone was not observed"
         assert rpc(f"reconnect {handle}")[0] == 0, "the named phone did not reconnect"
         assert rpc("close")[0] == 0
-        assert peek(f"named {extra(1)} 02:00:00:00:00:BB")[0] == 1001, "an adapter-only mismatch was observed"
+        assert unadmitted(extra(1), "02:00:00:00:00:BB"), "an adapter-only mismatch was observed"
         mock("extra-unlink 1")
 
         # The link state the inventory reports: each observation follows it. Here only the inventory
@@ -153,16 +158,22 @@ with tempfile.TemporaryDirectory(prefix="several-bonds-", dir=build) as director
         error, grant = rpc("issue 2")
         assert error == 0 and rpc(f"open {grant}")[0] == 1001, "an approved phone was enrolled again"
 
-        # With every observation slot bound, an admitted phone is unavailable by name, never refused as
-        # not admitted (the receiver would read a refusal as "may be enrolled again").
+        # Only that answer says "not admitted" (the receiver may then enrol the phone again): a full
+        # observation table and a receiver the helper cannot authenticate are refusals.
+        second = stack.enter_context(process([str(build / "aa_bluez_peer_probe"), surface.address], surface.env))
+        assert line(second) == "ready"
+        for index in (0, 3):  # the same executable, while the first receiver is bound
+            answer = command(second, f"named {extra(index)} {ADAPTER}").split()
+            assert answer == ["1001", "0", "-"], f"an unauthenticated receiver got an answer: {answer}"
+        assert unadmitted(extra(3))
         for source in range(3, 40):
             error, handle, _ = peek()
             if error:
                 break
             assert rpc(f"bind {handle} {source}")[0] == 0
         assert error == 1001, "the observation slots never filled"
-        assert peek(f"named {extra(0)} {ADAPTER}")[0] == 1000, "a full helper answered about admission"
-        assert peek(f"named {extra(3)} {ADAPTER}")[0] == 1001
+        for index in (0, 3):
+            assert peek(f"named {extra(index)} {ADAPTER}")[0] == 1001, "a full helper answered about admission"
 
         assert command(surface.mock, "ingress") == "", "the helper made a Device1/Adapter1 call"
 

@@ -62,7 +62,8 @@ public:
     virtual core::Result<void> respond_comparison(ComparisonResponse) { return Error{ErrorCode::helper_rejected}; }
     virtual core::Result<void> revoke(std::uint64_t) { return Error{ErrorCode::helper_unavailable}; }
     virtual core::Result<ObservedPeer> observe() { return Error{ErrorCode::helper_unavailable}; }
-    // The one phone the receiver names (1.6.0, #244): observed only while it is listed, bonded and admitted.
+    // The one phone the receiver names (1.6.0, #244): observed only while it is listed, bonded and admitted;
+    // otherwise the answer is an empty ObservedPeer, apart from every failure.
     // A backend without its own selection observes as usual and answers only for an exact match.
     virtual core::Result<ObservedPeer> observe_named(const PeerIdentity& named) {
         auto observed = observe();

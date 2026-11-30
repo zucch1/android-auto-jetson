@@ -403,7 +403,7 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 | `GetAPCredentialsV1` | `ttt` | `utssssut` | Returns pinned AP activation snapshot (`ssid`, `password`, `bssid`, `receiver_ip`, `port`, `activation_generation`). |
 | `RevokeAP1` | `t` | `ut` | Rotates shared AP credentials and evicts AP stations for a forgotten `phone_id`. |
 | `PollPeerV1` | `` | `utss` | Returns one helper-observed public BR/EDR device (`handle`, `bond_address`, `adapter_identity`) chosen by the unnamed rule, for standalone use; otherwise rejects (`docs/system-helper.md`, "Peer selection", `#244`). |
-| `PollNamedPeerV1` | `ss` | `utss` | `1.6.0` (`#244`): observes only the named phone (`docs/system-helper.md`, "Peer selection"). |
+| `PollNamedPeerV1` | `ss` | `utss` | `1.6.0` (`#244`): observes only the named phone; handle `0` and empty strings mean it is not admitted (`docs/system-helper.md`, "Peer selection"). |
 | `BindPeerV1` | `ttt` | `ut` | Binds an observed peer handle to `(consumer_generation, request_source)` before confirmation. |
 | `ReconnectPeerV1` | `t` | `ut` | Opens a 60 s reconnect window for an already-admitted, bonded peer handle. |
 | `RevokePeerV1` | `ss` | `ut` | Demotes an exact `(bond_address, adapter_identity)` to `revoked-bonds` without removing the BlueZ pairing (`#136`). |

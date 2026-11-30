@@ -183,7 +183,7 @@ core::Result<ObservedPeer> SystemHelper::observe_named(const std::string& sender
 // receiver polls again after it refuses an answer, so a newer observation of the same device
 // replaces the older unbound one: retries hold one slot, never all of them (#244).
 core::Result<ObservedPeer> SystemHelper::only_unbound(core::Result<ObservedPeer> observed) {
-    if (!observed) return observed;
+    if (!observed || !observed.value().handle) return observed;
     std::erase_if(unbound_, [&](const ObservedPeer& older) {
         const bool same = older.identity == observed.value().identity;
         if (same && older.handle != observed.value().handle) backend_.discard(older.handle);
