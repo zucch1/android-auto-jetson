@@ -301,6 +301,7 @@ public:
         resync_after_pending_epoch_.reset();
         if (!has_idr_request_hook_locked() || !projecting_locked()) { return {}; }
         startup_idr_wait_ = true;
+        idr_coordinator_.defer_escalation(now_locked() + ipc::kIdrStartupEscalationDelay);
         return maybe_request_idr_locked(lock, "video_start");
     }
 

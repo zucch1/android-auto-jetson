@@ -3506,29 +3506,29 @@ struct HeldKeyframe final {
     [[nodiscard]] std::size_t requests() const { return nudges + transitions; }
 };
 
-// The live smoke of 2026-11-28: three nudges, the keyframe arrives, and before
-// its 120 ms hold ends the fourth request would have been a focus transition.
+// A keyframe arrives just before the startup escalation is due (#260): before
+// its 120 ms hold ends the next request would be a focus transition.
 TEST(WiredReceiver, AHeldKeyframeStopsStartupRequestsAndTheEscalation) {
     for (const bool timer_path : {false, true}) {
         HeldKeyframe f;
         ASSERT_TRUE(f.outlet.request_startup_idr());
-        ASSERT_NO_FATAL_FAILURE(f.advance(694));
-        ASSERT_EQ(f.nudges, 3U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(1'444));
+        ASSERT_EQ(f.nudges, 6U);
         ASSERT_NO_FATAL_FAILURE(f.frame(true));
         ASSERT_NO_FATAL_FAILURE(f.frame(false));
-        ASSERT_NO_FATAL_FAILURE(f.advance(119)); // past the fourth request's time
+        ASSERT_NO_FATAL_FAILURE(f.advance(119)); // past the escalation's time
         EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), false);
-        EXPECT_EQ(f.requests(), 3U);
+        EXPECT_EQ(f.requests(), 6U);
         EXPECT_EQ(f.outlet.delayed_units(), 2U);
         ASSERT_NO_FATAL_FAILURE(f.advance(1, !timer_path));
         ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
         ASSERT_NO_FATAL_FAILURE(f.advance(2'000));
-        EXPECT_EQ(f.nudges, 3U);
+        EXPECT_EQ(f.nudges, 6U);
         EXPECT_EQ(f.transitions, 0U);
-        // The wait still ends at the dispatch: 694 + 120 ms.
+        // The wait still ends at the dispatch: 1444 + 120 ms.
         EXPECT_NE(std::find_if(f.logs.begin(), f.logs.end(), [](const std::string& line) {
             return line.find("\"event\":\"idr_recovered\"") != std::string::npos
-                && line.find("814") != std::string::npos;
+                && line.find("1564") != std::string::npos;
         }), f.logs.end());
     }
 }
@@ -3552,12 +3552,95 @@ TEST(WiredReceiver, AKeyframeHeldBeforeAConsumerLossEndsItsWait) {
 TEST(WiredReceiver, OnlyAHeldKeyframeStopsRequests) {
     HeldKeyframe f;
     ASSERT_TRUE(f.outlet.request_startup_idr());
-    for (int n = 0; n < 8; ++n) {
+    for (int n = 0; n < 15; ++n) {
         ASSERT_NO_FATAL_FAILURE(f.frame(false));
-        ASSERT_NO_FATAL_FAILURE(f.advance(100));
+        ASSERT_NO_FATAL_FAILURE(f.advance(n < 14 ? 100 : 99));
     }
-    EXPECT_EQ(f.nudges, 3U);
+    EXPECT_EQ(f.nudges, 6U); // #260: no transition in the first 1.5 s of a start
+    EXPECT_EQ(f.transitions, 0U);
+    ASSERT_NO_FATAL_FAILURE(f.frame(false));
+    ASSERT_NO_FATAL_FAILURE(f.advance(1));
+    EXPECT_EQ(f.nudges, 6U);
     EXPECT_EQ(f.transitions, 1U);
+}
+
+// The deferral belongs to its start: a consumer's request in it nudges too, a
+// wait already open cannot escalate early in the new stream, and a wait after
+// the start's keyframe escalates as before.
+TEST(WiredReceiver, StartupEscalationDeferralEndsWithItsStart) {
+    {
+        HeldKeyframe f;
+        ASSERT_NO_FATAL_FAILURE(f.advance(10));
+        ASSERT_TRUE(f.outlet.request_idr_external("consumer_ipc").value());
+        for (int n = 0; n < 2; ++n) {
+            ASSERT_NO_FATAL_FAILURE(f.advance(250));
+            ASSERT_TRUE(f.outlet.request_idr_external("consumer_ipc").value());
+        }
+        ASSERT_EQ(f.nudges, 3U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(250));
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        EXPECT_EQ(f.nudges, 4U); // the old wait's fourth request
+        f.now += std::chrono::milliseconds{250}; // unserviced: the consumer asks first
+        EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), true);
+        EXPECT_EQ(f.nudges, 5U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(1'249));
+        EXPECT_EQ(f.transitions, 0U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(1));
+        EXPECT_EQ(f.transitions, 1U);
+    }
+    { // starts without a keyframe do not put the escalation off
+        HeldKeyframe f;
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_NO_FATAL_FAILURE(f.advance(1'000));
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_NO_FATAL_FAILURE(f.advance(499));
+        EXPECT_EQ(f.transitions, 0U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(251));
+        EXPECT_EQ(f.transitions, 1U);
+    }
+    {
+        HeldKeyframe f;
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        ASSERT_NO_FATAL_FAILURE(f.advance(120));
+        ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
+        ASSERT_NO_FATAL_FAILURE(f.advance(250));
+        for (int n = 0; n < 4; ++n) { // within 1.5 s of the start
+            ASSERT_TRUE(f.outlet.request_idr_external("consumer_ipc").value());
+            ASSERT_NO_FATAL_FAILURE(f.advance(250));
+        }
+        EXPECT_EQ(f.transitions, 1U);
+    }
+}
+
+// A keyframe of the stream before, delivered after a new start, neither ends the
+// new start's wait nor its escalation deferral: the new encoder may stay silent.
+TEST(WiredReceiver, AnOldKeyframeDeliveredAfterANewStartDoesNotEndItsWait) {
+    for (const bool was_blocked : {false, true}) {
+        SCOPED_TRACE(was_blocked ? "blocked in the send queue" : "in the playout delay");
+        HeldKeyframe f;
+        ASSERT_NO_FATAL_FAILURE(f.frame(true));
+        if (was_blocked) {
+            f.blocked = true;
+            ASSERT_NO_FATAL_FAILURE(f.advance(120)); // due, and held by the full socket
+            ASSERT_EQ(f.outlet.pending_units(), 1U);
+        } else {
+            ASSERT_NO_FATAL_FAILURE(f.advance(100));
+        }
+        ASSERT_TRUE(f.outlet.request_startup_idr());
+        ASSERT_EQ(f.nudges, 1U);
+        f.blocked = false;
+        ASSERT_NO_FATAL_FAILURE(f.advance(30));
+        ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value()); // the old keyframe
+        EXPECT_TRUE(std::none_of(f.logs.begin(), f.logs.end(), [](const std::string& line) {
+            return line.find("\"event\":\"idr_recovered\"") != std::string::npos;
+        }));
+        ASSERT_NO_FATAL_FAILURE(f.advance(1'469));
+        EXPECT_EQ(f.nudges, 6U); // 250 ms apart from the new start on
+        EXPECT_EQ(f.transitions, 0U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(1));
+        EXPECT_EQ(f.transitions, 1U);
+    }
 }
 
 // A keyframe without its decoder configuration cannot start a consumer that

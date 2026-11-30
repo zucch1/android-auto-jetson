@@ -160,8 +160,11 @@ keyframe from the phone while projecting:
     as the first cheap nudge (rate-limited at `kIdrRequestMinInterval = 250 ms`),
     and escalates to an ordered focus transition (`native` followed by the prior
     projected mode, `projected` or `projected_no_input_focus`) if no IDR arrives
-    within `kIdrEscalationDelay` (`1000 ms`) or `kIdrEscalationMaxNudges` (`3` nudges),
-    following the focus-toggle workaround documented in
+    within `kIdrEscalationDelay` (`1000 ms`) or `kIdrEscalationMaxNudges` (`3` nudges).
+    After a wireless video start the earliest transition is `kIdrStartupEscalationDelay`
+    (`1500 ms`) later; until then it only nudges. Further starts without a keyframe do not
+    extend that. The A26's first keyframe can come just as the third nudge is used up, and a
+    transition then probably restarts its video (#260; not proved). The transition follows the focus-toggle workaround documented in
     `aa-proxy/aa-proxy-rs@2af9270` (#142).
   - `nudge`: only sends projected `VideoFocusNotification` nudges.
   - `transition`: performs the ordered `native` -> prior focus transition directly,
