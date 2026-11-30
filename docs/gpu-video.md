@@ -355,12 +355,14 @@ A retired pool can be reclaimed only after both GPU use and import ownership, an
 Healthy teardown has a **1 s** deadline.
 
 **Faults:**
-- **Cold decoder start.** One **20 s** deadline starts before opening the CPU worker and spans GStreamer
-  initialization, probing, pipeline startup, first submissions and the first matched decoded output. A cold
-  backend can need several seconds before progress is observable. The five-second correlation retention still
-  applies to individual AUs. An expired cold deadline reports `channel_decode_timeout`.
-- **Warm watchdog.** After the first matched output, CPU worker handoffs are expected to make progress within
-  **500 ms**. A warm backend handoff that exceeds that deadline reports `channel_decode_timeout`.
+- **Cold decoder start.** Opening the CPU worker has a **20 s** deadline covering GStreamer
+  initialization, probing and pipeline startup. Until the first matched output, open and outstanding backend
+  handoffs charge the 20-second cold budget. Each handoff retains a **500 ms** minimum allowance.
+  Time waiting for input or between handoffs is outside the budget. A responsive decoder with no output uses
+  the existing five-second AU retention, loss and IDR recovery rules. A stalled call returns
+  `channel_decode_timeout`.
+- **Warm watchdog.** After the first matched output, CPU worker handoffs have a **500 ms** limit while a
+  backend call is outstanding. This stays in effect through subsequent IDR recovery.
   Render progress is watched whenever work is expected, including before detach and before any fence exists.
   The watchdog tells apart: paused or hidden, renderer blocked, fence unsignalled, decoder call blocked.
 - **On timeout** (500 ms of no progress where progress is expected):
@@ -369,10 +371,11 @@ Healthy teardown has a **1 s** deadline.
   - keep unsafe resources, and forbid requeue and same-handle reallocation.
 - **Replacement.** Admitted only while adapter isolation and the total budget for live pools and bytes allow it.
   A closing or timed-out CPU worker whose backend has yet to return stays quarantined. New CPU worker opens
-  return `channel_decode_quarantined` while that owner winds down. A teardown still stuck after **1 s**
-  reports `restart_required` while the thread remains live. Both refusals clear when the owner returns
-  and releases the backend. The reference display exits with status 1 when it observes `restart_required`
-  so process supervision can relaunch it.
+  return `channel_decode_quarantined` for the first **1 s** after the owner is stopped.
+  An open still refused after that interval returns `restart_required`. Both refusals clear when
+  the owner returns and releases the backend. The reference display exits with status 1 on an open
+  refusal of `restart_required`, so process supervision can relaunch it. An operator quit preserves
+  its exit status even if close reaches its deadline.
 - **Restart.** If teardown is stuck, or a second fault would exceed the budget, the GPU path stops and reports
   `restart_required`. Recovery then goes to process supervision. Wedged-worker recovery is tested separately, under
   supervision.

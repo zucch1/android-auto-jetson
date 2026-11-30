@@ -1193,7 +1193,21 @@ TEST(ConsumerDecodeWorker, ReentrantCallbacksStayOnPumpCallerInOrder) {
             ASSERT_TRUE(decoder->end_of_stream());
         }
     };
-    auto opened = DecodeHelper::open(std::move(config));
+    DecodeWorkerTestHooks hooks;
+    hooks.before_pull = [&](DecodeHelper& backend, Milliseconds) {
+        if (frames.empty()) {
+            // The third arrival proves that the nested pump would have a
+            // second sample available if it could overtake this callback.
+            const auto pts = kTimestampBaseNs + 2 * kFramePeriodNs;
+            const auto deadline = DecodeSessionState::Clock::now() + std::chrono::seconds{3};
+            while (!DecodeHelperTestAccess::sample_arrived(backend, pts) &&
+                   DecodeSessionState::Clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+            EXPECT_TRUE(DecodeHelperTestAccess::sample_arrived(backend, pts));
+        }
+    };
+    auto opened = DecodeHelperTestAccess::open(std::move(config), DecodeSessionState::Clock::now, hooks);
     ASSERT_TRUE(opened);
     decoder = &opened.value();
     for (std::uint64_t i = 0; i < 12; ++i) {
@@ -1338,9 +1352,13 @@ TEST(ConsumerDecodeWorker, DelayedOpenAndColdFirstOutputUseSameBudgetThenWatchdo
     WorkerClock clock;
     DecodeWorkerTestHooks hooks;
     hooks.clock = [&] { return clock.now(); };
-    hooks.before_submit = [&] { clock.advance(3s); };
+    hooks.before_submit = [&](const VideoAccessUnit&) { clock.advance(3s); };
     std::chrono::milliseconds pull_delay{};
-    hooks.before_pull = [&](DecodeHelper&, Milliseconds) { clock.advance(pull_delay); };
+    std::latch release{1};
+    hooks.before_pull = [&](DecodeHelper&, Milliseconds) {
+        clock.advance(pull_delay);
+        if (pull_delay == 500ms) { release.wait(); }
+    };
     auto config = worker_config();
     std::vector<std::uint64_t> frames;
     config.on_frame = [&](const DecodedFrame& frame) { frames.push_back(frame.frame); };
@@ -1364,24 +1382,131 @@ TEST(ConsumerDecodeWorker, DelayedOpenAndColdFirstOutputUseSameBudgetThenWatchdo
     ASSERT_TRUE(helper.pump(Milliseconds{0}));
     pull_delay = 500ms;
     const auto timed_out = helper.pump(Milliseconds{0});
+    release.count_down();
     ASSERT_FALSE(timed_out);
     EXPECT_EQ(timed_out.error().code(), ErrorCode::channel_decode_timeout);
     EXPECT_TRUE(helper.closed());
     EXPECT_EQ(helper.report().worker_fault, ErrorCode::channel_decode_timeout);
 }
 
-TEST(ConsumerDecodeWorker, ColdDeadlineCoversTheGapAfterOpen) {
+void expect_late_stream_matches_sync(bool send_undecodable_input) {
+    const auto parameters = parameters_only_unit();
+    ASSERT_FALSE(parameters.empty());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> synchronous;
+    std::uint64_t synchronous_losses = 0;
+    for (auto execution : {DecodeExecution::synchronous, DecodeExecution::worker}) {
+        WorkerClock clock;
+        DecodeWorkerTestHooks hooks;
+        hooks.clock = [&] { return clock.now(); };
+        auto config = worker_config();
+        config.execution = execution;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> matched;
+        config.on_frame = [&](const DecodedFrame& frame) { matched.emplace_back(frame.frame, frame.timestamp_ns); };
+        auto decoder = DecodeHelperTestAccess::open(std::move(config), [&] { return clock.now(); }, hooks);
+        ASSERT_TRUE(decoder);
+        auto& helper = decoder.value();
+
+        for (std::uint64_t step = 0; step <= (send_undecodable_input ? 22U : 25U); ++step) {
+            clock.advance(1s);
+            if (send_undecodable_input) {
+                ASSERT_TRUE(helper.submit({1000 + step, step, step + 1, true, parameters}));
+            }
+            const auto pumped = helper.pump(Milliseconds{0});
+            if (!pumped) {
+                ASSERT_TRUE(send_undecodable_input);
+                EXPECT_EQ(pumped.error().code(), ErrorCode::ipc_consumer_rejected);
+            }
+        }
+        EXPECT_TRUE(matched.empty());
+        if (send_undecodable_input) {
+            clock.advance(6s);
+            const auto expired = helper.pump(Milliseconds{0});
+            ASSERT_FALSE(expired);
+            EXPECT_EQ(expired.error().code(), ErrorCode::ipc_consumer_rejected);
+        }
+        ASSERT_NO_FATAL_FAILURE(submit_fixture(helper));
+        ASSERT_TRUE(helper.end_of_stream());
+        for (int attempt = 0; attempt < 100 && matched.size() < 90; ++attempt) {
+            ASSERT_TRUE(helper.pump(Milliseconds{20}));
+        }
+        ASSERT_EQ(matched.size(), 90U);
+        const auto lost = helper.report().frames_lost_retention;
+        if (execution == DecodeExecution::synchronous) {
+            synchronous = std::move(matched);
+            synchronous_losses = lost;
+        } else {
+            EXPECT_EQ(matched, synchronous);
+            EXPECT_EQ(lost, synchronous_losses);
+        }
+    }
+}
+
+TEST(ConsumerDecodeWorker, IdleForOver25SecondsThenDecodesLikeSync) {
+    expect_late_stream_matches_sync(false);
+}
+
+TEST(ConsumerDecodeWorker, UndecodableInputFor22SecondsThenDecodesLikeSync) {
+    expect_late_stream_matches_sync(true);
+}
+
+TEST(ConsumerDecodeWorker, BlockedColdCallUsesRemainingBudgetAfterIdle) {
     WorkerClock clock;
+    std::latch release{1};
+    bool block = false;
     DecodeWorkerTestHooks hooks;
     hooks.clock = [&] { return clock.now(); };
-    auto decoder = DecodeHelperTestAccess::open(worker_config(), [&] { return clock.now(); }, hooks);
+    hooks.before_pull = [&](DecodeHelper&, Milliseconds) {
+        if (block) {
+            clock.advance(11s);
+            release.wait();
+        } else {
+            clock.advance(3s);
+        }
+    };
+    const auto opened_at = clock.now();
+    auto decoder = DecodeHelperTestAccess::open(worker_config(), [&] {
+        if (clock.now() == opened_at) { clock.advance(6s); }
+        return clock.now();
+    }, hooks);
     ASSERT_TRUE(decoder);
-    clock.advance(19s);
     ASSERT_TRUE(decoder.value().pump(Milliseconds{0}));
-    clock.advance(1s);
-    const auto expired = decoder.value().pump(Milliseconds{0});
-    ASSERT_FALSE(expired);
-    EXPECT_EQ(expired.error().code(), ErrorCode::channel_decode_timeout);
+    clock.advance(25s);
+    block = true;
+    const auto exhausted = decoder.value().pump(Milliseconds{0});
+    release.count_down();
+    ASSERT_FALSE(exhausted);
+    EXPECT_EQ(exhausted.error().code(), ErrorCode::channel_decode_timeout);
+    EXPECT_TRUE(decoder.value().closed());
+}
+
+TEST(ConsumerDecodeWorker, OversizeIntakeRejectsWithoutCopyingPayload) {
+    DecodeWorkerTestHooks hooks;
+    hooks.before_submit = [](const VideoAccessUnit& unit) { EXPECT_TRUE(unit.payload.empty()); };
+    auto decoder = DecodeHelperTestAccess::open(worker_config(), DecodeSessionState::Clock::now, hooks);
+    ASSERT_TRUE(decoder);
+    const auto oversized = decoder.value().submit({0, 1, kTimestampBaseNs, true,
+        std::vector<std::uint8_t>(DecodeSessionState::kMaxFeedBacklogBytes + 1)});
+    ASSERT_FALSE(oversized);
+    EXPECT_EQ(oversized.error().code(), ErrorCode::ipc_queue_full);
+}
+
+TEST(ConsumerDecodeWorker, CloseDoesNotCountCapacityLossAgain) {
+    const auto parameters = parameters_only_unit();
+    ASSERT_FALSE(parameters.empty());
+    WorkerClock clock;
+    auto decoder = DecodeHelperTestAccess::open(worker_config(), [&] { return clock.now(); });
+    ASSERT_TRUE(decoder);
+    auto& helper = decoder.value();
+    constexpr auto capacity = DecodeSessionState::kMaxPendingCorrelations;
+    for (std::size_t i = 0; i < capacity; ++i) {
+        ASSERT_TRUE(helper.submit({i, i + 1, i + 1, i == 0, parameters}));
+    }
+    const auto rejected = helper.submit({capacity, capacity + 1, capacity + 1, false, parameters});
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code(), ErrorCode::ipc_consumer_rejected);
+    helper.close();
+    EXPECT_EQ(helper.report().frames_lost_capacity, capacity);
+    EXPECT_EQ(helper.report().frames_lost_close, 0U);
 }
 
 TEST(ConsumerDecodeWorker, HandoffDelayCountsTowardRetention) {
@@ -1389,7 +1514,7 @@ TEST(ConsumerDecodeWorker, HandoffDelayCountsTowardRetention) {
     PumpClock backend;
     DecodeWorkerTestHooks hooks;
     hooks.clock = [&] { return scheduler.now(); };
-    hooks.before_submit = [&] { scheduler.advance(4s); };
+    hooks.before_submit = [&](const VideoAccessUnit&) { scheduler.advance(4s); };
     const auto units = parse_annexb_units(read_file(fixture_path()));
     ASSERT_FALSE(units.empty());
     auto decoder = DecodeHelperTestAccess::open(worker_config(), [&] { return backend.read(); }, hooks);
@@ -1416,6 +1541,27 @@ TEST(ConsumerDecodeWorker, PumpUsesOnlyTheRemainingCallerBudget) {
     ASSERT_TRUE(decoder.value().pump(Milliseconds{0}));
     ASSERT_TRUE(decoder.value().pump(Milliseconds{55}));
     EXPECT_EQ(slices, (std::vector<std::int64_t>{0, 20, 20, 15}));
+}
+
+TEST(ConsumerDecodeWorker, CloseBeforeClaimSuppressesOutputAndCountsItAtClose) {
+    auto config = worker_config();
+    config.on_frame = [](const DecodedFrame&) { ADD_FAILURE() << "frame after close"; };
+    config.on_completion = [](const DecodeCompletion&) { ADD_FAILURE() << "completion after close"; };
+    DecodeHelper* helper = nullptr;
+    DecodeWorkerTestHooks hooks;
+    hooks.before_publish = [&] { helper->close(); };
+    auto decoder = DecodeHelperTestAccess::open(std::move(config), DecodeSessionState::Clock::now, hooks);
+    ASSERT_TRUE(decoder);
+    helper = &decoder.value();
+    ASSERT_NO_FATAL_FAILURE(submit_fixture(*helper));
+    ASSERT_TRUE(helper->end_of_stream());
+    for (int attempt = 0; attempt < 100 && !helper->closed(); ++attempt) {
+        const auto pumped = helper->pump(Milliseconds{20});
+        ASSERT_TRUE(pumped);
+        EXPECT_EQ(pumped.value(), 0U);
+    }
+    EXPECT_TRUE(helper->closed());
+    EXPECT_EQ(helper->report().frames_lost_close, 90U);
 }
 
 TEST(ConsumerDecodeWorker, CloseFromCallbackStopsPublicationAndCountsRemainder) {
@@ -1550,7 +1696,7 @@ TEST(ConsumerDecodeWorker, OpenErrorsAndWorkerExceptionsStayTyped) {
     EXPECT_EQ(unsupported.error().code(), ErrorCode::channel_caps_unsupported);
 
     DecodeWorkerTestHooks hooks;
-    hooks.before_submit = [] { throw std::runtime_error("test backend exception"); };
+    hooks.before_submit = [](const VideoAccessUnit&) { throw std::runtime_error("test backend exception"); };
     auto decoder = DecodeHelperTestAccess::open(worker_config(),
         DecodeSessionState::Clock::now, hooks);
     ASSERT_TRUE(decoder);
@@ -1627,7 +1773,7 @@ TEST(ConsumerDecodeWorker, SubmitCancelledAtCloseCountsBackendAcceptanceOnce) {
     std::latch submitting{1};
     std::latch release{1};
     DecodeWorkerTestHooks hooks;
-    hooks.before_submit = [&] { submitting.count_down(); release.wait(); };
+    hooks.before_submit = [&](const VideoAccessUnit&) { submitting.count_down(); release.wait(); };
     auto decoder = DecodeHelperTestAccess::open(worker_config(), DecodeSessionState::Clock::now, hooks);
     ASSERT_TRUE(decoder);
     auto& helper = decoder.value();

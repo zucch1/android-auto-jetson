@@ -360,6 +360,14 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
     if (!pumpable || !impl_->video.has_value() || !impl_->session) {
         return Error{ErrorCode::session_illegal_transition};
     }
+    const auto handle_worker_fault = [&] {
+        if (impl_->session->report().worker_fault) {
+            // A later Start must open a new owner and go through quarantine
+            // admission. Release the faulted media even if the remote stop fails.
+            impl_->release_media();
+            static_cast<void>(stop_projection());
+        }
+    };
     for (std::size_t step = 0; step < kReceiveBudget; ++step) {
         if (impl_->pending_unit.has_value()) {
             const auto retried = impl_->session->submit(impl_->pending_unit.value());
@@ -373,6 +381,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                 // retryable backpressure; never replay this AU on later pumps.
                 impl_->pending_unit.reset();
                 impl_->observe_idr_recovery();
+                handle_worker_fault();
                 return retried.error();
             }
             impl_->pending_unit.reset();
@@ -389,6 +398,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                     impl_->eof = true;
                     const auto ended = impl_->session->end_of_stream();
                     if (!ended.has_value()) {
+                        handle_worker_fault();
                         return ended.error();
                     }
                 }
@@ -402,6 +412,9 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
         }
         impl_->saw_video_unit = true;
         const auto& unit = impl_->video->access_unit();
+        if (unit.profile && *unit.profile == impl_->active_caps) {
+            impl_->profile_reopen_pending = false;
+        }
         if (unit.profile && *unit.profile != impl_->active_caps) {
             if (!unit.idr) {
                 if (impl_->profile_reopen_pending) { impl_->observe_idr_recovery(); }
@@ -431,6 +444,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
         if (!submitted.has_value()) {
             if (submitted.error().code() != ErrorCode::ipc_queue_full) {
                 impl_->observe_idr_recovery();
+                handle_worker_fault();
                 return submitted.error();
             }
             // Copy before any subsequent receive can overwrite the consumer's
@@ -442,6 +456,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
     auto frames = impl_->session->pump(wait);
     impl_->observe_idr_recovery();
     if (!frames.has_value()) {
+        handle_worker_fault();
         return frames.error();
     }
     return frames.value();

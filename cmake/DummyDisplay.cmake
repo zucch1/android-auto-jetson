@@ -253,14 +253,16 @@ if(NOT CMAKE_CROSSCOMPILING)
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             TIMEOUT 300)
     endforeach()
-    foreach(case replay reattach)
+    add_library(aa_test_decode_worker_fault MODULE tests/display/decode_worker_fault_shim.c)
+    target_link_libraries(aa_test_decode_worker_fault PRIVATE PkgConfig::AA_CONSUMER_GST ${CMAKE_DL_LIBS})
+    foreach(case replay reattach slow-stop slow-quit open-wedge warm-wedge)
         add_test(NAME dummy_display_exec_worker_${case} COMMAND "${AA_DBUS_RUN_SESSION}" --
             "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/display/executable_display_test.py"
             --display "$<TARGET_FILE:aa-dummy-display>"
             --receiver "$<TARGET_FILE:aa-test-receiver>"
             --fixture "${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264"
-            --case ${case} --decode-worker)
+            --case ${case} --decode-worker --fault-shim "$<TARGET_FILE:aa_test_decode_worker_fault>")
         set_tests_properties(dummy_display_exec_worker_${case} PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
     endforeach()

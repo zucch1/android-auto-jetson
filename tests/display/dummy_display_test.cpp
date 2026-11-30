@@ -3192,7 +3192,9 @@ TEST(DummyDisplayBackpressure, PhoneProfileCrossesVideoSocketAndReconfiguresDeco
 }
 TEST(DummyDisplayBackpressure, ProfileReopenTimeoutIsVisibleAndRequestsAFreshIdr) {
     BackpressureFixture fixture;
-    ASSERT_TRUE(fixture.attach("ProfileReopenTimeout"));
+    std::vector<std::string> diagnostics;
+    ASSERT_TRUE(fixture.attach("ProfileReopenTimeout", {},
+        [&](const std::string& line) { diagnostics.push_back(line); }));
     aa::ipc::VideoAccessUnit idr{7, 70, kTimestampBaseNs, true, {0, 0, 1, 0x65, 0x11}};
     idr.profile = VideoProfile{1920, 1080, 60};
     ASSERT_TRUE(fixture.start({idr}, /*keep_open=*/true));
@@ -3207,10 +3209,20 @@ TEST(DummyDisplayBackpressure, ProfileReopenTimeoutIsVisibleAndRequestsAFreshIdr
     EXPECT_TRUE(fixture.service->service->service().consume_idr_recovery_request());
 
     ASSERT_TRUE(fixture.live_producer->send_access_unit(
-        {8, kTimestampBaseNs + 1, true, idr.payload, idr.profile}));
+        {8, kTimestampBaseNs + 1, true, idr.payload, kCaps}));
     ASSERT_TRUE(fixture.controller->pump(Milliseconds{50}));
     ASSERT_EQ(fixture.decoder.accepted.size(), 1U);
     EXPECT_EQ(fixture.decoder.accepted.front().frame, 8U);
+    EXPECT_EQ(fixture.decoder.opened_configs.size(), 2U);
+    EXPECT_TRUE(std::any_of(diagnostics.begin(), diagnostics.end(), [](const std::string& line) {
+        return line.find("\"event\":\"idr_recovered\"") != std::string::npos;
+    }));
+
+    ASSERT_TRUE(fixture.live_producer->send_access_unit(
+        {9, kTimestampBaseNs + 2, true, idr.payload, idr.profile}));
+    ASSERT_TRUE(fixture.controller->pump(Milliseconds{50}));
+    ASSERT_EQ(fixture.decoder.accepted.size(), 2U);
+    EXPECT_EQ(fixture.decoder.accepted.back().frame, 9U);
     EXPECT_EQ(fixture.decoder.opened_configs.size(), 3U);
     EXPECT_EQ(fixture.decoder.closes, 1U);
 }

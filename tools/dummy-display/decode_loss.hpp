@@ -140,9 +140,8 @@ public:
     using LineSink = std::function<void(std::string)>;
 
     LossReportingDecodeSession(std::unique_ptr<DecodeSession> inner, DecodeLossTelemetry& loss,
-                               LineSink sink, std::function<void()> restart = {}) noexcept
-        : inner_(std::move(inner)), loss_(loss), sink_(std::move(sink)),
-          restart_(std::move(restart)) {}
+                               LineSink sink) noexcept
+        : inner_(std::move(inner)), loss_(loss), sink_(std::move(sink)) {}
 
     ~LossReportingDecodeSession() override { flush_on_teardown(); }
 
@@ -174,7 +173,6 @@ private:
         try {
             const auto& report = inner_->report();
             if (report.worker_fault == ErrorCode::restart_required) {
-                if (restart_) { restart_(); }
                 if (sink_) {
                     sink_("{\"event\":\"display_error\",\"stage\":\"decode_close\","
                           "\"code\":\"restart_required\"}");
@@ -192,7 +190,6 @@ private:
     std::unique_ptr<DecodeSession> inner_;
     DecodeLossTelemetry& loss_;
     LineSink sink_;
-    std::function<void()> restart_;
     bool flushed_{false};
 };
 

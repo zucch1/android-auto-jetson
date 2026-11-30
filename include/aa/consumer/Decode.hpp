@@ -228,21 +228,20 @@ public:
     //  - Worker mode: cancelled when close interrupts the handoff, or
     //    channel_decode_timeout on the cold/warm deadline. The backend may have
     //    accepted an in-flight AU before acknowledging it. Do not retry it.
-    //    restart_required means teardown is still past its deadline.
     [[nodiscard]] core::Result<void> submit(const ipc::VideoAccessUnit& access_unit);
 
     // Signal end of encoded input (drain is completed by pump()). If EOS
     // strands accepted AUs that can never produce output, the observing pump
     // returns ipc_consumer_rejected once and records frames_lost_eos. This is
     // intentional loss reporting, not a terminal pipeline failure.
-    // Worker mode may also return cancelled, channel_decode_timeout, or
-    // restart_required with the same meanings as submit().
+    // Worker mode may also return cancelled or channel_decode_timeout
+    // with the same meanings as submit().
     [[nodiscard]] core::Result<void> end_of_stream();
 
     // Pull decoded frames and deliver them to the frame callback. `wait` bounds
     // the first pull; the rest drain non-blocking. Returns frames delivered.
     // A worker handoff has its own deadline. It may also return cancelled,
-    // channel_decode_timeout, or restart_required as described under submit().
+    // channel_decode_timeout as described under submit().
     // channel_caps_unsupported: observed output dimensions differ from the
     // negotiated caps. channel_decode_failed: pipeline error on the bus.
     // ipc_consumer_rejected: accepted AUs were lost to retention/capacity or

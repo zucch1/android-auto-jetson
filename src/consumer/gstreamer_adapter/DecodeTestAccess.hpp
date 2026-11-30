@@ -19,8 +19,9 @@ namespace aa::consumer {
 struct DecodeWorkerTestHooks final {
     std::function<std::chrono::steady_clock::time_point()> clock;
     std::function<void(std::optional<ErrorCode>)> after_open;
-    std::function<void()> before_submit;
+    std::function<void(const ipc::VideoAccessUnit&)> before_submit;
     std::function<void(DecodeHelper&, core::Milliseconds)> before_pull;
+    std::function<void()> before_publish;
 };
 
 class DecodeHelperTestAccess final {

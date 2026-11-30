@@ -26,8 +26,11 @@ constexpr auto kPullSlice = 20ms;
 // A timed-out or closing backend keeps its resources until its owner finishes
 // teardown. Refuse replacement only while a quarantined owner is still live.
 std::mutex quarantine_mutex;
-unsigned quarantined_workers{};
-unsigned stuck_workers{};
+struct QuarantineEntry final {
+    Clock::time_point stopped_at{};
+    QuarantineEntry* next{};
+};
+QuarantineEntry* quarantine_stops{};
 
 enum class Operation { submit, eos, pump };
 
@@ -37,6 +40,7 @@ struct Request final {
     std::size_t payload_size{};
     core::Milliseconds wait{};
     Clock::time_point submitted_at{};
+    Clock::time_point started_at{};
     Clock::time_point deadline{};
 };
 
@@ -60,14 +64,15 @@ struct DecodeHelper::Worker::State final {
     std::optional<Reply> reply;
     DecodeReport report{};
     std::optional<Error> open_error;
-    Clock::time_point cold_deadline{};
+    Clock::time_point open_deadline{};
+    Clock::duration cold_remaining{};
     std::optional<Error> fault;
     std::optional<Clock::time_point> stop_at;
     bool warm{};
     bool ready{};
     bool finished{};
-    bool quarantined{};
-    bool stuck{};
+    // The owner holds this entry until it releases the backend.
+    QuarantineEntry quarantine_entry{};
     bool caps_saved{};
     std::uint64_t accepted{};
     std::uint64_t claimed{};
@@ -100,11 +105,13 @@ struct DecodeHelper::Worker::State final {
     }
 
     void stop() noexcept {
-        if (!stop_at) { stop_at = Clock::now(); }
-        if (!quarantined && !finished) {
-            std::lock_guard lock{quarantine_mutex};
-            ++quarantined_workers;
-            quarantined = true;
+        if (!stop_at) {
+            stop_at = Clock::now();
+            if (!finished) {
+                std::lock_guard lock{quarantine_mutex};
+                quarantine_entry = {*stop_at, quarantine_stops};
+                quarantine_stops = &quarantine_entry;
+            }
         }
         request.reset();
         changed.notify_all();
@@ -116,13 +123,11 @@ struct DecodeHelper::Worker::State final {
     }
 
     void finish() noexcept {
-        {
+        if (stop_at) {
             std::lock_guard lock{quarantine_mutex};
-            if (quarantined) { --quarantined_workers; }
-            if (stuck) { --stuck_workers; }
-        }
-        if (fault && fault->code() == ErrorCode::restart_required) {
-            fault = Error{ErrorCode::channel_decode_timeout};
+            auto** entry = &quarantine_stops;
+            while (*entry && *entry != &quarantine_entry) { entry = &(*entry)->next; }
+            if (*entry) { *entry = quarantine_entry.next; }
         }
         finished = true;
         changed.notify_all();
@@ -132,11 +137,9 @@ struct DecodeHelper::Worker::State final {
         std::unique_lock lock{mutex};
         if (fault) { return *fault; }
         if (stop_at) { return Error{ErrorCode::invalid_argument}; }
-        next.deadline = warm ? now() + kWatchdog : cold_deadline;
-        if (now() >= next.deadline) {
-            time_out();
-            return *fault;
-        }
+        next.started_at = now();
+        const Clock::duration minimum = kWatchdog;
+        next.deadline = next.started_at + (warm ? minimum : std::max(minimum, cold_remaining));
         const auto deadline = next.deadline;
         const auto operation = next.operation;
         request = std::move(next);
@@ -146,6 +149,7 @@ struct DecodeHelper::Worker::State final {
         }
         if (fault) { return *fault; }
         if (stop_at && !(reply && operation == Operation::submit)) {
+            reply.reset();
             return Error{ErrorCode::cancelled};
         }
         Reply result = std::move(*reply);
@@ -183,7 +187,11 @@ struct DecodeHelper::Worker::State final {
             result.frames_lost_close = accepted - claimed - report.frames_lost_retention
                 - report.frames_lost_capacity - report.frames_lost_eos;
         }
-        result.worker_fault = fault ? std::optional{fault->code()} : std::nullopt;
+        if (stop_at && !finished && Clock::now() - *stop_at >= kTeardown) {
+            result.worker_fault = ErrorCode::restart_required;
+        } else {
+            result.worker_fault = fault ? std::optional{fault->code()} : std::nullopt;
+        }
     }
 
     void run(DecodeConfig config, const OpenBackend& open_backend, bool collect_completion) {
@@ -194,7 +202,7 @@ struct DecodeHelper::Worker::State final {
         }
         auto opened = open_backend(std::move(config), [&] {
             std::lock_guard lock{mutex};
-            if (!stop_at && now() >= cold_deadline) { time_out(); }
+            if (!stop_at && now() >= open_deadline) { time_out(); }
             return !stop_at;
         });
 #ifdef AA_DECODE_HELPER_TEST_CLOCK
@@ -203,7 +211,7 @@ struct DecodeHelper::Worker::State final {
         }
 #endif
         std::unique_lock lock{mutex};
-        if (!stop_at && now() >= cold_deadline) { time_out(); }
+        if (!stop_at && now() >= open_deadline) { time_out(); }
         if (!opened) {
             open_error = opened.error();
             ready = true;
@@ -215,6 +223,7 @@ struct DecodeHelper::Worker::State final {
             result.output = Output{std::move(frame), std::exchange(completion, {})};
         });
         report = backend.take_backend_report();
+        cold_remaining = open_deadline - now();
         ready = true;
         changed.notify_all();
 
@@ -233,7 +242,7 @@ struct DecodeHelper::Worker::State final {
             switch (work.operation) {
             case Operation::submit:
 #ifdef AA_DECODE_HELPER_TEST_CLOCK
-                if (hooks.before_submit) { hooks.before_submit(); }
+                if (hooks.before_submit) { hooks.before_submit(work.unit); }
 #endif
                 if (const auto submitted = backend.submit_local(
                         work.unit, work.payload_size, now() - work.submitted_at);
@@ -260,8 +269,13 @@ struct DecodeHelper::Worker::State final {
             lock.lock();
             if (work.operation == Operation::submit && !result.error) { ++accepted; }
             update_counters(backend.report());
-            if (!stop_at && now() >= work.deadline) { time_out(); }
+            const auto finished_at = now();
+            if (!stop_at && finished_at >= work.deadline) { time_out(); }
             if (!stop_at) {
+                if (!warm) {
+                    cold_remaining = std::max(Clock::duration::zero(),
+                                              cold_remaining - (finished_at - work.started_at));
+                }
                 warm = warm || result.output.has_value();
                 reply = std::move(result);
             }
@@ -289,8 +303,13 @@ core::Result<DecodeHelper> DecodeHelper::Worker::open(DecodeConfig config, OpenB
 ) {
     {
         std::lock_guard lock{quarantine_mutex};
-        if (stuck_workers != 0) { return Error{ErrorCode::restart_required}; }
-        if (quarantined_workers != 0) { return Error{ErrorCode::channel_decode_quarantined}; }
+        const auto now = Clock::now();
+        for (auto* entry = quarantine_stops; entry; entry = entry->next) {
+            if (now - entry->stopped_at >= kTeardown) {
+                return Error{ErrorCode::restart_required};
+            }
+        }
+        if (quarantine_stops) { return Error{ErrorCode::channel_decode_quarantined}; }
     }
 
     auto worker = std::unique_ptr<Worker>(new Worker(config));
@@ -298,7 +317,7 @@ core::Result<DecodeHelper> DecodeHelper::Worker::open(DecodeConfig config, OpenB
 #ifdef AA_DECODE_HELPER_TEST_CLOCK
     if (hooks) { state->hooks = *hooks; }
 #endif
-    state->cold_deadline = state->now() + kColdStart;
+    state->open_deadline = state->now() + kColdStart;
     // Remove caller callbacks before starting the thread.
     config.on_frame = {};
     config.on_completion = {};
@@ -322,7 +341,7 @@ core::Result<DecodeHelper> DecodeHelper::Worker::open(DecodeConfig config, OpenB
     }
     {
         std::unique_lock lock{state->mutex};
-        if (!state->wait_until(lock, state->cold_deadline, [&] { return state->ready; })) {
+        if (!state->wait_until(lock, state->open_deadline, [&] { return state->ready; })) {
             state->time_out();
         }
         if (state->fault) {
@@ -391,6 +410,9 @@ core::Result<std::size_t> DecodeHelper::Worker::pump(core::Milliseconds wait) {
         if (!result) { return result.error(); }
         const auto& reply = result.value();
         if (reply.output) {
+#ifdef AA_DECODE_HELPER_TEST_CLOCK
+            if (state.hooks.before_publish) { state.hooks.before_publish(); }
+#endif
             {
                 std::lock_guard lock{state.mutex};
                 if (state.stop_at) { return delivered; }
@@ -426,12 +448,6 @@ void DecodeHelper::Worker::close() noexcept {
                                      [&] { return state.finished; })) {
             joining = std::move(thread_);
         } else if (thread_.joinable()) {
-            {
-                std::lock_guard quarantine_lock{quarantine_mutex};
-                ++stuck_workers;
-                state.stuck = true;
-            }
-            state.fault = Error{ErrorCode::restart_required};
             // The thread retains the backend and its private callbacks.
             thread_.detach();
         }
