@@ -320,7 +320,7 @@ On the packaged supervisor, a single consumer video connection remains open acro
 
 ## 4. Consumer-Helper Usage (`libaareceiver-consumer`)
 
-Infotainment's C++ AA adapter should link `libaareceiver-consumer` (`include/aa/consumer/Decode.hpp`) to decode `aa::ipc::VideoAccessUnit` payloads received from `VideoConsumer`:
+Infotainment's C++ AA adapter should link `libaareceiver-consumer` (`include/aa/consumer/Decode.hpp`) to decode `aa::ipc::VideoAccessUnit` payloads received from `VideoConsumer`. The planned GPU decode and presentation path (#85) is specified in [docs/gpu-video.md](gpu-video.md); until it lands, the I420 `DecodedFrame` below is the only decoder output.
 
 1. **Build/integration path:** The Debian package (`android-auto-receiver`) installs runtime binaries and `libaareceiver-consumer.a`, but ships no public headers (under `include/aa/`), no contract doc, and no IPC archives (`VideoConsumer`, `InputSender`). Until a dedicated `-dev`/SDK package is published, the supported integration path for an independent C++ consumer is to build and link `libaareceiver-consumer` and the IPC libraries directly from a pinned `zucch1/android-auto-jetson` source checkout.
 2. **Probe (optional, safe before open):** Call `DecodeHelper::probe_backends(codec)` to inspect runtime GStreamer element viability (`nvv4l2decoder` + `nvvidconv`, software decoders). Presence is measured at runtime, never assumed from JetPack.
