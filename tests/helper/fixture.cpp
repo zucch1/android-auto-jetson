@@ -204,6 +204,9 @@ int receiver(const char* address, const std::filesystem::path& store_path, bool 
             if (command == "unknown") candidate = trust::WirelessIdentity{"02:00:00:00:00:04", "fixture-adapter"};
             const auto response = helper.value()->reconnect(candidate);
             result = response ? core::Result<void>{} : core::Result<void>{response.error()};
+        } else if (command == "prepare") {
+            const auto response = helper.value()->prepare(core::ConsumerId{777}, core::PairingRequestId{888});
+            result = response ? core::Result<void>{} : core::Result<void>{response.error()};
         } else if (command == "reconnect-observed") {
             const auto response = helper.value()->reconnect_observed();
             result = response ? core::Result<void>{} : core::Result<void>{response.error()};

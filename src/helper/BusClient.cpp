@@ -253,8 +253,10 @@ core::Result<std::optional<PeerIdentity>> BusClient::prepare(core::ConsumerId ge
     if (key && impl_->store.lookup(trust::PhoneIdentity{key.value()}) == trust::Decision::approved) {
         const auto reconciled = impl_->reconcile(approved_bonds(impl_->store), false, until);
         if (!reconciled) return reconciled.error();
-        if (!static_cast<std::uint32_t>(reconciled.value()) || impl_->admits(peer.value().identity, until))
-            return Error{ErrorCode::helper_rejected};
+        if (!static_cast<std::uint32_t>(reconciled.value())) return Error{ErrorCode::helper_rejected};
+        const auto admitted = impl_->admits(peer.value().identity, until);
+        if (!admitted) return admitted.error();
+        if (admitted.value()) return Error{ErrorCode::helper_rejected};
     }
     return std::optional<PeerIdentity>{peer.value().identity};
 }

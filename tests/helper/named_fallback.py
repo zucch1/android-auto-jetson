@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """BusClient::reconnect against a fake helper on a private bus (#244): only the exact reply a 1.5
 helper gives to the unknown PollNamedPeerV1 falls back to PollPeerV1; every other failure is final.
-Also: the named phone goes out in the one spelling BlueZ and the helper use."""
+Also: the named phone goes out in the one spelling BlueZ and the helper use.
+And BusClient::prepare (RequestAddPhone): an admission query that fails never counts as 'not admitted'."""
 import contextlib
 import os
 from pathlib import Path
@@ -17,15 +18,17 @@ from private_bus import line, process
 
 HELPER = "org.custom.AndroidAutoSystemHelper"
 PHONE, ADAPTER = "02:00:00:00:0B:0C", "02:00:00:00:00:AA"
-Reply = GLib.Variant | str
+Reply = GLib.Variant | str | None
 
 
 class FakeHelper:
-    """Answers every call with a scripted body, or a D-Bus error when the script is a string."""
+    """Answers every call with a scripted body, a D-Bus error when the script
+    is a string, or not at all when it is None."""
 
     def __init__(self, address: str) -> None:
         self.calls: list[tuple[str, tuple[object, ...]]] = []
         self.named: Reply = ""
+        self.unadmitted = 1  # another approval; reconnect does not look at it
         self.polled: Reply = GLib.Variant("(utss)", (0, 7, PHONE, ADAPTER))
         self.bus = connect(address)
         self.bus.add_filter(self.answer)
@@ -41,6 +44,9 @@ class FakeHelper:
         if member == "PollNamedPeerV1": reply = self.named
         elif member == "PollPeerV1": reply = self.polled
         elif member == "ReconnectPeerV1": reply = GLib.Variant("(ut)", (0, 1))
+        elif member == "ReconcileBondsV1": reply = GLib.Variant("(ut)", (0, self.unadmitted))
+        if reply is None:
+            return None
         if isinstance(reply, str):
             answer = message.new_method_error_literal(reply, "fixture")
         else:
@@ -98,6 +104,36 @@ def run(helper: FakeHelper, receiver: subprocess.Popen[bytes]) -> None:
     assert "ReconnectPeerV1" not in [member for member, _ in helper.calls]
 
 
+# The same phone is approved and another approval is not admitted: PollNamedPeerV1's reply decides
+# whether RequestAddPhone may enrol the phone (0), refuses it, or fails with the query's own error.
+PREPARE: list[tuple[str, Reply, int]] = [
+    ("an admitted phone", utss(0, 7, PHONE, ADAPTER), 1001),
+    ("a phone that is not admitted", utss(1001, 0), 0),
+    ("a 1.5 helper's unknown member", ut(1002, 0), 0),
+    ("an unavailable helper", utss(1000, 0), 1000),
+    ("a 1.6 protocol mismatch", utss(1002, 0), 1002),
+    ("a refusal with the wrong signature", ut(1001, 0), 1002),
+    ("a refusal that names a phone", utss(1001, 0, PHONE, ADAPTER), 1002),
+    ("a refusal with a handle", utss(1001, 7), 1002),
+    ("another phone", utss(0, 7, "02:00:00:00:00:05", ADAPTER), 1002),
+    ("a zero handle", utss(0, 0, PHONE, ADAPTER), 1002),
+    ("an oversized address", utss(0, 7, "A" * 65, ADAPTER), 1002),
+    ("a truncated reply", GLib.Variant("(u)", (1001,)), 1002),
+    ("a D-Bus failure", "org.freedesktop.DBus.Error.Failed", 1002),
+]
+
+
+def prepare(helper: FakeHelper, receiver: subprocess.Popen[bytes]) -> None:
+    helper.polled = utss(0, 7, PHONE, ADAPTER)
+    for name, reply, expected in PREPARE:
+        helper.named = reply
+        result = int(command(receiver, "prepare"))
+        assert result == expected, f"prepare, {name}: {result}, expected {expected}"
+    helper.named = None
+    result = int(command(receiver, "prepare"))
+    assert result not in (0, 1001), f"prepare, no answer: {result}"
+
+
 build = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory(prefix="named-fallback-", dir=build) as directory, contextlib.ExitStack() as stack:
     env = dict(os.environ)
@@ -113,4 +149,6 @@ with tempfile.TemporaryDirectory(prefix="named-fallback-", dir=build) as directo
     assert line(child) == "ready"
     assert command(child, f"seed-wireless {PHONE} {ADAPTER}") == "0"
     run(fake, child)
-print("PASS named fallback: only a 1.5 helper's exact unknown-member reply falls back to PollPeerV1")
+    prepare(fake, child)
+print("PASS named fallback: only a 1.5 helper's exact unknown-member reply falls back to PollPeerV1; "
+      "an admission query that fails never allows an enrolment")

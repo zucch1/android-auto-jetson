@@ -153,6 +153,17 @@ with tempfile.TemporaryDirectory(prefix="several-bonds-", dir=build) as director
         error, grant = rpc("issue 2")
         assert error == 0 and rpc(f"open {grant}")[0] == 1001, "an approved phone was enrolled again"
 
+        # With every observation slot bound, an admitted phone is unavailable by name, never refused as
+        # not admitted (the receiver would read a refusal as "may be enrolled again").
+        for source in range(3, 40):
+            error, handle, _ = peek()
+            if error:
+                break
+            assert rpc(f"bind {handle} {source}")[0] == 0
+        assert error == 1001, "the observation slots never filled"
+        assert peek(f"named {extra(0)} {ADAPTER}")[0] == 1000, "a full helper answered about admission"
+        assert peek(f"named {extra(3)} {ADAPTER}")[0] == 1001
+
         assert command(surface.mock, "ingress") == "", "the helper made a Device1/Adapter1 call"
 
 # More than 256 eligible devices: none is left out of the choice or of reconciliation. Extra 0 is

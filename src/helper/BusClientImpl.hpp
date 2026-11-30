@@ -77,7 +77,8 @@ struct BusClient::Impl {
     core::Result<std::uint64_t> rpc(const char* member, const char* signature, MessageWriter writer,
                                     Clock::time_point until, ObservedPeer* observed = nullptr,
                                     HandoffFailure* failure = nullptr, ApSnapshot* snapshot = nullptr,
-                                    PairingComparison* comparison = nullptr, bool* unknown_member = nullptr) {
+                                    PairingComparison* comparison = nullptr, bool* unknown_member = nullptr,
+                                    bool* refused = nullptr) {
         if (Clock::now() >= until) return Error{ErrorCode::timeout};
         bus.deadline(until);
         // These daemon answers are only meaningful because the socket itself was
@@ -151,7 +152,9 @@ struct BusClient::Impl {
         switch (error.value()) {
         case 0: return value.value();
         case 1000: return Error{ErrorCode::helper_unavailable};
-        case 1001: return Error{ErrorCode::helper_rejected};
+        case 1001:
+            if (refused) *refused = true;  // the helper's own answer, not a local owner/UID refusal
+            return Error{ErrorCode::helper_rejected};
         default: return Error{ErrorCode::helper_protocol_mismatch};
         }
     }
@@ -215,16 +218,22 @@ struct BusClient::Impl {
         if (!peer.handle) return Error{ErrorCode::helper_rejected};
         return peer;
     }
-    // Whether the helper admits this approved phone. It answers PollNamedPeerV1 for an admitted phone
-    // only; a 1.5 helper, or any other failure, reports nothing the caller may act on.
-    bool admits(const PeerIdentity& named, Clock::time_point until) {
+    // Whether the helper admits this approved phone. A 1.6 helper answers PollNamedPeerV1 for an
+    // admitted phone only, so its refusal (1001) says the phone is not admitted. Also false: an exact
+    // unknown-member reply, because a 1.5 helper cannot say. Every other failure is returned: it says
+    // nothing about the phone.
+    core::Result<bool> admits(const PeerIdentity& named, Clock::time_point until) {
         // No helper names a bond by any other spelling, so none can be admitted.
         if (!exact_address(named.address) || !exact_address(named.adapter)) return false;
         ObservedPeer peer;
         MessageWriter writer;
         writer.put_string(named.address).put_string(named.adapter);
-        const auto polled = rpc("PollNamedPeerV1", "ss", writer, until, &peer);
-        return polled && peer.handle;
+        bool unknown_member = false, refused = false;
+        const auto polled = rpc("PollNamedPeerV1", "ss", writer, until, &peer, nullptr, nullptr, nullptr, &unknown_member, &refused);
+        if (unknown_member || (refused && !peer.handle && peer.identity == PeerIdentity{})) return false;
+        if (!polled && !refused) return polled.error();
+        if (refused || !peer.handle || peer.identity != named) return Error{ErrorCode::helper_protocol_mismatch};
+        return true;
     }
     core::Result<void> revoke(const PeerIdentity& identity, Clock::time_point until) {
         MessageWriter writer;
