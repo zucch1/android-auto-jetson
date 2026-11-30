@@ -661,19 +661,36 @@ TEST(VideoChannel, RecommendedBackpressureBudgetScalesByProfileAndClamps) {
     EXPECT_EQ(fallback.max_age, std::chrono::milliseconds{67});
 
     const auto sd30 = recommended_backpressure_budget(VideoProfile{800, 480, 30, VideoCodec::h264});
-    EXPECT_EQ(sd30.max_bytes, kMinSocketBufferBytes);
+    EXPECT_EQ(sd30.max_bytes, 256U * 1024U);
     EXPECT_EQ(sd30.max_age, std::chrono::milliseconds{67});
 
+    const auto hd720p30 = recommended_backpressure_budget(VideoProfile{1280, 720, 30, VideoCodec::h264});
+    EXPECT_EQ(hd720p30.max_bytes, 512U * 1024U);
+    EXPECT_EQ(hd720p30.max_age, std::chrono::milliseconds{67});
+
+    const auto hd1080p30 = recommended_backpressure_budget(VideoProfile{1920, 1080, 30, VideoCodec::h264});
+    EXPECT_EQ(hd1080p30.max_bytes, 1024U * 1024U);
+    EXPECT_EQ(hd1080p30.max_age, std::chrono::milliseconds{67});
+
     const auto hd1080p60 = recommended_backpressure_budget(VideoProfile{1920, 1080, 60, VideoCodec::h264});
-    EXPECT_EQ(hd1080p60.max_bytes, 486'000U);
+    EXPECT_EQ(hd1080p60.max_bytes, 1024U * 1024U);
     EXPECT_EQ(hd1080p60.max_age, std::chrono::milliseconds{50});
 
+    const auto hd1080p60_portrait =
+        recommended_backpressure_budget(VideoProfile{1080, 1920, 60, VideoCodec::h264});
+    EXPECT_EQ(hd1080p60_portrait.max_bytes, hd1080p60.max_bytes);
+    EXPECT_EQ(hd1080p60_portrait.max_age, std::chrono::milliseconds{50});
+
+    const auto qhd1440p30 = recommended_backpressure_budget(VideoProfile{2560, 1440, 30, VideoCodec::h265});
+    EXPECT_EQ(qhd1440p30.max_bytes, 1536U * 1024U);
+    EXPECT_EQ(qhd1440p30.max_age, std::chrono::milliseconds{67});
+
     const auto qhd1440p60 = recommended_backpressure_budget(VideoProfile{2560, 1440, 60, VideoCodec::h265});
-    EXPECT_EQ(qhd1440p60.max_bytes, 864'000U);
+    EXPECT_EQ(qhd1440p60.max_bytes, 1536U * 1024U);
     EXPECT_EQ(qhd1440p60.max_age, std::chrono::milliseconds{50});
 
     const auto uhd4k60 = recommended_backpressure_budget(VideoProfile{3840, 2160, 60, VideoCodec::h265});
-    EXPECT_EQ(uhd4k60.max_bytes, 1024U * 1024U);
+    EXPECT_EQ(uhd4k60.max_bytes, 2048U * 1024U);
     EXPECT_EQ(uhd4k60.max_age, std::chrono::milliseconds{50});
 }
 
