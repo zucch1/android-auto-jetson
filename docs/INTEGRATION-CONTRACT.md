@@ -3,7 +3,7 @@
 
 - **Contract version:** `1.0.0`
 - **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.3.0`)
-- **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.5.0`)
+- **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.6.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
@@ -73,7 +73,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | `UnregisterConsumer` | `` | `` | Drops caller's registration and stops projection first. |
 | `StartProjection` | `` | `` | Opens projection control for the registered consumer. On the supervisor, requires projection-ready and at least one enabled transport. |
 | `StopProjection` | `` | `` | Closes projection control and retires the wired or wireless projection (see Section 7). |
-| `RequestAddPhone` | `` | `t` | Issues a one-time `request_id` (`PairingGate::kMaxPending = 8`, `kIssuedBudget = 64` per gate lifetime) and emits `PairingRequest`. Wireless: also prepares and binds a peer, which the helper refuses unless exactly one public BR/EDR candidate is already visible (see the enrolment sequence). |
+| `RequestAddPhone` | `` | `t` | Issues a one-time `request_id` (`PairingGate::kMaxPending = 8`, `kIssuedBudget = 64` per gate lifetime) and emits `PairingRequest`. Wireless: also prepares and binds a peer, which the helper refuses unless exactly one public BR/EDR device the helper has not admitted is visible and no approved phone is connected (see the enrolment sequence). |
 | `ConfirmPhonePairing` | `t` | `` | Wireless: opens the 60 s comparison window and emits `PairingOpened`. Wired: commits candidate after `GetPairingCandidate` (`Error.NotDurable` if directory `fsync` fails). |
 | `CancelPhonePairing` | `t` | `` | Cancels pending request or closes open pairing window without persisting approval. |
 | `ForgetPhone` | `t` | `` | Forgets paired `phone_id`. Wireless: also rotates shared AP credentials and demotes the bond to `revoked-bonds` without removing the BlueZ pairing; on the wired control service (no helper backend) it is a local-store revocation only. See partial-outcome semantics below. |
@@ -103,7 +103,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 - The packaged supervisor starts in `pairing_only` with both transports enabled. Settings last until the process restarts. The transport flags apply to projection. Each setter is idempotent. An unsupported setting or unready `StartProjection` returns `Error.IllegalTransition`. Unknown mode and transport strings return `org.freedesktop.DBus.Error.InvalidArgs`.
 - Projection-ready permits `StartProjection`. While projection is requested, the supervisor arbitrates between the enabled transports:
   - Wired goes first when an approved wired phone is attached. Serial-backed wired phones remain eligible on any USB port and go through the existing full wired admission check. A phone already in accessory mode is also found on another port when its accessory identity is unique among the approved phones.
-  - Otherwise wireless runs and admits whichever approved wireless phone the system helper observes. The helper still requires exactly one eligible public-address Bluetooth device in BlueZ's inventory (see the enrolment precondition below). BlueZ keeps bonded devices listed even when they are out of range, so with two or more bonded phones (or another paired public-address device) no wireless phone can be admitted until that helper limit is lifted (#244).
+  - Otherwise wireless runs and admits the approved wireless phone the system helper observes: the one approved phone with a Bluetooth link (`Device1.Connected`). Unrelated paired devices, revoked bonds and approved phones out of range neither block nor win (#244). With two approved phones connected at once the helper refuses rather than guess; `--phone-id` names the phone (`PollNamedPeerV1`, helper `1.6.0`), which then wins. With no approved phone connected, a reconnect proceeds only when its approved bond is the one listed device the helper cares about, and otherwise waits for the phone's link.
   - A wired worker that exits within 30 s counts as a failed attempt for its phone and backs off (1 s, doubling up to 30 s). After three failed attempts in a row the phone is parked so it no longer holds wireless back. It gets new attempts after it has been unplugged for 3 s, on the next `StartProjection`, or on a periodic 30 s re-probe whenever no wireless session or bootstrap is live (a live wireless session is never preempted). While wireless cannot run, wired continues retrying with exponential backoff up to 30 s.
   - A failed wireless run backs off the same way. Wired keeps its turn during that backoff.
   - While wireless waits with no phone session or bootstrap in progress, the supervisor keeps scanning USB. A newly attached approved wired phone ends the wait and takes over. A live wireless session is never preempted.
@@ -119,7 +119,7 @@ Both enrolment flows keep all user-facing prompts in infotainment. Neither flow 
 
 #### Wireless enrolment sequence (`src/ipc/ControlPairing.cpp`, `src/ipc/ControlComparison.cpp`)
 
-1. **Precondition — exactly one visible public BR/EDR candidate:** `RequestAddPhone()` synchronously *prepares and binds* a peer (`BusClient::prepare` -> helper `PollPeerV1`/`BindPeerV1`). The helper's `observe()` refuses unless exactly one eligible device is in BlueZ's current inventory (paired devices count too) and fewer than 16 observations are outstanding (`devices.size() != 1` -> `helper_rejected`, surfaced as `org.freedesktop.DBus.Error.Failed`; `src/helper/bluez_adapter/Peers.cpp`, `src/helper/BusClient.cpp`). "Eligible" means a `public`-address BlueZ `Device1` (not a random/resolvable private address) on the single visible adapter. The UI must establish this condition *before* requesting: exactly one candidate discoverable and visible, which in practice means the phone is discoverable and no other eligible public-address device, paired or not, is in BlueZ's inventory. A refused request is "candidate set not ready", never a transient error to retry blindly (blind retries spend the one-time id and the helper's observation slots).
+1. **Precondition — exactly one unadmitted public BR/EDR device, no approved phone connected:** `RequestAddPhone()` synchronously *prepares and binds* a peer (`BusClient::prepare` -> helper `PollPeerV1`/`BindPeerV1`). "Eligible" means a `public`-address BlueZ `Device1` (not a random/resolvable private address) on the single visible adapter. The helper's `observe()` (`src/helper/bluez_adapter/Peers.cpp`, `src/helper/BusClient.cpp`, #244) sets aside the approved phones it manages (admitted bonds) and the enrolments still journalled; every other eligible device in BlueZ's current inventory is an enrolment candidate, paired or not, revoked bonds included. The helper refuses (`helper_rejected`, surfaced as `org.freedesktop.DBus.Error.Failed`) unless exactly one enrolment candidate remains and fewer than 16 observations are outstanding. What stays ambiguous: a new, unknown phone cannot be told apart from an unrelated device (a headset or another phone infotainment paired) or a stale bond, because to the helper all of them are devices it never admitted; so all of them still count, and the precondition stays. Also, while an approved phone is connected the helper observes that phone (a reconnect), and the enrolment then fails at `ConfirmPhonePairing` (an approved phone is never enrolled again). The UI must establish this condition *before* requesting: the new phone discoverable and visible, no other unadmitted public-address device (paired or not) in BlueZ's inventory, and no approved phone connected. Approved phones that stay bonded but unconnected do not count. A refused request is "candidate set not ready", never a transient error to retry blindly (blind retries spend the one-time id and the helper's observation slots).
 2. **Request:** Registered consumer calls `RequestAddPhone()` -> receives one-time `request_id` and `PairingRequest(request_id)`.
 3. **Open enrolment window:** Registered consumer calls explicit `ConfirmPhonePairing(request_id)`, which activates the helper's 60 s pairing window and emits `PairingOpened(request_id)`. `GetPairingComparison` fails closed until this window is open and matches `request_id`.
 4. **Wait for comparison:** Poll `GetPairingComparison(request_id)` until the phone's Bluetooth numeric comparison arrives (`challenge_id`, 6-digit `comparison`, `address`, `adapter`).
@@ -390,7 +390,7 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 | Service name | `org.custom.AndroidAutoSystemHelper` |
 | Object path | `/org/custom/AndroidAutoSystemHelper` |
 | Interface | `org.custom.AndroidAutoSystemHelper1` |
-| Contract SemVer | `1.5.0` |
+| Contract SemVer | `1.6.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoSystemHelper1.xml` (reference metadata only; helper does not expose `Introspectable`) |
 
 ### Helper Methods
@@ -402,7 +402,8 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 | `AuthorizeBootstrapV1` | `tttuu` | `ut` | Authorizes or denies RFCOMM bootstrap (`allow`, `listener_ready`). |
 | `GetAPCredentialsV1` | `ttt` | `utssssut` | Returns pinned AP activation snapshot (`ssid`, `password`, `bssid`, `receiver_ip`, `port`, `activation_generation`). |
 | `RevokeAP1` | `t` | `ut` | Rotates shared AP credentials and evicts AP stations for a forgotten `phone_id`. |
-| `PollPeerV1` | `` | `utss` | Returns exactly one helper-observed public BR/EDR candidate (`handle`, `bond_address`, `adapter_identity`). |
+| `PollPeerV1` | `` | `utss` | Returns one helper-observed public BR/EDR device (`handle`, `bond_address`, `adapter_identity`): the one connected approved phone, else the one unadmitted device, else the one approved bond; otherwise rejects (`docs/system-helper.md`, #244). |
+| `PollNamedPeerV1` | `ss` | `utss` | `1.6.0` (`#244`): observes only the named phone while it is listed, bonded and admitted. |
 | `BindPeerV1` | `ttt` | `ut` | Binds an observed peer handle to `(consumer_generation, request_source)` before confirmation. |
 | `ReconnectPeerV1` | `t` | `ut` | Opens a 60 s reconnect window for an already-admitted, bonded peer handle. |
 | `RevokePeerV1` | `ss` | `ut` | Demotes an exact `(bond_address, adapter_identity)` to `revoked-bonds` without removing the BlueZ pairing (`#136`). |
@@ -418,7 +419,7 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 
 ### Replacement Requirements
 
-Normative replacement rules live in `docs/system-helper.md` (Section "System bus API 1.5.0") and `src/helper/SystemHelper.cpp`. Any replacement must preserve:
+Normative replacement rules live in `docs/system-helper.md` (Section "System bus API 1.6.0") and `src/helper/SystemHelper.cpp`. Any replacement must preserve:
 
 - **Errors, states, and no `Introspectable`:** Wire error codes `0` (success), `1000` (unavailable), `1001` (rejected), `1002` (protocol mismatch). States: `0` (inactive), `1` (active), `2` (unavailable). Unknown interfaces, paths, members, or signatures fail closed. `docs/dbus/org.custom.AndroidAutoSystemHelper1.xml` is reference metadata only; the helper does not expose `org.freedesktop.DBus.Introspectable`.
 - **Single receiver identity pinning:** Every call authenticates the daemon-stamped unique sender via `GetConnectionUnixUser`, `GetConnectionUnixProcessID`, `/proc/PID/status` UIDs, live starttime, and full SHA-256 of `/proc/PID/exe` against `/etc/android-auto-receiver/session.uid` and `/etc/android-auto-receiver/receiver.sha256`. One verified receiver owns helper authority at a time. A one-second liveness sweep clears a stale binding and its authority. While a binding is still in place, the only request that can transfer ownership is a newly verified receiver’s startup `Execute(ap_status, 0, 0)` probe. The helper asks `org.freedesktop.DBus.NameHasOwner` about the previous unique name and runs full `bus_lost()` cleanup before rebinding only if the daemon confirms the name is unowned. If the name still has an owner or the check fails, the probe returns retryable `helper_unavailable` (1000) and preserves the existing binding and authority. Unverified calls and other calls from a different receiver while bound return `helper_rejected` (1001). Denial logs use fixed reasons without identifiers. The receiver retries only 1000, within a bounded startup window and while its bus connection remains open.

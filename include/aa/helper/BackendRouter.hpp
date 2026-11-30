@@ -36,6 +36,7 @@ public:
     core::Result<void> respond_comparison(ComparisonResponse response) override { return bluetooth_.respond_comparison(response); }
     core::Result<void> revoke(std::uint64_t phone) override { return ap_.revoke(phone); }
     core::Result<ObservedPeer> observe() override { return bluetooth_.observe(); }
+    core::Result<ObservedPeer> observe_named(const PeerIdentity& named) override { return bluetooth_.observe_named(named); }
     core::Result<State> authorize(std::uint64_t handle) override { return bluetooth_.authorize(handle); }
     core::Result<State> reconnect_peer(std::uint64_t handle) override { return bluetooth_.reconnect_peer(handle); }
     core::Result<void> revoke_peer(const PeerIdentity& peer) override { return bluetooth_.revoke_peer(peer); }

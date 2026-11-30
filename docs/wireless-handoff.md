@@ -188,6 +188,13 @@ The listener is ready before `AuthorizeBootstrapV1(allow=true)` can release the
 bootstrap. An approved reconnect needs no new `AddPhone` transaction. Failure
 of any link denies credentials without changing trust.
 
+Which phone a reconnect observes (#244): with `--phone-id`, `BusClient::reconnect`
+names it (`PollNamedPeerV1`, helper 1.6.0) and only that phone, while listed, bonded
+and admitted, is observed. Otherwise `reconnect_observed()` takes the one approved
+phone with a Bluetooth link; unrelated, revoked and out-of-range bonds neither block
+nor win, and two connected approved phones are refused rather than ordered. The rule
+is in [system-helper.md](system-helper.md) (System bus API).
+
 ### Handoff source contract
 
 `reconnect()` resets the helper AP lease to the empty source and begins

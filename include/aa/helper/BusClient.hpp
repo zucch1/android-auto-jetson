@@ -28,7 +28,9 @@ public:
     core::Result<State> status(Action action);
     [[nodiscard]] bool connected() const;
     core::Result<State> reconnect(const trust::TransportIdentity& identity);
-    // Reconnect whichever phone the helper observes, provided the store
+    // reconnect(identity) names the phone (PollNamedPeerV1, 1.6.0; a 1.5 helper falls back to
+    // PollPeerV1 and the answer is compared with it). reconnect_observed() takes the phone the
+    // helper observes (the one connected approved phone, #244), provided the store
     // approves it as a wireless identity. Returns the admitted identity.
     core::Result<trust::TransportIdentity> reconnect_observed();
     core::Result<State> acquire_ap(Source source, std::uint32_t channel = 36);

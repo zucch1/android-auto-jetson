@@ -63,8 +63,10 @@ with tempfile.TemporaryDirectory(prefix="bond-restart-", dir=build) as directory
         # The restarted helper admits nothing until the receiver (which approves the managed bond)
         # has reconciled it.
         command(surface.mock, "observe-first")
+        # Unreconciled, the managed bond is no reconnect candidate (#244): refused at observation,
+        # or, were it observed, at reconnect.
         error, early = rpc("poll")
-        assert error == 0 and rpc(f"reconnect {early}")[0] == 1001, "admitted before reconciliation"
+        assert error != 0 or rpc(f"reconnect {early}")[0] == 1001, "admitted before reconciliation"
         assert rpc("reconcile " + peer) == (0, 0)
         assert surface.state()["removed"] == [], "reconciliation removed the approved bond"
         # The mock holds a bonded device that is NOT managed (02:..:02) beside the managed
@@ -93,7 +95,9 @@ with tempfile.TemporaryDirectory(prefix="bond-restart-", dir=build) as directory
         directory_path.chmod(0o500)
         try:
             error, handle = rpc("poll")
-            assert error == 0 and rpc(f"reconnect {handle}")[0] == 1001, "reconnect recorded a bond the helper did not create"
+            # A journalled bond is neither a reconnect nor an enrolment candidate (#244): refused at
+            # observation, or, were it observed, at reconnect.
+            assert error != 0 or rpc(f"reconnect {handle}")[0] == 1001, "reconnect recorded a bond the helper did not create"
             consent(1, wrong=True, expected=1001)
             assert rpc("close")[0] == 0
             command(surface.mock, "restore")

@@ -174,6 +174,10 @@ core::Result<ObservedPeer> SystemHelper::observe(const std::string& sender) {
     if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
     return backend_.observe();
 }
+core::Result<ObservedPeer> SystemHelper::observe_named(const std::string& sender, const PeerIdentity& named) {
+    if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
+    return backend_.observe_named(named);
+}
 core::Result<void> SystemHelper::bind(const std::string& sender, Source source, std::uint64_t handle) {
     if (!authenticate(sender) || !source.generation || !source.confirmation || !handle ||
         bindings_.size() >= kMaxPending) return Error{ErrorCode::helper_rejected};

@@ -60,7 +60,7 @@ foreach(test IN LISTS host_tests)
     # suites under ASan so parallel load cannot push unsplit ASan executable SHA-256 hashing
     # past the 500 ms helper identity deadline.
     if(AA_ENABLE_ASAN AND
-       test MATCHES "^(system_helper_delivery_policy|system_helper_bond_restart|wireless_receiver_helper_startup)$")
+       test MATCHES "^(system_helper_delivery_policy|system_helper_bond_restart|system_helper_several_bonds|wireless_receiver_helper_startup)$")
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()
     # Target-safety guards watch every ancestor of their /tmp/opencode fixtures

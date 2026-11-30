@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <node name="/org/custom/AndroidAutoSystemHelper">
   <interface name="org.custom.AndroidAutoSystemHelper1">
-    <annotation name="org.custom.Contract.SemVer" value="1.5.0"/>
+    <annotation name="org.custom.Contract.SemVer" value="1.6.0"/>
     <method name="PollBootstrapV1">
       <arg name="consumer_generation" type="t" direction="in"/>
       <arg name="source" type="t" direction="in"/>
@@ -52,6 +52,17 @@
       <arg name="observed_handle" type="t" direction="out"/>
       <arg name="bond_address" type="s" direction="out"/>
       <arg name="adapter_identity" type="s" direction="out"/>
+    </method>
+    <!-- 1.6.0 (#244): observes only the named phone (exact bond address and adapter identity),
+         and only while it is listed, bonded and admitted, whatever else is bonded or connected.
+         A 1.5 helper rejects the unknown member; the receiver then falls back to PollPeerV1. -->
+    <method name="PollNamedPeerV1">
+      <arg name="bond_address" type="s" direction="in"/>
+      <arg name="adapter_identity" type="s" direction="in"/>
+      <arg name="error" type="u" direction="out"/>
+      <arg name="observed_handle" type="t" direction="out"/>
+      <arg name="observed_address" type="s" direction="out"/>
+      <arg name="observed_adapter" type="s" direction="out"/>
     </method>
     <method name="BindPeerV1">
       <arg name="consumer_generation" type="t" direction="in"/>

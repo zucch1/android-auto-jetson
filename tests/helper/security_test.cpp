@@ -664,9 +664,9 @@ TEST_F(ManagedBonds, NormalRestartAfterSuccessfulSyncAdmitsLoadedEntries) {
     helper::BluezBackend restarted{bus_address, [] { return std::chrono::steady_clock::now(); }, backend_dir, ::getuid()};
     ASSERT_TRUE(restarted.available());
     ASSERT_TRUE(restarted.apply(helper::Action::register_profile, 0));
+    // Unreconciled, a managed bond is no reconnect candidate (#244): refused at observe or after it.
     const auto early = restarted.observe();
-    ASSERT_TRUE(early);
-    EXPECT_FALSE(restarted.reconnect_peer(early.value().handle)) << "admitted before the first reconciliation";
+    EXPECT_FALSE(early && restarted.reconnect_peer(early.value().handle)) << "admitted before the first reconciliation";
     ASSERT_TRUE(restarted.reconcile_bonds({primary}));
     const auto reconn_obs = restarted.observe();
     ASSERT_TRUE(reconn_obs);
@@ -988,10 +988,10 @@ TEST_P(ProvisionalRestart, ReceiverAnswerDecidesAProvisionalBondAfterHelperResta
         restarted.tick(); std::this_thread::sleep_for(std::chrono::milliseconds{20});
     }
     EXPECT_EQ(removals(mock), 0U) << "cleanup removed a bond before the first reconciliation";
+    // Unreconciled, a managed bond is no reconnect candidate (#244): refused at observe or after it.
     const auto early = restarted.observe();
-    ASSERT_TRUE(early);
-    EXPECT_FALSE(restarted.reconnect_peer(early.value().handle)) << "admitted before the first reconciliation";
-    EXPECT_FALSE(restarted.authorize(early.value().handle)) << "an enrolment opened before the first reconciliation";
+    EXPECT_FALSE(early && restarted.reconnect_peer(early.value().handle)) << "admitted before the first reconciliation";
+    EXPECT_FALSE(early && restarted.authorize(early.value().handle)) << "an enrolment opened before the first reconciliation";
     const auto answer = approved ? restarted.reconcile_bonds({primary}) : restarted.reconcile_bonds({});
     ASSERT_TRUE(answer);
     EXPECT_EQ(answer.value(), 0U);

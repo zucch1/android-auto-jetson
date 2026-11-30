@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "BusClientImpl.hpp"
 #include <algorithm>
+#include <variant>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -196,7 +197,10 @@ core::Result<State> BusClient::reconnect(const trust::TransportIdentity& identit
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
     // A helper incarnation this client has not reconciled admits nothing: reconcile first.
     if (const auto reconciled = impl_->reconcile(approved, false, until); !reconciled) return reconciled.error();
-    const auto peer = impl_->observe(until);
+    const auto* wireless = std::get_if<trust::WirelessIdentity>(&identity);
+    if (!wireless) return Error{ErrorCode::trust_unknown_phone};
+    // The named phone wins over every other bonded or connected device (#244).
+    const auto peer = impl_->observe_named({wireless->bond_address, wireless->adapter}, until);
     if (!peer) return peer.error();
     const trust::TransportIdentity observed{trust::WirelessIdentity{peer.value().identity.address, peer.value().identity.adapter}};
     if (trust::identity_key(observed) != key.value()) return Error{ErrorCode::trust_unknown_phone};

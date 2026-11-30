@@ -189,6 +189,19 @@ struct BusClient::Impl {
         if (!peer.handle) return Error{ErrorCode::helper_rejected};
         return peer;
     }
+    // PollNamedPeerV1 (1.6.0, #244): the helper observes only the named phone, whatever else is
+    // bonded or connected. A pre-1.6 helper answers the unknown member with a protocol mismatch:
+    // then PollPeerV1, whose answer the caller still compares with the named phone.
+    core::Result<ObservedPeer> observe_named(const PeerIdentity& named, Clock::time_point until) {
+        ObservedPeer peer;
+        MessageWriter writer;
+        writer.put_string(named.address).put_string(named.adapter);
+        const auto polled = rpc("PollNamedPeerV1", "ss", writer, until, &peer);
+        if (!polled && polled.error().code() == ErrorCode::helper_protocol_mismatch) return observe(until);
+        if (!polled) return polled.error();
+        if (!peer.handle) return Error{ErrorCode::helper_rejected};
+        return peer;
+    }
     core::Result<void> revoke(const PeerIdentity& identity, Clock::time_point until) {
         MessageWriter writer;
         writer.put_string(identity.address).put_string(identity.adapter);

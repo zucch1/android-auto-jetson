@@ -23,6 +23,7 @@ public:
     std::string state_error() const;
     core::Result<State> apply(Action, std::uint32_t) override;
     core::Result<ObservedPeer> observe() override;
+    core::Result<ObservedPeer> observe_named(const PeerIdentity&) override;
     core::Result<State> authorize(std::uint64_t) override;
     core::Result<State> reconnect_peer(std::uint64_t) override;
     core::Result<void> revoke_peer(const PeerIdentity&) override;
