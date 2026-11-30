@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <charconv>
 #include <iostream>
+#include <sstream>
 #include <poll.h>
 #include <thread>
 #include <unistd.h>
@@ -45,6 +46,9 @@ public:
     }
     core::Result<State> reconnect_peer(std::uint64_t) override { return State::active; }
     core::Result<void> revoke_peer(const PeerIdentity&) override { return {}; }
+    // Admits no bond: an approval is always unadmitted, so its one phone can be enrolled again.
+    // (A constant: the client leaves "fixture-adapter" identities out of the set it sends.)
+    core::Result<std::uint64_t> reconcile_bonds(const std::vector<PeerIdentity>&) override { return std::uint64_t{1}; }
     core::Result<void> revoke(std::uint64_t) override { cleanup(); return {}; }
 private:
     const char* path_;
@@ -200,6 +204,18 @@ int receiver(const char* address, const std::filesystem::path& store_path, bool 
             if (command == "unknown") candidate = trust::WirelessIdentity{"02:00:00:00:00:04", "fixture-adapter"};
             const auto response = helper.value()->reconnect(candidate);
             result = response ? core::Result<void>{} : core::Result<void>{response.error()};
+        } else if (command.starts_with("seed-wireless ") || command.starts_with("reconnect-as ")) {
+            // seed-wireless|reconnect-as <address> <adapter>: approve, or reconnect, that identity (#244).
+            std::istringstream input{command};
+            std::string op; trust::WirelessIdentity named;
+            input >> op >> named.bond_address >> named.adapter;
+            if (op == "seed-wireless") {
+                const auto approved = store.approve(named);
+                result = approved ? core::Result<void>{} : core::Result<void>{approved.error()};
+            } else {
+                const auto response = helper.value()->reconnect(named);
+                result = response ? core::Result<void>{} : core::Result<void>{response.error()};
+            }
         } else if (command == "bootstrap-wait") {
             // GetBootstrapWaitV1 for the reconnect's empty-source lease (consumer generation 1).
             const auto wait = helper.value()->bootstrap_wait({1, 0});

@@ -189,11 +189,9 @@ bootstrap. An approved reconnect needs no new `AddPhone` transaction. Failure
 of any link denies credentials without changing trust.
 
 Which phone a reconnect observes (#244): with `--phone-id`, `BusClient::reconnect`
-names it (`PollNamedPeerV1`, helper 1.6.0) and only that phone, while listed, bonded
-and admitted, is observed. Otherwise `reconnect_observed()` takes the one approved
-phone with a Bluetooth link; unrelated, revoked and out-of-range bonds neither block
-nor win, and two connected approved phones are refused rather than ordered. The rule
-is in [system-helper.md](system-helper.md) (System bus API).
+names it (`PollNamedPeerV1`, helper 1.6.0) and only that phone is observed. Otherwise
+`reconnect_observed()` uses the unnamed rule, for standalone use. Both, the wait for
+HFP included, are in [system-helper.md](system-helper.md) ("Peer selection").
 
 ### Handoff source contract
 

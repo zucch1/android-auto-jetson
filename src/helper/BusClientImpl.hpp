@@ -63,11 +63,21 @@ struct BusClient::Impl {
     }
     Impl(BusConnection connection, trust::ApprovedPhoneStore& approvals)
         : bus(std::move(connection)), store(approvals) {}
+    // The reply a 1.5 helper gives to a member it does not know: a "ut" method return of exactly
+    // (1002, 0). A helper that knows a poll member answers it as "utss", errors included.
+    static bool unknown_member_reply(const ParsedMessage& reply) {
+        if (reply.type != MessageType::method_return || reply.signature != "ut") return false;
+        Cursor body{reply.body};
+        const auto error = body.read_u32();
+        const auto value = body.read_u64();
+        return error && value && error.value() == static_cast<std::uint32_t>(ErrorCode::helper_protocol_mismatch) &&
+               !value.value() && body.done();
+    }
     // All transaction helpers require mutex ownership, including failure cleanup.
     core::Result<std::uint64_t> rpc(const char* member, const char* signature, MessageWriter writer,
                                     Clock::time_point until, ObservedPeer* observed = nullptr,
                                     HandoffFailure* failure = nullptr, ApSnapshot* snapshot = nullptr,
-                                    PairingComparison* comparison = nullptr) {
+                                    PairingComparison* comparison = nullptr, bool* unknown_member = nullptr) {
         if (Clock::now() >= until) return Error{ErrorCode::timeout};
         bus.deadline(until);
         // These daemon answers are only meaningful because the socket itself was
@@ -94,6 +104,7 @@ struct BusClient::Impl {
         if (!reply) return Error{Clock::now() >= until ? ErrorCode::timeout : ErrorCode::helper_unavailable};
         const core::SecretScope wipe_body{reply.value().body, snapshot != nullptr};
         if (Clock::now() >= until) return Error{ErrorCode::timeout};
+        if (unknown_member) *unknown_member = unknown_member_reply(reply.value());
         if (reply.value().type != MessageType::method_return || reply.value().signature !=
             (comparison ? "utuss" : snapshot ? "utssssut" : failure ? "utssu" : observed ? "utss" : "ut"))
             return Error{ErrorCode::helper_protocol_mismatch};
@@ -190,14 +201,16 @@ struct BusClient::Impl {
         return peer;
     }
     // PollNamedPeerV1 (1.6.0, #244): the helper observes only the named phone, whatever else is
-    // bonded or connected. A pre-1.6 helper answers the unknown member with a protocol mismatch:
-    // then PollPeerV1, whose answer the caller still compares with the named phone.
+    // bonded or connected. Only the exact answer a 1.5 helper gives to an unknown member falls back
+    // to PollPeerV1, whose answer the caller still compares with the named phone. Any other
+    // failure, a malformed 1.6 reply included, is final.
     core::Result<ObservedPeer> observe_named(const PeerIdentity& named, Clock::time_point until) {
         ObservedPeer peer;
         MessageWriter writer;
         writer.put_string(named.address).put_string(named.adapter);
-        const auto polled = rpc("PollNamedPeerV1", "ss", writer, until, &peer);
-        if (!polled && polled.error().code() == ErrorCode::helper_protocol_mismatch) return observe(until);
+        bool unknown_member = false;
+        const auto polled = rpc("PollNamedPeerV1", "ss", writer, until, &peer, nullptr, nullptr, nullptr, &unknown_member);
+        if (unknown_member) return observe(until);
         if (!polled) return polled.error();
         if (!peer.handle) return Error{ErrorCode::helper_rejected};
         return peer;

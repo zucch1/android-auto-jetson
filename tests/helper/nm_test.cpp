@@ -778,9 +778,8 @@ TEST_F(NmDaemon, ExpiredHandoffRejectsOnUseWithoutPlatformTick) {
     const auto began = Clock::now(); std::atomic<std::int64_t> elapsed{};
     BluezBackend bluetooth{address, [&] { return began + std::chrono::milliseconds{elapsed.load()}; }, directory.string(), ::getuid()};
     ASSERT_TRUE(bluetooth.apply(Action::register_profile, 0));
-    ASSERT_EQ(bluez.command("paired"), "ok"); const auto observed = bluetooth.observe();
-    // Unreconciled, the managed bond is no reconnect candidate (#244): refused at observe or at reconnect.
-    EXPECT_FALSE(observed && bluetooth.reconnect_peer(observed.value().handle)) << "admitted before the first reconciliation";
+    ASSERT_EQ(bluez.command("paired"), "ok"); const auto observed = bluetooth.observe(); ASSERT_TRUE(observed);
+    EXPECT_FALSE(bluetooth.reconnect_peer(observed.value().handle)) << "admitted before the first reconciliation";
     ASSERT_TRUE(bluetooth.reconcile_bonds(kSeededApproval));
     const auto reconciled = bluetooth.observe(); ASSERT_TRUE(reconciled);
     ASSERT_TRUE(bluetooth.reconnect_peer(reconciled.value().handle));
@@ -843,9 +842,8 @@ TEST_F(NmDaemon, AcceptedBootstrapOutlivesAdmissionButNotItsOwnTenSeconds) {
     const auto began = Clock::now(); std::atomic<std::int64_t> elapsed{};
     BluezBackend bluetooth{address, [&] { return began + std::chrono::milliseconds{elapsed.load()}; }, directory.string(), ::getuid()};
     ASSERT_TRUE(bluetooth.apply(Action::register_profile, 0));
-    ASSERT_EQ(bluez.command("paired"), "ok"); const auto observed = bluetooth.observe();
-    // Unreconciled, the managed bond is no reconnect candidate (#244): refused at observe or at reconnect.
-    EXPECT_FALSE(observed && bluetooth.reconnect_peer(observed.value().handle)) << "admitted before the first reconciliation";
+    ASSERT_EQ(bluez.command("paired"), "ok"); const auto observed = bluetooth.observe(); ASSERT_TRUE(observed);
+    EXPECT_FALSE(bluetooth.reconnect_peer(observed.value().handle)) << "admitted before the first reconciliation";
     ASSERT_TRUE(bluetooth.reconcile_bonds(kSeededApproval));
     const auto reconciled = bluetooth.observe(); ASSERT_TRUE(reconciled);
     ASSERT_TRUE(bluetooth.reconnect_peer(reconciled.value().handle));

@@ -44,7 +44,9 @@ bool BluezBackend::Impl::inventory(std::vector<Device>& devices) {
             if (g_variant_lookup(props, "Address", "&s", &address) && address_valid(address) &&
                 g_variant_lookup(props, "AddressType", "&s", &type) && std::string_view{type} == "public" &&
                 g_variant_lookup(props, "Adapter", "&o", &adapter) &&
-                g_variant_lookup(props, "Paired", "b", &paired) && devices.size() < 256) {
+                g_variant_lookup(props, "Paired", "b", &paired)) {
+                // Never truncated: a device left out could be the second connected phone that makes
+                // a choice ambiguous, or an approved bond. The reply size above bounds the list.
                 devices.push_back({path, adapter, {address, {}}, paired != FALSE && bonded != FALSE, connected != FALSE});
             }
             g_variant_unref(props);
@@ -105,8 +107,10 @@ std::optional<BluezBackend::Impl::Observation> BluezBackend::Impl::consume(std::
 // Wi-Fi credentials to the other one. With none connected, exactly one enrolment candidate is
 // observed (reconnect then refuses it: not admitted), else exactly one reconnect candidate with
 // no enrolment candidate (a window before HFP comes up, #160), else a lone listed device (the
-// pre-#244 rule; later checks refuse it when it is journalled or unreconciled). Anything else is refused. A named
-// phone (observe(&named)) is observed alone, connected or not, and only while it is admitted.
+// pre-#244 rule; later checks refuse it when it is journalled or unreconciled). Anything else is
+// refused. The decision table is in docs/system-helper.md ("Peer selection"). This unnamed rule is
+// for standalone use; a named phone (observe_named(named)) is observed alone, connected or not, and
+// only while it is admitted.
 // Every later check (exact(): path, adapter, identity, epochs; admitted(); revoked history) still
 // runs against the live inventory at use, so a device replaced, re-bonded or gone in between fails.
 core::Result<ObservedPeer> BluezBackend::Impl::select(const PeerIdentity* named) {
@@ -138,7 +142,8 @@ core::Result<ObservedPeer> BluezBackend::Impl::select(const PeerIdentity* named)
         // A lone listed device is observed as before #244 (a journalled or not yet reconciled bond):
         // reconnect and enrolment then refuse it with their own checks.
         else if (approved.empty() && devices.size() == 1) chosen = &devices.front();
-        else refusal = approved.empty() ? "no eligible device is listed"
+        else refusal = devices.empty() ? "no eligible device is listed"
+                     : approved.empty() ? "the listed devices are unreconciled or mid-enrolment"
                                         : "two or more approved phones are bonded and none is connected";
     }
     if (!chosen) {

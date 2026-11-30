@@ -109,6 +109,10 @@ inline constexpr std::size_t kMaxIdentityFieldBytes = 512;
 // rejects identities that carry no usable identity material.
 [[nodiscard]] std::string identity_key(const TransportIdentity& identity);
 
+// The identity in its one matching spelling: the bond address, and the adapter when it is
+// MAC-shaped, in upper case (as BlueZ prints them).
+[[nodiscard]] WirelessIdentity canonical_wireless(WirelessIdentity identity);
+
 // Classification of a canonical key against the serial-less wired policy
 // (audit M12). It inspects the KEY, never the stored variant, so a "w1:" key
 // held as an OpaqueIdentity (approve_once(PhoneIdentity), legacy migration) is

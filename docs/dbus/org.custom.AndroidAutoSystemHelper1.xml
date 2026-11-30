@@ -53,9 +53,9 @@
       <arg name="bond_address" type="s" direction="out"/>
       <arg name="adapter_identity" type="s" direction="out"/>
     </method>
-    <!-- 1.6.0 (#244): observes only the named phone (exact bond address and adapter identity),
-         and only while it is listed, bonded and admitted, whatever else is bonded or connected.
-         A 1.5 helper rejects the unknown member; the receiver then falls back to PollPeerV1. -->
+    <!-- 1.6.0 (#244): observes only the named phone; docs/system-helper.md, "Peer selection", has
+         the rule for both polls. Only a 1.5 helper's exact reply to an unknown member makes the
+         receiver fall back to PollPeerV1. -->
     <method name="PollNamedPeerV1">
       <arg name="bond_address" type="s" direction="in"/>
       <arg name="adapter_identity" type="s" direction="in"/>
