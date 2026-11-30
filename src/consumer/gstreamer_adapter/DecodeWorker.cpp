@@ -148,7 +148,9 @@ struct DecodeHelper::Worker::State final {
             time_out();
         }
         if (fault) { return *fault; }
-        if (stop_at && !(reply && operation == Operation::submit)) {
+        // Without a reply the wait ended on stop_at. An optimized GCC 13 build
+        // needs the plain check to see that *reply is set below.
+        if (!reply || (stop_at && operation != Operation::submit)) {
             reply.reset();
             return Error{ErrorCode::cancelled};
         }
