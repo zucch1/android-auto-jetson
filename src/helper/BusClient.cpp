@@ -246,13 +246,15 @@ core::Result<std::optional<PeerIdentity>> BusClient::prepare(core::ConsumerId ge
     if (!bound) return bound.error();
     // A phone that is already approved cannot be enrolled again: refuse it here, before a
     // PairingRequest or a grant exists (#244). The store alone does not decide: an approval the
-    // helper does not admit is enrolled again (bond_reconcile_unadmitted_enrol_again), so the
-    // refusal holds only while the helper reports every approval admitted.
+    // helper does not admit is enrolled again (bond_reconcile_unadmitted_enrol_again). Every
+    // approval admitted answers for this one too; otherwise the helper is asked about this phone.
+    // (A 1.5 helper cannot say: its enrolment is refused at ConfirmPhonePairing, as before.)
     const auto key = trust::validated_key(trust::WirelessIdentity{peer.value().identity.address, peer.value().identity.adapter});
     if (key && impl_->store.lookup(trust::PhoneIdentity{key.value()}) == trust::Decision::approved) {
         const auto reconciled = impl_->reconcile(approved_bonds(impl_->store), false, until);
         if (!reconciled) return reconciled.error();
-        if (!static_cast<std::uint32_t>(reconciled.value())) return Error{ErrorCode::helper_rejected};
+        if (!static_cast<std::uint32_t>(reconciled.value()) || impl_->admits(peer.value().identity, until))
+            return Error{ErrorCode::helper_rejected};
     }
     return std::optional<PeerIdentity>{peer.value().identity};
 }

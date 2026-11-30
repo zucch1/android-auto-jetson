@@ -167,6 +167,7 @@ private:
     };
     core::Result<void> authenticate(const std::string& sender, bool startup_probe = false);
     void expire(Time now);
+    core::Result<ObservedPeer> only_unbound(core::Result<ObservedPeer> observed);
     IdentityLookup& identities_;
     Backend& backend_;
     std::optional<ReceiverIdentity> receiver_;
@@ -175,6 +176,7 @@ private:
     std::optional<Source> lease_;
     struct Binding { Source source; std::uint64_t handle; };
     std::vector<Binding> bindings_;
+    std::vector<ObservedPeer> unbound_; // observed, not bound or used yet (#244)
     std::optional<Binding> handoff_binding_;
     std::optional<ApSnapshot> handoff_snapshot_;
     // An activation's credentials are released over RFCOMM to one phone only.

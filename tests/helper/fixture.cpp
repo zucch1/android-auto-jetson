@@ -204,6 +204,9 @@ int receiver(const char* address, const std::filesystem::path& store_path, bool 
             if (command == "unknown") candidate = trust::WirelessIdentity{"02:00:00:00:00:04", "fixture-adapter"};
             const auto response = helper.value()->reconnect(candidate);
             result = response ? core::Result<void>{} : core::Result<void>{response.error()};
+        } else if (command == "reconnect-observed") {
+            const auto response = helper.value()->reconnect_observed();
+            result = response ? core::Result<void>{} : core::Result<void>{response.error()};
         } else if (command.starts_with("seed-wireless ") || command.starts_with("reconnect-as ")) {
             // seed-wireless|reconnect-as <address> <adapter>: approve, or reconnect, that identity (#244).
             std::istringstream input{command};

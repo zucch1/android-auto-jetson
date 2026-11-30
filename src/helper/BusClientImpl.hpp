@@ -40,18 +40,10 @@ struct BusClient::Impl {
         // Only exact BlueZ addresses can name a helper bond; any other stored wireless identity
         // (never produced by the helper) matches nothing, so leaving it out changes nothing,
         // whereas sending it would make the helper refuse the whole set.
-        const auto exact = [](const std::string& value) {
-            if (value.size() != 17) return false;
-            for (std::size_t i = 0; i < value.size(); ++i) {
-                const char c = value[i];
-                if (i % 3 == 2 ? c != ':' : !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
-            }
-            return true;
-        };
         std::vector<std::pair<std::string, std::string>> entries;
         entries.reserve(approved.size());
         for (const auto& peer : approved)
-            if (exact(peer.address) && exact(peer.adapter)) entries.emplace_back(peer.address, peer.adapter);
+            if (exact_address(peer.address) && exact_address(peer.adapter)) entries.emplace_back(peer.address, peer.adapter);
         MessageWriter writer;
         writer.put_string_pairs(entries);
         const auto result = rpc("ReconcileBondsV1", "a(ss)", writer, until);
@@ -63,6 +55,14 @@ struct BusClient::Impl {
     }
     Impl(BusConnection connection, trust::ApprovedPhoneStore& approvals)
         : bus(std::move(connection)), store(approvals) {}
+    static bool exact_address(const std::string& value) {
+        if (value.size() != 17) return false;
+        for (std::size_t i = 0; i < value.size(); ++i) {
+            const char c = value[i];
+            if (i % 3 == 2 ? c != ':' : !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
+        }
+        return true;
+    }
     // The reply a 1.5 helper gives to a member it does not know: a "ut" method return of exactly
     // (1002, 0). A helper that knows a poll member answers it as "utss", errors included.
     static bool unknown_member_reply(const ParsedMessage& reply) {
@@ -214,6 +214,17 @@ struct BusClient::Impl {
         if (!polled) return polled.error();
         if (!peer.handle) return Error{ErrorCode::helper_rejected};
         return peer;
+    }
+    // Whether the helper admits this approved phone. It answers PollNamedPeerV1 for an admitted phone
+    // only; a 1.5 helper, or any other failure, reports nothing the caller may act on.
+    bool admits(const PeerIdentity& named, Clock::time_point until) {
+        // No helper names a bond by any other spelling, so none can be admitted.
+        if (!exact_address(named.address) || !exact_address(named.adapter)) return false;
+        ObservedPeer peer;
+        MessageWriter writer;
+        writer.put_string(named.address).put_string(named.adapter);
+        const auto polled = rpc("PollNamedPeerV1", "ss", writer, until, &peer);
+        return polled && peer.handle;
     }
     core::Result<void> revoke(const PeerIdentity& identity, Clock::time_point until) {
         MessageWriter writer;

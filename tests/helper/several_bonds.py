@@ -131,6 +131,8 @@ with tempfile.TemporaryDirectory(prefix="several-bonds-", dir=build) as director
         error, handle, address = peek()
         assert (error, address) == (0, "02:00:00:00:00:01"), "the new phone was not the enrolment candidate"
         assert rpc(f"bind {handle} 1")[0] == 0
+        # A later observation of the device replaces unbound ones only, never this bound one.
+        assert [peek()[0] for _ in range(2)] == [0, 0]
         error, grant = rpc("issue 1")
         assert error == 0 and rpc(f"open {grant}")[0] == 0, "the enrolment window did not open"
         assert rpc("close")[0] == 0
@@ -234,6 +236,27 @@ for admitted in (True, False):
                 assert add_phone(surface) == "", "an unadmitted approval could not be enrolled again"
             drain()
             assert ("PairingRequest" in requests) == (not admitted), requests
+            if admitted:
+                # Only an unadmitted device is there: each poll is refused by the receiver and its
+                # observation replaces the previous one, so retries never fill the helper's 16 slots.
+                assert command(surface.mock, "link-down") == "ok"
+                refusals = {command(surface.receiver, "reconnect-observed") for _ in range(20)}
+                assert len(refusals) == 1 and refusals.isdisjoint({"0", "1001"}), refusals
+                assert command(surface.mock, "link-up") == "ok"
+                assert command(surface.receiver, "reconnect-observed") == "0", "refused polls blocked the approved phone"
+                # An approval the helper does not admit (the extra phone) beside the admitted one:
+                # the connected admitted phone is still refused at once.
+                assert command(surface.receiver, f"seed-wireless {extra(0)} {ADAPTER}") == "0"
+                requests.clear()
+                for _ in range(17):
+                    refusal = add_phone(surface)
+                    assert "system helper rejected request" in refusal, refusal or "an admitted phone got a request"
+                drain()
+                assert "PairingRequest" not in requests, requests
+                assert command(surface.receiver, "pending-pairings") == "0"
+                # The unadmitted approval itself can be enrolled again.
+                assert command(surface.mock, "link-down") == "ok"
+                assert add_phone(surface) == "", "an unadmitted approval could not be enrolled again"
             assert command(surface.mock, "ingress") == ""
 
 print("PASS several bonds: one connected approved phone or the named one is observed; ambiguity is "

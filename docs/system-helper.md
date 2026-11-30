@@ -325,6 +325,8 @@ in range or not, and the adapter is shared (#136), so each eligible device is so
 admitted, and refuses everything else; other devices never matter. Refusals are 1001 and logged
 without identifiers. Observation never relaxes a later check: `exact()` compares the device's
 object path, adapter, identity and generations at every use, and admission rechecks revocation.
+A newer observation of a device replaces an older one that nobody bound or used, so a receiver that
+polls again after refusing an answer holds one of the 16 observation slots, not all of them.
 
 Enrolment (`RequestAddPhone`) observes with `PollPeerV1`. Known standalone limits, which go away
 when infotainment pairs phones (resource-handoff.md §4.2, row 7):
@@ -332,8 +334,9 @@ when infotainment pairs phones (resource-handoff.md §4.2, row 7):
 - While an approved phone is connected, or is the only candidate, it is what gets observed. The
   receiver then refuses `RequestAddPhone` at once, with no `PairingRequest` and no grant, so a
   second phone cannot be added until the first one's Bluetooth link is down. (An approval the
-  helper does not admit can still be enrolled again; while any such approval exists, an approved
-  phone is refused only at `ConfirmPhonePairing`.)
+  helper does not admit can still be enrolled again; beside one, the receiver asks the helper about
+  the observed phone with `PollNamedPeerV1`. A 1.5 helper cannot say, so there that phone is refused
+  only at `ConfirmPhonePairing`.)
 - A new phone must be the only unadmitted device listed. A phone whose earlier enrolment is still
   journalled is not counted, so an unrelated device can be observed beside it; that device still
   needs `ConfirmPhonePairing` and an accepted comparison.
