@@ -184,6 +184,8 @@ def drain_stderr(driver):
 def start_display(args, video, input_sock, autostart, env, decoder_backend: str | None = None):
     argv = [args.display, "--test-only-control-stdin", "--video-socket", video,
             "--input-socket", input_sock]
+    if args.decode_worker:
+        argv.append("--decode-worker")
     if autostart:
         argv.append("--test-only-autostart")
     if decoder_backend is not None:
@@ -852,6 +854,7 @@ def main():
     parser.add_argument("--display", required=True)
     parser.add_argument("--receiver", required=True)
     parser.add_argument("--fixture", required=True)
+    parser.add_argument("--decode-worker", action="store_true")
     parser.add_argument("--case", required=True,
                         choices=("replay", "flow", "absent", "stalled", "stopfail",
                                  "stopreject", "diagnostics-bootstrap", "diagnostics-factory",

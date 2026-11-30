@@ -253,6 +253,17 @@ if(NOT CMAKE_CROSSCOMPILING)
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             TIMEOUT 300)
     endforeach()
+    foreach(case replay reattach)
+        add_test(NAME dummy_display_exec_worker_${case} COMMAND "${AA_DBUS_RUN_SESSION}" --
+            "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/display/executable_display_test.py"
+            --display "$<TARGET_FILE:aa-dummy-display>"
+            --receiver "$<TARGET_FILE:aa-test-receiver>"
+            --fixture "${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264"
+            --case ${case} --decode-worker)
+        set_tests_properties(dummy_display_exec_worker_${case} PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
+    endforeach()
 endif()
 
 unset(AA_DISPLAY_SOURCES)

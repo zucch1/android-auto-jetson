@@ -218,6 +218,21 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   - Tests: reentrant callbacks, close with work queued, close racing a release, loss and IDR recovery, repeated
     setup and reconnect.
   - CPU baseline parity at 720p30 under the existing gates.
+- **CPU worker opt-in:** set `DecodeConfig::execution = DecodeExecution::worker` or use
+  `aa-dummy-display --decode-worker`. Submission waits for acknowledgement of the whole AU at
+  the existing 4 MiB backend feed queue. The five-second correlation retention includes
+  the handoff delay and uses the existing drop-to-IDR policy. At most one AU is copied into
+  the handoff at a time. The
+  worker returns at most four decoded I420 frames per handoff, in backend dequeue order.
+  Callbacks run on the pump caller after the worker releases them. A callback can submit,
+  signal EOS or close. A nested pump returns zero while the outer pump owns publication.
+  Close cancels the handoff, counts accepted AUs that were never published or otherwise
+  reported lost, and joins the worker on healthy teardown.
+- **CPU worker faults:** a backend handoff that fails to make progress for 500 ms returns
+  `timeout` and stops admission and publication. Startup reports progress between backend
+  discovery steps and pipeline construction. The owner retains backend resources until it
+  can tear down. If teardown misses the one-second deadline, the close report records
+  `restart_required` and further worker opens require a process restart.
 - **GPU paths** (PR 4) add the one-slot latest-wins mailbox with a `superseded` counter. Fences are polled off the
   GUI and render threads.
 

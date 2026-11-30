@@ -45,8 +45,10 @@ pkg_check_modules(AA_CONSUMER_GST REQUIRED IMPORTED_TARGET
     NO_CMAKE_PATH NO_CMAKE_ENVIRONMENT_PATH
     gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
 
+find_package(Threads REQUIRED)
 set(AA_CONSUMER_SOURCES
-    src/consumer/gstreamer_adapter/DecodeHelper.cpp)
+    src/consumer/gstreamer_adapter/DecodeHelper.cpp
+    src/consumer/gstreamer_adapter/DecodeWorker.cpp)
 set(AA_CONSUMER_TEST_SOURCES
     tests/consumer/consumer_decode_test.cpp
     tools/aa-decode-probe/src/discovery.cpp)
@@ -61,7 +63,7 @@ set_target_properties(aareceiver-consumer PROPERTIES
     CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
     POSITION_INDEPENDENT_CODE ON)
 target_include_directories(aareceiver-consumer PUBLIC "${CMAKE_SOURCE_DIR}/include")
-target_link_libraries(aareceiver-consumer PUBLIC aa_core PRIVATE PkgConfig::AA_CONSUMER_GST)
+target_link_libraries(aareceiver-consumer PUBLIC aa_core PRIVATE PkgConfig::AA_CONSUMER_GST Threads::Threads)
 # FindPkgConfig leaves -l inputs as bare names when a root-only toolchain
 # re-roots the overlay libdir out of find_library's reach, and its imported
 # target does not carry the reported -L dirs. Re-attach them so executables
@@ -93,7 +95,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         POSITION_INDEPENDENT_CODE ON)
     target_include_directories(aareceiver-consumer-testclock PUBLIC "${CMAKE_SOURCE_DIR}/include")
     target_compile_definitions(aareceiver-consumer-testclock PUBLIC AA_DECODE_HELPER_TEST_CLOCK=1)
-    target_link_libraries(aareceiver-consumer-testclock PUBLIC aa_core PRIVATE PkgConfig::AA_CONSUMER_GST)
+    target_link_libraries(aareceiver-consumer-testclock PUBLIC aa_core PRIVATE PkgConfig::AA_CONSUMER_GST Threads::Threads)
     if(AA_CONSUMER_GST_LIBRARY_DIRS)
         target_link_directories(aareceiver-consumer-testclock PUBLIC ${AA_CONSUMER_GST_LIBRARY_DIRS})
     endif()
@@ -141,6 +143,9 @@ if(AA_ENABLE_ASAN)
 endif()
 
 if(NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME consumer_decode_worker COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeWorker.*)
+    add_test(NAME consumer_decode_worker_fault
+        COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeWorkerFault.*)
     add_test(NAME consumer_decode_caps COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeCaps.*)
     add_test(NAME consumer_decode_fixture COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeFixture.*)
     add_test(NAME consumer_decode_backend COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeBackend.*)
@@ -152,7 +157,8 @@ if(NOT CMAKE_CROSSCOMPILING)
 add_test(NAME consumer_decode_correlation COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeCorrelation.*)
     set_tests_properties(consumer_decode_caps consumer_decode_fixture consumer_decode_backend
         consumer_decode_probe consumer_decode_admission consumer_decode_correlation
-        consumer_decode_runtime consumer_decode_timing PROPERTIES TIMEOUT 120)
+        consumer_decode_runtime consumer_decode_timing consumer_decode_worker consumer_decode_worker_fault
+        PROPERTIES TIMEOUT 120)
     # Host-only tamper regression drivers: each configures the actual root project
     # for cross against the fixture-only hash-gated sysroot/overlay pair, changes a
     # fixture input AFTER configure, and proves the direct aareceiver-consumer build

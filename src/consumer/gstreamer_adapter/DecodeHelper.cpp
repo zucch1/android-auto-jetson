@@ -11,6 +11,7 @@
 #include "DecodeTestAccess.hpp"
 #endif
 #include "DecodeArrivalProbe.hpp"
+#include "DecodeWorker.hpp"
 
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
@@ -205,6 +206,7 @@ struct DecodeHelper::Impl final {
     DecodeReport report{};
     protocol::VideoProfile caps{};
     FrameCallback on_frame{};
+    std::function<void(DecodedFrame&&)> on_worker_frame{};
     DecodeCompletionObserver on_completion{};
     std::uint64_t session_ns{};
     std::uint64_t frame_duration_ns{};
@@ -229,6 +231,7 @@ struct DecodeHelper::Impl final {
     // bounded-age correlation lifecycle (pending map + awaiting_idr resync).
     DecodeSessionState session{};
     bool eos_sent{false};
+    bool eos_drained{false};
 
     ~Impl() { release(); }
 
@@ -311,6 +314,8 @@ struct DecodeHelper::Impl final {
 
 DecodeHelper::DecodeHelper(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
+DecodeHelper::DecodeHelper(std::unique_ptr<Worker> worker) noexcept : worker_(std::move(worker)) {}
+
 #ifdef AA_DECODE_HELPER_TEST_CLOCK
 void DecodeHelperTestAccess::post_pipeline_error(DecodeHelper& helper) {
     GError* error = g_error_new_literal(GST_STREAM_ERROR, GST_STREAM_ERROR_FAILED, "injected");
@@ -327,7 +332,13 @@ DecodeHelper::DecodeHelper(DecodeHelper&& other) noexcept = default;
 DecodeHelper& DecodeHelper::operator=(DecodeHelper&& other) noexcept = default;
 
 DecodeReport DecodeHelper::probe_backends(protocol::VideoCodec codec) {
+    return probe_backends_local(codec, {}).value();
+}
+
+std::optional<DecodeReport> DecodeHelper::probe_backends_local(protocol::VideoCodec codec,
+                                                              const OpenProgress& progress) {
     ensure_gstreamer_initialized();
+    if (progress && !progress()) { return std::nullopt; }
     DecodeReport report;
     report.codec = codec;
     for (const auto* name : {"appsrc", codec_parser(codec), "videoconvert", "appsink"}) {
@@ -339,6 +350,7 @@ DecodeReport DecodeHelper::probe_backends(protocol::VideoCodec codec) {
         }
     }
 
+    if (progress && !progress()) { return std::nullopt; }
     const BackendCandidate conversion =
         probe_candidate(KnownDecoder{kNvmmConversionElement, false, false});
     report.nvmm_conversion_available = conversion.available && conversion.viable;
@@ -352,6 +364,7 @@ DecodeReport DecodeHelper::probe_backends(protocol::VideoCodec codec) {
     case protocol::VideoCodec::av1: known = {{"nvv4l2decoder",true,true},{"dav1ddec",false,false},{"av1dec",false,false}}; break;
     }
     for (const auto& entry : known) {
+        if (progress && !progress()) { return std::nullopt; }
         BackendCandidate candidate = probe_candidate(entry);
         if (candidate.available && !accepts_codec(entry.element,codec)) {
             candidate.viable = false;
@@ -469,15 +482,36 @@ core::Result<DecodeHelper> DecodeHelper::open(DecodeConfig config) {
 }
 
 core::Result<DecodeHelper> DecodeHelper::open_with_clock(DecodeConfig config, Now now) {
+    if (config.execution == DecodeExecution::worker) {
+        return Worker::open(std::move(config), [now = std::move(now)](DecodeConfig backend,
+                                                                  const OpenProgress& progress) {
+            return open_local(std::move(backend), now, progress);
+        });
+    }
+    return open_local(std::move(config), std::move(now));
+}
+
+core::Result<DecodeHelper> DecodeHelper::open_local(DecodeConfig config, Now now,
+                                                   const OpenProgress& progress) {
 #else
 core::Result<DecodeHelper> DecodeHelper::open(DecodeConfig config) {
+    if (config.execution == DecodeExecution::worker) {
+        return Worker::open(std::move(config), open_local);
+    }
+    return open_local(std::move(config));
+}
+
+core::Result<DecodeHelper> DecodeHelper::open_local(DecodeConfig config,
+                                                   const OpenProgress& progress) {
 #endif
     ensure_gstreamer_initialized();
 
     if (!protocol::valid_video_profile(config.caps)) {
         return Error{ErrorCode::channel_caps_unsupported};
     }
-    DecodeReport report = probe_backends(config.caps.codec);
+    auto detected = probe_backends_local(config.caps.codec, progress);
+    if (!detected) { return Error{ErrorCode::cancelled}; }
+    DecodeReport report = std::move(*detected);
     if (!report.software_path_available) { return Error{ErrorCode::channel_decode_unavailable}; }
     report.requested = config.backend;
 
@@ -505,6 +539,7 @@ core::Result<DecodeHelper> DecodeHelper::open(DecodeConfig config) {
         return false;
     };
 
+    if (progress && !progress()) { return Error{ErrorCode::cancelled}; }
     std::string nvidia_cause = selection.nvidia_cause;
     auto built = impl->build_pipeline(selection.element, needs_nvmm_conversion(selection.element));
     if (!built.has_value()) {
@@ -526,6 +561,7 @@ core::Result<DecodeHelper> DecodeHelper::open(DecodeConfig config) {
         if (!selection.usable) {
             return core::Result<DecodeHelper>{Error{ErrorCode::channel_decode_unavailable}};
         }
+        if (progress && !progress()) { return Error{ErrorCode::cancelled}; }
         built = impl->build_pipeline(selection.element, needs_nvmm_conversion(selection.element));
         if (!built.has_value()) {
             return core::Result<DecodeHelper>{Error{ErrorCode::channel_decode_failed}};
@@ -540,6 +576,13 @@ core::Result<DecodeHelper> DecodeHelper::open(DecodeConfig config) {
 }
 
 core::Result<void> DecodeHelper::submit(const ipc::VideoAccessUnit& access_unit) {
+    if (worker_) { return worker_->submit(access_unit); }
+    return submit_local(access_unit, access_unit.payload.size());
+}
+
+core::Result<void> DecodeHelper::submit_local(const ipc::VideoAccessUnit& access_unit,
+                                              std::size_t payload_size,
+                                              DecodeSessionState::Clock::duration handoff_age) {
     if (!impl_ || impl_->pipeline == nullptr) {
         return core::Result<void>{Error{ErrorCode::invalid_argument}};
     }
@@ -549,7 +592,7 @@ core::Result<void> DecodeHelper::submit(const ipc::VideoAccessUnit& access_unit)
     if (impl_->eos_sent) {
         return core::Result<void>{Error{ErrorCode::invalid_argument}};
     }
-    if (access_unit.payload.empty()) {
+    if (payload_size == 0) {
         return core::Result<void>{Error{ErrorCode::invalid_argument}};
     }
     // Pre-push admission (DecodeSessionState): bounded-age correlations expire
@@ -565,7 +608,7 @@ core::Result<void> DecodeHelper::submit(const ipc::VideoAccessUnit& access_unit)
     const DecodeSessionState::Clock::time_point now = impl_->now();
     if (auto admitted = impl_->session.admit_submission(
             FeedLoad{gst_app_src_get_current_level_bytes(GST_APP_SRC(impl_->appsrc)),
-                     access_unit.payload.size()},
+                     payload_size},
             access_unit.timestamp_ns, access_unit.idr, now);
         !admitted.has_value()) {
         // Submit-side expiry/capacity loss counts are visible on a held report.
@@ -599,12 +642,13 @@ core::Result<void> DecodeHelper::submit(const ipc::VideoAccessUnit& access_unit)
     }
     impl_->session.accept_timestamp(access_unit.timestamp_ns);
     impl_->session.record_correlation(access_unit.frame, access_unit.sequence,
-                                      access_unit.timestamp_ns, now, push_returned);
+                                      access_unit.timestamp_ns, now - handoff_age, push_returned);
     impl_->refresh_loss_report(); // an accepted recovery IDR clears awaiting_idr
     return core::Result<void>{};
 }
 
 core::Result<void> DecodeHelper::end_of_stream() {
+    if (worker_) { return worker_->end_of_stream(); }
     if (!impl_ || impl_->pipeline == nullptr) {
         return core::Result<void>{Error{ErrorCode::invalid_argument}};
     }
@@ -625,6 +669,17 @@ core::Result<void> DecodeHelper::end_of_stream() {
 }
 
 core::Result<std::size_t> DecodeHelper::pump(core::Milliseconds wait) {
+    if (worker_) { return worker_->pump(wait); }
+    return pump_local(wait, std::numeric_limits<std::size_t>::max());
+}
+
+bool DecodeHelper::backend_drained() const noexcept { return impl_->eos_drained; }
+
+void DecodeHelper::move_worker_frames_to(std::function<void(DecodedFrame&&)> sink) {
+    impl_->on_worker_frame = std::move(sink);
+}
+
+core::Result<std::size_t> DecodeHelper::pump_local(core::Milliseconds wait, std::size_t max_frames) {
     if (!impl_ || impl_->pipeline == nullptr) {
         return core::Result<std::size_t>{Error{ErrorCode::invalid_argument}};
     }
@@ -636,7 +691,7 @@ core::Result<std::size_t> DecodeHelper::pump(core::Milliseconds wait) {
         static_cast<std::uint64_t>(std::max<std::int64_t>(wait.count, 0)) * 1'000'000ULL;
     bool first_pull = true;
 
-    while (true) {
+    while (delivered < max_frames) {
         if (auto failed = impl_->bus_error(); !failed.has_value()) {
             return core::Result<std::size_t>{failed.error()};
         }
@@ -694,6 +749,7 @@ core::Result<std::size_t> DecodeHelper::pump(core::Milliseconds wait) {
                 // Intentional: accepted AUs stranded by a clean EOS are lost
                 // and must fail this pump once rather than look successful.
                 // Entries already expired were counted as expiry above.
+                impl_->eos_drained = impl_->eos_sent;
                 impl_->session.finish_correlations();
                 if (auto status = impl_->check_pump(pull_returned); !status) {
                     return core::Result<std::size_t>{status.error()};
@@ -799,7 +855,9 @@ core::Result<std::size_t> DecodeHelper::pump(core::Milliseconds wait) {
                 event.map_copy_started_ns = steady_ns(map_copy_started);
                 impl_->on_completion(event);
             }
-            if (impl_->on_frame) {
+            if (impl_->on_worker_frame) {
+                impl_->on_worker_frame(std::move(frame));
+            } else if (impl_->on_frame) {
                 impl_->on_frame(frame);
             }
             ++impl_->report.frames_delivered;
@@ -816,6 +874,7 @@ core::Result<std::size_t> DecodeHelper::pump(core::Milliseconds wait) {
 }
 
 void DecodeHelper::close() noexcept {
+    if (worker_) { worker_->close(); }
     if (impl_) {
         if (impl_->pipeline != nullptr && !impl_->session.terminal()) {
             impl_->session.close_correlations();
@@ -826,10 +885,12 @@ void DecodeHelper::close() noexcept {
 }
 
 bool DecodeHelper::closed() const noexcept {
+    if (worker_) { return worker_->closed(); }
     return !impl_ || impl_->pipeline == nullptr;
 }
 
 const DecodeReport& DecodeHelper::report() const noexcept {
+    if (worker_) { return worker_->report(); }
     static const DecodeReport empty{};
     if (!impl_) {
         return empty;

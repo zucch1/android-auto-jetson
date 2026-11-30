@@ -7,9 +7,7 @@
 #include <aa/ipc/VideoSocket.hpp>
 #include <aa/protocol/Protocol.hpp>
 
-#ifdef AA_DECODE_HELPER_TEST_CLOCK
 #include <chrono>
-#endif
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -31,11 +29,11 @@ namespace aa::consumer {
 // FALLBACK qualification are WITHDRAWN claims. This helper, its tests and its
 // evidence record measured budgets but never claim them as met.
 //
-// Ownership/threading: the helper is caller-driven and owns no threads of its
-// own (GStreamer runs its normal streaming threads inside the pipeline). One
-// thread at a time calls submit/end_of_stream/pump/close; the frame callback
-// runs on the pump() caller's thread, never on a GStreamer thread. close() is
-// idempotent and the destructor runs the same release.
+// Ownership/threading: by default the caller drives the backend directly.
+// With DecodeExecution::worker a dedicated thread drives the backend. In both
+// cases one caller at a time drives the helper and callbacks run on the pump()
+// caller's thread. In worker mode close() may also race a live call; join the
+// calling thread before moving or destroying the helper.
 //
 // Backend honesty (mirrors tools/aa-decode-probe): the NVIDIA path is
 // runtime-detected and preferred when its COMPLETE output path is usable.
@@ -53,6 +51,8 @@ namespace aa::consumer {
 // Caps negotiation accepts every resolution/rate/codec defined by the protocol.
 // Runtime element discovery decides codec availability. Observed output
 // dimensions must match the selected profile; no throughput limit is imposed.
+
+enum class DecodeExecution { synchronous, worker };
 
 // Decoder backend selection policy for open().
 enum class DecodeBackend {
@@ -109,6 +109,8 @@ struct DecodeReport final {
     bool software_path_available{true};
     std::string software_path_cause{};
     std::optional<protocol::VideoCodec> codec{};
+    // Worker watchdog/teardown fault, readable after close().
+    std::optional<ErrorCode> worker_fault{};
 };
 
 // Pure output-path policy (no GStreamer calls): a READY-viable NVMM-only
@@ -158,7 +160,7 @@ struct DecodeConfig final {
     // observed arrival (not decoder completion/CPU), pull return and map/copy
     // start. Arrival is optional (bounded 512 entries / 5s, ambiguous PTS lost).
     DecodeCompletionObserver on_completion{};
-
+    DecodeExecution execution{DecodeExecution::synchronous};
 };
 
 // Automatic backend selection and functional software substitution occur
@@ -253,7 +255,10 @@ public:
 
 private:
     struct Impl;
+    class Worker;
+    using OpenProgress = std::function<bool()>;
     explicit DecodeHelper(std::unique_ptr<Impl> impl) noexcept;
+    explicit DecodeHelper(std::unique_ptr<Worker> worker) noexcept;
 #ifdef AA_DECODE_HELPER_TEST_CLOCK
     // Test-only clock injection. Defined solely for the separate
     // aareceiver-consumer-testclock library that the consumer decode test
@@ -262,10 +267,25 @@ private:
     // no indirection, no symbol).
     using Now = std::function<std::chrono::steady_clock::time_point()>;
     [[nodiscard]] static core::Result<DecodeHelper> open_with_clock(DecodeConfig config, Now now);
+    [[nodiscard]] static core::Result<DecodeHelper> open_local(DecodeConfig config, Now now,
+                                                            const OpenProgress& progress = {});
     friend class DecodeHelperTestAccess;
+#else
+    [[nodiscard]] static core::Result<DecodeHelper> open_local(DecodeConfig config,
+                                                            const OpenProgress& progress = {});
 #endif
 
+    [[nodiscard]] static std::optional<DecodeReport> probe_backends_local(
+        protocol::VideoCodec codec, const OpenProgress& progress);
+    [[nodiscard]] core::Result<void> submit_local(
+        const ipc::VideoAccessUnit& unit, std::size_t payload_size,
+        std::chrono::steady_clock::duration handoff_age = {});
+    [[nodiscard]] core::Result<std::size_t> pump_local(core::Milliseconds wait,
+                                                       std::size_t max_frames);
+    [[nodiscard]] bool backend_drained() const noexcept;
+    void move_worker_frames_to(std::function<void(DecodedFrame&&)> sink);
     std::unique_ptr<Impl> impl_;
+    std::unique_ptr<Worker> worker_;
 };
 
 } // namespace aa::consumer

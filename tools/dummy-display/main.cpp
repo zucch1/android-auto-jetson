@@ -170,6 +170,7 @@ aa::display::testcontrol::Status probe_status(
 constexpr const char* kUsage =
     "usage: aa-dummy-display [--video-socket PATH] [--input-socket PATH]\n"
                "                        [--decoder software|hardware|auto] [--presentation cpu|gpu|zerocopy]\n"
+               "                        [--decode-worker]\n"
                "                        [--media-thread gui|worker] [--check-pipeline] [--list-video-capabilities]\n"
                "                        [--decoder-backend software|nvidia|automatic (legacy flag)]\n"
                "                        [--video-profiles WxH@FPS:CODEC,...]\n"
@@ -198,6 +199,7 @@ int display_main(int argc, char** argv) {
         aa::ipc::production_input_socket_path().value;
     aa::display::PipelineOptions pipeline;
     bool check_only = false;
+    bool decode_worker = false;
     auto video_profiles = aa::config::default_video_profiles();
     for (int index = 1; index < argc; ++index) {
         if (std::strcmp(argv[index], "--test-only-autostart") == 0) {
@@ -224,6 +226,8 @@ int display_main(int argc, char** argv) {
             auto parsed = aa::config::parse_video_profiles(argv[++index]);
             if (!parsed) { std::fputs("config_invalid: invalid --video-profiles\n",stderr); return 2; }
             video_profiles = std::move(parsed.value());
+        } else if (std::strcmp(argv[index], "--decode-worker") == 0) {
+            decode_worker = true;
         } else if (std::strcmp(argv[index], "--check-pipeline") == 0) {
             check_only = true;
         } else if (std::strcmp(argv[index], "--help") == 0 || std::strcmp(argv[index], "-h") == 0) {
@@ -304,13 +308,16 @@ int display_main(int argc, char** argv) {
     bool contract_pairing_outcomes = false;
     bool contract_projection_mode = false;
     aa::display::DecodeLossTelemetry decode_loss;
-    auto factory = [errors, decoder_backend, &decode_loss, &telemetry,
+    auto factory = [errors, decoder_backend, decode_worker, &decode_loss, &telemetry,
                     inner = aa::display::helper_decode_sessions()](
                        const aa::consumer::DecodeConfig& decode_config)
         -> aa::core::Result<std::unique_ptr<aa::display::DecodeSession>> {
         errors->begin_attempt();
         auto effective_config = decode_config;
         effective_config.backend = decoder_backend;
+        if (decode_worker) {
+            effective_config.execution = aa::consumer::DecodeExecution::worker;
+        }
         auto opened = inner(effective_config);
         if (!opened.has_value()) {
             return opened;
@@ -512,7 +519,7 @@ int display_main(int argc, char** argv) {
             const auto pumped = controller->pump(aa::core::Milliseconds{0});
             if (!pumped.has_value()) {
                 const auto code = pumped.error().code();
-                if (code != aa::ErrorCode::timeout &&
+                if ((code != aa::ErrorCode::timeout || controller->decode_report().worker_fault) &&
                     code != aa::ErrorCode::transport_queue_full &&
                     code != aa::ErrorCode::session_illegal_transition) {
                     errors->report("pump", code);

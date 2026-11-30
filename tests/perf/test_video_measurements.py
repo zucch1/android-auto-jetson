@@ -200,11 +200,11 @@ def test_wrapper_blocked_capture_is_reportable_v2_without_live_readiness() -> No
     assert document["measurement_coverage"]["window"] is None
 
 
-def real_endpoints(probe: str) -> None:
+def real_endpoints(probe: str, *options: str) -> None:
     # Given a real fixture, receiver outlet, AF_UNIX channel and software decoder.
     fixture = Path(__file__).resolve().parents[1] / "fixtures/media/h264_720p30_baseline_90f.h264"
     # When the executable drives those endpoints without phones or target hardware.
-    result = subprocess.run([probe, str(fixture)], text=True, capture_output=True, timeout=30)
+    result = subprocess.run([probe, str(fixture), *options], text=True, capture_output=True, timeout=30)
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     parser = active_parser()
     for line in result.stdout.splitlines():
@@ -237,4 +237,5 @@ if __name__ == "__main__":
         test()
     if len(sys.argv) == 2:
         real_endpoints(sys.argv[1])
+        real_endpoints(sys.argv[1], "--decode-worker")
     print(f"PASS {len(tests)} video measurement tests")

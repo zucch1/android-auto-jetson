@@ -9,6 +9,7 @@ std::string_view Error::message() const noexcept {
     case ErrorCode::cancelled: return "operation cancelled";
     case ErrorCode::timeout: return "operation timed out";
     case ErrorCode::internal: return "internal error";
+    case ErrorCode::restart_required: return "process restart required";
 
     case ErrorCode::transport_unavailable: return "transport unavailable";
     case ErrorCode::transport_closed: return "transport closed";
@@ -76,6 +77,7 @@ std::string_view to_string(ErrorCode code) noexcept {
     case ErrorCode::cancelled: return "cancelled";
     case ErrorCode::timeout: return "timeout";
     case ErrorCode::internal: return "internal";
+    case ErrorCode::restart_required: return "restart_required";
 
     case ErrorCode::transport_unavailable: return "transport_unavailable";
     case ErrorCode::transport_closed: return "transport_closed";

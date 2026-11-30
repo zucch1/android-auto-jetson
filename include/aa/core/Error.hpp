@@ -23,6 +23,7 @@ enum class ErrorCode : std::uint16_t {
     cancelled = 2,
     timeout = 3,
     internal = 4,
+    restart_required = 5,
 
     // transport
     transport_unavailable = 100,
