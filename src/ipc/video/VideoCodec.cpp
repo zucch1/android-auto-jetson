@@ -195,17 +195,16 @@ recommended_backpressure_budget(const std::optional<protocol::VideoProfile>& pro
     // Transient backpressure hold bounds (#144, #85 PR 3):
     // - Age: ~2 frame intervals (ceil(2000 / fps) ms), clamped to [50 ms, 100 ms]
     //   (50 ms at 60 fps, 67 ms at 30 fps). Owner-approved hold window; unchanged.
-    // - Bytes: scaled by frame pixel count (keyframes scale with resolution, not
-    //   fps or orientation) so every active profile admits at least one maximum
-    //   keyframe plus trailing P-frames:
+    // - Bytes (multi-AU queue policy, scaled by frame pixel count independent of
+    //   fps and orientation):
     //     * unknown / <= 480p (384,000 px):   256 KiB (262,144 B)
     //     * <= 720p           (921,600 px):   512 KiB (524,288 B)
-    //     * <= 1080p        (2,073,600 px): 1,024 KiB (1,048,576 B; >= 728 KiB key + P-frames)
-    //     * <= 1440p        (3,686,400 px): 1,536 KiB (1,572,864 B; >= 863 KiB key + P-frames)
-    //     * > 1440p (4K)    (8,294,400 px): 2,048 KiB (2,097,152 B; >= 4K key + P-frames)
-    //   Together with VideoOutlet's single-AU admission on an empty pending
-    //   queue (up to negotiated max_access_unit_bytes <= kMaxAccessUnitBytes),
-    //   userspace pending payload memory stays strictly bounded at <= 4 MiB.
+    //     * <= 1080p        (2,073,600 px): 1,024 KiB (1,048,576 B; margin over 728 KiB fixture)
+    //     * <= 1440p        (3,686,400 px): 1,536 KiB (1,572,864 B; margin over 863 KiB fixture)
+    //     * > 1440p (4K)    (8,294,400 px): 2,048 KiB (2,097,152 B)
+    //   Together with VideoOutlet's empty-queue single-AU admission (up to
+    //   negotiated max_access_unit_bytes <= kMaxAccessUnitBytes), pending AU
+    //   payload bytes stay bounded at <= max(tier, negotiated AU cap) <= 4 MiB.
     const std::uint32_t fps = (profile && profile->fps > 0) ? profile->fps : 30U;
     const std::uint32_t two_frames_ms = (2000U + fps - 1U) / fps;
     const auto max_age = std::chrono::milliseconds{std::clamp<std::uint32_t>(two_frames_ms, 50U, 100U)};

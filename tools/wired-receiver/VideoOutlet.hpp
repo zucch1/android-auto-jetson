@@ -293,14 +293,13 @@ public:
     [[nodiscard]] core::Result<void> request_startup_idr() {
         std::unique_lock lock(mutex_);
         const DeferredMedia logs{*this, lock};
-        // What is held or pending belongs to the stream before this one (#259).
-        for (auto& held : delayed_) {
-            held.idr = false;
-            held.credits_recovery = false;
-        }
-        for (auto& pending : pending_queue_) {
-            pending.credits_recovery = false;
-        }
+        // Advance stream identity so any older held or pending AU cannot suppress
+        // requests or credit this new stream's startup wait (#259). Reset only
+        // per-episode state; phone-wide request/transition cooldowns stay intact.
+        ++stream_epoch_;
+        ingress_stream_.reset();
+        idr_coordinator_.reset();
+        deferred_idr_reason_.reset();
         if (!has_idr_request_hook_locked() || !projecting_locked()) { return {}; }
         startup_idr_wait_ = true;
         return maybe_request_idr_locked(lock, "video_start");
@@ -413,6 +412,8 @@ public:
         profile_.reset();
         session_.reset();
         generation_.reset();
+        ++stream_epoch_;
+        ingress_stream_.reset();
         forget_classified_locked();
         if (pacing_) { pacing_->reset(); }
         video_mapping_ = {};
@@ -422,9 +423,21 @@ public:
         std::unique_lock lock(mutex_);
         const DeferredMedia logs{*this, lock};
         if (release_error_) { return std::exchange(release_error_, std::nullopt).value(); }
+        // Fence stream identity at ingress BEFORE releasing any due older AU (#259).
+        const StreamKey ingress_key{
+            message.header.video_profile, message.header.video_session, message.header.video_generation};
+        if (ingress_stream_.has_value() && *ingress_stream_ != ingress_key) {
+            ++stream_epoch_;
+            idr_coordinator_.reset();
+            deferred_idr_reason_.reset();
+            startup_idr_wait_ = false;
+        }
+        ingress_stream_ = ingress_key;
+        const std::uint64_t au_epoch = stream_epoch_;
+
         const auto now = now_locked();
         const bool holding = delay_source_ || delay_.count() > 0;
-        if (!holding && delayed_.empty()) { return deliver_locked(lock, message); }
+        if (!holding && delayed_.empty()) { return deliver_locked(lock, message, au_epoch); }
         if (auto released = release_due_locked(lock, now, "arrival"); !released) { return released.error(); }
         // Bounded hold: past it the oldest unit leaves early rather than grow.
         while (!delayed_.empty() && (delayed_.size() >= kMaxDelayedUnits ||
@@ -435,23 +448,14 @@ public:
             while (!delayed_.empty()) {
                 if (auto released = release_front_locked(lock); !released) { return released.error(); }
             }
-            return deliver_locked(lock, message);
-        }
-        if (!delayed_.empty() &&
-            (message.header.video_profile != delayed_.back().header.video_profile ||
-             message.header.video_session != delayed_.back().header.video_session ||
-             message.header.video_generation != delayed_.back().header.video_generation)) {
-            for (auto& held : delayed_) {
-                held.idr = false;
-                held.credits_recovery = false;
-            }
+            return deliver_locked(lock, message, au_epoch);
         }
         DelayedMessage held{message.header, {message.payload.begin(), message.payload.end()}, now, now, now};
         held.keyframe = classify_locked(message);
         held.idr = held.keyframe && carries_decoder_start(
             std::span{reinterpret_cast<const std::uint8_t*>(message.payload.data()), message.payload.size()},
             message.header.video_profile ? message.header.video_profile->codec : protocol::VideoCodec::h264);
-        held.credits_recovery = held.keyframe;
+        held.stream_epoch = au_epoch;
         if (pacing_) { pace_locked(held); }
         delayed_bytes_ += message.payload.size();
         delayed_.push_back(std::move(held));
@@ -461,15 +465,18 @@ public:
     }
 
 private:
-    struct ClassifiedAu final {
-        bool keyframe{};
-        bool credits_recovery{};
-        bool decoder_start{};
+    struct StreamKey final {
+        std::optional<protocol::VideoProfile> profile{};
+        std::optional<std::int32_t> session{};
+        std::optional<std::uint64_t> generation{};
+
+        [[nodiscard]] friend bool operator==(const StreamKey&, const StreamKey&) noexcept = default;
     };
 
     [[nodiscard]] core::Result<void> deliver_locked(std::unique_lock<std::mutex>& lock,
                                                     const protocol::MessageView& message,
-                                                    std::optional<ClassifiedAu> classified = {}) {
+                                                    std::uint64_t au_epoch,
+                                                    std::optional<bool> classified = {}) {
         const bool released = classified.has_value(); // from the hold
         if (!producer_.has_value()) {
             ++dropped_before_consumer_;
@@ -509,6 +516,33 @@ private:
             }
         }
 
+        // Validate against the negotiated consumer AU cap before advancing
+        // local sequence_ or copying the payload.
+        if (message.payload.size() > producer_->limits().max_access_unit_bytes) {
+            if (pending_queue_.empty()) {
+                if (released) { record_drop("release_error", frame_cadence(profile_)); }
+                return Error{ErrorCode::transport_oversize_frame};
+            }
+            // Blocked producer: keep the phone session and AAP ACK alive by
+            // recording a typed diagnostic, counting the rejected AU once,
+            // retiring the broken reference chain, and requesting a new key.
+            defer_media("video_oversize_access_unit",
+                        "{\"event\":\"video_oversize_access_unit\",\"code\":\"transport_oversize_frame\",\"bytes\":" +
+                            std::to_string(message.payload.size()) + ",\"limit_bytes\":" +
+                            std::to_string(producer_->limits().max_access_unit_bytes) + "}");
+            clear_pending_locked(/*abandon_partial=*/true, "backpressure");
+            clear_delayed_locked("backpressure");
+            if (producer_.has_value()) {
+                producer_->enter_waiting_idr_on_backpressure();
+            }
+            had_backpressure_ = true;
+            record_drop("oversize_access_unit", frame_cadence(profile_));
+            if (auto idr = maybe_request_idr_locked(lock, "oversize_access_unit"); !idr) {
+                return idr.error();
+            }
+            return {};
+        }
+
         std::vector<std::uint8_t> payload;
         payload.reserve(message.payload.size());
         for (const std::byte byte : message.payload) {
@@ -516,29 +550,31 @@ private:
         }
         const auto effective_profile =
             message.header.video_profile ? message.header.video_profile : profile_;
-        const auto codec =
-            effective_profile ? effective_profile->codec : protocol::VideoCodec::h264;
-        const bool is_idr = classified ? classified->keyframe : classify_locked(message);
-        const bool credits_recovery = classified ? classified->credits_recovery : is_idr;
-        const bool decoder_start =
-            classified ? classified->decoder_start : (is_idr && carries_decoder_start(payload, codec));
+        const bool is_idr = classified ? *classified : classify_locked(message);
         const std::uint64_t frame_id = ++sequence_;
         const std::uint64_t timestamp_ns =
             static_cast<std::uint64_t>(message.header.timestamp.count);
         const auto now = now_locked();
         const auto budget = ipc::recommended_backpressure_budget(effective_profile);
 
-        if (payload.size() > producer_->limits().max_access_unit_bytes) {
-            if (released) { record_drop("release_error", frame_cadence(profile_)); }
-            return Error{ErrorCode::transport_oversize_frame};
-        }
-
         if (!pending_queue_.empty()) {
             const auto age = now - pending_queue_.front().enqueued_at;
-            if (age >= budget.max_age || pending_bytes_ + payload.size() > budget.max_bytes) {
+            if (age >= budget.max_age) {
                 return overflow_backpressure_locked(lock, /*extra_drops=*/1);
             }
-            enqueue_pending_locked(frame_id, timestamp_ns, is_idr, credits_recovery, decoder_start,
+            if (pending_bytes_ + payload.size() > budget.max_bytes) {
+                if (pending_bytes_ > budget.max_bytes) {
+                    // An admitted above-tier AU is in flight within its hold
+                    // window: keep it eligible to complete, drop the incoming
+                    // picture, and schedule resync after the in-flight AU finishes.
+                    record_drop("backpressure", frame_cadence(profile_));
+                    resync_after_pending_ = true;
+                    had_backpressure_ = true;
+                    return maybe_request_idr_locked(lock, "backpressure");
+                }
+                return overflow_backpressure_locked(lock, /*extra_drops=*/1);
+            }
+            enqueue_pending_locked(frame_id, timestamp_ns, is_idr, au_epoch,
                                    std::move(payload), message.header.video_profile, now, budget);
             return {};
         }
@@ -554,14 +590,14 @@ private:
         }
         switch (sent.value()) {
         case ipc::TrySendStatus::would_block: {
-            // #85 PR 3: pending_queue_ is empty and try_send_access_unit already
-            // validated payload.size() <= producer_->limits().max_access_unit_bytes
-            // (<= kMaxAccessUnitBytes = 4 MiB). Always admit one valid AU so a
-            // large keyframe or negotiated-boundary AU is never dropped solely
-            // because it met a full socket; max_age and multi-AU max_bytes still apply.
+            // #85 PR 3: pending_queue_ is empty and payload.size() <= negotiated
+            // max_access_unit_bytes (<= kMaxAccessUnitBytes = 4 MiB). Always admit
+            // one valid AU so a large keyframe or negotiated-boundary AU is never
+            // dropped solely because it met a full socket; max_age and multi-AU
+            // max_bytes still apply.
             const ipc::VideoBackpressureBudget effective_budget{
                 std::max(budget.max_bytes, payload.size()), budget.max_age};
-            enqueue_pending_locked(frame_id, timestamp_ns, is_idr, credits_recovery, decoder_start,
+            enqueue_pending_locked(frame_id, timestamp_ns, is_idr, au_epoch,
                                    std::move(payload), message.header.video_profile, now,
                                    effective_budget);
             return {};
@@ -580,7 +616,7 @@ private:
             return {};
         }
         case ipc::TrySendStatus::sent:
-            note_au_sent_locked(credits_recovery, decoder_start, now);
+            note_au_sent_locked(is_idr, au_epoch, now);
             break;
         }
         return {};
@@ -682,7 +718,7 @@ private:
         std::chrono::steady_clock::time_point ingress{};
         bool keyframe{};
         bool idr{}; // a keyframe of the current stream that starts any decoder (#257)
-        bool credits_recovery{}; // false once retired by a newer stream (#259)
+        std::uint64_t stream_epoch{}; // stream identity at ingress (#259)
         // Phone pacing: counts the stamps that did not continue the mapping of
         // the frame before (a VideoContentClock restart, or no phone time).
         std::uint64_t mapping{};
@@ -720,12 +756,8 @@ private:
     // (disconnect, replacement, overflow, reset) clear delayed_, and a newer
     // stream's start or first frame makes its keyframe not count.
     [[nodiscard]] bool keyframe_held_locked() const {
-        if (delayed_.empty()) { return false; }
-        const auto& newest = delayed_.back().header;
         return std::any_of(delayed_.begin(), delayed_.end(), [&](const DelayedMessage& held) {
-            return held.idr && held.header.video_profile == newest.video_profile &&
-                   held.header.video_session == newest.video_session &&
-                   held.header.video_generation == newest.video_generation;
+            return held.idr && held.stream_epoch == stream_epoch_;
         });
     }
 
@@ -829,7 +861,7 @@ private:
         if (pacing_) { note_mapping_locked(item); }
         try {
             return deliver_locked(lock, protocol::MessageView{item.header, item.payload},
-                                  ClassifiedAu{item.keyframe, item.credits_recovery, item.idr});
+                                  item.stream_epoch, item.keyframe);
         } catch (const std::bad_alloc&) {
             record_drop("release_error", frame_cadence(profile_));
             throw;
@@ -976,8 +1008,7 @@ private:
         std::uint64_t sequence{};
         std::uint64_t timestamp_ns{};
         bool idr{false};
-        bool credits_recovery{false};
-        bool decoder_start{false};
+        std::uint64_t stream_epoch{};
         std::vector<std::uint8_t> payload{};
         std::optional<protocol::VideoProfile> profile{};
         std::chrono::steady_clock::time_point enqueued_at{};
@@ -993,6 +1024,7 @@ private:
     void reset_pending_state_locked() noexcept {
         pending_queue_.clear();
         pending_bytes_ = 0;
+        resync_after_pending_ = false;
         hold_episode_started_at_ = {};
         hold_peak_bytes_ = 0;
         hold_episode_units_ = 0;
@@ -1015,8 +1047,7 @@ private:
     void enqueue_pending_locked(std::uint64_t sequence,
                                 std::uint64_t timestamp_ns,
                                 bool is_idr,
-                                bool credits_recovery,
-                                bool decoder_start,
+                                std::uint64_t stream_epoch,
                                 std::vector<std::uint8_t> payload,
                                 const std::optional<protocol::VideoProfile>& profile,
                                 std::chrono::steady_clock::time_point now,
@@ -1024,8 +1055,7 @@ private:
         const bool starting_hold = pending_queue_.empty();
         pending_bytes_ += payload.size();
         pending_queue_.push_back(PendingAccessUnit{
-            sequence, timestamp_ns, is_idr, credits_recovery, decoder_start,
-            std::move(payload), profile, now});
+            sequence, timestamp_ns, is_idr, stream_epoch, std::move(payload), profile, now});
         ++hold_episode_units_;
         hold_peak_bytes_ = std::max(hold_peak_bytes_, pending_bytes_);
         if (starting_hold) {
@@ -1037,17 +1067,16 @@ private:
         }
     }
 
-    void note_au_sent_locked(bool credits_recovery,
-                             bool decoder_start,
+    void note_au_sent_locked(bool is_idr,
+                             std::uint64_t au_epoch,
                              std::chrono::steady_clock::time_point now) {
         had_backpressure_ = false;
         replaced_consumer_ = false;
         armed_late_consumer_ = false;
         // A current-stream keyframe reached the consumer: a request deferred by
         // release_held() is obsolete (it would reopen a phantom waiting_idr
-        // episode). Startup waits additionally require the decoder configuration
-        // (#259, docs/gpu-video.md §8).
-        if (credits_recovery && (!startup_idr_wait_ || decoder_start)) {
+        // episode). Older-epoch AUs never credit the active stream's wait (#259).
+        if (is_idr && au_epoch == stream_epoch_) {
             deferred_idr_reason_.reset();
             startup_idr_wait_ = false;
             if (idr_coordinator_.waiting()) {
@@ -1245,11 +1274,12 @@ private:
                 }
                 break;
             case ipc::TrySendStatus::sent: {
-                const bool credits_recovery = front.credits_recovery;
-                const bool decoder_start = front.decoder_start;
+                const bool was_idr = front.idr;
+                const std::uint64_t front_epoch = front.stream_epoch;
                 pending_bytes_ -= front.payload.size();
                 pending_queue_.pop_front();
-                note_au_sent_locked(credits_recovery, decoder_start, now);
+                const bool credit_ok = !resync_after_pending_;
+                note_au_sent_locked(was_idr && credit_ok, front_epoch, now);
                 if (pending_queue_.empty()) {
                     const auto held_units = hold_episode_units_;
                     const auto held_bytes = hold_peak_bytes_;
@@ -1262,6 +1292,12 @@ private:
                     defer_media("video_backpressure_released",
                           ipc::video_backpressure_released_json(
                               held_units, held_bytes, age_ms));
+                    if (resync_after_pending_) {
+                        resync_after_pending_ = false;
+                        if (producer_.has_value()) {
+                            producer_->abandon_partial_send();
+                        }
+                    }
                 }
                 break;
             }
@@ -1495,6 +1531,9 @@ private:
     std::deque<DelayedMessage> delayed_{};
     std::size_t delayed_bytes_{0};
     std::size_t pending_bytes_{0};
+    bool resync_after_pending_{false};
+    std::uint64_t stream_epoch_{1};
+    std::optional<StreamKey> ingress_stream_{};
     std::chrono::steady_clock::time_point hold_episode_started_at_{};
     std::size_t hold_peak_bytes_{0};
     std::uint64_t hold_episode_units_{0};
