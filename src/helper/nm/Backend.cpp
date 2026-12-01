@@ -206,12 +206,18 @@ void Backend::cleanup() noexcept {
 core::Result<void> Backend::revoke(std::uint64_t phone) {
     std::unique_lock lock{impl_->mutex};
     if (impl_->revoke_done && impl_->revoking_phone == phone) return {};
-    if (impl_->revoke_pending && impl_->revoking_phone != phone) return Error{ErrorCode::helper_unavailable};
+    if (impl_->revoke_pending && impl_->revoking_phone != phone) {
+        lock.unlock();
+        std::cerr << "system-helper: AP revoke blocked by another pending revocation\n";
+        return Error{ErrorCode::helper_unavailable};
+    }
     if (!impl_->revoke_pending) {
         impl_->revoking_phone = phone; impl_->revoke_done = false; impl_->rotated = false;
         impl_->revoke_pending = true; impl_->wanted = false; ++impl_->generation; impl_->changed.notify_all();
     }
     if (impl_->changed.wait_for(lock, std::chrono::milliseconds(250), [this] { return impl_->revoke_done; })) return {};
+    lock.unlock();
+    std::cerr << "system-helper: AP revoke did not confirm rotation and shutdown within 250 ms\n";
     return Error{ErrorCode::helper_unavailable};
 }
 }

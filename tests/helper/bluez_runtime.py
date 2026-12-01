@@ -98,6 +98,18 @@ class Surface:
         wait(lambda: len(self.state()["profile"]) == 1)
         args = [str(binary), self.address] if probe else [str(binary), "receiver", self.address, str(directory / "store"), "bluez"]
         self.receiver = stack.enter_context(process(args, self.env))
+
+        def report_failure_stderr(exc_type: object, _exc: object, _tb: object) -> bool:
+            if exc_type is not None:
+                for label, child in (("receiver", self.receiver), ("helper", self.daemon)):
+                    if child.stderr is not None and not child.stderr.closed:
+                        os.set_blocking(child.stderr.fileno(), False)
+                        messages = child.stderr.read()
+                        if messages:
+                            print(f"{label} stderr:\n{messages.decode(errors='replace').rstrip()}", file=sys.stderr)
+            return False
+        stack.push(report_failure_stderr)
+
         assert line(self.receiver) == "ready"
         if not probe:
             self.consumer.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",

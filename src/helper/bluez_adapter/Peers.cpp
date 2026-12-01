@@ -262,7 +262,10 @@ core::Result<void> BluezBackend::revoke_peer(const PeerIdentity& identity) {
     if (!address_valid(identity.address) || !address_valid(identity.adapter)) return Error{ErrorCode::helper_rejected};
     const bool authority = impl_->managed.revocable(identity) || impl_->revoked.contains(identity) ||
                            impl_->pending.contains(identity);
-    if (!impl_->current_owner()) return Error{ErrorCode::helper_unavailable};
+    if (!impl_->current_owner()) {
+        std::cerr << "system-helper: bond revoke could not resolve the BlueZ owner\n";
+        return Error{ErrorCode::helper_unavailable};
+    }
     if (!authority) return Error{ErrorCode::helper_rejected};
     // The receiver revokes it: no longer awaiting its answer.
     if ((impl_->allowed && impl_->allowed->device.identity == identity) ||
@@ -275,8 +278,10 @@ core::Result<void> BluezBackend::revoke_peer(const PeerIdentity& identity) {
     // write is confirmed durable; otherwise the receiver retries.
     const bool demoted = impl_->demote(identity);
     std::erase_if(impl_->observations, [&](const auto& item) { return item.second.device.identity == identity; });
-    if (!demoted || (impl_->pending.contains(identity) && !impl_->pending.forget(identity)))
+    if (!demoted || (impl_->pending.contains(identity) && !impl_->pending.forget(identity))) {
+        std::cerr << "system-helper: bond revoke could not confirm durable state\n";
         return Error{ErrorCode::helper_unavailable};
+    }
     return {};
 }
 }

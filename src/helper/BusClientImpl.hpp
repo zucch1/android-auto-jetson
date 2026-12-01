@@ -3,6 +3,7 @@
 #include <aa/helper/BusClient.hpp>
 #include <aa/helper/BusService.hpp>
 #include "../ipc/dbus_adapter/BusConnection.hpp"
+#include <iostream>
 #include <mutex>
 
 namespace aa::helper {
@@ -78,14 +79,24 @@ struct BusClient::Impl {
                                     Clock::time_point until, ObservedPeer* observed = nullptr,
                                     HandoffFailure* failure = nullptr, ApSnapshot* snapshot = nullptr,
                                     PairingComparison* comparison = nullptr, bool* unknown_member = nullptr) {
-        if (Clock::now() >= until) return Error{ErrorCode::timeout};
+        const auto started = Clock::now();
+        if (started >= until) return Error{ErrorCode::timeout};
+        const auto unavailable = [&](const char* stage, Error cause) {
+            const std::string_view operation{member};
+            if (operation == "RevokeAP1" || operation == "RevokePeerV1" || operation == "Invalidate") {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+                std::cerr << "system-helper client: " << member << ": " << stage
+                          << " failed (" << to_string(cause.code()) << ", " << elapsed.count() << " ms)\n";
+            }
+            return Error{ErrorCode::helper_unavailable};
+        };
         bus.deadline(until);
         // These daemon answers are only meaningful because the socket itself was
         // authenticated at connect (#89 L12): BusConnection refused any endpoint
         // whose kernel-reported owner (SO_PEERCRED) is not root for the system
         // bus, or this UID/root for private buses, and any SASL GUID mismatch.
         const auto owner = bus.get_name_owner(ipc::BusName{kBusName});
-        if (!owner) return Error{Clock::now() >= until ? ErrorCode::timeout : ErrorCode::helper_unavailable};
+        if (!owner) return Clock::now() >= until ? Error{ErrorCode::timeout} : unavailable("owner lookup", owner.error());
         const auto uid = bus.get_connection_unix_uid(owner.value());
         if (!uid || uid.value() != helper_uid) {
             pending.clear(); active_source.reset(); ap_source.reset(); helper_owner.clear();
@@ -99,9 +110,9 @@ struct BusClient::Impl {
         writer.destination(owner.value().value).path(kObjectPath).interface_name(kInterface)
               .member(member).body_signature(signature);
         const auto serial = bus.send_message(MessageType::method_call, writer);
-        if (!serial) return Error{Clock::now() >= until ? ErrorCode::timeout : ErrorCode::helper_unavailable};
+        if (!serial) return Clock::now() >= until ? Error{ErrorCode::timeout} : unavailable("request send", serial.error());
         auto reply = bus.await_reply(serial.value(), owner.value(), snapshot != nullptr);
-        if (!reply) return Error{Clock::now() >= until ? ErrorCode::timeout : ErrorCode::helper_unavailable};
+        if (!reply) return Clock::now() >= until ? Error{ErrorCode::timeout} : unavailable("reply read", reply.error());
         const core::SecretScope wipe_body{reply.value().body, snapshot != nullptr};
         if (Clock::now() >= until) return Error{ErrorCode::timeout};
         if (unknown_member) *unknown_member = unknown_member_reply(reply.value());
@@ -150,7 +161,7 @@ struct BusClient::Impl {
         if (!body.done()) return Error{ErrorCode::helper_protocol_mismatch};
         switch (error.value()) {
         case 0: return value.value();
-        case 1000: return Error{ErrorCode::helper_unavailable};
+        case 1000: return unavailable("helper operation", Error{ErrorCode::helper_unavailable});
         case 1001: return Error{ErrorCode::helper_rejected};
         default: return Error{ErrorCode::helper_protocol_mismatch};
         }
