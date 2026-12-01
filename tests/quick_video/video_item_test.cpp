@@ -168,6 +168,123 @@ TEST_F(QuickVideo, FailedLatestFenceQuarantinesDespiteEarlierCompletion) {
     EXPECT_EQ(std::get<LeaseError>(refused), LeaseError::generation_faulted);
 }
 
+void expect_quarantined(const std::shared_ptr<MockPool>& pool, const std::shared_ptr<MockFrameProbe>& probe) {
+    poll(pool);
+    EXPECT_EQ(probe->releases, 0U);
+    EXPECT_EQ(probe->quarantines, 1U);
+    EXPECT_EQ(pool->lease_dropped_unfenced(), 1U);
+    const auto refused = pool->acquire(pattern(), std::make_shared<MockFrameProbe>());
+    ASSERT_TRUE(std::holds_alternative<LeaseError>(refused));
+    EXPECT_EQ(std::get<LeaseError>(refused), LeaseError::generation_faulted);
+}
+
+TEST(QuickVideoLease, EarlierProofDoesNotCoverLaterPendingPass) {
+    const auto pool = MockPool::create();
+    const auto probe = std::make_shared<MockFrameProbe>();
+    auto lease = acquire(pool, probe);
+    lease.mark_submitted();
+    const auto earlier = lease.fence_after_pass();
+    ASSERT_TRUE(earlier);
+    probe->auto_signal = false;
+    ASSERT_TRUE(lease.fence_after_pass());
+    std::move(lease).retire(earlier);
+    expect_quarantined(pool, probe);
+}
+
+TEST(QuickVideoLease, EarlierProofDoesNotCoverLaterFailedPass) {
+    const auto pool = MockPool::create();
+    const auto probe = std::make_shared<MockFrameProbe>();
+    auto lease = acquire(pool, probe);
+    lease.mark_submitted();
+    const auto earlier = lease.fence_after_pass();
+    ASSERT_TRUE(earlier);
+    probe->fail_next_fence = true;
+    ASSERT_FALSE(lease.fence_after_pass());
+    std::move(lease).retire(earlier);
+    expect_quarantined(pool, probe);
+}
+
+TEST(QuickVideoLease, FailedProofQuarantinesSubmittedLease) {
+    const auto pool = MockPool::create();
+    const auto probe = std::make_shared<MockFrameProbe>();
+    auto lease = acquire(pool, probe);
+    lease.mark_submitted();
+    probe->fail_next_fence = true;
+    const auto failed = lease.fence_after_pass();
+    ASSERT_FALSE(failed);
+    std::move(lease).retire(failed);
+    expect_quarantined(pool, probe);
+}
+
+TEST(QuickVideoLease, ForeignProofDoesNotCoverAnAllocationWithTheSamePassNumber) {
+    const auto pool = MockPool::create();
+    auto other = acquire(pool, std::make_shared<MockFrameProbe>());
+    other.mark_submitted();
+    const auto foreign = other.fence_after_pass();
+    ASSERT_TRUE(foreign);
+
+    const auto probe = std::make_shared<MockFrameProbe>();
+    auto lease = acquire(pool, probe);
+    lease.mark_submitted();
+    ASSERT_TRUE(lease.fence_after_pass());
+    std::move(lease).retire(foreign);
+    expect_quarantined(pool, probe);
+    std::move(other).retire(foreign);
+    poll(pool);
+}
+
+TEST(QuickVideoLease, EarlierGenerationProofDoesNotCoverAReusedSlot) {
+    const auto old_pool = MockPool::create();
+    const auto old_probe = std::make_shared<MockFrameProbe>();
+    auto old_lease = acquire(old_pool, old_probe);
+    old_lease.mark_submitted();
+    const auto earlier = old_lease.fence_after_pass();
+    ASSERT_TRUE(earlier);
+    std::move(old_lease).retire(earlier);
+    poll(old_pool);
+    ASSERT_EQ(old_probe->releases, 1U);
+
+    for (const auto& pool : {MockPool::create(), old_pool}) {
+        // The first free slot is reused after this unused lease is returned.
+        acquire(pool, std::make_shared<MockFrameProbe>()).return_unused();
+        const auto probe = std::make_shared<MockFrameProbe>();
+        auto lease = acquire(pool, probe);
+        lease.mark_submitted();
+        ASSERT_TRUE(lease.fence_after_pass());
+        std::move(lease).retire(earlier);
+        expect_quarantined(pool, probe);
+    }
+}
+
+TEST(QuickVideoLease, OnlyTheLatestProofReleasesOnceItSignals) {
+    const auto pool = MockPool::create();
+    const auto probe = std::make_shared<MockFrameProbe>();
+    auto lease = acquire(pool, probe);
+    lease.mark_submitted();
+    ASSERT_TRUE(lease.fence_after_pass());
+    probe->auto_signal = false;
+    const auto latest = lease.fence_after_pass();
+    ASSERT_TRUE(latest);
+    std::move(lease).retire(latest);
+    poll(pool);
+    EXPECT_EQ(probe->releases, 0U);
+    probe->completed_pass = 2;
+    poll(pool);
+    poll(pool);
+    EXPECT_EQ(probe->releases, 1U);
+    EXPECT_EQ(probe->quarantines, 0U);
+}
+
+TEST(QuickVideoLease, AProbeCannotServeTwoAllocations) {
+    const auto pool = MockPool::create();
+    const auto other_pool = MockPool::create();
+    const auto probe = std::make_shared<MockFrameProbe>();
+    auto lease = acquire(pool, probe);
+    EXPECT_EQ(std::get<LeaseError>(other_pool->acquire(pattern(), probe)), LeaseError::probe_already_used);
+    std::move(lease).return_unused();
+    EXPECT_EQ(std::get<LeaseError>(pool->acquire(pattern(), probe)), LeaseError::probe_already_used);
+}
+
 TEST(QuickVideoLease, ThreeCreditsAndErroredFenceNeverReleases) {
     const auto pool = MockPool::create();
     const auto pending = std::make_shared<MockFrameProbe>();

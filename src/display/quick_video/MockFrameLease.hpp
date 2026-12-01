@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -40,11 +41,14 @@ struct MockFrame {
     Primaries primaries{Primaries::bt709};
 };
 
-enum class LeaseError { invalid_layout, colour_unsupported, credits_exhausted, generation_faulted };
+enum class LeaseError {
+    invalid_layout, colour_unsupported, credits_exhausted, generation_faulted, probe_already_used, allocation_id_exhausted
+};
 
 // Test-owned observation and injection points. Fence numbers are local to
 // this allocation. Advancing completed_pass covers that pass and all earlier
 // passes. A failed insertion has no fence number the presenter can retire with.
+// Each probe can be attached to one allocation over its lifetime.
 struct MockFrameProbe {
     std::atomic<bool> auto_signal{true};
     std::atomic<bool> fail_next_fence{false};
@@ -54,6 +58,10 @@ struct MockFrameProbe {
     std::atomic<unsigned> polls{0};
     std::atomic<unsigned> releases{0};
     std::atomic<unsigned> quarantines{0};
+
+private:
+    friend class MockPool;
+    std::atomic<bool> claimed_{false};
 };
 
 class MockPool;
@@ -76,7 +84,8 @@ public:
     private:
         friend class MockFrameLease;
         friend class MockPool;
-        explicit PassFence(std::uint64_t pass) : pass_(pass) {}
+        PassFence(std::uint64_t allocation_id, std::uint64_t pass) : allocation_id_(allocation_id), pass_(pass) {}
+        std::uint64_t allocation_id_{};
         std::uint64_t pass_{};
     };
     [[nodiscard]] PassFence fence_after_pass();
@@ -85,7 +94,7 @@ public:
 private:
     friend class MockPool;
     MockFrameLease(std::shared_ptr<MockPool> pool, std::size_t index);
-    void relinquish(PassFence fence);
+    void relinquish(std::optional<PassFence> fence);
 
     std::shared_ptr<MockPool> pool_;
     std::size_t index_;
@@ -109,11 +118,14 @@ private:
     struct Allocation {
         MockFrame frame;
         std::shared_ptr<MockFrameProbe> probe;
+        const std::uint64_t id;
         State state{State::unused};
+        std::uint64_t latest_pass{};
+        bool latest_fence_valid{};
         MockFrameLease::PassFence fence{};
     };
 
-    void relinquish(std::size_t index, MockFrameLease::PassFence fence);
+    void relinquish(std::size_t index, std::optional<MockFrameLease::PassFence> fence);
     void release(std::unique_ptr<Allocation>& slot);
     void quarantine(Allocation& allocation);
 
