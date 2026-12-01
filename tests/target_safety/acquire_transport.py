@@ -26,7 +26,7 @@ from target_safety.acquire_transport import (
     transport_argv,
 )
 from target_safety.kernel import Blocked
-from acquire_fixture_transport import fixture_transport
+from acquire_fixture_transport import acquisition_fixture, fixture_transport
 
 
 def _fixture(base: Path) -> tuple[TransportConfig, Path]:
@@ -62,7 +62,7 @@ def _fixture(base: Path) -> tuple[TransportConfig, Path]:
 
 
 def test_fake_local_transport_e2e() -> None:
-    base = Path(tempfile.mkdtemp(prefix="tp-e2e-", dir="/tmp/opencode"))
+    base = acquisition_fixture("tp-e2e-")
     cfg, _tgt = _fixture(base)
     with fixture_transport(base):
         result = run_window(cfg, kind="local")
@@ -82,7 +82,7 @@ def test_fake_local_transport_e2e() -> None:
 
 
 def test_bounded_output_fails_closed() -> None:
-    sink = Path(tempfile.mkdtemp(prefix="tp-cap-", dir="/tmp/opencode")) / "out.bin"
+    sink = Path(tempfile.mkdtemp(prefix="tp-cap-")) / "out.bin"
     try:
         _run_bounded(("bash", "-c", "head -c 2000000 /dev/zero"), b"", sink, 500000, 10)
     except Blocked as error:
@@ -93,7 +93,7 @@ def test_bounded_output_fails_closed() -> None:
 
 
 def test_transport_argv_is_hardened() -> None:
-    base = Path(tempfile.mkdtemp(prefix="tp-argv-", dir="/tmp/opencode"))
+    base = acquisition_fixture("tp-argv-")
     cfg, _tgt = _fixture(base)
     argv = transport_argv(cfg, "ssh", 2400)
     joined = " ".join(argv)

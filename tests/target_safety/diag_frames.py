@@ -37,7 +37,7 @@ def records(receipt: Path, suffix: str) -> list:
 
 def frames_journal_offsets_and_partial_tail() -> None:
     # Given: a child emitting three LF frames and one unterminated tail.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         receipt = Path(directory) / "frames.json"
         capture = LocalCapture.reserve(stack, receipt)
         child = ("import os\n"
@@ -65,7 +65,7 @@ def frames_journal_offsets_and_partial_tail() -> None:
 def frames_journal_is_bounded() -> None:
     # Given: a child emitting more tiny frames than the journal bound.
     count = FRAME_RECEIPT_LIMIT + 5
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         receipt = Path(directory) / "bounded.json"
         capture = LocalCapture.reserve(stack, receipt)
         child = f"import os\n[os.write(1, b\'x\\n\') for _ in range({count})]"
@@ -84,7 +84,7 @@ def frames_journal_is_bounded() -> None:
 
 def timeout_keeps_partial_frames_and_owned_kill() -> None:
     # Given: a child that emits one frame and one torn tail, then hangs.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         receipt = Path(directory) / "timeout.json"
         capture = LocalCapture.reserve(stack, receipt)
         child = ("import os, signal\n"
@@ -111,7 +111,7 @@ def failed_journaling_is_a_visible_transport_failure() -> None:
     def broken_frame(self: LocalCapture, event: str, byte_offset: int, frame_length: int) -> None:
         raise OSError("injected frame journal fault")
 
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         receipt = Path(directory) / "journal.json"
         capture = LocalCapture.reserve(stack, receipt)
         with patch.object(LocalCapture, "frame", broken_frame):
@@ -139,7 +139,7 @@ def unfinished_pump_marks_evidence_incomplete() -> None:
         finally:
             os.close(read_fd)
 
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         receipt = Path(directory) / "stuck.json"
         capture = LocalCapture.reserve(stack, receipt)
         with patch.object(runner, "_pump_stdout", stuck), \
@@ -161,7 +161,7 @@ def unterminated_tail_counts_length_beyond_the_retained_cap() -> None:
     # Given: a >TAIL_RETAIN_BYTES LF-less prefix before one framed line, and a
     # pure unterminated tail longer than the retained cap.
     prefix = b"a" * (runner.TAIL_RETAIN_BYTES + 904)
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         receipt = Path(directory) / "tail.json"
         capture = LocalCapture.reserve(stack, receipt)
         child = (f"import os\nos.write(1, {prefix!r} + b'x\\n')")
@@ -174,7 +174,7 @@ def unterminated_tail_counts_length_beyond_the_retained_cap() -> None:
         assert [(f["event"], f["byte_offset"], f["frame_length"]) for f in frames] == [
             ("frame", 0, len(prefix) + 2)], frames
         assert Path(capture.paths["stdout"]).read_bytes() == prefix + b"x\n"
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         receipt = Path(directory) / "tail-only.json"
         capture = LocalCapture.reserve(stack, receipt)
         tail = b"z" * (runner.TAIL_RETAIN_BYTES * 2 + 80)

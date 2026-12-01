@@ -27,7 +27,7 @@ from ceiling_fixtures import MARKER, guard_argv
 
 
 def _tmp() -> Path:
-    return Path(tempfile.mkdtemp(prefix="ceiling-guard-", dir="/tmp/opencode"))
+    return Path(tempfile.mkdtemp(prefix="ceiling-guard-"))
 
 
 def guard_success_failure_crash() -> None:

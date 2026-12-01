@@ -53,7 +53,7 @@ class Report(GateCase):
         self.assertEqual(set(phone), {'model', 'android_version', 'android_auto_version', 'source'})
 
     def test_checker_self_contained_in_isolated_tree(self) -> None:
-        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)
             gates = tree / 'tools' / 'gates'
             gates.mkdir(parents=True)

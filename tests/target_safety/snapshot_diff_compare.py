@@ -36,7 +36,7 @@ def git_record(**overrides: object) -> dict[str, object]:
         "result": "ok",
         "reason": None,
         "git_kind": "directory",
-        "gitdir": ["u", "/tmp/opencode/protected/repo/.git"],
+        "gitdir": ["u", "/fixture/protected/repo/.git"],
         "status": [],
         "tracked": [["u", "a.txt"]],
         "untracked": [],
@@ -236,7 +236,7 @@ def test_provenance_evidence_mismatch_changes_verdict(tmp_path: Path) -> None:
         ("boot_id", "boot-2"),
         ("tool_digest", "c" * 64),
         ("tool_version", "ppic-snapshot/2"),
-        ("roots", [["u", "/tmp/opencode/elsewhere"]]),
+        ("roots", [["u", "/fixture/elsewhere"]]),
         ("link_exceptions", [{"path": ["u", "/x"], "expected_target": ["u", "/y"]}]),
         ("bytes_hashed", 999),
     )

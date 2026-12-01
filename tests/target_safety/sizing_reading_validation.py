@@ -79,14 +79,14 @@ REJECTIONS: Final = (
 
 
 def meminfo_fixture(content: str) -> Path:
-    root = Path(tempfile.mkdtemp(prefix="sizing-reading-meminfo-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-reading-meminfo-"))
     path = root / "meminfo"
     path.write_text(content)
     return path
 
 
 def status_fixture(content: str) -> Path:
-    root = Path(tempfile.mkdtemp(prefix="sizing-reading-status-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-reading-status-"))
     (root / "7").mkdir()
     (root / "7" / "status").write_text(content)
     return root
@@ -132,14 +132,14 @@ def valid_proc_format_and_zero_readings_parse_exactly() -> None:
 
 def unreadable_sources_fail_typed_unavailable() -> None:
     # Given: absent sources. Then: the existing *_unavailable operations only.
-    for path, operation in ((Path("/tmp/opencode/absent-sizing-reading-meminfo"), "meminfo_unavailable"),):
-        try:
-            read_mem_available(path)
-        except ResourceError as error:
-            assert error.operation == operation, error
-        else:
-            raise AssertionError(f"absent source accepted: {path}")
-    root = Path(tempfile.mkdtemp(prefix="sizing-reading-absent-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-reading-absent-"))
+    path = root / "meminfo"
+    try:
+        read_mem_available(path)
+    except ResourceError as error:
+        assert error.operation == "meminfo_unavailable", error
+    else:
+        raise AssertionError(f"absent source accepted: {path}")
     try:
         read_rss_bytes(7, root)
     except ResourceError as error:

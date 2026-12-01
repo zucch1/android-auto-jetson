@@ -1,8 +1,6 @@
-# Wired projection performance + soak runbook (task 32, phase B)
+# Wired projection performance and soak runbook (phase B)
 
-Phase-A acceptance for task 32 is the host-side tool, its schema, fixtures and
-tests (`ctest -R wired_perf`), recorded in
-`.omo/evidence/jetson-android-auto-receiver/task-32-wired-performance.json`.
+Phase A covers the host-side tool, schema, fixtures and tests (`ctest -R wired_perf`).
 This document is the **phase-B procedure**: the real 30-minute performance run
 and the separate 2-hour soak on `jetson.local`.
 
@@ -1101,8 +1099,7 @@ optional `--thermal-policy` on `--capture` requires a matching existing marker;
 it cannot opt an old strict capture into Nano policy. Historical shipped v2
 strict captures/results retain their original contract and layout.
 
-Read-only probe receipts are privately retained in
-`.omo/evidence/jetson-android-auto-receiver/live-unblock-20261018/thermal-probe/`.
+Read-only probe receipts are retained privately.
 Sysfs CV reads returned ENODATA; four foreground tegrastats samples contained the
 six required families but no CV temperature fields, and hwmon exposed only NVMe
 temperature. No alternative CV measurement was demonstrated. Neither physical

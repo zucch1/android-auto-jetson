@@ -33,12 +33,12 @@ CEILING_ADMISSION: Final = 4294967296
 
 
 def qualification(code: int) -> stage1.Receipt:
-    return stage1.Receipt(argv=[], command="local fixture", cwd="/tmp/opencode",
+    return stage1.Receipt(argv=[], command="local fixture", cwd=tempfile.gettempdir(),
                           exit_status=code, stdout="", stderr="qualification fixture")
 
 
 def exact_dispatch_reaches_sizing_executor_once() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sqlite-route-dispatch-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sqlite-route-dispatch-"))
     destination = root / NAME
     with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), \
             patch.object(stage1, "attempt_sizing", return_value=19) as sizing, \
@@ -56,7 +56,7 @@ def exact_dispatch_reaches_sizing_executor_once() -> None:
 
 
 def arbitrary_suffixes_and_extra_args_reject_before_qualification() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sqlite-route-argv-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sqlite-route-argv-"))
     destination = root / NAME
     spellings: list[list[str]] = [
         ["--receipt"],
@@ -87,7 +87,7 @@ def arbitrary_suffixes_and_extra_args_reject_before_qualification() -> None:
 
 
 def qualification_failure_reserves_nothing() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sqlite-route-qual-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sqlite-route-qual-"))
     destination = root / NAME
     with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), \
             patch.object(stage1, "run", return_value=qualification(7)) as qualify, \
@@ -102,7 +102,7 @@ def qualification_failure_reserves_nothing() -> None:
 def collisions_preserve_history_without_overwrite_or_popen() -> None:
     for suffix in (".json", *SUFFIXES):
         for dangling in (False, True):
-            root = Path(tempfile.mkdtemp(prefix="sqlite-route-collision-", dir="/tmp/opencode"))
+            root = Path(tempfile.mkdtemp(prefix="sqlite-route-collision-"))
             destination = root / NAME
             occupied = destination.with_suffix(suffix)
             history = root / "historical.json"
@@ -137,7 +137,7 @@ def policy_echo_sizing_3gib_vs_ceiling_4gib() -> None:
              "import os,sys; sys.stdin.buffer.read(); os.write(1,b'misleading\\xff'); os.write(2,b'err')")
     for name, admission, sizing in ((NAME, SIZING_ADMISSION, True),
                                     ("task-5-prerequisites-ceiling-attempt.json", CEILING_ADMISSION, False)):
-        root = Path(tempfile.mkdtemp(prefix="sqlite-route-policy-", dir="/tmp/opencode"))
+        root = Path(tempfile.mkdtemp(prefix="sqlite-route-policy-"))
         destination = root / name
         with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), \
                 patch.object(stage1, "run", return_value=qualification(0)), patch.object(stage1, "SSH", child):

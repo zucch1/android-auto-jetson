@@ -22,7 +22,7 @@ from target_safety.kernel import Blocked, Watch
 
 def entry_fixture(files: int) -> tuple[Path, Scope]:
     """Two roots, approved link and file entries; counted objects = 4 + files."""
-    fixture = Path(tempfile.mkdtemp(prefix="capacity-entries-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="capacity-entries-"))
     repo, external = fixture / "repo", fixture / "external"
     repo.mkdir()
     external.mkdir()
@@ -88,7 +88,7 @@ def entry_limit_one_beyond_blocks_before_inventory() -> None:
 
 def watch_limit_distinct_then_next_rejected() -> None:
     """Given W distinct watches at cap W, When adding the next distinct target, Then reject."""
-    fixture = Path(tempfile.mkdtemp(prefix="capacity-watches-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="capacity-watches-"))
     w = 3
     targets = []
     for index in range(w + 1):
@@ -112,7 +112,7 @@ def watch_limit_distinct_then_next_rejected() -> None:
 
 def shared_descriptor_merges_filters_on_one_watch() -> None:
     """Given a hardlink to a watched inode, When added with another entry filter, Then merge."""
-    fixture = Path(tempfile.mkdtemp(prefix="capacity-shared-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="capacity-shared-"))
     first = fixture / "first"
     first.write_bytes(b"x")
     alias = fixture / "alias"
@@ -127,7 +127,7 @@ def shared_descriptor_merges_filters_on_one_watch() -> None:
 
 def at_cap_alias_rejected_with_cleanup() -> None:
     # Given: two names for one real inode and a one-descriptor application cap.
-    with tempfile.TemporaryDirectory(prefix='capacity-alias-', dir='/tmp/opencode') as directory:
+    with tempfile.TemporaryDirectory(prefix='capacity-alias-') as directory:
         first, alias = Path(directory) / 'first', Path(directory) / 'alias'
         first.write_bytes(b'x')
         os.link(first, alias)
@@ -155,7 +155,7 @@ def at_cap_alias_rejected_with_cleanup() -> None:
 
 def aggregate_fixture(extra: bool) -> tuple[Path, Scope, int]:
     """Files plus an in-tree hardlink alias; counted bytes = 4 + 3 + 4 + 1 (+1)."""
-    fixture = Path(tempfile.mkdtemp(prefix="capacity-bytes-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="capacity-bytes-"))
     repo, external = fixture / "repo", fixture / "external"
     repo.mkdir()
     external.mkdir()
@@ -215,7 +215,7 @@ def aggregate_bytes_one_beyond_blocks() -> None:
 
 def exhaustive_object_coverage() -> None:
     """Given directory/.git/vendor/ignored-style objects and an inode alias, Then cover all."""
-    fixture = Path(tempfile.mkdtemp(prefix="capacity-coverage-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="capacity-coverage-"))
     repo, external = fixture / "repo", fixture / "external"
     repo.mkdir()
     external.mkdir()

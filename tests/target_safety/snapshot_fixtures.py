@@ -112,14 +112,13 @@ def git_init(path: Path, home: Path) -> None:
 
 
 def run_cases(cases: tuple[Callable[[Path], None], ...], prefix: str) -> int:
-    os.makedirs("/tmp/opencode", exist_ok=True)
     for case in cases:
-        case(Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp/opencode")))
+        case(Path(tempfile.mkdtemp(prefix=prefix)))
     return 0
 
 
 def main() -> int:
-    tree = build_rich_tree(Path(tempfile.mkdtemp(prefix="snapshot-fixtures-", dir="/tmp/opencode")))
+    tree = build_rich_tree(Path(tempfile.mkdtemp(prefix="snapshot-fixtures-")))
     assert set(os.listdir(tree)) >= {"build", "empty", "keep.txt"}
     assert encode_name(b"plain") == ("u", "plain")
     assert decode_name(encode_name(b"bad-\xff")) == b"bad-\xff"

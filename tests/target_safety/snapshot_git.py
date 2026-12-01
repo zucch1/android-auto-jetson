@@ -101,7 +101,7 @@ def test_external_alternate_recorded_blocked_not_traversed(tmp_path: Path) -> No
     git_init(tree, home)
     info = tree / ".git" / "objects" / "info"
     info.mkdir(parents=True, exist_ok=True)
-    (info / "alternates").write_text("/tmp/opencode/external-object-store\n")
+    (info / "alternates").write_text(f"{tmp_path / 'external-object-store'}\n")
     (tree / "f.txt").write_bytes(b"f\n")
     manifest = snapshot(frozen_request((tree,)), tmp_path / "manifest.json")
     record = _git_record(manifest, b"")

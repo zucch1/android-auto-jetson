@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from contextlib import contextmanager
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
+
+
+def acquisition_fixture(prefix: str) -> Path:
+    """Keep local stand-ins for target scratch within the acquisition allowlist."""
+    temp_root = Path(tempfile.gettempdir())
+    parent = temp_root if temp_root.is_relative_to('/tmp') else '/tmp'
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
 
 
 @contextmanager

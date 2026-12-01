@@ -26,12 +26,12 @@ SUFFIXES: Final = (".remote.stdout", ".remote.stderr", ".lifecycle.jsonl")
 
 
 def qualification(code: int) -> stage1.Receipt:
-    return stage1.Receipt(argv=[], command="local fixture", cwd="/tmp/opencode",
+    return stage1.Receipt(argv=[], command="local fixture", cwd=tempfile.gettempdir(),
                           exit_status=code, stdout="", stderr="qualification fixture")
 
 
 def exact_route_calls_sizing_executor_once() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-route-dispatch-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-route-dispatch-"))
     destination = root / NAME
     with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), \
             patch.object(stage1, "attempt_sizing", return_value=19) as sizing, \
@@ -47,7 +47,7 @@ def exact_route_calls_sizing_executor_once() -> None:
 
 
 def malformed_arguments_reject_before_qualification() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-route-argv-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-route-argv-"))
     destination = root / NAME
     for arguments in (["--receipt"], ["--receipt=" + str(destination)], [str(destination)],
                       ["--receipt", str(root / "other.json")], ["--receipt", str(destination), "--retry"],
@@ -68,7 +68,7 @@ def malformed_arguments_reject_before_qualification() -> None:
 
 
 def qualification_failure_reserves_nothing() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-route-qual-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-route-qual-"))
     destination = root / NAME
     with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), \
             patch.object(stage1, "run", return_value=qualification(7)) as qualify, \
@@ -83,7 +83,7 @@ def qualification_failure_reserves_nothing() -> None:
 def collisions_preserve_history_without_transport() -> None:
     for suffix in (".json", *SUFFIXES):
         for dangling in (False, True):
-            root = Path(tempfile.mkdtemp(prefix="sizing-route-collision-", dir="/tmp/opencode"))
+            root = Path(tempfile.mkdtemp(prefix="sizing-route-collision-"))
             destination = root / NAME
             occupied = destination.with_suffix(suffix)
             history = root / "historical.json"
@@ -111,7 +111,7 @@ def collisions_preserve_history_without_transport() -> None:
 
 
 def misleading_or_ceiling_output_is_not_sizing_accepted() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-route-exit0-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-route-exit0-"))
     destination = root / NAME
     child = (sys.executable, "-B", "-c",
              "import os,sys; sys.stdin.buffer.read(); os.write(1,b'misleading success\\xff\\x00'); os.write(2,b'local error\\xfe')")
@@ -133,7 +133,7 @@ def misleading_or_ceiling_output_is_not_sizing_accepted() -> None:
 
 
 def fresh_route_exact_dispatch_calls_sizing_executor_once() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-route-3gib-dispatch-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-route-3gib-dispatch-"))
     destination = root / FRESH_NAME
     with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), \
             patch.object(stage1, "attempt_sizing", return_value=19) as sizing, \
@@ -149,7 +149,7 @@ def fresh_route_exact_dispatch_calls_sizing_executor_once() -> None:
 
 
 def fresh_route_malformed_arguments_reject_before_qualification() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-route-3gib-argv-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-route-3gib-argv-"))
     destination = root / FRESH_NAME
     for arguments in (["--receipt"], ["--receipt=" + str(destination)], [str(destination)],
                       ["--receipt", str(root / "other.json")], ["--receipt", str(destination), "--retry"],
@@ -170,7 +170,7 @@ def fresh_route_malformed_arguments_reject_before_qualification() -> None:
 
 
 def fresh_route_qualification_failure_reserves_nothing() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-route-3gib-qual-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-route-3gib-qual-"))
     destination = root / FRESH_NAME
     with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), \
             patch.object(stage1, "run", return_value=qualification(7)) as qualify, \
@@ -185,7 +185,7 @@ def fresh_route_qualification_failure_reserves_nothing() -> None:
 def fresh_route_collisions_preserve_history_without_transport() -> None:
     for suffix in (".json", *SUFFIXES):
         for dangling in (False, True):
-            root = Path(tempfile.mkdtemp(prefix="sizing-route-3gib-collision-", dir="/tmp/opencode"))
+            root = Path(tempfile.mkdtemp(prefix="sizing-route-3gib-collision-"))
             destination = root / FRESH_NAME
             occupied = destination.with_suffix(suffix)
             history = root / "historical.json"
@@ -213,7 +213,7 @@ def fresh_route_collisions_preserve_history_without_transport() -> None:
 
 
 def rss_route_exact_dispatch_calls_sizing_executor_once() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-route-rss-dispatch-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-route-rss-dispatch-"))
     destination = root / RSS_NAME
     with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), \
             patch.object(stage1, "attempt_sizing", return_value=19) as sizing, \
@@ -228,7 +228,7 @@ def rss_route_exact_dispatch_calls_sizing_executor_once() -> None:
 
 
 def rss_route_arbitrary_suffixes_reject_before_qualification() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-route-rss-suffix-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-route-rss-suffix-"))
     for name in (RSS_NAME + ".bak", RSS_NAME + "x", RSS_NAME.replace(".json", ".jsonx"),
                  RSS_NAME.replace(".json", "-2.json"), RSS_NAME.replace(".json", ".remote.stdout"), RSS_NAME.upper()):
         destination = root / name
@@ -251,7 +251,7 @@ def attempt_receipts_echo_actual_mode_policy() -> None:
     for name, admission, scope in ((FRESH_NAME, 3221225472, "topology-sizing-only"),
                                    (RSS_NAME, 3221225472, "topology-sizing-only"),
                                    ("task-5-prerequisites-ceiling-attempt.json", 4294967296, None)):
-        root = Path(tempfile.mkdtemp(prefix="sizing-route-3gib-policy-", dir="/tmp/opencode"))
+        root = Path(tempfile.mkdtemp(prefix="sizing-route-3gib-policy-"))
         destination = root / name
         with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), \
                 patch.object(stage1, "run", return_value=qualification(0)), patch.object(stage1, "SSH", child):

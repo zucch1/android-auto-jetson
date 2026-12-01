@@ -69,7 +69,7 @@ def _record(base: Path, provenance: str = "observed",
 
 
 def test_materializer_consumes_observed_output() -> None:
-    base = Path(tempfile.mkdtemp(prefix="am-observed-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="am-observed-"))
     record, snapshot = _record(base)
     manifest_path = base / "manifest.json"
     manifest = write_manifest(record, "jetson-r39.2.1", manifest_path)
@@ -88,7 +88,7 @@ def test_materializer_consumes_observed_output() -> None:
 
 
 def test_fixture_provenance_rejected() -> None:
-    base = Path(tempfile.mkdtemp(prefix="am-fixture-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="am-fixture-"))
     record, _ = _record(base, provenance="fixture")
     manifest = build_manifest(record, "jetson-r39.2.1")
     try:
@@ -101,7 +101,7 @@ def test_fixture_provenance_rejected() -> None:
 
 
 def test_symlink_closure_enforced() -> None:
-    base = Path(tempfile.mkdtemp(prefix="am-closure-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="am-closure-"))
     record, _ = _record(base, dangling=True)
     manifest = build_manifest(record, "jetson-r39.2.1")
     blob = encode_manifest(manifest)
@@ -115,7 +115,7 @@ def test_symlink_closure_enforced() -> None:
 
 
 def test_arch_all_requires_justification() -> None:
-    base = Path(tempfile.mkdtemp(prefix="am-arch-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="am-arch-"))
     record, _ = _record(base)
     entries = tuple(
         CopiedEntry(e.original_input_path, e.kind, e.copied_path, e.sha256, e.size,
@@ -139,7 +139,7 @@ def main() -> int:
 
 
 def test_multiarch_observed_identity() -> None:
-    base = Path(tempfile.mkdtemp(prefix="am-multiarch-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="am-multiarch-"))
     record, snapshot = _record(base)
     package = PackageInfo("libasan8:arm64", "14.2.0-4ubuntu2~24.04.1", "arm64", "gcc-14")
     record = replace(record, entries=tuple(replace(e, package=package) for e in record.entries))

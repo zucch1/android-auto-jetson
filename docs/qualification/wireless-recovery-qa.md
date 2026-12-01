@@ -1,4 +1,4 @@
-# Task38 wireless reconnect and recovery evidence
+# Wireless reconnect and recovery evidence
 
 Status: **real-device qualification pending**. Historical host evidence remains
 host-only, not production wireless admission or full wireless compliance. The
@@ -478,11 +478,12 @@ What a live window should check:
 ```sh
 cmake --build build/host-dev -j2
 ctest --test-dir build/host-dev -R wireless_recovery --output-on-failure
+qa_dir=$(mktemp -d)
 python3 -B tools/wireless-qa/wireless_recovery_qa.py run \
   --build build/host-dev \
-  --out .omo/evidence/jetson-android-auto-receiver/task-38-wireless-recovery.json
+  --out "$qa_dir/wireless-recovery.json"
 python3 -B tools/wireless-qa/wireless_recovery_qa.py validate \
-  .omo/evidence/jetson-android-auto-receiver/task-38-wireless-recovery.json
+  "$qa_dir/wireless-recovery.json"
 python3 -B tests/wireless_recovery/test_recovery_qa_gates.py \
   tools/wireless-qa/wireless_recovery_qa.py
 python3 -B tests/wireless_recovery/test_full_scope_qa_gates.py \

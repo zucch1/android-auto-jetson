@@ -129,8 +129,8 @@ Scope reminders for any requalification:
 - The wireless gate status (`ap_startup_s` measured, `session_reconnect_s`
   unmeasured, claim 3 withdrawn) lives in
   [docs/capability-gate.md](../../../docs/capability-gate.md); this README does
-  not change it. Existing qualification evidence is local-only (see Evidence
-  below; the `.omo/` store is git-ignored and not part of the public tree).
+  not change it. Qualification receipts and before/after captures are retained
+  privately.
 - Host-side tests of the watchdog script run with mocked commands. They do not
   compile or load the out-of-tree module, touch hardware, or prove AP behavior
   or a full wireless session. Receiver host/ARM64 CI is not module qualification.
@@ -143,11 +143,3 @@ the repository's "GPL version 3" selection for the receiver components does
 **not** apply to this kernel module. GPL licensing is the conventional choice
 for Linux kernel modules; the regulatory setters used here are regular kernel
 exports (`EXPORT_SYMBOL` in Linux v6.8).
-
-## Evidence
-
-Receipts, before/after captures, qual-run records, and the capability-gate drafts live
-in the local evidence store:
-`.omo/evidence/jetson-android-auto-receiver/task-12-fix/`
-(`task-12-fix-receipt-2026-10-10.md`, `drift-addendum-2026-10-10.md`, `qual-run-*/`,
-`qual-ht20-test/`, `qual-client-assoc/`, `claim-rescope-draft-2026-10-10.md`).

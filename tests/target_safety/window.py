@@ -64,7 +64,7 @@ def final_drain_expiry_closes_descriptor() -> None:
 
 def enospc_later_watch_cleanup() -> None:
     """Given ENOSPC on a later registration, When it fails, Then release earlier watches."""
-    fixture = Path(tempfile.mkdtemp(prefix="capacity-enospc-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="capacity-enospc-"))
     targets = []
     for index in range(3):
         path = fixture / f"o{index}"

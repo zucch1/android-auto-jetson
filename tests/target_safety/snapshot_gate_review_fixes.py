@@ -7,7 +7,7 @@
 """Regression fixes for the independent adversarial snapshot-gate review (task 5).
 
 One case per review finding, replaying the attack shapes from
-/tmp/opencode/gate-attacks/ against the fixed producer/consumer. F9 note:
+in temporary fixtures against the fixed producer/consumer. F9 note:
 ctime-based write-then-revert detection is cross-tick only -- a same-tick
 write+revert with restored mtime is an accepted residual per the review
 (window serialization/quiescence is the mitigation), and F10/F12 note: the

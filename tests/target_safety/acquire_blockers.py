@@ -24,7 +24,7 @@ from target_safety.acquire_models import ProcessObservation
 from target_safety.acquire_readers import assess_quiet
 from acquire_route import _fixture, _ident, _pkg
 from acquire_transport import _fixture as transport_fixture
-from acquire_fixture_transport import fixture_transport
+from acquire_fixture_transport import acquisition_fixture, fixture_transport
 
 CLEAN = ProcessObservation((("1", "init", "/"),), None)
 
@@ -44,7 +44,7 @@ def test_cli_when_explicit_modes() -> None:
 
 def test_selector_when_real_dpkg_directories_and_ld_comments() -> None:
     # Given actual host package listings, When selecting, Then only files/links survive.
-    base = Path(tempfile.mkdtemp(prefix="acq-select-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="acq-select-"))
     policy = base / "policy.json"
     policy.write_text(json.dumps({"schema": "aa-acquire-input-policy/1",
         "package_rules": ["libc6:amd64", "libc6-dev:amd64", "libstdc++-13-dev:amd64"], "header_roots": ["/usr/include"],
@@ -59,7 +59,7 @@ def test_selector_when_real_dpkg_directories_and_ld_comments() -> None:
 
 
 def test_window_when_busy_or_missing() -> None:
-    base = Path(tempfile.mkdtemp(prefix="acq-window-", dir="/tmp/opencode"))
+    base = acquisition_fixture("acq-window-")
     roots, links, inputs = _fixture(base)
     request = acquire.WindowRequest(roots, links, inputs, base / "scratch", "blocked",
                                     "jetson.local", _pkg, _ident)
@@ -82,7 +82,7 @@ def test_window_when_busy_or_missing() -> None:
 
 
 def test_transport_when_backpressure_or_timeout() -> None:
-    base = Path(tempfile.mkdtemp(prefix="acq-pipes-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="acq-pipes-"))
     # Given stderr larger than a pipe, When both streams drain, Then completion is finite.
     argv = (sys.executable, "-c", "import sys;sys.stderr.write('e'*200000);sys.stdout.write('ok')")
     result = transport._run_bounded(argv, b"", base / "out", 100, 2)
@@ -94,7 +94,7 @@ def test_transport_when_backpressure_or_timeout() -> None:
 
 
 def test_return_when_corrupted_or_failed() -> None:
-    base = Path(tempfile.mkdtemp(prefix="acq-return-", dir="/tmp/opencode"))
+    base = acquisition_fixture("acq-return-")
     cfg, _ = transport_fixture(base)
     # When the actual payload/archive route returns, Then content is verified.
     with fixture_transport(base):

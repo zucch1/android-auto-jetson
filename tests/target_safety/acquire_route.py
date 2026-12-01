@@ -32,6 +32,7 @@ from target_safety.acquire_models import ProcessObservation
 import target_safety.acquire as acquire_module
 
 TARGET = Path(__file__).resolve().parents[2]
+from acquire_fixture_transport import acquisition_fixture
 
 
 def _fixture(base: Path) -> tuple[tuple[Path, ...], tuple[LinkException, ...], tuple[InputSpec, ...]]:
@@ -72,7 +73,7 @@ def _ident() -> TargetIdentity:
 
 
 def test_route_equivalence_receipt_and_capture() -> None:
-    base = Path(tempfile.mkdtemp(prefix="rt-happy-", dir="/tmp/opencode"))
+    base = acquisition_fixture("rt-happy-")
     roots, exceptions, inputs = _fixture(base)
     scratch = base / "scratch"
     scratch.mkdir()
@@ -107,7 +108,7 @@ def test_route_equivalence_receipt_and_capture() -> None:
 
 
 def test_route_detects_mid_window_change() -> None:
-    base = Path(tempfile.mkdtemp(prefix="rt-change-", dir="/tmp/opencode"))
+    base = acquisition_fixture("rt-change-")
     roots, exceptions, inputs = _fixture(base)
     scratch = base / "scratch"
     scratch.mkdir()
@@ -130,7 +131,7 @@ def test_route_detects_mid_window_change() -> None:
 
 
 def test_frozen_payload_runs_end_to_end() -> None:
-    base = Path(tempfile.mkdtemp(prefix="rt-payload-", dir="/tmp/opencode"))
+    base = acquisition_fixture("rt-payload-")
     roots, exceptions, inputs = _fixture(base)
     src = base / "src"
     src.mkdir()
@@ -161,7 +162,7 @@ def test_frozen_payload_runs_end_to_end() -> None:
     )
     run = subprocess.run([sys.executable, "-c", harness, str(src), *argv],
                          capture_output=True, text=True)
-    assert run.returncode == 0, run.stderr
+    assert run.returncode == 0, run.stdout + run.stderr
     summary = json.loads(run.stdout)
     assert summary["status"] == "ok" and summary["equivalent"] is True
     assert summary["quiet_status"] in ("quiescent", "unproven-activity")
@@ -174,7 +175,7 @@ def test_frozen_payload_runs_end_to_end() -> None:
 
 
 def test_frozen_payload_entry_runnable() -> None:
-    base = Path(tempfile.mkdtemp(prefix="rt-entry-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="rt-entry-"))
     src = base / "src"
     src.mkdir()
     (base / "payload.tar").write_bytes(acquire_payload())

@@ -32,7 +32,7 @@ GIB = 1024 ** 3
 
 
 def meminfo(bytes_available: int) -> Path:
-    root = Path(tempfile.mkdtemp(prefix="resource-meminfo-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="resource-meminfo-"))
     path = root / "meminfo"
     path.write_text(f"MemTotal: 1 kB\nMemAvailable:  {bytes_available // 1024} kB\n")
     return path
@@ -55,7 +55,7 @@ def readings_have_exact_bounds_and_typed_failures() -> None:
     assert "guard_rss" in (resource.abort_reason(4 * GIB, 2 * GIB, None) or "")
     assert "supervisor_rss" in (resource.abort_reason(4 * GIB, 0, 256 * 2 ** 20) or "")
     # When: missing or malformed readings. Then: typed failures, never silent.
-    for path, operation in ((Path("/tmp/opencode/absent-meminfo"), "meminfo_unavailable"),
+    for path, operation in ((meminfo(4 * GIB).with_name("absent-meminfo"), "meminfo_unavailable"),
                             (meminfo(4 * GIB).with_name("empty"), "meminfo_malformed")):
         if operation == "meminfo_malformed":
             path.write_text("MemTotal: 1 kB\n")
@@ -127,7 +127,7 @@ def handshake_probe_reports_readiness_and_failure() -> None:
 
 def admission_failures_block_before_raise() -> None:
     for operation in ("admission_mem_available", "meminfo_unavailable"):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             setting, state = fake_setting(root)
             outcome = None
@@ -145,7 +145,7 @@ def admission_failures_block_before_raise() -> None:
 
 def fake_setting_restores_under_the_exact_pair() -> None:
     # Given: the real gate (reading + handshake) with local fake authority only.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         out = io.StringIO()

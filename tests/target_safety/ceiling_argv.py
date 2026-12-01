@@ -49,7 +49,7 @@ def exact_production_argv() -> None:
 
 def real_fakes_accept_and_restore() -> None:
     # Given
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         boundary, state = fake_setting(root)
         # When
@@ -69,7 +69,7 @@ def preflight_denials_never_mutate() -> None:
                                    ({"AA_FAKE_LIST_FAIL": "1"}, "nonzero_exit"),
                                    ({"AA_FAKE_PASSWD": "1"}, "preflight_passwordless_unproven")):
         # Given
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             boundary, state = fake_setting(Path(directory))
             with patch.dict("os.environ", environment):
                 # When / Then
@@ -82,7 +82,7 @@ def preflight_denials_never_mutate() -> None:
 def read_faults_are_typed_and_unprivileged() -> None:
     for mode, operation in (("malformed", "parse"), ("nonzero", "nonzero_exit"), ("hang", "timeout"), ("missing", "launch_io")):
         # Given
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             boundary, state = fake_setting(root)
             if mode == "missing":
@@ -116,7 +116,7 @@ def preflight_shares_absolute_five_second_budget() -> None:
 
 def retry_route_is_exclusive_and_qualification_gated() -> None:
     # Given: only synthetic destination and mocked transport.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         destination = root / "task-5-prerequisites-ceiling-retry.json"
         argv = ["stage1.py", "--receipt", str(destination)]
@@ -144,7 +144,7 @@ def retry_route_is_exclusive_and_qualification_gated() -> None:
 
 def rss_route_cli_exact_name_accepted_and_suffix_refused() -> None:
     # Given: only synthetic destinations and mocked executors.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         destination = root / "task-5-topology-sizing-rss-lifecycle.json"
         argv = ["stage1.py", "--receipt", str(destination)]
@@ -190,7 +190,7 @@ def errors_report_actual_argv() -> None:
 
 def noncanonical_executables_block_before_probes() -> None:
     # Given: relative and symlink executable paths.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         boundary, _ = fake_setting(root)
         link = root / "linked-sysctl"

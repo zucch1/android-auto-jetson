@@ -33,7 +33,7 @@ CASES: tuple[Case, ...] = ("allowed", "wrong-text", "wrong-literal", "wrong-path
 
 def scenario(case: Case, slot: Slot) -> None:
     """Given isolated policy fixtures, When guarded, Then enforce namespace limits."""
-    fixture = Path(tempfile.mkdtemp(prefix="namespace-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="namespace-"))
     repo, external = fixture / "repo", fixture / "external"
     repo.mkdir()
     external.mkdir()

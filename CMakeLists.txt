@@ -141,7 +141,7 @@ foreach(case validate-happy validate-tamper drift-none drift-package-version
     set_tests_properties(build_scenario_${case} PROPERTIES TIMEOUT 120)
 endforeach()
 
-# Task 5 target-safety suites: bounded, host-only, fixture-retaining under /tmp/opencode.
+# Bounded, host-only target-safety suites that retain temporary fixtures.
 # Excluded suites are enumerated in tests/target_safety/assert_coverage.py with per-suite reasons;
 # that coverage test fails if a suite is neither registered here nor explicitly excluded there.
 set(AA_TARGET_SAFETY_SUITES

@@ -1,8 +1,7 @@
-# Wired reconnect and recovery live QA (task 31, phase B)
+# Wired reconnect and recovery live QA (phase B)
 
-Phase-A acceptance for task 31 is `ctest -R wired_recovery` (the logic-level
-recovery matrix over `aa::app::WiredSession`) plus the module verification
-recorded in `.omo/evidence/jetson-android-auto-receiver/task-31-wired-recovery.json`.
+Phase A uses `ctest -R wired_recovery` (the logic-level recovery matrix over
+`aa::app::WiredSession`) and host module verification.
 This document is the **phase-B procedure**: it drives the REAL approved phone and
 the on-target wired receiver through the plan's recovery scenarios and records
 per-scenario recovery time and retry counts.
@@ -40,8 +39,9 @@ per-scenario recovery time and retry counts.
 
 From the development checkout (bounded ssh, fail-closed), first create a private,
 durable evidence directory outside disposable worktrees. Use its absolute path
-as `CAPTURE_DIR`; retain sanitized results and command logs there with SHA-256
-hashes, not only in temporary storage:
+as `CAPTURE_DIR`. Retain sanitized results and command logs there with SHA-256
+hashes. Set `AA_TARGET_PHONE_STORE` to the absolute path of the approved-phone
+store on the Jetson.
 
 `--out` is required, including for readiness-only runs. A bare invocation exits
 with usage status 2 and never writes a default result under `/tmp`.
@@ -53,7 +53,7 @@ tools/wired-qa/run-wired-recovery-qa.sh --readiness-only \
 tools/wired-qa/run-wired-recovery-qa.sh \
     --receiver /opt/aa/aa-wired-receiver \
     --display  /opt/aa/aa-dummy-display \
-    --store    /home/zucchi/.local/state/android-auto-receiver/approved-phones.json \
+    --store    "${AA_TARGET_PHONE_STORE:?set the approved-phone store path on the Jetson}" \
     --out      "$CAPTURE_DIR/task-31-wired-recovery.json"
 ```
 

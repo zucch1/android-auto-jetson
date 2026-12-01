@@ -28,7 +28,7 @@ LINK_TEXT = "../sqlite3.h"
 
 def topology(case: str) -> tuple[Path, Path, Path, Path, tuple[Path, Path]]:
     """Private two-root fixture carrying the exact dangling link and absent target."""
-    root = Path(tempfile.mkdtemp(prefix=f"sqlite-absence-{case}-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix=f"sqlite-absence-{case}-"))
     repo, external = root / "repository", root / "external"
     repo.mkdir()
     external.mkdir()

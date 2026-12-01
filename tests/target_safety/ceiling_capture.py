@@ -3,7 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-# Run: python3 -B tests/target_safety/ceiling_capture.py /tmp/opencode/<existing-unique-QA-directory>
+# Run: python3 -B tests/target_safety/ceiling_capture.py <existing-unique-directory-under-TMPDIR>
 """Capture LOCAL qualification and source/history hashes; never write target evidence."""
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +22,8 @@ from target_safety import stage1
 
 def main() -> int:
     capture = Path(sys.argv[1]).resolve()
-    assert capture.is_relative_to(Path("/tmp/opencode")) and capture.is_dir()
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    assert temp_root in capture.parents and capture.is_dir()
     attempt = stage1.EVIDENCE / "task-5-prerequisites-ceiling-policy-durable-resume.json"
     durable = (attempt, *(attempt.with_suffix(suffix) for suffix in ('.remote.stdout', '.remote.stderr', '.lifecycle.jsonl')))
     summary = stage1.EVIDENCE / 'task-5-durable-prerequisite-attempt-summary.json'

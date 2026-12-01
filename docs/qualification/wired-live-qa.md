@@ -1,9 +1,7 @@
-# Wired end-to-end live QA (task 30, phase B)
+# Wired end-to-end live QA (phase B)
 
-Phase-A (host-side, no hardware) acceptance for task 30 is `ctest -R wired_e2e`
-plus the module verification recorded in
-`.omo/evidence/jetson-android-auto-receiver/task-30-wired-e2e.json`. This document
-is the **phase-B procedure**: it qualifies the real approved phone over USB/AOA on
+Phase A uses `ctest -R wired_e2e` and host module verification.
+This document describes the **phase-B procedure**: it qualifies the real approved phone over USB/AOA on
 `jetson.local` and drives the full projection path.
 
 > Phase B is owner/orchestrator-controlled and was NOT run during phase A (the

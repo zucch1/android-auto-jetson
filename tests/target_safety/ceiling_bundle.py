@@ -54,7 +54,7 @@ def bundle_preamble_is_unmodified() -> None:
 
 def actual_bundle_stdin_with_fake_setting_and_guard() -> None:
     """Given the real bundle + fake setting + real Python stdin guard, Then accept and restore."""
-    tmp = Path(tempfile.mkdtemp(prefix="ceiling-bundle-", dir="/tmp/opencode"))
+    tmp = Path(tempfile.mkdtemp(prefix="ceiling-bundle-"))
     setting, state = fake_setting(tmp)
     real = stage1.supervisor_bundle().decode()
     preamble = real[: real.index("import target_safety.supervisor as _S")]

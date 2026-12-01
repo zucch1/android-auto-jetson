@@ -31,7 +31,7 @@ Case: TypeAlias = Literal["baseline", "internal-link", "other-referent", "extern
 
 def scenario(case: Case) -> None:
     """Given two isolated roots, When one action occurs, Then enforce coverage."""
-    fixture = Path(tempfile.mkdtemp(prefix=f"target-safety-{case}-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix=f"target-safety-{case}-"))
     repo, external = fixture / "repo", fixture / "external"
     repo.mkdir()
     external.mkdir()
@@ -145,7 +145,7 @@ def main() -> int:
 
 def stdin_scenario(mutation: bool) -> None:
     """Given bundled stdin, When a full window runs, Then expose pass/blocker."""
-    fixture = Path(tempfile.mkdtemp(prefix="target-safety-stdin-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="target-safety-stdin-"))
     (fixture / "repo").mkdir()
     (fixture / "external").mkdir()
     (fixture / "repo/.codegraph").symlink_to(fixture / "external")
