@@ -18,12 +18,24 @@ import sys
 import tempfile
 import time
 from collections.abc import Iterator
+from typing import Literal
 
 
 @contextlib.contextmanager
-def process(args: list[str], env: dict[str, str]) -> Iterator[subprocess.Popen[bytes]]:
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, env=env, bufsize=0) as child:
+def process(args: list[str], env: dict[str, str], *,
+            stderr: int | Literal["file"] = subprocess.PIPE) -> Iterator[subprocess.Popen[bytes]]:
+    with contextlib.ExitStack() as stack:
+        if stderr == "file":
+            output = stack.enter_context(tempfile.NamedTemporaryFile())
+            # Keep reads from moving the child's write offset.
+            reader = stack.enter_context(open(output.name, "rb", buffering=0))
+            stderr = output.fileno()
+        else:
+            reader = None
+        child = stack.enter_context(subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                     stderr=stderr, env=env, bufsize=0))
+        if reader is not None:
+            child.stderr = reader
         try:
             yield child
         finally:

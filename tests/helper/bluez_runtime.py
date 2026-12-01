@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from typing import Final, TypedDict
+from typing import Final, Literal, TypedDict
 
 from gi.repository import Gio, GLib
 
@@ -70,7 +70,8 @@ class Surface:
     def platform_options(self, stack: contextlib.ExitStack, build: Path, directory: Path) -> list[str]:
         return []
 
-    def __init__(self, stack: contextlib.ExitStack, build: Path, directory: Path, probe: bool = False) -> None:
+    def __init__(self, stack: contextlib.ExitStack, build: Path, directory: Path, probe: bool = False,
+                 *, receiver_stderr: int | Literal["file"] = "file") -> None:
         self.env = dict(os.environ)
         buses = [stack.enter_context(process(["dbus-daemon", "--session", "--nofork", "--print-address=1"], self.env))
                  for _ in range(2)]
@@ -94,16 +95,16 @@ class Surface:
         for filename in ("session.uid", "receiver.sha256"):
             (directory / filename).chmod(0o600)
         options = self.platform_options(stack, build, directory)
-        self.daemon = stack.enter_context(process([str(build / "aa-system-helper"), "--private-bus", self.address, str(directory), *options], self.env))
+        self.daemon = stack.enter_context(process([str(build / "aa-system-helper"), "--private-bus", self.address,
+                                                  str(directory), *options], self.env, stderr="file"))
         wait(lambda: len(self.state()["profile"]) == 1)
         args = [str(binary), self.address] if probe else [str(binary), "receiver", self.address, str(directory / "store"), "bluez"]
-        self.receiver = stack.enter_context(process(args, self.env))
+        self.receiver = stack.enter_context(process(args, self.env, stderr=receiver_stderr))
 
         def report_failure_stderr(exc_type: object, _exc: object, _tb: object) -> bool:
             if exc_type is not None:
                 for label, child in (("receiver", self.receiver), ("helper", self.daemon)):
                     if child.stderr is not None and not child.stderr.closed:
-                        os.set_blocking(child.stderr.fileno(), False)
                         messages = child.stderr.read()
                         if messages:
                             print(f"{label} stderr:\n{messages.decode(errors='replace').rstrip()}", file=sys.stderr)

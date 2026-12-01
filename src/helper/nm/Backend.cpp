@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Platform.hpp"
+#include "../RevocationLog.hpp"
 #include <condition_variable>
 #include <iostream> // IWYU pragma: keep
 #include <mutex>
@@ -208,7 +209,7 @@ core::Result<void> Backend::revoke(std::uint64_t phone) {
     if (impl_->revoke_done && impl_->revoking_phone == phone) return {};
     if (impl_->revoke_pending && impl_->revoking_phone != phone) {
         lock.unlock();
-        std::cerr << "system-helper: AP revoke blocked by another pending revocation\n";
+        log_revocation_failure("system-helper: AP revoke blocked by another pending revocation");
         return Error{ErrorCode::helper_unavailable};
     }
     if (!impl_->revoke_pending) {
@@ -217,7 +218,7 @@ core::Result<void> Backend::revoke(std::uint64_t phone) {
     }
     if (impl_->changed.wait_for(lock, std::chrono::milliseconds(250), [this] { return impl_->revoke_done; })) return {};
     lock.unlock();
-    std::cerr << "system-helper: AP revoke did not confirm rotation and shutdown within 250 ms\n";
+    log_revocation_failure("system-helper: AP revoke did not confirm rotation and shutdown within 250 ms");
     return Error{ErrorCode::helper_unavailable};
 }
 }

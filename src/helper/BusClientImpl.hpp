@@ -3,7 +3,7 @@
 #include <aa/helper/BusClient.hpp>
 #include <aa/helper/BusService.hpp>
 #include "../ipc/dbus_adapter/BusConnection.hpp"
-#include <iostream>
+#include "RevocationLog.hpp"
 #include <mutex>
 
 namespace aa::helper {
@@ -85,8 +85,10 @@ struct BusClient::Impl {
             const std::string_view operation{member};
             if (operation == "RevokeAP1" || operation == "RevokePeerV1" || operation == "Invalidate") {
                 const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
-                std::cerr << "system-helper client: " << member << ": " << stage
-                          << " failed (" << to_string(cause.code()) << ", " << elapsed.count() << " ms)\n";
+                const auto error = to_string(cause.code());
+                log_revocation_failure("system-helper client: %s: %s failed (%.*s, %lld ms)", member, stage,
+                                       static_cast<int>(error.size()), error.data(),
+                                       static_cast<long long>(elapsed.count()));
             }
             return Error{ErrorCode::helper_unavailable};
         };

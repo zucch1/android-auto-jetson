@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -148,10 +149,36 @@ def contended_forget(build: Path) -> None:
         print("PASS shared_client_mutex_budget_retains_exact_source_for_retry", flush=True)
 
 
+def stalled_stderr(build: Path, closed_reader: bool) -> None:
+    with tempfile.TemporaryDirectory(prefix="stderr-", dir=build) as temporary, contextlib.ExitStack() as stack:
+        read_fd, write_fd = os.pipe()
+        stack.callback(os.close, write_fd)
+        if closed_reader:
+            os.close(read_fd)
+        else:
+            stack.callback(os.close, read_fd)
+            size = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
+            assert os.write(write_fd, bytes(size)) == size
+        surface = ComposedSurface(stack, build, Path(temporary), receiver_stderr=write_fd)
+        phone = surface.approve_and_acquire()
+        command(surface.nm, "fail-stop")
+        for _ in range(3):
+            surface.forget_error(phone, "system helper unavailable")
+            assert command(surface.receiver, "pending-revocations") == "1"
+        command(surface.nm, "allow-stop")
+        wait(lambda: not surface.nm_state()["table"])
+        surface.forget(phone)
+        assert command(surface.receiver, "pending-revocations") == "0"
+        assert command(surface.receiver, "status") == "0"
+        print(f"PASS revocation_returns_with_unwritable_stderr closed_reader={closed_reader}", flush=True)
+
+
 def main() -> None:
     build = Path(sys.argv[1]).resolve()
     cases = {"durable": lambda: stalled_forget(build, False), "703": lambda: stalled_forget(build, True),
-             "mutex": lambda: contended_forget(build)}
+             "mutex": lambda: contended_forget(build),
+             "stderr_full": lambda: stalled_stderr(build, False),
+             "stderr_closed": lambda: stalled_stderr(build, True)}
     for name in sys.argv[2:] or cases:
         cases[name]()
 

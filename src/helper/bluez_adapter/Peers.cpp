@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Platform.hpp"
+#include "../RevocationLog.hpp"
 #include "../crypto_adapter/Crypto.hpp"
 #include <algorithm>
 #include <iostream>
@@ -263,7 +264,7 @@ core::Result<void> BluezBackend::revoke_peer(const PeerIdentity& identity) {
     const bool authority = impl_->managed.revocable(identity) || impl_->revoked.contains(identity) ||
                            impl_->pending.contains(identity);
     if (!impl_->current_owner()) {
-        std::cerr << "system-helper: bond revoke could not resolve the BlueZ owner\n";
+        log_revocation_failure("system-helper: bond revoke could not resolve the BlueZ owner");
         return Error{ErrorCode::helper_unavailable};
     }
     if (!authority) return Error{ErrorCode::helper_rejected};
@@ -279,7 +280,7 @@ core::Result<void> BluezBackend::revoke_peer(const PeerIdentity& identity) {
     const bool demoted = impl_->demote(identity);
     std::erase_if(impl_->observations, [&](const auto& item) { return item.second.device.identity == identity; });
     if (!demoted || (impl_->pending.contains(identity) && !impl_->pending.forget(identity))) {
-        std::cerr << "system-helper: bond revoke could not confirm durable state\n";
+        log_revocation_failure("system-helper: bond revoke could not confirm durable state");
         return Error{ErrorCode::helper_unavailable};
     }
     return {};
