@@ -42,7 +42,8 @@ human-mediated during explicit enrollment only, never automatically approved.
 
 1. The registered consumer's authenticated `RequestAddPhone` allocates a one-time
    ID. `BusClient::prepare` polls helper-observed BlueZ objects. The host reference
-   requires exactly one adapter and exactly one public-address device; no random
+   requires exactly one adapter and one unambiguous device (system-helper.md, "Peer
+   selection", #244), and refuses a phone that is already approved; no random
    selection, supplied paths, addresses in `channel`, or approval booleans.
    It uses already observed BlueZ Device1 objects and does **not** start discovery.
    No candidate remains a hard rejection. Discovery/stimulation on a real phone

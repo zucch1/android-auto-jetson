@@ -33,11 +33,16 @@ class MockBluez(ProfileSockets):
         # Extra helper-named bonds (path -> address) and a RemoveDevice delay seam, so one test can
         # hold several bonds whose removal is slow and failing while another phone enrols (#118).
         self.extras: dict[str, str] = {}
+        # Extra bonds with a Bluetooth link (Device1.Connected true), for several-bond selection (#244).
+        self.extra_links: set[str] = set()
         self.remove_delay_ms = 0
         self.disconnect_delay_ms = 0
         self.remove_attempts = 0
         self.device_info = None
         self.registered_extras: set[str] = set()
+        # The last inventory with extras: hundreds of them take Python longer to build on a slow host
+        # than the helper waits (150 ms), so an "extra-" command builds the answer before it returns.
+        self.built: tuple[object, GLib.Variant] | None = None
         self.hide_extras = False
         self.fail_set = False
         self.slow_inventory = False
@@ -104,7 +109,19 @@ class MockBluez(ProfileSockets):
         self.bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                            method, args, None, FLAGS, 1000, None)
 
+    @staticmethod
+    def extra(index: int) -> tuple[str, str]:
+        address = f"02:00:00:00:{1 + index // 256:02X}:{index % 256:02X}"
+        return ADAPTER + "/dev_" + address.replace(":", "_"), address
+
     def inventory(self) -> GLib.Variant:
+        key = (self.observed_device, self.present, self.multiple, self.paired, self.bonded, self.connected,
+               self.hide_extras, tuple(self.extras), frozenset(self.extra_links))
+        if self.built is None or self.built[0] != key:
+            self.built = (key, self.build_inventory())
+        return self.built[1]
+
+    def build_inventory(self) -> GLib.Variant:
         objects = {ADAPTER: {"org.bluez.Adapter1": {"Address": GLib.Variant("s", "02:00:00:00:00:AA")}}}
         paths = ([self.observed_device] if self.present else []) + ([OTHER] if self.multiple else [])
         for path in paths:
@@ -119,7 +136,7 @@ class MockBluez(ProfileSockets):
             objects[path] = {"org.bluez.Device1": {
                 "Address": GLib.Variant("s", address), "AddressType": GLib.Variant("s", "public"),
                 "Adapter": GLib.Variant("o", ADAPTER), "Paired": GLib.Variant("b", True),
-                "Bonded": GLib.Variant("b", True),
+                "Bonded": GLib.Variant("b", True), "Connected": GLib.Variant("b", path in self.extra_links),
             }}
         return GLib.Variant("(a{oa{sa{sv}}})", (objects,))
 
@@ -283,11 +300,30 @@ class MockBluez(ProfileSockets):
             return "ok"
         if text.startswith("extra-bonds "):
             for index in range(int(text.split()[1])):
-                path = ADAPTER + f"/dev_02_00_00_00_01_{index:02X}"
+                path, address = self.extra(index)
                 if path not in self.registered_extras:
                     self.bus.register_object(path, self.device_info, self.method, None, None)
                     self.registered_extras.add(path)
-                self.extras[path] = f"02:00:00:00:01:{index:02X}"
+                self.extras[path] = address
+            self.inventory()
+            return "ok"
+        if text.split()[0] in ("extra-link", "extra-unlink", "extra-drop", "extra-recreate", "extra-connected-false"):
+            # extra-<op> <index>: one extra bond's link goes up or down (inventory only), goes down
+            # with BlueZ's PropertiesChanged signal, it leaves the inventory, or BlueZ replaces its
+            # object (InterfacesRemoved, still listed) (#244).
+            name, index = text.split()
+            path = self.extra(int(index))[0]
+            if name == "extra-link": self.extra_links.add(path)
+            elif name == "extra-unlink": self.extra_links.discard(path)
+            elif name == "extra-drop": self.extras.pop(path, None)
+            elif name == "extra-connected-false":
+                self.extra_links.discard(path)
+                self.bus.emit_signal(None, path, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                    GLib.Variant("(sa{sv}as)", ("org.bluez.Device1", {"Connected": GLib.Variant("b", False)}, [])))
+            else:
+                self.bus.emit_signal(None, "/", "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved",
+                                     GLib.Variant("(oas)", (path, ["org.bluez.Device1"])))
+            self.inventory()
             return "ok"
         if text.startswith("comparison-start"):
             self.comparison_result = "pending"

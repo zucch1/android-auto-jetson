@@ -44,7 +44,9 @@ bool BluezBackend::Impl::inventory(std::vector<Device>& devices) {
             if (g_variant_lookup(props, "Address", "&s", &address) && address_valid(address) &&
                 g_variant_lookup(props, "AddressType", "&s", &type) && std::string_view{type} == "public" &&
                 g_variant_lookup(props, "Adapter", "&o", &adapter) &&
-                g_variant_lookup(props, "Paired", "b", &paired) && devices.size() < 256) {
+                g_variant_lookup(props, "Paired", "b", &paired)) {
+                // Never truncated: a device left out could be the second connected phone that makes
+                // a choice ambiguous, or an approved bond. The reply size above bounds the list.
                 devices.push_back({path, adapter, {address, {}}, paired != FALSE && bonded != FALSE, connected != FALSE});
             }
             g_variant_unref(props);
@@ -93,17 +95,73 @@ std::optional<BluezBackend::Impl::Observation> BluezBackend::Impl::consume(std::
     if (now() >= observed.expires || !exact(observed, false)) return std::nullopt;
     return observed;
 }
-core::Result<ObservedPeer> BluezBackend::observe() {
-    if (!impl_->ensure()) return Error{ErrorCode::helper_unavailable};
-    std::vector<Impl::Device> devices;
-    if (!impl_->inventory(devices)) return Error{ErrorCode::helper_unavailable};
-    if (devices.size() != 1 || impl_->observations.size() >= 16) return Error{ErrorCode::helper_rejected};
+// Which listed device an observation names (#244). BlueZ keeps every bond listed, in range or not,
+// and the adapter is shared with infotainment (#136), so the inventory is not the candidate set:
+// - reconnect candidates: bonded and admitted by this helper (approved by the receiver, durable,
+//   not revoked, not journalled); among them, the connected ones (Device1.Connected);
+// - enrolment candidates: every device that is neither managed nor journalled. A new phone cannot
+//   be told apart from an unrelated or stale device (both are just public-address devices the
+//   helper has never admitted), so all of them count; revoked bonds count too (re-enrolment).
+// Exactly one connected reconnect candidate wins. Two or more connected ones are refused rather
+// than ordered: nothing on the bus says which phone the owner means, and a guess would hand the
+// Wi-Fi credentials to the other one. With none connected, exactly one enrolment candidate is
+// observed (reconnect then refuses it: not admitted), else exactly one reconnect candidate with
+// no enrolment candidate (a window before HFP comes up, #160), else a lone listed device (the
+// pre-#244 rule; later checks refuse it when it is journalled or unreconciled). Anything else is
+// refused. The decision table is in docs/system-helper.md ("Peer selection"). This unnamed rule is
+// for standalone use; a named phone (observe_named(named)) is observed alone, connected or not, and
+// only while it is admitted.
+// Every later check (exact(): path, adapter, identity, epochs; admitted(); revoked history) still
+// runs against the live inventory at use, so a device replaced, re-bonded or gone in between fails.
+core::Result<ObservedPeer> BluezBackend::Impl::select(const PeerIdentity* named) {
+    if (!ensure()) return Error{ErrorCode::helper_unavailable};
+    std::vector<Device> devices;
+    if (!inventory(devices)) return Error{ErrorCode::helper_unavailable};
+    if (observations.size() >= 16) return Error{ErrorCode::helper_rejected};
+    const Device* chosen{};
+    const char* refusal{};
+    if (named) {
+        for (const auto& device : devices)
+            if (device.identity == *named && device.bonded && admitted(device.identity)) chosen = &device;
+        if (!chosen) refusal = "the named phone is not a listed, bonded, admitted phone";
+    } else {
+        std::vector<const Device*> connected, approved, enrolment;
+        for (const auto& device : devices) {
+            if (device.bonded && admitted(device.identity)) {
+                approved.push_back(&device);
+                if (device.connected) connected.push_back(&device);
+            } else if (!managed.contains(device.identity) && !pending.contains(device.identity)) {
+                enrolment.push_back(&device);
+            }
+        }
+        if (connected.size() == 1) chosen = connected.front();
+        else if (connected.size() > 1) refusal = "two or more approved phones are connected; name one";
+        else if (enrolment.size() == 1) chosen = enrolment.front();
+        else if (enrolment.size() > 1) refusal = "two or more unadmitted devices are listed; enrolment cannot tell them apart";
+        else if (approved.size() == 1) chosen = approved.front();
+        // A lone listed device is observed as before #244 (a journalled or not yet reconciled bond):
+        // reconnect and enrolment then refuse it with their own checks.
+        else if (approved.empty() && devices.size() == 1) chosen = &devices.front();
+        else refusal = devices.empty() ? "no eligible device is listed"
+                     : approved.empty() ? "the listed devices are unreconciled or mid-enrolment"
+                                        : "two or more approved phones are bonded and none is connected";
+    }
+    if (!chosen) {
+        std::cerr << "system-helper: no phone observed: " << refusal << '\n';
+        // By name this is an answer, not a failure: no handle, no identity (BusClient::admits()).
+        if (named) return ObservedPeer{};
+        return Error{ErrorCode::helper_rejected};
+    }
     const auto id = crypto_adapter::random_id();
-    if (!id || !id.value() || impl_->observations.contains(id.value())) return Error{ErrorCode::helper_rejected};
-    impl_->observations.emplace(id.value(), Impl::Observation{devices.front(), impl_->owner,
-        impl_->now() + std::chrono::seconds(60), impl_->owner_epoch,
-        impl_->incarnations[devices.front().path], impl_->incarnations[devices.front().adapter_path]});
-    return ObservedPeer{id.value(), devices.front().identity};
+    if (!id || !id.value() || observations.contains(id.value())) return Error{ErrorCode::helper_rejected};
+    observations.emplace(id.value(), Observation{*chosen, owner, now() + std::chrono::seconds(60), owner_epoch,
+        incarnations[chosen->path], incarnations[chosen->adapter_path]});
+    return ObservedPeer{id.value(), chosen->identity};
+}
+core::Result<ObservedPeer> BluezBackend::observe() { return impl_->select(nullptr); }
+core::Result<ObservedPeer> BluezBackend::observe_named(const PeerIdentity& named) {
+    if (!address_valid(named.address) || !address_valid(named.adapter)) return Error{ErrorCode::helper_rejected};
+    return impl_->select(&named);
 }
 core::Result<State> BluezBackend::authorize(std::uint64_t handle) {
     const auto observed = impl_->consume(handle);

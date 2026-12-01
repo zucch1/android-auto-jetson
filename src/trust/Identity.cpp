@@ -111,6 +111,12 @@ std::string_view strength_name(IdentityStrength strength) noexcept {
     return "opaque";
 }
 
+WirelessIdentity canonical_wireless(WirelessIdentity identity) {
+    identity.bond_address = canonical_address(std::move(identity.bond_address));
+    if (mac_address(identity.adapter)) identity.adapter = canonical_address(std::move(identity.adapter));
+    return identity;
+}
+
 std::string identity_key(const TransportIdentity& identity) {
     std::string out;
     if (const auto* wired = std::get_if<WiredIdentity>(&identity)) {
@@ -126,8 +132,9 @@ std::string identity_key(const TransportIdentity& identity) {
     }
     if (const auto* wireless = std::get_if<WirelessIdentity>(&identity)) {
         out = "b1:";
-        append_field(out, canonical_address(wireless->bond_address));
-        append_field(out, mac_address(wireless->adapter) ? canonical_address(wireless->adapter) : wireless->adapter);
+        const auto canonical = canonical_wireless(*wireless);
+        append_field(out, canonical.bond_address);
+        append_field(out, canonical.adapter);
         return out;
     }
     const auto& opaque = std::get<OpaqueIdentity>(identity);

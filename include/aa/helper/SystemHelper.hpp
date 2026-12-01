@@ -62,6 +62,17 @@ public:
     virtual core::Result<void> respond_comparison(ComparisonResponse) { return Error{ErrorCode::helper_rejected}; }
     virtual core::Result<void> revoke(std::uint64_t) { return Error{ErrorCode::helper_unavailable}; }
     virtual core::Result<ObservedPeer> observe() { return Error{ErrorCode::helper_unavailable}; }
+    // The one phone the receiver names (1.6.0, #244): observed only while it is listed, bonded and admitted;
+    // otherwise the answer is an empty ObservedPeer, apart from every failure.
+    // A backend without its own selection observes as usual and answers only for an exact match.
+    virtual core::Result<ObservedPeer> observe_named(const PeerIdentity& named) {
+        auto observed = observe();
+        if (observed && observed.value().identity != named) {
+            discard(observed.value().handle);
+            return Error{ErrorCode::helper_rejected};
+        }
+        return observed;
+    }
     virtual core::Result<State> authorize(std::uint64_t) { return Error{ErrorCode::helper_unavailable}; }
     virtual core::Result<State> reconnect_peer(std::uint64_t) { return Error{ErrorCode::helper_unavailable}; }
     virtual core::Result<void> revoke_peer(const PeerIdentity&) { return Error{ErrorCode::helper_unavailable}; }
@@ -112,6 +123,7 @@ public:
     core::Result<void> invalidate(const std::string& sender, Source source);
     core::Result<void> revoke(const std::string& sender, std::uint64_t phone);
     core::Result<ObservedPeer> observe(const std::string& sender);
+    core::Result<ObservedPeer> observe_named(const std::string& sender, const PeerIdentity&);
     core::Result<void> bind(const std::string& sender, Source source, std::uint64_t handle);
     core::Result<bool> bond_confirmed(const std::string&, Source);
     core::Result<void> acknowledge_bond(const std::string&, Source);
@@ -156,6 +168,7 @@ private:
     };
     core::Result<void> authenticate(const std::string& sender, bool startup_probe = false);
     void expire(Time now);
+    core::Result<ObservedPeer> only_unbound(core::Result<ObservedPeer> observed);
     IdentityLookup& identities_;
     Backend& backend_;
     std::optional<ReceiverIdentity> receiver_;
@@ -164,6 +177,7 @@ private:
     std::optional<Source> lease_;
     struct Binding { Source source; std::uint64_t handle; };
     std::vector<Binding> bindings_;
+    std::vector<ObservedPeer> unbound_; // observed, not bound or used yet (#244)
     std::optional<Binding> handoff_binding_;
     std::optional<ApSnapshot> handoff_snapshot_;
     // An activation's credentials are released over RFCOMM to one phone only.
