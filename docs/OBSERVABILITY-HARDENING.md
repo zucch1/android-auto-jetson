@@ -1,10 +1,9 @@
 # Task 5 observability / deadline hardening - implementation report
 
-Scope: local work only in `.omo/worktrees/foundation`. No target contact, no
-network, no SSH, no git operations, no writes to `.omo/evidence`. Implements
-the binding Oracle spec `task-5-hardening-design-review.json` (nine corrections)
-in response to `task-5-launcher-fault-injection-outcome.json` (three stall
-arrangements reproduce the historical 0-byte transcript at GNU 960.02 s).
+This local implementation report covers nine corrections from the Oracle
+design review. Three launcher fault-injection cases reproduced the historical
+0-byte transcript at GNU 960.02 s. The work used no target, network, SSH or git
+operations and did not write to the evidence store.
 Effect: every future remote stall that receives at least one record lands
 between two received records, converting a silent run into a localized
 interval. A 0-byte transcript proves neither execution absence nor a channel
@@ -244,9 +243,8 @@ file under tests/ without a standalone main-mode suite (it requires
 
 ## Correction round 2 (Oracle review D1-D6 & Requalification observation 2)
 
-Implements the targeted corrections mandated by the Oracle implementation review
-`task-5-hardening-implementation-review.json` and accounts for
-`task-5-hardened-requal-outcome.json` observation 2.
+This round implements the Oracle implementation review corrections and
+addresses observation 2 from requalification.
 
 ### Summary of corrections
 
@@ -373,8 +371,7 @@ Every suite run as `timeout --signal=TERM --kill-after=5s 120s python3 -B tests/
 
 ## Correction round 3 (final review: residual D2/D3/D5 code-level gaps)
 
-Oracle final review (`task-5-hardening-corrections-final-review.json`) resolved
-D1/D4/D6 and left code-level gaps in D2/D3/D5. This round closes all three and
+The Oracle final review resolved D1/D4/D6 and left code-level gaps in D2/D3/D5. This round closes all three and
 adds a regression test for every Oracle counterexample.
 
 ### D2 (heartbeat phase cap, deadline recheck, shared diagnostic allowance)

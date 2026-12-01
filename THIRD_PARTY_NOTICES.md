@@ -50,9 +50,8 @@ machine-checked structural facts, not prose.
   `9ee5283245a630afce3a441696b9dde484ecbcd9`** (upstream origin of the
   aasdk codebase).
 - **A fallback switch is never silent.** It requires explicit owner
-  sign-off recorded in the task evidence
-  (`.omo/evidence/jetson-android-auto-receiver/task-2-provenance.json`
-  successors), plus a new inventory, new pin documentation, and re-run of
+  sign-off recorded with the provenance evidence, plus a new inventory,
+  new pin documentation, and re-run of
   `tools/provenance/check.sh`. As of this record the gate result for
   `9bf6adf` is **pass-with-documentation** and the fallback is **not**
   applied.

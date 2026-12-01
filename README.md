@@ -11,11 +11,10 @@ To prevent confusion between host tests, cross-compilation, and device qualifica
 - **Implemented**: Unprivileged wired receiver (`aa-wired-receiver`), privileged helper daemon (`aa-system-helper`), dummy test display (`aa-dummy-display`), H.264 hardware/software consumer decode pipeline, audio pipeline (defaulting to `pulsesink` via `pipewire-pulse`), versioned D-Bus control service (`org.custom.AndroidAutoReceiver1`), approve-once phone trust store (`aa_trust`), and pseudonymizing diagnostics.
 - **Host-tested**: Native unit, integration, and recovery test suites pass under host simulation and synthetic fixtures (`ctest --preset host-dev`).
 - **Cross-built against fixture**: Public CI cross-compiles for AArch64 against a synthetic fixture sysroot (the fixture cross-build job in `.github/workflows/ci.yml`, `AA_SYSROOT_REQUIRE_OBSERVED=OFF`). This is explicitly **fixture-not-target**, not target qualification. Observed-sysroot cross-compilation acceptance is relayed via `tools/ci/arm64-cross-relay.sh` for exact head commits.
-- **Target-qualified**: On-device execution on NVIDIA Jetson hardware (L4T R39.2.1) is governed by live qualification runbooks (`docs/qualification/`); synthetic host tests do not substitute for target acceptance.
-- **Real-phone-qualified**: End-to-end projection with a physical phone over USB/AOA is governed by phase-B live QA procedures; host-side fixture passes do not qualify device interoperability.
-- **Active blockers**:
-  - *Wireless TCP endpoint binding*: A shared WPA2/WPA3 PSK cannot cryptographically bind the incoming TCP connection to the authenticated Bluetooth peer. Production rejects unbound connections with `transport_unauthorized_peer` (`src/app/WirelessLink.cpp`); wireless admission is **BLOCKED** and not delivered in production.
-  - *Target development dependency bindings*: While toolchain runtime packages are bound (`deps/manifest.json` status `bound-task5-observed`), required development components (`protobuf`, `Boost`, `OpenSSL`, `libusb`, `GStreamer`, `Qt6`) remain `unbound-no-target-observations`.
+- **Live target demonstration** — Wireless projection ran on a Galaxy A26 over Wi-Fi on Jetson L4T R39.2.2. The [November 30, 2026 run](https://github.com/zucch1/android-auto-jetson/issues/186#issuecomment-7276853530) completed 30 minutes and failed only the audio latency criterion (271.7 ms against a 200 ms limit). The two-hour soak was not run in that session.
+- **Qualification** — The [capability report](docs/capability-gate.md) records the owner-approved reduced scope for wireless AP startup and client association. The [live runbooks](docs/qualification/) define target acceptance, including physical-phone USB/AOA QA. Wireless performance and soak ([#186](https://github.com/zucch1/android-auto-jetson/issues/186)), the [wireless qualification evidence package](docs/qualification/wireless.md) ([#187](https://github.com/zucch1/android-auto-jetson/issues/187)), and installed-system qualification ([#191](https://github.com/zucch1/android-auto-jetson/issues/191)) remain open.
+- **Wireless TCP admission** — The receiver rejects connections outside a trusted handoff's AP activation. The [binding](docs/wireless-handoff.md#tcp-endpoint-binding) proves possession of that activation's PSK. A device the phone shares the PSK with can also connect.
+- **Target development dependency bindings** — Toolchain runtime packages are bound (`deps/manifest.json` status `bound-task5-observed`). Required development components (`protobuf`, `Boost`, `OpenSSL`, `libusb`, `GStreamer`, `Qt6`) remain `unbound-no-target-observations`.
 
 ## Implemented architecture
 
@@ -133,7 +132,6 @@ not executed during this documentation fix round; fixture generation and both
 decode checks were exercised separately. Fixture results do not qualify a target.
 
 ```bash
-mkdir -p /tmp/opencode
 export PKG_CONFIG_PATH=
 test -d "${AA_SYSROOT_ROOTFS:?AA_SYSROOT_ROOTFS must be set}"
 test -f "${AA_SYSROOT_MANIFEST:?AA_SYSROOT_MANIFEST must be set}"
@@ -156,7 +154,7 @@ python3 -B tests/dbus/assert_dbus_coverage.py --cross build/jetson-aarch64
 - [docs/system-helper.md](docs/system-helper.md) - Composed privileged helper architecture (NetworkManager AP and BlueZ).
 - [docs/networkmanager-ap.md](docs/networkmanager-ap.md) - Dedicated NetworkManager AP configuration and regulatory policy.
 - [docs/task36-bluez.md](docs/task36-bluez.md) - BlueZ RFCOMM pairing and service record configuration.
-- [docs/wireless-handoff.md](docs/wireless-handoff.md) - Wireless bootstrap, TCP handoff, and endpoint binding blockers.
+- [docs/wireless-handoff.md](docs/wireless-handoff.md) - Wireless bootstrap, TCP handoff, and admission limits.
 - [docs/tls-credentials.md](docs/tls-credentials.md) - TLS posture, head-unit credentials, and approved-phone validation.
 - [docs/capability-gate.md](docs/capability-gate.md) - Capability gate report and qualification status ledger.
 - [docs/qualification/](docs/qualification/) - Target live QA runbooks (wired live QA, recovery QA, perf/soak runbook).

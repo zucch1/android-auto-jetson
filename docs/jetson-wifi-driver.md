@@ -130,8 +130,7 @@ must use matching field 6 and `--ap-channel 36`. Trust stores, Bluetooth bonds,
 and `/usr/libexec/aa-system-helper` were not modified. RF-isolated verification
 was not performed. Keep issue #73 open for the remaining qualification.
 
-Full operator log: `/home/zucchi/aa-research/issue73-rebuild-log.md` on the laptop;
-raw trial/build/AP logs are outside the repository.
+The full operator log and raw trial, build, and AP logs are retained privately.
 
 ## R39.2.2 rebuild (2026-11-21)
 

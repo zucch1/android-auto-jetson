@@ -29,7 +29,7 @@ certificate subject or issuer exists. The distribution-gate audit of
 2026-10-10 recorded this as finding c3 (terms technically unclear) and the
 owner chose staged removal over continued redistribution. A responsible
 disclosure draft recommending key rotation/denylist is filed with the
-remediation receipt (`.omo/evidence/jetson-android-auto-receiver/`).
+private remediation receipt.
 
 ## Known historical exposure (open counsel item)
 
