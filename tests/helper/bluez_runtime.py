@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
-from typing import Final, Literal, TypedDict
+from typing import Final, TypedDict
 
 from gi.repository import Gio, GLib
 
@@ -71,15 +71,17 @@ class Surface:
         return []
 
     def __init__(self, stack: contextlib.ExitStack, build: Path, directory: Path, probe: bool = False,
-                 *, receiver_stderr: int | Literal["file"] = "file") -> None:
+                 *, receiver_stderr: int = subprocess.PIPE) -> None:
         self.env = dict(os.environ)
-        buses = [stack.enter_context(process(["dbus-daemon", "--session", "--nofork", "--print-address=1"], self.env))
-                 for _ in range(2)]
+        buses = [stack.enter_context(process(["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+                                             self.env, report_stderr=label))
+                 for label in ("helper bus", "receiver bus")]
         self.address, session = [line(bus) for bus in buses]
         self.env["DBUS_SESSION_BUS_ADDRESS"] = session
         self.consumer = connect(session)
         self.rogue = connect(session)
-        self.mock = stack.enter_context(process([sys.executable, "-B", str(Path(__file__).with_name("bluez_mock.py")), self.address], self.env))
+        self.mock = stack.enter_context(process([sys.executable, "-B", str(Path(__file__).with_name("bluez_mock.py")),
+                                                 self.address], self.env, report_stderr="BlueZ mock"))
         assert line(self.mock) == "ready"
 
         def never_destructive(exc_type: object, _exc: object, _tb: object) -> bool:
@@ -96,20 +98,11 @@ class Surface:
             (directory / filename).chmod(0o600)
         options = self.platform_options(stack, build, directory)
         self.daemon = stack.enter_context(process([str(build / "aa-system-helper"), "--private-bus", self.address,
-                                                  str(directory), *options], self.env, stderr="file"))
+                                                  str(directory), *options], self.env, report_stderr="helper"))
         wait(lambda: len(self.state()["profile"]) == 1)
         args = [str(binary), self.address] if probe else [str(binary), "receiver", self.address, str(directory / "store"), "bluez"]
-        self.receiver = stack.enter_context(process(args, self.env, stderr=receiver_stderr))
-
-        def report_failure_stderr(exc_type: object, _exc: object, _tb: object) -> bool:
-            if exc_type is not None:
-                for label, child in (("receiver", self.receiver), ("helper", self.daemon)):
-                    if child.stderr is not None and not child.stderr.closed:
-                        messages = child.stderr.read()
-                        if messages:
-                            print(f"{label} stderr:\n{messages.decode(errors='replace').rstrip()}", file=sys.stderr)
-            return False
-        stack.push(report_failure_stderr)
+        self.receiver = stack.enter_context(process(args, self.env, stderr=receiver_stderr,
+                                                    report_stderr="receiver" if receiver_stderr == subprocess.PIPE else None))
 
         assert line(self.receiver) == "ready"
         if not probe:

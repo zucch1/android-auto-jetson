@@ -10,8 +10,11 @@ import contextlib
 from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 import fcntl
 import hashlib
+import io
 import os
 from pathlib import Path
+import pty
+import select
 import signal
 import sys
 import tempfile
@@ -20,8 +23,9 @@ import time
 from gi.repository import Gio, GLib
 
 from bluez_mock import connect
-from bluez_runtime import command, control, rejected, wait
+from bluez_runtime import Surface, command, control, rejected, wait
 from composition_runtime import ComposedSurface
+from enrolment_retirement import restart_receiver, stop_helper
 from private_bus import line, process, send
 
 
@@ -149,6 +153,19 @@ def contended_forget(build: Path) -> None:
         print("PASS shared_client_mutex_budget_retains_exact_source_for_retry", flush=True)
 
 
+def failed_revocations(surface: ComposedSurface) -> None:
+    phone = surface.approve_and_acquire()
+    command(surface.nm, "fail-stop")
+    for _ in range(3):
+        surface.forget_error(phone, "system helper unavailable")
+        assert command(surface.receiver, "pending-revocations") == "1"
+    command(surface.nm, "allow-stop")
+    wait(lambda: not surface.nm_state()["table"])
+    surface.forget(phone)
+    assert command(surface.receiver, "pending-revocations") == "0"
+    assert command(surface.receiver, "status") == "0"
+
+
 def stalled_stderr(build: Path, closed_reader: bool) -> None:
     with tempfile.TemporaryDirectory(prefix="stderr-", dir=build) as temporary, contextlib.ExitStack() as stack:
         read_fd, write_fd = os.pipe()
@@ -160,17 +177,63 @@ def stalled_stderr(build: Path, closed_reader: bool) -> None:
             size = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
             assert os.write(write_fd, bytes(size)) == size
         surface = ComposedSurface(stack, build, Path(temporary), receiver_stderr=write_fd)
-        phone = surface.approve_and_acquire()
-        command(surface.nm, "fail-stop")
-        for _ in range(3):
-            surface.forget_error(phone, "system helper unavailable")
-            assert command(surface.receiver, "pending-revocations") == "1"
-        command(surface.nm, "allow-stop")
-        wait(lambda: not surface.nm_state()["table"])
-        surface.forget(phone)
-        assert command(surface.receiver, "pending-revocations") == "0"
-        assert command(surface.receiver, "status") == "0"
+        failed_revocations(surface)
         print(f"PASS revocation_returns_with_unwritable_stderr closed_reader={closed_reader}", flush=True)
+
+
+def unsupported_stderr(build: Path, terminal: bool) -> None:
+    with tempfile.TemporaryDirectory(prefix="stderr-", dir=build) as temporary, contextlib.ExitStack() as stack:
+        if terminal:
+            reader, writer = pty.openpty()
+            stack.callback(os.close, reader)
+            stack.callback(os.close, writer)
+        else:
+            output = stack.enter_context(tempfile.TemporaryFile())
+            writer = output.fileno()
+        surface = ComposedSurface(stack, build, Path(temporary), receiver_stderr=writer)
+        failed_revocations(surface)
+        if terminal:
+            assert not select.select([reader], [], [], 0)[0], "revocation wrote to a terminal"
+        else:
+            assert os.fstat(writer).st_size == 0, "revocation wrote to a regular file"
+
+
+def stderr_after_restart(build: Path) -> None:
+    def unavailable_revoke(surface: Surface) -> None:
+        assert command(surface.receiver, "seed-wired") == "0"
+        phone = surface.phone()
+        assert phone != 0
+        try:
+            surface.forget(phone)
+        except GLib.Error as error:
+            assert "system helper unavailable" in str(error), str(error)
+        else:
+            raise AssertionError("revocation succeeded while the helper was down")
+
+    capture = io.StringIO()
+    injected = AssertionError("injected assertion after receiver restart")
+    try:
+        with tempfile.TemporaryDirectory(prefix="stderr-", dir=build) as temporary, \
+                contextlib.redirect_stderr(capture), contextlib.ExitStack() as stack:
+            directory = Path(temporary)
+            surface = Surface(stack, build, directory)
+            stop_helper(surface)
+            unavailable_revoke(surface)
+            old_pid = surface.receiver.pid
+            assert command(surface.receiver, "phone") == "phone 0"
+            send(surface.receiver, "quit")
+            assert surface.receiver.wait(timeout=3) == 0
+            restart_receiver(stack, build, directory, surface)
+            unavailable_revoke(surface)
+            new_pid = surface.receiver.pid
+            raise injected
+    except AssertionError as error:
+        if error is not injected:
+            raise
+    output = capture.getvalue()
+    for pid in (old_pid, new_pid):
+        expected = f"receiver (pid {pid}) stderr:\nsystem-helper client: RevokeAP1: owner lookup failed"
+        assert expected in output, f"missing receiver {pid} diagnostics in {output!r}"
 
 
 def main() -> None:
@@ -178,7 +241,10 @@ def main() -> None:
     cases = {"durable": lambda: stalled_forget(build, False), "703": lambda: stalled_forget(build, True),
              "mutex": lambda: contended_forget(build),
              "stderr_full": lambda: stalled_stderr(build, False),
-             "stderr_closed": lambda: stalled_stderr(build, True)}
+             "stderr_closed": lambda: stalled_stderr(build, True),
+             "stderr_file": lambda: unsupported_stderr(build, False),
+             "stderr_terminal": lambda: unsupported_stderr(build, True),
+             "stderr_restart": lambda: stderr_after_restart(build)}
     for name in sys.argv[2:] or cases:
         cases[name]()
 

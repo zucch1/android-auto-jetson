@@ -133,7 +133,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME system_helper_composed_runtime COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/helper/composition_runtime.py" "${CMAKE_BINARY_DIR}")
     set_tests_properties(system_helper_composed_runtime PROPERTIES TIMEOUT 60)
-    foreach(case durable 703 mutex stderr_full stderr_closed)
+    foreach(case durable 703 mutex stderr_full stderr_closed stderr_file stderr_terminal stderr_restart)
         add_test(NAME system_helper_retirement_budget_${case} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/helper/retirement_budget.py" "${CMAKE_BINARY_DIR}" ${case})
         set_tests_properties(system_helper_retirement_budget_${case} PROPERTIES TIMEOUT 20)

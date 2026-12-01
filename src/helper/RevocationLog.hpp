@@ -21,11 +21,10 @@ inline void write_revocation_log(const char* line, std::size_t size) {
     if (::poll(&sink, 1, 0) != 1 || sink.revents != POLLOUT) return;
 
     struct stat info{};
-    if (::fstat(STDERR_FILENO, &info) != 0) return;
+    if (::fstat(STDERR_FILENO, &info) != 0 || !S_ISFIFO(info.st_mode)) return;
     // Reopen pipes with an independent file description. A concurrent writer
     // can fill the pipe after poll, so the write itself must be nonblocking.
-    const int fd = S_ISFIFO(info.st_mode) ?
-        ::open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC) : STDERR_FILENO;
+    const int fd = ::open("/proc/self/fd/2", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return;
 
     // A pipe reader can also disappear after poll. Block SIGPIPE in this thread
@@ -41,7 +40,7 @@ inline void write_revocation_log(const char* line, std::size_t size) {
         }
         (void)::pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
     }
-    if (fd != STDERR_FILENO) (void)::close(fd);
+    (void)::close(fd);
 }
 
 [[gnu::format(printf, 1, 2)]]

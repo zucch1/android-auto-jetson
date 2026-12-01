@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -33,14 +32,11 @@ class NmState(TypedDict):
 
 
 def describe_failed_start(child: subprocess.Popen[bytes], first_line: str) -> str:
-    """What the NM double printed instead of "ready", plus its exit status and stderr (for CI logs)."""
+    """What the NM double printed instead of "ready", plus its exit status."""
     with contextlib.suppress(subprocess.TimeoutExpired):
         child.wait(timeout=1)
     status = child.poll()
-    stderr = ""
-    if status is not None and child.stderr is not None:
-        stderr = os.read(child.stderr.fileno(), 8192).decode(errors="replace")
-    return f"NM double did not report ready: stdout line {first_line!r}, exit status {status}, stderr {stderr!r}"
+    return f"NM double did not report ready: stdout line {first_line!r}, exit status {status}"
 
 
 class ComposedSurface(Surface):
@@ -55,7 +51,8 @@ class ComposedSurface(Surface):
         socket_directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="aa-cmd-")))
         socket = str(socket_directory / "cmd")
         assert len(socket.encode()) < 100, f"command socket path too long for sun_path: {socket}"
-        self.nm = stack.enter_context(process([str(build / "aa_nm_ap_test"), "--wire-double", self.address, socket], self.env))
+        self.nm = stack.enter_context(process([str(build / "aa_nm_ap_test"), "--wire-double", self.address, socket],
+                                              self.env, report_stderr="NetworkManager mock"))
         # The double reports ready once it owns the NetworkManager name (event-driven); the bound
         # only guards against a hung child on a loaded, parallel host.
         try:
