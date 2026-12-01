@@ -29,6 +29,7 @@ from target_safety.acquire_models import ProcessObservation, QUIET_NOTE, QuietBo
 from target_safety.acquire_readers import assess_quiet
 from target_safety.kernel import Blocked
 from target_safety.snapshot_models import LinkException
+from acquire_fixture_transport import acquisition_fixture
 
 
 def _identity() -> TargetIdentity:
@@ -73,7 +74,7 @@ def test_quiet_boundary_assesses_relevant_writers() -> None:
 
 
 def test_after_snapshot_on_acquire_failure() -> None:
-    base = Path(tempfile.mkdtemp(prefix="af-after-", dir="/tmp/opencode"))
+    base = acquisition_fixture("af-after-")
     roots, exceptions = _roots(base)
     tgt = base / "tgt"
     tgt.mkdir()
@@ -98,7 +99,7 @@ def test_after_snapshot_on_acquire_failure() -> None:
 
 
 def test_streaming_byte_bound_fails_closed() -> None:
-    base = Path(tempfile.mkdtemp(prefix="af-bound-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="af-bound-"))
     roots, exceptions = _roots(base)
     tgt = base / "tgt"
     tgt.mkdir()

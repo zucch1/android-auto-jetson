@@ -24,7 +24,7 @@ PACKAGE = PackageInfo("libgcc-13-dev:arm64", "13.3.0-fixture", "arm64", "gcc-13"
 
 def test_selection_when_gcc_script_requires_static_archive() -> None:
     # Given the GCC13 ARM64 script and owned archive, but no libgcc.so.
-    with tempfile.TemporaryDirectory(prefix="acq-owner-", dir="/tmp/opencode") as tmp:
+    with tempfile.TemporaryDirectory(prefix="acq-owner-") as tmp:
         base = Path(tmp)
         gcc = base / "usr/lib/gcc/aarch64-linux-gnu/13"
         gcc.mkdir(parents=True)
@@ -52,7 +52,7 @@ def test_selection_when_gcc_script_requires_static_archive() -> None:
 
 def test_owner_when_dpkg_lists_usrmerge_or_gcc_directory_alias() -> None:
     # Given an architecture-qualified owner and a listing through a directory alias.
-    with tempfile.TemporaryDirectory(prefix="acq-alias-", dir="/tmp/opencode") as tmp:
+    with tempfile.TemporaryDirectory(prefix="acq-alias-") as tmp:
         base = Path(tmp)
         real = base / "usr/lib/gcc/aarch64-linux-gnu/13"
         real.mkdir(parents=True)
@@ -71,7 +71,7 @@ def test_owner_when_dpkg_lists_usrmerge_or_gcc_directory_alias() -> None:
 
 def test_owner_when_symlink_and_referent_have_different_packages() -> None:
     # Given a development symlink and its separately owned runtime referent.
-    with tempfile.TemporaryDirectory(prefix="acq-link-owner-", dir="/tmp/opencode") as tmp:
+    with tempfile.TemporaryDirectory(prefix="acq-link-owner-") as tmp:
         base = Path(tmp)
         runtime = base / "libgcc_s.so.1"
         runtime.write_bytes(b"\x7fELF")
@@ -90,7 +90,7 @@ def test_owner_when_symlink_and_referent_have_different_packages() -> None:
 
 def test_closure_when_shared_library_precedes_archive_in_same_directory() -> None:
     # Given both shared and static forms in the script directory.
-    with tempfile.TemporaryDirectory(prefix="acq-search-", dir="/tmp/opencode") as tmp:
+    with tempfile.TemporaryDirectory(prefix="acq-search-") as tmp:
         base = Path(tmp)
         script = base / "libgcc_s.so"
         script.write_text("GROUP ( -lgcc )")
@@ -106,7 +106,7 @@ def test_closure_when_shared_library_precedes_archive_in_same_directory() -> Non
 
 def test_selection_when_linker_closure_owner_is_unknown() -> None:
     # Given an owned script referring to an existing unowned archive.
-    with tempfile.TemporaryDirectory(prefix="acq-unowned-", dir="/tmp/opencode") as tmp:
+    with tempfile.TemporaryDirectory(prefix="acq-unowned-") as tmp:
         base = Path(tmp)
         script = base / "libgcc_s.so"
         archive = base / "libgcc.a"

@@ -6,7 +6,7 @@
 # Run: python3 -B tests/usb/test_usb_policy.py [rules|rollback|udevadm]
 """Host-side USB policy fixtures: no host udev state is ever modified.
 
-Covers the task-29 udev policy boundaries:
+Covers the udev policy boundaries:
 - structural matching of 70-android-auto-receiver.rules (approved ids match
   on every port (#133); other ids, HID dongles, usb-serial devices and hubs
   never match),
@@ -15,7 +15,7 @@ Covers the task-29 udev policy boundaries:
 - parsing of recorded `udevadm test` output (matched vs unmatched evidence).
 
 The real `udevadm test` runs live on the target; the recorded fixtures freeze
-what those runs proved (see .omo/evidence ... task-29-usb-policy.json).
+the matching and non-matching cases from those runs.
 """
 from __future__ import annotations
 

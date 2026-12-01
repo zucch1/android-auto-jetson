@@ -30,7 +30,7 @@ class GateCase(unittest.TestCase):
                     stage: str | None = None, base: Path | None = None) -> None:
         source = base if base is not None else FIXTURES / 'good_provisional.json'
         data = copy.deepcopy(report) if report else json.loads(source.read_text(encoding='utf-8'))
-        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'report.json'
             path.write_text(json.dumps(data, allow_nan=False) if not isinstance(report, Path)
                             else report.read_text(encoding='utf-8'), encoding='utf-8')
@@ -42,7 +42,7 @@ class GateCase(unittest.TestCase):
             self.assertIn(code, output)
 
     def assert_raw_exit(self, payload: bytes, expected: int, code: str) -> None:
-        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'report.json'
             path.write_bytes(payload)
             exit_code, output = run_gate(path)

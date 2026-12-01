@@ -11,7 +11,7 @@ target takes a BEFORE inventory, performs its window of operations, takes an
 AFTER inventory, and diffs them through the consumer. Equivalence is the only
 pass; ANY difference, or any missing/incomplete/invalid evidence, must yield
 different(1) or gate_failed(2) -- never equivalent. Each scenario builds a real
-fixture tree under /tmp/opencode, drives snapshot() -> diff_manifests ->
+temporary fixture tree, drives snapshot() -> diff_manifests ->
 evidence_receipt, and asserts the verdict, exit status, and artifact content.
 Standard library only, local-only (no SSH, no network).
 """
@@ -243,13 +243,13 @@ def test_symlink_retarget_detected(tmp_path: Path) -> None:
     tree_b = work_b / "tree"
     tree_b.mkdir()
     (tree_b / "keep.txt").write_bytes(b"hello\n")
-    ext_target = "/tmp/opencode/ext-referent-e2e"
+    ext_target = str(tmp_path / "ext-referent-e2e")
     (tree_b / "ext-link").symlink_to(ext_target)
     exception = LinkException(path=tree_b / "ext-link", expected_target=ext_target)
 
     def retarget_external() -> None:
         os.remove(tree_b / "ext-link")
-        os.symlink("/tmp/opencode/other-referent", tree_b / "ext-link")
+        os.symlink(tmp_path / "other-referent", tree_b / "ext-link")
 
     outcome_b = run_window(work_b, tree_b, window=retarget_external,
                            link_exceptions=(exception,))
@@ -515,11 +515,10 @@ SCENARIOS = (
 
 
 def main() -> int:
-    os.makedirs("/tmp/opencode", exist_ok=True)
     passed = 0
     failed = 0
     for number, title, case in SCENARIOS:
-        tmp_path = Path(tempfile.mkdtemp(prefix=f"snapshot-gate-{number}-", dir="/tmp/opencode"))
+        tmp_path = Path(tempfile.mkdtemp(prefix=f"snapshot-gate-{number}-"))
         try:
             case(tmp_path)
         except Exception as error:  # noqa: BLE001 - report and continue to next scenario

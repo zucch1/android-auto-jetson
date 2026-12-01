@@ -12,6 +12,7 @@ import sys
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
@@ -29,9 +30,14 @@ def fake_run(transports: list[tuple[str, ...]], fixture: Path, exit_status: int 
     return run
 
 
+def capture_storage(fixture: Path) -> SimpleNamespace:
+    # Redirect the production tool's fixed capture parent only in these tests.
+    return SimpleNamespace(mkdtemp=lambda *, prefix, dir: tempfile.mkdtemp(prefix=prefix, dir=fixture))
+
+
 def scenario(existing: bool) -> None:
     """Given a destination, When qualified, Then reserve before any transport."""
-    fixture = Path(tempfile.mkdtemp(prefix="receipt-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="receipt-"))
     destination = fixture / "new.json"
     historical = fixture / "historical.json"
     historical.write_bytes(b"historical")
@@ -39,7 +45,8 @@ def scenario(existing: bool) -> None:
         destination.write_bytes(b"original")
     transports: list[tuple[str, ...]] = []
 
-    with patch.object(stage1, "run", fake_run(transports, fixture)):
+    with patch.object(stage1, "run", fake_run(transports, fixture)), \
+            patch.object(stage1, "tempfile", capture_storage(fixture)):
         try:
             with ExitStack() as stack:
                 stage1.attempt(stack, destination)
@@ -57,11 +64,12 @@ def scenario(existing: bool) -> None:
 
 def qualification_failure() -> None:
     """Given failing local qualification, When attempted, Then zero transport calls."""
-    fixture = Path(tempfile.mkdtemp(prefix="receipt-qual-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="receipt-qual-"))
     destination = fixture / "new.json"
     transports: list[tuple[str, ...]] = []
 
-    with patch.object(stage1, "run", fake_run(transports, fixture, exit_status=1)):
+    with patch.object(stage1, "run", fake_run(transports, fixture, exit_status=1)), \
+            patch.object(stage1, "tempfile", capture_storage(fixture)):
         with ExitStack() as stack:
             status = stage1.attempt(stack, destination)
     assert status == 1
@@ -72,7 +80,7 @@ def qualification_failure() -> None:
 
 def capacity_destination_allowlist() -> None:
     """Given the capacity receipt name, When selected, Then reserve exclusively before transport."""
-    fixture = Path(tempfile.mkdtemp(prefix="receipt-capacity-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="receipt-capacity-"))
     historical = fixture / "task-5-prerequisites-expanded.json"
     historical.write_bytes(b"historical")
     transports: list[tuple[str, ...]] = []

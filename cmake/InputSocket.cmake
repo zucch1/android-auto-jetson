@@ -1,10 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Task 24 display-input channel (owner ruling 2026-10-10,
-# .omo/evidence/jetson-android-auto-receiver/execution-input-transport-decision.json):
-# a NEW bounded AF_UNIX SOCK_SEQPACKET socket in the task-22 surface family,
-# served from input.sock beside video.sock. The task-21 D-Bus contract stays
-# control-only - this socket is the input transport. Tests register as
-# input_socket_* for `ctest -R input_socket`.
+# The display-input channel uses a bounded AF_UNIX SOCK_SEQPACKET socket,
+# served from input.sock beside video.sock. D-Bus carries control only.
+# Tests register as input_socket_* for `ctest -R input_socket`.
 #
 # aa_input is production code and compiles in every configuration (the
 # cross-build IPC inventory requires its sources in compile_commands.json);

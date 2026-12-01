@@ -44,7 +44,7 @@ FINAL_EVENT = "protected_no_detected_write_no_persistent_change"
 
 
 def meminfo(bytes_available: int) -> Path:
-    root = Path(tempfile.mkdtemp(prefix="lifecycle-meminfo-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="lifecycle-meminfo-"))
     path = root / "meminfo"
     path.write_text(f"MemTotal: 1 kB\nMemAvailable:  {bytes_available // 1024} kB\n")
     return path
@@ -56,7 +56,7 @@ def status(kib: int) -> str:
 
 def fixture_proc(child: tuple[int, str] | None = None) -> Path:
     """Proc root with the supervisor self reading and one optional child reading."""
-    root = Path(tempfile.mkdtemp(prefix="lifecycle-proc-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="lifecycle-proc-"))
     self_status = root / str(os.getpid()) / "status"
     self_status.parent.mkdir()
     self_status.write_text(status(50 * 1024))
@@ -186,7 +186,7 @@ def supervisor_fault_fails_closed_after_child_exit() -> None:
 
 def drain_incomplete_still_rejected_under_lifecycle_sampling() -> None:
     # Given: a real child whose escaped descendant holds the pipes after its exit.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         pidfile = Path(directory) / "leak.pid"
         source = ("import subprocess, sys\n"
                   "g = subprocess.Popen([sys.executable, '-c', 'import os,time; os.setsid(); time.sleep(30)'])\n"
@@ -220,7 +220,7 @@ def completed_child_accepted_with_fake_authority_and_real_pipes() -> None:
     holder = ("import json, subprocess, sys, time\n"
               f"print(json.dumps({{'event': '{FINAL_EVENT}', 'data': 'ok', 'monotonic_ns': time.monotonic_ns()}}), flush=True)\n"
               "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(0.5)'])\n")
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         supervisor = Supervisor(setting, (sys.executable, "-B", "-c", holder))
@@ -249,7 +249,7 @@ def active_child_fault_invalidates_and_window_restores() -> None:
         if pid != os.getpid():
             raise ResourceError("rss_unavailable", f"/proc/{pid}/status: simulated missing child proc")
         return real_rss(pid, proc)
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         supervisor = Supervisor(setting, guard_argv(root, "hang"))

@@ -226,7 +226,7 @@ def partial_stdin_and_nonreading_child_stay_bounded() -> None:
 
 def escaped_descendant_drain_is_bounded() -> None:
     # Given: a child whose escaped descendant keeps the pipe open after exit.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         pidfile = Path(directory) / "leak.pid"
         source = ("import subprocess, sys\n"
                   "g = subprocess.Popen([sys.executable, '-c', 'import os,time; os.setsid(); time.sleep(30)'])\n"
@@ -280,7 +280,7 @@ def bounded_growth_and_compact_receipt() -> None:
 
 def supervisor_rejects_capped_collection_and_restores() -> None:
     # Given: a flooding guard inside a real window with local fake authority.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         flood = (sys.executable, "-B", "-c",

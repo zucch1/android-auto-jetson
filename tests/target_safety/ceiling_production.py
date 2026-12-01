@@ -26,7 +26,7 @@ from ceiling_setting_fixtures import fake_setting
 
 def main() -> int:
     # Given: a tiny two-root approved-scope topology, only under a unique tmpdir.
-    root = Path(tempfile.mkdtemp(prefix="ceiling-production-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="ceiling-production-"))
     repo, external = root / "repository", root / "external"
     repo.mkdir()
     external.mkdir()

@@ -115,7 +115,7 @@ def supervisor_writes_stay_inside_the_diagnostic_allowance() -> None:
     # Given: one real supervisor window (fake authority, real child) whose
     # heartbeats fire at a 0.2 s interval, with every write deadline captured
     # at the bounded deliver() seam.
-    root = Path(tempfile.mkdtemp(prefix="diag-allowance-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="diag-allowance-"))
     setting, _state = fake_setting(root)
     captured: list[tuple[float, float, str]] = []
     real_deliver = egress.deliver
@@ -152,7 +152,7 @@ def heartbeat_writes_stay_inside_the_collection_phase() -> None:
     # heartbeat sink writes are captured at the bounded deliver() seam, and the
     # sink itself invoked once more after the window (Oracle repro: a heartbeat
     # write deadline past the collection end).
-    root = Path(tempfile.mkdtemp(prefix="diag-heartbeat-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="diag-heartbeat-"))
     setting, _state = fake_setting(root)
     captured: list[tuple[float, float, dict]] = []
     real_deliver = egress.deliver
@@ -225,7 +225,7 @@ def phase_diagnostic_allowance_is_shared_and_cumulative() -> None:
     # Given: one real supervisor window whose three pre-restoration diagnostic
     # writes (collection-completed, guard_result, cleanup_started) each take
     # 0.3 s of bounded write time at the deliver() seam.
-    root = Path(tempfile.mkdtemp(prefix="diag-shared-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="diag-shared-"))
     setting, _state = fake_setting(root)
     captured: list[tuple[float, float, dict]] = []
     real_deliver = egress.deliver

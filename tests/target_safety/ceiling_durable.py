@@ -15,7 +15,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
+import time
+from contextlib import ExitStack, chdir
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,7 +32,7 @@ def records(receipt: Path) -> list:
 def raw_bytes_and_status() -> None:
     # Given
     for code in (0, 7):
-        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory, ExitStack() as stack:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             receipt = Path(directory) / 'run.json'
             capture = LocalCapture.reserve(stack, receipt)
             child = f"import os,sys; data=sys.stdin.buffer.read(); os.write(1,b'raw\\xff\\x00'+data); os.write(2,b'err\\xfe'); sys.exit({code})"
@@ -52,18 +53,19 @@ def raw_bytes_and_status() -> None:
 def visible_while_waiting_and_sigint() -> None:
     # Given: two independent rendezvous: committed-start stderr and child socket.
     for cancelled in (False, True):
-        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory, socket.socket(socket.AF_UNIX) as server:
+        with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX) as server:
             root = Path(directory)
             receipt = root / 'run.json'
-            address = str(root / 'ready.sock')
-            server.bind(address)
+            address = 'ready.sock'
+            with chdir(directory):
+                server.bind(address)
             server.listen(1)
             server.settimeout(5)
             child = f"import os,socket; os.write(1,b'visible\\xff'); os.write(2,b'error\\x00'); s=socket.socket(socket.AF_UNIX); s.connect({address!r}); s.sendall(str(os.getpid()).encode()); s.recv(1)"
             script = f"""
 import json,sys
 from pathlib import Path
-from contextlib import ExitStack
+from contextlib import ExitStack, chdir
 from dataclasses import asdict
 sys.path.insert(0,{str(stage1.WORKTREE / 'tools')!r})
 from target_safety.local_capture import LocalCapture
@@ -76,7 +78,8 @@ try:
 except KeyboardInterrupt:
     raise SystemExit(130)
 """
-            proc = subprocess.Popen((sys.executable, '-B', '-c', script), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            proc = subprocess.Popen((sys.executable, '-B', '-c', script), cwd=directory,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 with server.accept()[0] as connection, selectors.DefaultSelector() as selector:
                     pid = int(connection.recv(100))
@@ -85,7 +88,12 @@ except KeyboardInterrupt:
                     assert json.loads(proc.stderr.readline())['child_pid'] == pid
                     # When: parent is still awaiting the real child's release.
                     assert proc.poll() is None
-                    assert Path(receipt.with_suffix('.remote.stdout')).read_bytes() == b'visible\xff'
+                    stdout = receipt.with_suffix('.remote.stdout')
+                    # The runner's stdout pump can write after the child connects.
+                    deadline = time.monotonic() + 5
+                    while stdout.stat().st_size < len(b'visible\xff') and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    assert stdout.read_bytes() == b'visible\xff'
                     assert Path(receipt.with_suffix('.remote.stderr')).read_bytes() == b'error\x00'
                     events = records(receipt)
                     assert [event['event'] for event in events] == ['reserved', 'started']
@@ -120,7 +128,7 @@ except KeyboardInterrupt:
 
 def launch_and_started_journal_failure() -> None:
     # Given
-    with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         receipt = Path(directory) / 'absent.json'
         capture = LocalCapture.reserve(stack, receipt)
         # When / Then
@@ -133,7 +141,7 @@ def launch_and_started_journal_failure() -> None:
         def failed_start(self: LocalCapture, event: Lifecycle) -> None:
             if event['event'] == 'started': raise injected
             original(self, event)
-        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory, ExitStack() as stack:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             capture = LocalCapture.reserve(stack, Path(directory) / 'fault.json')
             with patch.object(LocalCapture, 'record', failed_start), patch.object(runner.subprocess, 'Popen', wraps=subprocess.Popen) as launch:
                 # When / Then: real Popen succeeds, unwind occurs, ownership already armed.
@@ -148,7 +156,7 @@ def launch_and_started_journal_failure() -> None:
 
 def stdin_timeout_is_bounded() -> None:
     # Given: transport never reads a payload larger than the stdin pipe.
-    with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         capture = LocalCapture.reserve(stack, Path(directory) / 'timeout.json')
         # When
         result = runner.run_owned((sys.executable, '-B', '-c', "import os,signal; os.write(2,b'partial'); signal.pause()"),
@@ -167,7 +175,7 @@ def fsync_faults_enforce_launch_boundary() -> None:
             calls.append(fd)
             if len(calls) == fail_at: raise OSError('injected journal fsync fault')
             original(fd)
-        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory, ExitStack() as stack:
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             receipt = Path(directory) / 'sync.json'
             capture = LocalCapture.reserve(stack, receipt)
             with patch('target_safety.local_capture.os.fsync', side_effect=sync), patch.object(runner.subprocess, 'Popen', wraps=subprocess.Popen) as launch:
@@ -182,15 +190,16 @@ def fsync_faults_enforce_launch_boundary() -> None:
 
 def snapshot_preserves_child_write_offset() -> None:
     # Given: a real writer sets its shared offset, then waits for IPC release.
-    with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         capture = LocalCapture.reserve(stack, Path(directory) / 'offset.json')
         with socket.socket(socket.AF_UNIX) as server:
-            address = str(Path(directory) / 'offset.sock')
-            server.bind(address)
+            address = 'offset.sock'
+            with chdir(directory):
+                server.bind(address)
             server.listen(1)
             server.settimeout(5)
             child = f"import os,socket; os.write(1,b'ABCD'); os.lseek(1,1,0); s=socket.socket(socket.AF_UNIX); s.connect({address!r}); s.recv(1); os.write(1,b'X')"
-            proc = subprocess.Popen((sys.executable, '-B', '-c', child), stdout=capture.stdout,
+            proc = subprocess.Popen((sys.executable, '-B', '-c', child), cwd=directory, stdout=capture.stdout,
                                     stderr=capture.stderr, start_new_session=True)
             try:
                 with server.accept()[0] as connection:
@@ -208,7 +217,7 @@ def snapshot_preserves_child_write_offset() -> None:
 
 def fixed_route_preserves_interrupted_history() -> None:
     # Given: an empty historical receipt and an explicitly allowlisted new route.
-    with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         history = root / 'task-5-prerequisites-ceiling-policy-resumed.json'
         history.write_bytes(b'')

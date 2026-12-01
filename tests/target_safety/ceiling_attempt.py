@@ -51,7 +51,7 @@ def _transport(calls: list, exit_status: int = 0, evidence_complete: bool = True
 
 def reserves_then_strict_ssh_with_real_payload() -> None:
     """Given a fresh destination, When attempting, Then reserve then call strict SSH."""
-    fixture = Path(tempfile.mkdtemp(prefix="ceiling-attempt-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="ceiling-attempt-"))
     destination = fixture / "task-5-prerequisites-ceiling-attempt.json"
     calls: list = []
     payload = stage1.supervisor_bundle()
@@ -74,7 +74,7 @@ def reserves_then_strict_ssh_with_real_payload() -> None:
 
 def test_seams_cannot_alter_payload_or_authority() -> None:
     """Given a patched transport, When read, Then payload/authority constants are unchanged."""
-    fixture = Path(tempfile.mkdtemp(prefix="ceiling-attempt-seam-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="ceiling-attempt-seam-"))
     calls: list = []
     with patch.object(stage1, "run_owned", _transport(calls)):
         assert "jetson.local" in " ".join(stage1.SSH)
@@ -86,7 +86,7 @@ def test_seams_cannot_alter_payload_or_authority() -> None:
 
 def exclusive_reserves_and_preserves_history() -> None:
     """Given an existing destination, When attempting, Then no transport and no overwrite."""
-    fixture = Path(tempfile.mkdtemp(prefix="ceiling-attempt-x-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="ceiling-attempt-x-"))
     destination = fixture / "task-5-prerequisites-ceiling-attempt.json"
     destination.write_bytes(b"historical")
     calls: list = []
@@ -105,7 +105,7 @@ def exclusive_reserves_and_preserves_history() -> None:
 
 def qualification_failure_yields_zero_transport() -> None:
     """Given failing qualification, When attempting, Then zero transport calls, no receipt."""
-    fixture = Path(tempfile.mkdtemp(prefix="ceiling-attempt-q-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="ceiling-attempt-q-"))
     destination = fixture / "task-5-prerequisites-ceiling-attempt.json"
     calls: list = []
 
@@ -127,7 +127,7 @@ def occupied_sidecars_block_transport() -> None:
     # Given: every exclusive sidecar, with a regular or dangling collision.
     for suffix in ('.remote.stdout', '.remote.stderr', '.lifecycle.jsonl'):
         for dangling in (False, True):
-            with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory:
+            with tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 destination = root / 'attempt.json'
                 occupied = destination.with_suffix(suffix)
@@ -150,7 +150,7 @@ def occupied_sidecars_block_transport() -> None:
 
 def failed_evidence_transport_is_rejected() -> None:
     """Given an incomplete-evidence transport, When attempting, Then rejected despite clean stdout."""
-    fixture = Path(tempfile.mkdtemp(prefix="ceiling-attempt-evidence-", dir="/tmp/opencode"))
+    fixture = Path(tempfile.mkdtemp(prefix="ceiling-attempt-evidence-"))
     destination = fixture / "task-5-prerequisites-ceiling-attempt.json"
     calls: list = []
     with patch.object(stage1, "run", _ok_run(fixture)), \

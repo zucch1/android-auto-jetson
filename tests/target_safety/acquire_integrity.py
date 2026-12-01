@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
-from acquire_fixture_transport import fixture_transport
+from acquire_fixture_transport import acquisition_fixture, fixture_transport
 from acquire_transport import _fixture
 import target_safety.acquire_transport as transport
 import target_safety.acquire as acquire
@@ -34,7 +34,7 @@ CLEAN = ProcessObservation((("1", "fixture-init", "/"),), None)
 
 def test_live_selector_when_real_payload_returns() -> None:
     # Given a representative C++/libc package tree, When the live selector runs, Then closure returns intact.
-    base = Path(tempfile.mkdtemp(prefix="acq-live-", dir="/tmp/opencode"))
+    base = acquisition_fixture("acq-live-")
     cfg, tgt = _fixture(base)
     (tgt / "usr/include/c++/13/bits").mkdir(parents=True)
     (tgt / "usr/include/c++/13/vector").write_text("C++ vector header")
@@ -56,7 +56,7 @@ def test_live_selector_when_real_payload_returns() -> None:
 
 def test_driver_when_explicit_execute_local() -> None:
     # Given the real CLI with fake local readers, When --execute runs, Then the full result succeeds.
-    base = Path(tempfile.mkdtemp(prefix="acq-cli-", dir="/tmp/opencode"))
+    base = acquisition_fixture("acq-cli-")
     cfg, _ = _fixture(base)
     observation = base / "observation.json"
     observation.write_bytes(cfg.observation)
@@ -72,7 +72,7 @@ def test_driver_when_explicit_execute_local() -> None:
 
 
 def test_reject_when_returned_content_changes() -> None:
-    base = Path(tempfile.mkdtemp(prefix="acq-integrity-", dir="/tmp/opencode"))
+    base = acquisition_fixture("acq-integrity-")
     cfg, _ = _fixture(base)
     with fixture_transport(base):
         result = transport.run_window(cfg, "local")
@@ -135,7 +135,7 @@ def test_reject_when_returned_content_changes() -> None:
 def test_failure_when_transport_acquisition_or_archive_fails() -> None:
     for failure in ("acquisition", "archive", "transport", "remote-timeout", "local-verification-timeout"):
         # Given one failing lifecycle phase, When run once, Then durable outcome is failure.
-        base = Path(tempfile.mkdtemp(prefix="acq-fail-", dir="/tmp/opencode"))
+        base = acquisition_fixture("acq-fail-")
         cfg, tgt = _fixture(base)
         budget = transport.load_budget()
         if failure == "acquisition":
@@ -174,7 +174,7 @@ def test_failure_when_transport_acquisition_or_archive_fails() -> None:
 def test_window_when_each_quiet_boundary_is_busy() -> None:
     for index in range(4):
         # Given activity at any required sample, When the window runs, Then it fails.
-        base = Path(tempfile.mkdtemp(prefix="acq-quiet-", dir="/tmp/opencode"))
+        base = acquisition_fixture("acq-quiet-")
         roots, links, specs = window_fixture(base)
         request = acquire.WindowRequest(roots, links, specs, base / "scratch", "quiet",
                                         "jetson.local", _pkg, _ident)
@@ -195,7 +195,7 @@ def test_process_sample_when_truncated_or_inaccessible() -> None:
 
 
 def test_selection_when_bracketed_read_fails() -> None:
-    base = Path(tempfile.mkdtemp(prefix="acq-bracket-", dir="/tmp/opencode"))
+    base = acquisition_fixture("acq-bracket-")
     roots, links, specs = window_fixture(base)
     scratch = base / "scratch"
     def select():
@@ -212,7 +212,7 @@ def test_selection_when_bracketed_read_fails() -> None:
 
 
 def test_archive_when_link_escapes() -> None:
-    base = Path(tempfile.mkdtemp(prefix="acq-tar-", dir="/tmp/opencode"))
+    base = Path(tempfile.mkdtemp(prefix="acq-tar-"))
     archive = base / "escape.tar"
     with tarfile.open(archive, "w") as tar:
         entry = tarfile.TarInfo("snapshot/escape")

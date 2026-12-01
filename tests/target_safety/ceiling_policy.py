@@ -113,7 +113,7 @@ def unsupported_observed_topologies_are_rejected() -> None:
 
 def observed_fakes_probe_then_raise_and_restore() -> None:
     # Given: separate fake-sudo and unprivileged fake-read executable.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         boundary, state = fake_setting(root)
         (root / "policy.txt").write_text(OBSERVED)
@@ -140,7 +140,7 @@ def denied_observed_authority_never_raises_or_spawns_guard() -> None:
                                 ({"AA_FAKE_LIST_FAIL": "1"}, OBSERVED),
                                 ({}, OBSERVED.replace("!authenticate", "authenticate"))):
         # Given: denied exact probe, failed list, or rejected final authentication.
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             boundary, state = fake_setting(root)
             (root / "policy.txt").write_text(policy)
@@ -156,7 +156,7 @@ def denied_observed_authority_never_raises_or_spawns_guard() -> None:
 
 def policy_route_is_exclusive_and_qualification_gated() -> None:
     # Given: temporary evidence root and mocked transport (zero actual SSH).
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         destination = root / "task-5-prerequisites-ceiling-policy.json"
         with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), patch.object(stage1, "attempt_target", return_value=19) as target:
@@ -186,7 +186,7 @@ def policy_route_is_exclusive_and_qualification_gated() -> None:
 
 def resumed_route_reaches_existing_executor() -> None:
     # Given: a fresh fixed route in a private evidence root; no real transport.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         destination = root / "task-5-prerequisites-ceiling-policy-resumed.json"
         with patch.object(stage1, "EVIDENCE", root), patch.object(sys, "argv", ["stage1.py", "--receipt", str(destination)]), patch.object(stage1, "attempt_target", return_value=19) as target:
@@ -211,7 +211,7 @@ def resumed_route_reaches_existing_executor() -> None:
 
 def resumed_route_rejects_malformed_and_extra_arguments() -> None:
     # Given: malformed spellings, arbitrary names, missing values and extra argv.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         destination = root / "task-5-prerequisites-ceiling-policy-resumed.json"
         for arguments in (["--receipt"], [str(destination)], ["--receipt=" + str(destination)],
@@ -229,7 +229,7 @@ def resumed_route_rejects_malformed_and_extra_arguments() -> None:
 def resumed_route_is_qualification_gated_and_exclusive() -> None:
     # Given: old policy history plus a fresh, existing, or dangling resume route.
     for state in ("fresh", "regular", "dangling"):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             history = root / "task-5-prerequisites-ceiling-policy.json"
             history.write_bytes(b"historical policy attempt")

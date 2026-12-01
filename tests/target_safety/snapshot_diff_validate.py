@@ -57,7 +57,7 @@ def test_contract_form_alternates_accepted(tmp_path: Path) -> None:
         "entries": [entry],
         "entry_count": 1,
         "link_exceptions": [],
-        "roots": [["u", "/tmp/opencode/protected"]],
+        "roots": [["u", "/fixture/protected"]],
         "schema_version": "ppic/1",
         "started_ns": 1,
         "ended_ns": 2,
