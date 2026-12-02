@@ -245,7 +245,7 @@ struct Candidate {
     std::uint64_t modifier{};
     std::uint32_t pitch{};
     // results
-    unsigned frames{}, import_failures{}, compared{};
+    unsigned attempts{}, frames{}, import_failures{}, compared{};
     double psnr_min{1e9}, psnr_sum{}, edge_min{1e9}, flipped_max{-1.0};
     EGLint last_error{EGL_SUCCESS};
 };
@@ -344,6 +344,7 @@ struct Session {
     V4l2 api;
     int fd{-1};
     std::uint32_t coded_fourcc{};
+    std::vector<std::uint32_t> offered_output;
     std::vector<OutputBuffer> output;
     std::vector<CaptureBuffer> capture;
     v4l2_format capture_format{};
@@ -378,13 +379,37 @@ void open_session(Session& session, const std::string& device, Codec codec, std:
     if (session.fd < 0) {
         die("v4l2_open(%s) failed: %s", device.c_str(), std::strerror(errno));
     }
-    session.coded_fourcc = codec == Codec::h264 ? V4L2_PIX_FMT_H264 : V4L2_PIX_FMT_HEVC;
+    // Take the coded format from what the decoder offers (E3 recorded 'H265'
+    // for H.265 where the UAPI names 'HEVC'), and check what S_FMT kept.
+    for (std::uint32_t index = 0;; ++index) {
+        v4l2_fmtdesc description{};
+        description.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+        description.index = index;
+        if (xioctl(session, VIDIOC_ENUM_FMT, &description) != 0) {
+            break;
+        }
+        session.offered_output.push_back(description.pixelformat);
+    }
+    const auto chosen = choose_coded_format(codec, session.offered_output);
+    if (!chosen) {
+        std::string offered;
+        for (const auto code : session.offered_output) {
+            offered += fourcc_text(code) + " ";
+        }
+        die("the decoder offers no %s OUTPUT format (offered: %s)", codec == Codec::h264 ? "H.264" : "H.265",
+            offered.c_str());
+    }
+    session.coded_fourcc = *chosen;
     v4l2_format format{};
     format.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     format.fmt.pix_mp.pixelformat = session.coded_fourcc;
     format.fmt.pix_mp.num_planes = 1;
     format.fmt.pix_mp.plane_fmt[0].sizeimage = 4U * 1024U * 1024U;
     require(session, VIDIOC_S_FMT, &format, "S_FMT(OUTPUT)");
+    if (format.fmt.pix_mp.pixelformat != session.coded_fourcc) {
+        die("S_FMT(OUTPUT) kept %s instead of %s", fourcc_text(format.fmt.pix_mp.pixelformat).c_str(),
+            fourcc_text(session.coded_fourcc).c_str());
+    }
     v4l2_requestbuffers request{};
     request.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     request.memory = V4L2_MEMORY_MMAP;
@@ -659,6 +684,41 @@ bool restart_without_reqbufs(Session& session) {
     return xioctl(session, VIDIOC_STREAMON, &capture) == 0 && xioctl(session, VIDIOC_STREAMON, &output) == 0;
 }
 
+// A fresh look at one indexed allocation: EXPBUF plane 0, fstat and lseek.
+// The new fd is closed unless the library handed back an fd it already gave
+// us (E3 saw one fd shared by both planes), which `held_fd_returned` records.
+std::optional<std::pair<std::uint64_t, std::uint64_t>> observe_identity(Session& session, std::uint32_t index,
+                                                                         bool& held_fd_returned) {
+    v4l2_exportbuffer exported{};
+    exported.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    exported.index = index;
+    exported.plane = 0;
+    exported.flags = O_RDONLY | O_CLOEXEC;
+    if (xioctl(session, VIDIOC_EXPBUF, &exported) != 0) {
+        return std::nullopt;
+    }
+    struct stat info{};
+    const bool stat_ok = fstat(exported.fd, &info) == 0;
+    const off_t end = lseek(exported.fd, 0, SEEK_END);
+    lseek(exported.fd, 0, SEEK_SET);
+    bool held = false;
+    for (const auto& buffer : session.capture) {
+        for (const auto& plane : buffer.planes) {
+            held = held || plane.fd == exported.fd;
+        }
+    }
+    if (held) {
+        held_fd_returned = true;
+    } else {
+        close(exported.fd);
+    }
+    if (!stat_ok || end < 0) {
+        return std::nullopt;
+    }
+    return std::pair<std::uint64_t, std::uint64_t>{static_cast<std::uint64_t>(info.st_ino),
+                                                   static_cast<std::uint64_t>(end)};
+}
+
 // ---- reference and options ------------------------------------------------------------
 
 std::vector<std::uint8_t> read_file(const std::string& path) {
@@ -775,12 +835,23 @@ Options parse(int argc, char** argv) {
     return options;
 }
 
-std::string candidate_json(const Candidate& candidate, double threshold) {
-    const bool pass = candidate.compared > 0 && candidate.import_failures == 0 && candidate.psnr_min >= threshold
-        && candidate.edge_min >= threshold;
+PixelEvidence evidence_of(const Candidate& candidate) {
+    return PixelEvidence{candidate.attempts, candidate.frames, candidate.compared, candidate.psnr_min,
+                         candidate.edge_min};
+}
+
+// `required`: frames this candidate had to be imported AND compared on.
+bool passes(const Candidate& candidate, unsigned required, double threshold) {
+    return pixel_pass(evidence_of(candidate), required, threshold);
+}
+
+std::string candidate_json(const Candidate& candidate, unsigned required, double threshold) {
+    const bool pass = passes(candidate, required, threshold);
     std::string text = "{\"modifier\":";
     text += candidate.has_modifier ? json_string(hex64(candidate.modifier)) : "null";
     text += ",\"pitch\":" + std::to_string(candidate.pitch);
+    text += ",\"frames_required\":" + std::to_string(required);
+    text += ",\"frames_attempted\":" + std::to_string(candidate.attempts);
     text += ",\"frames_imported\":" + std::to_string(candidate.frames);
     text += ",\"import_failures\":" + std::to_string(candidate.import_failures);
     text += ",\"last_egl_error\":" + json_string(hex64(static_cast<std::uint64_t>(candidate.last_error)));
@@ -796,13 +867,9 @@ std::string candidate_json(const Candidate& candidate, double threshold) {
     return text + "}";
 }
 
-bool passes(const Candidate& candidate, double threshold) {
-    return candidate.compared > 0 && candidate.import_failures == 0 && candidate.psnr_min >= threshold
-        && candidate.edge_min >= threshold;
-}
-
 void compare(Candidate& candidate, Gl& gl, const Session& session, const Picture& picture, unsigned display_index,
              const Reference& reference, std::uint32_t drm_format, bool bt709) {
+    ++candidate.attempts;
     const CaptureBuffer& buffer = session.capture.at(picture.index);
     const unsigned width = session.visible.width;
     const unsigned height = session.visible.height;
@@ -913,7 +980,7 @@ int main(int argc, char** argv) {
         } else if (display_index < options.check_frames) {
             if (display_index == options.sweep_frames) {
                 for (auto& candidate : candidates) {
-                    if (passes(candidate, threshold) || (reference.file == nullptr && candidate.import_failures == 0
+                    if (passes(candidate, options.sweep_frames, threshold) || (reference.file == nullptr && candidate.import_failures == 0
                                                          && candidate.frames > 0)) {
                         passing.push_back(candidate);
                     }
@@ -931,7 +998,11 @@ int main(int argc, char** argv) {
         + json_string(options.codec == Codec::h264 ? "h264" : "h265") + ",\"bytes\":" + std::to_string(clip.size())
         + ",\"access_units\":" + std::to_string(units.size()) + ",\"bit_depth\":" + std::to_string(options.bit_depth)
         + ",\"matrix\":" + json_string(options.bt709 ? "bt709" : "bt601") + "}";
-    json += ",\"device\":" + json_string(options.device);
+    json += ",\"device\":" + json_string(options.device) + ",\"output_formats_offered\":[";
+    for (std::size_t i = 0; i < session.offered_output.size(); ++i) {
+        json += (i != 0 ? "," : "") + json_string(fourcc_text(session.offered_output[i]));
+    }
+    json += "],\"output_format\":" + json_string(fourcc_text(session.coded_fourcc));
     json += ",\"egl\":{\"vendor\":" + json_string(gl.vendor) + ",\"version\":" + json_string(gl.version)
         + ",\"gl_renderer\":" + json_string(gl.gl_renderer) + ",\"dma_buf_import_modifiers\":"
         + (gl.extensions.find("EGL_EXT_image_dma_buf_import_modifiers") != std::string::npos ? "true" : "false")
@@ -1001,11 +1072,11 @@ int main(int argc, char** argv) {
         + (first.stop_failed ? "true" : "false") + ",\"timed_out\":" + (first.timed_out ? "true" : "false") + "}";
     json += ",\"pixel_threshold_db\":" + json_number(threshold) + ",\"sweep\":[";
     for (std::size_t i = 0; i < candidates.size(); ++i) {
-        json += (i != 0 ? "," : "") + candidate_json(candidates[i], threshold);
+        json += (i != 0 ? "," : "") + candidate_json(candidates[i], std::min(options.sweep_frames, first.pictures), threshold);
     }
     json += "],\"checked\":[";
     for (std::size_t i = 0; i < passing.size(); ++i) {
-        json += (i != 0 ? "," : "") + candidate_json(passing[i], threshold);
+        json += (i != 0 ? "," : "") + candidate_json(passing[i], std::min(options.check_frames, first.pictures), threshold);
     }
     json += "]";
 
@@ -1014,12 +1085,24 @@ int main(int argc, char** argv) {
         // with other parameter sets?
         const auto second = read_file(options.second_clip);
         const auto second_units = split_access_units(second, options.codec);
-        std::set<std::uint64_t> recorded;
+        // Identities recorded at allocation, per index; after the restart they
+        // are observed again by a fresh EXPBUF + fstat, never from that record.
+        IdentityMap recorded;
         for (const auto& buffer : session.capture) {
-            recorded.insert(buffer.planes.at(0).inode);
+            recorded[buffer.index] = {buffer.planes.at(0).inode, buffer.planes.at(0).allocation_size};
         }
         const unsigned changes_before = session.source_changes;
         const bool restarted = first.last_seen && first.outputs_back && restart_without_reqbufs(session);
+        IdentityMap after_restart;
+        bool held_fd_returned = false;
+        if (restarted) {
+            for (const auto& buffer : session.capture) {
+                if (const auto identity = observe_identity(session, buffer.index, held_fd_returned)) {
+                    after_restart[buffer.index] = *identity;
+                }
+            }
+        }
+        const bool identities_kept = same_identities(recorded, after_restart);
         Reference second_reference;
         if (!options.second_reference.empty()) {
             second_reference.file = std::fopen(options.second_reference.c_str(), "rb");
@@ -1029,7 +1112,7 @@ int main(int argc, char** argv) {
         }
         std::vector<Candidate> reopen_candidates;
         for (const auto& candidate : passing) {
-            if (passes(candidate, threshold)) {
+            if (passes(candidate, std::min(options.check_frames, first.pictures), threshold)) {
                 Candidate fresh;
                 fresh.has_modifier = candidate.has_modifier;
                 fresh.modifier = candidate.modifier;
@@ -1043,7 +1126,9 @@ int main(int argc, char** argv) {
         if (restarted && !second_units.empty()) {
             reopened = feed(session, second, second_units, options.extra_buffers, std::chrono::seconds{30},
                             [&](const Picture& picture) {
-                unrecorded = unrecorded || recorded.count(session.capture.at(picture.index).planes.at(0).inode) == 0;
+                const auto observed = observe_identity(session, picture.index, held_fd_returned);
+                const auto expected = recorded.find(picture.index);
+                unrecorded = unrecorded || !observed || expected == recorded.end() || expected->second != *observed;
                 if (second_index < options.check_frames) {
                     for (auto& candidate : reopen_candidates) {
                         compare(candidate, gl, session, picture, second_index, second_reference, drm_format,
@@ -1059,9 +1144,11 @@ int main(int argc, char** argv) {
             + std::to_string(reopened.aus_queued) + ",\"pictures\":" + std::to_string(reopened.pictures)
             + ",\"error_buffers\":" + std::to_string(reopened.error_buffers) + ",\"last_seen\":"
             + (reopened.last_seen ? "true" : "false") + ",\"timed_out\":" + (reopened.timed_out ? "true" : "false")
+            + ",\"identities_after_restart_match\":" + (identities_kept ? "true" : "false")
+            + ",\"reexport_returned_held_fd\":" + (held_fd_returned ? "true" : "false")
             + ",\"output_from_unrecorded_buffer\":" + (unrecorded ? "true" : "false") + ",\"checked\":[";
         for (std::size_t i = 0; i < reopen_candidates.size(); ++i) {
-            json += (i != 0 ? "," : "") + candidate_json(reopen_candidates[i], threshold);
+            json += (i != 0 ? "," : "") + candidate_json(reopen_candidates[i], std::min(options.check_frames, reopened.pictures), threshold);
         }
         json += "]}";
         if (second_reference.file != nullptr) {

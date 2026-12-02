@@ -4,8 +4,13 @@
 namespace aa::consumer::gpu {
 
 QualifiedOpen::QualifiedOpen(std::uint64_t capture_generation, Clock::time_point opened_at,
-                             std::chrono::milliseconds deadline)
-    : capture_generation_(capture_generation), opened_at_(opened_at), deadline_(deadline) {}
+                             std::chrono::milliseconds deadline, OpenAdmission admission)
+    : capture_generation_(capture_generation), opened_at_(opened_at), deadline_(deadline), admission_(admission) {}
+
+bool QualifiedOpen::recorded(const CaptureEvent& event) const {
+    const auto found = identities_.find(event.buffer_index);
+    return found != identities_.end() && found->second.inode == event.inode;
+}
 
 std::optional<Refusal> QualifiedOpen::refuse(std::string cause) {
     if (!refusal_) {
@@ -79,9 +84,12 @@ std::optional<Refusal> QualifiedOpen::pool_allocated(const PoolCheck& check) {
     if (check.buffers.empty()) {
         return refuse("pool_check:empty");
     }
-    inodes_.clear();
+    if (admission_ == OpenAdmission::production && check.status != EntryStatus::approved) {
+        return refuse("entry_not_approved");
+    }
+    identities_.clear();
     for (const QualifiedBuffer& buffer : check.buffers) {
-        inodes_.insert(buffer.inode);
+        identities_[buffer.index] = BufferIdentity{buffer.inode, buffer.allocation_size};
     }
     step_ = OpenStep::pool_recorded;
     return std::nullopt;
@@ -111,7 +119,7 @@ std::optional<Refusal> QualifiedOpen::capture_dequeued(const CaptureEvent& event
     if (auto refused = expect(OpenStep::draining)) {
         return refused;
     }
-    if (inodes_.count(event.inode) == 0) {
+    if (!recorded(event)) {
         return refuse("unrecorded_buffer");
     }
     if (event.error) {
@@ -166,14 +174,14 @@ std::optional<Refusal> QualifiedOpen::known_frame_retired() {
     return std::nullopt;
 }
 
-std::optional<Refusal> QualifiedOpen::restarted(bool reqbufs_issued, const std::set<std::uint64_t>& inodes) {
+std::optional<Refusal> QualifiedOpen::restarted(bool reqbufs_issued, const PoolIdentities& identities) {
     if (auto refused = expect(OpenStep::known_frame_retired)) {
         return refused;
     }
     if (reqbufs_issued) {
         return refuse("pool_reallocated");
     }
-    if (inodes != inodes_) {
+    if (identities != identities_) {
         return refuse("pool_identity_changed");
     }
     step_ = OpenStep::restarted;
@@ -199,7 +207,7 @@ bool QualifiedOpen::may_publish(const CaptureEvent& event) {
         return false;
     }
     if (event.error || event.bytesused == 0 || !event.matched_input || *event.matched_input == known_au_id_
-        || inodes_.count(event.inode) == 0) {
+        || !recorded(event)) {
         return false;
     }
     published_any_ = true;

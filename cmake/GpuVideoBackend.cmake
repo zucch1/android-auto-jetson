@@ -68,6 +68,11 @@ if(NOT CMAKE_CROSSCOMPILING)
         COMMAND "${CMAKE_SOURCE_DIR}/tools/gpu-layout-probe/build-probe.sh" --self-test
                 "${CMAKE_BINARY_DIR}/gpu-layout-probe")
     set_tests_properties(consumer_gpu_layout_probe_selftest PROPERTIES TIMEOUT 120)
+    # The probe runner's shell helpers: package lookups under `set -euo
+    # pipefail` and the parameter-set check of the restart clips.
+    add_test(NAME consumer_gpu_probe_script
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/consumer/gpu/probe_script_test.py")
+    set_tests_properties(consumer_gpu_probe_script PROPERTIES TIMEOUT 180)
     # The full probe (V4L2 + EGL/GLES) must keep compiling where those public
     # headers and libraries exist; skipped (77) where they do not.
     add_test(NAME consumer_gpu_layout_probe_compile

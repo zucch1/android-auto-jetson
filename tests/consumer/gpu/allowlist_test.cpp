@@ -41,7 +41,7 @@ Refusal unqualified(const char* cause) { return Refusal{GpuRefusal::layout_unqua
 
 TEST(GpuAllowlist, ShippedAllowlistIsEmptySoEveryLookupIsRefused) {
     EXPECT_TRUE(LayoutAllowlist::shipped().entries().empty());
-    const auto lookup = LayoutAllowlist::shipped().find(query_1080p(), true);
+    const auto lookup = LayoutAllowlist::shipped().find_for_qualification_harness(query_1080p());
     EXPECT_FALSE(lookup.layout);
     EXPECT_EQ(lookup.refusal, unqualified("unknown_configuration"));
 }
@@ -59,7 +59,7 @@ TEST(GpuAllowlist, ApprovedEntryDerivesTheRecordedShape) {
 TEST(GpuAllowlist, ProvisionalEntriesAreRefusedOutsideTheHarness) {
     const LayoutAllowlist allowlist{{entry_on_test_platform(EntryStatus::provisional)}};
     EXPECT_EQ(allowlist.find(query_1080p()).refusal, unqualified("entry_not_approved"));
-    EXPECT_TRUE(allowlist.find(query_1080p(), true).layout);
+    EXPECT_TRUE(allowlist.find_for_qualification_harness(query_1080p()).layout);
 }
 
 TEST(GpuAllowlist, AnyFingerprintChangeRefuses) {
@@ -149,6 +149,28 @@ TEST(GpuPoolCheck, MatchingPoolQualifiesEveryBuffer) {
     EXPECT_EQ(ids.size(), 8U);
 }
 
+// Review P2-4: approval survives derivation and the pool check.
+TEST(GpuPoolCheck, CarriesTheEntryStatus) {
+    const LayoutAllowlist provisional{{entry_on_test_platform(EntryStatus::provisional)}};
+    const auto harness = provisional.find_for_qualification_harness(query_1080p());
+    ASSERT_TRUE(harness.layout);
+    EXPECT_EQ(check_pool(*harness.layout, test_pool(8)).status, EntryStatus::provisional);
+    const LayoutAllowlist approved{{entry_on_test_platform()}};
+    EXPECT_EQ(check_pool(*approved.find(query_1080p()).layout, test_pool(8)).status, EntryStatus::approved);
+}
+
+// Review P3-10: one fd names one allocation across the pool.
+TEST(GpuPoolCheck, RefusesAnFdNamingTwoAllocations) {
+    auto pool = test_pool(8);
+    for (auto& plane : pool.buffers[3].planes) {
+        plane.fd = pool.buffers[2].planes[0].fd; // same fd, different inode
+    }
+    EXPECT_EQ(check_pool(layout_1080p(), pool).refusal, unqualified("pool_check:fd_identity"));
+    pool = test_pool(8);
+    pool.buffers[1].planes[1].inode = 777; // same fd within a buffer, two inodes
+    EXPECT_EQ(check_pool(layout_1080p(), pool).refusal, unqualified("pool_check:fd_identity"));
+}
+
 TEST(GpuPoolCheck, ReportedPitchIsNeverTrusted) {
     auto pool = test_pool(8);
     for (auto& buffer : pool.buffers) {
@@ -172,6 +194,7 @@ TEST(GpuPoolCheck, EachMismatchIsATypedRefusal) {
     expect_cause(pool, "pool_check:plane_count");
     pool = test_pool(8);
     pool.buffers[2].planes[1].inode = 999999;
+    pool.buffers[2].planes[1].fd = 999; // its own fd: two allocations in one buffer
     expect_cause(pool, "pool_check:distinct_allocations");
     pool = test_pool(8);
     pool.buffers[1].planes[1].reported_offset = 1920 * 1088;

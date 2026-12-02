@@ -35,6 +35,18 @@ TEST(ProgressWatchdog, PausedOrHiddenIsNotAStallButADecoderCallStillIs) {
     EXPECT_EQ(watchdog.check(kStart + 5s + 500ms), StallKind::render_progress);
 }
 
+// Review P2-6: hiding the renderer must not disable the detach watchdog.
+TEST(ProgressWatchdog, DetachWhileHiddenStillStalls) {
+    ProgressWatchdog watchdog;
+    watchdog.set_paused(true, kStart);
+    watchdog.expect(StallKind::detach, kStart);
+    watchdog.expect(StallKind::render_progress, kStart);
+    EXPECT_FALSE(watchdog.check(kStart + 499ms));
+    EXPECT_EQ(watchdog.check(kStart + 500ms), StallKind::detach);
+    watchdog.satisfied(StallKind::detach);
+    EXPECT_FALSE(watchdog.check(kStart + 10s)); // render progress stays paused
+}
+
 TEST(ProgressWatchdog, ReportsTheOldestStallAndNamesIt) {
     ProgressWatchdog watchdog;
     watchdog.expect(StallKind::detach, kStart + 100ms);

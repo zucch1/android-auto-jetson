@@ -9,6 +9,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <condition_variable>
+#include <set>
 #include <thread>
 
 namespace aa::consumer::gpu {
@@ -89,12 +92,17 @@ TEST_F(LeaseTest, UnusedReturnRequeuesExactlyOnce) {
         std::move(lease).return_unused();
         std::move(lease).return_unused(); // a second return is a no-op on a spent lease
     }
+    EXPECT_EQ(backend->total_requeues(), 0U); // the lease side never calls the backend
+    EXPECT_EQ(pool->owner_of(0), BufferOwner::returning);
+    pool->poll();
+    pool->poll();
     EXPECT_EQ(backend->requeues_of(0), 1U);
     EXPECT_EQ(pool->owner_of(0), BufferOwner::decoder);
 }
 
 TEST_F(LeaseTest, DestroyingAnUnusedLeaseReturnsIt) {
     { auto lease = acquire(1); }
+    pool->poll();
     EXPECT_EQ(backend->requeues_of(1), 1U);
     EXPECT_FALSE(pool->fault());
 }
@@ -105,6 +113,7 @@ TEST_F(LeaseTest, MovedFromLeaseOwnsNothing) {
         FrameLease moved{std::move(lease)};
         std::move(moved).return_unused();
     }
+    pool->poll();
     EXPECT_EQ(backend->requeues_of(1), 1U);
 }
 
@@ -186,13 +195,18 @@ TEST_F(LeaseTest, PendingFenceTimesOutAtTheWatchdogLimit) {
     EXPECT_EQ(backend->total_requeues(), 0U);
 }
 
+constexpr ContextFinishWitness finished_on(GraphicsContextId context) { return {context, true, true, true, false}; }
+
 TEST_F(LeaseTest, ContextProofOnlyFromALiveFinishedContext) {
-    EXPECT_FALSE(ContextFinished::attest({0, true, true, true, false}));
-    EXPECT_FALSE(ContextFinished::attest({1, false, true, true, false}));
-    EXPECT_FALSE(ContextFinished::attest({1, true, false, true, false}));
-    EXPECT_FALSE(ContextFinished::attest({1, true, true, false, false}));
-    EXPECT_FALSE(ContextFinished::attest({1, true, true, true, true}));
-    EXPECT_TRUE(ContextFinished::attest({1, true, true, true, false}));
+    auto lease = acquire(0);
+    lease.mark_submitted(1);
+    EXPECT_FALSE(lease.finished({0, true, true, true, false}));
+    EXPECT_FALSE(lease.finished({1, false, true, true, false}));
+    EXPECT_FALSE(lease.finished({1, true, false, true, false}));
+    EXPECT_FALSE(lease.finished({1, true, true, false, false}));
+    EXPECT_FALSE(lease.finished({1, true, true, true, true}));
+    EXPECT_TRUE(lease.finished(finished_on(1)));
+    std::move(lease).retire(*lease.finished(finished_on(1)));
 }
 
 TEST_F(LeaseTest, ContextProofsMustCoverEveryParticipatingContext) {
@@ -200,19 +214,210 @@ TEST_F(LeaseTest, ContextProofsMustCoverEveryParticipatingContext) {
     lease.mark_submitted(1);
     lease.mark_submitted(2);
     std::vector<ContextFinished> proofs;
-    proofs.push_back(*ContextFinished::attest({1, true, true, true, false}));
-    proofs.push_back(*ContextFinished::attest({2, true, true, true, false}));
+    proofs.push_back(*lease.finished(finished_on(1)));
+    proofs.push_back(*lease.finished(finished_on(2)));
     std::move(lease).retire(std::move(proofs));
+    pool->poll();
     EXPECT_EQ(backend->requeues_of(0), 1U);
 
     auto partial = acquire(1);
     partial.mark_submitted(1);
     partial.mark_submitted(2);
-    std::move(partial).retire(*ContextFinished::attest({1, true, true, true, false}));
+    std::move(partial).retire(*partial.finished(finished_on(1)));
     EXPECT_EQ(pool->owner_of(1), BufferOwner::quarantined);
     EXPECT_EQ(pool->fault()->cause, "context_proof_missing");
     EXPECT_EQ(backend->requeues_of(1), 0U);
 }
+
+// Review P1-1: a proof taken before a redraw on the same context is stale.
+TEST_F(LeaseTest, ProofTakenBeforeARedrawIsStale) {
+    auto lease = acquire(0);
+    lease.mark_submitted(1);
+    auto early = lease.finished(finished_on(1));
+    ASSERT_TRUE(early);
+    lease.mark_submitted(1); // redraw: new GPU work the early proof does not cover
+    std::move(lease).retire(*early);
+    pool->poll();
+    EXPECT_EQ(backend->total_requeues(), 0U);
+    EXPECT_EQ(pool->owner_of(0), BufferOwner::quarantined);
+    EXPECT_EQ(pool->fault()->cause, "context_proof_missing");
+}
+
+TEST_F(LeaseTest, ProofAfterTheLatestRedrawCovers) {
+    auto lease = acquire(0);
+    lease.mark_submitted(1);
+    lease.mark_submitted(1);
+    auto proof = lease.finished(finished_on(1));
+    std::move(lease).retire(*proof);
+    pool->poll();
+    EXPECT_EQ(backend->requeues_of(0), 1U);
+    EXPECT_FALSE(pool->fault());
+}
+
+// Review P1-1: a proof never covers another lease, even on the same context.
+TEST_F(LeaseTest, ProofFromAnotherLeaseCoversNothing) {
+    auto a = acquire(0);
+    auto b = acquire(1);
+    a.mark_submitted(1);
+    b.mark_submitted(1);
+    auto proof_b = b.finished(finished_on(1));
+    std::move(a).retire(*proof_b);
+    pool->poll();
+    EXPECT_EQ(pool->owner_of(0), BufferOwner::quarantined);
+    EXPECT_EQ(backend->requeues_of(0), 0U);
+    std::move(b).retire(*b.finished(finished_on(1)));
+}
+
+TEST_F(LeaseTest, ProofFromALeaseOfTheSameSlotEarlierCoversNothing) {
+    auto first = acquire(0);
+    first.mark_submitted(1);
+    auto old_proof = first.finished(finished_on(1));
+    std::move(first).retire(*first.finished(finished_on(1)));
+    pool->poll();
+    ASSERT_EQ(backend->requeues_of(0), 1U);
+    auto second = acquire(0); // same buffer, new lease
+    second.mark_submitted(1);
+    std::move(second).retire(*old_proof);
+    pool->poll();
+    EXPECT_EQ(pool->owner_of(0), BufferOwner::quarantined);
+    EXPECT_EQ(backend->requeues_of(0), 1U);
+}
+
+// Review P1-2: a fault found later in the same poll cancels returns staged
+// earlier in it.
+TEST_F(LeaseTest, FaultLaterInAPollCancelsAnEarlierReturn) {
+    auto a = acquire(0);
+    auto b = acquire(1);
+    a.mark_submitted(1);
+    b.mark_submitted(1);
+    std::move(a).retire(fence(FenceStatus::signalled)); // slot 0 polled first
+    std::move(b).retire(fence(FenceStatus::error));
+    pool->poll();
+    EXPECT_EQ(backend->total_requeues(), 0U);
+    EXPECT_EQ(pool->owner_of(0), BufferOwner::idle);
+    EXPECT_EQ(pool->owner_of(1), BufferOwner::quarantined);
+}
+
+TEST_F(LeaseTest, FaultCancelsAReturnFromTheRenderThread) {
+    auto a = acquire(0);
+    std::thread render([&a] { std::move(a).return_unused(); });
+    render.join();
+    EXPECT_EQ(backend->total_requeues(), 0U);
+    pool->fault_generation(Refusal{GpuRefusal::generation_faulted, "decoder_error"});
+    pool->poll();
+    EXPECT_EQ(backend->total_requeues(), 0U);
+    EXPECT_EQ(pool->owner_of(0), BufferOwner::idle);
+}
+
+// Review P1-2: shutdown stops admission before it polls, so a fence it sees
+// signalled is never requeued into a pool being torn down.
+TEST_F(LeaseTest, ShutdownStopsAdmissionBeforePolling) {
+    auto lease = acquire(0);
+    lease.mark_submitted(1);
+    std::move(lease).retire(fence(FenceStatus::signalled));
+    EXPECT_EQ(pool->shutdown(clock.now() + 1s), CapturePool::Teardown::reclaimed);
+    EXPECT_EQ(backend->total_requeues(), 0U);
+    EXPECT_EQ(pool->owner_of(0), BufferOwner::idle);
+}
+
+// Blocks inside requeue until released, and records what shutdown had closed
+// while the requeue was in flight.
+class GatedBackend final : public PoolBackend {
+public:
+    void requeue(std::uint32_t) override {
+        std::unique_lock lock{mutex};
+        entered = true;
+        changed.notify_all();
+        changed.wait(lock, [this] { return released; });
+        closed_while_requeuing = closed.size();
+        ++requeues;
+    }
+    void close_fd(int fd) override {
+        const std::lock_guard lock{mutex};
+        closed.push_back(fd);
+    }
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool entered{};
+    bool released{};
+    std::size_t closed_while_requeuing{};
+    std::size_t requeues{};
+    std::vector<int> closed;
+};
+
+// Review P1-2: shutdown never reclaims while a requeue is in flight.
+TEST_F(LeaseTest, ShutdownWaitsForAnInFlightRequeue) {
+    auto gated = std::make_shared<GatedBackend>();
+    auto check = check_pool(*derive_layout(entry(), 1920, 1088), test::test_pool(8));
+    CapturePoolConfig config;
+    config.stream_id = kStream;
+    config.capture_generation = kGeneration;
+    pool = CapturePool::create(config, std::move(check.buffers), {gated, fences, clock.fn()});
+    { auto lease = acquire(0); } // returning
+    std::thread decode([this] { pool->poll(); });
+    {
+        std::unique_lock lock{gated->mutex};
+        gated->changed.wait(lock, [&] { return gated->entered; });
+    }
+    std::atomic<bool> finished{false};
+    std::thread teardown([&] {
+        EXPECT_EQ(pool->shutdown(clock.now() + 1s), CapturePool::Teardown::reclaimed);
+        finished = true;
+    });
+    std::this_thread::sleep_for(50ms);
+    EXPECT_FALSE(finished.load());
+    {
+        const std::lock_guard lock{gated->mutex};
+        EXPECT_TRUE(gated->closed.empty());
+        gated->released = true;
+    }
+    gated->changed.notify_all();
+    decode.join();
+    teardown.join();
+    EXPECT_EQ(gated->closed_while_requeuing, 0U);
+    EXPECT_EQ(gated->requeues, 1U);
+    EXPECT_EQ(gated->closed.size(), 8U);
+}
+
+// Review P2-5: dropping a pool that was never torn down still closes healthy
+// exports once, and hands unresolved ones to the fault-recovery owner.
+TEST_F(LeaseTest, DroppingAHealthyPoolClosesEachExportOnce) {
+    { auto lease = acquire(0); }
+    pool->poll();
+    pool.reset();
+    EXPECT_EQ(backend->closed.size(), 8U);
+    EXPECT_EQ(std::set<int>(backend->closed.begin(), backend->closed.end()).size(), 8U);
+}
+
+TEST_F(LeaseTest, DroppingAPoolKeepsUnresolvedExportsOpen) {
+    std::vector<int> kept;
+    auto check = check_pool(*derive_layout(entry(), 1920, 1088), test::test_pool(8));
+    CapturePoolConfig config;
+    config.stream_id = kStream;
+    config.capture_generation = kGeneration;
+    CapturePool::Dependencies dependencies{backend, fences, clock.fn()};
+    dependencies.keep_unresolved_exports = [&kept](std::vector<int> fds) { kept = std::move(fds); };
+    pool = CapturePool::create(config, std::move(check.buffers), dependencies);
+    backend->closed.clear(); // the fixture's pool closed its own exports when replaced
+    auto retiring = acquire(0);
+    retiring.mark_submitted(1);
+    std::move(retiring).retire(fence(FenceStatus::pending));
+    {
+        auto dropped = acquire(1);
+        dropped.mark_submitted(1);
+    } // quarantined
+    pool.reset();
+    EXPECT_EQ(kept, (std::vector<int>{100, 101}));
+    EXPECT_EQ(backend->closed.size(), 6U);
+    EXPECT_EQ(std::count(backend->closed.begin(), backend->closed.end(), 100), 0);
+}
+
+TEST_F(LeaseTest, ExplicitTeardownThenDropClosesNothingTwice) {
+    EXPECT_EQ(pool->shutdown(clock.now() + 1s), CapturePool::Teardown::reclaimed);
+    pool.reset();
+    EXPECT_EQ(backend->closed.size(), 8U);
+}
+
 
 TEST_F(LeaseTest, CreditCapDropsFreshOutputUnsampled) {
     auto a = acquire(0);
@@ -243,6 +448,7 @@ TEST_F(LeaseTest, ThreeConsecutiveImportFailuresFaultTheGeneration) {
     EXPECT_EQ(pool->fault(), (Refusal{GpuRefusal::import_failed, "consecutive_import_failures"}));
     EXPECT_EQ(pool->counters().import_failures, 5U);
     std::move(lease).return_unused();
+    pool->poll();
     EXPECT_EQ(pool->owner_of(0), BufferOwner::idle); // no requeue after a fault
 }
 
@@ -301,6 +507,7 @@ TEST_F(LeaseTest, MailboxSupersedesAndReturnsTheDisplacedLease) {
     auto displaced = mailbox.publish(acquire(1));
     ASSERT_TRUE(displaced);
     std::move(*displaced).return_unused();
+    pool->poll();
     EXPECT_EQ(backend->requeues_of(0), 1U);
     EXPECT_EQ(mailbox.superseded(), 1U);
     auto taken = mailbox.take();

@@ -36,12 +36,9 @@ SyncFd::~SyncFd() {
     }
 }
 
-std::optional<ContextFinished> ContextFinished::attest(const ContextFinishWitness& witness) noexcept {
-    if (witness.context == 0 || !witness.context_live || !witness.context_current
-        || !witness.finish_returned_without_error || witness.reset_reported) {
-        return std::nullopt;
-    }
-    return ContextFinished{witness.context};
+bool ContextFinished::witness_valid(const ContextFinishWitness& witness) noexcept {
+    return witness.context != 0 && witness.context_live && witness.context_current
+        && witness.finish_returned_without_error && !witness.reset_reported;
 }
 
 // ---- FrameLease ---------------------------------------------------------------
@@ -78,6 +75,13 @@ void FrameLease::retire(SyncFd covering_all_use) && {
     }
 }
 
+std::optional<ContextFinished> FrameLease::finished(const ContextFinishWitness& witness) const {
+    if (!pool_) {
+        return std::nullopt;
+    }
+    return pool_->lease_finished(index_, token_, witness);
+}
+
 void FrameLease::retire(ContextFinished proof) && {
     std::vector<ContextFinished> proofs;
     proofs.push_back(proof);
@@ -97,6 +101,13 @@ void FrameLease::report_import(bool ok) {
 }
 
 // ---- CapturePool --------------------------------------------------------------
+//
+// Ownership of requeues: a lease operation (usually on the render thread)
+// only moves its buffer to `returning`. The decode owner's calls (acquire,
+// poll, shutdown) turn `returning` into a QBUF, holding backend_mutex_ across
+// the backend call, or into `idle` when the generation faulted or admission
+// stopped in the meantime. So a fault always cancels returns not yet made,
+// and shutdown never reclaims while a requeue is in flight.
 
 std::shared_ptr<CapturePool> CapturePool::create(CapturePoolConfig config, std::vector<QualifiedBuffer> buffers,
                                                  Dependencies dependencies) {
@@ -117,6 +128,33 @@ CapturePool::CapturePool(Private, CapturePoolConfig config, std::vector<Qualifie
         slots_.push_back(std::move(slot));
     }
     fence_waits_ms_.reserve(std::min<std::size_t>(config_.fence_wait_samples, 4096));
+}
+
+CapturePool::~CapturePool() {
+    if (reclaimed_) {
+        return;
+    }
+    // No lease can be alive here (each holds the pool). Healthy exports are
+    // closed once; exports a GPU may still use are handed on, never closed.
+    std::vector<int> healthy;
+    std::vector<int> unresolved;
+    for (const Slot& slot : slots_) {
+        const bool unsafe = slot.owner == BufferOwner::retiring || slot.owner == BufferOwner::quarantined;
+        for (const int fd : slot.buffer.distinct_fds) {
+            auto& target = unsafe ? unresolved : healthy;
+            if (std::find(target.begin(), target.end(), fd) == target.end()) {
+                target.push_back(fd);
+            }
+        }
+    }
+    for (const int fd : healthy) {
+        if (std::find(unresolved.begin(), unresolved.end(), fd) == unresolved.end()) {
+            deps_.backend->close_fd(fd);
+        }
+    }
+    if (!unresolved.empty() && deps_.keep_unresolved_exports) {
+        deps_.keep_unresolved_exports(std::move(unresolved));
+    }
 }
 
 CapturePool::Slot* CapturePool::slot_for(std::uint32_t index, std::uint64_t token) {
@@ -142,20 +180,29 @@ void CapturePool::quarantine_locked(Slot& slot) {
     ++counters_.buffers_quarantined;
 }
 
-void CapturePool::give_back_locked(Slot& slot, Actions& actions) {
+void CapturePool::give_back_locked(Slot& slot) {
     slot.fence.reset();
     slot.contexts.clear();
     slot.lease = LeaseState::unused;
     slot.token = 0;
-    if (fault_ || !admitting_) {
-        // §9: after a fault nothing is requeued; at shutdown the decode owner
-        // tears the pool down instead.
-        slot.owner = BufferOwner::idle;
-        return;
+    slot.owner = BufferOwner::returning;
+}
+
+void CapturePool::flush_returns_locked(Actions& actions) {
+    for (Slot& slot : slots_) {
+        if (slot.owner != BufferOwner::returning) {
+            continue;
+        }
+        if (fault_ || !admitting_) {
+            // §9: after a fault nothing is requeued; at shutdown the decode
+            // owner tears the pool down instead.
+            slot.owner = BufferOwner::idle;
+            continue;
+        }
+        slot.owner = BufferOwner::decoder;
+        actions.requeue.push_back(slot.buffer.index);
+        ++counters_.requeues;
     }
-    slot.owner = BufferOwner::decoder;
-    actions.requeue.push_back(slot.buffer.index);
-    ++counters_.requeues;
 }
 
 void CapturePool::note_outstanding_locked() {
@@ -180,6 +227,7 @@ std::uint64_t CapturePool::retired_bytes_locked() const {
 }
 
 void CapturePool::run(const Actions& actions) {
+    // Caller holds backend_mutex_, not mutex_.
     for (const std::uint32_t index : actions.requeue) {
         deps_.backend->requeue(index);
     }
@@ -191,6 +239,7 @@ void CapturePool::run(const Actions& actions) {
 std::variant<FrameLease, Refusal> CapturePool::acquire(const FrameIdentity& identity, const ResolvedColour& colour) {
     std::variant<FrameLease, Refusal> result{std::in_place_type<Refusal>,
                                              Refusal{GpuRefusal::generation_faulted, "unknown_buffer"}};
+    const std::lock_guard backend_lock{backend_mutex_};
     Actions actions;
     {
         const std::lock_guard lock{mutex_};
@@ -202,6 +251,7 @@ std::variant<FrameLease, Refusal> CapturePool::acquire(const FrameIdentity& iden
                                         [&](const Slot& slot) { return slot.buffer.index == identity.buffer_index; });
         if (found == slots_.end()) {
             fault_locked(Refusal{GpuRefusal::generation_faulted, "unknown_buffer"});
+            flush_returns_locked(actions);
             return result;
         }
         Slot& slot = *found;
@@ -209,6 +259,7 @@ std::variant<FrameLease, Refusal> CapturePool::acquire(const FrameIdentity& iden
             // The decoder handed out a buffer the pool does not consider
             // queued: never alias a live lease.
             fault_locked(Refusal{GpuRefusal::generation_faulted, "buffer_not_with_decoder"});
+            flush_returns_locked(actions);
             result.emplace<Refusal>(Refusal{GpuRefusal::generation_faulted, "buffer_not_with_decoder"});
             return result;
         }
@@ -217,6 +268,7 @@ std::variant<FrameLease, Refusal> CapturePool::acquire(const FrameIdentity& iden
         }
         if (fault_) {
             slot.owner = BufferOwner::idle;
+            flush_returns_locked(actions);
             result.emplace<Refusal>(Refusal{GpuRefusal::generation_faulted, fault_->cause});
             return result;
         }
@@ -236,7 +288,7 @@ std::variant<FrameLease, Refusal> CapturePool::acquire(const FrameIdentity& iden
         if (outstanding >= config_.credits) {
             ++counters_.credits_exhausted;
             ++counters_.dropped_unsampled;
-            give_back_locked(slot, actions);
+            give_back_locked(slot);
             result.emplace<Refusal>(Refusal{GpuRefusal::credits_exhausted, "presenter_credits"});
         } else {
             slot.owner = BufferOwner::presenter;
@@ -250,6 +302,7 @@ std::variant<FrameLease, Refusal> CapturePool::acquire(const FrameIdentity& iden
             note_outstanding_locked();
             result.emplace<FrameLease>(FrameLease{shared_from_this(), slot.buffer.index, slot.token, frame});
         }
+        flush_returns_locked(actions);
     }
     run(actions);
     return result;
@@ -262,29 +315,49 @@ void CapturePool::lease_mark_submitted(std::uint32_t index, std::uint64_t token,
         return;
     }
     slot->lease = LeaseState::submitted;
-    if (std::find(slot->contexts.begin(), slot->contexts.end(), context) == slot->contexts.end()) {
-        slot->contexts.push_back(context);
+    const std::uint64_t submission = ++slot->submissions;
+    const auto found = std::find_if(slot->contexts.begin(), slot->contexts.end(),
+                                    [context](const auto& entry) { return entry.first == context; });
+    if (found == slot->contexts.end()) {
+        slot->contexts.emplace_back(context, submission);
+    } else {
+        found->second = submission;
     }
 }
 
-void CapturePool::lease_return_unused(std::uint32_t index, std::uint64_t token) {
-    Actions actions;
-    {
-        const std::lock_guard lock{mutex_};
-        Slot* slot = slot_for(index, token);
-        if (slot == nullptr) {
-            return;
-        }
-        if (slot->lease == LeaseState::unused) {
-            give_back_locked(*slot, actions);
-        } else {
-            ++counters_.lease_misuse;
-            ++counters_.lease_dropped_unfenced;
-            quarantine_locked(*slot);
-            fault_locked(Refusal{GpuRefusal::generation_faulted, "lease_dropped_unfenced"});
+std::optional<ContextFinished> CapturePool::lease_finished(std::uint32_t index, std::uint64_t token,
+                                                           const ContextFinishWitness& witness) {
+    if (!ContextFinished::witness_valid(witness)) {
+        return std::nullopt;
+    }
+    const std::lock_guard lock{mutex_};
+    Slot* slot = slot_for(index, token);
+    if (slot == nullptr) {
+        return std::nullopt;
+    }
+    std::uint64_t submission = 0;
+    for (const auto& [context, latest] : slot->contexts) {
+        if (context == witness.context) {
+            submission = latest;
         }
     }
-    run(actions);
+    return ContextFinished{witness.context, this, index, token, submission};
+}
+
+void CapturePool::lease_return_unused(std::uint32_t index, std::uint64_t token) {
+    const std::lock_guard lock{mutex_};
+    Slot* slot = slot_for(index, token);
+    if (slot == nullptr) {
+        return;
+    }
+    if (slot->lease == LeaseState::unused) {
+        give_back_locked(*slot);
+    } else {
+        ++counters_.lease_misuse;
+        ++counters_.lease_dropped_unfenced;
+        quarantine_locked(*slot);
+        fault_locked(Refusal{GpuRefusal::generation_faulted, "lease_dropped_unfenced"});
+    }
 }
 
 void CapturePool::lease_retire_fence(std::uint32_t index, std::uint64_t token, SyncFd fence) {
@@ -301,45 +374,42 @@ void CapturePool::lease_retire_fence(std::uint32_t index, std::uint64_t token, S
 }
 
 void CapturePool::lease_retire_proofs(std::uint32_t index, std::uint64_t token, std::vector<ContextFinished> proofs) {
-    Actions actions;
-    {
-        const std::lock_guard lock{mutex_};
-        Slot* slot = slot_for(index, token);
-        if (slot == nullptr) {
-            return;
-        }
-        const bool covered = std::all_of(slot->contexts.begin(), slot->contexts.end(), [&](GraphicsContextId context) {
-            return std::any_of(proofs.begin(), proofs.end(),
-                               [context](const ContextFinished& proof) { return proof.context() == context; });
-        });
-        if (covered) {
-            counters_.context_proofs += proofs.size();
-            give_back_locked(*slot, actions);
-        } else {
-            quarantine_locked(*slot);
-            fault_locked(Refusal{GpuRefusal::generation_faulted, "context_proof_missing"});
-        }
+    const std::lock_guard lock{mutex_};
+    Slot* slot = slot_for(index, token);
+    if (slot == nullptr) {
+        return;
     }
-    run(actions);
+    // Each participating context needs a proof taken from this lease after
+    // its latest submission there. A proof from before a redraw, or from
+    // another lease or pool, covers nothing.
+    const bool covered = std::all_of(slot->contexts.begin(), slot->contexts.end(), [&](const auto& entry) {
+        return std::any_of(proofs.begin(), proofs.end(), [&](const ContextFinished& proof) {
+            return proof.pool_ == this && proof.index_ == index && proof.token_ == token
+                && proof.context_ == entry.first && proof.submission_ == entry.second;
+        });
+    });
+    if (covered) {
+        counters_.context_proofs += proofs.size();
+        give_back_locked(*slot);
+    } else {
+        quarantine_locked(*slot);
+        fault_locked(Refusal{GpuRefusal::generation_faulted, "context_proof_missing"});
+    }
 }
 
 void CapturePool::lease_dropped(std::uint32_t index, std::uint64_t token) {
-    Actions actions;
-    {
-        const std::lock_guard lock{mutex_};
-        Slot* slot = slot_for(index, token);
-        if (slot == nullptr) {
-            return;
-        }
-        if (slot->lease == LeaseState::unused) {
-            give_back_locked(*slot, actions);
-        } else {
-            ++counters_.lease_dropped_unfenced;
-            quarantine_locked(*slot);
-            fault_locked(Refusal{GpuRefusal::generation_faulted, "lease_dropped_unfenced"});
-        }
+    const std::lock_guard lock{mutex_};
+    Slot* slot = slot_for(index, token);
+    if (slot == nullptr) {
+        return;
     }
-    run(actions);
+    if (slot->lease == LeaseState::unused) {
+        give_back_locked(*slot);
+    } else {
+        ++counters_.lease_dropped_unfenced;
+        quarantine_locked(*slot);
+        fault_locked(Refusal{GpuRefusal::generation_faulted, "lease_dropped_unfenced"});
+    }
 }
 
 void CapturePool::lease_import(std::uint32_t index, std::uint64_t token, bool ok) {
@@ -358,49 +428,56 @@ void CapturePool::lease_import(std::uint32_t index, std::uint64_t token, bool ok
     }
 }
 
+void CapturePool::poll_fences_locked() {
+    const Clock::time_point now = deps_.now();
+    for (Slot& slot : slots_) {
+        if (slot.owner != BufferOwner::retiring || !slot.fence) {
+            continue;
+        }
+        switch (deps_.fences->poll(slot.fence->get())) {
+        case FenceStatus::signalled: {
+            const double waited = std::chrono::duration<double, std::milli>(now - slot.retire_started).count();
+            if (config_.fence_wait_samples != 0) {
+                if (fence_waits_ms_.size() < config_.fence_wait_samples) {
+                    fence_waits_ms_.push_back(waited);
+                } else {
+                    fence_waits_ms_[fence_wait_next_ % config_.fence_wait_samples] = waited;
+                }
+                ++fence_wait_next_;
+            }
+            give_back_locked(slot);
+            break;
+        }
+        case FenceStatus::pending:
+            if (now - slot.retire_started >= config_.fence_timeout) {
+                ++counters_.fence_timeouts;
+                quarantine_locked(slot);
+                fault_locked(Refusal{GpuRefusal::generation_faulted, "fence_timeout"});
+            }
+            break;
+        case FenceStatus::error:
+            ++counters_.fences_errored;
+            quarantine_locked(slot);
+            fault_locked(Refusal{GpuRefusal::generation_faulted, "fence_error"});
+            break;
+        case FenceStatus::invalid:
+            ++counters_.fences_errored;
+            quarantine_locked(slot);
+            fault_locked(Refusal{GpuRefusal::generation_faulted, "fence_invalid"});
+            break;
+        }
+    }
+}
+
 void CapturePool::poll() {
+    const std::lock_guard backend_lock{backend_mutex_};
     Actions actions;
     {
         const std::lock_guard lock{mutex_};
-        const Clock::time_point now = deps_.now();
-        for (Slot& slot : slots_) {
-            if (slot.owner != BufferOwner::retiring || !slot.fence) {
-                continue;
-            }
-            switch (deps_.fences->poll(slot.fence->get())) {
-            case FenceStatus::signalled: {
-                const double waited =
-                    std::chrono::duration<double, std::milli>(now - slot.retire_started).count();
-                if (config_.fence_wait_samples != 0) {
-                    if (fence_waits_ms_.size() < config_.fence_wait_samples) {
-                        fence_waits_ms_.push_back(waited);
-                    } else {
-                        fence_waits_ms_[fence_wait_next_ % config_.fence_wait_samples] = waited;
-                    }
-                    ++fence_wait_next_;
-                }
-                give_back_locked(slot, actions);
-                break;
-            }
-            case FenceStatus::pending:
-                if (now - slot.retire_started >= config_.fence_timeout) {
-                    ++counters_.fence_timeouts;
-                    quarantine_locked(slot);
-                    fault_locked(Refusal{GpuRefusal::generation_faulted, "fence_timeout"});
-                }
-                break;
-            case FenceStatus::error:
-                ++counters_.fences_errored;
-                quarantine_locked(slot);
-                fault_locked(Refusal{GpuRefusal::generation_faulted, "fence_error"});
-                break;
-            case FenceStatus::invalid:
-                ++counters_.fences_errored;
-                quarantine_locked(slot);
-                fault_locked(Refusal{GpuRefusal::generation_faulted, "fence_invalid"});
-                break;
-            }
-        }
+        poll_fences_locked();
+        // Returns are decided only after every fence of this pass is seen, so
+        // a fault found later in the pass cancels them.
+        flush_returns_locked(actions);
     }
     run(actions);
 }
@@ -421,15 +498,18 @@ void CapturePool::stop_admission() {
 }
 
 CapturePool::Teardown CapturePool::shutdown(Clock::time_point deadline) {
-    poll();
+    // Waits for any decode-owner call still making backend calls.
+    const std::lock_guard backend_lock{backend_mutex_};
     Actions actions;
     Teardown result = Teardown::pending;
     {
         const std::lock_guard lock{mutex_};
-        admitting_ = false;
+        admitting_ = false; // first: nothing signalled from here on is requeued
         if (reclaimed_) {
             return Teardown::reclaimed;
         }
+        poll_fences_locked();
+        flush_returns_locked(actions); // only cancels: admission is stopped
         bool unresolved = false;
         bool quarantined = false;
         for (const Slot& slot : slots_) {

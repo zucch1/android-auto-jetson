@@ -41,8 +41,8 @@ private:
 };
 
 // §9 watchdog: progress is watched wherever work is expected, and a stall is
-// classified. Paused or hidden presentation suspends render and detach
-// expectations: it is not a stall.
+// classified. Paused or hidden presentation suspends only the render-progress
+// expectation: that is not a stall. A detach is watched while hidden too.
 enum class StallKind : std::uint8_t { decoder_call, render_progress, fence_unsignalled, detach };
 inline constexpr std::size_t kStallKinds = 4;
 

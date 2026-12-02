@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <limits>
+#include <map>
 #include <set>
 
 namespace aa::consumer::gpu {
@@ -126,7 +127,13 @@ std::optional<DerivedLayout> derive_layout(const LayoutEntry& entry, std::uint32
     return layout;
 }
 
-LayoutLookup LayoutAllowlist::find(const LayoutQuery& query, bool allow_provisional) const {
+LayoutLookup LayoutAllowlist::find(const LayoutQuery& query) const { return lookup(query, false); }
+
+LayoutLookup LayoutAllowlist::find_for_qualification_harness(const LayoutQuery& query) const {
+    return lookup(query, true);
+}
+
+LayoutLookup LayoutAllowlist::lookup(const LayoutQuery& query, bool allow_provisional) const {
     LayoutLookup lookup;
     std::vector<const LayoutEntry*> configured;
     for (const LayoutEntry& entry : entries_) {
@@ -173,6 +180,7 @@ LayoutLookup LayoutAllowlist::find(const LayoutQuery& query, bool allow_provisio
 
 PoolCheck check_pool(const DerivedLayout& layout, const ObservedPool& pool) {
     PoolCheck result;
+    result.status = layout.status;
     const auto fail = [&result](const char* what) {
         result.buffers.clear();
         result.refusal = unqualified(std::string{"pool_check:"} + what);
@@ -197,6 +205,15 @@ PoolCheck check_pool(const DerivedLayout& layout, const ObservedPool& pool) {
     }
     if (pool.buffers.size() < std::size_t{layout.progress_reserve} + kPresenterCredits) {
         return fail("budget");
+    }
+    std::map<int, std::uint64_t> fd_inodes;
+    for (const ObservedBuffer& buffer : pool.buffers) {
+        for (const ObservedPlane& plane : buffer.planes) {
+            const auto [found, inserted] = fd_inodes.emplace(plane.fd, plane.inode);
+            if (!inserted && found->second != plane.inode) {
+                return fail("fd_identity");
+            }
+        }
     }
     std::set<std::uint64_t> inodes;
     std::set<std::uint32_t> indices;

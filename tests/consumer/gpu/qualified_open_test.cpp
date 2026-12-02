@@ -27,17 +27,18 @@ HeldAu idr() {
 PoolCheck checked_pool() {
     auto entry = test::test_entry();
     entry.progress_reserve = 0;
+    entry.status = EntryStatus::approved;
     auto check = check_pool(*derive_layout(entry, 1920, 1088), test::test_pool(8));
     EXPECT_FALSE(check.refusal);
     return check;
 }
 
-std::set<std::uint64_t> inodes_of(const PoolCheck& check) {
-    std::set<std::uint64_t> inodes;
+PoolIdentities identities_of(const PoolCheck& check) {
+    PoolIdentities identities;
     for (const auto& buffer : check.buffers) {
-        inodes.insert(buffer.inode);
+        identities[buffer.index] = BufferIdentity{buffer.inode, buffer.allocation_size};
     }
-    return inodes;
+    return identities;
 }
 
 Refusal unqualified(const char* cause) { return Refusal{GpuRefusal::layout_unqualified, cause}; }
@@ -60,7 +61,7 @@ void to_armed(QualifiedOpen& open, const PoolCheck& check) {
     to_drained(open, check);
     ASSERT_FALSE(open.known_frame_checked(true));
     ASSERT_FALSE(open.known_frame_retired());
-    ASSERT_FALSE(open.restarted(false, inodes_of(check)));
+    ASSERT_FALSE(open.restarted(false, identities_of(check)));
     ASSERT_FALSE(open.submit_held(true, kOpened + 400ms));
 }
 
@@ -220,14 +221,72 @@ TEST(QualifiedOpen, RestartMustKeepThePool) {
         ASSERT_FALSE(open.known_frame_checked(true));
         ASSERT_FALSE(open.known_frame_retired());
         if (variant == 0) {
-            EXPECT_EQ(open.restarted(true, inodes_of(check)), unqualified("pool_reallocated"));
+            EXPECT_EQ(open.restarted(true, identities_of(check)), unqualified("pool_reallocated"));
         } else {
-            auto changed = inodes_of(check);
+            auto changed = identities_of(check);
             changed.erase(changed.begin());
-            changed.insert(1);
+            changed[0] = BufferIdentity{1, 3317760};
             EXPECT_EQ(open.restarted(false, changed), unqualified("pool_identity_changed"));
         }
     }
+}
+
+// Review P2-3: swapping two indexed allocations keeps the inode set but not
+// the per-index identity.
+TEST(QualifiedOpen, IdentityIsCheckedPerIndex) {
+    const auto check = checked_pool();
+    {
+        QualifiedOpen open{21, kOpened};
+        to_drained(open, check);
+        ASSERT_FALSE(open.known_frame_checked(true));
+        ASSERT_FALSE(open.known_frame_retired());
+        auto swapped = identities_of(check);
+        std::swap(swapped[0], swapped[1]);
+        EXPECT_EQ(open.restarted(false, swapped), unqualified("pool_identity_changed"));
+    }
+    {
+        QualifiedOpen open{21, kOpened};
+        to_armed(open, check);
+        EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5001, 3133440, false, false, 1})); // index 1's inode
+        EXPECT_TRUE(open.may_publish(CaptureEvent{1, 5001, 3133440, false, false, 1}));
+    }
+    {
+        QualifiedOpen open{21, kOpened};
+        ASSERT_FALSE(open.hold(idr()));
+        ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
+        ASSERT_FALSE(open.source_change());
+        ASSERT_FALSE(open.pool_allocated(check));
+        ASSERT_FALSE(open.stop_issued(1));
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{2, 5000, 10, false, false, kKnownAu}),
+                  unqualified("unrecorded_buffer"));
+    }
+    {
+        // Same inode at the same index but another size is another allocation.
+        QualifiedOpen open{21, kOpened};
+        to_drained(open, check);
+        ASSERT_FALSE(open.known_frame_checked(true));
+        ASSERT_FALSE(open.known_frame_retired());
+        auto resized = identities_of(check);
+        resized[3].size += 4096;
+        EXPECT_EQ(open.restarted(false, resized), unqualified("pool_identity_changed"));
+    }
+}
+
+// Review P2-4: approval is required at the production open boundary.
+TEST(QualifiedOpen, ProductionRefusesAProvisionalPool) {
+    auto check = checked_pool();
+    check.status = EntryStatus::provisional;
+    const auto open_to_pool = [](QualifiedOpen& open) {
+        EXPECT_FALSE(open.hold(idr()));
+        EXPECT_FALSE(open.known_idr_submitted(kKnownAu));
+        EXPECT_FALSE(open.source_change());
+    };
+    QualifiedOpen production{21, kOpened};
+    open_to_pool(production);
+    EXPECT_EQ(production.pool_allocated(check), unqualified("entry_not_approved"));
+    QualifiedOpen harness{22, kOpened, std::chrono::milliseconds{1000}, OpenAdmission::qualification_harness};
+    open_to_pool(harness);
+    EXPECT_FALSE(harness.pool_allocated(check));
 }
 
 TEST(QualifiedOpen, HeldAuMustReplaceTheKnownHeaders) {
@@ -236,7 +295,7 @@ TEST(QualifiedOpen, HeldAuMustReplaceTheKnownHeaders) {
     to_drained(open, check);
     ASSERT_FALSE(open.known_frame_checked(true));
     ASSERT_FALSE(open.known_frame_retired());
-    ASSERT_FALSE(open.restarted(false, inodes_of(check)));
+    ASSERT_FALSE(open.restarted(false, identities_of(check)));
     EXPECT_EQ(open.submit_held(false, kOpened + 100ms), unqualified("header_transition"));
 }
 
@@ -254,7 +313,7 @@ TEST(QualifiedOpen, OneSecondDeadlineToStepFive) {
         to_drained(open, check);
         ASSERT_FALSE(open.known_frame_checked(true));
         ASSERT_FALSE(open.known_frame_retired());
-        ASSERT_FALSE(open.restarted(false, inodes_of(check)));
+        ASSERT_FALSE(open.restarted(false, identities_of(check)));
         EXPECT_EQ(open.submit_held(true, kOpened + 1s), unqualified("validation_timeout"));
     }
 }

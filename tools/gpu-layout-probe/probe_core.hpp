@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -198,6 +199,55 @@ inline std::vector<unsigned> plane1_row_alignments(std::uint64_t reported_offset
         }
     }
     return matches;
+}
+
+constexpr std::uint32_t fourcc_of(char a, char b, char c, char d) {
+    return static_cast<std::uint32_t>(static_cast<unsigned char>(a))
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(b)) << 8U)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(c)) << 16U)
+        | (static_cast<std::uint32_t>(static_cast<unsigned char>(d)) << 24U);
+}
+
+// The coded OUTPUT format to request, chosen from what VIDIOC_ENUM_FMT
+// offered. H.265 is 'HEVC' in the V4L2 UAPI; E3 recorded the decoder
+// offering 'H265', so either is taken, preferring the UAPI code. Nothing is
+// assumed: a code the decoder did not offer is never requested.
+inline std::optional<std::uint32_t> choose_coded_format(Codec codec, const std::vector<std::uint32_t>& offered) {
+    const auto has = [&offered](std::uint32_t code) {
+        return std::find(offered.begin(), offered.end(), code) != offered.end();
+    };
+    const std::vector<std::uint32_t> preferred = codec == Codec::h264
+        ? std::vector<std::uint32_t>{fourcc_of('H', '2', '6', '4')}
+        : std::vector<std::uint32_t>{fourcc_of('H', 'E', 'V', 'C'), fourcc_of('H', '2', '6', '5')};
+    for (const std::uint32_t code : preferred) {
+        if (has(code)) {
+            return code;
+        }
+    }
+    return std::nullopt;
+}
+
+// Per-candidate pixel evidence. A pass needs every attempted frame imported
+// AND compared against its reference, at least `required` of them, and both
+// the whole-frame and edge PSNR at the threshold. Imports alone prove nothing.
+struct PixelEvidence {
+    unsigned attempts{};
+    unsigned imported{};
+    unsigned compared{};
+    double psnr_min{1e9};
+    double edge_min{1e9};
+};
+
+inline bool pixel_pass(const PixelEvidence& evidence, unsigned required, double threshold) {
+    return required > 0 && evidence.attempts >= required && evidence.imported == evidence.attempts
+        && evidence.compared == evidence.attempts && evidence.psnr_min >= threshold && evidence.edge_min >= threshold;
+}
+
+// Buffer index -> (inode, allocation size), observed by a fresh EXPBUF + fstat.
+using IdentityMap = std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>;
+
+inline bool same_identities(const IdentityMap& before, const IdentityMap& after) {
+    return !before.empty() && before == after;
 }
 
 inline std::string json_string(std::string_view text) {

@@ -15,7 +15,9 @@ std::string_view stall_name(StallKind kind) noexcept {
 
 namespace {
 std::size_t slot(StallKind kind) { return static_cast<std::size_t>(kind); }
-bool pausable(StallKind kind) { return kind == StallKind::render_progress || kind == StallKind::detach; }
+// Only render progress waits while hidden or paused. A detach is expected to
+// complete regardless, so it stays watched (§9: a blocked detach faults).
+bool pausable(StallKind kind) { return kind == StallKind::render_progress; }
 } // namespace
 
 ProgressWatchdog::ProgressWatchdog(std::chrono::milliseconds limit) : limit_(limit) {}

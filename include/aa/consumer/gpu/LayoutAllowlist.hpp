@@ -120,12 +120,16 @@ public:
     // is refused `layout_unqualified` and nothing changes by default.
     [[nodiscard]] static const LayoutAllowlist& shipped();
 
-    // `allow_provisional` exists for the qualification harness only. A
-    // production path passes false.
-    [[nodiscard]] LayoutLookup find(const LayoutQuery& query, bool allow_provisional = false) const;
+    // Production lookup: provisional entries are refused (`entry_not_approved`).
+    [[nodiscard]] LayoutLookup find(const LayoutQuery& query) const;
+    // Qualification harness ONLY: also derives provisional entries. The
+    // derived layout keeps its status through check_pool(), and the
+    // production open (QualifiedOpen, OpenAdmission::production) refuses it.
+    [[nodiscard]] LayoutLookup find_for_qualification_harness(const LayoutQuery& query) const;
     [[nodiscard]] const std::vector<LayoutEntry>& entries() const noexcept { return entries_; }
 
 private:
+    [[nodiscard]] LayoutLookup lookup(const LayoutQuery& query, bool allow_provisional) const;
     std::vector<LayoutEntry> entries_;
 };
 
@@ -171,12 +175,14 @@ struct QualifiedBuffer final {
 
 struct PoolCheck final {
     std::vector<QualifiedBuffer> buffers{};
+    EntryStatus status{EntryStatus::provisional}; // carried from the DerivedLayout
     std::optional<Refusal> refusal{}; // layout_unqualified, cause `pool_check:<what>`
 };
 
 // Presenter credits per active pool (§6).
 inline constexpr std::uint32_t kPresenterCredits = 3;
 
+// One fd names one allocation across the whole pool (pool_check:fd_identity).
 // Plane count, distinct allocations, allocation sizes and offsets against the
 // derived layout; buffers must not alias one another; the granted count must
 // keep the entry's progress reserve plus the presenter credits (§6). Fresh

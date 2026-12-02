@@ -52,14 +52,26 @@ struct ContextFinishWitness final {
 
 // Proof that glFinish returned without error on a live, current context with
 // no reset reported. A lost, absent or wedged context gives no proof.
+//
+// A proof is bound to one lease and to the latest submission of that lease
+// on its context at the time it was taken (FrameLease::finished). A later
+// submission on that context (a redraw) makes it stale, and it never covers
+// another lease.
 class ContextFinished final {
 public:
-    [[nodiscard]] static std::optional<ContextFinished> attest(const ContextFinishWitness& witness) noexcept;
+    [[nodiscard]] static bool witness_valid(const ContextFinishWitness& witness) noexcept;
     [[nodiscard]] GraphicsContextId context() const noexcept { return context_; }
 
 private:
-    explicit ContextFinished(GraphicsContextId context) noexcept : context_(context) {}
+    friend class CapturePool;
+    ContextFinished(GraphicsContextId context, const void* pool, std::uint32_t index, std::uint64_t token,
+                    std::uint64_t submission) noexcept
+        : context_(context), pool_(pool), index_(index), token_(token), submission_(submission) {}
     GraphicsContextId context_;
+    const void* pool_;
+    std::uint32_t index_;
+    std::uint64_t token_;
+    std::uint64_t submission_;
 };
 
 // §4 "Fence wait": only a positive sync_file status is signalled. An error
@@ -82,7 +94,8 @@ class PoolBackend {
 public:
     virtual ~PoolBackend() = default;
     // Give a dequeued buffer back to the decoder (QBUF). Called at most once
-    // per dequeue.
+    // per dequeue, only from the decode owner's calls (acquire, poll,
+    // shutdown), never from a lease operation on the render thread.
     virtual void requeue(std::uint32_t buffer_index) = 0;
     // Close one exported fd. Called once per distinct fd, only at reclaim.
     virtual void close_fd(int fd) = 0;
@@ -90,9 +103,10 @@ public:
 
 enum class LeaseState : std::uint8_t { unused, submitted, retiring, quarantined };
 
-// Where a pool buffer is. `idle`: back from the presenter after the
-// generation faulted, owned by the pool and never requeued.
-enum class BufferOwner : std::uint8_t { decoder, presenter, retiring, quarantined, idle };
+// Where a pool buffer is. `returning`: released by the presenter, waiting for
+// the decode owner to requeue it; cancelled to `idle` if the generation faults
+// or admission stops first. `idle`: owned by the pool and never requeued.
+enum class BufferOwner : std::uint8_t { decoder, presenter, returning, retiring, quarantined, idle };
 
 // §6 counters for one pool.
 struct PoolCounters final {
@@ -147,7 +161,11 @@ public:
 
     // submitted -> retiring. The fence covers every use on every context.
     void retire(SyncFd covering_all_use) &&;
-    // submitted -> retired. One proof per participating context.
+    // Proof for `witness.context`, bound to this lease's latest submission on
+    // it. Call only after glFinish returned on that context (see the witness).
+    [[nodiscard]] std::optional<ContextFinished> finished(const ContextFinishWitness& witness) const;
+
+    // submitted -> retired. One current proof per participating context.
     void retire(ContextFinished proof) &&;
     void retire(std::vector<ContextFinished> proofs) &&;
 
@@ -174,6 +192,10 @@ public:
         std::shared_ptr<PoolBackend> backend;
         std::shared_ptr<FenceProbe> fences;
         std::function<Clock::time_point()> now{[] { return Clock::now(); }};
+        // Receives the exports of buffers still unresolved (retiring or
+        // quarantined) when an unreclaimed pool is destroyed: the owner of
+        // fault recovery keeps them. Healthy exports are closed by the pool.
+        std::function<void(std::vector<int>)> keep_unresolved_exports{};
     };
 
     [[nodiscard]] static std::shared_ptr<CapturePool> create(CapturePoolConfig config,
@@ -214,6 +236,12 @@ public:
         explicit Private() = default;
     };
     CapturePool(Private, CapturePoolConfig config, std::vector<QualifiedBuffer> buffers, Dependencies dependencies);
+    CapturePool(const CapturePool&) = delete;
+    CapturePool& operator=(const CapturePool&) = delete;
+    // Not reclaimed by shutdown(): closes each distinct export of every
+    // resolved buffer once, and hands unresolved exports to
+    // keep_unresolved_exports.
+    ~CapturePool();
 
 private:
     friend class FrameLease;
@@ -222,7 +250,8 @@ private:
         QualifiedBuffer buffer;
         BufferOwner owner{BufferOwner::decoder};
         LeaseState lease{LeaseState::unused};
-        std::vector<GraphicsContextId> contexts;
+        std::vector<std::pair<GraphicsContextId, std::uint64_t>> contexts; // latest submission per context
+        std::uint64_t submissions{};
         std::optional<SyncFd> fence;
         Clock::time_point retire_started{};
         std::uint64_t token{};
@@ -236,7 +265,9 @@ private:
     Slot* slot_for(std::uint32_t index, std::uint64_t token);
     void fault_locked(Refusal cause);
     void quarantine_locked(Slot& slot);
-    void give_back_locked(Slot& slot, Actions& actions);
+    void give_back_locked(Slot& slot);
+    void flush_returns_locked(Actions& actions);
+    void poll_fences_locked();
     void note_outstanding_locked();
     void run(const Actions& actions);
     std::uint64_t retired_bytes_locked() const;
@@ -245,11 +276,16 @@ private:
     void lease_return_unused(std::uint32_t index, std::uint64_t token);
     void lease_retire_fence(std::uint32_t index, std::uint64_t token, SyncFd fence);
     void lease_retire_proofs(std::uint32_t index, std::uint64_t token, std::vector<ContextFinished> proofs);
+    std::optional<ContextFinished> lease_finished(std::uint32_t index, std::uint64_t token,
+                                                  const ContextFinishWitness& witness);
     void lease_dropped(std::uint32_t index, std::uint64_t token);
     void lease_import(std::uint32_t index, std::uint64_t token, bool ok);
 
     const CapturePoolConfig config_;
     Dependencies deps_;
+    // Held by the decode owner's calls across their backend work, so a
+    // shutdown never reclaims while a requeue is in flight. Taken before mutex_.
+    std::mutex backend_mutex_;
     mutable std::mutex mutex_;
     std::vector<Slot> slots_;
     std::optional<Refusal> fault_;

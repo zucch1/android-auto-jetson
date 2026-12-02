@@ -89,6 +89,7 @@ TEST(GpuDescriptor, RefusesIdentityProblems) {
     EXPECT_EQ(check(frame), (Refusal{GpuRefusal::invalid_descriptor, "shared_allocation_fd"}));
     frame = nv12_frame();
     frame.planes[0].allocation_id = 43;
+    frame.planes[1].allocation_id = 43;
     EXPECT_EQ(check(frame), (Refusal{GpuRefusal::invalid_descriptor, "allocation_unknown"}));
     frame = nv12_frame();
     frame.planes[0].fd = -1;
@@ -99,6 +100,16 @@ TEST(GpuDescriptor, RefusesIdentityProblems) {
     frame = nv12_frame();
     frame.plane_count = 1;
     EXPECT_EQ(check(frame), (Refusal{GpuRefusal::invalid_descriptor, "plane_count"}));
+}
+
+// Review P3-10: the same fd under two allocation IDs is a contradiction, not
+// two allocations (the overlap check would otherwise be skipped).
+TEST(GpuDescriptor, RefusesOneFdWithTwoAllocationIds) {
+    auto frame = nv12_frame();
+    frame.planes[1].allocation_id = 43;
+    frame.planes[1].offset = 1920 * 100; // would overlap luma in the same allocation
+    const std::array<AllocationInfo, 2> allocations{kAllocation, AllocationInfo{43, 3317760}};
+    EXPECT_EQ(validate_descriptor(frame, allocations), (Refusal{GpuRefusal::invalid_descriptor, "fd_allocation_conflict"}));
 }
 
 TEST(GpuDescriptor, P010NeedsTwoBytesPerSample) {

@@ -44,7 +44,8 @@ export DISPLAY
 mkdir -p "$out/clips" "$out/json" "$out/logs"
 summary="$out/summary.txt"
 log() { printf '%s\n' "$*" | tee -a "$summary" >&2; }
-have_element() { gst-inspect-1.0 "$1" >/dev/null 2>&1; }
+# shellcheck source=tools/gpu-layout-probe/probe-lib.sh
+. "$here/probe-lib.sh"
 
 command -v gst-launch-1.0 >/dev/null || { echo "gst-launch-1.0 is required" >&2; exit 2; }
 [ -e "$device" ] || { echo "decoder device $device not found" >&2; exit 2; }
@@ -58,8 +59,7 @@ packages="nvidia-l4t-core nvidia-l4t-kernel nvidia-l4t-multimedia nvidia-l4t-mul
     echo "nv_tegra_release: $(head -n1 /etc/nv_tegra_release 2>/dev/null || echo missing)"
     echo "kernel_release: $(uname -r)"
     for package in $packages; do
-        version=$(dpkg-query -W -f='${Status}\t${Version}' "$package" 2>/dev/null | awk -F'\t' '$1=="install ok installed"{print $2}')
-        echo "package: $package=${version:-absent}"
+        echo "package: $package=$(package_version "$package")"
     done
     echo "libv4l2: $(readlink -f "$(ldconfig -p | awk '/libv4l2\.so\.0 /{print $NF; exit}')" 2>/dev/null || echo unresolved)"
     echo "gstreamer: $(gst-launch-1.0 --version | head -n1)"
@@ -71,47 +71,6 @@ cat "$out/platform.txt" >> "$summary"
 "$here/build-probe.sh" "$out/bin" > "$out/logs/build.log" 2>&1 || { cat "$out/logs/build.log" >&2; exit 2; }
 probe="$out/bin/gpu-layout-probe"
 sha256sum "$probe" >> "$out/platform.txt"
-
-encoder_for() { # codec quantizer
-    case "$1" in
-        h264)
-            if have_element x264enc; then
-                echo "x264enc pass=quant quantizer=$2 speed-preset=ultrafast tune=zerolatency bframes=0 key-int-max=60 ! h264parse"
-            elif have_element openh264enc; then
-                echo "openh264enc complexity=low gop-size=60 bitrate=$(( 200000 * (60 - $2) )) ! h264parse"
-            fi ;;
-        h265)
-            if have_element x265enc; then
-                echo "x265enc speed-preset=ultrafast tune=zerolatency key-int-max=60 option-string=bframes=0:qp=$2 ! h265parse"
-            fi ;;
-    esac
-}
-decoder_for() {
-    case "$1" in
-        h264) for element in avdec_h264 openh264dec; do have_element "$element" && { echo "h264parse ! $element"; return; }; done ;;
-        h265) for element in avdec_h265 libde265dec; do have_element "$element" && { echo "h265parse ! $element"; return; }; done ;;
-    esac
-}
-
-make_clip() { # codec width height pattern quantizer path
-    local encoder
-    encoder=$(encoder_for "$1" "$5")
-    [ -n "$encoder" ] || return 1
-    # shellcheck disable=SC2086 # the encoder string is a pipeline fragment
-    gst-launch-1.0 -q videotestsrc num-buffers=$(( frames + 10 )) pattern="$4" horizontal-speed=4 \
-        ! "video/x-raw,format=I420,width=$2,height=$3,framerate=60/1,colorimetry=bt709" \
-        ! $encoder ! "video/x-$1,stream-format=byte-stream,alignment=au" ! filesink location="$6" \
-        > /dev/null 2>&1
-}
-
-make_reference() { # codec clip path
-    local decoder
-    decoder=$(decoder_for "$1")
-    [ -n "$decoder" ] || return 1
-    # shellcheck disable=SC2086
-    gst-launch-1.0 -q filesrc location="$2" ! $decoder ! videoconvert ! video/x-raw,format=I420 \
-        ! filesink location="$3" > /dev/null 2>&1
-}
 
 run_probe() { # name codec clip reference second second_reference
     local json="$out/json/$1.json" status=0
@@ -130,13 +89,24 @@ for codec in $codecs; do
         name="$codec-$size"
         a="$out/clips/$name-a.$codec"
         b="$out/clips/$name-b.$codec"
-        if ! make_clip "$codec" "$width" "$height" smpte 22 "$a" || ! make_clip "$codec" "$width" "$height" smpte75 34 "$b"; then
+        if ! make_clip "$codec" "$width" "$height" smpte a $(( frames + 10 )) "$a" \
+                || ! make_clip "$codec" "$width" "$height" smpte75 b $(( frames + 10 )) "$b"; then
             log "skip $name: no software $codec encoder (x264enc/openh264enc, x265enc)"
             continue
         fi
+        differ=0
+        parameter_sets_differ "$codec" "$a" "$b" || differ=$?
+        if [ "$differ" -ne 0 ]; then
+            # §8 needs a real IDR with OTHER parameter sets: without them the
+            # restart experiment would prove nothing, so it is not run.
+            log "$name: clips a and b have identical (or no) parameter sets; restart experiment not run"
+            rm -f "$b"
+            b=""
+        fi
         ref_a="$a.i420"
         ref_b="$b.i420"
-        if ! make_reference "$codec" "$a" "$ref_a" || ! make_reference "$codec" "$b" "$ref_b"; then
+        [ -n "$b" ] || ref_b=""
+        if ! make_reference "$codec" "$a" "$ref_a" || { [ -n "$b" ] && ! make_reference "$codec" "$b" "$ref_b"; }; then
             log "no software $codec decoder: $name runs without a pixel reference"
             ref_a=""
             ref_b=""

@@ -90,6 +90,37 @@ int main() {
         expect(hex64(0x0300000000606014ULL) == "0x0300000000606014", "hex64");
         expect(json_string("a\"b\n") == "\"a\\\"b\\n\"", "json escaping");
     }
+    {
+        // Review P2-8: the H.265 code comes from what the decoder offers.
+        const auto h264 = fourcc_of('H', '2', '6', '4');
+        const auto hevc = fourcc_of('H', 'E', 'V', 'C');
+        const auto h265 = fourcc_of('H', '2', '6', '5');
+        expect(choose_coded_format(Codec::h265, {h264, hevc, h265}) == hevc, "HEVC preferred when offered");
+        expect(choose_coded_format(Codec::h265, {h264, h265}) == h265, "H265 taken when it is all that is offered");
+        expect(!choose_coded_format(Codec::h265, {h264}), "no H.265 code offered: nothing requested");
+        expect(choose_coded_format(Codec::h264, {hevc, h264}) == h264, "H264");
+    }
+    {
+        // Review P2-7: 60 imports with 1 comparison is not a pixel pass.
+        PixelEvidence evidence{60, 60, 1, 59.0, 58.0};
+        expect(!pixel_pass(evidence, 60, 50.0), "missing comparisons fail");
+        evidence.compared = 60;
+        expect(pixel_pass(evidence, 60, 50.0), "full evidence passes");
+        expect(!pixel_pass(evidence, 61, 50.0), "fewer attempts than required fail");
+        expect(!pixel_pass(PixelEvidence{}, 0, 50.0), "no requirement is no pass");
+        evidence.imported = 59;
+        expect(!pixel_pass(evidence, 60, 50.0), "an import failure fails");
+        evidence = PixelEvidence{3, 3, 3, 59.0, 49.9};
+        expect(!pixel_pass(evidence, 3, 50.0), "edge strip below threshold fails");
+    }
+    {
+        // Review P2-7: swapped allocations keep the inode set, not the map.
+        const IdentityMap before{{0, {10, 4096}}, {1, {11, 4096}}};
+        IdentityMap swapped{{0, {11, 4096}}, {1, {10, 4096}}};
+        expect(same_identities(before, before), "unchanged identities match");
+        expect(!same_identities(before, swapped), "swapped indices differ");
+        expect(!same_identities({}, {}), "nothing observed is no match");
+    }
     if (failures != 0) {
         std::fprintf(stderr, "%d self-test failure(s)\n", failures);
         return EXIT_FAILURE;

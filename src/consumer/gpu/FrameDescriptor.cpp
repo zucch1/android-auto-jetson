@@ -88,6 +88,12 @@ std::optional<Refusal> validate_descriptor(const GpuFrame& frame, std::span<cons
     if (frame.plane_count != 2) {
         return invalid("plane_count");
     }
+    // One fd names one allocation: contradictory identities are refused
+    // before any bounds or overlap check relies on them.
+    if (frame.planes[0].fd == frame.planes[1].fd && frame.planes[0].fd >= 0
+        && frame.planes[0].allocation_id != frame.planes[1].allocation_id) {
+        return invalid("fd_allocation_conflict");
+    }
     if (frame.coded_width == 0 || frame.coded_height == 0 || frame.coded_width % 2 != 0
         || frame.coded_height % 2 != 0) {
         return invalid("coded_size");

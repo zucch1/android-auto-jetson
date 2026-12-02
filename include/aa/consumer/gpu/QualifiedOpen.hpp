@@ -8,8 +8,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <optional>
-#include <set>
 #include <string>
 
 namespace aa::consumer::gpu {
@@ -37,6 +37,19 @@ struct CaptureEvent final {
     std::optional<std::uint64_t> matched_input{}; // AU id the output maps to, if any
 };
 
+// The identity of one indexed CAPTURE allocation (fstat inode, lseek size).
+struct BufferIdentity final {
+    std::uint64_t inode{};
+    std::uint64_t size{};
+
+    [[nodiscard]] friend bool operator==(const BufferIdentity&, const BufferIdentity&) = default;
+};
+using PoolIdentities = std::map<std::uint32_t, BufferIdentity>; // by buffer index
+
+// Who may open with a layout. Only the qualification harness may use a
+// provisional (not owner-approved) allowlist entry.
+enum class OpenAdmission : std::uint8_t { production, qualification_harness };
+
 enum class OpenStep : std::uint8_t {
     waiting_for_entry,   // no held AU yet
     held,                // step 0: held AU recorded, known IDR not yet submitted
@@ -58,13 +71,14 @@ enum class OpenStep : std::uint8_t {
 // instance and inherits nothing. Every refusal is `layout_unqualified` with
 // a cause: `not_entry_point`, `sequence_violation`, `source_change_after_known_idr`,
 // `pool_replaced`, `pool_check:<what>`, `unrecorded_buffer`,
-// `known_frame_decode_error`, `unexpected_picture`, `known_frame_missing`,
+// `entry_not_approved`, `known_frame_decode_error`, `unexpected_picture`, `known_frame_missing`,
 // `known_frame_mismatch`, `pool_reallocated`, `pool_identity_changed`,
 // `header_transition`, `validation_timeout`.
 class QualifiedOpen final {
 public:
     QualifiedOpen(std::uint64_t capture_generation, Clock::time_point opened_at,
-                  std::chrono::milliseconds deadline = std::chrono::milliseconds{1000});
+                  std::chrono::milliseconds deadline = std::chrono::milliseconds{1000},
+                  OpenAdmission admission = OpenAdmission::production);
 
     // Step 0. Only a random-access, self-configuring AU is an entry point.
     std::optional<Refusal> hold(const HeldAu& au);
@@ -73,6 +87,8 @@ public:
     // credit or a callback.
     std::optional<Refusal> known_idr_submitted(std::uint64_t known_au_id);
     std::optional<Refusal> source_change();
+    // Records each index's identity. In production a pool derived from a
+    // provisional entry is refused (`entry_not_approved`).
     std::optional<Refusal> pool_allocated(const PoolCheck& check);
     // Step 2.
     std::optional<Refusal> stop_issued(std::uint32_t pre_stop_output_buffers);
@@ -82,13 +98,14 @@ public:
     std::optional<Refusal> known_frame_checked(bool pixels_ok);
     // Step 3.
     std::optional<Refusal> known_frame_retired();
-    std::optional<Refusal> restarted(bool reqbufs_issued, const std::set<std::uint64_t>& inodes);
+    // `identities`: observed again per index after the restart.
+    std::optional<Refusal> restarted(bool reqbufs_issued, const PoolIdentities& identities);
     // Steps 4-5. `headers_replace_known`: the held AU carries every active
     // header itself, so the known IDR's parameter sets are replaced.
     std::optional<Refusal> submit_held(bool headers_replace_known, Clock::time_point now);
 
-    // Only error-free output that matches a real input and whose buffer is one
-    // of the recorded allocations, after step 5.
+    // Only error-free output that matches a real input and whose buffer is the
+    // recorded allocation at its index, after step 5.
     [[nodiscard]] bool may_publish(const CaptureEvent& event);
 
     // The 1 s deadline from open to step 5 (validation_timeout).
@@ -103,16 +120,18 @@ public:
 private:
     std::optional<Refusal> refuse(std::string cause);
     std::optional<Refusal> expect(OpenStep expected);
+    [[nodiscard]] bool recorded(const CaptureEvent& event) const;
 
     std::uint64_t capture_generation_;
     Clock::time_point opened_at_;
     std::chrono::milliseconds deadline_;
+    OpenAdmission admission_;
     OpenStep step_{OpenStep::waiting_for_entry};
     std::optional<Refusal> refusal_{};
     std::optional<HeldAu> held_{};
     std::uint64_t known_au_id_{};
     unsigned source_changes_{};
-    std::set<std::uint64_t> inodes_{};
+    PoolIdentities identities_{};
     std::uint32_t pending_output_{};
     bool last_seen_{};
     std::optional<std::uint64_t> known_frame_inode_{};
