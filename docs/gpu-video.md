@@ -408,9 +408,11 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
     Internal plugin and graphics-driver copies are outside these counters and require the §16 harness.
   - On OpenGL contexts without EGL native-fence export, the upload path covers each pass with a checked
     `glFinish` completion proof. An attempted native fence that fails faults the renderer.
-  - Colour comes from the decoder output caps, with missing fields filled from the H.264 SPS VUI when available.
-    Encoded caps supply the fallback for other codecs. A midstream colour change is refused as
-    `colour_unsupported` until the CPU adapter can associate colour metadata with reordered output.
+  - The H.264 SPS VUI takes precedence, followed by parser caps. Decoder caps fill remaining fields. The
+    NVDEC BT.601 defaults leave unspecified matrix and limited range to the §3 fallback. Decoder disagreements
+    with signalled values emit one `video_colour` record per decode session and use the stream values.
+    A midstream change that affects rendering is refused as `colour_unsupported` until the CPU adapter can
+    associate colour metadata with reordered output.
 - **Flags.** `--video-path=automatic|gpu_zero_copy|gpu_blit|gpu_upload|nvdec_cpu|software`, one value per row.
   - The existing `--decoder-backend` keeps its meaning when `--video-path` is absent: `software` is A, `nvidia` is B,
     and `automatic` is today's rule.

@@ -24,6 +24,8 @@
 #include "test_control.hpp"
 
 #include <QApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QShortcut>
 #include <QQuickWindow>
 #include <QTimer>
@@ -63,7 +65,7 @@ public:
         last_.reset();
     }
 
-    void report(std::string_view stage, aa::ErrorCode code) {
+    void report(std::string_view stage, aa::ErrorCode code, std::string_view detail = {}) {
         const auto pair = std::pair{stage, code};
         if (emitted_ == 4 || last_ == pair) {
             return;
@@ -77,7 +79,15 @@ public:
         line.append(stage);
         line.append("\",\"code\":\"");
         line.append(code_str);
-        line.append("\"}");
+        line.append("\"");
+        if (!detail.empty()) {
+            const auto json = QJsonDocument{QJsonArray{
+                QString::fromUtf8(detail.data(), static_cast<qsizetype>(detail.size()))}}
+                .toJson(QJsonDocument::Compact);
+            line.append(",\"detail\":").append(json.constData() + 1,
+                static_cast<std::size_t>(json.size() - 2));
+        }
+        line.append("}");
         if (writer_ != nullptr) {
             static_cast<void>(writer_->enqueue(std::move(line)));
             return;
@@ -412,7 +422,7 @@ int display_main(int argc, char** argv) {
                 [&telemetry, selected](std::string line) {
                     annotate_video_path(line, selected);
                     static_cast<void>(telemetry.enqueue(std::move(line)));
-                }));
+                }, gpu_upload));
     };
 
     const aa::ipc::VideoSocketPath video_path{video_socket};
@@ -605,7 +615,8 @@ int display_main(int argc, char** argv) {
                 if (code != aa::ErrorCode::timeout &&
                     code != aa::ErrorCode::transport_queue_full &&
                     code != aa::ErrorCode::session_illegal_transition) {
-                    errors->report("pump", code);
+                    const auto& detail = controller->decode_report().upload_error_detail;
+                    errors->report("pump", code, detail ? std::string_view{*detail} : std::string_view{});
                     if (code == aa::ErrorCode::codec_unsupported || code == aa::ErrorCode::colour_unsupported ||
                         code == aa::ErrorCode::crop_unsupported) {
                         QCoreApplication::exit(1);

@@ -140,8 +140,9 @@ public:
     using LineSink = std::function<void(std::string)>;
 
     LossReportingDecodeSession(std::unique_ptr<DecodeSession> inner, DecodeLossTelemetry& loss,
-                               LineSink sink) noexcept
-        : inner_(std::move(inner)), loss_(loss), sink_(std::move(sink)) {}
+                               LineSink sink, bool report_colour = false) noexcept
+        : inner_(std::move(inner)), loss_(loss), sink_(std::move(sink)),
+          colour_pending_(report_colour) {}
 
     ~LossReportingDecodeSession() override { flush_on_teardown(); }
 
@@ -150,7 +151,15 @@ public:
     }
     [[nodiscard]] core::Result<void> end_of_stream() override { return inner_->end_of_stream(); }
     [[nodiscard]] core::Result<std::size_t> pump(core::Milliseconds wait) override {
-        return inner_->pump(wait);
+        auto result = inner_->pump(wait);
+        if (colour_pending_) {
+            const auto& disagreement = inner_->report().upload_colour_disagreement;
+            if (disagreement && sink_) {
+                colour_pending_ = false;
+                sink_(consumer::decode_colour_json(*disagreement));
+            }
+        }
+        return result;
     }
     [[nodiscard]] const consumer::DecodeReport& report() const noexcept override {
         return inner_->report();
@@ -195,6 +204,7 @@ private:
     DecodeLossTelemetry& loss_;
     LineSink sink_;
     bool flushed_{false};
+    bool colour_pending_{};
 };
 
 } // namespace aa::display

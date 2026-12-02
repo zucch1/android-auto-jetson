@@ -296,14 +296,14 @@ TEST(ConsumerDecodeCaps, UploadRefusesTenBitBeforeConversion) {
                             "video/x-raw(memory:NVMM),format=I420_12LE"}) {
         auto* value = gst_caps_from_string(caps);
         ASSERT_NE(value, nullptr);
-        EXPECT_FALSE(aa::consumer::upload_bit_depth_supported(gst_caps_get_structure(value, 0))) << caps;
+        EXPECT_TRUE(upload_bit_depth_error(gst_caps_get_structure(value, 0))) << caps;
         gst_caps_unref(value);
     }
     for (const char* caps : {"video/x-h265,bit-depth-luma=(uint)8",
                             "video/x-raw(memory:NVMM),format=NV12"}) {
         auto* value = gst_caps_from_string(caps);
         ASSERT_NE(value, nullptr);
-        EXPECT_TRUE(aa::consumer::upload_bit_depth_supported(gst_caps_get_structure(value, 0))) << caps;
+        EXPECT_FALSE(upload_bit_depth_error(gst_caps_get_structure(value, 0))) << caps;
         gst_caps_unref(value);
     }
 }
@@ -334,7 +334,8 @@ TEST(ConsumerDecodeCaps, UploadSpsAfterEmptyNalIsStillFound) {
     // SPS after it must still be parsed (Neon review of #279).
     const auto stream = read_file(AA_UPLOAD_COLOUR_FIXTURE);
     ASSERT_GT(stream.size(), 4U);
-    const auto plain = aa::consumer::upload_h264::annex_b_colour(stream);
+    std::string detail;
+    const auto plain = aa::consumer::upload_h264::annex_b_colour(stream, detail);
     ASSERT_TRUE(plain);
     ASSERT_TRUE(plain.value().has_value());
     // Start the AU at the SPS's own start code, preceded by an empty NAL.
@@ -343,27 +344,119 @@ TEST(ConsumerDecodeCaps, UploadSpsAfterEmptyNalIsStillFound) {
     ASSERT_NE(sps, stream.end());
     std::vector<std::uint8_t> padded{0, 0, 1};
     padded.insert(padded.end(), sps, stream.end());
-    const auto colour = aa::consumer::upload_h264::annex_b_colour(padded);
+    const auto colour = aa::consumer::upload_h264::annex_b_colour(padded, detail);
     ASSERT_TRUE(colour);
     ASSERT_TRUE(colour.value().has_value());
     EXPECT_EQ(*colour.value(), *plain.value());
 }
 
-TEST(ConsumerDecodeCaps, UploadPrefersSignalledDecoderColourFields) {
+aa::core::Result<UploadColour> parse_upload_caps(const char* text, std::string& detail) {
     gst_init(nullptr, nullptr);
-    const UploadColour sps{YuvMatrix::bt601, YuvRange::full, true, false, true};
     const auto caps = std::unique_ptr<GstCaps, decltype(&gst_caps_unref)>{
-        gst_caps_from_string("video/x-raw,format=NV12,colorimetry=bt709"), gst_caps_unref};
-    ASSERT_NE(caps, nullptr);
-    const auto raw = upload_colour(gst_caps_get_structure(caps.get(), 0));
-    ASSERT_TRUE(raw);
-    const auto colour = raw.value().with_fallback(sps);
-    EXPECT_EQ(colour, (UploadColour{YuvMatrix::bt709, YuvRange::limited, true, false, true}));
+        gst_caps_from_string(text), gst_caps_unref};
+    EXPECT_NE(caps, nullptr);
+    if (!caps) { return aa::Error{ErrorCode::invalid_argument}; }
+    return upload_colour(gst_caps_get_structure(caps.get(), 0), detail);
+}
 
-    gst_caps_set_simple(caps.get(), "chroma-site", G_TYPE_STRING, "jpeg", nullptr);
-    const auto centered = upload_colour(gst_caps_get_structure(caps.get(), 0));
-    ASSERT_TRUE(centered);
-    EXPECT_FALSE(centered.value().with_fallback(sps).cosited_x);
+TEST(ConsumerDecodeCaps, UploadUsesBt709WhenNvdecReportsBt601) {
+    std::string detail;
+    const auto parser = parse_upload_caps("video/x-h264,colorimetry=bt709", detail);
+    const auto decoder = parse_upload_caps("video/x-raw,format=NV12,colorimetry=bt601", detail);
+    ASSERT_TRUE(parser);
+    ASSERT_TRUE(decoder);
+    // 720p fixture SPS with limited-range BT.709 VUI.
+    constexpr std::array<std::uint8_t, 22> annex_b_sps{
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1f, 0x8c, 0x8d, 0x40,
+        0x28, 0x02, 0xdd, 0x35, 0x01, 0x01, 0x01, 0x07, 0x84, 0x42, 0x35};
+    const auto sps = upload_h264::annex_b_colour(annex_b_sps, detail);
+    ASSERT_TRUE(sps) << detail;
+    ASSERT_TRUE(sps.value());
+    EXPECT_EQ(*sps.value(), parser.value());
+    for (const auto& vui : {*sps.value(), UploadColour{}}) {
+        std::optional<DecodeColourDisagreement> diagnostic;
+        const auto result = resolve_upload_colour(vui, parser.value(), decoder.value(),
+                                                   true, diagnostic, detail);
+        ASSERT_TRUE(result) << detail;
+        EXPECT_EQ(result.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_BT709);
+        EXPECT_EQ(result.value().colour.range, GST_VIDEO_COLOR_RANGE_16_235);
+        ASSERT_TRUE(diagnostic);
+        EXPECT_EQ(decode_colour_json(*diagnostic),
+            "{\"event\":\"video_colour\",\"source\":\"stream\","
+            "\"decoder_caps\":\"bt601, chroma-site=0\",\"stream\":\"bt709, chroma-site=0\"}");
+    }
+}
+
+TEST(ConsumerDecodeCaps, UploadKeepsFullRangeAndLeftChromaWithNumericNvdecCaps) {
+    std::string detail;
+    const auto decoder = parse_upload_caps("video/x-raw,format=NV12,colorimetry=1:4:16:4", detail);
+    ASSERT_TRUE(decoder) << detail;
+    const auto sps = upload_h264::annex_b_colour(read_file(AA_UPLOAD_COLOUR_FIXTURE), detail);
+    ASSERT_TRUE(sps) << detail;
+    ASSERT_TRUE(sps.value());
+    std::optional<DecodeColourDisagreement> diagnostic;
+    const auto result = resolve_upload_colour(*sps.value(), {}, decoder.value(), true, diagnostic, detail);
+    ASSERT_TRUE(result) << detail;
+    EXPECT_EQ(result.value().colour.range, GST_VIDEO_COLOR_RANGE_0_255);
+    EXPECT_EQ(result.value().chroma, GST_VIDEO_CHROMA_SITE_MPEG2);
+    EXPECT_EQ(result.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_UNKNOWN);
+    EXPECT_FALSE(diagnostic);
+}
+
+TEST(ConsumerDecodeCaps, UploadAcceptsMatchingBt709Caps) {
+    std::string detail;
+    const auto parser = parse_upload_caps("video/x-h264,colorimetry=bt709", detail);
+    const auto decoder = parse_upload_caps("video/x-raw,format=NV12,colorimetry=bt709", detail);
+    ASSERT_TRUE(parser);
+    ASSERT_TRUE(decoder);
+    std::optional<DecodeColourDisagreement> diagnostic;
+    const auto result = resolve_upload_colour({}, parser.value(), decoder.value(), true, diagnostic, detail);
+    ASSERT_TRUE(result) << detail;
+    EXPECT_EQ(result.value(), parser.value());
+    EXPECT_FALSE(diagnostic);
+}
+
+TEST(ConsumerDecodeCaps, UploadPreservesUnspecifiedForNvdecDefaultCaps) {
+    std::string detail;
+    const auto decoder = parse_upload_caps("video/x-raw,format=NV12,colorimetry=bt601", detail);
+    ASSERT_TRUE(decoder);
+    std::optional<DecodeColourDisagreement> diagnostic;
+    const auto result = resolve_upload_colour({}, {}, decoder.value(), true, diagnostic, detail);
+    ASSERT_TRUE(result) << detail;
+    EXPECT_EQ(result.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_UNKNOWN);
+    EXPECT_EQ(result.value().colour.range, GST_VIDEO_COLOR_RANGE_UNKNOWN);
+    EXPECT_FALSE(diagnostic);
+}
+
+TEST(ConsumerDecodeCaps, UploadIgnoresConflictingDecoderHdrFields) {
+    std::string detail;
+    const auto sps = parse_upload_caps("video/x-h264,colorimetry=bt709", detail);
+    const auto parser = parse_upload_caps("video/x-h264,colorimetry=bt601", detail);
+    const auto decoder = parse_upload_caps("video/x-raw,format=NV12,colorimetry=bt2100-pq", detail);
+    ASSERT_TRUE(sps);
+    ASSERT_TRUE(parser);
+    ASSERT_TRUE(decoder);
+    std::optional<DecodeColourDisagreement> diagnostic;
+    const auto result = resolve_upload_colour(sps.value(), parser.value(), decoder.value(),
+                                               true, diagnostic, detail);
+    ASSERT_TRUE(result) << detail;
+    EXPECT_EQ(result.value(), sps.value());
+    ASSERT_TRUE(diagnostic);
+    EXPECT_EQ(diagnostic->stream, "bt709, chroma-site=0");
+}
+
+TEST(ConsumerDecodeCaps, UploadRejectsUnsupportedSignalledTransferWithDetail) {
+    std::string detail;
+    const auto parser = parse_upload_caps("video/x-h264,colorimetry=2:3:14:1", detail);
+    const auto decoder = parse_upload_caps("video/x-raw,format=NV12,colorimetry=bt709", detail);
+    ASSERT_TRUE(parser);
+    ASSERT_TRUE(decoder);
+    std::optional<DecodeColourDisagreement> diagnostic;
+    const auto result = resolve_upload_colour({}, parser.value(), decoder.value(), true, diagnostic, detail);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code(), ErrorCode::colour_unsupported);
+    EXPECT_EQ(detail, "parser caps: transfer=14 (2:3:14:1, chroma-site=0)");
+    EXPECT_FALSE(diagnostic);
 }
 
 TEST(ConsumerDecodeCaps, PrimaryProfileNegotiates) {
@@ -627,6 +720,7 @@ void expect_fixture_delivery(const FixtureRun& run) {
         EXPECT_EQ(run.frames[i].width, 1280);
         EXPECT_EQ(run.frames[i].height, 720);
         EXPECT_EQ(run.frames[i].i420.size(), 1280U * 720U * 3U / 2U);
+        EXPECT_FALSE(run.frames[i].upload);
     }
 }
 

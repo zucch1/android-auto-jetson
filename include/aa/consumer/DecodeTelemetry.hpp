@@ -35,6 +35,17 @@ struct DecodeCompletion final {
 
 using DecodeCompletionObserver = std::function<void(const DecodeCompletion&)>;
 
+// Canonical colour descriptions built from GStreamer enum values.
+struct DecodeColourDisagreement final {
+    std::string decoder_caps;
+    std::string stream;
+};
+
+inline std::string decode_colour_json(const DecodeColourDisagreement& event) {
+    return "{\"event\":\"video_colour\",\"source\":\"stream\",\"decoder_caps\":\"" +
+        event.decoder_caps + "\",\"stream\":\"" + event.stream + "\"}";
+}
+
 inline std::string decode_completion_json(const DecodeCompletion& event) {
     const auto optional_ns = [](const std::optional<std::uint64_t>& value) {
         return value ? std::to_string(*value) : std::string{"null"};

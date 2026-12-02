@@ -117,6 +117,9 @@ struct DecodeReport final {
     // Worker watchdog/teardown fault, readable after close().
     std::optional<ErrorCode> worker_fault{};
     DecodeExecution execution{DecodeExecution::synchronous};
+    // Present only for GPU upload. Immutable snapshots survive worker handoff.
+    std::shared_ptr<const std::string> upload_error_detail{};
+    std::shared_ptr<const DecodeColourDisagreement> upload_colour_disagreement{};
 };
 
 // Pure output-path policy (no GStreamer calls): a READY-viable NVMM-only
