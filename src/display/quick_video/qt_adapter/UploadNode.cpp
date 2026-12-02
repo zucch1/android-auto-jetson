@@ -117,11 +117,13 @@ Coverage poll_fence(const Fence& fence) {
     return info.status > 0 ? Coverage::covered : Coverage::pending;
 }
 
-class FenceWatcher final {
+} // namespace
+
+class UploadScene::Watchdog final {
 public:
-    explicit FenceWatcher(std::shared_ptr<UploadScene> scene)
-        : scene_(std::move(scene)), worker_([this](std::stop_token stop) { run(stop); }) {}
-    ~FenceWatcher() {
+    explicit Watchdog(UploadScene& scene)
+        : scene_(scene), worker_([this](std::stop_token stop) { run(stop); }) {}
+    ~Watchdog() {
         {
             const std::lock_guard lock(mutex_);
             worker_.request_stop();
@@ -133,7 +135,7 @@ public:
         if (fence->status.load() == Coverage::covered) {
             if (event) {
                 event->observed_ns = now_ns();
-                scene_->emit_event(*event);
+                scene_.emit_event(*event);
             }
             return true;
         }
@@ -144,7 +146,29 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool failed() const { return failed_.load(); }
+    void expect_frame() {
+        const std::lock_guard lock(mutex_);
+        if (!pending_since_) { pending_since_ = Clock::now(); }
+        ready_.notify_one();
+    }
+
+    void frame_progress(bool still_expected) {
+        const std::lock_guard lock(mutex_);
+        pending_since_ = still_expected ? std::optional{Clock::now()} : std::nullopt;
+        ready_.notify_one();
+    }
+
+    class DriverCall final {
+    public:
+        explicit DriverCall(Watchdog& watcher) : watcher_(watcher) { progress(); }
+        ~DriverCall() { if (!armed_) { watcher_.end_driver_call(); } }
+        void progress() { watcher_.begin_driver_call(); }
+        void continue_until_pass_finishes() { armed_ = true; }
+
+    private:
+        Watchdog& watcher_;
+        bool armed_{};
+    };
 
     void begin_driver_call() {
         const std::lock_guard lock(mutex_);
@@ -163,7 +187,7 @@ public:
             entry.fence->status.store(Coverage::covered);
             if (entry.event) {
                 entry.event->observed_ns = now_ns();
-                scene_->emit_event(*entry.event);
+                scene_.emit_event(*entry.event);
             }
         }
         entries_.clear();
@@ -175,22 +199,24 @@ private:
         std::optional<UploadEvent> event;
     };
 
-    void fault(const char* reason) {
-        if (!failed_.exchange(true)) {
-            scene_->emit_event({UploadEvent::Stage::fault, {}, 0, now_ns(), 0, reason});
-        }
-    }
-
     void run(std::stop_token stop) {
         std::unique_lock lock(mutex_);
         while (!stop.stop_requested()) {
-            if (entries_.empty() && !driver_since_) {
-                ready_.wait(lock, [&] { return stop.stop_requested() || !entries_.empty() || driver_since_; });
+            if (entries_.empty() && !driver_since_ && !pending_since_) {
+                ready_.wait(lock, [&] {
+                    return stop.stop_requested() || !entries_.empty() || driver_since_ || pending_since_;
+                });
             } else {
                 ready_.wait_for(lock, 2ms);
             }
-            if (driver_since_ && Clock::now() - *driver_since_ >= 500ms && !stop.stop_requested()) {
-                fault("opengl_driver_timeout");
+            const auto expired = [](const auto& since) { return since && Clock::now() - *since >= 500ms; };
+            if (!stop.stop_requested() && (expired(driver_since_) || expired(pending_since_))) {
+                const char* reason = expired(driver_since_) ? "opengl_driver_timeout" : "render_progress_timeout";
+                driver_since_.reset();
+                pending_since_.reset();
+                lock.unlock();
+                scene_.fault(reason);
+                lock.lock();
             }
             for (auto it = entries_.begin(); it != entries_.end();) {
                 const auto& fence = it->fence;
@@ -203,13 +229,13 @@ private:
                 if (status != Coverage::covered) {
                     fence->status.store(Coverage::failed);
                     if (!stop.stop_requested()) {
-                        fault(status == Coverage::pending ? "fence_timeout" : "fence_error");
+                        scene_.fault(status == Coverage::pending ? "fence_timeout" : "fence_error");
                     }
                 } else {
                     fence->status.store(Coverage::covered);
                     if (it->event) {
                         it->event->observed_ns = now_ns();
-                        scene_->emit_event(*it->event);
+                        scene_.emit_event(*it->event);
                     }
                 }
                 it = entries_.erase(it);
@@ -217,23 +243,16 @@ private:
         }
     }
 
-    const std::shared_ptr<UploadScene> scene_;
+    UploadScene& scene_;
     std::mutex mutex_;
     std::condition_variable ready_;
     std::vector<Entry> entries_;
     std::optional<Clock::time_point> driver_since_;
-    std::atomic<bool> failed_{};
+    std::optional<Clock::time_point> pending_since_;
     std::jthread worker_;
 };
 
-class DriverCall final {
-public:
-    explicit DriverCall(FenceWatcher& watcher) : watcher_(watcher) { watcher_.begin_driver_call(); }
-    ~DriverCall() { watcher_.end_driver_call(); }
-
-private:
-    FenceWatcher& watcher_;
-};
+namespace {
 
 constexpr auto vertex_shader = R"(
 in vec2 corner;
@@ -281,7 +300,22 @@ QVector3D vec3(const std::array<float, 3>& value) {
 
 } // namespace
 
-UploadScene::UploadScene(UploadObserver observer) : observer_(std::move(observer)) {}
+UploadScene::UploadScene(UploadObserver observer)
+    : observer_(std::move(observer)), watchdog_(std::make_unique<Watchdog>(*this)) {}
+
+UploadScene::~UploadScene() = default;
+
+void UploadScene::fault(const char* reason) {
+    if (!faulted_.exchange(true)) {
+        emit_event({UploadEvent::Stage::fault, {}, 0, now_ns(), 0, reason});
+    }
+}
+
+void UploadScene::draw_started(bool consuming) {
+    if (!consuming) { return; }
+    const std::lock_guard lock(mutex_);
+    watchdog_->frame_progress(pending_.has_value());
+}
 
 void UploadScene::emit_event(const UploadEvent& event) const {
     if (observer_) { observer_(event); }
@@ -291,16 +325,23 @@ void UploadScene::publish(const consumer::DecodedFrame& frame) {
     if (!frame.upload) { return; }
     std::optional<consumer::DecodedFrame> superseded;
     bool hidden = false;
+    bool faulted = false;
     {
         const std::lock_guard lock(mutex_);
-        if (visible_) {
+        faulted = faulted_.load();
+        if (visible_ && !faulted) {
             superseded = std::exchange(pending_, frame);
+            watchdog_->expect_frame();
         } else {
             hidden = true;
         }
     }
     if (superseded) { emit_event({UploadEvent::Stage::superseded, *superseded}); }
-    if (hidden) { emit_event({UploadEvent::Stage::hidden, frame}); }
+    if (faulted) {
+        emit_event({UploadEvent::Stage::failed, frame, 0, now_ns(), 0, "renderer_faulted"});
+    } else if (hidden) {
+        emit_event({UploadEvent::Stage::hidden, frame});
+    }
 }
 
 void UploadScene::set_visible(bool visible) {
@@ -309,6 +350,7 @@ void UploadScene::set_visible(bool visible) {
         const std::lock_guard lock(mutex_);
         visible_ = visible;
         if (!visible) {
+            watchdog_->frame_progress(false);
             detach_ = true;
             hidden = std::exchange(pending_, {});
         }
@@ -320,6 +362,7 @@ void UploadScene::clear() {
     std::optional<consumer::DecodedFrame> dropped;
     {
         const std::lock_guard lock(mutex_);
+        watchdog_->frame_progress(false);
         detach_ = true;
         dropped = std::exchange(pending_, {});
     }
@@ -328,13 +371,15 @@ void UploadScene::clear() {
 
 UploadScene::Pending UploadScene::take() {
     const std::lock_guard lock(mutex_);
-    return {std::exchange(pending_, {}), std::exchange(detach_, false), !visible_};
+    auto frame = std::exchange(pending_, {});
+    if (frame) { watchdog_->frame_progress(true); }
+    return {std::move(frame), std::exchange(detach_, false), !visible_};
 }
 
 class UploadNode::Renderer final {
 public:
     explicit Renderer(std::shared_ptr<UploadScene> scene)
-        : scene_(std::move(scene)), watcher_(scene_) {}
+        : scene_(std::move(scene)), watcher_(*scene_->watchdog_) {}
 
     void sync() {
         auto next = scene_->take();
@@ -351,17 +396,20 @@ public:
 
     void draw(const UploadNode& node, const QSGRenderNode::RenderState& state,
               const QMatrix4x4& model, QSize viewport) {
-        if (hidden_ || (!pending_ && !current_) || failed_ || watcher_.failed()) { return; }
+        if (hidden_ || (!pending_ && !current_) || scene_->faulted()) { return; }
+        UploadScene::Watchdog::DriverCall watched(watcher_);
+        scene_->draw_started(pending_.has_value());
         auto* context = QOpenGLContext::currentContext();
         if (!context || (context_ && context_ != context)) {
             fault("opengl_context_unavailable");
             return;
         }
         auto& gl = *context->extraFunctions();
-        if (!program_ && !initialize(context, gl)) {
+        if (!program_ && !initialize(context, gl, watched)) {
             fault("opengl_upload_initialization_failed");
             return;
         }
+        if (scene_->faulted()) { return; }
         if (pending_) {
             auto available = std::find_if(slots_.begin(), slots_.end(), [&](const Slot& slot) {
                 return &slot != current_ && reusable(slot);
@@ -378,13 +426,13 @@ public:
                 current_->latest = {};
                 current_->latest.begin();
                 used_ = current_;
-                if (!upload(gl, *current_)) {
+                if (!upload(gl, *current_, watched)) {
                     fault("gl_upload_failed");
                     return;
                 }
             }
         }
-        if (!current_) { return; }
+        if (!current_ || scene_->faulted()) { return; }
         auto& slot = *current_;
         slot.latest.begin();
         used_ = &slot;
@@ -440,7 +488,9 @@ public:
             gl.glBindTexture(GL_TEXTURE_2D, slot.textures[i]);
         }
         gl.glBindVertexArray(vao_);
+        watched.progress();
         gl.glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        watched.progress();
         gl.glBindVertexArray(0);
         for (unsigned i = 0; i < slot.textures.size(); ++i) {
             gl.glActiveTexture(GL_TEXTURE0 + i);
@@ -450,7 +500,8 @@ public:
         program_->release();
         if (gl.glGetError() != GL_NO_ERROR) {
             fault("gl_draw_failed");
-        } else {
+        } else if (!scene_->faulted()) {
+            watched.continue_until_pass_finishes();
             draw_succeeded_ = true;
             if (!slot.event.drawn_ns) {
                 slot.event.drawn_ns = now_ns();
@@ -470,7 +521,7 @@ public:
             fault("opengl_context_lost");
             return;
         }
-        const DriverCall watched(watcher_);
+        const UploadScene::Watchdog::DriverCall watched(watcher_);
         auto fence = fence_after_pass(context, *context->extraFunctions());
         std::optional<UploadEvent> observation;
         if (first_draw) {
@@ -482,14 +533,14 @@ public:
             return;
         }
         slot->latest.cover(std::move(fence));
-        if (draw_succeeded && !slot->queued && !failed_ && !watcher_.failed()) {
+        if (draw_succeeded && !slot->queued && !scene_->faulted()) {
             awaiting_swap_ = slot;
         }
     }
 
     void swapped() {
         auto* slot = std::exchange(awaiting_swap_, nullptr);
-        if (!slot || failed_ || watcher_.failed()) { return; }
+        if (!slot || scene_->faulted()) { return; }
         slot->queued = true;
         auto event = slot->event;
         event.stage = UploadEvent::Stage::queued;
@@ -503,7 +554,7 @@ public:
         auto* context = QOpenGLContext::currentContext();
         bool finished = false;
         if (context_ && context == context_) {
-            const DriverCall watched(watcher_);
+            const UploadScene::Watchdog::DriverCall watched(watcher_);
             auto& gl = *context->extraFunctions();
             if (context_live(context, gl)) {
                 gl.glFinish();
@@ -578,22 +629,24 @@ private:
             current_->queued = true; // Terminal disposition already emitted.
         }
         discard_pending(UploadEvent::Stage::failed, reason);
-        if (!watcher_.failed()) {
-            scene_->emit_event({UploadEvent::Stage::fault, {}, 0, now_ns(), 0, reason});
-        }
+        scene_->fault(reason);
     }
 
-    bool initialize(QOpenGLContext* context, QOpenGLExtraFunctions& gl) {
+    bool initialize(QOpenGLContext* context, QOpenGLExtraFunctions& gl,
+                    UploadScene::Watchdog::DriverCall& watched) {
         if (context->format().majorVersion() < 3) { return false; }
         context_ = context;
         program_ = std::make_unique<QOpenGLShaderProgram>();
         const QByteArray version = context->isOpenGLES() ? "#version 300 es\nprecision highp float;\n" : "#version 130\n";
-        if (!program_->addShaderFromSourceCode(QOpenGLShader::Vertex, version + vertex_shader) ||
-            !program_->addShaderFromSourceCode(QOpenGLShader::Fragment, version + fragment_shader)) {
+        if (!program_->addShaderFromSourceCode(QOpenGLShader::Vertex, version + vertex_shader)) { return false; }
+        watched.progress();
+        if (scene_->faulted() || !program_->addShaderFromSourceCode(QOpenGLShader::Fragment, version + fragment_shader)) {
             return false;
         }
+        watched.progress();
         program_->bindAttributeLocation("corner", 0);
-        if (!program_->link()) { return false; }
+        if (scene_->faulted() || !program_->link()) { return false; }
+        watched.progress();
         constexpr std::array<GLfloat, 8> corners{0, 0, 1, 0, 0, 1, 1, 1};
         gl.glGenVertexArrays(1, &vao_);
         gl.glBindVertexArray(vao_);
@@ -607,7 +660,7 @@ private:
         return gl.glGetError() == GL_NO_ERROR;
     }
 
-    bool upload(QOpenGLExtraFunctions& gl, Slot& slot) {
+    bool upload(QOpenGLExtraFunctions& gl, Slot& slot, UploadScene::Watchdog::DriverCall& watched) {
         auto& event = slot.event;
         const auto& frame = event.frame;
         const auto& pixels = *frame.upload;
@@ -643,10 +696,11 @@ private:
             gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             gl.glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(pixels.planes[i].stride));
+            watched.progress();
             gl.glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, frame.width / scale, frame.height / scale,
                             0, GL_RED, GL_UNSIGNED_BYTE, pixels.bytes.data() + pixels.planes[i].offset);
             ++event.gl_uploads;
-            if (gl.glGetError() != GL_NO_ERROR) {
+            if (gl.glGetError() != GL_NO_ERROR || scene_->faulted()) {
                 success = false;
                 break;
             }
@@ -661,7 +715,7 @@ private:
     }
 
     const std::shared_ptr<UploadScene> scene_;
-    FenceWatcher watcher_;
+    UploadScene::Watchdog& watcher_;
     std::array<Slot, 3> slots_{};
     std::optional<consumer::DecodedFrame> pending_;
     Slot* current_{};

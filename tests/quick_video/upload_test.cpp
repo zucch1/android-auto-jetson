@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 
 namespace aa::display::quick_video {
 namespace {
@@ -59,6 +60,67 @@ TEST(UploadPolicy, MatrixAndRangeConstants) {
     EXPECT_NEAR(hd.blue[1], 2.112402F, 0.00001F);
     EXPECT_EQ(upload_transform(YuvMatrix::unspecified, YuvRange::unspecified, 720).red, hd.red);
     EXPECT_EQ(upload_transform(YuvMatrix::unspecified, YuvRange::full, 719).blue, sd.blue);
+}
+
+TEST(UploadPixels, BlockedPassFaultsBeforeFirstFenceAndRejectsMoreFrames) {
+    using namespace std::chrono_literals;
+    std::atomic<unsigned> faults{0};
+    std::atomic<unsigned> uploads{0};
+    std::atomic<unsigned> rejected{0};
+    std::atomic<const char*> cause{};
+    std::atomic<std::int64_t> fault_ms{};
+    bool block_next_pass = false;
+    QElapsedTimer elapsed;
+    QQuickWindow window;
+    window.setGeometry(0, 0, 4, 4);
+    VideoItem item(window.contentItem());
+    item.setSize(QSizeF(4, 4));
+    item.enable_upload([&](const UploadEvent& event) {
+        uploads += event.gl_uploads;
+        if (event.stage == UploadEvent::Stage::fault) {
+            cause = event.reason;
+            fault_ms = elapsed.elapsed();
+            ++faults;
+        } else if (event.stage == UploadEvent::Stage::failed && event.reason) {
+            ++rejected;
+        }
+    });
+    QObject::connect(&window, &QQuickWindow::beforeRendering, &window, [&] {
+        if (std::exchange(block_next_pass, false)) {
+            // The GUI/render loop is on one thread in this fixture. The
+            // watchdog and its fault observer must still make progress.
+            QThread::msleep(700);
+        }
+    }, Qt::DirectConnection);
+    window.show();
+    elapsed.start();
+    while (!window.isExposed() && elapsed.elapsed() < 3000) {
+        QGuiApplication::processEvents();
+        QThread::msleep(5);
+    }
+    ASSERT_TRUE(window.isExposed());
+    consumer::DecodedFrame frame;
+    frame.upload = std::make_shared<consumer::UploadFrame>();
+    item.publish(frame);
+    item.setVisible(false);
+    QThread::msleep(550);
+    EXPECT_EQ(faults.load(), 0U);
+    item.setVisible(true);
+
+    elapsed.restart();
+    block_next_pass = true;
+    item.publish(frame);
+    while ((!faults.load() || block_next_pass) && elapsed.elapsed() < 3000) {
+        QGuiApplication::processEvents();
+        QThread::msleep(5);
+    }
+    ASSERT_EQ(faults.load(), 1U);
+    EXPECT_STREQ(cause.load(), "render_progress_timeout");
+    EXPECT_GE(fault_ms.load(), std::chrono::duration_cast<std::chrono::milliseconds>(500ms).count());
+    EXPECT_LT(fault_ms.load(), std::chrono::duration_cast<std::chrono::milliseconds>(1s).count());
+    item.publish(frame);
+    EXPECT_EQ(rejected.load(), 1U);
+    EXPECT_EQ(uploads.load(), 0U);
 }
 
 TEST(UploadPixels, SharedVideoItemDrawsPaddedPlanesWithCorrectOrientation) {

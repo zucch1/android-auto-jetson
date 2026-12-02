@@ -234,7 +234,7 @@ void VideoItem::attach(QQuickWindow* window) {
         scene_.reset();
     }
     if (window) {
-        visibility_ = connect(window, &QWindow::visibleChanged, this, &VideoItem::update_visibility);
+        visibility_ = connect(window, &QWindow::visibilityChanged, this, &VideoItem::update_visibility);
     }
     if (window && window->rendererInterface()->graphicsApi() == QSGRendererInterface::Software) {
         scene_ = std::make_shared<Scene>();
@@ -246,7 +246,8 @@ void VideoItem::attach(QQuickWindow* window) {
 
 void VideoItem::update_visibility() {
     const bool visible = window() && isVisible() &&
-        (window()->isVisible() || !window()->renderTarget().isNull());
+        ((window()->isVisible() && window()->visibility() != QWindow::Minimized) ||
+         !window()->renderTarget().isNull());
     if (upload_) { upload_->set_visible(visible); }
     if (scene_) {
         // An offscreen render-control window has an explicit target and never

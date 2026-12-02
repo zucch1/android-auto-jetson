@@ -5,6 +5,7 @@
 
 #include <QMatrix4x4>
 #include <QSGRenderNode>
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -28,6 +29,7 @@ using UploadObserver = std::function<void(const UploadEvent&)>;
 class UploadScene final {
 public:
     explicit UploadScene(UploadObserver observer);
+    ~UploadScene();
     void publish(const consumer::DecodedFrame& frame);
     void set_visible(bool visible);
     void clear();
@@ -39,13 +41,21 @@ public:
     };
     Pending take();
     void emit_event(const UploadEvent& event) const;
+    [[nodiscard]] bool faulted() const { return faulted_.load(); }
 
 private:
+    friend class UploadNode;
+    class Watchdog;
+    void fault(const char* reason);
+    void draw_started(bool consuming);
+
     const UploadObserver observer_;
     std::mutex mutex_;
     std::optional<consumer::DecodedFrame> pending_;
     bool visible_{};
     bool detach_{};
+    std::atomic<bool> faulted_{};
+    std::unique_ptr<Watchdog> watchdog_;
 };
 
 class UploadNode final : public QSGRenderNode {
