@@ -306,6 +306,44 @@ TEST(ConsumerDecodeCaps, UploadRefusesTenBitBeforeConversion) {
     }
 }
 
+TEST(ConsumerDecodeCaps, UploadPreservesFullRangeAndLeftChromaFromH264) {
+    const auto stream = read_file(AA_UPLOAD_COLOUR_FIXTURE);
+    ASSERT_FALSE(stream.empty());
+    std::shared_ptr<const UploadFrame> upload;
+    DecodeConfig config;
+    config.caps = kFallbackCaps;
+    config.on_frame = [&](const DecodedFrame& frame) { upload = frame.upload; };
+    auto helper = DecodeHelperTestAccess::open_software_upload(std::move(config));
+    ASSERT_TRUE(helper) << static_cast<int>(helper.error().code());
+    ASSERT_TRUE(helper.value().submit(VideoAccessUnit{0, 0, kTimestampBaseNs, true, stream}));
+    ASSERT_TRUE(helper.value().end_of_stream());
+    const auto pumped = helper.value().pump(Milliseconds{2000});
+    ASSERT_TRUE(pumped) << static_cast<int>(pumped.error().code());
+    ASSERT_EQ(pumped.value(), 1U);
+    ASSERT_NE(upload, nullptr);
+    EXPECT_EQ(upload->range, YuvRange::full);
+    EXPECT_EQ(upload->matrix, YuvMatrix::unspecified);
+    EXPECT_TRUE(upload->chroma_cosited_x);
+    EXPECT_FALSE(upload->chroma_cosited_y);
+}
+
+TEST(ConsumerDecodeCaps, UploadPrefersSignalledDecoderColourFields) {
+    gst_init(nullptr, nullptr);
+    const UploadColour sps{YuvMatrix::bt601, YuvRange::full, true, false, true};
+    const auto caps = std::unique_ptr<GstCaps, decltype(&gst_caps_unref)>{
+        gst_caps_from_string("video/x-raw,format=NV12,colorimetry=bt709"), gst_caps_unref};
+    ASSERT_NE(caps, nullptr);
+    const auto raw = upload_colour(gst_caps_get_structure(caps.get(), 0));
+    ASSERT_TRUE(raw);
+    const auto colour = raw.value().with_fallback(sps);
+    EXPECT_EQ(colour, (UploadColour{YuvMatrix::bt709, YuvRange::limited, true, false, true}));
+
+    gst_caps_set_simple(caps.get(), "chroma-site", G_TYPE_STRING, "jpeg", nullptr);
+    const auto centered = upload_colour(gst_caps_get_structure(caps.get(), 0));
+    ASSERT_TRUE(centered);
+    EXPECT_FALSE(centered.value().with_fallback(sps).cosited_x);
+}
+
 TEST(ConsumerDecodeCaps, PrimaryProfileNegotiates) {
     DecodeConfig config;
     config.caps = kPrimaryCaps;

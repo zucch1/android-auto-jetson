@@ -6,6 +6,7 @@
 #include <gst/base/gstbitreader.h>
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <span>
 #include <vector>
 
@@ -120,10 +121,21 @@ inline core::Result<UploadColour> sps_colour(std::span<const std::uint8_t> ebsp)
             bits.read(3);
             colour.range = bits.read() ? YuvRange::full : YuvRange::limited;
             if (bits.read()) {
+                const auto primaries = bits.read(8);
+                const auto transfer = bits.read(8);
+                const auto matrix = bits.read(8);
+                if (!bits.good()) { return Error{ErrorCode::codec_unsupported}; }
                 GstVideoColorimetry description{};
-                description.primaries = gst_video_color_primaries_from_iso(bits.read(8));
-                description.transfer = gst_video_transfer_function_from_iso(bits.read(8));
-                description.matrix = gst_video_color_matrix_from_iso(bits.read(8));
+                description.primaries = gst_video_color_primaries_from_iso(primaries);
+                description.transfer = gst_video_transfer_function_from_iso(transfer);
+                description.matrix = gst_video_color_matrix_from_iso(matrix);
+                // GStreamer maps reserved values and ISO's unspecified (2)
+                // to UNKNOWN. Only unspecified can use the SDR fallback.
+                if ((description.primaries == GST_VIDEO_COLOR_PRIMARIES_UNKNOWN && primaries != 2) ||
+                    (description.transfer == GST_VIDEO_TRANSFER_UNKNOWN && transfer != 2) ||
+                    (description.matrix == GST_VIDEO_COLOR_MATRIX_UNKNOWN && matrix != 2)) {
+                    return Error{ErrorCode::colour_unsupported};
+                }
                 if (const auto error = apply_colour_description(colour, description)) { return *error; }
             }
         }

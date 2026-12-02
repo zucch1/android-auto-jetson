@@ -12,7 +12,7 @@
 #endif
 #include "DecodeArrivalProbe.hpp"
 #include "DecodeWorker.hpp"
-#include "UploadCaps.hpp"
+#include "H264UploadColour.hpp"
 
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
@@ -229,9 +229,23 @@ struct DecodeHelper::Impl final {
     DecodeArrivalObserver arrivals{};
     bool gpu_upload{};
     std::mutex upload_caps_mutex;
-    std::optional<UploadColour> stream_colour;
-    bool raw_depth_checked{};
+    std::optional<UploadColour> parser_colour;
+    std::optional<UploadColour> sps_colour;
+    std::optional<UploadColour> decoder_colour;
     std::optional<ErrorCode> upload_caps_error;
+
+    core::Result<void> check_upload_sps(std::span<const std::uint8_t> payload) {
+        const auto colour = upload_h264::annex_b_colour(payload);
+        if (!colour) { return fail_terminal(colour.error().code()); }
+        if (!colour.value()) { return {}; }
+        const std::lock_guard lock(upload_caps_mutex);
+        // Colour changes need per-picture identity while old frames are in flight.
+        if (sps_colour && *sps_colour != *colour.value()) {
+            return fail_terminal(ErrorCode::colour_unsupported);
+        }
+        sps_colour = colour.value();
+        return {};
+    }
 
     GstPadProbeReturn check_upload_caps(GstPadProbeInfo* probe, bool encoded) {
         if ((GST_PAD_PROBE_INFO_TYPE(probe) & GST_PAD_PROBE_TYPE_BUFFER) != 0) {
@@ -248,19 +262,19 @@ struct DecodeHelper::Impl final {
             (!encoded && !gst_structure_has_field(structure, "format")))) {
             upload_caps_error = ErrorCode::codec_unsupported;
         }
-        if (!upload_caps_error && encoded) {
+        if (!upload_caps_error) {
+            auto& previous = encoded ? parser_colour : decoder_colour;
             const auto colour = upload_colour(structure);
             if (!colour) {
                 upload_caps_error = colour.error().code();
-            } else if (stream_colour && *stream_colour != colour.value()) {
+            } else if (previous && *previous != colour.value()) {
                 // The CPU worker has no per-picture caps identity across a
                 // colour change with reordered pictures.
                 upload_caps_error = ErrorCode::colour_unsupported;
             } else {
-                stream_colour = colour.value();
+                previous = colour.value();
             }
         }
-        if (!encoded && !upload_caps_error) { raw_depth_checked = true; }
         return upload_caps_error ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
     }
 
@@ -492,7 +506,8 @@ core::Result<void> DecodeHelper::Impl::build_pipeline(const std::string& decoder
     gst_caps_unref(sink_caps);
 
     if (gpu_upload) {
-        gst_bin_add_many(GST_BIN(pipeline), source, parser, decoder, nvmm_convert, sink, nullptr);
+        gst_bin_add_many(GST_BIN(pipeline), source, parser, decoder, sink, nullptr);
+        if (nvmm_convert) { gst_bin_add(GST_BIN(pipeline), nvmm_convert); }
         auto* parser_pad = gst_element_get_static_pad(parser, "src");
         auto* decoder_pad = gst_element_get_static_pad(decoder, "src");
         constexpr auto caps_and_buffers = static_cast<GstPadProbeType>(
@@ -514,7 +529,8 @@ core::Result<void> DecodeHelper::Impl::build_pipeline(const std::string& decoder
         gst_bin_add_many(GST_BIN(pipeline), source, parser, decoder, convert, sink, nullptr);
     }
     const bool linked = gpu_upload
-        ? gst_element_link_many(source, parser, decoder, nvmm_convert, sink, nullptr)
+        ? (nvmm_convert ? gst_element_link_many(source, parser, decoder, nvmm_convert, sink, nullptr)
+                        : gst_element_link_many(source, parser, decoder, sink, nullptr))
         : needs_nvmm_conversion
         ? gst_element_link_many(source, parser, decoder, nvmm_convert, convert, sink, nullptr)
         : gst_element_link_many(source, parser, decoder, convert, sink, nullptr);
@@ -556,7 +572,8 @@ core::Result<DecodeHelper> DecodeHelper::open_with_clock(DecodeConfig config, No
 }
 
 core::Result<DecodeHelper> DecodeHelper::open_local(DecodeConfig config, Now now,
-                                                   const OpenProgress& progress) {
+                                                   const OpenProgress& progress,
+                                                   bool allow_software_upload) {
 #else
 core::Result<DecodeHelper> DecodeHelper::open(DecodeConfig config) {
     if (config.execution == DecodeExecution::worker) {
@@ -581,7 +598,12 @@ core::Result<DecodeHelper> DecodeHelper::open_local(DecodeConfig config,
     report.execution = config.execution;
 
     BackendSelection selection = select_backend(report, config.backend);
-    if (config.gpu_upload) {
+#ifdef AA_DECODE_HELPER_TEST_CLOCK
+    const bool require_nvdec = config.gpu_upload && !allow_software_upload;
+#else
+    const bool require_nvdec = config.gpu_upload;
+#endif
+    if (require_nvdec) {
         const bool nvdec = std::any_of(report.backends.begin(), report.backends.end(),
             [](const auto& backend) { return backend.element == "nvv4l2decoder" && backend.viable; });
         if (config.backend != DecodeBackend::nvidia || !nvdec) {
@@ -692,6 +714,12 @@ core::Result<void> DecodeHelper::submit_local(const ipc::VideoAccessUnit& access
     impl_->refresh_loss_report();
     if (auto failed = impl_->bus_error(); !failed.has_value()) {
         return failed;
+    }
+    if (impl_->gpu_upload && impl_->caps.codec == protocol::VideoCodec::h264) {
+        // appsrc receives Annex B even if h264parse later negotiates AVC.
+        if (const auto status = impl_->check_upload_sps(access_unit.payload); !status) {
+            return status;
+        }
     }
 
     GstBuffer* buffer = gst_buffer_new_allocate(nullptr, access_unit.payload.size(), nullptr);
@@ -883,19 +911,21 @@ core::Result<std::size_t> DecodeHelper::pump_local(core::Milliseconds wait, std:
         if (impl_->gpu_upload) {
             std::lock_guard lock(impl_->upload_caps_mutex);
             std::optional<ErrorCode> error = impl_->upload_caps_error;
-            if (!error && !impl_->raw_depth_checked) { error = ErrorCode::codec_unsupported; }
-            if (!error && !impl_->stream_colour) { error = ErrorCode::colour_unsupported; }
+            if (!error && !impl_->decoder_colour) { error = ErrorCode::codec_unsupported; }
+            if (!error && !impl_->parser_colour) { error = ErrorCode::colour_unsupported; }
             if (error) {
                 gst_video_frame_unmap(&video_frame);
                 gst_sample_unref(sample);
                 impl_->session.latch_terminal(*error);
                 return Error{*error};
             }
+            const auto stream_colour = impl_->sps_colour.value_or(*impl_->parser_colour);
+            const auto colour = impl_->decoder_colour->with_fallback(stream_colour);
             upload = std::make_shared<UploadFrame>();
-            upload->matrix = impl_->stream_colour->matrix;
-            upload->range = impl_->stream_colour->range;
-            upload->chroma_cosited_x = impl_->stream_colour->cosited_x;
-            upload->chroma_cosited_y = impl_->stream_colour->cosited_y;
+            upload->matrix = colour.matrix;
+            upload->range = colour.range;
+            upload->chroma_cosited_x = colour.cosited_x;
+            upload->chroma_cosited_y = colour.cosited_y;
         }
         DecodedFrame frame;
         frame.width = static_cast<std::uint16_t>(width);

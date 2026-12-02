@@ -16,6 +16,18 @@ struct UploadColour final {
     bool cosited_y{};
     bool chroma_specified{};
     bool operator==(const UploadColour&) const = default;
+
+    [[nodiscard]] UploadColour with_fallback(const UploadColour& fallback) const {
+        UploadColour result = *this;
+        if (matrix == YuvMatrix::unspecified) { result.matrix = fallback.matrix; }
+        if (range == YuvRange::unspecified) { result.range = fallback.range; }
+        if (!chroma_specified) {
+            result.cosited_x = fallback.cosited_x;
+            result.cosited_y = fallback.cosited_y;
+            result.chroma_specified = fallback.chroma_specified;
+        }
+        return result;
+    }
 };
 
 inline bool upload_bit_depth_supported(const GstStructure* caps) {

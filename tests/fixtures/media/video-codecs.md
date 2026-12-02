@@ -23,3 +23,13 @@ ffmpeg -f lavfi -i color=gray:size=2560x1440:rate=60 -frames:v 1 -c:v libx265 -p
 These verify software parsing, decoding and I420 delivery when the respective
 runtime elements are installed. They do not qualify phone interoperability,
 higher-resolution performance or hardware decode.
+
+`h264_480p30_full_left_1f.h264` is a synthetic gray frame. Its SPS VUI signals full range
+and left-sited chroma, with unspecified matrix, transfer, and primaries.
+
+```sh
+ffmpeg -f lavfi -i color=gray:size=800x480:rate=30 -frames:v 1 \
+  -pix_fmt yuv420p -c:v libx264 -profile:v baseline -x264-params aud=1 \
+  -bsf:v 'h264_metadata=video_full_range_flag=1:colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2:chroma_sample_loc_type=0,filter_units=remove_types=6' \
+  -f h264 h264_480p30_full_left_1f.h264
+```

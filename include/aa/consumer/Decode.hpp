@@ -290,7 +290,8 @@ private:
     [[nodiscard]] static core::Result<DecodeHelper> open_with_clock(
         DecodeConfig config, Now now, const DecodeWorkerTestHooks* hooks = nullptr);
     [[nodiscard]] static core::Result<DecodeHelper> open_local(DecodeConfig config, Now now,
-                                                            const OpenProgress& progress = {});
+                                                            const OpenProgress& progress = {},
+                                                            bool allow_software_upload = false);
     friend class DecodeHelperTestAccess;
 #else
     [[nodiscard]] static core::Result<DecodeHelper> open_local(DecodeConfig config,
