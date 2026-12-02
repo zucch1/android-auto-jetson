@@ -453,13 +453,23 @@ class SummarizeAndSoakReport(unittest.TestCase):
             self.assertTrue(summary["available"])
             self.assertEqual(summary["late"], 30)
 
+            deep: dict = {"leaf": 1}
+            for _ in range(700):
+                deep = {"next": deep}
+
             variants = {
                 "none": None,
                 "valid": summary,
                 "missing": {"available": False, "reason": "pacing_logs_missing"},
                 "surrogate": {"available": False, "reason": "bad-\ud800-surrogate"},
+                "deep_nested": {"available": False, "reason": "deep", "causes": deep},
                 "corrupt_type": "not-a-dict",
                 "extra_field": {"available": True, "unexpected": 1},
+                "available_true_bare": {"available": True},
+                "available_true_incomplete": {**summary, "complete": False},
+                "available_true_io_errors": {**summary, "display_io_errors": 1},
+                "available_false_no_reason": {"available": False},
+                "available_false_empty_reason": {"available": False, "reason": ""},
             }
             for base_name, base_cap, expected_rc, expected_verdict in (
                 ("pass", v3(1800), 0, "PASS"),
@@ -472,7 +482,16 @@ class SummarizeAndSoakReport(unittest.TestCase):
                             cap["video_pacing"] = vp_value
                         cap_path = root / f"{base_name}-{var_name}-cap.json"
                         out_path = root / f"{base_name}-{var_name}-out.json"
-                        cap_path.write_text(json.dumps(cap), encoding="utf-8")
+                        if var_name == "deep_nested":
+                            # Build deeply nested JSON text without hitting Python's json.dumps recursion limit.
+                            base_json = json.dumps(base_cap)[:-1]
+                            nested_json = '{"a":' * 700 + '1' + '}' * 700
+                            cap_path.write_text(
+                                f'{base_json},"video_pacing":{{"available":false,"reason":"deep","causes":{nested_json}}}}}',
+                                encoding="utf-8",
+                            )
+                        else:
+                            cap_path.write_text(json.dumps(cap), encoding="utf-8")
                         proc = subprocess.run(
                             [sys.executable, "-B", str(ROOT / "tools/perf/aa_perf_report.py"),
                              "--capture", str(cap_path), "--out", str(out_path),
@@ -488,8 +507,25 @@ class SummarizeAndSoakReport(unittest.TestCase):
                             self.assertIn("video_pacing: joined=30/30", proc.stdout)
                         elif var_name == "none":
                             self.assertNotIn("video_pacing", doc)
-                        elif var_name in ("surrogate", "corrupt_type", "extra_field"):
+                        elif var_name != "missing":
                             self.assertEqual(doc["video_pacing"], {"available": False, "reason": "invalid"})
+
+            # P3: schema directly rejects inconsistent video_pacing states.
+            v3_schema = schema.load_schema(schema.SCHEMA_V3)
+            base_doc = reporter.build_result(v3(1800), duration_requested="30m", now="2026-12-02T00:00:00Z",
+                                             capture_path=None, capture_sha256=None)
+            self.assertNotIn("video_pacing", base_doc)
+            self.assertEqual(schema.validate(base_doc, v3_schema), [])
+            for bad_vp in (
+                {"available": True},
+                {**summary, "complete": False},
+                {**summary, "receiver_io_errors": 1},
+                {**summary, "display_io_errors": 1},
+                {"available": False},
+                {"available": False, "reason": ""},
+            ):
+                with self.subTest(schema_reject=bad_vp):
+                    self.assertTrue(schema.validate({**base_doc, "video_pacing": bad_vp}, v3_schema))
 
             # P2-a: a v3 schema lacking the optional video_pacing property still accepts the report.
             v3_without_pacing = schema.load_schema(schema.SCHEMA_V3)

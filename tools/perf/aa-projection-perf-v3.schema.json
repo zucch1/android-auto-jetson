@@ -787,109 +787,197 @@
         }
       }
     },
-    "video_pacing": {
+    "pacing_causes": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "available"
+        "discarded",
+        "stream_change",
+        "presenter_stall",
+        "unjoined",
+        "late",
+        "source_burst",
+        "phase_collision",
+        "indeterminate"
       ],
       "properties": {
-        "available": {
-          "type": "boolean"
-        },
-        "reason": {
-          "type": "string",
-          "minLength": 1
-        },
-        "release_records": {
+        "discarded": {
           "$ref": "#/$defs/count"
         },
-        "ambiguous_keys": {
+        "stream_change": {
           "$ref": "#/$defs/count"
         },
-        "outcomes": {
+        "presenter_stall": {
           "$ref": "#/$defs/count"
         },
-        "presented": {
-          "$ref": "#/$defs/count"
-        },
-        "presented_joined": {
-          "$ref": "#/$defs/count"
-        },
-        "presented_unjoined": {
+        "unjoined": {
           "$ref": "#/$defs/count"
         },
         "late": {
-          "$ref": "#/$defs/bound"
-        },
-        "late_unjudged": {
           "$ref": "#/$defs/count"
         },
-        "lateness_ms": {
-          "$ref": "#/$defs/pacing_percentiles"
-        },
-        "spacing_error_ms": {
-          "$ref": "#/$defs/pacing_percentiles"
-        },
-        "lost": {
+        "source_burst": {
           "$ref": "#/$defs/count"
         },
-        "causes": {
+        "phase_collision": {
+          "$ref": "#/$defs/count"
+        },
+        "indeterminate": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "video_pacing": {
+      "oneOf": [
+        {
           "type": "object",
           "additionalProperties": false,
           "required": [
-            "discarded",
-            "stream_change",
-            "presenter_stall",
-            "unjoined",
+            "available",
+            "release_records",
+            "ambiguous_keys",
+            "outcomes",
+            "presented",
+            "presented_joined",
+            "presented_unjoined",
             "late",
-            "source_burst",
-            "phase_collision",
-            "indeterminate"
+            "late_unjudged",
+            "lateness_ms",
+            "spacing_error_ms",
+            "lost",
+            "causes",
+            "receiver_dropped",
+            "display_dropped",
+            "receiver_io_errors",
+            "display_io_errors",
+            "complete"
           ],
           "properties": {
-            "discarded": {
+            "available": {
+              "const": true
+            },
+            "release_records": {
               "$ref": "#/$defs/count"
             },
-            "stream_change": {
+            "ambiguous_keys": {
               "$ref": "#/$defs/count"
             },
-            "presenter_stall": {
+            "outcomes": {
               "$ref": "#/$defs/count"
             },
-            "unjoined": {
+            "presented": {
+              "$ref": "#/$defs/count"
+            },
+            "presented_joined": {
+              "$ref": "#/$defs/count"
+            },
+            "presented_unjoined": {
               "$ref": "#/$defs/count"
             },
             "late": {
+              "$ref": "#/$defs/bound"
+            },
+            "late_unjudged": {
               "$ref": "#/$defs/count"
             },
-            "source_burst": {
+            "lateness_ms": {
+              "$ref": "#/$defs/pacing_percentiles"
+            },
+            "spacing_error_ms": {
+              "$ref": "#/$defs/pacing_percentiles"
+            },
+            "lost": {
               "$ref": "#/$defs/count"
             },
-            "phase_collision": {
+            "causes": {
+              "$ref": "#/$defs/pacing_causes"
+            },
+            "receiver_dropped": {
               "$ref": "#/$defs/count"
             },
-            "indeterminate": {
+            "display_dropped": {
               "$ref": "#/$defs/count"
+            },
+            "receiver_io_errors": {
+              "const": 0
+            },
+            "display_io_errors": {
+              "const": 0
+            },
+            "complete": {
+              "const": true
             }
           }
         },
-        "receiver_dropped": {
-          "$ref": "#/$defs/bound"
-        },
-        "display_dropped": {
-          "$ref": "#/$defs/bound"
-        },
-        "receiver_io_errors": {
-          "$ref": "#/$defs/bound"
-        },
-        "display_io_errors": {
-          "$ref": "#/$defs/bound"
-        },
-        "complete": {
-          "type": "boolean"
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "available",
+            "reason"
+          ],
+          "properties": {
+            "available": {
+              "const": false
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "release_records": {
+              "$ref": "#/$defs/count"
+            },
+            "ambiguous_keys": {
+              "$ref": "#/$defs/count"
+            },
+            "outcomes": {
+              "$ref": "#/$defs/count"
+            },
+            "presented": {
+              "$ref": "#/$defs/count"
+            },
+            "presented_joined": {
+              "$ref": "#/$defs/count"
+            },
+            "presented_unjoined": {
+              "$ref": "#/$defs/count"
+            },
+            "late": {
+              "$ref": "#/$defs/bound"
+            },
+            "late_unjudged": {
+              "$ref": "#/$defs/count"
+            },
+            "lateness_ms": {
+              "$ref": "#/$defs/pacing_percentiles"
+            },
+            "spacing_error_ms": {
+              "$ref": "#/$defs/pacing_percentiles"
+            },
+            "lost": {
+              "$ref": "#/$defs/count"
+            },
+            "causes": {
+              "$ref": "#/$defs/pacing_causes"
+            },
+            "receiver_dropped": {
+              "$ref": "#/$defs/bound"
+            },
+            "display_dropped": {
+              "$ref": "#/$defs/bound"
+            },
+            "receiver_io_errors": {
+              "$ref": "#/$defs/bound"
+            },
+            "display_io_errors": {
+              "$ref": "#/$defs/bound"
+            },
+            "complete": {
+              "type": "boolean"
+            }
+          }
         }
-      }
+      ]
     },
     "count": {
       "type": "integer",

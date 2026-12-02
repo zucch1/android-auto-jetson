@@ -579,6 +579,8 @@ def analyze_dir(out: Path) -> dict:
                      read_jsonl(sidecar) if sidecar.is_file() else None, run)
     # Report-only pacing evidence (#283): never alters verdict or criteria.
     pacing_enabled = run.get("video_pacing_enabled")
+    if isinstance(pacing_enabled, bool):
+        result["instrumentation"] = {"video_pacing": pacing_enabled}
     if pacing_enabled is False:
         result["video_pacing"] = {"available": False, "reason": "disabled"}
     elif pacing_enabled is True:
@@ -783,6 +785,21 @@ def check_record(record: dict | None, *, receiver_sha256: str, display_sha256: s
     if record["configuration"] != DEFAULT_CONFIGURATION:
         return "drive_smoke_configuration", ("the smoke ran a non-default decode/presentation "
                                              "configuration; the soak runs the default")
+    instrumentation = record.get("instrumentation")
+    if instrumentation is not None:
+        if (not isinstance(instrumentation, dict)
+                or set(instrumentation) != {"video_pacing"}
+                or not isinstance(instrumentation.get("video_pacing"), bool)):
+            return "drive_smoke_malformed", 'instrumentation must be {"video_pacing": bool}'
+        if instrumentation["video_pacing"]:
+            return "drive_smoke_instrumented", (
+                "the smoke ran with --video-pacing instrumentation; default soak admission "
+                "requires an uninstrumented smoke")
+    elif (isinstance(record.get("video_pacing"), dict)
+          and record["video_pacing"].get("available") is True):
+        return "drive_smoke_instrumented", (
+            "the smoke recorded active video_pacing instrumentation; default soak admission "
+            "requires an uninstrumented smoke")
     if record["video_profiles"] is not None:
         return "drive_smoke_profile", "the smoke overrode the default video offer"
     if duration < DEFAULT_DURATION_S:
@@ -1092,6 +1109,7 @@ def _run_cli(args) -> int:
                    "--video-socket", socket + ".video", "--input-socket", socket + ".input", *profiles]
     base["configuration"] = configuration(receiver_cmd, display_cmd)
     pacing_enabled = bool(getattr(args, "video_pacing", False))
+    base["instrumentation"] = {"video_pacing": pacing_enabled}
     run = {"duration_s": args.duration, "transport": args.transport,
            "startup_budget_s": active_timeout,
            "receiver_command": receiver_cmd, "display_command": display_cmd,

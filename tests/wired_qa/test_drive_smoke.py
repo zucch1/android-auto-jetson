@@ -1830,6 +1830,7 @@ class VideoPacingTests(unittest.TestCase):
             res_default, env_r, env_d = run_smoke([], emit_pacing=True, tag="default")
             self.assertEqual(env_r, {"r": None, "d": None})
             self.assertEqual(env_d, {"r": None, "d": None})
+            self.assertEqual(res_default["instrumentation"], {"video_pacing": False})
             self.assertEqual(res_default["video_pacing"], {"available": False, "reason": "disabled"})
 
             # 2. Opt-in run 1 (--video-pacing): emits fresh pacing files -> available=True.
@@ -1838,6 +1839,7 @@ class VideoPacingTests(unittest.TestCase):
             self.assertIsNone(env_r1["d"])
             self.assertIsNotNone(env_d1["d"])
             self.assertIsNone(env_d1["r"])
+            self.assertEqual(res_on["instrumentation"], {"video_pacing": True})
             self.assertTrue(res_on["video_pacing"]["available"], res_on["video_pacing"])
             self.assertEqual(res_on["video_pacing"]["presented_joined"], 10)
 
@@ -1845,7 +1847,51 @@ class VideoPacingTests(unittest.TestCase):
             res_on2, env_r2, env_d2 = run_smoke(["--video-pacing"], emit_pacing=False, tag="on2")
             self.assertNotEqual(env_r2["r"], env_r1["r"])
             self.assertNotEqual(env_d2["d"], env_d1["d"])
+            self.assertEqual(res_on2["instrumentation"], {"video_pacing": True})
             self.assertEqual(res_on2["video_pacing"], {"available": False, "reason": "pacing_logs_missing"})
+
+    def test_instrumented_smoke_is_rejected_for_default_soak_admission(self) -> None:
+        # P2-1: instrumented PASS is rejected for default soak admission; default PASS is accepted.
+        now = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+        rec_sha, disp_sha = "a" * 64, "b" * 64
+        base = {
+            "schema": smoke.SCHEMA,
+            "transport": "wired",
+            "verdict": "PASS",
+            "display_exit": 0,
+            "binaries": {"receiver": {"sha256": rec_sha}, "display": {"sha256": disp_sha}},
+            "duration_s": smoke.DEFAULT_DURATION_S,
+            "finished_utc": (now - timedelta(hours=1)).isoformat(),
+            "video_profiles": None,
+            "phone_serial": PHONE,
+            "configuration": dict(smoke.DEFAULT_CONFIGURATION),
+        }
+        # Default uninstrumented PASS (with or without explicit instrumentation field) is accepted.
+        for default_doc in (
+            dict(base),
+            {**base, "instrumentation": {"video_pacing": False},
+             "video_pacing": {"available": False, "reason": "disabled"}},
+        ):
+            reason, _ = smoke.check_record(default_doc, receiver_sha256=rec_sha,
+                                           display_sha256=disp_sha, phone_serial=PHONE, now=now)
+            self.assertIsNone(reason, default_doc)
+
+        # Instrumented PASS is rejected for default admission.
+        for inst_doc in (
+            {**base, "instrumentation": {"video_pacing": True}},
+            {**base, "instrumentation": {"video_pacing": True},
+             "video_pacing": {"available": False, "reason": "pacing_logs_missing"}},
+            {**base, "video_pacing": {"available": True}},
+        ):
+            reason, _ = smoke.check_record(inst_doc, receiver_sha256=rec_sha,
+                                           display_sha256=disp_sha, phone_serial=PHONE, now=now)
+            self.assertEqual(reason, "drive_smoke_instrumented", inst_doc)
+
+        # Malformed instrumentation fails closed.
+        reason, _ = smoke.check_record({**base, "instrumentation": {"video_pacing": "yes"}},
+                                       receiver_sha256=rec_sha, display_sha256=disp_sha,
+                                       phone_serial=PHONE, now=now)
+        self.assertEqual(reason, "drive_smoke_malformed")
 
 
 if __name__ == "__main__":

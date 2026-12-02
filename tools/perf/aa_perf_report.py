@@ -704,39 +704,76 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
     # document still validates; otherwise replace with available=false, reason=invalid
     # (or omit if the loaded schema does not define the optional property).
     if version3 and has_video_pacing:
-        candidate = _normalize_video_pacing(raw_video_pacing, schema_doc)
-        result["video_pacing"] = candidate
-        if aa_perf_schema.validate(result, schema_doc):
-            fallback = {"available": False, "reason": "invalid"}
-            result["video_pacing"] = fallback
+        try:
+            candidate = _normalize_video_pacing(raw_video_pacing, schema_doc)
+            result["video_pacing"] = candidate
             if aa_perf_schema.validate(result, schema_doc):
+                fallback = {"available": False, "reason": "invalid"}
+                result["video_pacing"] = fallback
+                if aa_perf_schema.validate(result, schema_doc):
+                    result.pop("video_pacing", None)
+        except Exception:
+            result["video_pacing"] = {"available": False, "reason": "invalid"}
+            try:
+                if aa_perf_schema.validate(result, schema_doc):
+                    result.pop("video_pacing", None)
+            except Exception:
                 result.pop("video_pacing", None)
     return result
 
 
-def _has_surrogate(value: object) -> bool:
-    if isinstance(value, str):
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError:
-            return True
+def _pacing_tree_safe(raw: object, *, max_depth: int = 4, max_nodes: int = 128) -> bool:
+    """Iterative depth/size/type/encoding check so malformed pacing never recurses deeply."""
+    if not isinstance(raw, dict):
         return False
-    if isinstance(value, list):
-        return any(_has_surrogate(item) for item in value)
-    if isinstance(value, dict):
-        return any(_has_surrogate(k) or _has_surrogate(v) for k, v in value.items())
-    return False
+    stack: list[tuple[object, int]] = [(raw, 0)]
+    nodes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if depth > max_depth or nodes > max_nodes:
+            return False
+        if node is None or isinstance(node, bool):
+            continue
+        if isinstance(node, int):
+            continue
+        if isinstance(node, float):
+            if not math.isfinite(node):
+                return False
+            continue
+        if isinstance(node, str):
+            try:
+                node.encode("utf-8")
+            except UnicodeEncodeError:
+                return False
+            continue
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if not isinstance(key, str):
+                    return False
+                try:
+                    key.encode("utf-8")
+                except UnicodeEncodeError:
+                    return False
+                stack.append((value, depth + 1))
+            continue
+        if isinstance(node, list):
+            for item in node:
+                stack.append((item, depth + 1))
+            continue
+        return False
+    return True
 
 
 def _normalize_video_pacing(raw: object, schema_doc: dict | None = None) -> dict:
     """Validate report-only pacing evidence (#283); malformed input never fails the report."""
     invalid = {"available": False, "reason": "invalid"}
-    if not isinstance(raw, dict) or _has_surrogate(raw):
-        return invalid
-    clean, numeric_errors = aa_perf_schema.finite_numbers(raw)
-    if numeric_errors or not isinstance(clean, dict):
-        return invalid
     try:
+        if not _pacing_tree_safe(raw):
+            return invalid
+        clean, numeric_errors = aa_perf_schema.finite_numbers(raw)
+        if numeric_errors or not isinstance(clean, dict):
+            return invalid
         v3_schema = schema_doc if isinstance(schema_doc, dict) else aa_perf_schema.load_schema(
             aa_perf_schema.SCHEMA_V3)
         defs = v3_schema.get("$defs")
@@ -745,9 +782,9 @@ def _normalize_video_pacing(raw: object, schema_doc: dict | None = None) -> dict
         pacing_schema = {"$ref": "#/$defs/video_pacing", "$defs": defs}
         if aa_perf_schema.validate(clean, pacing_schema):
             return invalid
+        return clean
     except Exception:
         return invalid
-    return clean
 
 
 def _signed_av(capture: dict, window: Window | None, *, invalid: bool) -> tuple[dict, dict]:
