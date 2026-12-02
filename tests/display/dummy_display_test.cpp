@@ -353,7 +353,7 @@ public:
         });
         widget = std::make_unique<qt_adapter::ProjectionWidget>(input_, VideoProfile{4, 4, 30});
         if (log) { widget->set_pacing_log(log); }
-        widget->enable_gpu_upload(*writer_, [this] { faulted = true; });
+        widget->enable_gpu_upload(*writer_, [this](std::string_view, std::string_view) { faulted = true; });
         widget->on_video_stream(1);
         widget->set_status(DisplayState::projecting);
         widget->show();
