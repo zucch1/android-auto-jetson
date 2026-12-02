@@ -6,15 +6,47 @@
 
 #include <QElapsedTimer>
 #include <QGuiApplication>
+#include <QOpenGLShaderProgram>
 #include <QQuickWindow>
 #include <QProcess>
 #include <QScreen>
 #include <QThread>
+#include <QWidget>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <dlfcn.h>
+
+namespace {
+
+constexpr auto teardown_case_env = "AA_TEST_UPLOAD_TEARDOWN";
+constexpr auto stall_shader_env = "AA_TEST_UPLOAD_STALL_SHADER_DELETE";
+
+[[noreturn]] void block_teardown(const char* marker) {
+    std::puts(marker);
+    std::fflush(stdout);
+    for (;;) { QThread::sleep(10); }
+}
+
+} // namespace
+
+// Attach the stall to the upload program's actual destructor. The "corner"
+// attribute identifies this shader without adding a hook to the renderer.
+void QOpenGLShaderProgram::bindAttributeLocation(const char* name, int location) {
+    using Bind = void (*)(QOpenGLShaderProgram*, const char*, int);
+    static const auto bind = reinterpret_cast<Bind>(
+        dlsym(RTLD_NEXT, "_ZN20QOpenGLShaderProgram21bindAttributeLocationEPKci"));
+    bind(this, name, location);
+    if (qEnvironmentVariable(teardown_case_env) == "shader" && std::strcmp(name, "corner") == 0) {
+        QObject::connect(this, &QObject::destroyed, qApp, [] {
+            if (qEnvironmentVariableIsSet(stall_shader_env)) { block_teardown("shader_destruction_blocked"); }
+        }, Qt::DirectConnection);
+    }
+}
 
 namespace aa::display::quick_video {
 namespace {
@@ -186,6 +218,142 @@ TEST(UploadPixels, PermanentPreDrawStallExitsProcess) {
     EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
     EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
     EXPECT_EQ(output.count("{\"code\":\"restart_required\",\"cause\":\"render_progress_timeout\"}"), 1);
+}
+
+void expect_teardown_stall_exit(const char* mode, const char* filter,
+                                const char* marker, const char* cause) {
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert(teardown_case_env, mode);
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.start(QGuiApplication::applicationFilePath(), {filter});
+    ASSERT_TRUE(child.waitForStarted());
+    QElapsedTimer timeout;
+    timeout.start();
+    QByteArray output;
+    while (!output.contains(marker) && child.state() != QProcess::NotRunning && timeout.elapsed() < 3000) {
+        child.waitForReadyRead(100);
+        output += child.readAllStandardOutput();
+    }
+    ASSERT_TRUE(output.contains(marker)) << output.constData() << child.readAllStandardError().constData();
+    ASSERT_TRUE(child.state() == QProcess::NotRunning || child.waitForFinished(3000));
+    output += child.readAllStandardOutput();
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
+    EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
+    EXPECT_EQ(output.count(QByteArray("{\"code\":\"restart_required\",\"cause\":\"") + cause + "\"}"), 1)
+        << output.constData();
+}
+
+void report_teardown_fault(TelemetryWriter& writer, const UploadEvent& event) {
+    if (event.stage == UploadEvent::Stage::fault) {
+        static_cast<void>(writer.enqueue(
+            "{\"code\":\"restart_required\",\"cause\":\"" + std::string(event.reason) + "\"}"));
+        exit_on_render_fault(writer, [] {
+            QMetaObject::invokeMethod(qApp, [] { QGuiApplication::exit(kRestartRequiredExit); },
+                                      Qt::QueuedConnection);
+        });
+    }
+}
+
+class DetachWindow final : public QQuickWindow {
+public:
+    ~DetachWindow() override {
+        if (qEnvironmentVariable(teardown_case_env) == "detach") { block_teardown("idle_detach_blocked"); }
+    }
+};
+
+TEST(UploadPixels, IdleNativeDetachStallExitsProcess) {
+    if (qEnvironmentVariable(teardown_case_env) != "detach") {
+        expect_teardown_stall_exit("detach", "--gtest_filter=UploadPixels.IdleNativeDetachStallExitsProcess",
+                                  "idle_detach_blocked", "teardown_progress_timeout");
+        return;
+    }
+
+    TelemetryWriter writer;
+    auto* window = new DetachWindow;
+    auto* item = new VideoItem(window->contentItem());
+    item->enable_upload([&](const UploadEvent& event) { report_teardown_fault(writer, event); });
+    auto* container = QWidget::createWindowContainer(window);
+    // No frame was ever published and deletion stalls before scene invalidation.
+    const auto teardown = item->begin_upload_teardown();
+    item->clear_upload();
+    delete container;
+    FAIL() << "the native detach did not block";
+}
+
+TEST(UploadPixels, ShaderDestructionStallExitsProcess) {
+    if (qEnvironmentVariable(teardown_case_env) != "shader") {
+        expect_teardown_stall_exit("shader", "--gtest_filter=UploadPixels.ShaderDestructionStallExitsProcess",
+                                  "shader_destruction_blocked", "opengl_driver_timeout");
+        return;
+    }
+
+    TelemetryWriter writer;
+    auto window = std::make_unique<QQuickWindow>();
+    window->setGeometry(0, 0, 4, 4);
+    auto* item = new VideoItem(window->contentItem());
+    item->setSize(QSizeF(4, 4));
+    std::atomic<bool> queued{};
+    std::atomic<bool> covered{};
+    item->enable_upload([&](const UploadEvent& event) {
+        if (event.stage == UploadEvent::Stage::queued) { queued = true; }
+        if (event.stage == UploadEvent::Stage::fence_seen) { covered = true; }
+        report_teardown_fault(writer, event);
+    });
+    window->show();
+    const auto wait = [](auto done) {
+        QElapsedTimer timeout;
+        timeout.start();
+        while (!done() && timeout.elapsed() < 3000) {
+            QGuiApplication::processEvents();
+            QThread::msleep(5);
+        }
+        return done();
+    };
+    ASSERT_TRUE(wait([&] { return window->isExposed(); }));
+    auto pixels = std::make_shared<consumer::UploadFrame>();
+    pixels->planes = {{{0, 4}, {16, 2}, {20, 2}}};
+    pixels->bytes.resize(24, 128);
+    consumer::DecodedFrame frame;
+    frame.width = 4;
+    frame.height = 4;
+    frame.upload = pixels;
+    item->publish(frame);
+    ASSERT_TRUE(wait([&] { return queued && covered; }));
+
+    // With no frame or swap pending, scene invalidation must still watch the
+    // shader delete, even when it runs outside an explicit native detach.
+    qputenv(stall_shader_env, "1");
+    window.reset();
+    FAIL() << "the program destructor did not block";
+}
+
+TEST(UploadPixels, CleanTeardownDisarmsWatchdog) {
+    std::atomic<unsigned> faults{};
+    auto scene = std::make_shared<UploadScene>([&](const UploadEvent& event) {
+        if (event.stage == UploadEvent::Stage::fault) { ++faults; }
+    });
+    {
+        const UploadScene::Teardown teardown{scene};
+        scene->clear();
+    }
+    // Keep the watchdog alive past its deadline to verify that the teardown
+    // scope disarmed it even when another owner retains the scene.
+    QThread::msleep(650);
+    EXPECT_EQ(faults.load(), 0U);
+
+    auto* window = new DetachWindow;
+    auto* item = new VideoItem(window->contentItem());
+    item->enable_upload([&](const UploadEvent& event) {
+        if (event.stage == UploadEvent::Stage::fault) { ++faults; }
+    });
+    auto* container = QWidget::createWindowContainer(window);
+    {
+        const auto teardown = item->begin_upload_teardown();
+        item->clear_upload();
+        delete container;
+    }
+    EXPECT_EQ(faults.load(), 0U);
 }
 
 TEST(UploadPixels, BlockedSwapFaultsAfterGettingFenceCoverage) {

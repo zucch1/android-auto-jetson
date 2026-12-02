@@ -4,7 +4,7 @@ if(CMAKE_CROSSCOMPILING)
     return()
 endif()
 
-find_package(Qt6 6.4 REQUIRED COMPONENTS Quick)
+find_package(Qt6 6.4 REQUIRED COMPONENTS Quick Widgets)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(AA_EGL REQUIRED IMPORTED_TARGET egl)
 find_package(Threads REQUIRED)
@@ -17,7 +17,8 @@ target_link_libraries(aa_quick_video PUBLIC Qt6::Quick Threads::Threads PRIVATE 
 
 add_executable(aa_quick_video_prototype_test
     tests/quick_video/video_item_test.cpp tests/quick_video/upload_test.cpp)
-target_link_libraries(aa_quick_video_prototype_test PRIVATE aa_quick_video GTest::gtest)
+target_link_libraries(aa_quick_video_prototype_test PRIVATE
+    aa_quick_video Qt6::Widgets GTest::gtest ${CMAKE_DL_LIBS})
 
 foreach(target aa_quick_video aa_quick_video_prototype_test)
     set_target_properties(${target} PROPERTIES

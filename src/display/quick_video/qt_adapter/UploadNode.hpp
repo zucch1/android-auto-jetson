@@ -34,6 +34,18 @@ public:
     void set_visible(bool visible);
     void clear();
 
+    // Keep the scene and its watchdog alive across Qt's native window deletion.
+    class Teardown final {
+    public:
+        explicit Teardown(std::shared_ptr<UploadScene> scene);
+        ~Teardown();
+        Teardown(const Teardown&) = delete;
+        Teardown& operator=(const Teardown&) = delete;
+
+    private:
+        const std::shared_ptr<UploadScene> scene_;
+    };
+
     struct Pending final {
         std::optional<consumer::DecodedFrame> frame;
         bool detach{};

@@ -644,9 +644,8 @@ int display_main(int argc, char** argv) {
     int outcome = app.exec();
     receiver_timer.stop();
     pump_timer.stop();
-    // Disarm the upload renderer and its watchdog before the (up to ~1 s)
-    // controller shutdown: the event loop has stopped, so a frame pending at
-    // quit would otherwise read as a render stall and end a healthy exit.
+    // Retire upload frames and keep the watchdog active through native detach
+    // before the (up to ~1 s) controller shutdown.
     widget.stop_gpu_upload();
     // Stopping it returned, so Qt and GL are not wedged: a fault fallback
     // armed earlier must not cut the rest of the teardown short.

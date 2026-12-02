@@ -241,6 +241,10 @@ void VideoItem::clear_upload() {
     }
 }
 
+UploadScene::Teardown VideoItem::begin_upload_teardown() {
+    return UploadScene::Teardown{upload_};
+}
+
 void VideoItem::attach(QQuickWindow* window) {
     if (observed_window_) { observed_window_->removeEventFilter(this); }
     observed_window_ = window;

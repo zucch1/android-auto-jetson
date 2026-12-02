@@ -23,6 +23,7 @@ public:
     void set_upload_host_visible(bool visible);
     void publish(const consumer::DecodedFrame& frame);
     void clear_upload();
+    [[nodiscard]] UploadScene::Teardown begin_upload_teardown();
     [[nodiscard]] std::uint64_t superseded() const;
 
 private:

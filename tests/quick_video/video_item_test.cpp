@@ -2,7 +2,7 @@
 
 #include "qt_adapter/VideoItem.hpp"
 
-#include <QGuiApplication>
+#include <QApplication>
 #include <QQuickRenderControl>
 #include <QQuickRenderTarget>
 #include <QQuickWindow>
@@ -390,6 +390,6 @@ TEST(QuickVideoControl, RenderThreadInvalidationRetiresDisplayedAndReturnsMailbo
 
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
-    const QGuiApplication app(argc, argv);
+    const QApplication app(argc, argv);
     return RUN_ALL_TESTS();
 }

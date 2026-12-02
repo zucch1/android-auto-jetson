@@ -187,6 +187,17 @@ public:
         driver_since_.reset();
     }
 
+    void begin_teardown() {
+        const std::lock_guard lock(mutex_);
+        teardown_since_ = Clock::now();
+        ready_.notify_one();
+    }
+
+    void end_teardown() {
+        const std::lock_guard lock(mutex_);
+        teardown_since_.reset();
+    }
+
     void confirm_context_finished() {
         const std::lock_guard lock(mutex_);
         for (auto& entry : entries_) {
@@ -207,19 +218,22 @@ private:
 
     void run(std::stop_token stop) {
         std::unique_lock lock(mutex_);
+        const auto expecting_progress = [&] {
+            return !entries_.empty() || driver_since_ || pending_since_ || swap_since_ || teardown_since_;
+        };
         while (!stop.stop_requested()) {
-            if (entries_.empty() && !driver_since_ && !pending_since_ && !swap_since_) {
-                ready_.wait(lock, [&] {
-                    return stop.stop_requested() || !entries_.empty() || driver_since_ || pending_since_ || swap_since_;
-                });
+            if (!expecting_progress()) {
+                ready_.wait(lock, [&] { return stop.stop_requested() || expecting_progress(); });
             } else {
                 ready_.wait_for(lock, 2ms);
             }
             const auto expired = [](const auto& since) { return since && Clock::now() - *since >= 500ms; };
             if (!stop.stop_requested() && (expired(driver_since_) || expired(pending_since_) ||
-                                           expired(swap_since_))) {
+                                           expired(swap_since_) || expired(teardown_since_))) {
                 const char* reason = expired(driver_since_) ? "opengl_driver_timeout"
+                    : expired(teardown_since_) ? "teardown_progress_timeout"
                     : expired(swap_since_) ? "swap_progress_timeout" : "render_progress_timeout";
+                teardown_since_.reset();
                 swap_since_.reset();
                 driver_since_.reset();
                 pending_since_.reset();
@@ -259,6 +273,7 @@ private:
     std::optional<Clock::time_point> driver_since_;
     std::optional<Clock::time_point> pending_since_;
     std::optional<Clock::time_point> swap_since_;
+    std::optional<Clock::time_point> teardown_since_;
     std::jthread worker_;
 };
 
@@ -314,6 +329,14 @@ UploadScene::UploadScene(UploadObserver observer)
     : observer_(std::move(observer)), watchdog_(std::make_unique<Watchdog>(*this)) {}
 
 UploadScene::~UploadScene() = default;
+
+UploadScene::Teardown::Teardown(std::shared_ptr<UploadScene> scene) : scene_(std::move(scene)) {
+    if (scene_) { scene_->watchdog_->begin_teardown(); }
+}
+
+UploadScene::Teardown::~Teardown() {
+    if (scene_) { scene_->watchdog_->end_teardown(); }
+}
 
 void UploadScene::fault(const char* reason) {
     if (!faulted_.exchange(true)) {
@@ -579,10 +602,13 @@ public:
         watcher_.swap_progress(false);
         discard_pending(UploadEvent::Stage::dropped, "scene_invalidated");
         retire_current(UploadEvent::Stage::dropped);
+        // Shader/program destruction can call GL even after the explicit
+        // texture deletes. Keep that work covered during scene invalidation too.
+        std::optional<UploadScene::Watchdog::DriverCall> watched;
+        if (context_ || program_) { watched.emplace(watcher_); }
         auto* context = QOpenGLContext::currentContext();
         bool finished = false;
         if (context_ && context == context_) {
-            const UploadScene::Watchdog::DriverCall watched(watcher_);
             auto& gl = *context->extraFunctions();
             if (context_live(context, gl)) {
                 gl.glFinish();

@@ -299,6 +299,7 @@ void ProjectionWidget::clear_video_frame() {
 
 void ProjectionWidget::stop_gpu_upload() {
     if (!upload_container_) { return; }
+    const auto teardown = upload_item_->begin_upload_teardown();
     upload_item_->clear_upload();
     delete upload_container_;
     upload_container_ = nullptr;
