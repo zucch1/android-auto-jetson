@@ -413,7 +413,9 @@ public:
 
     void draw(const UploadNode& node, const QSGRenderNode::RenderState& state,
               const QMatrix4x4& model, QSize viewport) {
-        if (hidden_ || (!pending_ && !current_) || scene_->faulted()) { return; }
+        if (hidden_ || (!pending_ && !current_) || scene_->faulted() ||
+            node.inheritedOpacity() <= 0.0F || node.rect().isEmpty() ||
+            (state.scissorEnabled() && state.scissorRect().isEmpty())) { return; }
         UploadScene::Watchdog::DriverCall watched(watcher_);
         scene_->draw_started(pending_.has_value());
         auto* context = QOpenGLContext::currentContext();
@@ -528,6 +530,12 @@ public:
     }
 
     void finish_pass() {
+        if (pending_) {
+            // Qt completed the pass without drawing this node, for example
+            // because an ancestor made it transparent after publication.
+            scene_->draw_started(true);
+            discard_pending(UploadEvent::Stage::hidden);
+        }
         awaiting_swap_ = nullptr;
         const bool draw_succeeded = std::exchange(draw_succeeded_, false);
         auto* slot = std::exchange(used_, nullptr);

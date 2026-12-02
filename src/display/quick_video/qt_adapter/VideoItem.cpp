@@ -18,6 +18,13 @@
 namespace aa::display::quick_video {
 namespace {
 
+bool has_opacity(const QQuickItem* item) {
+    for (; item; item = item->parentItem()) {
+        if (item->opacity() <= 0.0) { return false; }
+    }
+    return true;
+}
+
 int rgb_channel(double value) {
     return static_cast<int>(std::lround(std::clamp(value, 0.0, 255.0)));
 }
@@ -267,7 +274,8 @@ void VideoItem::update_visibility() {
     const bool visible_window = quick_window && isVisible() && quick_window->isVisible() &&
         quick_window->visibility() != QWindow::Minimized;
     if (upload_) {
-        upload_->set_visible(visible_window && upload_host_visible_ && quick_window->isExposed());
+        upload_->set_visible(visible_window && upload_host_visible_ && quick_window->isExposed() &&
+                             !boundingRect().isEmpty() && has_opacity(this));
     }
     if (scene_) {
         // The software prototype also supports an offscreen render-control target.

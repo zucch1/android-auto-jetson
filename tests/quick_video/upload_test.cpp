@@ -304,6 +304,62 @@ TEST(UploadPixels, VisibleUnexposedWindowDisposesFramesAndResumesOnExpose) {
     EXPECT_EQ(faults.load(), 0U);
 }
 
+TEST(UploadPixels, TransparentAncestorDisposesPendingFramesAndResumesWhenOpaque) {
+    std::atomic<unsigned> queued{};
+    std::atomic<unsigned> hidden{};
+    std::atomic<unsigned> faults{};
+    QQuickWindow window;
+    window.setGeometry(0, 0, 4, 4);
+    QQuickItem parent(window.contentItem());
+    parent.setSize(QSizeF(4, 4));
+    VideoItem item(&parent);
+    item.setSize(QSizeF(4, 4));
+    item.enable_upload([&](const UploadEvent& event) {
+        if (event.stage == UploadEvent::Stage::queued) { ++queued; }
+        if (event.stage == UploadEvent::Stage::hidden) { ++hidden; }
+        if (event.stage == UploadEvent::Stage::fault) { ++faults; }
+    });
+    const auto wait = [](auto done) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!done() && timer.elapsed() < 3000) {
+            QGuiApplication::processEvents();
+            QThread::msleep(5);
+        }
+        return done();
+    };
+    auto pixels = std::make_shared<consumer::UploadFrame>();
+    pixels->planes = {{{0, 4}, {16, 2}, {20, 2}}};
+    pixels->bytes.resize(24, 128);
+    consumer::DecodedFrame frame;
+    frame.width = 4;
+    frame.height = 4;
+    frame.upload = pixels;
+
+    window.show();
+    ASSERT_TRUE(wait([&] { return window.isExposed(); }));
+    item.publish(frame);
+    ASSERT_TRUE(wait([&] { return queued.load() == 1; }));
+
+    ++frame.frame;
+    item.publish(frame);
+    parent.setOpacity(0.0);
+    ASSERT_TRUE(wait([&] { return hidden.load() || faults.load(); }));
+    EXPECT_EQ(hidden.load(), 1U);
+    ++frame.frame;
+    item.publish(frame);
+    EXPECT_EQ(hidden.load(), 2U);
+    QThread::msleep(550);
+    ASSERT_EQ(faults.load(), 0U);
+    EXPECT_EQ(queued.load(), 1U);
+
+    parent.setOpacity(1.0);
+    ++frame.frame;
+    item.publish(frame);
+    EXPECT_TRUE(wait([&] { return queued.load() == 2; }));
+    EXPECT_EQ(faults.load(), 0U);
+}
+
 TEST(UploadPixels, SharedVideoItemDrawsPaddedPlanesWithCorrectOrientation) {
     std::atomic<std::uint64_t> queued{0};
     std::atomic<unsigned> uploads{0};
