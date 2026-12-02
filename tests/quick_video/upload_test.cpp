@@ -2,10 +2,12 @@
 #include "LatestUse.hpp"
 #include "UploadColour.hpp"
 #include "qt_adapter/VideoItem.hpp"
+#include "../../tools/dummy-display/render_fault_exit.hpp"
 
 #include <QElapsedTimer>
 #include <QGuiApplication>
 #include <QQuickWindow>
+#include <QProcess>
 #include <QScreen>
 #include <QThread>
 #include <gtest/gtest.h>
@@ -121,6 +123,66 @@ TEST(UploadPixels, BlockedPassFaultsBeforeFirstFenceAndRejectsMoreFrames) {
     item.publish(frame);
     EXPECT_EQ(rejected.load(), 1U);
     EXPECT_EQ(uploads.load(), 0U);
+}
+
+TEST(UploadPixels, PermanentPreDrawStallExitsProcess) {
+    if (qEnvironmentVariableIsSet("AA_TEST_PERMANENT_RENDER_STALL")) {
+        TelemetryWriter writer;
+        QQuickWindow window;
+        window.setGeometry(0, 0, 4, 4);
+        VideoItem item(window.contentItem());
+        item.setSize(QSizeF(4, 4));
+        item.enable_upload([&](const UploadEvent& event) {
+            if (event.stage == UploadEvent::Stage::fault) {
+                static_cast<void>(writer.enqueue(
+                    "{\"code\":\"restart_required\",\"cause\":\"" + std::string(event.reason) + "\"}"));
+                exit_on_render_fault(writer, [] {
+                    QMetaObject::invokeMethod(qApp, [] { QGuiApplication::exit(kRestartRequiredExit); },
+                                              Qt::QueuedConnection);
+                });
+            }
+        });
+        window.show();
+        QElapsedTimer timeout;
+        timeout.start();
+        while (!window.isExposed() && timeout.elapsed() < 2000) {
+            QGuiApplication::processEvents();
+            QThread::msleep(5);
+        }
+        ASSERT_TRUE(window.isExposed());
+        QObject::connect(&window, &QQuickWindow::beforeRendering, &window, [] {
+            std::puts("pre_draw_blocked");
+            std::fflush(stdout);
+            for (;;) { QThread::sleep(10); }
+        }, Qt::DirectConnection);
+        consumer::DecodedFrame frame;
+        frame.upload = std::make_shared<consumer::UploadFrame>();
+        item.publish(frame);
+        QGuiApplication::processEvents();
+        FAIL() << "the render thread did not block";
+        return;
+    }
+
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert("AA_TEST_PERMANENT_RENDER_STALL", "1");
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.start(QGuiApplication::applicationFilePath(),
+                {"--gtest_filter=UploadPixels.PermanentPreDrawStallExitsProcess"});
+    ASSERT_TRUE(child.waitForStarted());
+    QByteArray output;
+    QElapsedTimer startup;
+    startup.start();
+    while (!output.contains("pre_draw_blocked") && startup.elapsed() < 3000) {
+        child.waitForReadyRead(100);
+        output += child.readAllStandardOutput();
+    }
+    ASSERT_TRUE(output.contains("pre_draw_blocked")) << output.constData();
+    ASSERT_TRUE(child.waitForFinished(1550));
+    output += child.readAllStandardOutput();
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
+    EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
+    EXPECT_EQ(output.count("{\"code\":\"restart_required\",\"cause\":\"render_progress_timeout\"}"), 1);
 }
 
 TEST(UploadPixels, BlockedSwapFaultsAfterGettingFenceCoverage) {

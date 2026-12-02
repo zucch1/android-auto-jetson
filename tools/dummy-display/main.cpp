@@ -18,6 +18,7 @@
 #include "ProjectionWidget.hpp"
 #include "decode_loss.hpp"
 #include "pump_timer.hpp"
+#include "render_fault_exit.hpp"
 #include "shutdown_outcome.hpp"
 #include "signal_quit.hpp"
 #include "test_control.hpp"
@@ -364,8 +365,11 @@ int display_main(int argc, char** argv) {
     widget.set_telemetry_writer(&telemetry);
     widget.set_status(DisplayState::unavailable);
     if (gpu_upload) {
-        widget.enable_gpu_upload(telemetry, [&app] {
-            QMetaObject::invokeMethod(&app, [&app] { app.exit(1); }, Qt::QueuedConnection);
+        widget.enable_gpu_upload(telemetry, [&app, &telemetry] {
+            aa::display::exit_on_render_fault(telemetry, [&app] {
+                QMetaObject::invokeMethod(&app, [&app] { app.exit(aa::display::kRestartRequiredExit); },
+                                          Qt::QueuedConnection);
+            });
         });
     }
 
@@ -387,7 +391,7 @@ int display_main(int argc, char** argv) {
         auto opened = inner(effective_config);
         if (!opened.has_value()) {
             if (opened.error().code() == aa::ErrorCode::restart_required) {
-                QTimer::singleShot(0, &app, [&app] { app.exit(1); });
+                QTimer::singleShot(0, &app, [&app] { app.exit(aa::display::kRestartRequiredExit); });
             }
             return opened;
         }
