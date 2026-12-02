@@ -286,11 +286,41 @@ jobs:
         with:
           persist-credentials: false
       - name: Provision host release build dependencies
+        env:
+          APT_UPDATE_S: "180"
+          APT_DL_S: "300"
         run: |
           set -euo pipefail
+          # Same bounded phases and one-time fallback to the primary archive as
+          # the host-build-test job: a slow EC2 mirror otherwise trips the
+          # download bound (exit 124) before anything is built.
           apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo timeout 180 apt-get "${apt_opts[@]}" --error-on=any update
-          sudo timeout 300 apt-get "${apt_opts[@]}" install --no-install-recommends -y \
+          fell_back=0
+          use_primary_archive() {
+            echo "::warning::apt $1 exceeded its bound or failed; switching to archive.ubuntu.com"
+            if [ -f /etc/apt/apt-mirrors.txt ]; then
+              echo 'http://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+            fi
+            sudo sed -i -E 's#https?://[a-z0-9.-]*archive\.ubuntu\.com#http://archive.ubuntu.com#g' \
+              /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+            fell_back=1
+            sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update
+          }
+          apt_update() {
+            if ! sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update; then
+              use_primary_archive update
+            fi
+          }
+          apt_get_install() {
+            if ! sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"; then
+              [ "$fell_back" = 1 ] && { echo "::error::apt download failed on archive.ubuntu.com too"; return 1; }
+              use_primary_archive download
+              sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"
+            fi
+            sudo apt-get "${apt_opts[@]}" --no-download install "$@"
+          }
+          apt_update
+          apt_get_install --no-install-recommends -y \
             ninja-build cmake gcc-13 g++-13 libprotobuf-dev protobuf-compiler \
             libboost-system-dev libboost-log-dev libssl-dev libusb-1.0-0-dev \
             pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
