@@ -504,12 +504,19 @@ with the pacing logs off (the default) no output of the receiver or the display 
   with no I/O errors. A backlog draining slowly stays late; a longer receiver hold is not lateness.
 - **GPU presenters** (PR 5 integration, #279) record the same way: `offer()` when a frame enters the item's mailbox,
   `pass()` with the pass that drew it, `discard()` where the item drops a pending frame, into the same opt-in log.
-  As implemented for `--video-path=gpu_upload` (#282, `include/aa/display/UploadPacing.hpp`): the upload scene settles
-  each frame on its render thread, so the widget keeps the frames it published (with publish time and generation) and
-  replays each, in publish order, once its terminal `UploadEvent` reaches the GUI thread: `queued` is the pass (at the
-  draw), `superseded` is reported by the next frame's offer, and `hidden`, `dropped` or `failed` is a discard. Frames
-  still unsettled at teardown, a log swap or widget destruction end as `discarded`. With no log the observer only reads
-  one flag; nothing is posted.
+  As implemented for `--video-path=gpu_upload` (#282, `include/aa/display/UploadPacing.hpp`):
+  - The upload scene decides each frame's fate on its render thread. Each publication therefore carries its own token
+    through `UploadEvent`, and the outcome is built from timestamped facts rather than from the order reports arrive
+    in.
+  - The observer hands each publication's terminal report (`queued`, `superseded` with the publication that actually
+    replaced it and when, or `hidden`/`dropped`/`failed`) to a lock-free ring. It never waits on the GUI thread.
+  - The GUI thread drains the ring on publish, on stream and idle changes, on the 500 ms HUD timer, at teardown, at a
+    log swap and on destruction.
+  - An outcome reads the last pass before it unless a phase reset (stream boundary, idle, refresh change, discard)
+    came between, and it uses the refresh period in effect at its own time.
+  - Outcomes are written in publish order. At teardown or a log swap, reports already received are written as they
+    are and only unreported publications end as `discarded`.
+  - With no log, the observer reads one flag and does nothing else.
 - **Replay** of the A26 Wi-Fi capture (the #256 fixture, receiver release simplified, 200 ms hold, 60 Hz passes):
   phone pacing leaves 1 of 2,159 frames superseded and a p99 of 8.4 ms between a drawn frame's spacing and the
   phone's, with paint within two refreshes of its slot at p99; arrival pacing gives 390 superseded (about 325

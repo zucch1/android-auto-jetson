@@ -407,30 +407,47 @@ TEST(PresentationPacingReplay, PhonePacingIsSmoothAgainstThePhoneAndOnTimeAgains
     EXPECT_LE(p99(lateness), 2 * kRefresh);
 }
 
-// #282: the gpu_upload presenter settles frames on its render thread; the
-// GUI thread hears of each settlement later. UploadPacing replays them into
-// the same one-slot record in publish order.
+// #282: the gpu_upload presenter decides on its render thread; the GUI thread
+// hears of it later. UploadPacing builds each outcome from timestamped facts.
 using aa::display::UploadPacing;
+using aa::display::UploadReportRing;
 using Fate = UploadPacing::Fate;
 
 struct UploadRecorder final {
-    PresentationPacing pacing;
-    UploadPacing upload{pacing};
+    UploadPacing upload;
     std::vector<PresentationPacing::Outcome> out;
     auto sink() {
         return [this](const PresentationPacing::Outcome& outcome) { out.push_back(outcome); };
     }
-    void published(std::uint64_t frame, std::int64_t at) { upload.published(frame, frame * 100, at, sink()); }
-    void settled(std::uint64_t frame, Fate fate, std::int64_t at) { upload.settled(frame, frame * 100, fate, at, sink()); }
+    // Publication token = 10 * frame unless given; timestamp = 100 * frame.
+    void published(std::uint64_t frame, std::int64_t at, std::uint64_t token = 0) {
+        upload.published(token ? token : frame * 10, frame, frame * 100, at, sink());
+    }
+    void drawn(std::uint64_t frame, std::int64_t at, std::uint64_t token = 0) {
+        upload.reported({token ? token : frame * 10, Fate::drawn, at, 0, 0}, sink());
+    }
+    void dropped(std::uint64_t frame, std::int64_t at) { upload.reported({frame * 10, Fate::dropped, at, 0, 0}, sink()); }
+    void superseded(std::uint64_t frame, std::uint64_t by, std::int64_t at) {
+        upload.reported({frame * 10, Fate::superseded, at, by, by * 100}, sink());
+    }
+    void finish(std::int64_t at) { upload.finish(at, sink()); }
 };
+
+void expect_well_formed(const std::vector<PresentationPacing::Outcome>& out) {
+    for (const auto& o : out) {
+        EXPECT_GE(o.at_ns, o.offered_ns) << o.frame;
+        EXPECT_LE(o.owed_since_ns, o.offered_ns) << o.frame;
+        EXPECT_LT(o.last_pass_ns, o.at_ns) << o.frame;
+    }
+}
 
 TEST(UploadPacing, OfferThenDrawIsPresentedAtTheDrawWithTheMailboxEntryKept) {
     UploadRecorder r;
-    r.pacing.set_refresh_ns(kRefresh);
-    r.pacing.set_generation(3);
+    r.upload.set_refresh_ns(kRefresh, kT0);
+    r.upload.set_generation(3);
     r.published(1, kT0 + 1 * kMs);
-    EXPECT_TRUE(r.out.empty()); // nothing is judged before the scene settles it
-    r.settled(1, Fate::drawn, kT0 + 12 * kMs);
+    EXPECT_TRUE(r.out.empty()); // nothing is judged before the scene reports it
+    r.drawn(1, kT0 + 12 * kMs);
     ASSERT_EQ(r.out.size(), 1U);
     EXPECT_EQ(r.out[0].kind, Kind::presented);
     EXPECT_EQ(r.out[0].frame, 1U);
@@ -444,125 +461,215 @@ TEST(UploadPacing, OfferThenDrawIsPresentedAtTheDrawWithTheMailboxEntryKept) {
     EXPECT_EQ(r.upload.in_flight(), 0U);
 }
 
-TEST(UploadPacing, AFrameDrawnBeforeItsEventArrivesIsNotCalledSuperseded) {
-    // Frame 2 is published while frame 1's `queued` is still on its way: the
-    // CPU path's immediate offer would have called frame 1 superseded.
+TEST(UploadPacing, AFrameDrawnBeforeItsReportArrivesIsNotCalledSuperseded) {
     UploadRecorder r;
     r.published(1, kT0 + 1 * kMs);
     r.published(2, kT0 + 17 * kMs);
-    r.settled(1, Fate::drawn, kT0 + 16 * kMs);
-    r.settled(2, Fate::drawn, kT0 + 33 * kMs);
+    r.drawn(1, kT0 + 16 * kMs);
+    r.drawn(2, kT0 + 33 * kMs);
     ASSERT_EQ(r.out.size(), 2U);
     EXPECT_EQ(r.out[0].kind, Kind::presented);
-    EXPECT_EQ(r.out[0].frame, 1U);
     EXPECT_EQ(r.out[1].kind, Kind::presented);
-    EXPECT_EQ(r.out[1].frame, 2U);
     EXPECT_EQ(r.out[1].offered_ns, kT0 + 17 * kMs);
+    EXPECT_EQ(r.out[1].owed_since_ns, kT0 + 17 * kMs);
     EXPECT_EQ(r.out[1].last_pass_ns, kT0 + 16 * kMs);
+    expect_well_formed(r.out);
 }
 
-TEST(UploadPacing, AReplacedFrameIsSupersededThroughOfferByItsReplacement) {
+TEST(UploadPacing, SupersededNamesTheReplacementThatActuallyReplacedIt) {
+    // Review P2-3: A is still current in the renderer; C replaces B in the
+    // GUI mailbox and then A in the renderer. A's replacement is C, not B.
     UploadRecorder r;
-    r.pacing.set_refresh_ns(kRefresh);
-    r.published(1, kT0 + 1 * kMs);
-    r.published(2, kT0 + 5 * kMs);
-    r.settled(1, Fate::superseded, kT0 + 5 * kMs);
-    EXPECT_TRUE(r.out.empty()); // its replacement has not settled yet
-    r.settled(2, Fate::drawn, kT0 + 16 * kMs);
-    ASSERT_EQ(r.out.size(), 2U);
+    r.published(1, kT0 + 1 * kMs);  // A
+    r.published(2, kT0 + 5 * kMs);  // B
+    r.published(3, kT0 + 6 * kMs);  // C
+    r.superseded(2, 3, kT0 + 6 * kMs);
+    r.superseded(1, 3, kT0 + 9 * kMs);
+    r.drawn(3, kT0 + 16 * kMs);
+    ASSERT_EQ(r.out.size(), 3U);
     EXPECT_EQ(r.out[0].kind, Kind::superseded);
     EXPECT_EQ(r.out[0].frame, 1U);
-    EXPECT_EQ(r.out[0].by_frame, 2U);
-    EXPECT_EQ(r.out[0].by_timestamp_ns, 200U);
-    EXPECT_EQ(r.out[0].offered_ns, kT0 + 1 * kMs);
-    EXPECT_EQ(r.out[0].at_ns, kT0 + 5 * kMs); // the replacement's mailbox entry
-    EXPECT_EQ(r.out[1].kind, Kind::presented);
-    EXPECT_EQ(r.out[1].frame, 2U);
-    EXPECT_EQ(r.out[1].owed_since_ns, kT0 + 1 * kMs); // owed since the first
+    EXPECT_EQ(r.out[0].by_frame, 3U);
+    EXPECT_EQ(r.out[0].by_timestamp_ns, 300U);
+    EXPECT_EQ(r.out[0].at_ns, kT0 + 9 * kMs);
+    EXPECT_EQ(r.out[1].kind, Kind::superseded);
+    EXPECT_EQ(r.out[1].by_frame, 3U);
+    EXPECT_EQ(r.out[1].at_ns, kT0 + 6 * kMs);
+    EXPECT_EQ(r.out[2].kind, Kind::presented);
+    EXPECT_EQ(r.out[2].owed_since_ns, kT0 + 1 * kMs); // owed since the first
+    expect_well_formed(r.out);
 }
 
-TEST(UploadPacing, SettlementsAreReplayedInPublishOrder) {
+TEST(UploadPacing, ReportsAreWrittenInPublishOrder) {
     UploadRecorder r;
     r.published(1, kT0 + 1 * kMs);
     r.published(2, kT0 + 2 * kMs);
-    r.settled(2, Fate::drawn, kT0 + 16 * kMs);
+    r.drawn(2, kT0 + 16 * kMs);
     EXPECT_TRUE(r.out.empty());
-    r.settled(1, Fate::superseded, kT0 + 2 * kMs);
+    r.superseded(1, 2, kT0 + 2 * kMs);
     ASSERT_EQ(r.out.size(), 2U);
-    EXPECT_EQ(r.out[0].kind, Kind::superseded);
-    EXPECT_EQ(r.out[0].by_frame, 2U);
-    EXPECT_EQ(r.out[1].kind, Kind::presented);
+    EXPECT_EQ(r.out[0].frame, 1U);
+    EXPECT_EQ(r.out[1].frame, 2U);
 }
 
-TEST(UploadPacing, DroppedFramesAreDiscardedAndForgetThePhase) {
+TEST(UploadPacing, DroppedFramesAreDiscardedAndResetThePhaseWhenDropped) {
     UploadRecorder r;
     r.published(1, kT0 + 1 * kMs);
-    r.settled(1, Fate::drawn, kT0 + 16 * kMs);
+    r.drawn(1, kT0 + 16 * kMs);
     r.published(2, kT0 + 20 * kMs);
-    r.settled(2, Fate::dropped, kT0 + 21 * kMs); // hidden, credits, invalidated
+    r.dropped(2, kT0 + 21 * kMs); // hidden, credits, invalidated, failed
     r.published(3, kT0 + 30 * kMs);
-    r.settled(3, Fate::drawn, kT0 + 33 * kMs);
+    r.drawn(3, kT0 + 33 * kMs);
     ASSERT_EQ(r.out.size(), 3U);
     EXPECT_EQ(r.out[1].kind, Kind::discarded);
-    EXPECT_EQ(r.out[1].frame, 2U);
     EXPECT_EQ(r.out[1].at_ns, kT0 + 21 * kMs);
     EXPECT_EQ(r.out[1].last_pass_ns, kT0 + 16 * kMs);
     EXPECT_EQ(r.out[2].last_pass_ns, 0); // the discard lost the phase
+    EXPECT_EQ(r.out[2].owed_since_ns, kT0 + 30 * kMs);
 }
 
-TEST(UploadPacing, TeardownDiscardsEveryUnsettledFrameInOrder) {
+TEST(UploadPacing, ALateReportDoesNotUndoAPhaseResetOrUseALaterRefresh) {
+    // Review P2-2: A draws before a stream reopen and a refresh change, but
+    // its report arrives after both.
+    UploadRecorder r;
+    r.upload.set_refresh_ns(kRefresh, kT0);
+    r.published(1, kT0 + 1 * kMs);
+    r.upload.set_generation(2);
+    r.upload.forget_phase(kT0 + 20 * kMs);              // reopen after A's draw
+    r.upload.set_refresh_ns(8'333'333, kT0 + 25 * kMs); // 120 Hz from here
+    r.published(2, kT0 + 30 * kMs);
+    r.drawn(1, kT0 + 16 * kMs); // A drew at 60 Hz, before the reopen
+    r.drawn(2, kT0 + 40 * kMs);
+    ASSERT_EQ(r.out.size(), 2U);
+    EXPECT_EQ(r.out[0].refresh_ns, kRefresh);
+    EXPECT_EQ(r.out[0].generation, 0U);
+    EXPECT_EQ(r.out[1].generation, 2U);
+    EXPECT_EQ(r.out[1].last_pass_ns, 0); // A's draw is before the reset
+    EXPECT_EQ(r.out[1].refresh_ns, 8'333'333);
+    // A pass after the reset anchors the next frame again.
+    r.published(3, kT0 + 45 * kMs);
+    r.drawn(3, kT0 + 48 * kMs);
+    EXPECT_EQ(r.out[2].last_pass_ns, kT0 + 40 * kMs);
+}
+
+TEST(UploadPacing, FinishWritesReportsBufferedBehindAnUnreportedFrame) {
+    // Review P2-1: B's draw is reported, A's is not; teardown must not turn
+    // B into a discard.
     UploadRecorder r;
     r.published(1, kT0 + 1 * kMs);
     r.published(2, kT0 + 2 * kMs);
-    r.settled(1, Fate::superseded, kT0 + 2 * kMs);
-    r.published(3, kT0 + 3 * kMs);
-    r.upload.finish(kT0 + 9 * kMs, r.sink());
-    ASSERT_EQ(r.out.size(), 3U);
-    EXPECT_EQ(r.out[0].kind, Kind::superseded);
+    r.drawn(2, kT0 + 16 * kMs);
+    r.finish(kT0 + 30 * kMs);
+    ASSERT_EQ(r.out.size(), 2U);
+    EXPECT_EQ(r.out[0].kind, Kind::discarded);
     EXPECT_EQ(r.out[0].frame, 1U);
-    EXPECT_EQ(r.out[0].by_frame, 2U);
-    EXPECT_EQ(r.out[1].kind, Kind::discarded);
+    EXPECT_EQ(r.out[0].at_ns, kT0 + 30 * kMs);
+    EXPECT_EQ(r.out[1].kind, Kind::presented);
     EXPECT_EQ(r.out[1].frame, 2U);
-    EXPECT_EQ(r.out[2].kind, Kind::discarded);
-    EXPECT_EQ(r.out[2].frame, 3U);
-    EXPECT_EQ(r.out[2].at_ns, kT0 + 9 * kMs);
+    EXPECT_EQ(r.out[1].at_ns, kT0 + 16 * kMs);
     EXPECT_EQ(r.upload.in_flight(), 0U);
-    // Late events for frames already ended are ignored.
-    r.settled(2, Fate::drawn, kT0 + 16 * kMs);
-    r.upload.finish(kT0 + 20 * kMs, r.sink());
-    EXPECT_EQ(r.out.size(), 3U);
+    r.drawn(1, kT0 + 40 * kMs); // a late report for an ended frame is ignored
+    r.finish(kT0 + 50 * kMs);
+    EXPECT_EQ(r.out.size(), 2U);
+}
+
+TEST(UploadPacing, AFullWindowEndsOnlyItsOldestUnreportedFrame) {
+    UploadRecorder r;
+    r.published(1, kT0);
+    r.published(2, kT0 + 1);
+    r.drawn(2, kT0 + 5 * kMs); // buffered behind 1
+    for (std::uint64_t f = 3; f <= UploadPacing::kWindow; ++f) { r.published(f, kT0 + static_cast<std::int64_t>(f)); }
+    EXPECT_TRUE(r.out.empty());
+    r.published(UploadPacing::kWindow + 1, kT0 + 6 * kMs);
+    ASSERT_EQ(r.out.size(), 2U);
+    EXPECT_EQ(r.out[0].kind, Kind::discarded);
+    EXPECT_EQ(r.out[0].frame, 1U);
+    EXPECT_EQ(r.out[1].kind, Kind::presented);
+    EXPECT_EQ(r.out[1].frame, 2U);
+}
+
+TEST(UploadPacing, ALateReportCannotSettleALaterPublicationOfTheSameFrame) {
+    // Review P3: the same AU id and timestamp published again after a log
+    // swap; the old publication's late report must not settle the new one.
+    UploadRecorder r;
+    r.published(5, kT0 + 1 * kMs, 1);
+    r.finish(kT0 + 2 * kMs); // log swap: ended as discarded in the old log
+    r.out.clear();
+    r.published(5, kT0 + 10 * kMs, 2);
+    r.drawn(5, kT0 + 5 * kMs, 1); // the old publication's draw
+    EXPECT_TRUE(r.out.empty());
+    r.drawn(5, kT0 + 20 * kMs, 2);
+    ASSERT_EQ(r.out.size(), 1U);
+    EXPECT_EQ(r.out[0].at_ns, kT0 + 20 * kMs);
+    expect_well_formed(r.out);
 }
 
 TEST(UploadPacing, FramesKeepTheGenerationTheyWerePublishedUnder) {
     UploadRecorder r;
-    r.pacing.set_generation(1);
+    r.upload.set_generation(1);
     r.published(1, kT0 + 1 * kMs);
-    r.pacing.set_generation(2); // a stream boundary before the event arrives
+    r.upload.set_generation(2);
     r.published(2, kT0 + 2 * kMs);
-    r.settled(1, Fate::drawn, kT0 + 16 * kMs);
-    r.settled(2, Fate::drawn, kT0 + 33 * kMs);
+    r.drawn(1, kT0 + 16 * kMs);
+    r.drawn(2, kT0 + 33 * kMs);
     ASSERT_EQ(r.out.size(), 2U);
     EXPECT_EQ(r.out[0].generation, 1U);
     EXPECT_EQ(r.out[1].generation, 2U);
-    EXPECT_EQ(r.pacing.generation(), 2U);
 }
 
-TEST(UploadPacing, AnUnknownFrameIsIgnoredAndAFullWindowEndsTheOldest) {
-    UploadRecorder r;
-    r.settled(99, Fate::drawn, kT0); // published before the log, or never seen
-    EXPECT_TRUE(r.out.empty());
-    for (std::uint64_t f = 1; f <= UploadPacing::kWindow + 1; ++f) {
-        r.published(f, kT0 + static_cast<std::int64_t>(f) * kMs);
+TEST(UploadReportRing, AProducerNeverWaitsOnAStalledConsumer) {
+    // Review P2-4: the render thread's report handoff takes no lock; with the
+    // GUI thread not draining at all, a failure's report returns at once.
+    UploadReportRing ring;
+    std::atomic<bool> done{};
+    std::thread producer([&] {
+        for (std::size_t i = 0; i < 4 * UploadReportRing::kSize; ++i) {
+            static_cast<void>(ring.push({i + 1, Fate::dropped, 1, 0, 0}));
+        }
+        done = true;
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!done && std::chrono::steady_clock::now() < deadline) { std::this_thread::yield(); }
+    EXPECT_TRUE(done.load());
+    producer.join();
+    EXPECT_EQ(ring.dropped(), 3 * UploadReportRing::kSize);
+    for (std::size_t i = 0; i < UploadReportRing::kSize; ++i) {
+        const auto report = ring.pop();
+        ASSERT_TRUE(report);
+        EXPECT_EQ(report->publication, i + 1);
     }
-    ASSERT_EQ(r.out.size(), 1U);
-    EXPECT_EQ(r.out[0].kind, Kind::discarded);
-    EXPECT_EQ(r.out[0].frame, 1U);
-    EXPECT_EQ(r.upload.in_flight(), UploadPacing::kWindow);
-    r.settled(1, Fate::drawn, kT0 + 50 * kMs); // its late event changes nothing
-    r.settled(2, Fate::drawn, kT0 + 51 * kMs);
-    ASSERT_EQ(r.out.size(), 2U);
-    EXPECT_EQ(r.out[1].kind, Kind::presented);
-    EXPECT_EQ(r.out[1].frame, 2U);
+    EXPECT_FALSE(ring.pop());
+}
+
+TEST(UploadReportRing, ManyProducersOneConsumerLoseNothingUncounted) {
+    UploadReportRing ring;
+    constexpr std::uint64_t kPerThread = 20'000;
+    std::vector<std::thread> producers;
+    for (std::uint64_t t = 0; t < 3; ++t) {
+        producers.emplace_back([&, t] {
+            for (std::uint64_t i = 0; i < kPerThread; ++i) {
+                static_cast<void>(ring.push({t * kPerThread + i + 1, Fate::drawn, 1, 0, 0}));
+            }
+        });
+    }
+    std::uint64_t received = 0;
+    std::vector<std::uint64_t> last(3, 0);
+    const auto take = [&] {
+        while (const auto report = ring.pop()) {
+            const auto t = (report->publication - 1) / kPerThread;
+            EXPECT_GT(report->publication, last[t]); // per-producer order kept
+            last[t] = report->publication;
+            ++received;
+        }
+    };
+    for (auto& producer : producers) {
+        while (producer.joinable()) {
+            take();
+            producer.join();
+        }
+    }
+    take();
+    EXPECT_EQ(received + ring.dropped(), 3 * kPerThread);
 }
 
 } // namespace

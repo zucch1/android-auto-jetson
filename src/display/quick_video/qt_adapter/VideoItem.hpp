@@ -21,7 +21,8 @@ public:
     // Configure before the item has a scene-graph node.
     void enable_upload(UploadObserver observer);
     void set_upload_host_visible(bool visible);
-    void publish(const consumer::DecodedFrame& frame);
+    // Returns the publication token its UploadEvents carry (0: none).
+    std::uint64_t publish(const consumer::DecodedFrame& frame);
     void clear_upload();
     [[nodiscard]] UploadScene::Teardown begin_upload_teardown();
     [[nodiscard]] std::uint64_t superseded() const;

@@ -321,111 +321,147 @@ TEST(DummyDisplayContractRender, WithoutAPacingLogStdoutIsUnchanged) {
 }
 
 // #282: --video-path=gpu_upload records the same pacing outcomes as the CPU
-// path, from the upload scene's own dispositions. Needs a GL-capable X server
-// (ctest dummy_display_gpu_upload_pacing runs it under xvfb-run).
-struct GpuUploadRun final {
-    std::vector<std::string> telemetry;
-    std::string stdout_text;
-    bool faulted{};
-    unsigned warmups{};
-};
-
-GpuUploadRun run_gpu_upload_scenario(const std::shared_ptr<qt_adapter::ProjectionWidget::PacingLog>& log) {
-    static_cast<void>(qt_app());
-    ::unsetenv("AA_DISPLAY_PACING_LOG");
-    GpuUploadRun run;
-    std::mutex mutex;
-    std::vector<std::string> lines;
-    std::atomic<bool> faulted{};
-    testing::internal::CaptureStdout();
-    {
-        TelemetryWriter writer([&](const std::string& line) {
-            const std::lock_guard lock(mutex);
-            lines.push_back(line);
+// path, from the upload scene's own reports. Needs a GL-capable X server
+// (ctest dummy_display_gpu_upload_pacing[_threaded] run these under xvfb-run).
+class GpuUploadHarness final {
+public:
+    explicit GpuUploadHarness(const std::shared_ptr<qt_adapter::ProjectionWidget::PacingLog>& log) {
+        static_cast<void>(qt_app());
+        ::unsetenv("AA_DISPLAY_PACING_LOG");
+        writer_ = std::make_unique<TelemetryWriter>([this](const std::string& line) {
+            const std::lock_guard lock(mutex_);
+            lines_.push_back(line);
             return true;
         });
-        const auto seen = [&](std::uint64_t frame) {
-            const auto needle = "{\"event\":\"video_presented\",\"frame\":" + std::to_string(frame) + ",";
-            const std::lock_guard lock(mutex);
-            return std::any_of(lines.begin(), lines.end(),
-                               [&](const std::string& line) { return line.rfind(needle, 0) == 0; });
-        };
-        const auto pump_until = [&](auto done, qint64 limit_ms = 5000) {
-            QElapsedTimer timer;
-            timer.start();
-            while (!done() && timer.elapsed() < limit_ms) {
-                QApplication::processEvents();
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
-            QApplication::processEvents();
-            return done();
-        };
-        CountingInputSink input;
-        auto widget = std::make_unique<qt_adapter::ProjectionWidget>(input, VideoProfile{4, 4, 30});
+        widget = std::make_unique<qt_adapter::ProjectionWidget>(input_, VideoProfile{4, 4, 30});
         if (log) { widget->set_pacing_log(log); }
-        widget->enable_gpu_upload(writer, [&] { faulted = true; });
+        widget->enable_gpu_upload(*writer_, [this] { faulted = true; });
         widget->on_video_stream(1);
         widget->set_status(DisplayState::projecting);
         widget->show();
+        pixels_->planes = {{{0, 4}, {16, 2}, {20, 2}}};
+        pixels_->bytes.resize(24, 128);
+    }
 
-        auto pixels = std::make_shared<aa::consumer::UploadFrame>();
-        pixels->planes = {{{0, 4}, {16, 2}, {20, 2}}};
-        pixels->bytes.resize(24, 128);
-        aa::consumer::DecodedFrame frame;
-        frame.width = 4;
-        frame.height = 4;
-        frame.upload = pixels;
-        const auto publish = [&](std::uint64_t id) {
-            frame.frame = id;
-            frame.timestamp_ns = id * 1'000'000;
-            widget->on_frame(frame);
-        };
-        // Until the window is exposed, frames are disposed of (hidden).
-        std::uint64_t warmup = 1000;
-        while (!faulted && run.warmups < 200) {
-            publish(++warmup);
-            ++run.warmups;
-            if (pump_until([&] { return seen(warmup); }, 50)) { break; }
+    // Times out after limit_ms; always pumps once more after.
+    template <class Done>
+    bool pump_until(Done done, qint64 limit_ms = 5000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!done() && timer.elapsed() < limit_ms) {
+            QApplication::processEvents();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
-        EXPECT_TRUE(seen(warmup));
-        publish(1);
-        EXPECT_TRUE(pump_until([&] { return seen(1); }));
-        publish(2); // replaced before any pass
-        publish(3);
-        EXPECT_TRUE(pump_until([&] { return seen(3); }));
-        publish(4); // pending at teardown
+        QApplication::processEvents();
+        return done();
+    }
+
+    std::size_t telemetry_count(const std::string& prefix) {
+        const std::lock_guard lock(mutex_);
+        return static_cast<std::size_t>(std::count_if(lines_.begin(), lines_.end(),
+            [&](const std::string& line) { return line.rfind(prefix, 0) == 0; }));
+    }
+    bool presented(std::uint64_t frame) {
+        return telemetry_count("{\"event\":\"video_presented\",\"frame\":" + std::to_string(frame) + ",") != 0;
+    }
+
+    void publish(std::uint64_t id, std::uint64_t timestamp_ns = 0, std::uint16_t width = 4) {
+        aa::consumer::DecodedFrame frame;
+        frame.width = width;
+        frame.height = 4;
+        frame.upload = pixels_;
+        frame.frame = id;
+        frame.timestamp_ns = timestamp_ns ? timestamp_ns : id * 1'000'000;
+        widget->on_frame(frame);
+    }
+
+    // Until the window is exposed, frames are disposed of (hidden).
+    void warm_up() {
+        std::uint64_t id = 1000;
+        while (!faulted && warmups < 200) {
+            publish(++id);
+            ++warmups;
+            if (pump_until([&] { return presented(id); }, 50)) { return; }
+        }
+        ADD_FAILURE() << "upload scene never presented";
+    }
+
+    // As tools/dummy-display/main.cpp: stop_gpu_upload, then destruction.
+    std::vector<std::string> stop() {
         widget->stop_gpu_upload();
         widget.reset();
         QApplication::processEvents();
-        static_cast<void>(writer.close());
+        static_cast<void>(writer_->close());
+        const std::lock_guard lock(mutex_);
+        return lines_;
     }
-    run.stdout_text = testing::internal::GetCapturedStdout();
-    run.faulted = faulted;
-    run.telemetry = lines;
-    return run;
+
+    std::unique_ptr<qt_adapter::ProjectionWidget> widget;
+    std::atomic<bool> faulted{};
+    unsigned warmups{};
+
+private:
+    CountingInputSink input_;
+    std::mutex mutex_;
+    std::vector<std::string> lines_;
+    std::unique_ptr<TelemetryWriter> writer_;
+    std::shared_ptr<aa::consumer::UploadFrame> pixels_{std::make_shared<aa::consumer::UploadFrame>()};
+};
+
+std::string read_text(const std::string& path) {
+    std::ifstream in(path);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+std::size_t count_of(const std::string& text, const std::string& needle) {
+    std::size_t n = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) { ++n; }
+    return n;
+}
+
+// Every outcome is well formed: drawn, replaced or dropped no earlier than it
+// was offered, and owed no later.
+void expect_well_formed_outcomes(const std::string& text) {
+    const std::regex outcome{"\"offered_ns\":([0-9]+),\"at_ns\":([0-9]+),[^\n]*\"owed_since_ns\":([0-9]+),"};
+    std::size_t checked = 0;
+    for (std::sregex_iterator it(text.begin(), text.end(), outcome), end; it != end; ++it) {
+        const auto offered = std::stoll((*it)[1].str());
+        EXPECT_GE(std::stoll((*it)[2].str()), offered) << it->str();
+        EXPECT_LE(std::stoll((*it)[3].str()), offered) << it->str();
+        ++checked;
+    }
+    EXPECT_EQ(checked, count_of(text, "\"event\":\"video_outcome\""));
+}
+
+std::shared_ptr<qt_adapter::ProjectionWidget::PacingLog> open_pacing_log(const std::string& path) {
+    return qt_adapter::ProjectionWidget::PacingLog::open(path, PresentationPacing::json);
 }
 
 TEST(GpuUploadPacing, EveryPublishedFrameGetsOneOutcomeFromTheUploadScene) {
     const auto path = testing::TempDir() + "display_gpu_upload_pacing.jsonl";
-    GpuUploadRun run;
+    std::vector<std::string> telemetry;
+    unsigned warmups = 0;
+    testing::internal::CaptureStdout();
     {
-        std::shared_ptr<qt_adapter::ProjectionWidget::PacingLog> log =
-            qt_adapter::ProjectionWidget::PacingLog::open(path, PresentationPacing::json);
+        auto log = open_pacing_log(path);
         ASSERT_TRUE(log);
-        run = run_gpu_upload_scenario(log);
+        GpuUploadHarness h(log);
+        h.warm_up();
+        h.publish(1);
+        EXPECT_TRUE(h.pump_until([&] { return h.presented(1); }));
+        h.publish(2); // replaced in the mailbox before any pass (basic loop)
+        h.publish(3);
+        EXPECT_TRUE(h.pump_until([&] { return h.presented(3); }));
+        h.publish(4); // pending at teardown
+        ASSERT_FALSE(h.faulted);
+        warmups = h.warmups;
+        telemetry = h.stop();
     } // drains and ends the file
-    ASSERT_FALSE(run.faulted);
-    std::ifstream in(path);
-    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    const auto count = [&](const std::string& needle) {
-        std::size_t n = 0;
-        for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) { ++n; }
-        return n;
-    };
-    // One outcome per frame published, warm-up frames included.
-    EXPECT_EQ(count("\"event\":\"video_outcome\""), 4U + run.warmups) << text;
+    const auto stdout_text = testing::internal::GetCapturedStdout();
+    const auto text = read_text(path);
+    EXPECT_EQ(count_of(text, "\"event\":\"video_outcome\""), 4U + warmups) << text;
     for (const char* id : {"1", "2", "3", "4"}) {
-        EXPECT_EQ(count(std::string{"\"frame\":"} + id + ","), 1U) << id << "\n" << text;
+        EXPECT_EQ(count_of(text, std::string{"\"frame\":"} + id + ","), 1U) << id << "\n" << text;
     }
     EXPECT_NE(text.find("{\"event\":\"video_outcome\",\"kind\":\"presented\",\"frame\":1,"
                         "\"timestamp_ns\":1000000,\"generation\":1,"), std::string::npos) << text;
@@ -438,23 +474,107 @@ TEST(GpuUploadPacing, EveryPublishedFrameGetsOneOutcomeFromTheUploadScene) {
     EXPECT_NE(text.find("{\"event\":\"video_outcome\",\"kind\":\"discarded\",\"frame\":4,"
                         "\"timestamp_ns\":4000000,\"generation\":1,"), std::string::npos) << text;
     EXPECT_NE(text.find("{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n"), std::string::npos) << text;
+    expect_well_formed_outcomes(text);
     // Nothing goes to stdout or the telemetry stream.
-    EXPECT_TRUE(run.stdout_text.empty()) << run.stdout_text;
-    for (const auto& line : run.telemetry) { EXPECT_EQ(line.find("video_outcome"), std::string::npos) << line; }
+    EXPECT_TRUE(stdout_text.empty()) << stdout_text;
+    for (const auto& line : telemetry) { EXPECT_EQ(line.find("video_outcome"), std::string::npos) << line; }
 }
 
 TEST(GpuUploadPacing, WithoutAPacingLogThereAreNoRecordsAndTelemetryIsTheSame) {
-    const auto run = run_gpu_upload_scenario(nullptr);
-    ASSERT_FALSE(run.faulted);
-    EXPECT_TRUE(run.stdout_text.empty()) << run.stdout_text;
+    std::vector<std::string> telemetry;
+    testing::internal::CaptureStdout();
+    {
+        GpuUploadHarness h(nullptr);
+        h.warm_up();
+        h.publish(1);
+        EXPECT_TRUE(h.pump_until([&] { return h.presented(1); }));
+        h.publish(2);
+        h.publish(3);
+        EXPECT_TRUE(h.pump_until([&] { return h.presented(3); }));
+        h.publish(4);
+        ASSERT_FALSE(h.faulted);
+        telemetry = h.stop();
+    }
+    const auto stdout_text = testing::internal::GetCapturedStdout();
+    EXPECT_TRUE(stdout_text.empty()) << stdout_text;
     const auto has = [&](const std::string& prefix) {
-        return std::any_of(run.telemetry.begin(), run.telemetry.end(),
+        return std::any_of(telemetry.begin(), telemetry.end(),
                            [&](const std::string& line) { return line.rfind(prefix, 0) == 0; });
     };
     EXPECT_TRUE(has("{\"event\":\"video_presented\",\"frame\":1,"));
     EXPECT_TRUE(has("{\"event\":\"video_upload_disposition\",\"frame\":2,"));
     EXPECT_TRUE(has("{\"event\":\"video_presented\",\"frame\":3,"));
-    for (const auto& line : run.telemetry) { EXPECT_EQ(line.find("video_outcome"), std::string::npos) << line; }
+    for (const auto& line : telemetry) { EXPECT_EQ(line.find("video_outcome"), std::string::npos) << line; }
+}
+
+// Threaded render loop (ctest dummy_display_gpu_upload_pacing_threaded): the
+// scene reports from its own thread while the GUI thread runs on.
+TEST(GpuUploadPacingThreaded, ReportsCrossingALogSwapStayInTheirOwnPublication) {
+    // Review P3: publish frame 5, swap the log while its report may still be
+    // on its way, publish the same AU id and timestamp again.
+    const auto path_a = testing::TempDir() + "display_gpu_upload_pacing_a.jsonl";
+    const auto path_b = testing::TempDir() + "display_gpu_upload_pacing_b.jsonl";
+    unsigned warmups = 0;
+    {
+        auto log_a = open_pacing_log(path_a);
+        auto log_b = open_pacing_log(path_b);
+        ASSERT_TRUE(log_a && log_b);
+        GpuUploadHarness h(log_a);
+        h.warm_up();
+        h.publish(5, 5'000'000);
+        QApplication::processEvents(); // let the render thread take it
+        h.widget->set_pacing_log(log_b);
+        log_a.reset();
+        h.publish(5, 5'000'000);
+        h.publish(6);
+        EXPECT_TRUE(h.pump_until([&] { return h.presented(6); }));
+        h.publish(7); // may still be in the scene at teardown
+        ASSERT_FALSE(h.faulted);
+        warmups = h.warmups;
+        static_cast<void>(h.stop());
+    }
+    const auto a = read_text(path_a);
+    const auto b = read_text(path_b);
+    EXPECT_EQ(count_of(a, "\"event\":\"video_outcome\""), warmups + 1U) << a;
+    EXPECT_EQ(count_of(a, "\"frame\":5,"), 1U) << a;
+    EXPECT_EQ(count_of(b, "\"event\":\"video_outcome\""), 3U) << b;
+    EXPECT_EQ(count_of(b, "\"frame\":5,"), 1U) << b;
+    EXPECT_NE(b.find("{\"event\":\"video_outcome\",\"kind\":\"presented\",\"frame\":6,"), std::string::npos) << b;
+    expect_well_formed_outcomes(a);
+    expect_well_formed_outcomes(b);
+    EXPECT_NE(a.find("{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n"), std::string::npos) << a;
+    EXPECT_NE(b.find("{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n"), std::string::npos) << b;
+}
+
+TEST(GpuUploadPacingThreaded, ARenderFailureArmsTheExitWhileTheGuiThreadIsBlocked) {
+    // Review P2-4: the render thread's failure path never waits on the GUI
+    // thread for pacing. The GUI thread blocks (no events, no drain) while the
+    // render thread fails an upload; the exit must still be requested.
+    const auto path = testing::TempDir() + "display_gpu_upload_pacing_fault.jsonl";
+    {
+        auto log = open_pacing_log(path);
+        ASSERT_TRUE(log);
+        GpuUploadHarness h(log);
+        h.warm_up();
+        h.publish(9, 0, 3); // odd width: the GL upload fails
+        bool armed_while_blocked = false;
+        QElapsedTimer timer;
+        timer.start();
+        while (!h.faulted && timer.elapsed() < 5000) {
+            QApplication::processEvents(); // lets the scene graph sync
+            const auto blocked_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+            while (!h.faulted && std::chrono::steady_clock::now() < blocked_until) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            armed_while_blocked = h.faulted;
+        }
+        EXPECT_TRUE(h.faulted.load());
+        EXPECT_TRUE(armed_while_blocked);
+        static_cast<void>(h.stop());
+    }
+    const auto text = read_text(path);
+    EXPECT_NE(text.find("{\"event\":\"video_outcome\",\"kind\":\"discarded\",\"frame\":9,"), std::string::npos) << text;
+    expect_well_formed_outcomes(text);
 }
 
 TEST(DummyDisplayContractRender, DecodeLossTelemetryIsCumulativeReasonedAndRateLimited) {

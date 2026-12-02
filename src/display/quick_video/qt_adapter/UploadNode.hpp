@@ -22,6 +22,13 @@ struct UploadEvent final {
     std::uint64_t observed_ns{};
     unsigned gl_uploads{};
     const char* reason{};
+    // #282: the publication this event is about (UploadScene::publish), and
+    // for `superseded` the publication that actually replaced it; observed_ns
+    // is then the replacement time.
+    std::uint64_t publication{};
+    std::uint64_t by_publication{};
+    std::uint64_t by_frame{};
+    std::uint64_t by_timestamp_ns{};
 };
 
 using UploadObserver = std::function<void(const UploadEvent&)>;
@@ -30,7 +37,8 @@ class UploadScene final {
 public:
     explicit UploadScene(UploadObserver observer);
     ~UploadScene();
-    void publish(const consumer::DecodedFrame& frame);
+    // Returns the publication token its events carry (0: not an upload frame).
+    std::uint64_t publish(const consumer::DecodedFrame& frame);
     void set_visible(bool visible);
     void clear();
 
@@ -50,6 +58,7 @@ public:
         std::optional<consumer::DecodedFrame> frame;
         bool detach{};
         bool hidden{};
+        std::uint64_t publication{};
     };
     Pending take();
     void emit_event(const UploadEvent& event) const;
@@ -65,6 +74,8 @@ private:
     const UploadObserver observer_;
     std::mutex mutex_;
     std::optional<consumer::DecodedFrame> pending_;
+    std::uint64_t pending_publication_{};
+    std::uint64_t next_publication_{};
     bool visible_{};
     bool detach_{};
     std::atomic<bool> faulted_{};

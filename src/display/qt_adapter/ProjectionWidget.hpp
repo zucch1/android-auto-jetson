@@ -15,6 +15,7 @@
 #include <QTimer>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -132,10 +133,13 @@ private:
     void expire_stale_fps();
     void sample_refresh() noexcept;
     void finish_pending_pacing() noexcept;
-    // #282: gpu_upload pacing. The observer posts each frame's terminal
-    // UploadEvent here only while a pacing log is set.
-    void upload_settled(std::uint64_t frame, std::uint64_t timestamp_ns, UploadPacing::Fate fate,
-                        std::int64_t at_ns) noexcept;
+    // #282: gpu_upload pacing. The observer hands each publication's terminal
+    // report to a lock-free ring only while a pacing log is set; the GUI
+    // thread drains it on publish, stream/idle changes, the 500 ms HUD timer,
+    // teardown, log swap and destruction.
+    void drain_upload_pacing() noexcept;
+    void sample_upload_refresh() noexcept;
+    [[nodiscard]] std::function<void(const PresentationPacing::Outcome&)> upload_pacing_sink();
     void finish_upload_pacing() noexcept;
     void sync_upload_pacing() noexcept;
 
@@ -165,7 +169,7 @@ private:
     std::uint32_t touch_y_{};
     FpsMeter fps_meter_{};
     PresentationPacing pacing_{};
-    UploadPacing upload_pacing_{pacing_};
+    UploadPacing upload_pacing_{};
     std::shared_ptr<PacingLog> pacing_log_{};
     bool fps_shown_{false};
     QTimer fps_expiry_{};

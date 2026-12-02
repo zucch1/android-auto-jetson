@@ -222,6 +222,11 @@ if(NOT CMAKE_CROSSCOMPILING)
         set_tests_properties(dummy_display_gpu_upload_pacing PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=xcb;QT_QUICK_BACKEND=rhi;QSG_RHI_BACKEND=opengl;QSG_RENDER_LOOP=basic;LIBGL_ALWAYS_SOFTWARE=1;PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
             TIMEOUT 60)
+        add_test(NAME dummy_display_gpu_upload_pacing_threaded COMMAND "${AA_XVFB_RUN}" -a
+            "$<TARGET_FILE:aa_dummy_display_test>" --gtest_filter=GpuUploadPacingThreaded.*)
+        set_tests_properties(dummy_display_gpu_upload_pacing_threaded PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=xcb;QT_QUICK_BACKEND=rhi;QSG_RHI_BACKEND=opengl;QSG_RENDER_LOOP=threaded;LIBGL_ALWAYS_SOFTWARE=1;PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
+            TIMEOUT 60)
     endif()
 
     add_test(NAME dummy_display_pipeline_matrix COMMAND "${AA_DBUS_RUN_SESSION}" --

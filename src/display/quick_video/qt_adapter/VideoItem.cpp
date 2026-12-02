@@ -226,12 +226,14 @@ void VideoItem::set_upload_host_visible(bool visible) {
     update_visibility();
 }
 
-void VideoItem::publish(const consumer::DecodedFrame& frame) {
+std::uint64_t VideoItem::publish(const consumer::DecodedFrame& frame) {
+    std::uint64_t publication = 0;
     if (upload_) {
         update_visibility();
-        upload_->publish(frame);
+        publication = upload_->publish(frame);
         update();
     }
+    return publication;
 }
 
 void VideoItem::clear_upload() {
