@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <aa/consumer/Decode.hpp>
+
+#include <QMatrix4x4>
+#include <QSGRenderNode>
+#include <atomic>
+#include <functional>
+#include <mutex>
+#include <optional>
+
+class QQuickWindow;
+
+namespace aa::display::quick_video {
+
+struct UploadEvent final {
+    enum class Stage { queued, fence_seen, superseded, hidden, dropped, failed, quarantined, fault };
+    Stage stage{};
+    consumer::DecodedFrame frame{};
+    std::uint64_t drawn_ns{};
+    std::uint64_t observed_ns{};
+    unsigned gl_uploads{};
+    const char* reason{};
+};
+
+using UploadObserver = std::function<void(const UploadEvent&)>;
+
+class UploadScene final {
+public:
+    explicit UploadScene(UploadObserver observer);
+    ~UploadScene();
+    void publish(const consumer::DecodedFrame& frame);
+    void set_visible(bool visible);
+    void clear();
+
+    // Keep the scene and its watchdog alive across Qt's native window deletion.
+    class Teardown final {
+    public:
+        explicit Teardown(std::shared_ptr<UploadScene> scene);
+        ~Teardown();
+        Teardown(const Teardown&) = delete;
+        Teardown& operator=(const Teardown&) = delete;
+
+    private:
+        const std::shared_ptr<UploadScene> scene_;
+    };
+
+    struct Pending final {
+        std::optional<consumer::DecodedFrame> frame;
+        bool detach{};
+        bool hidden{};
+    };
+    Pending take();
+    void emit_event(const UploadEvent& event) const;
+    [[nodiscard]] bool faulted() const { return faulted_.load(); }
+
+private:
+    friend class UploadNode;
+    class Watchdog;
+    void fault(const char* reason);
+    void draw_started(bool consuming);
+    void expect_swap();
+
+    const UploadObserver observer_;
+    std::mutex mutex_;
+    std::optional<consumer::DecodedFrame> pending_;
+    bool visible_{};
+    bool detach_{};
+    std::atomic<bool> faulted_{};
+    std::unique_ptr<Watchdog> watchdog_;
+};
+
+class UploadNode final : public QSGRenderNode {
+public:
+    UploadNode(QQuickWindow* window, std::shared_ptr<UploadScene> scene);
+    ~UploadNode() override;
+    void sync(QRectF rect);
+    void prepare() override;
+    void render(const RenderState* state) override;
+    void releaseResources() override;
+    StateFlags changedStates() const override;
+    RenderingFlags flags() const override;
+    QRectF rect() const override;
+
+private:
+    class Renderer;
+    QQuickWindow* const window_;
+    const std::shared_ptr<UploadScene> scene_;
+    std::unique_ptr<Renderer> renderer_;
+    QMetaObject::Connection after_rendering_;
+    QMetaObject::Connection swapped_;
+    QMetaObject::Connection invalidated_;
+    QRectF rect_;
+    QMatrix4x4 model_;
+};
+
+} // namespace aa::display::quick_video

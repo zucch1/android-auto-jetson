@@ -179,7 +179,11 @@ case "$cmd" in
         # A SIGTERMed display drains and ends its telemetry with
         # telemetry_complete (#90 review 4), unless the case says otherwise.
         if [[ "$cmd" == *"kill 4343"* && "${FAKE_NO_TELEMETRY_COMPLETE:-0}" != 1 ]]; then
-            printf '%s\n' '{"event":"telemetry_complete"}' >> "$FAKE_TARGET/aa-wired-display.log"
+            if [[ -n "${FAKE_REAL_DISPLAY_LOG:-}" ]]; then
+                cat "$FAKE_REAL_DISPLAY_LOG" >> "$FAKE_TARGET/aa-wired-display.log"
+            else
+                printf '%s\n' '{"event":"telemetry_complete"}' >> "$FAKE_TARGET/aa-wired-display.log"
+            fi
             # A second completion record (#90 review 5): the first was not terminal.
             [[ "${FAKE_TELEMETRY_COMPLETE_TWICE:-0}" != 1 ]] ||
                 printf '%s\n' '{"event":"telemetry_complete"}' >> "$FAKE_TARGET/aa-wired-display.log"
@@ -193,6 +197,7 @@ esac
 
 class LiveQaGates(unittest.TestCase):
     script = ""
+    display = None
 
     def run_qa(self, readiness_only: bool, *, projection_timeout_ms: int = 300,
                **env: str) -> tuple[int, dict]:
@@ -269,6 +274,25 @@ class LiveQaGates(unittest.TestCase):
         obs = doc["observables"]
         self.assertTrue(obs["projection_reached"] and obs["video_present"]
                         and obs["audio_present"] and obs["input_evidence"])
+
+    def test_real_default_display_completion_passes_wired_gate(self):
+        if self.display is None:
+            self.skipTest("pass the built aa-dummy-display path to enable this test")
+        with tempfile.TemporaryDirectory(prefix="aa-display-log-") as directory:
+            root = Path(directory)
+            env = dict(os.environ, QT_QPA_PLATFORM="offscreen", XDG_RUNTIME_DIR=directory,
+                       PULSE_SERVER="/nonexistent", PIPEWIRE_REMOTE="/nonexistent")
+            result = subprocess.run(
+                ["dbus-run-session", "--", self.display, "--test-only-control-stdin",
+                 "--video-socket", str(root / "video.sock"), "--input-socket", str(root / "input.sock")],
+                env=env, input="quit\n", capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            log = root / "display.log"
+            log.write_text(result.stdout, encoding="utf-8")
+            code, doc = self.run_qa(False, projection_timeout_ms=PASS_BUDGET_MS,
+                                    FAKE_REAL_DISPLAY_LOG=str(log))
+            self.assertEqual((code, doc["status"]), (0, "PASS"), doc)
+            self.assertEqual(result.stdout.splitlines()[-1], '{"event":"telemetry_complete"}')
 
     def complete(self, **counts: int) -> str:
         record = {"event": "log_complete", "runtime_dropped": 0, "state_overflow": 0,
@@ -845,5 +869,7 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         raise SystemExit("usage: test_live_qa_gates.py <run-wired-live-qa.sh>")
     LiveQaGates.script = Path(sys.argv[1])
+    if len(sys.argv) > 2:
+        LiveQaGates.display = str(Path(sys.argv[2]).resolve())
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(LiveQaGates)
     sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

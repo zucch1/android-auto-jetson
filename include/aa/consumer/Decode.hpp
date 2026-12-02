@@ -2,6 +2,7 @@
 #pragma once
 
 #include <aa/consumer/DecodeTelemetry.hpp>
+#include <aa/consumer/UploadFrame.hpp>
 #include <aa/core/Result.hpp>
 #include <aa/core/Time.hpp>
 #include <aa/ipc/VideoSocket.hpp>
@@ -116,6 +117,9 @@ struct DecodeReport final {
     // Worker watchdog/teardown fault, readable after close().
     std::optional<ErrorCode> worker_fault{};
     DecodeExecution execution{DecodeExecution::synchronous};
+    // Present only for GPU upload. Immutable snapshots survive worker handoff.
+    std::shared_ptr<const std::string> upload_error_detail{};
+    std::shared_ptr<const DecodeColourDisagreement> upload_colour_disagreement{};
 };
 
 // Pure output-path policy (no GStreamer calls): a READY-viable NVMM-only
@@ -151,6 +155,7 @@ struct DecodedFrame final {
     std::uint16_t height{};
     std::vector<std::uint8_t> i420{};
     std::uint8_t fps{30};
+    std::shared_ptr<const UploadFrame> upload{};
 };
 
 using FrameCallback = std::function<void(const DecodedFrame&)>;
@@ -166,6 +171,8 @@ struct DecodeConfig final {
     // start. Arrival is optional (bounded 512 entries / 5s, ambiguous PTS lost).
     DecodeCompletionObserver on_completion{};
     DecodeExecution execution{DecodeExecution::synchronous};
+    // Opt in to stride-preserving, 8-bit NVIDIA output in DecodedFrame::upload.
+    bool gpu_upload{};
 };
 
 // Automatic backend selection and functional software substitution occur
@@ -286,7 +293,8 @@ private:
     [[nodiscard]] static core::Result<DecodeHelper> open_with_clock(
         DecodeConfig config, Now now, const DecodeWorkerTestHooks* hooks = nullptr);
     [[nodiscard]] static core::Result<DecodeHelper> open_local(DecodeConfig config, Now now,
-                                                            const OpenProgress& progress = {});
+                                                            const OpenProgress& progress = {},
+                                                            bool allow_software_upload = false);
     friend class DecodeHelperTestAccess;
 #else
     [[nodiscard]] static core::Result<DecodeHelper> open_local(DecodeConfig config,

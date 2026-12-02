@@ -12,8 +12,8 @@ The native host build and tests require system development packages (matching th
 - **Security & USB**: `libssl-dev` (OpenSSL 3.0), `libusb-1.0-0-dev`.
 - **GStreamer**: `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-tools`, `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-pipewire`.
 - **Audio & IPC**: `pipewire-bin`, `wireplumber`, `pipewire-pulse`, `pulseaudio-utils`, `dbus-daemon`.
-- **Display**: `qt6-base-dev` (Qt 6.4+).
-- **Test tooling**: `valgrind`.
+- **Display**: `qt6-base-dev`, `qt6-declarative-dev` (Qt 6.4+), `libegl-dev`.
+- **Test tooling**: `valgrind`, `xvfb`, `xauth` (for the private X11 OpenGL tests).
 
 ### Audio runtime setup for tests
 

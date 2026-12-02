@@ -122,10 +122,10 @@ if(NOT CMAKE_CROSSCOMPILING)
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
         POSITION_INDEPENDENT_CODE ON)
     target_include_directories(aareceiver-display-qt PUBLIC "${CMAKE_SOURCE_DIR}/src/display/qt_adapter")
-    target_link_libraries(aareceiver-display-qt PUBLIC aareceiver-display PkgConfig::AA_QT6)
+    target_link_libraries(aareceiver-display-qt PUBLIC aareceiver-display PkgConfig::AA_QT6 PRIVATE aa_quick_video)
 
     add_executable(aa-dummy-display ${AA_DISPLAY_APP_SOURCES})
-    target_link_libraries(aa-dummy-display PRIVATE aareceiver-display-qt)
+    target_link_libraries(aa-dummy-display PRIVATE aareceiver-display-qt aa_quick_video)
     set_target_properties(aa-dummy-display PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 
@@ -219,6 +219,12 @@ if(NOT CMAKE_CROSSCOMPILING)
         --display "$<TARGET_FILE:aa-dummy-display>")
     set_tests_properties(dummy_display_pipeline_matrix PROPERTIES
         ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 300)
+
+    add_test(NAME dummy_display_video_path_flags COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tests/display/video_path_flags.py" "$<TARGET_FILE:aa-dummy-display>")
+    set_tests_properties(dummy_display_video_path_flags PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen;PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
+        TIMEOUT 60)
 
     # Executable-level QA (task 24 gate round 2): the SHIPPED aa-dummy-display and
     # the runnable aa-test-receiver run end-to-end on a private bus. replay

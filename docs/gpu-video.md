@@ -403,6 +403,16 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
   the stream's matrix and range (§3, "Colour"). Frames come from the CPU adapter, so §4's fence rules apply only to
   its textures and upload buffers: none is rewritten until its last draw is covered. The pixel, telemetry and
   scene gates are the same as for the other GPU paths. 8-bit only in v1; 10-bit is refused (`codec_unsupported`).
+  - The CPU worker hands off immutable, strided system-memory I420. Copy counters count application row
+    copies and their visible bytes, and upload counters count texel-bearing GL calls, including failed attempts.
+    Internal plugin and graphics-driver copies are outside these counters and require the §16 harness.
+  - On OpenGL contexts without EGL native-fence export, the upload path covers each pass with a checked
+    `glFinish` completion proof. An attempted native fence that fails faults the renderer.
+  - The H.264 SPS VUI takes precedence, followed by parser caps. Decoder caps fill remaining fields. The
+    NVDEC BT.601 defaults leave unspecified matrix and limited range to the §3 fallback. Decoder disagreements
+    with signalled values emit one `video_colour` record per decode session and use the stream values.
+    A midstream change that affects rendering is refused as `colour_unsupported` until the CPU adapter can
+    associate colour metadata with reordered output.
 - **Flags.** `--video-path=automatic|gpu_zero_copy|gpu_blit|gpu_upload|nvdec_cpu|software`, one value per row.
   - The existing `--decoder-backend` keeps its meaning when `--video-path` is absent: `software` is A, `nvidia` is B,
     and `automatic` is today's rule.

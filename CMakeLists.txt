@@ -192,8 +192,8 @@ add_subdirectory(tools/aa-decode-probe)
 include(cmake/ConsumerDecode.cmake)
 # Task 24 dummy display follows the consumer: its host chain requires
 # TARGET aareceiver-consumer (see the integration contract in the module).
-include(cmake/DummyDisplay.cmake)
 include(cmake/QuickVideoPrototype.cmake)
+include(cmake/DummyDisplay.cmake)
 # Task 25 audio pipeline loads cmake/DecodeDependencies.cmake itself (the
 # sanctioned target GStreamer metadata binding) and is placed after the
 # decode-probe subproject, per its integration contract.

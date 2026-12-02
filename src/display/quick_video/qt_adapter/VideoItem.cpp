@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "VideoItem.hpp"
+#include "LatestUse.hpp"
+#include "UploadNode.hpp"
 
+#include <QEvent>
 #include <QMatrix4x4>
 #include <QPainter>
 #include <QQuickRenderTarget>
@@ -14,6 +17,13 @@
 
 namespace aa::display::quick_video {
 namespace {
+
+bool has_opacity(const QQuickItem* item) {
+    for (; item; item = item->parentItem()) {
+        if (item->opacity() <= 0.0) { return false; }
+    }
+    return true;
+}
 
 int rgb_channel(double value) {
     return static_cast<int>(std::lround(std::clamp(value, 0.0, 255.0)));
@@ -83,14 +93,14 @@ public:
         }
         used_this_pass_ = true;
         // An earlier fence is obsolete as soon as this pass references the lease.
-        latest_use_ = {};
+        latest_use_.begin();
         painter.drawImage(rect, *image_);
     }
 
     void finish_pass() {
         const std::lock_guard lock(mutex_);
         if (used_this_pass_) {
-            latest_use_ = displayed_->fence_after_pass();
+            latest_use_.cover(displayed_->fence_after_pass());
             used_this_pass_ = false;
             if (detach_after_pass_) {
                 retire();
@@ -122,8 +132,8 @@ public:
 private:
     void retire() {
         image_.reset();
-        if (latest_use_) {
-            std::move(*displayed_).retire(latest_use_);
+        if (latest_use_.proof()) {
+            std::move(*displayed_).retire(latest_use_.proof());
         }
         displayed_.reset();
         used_this_pass_ = false;
@@ -135,7 +145,7 @@ private:
     std::optional<MockFrameLease> pending_;
     std::optional<MockFrameLease> displayed_;
     std::optional<QImage> image_;
-    MockFrameLease::PassFence latest_use_{};
+    LatestUse<MockFrameLease::PassFence> latest_use_{};
     bool used_this_pass_{};
     bool detach_after_pass_{};
     bool hidden_{};
@@ -197,34 +207,84 @@ VideoItem::VideoItem(QQuickItem* parent) : QQuickItem(parent) {
 VideoItem::~VideoItem() {
     disconnect(this, &QQuickItem::windowChanged, this, &VideoItem::attach);
     disconnect(this, &QQuickItem::visibleChanged, this, &VideoItem::update_visibility);
+    if (observed_window_) { observed_window_->removeEventFilter(this); }
     disconnect(visibility_);
     disconnect(invalidation_);
     if (scene_) {
         scene_->set_visible(false);
     }
+    if (upload_) { upload_->set_visible(false); }
+}
+
+void VideoItem::enable_upload(UploadObserver observer) {
+    upload_ = std::make_shared<UploadScene>(std::move(observer));
+    update_visibility();
+}
+
+void VideoItem::set_upload_host_visible(bool visible) {
+    upload_host_visible_ = visible;
+    update_visibility();
+}
+
+void VideoItem::publish(const consumer::DecodedFrame& frame) {
+    if (upload_) {
+        update_visibility();
+        upload_->publish(frame);
+        update();
+    }
+}
+
+void VideoItem::clear_upload() {
+    if (upload_) {
+        upload_->clear();
+        update();
+    }
+}
+
+UploadScene::Teardown VideoItem::begin_upload_teardown() {
+    return UploadScene::Teardown{upload_};
 }
 
 void VideoItem::attach(QQuickWindow* window) {
+    if (observed_window_) { observed_window_->removeEventFilter(this); }
+    observed_window_ = window;
     disconnect(visibility_);
     disconnect(invalidation_);
     if (scene_) {
         scene_->set_visible(false);
         scene_.reset();
     }
+    if (window) {
+        window->installEventFilter(this);
+        visibility_ = connect(window, &QWindow::visibilityChanged, this, &VideoItem::update_visibility);
+    }
     if (window && window->rendererInterface()->graphicsApi() == QSGRendererInterface::Software) {
         scene_ = std::make_shared<Scene>();
-        visibility_ = connect(window, &QWindow::visibleChanged, this, &VideoItem::update_visibility);
         invalidation_ = connect(window, &QQuickWindow::sceneGraphInvalidated, window,
             [scene = scene_] { scene->invalidate(); }, Qt::DirectConnection);
+    }
+    update_visibility();
+}
+
+bool VideoItem::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == observed_window_.data() && event->type() == QEvent::Expose) {
         update_visibility();
     }
+    return QQuickItem::eventFilter(watched, event);
 }
 
 void VideoItem::update_visibility() {
+    auto* quick_window = window();
+    const bool visible_window = quick_window && isVisible() && quick_window->isVisible() &&
+        quick_window->visibility() != QWindow::Minimized;
+    if (upload_) {
+        upload_->set_visible(visible_window && upload_host_visible_ && quick_window->isExposed() &&
+                             !boundingRect().isEmpty() && has_opacity(this));
+    }
     if (scene_) {
-        // An offscreen render-control window has an explicit target and never
-        // becomes visible through the window system.
-        scene_->set_visible(isVisible() && (window()->isVisible() || !window()->renderTarget().isNull()));
+        // The software prototype also supports an offscreen render-control target.
+        scene_->set_visible(visible_window ||
+            (quick_window && isVisible() && !quick_window->renderTarget().isNull()));
     }
 }
 
@@ -242,6 +302,11 @@ std::uint64_t VideoItem::superseded() const {
 }
 
 QSGNode* VideoItem::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
+    if (upload_) {
+        auto* node = old ? static_cast<UploadNode*>(old) : new UploadNode(window(), upload_);
+        node->sync(boundingRect());
+        return node;
+    }
     if (!scene_) {
         delete old;
         return nullptr;
