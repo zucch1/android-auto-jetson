@@ -836,6 +836,22 @@ private:
         last_released_ = ReleasedHold{front.content, hold};
     }
 
+    // #85 PR 7 (§12): the slot each held frame was scheduled for, keyed by the
+    // wire timestamp the consumer receives, so presentation can be judged
+    // against it (tools/perf/aa_video_pacing.py). Media telemetry: rate-limited
+    // per kind and counted when dropped, never waiting for the sink.
+    void log_release_locked(const DelayedMessage& item, std::chrono::nanoseconds hold) {
+        const auto ns = [](std::chrono::steady_clock::time_point at) {
+            return std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count());
+        };
+        const auto slot = item.content + std::chrono::duration_cast<std::chrono::steady_clock::duration>(hold);
+        defer_media("video_release", "{\"event\":\"video_release\",\"timestamp_ns\":" +
+              std::to_string(static_cast<std::uint64_t>(item.header.timestamp.count)) +
+              ",\"slot_ns\":" + ns(slot) + ",\"arrived_ns\":" + ns(item.arrived) +
+              ",\"released_ns\":" + ns(now_locked()) +
+              ",\"stream_epoch\":" + std::to_string(item.stream_epoch) + "}");
+    }
+
     // Counts and logs a frame whose requested hold the cap clips (once per
     // frame, when it is released with the capped hold).
     void note_capped_locked(std::chrono::nanoseconds requested) {
@@ -865,6 +881,7 @@ private:
         delayed_bytes_ -= item.payload.size();
         note_released_locked(item, applied.hold);
         if (pacing_) { note_mapping_locked(item); }
+        log_release_locked(item, applied.hold);
         try {
             return deliver_locked(lock, protocol::MessageView{item.header, item.payload},
                                   item.stream_epoch, item.keyframe);

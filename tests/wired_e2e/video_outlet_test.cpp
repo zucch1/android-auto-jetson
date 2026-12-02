@@ -2344,6 +2344,39 @@ TEST(WiredReceiver, PresentationDelayHoldsVideoForThePlayoutDepthWithItsArrivalS
     EXPECT_FALSE(complete(Milliseconds{20}));
 }
 
+// #85 PR 7 (§12): every held frame's scheduled slot is logged with the wire
+// timestamp the consumer receives, on the rate-limited media lane, so the
+// display's paint can be judged against it (tools/perf/aa_video_pacing.py).
+TEST(WiredReceiver, HeldFramesLogTheirReleaseSlotByWireTimestamp) {
+    using namespace std::chrono_literals;
+    std::vector<std::pair<std::string, std::string>> media;
+    VideoOutlet outlet{[](const std::string&) {}, [&](std::string_view kind, const std::string& line) {
+        media.emplace_back(std::string{kind}, line);
+    }};
+    auto now = std::chrono::steady_clock::time_point{} + 10s;
+    VideoOutlet::IdrRecoveryHooks hooks;
+    hooks.clock = [&] { return now; };
+    outlet.set_idr_recovery(std::move(hooks));
+    auto pair = videotest::make_pair({});
+    ASSERT_TRUE(pair);
+    outlet.install(std::move(pair.value().producer));
+    outlet.set_presentation_delay(120ms);
+    const p::MessageHeader header{p::ChannelRole::video, 1, aa::core::Nanoseconds{5'000'000'000}};
+    ASSERT_TRUE(outlet.on_message({header, wiredtest::kVideoIdr}));
+    now += 125ms; // released 5 ms after its slot
+    ASSERT_TRUE(outlet.service_pending());
+    const auto record = std::find_if(media.begin(), media.end(), [](const auto& entry) {
+        return entry.first == "video_release";
+    });
+    ASSERT_NE(record, media.end());
+    EXPECT_EQ(record->second.rfind("{\"event\":\"video_release\",\"timestamp_ns\":5000000000,"
+                                   "\"slot_ns\":10120000000,\"arrived_ns\":10000000000,"
+                                   "\"released_ns\":10125000000,\"stream_epoch\":", 0), 0U) << record->second;
+    EXPECT_EQ(std::count_if(media.begin(), media.end(), [](const auto& entry) {
+        return entry.first == "video_release";
+    }), 1);
+}
+
 // Without a delay (wired) a frame is forwarded during on_message as before.
 TEST(WiredReceiver, NoPresentationDelayForwardsAtOnce) {
     VideoOutlet outlet{[](const std::string&) {}};

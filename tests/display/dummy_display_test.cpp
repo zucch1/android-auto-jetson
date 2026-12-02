@@ -207,30 +207,74 @@ TEST(DummyDisplayContractRender, PaintCompletionRetainsCorrelationAndIgnoresRepa
               std::string::npos);
 }
 
-TEST(DummyDisplayContractRender, UndrawnFrameIsReportedSupersededWithItsCause) {
+TEST(DummyDisplayContractRender, UndrawnFramesGetOneTerminalRecordOnTheDroppableLane) {
     // #85 PR 7 (§12): the widget keeps one pending frame and draws the newest;
-    // the one it never drew is reported once, with a cause.
+    // a frame it never drew is recorded once, superseded or discarded at a
+    // stream boundary, through the writer's droppable lane only.
     static_cast<void>(qt_app());
     CountingInputSink input;
     aa::display::qt_adapter::ProjectionWidget widget(input, VideoProfile{2, 2, 30});
-    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-    aa::consumer::DecodedFrame frame{7, 4, now - 2'000'000, 2, 2, {80, 80, 80, 80, 128, 128}};
+    std::mutex out_mutex;
+    std::vector<std::string> delivered;
+    aa::display::TelemetryWriter writer([&](const std::string& line) {
+        std::lock_guard lock(out_mutex);
+        delivered.push_back(line);
+        return true;
+    });
+    writer.set_completion_record("{\"event\":\"telemetry_complete\"}");
+    widget.set_telemetry_writer(&writer);
+    widget.on_video_stream(1);
+    aa::consumer::DecodedFrame frame{7, 4, 1'000'000, 2, 2, {80, 80, 80, 80, 128, 128}};
+    widget.on_frame(frame);
+    frame.frame = 8;
+    frame.timestamp_ns = 18'446'744'073'709'551'615ULL; // carried unchanged
+    widget.on_frame(frame);
+    static_cast<void>(widget.grab());
+    static_cast<void>(widget.grab());
+    // Stop after an offer, before paint.
+    frame.frame = 9;
+    frame.timestamp_ns = 2'000'000;
+    widget.on_frame(frame);
+    widget.set_status(aa::display::DisplayState::idle);
+    // A new stream after an offer, before paint.
+    widget.on_video_stream(2);
+    frame.frame = 10;
+    widget.on_frame(frame);
+    widget.on_video_stream(3);
+    widget.set_telemetry_writer(nullptr);
+    ASSERT_TRUE(writer.close(std::chrono::seconds{2}));
+
+    std::lock_guard lock(out_mutex);
+    std::string all;
+    for (const auto& line : delivered) { all += line; }
+    EXPECT_TRUE(std::regex_search(all, std::regex{
+        "\\{\"event\":\"video_superseded\",\"frame\":7,\"timestamp_ns\":1000000,\"generation\":1,"
+        "\"offered_ns\":[0-9]+,\"lost_ns\":[0-9]+,\"by_frame\":8,\"by_timestamp_ns\":18446744073709551615,"})) << all;
+    EXPECT_NE(all.find("\"event\":\"video_presented\",\"frame\":8,\"scheduled_ns\":18446744073709551615,"),
+              std::string::npos) << all;
+    EXPECT_NE(all.find("{\"event\":\"video_stream_discarded\",\"frame\":9,\"timestamp_ns\":2000000,\"generation\":1,"),
+              std::string::npos) << all;
+    EXPECT_NE(all.find("{\"event\":\"video_stream_discarded\",\"frame\":10,\"timestamp_ns\":2000000,\"generation\":2,"),
+              std::string::npos) << all;
+    EXPECT_EQ(all.find("\"frame\":7,\"scheduled_ns\""), std::string::npos) << all;
+    EXPECT_EQ(delivered.back(), "{\"event\":\"telemetry_complete\"}\n");
+}
+
+TEST(DummyDisplayContractRender, PacingRecordsAreNeverWrittenWithoutAWriter) {
+    // No synchronous write on the GUI thread: without a writer the pacing
+    // records are counted, not printed (video_presented keeps its old path).
+    static_cast<void>(qt_app());
+    CountingInputSink input;
+    aa::display::qt_adapter::ProjectionWidget widget(input, VideoProfile{2, 2, 30});
+    aa::consumer::DecodedFrame frame{7, 4, 1'000'000, 2, 2, {80, 80, 80, 80, 128, 128}};
     testing::internal::CaptureStdout();
     widget.on_frame(frame);
     frame.frame = 8;
-    frame.timestamp_ns = now - 1'000'000; // scheduled 1 ms after frame 7
     widget.on_frame(frame);
-    static_cast<void>(widget.grab());
-    static_cast<void>(widget.grab());
+    widget.set_status(aa::display::DisplayState::idle);
     const auto output = testing::internal::GetCapturedStdout();
-    EXPECT_TRUE(std::regex_search(output, std::regex{
-        "\\{\"event\":\"video_superseded\",\"frame\":7,\"by_frame\":8,\"scheduled_ns\":" +
-        std::to_string(now - 2'000'000) + ",\"deadline_ns\":[0-9]+,\"offered_ns\":[0-9]+,"
-        "\"replaced_ns\":[0-9]+,\"cause\":\"source_burst\"\\}\n"})) << output;
-    EXPECT_EQ(output.find("video_superseded", output.find("video_superseded") + 1), std::string::npos);
-    EXPECT_NE(output.find("\"event\":\"video_presented\",\"frame\":8,"), std::string::npos) << output;
-    EXPECT_EQ(output.find("\"event\":\"video_presented\",\"frame\":7,"), std::string::npos) << output;
+    EXPECT_EQ(output.find("video_superseded"), std::string::npos) << output;
+    EXPECT_EQ(output.find("video_stream_discarded"), std::string::npos) << output;
 }
 
 TEST(DummyDisplayContractRender, DecodeLossTelemetryIsCumulativeReasonedAndRateLimited) {

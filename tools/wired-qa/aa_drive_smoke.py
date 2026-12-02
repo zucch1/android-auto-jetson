@@ -163,7 +163,8 @@ RECORD_FUTURE_SKEW_S = 300
 QUALIFIED_PROFILE = "1280x720@30:h264"
 
 PER_FRAME = ("video_ipc_send", "video_ipc_receive", "video_decode_completed", "video_presented",
-             "audio_write_completed", "input_forwarded", "media_timing", "ok", "status")
+             "audio_write_completed", "input_forwarded", "media_timing", "ok", "status",
+             "video_release", "video_superseded", "video_stream_discarded")
 PROCESS_NAMES = (*transport.RECEIVER_COMMS, "aa-dummy-displa")  # /proc comm is 15 chars
 BUILD_NAMES = ("cmake", "ninja", "make", "c++", "g++", "gcc", "cc1plus", "ctest", "nvcc")
 

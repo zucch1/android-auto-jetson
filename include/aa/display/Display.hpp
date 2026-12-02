@@ -82,6 +82,9 @@ public:
     FrameTarget& operator=(FrameTarget&&) = delete;
 
     virtual void on_frame(const consumer::DecodedFrame& frame) = 0;
+    // A decode session (stream) started with this generation, or the current
+    // one ended (0). Frames of a new generation follow. Default: ignored.
+    virtual void on_video_stream(std::uint64_t generation) { static_cast<void>(generation); }
 };
 
 // Decode-session seam: production wraps aa::consumer::DecodeHelper; tests

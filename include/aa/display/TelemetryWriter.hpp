@@ -33,6 +33,12 @@ inline bool default_stderr_sink(const std::string& line) {
 // only take the queue mutex; the sink is exclusively called by the worker, so a
 // producer (the GUI thread) never waits on stdout. A full queue or failed write
 // fails closed: later events are counted as undelivered, never written.
+// A second, droppable lane (enqueue_droppable) carries lower-priority records
+// (#85 PR 7: per-frame pacing facts). It has its own bound, is written only
+// when the main queue is empty, and never fails the writer: a record that
+// finds it full or the writer closed/failed is dropped and counted. When any
+// were dropped, the worker writes one telemetry_droppable_dropped line before
+// the completion record, so a log never hides the loss.
 // Shutdown safety: the worker thread captures a shared_ptr to the internal state,
 // so if close() times out and detaches the worker, no detached thread ever touches
 // freed memory when the TelemetryWriter is destroyed.
@@ -40,8 +46,9 @@ class TelemetryWriter final {
 public:
     using Sink = std::function<bool(const std::string&)>;
 
-    explicit TelemetryWriter(Sink sink = default_stdout_sink, std::size_t capacity = 4096)
-        : state_(std::make_shared<SharedState>(std::move(sink), capacity)) {
+    explicit TelemetryWriter(Sink sink = default_stdout_sink, std::size_t capacity = 4096,
+                             std::size_t droppable_capacity = 256)
+        : state_(std::make_shared<SharedState>(std::move(sink), capacity, droppable_capacity)) {
         worker_ = std::thread([state = state_] { run(state); });
     }
 
@@ -72,6 +79,33 @@ public:
         return true;
     }
 
+    // Lower priority than enqueue(): never displaces a main record, never
+    // marks the writer failed. Returns false when the record was dropped.
+    [[nodiscard]] bool enqueue_droppable(std::string line) {
+        if (line.empty()) {
+            return true;
+        }
+        if (line.back() != '\n') {
+            line.push_back('\n');
+        }
+        std::lock_guard lock(state_->mutex);
+        if (state_->closed || state_->failed || state_->droppable.size() >= state_->droppable_capacity) {
+            ++state_->droppable_dropped;
+            return false;
+        }
+        state_->droppable.push_back(std::move(line));
+        state_->ready.notify_one();
+        return true;
+    }
+
+    [[nodiscard]] std::size_t droppable_dropped() const {
+        if (!state_) {
+            return 0;
+        }
+        std::lock_guard lock(state_->mutex);
+        return state_->droppable_dropped;
+    }
+
     // Allows deterministic tests to inject a blocked/failing sink and bounded
     // shutdown without making GUI-side producers wait for that sink.
     // Idempotent: after the first close() (clean or timed out and detached),
@@ -98,6 +132,8 @@ public:
             state_->failed = true;
             state_->undelivered_count += state_->queue.size() + 1;
             state_->queue.clear();
+            state_->droppable_dropped += state_->droppable.size();
+            state_->droppable.clear();
             lock.unlock();
             if (worker_.joinable()) {
                 worker_.detach();
@@ -126,7 +162,8 @@ public:
         }
         std::unique_lock lock(state_->mutex);
         return state_->drained.wait_for(lock, timeout, [state = state_] {
-            return state->failed || (state->queue.empty() && !state->in_flight);
+            return state->failed ||
+                (state->queue.empty() && state->droppable.empty() && !state->in_flight);
         }) && !state_->failed;
     }
 
@@ -172,6 +209,9 @@ private:
         std::condition_variable ready;
         std::condition_variable drained;
         std::deque<std::string> queue;
+        const std::size_t droppable_capacity;
+        std::deque<std::string> droppable;
+        std::size_t droppable_dropped{0};
         bool closed{false};
         bool failed{false};
         bool exited{false};
@@ -179,8 +219,8 @@ private:
         std::size_t undelivered_count{0};
         std::string completion;
 
-        SharedState(Sink s, std::size_t cap)
-            : sink(std::move(s)), capacity(cap) {}
+        SharedState(Sink s, std::size_t cap, std::size_t droppable_cap)
+            : sink(std::move(s)), capacity(cap), droppable_capacity(droppable_cap) {}
     };
 
     static void run(const std::shared_ptr<SharedState>& state) {
@@ -188,13 +228,19 @@ private:
             std::string line;
             {
                 std::unique_lock lock(state->mutex);
-                state->ready.wait(lock, [&] { return state->closed || !state->queue.empty(); });
-                if (state->queue.empty() && state->closed) {
+                state->ready.wait(lock, [&] {
+                    return state->closed || !state->queue.empty() || !state->droppable.empty();
+                });
+                if (state->queue.empty() && state->droppable.empty() && state->closed) {
                     break;
                 }
                 if (!state->queue.empty()) {
                     line = std::move(state->queue.front());
                     state->queue.pop_front();
+                    state->in_flight = true;
+                } else if (!state->droppable.empty()) {
+                    line = std::move(state->droppable.front());
+                    state->droppable.pop_front();
                     state->in_flight = true;
                 }
             }
@@ -205,23 +251,35 @@ private:
                     state->failed = true;
                     state->undelivered_count += state->queue.size() + 1;
                     state->queue.clear();
+                    state->droppable_dropped += state->droppable.size();
+                    state->droppable.clear();
                     break;
                 }
             }
             {
                 std::lock_guard lock(state->mutex);
                 state->in_flight = false;
-                if (state->queue.empty()) {
+                if (state->queue.empty() && state->droppable.empty()) {
                     state->drained.notify_all();
                 }
             }
         }
         std::string completion;
+        std::string dropped;
         {
             std::lock_guard lock(state->mutex);
             if (!state->failed && state->queue.empty() && state->undelivered_count == 0) {
                 completion = state->completion;
+                if (state->droppable_dropped > 0) {
+                    dropped = "{\"event\":\"telemetry_droppable_dropped\",\"dropped\":" +
+                        std::to_string(state->droppable_dropped) + "}\n";
+                }
             }
+        }
+        if (!dropped.empty() && !state->sink(dropped)) {
+            std::lock_guard lock(state->mutex);
+            state->failed = true;
+            completion.clear();
         }
         if (!completion.empty() && !state->sink(completion)) {
             std::lock_guard lock(state->mutex);

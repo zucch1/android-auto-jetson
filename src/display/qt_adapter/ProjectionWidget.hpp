@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -50,6 +51,7 @@ public:
                               QWidget* parent = nullptr);
 
     void on_frame(const consumer::DecodedFrame& frame) override;
+    void on_video_stream(std::uint64_t generation) override;
     void set_input_viewport(std::uint16_t width, std::uint16_t height) { input_width_ = width; input_height_ = height; }
 
     void set_status(DisplayState state);
@@ -106,6 +108,7 @@ private:
     void paint_hud(QPainter& painter);
     void paint_error(QPainter& painter) const;
     void expire_stale_fps();
+    void write_pacing(std::string line);
 
     InputSink& input_;
     ProjectionControl* control_{nullptr};
@@ -126,6 +129,7 @@ private:
     std::uint32_t touch_y_{};
     FpsMeter fps_meter_{};
     PresentationPacing pacing_{};
+    std::uint64_t pacing_dropped_{};
     bool fps_shown_{false};
     QTimer fps_expiry_{};
     std::uint16_t width_{};

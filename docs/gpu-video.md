@@ -459,33 +459,41 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
 - **PR 7 tests:** schedule replay, clock discontinuity, late bursts and video smoothness, with the A/V gates
   unchanged.
 
-**As implemented in PR 7** (`include/aa/display/PresentationPacing.hpp`; accounting only, no presentation change):
+**As implemented in PR 7.** It records and reports pacing; it changes no presentation, release or A/V
+behaviour.
 - **No consumer hold.** The presenter keeps one pending frame and draws the newest at its next pass; nothing is
-  delayed or dropped by pacing. The CPU raster path (`ProjectionWidget`) already behaved this way and now reports
-  it. The GPU item takes the same accounting when it presents real frames (PR 5 integration).
-- **Scheduled deadline.** A frame's timestamp is its content time on the receiver's monotonic clock (#256), the
-  consumer's clock too. Its deadline is the timestamp plus the least (mailbox entry − timestamp) of the last 4 s:
-  the receiver's hold plus the least socket and decode delay. No IPC field is added. A frame is **late** when
-  drawn more than one refresh after its deadline.
-- **Discontinuities.** A timestamp that does not increase restarts the schedule (`restarts`). A schedule that
-  moves earlier is followed at once (least delay). One that moves later (a longer hold, a re-anchored content
-  clock) is followed after at least 8 frames over at least 500 ms that are each over a refresh late, at a
-  lateness steady within half a refresh, and each keeping the content cadence (`rebases`). A late burst drains, so
-  it is never a move. Limit: a late period longer than the 4 s window becomes the baseline, as in the receiver's
-  envelope (the receiver re-anchors frames more than 2 s late itself).
-- **Supersession causes** (first that applies, judged when an undrawn frame is replaced):
-  `presenter_stall` (no pass for 1.5 refreshes since the oldest undrawn frame; when frames come under 1.5
-  refreshes apart the first loss of a stall is judged by the next rules), `late` (the replaced frame entered
-  over a refresh after its deadline), `source_burst` (the schedule put the two under half a refresh apart),
-  `phase_collision` (both on schedule and spaced, but no pass fell between them). The refresh is the screen's.
-- **Telemetry.** `video_superseded` per lost frame (`frame`, `by_frame`, `scheduled_ns`, `deadline_ns`,
-  `offered_ns`, `replaced_ns`, `cause`), and at most once a second `video_pacing` with cumulative `offered`,
-  `presented`, `superseded`, one `superseded_<cause>` count per cause, `late`, `late_max_ms` (since the previous
-  line), `rebases`, `restarts` and `refresh_ns`. `video_presented` and every A/V input are unchanged.
+  delayed or dropped by pacing. The CPU raster path (`ProjectionWidget`) already behaved this way and now records
+  it (`include/aa/display/PresentationPacing.hpp`). Every offered frame ends presented (`video_presented`),
+  superseded (`video_superseded`: replaced before any pass drew it) or discarded at a stream boundary
+  (`video_stream_discarded`: stopped, or a new decode session began, while it was pending).
+- **Deadline = the receiver's slot.** The receiver logs, for every frame it held, the slot it computed (#256:
+  content time + hold) as `video_release` (`timestamp_ns`, the wire timestamp; `slot_ns`; `arrived_ns`;
+  `released_ns`; `stream_epoch`) on its rate-limited, drop-counting media lane. The display logs observed facts
+  only, keyed by the same wire timestamp: mailbox entry, paint, the frame that replaced it, the oldest frame owed a
+  pass, the last pass of this stream generation and the screen's refresh (`null` when unknown). No IPC field is
+  added (the 56-byte frame header has no spare field) and the A/V correlation stamp is unchanged. Nothing infers a
+  schedule from the frames.
+- **Judged afterwards** by `tools/perf/aa_video_pacing.py` (report only): lateness = paint − slot (it includes
+  socket and decode); **late** = over two refreshes (one for socket and decode, one for the next pass); spacing
+  error = |paint spacing − slot spacing| of consecutive frames; and one cause per lost frame, the first that
+  applies: `stream_end`, `stream_change` (different receiver streams), `presenter_stall` (no pass for 1.5 refreshes
+  since the oldest frame owed one), `unjoined` (a needed slot is missing), `indeterminate` (refresh unknown, or no
+  pass yet in this stream), `late` (entered the mailbox over a refresh after its slot), `source_burst` (slots under
+  half a refresh apart), `phase_collision` (on schedule and spaced, but no pass between them). A backlog draining
+  slowly stays late for its whole length; a longer receiver hold is not lateness.
+- **Telemetry lanes.** Pacing records use the telemetry writer's droppable lane (`enqueue_droppable`): bounded on its
+  own, written only when the main queue is empty, never failing the writer or displacing `video_presented`, control
+  or completion records. Drops are counted (`records_dropped` in the 1/s `video_pacing` summary) and reported as
+  one `telemetry_droppable_dropped` line before `telemetry_complete`. Without a writer they are counted, never
+  written on the GUI thread.
+- **Stream generations.** `DisplayController` gives each decode session a generation (`FrameTarget::on_video_stream`;
+  0 = ended); a profile reopen is a new one even when timestamps keep increasing.
+- **GPU presenters** (PR 5 integration, #279) call the same entry points: `offer()` when a frame enters the item's
+  mailbox, `pass()` after the pass that drew it, `end_stream()` when the item is cleared, with the same writer lane.
 - **Replay** of the A26 Wi-Fi capture (the #256 fixture, receiver release simplified, 200 ms hold, 60 Hz passes):
   phone pacing leaves 1 of 2,159 frames superseded and a p99 of 8.4 ms between a drawn frame's spacing and the
-  phone's; arrival pacing gives 390 superseded (325 `source_burst`) and 116.6 ms. A 600 ms drought is reported as
-  `late`, never as a schedule move.
+  phone's, with paint within two refreshes of its slot at p99; arrival pacing gives 390 superseded (about 325
+  `source_burst` against its slots) and 116.6 ms.
 - **`__GL_YIELD`.** Nothing in this repository sets it. It belongs to the environment of the process that owns
   the GL context (the infotainment app, or the reference display's launcher), for example `__GL_YIELD=USLEEP`
   in that service's environment. Qualification records the value with the run (`env` of the display process).
