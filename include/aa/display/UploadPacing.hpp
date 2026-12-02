@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 
 namespace aa::display {
 
@@ -35,7 +36,8 @@ namespace aa::display {
 // earlier one has arrived. `owed_since_ns` is the publish time of the oldest
 // publication since the last one drawn or dropped, as on the CPU path.
 // finish() writes every report already received and ends the rest as
-// discarded; a full window ends only its oldest unreported publication.
+// discarded; a full window ends only its oldest unreported publication, and
+// counts it (take_evicted) so the owner can mark its log incomplete.
 //
 // Qt-free; one thread (the GUI thread); owns no frames; no allocation.
 class UploadPacing final {
@@ -77,7 +79,10 @@ public:
     void published(std::uint64_t publication, std::uint64_t frame, std::uint64_t timestamp_ns, std::int64_t now_ns,
                    Push&& push) {
         if (publication == 0) { return; }
-        if (count_ == kWindow) { end_oldest(now_ns, push); }
+        if (count_ == kWindow) {
+            ++evicted_;
+            end_oldest(now_ns, push);
+        }
         flights_[(head_ + count_) % kWindow] =
             Flight{publication, frame, timestamp_ns, generation_, now_ns, std::nullopt};
         ++count_;
@@ -113,6 +118,8 @@ public:
     }
 
     [[nodiscard]] std::size_t in_flight() const noexcept { return count_; }
+    // Publications a full window ended unresolved since the last call.
+    [[nodiscard]] std::uint64_t take_evicted() noexcept { return std::exchange(evicted_, 0); }
 
 private:
     struct Flight final {
@@ -214,6 +221,7 @@ private:
     std::size_t refresh_count_{};
     std::uint64_t generation_{};
     std::int64_t owed_since_ns_{};
+    std::uint64_t evicted_{};
     bool owed_{};
 };
 
@@ -225,8 +233,11 @@ class UploadReportRing final {
 public:
     static constexpr std::size_t kSize{256};
 
-    UploadReportRing() noexcept {
-        for (std::size_t i = 0; i < kSize; ++i) { cells_[i].sequence.store(i, std::memory_order_relaxed); }
+    // `start` is a test seam: positions near SIZE_MAX exercise wraparound.
+    explicit UploadReportRing(std::size_t start = 0) noexcept : enqueue_(start), dequeue_(start) {
+        for (std::size_t i = 0; i < kSize; ++i) {
+            cells_[(start + i) % kSize].sequence.store(start + i, std::memory_order_relaxed);
+        }
     }
     UploadReportRing(const UploadReportRing&) = delete;
     UploadReportRing& operator=(const UploadReportRing&) = delete;
@@ -236,13 +247,15 @@ public:
         for (;;) {
             auto& cell = cells_[position % kSize];
             const auto sequence = cell.sequence.load(std::memory_order_acquire);
-            if (sequence == position) {
+            // Modular distance: correct across size_t wraparound.
+            const auto distance = static_cast<std::ptrdiff_t>(sequence - position);
+            if (distance == 0) {
                 if (enqueue_.compare_exchange_weak(position, position + 1, std::memory_order_relaxed)) {
                     cell.report = report;
                     cell.sequence.store(position + 1, std::memory_order_release);
                     return true;
                 }
-            } else if (sequence < position) {
+            } else if (distance < 0) {
                 dropped_.fetch_add(1, std::memory_order_relaxed);
                 return false;
             } else {

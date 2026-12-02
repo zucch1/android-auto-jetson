@@ -170,6 +170,7 @@ private:
     FpsMeter fps_meter_{};
     PresentationPacing pacing_{};
     UploadPacing upload_pacing_{};
+    std::uint64_t upload_reports_lost_seen_{};
     std::shared_ptr<PacingLog> pacing_log_{};
     bool fps_shown_{false};
     QTimer fps_expiry_{};

@@ -79,6 +79,14 @@ public:
         return true;
     }
 
+    // Records the owner lost before they could be pushed (#282: gpu_upload
+    // reports lost in the handoff, publications evicted unresolved). They
+    // count in `dropped`, so the file never looks complete without them.
+    void count_lost(std::uint64_t lost) noexcept {
+        std::lock_guard lock(mutex_);
+        dropped_ += lost;
+    }
+
     [[nodiscard]] std::uint64_t dropped() const {
         std::lock_guard lock(mutex_);
         return dropped_;

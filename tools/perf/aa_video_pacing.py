@@ -22,7 +22,9 @@ the qualification logs:
 
 Each file ends with ``pacing_log_end``, its drop count and its ``io_errors``
 (records whose write failed, failed flushes; sticky). A file without that
-line, or with io_errors other than 0, is incomplete: ``complete`` is false and
+line, or with io_errors or dropped other than 0, is incomplete (a dropped
+record, or a gpu_upload report lost before it was written, leaves outcomes
+missing or misattributed): ``complete`` is false and
 its figures are not evidence. Both use the steady
 clock of one host. A display record joins a receiver record only when both
 the AU id and the wire timestamp match; a duplicate key is dropped as
@@ -206,7 +208,7 @@ def analyze(receiver: Iterable[dict], display: Iterable[dict]) -> dict:
         "display_dropped": _int(display_end.get("dropped")) if display_end else None,
         "receiver_io_errors": _int(receiver_end.get("io_errors")) if receiver_end else None,
         "display_io_errors": _int(display_end.get("io_errors")) if display_end else None,
-        "complete": all(end is not None and _int(end.get("io_errors")) == 0
+        "complete": all(end is not None and _int(end.get("io_errors")) == 0 and _int(end.get("dropped")) == 0
                         for end in (receiver_end, display_end)),
     }
 

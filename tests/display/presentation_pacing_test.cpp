@@ -580,7 +580,10 @@ TEST(UploadPacing, AFullWindowEndsOnlyItsOldestUnreportedFrame) {
     r.drawn(2, kT0 + 5 * kMs); // buffered behind 1
     for (std::uint64_t f = 3; f <= UploadPacing::kWindow; ++f) { r.published(f, kT0 + static_cast<std::int64_t>(f)); }
     EXPECT_TRUE(r.out.empty());
+    EXPECT_EQ(r.upload.take_evicted(), 0U);
     r.published(UploadPacing::kWindow + 1, kT0 + 6 * kMs);
+    EXPECT_EQ(r.upload.take_evicted(), 1U); // counted for the log footer
+    EXPECT_EQ(r.upload.take_evicted(), 0U);
     ASSERT_EQ(r.out.size(), 2U);
     EXPECT_EQ(r.out[0].kind, Kind::discarded);
     EXPECT_EQ(r.out[0].frame, 1U);
@@ -639,6 +642,43 @@ TEST(UploadReportRing, AProducerNeverWaitsOnAStalledConsumer) {
         EXPECT_EQ(report->publication, i + 1);
     }
     EXPECT_FALSE(ring.pop());
+}
+
+TEST(UploadReportRing, PositionsWrapAroundSizeMax) {
+    // Review P3: near SIZE_MAX a full ring must still report full, not spin.
+    UploadReportRing ring(std::numeric_limits<std::size_t>::max() - 10);
+    std::uint64_t next = 1;
+    for (int round = 0; round < 3; ++round) {
+        std::uint64_t accepted = 0;
+        for (std::size_t i = 0; i < UploadReportRing::kSize + 5; ++i) {
+            if (ring.push({next + i, Fate::drawn, 1, 0, 0})) { ++accepted; }
+        }
+        EXPECT_EQ(accepted, UploadReportRing::kSize);
+        for (std::size_t i = 0; i < UploadReportRing::kSize; ++i) {
+            const auto report = ring.pop();
+            ASSERT_TRUE(report);
+            EXPECT_EQ(report->publication, next + i);
+        }
+        EXPECT_FALSE(ring.pop());
+        next += UploadReportRing::kSize + 5;
+    }
+    EXPECT_EQ(ring.dropped(), 15U);
+}
+
+TEST(RecordFileLog, LostRecordsCountInTheFooter) {
+    // #282: reports the gpu_upload path lost before writing make the file
+    // incomplete (aa_video_pacing.py: dropped > 0).
+    const auto path = testing::TempDir() + "pacing_lost.jsonl";
+    {
+        auto log = RecordFileLog<PresentationPacing::Outcome>::open(path, PresentationPacing::json);
+        ASSERT_TRUE(log);
+        log->count_lost(2);
+        log->count_lost(1);
+        EXPECT_EQ(log->dropped(), 3U);
+    }
+    std::ifstream in(path);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    EXPECT_EQ(text, "{\"event\":\"pacing_log_end\",\"dropped\":3,\"io_errors\":0}\n");
 }
 
 TEST(UploadReportRing, ManyProducersOneConsumerLoseNothingUncounted) {

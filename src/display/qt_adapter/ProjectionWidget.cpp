@@ -585,6 +585,12 @@ void ProjectionWidget::drain_upload_pacing() noexcept {
     sample_upload_refresh();
     const auto sink = upload_pacing_sink();
     while (const auto report = upload_stats_->reports.pop()) { upload_pacing_.reported(*report, sink); }
+    // Reports lost in a full handoff ring and publications a full window
+    // ended unresolved: the log's footer must not claim completeness.
+    const auto ring_lost = upload_stats_->reports.dropped();
+    const auto lost = (ring_lost - upload_reports_lost_seen_) + upload_pacing_.take_evicted();
+    upload_reports_lost_seen_ = ring_lost;
+    if (lost != 0) { pacing_log_->count_lost(lost); }
 }
 
 void ProjectionWidget::sample_upload_refresh() noexcept {
@@ -614,6 +620,10 @@ void ProjectionWidget::finish_pending_pacing() noexcept {
 }
 
 ProjectionWidget::~ProjectionWidget() {
+    // As tools/dummy-display/main.cpp: the upload scene goes first, while the
+    // observer and the log are alive, so a frame it drew is reported before
+    // anything unreported is ended (stop_gpu_upload finishes upload pacing).
+    stop_gpu_upload();
     finish_pending_pacing();
     finish_upload_pacing();
     if (upload_stats_) { upload_stats_->pacing.store(false, std::memory_order_relaxed); }

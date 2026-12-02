@@ -478,7 +478,7 @@ with the pacing logs off (the default) no output of the receiver or the display 
   copies a small fixed record under a short lock, with no I/O, formatting or allocation, and never waits: a full
   ring drops and counts. Each file ends with `pacing_log_end`, its drop count and `io_errors` (records whose write
   failed and failed flushes, sticky: a later good write does not clear it). A file without that line, or with
-  `io_errors` above 0, is incomplete. Nothing goes to stdout, the
+  `io_errors` or `dropped` above 0, is incomplete. Nothing goes to stdout, the
   receiver's media log or the display's telemetry writer. Unset, there are no records and no pacing work.
 - **Receiver records** (`video_release`, `tools/wired-receiver/VideoOutlet.hpp`): for each held frame, the AU id that
   crosses the video socket, the wire timestamp, `stream_epoch`, the slot it computed (#256: content time + hold),
@@ -501,7 +501,7 @@ with the pacing logs off (the default) no output of the receiver or the display 
   `source_burst` (slots under half a refresh apart), `phase_collision` (both on time, the replacement at most a
   refresh after its slot, and the presenter's next expected pass after the first fell before the second arrived, from
   an anchor at most 4 periods old), otherwise `indeterminate`. `complete` is false unless both files end cleanly
-  with no I/O errors. A backlog draining slowly stays late; a longer receiver hold is not lateness.
+  with no I/O errors and no dropped records. A backlog draining slowly stays late; a longer receiver hold is not lateness.
 - **GPU presenters** (PR 5 integration, #279) record the same way: `offer()` when a frame enters the item's mailbox,
   `pass()` with the pass that drew it, `discard()` where the item drops a pending frame, into the same opt-in log.
   As implemented for `--video-path=gpu_upload` (#282, `include/aa/display/UploadPacing.hpp`):
@@ -516,6 +516,8 @@ with the pacing logs off (the default) no output of the receiver or the display 
     came between, and it uses the refresh period in effect at its own time.
   - Outcomes are written in publish order. At teardown or a log swap, reports already received are written as they
     are and only unreported publications end as `discarded`.
+  - Reports lost in a full handoff ring, and publications a full window ends unresolved, are counted into the
+    display log's `dropped`, so that file is never complete without them.
   - With no log, the observer reads one flag and does nothing else.
 - **Replay** of the A26 Wi-Fi capture (the #256 fixture, receiver release simplified, 200 ms hold, 60 Hz passes):
   phone pacing leaves 1 of 2,159 frames superseded and a p99 of 8.4 ms between a drawn frame's spacing and the

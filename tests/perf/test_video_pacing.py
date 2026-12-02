@@ -320,6 +320,23 @@ class Integrity(unittest.TestCase):
         del display[-1]["io_errors"]
         self.assertFalse(pacing.analyze(end(receiver), display)["complete"])
 
+    def test_dropped_records_make_the_evidence_incomplete(self):
+        # #282: a dropped record, or a gpu_upload report lost in the handoff
+        # (counted into the display footer), means outcomes are missing.
+        receiver, offers = steady(T0, 33_333_333, 10, 5 * MS)
+        display = Presenter(phase=7 * MS).play(offers)
+        self.assertTrue(pacing.analyze(end(receiver), display)["complete"])
+        display[-1]["dropped"] = 1
+        report = pacing.analyze(end(receiver), display)
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["display_dropped"], 1)
+        display[-1]["dropped"] = 0
+        receiver_dropped = end(receiver)
+        receiver_dropped[-1]["dropped"] = 2
+        self.assertFalse(pacing.analyze(receiver_dropped, display)["complete"])
+        del display[-1]["dropped"]
+        self.assertFalse(pacing.analyze(end(receiver), display)["complete"])
+
 
 class Replay(unittest.TestCase):
     def test_phone_pacing_is_smooth_and_arrival_pacing_bunches(self):
@@ -352,7 +369,7 @@ class Cli(unittest.TestCase):
                                  check=True, capture_output=True, text=True).stdout
         report = json.loads(out)
         self.assertEqual((report["presented_joined"], report["late"]), (30, 0))
-        self.assertEqual((report["display_dropped"], report["receiver_dropped"], report["complete"]), (3, 0, True))
+        self.assertEqual((report["display_dropped"], report["receiver_dropped"], report["complete"]), (3, 0, False))
 
 
 if __name__ == "__main__":

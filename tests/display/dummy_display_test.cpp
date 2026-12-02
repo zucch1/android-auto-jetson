@@ -324,7 +324,25 @@ TEST(DummyDisplayContractRender, WithoutAPacingLogStdoutIsUnchanged) {
 // path, from the upload scene's own reports. Needs a GL-capable X server
 // (ctest dummy_display_gpu_upload_pacing[_threaded] run these under xvfb-run).
 class GpuUploadHarness final {
+    // Declared before `widget`, so they outlive it even if a fatal assertion
+    // skips stop(): the widget's observer and exit callback use them.
+    CountingInputSink input_;
+    std::mutex mutex_;
+    std::vector<std::string> lines_;
+    std::unique_ptr<TelemetryWriter> writer_;
+    std::shared_ptr<aa::consumer::UploadFrame> pixels_{std::make_shared<aa::consumer::UploadFrame>()};
+
 public:
+    std::atomic<bool> faulted{};
+    unsigned warmups{};
+    std::unique_ptr<qt_adapter::ProjectionWidget> widget;
+
+    ~GpuUploadHarness() {
+        if (widget) { static_cast<void>(stop()); }
+    }
+    GpuUploadHarness(const GpuUploadHarness&) = delete;
+    GpuUploadHarness& operator=(const GpuUploadHarness&) = delete;
+
     explicit GpuUploadHarness(const std::shared_ptr<qt_adapter::ProjectionWidget::PacingLog>& log) {
         static_cast<void>(qt_app());
         ::unsetenv("AA_DISPLAY_PACING_LOG");
@@ -387,25 +405,15 @@ public:
     }
 
     // As tools/dummy-display/main.cpp: stop_gpu_upload, then destruction.
-    std::vector<std::string> stop() {
-        widget->stop_gpu_upload();
+    // direct = false skips stop_gpu_upload: the destructor alone.
+    std::vector<std::string> stop(bool direct = false) {
+        if (widget && !direct) { widget->stop_gpu_upload(); }
         widget.reset();
         QApplication::processEvents();
         static_cast<void>(writer_->close());
         const std::lock_guard lock(mutex_);
         return lines_;
     }
-
-    std::unique_ptr<qt_adapter::ProjectionWidget> widget;
-    std::atomic<bool> faulted{};
-    unsigned warmups{};
-
-private:
-    CountingInputSink input_;
-    std::mutex mutex_;
-    std::vector<std::string> lines_;
-    std::unique_ptr<TelemetryWriter> writer_;
-    std::shared_ptr<aa::consumer::UploadFrame> pixels_{std::make_shared<aa::consumer::UploadFrame>()};
 };
 
 std::string read_text(const std::string& path) {
@@ -505,6 +513,31 @@ TEST(GpuUploadPacing, WithoutAPacingLogThereAreNoRecordsAndTelemetryIsTheSame) {
     EXPECT_TRUE(has("{\"event\":\"video_upload_disposition\",\"frame\":2,"));
     EXPECT_TRUE(has("{\"event\":\"video_presented\",\"frame\":3,"));
     for (const auto& line : telemetry) { EXPECT_EQ(line.find("video_outcome"), std::string::npos) << line; }
+}
+
+TEST(GpuUploadPacing, DirectDestructionReportsDrawnFramesBeforeEndingTheRest) {
+    // Review: the destructor stops the upload scene first, so a frame it drew
+    // is written as presented; only an unreported one ends as discarded.
+    const auto path = testing::TempDir() + "display_gpu_upload_pacing_direct.jsonl";
+    unsigned warmups = 0;
+    {
+        auto log = open_pacing_log(path);
+        ASSERT_TRUE(log);
+        GpuUploadHarness h(log);
+        h.warm_up();
+        h.publish(1);
+        EXPECT_TRUE(h.pump_until([&] { return h.presented(1); }));
+        h.publish(2); // still in the mailbox
+        ASSERT_FALSE(h.faulted);
+        warmups = h.warmups;
+        static_cast<void>(h.stop(true));
+    }
+    const auto text = read_text(path);
+    EXPECT_EQ(count_of(text, "\"event\":\"video_outcome\""), 2U + warmups) << text;
+    EXPECT_NE(text.find("{\"event\":\"video_outcome\",\"kind\":\"presented\",\"frame\":1,"), std::string::npos) << text;
+    EXPECT_NE(text.find("{\"event\":\"video_outcome\",\"kind\":\"discarded\",\"frame\":2,"), std::string::npos) << text;
+    EXPECT_NE(text.find("{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n"), std::string::npos) << text;
+    expect_well_formed_outcomes(text);
 }
 
 // Threaded render loop (ctest dummy_display_gpu_upload_pacing_threaded): the
