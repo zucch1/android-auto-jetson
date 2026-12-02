@@ -98,6 +98,7 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -111,6 +112,7 @@ import aa_log_integrity
 from aa_video_measurements import DecodeEndpoint, IpcEndpoint, VideoMeasurements
 import aa_moving_map as moving_map
 import aa_transport as transport
+import aa_video_pacing as video_pacing
 from aa_measurement_coverage import (
     CoverageError, NANO_PROFILE, Sample, ThermalZone, VideoEvidence, thermal_policy_for_model,
 )
@@ -1174,6 +1176,17 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     state_dir.mkdir(parents=True, exist_ok=True)
     receiver_log = state_dir / "receiver.log"
     display_log = state_dir / "display.log"
+    pacing_enabled = bool(getattr(args, "video_pacing", False))
+    receiver_pacing_log: Path | None = None
+    display_pacing_log: Path | None = None
+    pacing_not_before_ns: int | None = None
+    if pacing_enabled:
+        for _ in range(8):
+            cand_rec, cand_disp = video_pacing.fresh_log_paths(
+                state_dir, f"stage-{args.duration_seconds}s-{os.getpid()}-{secrets.token_hex(6)}")
+            if not os.path.lexists(cand_rec) and not os.path.lexists(cand_disp):
+                receiver_pacing_log, display_pacing_log = cand_rec, cand_disp
+                break
 
     wireless = getattr(args, "transport", transport.DEFAULT_TRANSPORT) == "wireless"
     raw_startup = getattr(args, "startup_timeout_seconds", None)
@@ -1396,8 +1409,14 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             deadline = start + startup_timeout
             startup_deadline_ns = origin_ns + startup_timeout * 1_000_000_000
         rec_file = open(receiver_log, "w", encoding="utf-8")
+        receiver_env = os.environ.copy()
+        receiver_env.pop("AA_RECEIVER_PACING_LOG", None)
+        receiver_env.pop("AA_DISPLAY_PACING_LOG", None)
+        if pacing_enabled and receiver_pacing_log is not None:
+            pacing_not_before_ns = os.fstat(rec_file.fileno()).st_mtime_ns
+            receiver_env["AA_RECEIVER_PACING_LOG"] = str(receiver_pacing_log)
         receiver = subprocess.Popen(receiver_cmd, stdout=rec_file, stderr=subprocess.STDOUT,
-                                    start_new_session=True)
+                                    env=receiver_env, start_new_session=True)
         parser.receiver_started_ns = time.monotonic_ns()
         _record_process(args, "receiver", receiver.pid)
         if managed_display:
@@ -1427,10 +1446,15 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
                 if input_socket:
                     display_cmd += ["--input-socket", input_socket]
                 if time.monotonic_ns() / 1e9 < deadline:
+                    display_env = os.environ.copy()
+                    display_env.pop("AA_RECEIVER_PACING_LOG", None)
+                    display_env.pop("AA_DISPLAY_PACING_LOG", None)
+                    if pacing_enabled and display_pacing_log is not None:
+                        display_env["AA_DISPLAY_PACING_LOG"] = str(display_pacing_log)
                     display = subprocess.Popen(
                         display_cmd, stdout=disp_file, stderr=subprocess.STDOUT,
                         stdin=subprocess.PIPE if workload is not None else None,
-                        start_new_session=True)
+                        env=display_env, start_new_session=True)
                     _record_process(args, "display", display.pid)
                     if workload is not None and display.stdin is not None:
                         os.set_blocking(display.stdin.fileno(), False)
@@ -1770,6 +1794,11 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         capture["media_telemetry_dropped"] = parser.media_telemetry_dropped
     if thermal_policy is not None:
         capture["thermal_policy"] = asdict(thermal_policy)
+    if pacing_enabled:
+        # Opt-in report-only pacing evidence (#283): never alters capture validity or verdict.
+        capture["video_pacing"] = video_pacing.summarize_files(
+            receiver_pacing_log, display_pacing_log if managed_display else None,
+            not_before_ns=pacing_not_before_ns)
     return capture
 
 
@@ -1823,6 +1852,9 @@ def _cli(argv: list[str]) -> int:
     parser.add_argument("--run-file", default=None,
                         help="new file recording this run's processes for a remote stop "
                              "(tools/perf/aa_remote_stop.sh); removed after cleanup")
+    parser.add_argument("--video-pacing", action="store_true",
+                        help="opt-in: collect receiver/display pacing logs and attach a non-gating "
+                             "video_pacing summary (off by default)")
     args = parser.parse_args(argv)
     args.run_file_record = None
     args.cleanup_failures = []  # nothing has touched the phone yet
