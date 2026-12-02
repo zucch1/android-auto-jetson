@@ -57,7 +57,8 @@ public:
     ~ProjectionWidget() override;
 
     void on_frame(const consumer::DecodedFrame& frame) override;
-    void enable_gpu_upload(TelemetryWriter& writer, std::function<void()> request_exit);
+    void enable_gpu_upload(TelemetryWriter& writer,
+                           std::function<void(std::string_view code, std::string_view cause)> report_fault);
     void clear_video_frame();
     void stop_gpu_upload();
     void on_video_stream(std::uint64_t generation) override;

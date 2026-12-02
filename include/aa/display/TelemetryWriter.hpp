@@ -169,6 +169,8 @@ public:
     }
 
 private:
+    friend struct TelemetryWriterTestAccess;
+
     struct SharedState final {
         Sink sink;
         const std::size_t capacity;
