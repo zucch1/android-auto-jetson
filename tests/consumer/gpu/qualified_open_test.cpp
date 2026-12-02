@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "GpuFakes.hpp"
+
+#include <aa/consumer/gpu/QualifiedOpen.hpp>
+
+#include <gtest/gtest.h>
+
+namespace aa::consumer::gpu {
+namespace {
+
+using namespace std::chrono_literals;
+
+constexpr std::uint64_t kKnownAu = 0xffff'0000'0000'0001ULL;
+const Clock::time_point kOpened{Clock::duration{1'000'000}};
+
+HeldAu idr() {
+    HeldAu au;
+    au.frame = 1;
+    au.random_access = true;
+    au.self_configuring = true;
+    au.coded_width = 1920;
+    au.coded_height = 1088;
+    au.bytes = 400'000;
+    return au;
+}
+
+PoolCheck checked_pool() {
+    auto entry = test::test_entry();
+    entry.progress_reserve = 0;
+    auto check = check_pool(*derive_layout(entry, 1920, 1088), test::test_pool(8));
+    EXPECT_FALSE(check.refusal);
+    return check;
+}
+
+std::set<std::uint64_t> inodes_of(const PoolCheck& check) {
+    std::set<std::uint64_t> inodes;
+    for (const auto& buffer : check.buffers) {
+        inodes.insert(buffer.inode);
+    }
+    return inodes;
+}
+
+Refusal unqualified(const char* cause) { return Refusal{GpuRefusal::layout_unqualified, cause}; }
+
+// Drives steps 0-2 up to a drained known frame.
+void to_drained(QualifiedOpen& open, const PoolCheck& check) {
+    ASSERT_FALSE(open.hold(idr()));
+    ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
+    ASSERT_FALSE(open.source_change());
+    ASSERT_FALSE(open.pool_allocated(check));
+    ASSERT_FALSE(open.stop_issued(2));
+    ASSERT_FALSE(open.output_returned());
+    ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, 5000, 3133440, false, false, kKnownAu}));
+    ASSERT_FALSE(open.capture_dequeued(CaptureEvent{1, 5001, 0, true, false, std::nullopt}));
+    ASSERT_FALSE(open.output_returned());
+    ASSERT_FALSE(open.finish_drain());
+}
+
+void to_armed(QualifiedOpen& open, const PoolCheck& check) {
+    to_drained(open, check);
+    ASSERT_FALSE(open.known_frame_checked(true));
+    ASSERT_FALSE(open.known_frame_retired());
+    ASSERT_FALSE(open.restarted(false, inodes_of(check)));
+    ASSERT_FALSE(open.submit_held(true, kOpened + 400ms));
+}
+
+TEST(QualifiedOpen, FullSequenceArmsAndPublishesOnlyRealOutput) {
+    const auto check = checked_pool();
+    QualifiedOpen open{21, kOpened};
+    to_armed(open, check);
+    EXPECT_EQ(open.step(), OpenStep::armed);
+    EXPECT_EQ(open.known_frame_inode(), 5000U);
+    EXPECT_TRUE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, 1}));
+    // The known IDR's identity is reserved; it never publishes.
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, kKnownAu}));
+    // Unmatched, errored, empty or unrecorded output never publishes.
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, std::nullopt}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, true, 2}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 0, false, false, 2}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 9999, 3133440, false, false, 2}));
+    EXPECT_FALSE(open.tick(kOpened + 10s)); // the deadline ends at step 5
+}
+
+TEST(QualifiedOpen, OnlyRandomAccessSelfConfiguringAusAreHeld) {
+    QualifiedOpen open{21, kOpened};
+    auto au = idr();
+    au.self_configuring = false;
+    EXPECT_EQ(open.hold(au), unqualified("not_entry_point"));
+    EXPECT_EQ(open.step(), OpenStep::waiting_for_entry);
+    EXPECT_FALSE(open.refusal());
+    au = idr();
+    au.random_access = false;
+    EXPECT_EQ(open.hold(au), unqualified("not_entry_point"));
+    EXPECT_FALSE(open.hold(idr()));
+    EXPECT_EQ(open.held()->frame, 1U);
+}
+
+TEST(QualifiedOpen, OutOfOrderStepsRefuse) {
+    QualifiedOpen open{21, kOpened};
+    EXPECT_EQ(open.stop_issued(1), unqualified("sequence_violation"));
+    EXPECT_EQ(open.step(), OpenStep::refused);
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 1, false, false, 1}));
+}
+
+TEST(QualifiedOpen, PoolBeforeSourceChangeRefuses) {
+    QualifiedOpen open{21, kOpened};
+    ASSERT_FALSE(open.hold(idr()));
+    ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
+    EXPECT_EQ(open.pool_allocated(checked_pool()), unqualified("sequence_violation"));
+}
+
+TEST(QualifiedOpen, OnlyTheKnownIdrsSourceChangeIsAllowed) {
+    QualifiedOpen open{21, kOpened};
+    ASSERT_FALSE(open.hold(idr()));
+    ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
+    ASSERT_FALSE(open.source_change());
+    EXPECT_EQ(open.source_change(), unqualified("source_change_after_known_idr"));
+}
+
+TEST(QualifiedOpen, SourceChangeInjectedAfterStepTwoRefusesBeforePublication) {
+    const auto check = checked_pool();
+    QualifiedOpen open{21, kOpened};
+    to_drained(open, check);
+    ASSERT_FALSE(open.known_frame_checked(true));
+    EXPECT_EQ(open.source_change(), unqualified("source_change_after_known_idr"));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, 1}));
+    EXPECT_EQ(open.known_frame_retired(), unqualified("source_change_after_known_idr"));
+}
+
+TEST(QualifiedOpen, HeldAuChangingThePoolIsPoolReplaced) {
+    const auto check = checked_pool();
+    QualifiedOpen open{21, kOpened};
+    to_armed(open, check);
+    EXPECT_EQ(open.source_change(), unqualified("pool_replaced"));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, 1}));
+}
+
+TEST(QualifiedOpen, SourceChangeAfterPublicationRefusesTheHandle) {
+    const auto check = checked_pool();
+    QualifiedOpen open{21, kOpened};
+    to_armed(open, check);
+    ASSERT_TRUE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, 1}));
+    EXPECT_EQ(open.source_change(), unqualified("source_change_after_known_idr"));
+}
+
+TEST(QualifiedOpen, FailedPoolCheckPropagates) {
+    QualifiedOpen open{21, kOpened};
+    ASSERT_FALSE(open.hold(idr()));
+    ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
+    ASSERT_FALSE(open.source_change());
+    PoolCheck failed;
+    failed.refusal = unqualified("pool_check:plane1_offset");
+    EXPECT_EQ(open.pool_allocated(failed), unqualified("pool_check:plane1_offset"));
+    EXPECT_EQ(open.step(), OpenStep::refused);
+}
+
+TEST(QualifiedOpen, DrainRules) {
+    const auto check = checked_pool();
+    const auto start = [&check](QualifiedOpen& open) {
+        ASSERT_FALSE(open.hold(idr()));
+        ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
+        ASSERT_FALSE(open.source_change());
+        ASSERT_FALSE(open.pool_allocated(check));
+        ASSERT_FALSE(open.stop_issued(1));
+    };
+    {
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, 42, 10, false, false, kKnownAu}),
+                  unqualified("unrecorded_buffer"));
+    }
+    {
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, 5000, 10, false, true, kKnownAu}),
+                  unqualified("known_frame_decode_error"));
+    }
+    {
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, 5000, 10, false, false, kKnownAu}));
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{1, 5001, 10, false, false, std::nullopt}),
+                  unqualified("unexpected_picture"));
+    }
+    {
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, 5000, 0, true, false, std::nullopt}));
+        ASSERT_FALSE(open.output_returned());
+        EXPECT_EQ(open.finish_drain(), unqualified("known_frame_missing"));
+    }
+    {
+        // LAST alone is not a complete drain: every pre-STOP OUTPUT buffer
+        // must be back too.
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, 5000, 10, true, false, kKnownAu}));
+        EXPECT_EQ(open.finish_drain(), unqualified("sequence_violation"));
+    }
+    {
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        ASSERT_FALSE(open.output_returned());
+        EXPECT_EQ(open.output_returned(), unqualified("sequence_violation"));
+    }
+}
+
+TEST(QualifiedOpen, PixelMismatchRefuses) {
+    const auto check = checked_pool();
+    QualifiedOpen open{21, kOpened};
+    to_drained(open, check);
+    EXPECT_EQ(open.known_frame_checked(false), unqualified("known_frame_mismatch"));
+}
+
+TEST(QualifiedOpen, RestartMustKeepThePool) {
+    const auto check = checked_pool();
+    for (int variant = 0; variant < 2; ++variant) {
+        QualifiedOpen open{21, kOpened};
+        to_drained(open, check);
+        ASSERT_FALSE(open.known_frame_checked(true));
+        ASSERT_FALSE(open.known_frame_retired());
+        if (variant == 0) {
+            EXPECT_EQ(open.restarted(true, inodes_of(check)), unqualified("pool_reallocated"));
+        } else {
+            auto changed = inodes_of(check);
+            changed.erase(changed.begin());
+            changed.insert(1);
+            EXPECT_EQ(open.restarted(false, changed), unqualified("pool_identity_changed"));
+        }
+    }
+}
+
+TEST(QualifiedOpen, HeldAuMustReplaceTheKnownHeaders) {
+    const auto check = checked_pool();
+    QualifiedOpen open{21, kOpened};
+    to_drained(open, check);
+    ASSERT_FALSE(open.known_frame_checked(true));
+    ASSERT_FALSE(open.known_frame_retired());
+    ASSERT_FALSE(open.restarted(false, inodes_of(check)));
+    EXPECT_EQ(open.submit_held(false, kOpened + 100ms), unqualified("header_transition"));
+}
+
+TEST(QualifiedOpen, OneSecondDeadlineToStepFive) {
+    const auto check = checked_pool();
+    {
+        QualifiedOpen open{21, kOpened};
+        ASSERT_FALSE(open.hold(idr()));
+        EXPECT_FALSE(open.tick(kOpened + 999ms));
+        EXPECT_EQ(open.tick(kOpened + 1000ms), unqualified("validation_timeout"));
+        EXPECT_EQ(open.known_idr_submitted(kKnownAu), unqualified("validation_timeout"));
+    }
+    {
+        QualifiedOpen open{21, kOpened};
+        to_drained(open, check);
+        ASSERT_FALSE(open.known_frame_checked(true));
+        ASSERT_FALSE(open.known_frame_retired());
+        ASSERT_FALSE(open.restarted(false, inodes_of(check)));
+        EXPECT_EQ(open.submit_held(true, kOpened + 1s), unqualified("validation_timeout"));
+    }
+}
+
+TEST(QualifiedOpen, ANewHandleInheritsNothing) {
+    const auto check = checked_pool();
+    QualifiedOpen first{21, kOpened};
+    to_armed(first, check);
+    QualifiedOpen second{22, kOpened + 2s};
+    EXPECT_EQ(second.step(), OpenStep::waiting_for_entry);
+    EXPECT_FALSE(second.may_publish(CaptureEvent{0, 5000, 3133440, false, false, 1}));
+    EXPECT_EQ(second.capture_generation(), 22U);
+}
+
+} // namespace
+} // namespace aa::consumer::gpu

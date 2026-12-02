@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <aa/consumer/gpu/FrameDescriptor.hpp>
+#include <aa/consumer/gpu/LayoutAllowlist.hpp>
+#include <aa/consumer/gpu/VideoPath.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <variant>
+#include <vector>
+
+namespace aa::consumer::gpu {
+
+using Clock = std::chrono::steady_clock;
+
+// An owning sync_file fd (§2). A live SyncFd never holds -1; a moved-from
+// one is empty and closes nothing.
+class SyncFd final {
+public:
+    [[nodiscard]] static std::optional<SyncFd> adopt(int fd) noexcept;
+    SyncFd(SyncFd&& other) noexcept;
+    SyncFd& operator=(SyncFd&& other) noexcept;
+    SyncFd(const SyncFd&) = delete;
+    SyncFd& operator=(const SyncFd&) = delete;
+    ~SyncFd();
+
+    [[nodiscard]] int get() const noexcept { return fd_; }
+
+private:
+    explicit SyncFd(int fd) noexcept : fd_(fd) {}
+    int fd_{-1};
+};
+
+using GraphicsContextId = std::uint64_t; // 0 is never a context
+
+// What the presentation library observed when it finished a context. The
+// consumer library includes no GL header, so the presenter reports facts and
+// this type decides whether they are proof (§4 "No proof without a live
+// context").
+struct ContextFinishWitness final {
+    GraphicsContextId context{};
+    bool context_live{};
+    bool context_current{};
+    bool finish_returned_without_error{};
+    bool reset_reported{};
+};
+
+// Proof that glFinish returned without error on a live, current context with
+// no reset reported. A lost, absent or wedged context gives no proof.
+class ContextFinished final {
+public:
+    [[nodiscard]] static std::optional<ContextFinished> attest(const ContextFinishWitness& witness) noexcept;
+    [[nodiscard]] GraphicsContextId context() const noexcept { return context_; }
+
+private:
+    explicit ContextFinished(GraphicsContextId context) noexcept : context_(context) {}
+    GraphicsContextId context_;
+};
+
+// §4 "Fence wait": only a positive sync_file status is signalled. An error
+// status or an invalid fd is never signalled.
+enum class FenceStatus : std::uint8_t { signalled, pending, error, invalid };
+
+class FenceProbe {
+public:
+    virtual ~FenceProbe() = default;
+    // Must not block. EINTR is retried by the implementation.
+    [[nodiscard]] virtual FenceStatus poll(int fd) = 0;
+};
+
+// SYNC_IOC_FILE_INFO on a Linux sync_file (public UAPI, linux/sync_file.h).
+[[nodiscard]] std::shared_ptr<FenceProbe> make_sync_file_probe();
+
+// The decode owner's side of a capture pool. Route A's V4L2 adapter
+// implements it in PR 4b; tests use fakes.
+class PoolBackend {
+public:
+    virtual ~PoolBackend() = default;
+    // Give a dequeued buffer back to the decoder (QBUF). Called at most once
+    // per dequeue.
+    virtual void requeue(std::uint32_t buffer_index) = 0;
+    // Close one exported fd. Called once per distinct fd, only at reclaim.
+    virtual void close_fd(int fd) = 0;
+};
+
+enum class LeaseState : std::uint8_t { unused, submitted, retiring, quarantined };
+
+// Where a pool buffer is. `idle`: back from the presenter after the
+// generation faulted, owned by the pool and never requeued.
+enum class BufferOwner : std::uint8_t { decoder, presenter, retiring, quarantined, idle };
+
+// §6 counters for one pool.
+struct PoolCounters final {
+    std::uint64_t leases_acquired{};
+    std::uint64_t credits_exhausted{};
+    std::uint64_t dropped_unsampled{};
+    std::uint64_t leases_outstanding_max{};
+    std::uint64_t requeues{};
+    std::uint64_t fence_timeouts{};
+    std::uint64_t fences_errored{};
+    std::uint64_t buffers_quarantined{};
+    std::uint64_t retired_bytes{}; // bytes now retiring or quarantined
+    std::uint64_t import_failures{};
+    std::uint64_t lease_dropped_unfenced{};
+    std::uint64_t lease_misuse{};
+    std::uint64_t context_proofs{};
+    std::optional<double> fence_wait_ms_p50{};
+    std::optional<double> fence_wait_ms_p99{};
+};
+
+struct CapturePoolConfig final {
+    std::uint64_t stream_id{};
+    std::uint64_t capture_generation{};
+    std::uint32_t credits{kPresenterCredits};
+    std::chrono::milliseconds fence_timeout{500};
+    std::size_t fence_wait_samples{1024}; // finite bound (§6)
+    std::uint32_t import_failure_limit{3};
+};
+
+class CapturePool;
+
+// Move-only; owns the buffer until it is retired (§2, §4).
+class FrameLease final {
+public:
+    FrameLease(FrameLease&& other) noexcept;
+    FrameLease& operator=(FrameLease&&) = delete;
+    FrameLease(const FrameLease&) = delete;
+    FrameLease& operator=(const FrameLease&) = delete;
+    ~FrameLease(); // unused: returned. submitted: quarantined, generation faulted
+
+    [[nodiscard]] const GpuFrame& frame() const noexcept { return frame_; }
+
+    // unused -> submitted, before ANY call that can enqueue GPU work on
+    // `context`: EGLImage creation or binding, texture specification, a draw,
+    // also when that call then fails. Each context that touches the
+    // allocation is recorded; ContextFinished retirement needs one per context.
+    void mark_submitted(GraphicsContextId context);
+
+    // Legal only while unused. Misuse is counted and handled like a drop
+    // without retirement: the buffer is quarantined.
+    void return_unused() &&;
+
+    // submitted -> retiring. The fence covers every use on every context.
+    void retire(SyncFd covering_all_use) &&;
+    // submitted -> retired. One proof per participating context.
+    void retire(ContextFinished proof) &&;
+    void retire(std::vector<ContextFinished> proofs) &&;
+
+    // §4 "Bindings": a failed import is never cached; three consecutive
+    // failures on this allocation fault the generation (`import_failed`).
+    void report_import(bool ok);
+
+private:
+    friend class CapturePool;
+    FrameLease(std::shared_ptr<CapturePool> pool, std::uint32_t index, std::uint64_t token, GpuFrame frame);
+
+    std::shared_ptr<CapturePool> pool_;
+    std::uint32_t index_{};
+    std::uint64_t token_{};
+    GpuFrame frame_{};
+};
+
+// One capture generation's buffers (§4, §6, §9). Thread-safe: leases may be
+// retired or dropped on the render thread while the decode worker acquires
+// and polls. Backend calls are made without the pool lock held.
+class CapturePool final : public std::enable_shared_from_this<CapturePool> {
+public:
+    struct Dependencies {
+        std::shared_ptr<PoolBackend> backend;
+        std::shared_ptr<FenceProbe> fences;
+        std::function<Clock::time_point()> now{[] { return Clock::now(); }};
+    };
+
+    [[nodiscard]] static std::shared_ptr<CapturePool> create(CapturePoolConfig config,
+                                                             std::vector<QualifiedBuffer> buffers,
+                                                             Dependencies dependencies);
+
+    // The backend dequeued `identity.buffer_index` with a decoded picture.
+    // At the credit cap the picture is dropped unsampled, requeued and
+    // counted (§6). After a fault the buffer stays with the pool, idle.
+    [[nodiscard]] std::variant<FrameLease, Refusal> acquire(const FrameIdentity& identity,
+                                                            const ResolvedColour& colour);
+
+    // Off the GUI and render threads: polls retiring fences, requeues
+    // signalled buffers, quarantines errored and timed-out ones. Never blocks.
+    void poll();
+
+    // Decoder error, watchdog or stream-change fault from the owner (§9).
+    void fault_generation(Refusal cause);
+    [[nodiscard]] std::optional<Refusal> fault() const;
+
+    void stop_admission();
+
+    enum class Teardown : std::uint8_t { pending, reclaimed, restart_required };
+    // §9 healthy shutdown, steps 3-4 from the pool's side. Call until it is
+    // not `pending`. `reclaimed`: every presenter use resolved and each
+    // distinct fd closed exactly once. Past `deadline` with work unresolved,
+    // or with quarantined buffers (unsafe resources are kept), it is
+    // `restart_required`.
+    [[nodiscard]] Teardown shutdown(Clock::time_point deadline);
+
+    [[nodiscard]] PoolCounters counters() const;
+    [[nodiscard]] std::optional<BufferOwner> owner_of(std::uint32_t buffer_index) const;
+    [[nodiscard]] std::uint64_t capture_generation() const noexcept { return config_.capture_generation; }
+    [[nodiscard]] std::uint64_t total_bytes() const noexcept;
+
+    // Opaque construction token: only create() builds a pool.
+    struct Private {
+        explicit Private() = default;
+    };
+    CapturePool(Private, CapturePoolConfig config, std::vector<QualifiedBuffer> buffers, Dependencies dependencies);
+
+private:
+    friend class FrameLease;
+
+    struct Slot {
+        QualifiedBuffer buffer;
+        BufferOwner owner{BufferOwner::decoder};
+        LeaseState lease{LeaseState::unused};
+        std::vector<GraphicsContextId> contexts;
+        std::optional<SyncFd> fence;
+        Clock::time_point retire_started{};
+        std::uint64_t token{};
+        std::uint32_t consecutive_import_failures{};
+    };
+    struct Actions {
+        std::vector<std::uint32_t> requeue;
+        std::vector<int> close;
+    };
+
+    Slot* slot_for(std::uint32_t index, std::uint64_t token);
+    void fault_locked(Refusal cause);
+    void quarantine_locked(Slot& slot);
+    void give_back_locked(Slot& slot, Actions& actions);
+    void note_outstanding_locked();
+    void run(const Actions& actions);
+    std::uint64_t retired_bytes_locked() const;
+
+    void lease_mark_submitted(std::uint32_t index, std::uint64_t token, GraphicsContextId context);
+    void lease_return_unused(std::uint32_t index, std::uint64_t token);
+    void lease_retire_fence(std::uint32_t index, std::uint64_t token, SyncFd fence);
+    void lease_retire_proofs(std::uint32_t index, std::uint64_t token, std::vector<ContextFinished> proofs);
+    void lease_dropped(std::uint32_t index, std::uint64_t token);
+    void lease_import(std::uint32_t index, std::uint64_t token, bool ok);
+
+    const CapturePoolConfig config_;
+    Dependencies deps_;
+    mutable std::mutex mutex_;
+    std::vector<Slot> slots_;
+    std::optional<Refusal> fault_;
+    std::optional<ResolvedColour> colour_;
+    bool admitting_{true};
+    bool reclaimed_{};
+    std::uint64_t next_token_{1};
+    PoolCounters counters_{};
+    std::vector<double> fence_waits_ms_;
+    std::size_t fence_wait_next_{};
+};
+
+} // namespace aa::consumer::gpu
