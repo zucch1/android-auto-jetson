@@ -5,6 +5,7 @@
 // causes are judged by tools/perf/aa_video_pacing.py (tests/perf).
 #include <aa/diagnostics/PacingLog.hpp>
 #include <aa/display/PresentationPacing.hpp>
+#include <aa/display/UploadPacing.hpp>
 
 #include "VideoContentClock.hpp"
 
@@ -404,6 +405,164 @@ TEST(PresentationPacingReplay, PhonePacingIsSmoothAgainstThePhoneAndOnTimeAgains
     std::vector<std::int64_t> lateness;
     for (const auto& [index, at] : phone.drawn) { lateness.push_back(at - phone_frames[index].slot); }
     EXPECT_LE(p99(lateness), 2 * kRefresh);
+}
+
+// #282: the gpu_upload presenter settles frames on its render thread; the
+// GUI thread hears of each settlement later. UploadPacing replays them into
+// the same one-slot record in publish order.
+using aa::display::UploadPacing;
+using Fate = UploadPacing::Fate;
+
+struct UploadRecorder final {
+    PresentationPacing pacing;
+    UploadPacing upload{pacing};
+    std::vector<PresentationPacing::Outcome> out;
+    auto sink() {
+        return [this](const PresentationPacing::Outcome& outcome) { out.push_back(outcome); };
+    }
+    void published(std::uint64_t frame, std::int64_t at) { upload.published(frame, frame * 100, at, sink()); }
+    void settled(std::uint64_t frame, Fate fate, std::int64_t at) { upload.settled(frame, frame * 100, fate, at, sink()); }
+};
+
+TEST(UploadPacing, OfferThenDrawIsPresentedAtTheDrawWithTheMailboxEntryKept) {
+    UploadRecorder r;
+    r.pacing.set_refresh_ns(kRefresh);
+    r.pacing.set_generation(3);
+    r.published(1, kT0 + 1 * kMs);
+    EXPECT_TRUE(r.out.empty()); // nothing is judged before the scene settles it
+    r.settled(1, Fate::drawn, kT0 + 12 * kMs);
+    ASSERT_EQ(r.out.size(), 1U);
+    EXPECT_EQ(r.out[0].kind, Kind::presented);
+    EXPECT_EQ(r.out[0].frame, 1U);
+    EXPECT_EQ(r.out[0].timestamp_ns, 100U);
+    EXPECT_EQ(r.out[0].generation, 3U);
+    EXPECT_EQ(r.out[0].offered_ns, kT0 + 1 * kMs);
+    EXPECT_EQ(r.out[0].owed_since_ns, kT0 + 1 * kMs);
+    EXPECT_EQ(r.out[0].at_ns, kT0 + 12 * kMs);
+    EXPECT_EQ(r.out[0].last_pass_ns, 0);
+    EXPECT_EQ(r.out[0].refresh_ns, kRefresh);
+    EXPECT_EQ(r.upload.in_flight(), 0U);
+}
+
+TEST(UploadPacing, AFrameDrawnBeforeItsEventArrivesIsNotCalledSuperseded) {
+    // Frame 2 is published while frame 1's `queued` is still on its way: the
+    // CPU path's immediate offer would have called frame 1 superseded.
+    UploadRecorder r;
+    r.published(1, kT0 + 1 * kMs);
+    r.published(2, kT0 + 17 * kMs);
+    r.settled(1, Fate::drawn, kT0 + 16 * kMs);
+    r.settled(2, Fate::drawn, kT0 + 33 * kMs);
+    ASSERT_EQ(r.out.size(), 2U);
+    EXPECT_EQ(r.out[0].kind, Kind::presented);
+    EXPECT_EQ(r.out[0].frame, 1U);
+    EXPECT_EQ(r.out[1].kind, Kind::presented);
+    EXPECT_EQ(r.out[1].frame, 2U);
+    EXPECT_EQ(r.out[1].offered_ns, kT0 + 17 * kMs);
+    EXPECT_EQ(r.out[1].last_pass_ns, kT0 + 16 * kMs);
+}
+
+TEST(UploadPacing, AReplacedFrameIsSupersededThroughOfferByItsReplacement) {
+    UploadRecorder r;
+    r.pacing.set_refresh_ns(kRefresh);
+    r.published(1, kT0 + 1 * kMs);
+    r.published(2, kT0 + 5 * kMs);
+    r.settled(1, Fate::superseded, kT0 + 5 * kMs);
+    EXPECT_TRUE(r.out.empty()); // its replacement has not settled yet
+    r.settled(2, Fate::drawn, kT0 + 16 * kMs);
+    ASSERT_EQ(r.out.size(), 2U);
+    EXPECT_EQ(r.out[0].kind, Kind::superseded);
+    EXPECT_EQ(r.out[0].frame, 1U);
+    EXPECT_EQ(r.out[0].by_frame, 2U);
+    EXPECT_EQ(r.out[0].by_timestamp_ns, 200U);
+    EXPECT_EQ(r.out[0].offered_ns, kT0 + 1 * kMs);
+    EXPECT_EQ(r.out[0].at_ns, kT0 + 5 * kMs); // the replacement's mailbox entry
+    EXPECT_EQ(r.out[1].kind, Kind::presented);
+    EXPECT_EQ(r.out[1].frame, 2U);
+    EXPECT_EQ(r.out[1].owed_since_ns, kT0 + 1 * kMs); // owed since the first
+}
+
+TEST(UploadPacing, SettlementsAreReplayedInPublishOrder) {
+    UploadRecorder r;
+    r.published(1, kT0 + 1 * kMs);
+    r.published(2, kT0 + 2 * kMs);
+    r.settled(2, Fate::drawn, kT0 + 16 * kMs);
+    EXPECT_TRUE(r.out.empty());
+    r.settled(1, Fate::superseded, kT0 + 2 * kMs);
+    ASSERT_EQ(r.out.size(), 2U);
+    EXPECT_EQ(r.out[0].kind, Kind::superseded);
+    EXPECT_EQ(r.out[0].by_frame, 2U);
+    EXPECT_EQ(r.out[1].kind, Kind::presented);
+}
+
+TEST(UploadPacing, DroppedFramesAreDiscardedAndForgetThePhase) {
+    UploadRecorder r;
+    r.published(1, kT0 + 1 * kMs);
+    r.settled(1, Fate::drawn, kT0 + 16 * kMs);
+    r.published(2, kT0 + 20 * kMs);
+    r.settled(2, Fate::dropped, kT0 + 21 * kMs); // hidden, credits, invalidated
+    r.published(3, kT0 + 30 * kMs);
+    r.settled(3, Fate::drawn, kT0 + 33 * kMs);
+    ASSERT_EQ(r.out.size(), 3U);
+    EXPECT_EQ(r.out[1].kind, Kind::discarded);
+    EXPECT_EQ(r.out[1].frame, 2U);
+    EXPECT_EQ(r.out[1].at_ns, kT0 + 21 * kMs);
+    EXPECT_EQ(r.out[1].last_pass_ns, kT0 + 16 * kMs);
+    EXPECT_EQ(r.out[2].last_pass_ns, 0); // the discard lost the phase
+}
+
+TEST(UploadPacing, TeardownDiscardsEveryUnsettledFrameInOrder) {
+    UploadRecorder r;
+    r.published(1, kT0 + 1 * kMs);
+    r.published(2, kT0 + 2 * kMs);
+    r.settled(1, Fate::superseded, kT0 + 2 * kMs);
+    r.published(3, kT0 + 3 * kMs);
+    r.upload.finish(kT0 + 9 * kMs, r.sink());
+    ASSERT_EQ(r.out.size(), 3U);
+    EXPECT_EQ(r.out[0].kind, Kind::superseded);
+    EXPECT_EQ(r.out[0].frame, 1U);
+    EXPECT_EQ(r.out[0].by_frame, 2U);
+    EXPECT_EQ(r.out[1].kind, Kind::discarded);
+    EXPECT_EQ(r.out[1].frame, 2U);
+    EXPECT_EQ(r.out[2].kind, Kind::discarded);
+    EXPECT_EQ(r.out[2].frame, 3U);
+    EXPECT_EQ(r.out[2].at_ns, kT0 + 9 * kMs);
+    EXPECT_EQ(r.upload.in_flight(), 0U);
+    // Late events for frames already ended are ignored.
+    r.settled(2, Fate::drawn, kT0 + 16 * kMs);
+    r.upload.finish(kT0 + 20 * kMs, r.sink());
+    EXPECT_EQ(r.out.size(), 3U);
+}
+
+TEST(UploadPacing, FramesKeepTheGenerationTheyWerePublishedUnder) {
+    UploadRecorder r;
+    r.pacing.set_generation(1);
+    r.published(1, kT0 + 1 * kMs);
+    r.pacing.set_generation(2); // a stream boundary before the event arrives
+    r.published(2, kT0 + 2 * kMs);
+    r.settled(1, Fate::drawn, kT0 + 16 * kMs);
+    r.settled(2, Fate::drawn, kT0 + 33 * kMs);
+    ASSERT_EQ(r.out.size(), 2U);
+    EXPECT_EQ(r.out[0].generation, 1U);
+    EXPECT_EQ(r.out[1].generation, 2U);
+    EXPECT_EQ(r.pacing.generation(), 2U);
+}
+
+TEST(UploadPacing, AnUnknownFrameIsIgnoredAndAFullWindowEndsTheOldest) {
+    UploadRecorder r;
+    r.settled(99, Fate::drawn, kT0); // published before the log, or never seen
+    EXPECT_TRUE(r.out.empty());
+    for (std::uint64_t f = 1; f <= UploadPacing::kWindow + 1; ++f) {
+        r.published(f, kT0 + static_cast<std::int64_t>(f) * kMs);
+    }
+    ASSERT_EQ(r.out.size(), 1U);
+    EXPECT_EQ(r.out[0].kind, Kind::discarded);
+    EXPECT_EQ(r.out[0].frame, 1U);
+    EXPECT_EQ(r.upload.in_flight(), UploadPacing::kWindow);
+    r.settled(1, Fate::drawn, kT0 + 50 * kMs); // its late event changes nothing
+    r.settled(2, Fate::drawn, kT0 + 51 * kMs);
+    ASSERT_EQ(r.out.size(), 2U);
+    EXPECT_EQ(r.out[1].kind, Kind::presented);
+    EXPECT_EQ(r.out[1].frame, 2U);
 }
 
 } // namespace

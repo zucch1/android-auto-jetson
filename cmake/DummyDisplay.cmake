@@ -214,6 +214,16 @@ if(NOT CMAKE_CROSSCOMPILING)
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             TIMEOUT 180)
 
+    # #282: gpu_upload pacing outcomes through the real upload scene, which
+    # needs the OpenGL RHI (as display_quick_video_upload_pixels).
+    if(AA_XVFB_RUN AND AA_XAUTH)
+        add_test(NAME dummy_display_gpu_upload_pacing COMMAND "${AA_XVFB_RUN}" -a
+            "$<TARGET_FILE:aa_dummy_display_test>" --gtest_filter=GpuUploadPacing.*)
+        set_tests_properties(dummy_display_gpu_upload_pacing PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=xcb;QT_QUICK_BACKEND=rhi;QSG_RHI_BACKEND=opengl;QSG_RENDER_LOOP=basic;LIBGL_ALWAYS_SOFTWARE=1;PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
+            TIMEOUT 60)
+    endif()
+
     add_test(NAME dummy_display_pipeline_matrix COMMAND "${AA_DBUS_RUN_SESSION}" --
         "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/dummy-display/pipeline_matrix.py"
         --display "$<TARGET_FILE:aa-dummy-display>")

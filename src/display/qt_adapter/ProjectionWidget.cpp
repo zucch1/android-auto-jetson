@@ -18,6 +18,7 @@
 #include <QScreen>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -148,6 +149,11 @@ struct ProjectionWidget::UploadStats final {
     mutable std::mutex mutex;
     std::uint64_t painted{};
     FpsMeter meter;
+    // #282: the widget settled frames are posted to while a pacing log is
+    // set (under mutex; null when off). `pacing` lets the observer skip the
+    // lock when logging is off.
+    ProjectionWidget* pacing_target{};
+    std::atomic<bool> pacing{};
 };
 
 class ProjectionWidget::UploadHud final : public QQuickPaintedItem {
@@ -205,6 +211,13 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
     if (upload_item_) {
         upload_container_->setGeometry(video_rect());
         upload_container_->show();
+        if (pacing_log_ && frame.upload) {
+            // The item's mailbox entry; its outcome is replayed in order once
+            // the scene settles it (upload_settled).
+            sample_refresh();
+            upload_pacing_.published(frame.frame, frame.timestamp_ns, steady_now_ns(),
+                [this](const PresentationPacing::Outcome& outcome) { static_cast<void>(pacing_log_->push(outcome)); });
+        }
         upload_item_->publish(frame);
         return;
     }
@@ -239,6 +252,39 @@ void ProjectionWidget::enable_gpu_upload(TelemetryWriter& writer, std::function<
     QObject::connect(upload_window_, &QWindow::heightChanged, upload_item_,
         [item = upload_item_](int height) { item->setHeight(height); });
     upload_item_->enable_upload([&writer, stats = upload_stats_, request_exit](const UploadEvent& event) {
+        if (stats->pacing.load(std::memory_order_relaxed)) {
+            // #282: post a frame's terminal disposition to the GUI thread, in
+            // emission order. Any thread; the target is cleared under the
+            // mutex before the widget goes away.
+            std::optional<UploadPacing::Fate> fate;
+            std::int64_t at_ns = 0;
+            switch (event.stage) {
+            case Stage::queued:
+                fate = UploadPacing::Fate::drawn;
+                at_ns = static_cast<std::int64_t>(event.drawn_ns ? event.drawn_ns : event.observed_ns);
+                break;
+            case Stage::superseded: fate = UploadPacing::Fate::superseded; break;
+            case Stage::hidden:
+            case Stage::dropped:
+            case Stage::failed:
+                fate = UploadPacing::Fate::dropped;
+                at_ns = static_cast<std::int64_t>(event.observed_ns);
+                break;
+            case Stage::fence_seen:
+            case Stage::quarantined:
+            case Stage::fault: break;
+            }
+            if (fate) {
+                if (at_ns == 0) { at_ns = steady_now_ns(); }
+                const std::lock_guard lock(stats->mutex);
+                if (auto* target = stats->pacing_target) {
+                    QMetaObject::invokeMethod(target,
+                        [target, frame = event.frame.frame, timestamp = event.frame.timestamp_ns, fate = *fate, at_ns] {
+                            target->upload_settled(frame, timestamp, fate, at_ns);
+                        }, Qt::QueuedConnection);
+                }
+            }
+        }
         if (event.stage == Stage::fault) {
             static_cast<void>(writer.enqueue(
                 "{\"event\":\"display_error\",\"stage\":\"render\",\"code\":\"restart_required\",\"cause\":\"" +
@@ -303,6 +349,7 @@ void ProjectionWidget::enable_gpu_upload(TelemetryWriter& writer, std::function<
     upload_item_->set_upload_host_visible(isVisible() && !isMinimized());
     upload_container_->setFocusPolicy(Qt::StrongFocus);
     upload_container_->setGeometry(video_rect());
+    sync_upload_pacing();
     update_upload_hud();
 }
 
@@ -316,6 +363,9 @@ void ProjectionWidget::clear_video_frame() {
 
 void ProjectionWidget::stop_gpu_upload() {
     if (!upload_container_) { return; }
+    // Teardown retires whatever the scene still holds; nothing published is
+    // settled after this.
+    finish_upload_pacing();
     const auto teardown = upload_item_->begin_upload_teardown();
     upload_item_->clear_upload();
     delete upload_container_;
@@ -499,8 +549,36 @@ void ProjectionWidget::on_video_stream(std::uint64_t generation) {
 
 void ProjectionWidget::set_pacing_log(std::shared_ptr<PacingLog> log) noexcept {
     // A frame offered into the old log ends there.
-    if (pacing_log_ && log != pacing_log_) { finish_pending_pacing(); }
+    if (pacing_log_ && log != pacing_log_) {
+        finish_pending_pacing();
+        finish_upload_pacing();
+    }
     pacing_log_ = std::move(log);
+    sync_upload_pacing();
+}
+
+void ProjectionWidget::sync_upload_pacing() noexcept {
+    if (!upload_stats_) { return; }
+    const std::lock_guard lock(upload_stats_->mutex);
+    upload_stats_->pacing_target = pacing_log_ ? this : nullptr;
+    upload_stats_->pacing.store(pacing_log_ != nullptr, std::memory_order_relaxed);
+}
+
+void ProjectionWidget::upload_settled(std::uint64_t frame, std::uint64_t timestamp_ns, UploadPacing::Fate fate,
+                                      std::int64_t at_ns) noexcept {
+    if (!pacing_log_) { return; }
+    sample_refresh(); // the period in effect now, as on the CPU path
+    upload_pacing_.settled(frame, timestamp_ns, fate, at_ns,
+        [this](const PresentationPacing::Outcome& outcome) { static_cast<void>(pacing_log_->push(outcome)); });
+}
+
+// Frames published to the upload item that will not be settled into this log
+// (teardown, log swap, the widget is destroyed): each ends as `discarded`.
+void ProjectionWidget::finish_upload_pacing() noexcept {
+    if (pacing_log_) {
+        upload_pacing_.finish(steady_now_ns(),
+            [this](const PresentationPacing::Outcome& outcome) { static_cast<void>(pacing_log_->push(outcome)); });
+    }
 }
 
 // The widget's pending frame will never be painted (idle, the log is
@@ -514,7 +592,14 @@ void ProjectionWidget::finish_pending_pacing() noexcept {
 }
 
 ProjectionWidget::~ProjectionWidget() {
+    if (upload_stats_) {
+        // The render thread may outlive this body; it posts nothing from here.
+        const std::lock_guard lock(upload_stats_->mutex);
+        upload_stats_->pacing_target = nullptr;
+        upload_stats_->pacing.store(false, std::memory_order_relaxed);
+    }
     finish_pending_pacing();
+    finish_upload_pacing();
 }
 
 void ProjectionWidget::paint_placeholder(QPainter& painter) const {

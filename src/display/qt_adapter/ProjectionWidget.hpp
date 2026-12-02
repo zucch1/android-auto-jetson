@@ -5,6 +5,7 @@
 #include <aa/display/Display.hpp>
 #include <aa/display/PresentationPacing.hpp>
 #include <aa/display/TelemetryWriter.hpp>
+#include <aa/display/UploadPacing.hpp>
 
 #include <QImage>
 #include <QRect>
@@ -131,6 +132,12 @@ private:
     void expire_stale_fps();
     void sample_refresh() noexcept;
     void finish_pending_pacing() noexcept;
+    // #282: gpu_upload pacing. The observer posts each frame's terminal
+    // UploadEvent here only while a pacing log is set.
+    void upload_settled(std::uint64_t frame, std::uint64_t timestamp_ns, UploadPacing::Fate fate,
+                        std::int64_t at_ns) noexcept;
+    void finish_upload_pacing() noexcept;
+    void sync_upload_pacing() noexcept;
 
     InputSink& input_;
     ProjectionControl* control_{nullptr};
@@ -158,6 +165,7 @@ private:
     std::uint32_t touch_y_{};
     FpsMeter fps_meter_{};
     PresentationPacing pacing_{};
+    UploadPacing upload_pacing_{pacing_};
     std::shared_ptr<PacingLog> pacing_log_{};
     bool fps_shown_{false};
     QTimer fps_expiry_{};
