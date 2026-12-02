@@ -12,6 +12,7 @@
 #include <QPainter>
 #include <QPen>
 #include <QRectF>
+#include <QScreen>
 
 #include <algorithm>
 #include <chrono>
@@ -110,6 +111,15 @@ namespace {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+void write_telemetry(TelemetryWriter* writer, std::string line) {
+    if (writer == nullptr) {
+        std::fputs(line.c_str(), stdout);
+        std::fflush(stdout);
+    } else {
+        static_cast<void>(writer->enqueue(std::move(line)));
+    }
+}
+
 } // namespace
 
 void FpsMeter::note(std::int64_t presented_ns) noexcept {
@@ -165,6 +175,15 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
     pending_frame_ = frame.frame;
     pending_timestamp_ns_ = frame.timestamp_ns;
     presentation_pending_ = true;
+    // §12: the widget keeps one pending frame; one not painted yet is
+    // superseded here, and the cause is reported.
+    if (const QScreen* shown_on = screen(); shown_on != nullptr && shown_on->refreshRate() > 1.0) {
+        pacing_.set_refresh_ns(static_cast<std::int64_t>(1e9 / shown_on->refreshRate()));
+    }
+    if (const auto replaced = pacing_.offer(frame.frame, static_cast<std::int64_t>(frame.timestamp_ns),
+                                            steady_now_ns())) {
+        write_telemetry(telemetry_writer_, PresentationPacing::superseded_json(*replaced));
+    }
     frame_ = QImage{};
     update();
 }
@@ -181,6 +200,7 @@ void ProjectionWidget::set_status(DisplayState state) {
         frame_ = QImage{};
         presentation_pending_ = false;
         fps_meter_.reset();
+        pacing_.reset();
     }
     if (isWindow()) {
         setWindowTitle(QStringLiteral("Android Auto dummy display (test only) - %1").arg(status_));
@@ -261,6 +281,13 @@ void ProjectionWidget::paintEvent(QPaintEvent*) {
             static_cast<void>(telemetry_writer_->enqueue(std::move(line)));
         }
         presentation_pending_ = false;
+    }
+    if (!frame_.isNull()) {
+        const auto passed = steady_now_ns();
+        static_cast<void>(pacing_.pass(passed));
+        if (auto summary = pacing_.take_summary(passed)) {
+            write_telemetry(telemetry_writer_, std::move(*summary));
+        }
     }
 }
 

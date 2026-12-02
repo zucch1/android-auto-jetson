@@ -459,6 +459,39 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
 - **PR 7 tests:** schedule replay, clock discontinuity, late bursts and video smoothness, with the A/V gates
   unchanged.
 
+**As implemented in PR 7** (`include/aa/display/PresentationPacing.hpp`; accounting only, no presentation change):
+- **No consumer hold.** The presenter keeps one pending frame and draws the newest at its next pass; nothing is
+  delayed or dropped by pacing. The CPU raster path (`ProjectionWidget`) already behaved this way and now reports
+  it. The GPU item takes the same accounting when it presents real frames (PR 5 integration).
+- **Scheduled deadline.** A frame's timestamp is its content time on the receiver's monotonic clock (#256), the
+  consumer's clock too. Its deadline is the timestamp plus the least (mailbox entry − timestamp) of the last 4 s:
+  the receiver's hold plus the least socket and decode delay. No IPC field is added. A frame is **late** when
+  drawn more than one refresh after its deadline.
+- **Discontinuities.** A timestamp that does not increase restarts the schedule (`restarts`). A schedule that
+  moves earlier is followed at once (least delay). One that moves later (a longer hold, a re-anchored content
+  clock) is followed after at least 8 frames over at least 500 ms that are each over a refresh late, at a
+  lateness steady within half a refresh, and each keeping the content cadence (`rebases`). A late burst drains, so
+  it is never a move. Limit: a late period longer than the 4 s window becomes the baseline, as in the receiver's
+  envelope (the receiver re-anchors frames more than 2 s late itself).
+- **Supersession causes** (first that applies, judged when an undrawn frame is replaced):
+  `presenter_stall` (no pass for 1.5 refreshes since the oldest undrawn frame; when frames come under 1.5
+  refreshes apart the first loss of a stall is judged by the next rules), `late` (the replaced frame entered
+  over a refresh after its deadline), `source_burst` (the schedule put the two under half a refresh apart),
+  `phase_collision` (both on schedule and spaced, but no pass fell between them). The refresh is the screen's.
+- **Telemetry.** `video_superseded` per lost frame (`frame`, `by_frame`, `scheduled_ns`, `deadline_ns`,
+  `offered_ns`, `replaced_ns`, `cause`), and at most once a second `video_pacing` with cumulative `offered`,
+  `presented`, `superseded`, one `superseded_<cause>` count per cause, `late`, `late_max_ms` (since the previous
+  line), `rebases`, `restarts` and `refresh_ns`. `video_presented` and every A/V input are unchanged.
+- **Replay** of the A26 Wi-Fi capture (the #256 fixture, receiver release simplified, 200 ms hold, 60 Hz passes):
+  phone pacing leaves 1 of 2,159 frames superseded and a p99 of 8.4 ms between a drawn frame's spacing and the
+  phone's; arrival pacing gives 390 superseded (325 `source_burst`) and 116.6 ms. A 600 ms drought is reported as
+  `late`, never as a schedule move.
+- **`__GL_YIELD`.** Nothing in this repository sets it. It belongs to the environment of the process that owns
+  the GL context (the infotainment app, or the reference display's launcher), for example `__GL_YIELD=USLEEP`
+  in that service's environment. Qualification records the value with the run (`env` of the display process).
+  Until the real-scene comparison of §12 picks one, runs state which value they used; a run without it is not
+  comparable to E11.
+
 ## 13. Large access units: PR 3 rules [P]
 
 - **Limits that stay.** Existing framing and the negotiated maximum AU are unchanged. 16 KiB is a datagram payload

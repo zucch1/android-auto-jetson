@@ -207,6 +207,32 @@ TEST(DummyDisplayContractRender, PaintCompletionRetainsCorrelationAndIgnoresRepa
               std::string::npos);
 }
 
+TEST(DummyDisplayContractRender, UndrawnFrameIsReportedSupersededWithItsCause) {
+    // #85 PR 7 (§12): the widget keeps one pending frame and draws the newest;
+    // the one it never drew is reported once, with a cause.
+    static_cast<void>(qt_app());
+    CountingInputSink input;
+    aa::display::qt_adapter::ProjectionWidget widget(input, VideoProfile{2, 2, 30});
+    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+    aa::consumer::DecodedFrame frame{7, 4, now - 2'000'000, 2, 2, {80, 80, 80, 80, 128, 128}};
+    testing::internal::CaptureStdout();
+    widget.on_frame(frame);
+    frame.frame = 8;
+    frame.timestamp_ns = now - 1'000'000; // scheduled 1 ms after frame 7
+    widget.on_frame(frame);
+    static_cast<void>(widget.grab());
+    static_cast<void>(widget.grab());
+    const auto output = testing::internal::GetCapturedStdout();
+    EXPECT_TRUE(std::regex_search(output, std::regex{
+        "\\{\"event\":\"video_superseded\",\"frame\":7,\"by_frame\":8,\"scheduled_ns\":" +
+        std::to_string(now - 2'000'000) + ",\"deadline_ns\":[0-9]+,\"offered_ns\":[0-9]+,"
+        "\"replaced_ns\":[0-9]+,\"cause\":\"source_burst\"\\}\n"})) << output;
+    EXPECT_EQ(output.find("video_superseded", output.find("video_superseded") + 1), std::string::npos);
+    EXPECT_NE(output.find("\"event\":\"video_presented\",\"frame\":8,"), std::string::npos) << output;
+    EXPECT_EQ(output.find("\"event\":\"video_presented\",\"frame\":7,"), std::string::npos) << output;
+}
+
 TEST(DummyDisplayContractRender, DecodeLossTelemetryIsCumulativeReasonedAndRateLimited) {
     using Clock = DecodeLossTelemetry::Clock;
     const Clock::time_point t0{std::chrono::seconds{100}};

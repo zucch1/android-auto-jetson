@@ -2,6 +2,7 @@
 #pragma once
 
 #include <aa/display/Display.hpp>
+#include <aa/display/PresentationPacing.hpp>
 #include <aa/display/TelemetryWriter.hpp>
 
 #include <QImage>
@@ -124,6 +125,7 @@ private:
     std::uint32_t touch_x_{};
     std::uint32_t touch_y_{};
     FpsMeter fps_meter_{};
+    PresentationPacing pacing_{};
     bool fps_shown_{false};
     QTimer fps_expiry_{};
     std::uint16_t width_{};
