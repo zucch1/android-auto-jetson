@@ -355,5 +355,168 @@ class Cli(unittest.TestCase):
         self.assertEqual((report["display_dropped"], report["receiver_dropped"], report["complete"]), (3, 0, True))
 
 
+class SummarizeAndSoakReport(unittest.TestCase):
+    def _write_jsonl(self, path: Path, records: list[dict]) -> None:
+        path.write_text("".join(json.dumps(e) + "\n" for e in records), encoding="utf-8")
+
+    def test_summarize_files_present_missing_corrupt_and_io_errors(self):
+        receiver, offers = steady(T0, 33_333_333, 20, 5 * MS)
+        display = Presenter(phase=7 * MS).play(offers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r, d = root / pacing.RECEIVER_LOG_NAME, root / pacing.DISPLAY_LOG_NAME
+            # Missing both.
+            res = pacing.summarize_files(r, d)
+            self.assertEqual(res, {"available": False, "reason": "pacing_logs_missing"})
+            # Present and complete.
+            self._write_jsonl(r, end(receiver))
+            self._write_jsonl(d, display)
+            res = pacing.summarize_files(r, d)
+            self.assertTrue(res["available"])
+            self.assertTrue(res["complete"])
+            self.assertEqual((res["presented_joined"], res["presented_unjoined"], res["late"]), (20, 0, 0))
+            self.assertIn("joined=20/20", pacing.format_summary(res))
+            # Missing display only.
+            d.unlink()
+            self.assertEqual(pacing.summarize_files(r, d),
+                             {"available": False, "reason": "display_pacing_log_missing"})
+            # Corrupt / truncated display log (no pacing_log_end).
+            d.write_text("{corrupt\nnot json\n", encoding="utf-8")
+            corrupt = pacing.summarize_files(r, d)
+            self.assertFalse(corrupt["available"])
+            self.assertEqual(corrupt["reason"], "pacing_log_incomplete")
+            self.assertFalse(corrupt["complete"])
+            # io_errors > 0.
+            bad_display = list(display)
+            bad_display[-1] = {**bad_display[-1], "io_errors": 2}
+            self._write_jsonl(d, bad_display)
+            io_err = pacing.summarize_files(r, d)
+            self.assertFalse(io_err["available"])
+            self.assertEqual(io_err["reason"], "pacing_log_io_errors")
+            self.assertEqual(io_err["display_io_errors"], 2)
+            self.assertFalse(io_err["complete"])
+            self.assertIn("pacing_log_io_errors", pacing.format_summary(io_err))
+
+    def test_soak_report_attaches_video_pacing_and_never_gates(self):
+        sys.path.insert(0, str(ROOT / "tests/perf"))
+        import aa_perf_report as reporter  # noqa: E402
+        import aa_perf_schema as schema  # noqa: E402
+        from test_v3_av_contract import v3  # noqa: E402
+
+        receiver, offers = steady(T0, 33_333_333, 30, 60 * MS)  # every frame late (>2 refreshes)
+        display = Presenter(phase=7 * MS).play(offers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r, d = root / pacing.RECEIVER_LOG_NAME, root / pacing.DISPLAY_LOG_NAME
+            self._write_jsonl(r, end(receiver))
+            self._write_jsonl(d, display)
+            summary = pacing.summarize_files(r, d)
+            self.assertTrue(summary["available"])
+            self.assertEqual(summary["late"], 30)
+
+            # Even with 30/30 late frames, a passing soak stays PASS and validates.
+            cap = v3(1800)
+            cap["video_pacing"] = summary
+            doc = reporter.build_result(cap, duration_requested="30m", now="2026-12-02T00:00:00Z",
+                                        capture_path=None, capture_sha256=None)
+            self.assertEqual(doc["verdict"], "PASS")
+            self.assertEqual(doc["video_pacing"], summary)
+            self.assertEqual(schema.validate(doc, schema.load_schema(schema.SCHEMA_V3)), [])
+
+            # Missing, incomplete, io_errors>0, or corrupt/NaN video_pacing never changes PASS.
+            bad_cases = [
+                {"available": False, "reason": "pacing_logs_missing"},
+                {"available": False, "reason": "pacing_log_incomplete", **pacing.analyze([], [])},
+                {"available": False, "reason": "pacing_log_io_errors",
+                 **pacing.analyze(end(receiver), display[:-1] + [{"event": "pacing_log_end", "dropped": 0, "io_errors": 3}])},
+                {"available": True, "lateness_ms": {"p50": float("nan"), "p99": 0.0, "max": 0.0}},
+                "not-a-dict",
+            ]
+            for bad in bad_cases:
+                cap = v3(1800)
+                cap["video_pacing"] = bad
+                doc = reporter.build_result(cap, duration_requested="30m", now="2026-12-02T00:00:00Z",
+                                            capture_path=None, capture_sha256=None)
+                self.assertEqual(doc["verdict"], "PASS", bad)
+                self.assertEqual(doc["invalid_telemetry"], [])
+                self.assertFalse(doc["video_pacing"]["available"])
+                self.assertTrue(doc["video_pacing"]["reason"])
+                self.assertEqual(schema.validate(doc, schema.load_schema(schema.SCHEMA_V3)), [])
+
+            # A failing soak stays FAIL even when pacing is clean.
+            failing = v3(1800, audio=None)
+            failing["video_pacing"] = summary
+            doc = reporter.build_result(failing, duration_requested="30m", now="2026-12-02T00:00:00Z",
+                                        capture_path=None, capture_sha256=None)
+            self.assertEqual(doc["verdict"], "FAIL")
+            self.assertTrue(doc["video_pacing"]["available"])
+
+            # CLI text summary includes video_pacing line.
+            cap_path, out_path = root / "cap.json", root / "out.json"
+            cap = v3(1800)
+            cap["video_pacing"] = summary
+            cap_path.write_text(json.dumps(cap), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "tools/perf/aa_perf_report.py"),
+                 "--capture", str(cap_path), "--out", str(out_path), "--now", "2026-12-02T00:00:00Z"],
+                check=True, capture_output=True, text=True)
+            self.assertIn("video_pacing: joined=30/30", proc.stdout)
+
+    def test_collector_sets_pacing_env_vars_and_attaches_summary(self):
+        import aa_projection_collect as collect  # noqa: E402
+        import argparse  # noqa: E402
+
+        receiver_recs, offers = steady(T0, 33_333_333, 12, 5 * MS)
+        display_recs = Presenter(phase=7 * MS).play(offers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            rec_script = root / "fake_rec.py"
+            disp_script = root / "fake_disp.py"
+            rec_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys, time\n"
+                "assert 'AA_DISPLAY_PACING_LOG' not in os.environ\n"
+                "p = os.environ['AA_RECEIVER_PACING_LOG']\n"
+                f"recs = {json.dumps(end(receiver_recs))!r}\n"
+                "with open(p, 'w') as f:\n"
+                "    for e in json.loads(recs): f.write(json.dumps(e) + '\\n')\n"
+                "print(json.dumps({'event': 'ready'}), flush=True)\n"
+                "time.sleep(0.5)\n"
+                "print(json.dumps({'event': 'log_complete', 'runtime_dropped': 0, 'state_overflow': 0,"
+                "'media_rate_limited': 0, 'media_backpressure': 0, 'shutdown_dropped': 0,"
+                "'max_delivery_lag_ms': 0}), flush=True)\n",
+                encoding="utf-8",
+            )
+            disp_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, time\n"
+                "assert 'AA_RECEIVER_PACING_LOG' not in os.environ\n"
+                "p = os.environ['AA_DISPLAY_PACING_LOG']\n"
+                f"recs = {json.dumps(display_recs)!r}\n"
+                "with open(p, 'w') as f:\n"
+                "    for e in json.loads(recs): f.write(json.dumps(e) + '\\n')\n"
+                "time.sleep(0.5)\n"
+                "print(json.dumps({'event': 'telemetry_complete'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            rec_script.chmod(0o755)
+            disp_script.chmod(0o755)
+            args = argparse.Namespace(
+                receiver=str(rec_script), display=str(disp_script), no_display=False,
+                port="1-2.1", transport="wired", phone_id=None, ap_interface=None, ap_channel=None,
+                duration_seconds=1, interval=0.1, store=None, state_dir=str(state_dir),
+                video_socket=None, input_socket=None, phone_serial=None, workload="none",
+                media_uri=None, media_type=None, media_component=None, geo_uri=None,
+                thermal_policy="strict-all-zones", startup_timeout_seconds=2,
+                build_dir=None, build_dir_verified_locally=None, allow_unoptimized_build=False,
+                run_file=None, run_file_record=None,
+            )
+            capture = collect.collect(args)
+            vp = capture["video_pacing"]
+            self.assertTrue(vp["available"], vp)
+            self.assertEqual((vp["presented_joined"], vp["late"], vp["complete"]), (12, 0, True))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -64,6 +64,8 @@ CAUSES = ("discarded", "stream_change", "presenter_stall", "unjoined", "late", "
           "phase_collision", "indeterminate")
 LATE_REFRESHES = 2
 ANCHOR_REFRESHES = 4
+RECEIVER_LOG_NAME = "receiver-pacing.jsonl"
+DISPLAY_LOG_NAME = "display-pacing.jsonl"
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -209,6 +211,57 @@ def analyze(receiver: Iterable[dict], display: Iterable[dict]) -> dict:
         "complete": all(end is not None and _int(end.get("io_errors")) == 0
                         for end in (receiver_end, display_end)),
     }
+
+
+def summarize_files(receiver_path: Path | None, display_path: Path | None) -> dict:
+    """Analyze the two pacing files without raising; report-only, never gates."""
+    try:
+        rec_ok = receiver_path is not None and receiver_path.is_file()
+        disp_ok = display_path is not None and display_path.is_file()
+        if not rec_ok and not disp_ok:
+            return {"available": False, "reason": "pacing_logs_missing"}
+        if not rec_ok:
+            return {"available": False, "reason": "receiver_pacing_log_missing"}
+        if not disp_ok:
+            return {"available": False, "reason": "display_pacing_log_missing"}
+        summary = analyze(read_jsonl(receiver_path), read_jsonl(display_path))
+    except Exception as exc:
+        return {"available": False, "reason": f"analyzer_error:{type(exc).__name__}"}
+    if not summary.get("complete"):
+        rec_err = summary.get("receiver_io_errors")
+        disp_err = summary.get("display_io_errors")
+        if (type(rec_err) is int and rec_err != 0) or (type(disp_err) is int and disp_err != 0):
+            reason = "pacing_log_io_errors"
+        else:
+            reason = "pacing_log_incomplete"
+        return {"available": False, "reason": reason, **summary}
+    return {"available": True, **summary}
+
+
+def format_summary(pacing: dict | None) -> str:
+    """One-line human summary for CLI text reports."""
+    if not isinstance(pacing, dict):
+        return "video_pacing: unavailable (missing)"
+    if not pacing.get("available"):
+        reason = pacing.get("reason", "unknown")
+        if "complete" in pacing:
+            return (f"video_pacing: unavailable ({reason}; complete={pacing.get('complete')} "
+                    f"io_errors=r:{pacing.get('receiver_io_errors')},d:{pacing.get('display_io_errors')})")
+        return f"video_pacing: unavailable ({reason})"
+    lat = pacing.get("lateness_ms") or {}
+    fmt = lambda v: "null" if v is None else f"{v:.1f}"  # noqa: E731
+    causes = pacing.get("causes") or {}
+    discarded = causes.get("discarded", 0)
+    lost = pacing.get("lost", 0)
+    superseded = max(0, lost - discarded) if type(lost) is int and type(discarded) is int else None
+    return (
+        f"video_pacing: joined={pacing.get('presented_joined')}/{pacing.get('presented')} "
+        f"unjoined={pacing.get('presented_unjoined')} late={pacing.get('late')} "
+        f"lateness_ms=p50:{fmt(lat.get('p50'))}/p99:{fmt(lat.get('p99'))}/max:{fmt(lat.get('max'))} "
+        f"superseded={superseded} discarded={discarded} "
+        f"complete={pacing.get('complete')} "
+        f"io_errors=r:{pacing.get('receiver_io_errors')},d:{pacing.get('display_io_errors')}"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

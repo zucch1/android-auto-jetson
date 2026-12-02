@@ -111,6 +111,7 @@ import aa_log_integrity
 from aa_video_measurements import DecodeEndpoint, IpcEndpoint, VideoMeasurements
 import aa_moving_map as moving_map
 import aa_transport as transport
+import aa_video_pacing as video_pacing
 from aa_measurement_coverage import (
     CoverageError, NANO_PROFILE, Sample, ThermalZone, VideoEvidence, thermal_policy_for_model,
 )
@@ -1174,6 +1175,13 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     state_dir.mkdir(parents=True, exist_ok=True)
     receiver_log = state_dir / "receiver.log"
     display_log = state_dir / "display.log"
+    receiver_pacing_log = state_dir / video_pacing.RECEIVER_LOG_NAME
+    display_pacing_log = state_dir / video_pacing.DISPLAY_LOG_NAME
+    for pacing_file in (receiver_pacing_log, display_pacing_log):
+        try:
+            pacing_file.unlink()
+        except OSError:
+            pass
 
     wireless = getattr(args, "transport", transport.DEFAULT_TRANSPORT) == "wireless"
     raw_startup = getattr(args, "startup_timeout_seconds", None)
@@ -1396,8 +1404,11 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             deadline = start + startup_timeout
             startup_deadline_ns = origin_ns + startup_timeout * 1_000_000_000
         rec_file = open(receiver_log, "w", encoding="utf-8")
+        receiver_env = os.environ.copy()
+        receiver_env["AA_RECEIVER_PACING_LOG"] = str(receiver_pacing_log)
+        receiver_env.pop("AA_DISPLAY_PACING_LOG", None)
         receiver = subprocess.Popen(receiver_cmd, stdout=rec_file, stderr=subprocess.STDOUT,
-                                    start_new_session=True)
+                                    env=receiver_env, start_new_session=True)
         parser.receiver_started_ns = time.monotonic_ns()
         _record_process(args, "receiver", receiver.pid)
         if managed_display:
@@ -1427,10 +1438,13 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
                 if input_socket:
                     display_cmd += ["--input-socket", input_socket]
                 if time.monotonic_ns() / 1e9 < deadline:
+                    display_env = os.environ.copy()
+                    display_env["AA_DISPLAY_PACING_LOG"] = str(display_pacing_log)
+                    display_env.pop("AA_RECEIVER_PACING_LOG", None)
                     display = subprocess.Popen(
                         display_cmd, stdout=disp_file, stderr=subprocess.STDOUT,
                         stdin=subprocess.PIPE if workload is not None else None,
-                        start_new_session=True)
+                        env=display_env, start_new_session=True)
                     _record_process(args, "display", display.pid)
                     if workload is not None and display.stdin is not None:
                         os.set_blocking(display.stdin.fileno(), False)
@@ -1770,6 +1784,9 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         capture["media_telemetry_dropped"] = parser.media_telemetry_dropped
     if thermal_policy is not None:
         capture["thermal_policy"] = asdict(thermal_policy)
+    # Report-only pacing evidence (#283): never alters capture validity or verdict.
+    capture["video_pacing"] = video_pacing.summarize_files(
+        receiver_pacing_log, display_pacing_log if managed_display else None)
     return capture
 
 

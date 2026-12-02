@@ -96,6 +96,7 @@ import aa_av_same_content as av_same_content  # noqa: E402
 import aa_log_integrity as integrity  # noqa: E402
 import aa_moving_map as moving_map  # noqa: E402
 import aa_transport as transport  # noqa: E402
+import aa_video_pacing as video_pacing  # noqa: E402
 from aa_build_guard import (  # noqa: E402
     BuildDirMismatchError, BuildGuardError, require_optimized_build, verify_launched_binaries)
 
@@ -573,8 +574,12 @@ def analyze_dir(out: Path) -> dict:
                 run = {**run, "logger_error": line.strip()}
                 break
     sidecar = out / "idr-events.jsonl"
-    return analyze(read_jsonl(out / "receiver.log"), read_jsonl(out / "display.log"),
-                   read_jsonl(sidecar) if sidecar.is_file() else None, run)
+    result = analyze(read_jsonl(out / "receiver.log"), read_jsonl(out / "display.log"),
+                     read_jsonl(sidecar) if sidecar.is_file() else None, run)
+    # Report-only pacing evidence (#283): never alters verdict or criteria.
+    result["video_pacing"] = video_pacing.summarize_files(
+        out / video_pacing.RECEIVER_LOG_NAME, out / video_pacing.DISPLAY_LOG_NAME)
+    return result
 
 
 # ---- Soak gate --------------------------------------------------------------
@@ -1133,8 +1138,12 @@ def _run_cli(args) -> int:
             usb_sampler = transport.HostUsbSampler(args.serial, period_s=HOST_USB_PERIOD_S)
             usb_sampler.start()
             run["usb_sampler_origin_ns"] = usb_sampler.origin_ns
+        receiver_env = {**env, "AA_RECEIVER_PACING_LOG": str(out / video_pacing.RECEIVER_LOG_NAME)}
+        receiver_env.pop("AA_DISPLAY_PACING_LOG", None)
+        display_env = {**env, "AA_DISPLAY_PACING_LOG": str(out / video_pacing.DISPLAY_LOG_NAME)}
+        display_env.pop("AA_RECEIVER_PACING_LOG", None)
         receiver = _spawn(children, receiver_cmd, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, env=env, text=True)
+                          stderr=subprocess.STDOUT, env=receiver_env, text=True)
         loggers.append(Logger(receiver.stdout, out / "receiver.log", stamped, lock, "receiver"))
         loggers[-1].start()
         rx = loggers[0].seen
@@ -1142,7 +1151,7 @@ def _run_cli(args) -> int:
             run["failure"] = "receiver not ready"
             return
         display = _spawn(children, display_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, env=env, text=True)
+                         stderr=subprocess.STDOUT, env=display_env, text=True)
         control = display.stdin.fileno()
         os.set_blocking(control, False)  # writes go through aa_moving_map.send_control only
         loggers.append(Logger(display.stdout, out / "display.log", stamped, lock, "display"))
@@ -1332,6 +1341,8 @@ def _print_summary(result: dict) -> None:
             "coverage", "abs_p99_ms", "abs_max_ms", "worst_window_mean_ms",
             "judged_windows", "estimate_min_ms", "estimate_max_ms")}
         print(f"  {state:4} {c['name']} {json.dumps(extra)}")
+    if "video_pacing" in result:
+        print(f"  {video_pacing.format_summary(result.get('video_pacing'))}")
 
 
 def main(argv: list[str]) -> int:

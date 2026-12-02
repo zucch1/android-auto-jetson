@@ -53,6 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aa_perf_schema  # noqa: E402
 import aa_transport as transport  # noqa: E402
 import aa_av_contract as av_contract  # noqa: E402
+import aa_video_pacing as video_pacing  # noqa: E402
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ, cleanup_gaps, max_drag_gap_s  # noqa: E402
 from aa_measurement_coverage import (
     CoverageError, NANO_PROFILE, Window, coverage_gaps, coverage_to_json, parse_capture, reduce_capture,
@@ -318,7 +319,12 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
             raise ContractError("audio_catch_up_ms must be a finite number or null")
     budgets = BUDGETS if version3 else BUDGETS_V2
     evidence = parse_capture(capture)
-    capture, numeric_errors = aa_perf_schema.finite_numbers(capture)
+    has_video_pacing = "video_pacing" in capture
+    raw_video_pacing = capture.get("video_pacing")
+    capture_for_checks = (
+        {k: v for k, v in capture.items() if k != "video_pacing"} if has_video_pacing else capture
+    )
+    capture, numeric_errors = aa_perf_schema.finite_numbers(capture_for_checks)
     # Only v3 (moving-map soak) captures may be wireless; older ones are wired.
     modes = ("wired", "wireless") if version3 else ("wired",)
     if capture.get("mode") not in modes:
@@ -685,6 +691,8 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
             # Harness-measured (launch to the active diagnostic), not the wired
             # receiver's own startup clock: never compare the two.
             result["startup_basis"] = "harness_launch_to_active"
+        if has_video_pacing:
+            result["video_pacing"] = _normalize_video_pacing(raw_video_pacing)
     if capture_path is not None:
         result["capture"] = {"path": capture_path, "sha256": capture_sha256}
 
@@ -694,6 +702,23 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
     if errors:
         raise ContractError("internal: produced document is off-schema: " + "; ".join(errors))
     return result
+
+
+def _normalize_video_pacing(raw: object) -> dict:
+    """Validate report-only pacing evidence (#283); malformed input never fails the report."""
+    if not isinstance(raw, dict):
+        return {"available": False, "reason": "malformed_pacing_summary"}
+    clean, numeric_errors = aa_perf_schema.finite_numbers(raw)
+    if numeric_errors or not isinstance(clean, dict):
+        return {"available": False, "reason": "malformed_pacing_summary"}
+    try:
+        v3_schema = aa_perf_schema.load_schema(aa_perf_schema.SCHEMA_V3)
+        pacing_schema = {"$ref": "#/$defs/video_pacing", "$defs": v3_schema["$defs"]}
+        if aa_perf_schema.validate(clean, pacing_schema):
+            return {"available": False, "reason": "malformed_pacing_summary"}
+    except Exception:
+        return {"available": False, "reason": "malformed_pacing_summary"}
+    return clean
 
 
 def _signed_av(capture: dict, window: Window | None, *, invalid: bool) -> tuple[dict, dict]:
@@ -1045,6 +1070,8 @@ def _cli(argv: list[str]) -> int:
         if m["gated"]
     )
     print(f"verdict={verdict} crashes={result['crashes']} gated: {summary}")
+    if "video_pacing" in result:
+        print(f"  {video_pacing.format_summary(result['video_pacing'])}")
     if result["violations"]:
         for v in result["violations"]:
             print(f"  violation: {v['detail']}", file=sys.stderr)

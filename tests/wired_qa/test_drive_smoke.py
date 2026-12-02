@@ -1641,5 +1641,80 @@ class SendControlTests(unittest.TestCase):
                     os.close(fd)
 
 
+class VideoPacingTests(unittest.TestCase):
+    def _pacing_records(self, *, count: int = 20, offset_ms: int = 5,
+                        display_io_errors: int = 0) -> tuple[list[dict], list[dict]]:
+        ms = 1_000_000
+        refresh = 16_666_667
+        t0 = 10_000 * ms
+        rec, disp = [], []
+        for i in range(count):
+            stamp = t0 + i * 33_333_333
+            slot = stamp + 120 * ms
+            at = slot + offset_ms * ms
+            rec.append({"event": "video_release", "frame": i + 1, "timestamp_ns": stamp,
+                        "stream_epoch": 1, "slot_ns": slot, "arrived_ns": slot, "released_ns": slot})
+            disp.append({"event": "video_outcome", "kind": "presented", "frame": i + 1,
+                         "timestamp_ns": stamp, "generation": 1, "offered_ns": at, "at_ns": at,
+                         "owed_since_ns": at, "last_pass_ns": None, "refresh_ns": refresh})
+        rec.append({"event": "pacing_log_end", "dropped": 0, "io_errors": 0})
+        disp.append({"event": "pacing_log_end", "dropped": 0, "io_errors": display_io_errors})
+        return rec, disp
+
+    def _write_jsonl(self, path: Path, records: list[dict]) -> None:
+        path.write_text("".join(json.dumps(e) + "\n" for e in records), encoding="utf-8")
+
+    def test_report_includes_video_pacing_when_logs_exist_and_never_gates(self) -> None:
+        # Even when every frame is late (>2 refreshes), the drive smoke PASS verdict is unchanged.
+        rec, disp = self._pacing_records(count=25, offset_ms=60)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-pacing-") as directory:
+            out = Run(duration=30).write(Path(directory))
+            self._write_jsonl(out / "receiver-pacing.jsonl", rec)
+            self._write_jsonl(out / "display-pacing.jsonl", disp)
+            result = smoke.analyze_dir(out)
+            self.assertEqual(result["verdict"], "PASS", result["criteria"])
+            vp = result["video_pacing"]
+            self.assertTrue(vp["available"], vp)
+            self.assertTrue(vp["complete"])
+            self.assertEqual((vp["presented_joined"], vp["presented_unjoined"], vp["late"]), (25, 0, 25))
+            self.assertAlmostEqual(vp["lateness_ms"]["p50"], 60.0, places=3)
+            proc = subprocess.run([sys.executable, "-B", str(SMOKE), "analyze", str(out)],
+                                  capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("video_pacing: joined=25/25", proc.stdout)
+
+    def test_missing_corrupt_or_io_errors_pacing_logs_leave_verdict_unchanged(self) -> None:
+        rec, disp_io = self._pacing_records(count=15, offset_ms=5, display_io_errors=2)
+        for label, expected_reason, setup in (
+            ("missing", "pacing_logs_missing", lambda _out: None),
+            ("corrupt", "pacing_log_incomplete", lambda out: (
+                (out / "receiver-pacing.jsonl").write_text("not json\n{bad\n", encoding="utf-8"),
+                (out / "display-pacing.jsonl").write_text("garbage\n", encoding="utf-8"),
+            )),
+            ("io_errors", "pacing_log_io_errors", lambda out: (
+                self._write_jsonl(out / "receiver-pacing.jsonl", rec),
+                self._write_jsonl(out / "display-pacing.jsonl", disp_io),
+            )),
+        ):
+            with self.subTest(label):
+                with tempfile.TemporaryDirectory(prefix="drive-smoke-pacing-") as directory:
+                    out = Run(duration=30).write(Path(directory))
+                    setup(out)
+                    result = smoke.analyze_dir(out)
+                    self.assertEqual(result["verdict"], "PASS", result["criteria"])
+                    vp = result["video_pacing"]
+                    self.assertFalse(vp["available"], vp)
+                    self.assertEqual(vp["reason"], expected_reason)
+                    if label == "io_errors":
+                        self.assertEqual(vp["display_io_errors"], 2)
+                        self.assertFalse(vp["complete"])
+                with tempfile.TemporaryDirectory(prefix="drive-smoke-pacing-fail-") as directory:
+                    out = Run(duration=30).freeze(15.0, 2.0).write(Path(directory))
+                    setup(out)
+                    result = smoke.analyze_dir(out)
+                    self.assertEqual(result["verdict"], "FAIL")
+                    self.assertFalse(result["video_pacing"]["available"])
+
+
 if __name__ == "__main__":
     unittest.main()
