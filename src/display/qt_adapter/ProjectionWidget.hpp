@@ -17,6 +17,9 @@
 #include <vector>
 
 class QPainter;
+class QEvent;
+class QQuickWindow;
+namespace aa::display::quick_video { class VideoItem; }
 
 namespace aa::display::qt_adapter {
 
@@ -49,6 +52,9 @@ public:
                               QWidget* parent = nullptr);
 
     void on_frame(const consumer::DecodedFrame& frame) override;
+    void enable_gpu_upload(TelemetryWriter& writer, std::function<void()> request_exit);
+    void clear_video_frame();
+    void stop_gpu_upload();
     void set_input_viewport(std::uint16_t width, std::uint16_t height) { input_width_ = width; input_height_ = height; }
 
     void set_status(DisplayState state);
@@ -84,6 +90,8 @@ public:
     [[nodiscard]] QRect video_rect() const;
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void keyReleaseEvent(QKeyEvent* event) override;
@@ -103,12 +111,23 @@ private:
     bool handle_view_key(QKeyEvent* event);
     void paint_placeholder(QPainter& painter) const;
     void paint_hud(QPainter& painter);
+    [[nodiscard]] QString hud_text();
+    [[nodiscard]] QRect hud_box(const QString& text) const;
+    void paint_hud_box(QPainter& painter, const QString& text, const QRect& box) const;
+    void update_upload_hud();
     void paint_error(QPainter& painter) const;
     void expire_stale_fps();
 
     InputSink& input_;
     ProjectionControl* control_{nullptr};
     TelemetryWriter* telemetry_writer_{nullptr};
+    QWidget* upload_container_{};
+    QQuickWindow* upload_window_{};
+    quick_video::VideoItem* upload_item_{};
+    class UploadHud;
+    struct UploadStats;
+    UploadHud* upload_hud_{};
+    std::shared_ptr<UploadStats> upload_stats_;
     QImage frame_{};
     std::vector<std::uint8_t> pending_{};
     DisplayState state_{DisplayState::unavailable};

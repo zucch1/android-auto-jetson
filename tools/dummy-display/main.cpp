@@ -24,8 +24,10 @@
 
 #include <QApplication>
 #include <QShortcut>
+#include <QQuickWindow>
 #include <QTimer>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -37,6 +39,15 @@
 namespace {
 
 using aa::display::DisplayState;
+
+void annotate_video_path(std::string& line, aa::display::VideoPath path) {
+    const auto end = line.find_last_not_of("\r\n");
+    if (end != std::string::npos && line.front() == '{' && line[end] == '}' &&
+        line.find("\"video_path\":") == std::string::npos) {
+        line.insert(end, path == aa::display::VideoPath::automatic ? ",\"video_path\":null"
+            : ",\"video_path\":\"" + std::string(aa::display::video_path_name(path)) + "\"");
+    }
+}
 
 // display_error lines go through the telemetry writer once it is attached, so
 // runtime error reporting on the GUI thread never waits on stdout either.
@@ -170,6 +181,7 @@ aa::display::testcontrol::Status probe_status(
 constexpr const char* kUsage =
     "usage: aa-dummy-display [--video-socket PATH] [--input-socket PATH]\n"
                "                        [--decoder software|hardware|auto] [--presentation cpu|gpu|zerocopy]\n"
+               "                        [--video-path=automatic|gpu_zero_copy|gpu_blit|gpu_upload|nvdec_cpu|software]\n"
                "                        [--decode-worker]\n"
                "                        [--media-thread gui|worker] [--check-pipeline] [--list-video-capabilities]\n"
                "                        [--decoder-backend software|nvidia|automatic (legacy flag)]\n"
@@ -210,7 +222,13 @@ int display_main(int argc, char** argv) {
             video_socket = argv[++index];
         } else if (std::strcmp(argv[index], "--input-socket") == 0 && index + 1 < argc) {
             input_socket = argv[++index];
-        } else if ((std::strcmp(argv[index], "--decoder-backend") == 0
+        } else if (const std::string_view arg{argv[index]}; arg.starts_with("--video-path=")) {
+            if (!aa::display::parse_pipeline_option(pipeline, "--video-path", arg.substr(13))) {
+                std::fputs("config_invalid: invalid --video-path value\n", stderr);
+                return 2;
+            }
+        } else if ((std::strcmp(argv[index], "--video-path") == 0
+                    || std::strcmp(argv[index], "--decoder-backend") == 0
                     || std::strcmp(argv[index], "--decoder") == 0
                     || std::strcmp(argv[index], "--presentation") == 0
                     || std::strcmp(argv[index], "--media-thread") == 0) && index + 1 < argc) {
@@ -239,6 +257,22 @@ int display_main(int argc, char** argv) {
         }
     }
 
+    using aa::display::VideoPath;
+    using aa::display::video_path_name;
+    if (const auto refusal = aa::display::resolve_video_path(pipeline)) {
+        std::fprintf(stderr, "%s: %s\n", aa::to_string(refusal->code).data(), refusal->message.c_str());
+        return 2;
+    }
+    const bool gpu_upload = pipeline.video_path == VideoPath::gpu_upload;
+    if (gpu_upload) {
+        const auto rhi = qgetenv("QSG_RHI_BACKEND");
+        const auto quick = qgetenv("QT_QUICK_BACKEND");
+        if ((!rhi.isEmpty() && rhi != "opengl") || (!quick.isEmpty() && quick != "rhi")) {
+            std::fputs("gpu_upload: opengl_rhi_unavailable: requires the OpenGL RHI\n", stderr);
+            return 2;
+        }
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
+    }
     const auto decoder_backend = pipeline.decoder == aa::display::Decoder::hardware
         ? aa::consumer::DecodeBackend::nvidia : pipeline.decoder == aa::display::Decoder::automatic
         ? aa::consumer::DecodeBackend::automatic : aa::consumer::DecodeBackend::software;
@@ -258,7 +292,25 @@ int display_main(int argc, char** argv) {
         std::fprintf(stderr,"%.*s: %.*s\n",static_cast<int>(aa::to_string(refusal->code).size()),aa::to_string(refusal->code).data(),
             static_cast<int>(refusal->message.size()),refusal->message.data()); return 2;
     }
-    if (check_only) { return aa::tools::write_all(json, "pipeline_available\n") ? 0 : 1; }
+    if (check_only) {
+        std::string status = "pipeline_available";
+        if (pipeline.video_path) {
+            status += " requested_video_path=";
+            status += video_path_name(*pipeline.video_path);
+            if (*pipeline.video_path != VideoPath::automatic) {
+                status += " video_path=";
+                status += video_path_name(*pipeline.video_path);
+            }
+        }
+        return aa::tools::write_all(json, status + "\n") ? 0 : 1;
+    }
+    std::atomic<VideoPath> effective_path{gpu_upload ? VideoPath::gpu_upload
+        : decoder_backend == aa::consumer::DecodeBackend::nvidia ? VideoPath::nvdec_cpu
+        : decoder_backend == aa::consumer::DecodeBackend::software ? VideoPath::software
+        : VideoPath::automatic};
+    const auto annotate = [&effective_path](std::string& line) {
+        annotate_video_path(line, effective_path.load());
+    };
     QApplication app(argc, argv);
     // SIGTERM/SIGINT quit the event loop, so the telemetry log is drained and
     // proven complete on a normal runner stop (#90 review 4).
@@ -277,11 +329,17 @@ int display_main(int argc, char** argv) {
     // close() abandons on a stalled stdout cannot stall the process exit.
     aa::display::TelemetryWriter telemetry{[json](const std::string& line) {
         return aa::tools::write_all(json, line);
-    }};
+    }, 4096, annotate};
     // Gate consumers require this last line as proof the telemetry log is complete.
     telemetry.set_completion_record("{\"event\":\"telemetry_complete\"}");
     errors->attach(&telemetry);
-    aa::display::TelemetryWriter diagnostics{aa::display::default_stderr_sink, 64};
+    const auto annotate_diagnostic = [&effective_path](std::string& line) {
+        const auto end = line.find_last_not_of("\r\n");
+        if (end != std::string::npos) {
+            line.insert(end + 1, " video_path=" + std::string(video_path_name(effective_path.load())));
+        }
+    };
+    aa::display::TelemetryWriter diagnostics{aa::display::default_stderr_sink, 64, annotate_diagnostic};
     config.on_video_endpoint = [&telemetry](const aa::ipc::VideoEndpoint& event) {
         static_cast<void>(telemetry.enqueue(aa::ipc::video_endpoint_json(event)));
     };
@@ -303,19 +361,25 @@ int display_main(int argc, char** argv) {
     widget.set_input_viewport(static_cast<std::uint16_t>(config.viewport.width),static_cast<std::uint16_t>(config.viewport.height));
     widget.set_telemetry_writer(&telemetry);
     widget.set_status(DisplayState::unavailable);
+    if (gpu_upload) {
+        widget.enable_gpu_upload(telemetry, [&app] {
+            QMetaObject::invokeMethod(&app, [&app] { app.exit(1); }, Qt::QueuedConnection);
+        });
+    }
 
     bool contract_phones_list = false;
     bool contract_pairing_outcomes = false;
     bool contract_projection_mode = false;
     aa::display::DecodeLossTelemetry decode_loss;
-    auto factory = [errors, decoder_backend, decode_worker, &decode_loss, &telemetry, &app,
+    auto factory = [errors, decoder_backend, decode_worker, gpu_upload, &effective_path, &decode_loss, &telemetry, &app, &widget,
                     inner = aa::display::helper_decode_sessions()](
                        const aa::consumer::DecodeConfig& decode_config)
         -> aa::core::Result<std::unique_ptr<aa::display::DecodeSession>> {
         errors->begin_attempt();
         auto effective_config = decode_config;
         effective_config.backend = decoder_backend;
-        if (decode_worker) {
+        effective_config.gpu_upload = gpu_upload;
+        if (decode_worker || gpu_upload) {
             effective_config.execution = aa::consumer::DecodeExecution::worker;
         }
         auto opened = inner(effective_config);
@@ -328,10 +392,19 @@ int display_main(int argc, char** argv) {
         for (auto& line : decode_loss.begin_session()) {
             static_cast<void>(telemetry.enqueue(std::move(line)));
         }
+        const auto selected = gpu_upload ? VideoPath::gpu_upload
+            : opened.value()->report().nvidia_enabled ? VideoPath::nvdec_cpu : VideoPath::software;
+        if (gpu_upload || selected != effective_path.load()) {
+            widget.clear_video_frame();
+        }
+        effective_path.store(selected);
+        telemetry.set_completion_record("{\"event\":\"telemetry_complete\"}");
+        static_cast<void>(telemetry.enqueue("{\"event\":\"video_path_selected\"}"));
         return std::unique_ptr<aa::display::DecodeSession>(
             std::make_unique<aa::display::LossReportingDecodeSession>(
                 std::move(opened.value()), decode_loss,
-                [&telemetry](std::string line) {
+                [&telemetry, selected](std::string line) {
+                    annotate_video_path(line, selected);
                     static_cast<void>(telemetry.enqueue(std::move(line)));
                 }));
     };
@@ -527,6 +600,10 @@ int display_main(int argc, char** argv) {
                     code != aa::ErrorCode::transport_queue_full &&
                     code != aa::ErrorCode::session_illegal_transition) {
                     errors->report("pump", code);
+                    if (code == aa::ErrorCode::codec_unsupported || code == aa::ErrorCode::colour_unsupported ||
+                        code == aa::ErrorCode::crop_unsupported) {
+                        QCoreApplication::exit(1);
+                    }
                 }
             }
             if (controller->state() != previous_state) { widget.set_status(controller->state()); }
@@ -559,10 +636,12 @@ int display_main(int argc, char** argv) {
         controller->shutdown();
         controller.reset();
     }
+    widget.stop_gpu_upload();
     widget.set_telemetry_writer(nullptr);
     errors->attach(nullptr);
     return aa::display::shutdown::finish(outcome, diagnostics, telemetry,
-                                         [](const std::string& line) {
+                                         [&annotate_diagnostic](std::string line) {
+                                             annotate_diagnostic(line);
                                              std::fputs(line.c_str(), stderr);
                                          });
 }

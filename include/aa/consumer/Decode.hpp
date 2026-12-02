@@ -2,6 +2,7 @@
 #pragma once
 
 #include <aa/consumer/DecodeTelemetry.hpp>
+#include <aa/consumer/UploadFrame.hpp>
 #include <aa/core/Result.hpp>
 #include <aa/core/Time.hpp>
 #include <aa/ipc/VideoSocket.hpp>
@@ -151,6 +152,7 @@ struct DecodedFrame final {
     std::uint16_t height{};
     std::vector<std::uint8_t> i420{};
     std::uint8_t fps{30};
+    std::shared_ptr<const UploadFrame> upload{};
 };
 
 using FrameCallback = std::function<void(const DecodedFrame&)>;
@@ -166,6 +168,8 @@ struct DecodeConfig final {
     // start. Arrival is optional (bounded 512 entries / 5s, ambiguous PTS lost).
     DecodeCompletionObserver on_completion{};
     DecodeExecution execution{DecodeExecution::synchronous};
+    // Opt in to stride-preserving, 8-bit NVIDIA output in DecodedFrame::upload.
+    bool gpu_upload{};
 };
 
 // Automatic backend selection and functional software substitution occur

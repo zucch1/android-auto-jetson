@@ -29,6 +29,8 @@ struct DecodeCompletion final {
     std::optional<std::uint64_t> pull_returned_ns{};
     std::optional<std::uint64_t> map_copy_started_ns{};
     DecodeExecution execution{DecodeExecution::synchronous};
+    std::optional<std::uint64_t> cpu_copies{};
+    std::optional<std::uint64_t> cpu_copied_bytes{};
 };
 
 using DecodeCompletionObserver = std::function<void(const DecodeCompletion&)>;
@@ -37,7 +39,7 @@ inline std::string decode_completion_json(const DecodeCompletion& event) {
     const auto optional_ns = [](const std::optional<std::uint64_t>& value) {
         return value ? std::to_string(*value) : std::string{"null"};
     };
-    return "{\"event\":\"video_decode_completed\",\"session_ns\":" +
+    std::string line = "{\"event\":\"video_decode_completed\",\"session_ns\":" +
         std::to_string(event.session_ns) + ",\"frame\":" + std::to_string(event.frame) +
         ",\"sequence\":" + std::to_string(event.sequence) + ",\"timestamp_ns\":" +
         std::to_string(event.timestamp_ns) + ",\"submitted_ns\":" +
@@ -47,7 +49,16 @@ inline std::string decode_completion_json(const DecodeCompletion& event) {
         optional_ns(event.sink_pad_observed_arrival_ns) + ",\"pull_returned_ns\":" +
         optional_ns(event.pull_returned_ns) + ",\"map_copy_started_ns\":" +
         optional_ns(event.map_copy_started_ns) + ",\"execution\":\"" +
-        std::string{to_string(event.execution)} + "\"}";
+        std::string{to_string(event.execution)} + "\"";
+    if (event.cpu_copies) {
+        line += ",\"cpu_copies\":" + optional_ns(event.cpu_copies) +
+            ",\"cpu_copied_bytes\":" + optional_ns(event.cpu_copied_bytes) +
+            ",\"gl_uploads\":0,\"stream_id\":" + std::to_string(event.session_ns) +
+            ",\"capture_generation\":" + std::to_string(event.session_ns) +
+            ",\"decoded_ns\":" + std::to_string(event.completed_ns) +
+            ",\"scheduled_ns\":" + std::to_string(event.timestamp_ns);
+    }
+    return line + "}";
 }
 
 } // namespace aa::consumer

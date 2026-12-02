@@ -14,6 +14,7 @@
 
 #include "DecodeSessionState.hpp" // GStreamer-free admission + timestamp state
 #include "DecodeTestAccess.hpp"   // internal clock injection for pump integration
+#include "UploadCaps.hpp"
 #include "DecodeArrivalProbe.hpp"
 #include "../../tools/dummy-display/decode_loss.hpp"
 #include "discovery.hpp"          // tools/aa-decode-probe: runtime detection oracle
@@ -284,6 +285,26 @@ std::string read_stream(FILE* pipe) {
 // Caps negotiation (QA failure scenario lives here: unsupported caps must fail
 // negotiation with a typed error, never a crash and never wrong dimensions).
 // ---------------------------------------------------------------------------
+
+TEST(ConsumerDecodeCaps, UploadRefusesTenBitBeforeConversion) {
+    gst_init(nullptr, nullptr);
+    for (const char* caps : {"video/x-h265,bit-depth-luma=(uint)10,bit-depth-chroma=(uint)10",
+                            "video/x-vp9,bit-depth-luma=(int)10",
+                            "video/x-raw(memory:NVMM),format=P010_10LE",
+                            "video/x-raw(memory:NVMM),format=I420_12LE"}) {
+        auto* value = gst_caps_from_string(caps);
+        ASSERT_NE(value, nullptr);
+        EXPECT_FALSE(aa::consumer::upload_bit_depth_supported(gst_caps_get_structure(value, 0))) << caps;
+        gst_caps_unref(value);
+    }
+    for (const char* caps : {"video/x-h265,bit-depth-luma=(uint)8",
+                            "video/x-raw(memory:NVMM),format=NV12"}) {
+        auto* value = gst_caps_from_string(caps);
+        ASSERT_NE(value, nullptr);
+        EXPECT_TRUE(aa::consumer::upload_bit_depth_supported(gst_caps_get_structure(value, 0))) << caps;
+        gst_caps_unref(value);
+    }
+}
 
 TEST(ConsumerDecodeCaps, PrimaryProfileNegotiates) {
     DecodeConfig config;

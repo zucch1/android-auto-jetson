@@ -11,6 +11,18 @@
 namespace aa::display {
 enum class Decoder { software, hardware, automatic };
 enum class Presentation { cpu, gpu, zerocopy };
+enum class VideoPath { automatic, gpu_zero_copy, gpu_blit, gpu_upload, nvdec_cpu, software };
+inline constexpr std::string_view video_path_name(VideoPath path) {
+    switch (path) {
+    case VideoPath::automatic: return "automatic";
+    case VideoPath::gpu_zero_copy: return "gpu_zero_copy";
+    case VideoPath::gpu_blit: return "gpu_blit";
+    case VideoPath::gpu_upload: return "gpu_upload";
+    case VideoPath::nvdec_cpu: return "nvdec_cpu";
+    case VideoPath::software: return "software";
+    }
+    return {};
+}
 enum class MediaThread { gui, worker };
 struct PipelineOptions final {
     Decoder decoder{Decoder::software};
@@ -18,19 +30,36 @@ struct PipelineOptions final {
     MediaThread media_thread{MediaThread::gui};
     // The original flag deliberately defers backend admission until projection.
     bool legacy_decoder_backend{};
+    std::optional<Decoder> legacy_request{};
+    std::optional<Decoder> decoder_request{};
+    bool presentation_explicit{};
+    std::optional<VideoPath> video_path{};
 };
 struct PipelineRefusal final {
     ErrorCode code;
     std::string message;
 };
 inline bool parse_pipeline_option(PipelineOptions& o, std::string_view option, std::string_view value) {
+    if (option == "--video-path") {
+        for (const auto path : {VideoPath::automatic, VideoPath::gpu_zero_copy, VideoPath::gpu_blit,
+                               VideoPath::gpu_upload, VideoPath::nvdec_cpu, VideoPath::software}) {
+            if (value == video_path_name(path)) {
+                if (o.video_path && o.video_path != path) { return false; }
+                o.video_path = path;
+                return true;
+            }
+        }
+        return false;
+    }
     if (option == "--decoder" || option == "--decoder-backend") {
         o.legacy_decoder_backend = option == "--decoder-backend";
         if (value == "software") { o.decoder = Decoder::software; }
         else if (value == "hardware" || (option == "--decoder-backend" && value == "nvidia")) { o.decoder = Decoder::hardware; }
         else if (value == "auto" || (option == "--decoder-backend" && value == "automatic")) { o.decoder = Decoder::automatic; }
         else { return false; }
+        (o.legacy_decoder_backend ? o.legacy_request : o.decoder_request) = o.decoder;
     } else if (option == "--presentation") {
+        o.presentation_explicit = true;
         if (value == "cpu") { o.presentation = Presentation::cpu; }
         else if (value == "gpu") { o.presentation = Presentation::gpu; }
         else if (value == "zerocopy") { o.presentation = Presentation::zerocopy; }
@@ -42,6 +71,29 @@ inline bool parse_pipeline_option(PipelineOptions& o, std::string_view option, s
     } else { return false; }
     return true;
 }
+inline std::optional<PipelineRefusal> resolve_video_path(PipelineOptions& options) {
+    if (!options.video_path) { return {}; }
+    const auto path = *options.video_path;
+    const auto decoder = path == VideoPath::automatic ? Decoder::automatic
+        : path == VideoPath::software ? Decoder::software : Decoder::hardware;
+    const auto presentation = path == VideoPath::gpu_zero_copy ? Presentation::zerocopy
+        : path == VideoPath::gpu_upload || path == VideoPath::gpu_blit ? Presentation::gpu
+        : Presentation::cpu;
+    if ((options.legacy_request && options.legacy_request != decoder) ||
+        (options.decoder_request && options.decoder_request != decoder) ||
+        (options.presentation_explicit && options.presentation != presentation)) {
+        return PipelineRefusal{ErrorCode::config_invalid, "conflicting --video-path and pipeline flags"};
+    }
+    if (path == VideoPath::gpu_zero_copy || path == VideoPath::gpu_blit) {
+        return PipelineRefusal{ErrorCode::channel_unsupported_capability,
+            std::string(video_path_name(path)) + " is not implemented yet"};
+    }
+    options.decoder = decoder;
+    options.presentation = presentation;
+    options.legacy_decoder_backend = false;
+    return {};
+}
+
 namespace detail {
 inline std::optional<protocol::VideoCodec> infer_codec(const consumer::DecodeReport& host) {
     if (host.codec) { return *host.codec; }
@@ -138,7 +190,17 @@ inline std::optional<PipelineRefusal> check_pipeline(
         return PipelineRefusal{ErrorCode::channel_decode_unavailable,
             "hardware not available on this host: nvv4l2decoder is absent"};
     }
-    if (o.presentation != Presentation::cpu) {
+    if (o.video_path == VideoPath::gpu_upload) {
+        for (const auto& entry : hosts) {
+            const auto& host = *entry.second;
+            if (!std::any_of(host.backends.begin(), host.backends.end(), [](const auto& candidate) {
+                    return candidate.element == "nvv4l2decoder" && candidate.viable;
+                })) {
+                return PipelineRefusal{ErrorCode::channel_decode_unavailable,
+                    "gpu_upload requires a viable nvv4l2decoder and nvvidconv"};
+            }
+        }
+    } else if (o.presentation != Presentation::cpu) {
         return PipelineRefusal{ErrorCode::channel_unsupported_capability,
             "GPU/zerocopy presentation is not yet implemented"};
     }

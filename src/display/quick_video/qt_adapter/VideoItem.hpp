@@ -2,6 +2,7 @@
 #pragma once
 
 #include "MockFrameLease.hpp"
+#include "UploadNode.hpp"
 
 #include <QQuickItem>
 
@@ -16,6 +17,10 @@ public:
     ~VideoItem() override;
 
     void publish(MockFrameLease lease);
+    // Configure before the item has a scene-graph node.
+    void enable_upload(UploadObserver observer);
+    void publish(const consumer::DecodedFrame& frame);
+    void clear_upload();
     [[nodiscard]] std::uint64_t superseded() const;
 
 private:
@@ -27,6 +32,7 @@ private:
     QSGNode* updatePaintNode(QSGNode* old, UpdatePaintNodeData*) override;
 
     std::shared_ptr<Scene> scene_;
+    std::shared_ptr<UploadScene> upload_;
     QMetaObject::Connection visibility_;
     QMetaObject::Connection invalidation_;
     std::uint64_t superseded_{};

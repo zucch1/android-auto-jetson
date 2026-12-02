@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ProjectionWidget.hpp"
+#include "qt_adapter/VideoItem.hpp"
 
 #include <QColor>
 #include <QFont>
@@ -12,10 +13,13 @@
 #include <QPainter>
 #include <QPen>
 #include <QRectF>
+#include <QQuickPaintedItem>
+#include <QQuickWindow>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <string>
 
 namespace aa::display::qt_adapter {
@@ -138,6 +142,29 @@ std::optional<double> FpsMeter::reading(std::int64_t now_ns) const noexcept {
 
 void FpsMeter::reset() noexcept { *this = FpsMeter{}; }
 
+struct ProjectionWidget::UploadStats final {
+    mutable std::mutex mutex;
+    std::uint64_t painted{};
+    FpsMeter meter;
+};
+
+class ProjectionWidget::UploadHud final : public QQuickPaintedItem {
+public:
+    explicit UploadHud(QQuickItem* parent) : QQuickPaintedItem(parent) {}
+
+    void set_image(QImage image, QPoint pos) {
+        image_ = std::move(image);
+        setPosition(pos);
+        setSize(QSizeF(image_.size()));
+        update();
+    }
+
+    void paint(QPainter* painter) override { painter->drawImage(0, 0, image_); }
+
+private:
+    QImage image_;
+};
+
 ProjectionWidget::ProjectionWidget(InputSink& input, protocol::VideoProfile caps, QWidget* parent)
     : QWidget(parent), input_(input), width_(caps.width), height_(caps.height), fps_cap_(caps.fps),
       input_width_(caps.width), input_height_(caps.height) {
@@ -152,6 +179,10 @@ ProjectionWidget::ProjectionWidget(InputSink& input, protocol::VideoProfile caps
 }
 
 void ProjectionWidget::expire_stale_fps() {
+    if (upload_hud_) {
+        update_upload_hud();
+        return;
+    }
     if (fps_shown_ && hud_visible_ && !fps_meter_.reading(steady_now_ns()).has_value()) {
         update();
     }
@@ -161,12 +192,150 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
     width_ = frame.width;
     height_ = frame.height;
     fps_cap_ = frame.fps;
+    if (upload_item_) {
+        upload_container_->setGeometry(video_rect());
+        upload_container_->show();
+        upload_item_->publish(frame);
+        return;
+    }
     pending_ = frame.i420;
     pending_frame_ = frame.frame;
     pending_timestamp_ns_ = frame.timestamp_ns;
     presentation_pending_ = true;
     frame_ = QImage{};
     update();
+}
+
+void ProjectionWidget::enable_gpu_upload(TelemetryWriter& writer, std::function<void()> request_exit) {
+    using quick_video::UploadEvent;
+    using Stage = UploadEvent::Stage;
+    upload_stats_ = std::make_shared<UploadStats>();
+    upload_window_ = new QQuickWindow;
+    upload_window_->setColor(Qt::black);
+    upload_window_->installEventFilter(this);
+    upload_item_ = new quick_video::VideoItem(upload_window_->contentItem());
+    upload_item_->setSize(QSizeF(upload_window_->size()));
+    upload_hud_ = new UploadHud(upload_window_->contentItem());
+    upload_hud_->setZ(1);
+    QObject::connect(upload_window_, &QWindow::widthChanged, upload_item_,
+        [item = upload_item_](int width) { item->setWidth(width); });
+    QObject::connect(upload_window_, &QWindow::heightChanged, upload_item_,
+        [item = upload_item_](int height) { item->setHeight(height); });
+    upload_item_->enable_upload([&writer, stats = upload_stats_, request_exit](const UploadEvent& event) {
+        if (event.stage == Stage::fault) {
+            static_cast<void>(writer.enqueue(
+                "{\"event\":\"display_error\",\"stage\":\"render\",\"code\":\"restart_required\",\"cause\":\"" +
+                std::string(event.reason) + "\"}"));
+            request_exit();
+            return;
+        }
+        const auto& frame = event.frame;
+        const auto& info = *frame.upload;
+        const char* name = "video_upload_disposition";
+        const char* disposition = "";
+        switch (event.stage) {
+        case Stage::queued: name = "video_presented"; break;
+        case Stage::fence_seen: name = "video_fence_seen"; break;
+        case Stage::superseded: disposition = "superseded"; break;
+        case Stage::dropped: disposition = "dropped"; break;
+        case Stage::hidden: disposition = "hidden"; break;
+        case Stage::failed: disposition = "failed"; break;
+        case Stage::quarantined: name = "video_upload_quarantine"; break;
+        case Stage::fault: break;
+        }
+        std::string line = "{\"event\":\"" + std::string(name) + "\",\"frame\":" + std::to_string(frame.frame) +
+            ",\"sequence\":" + std::to_string(frame.sequence) +
+            ",\"stream_id\":" + std::to_string(info.stream_id) +
+            ",\"capture_generation\":" + std::to_string(info.stream_id) +
+            ",\"scheduled_ns\":" + std::to_string(frame.timestamp_ns) +
+            ",\"submitted_ns\":" + std::to_string(info.submitted_ns) +
+            ",\"decoded_ns\":" + std::to_string(info.decoded_ns) +
+            ",\"cpu_copies\":" + std::to_string(info.cpu_copies) +
+            ",\"cpu_copied_bytes\":" + std::to_string(info.cpu_copied_bytes) +
+            ",\"gl_uploads\":" + std::to_string(event.gl_uploads) +
+            ",\"matrix_unspecified\":" + (info.matrix == consumer::YuvMatrix::unspecified ? "true" : "false") +
+            ",\"range_unspecified\":" + (info.range == consumer::YuvRange::unspecified ? "true" : "false");
+        if (event.drawn_ns) {
+            line += ",\"drawn_ns\":" + std::to_string(event.drawn_ns);
+        }
+        if (event.stage == Stage::queued) {
+            const std::lock_guard lock(stats->mutex);
+            stats->meter.note(static_cast<std::int64_t>(event.observed_ns));
+            line += ",\"queued_ns\":" + std::to_string(event.observed_ns) +
+                ",\"completed_ns\":" + std::to_string(event.observed_ns) +
+                ",\"count\":" + std::to_string(++stats->painted);
+        } else if (event.stage == Stage::fence_seen) {
+            line += ",\"fence_seen_ns\":" + std::to_string(event.observed_ns);
+        } else if (event.stage == Stage::quarantined) {
+            line += ",\"lease_dropped_unfenced\":1,\"buffers_quarantined\":1";
+        } else {
+            line += ",\"disposition\":\"" + std::string(disposition) + "\"";
+        }
+        if (event.reason) {
+            line += ",\"cause\":\"" + std::string(event.reason) + "\"";
+        }
+        static_cast<void>(writer.enqueue(line + "}"));
+    });
+    QObject::connect(upload_window_, &QQuickWindow::sceneGraphError, this,
+        [&writer, request_exit](QQuickWindow::SceneGraphError, const QString&) {
+            static_cast<void>(writer.enqueue(
+                "{\"event\":\"display_error\",\"stage\":\"render\",\"code\":\"opengl_rhi_unavailable\",\"cause\":\"gpu_upload requires the OpenGL RHI\"}"));
+            request_exit();
+        });
+    upload_container_ = QWidget::createWindowContainer(upload_window_, this);
+    upload_container_->setFocusPolicy(Qt::StrongFocus);
+    upload_container_->setGeometry(video_rect());
+    update_upload_hud();
+}
+
+void ProjectionWidget::clear_video_frame() {
+    if (upload_item_) { upload_item_->clear_upload(); }
+    pending_.clear();
+    frame_ = QImage{};
+    presentation_pending_ = false;
+    update();
+}
+
+void ProjectionWidget::stop_gpu_upload() {
+    if (!upload_container_) { return; }
+    upload_item_->clear_upload();
+    delete upload_container_;
+    upload_container_ = nullptr;
+    upload_item_ = nullptr;
+    upload_hud_ = nullptr;
+    upload_window_ = nullptr;
+}
+
+bool ProjectionWidget::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == upload_window_ && upload_container_) {
+        switch (event->type()) {
+        case QEvent::KeyPress: keyPressEvent(static_cast<QKeyEvent*>(event)); return true;
+        case QEvent::KeyRelease: keyReleaseEvent(static_cast<QKeyEvent*>(event)); return true;
+        case QEvent::FocusOut: cancel_touch(); break;
+        case QEvent::MouseButtonPress:
+        case QEvent::MouseButtonRelease:
+        case QEvent::MouseMove: {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            QMouseEvent mapped(event->type(),
+                mouse->position() + QPointF(upload_container_->pos()), mouse->globalPosition(),
+                mouse->button(), mouse->buttons(), mouse->modifiers(), mouse->pointingDevice());
+            if (event->type() == QEvent::MouseButtonPress) { mousePressEvent(&mapped); }
+            else if (event->type() == QEvent::MouseButtonRelease) { mouseReleaseEvent(&mapped); }
+            else { mouseMoveEvent(&mapped); }
+            return true;
+        }
+        default: break;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void ProjectionWidget::resizeEvent(QResizeEvent* event) {
+    if (upload_container_) {
+        upload_container_->setGeometry(video_rect());
+        update_upload_hud();
+    }
+    QWidget::resizeEvent(event);
 }
 
 void ProjectionWidget::set_status(DisplayState state) {
@@ -177,6 +346,12 @@ void ProjectionWidget::set_status(DisplayState state) {
         cancel_touch();
     }
     if (state == DisplayState::idle || state == DisplayState::unavailable) {
+        if (upload_item_) {
+            upload_item_->clear_upload();
+            upload_container_->hide();
+            const std::lock_guard lock(upload_stats_->mutex);
+            upload_stats_->meter.reset();
+        }
         pending_.clear();
         frame_ = QImage{};
         presentation_pending_ = false;
@@ -205,7 +380,13 @@ void ProjectionWidget::set_projection_control(ProjectionControl* control) noexce
 
 QString ProjectionWidget::status_text() const { return status_; }
 
-std::uint64_t ProjectionWidget::frames_painted() const noexcept { return frames_painted_; }
+std::uint64_t ProjectionWidget::frames_painted() const noexcept {
+    if (upload_stats_) {
+        const std::lock_guard lock(upload_stats_->mutex);
+        return upload_stats_->painted;
+    }
+    return frames_painted_;
+}
 
 bool ProjectionWidget::hud_visible() const noexcept { return hud_visible_; }
 
@@ -341,27 +522,60 @@ void ProjectionWidget::paint_placeholder(QPainter& painter) const {
     painter.restore();
 }
 
-void ProjectionWidget::paint_hud(QPainter& painter) {
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing);
+QString ProjectionWidget::hud_text() {
+    const auto now = steady_now_ns();
+    auto fps = fps_meter_.reading(now);
+    auto count = frames_painted_;
+    if (upload_stats_) {
+        const std::lock_guard lock(upload_stats_->mutex);
+        fps = upload_stats_->meter.reading(now);
+        count = upload_stats_->painted;
+    }
+    fps_shown_ = fps.has_value();
+    const QString fps_text = fps ? QString::number(*fps, 'f', 1) : QStringLiteral("--");
+    return QStringLiteral("%1   %2 fps   %3×%4   painted %5")
+        .arg(status_).arg(fps_text).arg(width_).arg(height_).arg(static_cast<qulonglong>(count));
+}
+
+QRect ProjectionWidget::hud_box(const QString& text) const {
     const QRect area = video_rect();
     const int unit = ui_unit(area.height());
     QFont hud_font = font();
     hud_font.setPixelSize(unit);
     const QFontMetrics metrics(hud_font);
-    const auto fps = fps_meter_.reading(steady_now_ns());
-    fps_shown_ = fps.has_value();
-    const QString fps_text = fps ? QString::number(*fps, 'f', 1) : QStringLiteral("--");
-    const QString text = QStringLiteral("%1   %2 fps   %3×%4   painted %5")
-                             .arg(status_)
-                             .arg(fps_text)
-                             .arg(static_cast<int>(width_))
-                             .arg(static_cast<int>(height_))
-                             .arg(static_cast<qulonglong>(frames_painted_));
     const int pad = unit / 2;
     const int dot = unit * 2 / 3;
-    const QRect box(area.left() + pad, area.top() + pad,
-                    pad * 3 + dot + metrics.horizontalAdvance(text), metrics.height() + pad);
+    return {area.left() + pad, area.top() + pad,
+            pad * 3 + dot + metrics.horizontalAdvance(text), metrics.height() + pad};
+}
+
+void ProjectionWidget::paint_hud(QPainter& painter) {
+    const auto text = hud_text();
+    paint_hud_box(painter, text, hud_box(text));
+}
+
+void ProjectionWidget::update_upload_hud() {
+    if (!upload_hud_) { return; }
+    upload_hud_->setVisible(hud_visible_);
+    if (!hud_visible_) { return; }
+    const auto text = hud_text();
+    const auto box = hud_box(text);
+    QImage image(box.size(), QImage::Format_ARGB32_Premultiplied);
+    image.fill(Qt::transparent);
+    QPainter painter(&image);
+    paint_hud_box(painter, text, QRect(QPoint(), box.size()));
+    painter.end();
+    upload_hud_->set_image(std::move(image), box.topLeft() - video_rect().topLeft());
+}
+
+void ProjectionWidget::paint_hud_box(QPainter& painter, const QString& text, const QRect& box) const {
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    const int unit = ui_unit(video_rect().height());
+    const int pad = unit / 2;
+    const int dot = unit * 2 / 3;
+    QFont hud_font = font();
+    hud_font.setPixelSize(unit);
     painter.setPen(Qt::NoPen);
     painter.setBrush(QColor(0, 0, 0, 160));
     painter.drawRoundedRect(box, pad, pad);
@@ -399,6 +613,7 @@ bool ProjectionWidget::handle_view_key(QKeyEvent* event) {
     if (event->type() == QEvent::KeyPress && !event->isAutoRepeat()) {
         if (key == Qt::Key_F1) {
             hud_visible_ = !hud_visible_;
+            update_upload_hud();
             update();
         } else if (isWindow()) {
             if (isFullScreen()) {

@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <aa/consumer/Decode.hpp>
+
+#include <QMatrix4x4>
+#include <QSGRenderNode>
+#include <functional>
+#include <mutex>
+#include <optional>
+
+class QQuickWindow;
+
+namespace aa::display::quick_video {
+
+struct UploadEvent final {
+    enum class Stage { queued, fence_seen, superseded, hidden, dropped, failed, quarantined, fault };
+    Stage stage{};
+    consumer::DecodedFrame frame{};
+    std::uint64_t drawn_ns{};
+    std::uint64_t observed_ns{};
+    unsigned gl_uploads{};
+    const char* reason{};
+};
+
+using UploadObserver = std::function<void(const UploadEvent&)>;
+
+class UploadScene final {
+public:
+    explicit UploadScene(UploadObserver observer);
+    void publish(const consumer::DecodedFrame& frame);
+    void set_visible(bool visible);
+    void clear();
+
+    struct Pending final {
+        std::optional<consumer::DecodedFrame> frame;
+        bool detach{};
+        bool hidden{};
+    };
+    Pending take();
+    void emit_event(const UploadEvent& event) const;
+
+private:
+    const UploadObserver observer_;
+    std::mutex mutex_;
+    std::optional<consumer::DecodedFrame> pending_;
+    bool visible_{};
+    bool detach_{};
+};
+
+class UploadNode final : public QSGRenderNode {
+public:
+    UploadNode(QQuickWindow* window, std::shared_ptr<UploadScene> scene);
+    ~UploadNode() override;
+    void sync(QRectF rect);
+    void prepare() override;
+    void render(const RenderState* state) override;
+    void releaseResources() override;
+    StateFlags changedStates() const override;
+    RenderingFlags flags() const override;
+    QRectF rect() const override;
+
+private:
+    class Renderer;
+    QQuickWindow* const window_;
+    const std::shared_ptr<UploadScene> scene_;
+    std::unique_ptr<Renderer> renderer_;
+    QMetaObject::Connection after_rendering_;
+    QMetaObject::Connection swapped_;
+    QMetaObject::Connection invalidated_;
+    QRectF rect_;
+    QMatrix4x4 model_;
+};
+
+} // namespace aa::display::quick_video

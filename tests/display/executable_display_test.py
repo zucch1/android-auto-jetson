@@ -210,25 +210,31 @@ def case_replay(args):
         assert any(event.get("event") == "ready" for event in events), (backend, events)
     # The new options admit capabilities at startup; the legacy flag above
     # intentionally defers decoder admission until projection starts.
-    for option, value, expected, forbidden in (("--decoder", "hardware", None, None),
-                                               ("--presentation", "gpu", "not available on this host", "zerocopy"),
-                                               ("--presentation", "zerocopy", "config_invalid: zerocopy requires --decoder hardware", "nvv4l2decoder"),
-                                               ("--media-thread", "worker", "not yet implemented", None)):
+    capabilities = subprocess.run([args.display, "--list-video-capabilities"], capture_output=True,
+                                  text=True, timeout=15)
+    assert capabilities.returncode == 0, capabilities
+    by_codec = {entry["codec"]: entry for entry in map(json.loads, capabilities.stdout.splitlines())}
+    assert set(by_codec) == {"h264", "h265", "vp9", "av1"}
+    h264 = by_codec["h264"]
+    nvidia_installed = any(entry["name"] == "nvv4l2decoder" and entry["installed"] for entry in h264["elements"])
+    rows = (
+        ("--decoder", "hardware", None if h264["hardware"] else "channel_decode_unavailable", None),
+        ("--presentation", "gpu", "not yet implemented" if nvidia_installed else "not available on this host",
+         None if nvidia_installed else "zerocopy"),
+        ("--presentation", "zerocopy", "config_invalid: zerocopy requires --decoder hardware", "nvv4l2decoder"),
+        ("--media-thread", "worker", "not yet implemented", None),
+    )
+    for option, value, expected, forbidden in rows:
         result = subprocess.run([args.display, option, value, "--check-pipeline"],
                                 capture_output=True, text=True, timeout=15)
-        assert result.returncode == 2, (option, value, result)
-        if expected:
-            assert expected in result.stderr, result
+        if expected is None:
+            assert result.returncode == 0 and result.stdout == "pipeline_available\n", result
         else:
-            assert ("channel_decode_unavailable" in result.stderr and "nvv4l2decoder" in result.stderr
-                    or "channel_unsupported_capability" in result.stderr and "not yet implemented" in result.stderr), result
+            assert result.returncode == 2 and expected in result.stderr, (option, value, result)
         if forbidden:
             assert forbidden not in result.stderr, result
     automatic = subprocess.run([args.display,"--decoder","auto","--check-pipeline"],capture_output=True,text=True,timeout=15)
     assert automatic.returncode == 0, automatic
-    capabilities = subprocess.run([args.display,"--list-video-capabilities"],capture_output=True,text=True,timeout=15)
-    assert capabilities.returncode == 0, capabilities
-    assert {json.loads(line)["codec"] for line in capabilities.stdout.splitlines()} == {"h264","h265","vp9","av1"}
     # Library stdio text (the Jetson NVIDIA codec puts() "Opening in BLOCKING
     # MODE" on every nvv4l2decoder probe) must stay off the JSON stdout and must
     # not block the display when stderr is a full pipe nobody reads.
@@ -811,7 +817,8 @@ def case_diagnostics(args: argparse.Namespace) -> None:
                     errors = [event for event in display.events[offset:]
                               if event.get("event") == "display_error"]
                 print(f"{args.case} attempt={attempt + 1} errors={len(errors)}", flush=True)
-                assert errors == [{"event": "display_error", "stage": "start", "code": code}], errors
+                assert errors == [{"event": "display_error", "stage": "start", "code": code,
+                                   "video_path": "software"}], errors
                 receiver.await_output(lambda event: event.get("event") == "state"
                                       and event.get("projection") == "stopped", timeout=10)
             assert display.stop() == 0
@@ -819,7 +826,7 @@ def case_diagnostics(args: argparse.Namespace) -> None:
             assert not [event for event in receiver.events
                         if event.get("event") == "video_accepted"], receiver.events
         for event in errors:
-            assert set(event) == {"event", "stage", "code"}, event
+            assert set(event) == {"event", "stage", "code", "video_path"}, event
 
 
 def case_sigterm(args):
@@ -865,7 +872,7 @@ def case_worker_fault(args):
 
         if kind == "open-wedge":
             display.await_output(lambda event: event == {
-                "event": "display_error", "stage": "start", "code": "channel_decode_timeout"
+                "event": "display_error", "stage": "start", "code": "channel_decode_timeout", "video_path": "software"
             }, timeout=30)
             # Give the outstanding open its one-second quarantine grace.
             time.sleep(1.1)
@@ -887,14 +894,14 @@ def case_worker_fault(args):
             with open(marker, "w", encoding="utf-8"):
                 pass
             display.await_output(lambda event: event == {
-                "event": "display_error", "stage": "pump", "code": "channel_decode_timeout"
+                "event": "display_error", "stage": "pump", "code": "channel_decode_timeout", "video_path": "software"
             }, timeout=10)
             display.await_status(lambda status: status["state"] == "idle", timeout=10)
 
         assert display.proc.poll() is None, "the first worker fault must leave the display running"
         display.send("start")
         display.await_output(lambda event: event == {
-            "event": "display_error", "stage": "start", "code": "restart_required"
+            "event": "display_error", "stage": "start", "code": "restart_required", "video_path": "software"
         }, timeout=10)
         assert display.proc.wait(timeout=10) == 1
 

@@ -60,6 +60,9 @@ enum class ErrorCode : std::uint16_t {
     channel_focus_restore_failed = 406,
     channel_decode_timeout = 407,
     channel_decode_quarantined = 408,
+    codec_unsupported = 409,
+    colour_unsupported = 410,
+    crop_unsupported = 411,
 
     // ipc
     ipc_consumer_rejected = 500,

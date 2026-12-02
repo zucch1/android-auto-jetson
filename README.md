@@ -31,7 +31,7 @@ To prevent confusion between host tests, cross-compilation, and device qualifica
 ### Prerequisites
 
 - CMake >= 3.20, Ninja, Python >= 3.12, C++20 compiler (GCC or Clang).
-- System development packages: `libprotobuf-dev`, `protobuf-compiler`, `libboost-system-dev`, `libboost-log-dev`, `libssl-dev`, `libusb-1.0-0-dev`, `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-tools`, `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-pipewire`, `pipewire-bin`, `wireplumber`, `pipewire-pulse`, `pulseaudio-utils`, `dbus-daemon`, `qt6-base-dev`, `valgrind`, `pkg-config`, `binutils` (matching `.github/workflows/ci.yml`).
+- System development packages: `libprotobuf-dev`, `protobuf-compiler`, `libboost-system-dev`, `libboost-log-dev`, `libssl-dev`, `libusb-1.0-0-dev`, `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-tools`, `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-pipewire`, `pipewire-bin`, `wireplumber`, `pipewire-pulse`, `pulseaudio-utils`, `dbus-daemon`, `qt6-base-dev`, `qt6-declarative-dev`, `libegl-dev`, `xvfb`, `xauth`, `valgrind`, `pkg-config`, `binutils` (matching `.github/workflows/ci.yml`).
 - Pre-staged locked GoogleTest v1.15.2 archive (configure never downloads dependencies).
 - Audio runtime: Audio pipeline route tests require an active user-session PipeWire audio runtime with default sink resolution and PulseAudio compatibility (see the audio runtime step in `.github/workflows/ci.yml`).
 
@@ -51,6 +51,15 @@ ctest --preset host-dev --output-on-failure
 ```
 
 See [Building the Debian package](docs/debian-package.md) for ARM64 packaging and inspection.
+
+### Reference display video paths
+
+Use `aa-dummy-display --video-path=software|nvdec_cpu|gpu_upload|automatic` to select a
+presentation path. `gpu_upload` uses the NVIDIA decoder and decode worker with three
+8-bit I420 plane uploads to the Qt Quick OpenGL RHI. `automatic` retains CPU presentation
+and chooses the decoder with the existing policy. The legacy `--decoder-backend` flag
+works as before when `--video-path` is absent. An incompatible combination is a usage
+error. `gpu_zero_copy` and `gpu_blit` are reserved and refused by this build.
 
 ### Reproducing public CI checks locally
 

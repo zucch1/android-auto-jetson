@@ -39,9 +39,11 @@ inline bool default_stderr_sink(const std::string& line) {
 class TelemetryWriter final {
 public:
     using Sink = std::function<bool(const std::string&)>;
+    using Annotate = std::function<void(std::string&)>;
 
-    explicit TelemetryWriter(Sink sink = default_stdout_sink, std::size_t capacity = 4096)
-        : state_(std::make_shared<SharedState>(std::move(sink), capacity)) {
+    explicit TelemetryWriter(Sink sink = default_stdout_sink, std::size_t capacity = 4096,
+                             Annotate annotate = {})
+        : annotate_(std::move(annotate)), state_(std::make_shared<SharedState>(std::move(sink), capacity)) {
         worker_ = std::thread([state = state_] { run(state); });
     }
 
@@ -58,6 +60,7 @@ public:
         if (line.empty()) {
             return true;
         }
+        if (annotate_) { annotate_(line); }
         if (line.back() != '\n') {
             line.push_back('\n');
         }
@@ -134,6 +137,7 @@ public:
     // review): its presence proves no accepted or later event was lost, its
     // absence marks the log incomplete for gate consumers. Set before close().
     void set_completion_record(std::string line) {
+        if (annotate_) { annotate_(line); }
         if (!state_) {
             return;
         }
@@ -239,6 +243,7 @@ private:
         }
     }
 
+    const Annotate annotate_;
     std::shared_ptr<SharedState> state_;
     std::thread worker_;
     std::optional<bool> close_result_{};
