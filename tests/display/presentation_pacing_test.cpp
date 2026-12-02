@@ -428,7 +428,7 @@ struct UploadRecorder final {
     }
     void dropped(std::uint64_t frame, std::int64_t at) { upload.reported({frame * 10, Fate::dropped, at, 0, 0}, sink()); }
     void superseded(std::uint64_t frame, std::uint64_t by, std::int64_t at) {
-        upload.reported({frame * 10, Fate::superseded, at, by, by * 100}, sink());
+        upload.reported({frame * 10, Fate::superseded, at, by, by * 100, by * 10}, sink());
     }
     void finish(std::int64_t at) { upload.finish(at, sink()); }
 };
@@ -574,9 +574,34 @@ TEST(UploadPacing, OwedSinceFollowsWhatHappenedWhenNotTheOrderItIsWritten) {
     EXPECT_EQ(r.out[1].kind, Kind::superseded);
     EXPECT_EQ(r.out[1].owed_since_ns, kT0); // not B's own 24 ms
     EXPECT_TRUE(presenter_stall(r.out[1]));
-    // After A's pass, C's debt starts at its own offer, not at A's.
-    EXPECT_EQ(r.out[2].owed_since_ns, kT0 + 26 * kMs);
-    EXPECT_FALSE(presenter_stall(r.out[2]));
+    // A's pass did not draw B's chain: C, which replaced B, inherits B's
+    // debt (from 24 ms), not A's.
+    EXPECT_EQ(r.out[2].owed_since_ns, kT0 + 24 * kMs);
+    expect_well_formed(r.out);
+}
+
+TEST(UploadPacing, MailboxDebtSurvivesAnUnrelatedOlderFramesPass) {
+    // Bot review P2-1 (60 Hz): A at 0; B at 5 ms while A renders; A draws
+    // at 10 ms; C replaces B at 12 ms; D replaces C at 32 ms before the
+    // renderer took C. B's chain was pending from 5 ms through A's draw.
+    UploadRecorder r;
+    r.upload.set_refresh_ns(kRefresh, kT0 - 100 * kMs);
+    r.published(1, kT0);            // A
+    r.published(2, kT0 + 5 * kMs);  // B
+    r.drawn(1, kT0 + 10 * kMs);
+    r.published(3, kT0 + 12 * kMs); // C
+    r.superseded(2, 3, kT0 + 12 * kMs);
+    r.published(4, kT0 + 32 * kMs); // D
+    r.superseded(3, 4, kT0 + 32 * kMs);
+    r.drawn(4, kT0 + 40 * kMs);
+    ASSERT_EQ(r.out.size(), 4U);
+    EXPECT_EQ(r.out[1].frame, 2U);
+    EXPECT_EQ(r.out[1].owed_since_ns, kT0 + 5 * kMs);
+    EXPECT_EQ(r.out[2].frame, 3U);
+    EXPECT_EQ(r.out[2].kind, Kind::superseded);
+    EXPECT_EQ(r.out[2].owed_since_ns, kT0 + 5 * kMs); // not C's own 12 ms
+    EXPECT_TRUE(presenter_stall(r.out[2]));            // 27 ms without drawing B's chain
+    EXPECT_EQ(r.out[3].owed_since_ns, kT0 + 5 * kMs);
     expect_well_formed(r.out);
 }
 
@@ -608,14 +633,14 @@ TEST(UploadPacing, TheRefreshIsTheOneInEffectAtTheDrawNotAtTheDrain) {
     r.drawn(1, kT0 + 10 * kMs);
     r.published(2, kT0 + 12 * kMs);
     r.upload.set_refresh_ns(k120, kT0 + 15 * kMs); // seen on its signal
-    r.upload.reported({20, Fate::drawn, kT0 + 20 * kMs, 0, 0, k120}, r.sink());
+    r.upload.reported({20, Fate::drawn, kT0 + 20 * kMs, 0, 0, 0, k120}, r.sink());
     ASSERT_EQ(r.out.size(), 2U);
     EXPECT_EQ(r.out[0].refresh_ns, kRefresh);
     EXPECT_EQ(r.out[1].refresh_ns, k120);
     EXPECT_EQ(r.out[1].last_pass_ns, 0); // the 60 Hz phase does not carry over
     // The next draw at the new rate anchors on the first 120 Hz pass.
     r.published(3, kT0 + 30 * kMs);
-    r.upload.reported({30, Fate::drawn, kT0 + 36 * kMs, 0, 0, k120}, r.sink());
+    r.upload.reported({30, Fate::drawn, kT0 + 36 * kMs, 0, 0, 0, k120}, r.sink());
     EXPECT_EQ(r.out[2].refresh_ns, k120);
     EXPECT_EQ(r.out[2].last_pass_ns, kT0 + 20 * kMs);
 }
@@ -634,11 +659,47 @@ TEST(UploadPacing, ADrawWhoseRateDisagreesWithTheHistoryHasUnknownRateAndPhase) 
     r.published(2, kT0 + 16 * kMs);
     r.drawn(2, kT0 + 20 * kMs);
     r.published(3, kT0 + 21 * kMs);
-    r.upload.reported({30, Fate::drawn, kT0 + 25 * kMs, 0, 0, kRefresh}, r.sink());
+    r.upload.reported({30, Fate::drawn, kT0 + 25 * kMs, 0, 0, 0, kRefresh}, r.sink());
     ASSERT_EQ(r.out.size(), 3U);
     EXPECT_EQ(r.out[2].refresh_ns, 0);
     EXPECT_EQ(r.out[2].last_pass_ns, 0);
     EXPECT_FALSE(presenter_stall(r.out[2]));
+    // Bot review P2-2: the untrusted draw is no phase anchor. A supersession
+    // and a draw at the expected rate after it have no anchor from it.
+    r.published(4, kT0 + 26 * kMs);
+    r.published(5, kT0 + 27 * kMs);
+    r.superseded(4, 5, kT0 + 27 * kMs);
+    r.upload.reported({50, Fate::drawn, kT0 + 33 * kMs, 0, 0, 0, k120}, r.sink());
+    ASSERT_EQ(r.out.size(), 5U);
+    EXPECT_EQ(r.out[3].kind, Kind::superseded);
+    EXPECT_EQ(r.out[3].refresh_ns, k120);
+    EXPECT_EQ(r.out[3].last_pass_ns, 0); // not the untrusted 25 ms draw
+    EXPECT_EQ(r.out[4].last_pass_ns, 0);
+    // A consistent draw re-establishes the phase.
+    r.published(6, kT0 + 40 * kMs);
+    r.upload.reported({60, Fate::drawn, kT0 + 41 * kMs, 0, 0, 0, k120}, r.sink());
+    EXPECT_EQ(r.out[5].last_pass_ns, kT0 + 33 * kMs);
+}
+
+TEST(UploadPacing, ARefreshChangeBetweenDrawAndSwapMakesTheDrawUntrusted) {
+    // The carried period is read at the swap. A change the GUI saw after the
+    // draw but before the swap makes the carried value disagree with the
+    // history at the draw time: unknown rate and phase, and no anchor.
+    constexpr std::int64_t k120 = 8'333'333;
+    UploadRecorder r;
+    r.upload.set_refresh_ns(k120, kT0 - 100 * kMs);
+    r.published(1, kT0);
+    r.drawn(1, kT0 + 5 * kMs);
+    r.published(2, kT0 + 10 * kMs);
+    r.upload.set_refresh_ns(kRefresh, kT0 + 21 * kMs);  // seen after the draw at 20 ms
+    r.upload.reported({20, Fate::drawn, kT0 + 20 * kMs, 0, 0, 0, kRefresh}, r.sink()); // read at the swap
+    ASSERT_EQ(r.out.size(), 2U);
+    EXPECT_EQ(r.out[1].refresh_ns, 0);
+    EXPECT_EQ(r.out[1].last_pass_ns, 0);
+    r.published(3, kT0 + 30 * kMs);
+    r.upload.reported({30, Fate::drawn, kT0 + 40 * kMs, 0, 0, 0, kRefresh}, r.sink());
+    EXPECT_EQ(r.out[2].refresh_ns, kRefresh);
+    EXPECT_EQ(r.out[2].last_pass_ns, 0); // the change at 21 ms reset the phase
 }
 
 TEST(UploadPacing, FinishWritesReportsBufferedBehindAnUnreportedFrame) {

@@ -34,11 +34,15 @@ namespace aa::display {
 //     unless a reset came between, and the refresh in effect at `at_ns`.
 // Outcomes are written in publish order, each once its own report and every
 // earlier one has arrived; their facts are read by time, not by that order.
-// `owed_since_ns` at `at_ns` is the oldest offer after the last pass or drop
-// before `at_ns` (the frame's own offer at the latest), as on the CPU path.
-// A drawn report carries the refresh period the render side saw; if it
-// disagrees with the timestamped history at the draw, that outcome's refresh
-// and phase are unknown (`null`), so it is never judged at the wrong rate.
+// `owed_since_ns` at `at_ns` is the older of: the oldest offer after the last
+// pass or drop before `at_ns`, and the start of the frame's own replacement
+// chain (a publication inherits the debt of each one it replaced; a pass
+// clears only the chain it drew), as on the CPU path.
+// A drawn report carries the refresh period the render side saw (read at
+// the swap); if it disagrees with the timestamped history at the draw time,
+// for example because the period changed between draw and swap, the draw is
+// untrusted: that outcome's refresh and phase are unknown (`null`), and it
+// is a phase reset, not an anchor, for later outcomes.
 // finish() writes every report already received and ends the rest as
 // discarded; a full window ends only its oldest unreported publication, and
 // counts it (take_evicted) so the owner can mark its log incomplete.
@@ -59,6 +63,7 @@ public:
         std::int64_t at_ns{};
         std::uint64_t by_frame{};
         std::uint64_t by_timestamp_ns{};
+        std::uint64_t by_publication{}; // superseded: the replacement's token
         // drawn: the period in effect for the draw as the render side saw it
         // (0: unknown); nullopt: not carried, the history decides.
         std::optional<std::int64_t> refresh_ns{};
@@ -92,7 +97,7 @@ public:
             end_oldest(now_ns, push);
         }
         flights_[(head_ + count_) % kWindow] =
-            Flight{publication, frame, timestamp_ns, generation_, now_ns, std::nullopt};
+            Flight{publication, frame, timestamp_ns, generation_, now_ns, now_ns, std::nullopt};
         ++count_;
         offers_[(offers_head_ + offers_count_) % kOffers] = now_ns;
         if (offers_count_ == kOffers) {
@@ -110,9 +115,14 @@ public:
             auto& flight = flights_[(head_ + i) % kWindow];
             if (flight.publication == report.publication && !flight.report) {
                 flight.report = report;
-                if (report.fate == Fate::drawn) { insert(phase_, phase_count_, Fact{report.at_ns, report.at_ns}); }
+                if (report.fate == Fate::drawn) {
+                    // An untrusted draw resets the phase instead of anchoring it.
+                    const bool trusted = !untrusted(report);
+                    insert(phase_, phase_count_, Fact{report.at_ns, trusted ? report.at_ns : 0});
+                }
                 if (report.fate == Fate::dropped) { insert(phase_, phase_count_, Fact{report.at_ns, 0}); }
                 if (report.fate != Fate::superseded) { insert(clears_, clears_count_, Fact{report.at_ns, 0}); }
+                if (report.fate == Fate::superseded) { inherit(report.by_publication, flight.chain_since_ns, i + 1); }
                 break;
             }
         }
@@ -143,8 +153,30 @@ private:
         std::uint64_t timestamp_ns;
         std::uint64_t generation;
         std::int64_t offered_ns;
+        std::int64_t chain_since_ns; // oldest offer in its replacement chain
         std::optional<Report> report;
     };
+
+    // The replacement inherits the replaced publication's debt.
+    void inherit(std::uint64_t by_publication, std::int64_t since_ns, std::size_t from) noexcept {
+        for (std::size_t i = from; i < count_; ++i) {
+            auto& flight = flights_[(head_ + i) % kWindow];
+            if (flight.publication == by_publication) {
+                if (since_ns < flight.chain_since_ns) { flight.chain_since_ns = since_ns; }
+                return;
+            }
+        }
+    }
+
+    // A drawn report whose carried period disagrees with the history at the
+    // draw time (the history only gains facts timed after the GUI saw them,
+    // so this does not change once the report has arrived).
+    [[nodiscard]] bool untrusted(const Report& report) const noexcept {
+        if (!report.refresh_ns) { return false; }
+        std::int64_t history = 0;
+        if (const auto refresh = before(refresh_, refresh_count_, report.at_ns, true)) { history = refresh->value; }
+        return *report.refresh_ns <= 0 || *report.refresh_ns != history;
+    }
     // A timestamped fact. Phase: value is a pass time, or 0 for a reset.
     // Refresh: value is the period from at_ns on (0: unknown).
     struct Fact final {
@@ -178,11 +210,11 @@ private:
         return std::nullopt;
     }
 
-    // The oldest offer after the last pass or drop strictly before at_ns,
-    // never later than this frame's own offer.
+    // The older of the oldest offer after the last pass or drop strictly
+    // before at_ns, and the start of this frame's replacement chain.
     [[nodiscard]] std::int64_t owed_since(const Flight& flight, std::int64_t at_ns) const noexcept {
         const auto cleared = before(clears_, clears_count_, at_ns, false);
-        std::int64_t owed = flight.offered_ns;
+        std::int64_t owed = flight.chain_since_ns;
         for (std::size_t i = 0; i < offers_count_; ++i) {
             const auto offered = offers_[(offers_head_ + i) % kOffers];
             if (offered > at_ns) { break; }
@@ -194,13 +226,12 @@ private:
         return owed;
     }
 
-    Outcome outcome(const Flight& flight, Kind kind, std::int64_t at_ns,
-                    std::optional<std::int64_t> carried_refresh = std::nullopt) const noexcept {
+    Outcome outcome(const Flight& flight, Kind kind, std::int64_t at_ns, bool untrusted_draw = false) const noexcept {
         Outcome out{kind, flight.frame, flight.timestamp_ns, flight.generation, flight.offered_ns, at_ns,
                     0, 0, owed_since(flight, at_ns), 0, 0};
         if (const auto pass = before(phase_, phase_count_, at_ns, false)) { out.last_pass_ns = pass->value; }
         if (const auto refresh = before(refresh_, refresh_count_, at_ns, true)) { out.refresh_ns = refresh->value; }
-        if (carried_refresh && (*carried_refresh <= 0 || *carried_refresh != out.refresh_ns)) {
+        if (untrusted_draw) {
             // The render side saw another period than the history holds at
             // this time: neither the rate nor the phase is established.
             out.refresh_ns = 0;
@@ -224,7 +255,7 @@ private:
             // clamp keeps the record well-formed if a clock read disagrees.
             const auto at = report.at_ns < flight.offered_ns ? flight.offered_ns : report.at_ns;
             if (report.fate == Fate::drawn) {
-                push(outcome(flight, Kind::presented, at, report.refresh_ns));
+                push(outcome(flight, Kind::presented, at, untrusted(report)));
             } else if (report.fate == Fate::superseded) {
                 auto out = outcome(flight, Kind::superseded, at);
                 out.by_frame = report.by_frame;

@@ -269,12 +269,12 @@ void ProjectionWidget::enable_gpu_upload(
             switch (event.stage) {
             case Stage::queued:
                 report = UploadPacing::Report{event.publication, UploadPacing::Fate::drawn,
-                    static_cast<std::int64_t>(event.drawn_ns ? event.drawn_ns : event.observed_ns), 0, 0,
+                    static_cast<std::int64_t>(event.drawn_ns ? event.drawn_ns : event.observed_ns), 0, 0, 0,
                     stats->refresh_ns.load(std::memory_order_acquire)};
                 break;
             case Stage::superseded:
                 report = UploadPacing::Report{event.publication, UploadPacing::Fate::superseded, observed,
-                                              event.by_frame, event.by_timestamp_ns};
+                                              event.by_frame, event.by_timestamp_ns, event.by_publication};
                 break;
             case Stage::hidden:
             case Stage::dropped:
