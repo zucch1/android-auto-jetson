@@ -53,8 +53,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     # #137 soak: v3 signed A/V contract and v2 history, the shared moving-map
     # workload (alone and inside the collector), the in-repo soak chain and the
     # remote collector stop, the #154 host audio/maintenance preflight, the
-    # informational #154 catch-up loss, and the #266 cutoff poll.
-    foreach(suite v3_av_contract cutoff_poll catch_up_loss moving_map soak_chain remote_stop host_preflight)
+    # informational #154 catch-up loss, the #266 cutoff poll, and the #85 PR 7
+    # presentation pacing join (aa_video_pacing).
+    foreach(suite v3_av_contract cutoff_poll catch_up_loss moving_map soak_chain remote_stop host_preflight
+                  video_pacing)
         add_test(NAME wired_perf_${suite} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/perf/test_${suite}.py")
         set_tests_properties(wired_perf_${suite} PROPERTIES TIMEOUT 180)

@@ -3,6 +3,8 @@
 
 #include "VideoContentClock.hpp"
 
+#include <aa/diagnostics/PacingLog.hpp>
+
 #include <aa/ipc/IdrRecovery.hpp>
 #include <aa/ipc/VideoChannel.hpp>
 #include <aa/protocol/Protocol.hpp>
@@ -13,7 +15,9 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <deque>
+#include <memory>
 #include <functional>
 #include <mutex>
 #include <optional>
@@ -147,6 +151,27 @@ inline bool carries_decoder_start(std::span<const std::uint8_t> payload, protoco
     return vps && sps && pps;
 }
 
+// #85 PR 7 (docs/gpu-video.md §12): the slot a held frame was released for,
+// with the AU id that crosses the video socket (the display's frame id). Opt-in
+// (AA_RECEIVER_PACING_LOG); written to its own file, never to any receiver log.
+struct ReleaseRecord final {
+    std::uint64_t frame;        // AU id on the video socket
+    std::uint64_t timestamp_ns; // wire timestamp
+    std::uint64_t stream_epoch;
+    std::int64_t slot_ns;       // content time + hold, steady clock
+    std::int64_t arrived_ns;
+    std::int64_t released_ns;
+};
+
+inline std::string release_record_json(const ReleaseRecord& r) {
+    return "{\"event\":\"video_release\",\"frame\":" + std::to_string(r.frame) +
+        ",\"timestamp_ns\":" + std::to_string(r.timestamp_ns) +
+        ",\"stream_epoch\":" + std::to_string(r.stream_epoch) + ",\"slot_ns\":" + std::to_string(r.slot_ns) +
+        ",\"arrived_ns\":" + std::to_string(r.arrived_ns) + ",\"released_ns\":" + std::to_string(r.released_ns) + "}\n";
+}
+
+using ReleaseLog = diagnostics::RecordFileLog<ReleaseRecord>;
+
 class VideoOutlet final : public protocol::MessageSink {
 public:
     using MediaLog = std::function<void(std::string_view kind, const std::string&)>;
@@ -171,6 +196,13 @@ public:
         std::lock_guard lock(mutex_);
         idr_coordinator_.set_strategy(hooks.strategy);
         idr_hooks_ = std::move(hooks);
+    }
+
+    // Opt-in pacing evidence (#85 PR 7). Null (the default) records nothing.
+    // Set before media starts.
+    void set_release_log(std::shared_ptr<ReleaseLog> log) {
+        std::lock_guard lock(mutex_);
+        release_log_ = std::move(log);
     }
 
     [[nodiscard]] bool idr_dispatching() const noexcept {
@@ -476,6 +508,7 @@ private:
                                                     std::uint64_t au_epoch,
                                                     std::optional<bool> classified = {}) {
         const bool released = classified.has_value(); // from the hold
+        const auto releasing = std::exchange(releasing_, std::nullopt);
         if (!producer_.has_value()) {
             ++dropped_before_consumer_;
             record_drop("no_consumer", frame_cadence(message.header.video_profile));
@@ -550,6 +583,11 @@ private:
             message.header.video_profile ? message.header.video_profile : profile_;
         const bool is_idr = classified ? *classified : classify_locked(message);
         const std::uint64_t frame_id = ++sequence_;
+        if (releasing) {
+            auto record = *releasing;
+            record.frame = frame_id;
+            static_cast<void>(release_log_->push(record));
+        }
         const std::uint64_t timestamp_ns =
             static_cast<std::uint64_t>(message.header.timestamp.count);
         const auto now = now_locked();
@@ -865,6 +903,13 @@ private:
         delayed_bytes_ -= item.payload.size();
         note_released_locked(item, applied.hold);
         if (pacing_) { note_mapping_locked(item); }
+        if (release_log_) {
+            // Finished with the frame id in deliver_locked, where it is assigned.
+            releasing_ = ReleaseRecord{0, static_cast<std::uint64_t>(item.header.timestamp.count),
+                                       item.stream_epoch, steady_ns(item.content + std::chrono::duration_cast<
+                                           std::chrono::steady_clock::duration>(applied.hold)),
+                                       steady_ns(item.arrived), steady_ns(now_locked())};
+        }
         try {
             return deliver_locked(lock, protocol::MessageView{item.header, item.payload},
                                   item.stream_epoch, item.keyframe);
@@ -1546,6 +1591,11 @@ private:
     std::size_t hold_peak_bytes_{0};
     std::uint64_t hold_episode_units_{0};
     std::uint64_t sequence_{};
+    std::shared_ptr<ReleaseLog> release_log_{};
+    std::optional<ReleaseRecord> releasing_{};
+    [[nodiscard]] static std::int64_t steady_ns(std::chrono::steady_clock::time_point at) noexcept {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
+    }
     std::uint64_t units_{};
     std::uint64_t last_sent_report_unit_{};
     bool has_sent_report_{};

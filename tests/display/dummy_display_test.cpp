@@ -43,6 +43,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <fstream>
 #include <future>
 #include <map>
@@ -205,6 +206,116 @@ TEST(DummyDisplayContractRender, PaintCompletionRetainsCorrelationAndIgnoresRepa
     EXPECT_LE(std::stoll(match[1].str()), after);
     EXPECT_EQ(output.find("video_presented", output.find("video_presented") + 1),
               std::string::npos);
+}
+
+TEST(DummyDisplayContractRender, PacingLogRecordsExactlyOneOutcomePerFrame) {
+    // #85 PR 7 (§12): with the opt-in pacing log, every frame the widget is
+    // given ends in exactly one outcome in that file, tied to the widget's own
+    // pending frame; stdout gets nothing new.
+    static_cast<void>(qt_app());
+    CountingInputSink input;
+    aa::display::qt_adapter::ProjectionWidget widget(input, VideoProfile{2, 2, 30});
+    const auto path = testing::TempDir() + "display_pacing.jsonl";
+    testing::internal::CaptureStdout();
+    {
+        std::shared_ptr<aa::display::qt_adapter::ProjectionWidget::PacingLog> log =
+            aa::display::qt_adapter::ProjectionWidget::PacingLog::open(path, aa::display::PresentationPacing::json);
+        ASSERT_TRUE(log);
+        widget.set_pacing_log(log);
+        widget.on_video_stream(1);
+        aa::consumer::DecodedFrame frame{7, 4, 1'000'000, 2, 2, {80, 80, 80, 80, 128, 128}};
+        widget.on_frame(frame);
+        frame.frame = 8;
+        frame.timestamp_ns = 18'446'744'073'709'551'615ULL; // carried unchanged
+        widget.on_frame(frame);
+        static_cast<void>(widget.grab());
+        static_cast<void>(widget.grab()); // a redraw: no second outcome
+        // Profile reopen while frame 10 is pending: the widget still paints it.
+        frame.frame = 10;
+        frame.timestamp_ns = 3'000'000;
+        widget.on_frame(frame);
+        widget.on_video_stream(2);
+        static_cast<void>(widget.grab());
+        // Stop after an offer, before paint.
+        frame.frame = 11;
+        frame.timestamp_ns = 4'000'000;
+        widget.on_frame(frame);
+        widget.set_status(aa::display::DisplayState::idle);
+        widget.set_pacing_log(nullptr);
+        log.reset(); // drains and ends the file
+    }
+    const auto output = testing::internal::GetCapturedStdout();
+    std::ifstream in(path);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    EXPECT_EQ(output.find("video_outcome"), std::string::npos) << output;
+    const auto count = [&](const std::string& needle) {
+        std::size_t n = 0;
+        for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) { ++n; }
+        return n;
+    };
+    EXPECT_EQ(count("\"event\":\"video_outcome\""), 4U) << text;
+    EXPECT_EQ(count("\"frame\":7,"), 1U) << text;
+    EXPECT_EQ(count("\"frame\":10,"), 1U) << text;
+    EXPECT_TRUE(std::regex_search(text, std::regex{
+        "\\{\"event\":\"video_outcome\",\"kind\":\"superseded\",\"frame\":7,\"timestamp_ns\":1000000,"
+        "\"generation\":1,\"offered_ns\":[0-9]+,\"at_ns\":[0-9]+,\"by_frame\":8,"
+        "\"by_timestamp_ns\":18446744073709551615,"})) << text;
+    EXPECT_NE(text.find("{\"event\":\"video_outcome\",\"kind\":\"presented\",\"frame\":8,"
+                        "\"timestamp_ns\":18446744073709551615,\"generation\":1,"), std::string::npos) << text;
+    EXPECT_NE(text.find("{\"event\":\"video_outcome\",\"kind\":\"presented\",\"frame\":10,"
+                        "\"timestamp_ns\":3000000,\"generation\":1,"), std::string::npos) << text;
+    EXPECT_NE(text.find("{\"event\":\"video_outcome\",\"kind\":\"discarded\",\"frame\":11,"
+                        "\"timestamp_ns\":4000000,\"generation\":2,"), std::string::npos) << text;
+    EXPECT_NE(text.find("{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n"), std::string::npos) << text;
+}
+
+TEST(DummyDisplayContractRender, PendingFrameIsRecordedWhenTheWidgetIsDestroyed) {
+    // SIGTERM/quit: the event loop ends, the controller shuts down (a stream
+    // generation change, which keeps the pending frame), and the widget is
+    // destroyed with a frame it never painted. That frame still ends in the
+    // file, as discarded, before pacing_log_end.
+    static_cast<void>(qt_app());
+    CountingInputSink input;
+    const auto path = testing::TempDir() + "display_pacing_shutdown.jsonl";
+    {
+        auto widget = std::make_unique<aa::display::qt_adapter::ProjectionWidget>(input, VideoProfile{2, 2, 30});
+        widget->set_pacing_log(
+            aa::display::qt_adapter::ProjectionWidget::PacingLog::open(path, aa::display::PresentationPacing::json));
+        widget->on_video_stream(1);
+        aa::consumer::DecodedFrame frame{21, 4, 5'000'000, 2, 2, {80, 80, 80, 80, 128, 128}};
+        widget->on_frame(frame);
+        widget->on_video_stream(0); // controller->shutdown()
+        widget.reset();             // no paint, no status change
+    }
+    std::ifstream in(path);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    EXPECT_TRUE(std::regex_match(text, std::regex{
+        "\\{\"event\":\"video_outcome\",\"kind\":\"discarded\",\"frame\":21,\"timestamp_ns\":5000000,"
+        "\"generation\":1,[^\n]*\\}\n"
+        "\\{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0\\}\n"})) << text;
+}
+
+TEST(DummyDisplayContractRender, WithoutAPacingLogStdoutIsUnchanged) {
+    // Off (the default): the same calls write exactly what main wrote: the
+    // painted frame's video_presented and nothing else.
+    static_cast<void>(qt_app());
+    CountingInputSink input;
+    aa::display::qt_adapter::ProjectionWidget widget(input, VideoProfile{2, 2, 30});
+    aa::consumer::DecodedFrame frame{7, 4, 1'000'000, 2, 2, {80, 80, 80, 80, 128, 128}};
+    testing::internal::CaptureStdout();
+    widget.on_video_stream(1);
+    widget.on_frame(frame);
+    frame.frame = 8;
+    widget.on_frame(frame);
+    static_cast<void>(widget.grab());
+    frame.frame = 9;
+    widget.on_frame(frame);
+    widget.on_video_stream(2);
+    widget.set_status(aa::display::DisplayState::idle);
+    const auto output = testing::internal::GetCapturedStdout();
+    EXPECT_TRUE(std::regex_match(output, std::regex{
+        "\\{\"event\":\"video_presented\",\"frame\":8,\"scheduled_ns\":1000000,\"completed_ns\":[0-9]+,"
+        "\"count\":1\\}\n"})) << output;
 }
 
 TEST(DummyDisplayContractRender, DecodeLossTelemetryIsCumulativeReasonedAndRateLimited) {

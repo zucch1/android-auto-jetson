@@ -6,6 +6,8 @@
 #include <aa/audio/AudioRouter.hpp>
 
 #include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -139,6 +141,14 @@ inline void configure_video_hold(wired_receiver::VideoOutlet& video,
                                  const PlayoutOptions& options,
                                  bool& follow_out,
                                  std::chrono::milliseconds& video_hold_out) {
+    // #85 PR 7: opt-in pacing evidence in its own file. Unset: nothing at all.
+    if (const char* path = std::getenv("AA_RECEIVER_PACING_LOG"); path != nullptr && *path != '\0') {
+        if (auto log = wired_receiver::ReleaseLog::open(path, wired_receiver::release_record_json)) {
+            video.set_release_log(std::move(log));
+        } else {
+            std::fprintf(stderr, "AA_RECEIVER_PACING_LOG: cannot open %s; pacing log disabled\n", path);
+        }
+    }
     video_hold_out = video_delay(options.video_delay_ms, options.audio_playout_ms);
     follow_out = !options.video_delay_ms && options.audio_playout_ms > 0;
     video.set_phone_pacing(options.video_pacing);
