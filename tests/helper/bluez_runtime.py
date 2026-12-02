@@ -70,15 +70,18 @@ class Surface:
     def platform_options(self, stack: contextlib.ExitStack, build: Path, directory: Path) -> list[str]:
         return []
 
-    def __init__(self, stack: contextlib.ExitStack, build: Path, directory: Path, probe: bool = False) -> None:
+    def __init__(self, stack: contextlib.ExitStack, build: Path, directory: Path, probe: bool = False,
+                 *, receiver_stderr: int = subprocess.PIPE) -> None:
         self.env = dict(os.environ)
-        buses = [stack.enter_context(process(["dbus-daemon", "--session", "--nofork", "--print-address=1"], self.env))
-                 for _ in range(2)]
+        buses = [stack.enter_context(process(["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+                                             self.env, report_stderr=label))
+                 for label in ("helper bus", "receiver bus")]
         self.address, session = [line(bus) for bus in buses]
         self.env["DBUS_SESSION_BUS_ADDRESS"] = session
         self.consumer = connect(session)
         self.rogue = connect(session)
-        self.mock = stack.enter_context(process([sys.executable, "-B", str(Path(__file__).with_name("bluez_mock.py")), self.address], self.env))
+        self.mock = stack.enter_context(process([sys.executable, "-B", str(Path(__file__).with_name("bluez_mock.py")),
+                                                 self.address], self.env, report_stderr="BlueZ mock"))
         assert line(self.mock) == "ready"
 
         def never_destructive(exc_type: object, _exc: object, _tb: object) -> bool:
@@ -94,10 +97,13 @@ class Surface:
         for filename in ("session.uid", "receiver.sha256"):
             (directory / filename).chmod(0o600)
         options = self.platform_options(stack, build, directory)
-        self.daemon = stack.enter_context(process([str(build / "aa-system-helper"), "--private-bus", self.address, str(directory), *options], self.env))
+        self.daemon = stack.enter_context(process([str(build / "aa-system-helper"), "--private-bus", self.address,
+                                                  str(directory), *options], self.env, report_stderr="helper"))
         wait(lambda: len(self.state()["profile"]) == 1)
         args = [str(binary), self.address] if probe else [str(binary), "receiver", self.address, str(directory / "store"), "bluez"]
-        self.receiver = stack.enter_context(process(args, self.env))
+        self.receiver = stack.enter_context(process(args, self.env, stderr=receiver_stderr,
+                                                    report_stderr="receiver" if receiver_stderr == subprocess.PIPE else None))
+
         assert line(self.receiver) == "ready"
         if not probe:
             self.consumer.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName",

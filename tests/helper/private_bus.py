@@ -13,23 +13,47 @@ import os
 import re
 from pathlib import Path
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Iterator
 
 
 @contextlib.contextmanager
-def process(args: list[str], env: dict[str, str]) -> Iterator[subprocess.Popen[bytes]]:
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, env=env, bufsize=0) as child:
+def process(args: list[str], env: dict[str, str], *,
+            stderr: int = subprocess.PIPE, report_stderr: str | None = None) -> Iterator[subprocess.Popen[bytes]]:
+    with contextlib.ExitStack() as stack:
+        child = stack.enter_context(subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                     stderr=stderr, env=env, bufsize=0))
+        capture = None
+        reader = None
+        if report_stderr is not None:
+            assert child.stderr is not None
+            capture = stack.enter_context(tempfile.TemporaryFile())
+            reader = threading.Thread(target=shutil.copyfileobj, args=(child.stderr, capture), daemon=True)
+            reader.start()
+        failed = False
         try:
             yield child
+        except BaseException:
+            failed = True
+            raise
         finally:
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=5)
+            if reader is not None and capture is not None:
+                # The child has closed its pipe. Join before reading or closing the capture.
+                reader.join()
+                if failed:
+                    capture.seek(0)
+                    messages = capture.read()
+                    if messages:
+                        print(f"{report_stderr} (pid {child.pid}) stderr:\n"
+                              f"{messages.decode(errors='replace').rstrip()}", file=sys.stderr)
 
 
 def line(child: subprocess.Popen[bytes], timeout: float = 10, *, stderr: bool = False) -> str:
