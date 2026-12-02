@@ -42,7 +42,8 @@ human-mediated during explicit enrollment only, never automatically approved.
 
 1. The registered consumer's authenticated `RequestAddPhone` allocates a one-time
    ID. `BusClient::prepare` polls helper-observed BlueZ objects. The host reference
-   requires exactly one adapter and exactly one public-address device; no random
+   requires exactly one adapter and one unambiguous device (system-helper.md, "Peer
+   selection", #244), and refuses a phone that is already approved; no random
    selection, supplied paths, addresses in `channel`, or approval booleans.
    It uses already observed BlueZ Device1 objects and does **not** start discovery.
    No candidate remains a hard rejection. Discovery/stimulation on a real phone
@@ -174,8 +175,8 @@ ctest --test-dir build/host-dev -R 'system_helper|trust_store|dbus_contract|arch
 python3 -B tests/helper/bluez_runtime.py build/host-dev
 ```
 
-Composition evidence is under `.omo/evidence/composition/implementation/`. No task closure,
-real-phone/hardware pairing, target custom-profile registration, installed service,
+The host composition tests do not establish real-phone pairing, target
+custom-profile registration, installed service,
 target latency/RSS, RF discovery effectiveness or Google interoperability is
 claimed. No packages/services were installed and no host system bus was used.
 
@@ -204,7 +205,5 @@ its persistent bond.
   is added. Actual proc/executable inspection, BlueZ/system-bus policy/default-agent
   permission and sandbox behavior must be verified on target before installation.
 - Local composition integrates exact revocation with AP PSK rotation/client eviction.
-  Task37 now provides the host-tested helper-owned RFCOMM Wi-Fi handoff and
-  session ownership described in [wireless-handoff.md](wireless-handoff.md).
-  Production wireless admission remains **BLOCKED** on TCP endpoint binding;
-  this feature alone cannot establish or qualify wireless projection.
+  See [wireless-handoff.md](wireless-handoff.md) for the helper-owned RFCOMM
+  Wi-Fi handoff, TCP admission rules, and projection qualification status.

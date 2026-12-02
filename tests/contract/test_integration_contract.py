@@ -184,7 +184,7 @@ class IntegrationContractTests(unittest.TestCase):
             stage_tree(root)
             xml_path = root / "docs/dbus/org.custom.AndroidAutoSystemHelper1.xml"
             xml_path.write_text(
-                xml_path.read_text(encoding="utf-8").replace('value="1.5.0"', 'value="1.6.0"'),
+                xml_path.read_text(encoding="utf-8").replace('value="1.6.0"', 'value="1.7.0"'),
                 encoding="utf-8",
             )
             res = run_checker(root)

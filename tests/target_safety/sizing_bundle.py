@@ -108,7 +108,7 @@ def run_window(root: Path, **kwargs) -> subprocess.CompletedProcess[bytes]:
 
 
 def sizing_bundle_succeeds_with_compact_counters() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-bundle-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-bundle-"))
     result = run_window(root)
     assert result.returncode == 0, result.stderr or result.stdout
     stdout = result.stdout.decode()
@@ -134,7 +134,7 @@ def sizing_bundle_succeeds_with_compact_counters() -> None:
 
 
 def sizing_bundle_cap_failure_blocks() -> None:
-    root = Path(tempfile.mkdtemp(prefix="sizing-bundle-cap-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing-bundle-cap-"))
     result = run_window(root, entry_limit=3)
     assert result.returncode == 70, result.stdout
     stdout = result.stdout.decode()

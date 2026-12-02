@@ -49,7 +49,7 @@ struct BusService::Impl {
         std::optional<ObservedPeer> peer;
         std::optional<PairingComparison> comparison;
         const bool comparison_poll = message.member == "GetPairingComparisonV1";
-        const bool polling = message.member == "PollPeerV1";
+        const bool polling = message.member == "PollPeerV1" || message.member == "PollNamedPeerV1";
         const bool bootstrap_poll = message.member == "PollBootstrapV1";
         const bool credentials = message.member == "GetAPCredentialsV1";
         std::optional<ApSnapshot> snapshot;
@@ -114,7 +114,14 @@ struct BusService::Impl {
                         }
                     }
                 }
-            } else if (polling && message.signature.empty() && body.done()) {
+            } else if (message.member == "PollNamedPeerV1" && message.signature == "ss") {
+                const auto address = body.read_string(); const auto adapter = body.read_string();
+                if (address && adapter && body.done() && address.value().size() <= 64 && adapter.value().size() <= 64) {
+                    const auto observed = helper.observe_named(message.sender, {address.value(), adapter.value()});
+                    if (observed) { peer = observed.value(); result = peer->handle; }
+                    else result = observed.error();
+                }
+            } else if (message.member == "PollPeerV1" && message.signature.empty() && body.done()) {
                 const auto observed = helper.observe(message.sender);
                 if (observed) { peer = observed.value(); result = peer->handle; }
                 else result = observed.error();

@@ -3,6 +3,7 @@
 #include <aa/helper/BusClient.hpp>
 #include <aa/helper/BusService.hpp>
 #include "../ipc/dbus_adapter/BusConnection.hpp"
+#include "RevocationLog.hpp"
 #include <mutex>
 
 namespace aa::helper {
@@ -40,18 +41,10 @@ struct BusClient::Impl {
         // Only exact BlueZ addresses can name a helper bond; any other stored wireless identity
         // (never produced by the helper) matches nothing, so leaving it out changes nothing,
         // whereas sending it would make the helper refuse the whole set.
-        const auto exact = [](const std::string& value) {
-            if (value.size() != 17) return false;
-            for (std::size_t i = 0; i < value.size(); ++i) {
-                const char c = value[i];
-                if (i % 3 == 2 ? c != ':' : !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
-            }
-            return true;
-        };
         std::vector<std::pair<std::string, std::string>> entries;
         entries.reserve(approved.size());
         for (const auto& peer : approved)
-            if (exact(peer.address) && exact(peer.adapter)) entries.emplace_back(peer.address, peer.adapter);
+            if (exact_address(peer.address) && exact_address(peer.adapter)) entries.emplace_back(peer.address, peer.adapter);
         MessageWriter writer;
         writer.put_string_pairs(entries);
         const auto result = rpc("ReconcileBondsV1", "a(ss)", writer, until);
@@ -63,19 +56,49 @@ struct BusClient::Impl {
     }
     Impl(BusConnection connection, trust::ApprovedPhoneStore& approvals)
         : bus(std::move(connection)), store(approvals) {}
+    static bool exact_address(const std::string& value) {
+        if (value.size() != 17) return false;
+        for (std::size_t i = 0; i < value.size(); ++i) {
+            const char c = value[i];
+            if (i % 3 == 2 ? c != ':' : !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
+        }
+        return true;
+    }
+    // The reply a 1.5 helper gives to a member it does not know: a "ut" method return of exactly
+    // (1002, 0). A helper that knows a poll member answers it as "utss", errors included.
+    static bool unknown_member_reply(const ParsedMessage& reply) {
+        if (reply.type != MessageType::method_return || reply.signature != "ut") return false;
+        Cursor body{reply.body};
+        const auto error = body.read_u32();
+        const auto value = body.read_u64();
+        return error && value && error.value() == static_cast<std::uint32_t>(ErrorCode::helper_protocol_mismatch) &&
+               !value.value() && body.done();
+    }
     // All transaction helpers require mutex ownership, including failure cleanup.
     core::Result<std::uint64_t> rpc(const char* member, const char* signature, MessageWriter writer,
                                     Clock::time_point until, ObservedPeer* observed = nullptr,
                                     HandoffFailure* failure = nullptr, ApSnapshot* snapshot = nullptr,
-                                    PairingComparison* comparison = nullptr) {
-        if (Clock::now() >= until) return Error{ErrorCode::timeout};
+                                    PairingComparison* comparison = nullptr, bool* unknown_member = nullptr) {
+        const auto started = Clock::now();
+        if (started >= until) return Error{ErrorCode::timeout};
+        const auto unavailable = [&](const char* stage, Error cause) {
+            const std::string_view operation{member};
+            if (operation == "RevokeAP1" || operation == "RevokePeerV1" || operation == "Invalidate") {
+                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started);
+                const auto error = to_string(cause.code());
+                log_revocation_failure("system-helper client: %s: %s failed (%.*s, %lld ms)", member, stage,
+                                       static_cast<int>(error.size()), error.data(),
+                                       static_cast<long long>(elapsed.count()));
+            }
+            return Error{ErrorCode::helper_unavailable};
+        };
         bus.deadline(until);
         // These daemon answers are only meaningful because the socket itself was
         // authenticated at connect (#89 L12): BusConnection refused any endpoint
         // whose kernel-reported owner (SO_PEERCRED) is not root for the system
         // bus, or this UID/root for private buses, and any SASL GUID mismatch.
         const auto owner = bus.get_name_owner(ipc::BusName{kBusName});
-        if (!owner) return Error{Clock::now() >= until ? ErrorCode::timeout : ErrorCode::helper_unavailable};
+        if (!owner) return Clock::now() >= until ? Error{ErrorCode::timeout} : unavailable("owner lookup", owner.error());
         const auto uid = bus.get_connection_unix_uid(owner.value());
         if (!uid || uid.value() != helper_uid) {
             pending.clear(); active_source.reset(); ap_source.reset(); helper_owner.clear();
@@ -89,11 +112,12 @@ struct BusClient::Impl {
         writer.destination(owner.value().value).path(kObjectPath).interface_name(kInterface)
               .member(member).body_signature(signature);
         const auto serial = bus.send_message(MessageType::method_call, writer);
-        if (!serial) return Error{Clock::now() >= until ? ErrorCode::timeout : ErrorCode::helper_unavailable};
+        if (!serial) return Clock::now() >= until ? Error{ErrorCode::timeout} : unavailable("request send", serial.error());
         auto reply = bus.await_reply(serial.value(), owner.value(), snapshot != nullptr);
-        if (!reply) return Error{Clock::now() >= until ? ErrorCode::timeout : ErrorCode::helper_unavailable};
+        if (!reply) return Clock::now() >= until ? Error{ErrorCode::timeout} : unavailable("reply read", reply.error());
         const core::SecretScope wipe_body{reply.value().body, snapshot != nullptr};
         if (Clock::now() >= until) return Error{ErrorCode::timeout};
+        if (unknown_member) *unknown_member = unknown_member_reply(reply.value());
         if (reply.value().type != MessageType::method_return || reply.value().signature !=
             (comparison ? "utuss" : snapshot ? "utssssut" : failure ? "utssu" : observed ? "utss" : "ut"))
             return Error{ErrorCode::helper_protocol_mismatch};
@@ -139,7 +163,7 @@ struct BusClient::Impl {
         if (!body.done()) return Error{ErrorCode::helper_protocol_mismatch};
         switch (error.value()) {
         case 0: return value.value();
-        case 1000: return Error{ErrorCode::helper_unavailable};
+        case 1000: return unavailable("helper operation", Error{ErrorCode::helper_unavailable});
         case 1001: return Error{ErrorCode::helper_rejected};
         default: return Error{ErrorCode::helper_protocol_mismatch};
         }
@@ -188,6 +212,38 @@ struct BusClient::Impl {
         if (!polled) return polled.error();
         if (!peer.handle) return Error{ErrorCode::helper_rejected};
         return peer;
+    }
+    // PollNamedPeerV1 (1.6.0, #244): the helper observes only the named phone, whatever else is
+    // bonded or connected. Only the exact answer a 1.5 helper gives to an unknown member falls back
+    // to PollPeerV1, whose answer the caller still compares with the named phone. Any other
+    // failure, a malformed 1.6 reply included, is final.
+    core::Result<ObservedPeer> observe_named(const PeerIdentity& named, Clock::time_point until) {
+        ObservedPeer peer;
+        MessageWriter writer;
+        writer.put_string(named.address).put_string(named.adapter);
+        bool unknown_member = false;
+        const auto polled = rpc("PollNamedPeerV1", "ss", writer, until, &peer, nullptr, nullptr, nullptr, &unknown_member);
+        if (unknown_member) return observe(until);
+        if (!polled) return polled.error();
+        if (!peer.handle) return Error{ErrorCode::helper_rejected};
+        return peer;
+    }
+    // Whether the helper admits this approved phone. A 1.6 helper hands out an observation of an
+    // admitted phone, and answers success with no handle and no identity for any other. Also false:
+    // an exact unknown-member reply, because a 1.5 helper cannot say. Every failure, a refusal (1001)
+    // included, is returned: it says nothing about the phone.
+    core::Result<bool> admits(const PeerIdentity& named, Clock::time_point until) {
+        // No helper names a bond by any other spelling, so none can be admitted.
+        if (!exact_address(named.address) || !exact_address(named.adapter)) return false;
+        ObservedPeer peer;
+        MessageWriter writer;
+        writer.put_string(named.address).put_string(named.adapter);
+        bool unknown_member = false;
+        const auto polled = rpc("PollNamedPeerV1", "ss", writer, until, &peer, nullptr, nullptr, nullptr, &unknown_member);
+        if (unknown_member) return false;
+        if (!polled) return polled.error();
+        if (peer.identity != (peer.handle ? named : PeerIdentity{})) return Error{ErrorCode::helper_protocol_mismatch};
+        return peer.handle != 0;
     }
     core::Result<void> revoke(const PeerIdentity& identity, Clock::time_point until) {
         MessageWriter writer;

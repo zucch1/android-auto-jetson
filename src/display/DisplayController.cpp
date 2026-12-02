@@ -147,6 +147,10 @@ struct DisplayController::Impl final {
         }
     }
 
+    // #85 PR 7: each decode session is a stream generation for the presenter.
+    std::uint64_t stream_generation{};
+    void begin_stream() { frames.on_video_stream(++stream_generation); }
+
     void on_decoded(const consumer::DecodedFrame& frame) {
         ++frames_presented;
         frames.on_frame(frame);
@@ -161,6 +165,11 @@ struct DisplayController::Impl final {
         if (session) {
             session->close();
             session.reset();
+            try {
+                frames.on_video_stream(0);
+            } catch (...) {
+                // Presentation records must not fail media release.
+            }
         }
         if (video.has_value()) {
             video->close();
@@ -315,6 +324,7 @@ core::Result<void> DisplayController::start_projection(const ipc::VideoSocketPat
     impl_->idr_recovery.set_strategy(ipc::IdrRecoveryStrategy::nudge);
     impl_->video.emplace(std::move(connected.value()));
     impl_->session = std::move(session.value());
+    impl_->begin_stream();
     impl_->helper_started = true;
     impl_->eof = false;
     impl_->state = DisplayState::projecting;
@@ -437,6 +447,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
             impl_->profile_reopen_pending = false;
             impl_->session->close();
             impl_->session = std::move(opened.value());
+            impl_->begin_stream();
             impl_->active_caps = *unit.profile;
             impl_->configure_receive_buffer(*impl_->video, impl_->active_caps);
         }

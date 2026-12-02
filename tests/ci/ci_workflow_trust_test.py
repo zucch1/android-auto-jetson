@@ -48,6 +48,11 @@ def main() -> int:
               f'job {job_id!r} must not depend on a job that runs PR code or could skip it')
         check('if' not in job,
               f'job {job_id!r} must not have a job-level `if:` (a skipped required job counts as passing)')
+    release = jobs.get('host-release-build')
+    check(release is not None and release.get('name') == 'ci/host-release-build',
+          'ci.yml must report the host release build context')
+    check('needs' not in release and 'if' not in release,
+          'the host release build must run independently on every CI event')
     trusted = jobs['base-validators']
     triggers = doc.get('on', doc.get(True))
     check({'pull_request', 'push', 'workflow_dispatch'} <= set(triggers), 'unexpected trigger set', str(triggers))

@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "VideoItem.hpp"
+#include "LatestUse.hpp"
+#include "UploadNode.hpp"
+
+#include <QEvent>
+#include <QMatrix4x4>
+#include <QPainter>
+#include <QQuickRenderTarget>
+#include <QQuickWindow>
+#include <QSGRenderNode>
+
+#include <algorithm>
+#include <cmath>
+#include <optional>
+
+namespace aa::display::quick_video {
+namespace {
+
+bool has_opacity(const QQuickItem* item) {
+    for (; item; item = item->parentItem()) {
+        if (item->opacity() <= 0.0) { return false; }
+    }
+    return true;
+}
+
+int rgb_channel(double value) {
+    return static_cast<int>(std::lround(std::clamp(value, 0.0, 255.0)));
+}
+
+QImage rgb_image(const MockFrame& frame) {
+    const bool bt709 = frame.matrix == Matrix::bt709 ||
+        (frame.matrix == Matrix::unspecified && frame.visible_height >= 720);
+    const bool full = frame.range == Range::full;
+    const double kr = bt709 ? 0.2126 : 0.299;
+    const double kb = bt709 ? 0.0722 : 0.114;
+    const double kg = 1.0 - kr - kb;
+    const double chroma_scale = full ? 1.0 : 255.0 / 224.0;
+    QImage image(frame.visible_width, frame.visible_height, QImage::Format_RGB32);
+    if (image.isNull()) {
+        return image;
+    }
+    for (int row = 0; row < image.height(); ++row) {
+        const auto y = static_cast<std::size_t>(row);
+        const auto* luma = frame.bytes.data() + frame.y.offset + y * frame.y.pitch;
+        const auto* chroma = frame.bytes.data() + frame.uv.offset + (y / 2) * frame.uv.pitch;
+        auto* rgb = reinterpret_cast<QRgb*>(image.scanLine(row));
+        for (int x = 0; x < image.width(); ++x) {
+            const double l = full ? luma[x] : (luma[x] - 16) * (255.0 / 219.0);
+            const auto uv = (x / 2) * 2;
+            const double cb = (chroma[uv] - 128) * chroma_scale;
+            const double cr = (chroma[uv + 1] - 128) * chroma_scale;
+            rgb[x] = qRgb(rgb_channel(l + 2 * (1 - kr) * cr),
+                         rgb_channel(l - (2 * kb * (1 - kb) * cb + 2 * kr * (1 - kr) * cr) / kg),
+                         rgb_channel(l + 2 * (1 - kb) * cb));
+        }
+    }
+    return image;
+}
+
+} // namespace
+
+class VideoItem::Scene final {
+public:
+    bool publish(MockFrameLease lease) {
+        const std::lock_guard lock(mutex_);
+        if (hidden_) {
+            return false;
+        }
+        const bool replaced = pending_.has_value();
+        pending_.emplace(std::move(lease));
+        return replaced;
+    }
+
+    void sync() {
+        const std::lock_guard lock(mutex_);
+        if (pending_) {
+            retire();
+            displayed_.emplace(std::move(*pending_));
+            pending_.reset();
+        }
+    }
+
+    void draw(QPainter& painter, QRectF rect) {
+        const std::lock_guard lock(mutex_);
+        if (hidden_ || !displayed_) {
+            return;
+        }
+        if (!image_) {
+            displayed_->mark_submitted();
+            image_.emplace(rgb_image(displayed_->frame()));
+        }
+        used_this_pass_ = true;
+        // An earlier fence is obsolete as soon as this pass references the lease.
+        latest_use_.begin();
+        painter.drawImage(rect, *image_);
+    }
+
+    void finish_pass() {
+        const std::lock_guard lock(mutex_);
+        if (used_this_pass_) {
+            latest_use_.cover(displayed_->fence_after_pass());
+            used_this_pass_ = false;
+            if (detach_after_pass_) {
+                retire();
+            }
+        }
+    }
+
+    void set_visible(bool visible) {
+        const std::lock_guard lock(mutex_);
+        hidden_ = !visible;
+        if (hidden_) {
+            pending_.reset();
+            if (used_this_pass_) {
+                detach_after_pass_ = true;
+            } else {
+                retire();
+            }
+        }
+    }
+
+    void invalidate() {
+        const std::lock_guard lock(mutex_);
+        pending_.reset();
+        // With a CPU mock there are no graphics imports or context proofs.
+        // A submitted lease whose final draw lacks its fence is quarantined.
+        retire();
+    }
+
+private:
+    void retire() {
+        image_.reset();
+        if (latest_use_.proof()) {
+            std::move(*displayed_).retire(latest_use_.proof());
+        }
+        displayed_.reset();
+        used_this_pass_ = false;
+        detach_after_pass_ = false;
+        latest_use_ = {};
+    }
+
+    std::mutex mutex_;
+    std::optional<MockFrameLease> pending_;
+    std::optional<MockFrameLease> displayed_;
+    std::optional<QImage> image_;
+    LatestUse<MockFrameLease::PassFence> latest_use_{};
+    bool used_this_pass_{};
+    bool detach_after_pass_{};
+    bool hidden_{};
+};
+
+class VideoItem::Node final : public QSGRenderNode {
+public:
+    Node(QQuickWindow* window, std::shared_ptr<Scene> scene)
+        : window_(window), scene_(std::move(scene)) {
+        after_rendering_ = QObject::connect(window_, &QQuickWindow::afterRendering, window_,
+            [scene = scene_] { scene->finish_pass(); }, Qt::DirectConnection);
+    }
+
+    ~Node() override {
+        QObject::disconnect(after_rendering_);
+        releaseResources();
+    }
+
+    void render(const RenderState* state) override {
+        auto* painter = static_cast<QPainter*>(
+            window_->rendererInterface()->getResource(window_, QSGRendererInterface::PainterResource));
+        if (!painter) {
+            return;
+        }
+        painter->save();
+        if (const auto* clip = state->clipRegion()) {
+            painter->setClipRegion(*clip, Qt::IntersectClip);
+        }
+        painter->setTransform(matrix()->toTransform(), true);
+        painter->setOpacity(inheritedOpacity());
+        scene_->draw(*painter, rect_);
+        painter->restore();
+    }
+
+    void releaseResources() override { scene_->invalidate(); }
+    RenderingFlags flags() const override { return BoundedRectRendering; }
+    QRectF rect() const override { return rect_; }
+
+    void sync(QRectF rect) {
+        rect_ = rect;
+        scene_->sync();
+        markDirty(DirtyGeometry | DirtyMaterial);
+    }
+
+private:
+    QQuickWindow* window_;
+    std::shared_ptr<Scene> scene_;
+    QMetaObject::Connection after_rendering_;
+    QRectF rect_;
+};
+
+VideoItem::VideoItem(QQuickItem* parent) : QQuickItem(parent) {
+    setFlag(ItemHasContents);
+    connect(this, &QQuickItem::windowChanged, this, &VideoItem::attach);
+    connect(this, &QQuickItem::visibleChanged, this, &VideoItem::update_visibility);
+    attach(window());
+}
+
+VideoItem::~VideoItem() {
+    disconnect(this, &QQuickItem::windowChanged, this, &VideoItem::attach);
+    disconnect(this, &QQuickItem::visibleChanged, this, &VideoItem::update_visibility);
+    if (observed_window_) { observed_window_->removeEventFilter(this); }
+    disconnect(visibility_);
+    disconnect(invalidation_);
+    if (scene_) {
+        scene_->set_visible(false);
+    }
+    if (upload_) { upload_->set_visible(false); }
+}
+
+void VideoItem::enable_upload(UploadObserver observer) {
+    upload_ = std::make_shared<UploadScene>(std::move(observer));
+    update_visibility();
+}
+
+void VideoItem::set_upload_host_visible(bool visible) {
+    upload_host_visible_ = visible;
+    update_visibility();
+}
+
+void VideoItem::publish(const consumer::DecodedFrame& frame) {
+    if (upload_) {
+        update_visibility();
+        upload_->publish(frame);
+        update();
+    }
+}
+
+void VideoItem::clear_upload() {
+    if (upload_) {
+        upload_->clear();
+        update();
+    }
+}
+
+UploadScene::Teardown VideoItem::begin_upload_teardown() {
+    return UploadScene::Teardown{upload_};
+}
+
+void VideoItem::attach(QQuickWindow* window) {
+    if (observed_window_) { observed_window_->removeEventFilter(this); }
+    observed_window_ = window;
+    disconnect(visibility_);
+    disconnect(invalidation_);
+    if (scene_) {
+        scene_->set_visible(false);
+        scene_.reset();
+    }
+    if (window) {
+        window->installEventFilter(this);
+        visibility_ = connect(window, &QWindow::visibilityChanged, this, &VideoItem::update_visibility);
+    }
+    if (window && window->rendererInterface()->graphicsApi() == QSGRendererInterface::Software) {
+        scene_ = std::make_shared<Scene>();
+        invalidation_ = connect(window, &QQuickWindow::sceneGraphInvalidated, window,
+            [scene = scene_] { scene->invalidate(); }, Qt::DirectConnection);
+    }
+    update_visibility();
+}
+
+bool VideoItem::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == observed_window_.data() && event->type() == QEvent::Expose) {
+        update_visibility();
+    }
+    return QQuickItem::eventFilter(watched, event);
+}
+
+void VideoItem::update_visibility() {
+    auto* quick_window = window();
+    const bool visible_window = quick_window && isVisible() && quick_window->isVisible() &&
+        quick_window->visibility() != QWindow::Minimized;
+    if (upload_) {
+        upload_->set_visible(visible_window && upload_host_visible_ && quick_window->isExposed() &&
+                             !boundingRect().isEmpty() && has_opacity(this));
+    }
+    if (scene_) {
+        // The software prototype also supports an offscreen render-control target.
+        scene_->set_visible(visible_window ||
+            (quick_window && isVisible() && !quick_window->renderTarget().isNull()));
+    }
+}
+
+void VideoItem::publish(MockFrameLease lease) {
+    if (scene_) {
+        if (scene_->publish(std::move(lease))) {
+            ++superseded_;
+        }
+        update();
+    }
+}
+
+std::uint64_t VideoItem::superseded() const {
+    return superseded_;
+}
+
+QSGNode* VideoItem::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
+    if (upload_) {
+        auto* node = old ? static_cast<UploadNode*>(old) : new UploadNode(window(), upload_);
+        node->sync(boundingRect());
+        return node;
+    }
+    if (!scene_) {
+        delete old;
+        return nullptr;
+    }
+    auto* node = old ? static_cast<Node*>(old) : new Node(window(), scene_);
+    node->sync(boundingRect());
+    return node;
+}
+
+} // namespace aa::display::quick_video

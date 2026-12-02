@@ -119,6 +119,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         "${CMAKE_SOURCE_DIR}/src/consumer/gstreamer_adapter")
     target_compile_definitions(aa_consumer_decode_test PRIVATE
         AA_CONSUMER_DECODE_FIXTURE="${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264"
+        AA_UPLOAD_COLOUR_FIXTURE="${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_480p30_full_left_1f.h264"
         AA_CONSUMER_DECODE_PROBE="$<TARGET_FILE:aa-decode-probe>")
     list(APPEND AA_CONSUMER_WARN_TARGETS aa_consumer_decode_test)
 endif()

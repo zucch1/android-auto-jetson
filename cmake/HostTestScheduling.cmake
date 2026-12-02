@@ -60,13 +60,12 @@ foreach(test IN LISTS host_tests)
     # suites under ASan so parallel load cannot push unsplit ASan executable SHA-256 hashing
     # past the 500 ms helper identity deadline.
     if(AA_ENABLE_ASAN AND
-       test MATCHES "^(system_helper_delivery_policy|system_helper_bond_restart|wireless_receiver_helper_startup)$")
+       test MATCHES "^(system_helper_delivery_policy|system_helper_bond_restart|system_helper_several_bonds|system_helper_named_fallback|wireless_receiver_helper_startup)$")
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()
-    # Target-safety guards watch every ancestor of their /tmp/opencode fixtures
-    # and block on any identity change of /tmp itself (ancestor_setup_race in
-    # tools/target_safety/coverage.py). Any parallel test creating a file in
-    # /tmp changes it, so these must run alone.
+    # Target-safety guards watch fixture ancestors and can block if another
+    # test creates scratch files in a shared ancestor such as /tmp
+    # (ancestor_setup_race in tools/target_safety/coverage.py).
     if(test MATCHES "^target_safety_")
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()

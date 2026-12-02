@@ -170,7 +170,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         wired_e2e_input_wire wired_e2e_auth wired_e2e_microphone wired_recovery PROPERTIES TIMEOUT 120)
     add_test(NAME wired_e2e_live_qa_gates COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/wired_e2e/test_live_qa_gates.py"
-        "${CMAKE_SOURCE_DIR}/tools/wired-qa/run-wired-live-qa.sh")
+        "${CMAKE_SOURCE_DIR}/tools/wired-qa/run-wired-live-qa.sh" "$<TARGET_FILE:aa-dummy-display>")
     set_tests_properties(wired_e2e_live_qa_gates PROPERTIES TIMEOUT 120)
 endif()
 

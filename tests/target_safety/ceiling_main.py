@@ -31,7 +31,7 @@ def _fake_sudo_setting(tmp: Path, write_ok: bool = True) -> tuple[SudoSetting, P
 
 def main_happy_path_restores() -> None:
     """Given fake sudo commands + fake guard, When main() runs, Then accept and restore."""
-    tmp = Path(tempfile.mkdtemp(prefix="ceiling-main-", dir="/tmp/opencode"))
+    tmp = Path(tempfile.mkdtemp(prefix="ceiling-main-"))
     setting, state = _fake_sudo_setting(tmp)
     out = io.StringIO()
     with redirect_stdout(out):
@@ -44,7 +44,7 @@ def main_happy_path_restores() -> None:
 
 def write_preflight_fails_closed() -> None:
     """Given no restore-write authority, When main() runs, Then fail closed and never raise."""
-    tmp = Path(tempfile.mkdtemp(prefix="ceiling-main-denied-", dir="/tmp/opencode"))
+    tmp = Path(tempfile.mkdtemp(prefix="ceiling-main-denied-"))
     setting, state = _fake_sudo_setting(tmp, write_ok=False)
     out = io.StringIO()
     with redirect_stdout(out):
@@ -57,7 +57,7 @@ def write_preflight_fails_closed() -> None:
 
 def sudo_setting_write_probe_authorization() -> None:
     """Given a sudo policy query, When probing both directions, Then gate on authorization."""
-    tmp = Path(tempfile.mkdtemp(prefix="ceiling-probe-", dir="/tmp/opencode"))
+    tmp = Path(tempfile.mkdtemp(prefix="ceiling-probe-"))
     allowed, _ = _fake_sudo_setting(tmp, write_ok=True)
     allowed.preflight()
     denied, _ = _fake_sudo_setting(tmp, write_ok=False)
@@ -72,7 +72,7 @@ def sudo_setting_write_probe_authorization() -> None:
 
 def event_parse_rejects_spoof_and_malformed() -> None:
     """Given spoof/malformed/valid final events, When parsed, Then accept only a real event."""
-    tmp = Path(tempfile.mkdtemp(prefix="ceiling-events-", dir="/tmp/opencode"))
+    tmp = Path(tempfile.mkdtemp(prefix="ceiling-events-"))
     setting, state = _fake_sudo_setting(tmp)
     with redirect_stdout(io.StringIO()):
         spoof = supervisor_main(setting=setting, guard_argv=guard_argv(tmp, "spoof"), guard_stdin=b"")
@@ -85,7 +85,7 @@ def event_parse_rejects_spoof_and_malformed() -> None:
 
 def event_forwarding_preserves_guard_events() -> None:
     """Given a guard with events/stderr, When main() runs, Then forward and preserve them."""
-    tmp = Path(tempfile.mkdtemp(prefix="ceiling-forward-", dir="/tmp/opencode"))
+    tmp = Path(tempfile.mkdtemp(prefix="ceiling-forward-"))
     setting, _ = _fake_sudo_setting(tmp)
     out = io.StringIO()
     with redirect_stdout(out):
@@ -98,7 +98,7 @@ def event_forwarding_preserves_guard_events() -> None:
 
 def setup_budget_exhaustion_blocks_guard() -> None:
     """Given a tiny total budget, When setup overruns, Then block before the guard runs."""
-    tmp = Path(tempfile.mkdtemp(prefix="ceiling-budget-", dir="/tmp/opencode"))
+    tmp = Path(tempfile.mkdtemp(prefix="ceiling-budget-"))
     setting, state = _fake_sudo_setting(tmp)
     supervisor = Supervisor(
         setting,

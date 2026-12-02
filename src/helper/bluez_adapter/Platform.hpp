@@ -95,6 +95,8 @@ struct BluezBackend::Impl {
     // `managed`, not journalled, not awaiting, not being demoted and not revoked. Retries an unconfirmed
     // directory sync once.
     bool admitted(const PeerIdentity&);
+    // The observation PollPeerV1 / PollNamedPeerV1 hand out (Peers.cpp). named: nullptr for none.
+    core::Result<ObservedPeer> select(const PeerIdentity* named);
     // Moves a managed bond to `revoked` (history, then out of `managed`). Never owes a removal:
     // on the shared adapter the bond stays in BlueZ, refused (#136). True only once every write is
     // confirmed durable (rename + directory fsync); until then the identity is refused admission,

@@ -22,7 +22,12 @@ int main(int argc, char** argv) {
             std::uint32_t action{};
             input >> action; member = "Execute"; signature = "uut";
             writer.put_u32(action).put_u32(0).put_u64(0);
-        } else if (op == "poll") member = "PollPeerV1";
+        } else if (op == "poll" || op == "peek") member = "PollPeerV1";
+        else if (op == "named") {
+            // named address adapter: PollNamedPeerV1, printed like peek (#244).
+            std::string address, adapter; input >> address >> adapter;
+            member = "PollNamedPeerV1"; signature = "ss"; writer.put_string(address).put_string(adapter);
+        }
         else if (op == "bind") {
             input >> value >> source; member = "BindPeerV1"; signature = "ttt";
             writer.put_u64(1).put_u64(source).put_u64(value);
@@ -78,6 +83,13 @@ int main(int argc, char** argv) {
         Cursor body{reply.value().body};
         const auto error = body.read_u32(); const auto result = body.read_u64();
         if (!error || !result) return 8;
-        std::cout << error.value() << ' ' << result.value() << '\n' << std::flush;
+        std::cout << error.value() << ' ' << result.value();
+        // peek / named: also the observed bond address ("-" when none).
+        if (op == "peek" || op == "named") {
+            const auto address = body.read_string();
+            if (!address) return 8;
+            std::cout << ' ' << (address.value().empty() ? "-" : address.value());
+        }
+        std::cout << '\n' << std::flush;
     }
 }

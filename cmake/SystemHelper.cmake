@@ -118,6 +118,12 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME system_helper_bond_restart COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/helper/bond_restart.py" "${CMAKE_BINARY_DIR}")
     set_tests_properties(system_helper_bond_restart PROPERTIES TIMEOUT 20)
+    add_test(NAME system_helper_several_bonds COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tests/helper/several_bonds.py" "${CMAKE_BINARY_DIR}")
+    set_tests_properties(system_helper_several_bonds PROPERTIES TIMEOUT 60)
+    add_test(NAME system_helper_named_fallback COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tests/helper/named_fallback.py" "${CMAKE_BINARY_DIR}")
+    set_tests_properties(system_helper_named_fallback PROPERTIES TIMEOUT 30)
     add_test(NAME system_helper_bluez_runtime COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/helper/bluez_runtime.py" "${CMAKE_BINARY_DIR}")
     set_tests_properties(system_helper_bluez_runtime PROPERTIES TIMEOUT 120)
@@ -127,7 +133,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME system_helper_composed_runtime COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/helper/composition_runtime.py" "${CMAKE_BINARY_DIR}")
     set_tests_properties(system_helper_composed_runtime PROPERTIES TIMEOUT 60)
-    foreach(case durable 703 mutex)
+    foreach(case durable 703 mutex stderr_full stderr_closed stderr_file stderr_terminal stderr_restart)
         add_test(NAME system_helper_retirement_budget_${case} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/helper/retirement_budget.py" "${CMAKE_BINARY_DIR}" ${case})
         set_tests_properties(system_helper_retirement_budget_${case} PROPERTIES TIMEOUT 20)

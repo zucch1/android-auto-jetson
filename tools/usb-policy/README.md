@@ -1,4 +1,4 @@
-# Scoped USB / ModemManager device policy (task 29, #133)
+# Scoped USB / ModemManager device policy (#133)
 
 Narrowly matched udev policy for the approved Android Auto phone ids on any
 host USB port of the qualified Jetson. It gives the unprivileged receiver
@@ -185,6 +185,5 @@ pin, and malformed-input fail-closed),
 `usb_policy_rollback` (install/rollback state machine in a fake root) and
 `usb_policy_udevadm` (recorded `udevadm test` output parsing). The fixtures in
 `tests/usb/fixtures/usb_policy/` freeze the target-side `udevadm test` runs
-(serials redacted). The real target evidence round (install -> ACL proof ->
-ModemManager ignore proof -> unmatched-device negative -> rollback proof) is
-recorded in `.omo/evidence/jetson-android-auto-receiver/task-29-usb-policy.json`.
+(serials redacted). The private target evidence records installation, ACL
+checks, ModemManager ignore behavior, the unmatched-device check and rollback.

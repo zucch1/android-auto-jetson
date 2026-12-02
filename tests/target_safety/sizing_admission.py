@@ -105,7 +105,7 @@ def policy_mirrors_distinguish_sizing_from_ceiling() -> None:
 
 def sizing_mode_admits_observed_reading_and_restores() -> None:
     # Given: fake local authority and the exact reading that failed the old attempt.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         with patch.object(bootstrap, "read_mem_available", lambda: OBSERVED), \
@@ -118,7 +118,7 @@ def sizing_mode_admits_observed_reading_and_restores() -> None:
 
 
 def sizing_mode_admits_exact_three_gib() -> None:
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         with patch.object(bootstrap, "read_mem_available", lambda: SIZING_FLOOR), \
@@ -131,7 +131,7 @@ def sizing_mode_admits_exact_three_gib() -> None:
 
 def sizing_below_floor_rejects_before_write() -> None:
     # Given: one parser kB (1024 B) below the sizing floor under the sizing mode.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         with patch.object(bootstrap, "read_mem_available", lambda: SIZING_FLOOR - 1024), \
@@ -147,7 +147,7 @@ def sizing_below_floor_rejects_before_write() -> None:
 
 def ceiling_mode_keeps_four_gib_unchanged() -> None:
     # Given: the observed reading under the default ceiling mode.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         with patch.object(bootstrap, "read_mem_available", lambda: OBSERVED), \
@@ -161,7 +161,7 @@ def ceiling_mode_keeps_four_gib_unchanged() -> None:
 
 
 def ceiling_exact_four_gib_admits_and_restores() -> None:
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         with patch.object(bootstrap, "read_mem_available", lambda: CEILING_FLOOR), \
@@ -173,7 +173,7 @@ def ceiling_exact_four_gib_admits_and_restores() -> None:
 
 
 def ceiling_minus_one_kib_rejects_before_write() -> None:
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         with patch.object(bootstrap, "read_mem_available", lambda: CEILING_FLOOR - 1024), \
@@ -186,14 +186,14 @@ def ceiling_minus_one_kib_rejects_before_write() -> None:
 
 def real_bundle_selects_three_gib_and_keeps_ceiling() -> None:
     # Given: the real current sizing bundle, fake setting, private fixture roots.
-    root = Path(tempfile.mkdtemp(prefix="sizing3gib-bundle-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="sizing3gib-bundle-"))
     result = run_window(root, mem_available=OBSERVED)
     assert result.returncode == 0, result.stderr or result.stdout
     stdout = result.stdout.decode()
     with substitute_policy(root / "repository", root / "external"):
         assert accepted_sizing_output(stdout), stdout
     # Given: the real current ceiling bundle at the same reading. Then: 4GiB rejects.
-    ceiling_root = Path(tempfile.mkdtemp(prefix="sizing3gib-ceiling-", dir="/tmp/opencode"))
+    ceiling_root = Path(tempfile.mkdtemp(prefix="sizing3gib-ceiling-"))
     setting, state = fake_setting(ceiling_root)
     preamble = stage1.supervisor_bundle().decode()
     preamble = preamble[: preamble.index("import target_safety.supervisor as _S")]

@@ -94,7 +94,7 @@ jobs:
             libssl-dev libusb-1.0-0-dev pkg-config libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-good gstreamer1.0-pipewire pipewire-bin wireplumber \
-            pipewire-pulse pulseaudio-utils dbus-daemon qt6-base-dev valgrind \
+            pipewire-pulse pulseaudio-utils dbus-daemon qt6-base-dev qt6-declarative-dev libegl-dev xvfb xauth valgrind \
             g++-aarch64-linux-gnu binutils ccache lintian
           lintian --version
           protoc --version
@@ -103,7 +103,7 @@ jobs:
             libboost-log-dev libssl-dev libusb-1.0-0-dev libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-good gstreamer1.0-pipewire pipewire-bin wireplumber \
-            pipewire-pulse pulseaudio-utils dbus-daemon qt6-base-dev valgrind
+            pipewire-pulse pulseaudio-utils dbus-daemon qt6-base-dev qt6-declarative-dev libegl-dev xvfb xauth valgrind
           gst-inspect-1.0 openh264dec
           gst-inspect-1.0 h264parse
           gst-inspect-1.0 pipewiresink
@@ -216,7 +216,6 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/opencode
           cmake --preset host-dev -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset host-dev --parallel 4
@@ -275,6 +274,95 @@ jobs:
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           ctest --preset host-dev --output-on-failure --parallel 4 -E "$exclude"
+          ccache --show-stats
+
+  host-release-build:
+    name: ci/host-release-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Provision host release build dependencies
+        env:
+          APT_UPDATE_S: "180"
+          APT_DL_S: "300"
+        run: |
+          set -euo pipefail
+          # Same bounded phases and one-time fallback to the primary archive as
+          # the host-build-test job: a slow EC2 mirror otherwise trips the
+          # download bound (exit 124) before anything is built.
+          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          fell_back=0
+          use_primary_archive() {
+            echo "::warning::apt $1 exceeded its bound or failed; switching to archive.ubuntu.com"
+            if [ -f /etc/apt/apt-mirrors.txt ]; then
+              echo 'http://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
+            fi
+            sudo sed -i -E 's#https?://[a-z0-9.-]*archive\.ubuntu\.com#http://archive.ubuntu.com#g' \
+              /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
+            fell_back=1
+            sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update
+          }
+          apt_update() {
+            if ! sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update; then
+              use_primary_archive update
+            fi
+          }
+          apt_get_install() {
+            if ! sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"; then
+              [ "$fell_back" = 1 ] && { echo "::error::apt download failed on archive.ubuntu.com too"; return 1; }
+              use_primary_archive download
+              sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"
+            fi
+            sudo apt-get "${apt_opts[@]}" --no-download install "$@"
+          }
+          apt_update
+          apt_get_install --no-install-recommends -y \
+            ninja-build cmake gcc-13 g++-13 libprotobuf-dev protobuf-compiler \
+            libboost-system-dev libboost-log-dev libssl-dev libusb-1.0-0-dev \
+            pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            dbus-daemon qt6-base-dev qt6-declarative-dev libegl-dev binutils ccache
+      - name: Identify compiler cache inputs
+        id: compiler
+        run: |
+          set -euo pipefail
+          identity="$( { g++-13 --version; sha256sum "$(readlink -f "$(command -v g++-13)")"; } | sha256sum | cut -d ' ' -f 1)"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+      - name: Restore compiler objects
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/ccache
+          # Keep release and debug objects in separate caches. ccache checks inputs by content.
+          key: ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
+            ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
+      - name: Fetch and verify locked GoogleTest archive
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/googletest-v1.15.2.tar.gz"
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+            https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+            --output "$archive"
+          python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
+      - name: Build host release product targets
+        env:
+          CC: gcc-13
+          CXX: g++-13
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/googletest-v1.15.2.tar.gz
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_MAXSIZE: 500M
+          CCACHE_COMPILERCHECK: content
+          CCACHE_NODIRECT: "true"
+        run: |
+          set -euo pipefail
+          cmake --preset host-release -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset host-release --parallel 4 --target \
+            aa-wireless-receiver aa-wired-receiver aa-dummy-display aa-system-helper aareceiver-consumer
           ccache --show-stats
 
   decode-overlay-cross:
@@ -631,7 +719,6 @@ jobs:
           AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/googletest-v1.15.2.tar.gz
         run: |
           set -euo pipefail
-          mkdir -p /tmp/opencode
           export PKG_CONFIG_PATH=
           test -d "${AA_SYSROOT_ROOTFS:?AA_SYSROOT_ROOTFS must be set}"
           test -f "${AA_SYSROOT_MANIFEST:?AA_SYSROOT_MANIFEST must be set}"

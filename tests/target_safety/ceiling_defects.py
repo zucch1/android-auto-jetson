@@ -30,7 +30,7 @@ from ceiling_window import FakeSetting
 
 def termination_error_still_restores() -> None:
     # Given: a completed real child, but a failing lifecycle boundary.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as root:
+    with tempfile.TemporaryDirectory() as root:
         setting = FakeSetting(CEILING_ORIGINAL)
         previous = signal.getsignal(signal.SIGTERM)
         with patch.object(GuardChild, "terminate", side_effect=OSError("termination denied")):
@@ -93,7 +93,7 @@ def total_deadline_reaches_setting_operations() -> None:
             clock[0] += 1.0
 
     setting = BudgetSetting(CEILING_ORIGINAL)
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as root, \
+    with tempfile.TemporaryDirectory() as root, \
             patch("target_safety.supervisor.time.monotonic", side_effect=lambda: clock[0]):
         # When
         outcome = Supervisor(setting, guard_argv(Path(root), "success"),
@@ -108,7 +108,7 @@ def total_deadline_reaches_setting_operations() -> None:
 
 def full_stdout_pipe_restores_before_delivery() -> None:
     # Given: a real nonreading stdout pipe filled only AFTER the fake raise.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as root:
+    with tempfile.TemporaryDirectory() as root:
         state = Path(root) / "state"
         state.write_text(str(CEILING_ORIGINAL))
         report = Path(root) / "outcome.json"
@@ -177,7 +177,7 @@ def remote_success_requires_one_restored_outcome() -> None:
         cases.append((json.dumps(altered), False))
     for stdout, accepted in cases:
         for timed_out in (False, True):
-            with tempfile.TemporaryDirectory(dir="/tmp/opencode") as root:
+            with tempfile.TemporaryDirectory() as root:
                 destination = Path(root) / "synthetic-attempt.json"
                 qualification = stage1.Receipt(argv=[], command="fake", cwd=root,
                                                exit_status=0, stdout="", stderr="")

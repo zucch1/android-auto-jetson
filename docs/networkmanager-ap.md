@@ -35,12 +35,10 @@ two-uppercase-letter jurisdiction), interface and projection port. No country
 is inferred, no automatic regulatory override is made, and there is no fallback
 channel. Missing/malformed/unconfirmed configuration aborts daemon startup with
 an actionable diagnostic. Configure the receiver projection listener to the same
-port. Task35 does not implement that listener or handoff; task37 now implements
-the host-tested receiver listener and helper-owned RFCOMM handoff, with
-production TCP admission still **BLOCKED** as described in
-[wireless-handoff.md](wireless-handoff.md).
+port. See [wireless-handoff.md](wireless-handoff.md) for the receiver listener,
+helper-owned RFCOMM handoff and TCP admission rules.
 
-Task37's `GetAPCredentialsV1` uses an activation snapshot that pins the
+`GetAPCredentialsV1` uses an activation snapshot that pins the
 activation generation, live BSSID/IP and provisioned port, and fences the NM
 owner, device and channel through credential transmission. Any change
 invalidates the snapshot rather than mixing generations. Committed ForgetPhone
@@ -227,8 +225,7 @@ both adapters, and is refused for root or setuid processes. Four-argument privat
 mode supplies BlueZ only with AP unavailable. There is no environment switch
 that enables fake commands in production.
 
-See this worktree's `.omo/evidence/composition/implementation/` for composition
-command transcripts and handoff. Host tests prove RPC/profile construction, sequencing, failure
+Host tests prove RPC/profile construction, sequencing, failure
 behavior and filesystem policy, not a physical DHCP lease or kernel firewall.
 RTL8822CE configured-channel operation, real five-second startup, phone join/revocation, effective
 kernel firewall isolation, Jetson RSS and installed-service/sandbox behavior

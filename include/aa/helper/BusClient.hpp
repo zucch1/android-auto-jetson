@@ -28,8 +28,10 @@ public:
     core::Result<State> status(Action action);
     [[nodiscard]] bool connected() const;
     core::Result<State> reconnect(const trust::TransportIdentity& identity);
-    // Reconnect whichever phone the helper observes, provided the store
-    // approves it as a wireless identity. Returns the admitted identity.
+    // reconnect(identity) names the phone (PollNamedPeerV1, 1.6.0; with a 1.5 helper, PollPeerV1
+    // and the answer is compared with it). reconnect_observed() takes the phone the
+    // helper observes unnamed (PollPeerV1, standalone use; docs/system-helper.md "Peer selection"),
+    // provided the store approves it as a wireless identity. Returns the admitted identity.
     core::Result<trust::TransportIdentity> reconnect_observed();
     core::Result<State> acquire_ap(Source source, std::uint32_t channel = 36);
     core::Result<ObservedPeer> poll_bootstrap(Source, HandoffFailure&);
@@ -53,6 +55,8 @@ public:
     core::Result<void> cancel(core::ConsumerId, core::PairingRequestId) override;
     void teardown(core::ConsumerId) override;
     RevocationAttempt forgotten_v1(const RevocationV1&, const RevocationProgress&) override;
+    // Observes and binds an enrolment's peer; refuses a phone that is already approved and admitted
+    // (#244). Must run on the store owner thread.
     core::Result<std::optional<PeerIdentity>> prepare(core::ConsumerId, core::PairingRequestId) override;
 private:
     struct Impl;

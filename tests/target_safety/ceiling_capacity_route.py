@@ -24,13 +24,13 @@ SUFFIXES: Final = ('.remote.stdout', '.remote.stderr', '.lifecycle.jsonl')
 
 
 def qualification(code: int) -> stage1.Receipt:
-    return stage1.Receipt(argv=[], command='local fixture', cwd='/tmp/opencode',
+    return stage1.Receipt(argv=[], command='local fixture', cwd=tempfile.gettempdir(),
                           exit_status=code, stdout='', stderr='qualification fixture')
 
 
 def exact_route_calls_existing_executor_once() -> None:
     # Given
-    root = Path(tempfile.mkdtemp(prefix='capacity-route-dispatch-', dir='/tmp/opencode'))
+    root = Path(tempfile.mkdtemp(prefix='capacity-route-dispatch-'))
     destination = root / NAME
     with patch.object(stage1, 'EVIDENCE', root), patch.object(sys, 'argv', ['stage1.py', '--receipt', str(destination)]), \
             patch.object(stage1, 'attempt_target', return_value=19) as target, \
@@ -48,7 +48,7 @@ def exact_route_calls_existing_executor_once() -> None:
 
 def malformed_arguments_reject_before_qualification() -> None:
     # Given
-    root = Path(tempfile.mkdtemp(prefix='capacity-route-argv-', dir='/tmp/opencode'))
+    root = Path(tempfile.mkdtemp(prefix='capacity-route-argv-'))
     destination = root / NAME
     for arguments in (['--receipt'], ['--receipt=' + str(destination)], [str(destination)],
                       ['--receipt', str(root / 'other.json')], ['--receipt', str(destination), '--retry'],
@@ -69,7 +69,7 @@ def malformed_arguments_reject_before_qualification() -> None:
 
 def qualification_failure_reserves_nothing() -> None:
     # Given
-    root = Path(tempfile.mkdtemp(prefix='capacity-route-qual-', dir='/tmp/opencode'))
+    root = Path(tempfile.mkdtemp(prefix='capacity-route-qual-'))
     destination = root / NAME
     with patch.object(stage1, 'EVIDENCE', root), patch.object(sys, 'argv', ['stage1.py', '--receipt', str(destination)]), \
             patch.object(stage1, 'run', return_value=qualification(7)) as qualify, \
@@ -87,7 +87,7 @@ def collisions_preserve_history_without_transport() -> None:
     # Given: receipt and each sidecar, regular and dangling collisions.
     for suffix in ('.json', *SUFFIXES):
         for dangling in (False, True):
-            root = Path(tempfile.mkdtemp(prefix='capacity-route-collision-', dir='/tmp/opencode'))
+            root = Path(tempfile.mkdtemp(prefix='capacity-route-collision-'))
             destination = root / NAME
             occupied = destination.with_suffix(suffix)
             history = root / 'historical.json'
@@ -119,7 +119,7 @@ def collisions_preserve_history_without_transport() -> None:
 
 def misleading_exit_zero_is_not_accepted() -> None:
     # Given: only SSH argv is replaced, with a real local child reading the real payload.
-    root = Path(tempfile.mkdtemp(prefix='capacity-route-exit0-', dir='/tmp/opencode'))
+    root = Path(tempfile.mkdtemp(prefix='capacity-route-exit0-'))
     destination = root / NAME
     child = (sys.executable, '-B', '-c', "import os,sys; sys.stdin.buffer.read(); os.write(1,b'misleading success\\xff\\x00'); os.write(2,b'local error\\xfe')")
     payload_hash = hashlib.sha256(stage1.supervisor_bundle()).hexdigest()

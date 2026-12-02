@@ -30,7 +30,7 @@ PY = (sys.executable, "-B", "-")
 
 
 def _tmp() -> Path:
-    return Path(tempfile.mkdtemp(prefix="ceiling-stdin-", dir="/tmp/opencode"))
+    return Path(tempfile.mkdtemp(prefix="ceiling-stdin-"))
 
 
 def _emit_guard() -> bytes:

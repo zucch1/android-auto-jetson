@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "BusClientImpl.hpp"
 #include <algorithm>
+#include <variant>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -196,7 +197,12 @@ core::Result<State> BusClient::reconnect(const trust::TransportIdentity& identit
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
     // A helper incarnation this client has not reconciled admits nothing: reconcile first.
     if (const auto reconciled = impl_->reconcile(approved, false, until); !reconciled) return reconciled.error();
-    const auto peer = impl_->observe(until);
+    const auto* wireless = std::get_if<trust::WirelessIdentity>(&identity);
+    if (!wireless) return Error{ErrorCode::trust_unknown_phone};
+    // The named phone wins over every other bonded or connected device (#244).
+    // BlueZ and the helper spell addresses in upper case; the store matches either case.
+    const auto named = trust::canonical_wireless(*wireless);
+    const auto peer = impl_->observe_named({named.bond_address, named.adapter}, until);
     if (!peer) return peer.error();
     const trust::TransportIdentity observed{trust::WirelessIdentity{peer.value().identity.address, peer.value().identity.adapter}};
     if (trust::identity_key(observed) != key.value()) return Error{ErrorCode::trust_unknown_phone};
@@ -232,10 +238,26 @@ core::Result<std::optional<PeerIdentity>> BusClient::prepare(core::ConsumerId ge
     if (!lock.try_lock_until(until)) return Error{ErrorCode::timeout};
     const auto peer = impl_->observe(until);
     if (!peer) return peer.error();
+    // Bound first: a failed prepare is cancelled by the caller, and that Invalidate discards the
+    // observation bound to this source.
     MessageWriter writer;
     writer.put_u64(generation.value).put_u64(source.value).put_u64(peer.value().handle);
     const auto bound = impl_->rpc("BindPeerV1", "ttt", writer, until);
     if (!bound) return bound.error();
+    // A phone that is already approved cannot be enrolled again: refuse it here, before a
+    // PairingRequest or a grant exists (#244). The store alone does not decide: an approval the
+    // helper does not admit is enrolled again (bond_reconcile_unadmitted_enrol_again). Every
+    // approval admitted answers for this one too; otherwise the helper is asked about this phone.
+    // (A 1.5 helper cannot say: its enrolment is refused at ConfirmPhonePairing, as before.)
+    const auto key = trust::validated_key(trust::WirelessIdentity{peer.value().identity.address, peer.value().identity.adapter});
+    if (key && impl_->store.lookup(trust::PhoneIdentity{key.value()}) == trust::Decision::approved) {
+        const auto reconciled = impl_->reconcile(approved_bonds(impl_->store), false, until);
+        if (!reconciled) return reconciled.error();
+        if (!static_cast<std::uint32_t>(reconciled.value())) return Error{ErrorCode::helper_rejected};
+        const auto admitted = impl_->admits(peer.value().identity, until);
+        if (!admitted) return admitted.error();
+        if (admitted.value()) return Error{ErrorCode::helper_rejected};
+    }
     return std::optional<PeerIdentity>{peer.value().identity};
 }
 core::Result<Response> BusClient::call(const Request& request, core::Milliseconds timeout,

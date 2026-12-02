@@ -165,6 +165,7 @@ void SystemHelper::bus_lost() noexcept {
     lease_.reset();
     grants_.clear();
     bindings_.clear();
+    unbound_.clear();
     handoff_binding_.reset();
     handoff_snapshot_.reset();
     receiver_.reset();
@@ -172,17 +173,38 @@ void SystemHelper::bus_lost() noexcept {
 }
 core::Result<ObservedPeer> SystemHelper::observe(const std::string& sender) {
     if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
-    return backend_.observe();
+    return only_unbound(backend_.observe());
+}
+core::Result<ObservedPeer> SystemHelper::observe_named(const std::string& sender, const PeerIdentity& named) {
+    if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
+    return only_unbound(backend_.observe_named(named));
+}
+// An observation nobody bound or used holds one of the backend's 16 slots until it expires. The
+// receiver polls again after it refuses an answer, so a newer observation of the same device
+// replaces the older unbound one: retries hold one slot, never all of them (#244).
+core::Result<ObservedPeer> SystemHelper::only_unbound(core::Result<ObservedPeer> observed) {
+    if (!observed || !observed.value().handle) return observed;
+    std::erase_if(unbound_, [&](const ObservedPeer& older) {
+        const bool same = older.identity == observed.value().identity;
+        if (same && older.handle != observed.value().handle) backend_.discard(older.handle);
+        return same;
+    });
+    if (unbound_.size() >= kMaxPending) unbound_.erase(unbound_.begin());
+    unbound_.push_back(observed.value());
+    return observed;
 }
 core::Result<void> SystemHelper::bind(const std::string& sender, Source source, std::uint64_t handle) {
     if (!authenticate(sender) || !source.generation || !source.confirmation || !handle ||
         bindings_.size() >= kMaxPending) return Error{ErrorCode::helper_rejected};
     for (const auto& b : bindings_) if (b.source == source) return Error{ErrorCode::helper_rejected};
     bindings_.push_back({source, handle});
+    std::erase_if(unbound_, [handle](const ObservedPeer& peer) { return peer.handle == handle; });
     return {};
 }
 core::Result<State> SystemHelper::reconnect_peer(const std::string& sender, std::uint64_t handle) {
     if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
+    // Consumed by the backend, whatever the answer.
+    std::erase_if(unbound_, [handle](const ObservedPeer& peer) { return peer.handle == handle; });
     const auto result = backend_.reconnect_peer(handle);
     if (!result) return result.error();
     // A retry while the bound bootstrap is still in progress keeps it: its binding, pinned

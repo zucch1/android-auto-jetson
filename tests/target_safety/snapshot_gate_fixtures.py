@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -138,7 +137,6 @@ def run_window(workdir: Path, tree: Path, *, window: Callable[[], None] | None =
 
 
 def main() -> int:
-    os.makedirs("/tmp/opencode", exist_ok=True)
     assert GateOutcome("equivalent", 0, (), (), {}, None, None, None,
                        Path("a"), Path("b"), Path("c"), Path("d")).verdict == "equivalent"
     assert changed_fields({"differences": [

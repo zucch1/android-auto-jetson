@@ -48,7 +48,7 @@ def policy_only_accepts_exact_root_passwordless_pair() -> None:
 
 def setting_timeout_includes_failure_cleanup() -> None:
     # Given: a real local Python process, no actual sudo/sysctl command.
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as root:
+    with tempfile.TemporaryDirectory() as root:
         setting, _ = fake_setting(Path(root))
         setting = SudoSetting(sudo=setting.sudo, sysctl=setting.sysctl, timeout_seconds=10.0)
         started = time.monotonic()

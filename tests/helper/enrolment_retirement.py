@@ -121,14 +121,15 @@ def peer_in(directory: Path, name: str) -> bool:
 def restart_receiver(stack: contextlib.ExitStack, build: Path, directory: Path, surface: Surface) -> None:
     """A fresh receiver process on the same trust store; it reconciles the helper on start."""
     surface.receiver = stack.enter_context(process([str(build / "aa_system_helper_fixture"), "receiver",
-                                                    surface.address, str(directory / "store"), "bluez"], surface.env))
+                                                    surface.address, str(directory / "store"), "bluez"],
+                                                   surface.env, report_stderr="receiver"))
     assert line(surface.receiver) == "ready"
     control(surface.consumer, "RegisterConsumer", GLib.Variant("(s)", ("org.custom.BluezConsumer",)))
 
 
 def start_helper(stack: contextlib.ExitStack, build: Path, directory: Path, surface: Surface) -> None:
     surface.daemon = stack.enter_context(process([str(build / "aa-system-helper"), "--private-bus",
-                                                  surface.address, str(directory)], surface.env))
+                                                  surface.address, str(directory)], surface.env, report_stderr="helper"))
 
 
 def stop_helper(surface: Surface) -> None:

@@ -42,6 +42,9 @@ std::string_view Error::message() const noexcept {
     case ErrorCode::channel_decode_timeout: return "decode deadline expired";
     case ErrorCode::channel_decode_quarantined: return "decode worker teardown in progress";
 
+    case ErrorCode::codec_unsupported: return "unsupported video codec or bit depth";
+    case ErrorCode::colour_unsupported: return "unsupported video colour";
+    case ErrorCode::crop_unsupported: return "unsupported video crop";
     case ErrorCode::ipc_consumer_rejected: return "ipc consumer rejected";
     case ErrorCode::ipc_peer_unauthorized: return "ipc peer unauthorized";
     case ErrorCode::ipc_queue_full: return "ipc queue full";
@@ -112,6 +115,9 @@ std::string_view to_string(ErrorCode code) noexcept {
     case ErrorCode::channel_decode_timeout: return "channel_decode_timeout";
     case ErrorCode::channel_decode_quarantined: return "channel_decode_quarantined";
 
+    case ErrorCode::codec_unsupported: return "codec_unsupported";
+    case ErrorCode::colour_unsupported: return "colour_unsupported";
+    case ErrorCode::crop_unsupported: return "crop_unsupported";
     case ErrorCode::ipc_consumer_rejected: return "ipc_consumer_rejected";
     case ErrorCode::ipc_peer_unauthorized: return "ipc_peer_unauthorized";
     case ErrorCode::ipc_queue_full: return "ipc_queue_full";

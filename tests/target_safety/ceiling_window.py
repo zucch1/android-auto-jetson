@@ -83,7 +83,7 @@ class BrokenPipe:
 
 
 def _tmp() -> Path:
-    return Path(tempfile.mkdtemp(prefix="ceiling-window-", dir="/tmp/opencode"))
+    return Path(tempfile.mkdtemp(prefix="ceiling-window-"))
 
 
 def _signal_later(seconds: float, sig: signal.Signals) -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -90,7 +91,8 @@ def deadline_envelope_invariant() -> None:
 
 def exact_root_ancestors_bound_capacity() -> None:
     # Given: the production roots, with only filesystem observations substituted.
-    directory = Path('/tmp/opencode').lstat()
+    with tempfile.TemporaryDirectory() as fixture:
+        directory = Path(fixture).lstat()
     with kernel.Watch.session() as watch, patch.object(Path, 'lstat', return_value=directory), \
             patch.object(coverage, 'identity', return_value=(0,)), \
             patch.object(kernel.Watch, 'add', autospec=True) as add:

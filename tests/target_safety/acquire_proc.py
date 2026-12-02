@@ -65,7 +65,7 @@ def test_adapter_when_helper_fails() -> None:
 
 def test_helper_when_arguments_or_user_modules_supplied() -> None:
     # Given poisoned PYTHONPATH/cwd and an extra argument, When isolated helper runs, Then injection is ignored/args rejected.
-    with tempfile.TemporaryDirectory(prefix="task5-proc-isolation-", dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory(prefix="task5-proc-isolation-") as directory:
         base = Path(directory)
         (base / "json.py").write_text("raise RuntimeError('untrusted json loaded')\n")
         (base / "sitecustomize.py").write_text("raise RuntimeError('user site loaded')\n")

@@ -35,6 +35,13 @@ public:
         return DecodeHelper::open_with_clock(std::move(config), std::move(now), &hooks);
     }
 
+    // Exercise the upload adapter with host software decoding and no NVMM conversion.
+    [[nodiscard]] static core::Result<DecodeHelper> open_software_upload(DecodeConfig config) {
+        config.backend = DecodeBackend::software;
+        config.gpu_upload = true;
+        return DecodeHelper::open_local(std::move(config), std::chrono::steady_clock::now, {}, true);
+    }
+
     // Queue a pipeline ERROR message as a decoder failure arriving "now", so a
     // test can land it at an exact point inside pump() (via the injected
     // clock) instead of racing a real decoder error.

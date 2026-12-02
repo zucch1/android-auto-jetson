@@ -991,7 +991,12 @@ TEST_P(ProvisionalRestart, ReceiverAnswerDecidesAProvisionalBondAfterHelperResta
     const auto early = restarted.observe();
     ASSERT_TRUE(early);
     EXPECT_FALSE(restarted.reconnect_peer(early.value().handle)) << "admitted before the first reconciliation";
-    EXPECT_FALSE(restarted.authorize(early.value().handle)) << "an enrolment opened before the first reconciliation";
+    // A second observation: the refused reconnect consumed the first handle.
+    const auto second = restarted.observe();
+    ASSERT_TRUE(second);
+    const auto opened = restarted.authorize(second.value().handle);
+    ASSERT_FALSE(opened) << "an enrolment opened before the first reconciliation";
+    EXPECT_EQ(opened.error().code(), ErrorCode::helper_unavailable);
     const auto answer = approved ? restarted.reconcile_bonds({primary}) : restarted.reconcile_bonds({});
     ASSERT_TRUE(answer);
     EXPECT_EQ(answer.value(), 0U);

@@ -44,15 +44,14 @@ retains classified selected-input hashes. CTest's
 `Testing/Temporary/LastTest.log` retains the selected-input JSON with hashes,
 categories, resolved paths, acceptance label and contamination findings.
 
-Local QA uses `build/strict-runtime-qa` and a **synthetic link sysroot** at
-`/tmp/opencode/t5root.vTU6fF/strict-fixture-sysroot`, adapted from the existing
-local ARM64 runtime fixture. Its separate hash-gate fixture payload is not
+Local QA uses `build/strict-runtime-qa` and a **synthetic link sysroot**
+adapted from the local ARM64 runtime fixture. Its separate hash-gate fixture payload is not
 the link sysroot, is explicitly labelled `fixture-link-sysroot-not-target`,
 and is never target acceptance. The original incomplete `sysroot-a64` fails
 readiness for missing target startup/development inputs instead of falling
 back. No observed Jetson build or target execution is claimed by this QA.
 
-## Observed offline task-5 acceptance
+## Observed offline acceptance
 
 The later observed qualification uses the frozen
 `.local/sysroots/jetson-r39.2.1/rootfs` as both `AA_SYSROOT_ROOTFS` and
@@ -73,10 +72,7 @@ and verification passed. Package-version and same-version-content drift in copie
 offline metadata were rejected with `NEW_VERSION_REQUIRED`. No runtime-path fix,
 host target-runtime substitution, target contact, or target execution was needed.
 
-Durable evidence is under `.omo/evidence/jetson-android-auto-receiver/` in the
-main workspace: `task-5-sysroot.json`, `task-5-observed-acceptance-driver.py`, and
-`task-5-observed-acceptance/`. Earlier fixture/acquisition evidence remains
-historical and unchanged. The frozen artifact's capability stays `pending`;
+The observed acceptance evidence is retained privately. The frozen artifact's capability stays `pending`;
 cross-build/cache qualification is external and does not imply target execution
 or full receiver/AASDK ABI qualification. LSP diagnostics were requested but the
 previously declined basedpyright/biome servers are unavailable.

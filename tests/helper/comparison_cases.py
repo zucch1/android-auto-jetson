@@ -105,10 +105,7 @@ def probe_flow(surface: Surface) -> None:
         try:
             values = command(surface.receiver, text).split()
         except AssertionError as error:
-            details = b""
-            if surface.receiver.poll() is not None and surface.receiver.stderr:
-                details = surface.receiver.stderr.read()
-            raise AssertionError(f"probe command {text!r}: {error}; stderr={details!r}") from error
+            raise AssertionError(f"probe command {text!r}: {error}") from error
         return int(values[0]), int(values[1])
     assert rpc("targetless")[0] == 1001
     assert rpc("malformed")[0] == 1002

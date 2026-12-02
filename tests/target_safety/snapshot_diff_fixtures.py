@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sys
 import tempfile
 from collections.abc import Callable
@@ -73,7 +72,7 @@ def make_manifest(*, entries: list[dict[str, object]] | None = None,
         "entry_count": len(entry_list),
         "git": [],
         "link_exceptions": [],
-        "roots": [["u", "/tmp/opencode/protected"]],
+        "roots": [["u", "/fixture/protected"]],
         "schema_version": "ppic/1",
         "start_ns": FIXED_NS,
         "end_ns": FIXED_NS + 1,
@@ -105,14 +104,13 @@ def write_manifest(directory: Path, manifest: object,
 
 
 def run_cases(cases: tuple[Callable[[Path], None], ...], prefix: str) -> int:
-    os.makedirs("/tmp/opencode", exist_ok=True)
     for case in cases:
-        case(Path(tempfile.mkdtemp(prefix=prefix, dir="/tmp/opencode")))
+        case(Path(tempfile.mkdtemp(prefix=prefix)))
     return 0
 
 
 def main() -> int:
-    tmp = Path(tempfile.mkdtemp(prefix="snapshot-diff-fixtures-", dir="/tmp/opencode"))
+    tmp = Path(tempfile.mkdtemp(prefix="snapshot-diff-fixtures-"))
     manifest = make_manifest()
     assert manifest["entry_count"] == 1
     trailer = manifest["trailer"]

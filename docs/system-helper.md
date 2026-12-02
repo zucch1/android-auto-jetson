@@ -265,7 +265,7 @@ cannot be inferred safely and need explicit operator removal; they must be
 re-paired before they can reconnect. A staging file left by a power cut has a
 random name, blocks nothing and may be deleted by an operator.
 
-## System bus API 1.5.0
+## System bus API 1.6.0
 
 Name `org.custom.AndroidAutoSystemHelper`, path
 `/org/custom/AndroidAutoSystemHelper`, interface
@@ -278,7 +278,8 @@ the helper does not expose Introspectable). Methods:
 | Execute | `uut` action, channel, grant | `ut` error, state | Strict typed action dispatch |
 | Invalidate | `tt` generation, source | `ut` error, reserved zero | Zero selects all generations/sources |
 | RevokeAP1 | `t` committed forgotten phone ID | `ut` error, reserved zero | Shared AP rotation/eviction, same authenticated receiver binding |
-| PollPeerV1 | empty | `utss` error, handle, address, adapter identity | Exactly one helper-observed public BR/EDR candidate, otherwise reject |
+| PollPeerV1 | empty | `utss` error, handle, address, adapter identity | One helper-observed public BR/EDR device chosen by the unnamed rule (Peer selection below), otherwise reject |
+| PollNamedPeerV1 | `ss` bond address, adapter identity | `utss` error, handle, address, adapter identity | 1.6.0 (#244): the named phone only; handle 0 and empty strings: not admitted (Peer selection below) |
 | BindPeerV1 | `ttt` generation, request source, observed handle | `ut` error, zero | Snapshot binding before confirmation, no radio exposure |
 | ReconnectPeerV1 | `t` observed handle | `ut` error, state | Store-owner exact lookup followed by helper actual-bond check |
 | RevokePeerV1 | `ss` immutable removed address, adapter identity | `ut` error, zero | Only an admitted, revoked or journalled (`pending-removals`) exact identity; demotes an admitted bond to `revoked-bonds` and releases a journal entry, reporting success only once both are durable; never removes, cancels or disconnects a pairing: the bond stays paired and refused (#136). The fast path of ForgetPhone: reconciliation resolves a bond leg it could not complete |
@@ -288,6 +289,60 @@ the helper does not expose Introspectable). Methods:
 | ReconcileBondsV1 | `a(ss)` the receiver's approved wireless identities (at most 256, exact addresses, no duplicates) | `ut` error, unadmitted count (low 32 bits) and open-window flag (bit 32) | Same sender/UID/process authentication; no lease (it precedes any source) and never touches the live enrolment window's bond. Durable and idempotent; success only once every state change is confirmed (rename + directory fsync). Until the first success of a helper run nothing is admitted, no enrolment opens and no journal entry is released; no bond is ever removed |
 | GetPairingComparisonV1 | `tt` generation, request source | `utuss` error, challenge ID, comparison, address, adapter | Authenticated consumer-only retrieval during explicit enrollment |
 | RespondPairingComparisonV1 | `tttu` generation, request source, challenge ID, accept | `ut` error, reserved zero | Explicit human decision after retrieval; one use, same enrollment/peer/deadline |
+
+1.6.0 (#244) adds `PollNamedPeerV1`. A 1.5 helper answers an unknown member with a `ut` method
+return of exactly `(1002, 0)`; only on that reply does `BusClient::reconnect` (`--phone-id`) fall
+back to `PollPeerV1` and compare its answer with the named phone, the 1.5 behaviour. Any other
+failure, a malformed 1.6 reply or a D-Bus error included, fails closed.
+
+### Peer selection
+
+Naming the phone is the path that matters: infotainment pairs phones and names the one to use
+([resource-handoff.md](resource-handoff.md) §4.2). The unnamed rule (`PollPeerV1`) is for
+standalone use only. This table is the whole rule (`select()` in
+`src/helper/bluez_adapter/Peers.cpp`, #244); other documents point here.
+
+An *eligible* device is a public-address `Device1` on the single adapter. BlueZ lists every bond,
+in range or not, and the adapter is shared (#136), so each eligible device is sorted first:
+
+- *approved*: bonded and admitted by this helper (reconciled, durably on `managed-bonds`, not
+  journalled, not revoked); *connected* when `Device1.Connected` is also true;
+- *unadmitted*: neither on `managed-bonds` nor journalled in `pending-removals`: a new phone, an
+  unrelated or stale device, or a revoked bond, which the helper cannot tell apart;
+- anything else (unreconciled, journalled, or managed but not bonded) counts for neither.
+
+| `PollPeerV1`, first row that applies | Result |
+|---|---|
+| exactly one connected approved phone | that phone |
+| two or more connected approved phones | refused: a guess could give the Wi-Fi credentials to the wrong phone |
+| exactly one unadmitted device | that device (an enrolment candidate; a reconnect of it is refused) |
+| two or more unadmitted devices | refused |
+| exactly one approved phone (not connected) | that phone (a reconnect window that waits for HFP, #160) |
+| no approved phone, and exactly one eligible device | that device (the 1.5 rule; later checks refuse it while unreconciled or journalled) |
+| otherwise | refused |
+
+`PollNamedPeerV1` observes the named phone, connected or not, while it is listed, bonded and
+admitted; other devices never matter. For any other phone it answers error 0 with handle 0 and
+empty strings (not admitted); a 1001 there is a refusal that says nothing about the phone, such as
+a receiver that did not authenticate or no free observation slot. Neither lets a reconnect through,
+and no log line carries an identifier. Observation never relaxes a later check: `exact()` compares
+the device's object path, adapter, identity and generations at every use, and admission rechecks
+revocation.
+A newer observation of a device replaces an older one that nobody bound or used, so a receiver that
+polls again after refusing an answer holds one of the 16 observation slots, not all of them.
+
+Enrolment (`RequestAddPhone`) observes with `PollPeerV1`. Known standalone limits, which go away
+when infotainment pairs phones (resource-handoff.md §4.2, row 7):
+
+- While an approved phone is connected, or is the only candidate, it is what gets observed. The
+  receiver then refuses `RequestAddPhone` at once, with no `PairingRequest` and no grant, so a
+  second phone cannot be added until the first one's Bluetooth link is down. (An approval the
+  helper does not admit can still be enrolled again; beside one, the receiver asks the helper about
+  the observed phone with `PollNamedPeerV1`, and any failure, 1001 included, fails the request.
+  A 1.5 helper cannot say, so there that phone is refused only at `ConfirmPhonePairing`.)
+- A new phone must be the only unadmitted device listed. A phone whose earlier enrolment is still
+  journalled is not counted, so an unrelated device can be observed beside it; that device still
+  needs `ConfirmPhonePairing` and an accepted comparison.
 
 1.5.0 (#160) adds `GetBootstrapWaitV1` (`tt` generation, source → `ut` error, wait: 0
 none, 1 no_bluetooth_link), a read-only diagnostic behind `PollBootstrapV1`'s source checks;

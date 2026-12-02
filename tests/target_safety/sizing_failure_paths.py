@@ -65,7 +65,7 @@ class _ProcView:
 
 
 def meminfo(bytes_available: int) -> Path:
-    root = Path(tempfile.mkdtemp(prefix="failure-meminfo-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="failure-meminfo-"))
     path = root / "meminfo"
     path.write_text(f"MemTotal: 1 kB\nMemAvailable:  {bytes_available // 1024} kB\n")
     return path
@@ -133,7 +133,7 @@ def guard_checkpoint_exact_ceiling_passes_and_above_aborts() -> None:
 
 def supervisor_sampler_keeps_pid_thresholds_separate() -> None:
     # Given: fixture /proc readings for the guard child and the supervisor pids.
-    root = Path(tempfile.mkdtemp(prefix="failure-proc-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="failure-proc-"))
     for pid in (os.getpid(), 4242):
         (root / str(pid)).mkdir()
     def status(pid: int, kib: int) -> None:
@@ -209,7 +209,7 @@ def zombie_and_malformed_readings_fail_closed() -> None:
         raise AssertionError("zombie reading accepted")
     finally:
         child.wait(timeout=5)
-    root = Path(tempfile.mkdtemp(prefix="failure-status-", dir="/tmp/opencode"))
+    root = Path(tempfile.mkdtemp(prefix="failure-status-"))
     (root / "7").mkdir()
     (root / "7" / "status").write_text("Name:\tfixture\nVmRSS:\tnot-a-number kB\n")
     try:
@@ -268,7 +268,7 @@ def window_with_sample_failure_returns_rejected_wire() -> None:
         if pid != os.getpid():
             raise ResourceError("rss_unavailable", f"/proc/{pid}/status: simulated missing child proc")
         return real_rss(pid, proc)
-    with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         setting, state = fake_setting(root)
         supervisor = Supervisor(setting, guard_argv(root, "hang"))

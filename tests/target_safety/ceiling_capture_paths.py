@@ -36,7 +36,7 @@ def fixture(root: Path) -> tuple[Path, ...]:
 
 def occupied_history_preserved() -> None:
     # Given: consumed receipt, all three sidecars, empty interrupted receipt and history.
-    with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         durable = fixture(root)
         output = root / 'output'
@@ -64,7 +64,7 @@ def occupied_history_preserved() -> None:
 def sidecar_damage_rejected_before_qa(tampered: bool) -> None:
     for index in (1, 2, 3):
         # Given: one missing or tampered sidecar with the original recorded digest.
-        with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory:
+        with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             durable = fixture(root)
             if tampered:
@@ -89,7 +89,7 @@ def sidecar_damage_rejected_before_qa(tampered: bool) -> None:
 
 def history_change_rejected_after_qa() -> None:
     # Given: valid durable history, with QA changing a non-JSON historical file.
-    with tempfile.TemporaryDirectory(dir='/tmp/opencode') as directory:
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         fixture(root)
         output = root / 'output'

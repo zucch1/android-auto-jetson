@@ -12,6 +12,7 @@
 #endif
 #include "DecodeArrivalProbe.hpp"
 #include "DecodeWorker.hpp"
+#include "H264UploadColour.hpp"
 
 #include <gst/app/gstappsink.h>
 #include <gst/app/gstappsrc.h>
@@ -226,6 +227,102 @@ struct DecodeHelper::Impl final {
     GstPad* arrival_pad{nullptr};
     gulong arrival_probe{};
     DecodeArrivalObserver arrivals{};
+    bool gpu_upload{};
+    std::mutex upload_caps_mutex;
+    bool upload_nvdec{};
+    std::optional<UploadColour> parser_colour;
+    std::optional<UploadColour> sps_colour;
+    std::optional<UploadColour> decoder_colour;
+    std::optional<UploadColour> resolved_colour;
+    bool colour_pending{true};
+    std::optional<DecodeColourDisagreement> colour_disagreement;
+    std::optional<ErrorCode> upload_caps_error;
+    std::string upload_caps_error_detail;
+
+    core::Result<void> check_upload_sps(std::span<const std::uint8_t> payload) {
+        std::string detail;
+        const auto colour = upload_h264::annex_b_colour(payload, detail);
+        if (!colour) { return fail_terminal(colour.error().code(), std::move(detail)); }
+        if (!colour.value()) { return {}; }
+        const std::lock_guard lock(upload_caps_mutex);
+        // Colour changes need per-picture identity while old frames are in flight.
+        if (sps_colour && *sps_colour != *colour.value()) {
+            return fail_terminal(ErrorCode::colour_unsupported,
+                "H.264 SPS VUI changed (" + sps_colour->describe() + " -> " +
+                colour.value()->describe() + ")");
+        }
+        colour_pending |= !sps_colour.has_value();
+        sps_colour = colour.value();
+        return {};
+    }
+
+    // Resolve metadata when the first buffer for the caps reaches the decoder
+    // output. Initial parser caps can arrive before the stream description.
+    void resolve_upload_caps() {
+        colour_pending = false;
+        if (!decoder_colour) {
+            upload_caps_error = ErrorCode::codec_unsupported;
+            upload_caps_error_detail = "decoder caps: missing before decoded buffer";
+            return;
+        }
+        if (!parser_colour) {
+            upload_caps_error = ErrorCode::colour_unsupported;
+            upload_caps_error_detail = "parser caps: missing before decoded buffer";
+            return;
+        }
+        const auto colour = resolve_upload_colour(sps_colour.value_or(UploadColour{}),
+            *parser_colour, *decoder_colour, upload_nvdec, colour_disagreement, upload_caps_error_detail);
+        if (!colour) {
+            upload_caps_error = colour.error().code();
+        } else if (resolved_colour &&
+                   (resolved_colour->colour.matrix != colour.value().colour.matrix ||
+                    resolved_colour->colour.range != colour.value().colour.range ||
+                    resolved_colour->chroma != colour.value().chroma)) {
+            upload_caps_error = ErrorCode::colour_unsupported;
+            upload_caps_error_detail = "effective colour changed (" + resolved_colour->describe() +
+                " -> " + colour.value().describe() + "), parser caps: " + parser_colour->describe() +
+                ", decoder caps: " + decoder_colour->describe();
+        } else {
+            resolved_colour = colour.value();
+        }
+    }
+
+    GstPadProbeReturn check_upload_caps(GstPadProbeInfo* probe, bool encoded) {
+        if ((GST_PAD_PROBE_INFO_TYPE(probe) &
+             (GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST)) != 0) {
+            std::lock_guard lock(upload_caps_mutex);
+            if (!encoded && !upload_caps_error && colour_pending) { resolve_upload_caps(); }
+            return upload_caps_error ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
+        }
+        auto* event = GST_PAD_PROBE_INFO_EVENT(probe);
+        if (GST_EVENT_TYPE(event) != GST_EVENT_CAPS) { return GST_PAD_PROBE_OK; }
+        GstCaps* observed = nullptr;
+        gst_event_parse_caps(event, &observed);
+        const auto* structure = gst_caps_get_structure(observed, 0);
+        const std::lock_guard lock(upload_caps_mutex);
+        if (upload_caps_error) { return GST_PAD_PROBE_DROP; }
+        const std::string_view source = encoded ? "parser caps: " : "decoder caps: ";
+        auto bit_depth_error = upload_bit_depth_error(structure);
+        if (!encoded && !gst_structure_get_string(structure, "format")) {
+            bit_depth_error = "missing raw video format";
+        }
+        if (bit_depth_error) {
+            upload_caps_error = ErrorCode::codec_unsupported;
+            upload_caps_error_detail = std::string{source} + *bit_depth_error;
+            return GST_PAD_PROBE_DROP;
+        }
+        std::string detail;
+        const auto colour = upload_colour(structure, detail);
+        if (!colour) {
+            upload_caps_error = colour.error().code();
+            upload_caps_error_detail = std::string{source} + detail;
+            return GST_PAD_PROBE_DROP;
+        }
+        auto& previous = encoded ? parser_colour : decoder_colour;
+        colour_pending |= previous != colour.value();
+        previous = colour.value();
+        return GST_PAD_PROBE_OK;
+    }
 
     // GStreamer-free session state: timestamp/byte admission plus the
     // bounded-age correlation lifecycle (pending map + awaiting_idr resync).
@@ -285,7 +382,27 @@ struct DecodeHelper::Impl final {
         return core::Result<void>{Error{code}};
     }
 
+    [[nodiscard]] Error fail_terminal(ErrorCode code, std::string detail) {
+        report.upload_error_detail = std::make_shared<const std::string>(std::move(detail));
+        session.latch_terminal(code);
+        return Error{code};
+    }
+
+    // Called by the decode owner while holding upload_caps_mutex.
+    [[nodiscard]] core::Result<void> upload_caps_status() {
+        if (colour_disagreement && !report.upload_colour_disagreement) {
+            report.upload_colour_disagreement =
+                std::make_shared<const DecodeColourDisagreement>(*colour_disagreement);
+        }
+        if (upload_caps_error) { return fail_terminal(*upload_caps_error, upload_caps_error_detail); }
+        return {};
+    }
+
     [[nodiscard]] core::Result<void> bus_error() {
+        if (gpu_upload) {
+            std::lock_guard lock(upload_caps_mutex);
+            if (auto status = upload_caps_status(); !status) { return status; }
+        }
         if (bus == nullptr) {
             return core::Result<void>{};
         }
@@ -393,10 +510,10 @@ core::Result<void> DecodeHelper::Impl::build_pipeline(const std::string& decoder
     GstElement* nvmm_convert =
         needs_nvmm_conversion ? gst_element_factory_make(kNvmmConversionElement, "nvmm_convert")
                               : nullptr;
-    GstElement* convert = gst_element_factory_make("videoconvert", "convert");
+    GstElement* convert = gpu_upload ? nullptr : gst_element_factory_make("videoconvert", "convert");
     GstElement* sink = gst_element_factory_make("appsink", "sink");
     const bool complete = pipeline != nullptr && source != nullptr && parser != nullptr
-        && decoder != nullptr && convert != nullptr && sink != nullptr
+        && decoder != nullptr && (gpu_upload || convert != nullptr) && sink != nullptr
         && (!needs_nvmm_conversion || nvmm_convert != nullptr);
     if (!complete) {
         if (pipeline != nullptr) {
@@ -450,13 +567,33 @@ core::Result<void> DecodeHelper::Impl::build_pipeline(const std::string& decoder
                  nullptr);
     gst_caps_unref(sink_caps);
 
-    if (needs_nvmm_conversion) {
+    if (gpu_upload) {
+        gst_bin_add_many(GST_BIN(pipeline), source, parser, decoder, sink, nullptr);
+        if (nvmm_convert) { gst_bin_add(GST_BIN(pipeline), nvmm_convert); }
+        auto* parser_pad = gst_element_get_static_pad(parser, "src");
+        auto* decoder_pad = gst_element_get_static_pad(decoder, "src");
+        constexpr auto caps_and_buffers = static_cast<GstPadProbeType>(
+            GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST);
+        gst_pad_add_probe(parser_pad, caps_and_buffers,
+            [](GstPad*, GstPadProbeInfo* probe, gpointer data) {
+                return static_cast<Impl*>(data)->check_upload_caps(probe, true);
+            }, this, nullptr);
+        gst_pad_add_probe(decoder_pad, caps_and_buffers,
+            [](GstPad*, GstPadProbeInfo* probe, gpointer data) {
+                return static_cast<Impl*>(data)->check_upload_caps(probe, false);
+            }, this, nullptr);
+        gst_object_unref(parser_pad);
+        gst_object_unref(decoder_pad);
+    } else if (needs_nvmm_conversion) {
         gst_bin_add_many(GST_BIN(pipeline), source, parser, decoder, nvmm_convert, convert, sink,
                          nullptr);
     } else {
         gst_bin_add_many(GST_BIN(pipeline), source, parser, decoder, convert, sink, nullptr);
     }
-    const bool linked = needs_nvmm_conversion
+    const bool linked = gpu_upload
+        ? (nvmm_convert ? gst_element_link_many(source, parser, decoder, nvmm_convert, sink, nullptr)
+                        : gst_element_link_many(source, parser, decoder, sink, nullptr))
+        : needs_nvmm_conversion
         ? gst_element_link_many(source, parser, decoder, nvmm_convert, convert, sink, nullptr)
         : gst_element_link_many(source, parser, decoder, convert, sink, nullptr);
     if (!linked) {
@@ -497,7 +634,8 @@ core::Result<DecodeHelper> DecodeHelper::open_with_clock(DecodeConfig config, No
 }
 
 core::Result<DecodeHelper> DecodeHelper::open_local(DecodeConfig config, Now now,
-                                                   const OpenProgress& progress) {
+                                                   const OpenProgress& progress,
+                                                   bool allow_software_upload) {
 #else
 core::Result<DecodeHelper> DecodeHelper::open(DecodeConfig config) {
     if (config.execution == DecodeExecution::worker) {
@@ -522,12 +660,27 @@ core::Result<DecodeHelper> DecodeHelper::open_local(DecodeConfig config,
     report.execution = config.execution;
 
     BackendSelection selection = select_backend(report, config.backend);
+#ifdef AA_DECODE_HELPER_TEST_CLOCK
+    const bool require_nvdec = config.gpu_upload && !allow_software_upload;
+#else
+    const bool require_nvdec = config.gpu_upload;
+#endif
+    if (require_nvdec) {
+        const bool nvdec = std::any_of(report.backends.begin(), report.backends.end(),
+            [](const auto& backend) { return backend.element == "nvv4l2decoder" && backend.viable; });
+        if (config.backend != DecodeBackend::nvidia || !nvdec) {
+            return Error{ErrorCode::channel_decode_unavailable};
+        }
+        selection.element = "nvv4l2decoder";
+    }
     if (!selection.usable) {
         return core::Result<DecodeHelper>{Error{ErrorCode::channel_decode_unavailable}};
     }
 
     auto impl = std::make_unique<Impl>();
     impl->caps = config.caps;
+    impl->gpu_upload = config.gpu_upload;
+    impl->upload_nvdec = require_nvdec;
     impl->on_frame = std::move(config.on_frame);
     impl->on_completion = std::move(config.on_completion);
 #ifdef AA_DECODE_HELPER_TEST_CLOCK
@@ -624,6 +777,12 @@ core::Result<void> DecodeHelper::submit_local(const ipc::VideoAccessUnit& access
     impl_->refresh_loss_report();
     if (auto failed = impl_->bus_error(); !failed.has_value()) {
         return failed;
+    }
+    if (impl_->gpu_upload && impl_->caps.codec == protocol::VideoCodec::h264) {
+        // appsrc receives Annex B even if h264parse later negotiates AVC.
+        if (const auto status = impl_->check_upload_sps(access_unit.payload); !status) {
+            return status;
+        }
     }
 
     GstBuffer* buffer = gst_buffer_new_allocate(nullptr, access_unit.payload.size(), nullptr);
@@ -780,8 +939,21 @@ core::Result<std::size_t> DecodeHelper::pump_local(core::Milliseconds wait, std:
             return core::Result<std::size_t>{Error{ErrorCode::channel_decode_failed}};
         }
 
-        const std::uint32_t width = static_cast<std::uint32_t>(info.width);
-        const std::uint32_t height = static_cast<std::uint32_t>(info.height);
+        auto width = static_cast<std::uint32_t>(info.width);
+        auto height = static_cast<std::uint32_t>(info.height);
+        if (const auto* crop = impl_->gpu_upload ? gst_buffer_get_video_crop_meta(buffer) : nullptr) {
+            if (crop->x || crop->y || crop->width > width || crop->height > height) {
+                auto detail = "decoder GstVideoCropMeta: x=" + std::to_string(crop->x) +
+                    ", y=" + std::to_string(crop->y) + ", width=" + std::to_string(crop->width) +
+                    ", height=" + std::to_string(crop->height) + ", frame=" +
+                    std::to_string(width) + "x" + std::to_string(height);
+                gst_video_frame_unmap(&video_frame);
+                gst_sample_unref(sample);
+                return impl_->fail_terminal(ErrorCode::crop_unsupported, std::move(detail));
+            }
+            width = crop->width;
+            height = crop->height;
+        }
         if (width != impl_->caps.width || height != impl_->caps.height) {
             // No silent fallback to wrong dimensions: negotiated caps were not
             // honored by the stream, fail typed - and terminal, per the
@@ -801,6 +973,32 @@ core::Result<std::size_t> DecodeHelper::pump_local(core::Milliseconds wait, std:
             }
         }
 
+        std::shared_ptr<UploadFrame> upload;
+        if (impl_->gpu_upload) {
+            std::lock_guard lock(impl_->upload_caps_mutex);
+            const auto status = impl_->upload_caps_status();
+            if (!status || !impl_->resolved_colour) {
+                gst_video_frame_unmap(&video_frame);
+                gst_sample_unref(sample);
+                if (!status) { return status.error(); }
+                return impl_->fail_terminal(ErrorCode::codec_unsupported,
+                    "decoder output: no colour metadata for decoded sample");
+            }
+            const auto& colour = *impl_->resolved_colour;
+            upload = std::make_shared<UploadFrame>();
+            switch (colour.colour.matrix) {
+            case GST_VIDEO_COLOR_MATRIX_BT601: upload->matrix = YuvMatrix::bt601; break;
+            case GST_VIDEO_COLOR_MATRIX_BT709: upload->matrix = YuvMatrix::bt709; break;
+            default: break;
+            }
+            switch (colour.colour.range) {
+            case GST_VIDEO_COLOR_RANGE_16_235: upload->range = YuvRange::limited; break;
+            case GST_VIDEO_COLOR_RANGE_0_255: upload->range = YuvRange::full; break;
+            default: break;
+            }
+            upload->chroma_cosited_x = (colour.chroma & GST_VIDEO_CHROMA_SITE_H_COSITED) != 0;
+            upload->chroma_cosited_y = (colour.chroma & GST_VIDEO_CHROMA_SITE_V_COSITED) != 0;
+        }
         DecodedFrame frame;
         frame.width = static_cast<std::uint16_t>(width);
         frame.height = static_cast<std::uint16_t>(height);
@@ -809,25 +1007,51 @@ core::Result<std::size_t> DecodeHelper::pump_local(core::Milliseconds wait, std:
         const std::size_t plane_height = height;
         const std::size_t chroma_width = plane_width / 2;
         const std::size_t chroma_height = plane_height / 2;
-        frame.i420.resize(plane_width * plane_height + 2 * (chroma_width * chroma_height));
+        if (!upload) {
+            frame.i420.resize(plane_width * plane_height + 2 * (chroma_width * chroma_height));
+        }
 
         const std::size_t planes[3] = {plane_width * plane_height,
                                        chroma_width * chroma_height,
                                        chroma_width * chroma_height};
         const std::size_t rows[3] = {plane_height, chroma_height, chroma_height};
         const std::size_t cols[3] = {plane_width, chroma_width, chroma_width};
+        if (upload) {
+            std::size_t capacity = 0;
+            for (std::uint32_t plane = 0; plane < 3; ++plane) {
+                const auto stride = static_cast<std::int64_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&video_frame, plane));
+                const auto pitch = static_cast<std::size_t>(std::max(stride, -stride));
+                if (pitch < cols[plane] || pitch > 4 * plane_width) {
+                    gst_video_frame_unmap(&video_frame);
+                    gst_sample_unref(sample);
+                    impl_->session.latch_terminal(ErrorCode::channel_decode_failed);
+                    return Error{ErrorCode::channel_decode_failed};
+                }
+                capacity += rows[plane] * pitch;
+            }
+            upload->bytes.reserve(capacity);
+        }
         std::size_t offset = 0;
         for (std::uint32_t plane = 0; plane < 3; ++plane) {
             const auto* source = static_cast<const std::uint8_t*>(
                 GST_VIDEO_FRAME_PLANE_DATA(&video_frame, plane));
             const auto stride = GST_VIDEO_FRAME_PLANE_STRIDE(&video_frame, plane);
+            const auto pitch = upload ? static_cast<std::size_t>(
+                std::max<std::int64_t>(stride, -static_cast<std::int64_t>(stride))) : cols[plane];
+            auto& bytes = upload ? upload->bytes : frame.i420;
+            if (upload) {
+                upload->planes[plane] = {offset, pitch};
+                bytes.resize(offset + rows[plane] * pitch);
+                upload->cpu_copies += rows[plane];
+                upload->cpu_copied_bytes += planes[plane];
+            }
             for (std::size_t row = 0; row < rows[plane]; ++row) {
-                std::memcpy(frame.i420.data() + offset + row * cols[plane],
+                std::memcpy(bytes.data() + offset + row * pitch,
                             source + static_cast<std::ptrdiff_t>(row)
                                         * static_cast<std::ptrdiff_t>(stride),
                             cols[plane]);
             }
-            offset += planes[plane];
+            offset += rows[plane] * pitch;
         }
         gst_video_frame_unmap(&video_frame);
 
@@ -845,6 +1069,13 @@ core::Result<std::size_t> DecodeHelper::pump_local(core::Milliseconds wait, std:
             frame.frame = meta->frame;
             frame.sequence = meta->sequence;
             frame.timestamp_ns = meta->timestamp_ns;
+            if (upload) {
+                upload->stream_id = impl_->session_ns;
+                upload->submitted_ns = meta->push_returned_at
+                    ? steady_ns(*meta->push_returned_at) : steady_ns(meta->submitted_at);
+                upload->decoded_ns = steady_ns(pull_returned);
+                frame.upload = std::move(upload);
+            }
             if (impl_->on_completion && completed - meta->submitted_at <
                     DecodeSessionState::kCorrelationRetention) {
                 DecodeCompletion event{impl_->session_ns, meta->frame,
@@ -862,6 +1093,12 @@ core::Result<std::size_t> DecodeHelper::pump_local(core::Milliseconds wait, std:
                 event.pull_returned_ns = steady_ns(pull_returned);
                 event.map_copy_started_ns = steady_ns(map_copy_started);
                 event.execution = impl_->report.execution;
+                if (frame.upload) {
+                    event.submitted_ns = frame.upload->submitted_ns;
+                    event.completed_ns = frame.upload->decoded_ns;
+                    event.cpu_copies = frame.upload->cpu_copies;
+                    event.cpu_copied_bytes = frame.upload->cpu_copied_bytes;
+                }
                 impl_->on_completion(event);
             }
             if (impl_->on_worker_frame) {

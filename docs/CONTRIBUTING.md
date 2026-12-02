@@ -240,16 +240,17 @@ the host job from the repository root:
 
 ```bash
 set -euo pipefail
-mkdir -p /tmp/opencode
 python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$AA_GOOGLETEST_ARCHIVE"
 cmake --preset host-dev -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE"
 cmake --build --preset host-dev
 ctest --preset host-dev --output-on-failure
 ```
 
-The target-safety suites retain scratch fixtures under `/tmp/opencode` and are
-exercised by `ctest` as `target_safety_*`; the subset that is not registered is
-enumerated with a per-suite reason in `tests/target_safety/assert_coverage.py`.
+CTest runs the host target-safety suites as `target_safety_*`. Tests create
+private scratch directories using the system temporary directory (`TMPDIR` on
+Unix). Acquisition tests use `/tmp` when they need to exercise the target scratch
+allowlist. Use a short checkout and `TMPDIR` for tests that use Unix sockets.
+See `tests/target_safety/assert_coverage.py` for suites excluded from CTest.
 
 Reproduce the independent provenance job (`ci/base-validators` + `ci/provenance-lint`)
 without a sysroot or source download:

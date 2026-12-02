@@ -1,4 +1,4 @@
-# Wireless capability probe (task 12)
+# Wireless capability probe
 
 This phase is host implementation only. No Jetson or phone has been contacted.
 Run host fixtures with `python3 -B tests/wireless/test_probe.py`,
@@ -24,12 +24,10 @@ HOST path to a complete retained `ppic/1` manifest; other phases emit no data.
 Hook operations must use the existing `tools.target_safety.snapshot_cli` producer,
 record every target scratch path in a host-retained trace, include exactly the
 protected infotainment root and approved codegraph referent (in that order),
-record the supplied target/window identity, and retain full manifests under
-`.omo/evidence/jetson-android-auto-receiver/`. Nonzero hook exits block the probe.
+record the supplied target/window identity, and retain full manifests on the
+host. Nonzero hook exits block the probe.
 
-Ordering follows `execution-task9-inventory-window-ruling.json` and its corrigendum:
-
-1. `before`: set up only the designated authorized task-12 scratch directory and
+1. `before`: set up only the designated authorized scratch directory and
    inventory tooling there; first protected traversal precedes all other operations.
 2. SSH BatchMode/strict-known-host preflight, then read-only discovery.
 3. Optional guarded active workload.

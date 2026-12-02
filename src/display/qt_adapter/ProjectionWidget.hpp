@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <aa/diagnostics/PacingLog.hpp>
 #include <aa/display/Display.hpp>
+#include <aa/display/PresentationPacing.hpp>
 #include <aa/display/TelemetryWriter.hpp>
 
 #include <QImage>
@@ -12,11 +14,15 @@
 #include <QTimer>
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <vector>
 
 class QPainter;
+class QEvent;
+class QQuickWindow;
+namespace aa::display::quick_video { class VideoItem; }
 
 namespace aa::display::qt_adapter {
 
@@ -47,8 +53,19 @@ class ProjectionWidget final : public QWidget, public FrameTarget {
 public:
     explicit ProjectionWidget(InputSink& input, protocol::VideoProfile caps,
                               QWidget* parent = nullptr);
+    // Records the outcome of a frame still pending (pacing log only).
+    ~ProjectionWidget() override;
 
     void on_frame(const consumer::DecodedFrame& frame) override;
+    void enable_gpu_upload(TelemetryWriter& writer, std::function<void()> request_exit);
+    void clear_video_frame();
+    void stop_gpu_upload();
+    void on_video_stream(std::uint64_t generation) override;
+
+    // #85 PR 7: opt-in pacing evidence (AA_DISPLAY_PACING_LOG, or this seam).
+    // Null records nothing and does no pacing work.
+    using PacingLog = diagnostics::RecordFileLog<PresentationPacing::Outcome>;
+    void set_pacing_log(std::shared_ptr<PacingLog> log) noexcept;
     void set_input_viewport(std::uint16_t width, std::uint16_t height) { input_width_ = width; input_height_ = height; }
 
     void set_status(DisplayState state);
@@ -84,6 +101,9 @@ public:
     [[nodiscard]] QRect video_rect() const;
 
 protected:
+    bool event(QEvent* event) override;
+    bool eventFilter(QObject* watched, QEvent* event) override;
+    void resizeEvent(QResizeEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void keyReleaseEvent(QKeyEvent* event) override;
@@ -103,12 +123,25 @@ private:
     bool handle_view_key(QKeyEvent* event);
     void paint_placeholder(QPainter& painter) const;
     void paint_hud(QPainter& painter);
+    [[nodiscard]] QString hud_text();
+    [[nodiscard]] QRect hud_box(const QString& text) const;
+    void paint_hud_box(QPainter& painter, const QString& text, const QRect& box) const;
+    void update_upload_hud();
     void paint_error(QPainter& painter) const;
     void expire_stale_fps();
+    void sample_refresh() noexcept;
+    void finish_pending_pacing() noexcept;
 
     InputSink& input_;
     ProjectionControl* control_{nullptr};
     TelemetryWriter* telemetry_writer_{nullptr};
+    QWidget* upload_container_{};
+    QQuickWindow* upload_window_{};
+    quick_video::VideoItem* upload_item_{};
+    class UploadHud;
+    struct UploadStats;
+    UploadHud* upload_hud_{};
+    std::shared_ptr<UploadStats> upload_stats_;
     QImage frame_{};
     std::vector<std::uint8_t> pending_{};
     DisplayState state_{DisplayState::unavailable};
@@ -124,6 +157,8 @@ private:
     std::uint32_t touch_x_{};
     std::uint32_t touch_y_{};
     FpsMeter fps_meter_{};
+    PresentationPacing pacing_{};
+    std::shared_ptr<PacingLog> pacing_log_{};
     bool fps_shown_{false};
     QTimer fps_expiry_{};
     std::uint16_t width_{};

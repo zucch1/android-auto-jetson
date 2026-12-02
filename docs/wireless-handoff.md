@@ -1,10 +1,20 @@
 # Wireless handoff, projection and recovery (host reference)
 
-Task37 implements the receiver listener, helper-owned RFCOMM bootstrap, and
-shared projection-session path for host testing; task38 adds the host
-reconnect/recovery matrix. This is a reduced-scope result: scripted-peer
-success does not qualify a real phone; real-device results are recorded
-separately. TCP endpoint binding is described below.
+The receiver uses a helper-owned RFCOMM bootstrap, a TCP listener, and the
+shared projection-session path. Host tests cover scripted peers and recovery.
+
+Wireless projection ran live on a Galaxy A26 over Wi-Fi on Jetson L4T R39.2.2.
+The [November 30, 2026 run](https://github.com/zucch1/android-auto-jetson/issues/186#issuecomment-7276853530)
+completed 30 minutes and failed only audio latency (271.7 ms against a 200 ms
+limit). The two-hour soak was not run in that session.
+
+The [capability report](capability-gate.md) records the owner-approved reduced
+scope for wireless AP startup and client association. Wireless performance and
+soak ([#186](https://github.com/zucch1/android-auto-jetson/issues/186)),
+the [wireless qualification evidence package](qualification/wireless.md)
+([#187](https://github.com/zucch1/android-auto-jetson/issues/187)), and installed-system
+qualification ([#191](https://github.com/zucch1/android-auto-jetson/issues/191))
+remain open.
 
 ## Two protocol surfaces
 
@@ -161,7 +171,7 @@ true for any bearer, so `phone_handoff` does not prove HFP was up. No address or
 identity is logged.
 
 The receiver uses only authenticated `PollBootstrapV1`,
-`AuthorizeBootstrapV1`, and `GetAPCredentialsV1`. Task37 adds no helper methods
+`AuthorizeBootstrapV1`, and `GetAPCredentialsV1`. The handoff adds no helper methods
 beyond those. The receiver never reads the root-only `ap.credentials` file and
 does not expose returned secrets through logs, status, properties, or persisted
 receiver state.
@@ -187,6 +197,11 @@ For a new session, the D4 chain requires all of the following:
 The listener is ready before `AuthorizeBootstrapV1(allow=true)` can release the
 bootstrap. An approved reconnect needs no new `AddPhone` transaction. Failure
 of any link denies credentials without changing trust.
+
+Which phone a reconnect observes (#244): with `--phone-id`, `BusClient::reconnect`
+names it (`PollNamedPeerV1`, helper 1.6.0) and only that phone is observed. Otherwise
+`reconnect_observed()` uses the unnamed rule, for standalone use. Both, the wait for
+HFP included, are in [system-helper.md](system-helper.md) ("Peer selection").
 
 ### Handoff source contract
 
@@ -309,11 +324,11 @@ Each AP activation is bound to one phone:
 
 The receiver admits an accepted TCP connection only while the coordinator is
 admitting a trusted phone and its validated snapshot generation equals the
-generation the listener was started from.
+generation the listener was started from. Otherwise it rejects the connection
+with `transport_unauthorized_peer`.
 
-Limitations: the binding proves possession of the activation's PSK, not the
-phone hardware. A device with which the authorized phone shares that network
-can connect, consistent with the plan's phone identity boundary. Local root on
+The binding proves possession of the activation's PSK. It cannot distinguish
+the authorized phone from a device the phone shares that network with. Local root on
 the receiver host is outside the threat model. A second approved phone that
 hands off forces a rekey and ends the first phone's idle admission.
 
@@ -331,30 +346,28 @@ an unrelated pending binding survives. The inherited 1000 ms total attempt,
 cmake --build build/host-dev -j2
 ctest --test-dir build/host-dev -R wireless_e2e --output-on-failure
 ctest --test-dir build/host-dev -R wireless_recovery --output-on-failure
+qa_dir=$(mktemp -d)
 python3 -B tools/wireless-qa/wireless_recovery_qa.py run --build build/host-dev \
-  --out .omo/evidence/jetson-android-auto-receiver/task-38-wireless-recovery.json
+  --out "$qa_dir/wireless-recovery.json"
 ```
 
 The 27 `wireless_e2e` groups run the D6 matrix. The `wireless_recovery` groups
 run R01-R11 plus validator mutation gates; see
 [qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md)
-for the task38 evidence contract, blocked scenarios, and sign-off status. One end-to-end case composes the
+for the evidence contract and sign-off requirements. One end-to-end case composes the
 actual `aa-system-helper`, private NetworkManager and BlueZ wire doubles, real
 RFCOMM bytes, real `BusClient`, the trust/control path, TCP, and AAP TLS through
 ACTIVE with media, audio, and input routing.
 
-Coverage is not exhaustive. Secret scans, race/shutdown cross-products, and
-full transcript comparison cover only part of their respective D6 subclaims.
-Real-phone stimulation is **BLOCKED** and closes only as completed-reduced-scope
-with owner sign-off. Real phones, RTL8822CE channel 36/DHCP/firewall behavior on
-Jetson, installed-service and sandbox behavior, RSS/timing, and phone ordering
-of `WifiConnectStatus` relative to AAP negotiation remain **TARGET BLOCKED**.
+The host result covers scripted peers. The host secret scans, race and
+shutdown cases, and transcript comparisons cover only part of the D6 matrix.
+The full real-phone recovery matrix, channel 36/DHCP/firewall behavior,
+installed-service and sandbox behavior, RSS/timing, and the phone's
+`WifiConnectStatus` ordering still need qualification.
 
 ## Non-goals
 
 No phone-hosted hotspot, Wi-Fi Direct/P2P, A2DP, AVRCP, SAP, HSP, or HFP
-call-control/audio routing is added; the scoped HFP Hands-Free unit presence endpoint above
-must not be read as telephony qualification. Performance and soak are task39, the wireless qualification package is task40,
-and packaging is task41. The task38 host recovery matrix does not close those
-scopes, real-phone scenarios, or full wireless
-qualification.
+call-control/audio routing is added. The HFP Hands-Free unit endpoint covers
+head-unit presence only. The host recovery matrix does not qualify
+performance, soak, real-phone scenarios, or the installed package.
