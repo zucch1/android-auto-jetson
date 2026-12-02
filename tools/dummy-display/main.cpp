@@ -37,6 +37,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -375,8 +376,8 @@ int display_main(int argc, char** argv) {
     widget.set_telemetry_writer(&telemetry);
     widget.set_status(DisplayState::unavailable);
     if (gpu_upload) {
-        widget.enable_gpu_upload(telemetry, [&app, &telemetry] {
-            aa::display::exit_on_render_fault(telemetry, [&app] {
+        widget.enable_gpu_upload(telemetry, [&app, &telemetry](std::string_view code, std::string_view cause) {
+            aa::display::exit_on_render_fault(telemetry, code, cause, [&app] {
                 QMetaObject::invokeMethod(&app, [&app] { app.exit(aa::display::kRestartRequiredExit); },
                                           Qt::QueuedConnection);
             });

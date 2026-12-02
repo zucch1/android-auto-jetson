@@ -183,6 +183,9 @@ set_tests_properties(ci_relay_export PROPERTIES TIMEOUT 60)
 add_test(NAME ci_workflow_trust COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/ci/ci_workflow_trust_test.py")
 set_tests_properties(ci_workflow_trust PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+add_test(NAME ci_apt_fallback COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_SOURCE_DIR}/tests/ci/apt_fallback_test.py")
+set_tests_properties(ci_apt_fallback PROPERTIES TIMEOUT 30)
 
 # Task 9 is mandatory: missing development inputs must not turn CI green by omission.
 add_subdirectory(tools/aa-decode-probe)

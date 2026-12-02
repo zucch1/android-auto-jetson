@@ -20,6 +20,8 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <future>
+#include <thread>
 
 namespace {
 
@@ -47,6 +49,14 @@ void QOpenGLShaderProgram::bindAttributeLocation(const char* name, int location)
         }, Qt::DirectConnection);
     }
 }
+
+namespace aa::display {
+
+struct TelemetryWriterTestAccess {
+    static std::mutex& mutex(TelemetryWriter& writer) { return writer.state_->mutex; }
+};
+
+} // namespace aa::display
 
 namespace aa::display::quick_video {
 namespace {
@@ -157,6 +167,15 @@ TEST(UploadPixels, BlockedPassFaultsBeforeFirstFenceAndRejectsMoreFrames) {
     EXPECT_EQ(uploads.load(), 0U);
 }
 
+void report_render_fault(TelemetryWriter& writer, const UploadEvent& event) {
+    if (event.stage == UploadEvent::Stage::fault) {
+        exit_on_render_fault(writer, "restart_required", event.reason, [] {
+            QMetaObject::invokeMethod(qApp, [] { QGuiApplication::exit(kRestartRequiredExit); },
+                                      Qt::QueuedConnection);
+        });
+    }
+}
+
 TEST(UploadPixels, PermanentPreDrawStallExitsProcess) {
     if (qEnvironmentVariableIsSet("AA_TEST_PERMANENT_RENDER_STALL")) {
         TelemetryWriter writer;
@@ -164,16 +183,7 @@ TEST(UploadPixels, PermanentPreDrawStallExitsProcess) {
         window.setGeometry(0, 0, 4, 4);
         VideoItem item(window.contentItem());
         item.setSize(QSizeF(4, 4));
-        item.enable_upload([&](const UploadEvent& event) {
-            if (event.stage == UploadEvent::Stage::fault) {
-                static_cast<void>(writer.enqueue(
-                    "{\"code\":\"restart_required\",\"cause\":\"" + std::string(event.reason) + "\"}"));
-                exit_on_render_fault(writer, [] {
-                    QMetaObject::invokeMethod(qApp, [] { QGuiApplication::exit(kRestartRequiredExit); },
-                                              Qt::QueuedConnection);
-                });
-            }
-        });
+        item.enable_upload([&](const UploadEvent& event) { report_render_fault(writer, event); });
         window.show();
         QElapsedTimer timeout;
         timeout.start();
@@ -210,14 +220,83 @@ TEST(UploadPixels, PermanentPreDrawStallExitsProcess) {
         output += child.readAllStandardOutput();
     }
     ASSERT_TRUE(output.contains("pre_draw_blocked")) << output.constData();
-    // Design: fault at ~500 ms, bounded flush, _exit 750 ms later (~1.4 s).
+    // The watchdog faults at ~500 ms and the fallback exits 750 ms later.
     // Loaded CI runners add scheduling delay, so allow headroom here; the
     // point is that a permanently wedged render thread still ends the process.
     ASSERT_TRUE(child.waitForFinished(3000));
     output += child.readAllStandardOutput();
     EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
     EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
-    EXPECT_EQ(output.count("{\"code\":\"restart_required\",\"cause\":\"render_progress_timeout\"}"), 1);
+    EXPECT_EQ(output.count("\"code\":\"restart_required\",\"cause\":\"render_progress_timeout\""), 1);
+}
+
+TEST(UploadPixels, TelemetryMutexStallExitsProcess) {
+    constexpr auto child_env = "AA_TEST_UPLOAD_TELEMETRY_MUTEX_STALL";
+    if (qEnvironmentVariableIsSet(child_env)) {
+        TelemetryWriter writer;
+        std::promise<void> locked;
+        auto ready = locked.get_future();
+        std::thread([&] {
+            const std::lock_guard lock(TelemetryWriterTestAccess::mutex(writer));
+            locked.set_value();
+            for (;;) { QThread::sleep(10); }
+        }).detach();
+        ready.wait();
+
+        auto scene = std::make_shared<UploadScene>([&](const UploadEvent& event) {
+            if (event.stage == UploadEvent::Stage::fault) {
+                std::puts("render_fault");
+                std::fflush(stdout);
+                report_render_fault(writer, event);
+            }
+        });
+        const UploadScene::Teardown teardown{scene};
+        QThread::sleep(5);
+        _exit(2); // The watchdog's exit fallback should have fired by now.
+    }
+
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert(child_env, "1");
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.start(QGuiApplication::applicationFilePath(),
+                {"--gtest_filter=UploadPixels.TelemetryMutexStallExitsProcess"});
+    ASSERT_TRUE(child.waitForStarted());
+    QElapsedTimer startup;
+    startup.start();
+    QByteArray output;
+    while (!output.contains("render_fault") && child.state() != QProcess::NotRunning && startup.elapsed() < 3000) {
+        child.waitForReadyRead(100);
+        output += child.readAllStandardOutput();
+    }
+    ASSERT_TRUE(output.contains("render_fault")) << output.constData();
+    ASSERT_TRUE(child.state() == QProcess::NotRunning || child.waitForFinished(1000));
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
+    EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
+}
+
+TEST(UploadPixels, CleanShutdownCancelsFaultExit) {
+    constexpr auto child_env = "AA_TEST_UPLOAD_CANCEL_FAULT_EXIT";
+    if (qEnvironmentVariableIsSet(child_env)) {
+        TelemetryWriter writer{[](const std::string&) { return true; }};
+        bool quit_requested = false;
+        exit_on_render_fault(writer, "restart_required", "test_fault", [&] { quit_requested = true; });
+        ASSERT_TRUE(quit_requested);
+        cancel_render_fault_exit();
+        QThread::sleep(1);
+        return;
+    }
+
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert(child_env, "1");
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.start(QGuiApplication::applicationFilePath(),
+                {"--gtest_filter=UploadPixels.CleanShutdownCancelsFaultExit"});
+    ASSERT_TRUE(child.waitForStarted());
+    ASSERT_TRUE(child.waitForFinished(3000));
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
+    EXPECT_EQ(child.exitCode(), 0) << child.readAllStandardOutput().constData();
 }
 
 void expect_teardown_stall_exit(const char* mode, const char* filter,
@@ -240,19 +319,8 @@ void expect_teardown_stall_exit(const char* mode, const char* filter,
     output += child.readAllStandardOutput();
     EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
     EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
-    EXPECT_EQ(output.count(QByteArray("{\"code\":\"restart_required\",\"cause\":\"") + cause + "\"}"), 1)
+    EXPECT_EQ(output.count(QByteArray("\"code\":\"restart_required\",\"cause\":\"") + cause + "\""), 1)
         << output.constData();
-}
-
-void report_teardown_fault(TelemetryWriter& writer, const UploadEvent& event) {
-    if (event.stage == UploadEvent::Stage::fault) {
-        static_cast<void>(writer.enqueue(
-            "{\"code\":\"restart_required\",\"cause\":\"" + std::string(event.reason) + "\"}"));
-        exit_on_render_fault(writer, [] {
-            QMetaObject::invokeMethod(qApp, [] { QGuiApplication::exit(kRestartRequiredExit); },
-                                      Qt::QueuedConnection);
-        });
-    }
 }
 
 class DetachWindow final : public QQuickWindow {
@@ -272,7 +340,7 @@ TEST(UploadPixels, IdleNativeDetachStallExitsProcess) {
     TelemetryWriter writer;
     auto* window = new DetachWindow;
     auto* item = new VideoItem(window->contentItem());
-    item->enable_upload([&](const UploadEvent& event) { report_teardown_fault(writer, event); });
+    item->enable_upload([&](const UploadEvent& event) { report_render_fault(writer, event); });
     auto* container = QWidget::createWindowContainer(window);
     // No frame was ever published and deletion stalls before scene invalidation.
     const auto teardown = item->begin_upload_teardown();
@@ -298,7 +366,7 @@ TEST(UploadPixels, ShaderDestructionStallExitsProcess) {
     item->enable_upload([&](const UploadEvent& event) {
         if (event.stage == UploadEvent::Stage::queued) { queued = true; }
         if (event.stage == UploadEvent::Stage::fence_seen) { covered = true; }
-        report_teardown_fault(writer, event);
+        report_render_fault(writer, event);
     });
     window->show();
     const auto wait = [](auto done) {

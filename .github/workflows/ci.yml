@@ -50,44 +50,7 @@ jobs:
           APT_DL_S: "300"
         run: |
           set -euo pipefail
-          # A slow mirror can trickle for most of the job without ever timing out
-          # (Acquire::*::Timeout only catches a fully stalled connection), so every
-          # network phase (index update and package download) has a wall-clock
-          # bound, and the first failure or timeout switches once to the primary
-          # Ubuntu archive. Every download stays verified against the signed
-          # indexes. Healthy runs take ~20 s; the worst case is two updates plus
-          # two downloads, which must leave this job's timeout room to build.
-          # `--error-on=any` makes a failed index fetch fail the update (apt-get
-          # otherwise exits 0 on some fetch errors), and the final install uses
-          # `--no-download` so it cannot fetch outside the bounded phases.
-          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          fell_back=0
-          use_primary_archive() {
-            echo "::warning::apt $1 exceeded its bound or failed; switching to archive.ubuntu.com"
-            # GitHub's ubuntu-24.04 image points ubuntu.sources at
-            # mirror+file:/etc/apt/apt-mirrors.txt, so replace the mirror list as
-            # well as any direct *.archive.ubuntu.com URIs.
-            if [ -f /etc/apt/apt-mirrors.txt ]; then
-              echo 'http://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-            fi
-            sudo sed -i -E 's#https?://[a-z0-9.-]*archive\.ubuntu\.com#http://archive.ubuntu.com#g' \
-              /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
-            fell_back=1
-            sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update
-          }
-          apt_update() {
-            if ! sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update; then
-              use_primary_archive update
-            fi
-          }
-          apt_get_install() {
-            if ! sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"; then
-              [ "$fell_back" = 1 ] && { echo "::error::apt download failed on archive.ubuntu.com too"; return 1; }
-              use_primary_archive download
-              sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"
-            fi
-            sudo apt-get "${apt_opts[@]}" --no-download install "$@"
-          }
+          source tools/ci/apt-fallback.sh
           apt_update
           apt_get_install --no-install-recommends -y ninja-build cmake g++ \
             libprotobuf-dev protobuf-compiler libboost-system-dev libboost-log-dev \
@@ -240,14 +203,14 @@ jobs:
           # link line) and the test registration against this merge result. Any
           # difference or error runs the gate. Every other test, including
           # input_sensors_memory above, runs on every PR. A PR that edits this
-          # workflow always runs the gate: both trees are configured under the PR's
-          # runner image and provisioning, so an environment change (image, apt
-          # packages, system libraries) would not show up in the comparison.
+          # workflow or its apt provisioning helper always runs the gate: both
+          # trees use the PR's runner image and provisioning, so changes to
+          # that environment would not show up in the build comparison.
           bench='run'
           if [ "$GITHUB_EVENT_NAME" = 'pull_request' ]; then
             base_tree="$RUNNER_TEMP/ipc-bench-base"
-            if ! git diff --quiet "$PR_BASE_SHA" HEAD -- .github/workflows/ci.yml; then
-              echo 'ipc-bench-gate RUN: .github/workflows/ci.yml differs from the PR base (or the diff failed)'
+            if ! git diff --quiet "$PR_BASE_SHA" HEAD -- .github/workflows/ci.yml tools/ci/apt-fallback.sh; then
+              echo 'ipc-bench-gate RUN: CI workflow or apt helper differs from the PR base (or the diff failed)'
             elif git worktree add --detach "$base_tree" "$PR_BASE_SHA" \
                 && (cd "$base_tree" && cmake --preset host-dev \
                       -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
@@ -291,34 +254,7 @@ jobs:
           APT_DL_S: "300"
         run: |
           set -euo pipefail
-          # Same bounded phases and one-time fallback to the primary archive as
-          # the host-build-test job: a slow EC2 mirror otherwise trips the
-          # download bound (exit 124) before anything is built.
-          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          fell_back=0
-          use_primary_archive() {
-            echo "::warning::apt $1 exceeded its bound or failed; switching to archive.ubuntu.com"
-            if [ -f /etc/apt/apt-mirrors.txt ]; then
-              echo 'http://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-            fi
-            sudo sed -i -E 's#https?://[a-z0-9.-]*archive\.ubuntu\.com#http://archive.ubuntu.com#g' \
-              /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
-            fell_back=1
-            sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update
-          }
-          apt_update() {
-            if ! sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update; then
-              use_primary_archive update
-            fi
-          }
-          apt_get_install() {
-            if ! sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"; then
-              [ "$fell_back" = 1 ] && { echo "::error::apt download failed on archive.ubuntu.com too"; return 1; }
-              use_primary_archive download
-              sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"
-            fi
-            sudo apt-get "${apt_opts[@]}" --no-download install "$@"
-          }
+          source tools/ci/apt-fallback.sh
           apt_update
           apt_get_install --no-install-recommends -y \
             ninja-build cmake gcc-13 g++-13 libprotobuf-dev protobuf-compiler \
@@ -380,44 +316,7 @@ jobs:
           APT_DL_S: "150"
         run: |
           set -euo pipefail
-          # A slow mirror can trickle for most of the job without ever timing out
-          # (Acquire::*::Timeout only catches a fully stalled connection), so every
-          # network phase (index update and package download) has a wall-clock
-          # bound, and the first failure or timeout switches once to the primary
-          # Ubuntu archive. Every download stays verified against the signed
-          # indexes. Healthy runs take ~20 s; the worst case is two updates plus
-          # two downloads, which must leave this job's timeout room to build.
-          # `--error-on=any` makes a failed index fetch fail the update (apt-get
-          # otherwise exits 0 on some fetch errors), and the final install uses
-          # `--no-download` so it cannot fetch outside the bounded phases.
-          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          fell_back=0
-          use_primary_archive() {
-            echo "::warning::apt $1 exceeded its bound or failed; switching to archive.ubuntu.com"
-            # GitHub's ubuntu-24.04 image points ubuntu.sources at
-            # mirror+file:/etc/apt/apt-mirrors.txt, so replace the mirror list as
-            # well as any direct *.archive.ubuntu.com URIs.
-            if [ -f /etc/apt/apt-mirrors.txt ]; then
-              echo 'http://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-            fi
-            sudo sed -i -E 's#https?://[a-z0-9.-]*archive\.ubuntu\.com#http://archive.ubuntu.com#g' \
-              /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
-            fell_back=1
-            sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update
-          }
-          apt_update() {
-            if ! sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update; then
-              use_primary_archive update
-            fi
-          }
-          apt_get_install() {
-            if ! sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"; then
-              [ "$fell_back" = 1 ] && { echo "::error::apt download failed on archive.ubuntu.com too"; return 1; }
-              use_primary_archive download
-              sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"
-            fi
-            sudo apt-get "${apt_opts[@]}" --no-download install "$@"
-          }
+          source tools/ci/apt-fallback.sh
           apt_update
           apt_get_install --no-install-recommends -y ninja-build cmake \
             g++-aarch64-linux-gnu pkg-config binutils libgstreamer1.0-dev \
@@ -638,44 +537,7 @@ jobs:
           APT_DL_S: "240"
         run: |
           set -euo pipefail
-          # A slow mirror can trickle for most of the job without ever timing out
-          # (Acquire::*::Timeout only catches a fully stalled connection), so every
-          # network phase (index update and package download) has a wall-clock
-          # bound, and the first failure or timeout switches once to the primary
-          # Ubuntu archive. Every download stays verified against the signed
-          # indexes. Healthy runs take ~20 s; the worst case is two updates plus
-          # two downloads, which must leave this job's timeout room to build.
-          # `--error-on=any` makes a failed index fetch fail the update (apt-get
-          # otherwise exits 0 on some fetch errors), and the final install uses
-          # `--no-download` so it cannot fetch outside the bounded phases.
-          apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          fell_back=0
-          use_primary_archive() {
-            echo "::warning::apt $1 exceeded its bound or failed; switching to archive.ubuntu.com"
-            # GitHub's ubuntu-24.04 image points ubuntu.sources at
-            # mirror+file:/etc/apt/apt-mirrors.txt, so replace the mirror list as
-            # well as any direct *.archive.ubuntu.com URIs.
-            if [ -f /etc/apt/apt-mirrors.txt ]; then
-              echo 'http://archive.ubuntu.com/ubuntu/' | sudo tee /etc/apt/apt-mirrors.txt >/dev/null
-            fi
-            sudo sed -i -E 's#https?://[a-z0-9.-]*archive\.ubuntu\.com#http://archive.ubuntu.com#g' \
-              /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true
-            fell_back=1
-            sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update
-          }
-          apt_update() {
-            if ! sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update; then
-              use_primary_archive update
-            fi
-          }
-          apt_get_install() {
-            if ! sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"; then
-              [ "$fell_back" = 1 ] && { echo "::error::apt download failed on archive.ubuntu.com too"; return 1; }
-              use_primary_archive download
-              sudo timeout "$APT_DL_S" apt-get "${apt_opts[@]}" --download-only install "$@"
-            fi
-            sudo apt-get "${apt_opts[@]}" --no-download install "$@"
-          }
+          source tools/ci/apt-fallback.sh
           apt_update
           apt_get_install --no-install-recommends -y ninja-build cmake \
             g++-aarch64-linux-gnu pkg-config binutils

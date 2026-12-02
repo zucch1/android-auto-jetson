@@ -624,6 +624,7 @@ public:
             }
         }
         if (context_ && !finished) {
+            fault("opengl_context_lost");
             for (const auto& slot : slots_) {
                 if (!reusable(slot)) {
                     auto event = slot.event;
@@ -632,7 +633,6 @@ public:
                     scene_->emit_event(event);
                 }
             }
-            fault("opengl_context_lost");
         }
         context_ = nullptr;
         program_.reset();
@@ -675,6 +675,8 @@ private:
 
     void fault(const char* reason) {
         if (std::exchange(failed_, true)) { return; }
+        // Notify the exit handler before frame disposition telemetry can block.
+        scene_->fault(reason);
         if (current_ && !current_->queued) {
             auto event = current_->event;
             event.stage = UploadEvent::Stage::failed;
@@ -683,7 +685,6 @@ private:
             current_->queued = true; // Terminal disposition already emitted.
         }
         discard_pending(UploadEvent::Stage::failed, reason);
-        scene_->fault(reason);
     }
 
     bool initialize(QOpenGLContext* context, QOpenGLExtraFunctions& gl,
