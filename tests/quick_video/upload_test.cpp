@@ -275,6 +275,105 @@ TEST(UploadPixels, TelemetryMutexStallExitsProcess) {
     EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
 }
 
+// #292: a fence observation whose telemetry enqueue blocks must not keep the
+// watchdog from its deadline checks. The child blocks the telemetry writer,
+// waits until the observation is stuck inside it, then stalls rendering; the
+// render fault and the 750 ms exit fallback must still end the process.
+constexpr auto blocked_observation_env = "AA_TEST_UPLOAD_BLOCKED_FENCE_OBSERVATION";
+
+void run_blocked_fence_observation_child(const QString& path) {
+    TelemetryWriter writer;
+    std::promise<void> locked;
+    auto writer_locked = locked.get_future();
+    std::thread([&] {
+        const std::lock_guard lock(TelemetryWriterTestAccess::mutex(writer));
+        locked.set_value();
+        for (;;) { QThread::sleep(10); }
+    }).detach();
+    writer_locked.wait();
+
+    std::promise<void> entered;
+    auto observation_blocked = entered.get_future();
+    std::atomic<bool> observed{false};
+    auto scene = std::make_shared<UploadScene>([&](const UploadEvent& event) {
+        if (event.stage == UploadEvent::Stage::fence_seen) {
+            if (!observed.exchange(true)) { entered.set_value(); }
+            static_cast<void>(writer.enqueue("{\"event\":\"video_fence_seen\"}")); // Blocks.
+        } else if (event.stage == UploadEvent::Stage::fault) {
+            std::printf("render_fault:%s\n", event.reason);
+            std::fflush(stdout);
+            report_render_fault(writer, event);
+        }
+    });
+    consumer::DecodedFrame frame;
+    frame.upload = std::make_shared<consumer::UploadFrame>();
+    UploadEvent observation{UploadEvent::Stage::fence_seen, frame};
+    const auto signal = UploadSceneTestAccess::watch_pending_fence(*scene, observation);
+    ASSERT_TRUE(signal);
+    if (path == "watchdog") {
+        signal(); // The watchdog thread itself observes the fence.
+    } else {
+        // Context teardown confirms the pending fence on the render thread.
+        std::thread([scene] { UploadSceneTestAccess::confirm_context_finished(*scene); }).detach();
+    }
+    ASSERT_EQ(observation_blocked.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+
+    scene->set_visible(true);
+    scene->publish(frame); // Expects a draw that never comes.
+    std::puts("render_stall_started");
+    std::fflush(stdout);
+    QThread::sleep(5);
+    _exit(2); // The watchdog's exit fallback should have fired by now.
+}
+
+void expect_blocked_fence_observation_exit(const char* path) {
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert(blocked_observation_env, path);
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.start(QGuiApplication::applicationFilePath(),
+                {QString("--gtest_filter=UploadPixels.BlockedFenceObservation*")});
+    ASSERT_TRUE(child.waitForStarted());
+    QByteArray output;
+    QElapsedTimer timer;
+    timer.start();
+    while (!output.contains("render_stall_started") && child.state() != QProcess::NotRunning &&
+           timer.elapsed() < 3000) {
+        child.waitForReadyRead(100);
+        output += child.readAllStandardOutput();
+    }
+    ASSERT_TRUE(output.contains("render_stall_started"))
+        << output.constData() << child.readAllStandardError().constData();
+    timer.restart();
+    // Nominal: fault at 500 ms, fallback exit 750 ms later. Allow scheduling
+    // headroom like the other exit tests; before #292 the child hung here.
+    ASSERT_TRUE(child.state() == QProcess::NotRunning || child.waitForFinished(3000))
+        << output.constData();
+    const auto exit_ms = timer.elapsed();
+    output += child.readAllStandardOutput();
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
+    EXPECT_EQ(child.exitCode(), kRestartRequiredExit) << output.constData();
+    EXPECT_EQ(output.count("render_fault:render_progress_timeout"), 1) << output.constData();
+    EXPECT_GE(exit_ms, 1000) << "fault or fallback fired early";
+    EXPECT_LT(exit_ms, 3000);
+}
+
+TEST(UploadPixels, BlockedFenceObservationOnWatchdogStillFaultsAndExits) {
+    if (qEnvironmentVariableIsSet(blocked_observation_env)) {
+        run_blocked_fence_observation_child(qEnvironmentVariable(blocked_observation_env));
+        return;
+    }
+    expect_blocked_fence_observation_exit("watchdog");
+}
+
+TEST(UploadPixels, BlockedFenceObservationOnContextFinishStillFaultsAndExits) {
+    if (qEnvironmentVariableIsSet(blocked_observation_env)) {
+        run_blocked_fence_observation_child(qEnvironmentVariable(blocked_observation_env));
+        return;
+    }
+    expect_blocked_fence_observation_exit("confirm");
+}
+
 TEST(UploadPixels, CleanShutdownCancelsFaultExit) {
     constexpr auto child_env = "AA_TEST_UPLOAD_CANCEL_FAULT_EXIT";
     if (qEnvironmentVariableIsSet(child_env)) {

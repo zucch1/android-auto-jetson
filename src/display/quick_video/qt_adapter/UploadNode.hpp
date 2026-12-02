@@ -33,6 +33,16 @@ struct UploadEvent final {
 
 using UploadObserver = std::function<void(const UploadEvent&)>;
 
+class UploadScene;
+
+// Test seam (#292): drive the watchdog's fence-observation paths without a GPU.
+struct UploadSceneTestAccess final {
+    // Queues `event` as a pending fence observation. Calling the result marks
+    // the fence signalled; the watchdog then reports the observation.
+    static std::function<void()> watch_pending_fence(UploadScene& scene, UploadEvent event);
+    static void confirm_context_finished(UploadScene& scene);
+};
+
 class UploadScene final {
 public:
     explicit UploadScene(UploadObserver observer);
@@ -66,6 +76,7 @@ public:
 
 private:
     friend class UploadNode;
+    friend struct UploadSceneTestAccess;
     class Watchdog;
     void fault(const char* reason);
     void draw_started(bool consuming);

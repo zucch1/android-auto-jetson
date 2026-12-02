@@ -18,12 +18,14 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <limits>
 #include <linux/sync_file.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace aa::display::quick_video {
 namespace {
@@ -122,7 +124,7 @@ Coverage poll_fence(const Fence& fence) {
 class UploadScene::Watchdog final {
 public:
     explicit Watchdog(UploadScene& scene)
-        : scene_(scene), worker_([this](std::stop_token stop) { run(stop); }) {}
+        : scene_(scene), reporter_(scene), worker_([this](std::stop_token stop) { run(stop); }) {}
     ~Watchdog() {
         {
             const std::lock_guard lock(mutex_);
@@ -199,21 +201,71 @@ public:
     }
 
     void confirm_context_finished() {
-        const std::lock_guard lock(mutex_);
-        for (auto& entry : entries_) {
-            entry.fence->status.store(Coverage::covered);
-            if (entry.event) {
-                entry.event->observed_ns = now_ns();
-                scene_.emit_event(*entry.event);
+        std::vector<UploadEvent> observed;
+        {
+            const std::lock_guard lock(mutex_);
+            for (auto& entry : entries_) {
+                entry.fence->status.store(Coverage::covered);
+                if (entry.event) {
+                    entry.event->observed_ns = now_ns();
+                    observed.push_back(*entry.event);
+                }
             }
+            entries_.clear();
         }
-        entries_.clear();
+        reporter_.post(std::move(observed));
     }
 
 private:
     struct Entry {
         std::shared_ptr<Fence> fence;
         std::optional<UploadEvent> event;
+    };
+
+    // #292: successful fence observations are ordinary telemetry. They are
+    // emitted from this thread so an enqueue that blocks can never hold the
+    // watchdog mutex or keep the watchdog thread from its deadline checks.
+    class Reporter final {
+    public:
+        explicit Reporter(UploadScene& scene)
+            : scene_(scene), worker_([this](std::stop_token stop) { run(stop); }) {}
+        ~Reporter() {
+            {
+                const std::lock_guard lock(mutex_);
+                worker_.request_stop();
+            }
+            ready_.notify_one();
+        }
+
+        // Never waits on telemetry: only on this queue's own short lock.
+        void post(std::vector<UploadEvent> events) {
+            if (events.empty()) { return; }
+            {
+                const std::lock_guard lock(mutex_);
+                queue_.insert(queue_.end(), events.begin(), events.end());
+            }
+            ready_.notify_one();
+        }
+
+    private:
+        void run(std::stop_token stop) {
+            std::unique_lock lock(mutex_);
+            for (;;) {
+                ready_.wait(lock, [&] { return stop.stop_requested() || !queue_.empty(); });
+                if (queue_.empty()) { return; } // Stop requested with nothing left to report.
+                const auto event = std::move(queue_.front());
+                queue_.pop_front();
+                lock.unlock();
+                scene_.emit_event(event);
+                lock.lock();
+            }
+        }
+
+        UploadScene& scene_;
+        std::mutex mutex_;
+        std::condition_variable ready_;
+        std::deque<UploadEvent> queue_;
+        std::jthread worker_;
     };
 
     void run(std::stop_token stop) {
@@ -241,9 +293,13 @@ private:
                 scene_.fault(reason);
                 lock.lock();
             }
+            std::vector<UploadEvent> observed;
+            const char* fence_fault = nullptr;
             for (auto it = entries_.begin(); it != entries_.end();) {
                 const auto& fence = it->fence;
-                const auto status = poll_fence(*fence);
+                // A fence already marked covered needs no poll (test seam, #292).
+                const auto status = fence->status.load() == Coverage::covered ? Coverage::covered
+                                                                               : poll_fence(*fence);
                 if (status == Coverage::pending && Clock::now() - fence->inserted < 500ms &&
                     !stop.stop_requested()) {
                     ++it;
@@ -251,17 +307,24 @@ private:
                 }
                 if (status != Coverage::covered) {
                     fence->status.store(Coverage::failed);
-                    if (!stop.stop_requested()) {
-                        scene_.fault(status == Coverage::pending ? "fence_timeout" : "fence_error");
+                    if (!stop.stop_requested() && !fence_fault) {
+                        fence_fault = status == Coverage::pending ? "fence_timeout" : "fence_error";
                     }
                 } else {
                     fence->status.store(Coverage::covered);
                     if (it->event) {
                         it->event->observed_ns = now_ns();
-                        scene_.emit_event(*it->event);
+                        observed.push_back(*it->event);
                     }
                 }
                 it = entries_.erase(it);
+            }
+            if (fence_fault || !observed.empty()) {
+                // Report with the mutex released (#292).
+                lock.unlock();
+                if (fence_fault) { scene_.fault(fence_fault); }
+                reporter_.post(std::move(observed));
+                lock.lock();
             }
         }
     }
@@ -274,8 +337,19 @@ private:
     std::optional<Clock::time_point> pending_since_;
     std::optional<Clock::time_point> swap_since_;
     std::optional<Clock::time_point> teardown_since_;
+    Reporter reporter_; // Outlives worker_, which posts to it.
     std::jthread worker_;
 };
+
+std::function<void()> UploadSceneTestAccess::watch_pending_fence(UploadScene& scene, UploadEvent event) {
+    auto fence = std::make_shared<Fence>(-1);
+    if (!scene.watchdog_->watch(fence, std::move(event))) { return {}; }
+    return [fence] { fence->status.store(Coverage::covered); };
+}
+
+void UploadSceneTestAccess::confirm_context_finished(UploadScene& scene) {
+    scene.watchdog_->confirm_context_finished();
+}
 
 namespace {
 
