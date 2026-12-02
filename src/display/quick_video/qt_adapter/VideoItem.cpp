@@ -236,6 +236,10 @@ std::uint64_t VideoItem::publish(const consumer::DecodedFrame& frame) {
     return publication;
 }
 
+void VideoItem::set_upload_pacing(bool on) {
+    if (upload_) { upload_->set_pacing(on); }
+}
+
 void VideoItem::clear_upload() {
     if (upload_) {
         upload_->clear();

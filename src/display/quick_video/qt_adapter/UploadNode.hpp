@@ -41,6 +41,10 @@ public:
     std::uint64_t publish(const consumer::DecodedFrame& frame);
     void set_visible(bool visible);
     void clear();
+    // #290: a pacing log is set (GUI thread). Off, publications carry no
+    // token and pacing-only event times are not taken.
+    void set_pacing(bool on) { pacing_.store(on, std::memory_order_relaxed); }
+    [[nodiscard]] bool pacing() const { return pacing_.load(std::memory_order_relaxed); }
 
     // Keep the scene and its watchdog alive across Qt's native window deletion.
     class Teardown final {
@@ -79,6 +83,7 @@ private:
     bool visible_{};
     bool detach_{};
     std::atomic<bool> faulted_{};
+    std::atomic<bool> pacing_{};
     std::unique_ptr<Watchdog> watchdog_;
 };
 

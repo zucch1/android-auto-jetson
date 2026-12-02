@@ -26,6 +26,7 @@
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
 #include "../../tools/dummy-display/decode_loss.hpp"
 #include "../../tools/dummy-display/pump_timer.hpp"
+#include "../../tools/dummy-display/render_fault_exit.hpp"
 #include "../../tools/dummy-display/shutdown_outcome.hpp"
 #include "../../tools/dummy-display/test_control.hpp"
 
@@ -34,6 +35,8 @@
 #include <QEventLoop>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QProcess>
+#include <QQuickWindow>
 
 #include <poll.h>
 #include <unistd.h>
@@ -343,17 +346,32 @@ public:
     GpuUploadHarness(const GpuUploadHarness&) = delete;
     GpuUploadHarness& operator=(const GpuUploadHarness&) = delete;
 
-    explicit GpuUploadHarness(const std::shared_ptr<qt_adapter::ProjectionWidget::PacingLog>& log) {
+    // restart_fallback: as tools/dummy-display/main.cpp, a render fault goes
+    // through exit_on_render_fault, and telemetry is echoed to stdout as the
+    // writer drains it (a child process's parent reads it).
+    explicit GpuUploadHarness(const std::shared_ptr<qt_adapter::ProjectionWidget::PacingLog>& log,
+                              bool restart_fallback = false) {
         static_cast<void>(qt_app());
         ::unsetenv("AA_DISPLAY_PACING_LOG");
-        writer_ = std::make_unique<TelemetryWriter>([this](const std::string& line) {
+        writer_ = std::make_unique<TelemetryWriter>([this, restart_fallback](const std::string& line) {
+            if (restart_fallback) {
+                std::fputs((line + "\n").c_str(), stdout);
+                std::fflush(stdout);
+            }
             const std::lock_guard lock(mutex_);
             lines_.push_back(line);
             return true;
         });
         widget = std::make_unique<qt_adapter::ProjectionWidget>(input_, VideoProfile{4, 4, 30});
         if (log) { widget->set_pacing_log(log); }
-        widget->enable_gpu_upload(*writer_, [this](std::string_view, std::string_view) { faulted = true; });
+        widget->enable_gpu_upload(*writer_, [this, restart_fallback](std::string_view code, std::string_view cause) {
+            faulted = true;
+            if (!restart_fallback) { return; }
+            exit_on_render_fault(*writer_, code, cause, [] {
+                QMetaObject::invokeMethod(qApp, [] { QApplication::exit(kRestartRequiredExit); },
+                                          Qt::QueuedConnection);
+            });
+        });
         widget->on_video_stream(1);
         widget->set_status(DisplayState::projecting);
         widget->show();
@@ -579,35 +597,166 @@ TEST(GpuUploadPacingThreaded, ReportsCrossingALogSwapStayInTheirOwnPublication) 
     EXPECT_NE(b.find("{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n"), std::string::npos) << b;
 }
 
-TEST(GpuUploadPacingThreaded, ARenderFailureArmsTheExitWhileTheGuiThreadIsBlocked) {
-    // Review P2-4: the render thread's failure path never waits on the GUI
-    // thread for pacing. The GUI thread blocks (no events, no drain) while the
-    // render thread fails an upload; the exit must still be requested.
-    const auto path = testing::TempDir() + "display_gpu_upload_pacing_fault.jsonl";
-    {
-        auto log = open_pacing_log(path);
-        ASSERT_TRUE(log);
-        GpuUploadHarness h(log);
-        h.warm_up();
-        h.publish(9, 0, 3); // odd width: the GL upload fails
-        bool armed_while_blocked = false;
+// #290: holds the render thread at the start of the first pass synchronized
+// after arm() (Qt's own render-thread signals) until release(), so a test
+// orders GUI-thread work against the render side without sleeps. While it
+// holds, the GUI thread must not process events (a sync would wait on the
+// render thread); the guard only turns a broken test into a failure.
+class RenderBarrier final {
+    struct State final {
+        std::atomic<bool> armed{};
+        std::atomic<bool> synced{};
+        std::promise<void> reached;
+        std::promise<void> go;
+        std::shared_future<void> released{go.get_future().share()};
+        std::atomic<bool> guard_expired{};
+    };
+    std::shared_ptr<State> state_{std::make_shared<State>()};
+    std::future<void> reached_{state_->reached.get_future()};
+    QMetaObject::Connection synced_;
+    QMetaObject::Connection rendering_;
+    bool released_{};
+
+public:
+    explicit RenderBarrier(QQuickWindow* window) {
+        synced_ = QObject::connect(window, &QQuickWindow::afterSynchronizing, window, [state = state_] {
+            if (state->armed.exchange(false)) { state->synced = true; }
+        }, Qt::DirectConnection);
+        rendering_ = QObject::connect(window, &QQuickWindow::beforeRendering, window, [state = state_] {
+            if (!state->synced.exchange(false)) { return; }
+            state->reached.set_value();
+            if (state->released.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+                state->guard_expired = true;
+            }
+        }, Qt::DirectConnection);
+    }
+    ~RenderBarrier() {
+        release();
+        QObject::disconnect(synced_);
+        QObject::disconnect(rendering_);
+    }
+    RenderBarrier(const RenderBarrier&) = delete;
+    RenderBarrier& operator=(const RenderBarrier&) = delete;
+
+    // Before the publication whose pass should be held.
+    void arm() { state_->armed = true; }
+    // Pumps the GUI thread until the render thread holds; stops pumping then.
+    bool wait_reached(qint64 limit_ms = 5000) {
         QElapsedTimer timer;
         timer.start();
-        while (!h.faulted && timer.elapsed() < 5000) {
-            QApplication::processEvents(); // lets the scene graph sync
-            const auto blocked_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
-            while (!h.faulted && std::chrono::steady_clock::now() < blocked_until) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            armed_while_blocked = h.faulted;
+        while (reached_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready &&
+               timer.elapsed() < limit_ms) {
+            QApplication::processEvents();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        EXPECT_TRUE(h.faulted.load());
-        EXPECT_TRUE(armed_while_blocked);
+        return reached_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    }
+    void release() {
+        if (!std::exchange(released_, true)) { state_->go.set_value(); }
+    }
+    [[nodiscard]] bool guard_expired() const { return state_->guard_expired.load(); }
+};
+
+TEST(GpuUploadPacingThreaded, AStaleRenderReportAcrossALogSwapIsIgnoredNotCounted) {
+    // #290 item 4: the render thread has taken frame 5 but not reported it
+    // when the GUI thread swaps the log. Log A ends 5 as discarded; the late
+    // report reaches log B, which never saw that publication, so it is
+    // ignored there - not written, and not counted as lost.
+    const auto path_a = testing::TempDir() + "display_gpu_upload_pacing_stale_a.jsonl";
+    const auto path_b = testing::TempDir() + "display_gpu_upload_pacing_stale_b.jsonl";
+    unsigned warmups = 0;
+    {
+        auto log_a = open_pacing_log(path_a);
+        auto log_b = open_pacing_log(path_b);
+        ASSERT_TRUE(log_a && log_b);
+        GpuUploadHarness h(log_a);
+        h.warm_up();
+        auto* window = qt_adapter::ProjectionWidgetTestAccess::upload_window(*h.widget);
+        ASSERT_NE(window, nullptr);
+        RenderBarrier barrier(window);
+        barrier.arm();
+        h.publish(5);
+        ASSERT_TRUE(barrier.wait_reached());
+        EXPECT_FALSE(h.presented(5));
+        h.widget->set_pacing_log(log_b); // no events processed while held
+        log_a.reset();
+        barrier.release();
+        // The observer pushes the report before the telemetry line.
+        EXPECT_TRUE(h.pump_until([&] { return h.presented(5); }));
+        h.publish(6); // drains the stale report into log B first
+        EXPECT_TRUE(h.pump_until([&] { return h.presented(6); }));
+        EXPECT_FALSE(barrier.guard_expired());
+        ASSERT_FALSE(h.faulted);
+        warmups = h.warmups;
         static_cast<void>(h.stop());
     }
-    const auto text = read_text(path);
-    EXPECT_NE(text.find("{\"event\":\"video_outcome\",\"kind\":\"discarded\",\"frame\":9,"), std::string::npos) << text;
-    expect_well_formed_outcomes(text);
+    const auto a = read_text(path_a);
+    const auto b = read_text(path_b);
+    EXPECT_EQ(count_of(a, "\"event\":\"video_outcome\""), warmups + 1U) << a;
+    EXPECT_EQ(count_of(a, "\"frame\":5,"), 1U) << a;
+    EXPECT_NE(a.find("{\"event\":\"video_outcome\",\"kind\":\"discarded\",\"frame\":5,"), std::string::npos) << a;
+    EXPECT_EQ(count_of(b, "\"event\":\"video_outcome\""), 1U) << b;
+    EXPECT_EQ(count_of(b, "\"frame\":5,"), 0U) << b;
+    EXPECT_NE(b.find("{\"event\":\"video_outcome\",\"kind\":\"presented\",\"frame\":6,"), std::string::npos) << b;
+    expect_well_formed_outcomes(a);
+    expect_well_formed_outcomes(b);
+    EXPECT_NE(a.find("{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n"), std::string::npos) << a;
+    EXPECT_NE(b.find("{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n"), std::string::npos) << b;
+}
+
+TEST(GpuUploadPacingThreaded, ARenderFaultWhileTheGuiHoldsTheUploadLockStillRestarts) {
+    // #290 item 4 (review P2-4): the render thread fails an upload while the
+    // GUI thread holds the upload stats lock and never runs again. Only the
+    // restart fallback (exit_on_render_fault's _exit) can end the process,
+    // so the child's exit code and its display_error line are the assertion.
+    constexpr auto child_env = "AA_TEST_GPU_UPLOAD_FAULT_UNDER_GUI_LOCK";
+    if (qEnvironmentVariableIsSet(child_env)) {
+        auto log = open_pacing_log(testing::TempDir() + "display_gpu_upload_pacing_fault.jsonl");
+        ASSERT_TRUE(log);
+        GpuUploadHarness h(log, true);
+        h.warm_up();
+        ASSERT_FALSE(h.faulted);
+        auto* window = qt_adapter::ProjectionWidgetTestAccess::upload_window(*h.widget);
+        ASSERT_NE(window, nullptr);
+        RenderBarrier barrier(window);
+        barrier.arm();
+        h.publish(9, 0, 3); // odd width: the GL upload fails in this pass
+        ASSERT_TRUE(barrier.wait_reached());
+        const auto held = qt_adapter::ProjectionWidgetTestAccess::lock_upload_stats(*h.widget);
+        ASSERT_FALSE(h.faulted);
+        std::puts("gui_lock_held");
+        std::fflush(stdout);
+        barrier.release();
+        for (;;) { std::this_thread::sleep_for(std::chrono::seconds(10)); }
+    }
+
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.insert(child_env, "1");
+    QProcess child;
+    child.setProcessEnvironment(env);
+    child.start(QApplication::applicationFilePath(),
+                {"--gtest_filter=GpuUploadPacingThreaded.ARenderFaultWhileTheGuiHoldsTheUploadLockStillRestarts"});
+    ASSERT_TRUE(child.waitForStarted());
+    QByteArray output;
+    QElapsedTimer startup;
+    startup.start();
+    while (!output.contains("gui_lock_held") && child.state() != QProcess::NotRunning &&
+           startup.elapsed() < 15000) {
+        child.waitForReadyRead(100);
+        output += child.readAllStandardOutput();
+    }
+    ASSERT_TRUE(output.contains("gui_lock_held")) << output.constData() << child.readAllStandardError().constData();
+    // The fallback exits 750 ms after the fault; allow for loaded runners.
+    if (child.state() != QProcess::NotRunning && !child.waitForFinished(5000)) {
+        child.kill();
+        child.waitForFinished();
+        FAIL() << "the process did not exit: " << output.constData();
+    }
+    output += child.readAllStandardOutput();
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
+    EXPECT_EQ(child.exitCode(), kRestartRequiredExit) << output.constData();
+    EXPECT_EQ(output.count("{\"event\":\"display_error\",\"stage\":\"render\",\"code\":\"restart_required\","
+                           "\"cause\":\"gl_upload_failed\"}"), 1) << output.constData();
 }
 
 TEST(DummyDisplayContractRender, DecodeLossTelemetryIsCumulativeReasonedAndRateLimited) {

@@ -575,6 +575,7 @@ void ProjectionWidget::set_pacing_log(std::shared_ptr<PacingLog> log) noexcept {
 void ProjectionWidget::sync_upload_pacing() noexcept {
     if (!upload_stats_) { return; }
     update_upload_refresh();
+    if (upload_item_) { upload_item_->set_upload_pacing(pacing_log_ != nullptr); }
     upload_stats_->pacing.store(pacing_log_ != nullptr, std::memory_order_relaxed);
 }
 
@@ -931,6 +932,14 @@ void ProjectionWidget::deliver_touch(QMouseEvent* event, TouchAction action) {
     touch_x_ = x;
     touch_y_ = y;
     input_.on_input(TouchEvent{x, y, action});
+}
+
+std::unique_lock<std::mutex> ProjectionWidgetTestAccess::lock_upload_stats(ProjectionWidget& widget) {
+    return std::unique_lock{widget.upload_stats_->mutex};
+}
+
+QQuickWindow* ProjectionWidgetTestAccess::upload_window(ProjectionWidget& widget) noexcept {
+    return widget.upload_window_;
 }
 
 } // namespace aa::display::qt_adapter

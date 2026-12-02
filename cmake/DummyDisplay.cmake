@@ -137,8 +137,10 @@ if(NOT CMAKE_CROSSCOMPILING)
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 
     add_executable(aa_dummy_display_test ${AA_DISPLAY_TEST_SOURCES})
+    # aa_quick_video: #290's barrier tests attach to the upload window's
+    # render-thread signals.
     target_link_libraries(aa_dummy_display_test PRIVATE
-        aareceiver-display-qt GTest::gtest_main pthread)
+        aareceiver-display-qt aa_quick_video GTest::gtest_main pthread)
     set_target_properties(aa_dummy_display_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     target_compile_definitions(aa_dummy_display_test PRIVATE

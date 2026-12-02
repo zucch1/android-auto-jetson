@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -53,6 +54,8 @@ private:
 // mouse input into the todo-26 input seam. Qt includes live only in this
 // adapter directory (architecture_boundary adapter zone).
 class ProjectionWidget final : public QWidget, public FrameTarget {
+    friend struct ProjectionWidgetTestAccess;
+
 public:
     explicit ProjectionWidget(InputSink& input, protocol::VideoProfile caps,
                               QWidget* parent = nullptr);
@@ -183,6 +186,13 @@ private:
     std::uint8_t fps_cap_{};
     // Input coordinate space stays the viewport registered with the receiver.
     std::uint16_t input_width_{}, input_height_{};
+};
+
+// Test seam (#290): barrier-forced race tests hold the GUI-side upload lock
+// and attach to the upload window's render-thread signals.
+struct ProjectionWidgetTestAccess final {
+    [[nodiscard]] static std::unique_lock<std::mutex> lock_upload_stats(ProjectionWidget& widget);
+    [[nodiscard]] static QQuickWindow* upload_window(ProjectionWidget& widget) noexcept;
 };
 
 } // namespace aa::display::qt_adapter

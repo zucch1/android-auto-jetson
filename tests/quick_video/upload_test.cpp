@@ -22,6 +22,7 @@
 #include <dlfcn.h>
 #include <future>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -60,6 +61,70 @@ struct TelemetryWriterTestAccess {
 
 namespace aa::display::quick_video {
 namespace {
+
+std::uint64_t steady_ns() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+TEST(UploadScenePacing, TokensAndTimesOnlyWhilePacingAndSupersessionAtTheExchange) {
+    // #290 item 3: with no pacing log, publish takes no pacing token or time;
+    // with one, a mailbox supersession is stamped at the exchange (within
+    // the publish call that replaced it) and names its replacement.
+    std::vector<UploadEvent> events;
+    auto scene = std::make_shared<UploadScene>([&](const UploadEvent& event) { events.push_back(event); });
+    scene->set_visible(true);
+    const auto frame = [](std::uint64_t id) {
+        consumer::DecodedFrame decoded;
+        decoded.upload = std::make_shared<consumer::UploadFrame>();
+        decoded.frame = id;
+        decoded.timestamp_ns = id * 1000;
+        return decoded;
+    };
+    EXPECT_EQ(scene->publish(frame(1)), 0U);
+    EXPECT_EQ(scene->publish(frame(2)), 0U);
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].stage, UploadEvent::Stage::superseded);
+    EXPECT_EQ(events[0].frame.frame, 1U);
+    EXPECT_EQ(events[0].observed_ns, 0U);
+    EXPECT_EQ(events[0].publication, 0U);
+    EXPECT_EQ(events[0].by_publication, 0U);
+    EXPECT_EQ(events[0].by_frame, 0U);
+
+    scene->set_pacing(true);
+    const auto before = steady_ns();
+    const auto third = scene->publish(frame(3));
+    const auto after = steady_ns();
+    EXPECT_NE(third, 0U);
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[1].frame.frame, 2U);
+    EXPECT_EQ(events[1].publication, 0U); // published before pacing began
+    EXPECT_EQ(events[1].by_publication, third);
+    EXPECT_EQ(events[1].by_frame, 3U);
+    EXPECT_EQ(events[1].by_timestamp_ns, 3000U);
+    EXPECT_GE(events[1].observed_ns, before);
+    EXPECT_LE(events[1].observed_ns, after);
+
+    const auto fourth = scene->publish(frame(4));
+    ASSERT_EQ(events.size(), 3U);
+    EXPECT_EQ(events[2].publication, third);
+    EXPECT_EQ(events[2].by_publication, fourth);
+    EXPECT_GT(fourth, third);
+
+    scene->clear();
+    ASSERT_EQ(events.size(), 4U);
+    EXPECT_EQ(events[3].stage, UploadEvent::Stage::dropped);
+    EXPECT_EQ(events[3].publication, fourth);
+    EXPECT_NE(events[3].observed_ns, 0U);
+
+    scene->set_pacing(false);
+    EXPECT_EQ(scene->publish(frame(5)), 0U);
+    scene->set_visible(false);
+    ASSERT_EQ(events.size(), 5U);
+    EXPECT_EQ(events[4].stage, UploadEvent::Stage::hidden);
+    EXPECT_EQ(events[4].observed_ns, 0U);
+    EXPECT_EQ(events[4].publication, 0U);
+}
 
 TEST(UploadPolicy, LatestPassMustBeCoveredBeforeTextureReuse) {
     enum class Fence { pending, covered, errored };
