@@ -290,7 +290,8 @@ jobs:
           set -euo pipefail
           apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
           sudo timeout 180 apt-get "${apt_opts[@]}" --error-on=any update
-          sudo timeout 300 apt-get "${apt_opts[@]}" install --no-install-recommends -y \
+          # Allow extra mirror time for Qt Quick's development dependencies.
+          sudo timeout 480 apt-get "${apt_opts[@]}" install --no-install-recommends -y \
             ninja-build cmake gcc-13 g++-13 libprotobuf-dev protobuf-compiler \
             libboost-system-dev libboost-log-dev libssl-dev libusb-1.0-0-dev \
             pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
