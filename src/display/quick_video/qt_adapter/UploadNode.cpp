@@ -348,6 +348,7 @@ void UploadScene::set_visible(bool visible) {
     std::optional<consumer::DecodedFrame> hidden;
     {
         const std::lock_guard lock(mutex_);
+        if (visible_ == visible) { return; }
         visible_ = visible;
         if (!visible) {
             watchdog_->frame_progress(false);

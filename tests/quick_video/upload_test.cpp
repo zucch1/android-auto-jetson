@@ -123,6 +123,69 @@ TEST(UploadPixels, BlockedPassFaultsBeforeFirstFenceAndRejectsMoreFrames) {
     EXPECT_EQ(uploads.load(), 0U);
 }
 
+TEST(UploadPixels, VisibleUnexposedWindowDisposesFramesAndResumesOnExpose) {
+    std::atomic<unsigned> queued{0};
+    std::atomic<unsigned> hidden{0};
+    std::atomic<unsigned> faults{0};
+    QQuickWindow window;
+    window.setGeometry(0, 0, 4, 4);
+    VideoItem item(window.contentItem());
+    item.setSize(QSizeF(4, 4));
+    item.enable_upload([&](const UploadEvent& event) {
+        if (event.stage == UploadEvent::Stage::queued) { ++queued; }
+        if (event.stage == UploadEvent::Stage::hidden) { ++hidden; }
+        if (event.stage == UploadEvent::Stage::fault) { ++faults; }
+    });
+
+    const auto wait = [](auto done) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!done() && timer.elapsed() < 3000) {
+            QGuiApplication::processEvents();
+            QThread::msleep(5);
+        }
+        return done();
+    };
+    auto pixels = std::make_shared<consumer::UploadFrame>();
+    pixels->planes = {{{0, 4}, {16, 2}, {20, 2}}};
+    pixels->bytes.resize(24, 128);
+    consumer::DecodedFrame frame;
+    frame.width = 4;
+    frame.height = 4;
+    frame.upload = pixels;
+
+    window.show();
+    ASSERT_TRUE(wait([&] { return window.isExposed(); }));
+    item.publish(frame);
+    ASSERT_TRUE(wait([&] { return queued.load() == 1; }));
+
+    ++frame.frame;
+    item.publish(frame);
+    window.hide();
+    ASSERT_TRUE(wait([&] { return !window.isExposed(); }));
+    EXPECT_EQ(hidden.load(), 1U);
+
+    window.show();
+    ASSERT_TRUE(window.isVisible());
+    // Hold the native expose event on the GUI thread while the producer keeps
+    // publishing. A visible window can be unexposed for this entire interval.
+    for (unsigned i = 0; i < 22; ++i) {
+        ASSERT_FALSE(window.isExposed());
+        ++frame.frame;
+        item.publish(frame);
+        QThread::msleep(50);
+    }
+    EXPECT_EQ(hidden.load(), 23U);
+    EXPECT_EQ(queued.load(), 1U);
+    ASSERT_EQ(faults.load(), 0U);
+
+    ASSERT_TRUE(wait([&] { return window.isExposed(); }));
+    ++frame.frame;
+    item.publish(frame);
+    ASSERT_TRUE(wait([&] { return queued.load() == 2; }));
+    EXPECT_EQ(faults.load(), 0U);
+}
+
 TEST(UploadPixels, SharedVideoItemDrawsPaddedPlanesWithCorrectOrientation) {
     std::atomic<std::uint64_t> queued{0};
     std::atomic<unsigned> uploads{0};

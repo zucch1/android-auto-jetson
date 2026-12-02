@@ -283,6 +283,7 @@ void ProjectionWidget::enable_gpu_upload(TelemetryWriter& writer, std::function<
             request_exit();
         });
     upload_container_ = QWidget::createWindowContainer(upload_window_, this);
+    upload_item_->set_upload_host_visible(isVisible() && !isMinimized());
     upload_container_->setFocusPolicy(Qt::StrongFocus);
     upload_container_->setGeometry(video_rect());
     update_upload_hud();
@@ -304,6 +305,17 @@ void ProjectionWidget::stop_gpu_upload() {
     upload_item_ = nullptr;
     upload_hud_ = nullptr;
     upload_window_ = nullptr;
+}
+
+bool ProjectionWidget::event(QEvent* event) {
+    const bool handled = QWidget::event(event);
+    if (upload_item_ && (event->type() == QEvent::Show || event->type() == QEvent::Hide ||
+                         event->type() == QEvent::WindowStateChange)) {
+        // A native child can retain its own visible state while the widget is minimized.
+        upload_item_->set_upload_host_visible(
+            event->type() != QEvent::Hide && isVisible() && !isMinimized());
+    }
+    return handled;
 }
 
 bool ProjectionWidget::eventFilter(QObject* watched, QEvent* event) {

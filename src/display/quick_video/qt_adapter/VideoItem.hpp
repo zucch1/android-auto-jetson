@@ -4,6 +4,7 @@
 #include "MockFrameLease.hpp"
 #include "UploadNode.hpp"
 
+#include <QPointer>
 #include <QQuickItem>
 
 namespace aa::display::quick_video {
@@ -19,6 +20,7 @@ public:
     void publish(MockFrameLease lease);
     // Configure before the item has a scene-graph node.
     void enable_upload(UploadObserver observer);
+    void set_upload_host_visible(bool visible);
     void publish(const consumer::DecodedFrame& frame);
     void clear_upload();
     [[nodiscard]] std::uint64_t superseded() const;
@@ -29,13 +31,16 @@ private:
 
     void attach(QQuickWindow* window);
     void update_visibility();
+    bool eventFilter(QObject* watched, QEvent* event) override;
     QSGNode* updatePaintNode(QSGNode* old, UpdatePaintNodeData*) override;
 
     std::shared_ptr<Scene> scene_;
     std::shared_ptr<UploadScene> upload_;
+    QPointer<QQuickWindow> observed_window_;
     QMetaObject::Connection visibility_;
     QMetaObject::Connection invalidation_;
     std::uint64_t superseded_{};
+    bool upload_host_visible_{true};
 };
 
 } // namespace aa::display::quick_video
