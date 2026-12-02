@@ -478,7 +478,7 @@ with the pacing logs off (the default) no output of the receiver or the display 
   copies a small fixed record under a short lock, with no I/O, formatting or allocation, and never waits: a full
   ring drops and counts. Each file ends with `pacing_log_end`, its drop count and `io_errors` (records whose write
   failed and failed flushes, sticky: a later good write does not clear it). A file without that line, or with
-  `io_errors` above 0, is incomplete. Nothing goes to stdout, the
+  `io_errors` or `dropped` above 0, is incomplete. Nothing goes to stdout, the
   receiver's media log or the display's telemetry writer. Unset, there are no records and no pacing work.
 - **Receiver records** (`video_release`, `tools/wired-receiver/VideoOutlet.hpp`): for each held frame, the AU id that
   crosses the video socket, the wire timestamp, `stream_epoch`, the slot it computed (#256: content time + hold),
@@ -501,9 +501,32 @@ with the pacing logs off (the default) no output of the receiver or the display 
   `source_burst` (slots under half a refresh apart), `phase_collision` (both on time, the replacement at most a
   refresh after its slot, and the presenter's next expected pass after the first fell before the second arrived, from
   an anchor at most 4 periods old), otherwise `indeterminate`. `complete` is false unless both files end cleanly
-  with no I/O errors. A backlog draining slowly stays late; a longer receiver hold is not lateness.
+  with no I/O errors and no dropped records. A backlog draining slowly stays late; a longer receiver hold is not lateness.
 - **GPU presenters** (PR 5 integration, #279) record the same way: `offer()` when a frame enters the item's mailbox,
   `pass()` with the pass that drew it, `discard()` where the item drops a pending frame, into the same opt-in log.
+  As implemented for `--video-path=gpu_upload` (#282, `include/aa/display/UploadPacing.hpp`):
+  - The upload scene decides each frame's fate on its render thread. Each publication therefore carries its own token
+    through `UploadEvent`, and the outcome is built from timestamped facts rather than from the order reports arrive
+    in.
+  - The observer hands each publication's terminal report (`queued`, `superseded` with the publication that actually
+    replaced it and when, or `hidden`/`dropped`/`failed`) to a lock-free ring. It never waits on the GUI thread.
+  - The GUI thread drains the ring on publish, on stream and idle changes, on the 500 ms HUD timer, at teardown, at a
+    log swap and on destruction.
+  - An outcome reads the last pass before it unless a phase reset (stream boundary, idle, refresh change, discard)
+    came between, and it uses the refresh period in effect at its own time.
+  - `owed_since_ns` is built from that chronology, not from write order. It is the older of two times: the oldest
+    offer after the last pass or drop before the outcome, and the start of the frame's own replacement chain. A
+    publication inherits the debt of each one it replaced, and a pass clears only the chain it drew.
+  - The refresh period is recorded when the upload window's screen or refresh-change signal fires, not when reports
+    are drained. A drawn report carries the period the render side saw. If that disagrees with the history at the
+    draw (including a change between the draw and the swap, when the period is read), the draw is untrusted. Its
+    refresh and phase are `null`, which makes it `indeterminate`, and it resets the phase rather than anchoring
+    later outcomes.
+  - Outcomes are written in publish order. At teardown or a log swap, reports already received are written as they
+    are and only unreported publications end as `discarded`.
+  - Reports lost in a full handoff ring, and publications a full window ends unresolved, are counted into the
+    display log's `dropped`, so that file is never complete without them.
+  - With no log, the observer reads one flag and does nothing else.
 - **Replay** of the A26 Wi-Fi capture (the #256 fixture, receiver release simplified, 200 ms hold, 60 Hz passes):
   phone pacing leaves 1 of 2,159 frames superseded and a p99 of 8.4 ms between a drawn frame's spacing and the
   phone's, with paint within two refreshes of its slot at p99; arrival pacing gives 390 superseded (about 325

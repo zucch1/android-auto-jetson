@@ -359,31 +359,48 @@ void UploadScene::emit_event(const UploadEvent& event) const {
     if (observer_) { observer_(event); }
 }
 
-void UploadScene::publish(const consumer::DecodedFrame& frame) {
-    if (!frame.upload) { return; }
+std::uint64_t UploadScene::publish(const consumer::DecodedFrame& frame) {
+    if (!frame.upload) { return 0; }
     std::optional<consumer::DecodedFrame> superseded;
+    std::uint64_t superseded_publication = 0;
+    std::uint64_t publication = 0;
     bool hidden = false;
     bool faulted = false;
     {
         const std::lock_guard lock(mutex_);
+        publication = ++next_publication_;
         faulted = faulted_.load();
         if (visible_ && !faulted) {
             superseded = std::exchange(pending_, frame);
+            superseded_publication = std::exchange(pending_publication_, publication);
             watchdog_->expect_frame();
         } else {
             hidden = true;
         }
     }
-    if (superseded) { emit_event({UploadEvent::Stage::superseded, *superseded}); }
-    if (faulted) {
-        emit_event({UploadEvent::Stage::failed, frame, 0, now_ns(), 0, "renderer_faulted"});
-    } else if (hidden) {
-        emit_event({UploadEvent::Stage::hidden, frame});
+    if (superseded) {
+        UploadEvent event{UploadEvent::Stage::superseded, *superseded, 0, now_ns()};
+        event.publication = superseded_publication;
+        event.by_publication = publication;
+        event.by_frame = frame.frame;
+        event.by_timestamp_ns = frame.timestamp_ns;
+        emit_event(event);
     }
+    if (faulted) {
+        UploadEvent event{UploadEvent::Stage::failed, frame, 0, now_ns(), 0, "renderer_faulted"};
+        event.publication = publication;
+        emit_event(event);
+    } else if (hidden) {
+        UploadEvent event{UploadEvent::Stage::hidden, frame, 0, now_ns()};
+        event.publication = publication;
+        emit_event(event);
+    }
+    return publication;
 }
 
 void UploadScene::set_visible(bool visible) {
     std::optional<consumer::DecodedFrame> hidden;
+    std::uint64_t publication = 0;
     {
         const std::lock_guard lock(mutex_);
         if (visible_ == visible) { return; }
@@ -393,28 +410,48 @@ void UploadScene::set_visible(bool visible) {
             watchdog_->swap_progress(false);
             detach_ = true;
             hidden = std::exchange(pending_, {});
+            publication = std::exchange(pending_publication_, 0);
         }
     }
-    if (hidden) { emit_event({UploadEvent::Stage::hidden, *hidden}); }
+    if (hidden) {
+        UploadEvent event{UploadEvent::Stage::hidden, *hidden, 0, now_ns()};
+        event.publication = publication;
+        emit_event(event);
+    }
 }
 
 void UploadScene::clear() {
     std::optional<consumer::DecodedFrame> dropped;
+    std::uint64_t publication = 0;
     {
         const std::lock_guard lock(mutex_);
         watchdog_->frame_progress(false);
         detach_ = true;
         dropped = std::exchange(pending_, {});
+        publication = std::exchange(pending_publication_, 0);
     }
-    if (dropped) { emit_event({UploadEvent::Stage::dropped, *dropped, 0, 0, 0, "stream_ended"}); }
+    if (dropped) {
+        UploadEvent event{UploadEvent::Stage::dropped, *dropped, 0, now_ns(), 0, "stream_ended"};
+        event.publication = publication;
+        emit_event(event);
+    }
 }
 
 UploadScene::Pending UploadScene::take() {
     const std::lock_guard lock(mutex_);
     auto frame = std::exchange(pending_, {});
     if (frame) { watchdog_->frame_progress(true); }
-    return {std::move(frame), std::exchange(detach_, false), !visible_};
+    return {std::move(frame), std::exchange(detach_, false), !visible_, std::exchange(pending_publication_, 0)};
 }
+
+namespace {
+// #282: the publication that replaced a `superseded` one.
+struct Replacement final {
+    std::uint64_t publication{};
+    std::uint64_t frame{};
+    std::uint64_t timestamp_ns{};
+};
+} // namespace
 
 class UploadNode::Renderer final {
 public:
@@ -429,8 +466,10 @@ public:
             retire_current(hidden_ ? UploadEvent::Stage::hidden : UploadEvent::Stage::dropped);
         }
         if (next.frame) {
-            discard_pending(UploadEvent::Stage::superseded);
+            discard_pending(UploadEvent::Stage::superseded, nullptr,
+                            Replacement{next.publication, next.frame->frame, next.frame->timestamp_ns});
             pending_ = std::move(next.frame);
+            pending_publication_ = next.publication;
         }
     }
 
@@ -459,11 +498,13 @@ public:
             if (available == slots_.end()) {
                 discard_pending(UploadEvent::Stage::dropped, "credits_exhausted");
             } else {
-                retire_current(UploadEvent::Stage::superseded);
+                retire_current(UploadEvent::Stage::superseded,
+                               Replacement{pending_publication_, pending_->frame, pending_->timestamp_ns});
                 current_ = &*available;
                 current_->event = {};
                 current_->queued = false;
                 current_->event.frame = std::move(*pending_);
+                current_->event.publication = std::exchange(pending_publication_, 0);
                 pending_.reset();
                 current_->latest = {};
                 current_->latest.begin();
@@ -656,17 +697,28 @@ private:
         });
     }
 
-    void discard_pending(UploadEvent::Stage stage, const char* reason = nullptr) {
+    static void replaced_by(UploadEvent& event, const Replacement& by) {
+        event.by_publication = by.publication;
+        event.by_frame = by.frame;
+        event.by_timestamp_ns = by.timestamp_ns;
+    }
+
+    void discard_pending(UploadEvent::Stage stage, const char* reason = nullptr, Replacement by = {}) {
         if (pending_) {
-            scene_->emit_event({stage, *pending_, 0, now_ns(), 0, reason});
+            UploadEvent event{stage, *pending_, 0, now_ns(), 0, reason};
+            event.publication = std::exchange(pending_publication_, 0);
+            replaced_by(event, by);
+            scene_->emit_event(event);
             pending_.reset();
         }
     }
 
-    void retire_current(UploadEvent::Stage stage) {
+    void retire_current(UploadEvent::Stage stage, Replacement by = {}) {
         if (current_ && !current_->queued) {
             auto event = current_->event;
             event.stage = stage;
+            event.observed_ns = now_ns();
+            replaced_by(event, by);
             scene_->emit_event(event);
         }
         current_ = nullptr;
@@ -773,6 +825,7 @@ private:
     UploadScene::Watchdog& watcher_;
     std::array<Slot, 3> slots_{};
     std::optional<consumer::DecodedFrame> pending_;
+    std::uint64_t pending_publication_{};
     Slot* current_{};
     Slot* used_{};
     Slot* awaiting_swap_{};

@@ -302,6 +302,22 @@ class RefreshChange(unittest.TestCase):
         self.assertEqual(pacing.classify(record, receivers), "phase_collision")
 
 
+class UploadInterleaving(unittest.TestCase):
+    def test_a_mailbox_replacement_before_an_earlier_draw_is_a_presenter_stall(self):
+        # #282 bot review P2-A, as the gpu_upload presenter now writes it (60 Hz):
+        # A offered at 0, B at 24 ms, C replaces B at 26 ms, A draws at 28 ms.
+        # No pass came between A's offer and B's replacement: B is owed since 0.
+        refresh = 16_666_666
+        releases = {(2, 2): release(2, 2, T0 + 20 * MS), (3, 3): release(3, 3, T0 + 25 * MS)}
+        b = {"event": "video_outcome", "kind": "superseded", "frame": 2, "timestamp_ns": 2,
+             "generation": 1, "offered_ns": T0 + 24 * MS, "at_ns": T0 + 26 * MS, "by_frame": 3,
+             "by_timestamp_ns": 3, "owed_since_ns": T0, "last_pass_ns": None, "refresh_ns": refresh}
+        self.assertEqual(pacing.classify(b, releases), "presenter_stall")
+        # Written from output order instead (owed since B's own offer), the
+        # stall was missed.
+        self.assertNotEqual(pacing.classify(dict(b, owed_since_ns=T0 + 24 * MS), releases), "presenter_stall")
+
+
 class Integrity(unittest.TestCase):
     def test_io_errors_make_the_evidence_incomplete(self):
         receiver, offers = steady(T0, 33_333_333, 10, 5 * MS)
@@ -318,6 +334,23 @@ class Integrity(unittest.TestCase):
         self.assertFalse(pacing.analyze(receiver_broken, display)["complete"])
         # A footer without the field (an older or cut-off writer) is not clean either.
         del display[-1]["io_errors"]
+        self.assertFalse(pacing.analyze(end(receiver), display)["complete"])
+
+    def test_dropped_records_make_the_evidence_incomplete(self):
+        # #282: a dropped record, or a gpu_upload report lost in the handoff
+        # (counted into the display footer), means outcomes are missing.
+        receiver, offers = steady(T0, 33_333_333, 10, 5 * MS)
+        display = Presenter(phase=7 * MS).play(offers)
+        self.assertTrue(pacing.analyze(end(receiver), display)["complete"])
+        display[-1]["dropped"] = 1
+        report = pacing.analyze(end(receiver), display)
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["display_dropped"], 1)
+        display[-1]["dropped"] = 0
+        receiver_dropped = end(receiver)
+        receiver_dropped[-1]["dropped"] = 2
+        self.assertFalse(pacing.analyze(receiver_dropped, display)["complete"])
+        del display[-1]["dropped"]
         self.assertFalse(pacing.analyze(end(receiver), display)["complete"])
 
 
@@ -352,7 +385,7 @@ class Cli(unittest.TestCase):
                                  check=True, capture_output=True, text=True).stdout
         report = json.loads(out)
         self.assertEqual((report["presented_joined"], report["late"]), (30, 0))
-        self.assertEqual((report["display_dropped"], report["receiver_dropped"], report["complete"]), (3, 0, True))
+        self.assertEqual((report["display_dropped"], report["receiver_dropped"], report["complete"]), (3, 0, False))
 
 
 class SummarizeAndSoakReport(unittest.TestCase):
@@ -408,6 +441,16 @@ class SummarizeAndSoakReport(unittest.TestCase):
             self.assertEqual(io_err["display_io_errors"], 2)
             self.assertFalse(io_err["complete"])
             self.assertIn("pacing_log_io_errors", pacing.format_summary(io_err))
+            # #282: dropped > 0 (records, or gpu_upload reports, lost before
+            # they were written) is incomplete in the streaming path too.
+            lossy_display = list(display)
+            lossy_display[-1] = {**lossy_display[-1], "dropped": 1}
+            self._write_jsonl(d, lossy_display)
+            lossy = pacing.summarize_files(r, d)
+            self.assertFalse(lossy["available"])
+            self.assertEqual(lossy["reason"], "pacing_log_incomplete")
+            self.assertEqual(lossy["display_dropped"], 1)
+            self.assertFalse(lossy["complete"])
 
     def test_resource_bounds_and_stale_file_rejection(self):
         # P2-b: byte, record, and wall-time limits fail closed to available=False.

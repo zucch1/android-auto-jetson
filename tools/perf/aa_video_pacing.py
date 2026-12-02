@@ -22,7 +22,9 @@ the qualification logs:
 
 Each file ends with ``pacing_log_end``, its drop count and its ``io_errors``
 (records whose write failed, failed flushes; sticky). A file without that
-line, or with io_errors other than 0, is incomplete: ``complete`` is false and
+line, or with io_errors or dropped other than 0, is incomplete (a dropped
+record, or a gpu_upload report lost before it was written, leaves outcomes
+missing or misattributed): ``complete`` is false and
 its figures are not evidence. Both use the steady
 clock of one host. A display record joins a receiver record only when both
 the AU id and the wire timestamp match; a duplicate key is dropped as
@@ -250,6 +252,7 @@ def analyze(receiver: Iterable[dict], display: Iterable[dict]) -> dict:
         "display_io_errors": _int(display_end.get("io_errors")) if display_end else None,
         "complete": (rec_extra_footers == 0 and disp_extra_footers == 0
                      and all(end is not None and _int(end.get("io_errors")) == 0
+                             and _int(end.get("dropped")) == 0
                              for end in (receiver_end, display_end))),
     }
 
@@ -399,9 +402,11 @@ def _analyze_files_streaming(
         raise _LimitExceeded("pacing_analyzer_timeout")
 
     rec_complete = (rec_footer_valid and rec_after_footer == 0
-                    and rec_footer is not None and _int(rec_footer.get("io_errors")) == 0)
+                    and rec_footer is not None and _int(rec_footer.get("io_errors")) == 0
+                    and _int(rec_footer.get("dropped")) == 0)
     disp_complete = (disp_footer_valid and disp_after_footer == 0
-                     and disp_footer is not None and _int(disp_footer.get("io_errors")) == 0)
+                     and disp_footer is not None and _int(disp_footer.get("io_errors")) == 0
+                     and _int(disp_footer.get("dropped")) == 0)
     complete = malformed == 0 and rec_complete and disp_complete
     summary = {
         "release_records": len(releases),
