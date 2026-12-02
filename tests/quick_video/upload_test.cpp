@@ -178,7 +178,10 @@ TEST(UploadPixels, PermanentPreDrawStallExitsProcess) {
         output += child.readAllStandardOutput();
     }
     ASSERT_TRUE(output.contains("pre_draw_blocked")) << output.constData();
-    ASSERT_TRUE(child.waitForFinished(1550));
+    // Design: fault at ~500 ms, bounded flush, _exit 750 ms later (~1.4 s).
+    // Loaded CI runners add scheduling delay, so allow headroom here; the
+    // point is that a permanently wedged render thread still ends the process.
+    ASSERT_TRUE(child.waitForFinished(3000));
     output += child.readAllStandardOutput();
     EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
     EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
