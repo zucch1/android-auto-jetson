@@ -196,10 +196,9 @@ void ProjectionWidget::set_status(DisplayState state) {
     if (state == DisplayState::idle || state == DisplayState::unavailable) {
         pending_.clear();
         frame_ = QImage{};
-        if (pacing_log_ && presentation_pending_) {
-            if (const auto dropped = pacing_.discard(steady_now_ns())) {
-                static_cast<void>(pacing_log_->push(*dropped));
-            }
+        if (pacing_log_) {
+            finish_pending_pacing();
+            pacing_.forget_phase();
         }
         presentation_pending_ = false;
         fps_meter_.reset();
@@ -298,12 +297,30 @@ void ProjectionWidget::sample_refresh() noexcept {
 }
 
 void ProjectionWidget::on_video_stream(std::uint64_t generation) {
-    // A frame already pending stays the widget's and keeps its generation.
+    // A frame already pending stays the widget's and keeps its generation;
+    // the presenter's phase is unknown across the boundary.
     pacing_.set_generation(generation);
+    pacing_.forget_phase();
 }
 
 void ProjectionWidget::set_pacing_log(std::shared_ptr<PacingLog> log) noexcept {
+    // A frame offered into the old log ends there.
+    if (pacing_log_ && log != pacing_log_) { finish_pending_pacing(); }
     pacing_log_ = std::move(log);
+}
+
+// The widget's pending frame will never be painted (idle, the log is
+// replaced, or the widget is destroyed): its one outcome is `discarded`.
+void ProjectionWidget::finish_pending_pacing() noexcept {
+    if (pacing_log_ && presentation_pending_) {
+        if (const auto dropped = pacing_.discard(steady_now_ns())) {
+            static_cast<void>(pacing_log_->push(*dropped));
+        }
+    }
+}
+
+ProjectionWidget::~ProjectionWidget() {
+    finish_pending_pacing();
 }
 
 void ProjectionWidget::paint_placeholder(QPainter& painter) const {

@@ -50,6 +50,8 @@ class ProjectionWidget final : public QWidget, public FrameTarget {
 public:
     explicit ProjectionWidget(InputSink& input, protocol::VideoProfile caps,
                               QWidget* parent = nullptr);
+    // Records the outcome of a frame still pending (pacing log only).
+    ~ProjectionWidget() override;
 
     void on_frame(const consumer::DecodedFrame& frame) override;
     void on_video_stream(std::uint64_t generation) override;
@@ -115,6 +117,7 @@ private:
     void paint_error(QPainter& painter) const;
     void expire_stale_fps();
     void sample_refresh() noexcept;
+    void finish_pending_pacing() noexcept;
 
     InputSink& input_;
     ProjectionControl* control_{nullptr};

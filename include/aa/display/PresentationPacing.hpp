@@ -43,8 +43,12 @@ public:
     };
 
     // The presenter's pass period now, or nullopt when unknown. Unknown is
-    // never replaced by an older value.
+    // never replaced by an older value. A change (to unknown too) forgets the
+    // last pass: the phase is unknown until a pass at the new period.
     void set_refresh_ns(std::optional<std::int64_t> refresh_ns) noexcept;
+    // Stream teardown or idle: the presenter's phase is unknown from here.
+    // The pending frame, if any, is untouched.
+    void forget_phase() noexcept { last_pass_ns_ = 0; }
     // Frames offered from now on belong to this stream generation.
     void set_generation(std::uint64_t generation) noexcept { generation_ = generation; }
 
@@ -52,7 +56,8 @@ public:
     std::optional<Outcome> offer(std::uint64_t frame, std::uint64_t timestamp_ns, std::int64_t now_ns) noexcept;
     // A pass drew the pending frame; nullopt when nothing new was pending.
     std::optional<Outcome> pass(std::int64_t now_ns) noexcept;
-    // The presenter dropped its pending frame (stream end).
+    // The presenter dropped its pending frame (stream end, or the presenter
+    // itself is going away); also forgets the phase.
     std::optional<Outcome> discard(std::int64_t now_ns) noexcept;
 
     [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }

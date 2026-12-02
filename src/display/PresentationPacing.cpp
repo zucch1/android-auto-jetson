@@ -4,7 +4,11 @@
 namespace aa::display {
 
 void PresentationPacing::set_refresh_ns(std::optional<std::int64_t> refresh_ns) noexcept {
-    refresh_ns_ = refresh_ns && *refresh_ns > 0 ? *refresh_ns : 0;
+    const std::int64_t next = refresh_ns && *refresh_ns > 0 ? *refresh_ns : 0;
+    // A pass at the old cadence says nothing about the new phase: unknown
+    // until a pass at this one.
+    if (next != refresh_ns_) { last_pass_ns_ = 0; }
+    refresh_ns_ = next;
 }
 
 PresentationPacing::Outcome PresentationPacing::outcome(Kind kind, std::int64_t now_ns) const noexcept {
@@ -38,6 +42,7 @@ std::optional<PresentationPacing::Outcome> PresentationPacing::discard(std::int6
     if (!pending_) { return std::nullopt; }
     auto dropped = outcome(Kind::discarded, now_ns);
     pending_.reset();
+    last_pass_ns_ = 0; // a stream end loses the presenter's phase
     return dropped;
 }
 

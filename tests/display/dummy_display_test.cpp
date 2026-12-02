@@ -266,7 +266,33 @@ TEST(DummyDisplayContractRender, PacingLogRecordsExactlyOneOutcomePerFrame) {
                         "\"timestamp_ns\":3000000,\"generation\":1,"), std::string::npos) << text;
     EXPECT_NE(text.find("{\"event\":\"video_outcome\",\"kind\":\"discarded\",\"frame\":11,"
                         "\"timestamp_ns\":4000000,\"generation\":2,"), std::string::npos) << text;
-    EXPECT_NE(text.find("{\"event\":\"pacing_log_end\",\"dropped\":0}\n"), std::string::npos) << text;
+    EXPECT_NE(text.find("{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n"), std::string::npos) << text;
+}
+
+TEST(DummyDisplayContractRender, PendingFrameIsRecordedWhenTheWidgetIsDestroyed) {
+    // SIGTERM/quit: the event loop ends, the controller shuts down (a stream
+    // generation change, which keeps the pending frame), and the widget is
+    // destroyed with a frame it never painted. That frame still ends in the
+    // file, as discarded, before pacing_log_end.
+    static_cast<void>(qt_app());
+    CountingInputSink input;
+    const auto path = testing::TempDir() + "display_pacing_shutdown.jsonl";
+    {
+        auto widget = std::make_unique<aa::display::qt_adapter::ProjectionWidget>(input, VideoProfile{2, 2, 30});
+        widget->set_pacing_log(
+            aa::display::qt_adapter::ProjectionWidget::PacingLog::open(path, aa::display::PresentationPacing::json));
+        widget->on_video_stream(1);
+        aa::consumer::DecodedFrame frame{21, 4, 5'000'000, 2, 2, {80, 80, 80, 80, 128, 128}};
+        widget->on_frame(frame);
+        widget->on_video_stream(0); // controller->shutdown()
+        widget.reset();             // no paint, no status change
+    }
+    std::ifstream in(path);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    EXPECT_TRUE(std::regex_match(text, std::regex{
+        "\\{\"event\":\"video_outcome\",\"kind\":\"discarded\",\"frame\":21,\"timestamp_ns\":5000000,"
+        "\"generation\":1,[^\n]*\\}\n"
+        "\\{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0\\}\n"})) << text;
 }
 
 TEST(DummyDisplayContractRender, WithoutAPacingLogStdoutIsUnchanged) {

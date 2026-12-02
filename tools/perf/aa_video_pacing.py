@@ -20,7 +20,10 @@ the qualification logs:
   pass, the last pass and the presenter's refresh at that moment (``null``:
   unknown).
 
-Each file ends with ``pacing_log_end`` and its drop count. Both use the steady
+Each file ends with ``pacing_log_end``, its drop count and its ``io_errors``
+(records whose write failed, failed flushes; sticky). A file without that
+line, or with io_errors other than 0, is incomplete: ``complete`` is false and
+its figures are not evidence. Both use the steady
 clock of one host. A display record joins a receiver record only when both
 the AU id and the wire timestamp match; a duplicate key is dropped as
 ambiguous, and a frame without a match is ``unjoined``, never matched to
@@ -42,7 +45,9 @@ another stream.
   ``source_burst`` (the two slots are under half a refresh apart),
   ``phase_collision`` (both on time, at most a refresh after their slots, and
   the presenter's next expected pass after the first fell before the second
-  arrived),
+  arrived; the anchor is the last pass at the current refresh, which the
+  display forgets on a refresh change or a stream end, and no older than
+  ANCHOR_REFRESHES periods before the first offer),
   ``indeterminate`` (anything else, including an unknown refresh or no pass
   yet to give the presenter's phase).
 """
@@ -58,6 +63,7 @@ from pathlib import Path
 CAUSES = ("discarded", "stream_change", "presenter_stall", "unjoined", "late", "source_burst",
           "phase_collision", "indeterminate")
 LATE_REFRESHES = 2
+ANCHOR_REFRESHES = 4
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -137,7 +143,7 @@ def classify(outcome: dict, releases: dict[tuple[int, int], dict]) -> str:
     if 2 * (b["slot_ns"] - a["slot_ns"]) < refresh:
         return "source_burst"
     last_pass = _positive(outcome.get("last_pass_ns"))
-    if last_pass is None or at - b["slot_ns"] > refresh:
+    if last_pass is None or at - b["slot_ns"] > refresh or offered - last_pass > ANCHOR_REFRESHES * refresh:
         return "indeterminate"
     # The presenter's next expected pass after the first frame arrived.
     expected = last_pass + ((offered - last_pass) // refresh + 1) * refresh
@@ -198,7 +204,10 @@ def analyze(receiver: Iterable[dict], display: Iterable[dict]) -> dict:
         "causes": dict(causes),
         "receiver_dropped": _int(receiver_end.get("dropped")) if receiver_end else None,
         "display_dropped": _int(display_end.get("dropped")) if display_end else None,
-        "complete": receiver_end is not None and display_end is not None,
+        "receiver_io_errors": _int(receiver_end.get("io_errors")) if receiver_end else None,
+        "display_io_errors": _int(display_end.get("io_errors")) if display_end else None,
+        "complete": all(end is not None and _int(end.get("io_errors")) == 0
+                        for end in (receiver_end, display_end)),
     }
 
 

@@ -23,8 +23,11 @@ namespace aa::diagnostics {
 // short lock (no I/O, no allocation, no formatting) and never waits for the
 // file: when the ring is full the record is dropped and counted. The writer
 // thread formats and writes in batches. On destruction it drains the ring and
-// ends the file with {"event":"pacing_log_end","dropped":N}, so a reader
-// knows the file is whole and what it lost.
+// ends the file with {"event":"pacing_log_end","dropped":N,"io_errors":M}, so a
+// reader knows the file is whole and what it lost. io_errors counts records
+// whose write failed and failed flushes (whose buffered records are lost too);
+// it is sticky: a later write that succeeds does not clear it, and a reader
+// treats any non-zero value as an incomplete file.
 template <typename Record>
 class RecordFileLog final {
     static_assert(std::is_trivially_copyable_v<Record>, "records are copied without allocation");
@@ -36,6 +39,12 @@ public:
     static std::unique_ptr<RecordFileLog> open(const std::string& path, Format format,
                                                std::size_t capacity = 4096) {
         std::FILE* file = std::fopen(path.c_str(), "w");
+        if (file == nullptr) { return nullptr; }
+        return adopt(file, format, capacity);
+    }
+
+    // Takes ownership of an open stream (test seam: a stream whose writes fail).
+    static std::unique_ptr<RecordFileLog> adopt(std::FILE* file, Format format, std::size_t capacity = 4096) {
         if (file == nullptr) { return nullptr; }
         return std::unique_ptr<RecordFileLog>(new RecordFileLog(file, format, capacity == 0 ? 1 : capacity));
     }
@@ -75,6 +84,11 @@ public:
         return dropped_;
     }
 
+    [[nodiscard]] std::uint64_t io_errors() const {
+        std::lock_guard lock(mutex_);
+        return io_errors_;
+    }
+
     // Test seam: waits until every pushed record has been written and flushed.
     void flush() {
         std::unique_lock lock(mutex_);
@@ -100,25 +114,30 @@ private:
                 writing_ = taken > 0;
                 stopping = stop_;
             }
+            std::uint64_t failed = 0;
             for (std::size_t i = 0; i < taken; ++i) {
                 const std::string line = format_(batch_[i]);
-                std::fputs(line.c_str(), file_);
+                if (std::fputs(line.c_str(), file_) == EOF) { ++failed; }
             }
-            std::fflush(file_);
+            if (std::fflush(file_) != 0) { ++failed; }
+            std::clearerr(file_); // keep writing; the count stays
             {
                 std::lock_guard lock(mutex_);
+                io_errors_ += failed;
                 writing_ = false;
             }
             written_.notify_all();
             if (stopping) {
                 std::uint64_t dropped = 0;
+                std::uint64_t io_errors = 0;
                 {
                     std::lock_guard lock(mutex_);
                     if (count_ > 0) { continue; }
                     dropped = dropped_;
+                    io_errors = io_errors_;
                 }
-                std::fprintf(file_, "{\"event\":\"pacing_log_end\",\"dropped\":%llu}\n",
-                             static_cast<unsigned long long>(dropped));
+                std::fprintf(file_, "{\"event\":\"pacing_log_end\",\"dropped\":%llu,\"io_errors\":%llu}\n",
+                             static_cast<unsigned long long>(dropped), static_cast<unsigned long long>(io_errors));
                 std::fflush(file_);
                 return;
             }
@@ -135,6 +154,7 @@ private:
     std::size_t head_{};
     std::size_t count_{};
     std::uint64_t dropped_{};
+    std::uint64_t io_errors_{};
     bool stop_{false};
     bool writing_{false};
     std::thread writer_;

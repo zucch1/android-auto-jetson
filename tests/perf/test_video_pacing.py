@@ -51,6 +51,11 @@ class Presenter:
         self.records.append(record)
         return record
 
+    def set_refresh(self, refresh: int | None) -> None:
+        if refresh != self.refresh:
+            self.last_pass = None  # as PresentationPacing: the phase is unknown
+        self.refresh = refresh
+
     def offer(self, frame: int, stamp: int, at: int) -> None:
         if self.pending is not None:
             self._record("superseded", at, by_frame=frame, by_timestamp_ns=stamp)
@@ -78,7 +83,7 @@ class Presenter:
             if stall is None or not stall[0] <= vsync < stall[1]:
                 self.draw(vsync)
             vsync += period
-        self.records.append({"event": "pacing_log_end", "dropped": 0})
+        self.records.append({"event": "pacing_log_end", "dropped": 0, "io_errors": 0})
         return self.records
 
 
@@ -94,7 +99,7 @@ def steady(start: int, step: int, frames: int, offset: int, hold: int = 120 * MS
 
 
 def end(records: list[dict]) -> list[dict]:
-    return records + [{"event": "pacing_log_end", "dropped": 0}]
+    return records + [{"event": "pacing_log_end", "dropped": 0, "io_errors": 0}]
 
 
 class Lateness(unittest.TestCase):
@@ -264,6 +269,56 @@ def replay(phone_pacing: bool, hold: int = 200 * MS) -> tuple[list[dict], list[t
         receiver.append(release(frame, stamp, slot))
         offers.append((frame, stamp, last_offer))
     return receiver, offers
+
+
+class RefreshChange(unittest.TestCase):
+    def test_a_new_period_with_a_shifted_phase_is_not_judged_from_the_old_anchor(self):
+        # 60 Hz, then 50 Hz with its vsyncs shifted by 7 ms. Every superseded
+        # frame right after the change must not be judged a phase collision
+        # against a pass that never happened at the new cadence.
+        presenter = Presenter(refresh=REFRESH)
+        receiver, offers = steady(T0, 20 * MS, 40, 0, hold=120 * MS)
+        for f, s, at in offers[:20]:
+            presenter.offer(f, s, at)
+            presenter.draw(at + 1 * MS)
+        presenter.set_refresh(20 * MS)
+        # Two frames inside the first new period: the second replaces the first.
+        presenter.offer(*offers[20])
+        presenter.offer(offers[21][0], offers[21][1], offers[20][2] + 12 * MS)
+        lost = [r for r in presenter.records if r["kind"] == "superseded"]
+        self.assertEqual(len(lost), 1)
+        self.assertIsNone(lost[0]["last_pass_ns"])
+        self.assertEqual(pacing.classify(lost[0], pacing.releases_by_key(receiver)[0]), "indeterminate")
+
+    def test_a_stale_anchor_is_not_extrapolated(self):
+        # Even if a record carried an anchor from long ago, it is not used.
+        receivers = pacing.releases_by_key([release(1, 100, T0), release(2, 200, T0 + 10 * MS)])[0]
+        record = {"event": "video_outcome", "kind": "superseded", "frame": 1, "timestamp_ns": 100,
+                  "offered_ns": T0 + 2 * MS, "at_ns": T0 + 12 * MS, "by_frame": 2, "by_timestamp_ns": 200,
+                  "owed_since_ns": T0 + 2 * MS, "last_pass_ns": T0 - 14 * MS - 5 * REFRESH,
+                  "refresh_ns": REFRESH}
+        self.assertEqual(pacing.classify(record, receivers), "indeterminate")
+        record["last_pass_ns"] = T0 - 14 * MS
+        self.assertEqual(pacing.classify(record, receivers), "phase_collision")
+
+
+class Integrity(unittest.TestCase):
+    def test_io_errors_make_the_evidence_incomplete(self):
+        receiver, offers = steady(T0, 33_333_333, 10, 5 * MS)
+        display = Presenter(phase=7 * MS).play(offers)
+        clean = pacing.analyze(end(receiver), display)
+        self.assertTrue(clean["complete"])
+        display[-1]["io_errors"] = 2  # a failed batch, later writes fine
+        broken = pacing.analyze(end(receiver), display)
+        self.assertFalse(broken["complete"])
+        self.assertEqual(broken["display_io_errors"], 2)
+        receiver_broken = end(receiver)
+        receiver_broken[-1]["io_errors"] = 1
+        display[-1]["io_errors"] = 0
+        self.assertFalse(pacing.analyze(receiver_broken, display)["complete"])
+        # A footer without the field (an older or cut-off writer) is not clean either.
+        del display[-1]["io_errors"]
+        self.assertFalse(pacing.analyze(end(receiver), display)["complete"])
 
 
 class Replay(unittest.TestCase):

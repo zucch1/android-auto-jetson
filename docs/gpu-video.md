@@ -466,7 +466,9 @@ with the pacing logs off (the default) no output of the receiver or the display 
 - **Opt-in, isolated evidence.** `AA_RECEIVER_PACING_LOG=PATH` and `AA_DISPLAY_PACING_LOG=PATH` each open a separate
   file written by its own bounded ring and writer thread (`include/aa/diagnostics/PacingLog.hpp`). The hot path
   copies a small fixed record under a short lock, with no I/O, formatting or allocation, and never waits: a full
-  ring drops and counts. Each file ends with `pacing_log_end` and its drop count. Nothing goes to stdout, the
+  ring drops and counts. Each file ends with `pacing_log_end`, its drop count and `io_errors` (records whose write
+  failed and failed flushes, sticky: a later good write does not clear it). A file without that line, or with
+  `io_errors` above 0, is incomplete. Nothing goes to stdout, the
   receiver's media log or the display's telemetry writer. Unset, there are no records and no pacing work.
 - **Receiver records** (`video_release`, `tools/wired-receiver/VideoOutlet.hpp`): for each held frame, the AU id that
   crosses the video socket, the wire timestamp, `stream_epoch`, the slot it computed (#256: content time + hold),
@@ -477,7 +479,9 @@ with the pacing logs off (the default) no output of the receiver or the display 
   wire timestamp, stream generation at offer (`DisplayController` numbers decode sessions through
   `FrameTarget::on_video_stream`; a frame pending across a profile reopen keeps its generation and is still
   painted), mailbox entry, the oldest frame owed a pass, the last pass and the screen's refresh at that moment
-  (`null` when unknown). Timestamps stay unsigned end to end.
+  (`null` when unknown). The last pass is the phase anchor: a refresh change (to unknown too), a stream boundary,
+  idle or a discard forgets it until a pass at the current period. A frame still pending when the widget is
+  destroyed (quit, SIGTERM) is recorded as `discarded` before the file ends. Timestamps stay unsigned end to end.
 - **Judged afterwards** by `tools/perf/aa_video_pacing.py` (report only). A display record joins a receiver record
   only when the AU id and the wire timestamp both match; a missing record is `unjoined`, never matched to another
   stream. Lateness = paint − slot (it includes socket and decode); **late** = over two of that paint's refreshes
@@ -485,8 +489,9 @@ with the pacing logs off (the default) no output of the receiver or the display 
   lost frame, the first that applies: `discarded`, `stream_change`, `presenter_stall` (no pass for 1.5 refreshes
   since the oldest frame owed one), `unjoined`, `late` (entered the mailbox over a refresh after its slot),
   `source_burst` (slots under half a refresh apart), `phase_collision` (both on time, the replacement at most a
-  refresh after its slot, and the presenter's next expected pass after the first fell before the second arrived),
-  otherwise `indeterminate`. A backlog draining slowly stays late; a longer receiver hold is not lateness.
+  refresh after its slot, and the presenter's next expected pass after the first fell before the second arrived, from
+  an anchor at most 4 periods old), otherwise `indeterminate`. `complete` is false unless both files end cleanly
+  with no I/O errors. A backlog draining slowly stays late; a longer receiver hold is not lateness.
 - **GPU presenters** (PR 5 integration, #279) record the same way: `offer()` when a frame enters the item's mailbox,
   `pass()` with the pass that drew it, `discard()` where the item drops a pending frame, into the same opt-in log.
 - **Replay** of the A26 Wi-Fi capture (the #256 fixture, receiver release simplified, 200 ms hold, 60 Hz passes):

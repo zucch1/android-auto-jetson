@@ -12,6 +12,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <regex>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -160,7 +163,7 @@ TEST(RecordFileLog, WritesInOrderAndEndsWithTheDropCount) {
         log->flush();
         EXPECT_EQ(read_file(path), "{\"v\":1}\n{\"v\":2}\n{\"v\":3}\n");
     }
-    EXPECT_EQ(read_file(path), "{\"v\":1}\n{\"v\":2}\n{\"v\":3}\n{\"event\":\"pacing_log_end\",\"dropped\":0}\n");
+    EXPECT_EQ(read_file(path), "{\"v\":1}\n{\"v\":2}\n{\"v\":3}\n{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n");
 }
 
 TEST(RecordFileLog, AFullRingDropsAndCountsWithoutWaiting) {
@@ -187,7 +190,100 @@ TEST(RecordFileLog, AFullRingDropsAndCountsWithoutWaiting) {
         hold.unlock();
     }
     const auto text = read_file(path);
-    EXPECT_NE(text.find("{\"event\":\"pacing_log_end\",\"dropped\":96}\n"), std::string::npos) << text;
+    EXPECT_NE(text.find("{\"event\":\"pacing_log_end\",\"dropped\":96,\"io_errors\":0}\n"), std::string::npos) << text;
+}
+
+TEST(PresentationPacing, ARefreshChangeOrAStreamEndForgetsThePhaseAnchor) {
+    PresentationPacing pacing;
+    pacing.set_refresh_ns(kRefresh);
+    pacing.set_generation(1);
+    EXPECT_FALSE(pacing.offer(1, 100, kT0));
+    ASSERT_TRUE(pacing.pass(kT0 + 5 * kMs));
+    // Same period: the anchor stays.
+    pacing.set_refresh_ns(kRefresh);
+    EXPECT_FALSE(pacing.offer(2, 200, kT0 + 10 * kMs));
+    pacing.set_refresh_ns(20 * kMs); // 50 Hz, phase unknown from here
+    const auto lost = pacing.offer(3, 300, kT0 + 12 * kMs);
+    ASSERT_TRUE(lost);
+    EXPECT_EQ(lost->last_pass_ns, 0);
+    EXPECT_EQ(lost->refresh_ns, 20 * kMs);
+    EXPECT_EQ(lost->generation, 1U);
+    // A pass at the new period sets the new anchor.
+    ASSERT_TRUE(pacing.pass(kT0 + 27 * kMs));
+    EXPECT_FALSE(pacing.offer(4, 400, kT0 + 30 * kMs));
+    const auto anchored = pacing.offer(5, 500, kT0 + 31 * kMs);
+    ASSERT_TRUE(anchored);
+    EXPECT_EQ(anchored->last_pass_ns, kT0 + 27 * kMs);
+    // Unknown is a change too.
+    pacing.set_refresh_ns(std::nullopt);
+    const auto unknown = pacing.offer(6, 600, kT0 + 32 * kMs);
+    ASSERT_TRUE(unknown);
+    EXPECT_EQ(unknown->last_pass_ns, 0);
+    // forget_phase (stream teardown, idle) keeps the pending frame and its outcome.
+    pacing.set_refresh_ns(kRefresh);
+    ASSERT_TRUE(pacing.pass(kT0 + 40 * kMs));
+    EXPECT_FALSE(pacing.offer(7, 700, kT0 + 41 * kMs));
+    pacing.forget_phase();
+    pacing.set_generation(2);
+    const auto kept = pacing.pass(kT0 + 50 * kMs);
+    ASSERT_TRUE(kept);
+    EXPECT_EQ(kept->frame, 7U);
+    EXPECT_EQ(kept->generation, 1U);
+    EXPECT_EQ(kept->last_pass_ns, 0);
+    // A discard forgets it as well.
+    EXPECT_FALSE(pacing.offer(8, 800, kT0 + 60 * kMs));
+    ASSERT_TRUE(pacing.discard(kT0 + 61 * kMs));
+    EXPECT_FALSE(pacing.offer(9, 900, kT0 + 62 * kMs));
+    EXPECT_EQ(pacing.offer(10, 1000, kT0 + 63 * kMs)->last_pass_ns, 0);
+}
+
+// A stream whose writes fail while `failing` is set (ENOSPC), then recover.
+struct FlakyFile final {
+    std::atomic<bool> failing{false};
+    std::string written;
+    std::mutex mutex;
+};
+
+std::FILE* flaky_stream(FlakyFile& state) {
+    cookie_io_functions_t io{};
+    io.write = [](void* cookie, const char* data, std::size_t size) -> ssize_t {
+        auto& flaky = *static_cast<FlakyFile*>(cookie);
+        if (flaky.failing.load()) {
+            errno = ENOSPC;
+            return -1;
+        }
+        std::lock_guard lock(flaky.mutex);
+        flaky.written.append(data, size);
+        return static_cast<ssize_t>(size);
+    };
+    std::FILE* file = fopencookie(&state, "w", io);
+    if (file != nullptr) { std::setvbuf(file, nullptr, _IONBF, 0); }
+    return file;
+}
+
+TEST(RecordFileLog, AFailedBatchStaysVisibleAfterRecovery) {
+    FlakyFile flaky;
+    {
+        auto log = RecordFileLog<Probe>::adopt(flaky_stream(flaky), probe_json, 8);
+        ASSERT_TRUE(log);
+        EXPECT_TRUE(log->push(Probe{1}));
+        log->flush();
+        flaky.failing.store(true);
+        EXPECT_TRUE(log->push(Probe{2}));
+        EXPECT_TRUE(log->push(Probe{3}));
+        log->flush();
+        flaky.failing.store(false); // the disk has room again
+        EXPECT_TRUE(log->push(Probe{4}));
+        log->flush();
+        EXPECT_GE(log->io_errors(), 2U);
+        EXPECT_EQ(log->dropped(), 0U);
+    }
+    std::lock_guard lock(flaky.mutex);
+    EXPECT_EQ(flaky.written.rfind("{\"v\":1}\n", 0), 0U) << flaky.written;
+    EXPECT_NE(flaky.written.find("{\"v\":4}\n"), std::string::npos) << flaky.written;
+    EXPECT_EQ(flaky.written.find("{\"v\":2}"), std::string::npos) << flaky.written;
+    EXPECT_TRUE(std::regex_search(flaky.written, std::regex{
+        "\\{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":[1-9][0-9]*\\}\n$"})) << flaky.written;
 }
 
 TEST(RecordFileLog, AnUnopenableFileGivesNoLog) {

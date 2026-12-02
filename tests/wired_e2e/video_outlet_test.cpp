@@ -2401,7 +2401,7 @@ TEST(WiredReceiver, PacingLogRecordsHeldFramesWithTheirAuIdAndNothingElseChanges
         "\\{\"event\":\"video_release\",\"frame\":" + std::to_string(on.second) +
         ",\"timestamp_ns\":5000000000,\"stream_epoch\":[0-9]+,\"slot_ns\":10120000000,"
         "\"arrived_ns\":10000000000,\"released_ns\":10125000000\\}\n"
-        "\\{\"event\":\"pacing_log_end\",\"dropped\":0\\}\n"})) << text;
+        "\\{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0\\}\n"})) << text;
     EXPECT_GT(on.second, 0U);
 }
 
