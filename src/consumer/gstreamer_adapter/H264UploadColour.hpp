@@ -159,7 +159,9 @@ inline core::Result<std::optional<UploadColour>> annex_b_colour(std::span<const 
     while (start != au.end()) {
         const auto nal = start + 3;
         if (nal == au.end()) { break; }
-        auto end = std::search(nal + 1, au.end(), prefix.begin(), prefix.end());
+        // Search from the header byte: an empty NAL ("00 00 01" directly
+        // after a start code) must not hide the NAL that follows it.
+        auto end = std::search(nal, au.end(), prefix.begin(), prefix.end());
         if ((*nal & 31U) == 7U) {
             const auto parsed = sps_colour(std::span(nal + 1, end));
             if (!parsed) { return parsed.error(); }

@@ -15,11 +15,13 @@
 #include "DecodeSessionState.hpp" // GStreamer-free admission + timestamp state
 #include "DecodeTestAccess.hpp"   // internal clock injection for pump integration
 #include "UploadCaps.hpp"
+#include "H264UploadColour.hpp"
 #include "DecodeArrivalProbe.hpp"
 #include "../../tools/dummy-display/decode_loss.hpp"
 #include "discovery.hpp"          // tools/aa-decode-probe: runtime detection oracle
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -325,6 +327,26 @@ TEST(ConsumerDecodeCaps, UploadPreservesFullRangeAndLeftChromaFromH264) {
     EXPECT_EQ(upload->matrix, YuvMatrix::unspecified);
     EXPECT_TRUE(upload->chroma_cosited_x);
     EXPECT_FALSE(upload->chroma_cosited_y);
+}
+
+TEST(ConsumerDecodeCaps, UploadSpsAfterEmptyNalIsStillFound) {
+    // "00 00 01" directly followed by another start code is an empty NAL; the
+    // SPS after it must still be parsed (Neon review of #279).
+    const auto stream = read_file(AA_UPLOAD_COLOUR_FIXTURE);
+    ASSERT_GT(stream.size(), 4U);
+    const auto plain = aa::consumer::upload_h264::annex_b_colour(stream);
+    ASSERT_TRUE(plain);
+    ASSERT_TRUE(plain.value().has_value());
+    // Start the AU at the SPS's own start code, preceded by an empty NAL.
+    const std::array<std::uint8_t, 4> sps_start{0, 0, 1, 0x67};
+    const auto sps = std::search(stream.begin(), stream.end(), sps_start.begin(), sps_start.end());
+    ASSERT_NE(sps, stream.end());
+    std::vector<std::uint8_t> padded{0, 0, 1};
+    padded.insert(padded.end(), sps, stream.end());
+    const auto colour = aa::consumer::upload_h264::annex_b_colour(padded);
+    ASSERT_TRUE(colour);
+    ASSERT_TRUE(colour.value().has_value());
+    EXPECT_EQ(*colour.value(), *plain.value());
 }
 
 TEST(ConsumerDecodeCaps, UploadPrefersSignalledDecoderColourFields) {

@@ -3,6 +3,7 @@
 
 #include <aa/display/TelemetryWriter.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <unistd.h>
@@ -10,6 +11,12 @@
 namespace aa::display {
 
 inline constexpr int kRestartRequiredExit = 1;
+
+// Set once teardown has proved Qt and GL are not wedged (the upload renderer
+// was stopped), so the fallback below must not cut a healthy shutdown short.
+inline std::atomic<bool> render_fault_exit_cancelled{false};
+
+inline void cancel_render_fault_exit() noexcept { render_fault_exit_cancelled.store(true); }
 
 template<class RequestQuit>
 void exit_on_render_fault(TelemetryWriter& telemetry, RequestQuit request_quit) {
@@ -20,7 +27,7 @@ void exit_on_render_fault(TelemetryWriter& telemetry, RequestQuit request_quit) 
     static_cast<void>(telemetry.drain(150ms));
     std::thread([] {
         std::this_thread::sleep_for(750ms);
-        _exit(kRestartRequiredExit);
+        if (!render_fault_exit_cancelled.load()) { _exit(kRestartRequiredExit); }
     }).detach();
     request_quit();
 }
