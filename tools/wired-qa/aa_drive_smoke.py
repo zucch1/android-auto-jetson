@@ -81,6 +81,7 @@ import json
 import math
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -577,8 +578,25 @@ def analyze_dir(out: Path) -> dict:
     result = analyze(read_jsonl(out / "receiver.log"), read_jsonl(out / "display.log"),
                      read_jsonl(sidecar) if sidecar.is_file() else None, run)
     # Report-only pacing evidence (#283): never alters verdict or criteria.
-    result["video_pacing"] = video_pacing.summarize_files(
-        out / video_pacing.RECEIVER_LOG_NAME, out / video_pacing.DISPLAY_LOG_NAME)
+    pacing_enabled = run.get("video_pacing_enabled")
+    if pacing_enabled is False:
+        result["video_pacing"] = {"available": False, "reason": "disabled"}
+    elif pacing_enabled is True:
+        logs = run.get("video_pacing_logs")
+        not_before = run.get("video_pacing_not_before_ns")
+        rec_name = logs.get("receiver") if isinstance(logs, dict) else None
+        disp_name = logs.get("display") if isinstance(logs, dict) else None
+        if (isinstance(rec_name, str) and isinstance(disp_name, str)
+                and rec_name and disp_name
+                and Path(rec_name).name == rec_name and Path(disp_name).name == disp_name):
+            result["video_pacing"] = video_pacing.summarize_files(
+                out / rec_name, out / disp_name,
+                not_before_ns=not_before if type(not_before) is int else None)
+        else:
+            result["video_pacing"] = {"available": False, "reason": "pacing_log_paths_missing"}
+    else:
+        result["video_pacing"] = video_pacing.summarize_files(
+            out / video_pacing.RECEIVER_LOG_NAME, out / video_pacing.DISPLAY_LOG_NAME)
     return result
 
 
@@ -1073,16 +1091,31 @@ def _run_cli(args) -> int:
     display_cmd = [str(display_bin), "--test-only-autostart", "--test-only-control-stdin",
                    "--video-socket", socket + ".video", "--input-socket", socket + ".input", *profiles]
     base["configuration"] = configuration(receiver_cmd, display_cmd)
+    pacing_enabled = bool(getattr(args, "video_pacing", False))
     run = {"duration_s": args.duration, "transport": args.transport,
            "startup_budget_s": active_timeout,
            "receiver_command": receiver_cmd, "display_command": display_cmd,
-           "started_utc": datetime.now(timezone.utc).isoformat(), "media_relaunches": 0}
+           "started_utc": datetime.now(timezone.utc).isoformat(), "media_relaunches": 0,
+           "video_pacing_enabled": pacing_enabled}
     lock = threading.Lock()
     loggers: list[Logger] = []
     children: list[subprocess.Popen] = []
     stop = StopFlag()
     previous = {sig: signal.signal(sig, stop) for sig in STOP_SIGNALS}
     stamped = (out / "idr-events.jsonl").open("w")
+    rec_pacing_path: Path | None = None
+    disp_pacing_path: Path | None = None
+    if pacing_enabled:
+        for _ in range(8):
+            cand_rec, cand_disp = video_pacing.fresh_log_paths(
+                out, f"{os.getpid()}-{secrets.token_hex(6)}")
+            if not os.path.lexists(cand_rec) and not os.path.lexists(cand_disp):
+                rec_pacing_path, disp_pacing_path = cand_rec, cand_disp
+                break
+        if rec_pacing_path is not None and disp_pacing_path is not None:
+            run["video_pacing_logs"] = {"receiver": rec_pacing_path.name,
+                                        "display": disp_pacing_path.name}
+            run["video_pacing_not_before_ns"] = os.fstat(stamped.fileno()).st_mtime_ns
 
     # Both transports talk to the phone over USB `adb -s SERIAL`. In wireless
     # mode no workload command is sent until the AP session peer is proven to
@@ -1138,10 +1171,15 @@ def _run_cli(args) -> int:
             usb_sampler = transport.HostUsbSampler(args.serial, period_s=HOST_USB_PERIOD_S)
             usb_sampler.start()
             run["usb_sampler_origin_ns"] = usb_sampler.origin_ns
-        receiver_env = {**env, "AA_RECEIVER_PACING_LOG": str(out / video_pacing.RECEIVER_LOG_NAME)}
+        receiver_env = dict(env)
+        receiver_env.pop("AA_RECEIVER_PACING_LOG", None)
         receiver_env.pop("AA_DISPLAY_PACING_LOG", None)
-        display_env = {**env, "AA_DISPLAY_PACING_LOG": str(out / video_pacing.DISPLAY_LOG_NAME)}
+        display_env = dict(env)
         display_env.pop("AA_RECEIVER_PACING_LOG", None)
+        display_env.pop("AA_DISPLAY_PACING_LOG", None)
+        if pacing_enabled and rec_pacing_path is not None and disp_pacing_path is not None:
+            receiver_env["AA_RECEIVER_PACING_LOG"] = str(rec_pacing_path)
+            display_env["AA_DISPLAY_PACING_LOG"] = str(disp_pacing_path)
         receiver = _spawn(children, receiver_cmd, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, env=receiver_env, text=True)
         loggers.append(Logger(receiver.stdout, out / "receiver.log", stamped, lock, "receiver"))
@@ -1384,6 +1422,9 @@ def main(argv: list[str]) -> int:
                      help="explicit PKG/ACTIVITY for --media-uri; required: the cleanup stops "
                           "and verifies exactly this player")
     run.add_argument("--out", required=True, help="new private directory for logs and result.json")
+    run.add_argument("--video-pacing", action="store_true",
+                     help="opt-in: collect receiver/display pacing logs and attach a non-gating "
+                          "video_pacing summary (off by default to keep qualification runs uninstrumented)")
     analyze_p = sub.add_parser("analyze", help="re-analyze a run directory")
     analyze_p.add_argument("dir")
     check = sub.add_parser("check", help="soak gate: is there a fresh PASS for these bytes?")

@@ -1685,11 +1685,17 @@ class VideoPacingTests(unittest.TestCase):
 
     def test_missing_corrupt_or_io_errors_pacing_logs_leave_verdict_unchanged(self) -> None:
         rec, disp_io = self._pacing_records(count=15, offset_ms=5, display_io_errors=2)
+        _, disp_clean = self._pacing_records(count=15, offset_ms=5, display_io_errors=0)
         for label, expected_reason, setup in (
             ("missing", "pacing_logs_missing", lambda _out: None),
-            ("corrupt", "pacing_log_incomplete", lambda out: (
+            ("corrupt", "pacing_log_corrupt", lambda out: (
                 (out / "receiver-pacing.jsonl").write_text("not json\n{bad\n", encoding="utf-8"),
                 (out / "display-pacing.jsonl").write_text("garbage\n", encoding="utf-8"),
+            )),
+            ("corrupt_before_footer", "pacing_log_corrupt", lambda out: (
+                self._write_jsonl(out / "receiver-pacing.jsonl", rec),
+                (out / "display-pacing.jsonl").write_text(
+                    "{bad json\n" + "".join(json.dumps(e) + "\n" for e in disp_clean), encoding="utf-8"),
             )),
             ("io_errors", "pacing_log_io_errors", lambda out: (
                 self._write_jsonl(out / "receiver-pacing.jsonl", rec),
@@ -1714,6 +1720,132 @@ class VideoPacingTests(unittest.TestCase):
                     result = smoke.analyze_dir(out)
                     self.assertEqual(result["verdict"], "FAIL")
                     self.assertFalse(result["video_pacing"]["available"])
+
+    def test_stale_pacing_log_fails_closed_without_changing_verdict(self) -> None:
+        # P3: a file whose mtime predates video_pacing_not_before_ns is rejected as stale.
+        rec, disp = self._pacing_records(count=15, offset_ms=5)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-stale-") as directory:
+            out = Run(duration=30).write(Path(directory))
+            rec_path = out / "receiver-pacing-old.jsonl"
+            disp_path = out / "display-pacing-old.jsonl"
+            self._write_jsonl(rec_path, rec)
+            self._write_jsonl(disp_path, disp)
+            run_doc = json.loads((out / "run.json").read_text())
+            run_doc.update(
+                video_pacing_enabled=True,
+                video_pacing_logs={"receiver": rec_path.name, "display": disp_path.name},
+                video_pacing_not_before_ns=max(rec_path.stat().st_mtime_ns, disp_path.stat().st_mtime_ns) + 10**10,
+            )
+            (out / "run.json").write_text(json.dumps(run_doc))
+            result = smoke.analyze_dir(out)
+            self.assertEqual(result["verdict"], "PASS")
+            self.assertEqual(result["video_pacing"],
+                             {"available": False, "reason": "receiver_pacing_log_stale"})
+
+    def test_runner_opt_in_default_uninstrumented_and_reused_out_no_stale(self) -> None:
+        # P1: default run sets no pacing env vars (even when set in parent env) -> disabled.
+        # P3: reusing --out with --video-pacing when binaries emit no pacing logs -> pacing_logs_missing.
+        rec, disp = self._pacing_records(count=10, offset_ms=5)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-optin-") as directory:
+            root = Path(directory)
+            build_dir = root / "build"
+            build_dir.mkdir()
+            (build_dir / "CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n")
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            adb_path = fake_bin / "adb"
+            adb_path.write_text(FAKE_ADB)
+            adb_path.chmod(0o755)
+            rec_bin = build_dir / "aa-wired-receiver"
+            disp_bin = build_dir / "aa-dummy-display"
+            rec_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, signal, sys, time\n"
+                "seen = {'r': os.environ.get('AA_RECEIVER_PACING_LOG'), 'd': os.environ.get('AA_DISPLAY_PACING_LOG')}\n"
+                "open(os.environ['ENV_DUMP_REC'], 'w').write(json.dumps(seen))\n"
+                "if os.environ.get('EMIT_PACING') == '1' and seen['r']:\n"
+                f"    open(seen['r'], 'w').write({''.join(json.dumps(e) + chr(10) for e in rec)!r})\n"
+                "print(json.dumps({'event': 'ready'}), flush=True)\n"
+                "print(json.dumps({'event': 'active', 'emit_ns': time.monotonic_ns()}), flush=True)\n"
+                "print(json.dumps({'event': 'video_profile', 'width': 1280, 'height': 720, 'fps': 30, 'codec': 'h264'}), flush=True)\n"
+                "def stop(*_): sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, stop)\n"
+                "time.sleep(30)\n"
+            )
+            disp_bin.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, signal, sys, time\n"
+                "seen = {'r': os.environ.get('AA_RECEIVER_PACING_LOG'), 'd': os.environ.get('AA_DISPLAY_PACING_LOG')}\n"
+                "open(os.environ['ENV_DUMP_DISP'], 'w').write(json.dumps(seen))\n"
+                "if os.environ.get('EMIT_PACING') == '1' and seen['d']:\n"
+                f"    open(seen['d'], 'w').write({''.join(json.dumps(e) + chr(10) for e in disp)!r})\n"
+                "print(json.dumps({'event': 'ready'}), flush=True)\n"
+                "def stop(*_): sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, stop)\n"
+                "time.sleep(30)\n"
+            )
+            rec_bin.chmod(0o755)
+            disp_bin.chmod(0o755)
+            out_dir = root / "out"
+            driver = root / "driver.py"
+            driver.write_text(
+                "import sys\n"
+                f"sys.path.insert(0, {str(SMOKE.parent)!r})\n"
+                "import aa_drive_smoke\n"
+                "aa_drive_smoke._comms = lambda: []\n"
+                "aa_drive_smoke.FIRST_PAINT_WAIT_S = 0.2\n"
+                "sys.exit(aa_drive_smoke.main(sys.argv[1:]))\n"
+            )
+
+            def run_smoke(extra_args: list[str], *, emit_pacing: bool, tag: str) -> tuple[dict, dict, dict]:
+                env_r = root / f"env_r_{tag}.json"
+                env_d = root / f"env_d_{tag}.json"
+                env = {
+                    **os.environ,
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                    "FAKE_DIR": str(root),
+                    "FAKE_ADB_LOG": str(root / f"adb_{tag}.log"),
+                    "ENV_DUMP_REC": str(env_r),
+                    "ENV_DUMP_DISP": str(env_d),
+                    "EMIT_PACING": "1" if emit_pacing else "0",
+                    "AA_RECEIVER_PACING_LOG": "/tmp/ambient-leak-r",
+                    "AA_DISPLAY_PACING_LOG": "/tmp/ambient-leak-d",
+                }
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(driver), "run",
+                     "--serial", "FAKESERIAL", "--port", "9-9",
+                     "--build-dir", str(build_dir), "--receiver", str(rec_bin), "--display", str(disp_bin),
+                     "--store", str(root / "approved-phones.json"),
+                     "--duration", "1", "--media-uri", "file:///sdcard/Music/test.opus",
+                     "--media-component", "org.example.player/.Main",
+                     "--out", str(out_dir), *extra_args],
+                    env=env, capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertTrue(env_r.is_file(), f"receiver did not launch: {proc.stdout}\n{proc.stderr}")
+                self.assertTrue(env_d.is_file(), f"display did not launch: {proc.stdout}\n{proc.stderr}")
+                return (json.loads((out_dir / "result.json").read_text()),
+                        json.loads(env_r.read_text()), json.loads(env_d.read_text()))
+
+            # 1. Default run (no --video-pacing): strips ambient pacing env and reports disabled.
+            res_default, env_r, env_d = run_smoke([], emit_pacing=True, tag="default")
+            self.assertEqual(env_r, {"r": None, "d": None})
+            self.assertEqual(env_d, {"r": None, "d": None})
+            self.assertEqual(res_default["video_pacing"], {"available": False, "reason": "disabled"})
+
+            # 2. Opt-in run 1 (--video-pacing): emits fresh pacing files -> available=True.
+            res_on, env_r1, env_d1 = run_smoke(["--video-pacing"], emit_pacing=True, tag="on1")
+            self.assertIsNotNone(env_r1["r"])
+            self.assertIsNone(env_r1["d"])
+            self.assertIsNotNone(env_d1["d"])
+            self.assertIsNone(env_d1["r"])
+            self.assertTrue(res_on["video_pacing"]["available"], res_on["video_pacing"])
+            self.assertEqual(res_on["video_pacing"]["presented_joined"], 10)
+
+            # 3. Opt-in run 2 reusing the SAME --out dir, binaries emit NO pacing logs -> pacing_logs_missing.
+            res_on2, env_r2, env_d2 = run_smoke(["--video-pacing"], emit_pacing=False, tag="on2")
+            self.assertNotEqual(env_r2["r"], env_r1["r"])
+            self.assertNotEqual(env_d2["d"], env_d1["d"])
+            self.assertEqual(res_on2["video_pacing"], {"available": False, "reason": "pacing_logs_missing"})
 
 
 if __name__ == "__main__":

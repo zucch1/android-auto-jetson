@@ -691,33 +691,62 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
             # Harness-measured (launch to the active diagnostic), not the wired
             # receiver's own startup clock: never compare the two.
             result["startup_basis"] = "harness_launch_to_active"
-        if has_video_pacing:
-            result["video_pacing"] = _normalize_video_pacing(raw_video_pacing)
     if capture_path is not None:
         result["capture"] = {"path": capture_path, "sha256": capture_sha256}
 
-    # Never emit an off-schema document: validate before returning.
-    errors = aa_perf_schema.validate(result, aa_perf_schema.load_schema(
-        aa_perf_schema.schema_for(result["schema"])))
+    # Never emit an off-schema document: validate the core report first.
+    schema_doc = aa_perf_schema.load_schema(aa_perf_schema.schema_for(result["schema"]))
+    errors = aa_perf_schema.validate(result, schema_doc)
     if errors:
         raise ContractError("internal: produced document is off-schema: " + "; ".join(errors))
+
+    # Optional report-only pacing evidence (#283): attach only if the resulting
+    # document still validates; otherwise replace with available=false, reason=invalid
+    # (or omit if the loaded schema does not define the optional property).
+    if version3 and has_video_pacing:
+        candidate = _normalize_video_pacing(raw_video_pacing, schema_doc)
+        result["video_pacing"] = candidate
+        if aa_perf_schema.validate(result, schema_doc):
+            fallback = {"available": False, "reason": "invalid"}
+            result["video_pacing"] = fallback
+            if aa_perf_schema.validate(result, schema_doc):
+                result.pop("video_pacing", None)
     return result
 
 
-def _normalize_video_pacing(raw: object) -> dict:
+def _has_surrogate(value: object) -> bool:
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return True
+        return False
+    if isinstance(value, list):
+        return any(_has_surrogate(item) for item in value)
+    if isinstance(value, dict):
+        return any(_has_surrogate(k) or _has_surrogate(v) for k, v in value.items())
+    return False
+
+
+def _normalize_video_pacing(raw: object, schema_doc: dict | None = None) -> dict:
     """Validate report-only pacing evidence (#283); malformed input never fails the report."""
-    if not isinstance(raw, dict):
-        return {"available": False, "reason": "malformed_pacing_summary"}
+    invalid = {"available": False, "reason": "invalid"}
+    if not isinstance(raw, dict) or _has_surrogate(raw):
+        return invalid
     clean, numeric_errors = aa_perf_schema.finite_numbers(raw)
     if numeric_errors or not isinstance(clean, dict):
-        return {"available": False, "reason": "malformed_pacing_summary"}
+        return invalid
     try:
-        v3_schema = aa_perf_schema.load_schema(aa_perf_schema.SCHEMA_V3)
-        pacing_schema = {"$ref": "#/$defs/video_pacing", "$defs": v3_schema["$defs"]}
+        v3_schema = schema_doc if isinstance(schema_doc, dict) else aa_perf_schema.load_schema(
+            aa_perf_schema.SCHEMA_V3)
+        defs = v3_schema.get("$defs")
+        if not isinstance(defs, dict) or "video_pacing" not in defs:
+            return invalid
+        pacing_schema = {"$ref": "#/$defs/video_pacing", "$defs": defs}
         if aa_perf_schema.validate(clean, pacing_schema):
-            return {"available": False, "reason": "malformed_pacing_summary"}
+            return invalid
     except Exception:
-        return {"available": False, "reason": "malformed_pacing_summary"}
+        return invalid
     return clean
 
 
@@ -1071,7 +1100,10 @@ def _cli(argv: list[str]) -> int:
     )
     print(f"verdict={verdict} crashes={result['crashes']} gated: {summary}")
     if "video_pacing" in result:
-        print(f"  {video_pacing.format_summary(result['video_pacing'])}")
+        try:
+            print(f"  {video_pacing.format_summary(result['video_pacing'])}")
+        except Exception:
+            pass
     if result["violations"]:
         for v in result["violations"]:
             print(f"  violation: {v['detail']}", file=sys.stderr)
