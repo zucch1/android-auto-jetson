@@ -24,6 +24,7 @@
 class QPainter;
 class QEvent;
 class QQuickWindow;
+class QScreen;
 namespace aa::display::quick_video { class VideoItem; }
 
 namespace aa::display::qt_adapter {
@@ -139,7 +140,8 @@ private:
     // thread drains it on publish, stream/idle changes, the 500 ms HUD timer,
     // teardown, log swap and destruction.
     void drain_upload_pacing() noexcept;
-    void sample_upload_refresh() noexcept;
+    void update_upload_refresh() noexcept;
+    void track_upload_screen(QScreen* screen);
     [[nodiscard]] std::function<void(const PresentationPacing::Outcome&)> upload_pacing_sink();
     void finish_upload_pacing() noexcept;
     void sync_upload_pacing() noexcept;
@@ -172,6 +174,7 @@ private:
     PresentationPacing pacing_{};
     UploadPacing upload_pacing_{};
     std::uint64_t upload_reports_lost_seen_{};
+    QMetaObject::Connection upload_refresh_connection_{};
     std::shared_ptr<PacingLog> pacing_log_{};
     bool fps_shown_{false};
     QTimer fps_expiry_{};

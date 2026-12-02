@@ -514,6 +514,11 @@ with the pacing logs off (the default) no output of the receiver or the display 
     log swap and on destruction.
   - An outcome reads the last pass before it unless a phase reset (stream boundary, idle, refresh change, discard)
     came between, and it uses the refresh period in effect at its own time.
+  - `owed_since_ns` is built from that chronology, not from write order: it is the oldest offer after the last pass
+    or drop before the outcome, and never later than the frame's own offer.
+  - The refresh period is recorded when the upload window's screen or refresh-change signal fires, not when reports
+    are drained. A drawn report carries the period the render side saw. If that disagrees with the history at the
+    draw, the outcome's refresh and phase are `null`, which makes it `indeterminate`.
   - Outcomes are written in publish order. At teardown or a log swap, reports already received are written as they
     are and only unreported publications end as `discarded`.
   - Reports lost in a full handoff ring, and publications a full window ends unresolved, are counted into the

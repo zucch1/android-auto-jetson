@@ -154,6 +154,10 @@ struct ProjectionWidget::UploadStats final {
     // ring; the GUI thread drains it. No pacing step takes `mutex`, so a
     // render-thread failure never waits on the GUI thread.
     std::atomic<bool> pacing{};
+    // #282: the upload window's refresh period (ns, 0: unknown), updated on
+    // the GUI thread from its screen/refresh-change signals while pacing is
+    // on; a drawn report carries the value seen at the render observation.
+    std::atomic<std::int64_t> refresh_ns{};
     UploadReportRing reports;
 };
 
@@ -265,7 +269,8 @@ void ProjectionWidget::enable_gpu_upload(
             switch (event.stage) {
             case Stage::queued:
                 report = UploadPacing::Report{event.publication, UploadPacing::Fate::drawn,
-                    static_cast<std::int64_t>(event.drawn_ns ? event.drawn_ns : event.observed_ns), 0, 0};
+                    static_cast<std::int64_t>(event.drawn_ns ? event.drawn_ns : event.observed_ns), 0, 0,
+                    stats->refresh_ns.load(std::memory_order_acquire)};
                 break;
             case Stage::superseded:
                 report = UploadPacing::Report{event.publication, UploadPacing::Fate::superseded, observed,
@@ -344,6 +349,9 @@ void ProjectionWidget::enable_gpu_upload(
     upload_item_->set_upload_host_visible(isVisible() && !isMinimized());
     upload_container_->setFocusPolicy(Qt::StrongFocus);
     upload_container_->setGeometry(video_rect());
+    QObject::connect(upload_window_, &QWindow::screenChanged, this,
+        [this](QScreen* screen) { track_upload_screen(screen); });
+    track_upload_screen(upload_window_->screen());
     sync_upload_pacing();
     update_upload_hud();
 }
@@ -366,6 +374,7 @@ void ProjectionWidget::stop_gpu_upload() {
         upload_item_ = nullptr;
         upload_hud_ = nullptr;
         upload_window_ = nullptr;
+        QObject::disconnect(upload_refresh_connection_);
     }
     // The scene graph is gone: every report it made is in the ring. Write
     // them, then end anything still unreported as discarded.
@@ -564,7 +573,32 @@ void ProjectionWidget::set_pacing_log(std::shared_ptr<PacingLog> log) noexcept {
 }
 
 void ProjectionWidget::sync_upload_pacing() noexcept {
-    if (upload_stats_) { upload_stats_->pacing.store(pacing_log_ != nullptr, std::memory_order_relaxed); }
+    if (!upload_stats_) { return; }
+    update_upload_refresh();
+    upload_stats_->pacing.store(pacing_log_ != nullptr, std::memory_order_relaxed);
+}
+
+// GUI thread, on the upload window's screen or refresh change (and when
+// pacing starts): the new period is recorded with the time it was seen,
+// before the render side can carry it, so a draw never pairs the new rate
+// with an older time (a disagreement makes that outcome's rate unknown).
+void ProjectionWidget::update_upload_refresh() noexcept {
+    if (!pacing_log_ || !upload_stats_) { return; }
+    const QScreen* shown_on = upload_window_ ? upload_window_->screen() : nullptr;
+    const std::int64_t period = shown_on != nullptr && shown_on->refreshRate() > 1.0
+        ? static_cast<std::int64_t>(1e9 / shown_on->refreshRate()) : 0;
+    const auto seen = steady_now_ns();
+    upload_pacing_.set_refresh_ns(period ? std::optional<std::int64_t>{period} : std::nullopt, seen);
+    upload_stats_->refresh_ns.store(period, std::memory_order_release);
+}
+
+void ProjectionWidget::track_upload_screen(QScreen* screen) {
+    QObject::disconnect(upload_refresh_connection_);
+    if (screen) {
+        upload_refresh_connection_ = QObject::connect(screen, &QScreen::refreshRateChanged, this,
+            [this](qreal) { update_upload_refresh(); });
+    }
+    update_upload_refresh();
 }
 
 std::function<void(const PresentationPacing::Outcome&)> ProjectionWidget::upload_pacing_sink() {
@@ -578,7 +612,6 @@ std::function<void(const PresentationPacing::Outcome&)> ProjectionWidget::upload
 // ended there, so they are ignored.
 void ProjectionWidget::drain_upload_pacing() noexcept {
     if (!pacing_log_ || !upload_stats_) { return; }
-    sample_upload_refresh();
     const auto sink = upload_pacing_sink();
     while (const auto report = upload_stats_->reports.pop()) { upload_pacing_.reported(*report, sink); }
     // Reports lost in a full handoff ring and publications a full window
@@ -587,13 +620,6 @@ void ProjectionWidget::drain_upload_pacing() noexcept {
     const auto lost = (ring_lost - upload_reports_lost_seen_) + upload_pacing_.take_evicted();
     upload_reports_lost_seen_ = ring_lost;
     if (lost != 0) { pacing_log_->count_lost(lost); }
-}
-
-void ProjectionWidget::sample_upload_refresh() noexcept {
-    const QScreen* shown_on = screen();
-    upload_pacing_.set_refresh_ns(shown_on != nullptr && shown_on->refreshRate() > 1.0
-        ? std::optional<std::int64_t>{static_cast<std::int64_t>(1e9 / shown_on->refreshRate())}
-        : std::nullopt, steady_now_ns());
 }
 
 // Publications that will not be reported into this log any more (teardown,

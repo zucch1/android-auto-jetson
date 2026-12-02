@@ -552,6 +552,95 @@ TEST(UploadPacing, ALateReportDoesNotUndoAPhaseResetOrUseALaterRefresh) {
     EXPECT_EQ(r.out[2].last_pass_ns, kT0 + 40 * kMs);
 }
 
+// aa_video_pacing.py classify(): presenter_stall when 2 * (at - owed) >= 3 * refresh.
+bool presenter_stall(const PresentationPacing::Outcome& o) {
+    return o.refresh_ns > 0 && 2 * (o.at_ns - o.owed_since_ns) >= 3 * o.refresh_ns;
+}
+
+TEST(UploadPacing, OwedSinceFollowsWhatHappenedWhenNotTheOrderItIsWritten) {
+    // Bot review P2-A (60 Hz): A at 0, B at 24 ms, C replaces B at 26 ms,
+    // A draws at 28 ms. No pass came between A's offer and B's replacement:
+    // B was owed since 0, a 26 ms stall, though A is written first.
+    UploadRecorder r;
+    r.upload.set_refresh_ns(kRefresh, kT0 - 100 * kMs);
+    r.published(1, kT0);            // A
+    r.published(2, kT0 + 24 * kMs); // B
+    r.published(3, kT0 + 26 * kMs); // C
+    r.superseded(2, 3, kT0 + 26 * kMs);
+    r.drawn(1, kT0 + 28 * kMs);
+    r.drawn(3, kT0 + 44 * kMs);
+    ASSERT_EQ(r.out.size(), 3U);
+    EXPECT_EQ(r.out[0].owed_since_ns, kT0);
+    EXPECT_EQ(r.out[1].kind, Kind::superseded);
+    EXPECT_EQ(r.out[1].owed_since_ns, kT0); // not B's own 24 ms
+    EXPECT_TRUE(presenter_stall(r.out[1]));
+    // After A's pass, C's debt starts at its own offer, not at A's.
+    EXPECT_EQ(r.out[2].owed_since_ns, kT0 + 26 * kMs);
+    EXPECT_FALSE(presenter_stall(r.out[2]));
+    expect_well_formed(r.out);
+}
+
+TEST(UploadPacing, APrePassSupersessionDoesNotCarryDebtPastThePass) {
+    // The reverse: X is replaced by Y before a pass draws Y; Z, offered after
+    // that pass, is owed only since its own offer.
+    UploadRecorder r;
+    r.upload.set_refresh_ns(kRefresh, kT0 - 100 * kMs);
+    r.published(1, kT0);           // X
+    r.published(2, kT0 + 2 * kMs); // Y
+    r.published(3, kT0 + 20 * kMs); // Z
+    r.superseded(1, 2, kT0 + 2 * kMs);
+    r.drawn(2, kT0 + 16 * kMs);
+    r.drawn(3, kT0 + 33 * kMs);
+    ASSERT_EQ(r.out.size(), 3U);
+    EXPECT_EQ(r.out[0].owed_since_ns, kT0);
+    EXPECT_EQ(r.out[1].owed_since_ns, kT0);
+    EXPECT_EQ(r.out[2].owed_since_ns, kT0 + 20 * kMs);
+    EXPECT_FALSE(presenter_stall(r.out[2]));
+}
+
+TEST(UploadPacing, TheRefreshIsTheOneInEffectAtTheDrawNotAtTheDrain) {
+    // Bot review P2-B: published at 60 Hz, the screen goes to 120 Hz before
+    // the draw, and the report is drained after both.
+    constexpr std::int64_t k120 = 8'333'333;
+    UploadRecorder r;
+    r.upload.set_refresh_ns(kRefresh, kT0 - 100 * kMs);
+    r.published(1, kT0);
+    r.drawn(1, kT0 + 10 * kMs);
+    r.published(2, kT0 + 12 * kMs);
+    r.upload.set_refresh_ns(k120, kT0 + 15 * kMs); // seen on its signal
+    r.upload.reported({20, Fate::drawn, kT0 + 20 * kMs, 0, 0, k120}, r.sink());
+    ASSERT_EQ(r.out.size(), 2U);
+    EXPECT_EQ(r.out[0].refresh_ns, kRefresh);
+    EXPECT_EQ(r.out[1].refresh_ns, k120);
+    EXPECT_EQ(r.out[1].last_pass_ns, 0); // the 60 Hz phase does not carry over
+    // The next draw at the new rate anchors on the first 120 Hz pass.
+    r.published(3, kT0 + 30 * kMs);
+    r.upload.reported({30, Fate::drawn, kT0 + 36 * kMs, 0, 0, k120}, r.sink());
+    EXPECT_EQ(r.out[2].refresh_ns, k120);
+    EXPECT_EQ(r.out[2].last_pass_ns, kT0 + 20 * kMs);
+}
+
+TEST(UploadPacing, ADrawWhoseRateDisagreesWithTheHistoryHasUnknownRateAndPhase) {
+    // The render side saw 60 Hz at a time the history already says 120 Hz
+    // (or the reverse): the timing is not established, so both are unknown
+    // and aa_video_pacing.py judges nothing from it (indeterminate).
+    constexpr std::int64_t k120 = 8'333'333;
+    UploadRecorder r;
+    r.upload.set_refresh_ns(kRefresh, kT0 - 100 * kMs);
+    r.published(1, kT0);
+    r.drawn(1, kT0 + 10 * kMs);
+    r.upload.set_refresh_ns(k120, kT0 + 15 * kMs);
+    r.upload.forget_phase(kT0 + 15 * kMs);
+    r.published(2, kT0 + 16 * kMs);
+    r.drawn(2, kT0 + 20 * kMs);
+    r.published(3, kT0 + 21 * kMs);
+    r.upload.reported({30, Fate::drawn, kT0 + 25 * kMs, 0, 0, kRefresh}, r.sink());
+    ASSERT_EQ(r.out.size(), 3U);
+    EXPECT_EQ(r.out[2].refresh_ns, 0);
+    EXPECT_EQ(r.out[2].last_pass_ns, 0);
+    EXPECT_FALSE(presenter_stall(r.out[2]));
+}
+
 TEST(UploadPacing, FinishWritesReportsBufferedBehindAnUnreportedFrame) {
     // Review P2-1: B's draw is reported, A's is not; teardown must not turn
     // B into a discard.

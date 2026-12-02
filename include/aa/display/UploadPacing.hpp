@@ -33,8 +33,12 @@ namespace aa::display {
 //     with its time, and an outcome at `at_ns` reads the last pass before it,
 //     unless a reset came between, and the refresh in effect at `at_ns`.
 // Outcomes are written in publish order, each once its own report and every
-// earlier one has arrived. `owed_since_ns` is the publish time of the oldest
-// publication since the last one drawn or dropped, as on the CPU path.
+// earlier one has arrived; their facts are read by time, not by that order.
+// `owed_since_ns` at `at_ns` is the oldest offer after the last pass or drop
+// before `at_ns` (the frame's own offer at the latest), as on the CPU path.
+// A drawn report carries the refresh period the render side saw; if it
+// disagrees with the timestamped history at the draw, that outcome's refresh
+// and phase are unknown (`null`), so it is never judged at the wrong rate.
 // finish() writes every report already received and ends the rest as
 // discarded; a full window ends only its oldest unreported publication, and
 // counts it (take_evicted) so the owner can mark its log incomplete.
@@ -50,15 +54,19 @@ public:
     // drawn: at = draw time; superseded: at = replacement time, by_* = the
     // replacement; dropped: at = when it was dropped (hidden, failed, ...).
     struct Report final {
-        std::uint64_t publication;
-        Fate fate;
-        std::int64_t at_ns;
-        std::uint64_t by_frame;
-        std::uint64_t by_timestamp_ns;
+        std::uint64_t publication{};
+        Fate fate{};
+        std::int64_t at_ns{};
+        std::uint64_t by_frame{};
+        std::uint64_t by_timestamp_ns{};
+        // drawn: the period in effect for the draw as the render side saw it
+        // (0: unknown); nullopt: not carried, the history decides.
+        std::optional<std::int64_t> refresh_ns{};
     };
 
     static constexpr std::size_t kWindow{64};
     static constexpr std::size_t kHistory{64};
+    static constexpr std::size_t kOffers{256};
 
     // Frames published from now on belong to this stream generation.
     void set_generation(std::uint64_t generation) noexcept { generation_ = generation; }
@@ -86,6 +94,12 @@ public:
         flights_[(head_ + count_) % kWindow] =
             Flight{publication, frame, timestamp_ns, generation_, now_ns, std::nullopt};
         ++count_;
+        offers_[(offers_head_ + offers_count_) % kOffers] = now_ns;
+        if (offers_count_ == kOffers) {
+            offers_head_ = (offers_head_ + 1) % kOffers;
+        } else {
+            ++offers_count_;
+        }
     }
 
     // The scene's report for one publication. A report for a publication this
@@ -98,6 +112,7 @@ public:
                 flight.report = report;
                 if (report.fate == Fate::drawn) { insert(phase_, phase_count_, Fact{report.at_ns, report.at_ns}); }
                 if (report.fate == Fate::dropped) { insert(phase_, phase_count_, Fact{report.at_ns, 0}); }
+                if (report.fate != Fate::superseded) { insert(clears_, clears_count_, Fact{report.at_ns, 0}); }
                 break;
             }
         }
@@ -163,16 +178,34 @@ private:
         return std::nullopt;
     }
 
-    Outcome outcome(const Flight& flight, Kind kind, std::int64_t at_ns) noexcept {
-        if (!owed_) {
-            owed_ = true;
-            owed_since_ns_ = flight.offered_ns;
+    // The oldest offer after the last pass or drop strictly before at_ns,
+    // never later than this frame's own offer.
+    [[nodiscard]] std::int64_t owed_since(const Flight& flight, std::int64_t at_ns) const noexcept {
+        const auto cleared = before(clears_, clears_count_, at_ns, false);
+        std::int64_t owed = flight.offered_ns;
+        for (std::size_t i = 0; i < offers_count_; ++i) {
+            const auto offered = offers_[(offers_head_ + i) % kOffers];
+            if (offered > at_ns) { break; }
+            if (!cleared || offered > cleared->at_ns) {
+                if (offered < owed) { owed = offered; }
+                break; // offers are in time order: the first one is the oldest
+            }
         }
+        return owed;
+    }
+
+    Outcome outcome(const Flight& flight, Kind kind, std::int64_t at_ns,
+                    std::optional<std::int64_t> carried_refresh = std::nullopt) const noexcept {
         Outcome out{kind, flight.frame, flight.timestamp_ns, flight.generation, flight.offered_ns, at_ns,
-                    0, 0, owed_since_ns_, 0, 0};
+                    0, 0, owed_since(flight, at_ns), 0, 0};
         if (const auto pass = before(phase_, phase_count_, at_ns, false)) { out.last_pass_ns = pass->value; }
         if (const auto refresh = before(refresh_, refresh_count_, at_ns, true)) { out.refresh_ns = refresh->value; }
-        if (kind != Kind::superseded) { owed_ = false; }
+        if (carried_refresh && (*carried_refresh <= 0 || *carried_refresh != out.refresh_ns)) {
+            // The render side saw another period than the history holds at
+            // this time: neither the rate nor the phase is established.
+            out.refresh_ns = 0;
+            out.last_pass_ns = 0;
+        }
         return out;
     }
 
@@ -191,7 +224,7 @@ private:
             // clamp keeps the record well-formed if a clock read disagrees.
             const auto at = report.at_ns < flight.offered_ns ? flight.offered_ns : report.at_ns;
             if (report.fate == Fate::drawn) {
-                push(outcome(flight, Kind::presented, at));
+                push(outcome(flight, Kind::presented, at, report.refresh_ns));
             } else if (report.fate == Fate::superseded) {
                 auto out = outcome(flight, Kind::superseded, at);
                 out.by_frame = report.by_frame;
@@ -208,6 +241,7 @@ private:
         const auto flight = flights_[head_];
         pop();
         insert(phase_, phase_count_, Fact{now_ns, 0});
+        insert(clears_, clears_count_, Fact{now_ns, 0});
         push(outcome(flight, Kind::discarded, now_ns));
         drain(push);
     }
@@ -219,10 +253,13 @@ private:
     std::size_t phase_count_{};
     History refresh_{};
     std::size_t refresh_count_{};
+    History clears_{};
+    std::size_t clears_count_{};
+    std::array<std::int64_t, kOffers> offers_{};
+    std::size_t offers_head_{};
+    std::size_t offers_count_{};
     std::uint64_t generation_{};
-    std::int64_t owed_since_ns_{};
     std::uint64_t evicted_{};
-    bool owed_{};
 };
 
 // Lock-free bounded handoff of Reports from any thread (render thread, GUI

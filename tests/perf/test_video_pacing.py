@@ -302,6 +302,22 @@ class RefreshChange(unittest.TestCase):
         self.assertEqual(pacing.classify(record, receivers), "phase_collision")
 
 
+class UploadInterleaving(unittest.TestCase):
+    def test_a_mailbox_replacement_before_an_earlier_draw_is_a_presenter_stall(self):
+        # #282 bot review P2-A, as the gpu_upload presenter now writes it (60 Hz):
+        # A offered at 0, B at 24 ms, C replaces B at 26 ms, A draws at 28 ms.
+        # No pass came between A's offer and B's replacement: B is owed since 0.
+        refresh = 16_666_666
+        releases = {(2, 2): release(2, 2, T0 + 20 * MS), (3, 3): release(3, 3, T0 + 25 * MS)}
+        b = {"event": "video_outcome", "kind": "superseded", "frame": 2, "timestamp_ns": 2,
+             "generation": 1, "offered_ns": T0 + 24 * MS, "at_ns": T0 + 26 * MS, "by_frame": 3,
+             "by_timestamp_ns": 3, "owed_since_ns": T0, "last_pass_ns": None, "refresh_ns": refresh}
+        self.assertEqual(pacing.classify(b, releases), "presenter_stall")
+        # Written from output order instead (owed since B's own offer), the
+        # stall was missed.
+        self.assertNotEqual(pacing.classify(dict(b, owed_since_ns=T0 + 24 * MS), releases), "presenter_stall")
+
+
 class Integrity(unittest.TestCase):
     def test_io_errors_make_the_evidence_incomplete(self):
         receiver, offers = steady(T0, 33_333_333, 10, 5 * MS)
