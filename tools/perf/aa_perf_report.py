@@ -53,6 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aa_perf_schema  # noqa: E402
 import aa_transport as transport  # noqa: E402
 import aa_av_contract as av_contract  # noqa: E402
+import aa_video_pacing as video_pacing  # noqa: E402
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ, cleanup_gaps, max_drag_gap_s  # noqa: E402
 from aa_measurement_coverage import (
     CoverageError, NANO_PROFILE, Window, coverage_gaps, coverage_to_json, parse_capture, reduce_capture,
@@ -318,7 +319,12 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
             raise ContractError("audio_catch_up_ms must be a finite number or null")
     budgets = BUDGETS if version3 else BUDGETS_V2
     evidence = parse_capture(capture)
-    capture, numeric_errors = aa_perf_schema.finite_numbers(capture)
+    has_video_pacing = "video_pacing" in capture
+    raw_video_pacing = capture.get("video_pacing")
+    capture_for_checks = (
+        {k: v for k, v in capture.items() if k != "video_pacing"} if has_video_pacing else capture
+    )
+    capture, numeric_errors = aa_perf_schema.finite_numbers(capture_for_checks)
     # Only v3 (moving-map soak) captures may be wireless; older ones are wired.
     modes = ("wired", "wireless") if version3 else ("wired",)
     if capture.get("mode") not in modes:
@@ -688,12 +694,97 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
     if capture_path is not None:
         result["capture"] = {"path": capture_path, "sha256": capture_sha256}
 
-    # Never emit an off-schema document: validate before returning.
-    errors = aa_perf_schema.validate(result, aa_perf_schema.load_schema(
-        aa_perf_schema.schema_for(result["schema"])))
+    # Never emit an off-schema document: validate the core report first.
+    schema_doc = aa_perf_schema.load_schema(aa_perf_schema.schema_for(result["schema"]))
+    errors = aa_perf_schema.validate(result, schema_doc)
     if errors:
         raise ContractError("internal: produced document is off-schema: " + "; ".join(errors))
+
+    # Optional report-only pacing evidence (#283): attach only if the resulting
+    # document still validates; otherwise replace with available=false, reason=invalid
+    # (or omit if the loaded schema does not define the optional property).
+    if version3 and has_video_pacing:
+        try:
+            candidate = _normalize_video_pacing(raw_video_pacing, schema_doc)
+            result["video_pacing"] = candidate
+            if aa_perf_schema.validate(result, schema_doc):
+                fallback = {"available": False, "reason": "invalid"}
+                result["video_pacing"] = fallback
+                if aa_perf_schema.validate(result, schema_doc):
+                    result.pop("video_pacing", None)
+        except Exception:
+            result["video_pacing"] = {"available": False, "reason": "invalid"}
+            try:
+                if aa_perf_schema.validate(result, schema_doc):
+                    result.pop("video_pacing", None)
+            except Exception:
+                result.pop("video_pacing", None)
     return result
+
+
+def _pacing_tree_safe(raw: object, *, max_depth: int = 4, max_nodes: int = 128) -> bool:
+    """Iterative depth/size/type/encoding check so malformed pacing never recurses deeply."""
+    if not isinstance(raw, dict):
+        return False
+    stack: list[tuple[object, int]] = [(raw, 0)]
+    nodes = 0
+    while stack:
+        node, depth = stack.pop()
+        nodes += 1
+        if depth > max_depth or nodes > max_nodes:
+            return False
+        if node is None or isinstance(node, bool):
+            continue
+        if isinstance(node, int):
+            continue
+        if isinstance(node, float):
+            if not math.isfinite(node):
+                return False
+            continue
+        if isinstance(node, str):
+            try:
+                node.encode("utf-8")
+            except UnicodeEncodeError:
+                return False
+            continue
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if not isinstance(key, str):
+                    return False
+                try:
+                    key.encode("utf-8")
+                except UnicodeEncodeError:
+                    return False
+                stack.append((value, depth + 1))
+            continue
+        if isinstance(node, list):
+            for item in node:
+                stack.append((item, depth + 1))
+            continue
+        return False
+    return True
+
+
+def _normalize_video_pacing(raw: object, schema_doc: dict | None = None) -> dict:
+    """Validate report-only pacing evidence (#283); malformed input never fails the report."""
+    invalid = {"available": False, "reason": "invalid"}
+    try:
+        if not _pacing_tree_safe(raw):
+            return invalid
+        clean, numeric_errors = aa_perf_schema.finite_numbers(raw)
+        if numeric_errors or not isinstance(clean, dict):
+            return invalid
+        v3_schema = schema_doc if isinstance(schema_doc, dict) else aa_perf_schema.load_schema(
+            aa_perf_schema.SCHEMA_V3)
+        defs = v3_schema.get("$defs")
+        if not isinstance(defs, dict) or "video_pacing" not in defs:
+            return invalid
+        pacing_schema = {"$ref": "#/$defs/video_pacing", "$defs": defs}
+        if aa_perf_schema.validate(clean, pacing_schema):
+            return invalid
+        return clean
+    except Exception:
+        return invalid
 
 
 def _signed_av(capture: dict, window: Window | None, *, invalid: bool) -> tuple[dict, dict]:
@@ -1045,6 +1136,11 @@ def _cli(argv: list[str]) -> int:
         if m["gated"]
     )
     print(f"verdict={verdict} crashes={result['crashes']} gated: {summary}")
+    if "video_pacing" in result:
+        try:
+            print(f"  {video_pacing.format_summary(result['video_pacing'])}")
+        except Exception:
+            pass
     if result["violations"]:
         for v in result["violations"]:
             print(f"  violation: {v['detail']}", file=sys.stderr)

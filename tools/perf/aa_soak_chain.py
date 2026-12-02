@@ -302,6 +302,8 @@ def stage_command(args: argparse.Namespace, seconds: int) -> list[str]:
                         ("--startup-timeout-seconds", getattr(args, "startup_timeout_seconds", None))):
         if value is not None and value != "":
             command += [flag, str(value)]
+    if getattr(args, "video_pacing", False):
+        command.append("--video-pacing")
     return command
 
 
@@ -474,6 +476,8 @@ def main(argv: list[str]) -> int:
                              "stage (then BLOCKED; 0 = BLOCKED at once)")
     parser.add_argument("--timer-margin-s", type=seconds_option("--timer-margin-s"), default=aa_host_preflight.DEFAULT_TIMER_MARGIN_S,
                         help="refuse a stage if an apt timer elapses within its duration plus this")
+    parser.add_argument("--video-pacing", action="store_true",
+                        help="opt-in: forward --video-pacing to each stage (off by default)")
     parser.add_argument("--launcher", type=Path, default=LAUNCHER, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.transport == "wireless" and (not args.phone_id or args.phone_id <= 0 or not args.store

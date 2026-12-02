@@ -103,6 +103,7 @@ MEDIA_URI="${AA_MEDIA_URI:-}"
 MEDIA_TYPE="${AA_MEDIA_TYPE:-}"
 MEDIA_COMPONENT="${AA_MEDIA_COMPONENT:-}"
 GEO_URI="${AA_GEO_URI:-}"
+VIDEO_PACING=0
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 
@@ -161,6 +162,7 @@ while (($# > 0)); do
         --media-component) require_value "$@"; MEDIA_COMPONENT="$2"; shift 2 ;;
         --geo-uri) require_value "$@"; GEO_URI="$2"; shift 2 ;;
         --allow-unoptimized-build) ALLOW_UNOPTIMIZED=1; shift ;;
+        --video-pacing) VIDEO_PACING=1; shift ;;
         --now) require_value "$@"; NOW="$2"; shift 2 ;;
         --readiness-only) READINESS_ONLY=1; shift ;;
         -h | --help) usage ;;
@@ -607,7 +609,7 @@ root = pathlib.Path(sys.argv[1])
 collector = (root / "aa_projection_collect.py").read_text()
 print("import sys, types")
 for name in ("aa_measurement_coverage", "aa_video_measurements", "aa_build_guard", "aa_moving_map",
-             "aa_log_integrity", "aa_transport"):
+             "aa_log_integrity", "aa_transport", "aa_video_pacing"):
     source = (root / (name + ".py")).read_text()
     print("module = types.ModuleType(" + repr(name) + ")")
     print("sys.modules[module.__name__] = module")
@@ -676,6 +678,10 @@ trap 'stop_signal=INT' INT
 # Monotonic seconds (wall-clock steps never move /proc/uptime).
 monotonic_s() { local up _rest; read -r up _rest </proc/uptime; printf '%s\n' "${up%%.*}"; }
 collector_started_s="$(monotonic_s)"
+video_pacing_remote=""
+if ((VIDEO_PACING)); then
+    video_pacing_remote=" --video-pacing"
+fi
 timeout -k "$SSH_KILL_GRACE_S" "$collector_timeout" ssh "${SSH_OPTS[@]}" "$HOST" "${REMOTE_ENV} python3 - --receiver '${RECEIVER}' --port '${PORT}' \
         --duration-seconds ${duration_secs} --interval ${INTERVAL} \
         ${THERMAL_POLICY:+--thermal-policy '${THERMAL_POLICY}'} \
@@ -686,7 +692,7 @@ timeout -k "$SSH_KILL_GRACE_S" "$collector_timeout" ssh "${SSH_OPTS[@]}" "$HOST"
         --transport '${MODE}' ${PHONE_ID:+--phone-id '${PHONE_ID}'} \
         ${AP_INTERFACE:+--ap-interface '${AP_INTERFACE}'} ${AP_CHANNEL:+--ap-channel '${AP_CHANNEL}'} \
         ${STARTUP_TIMEOUT_SECONDS:+--startup-timeout-seconds '${STARTUP_TIMEOUT_SECONDS}'} \
-        --run-file '${RUN_FILE}'" \
+        --run-file '${RUN_FILE}'${video_pacing_remote}" \
         <"$BUFFER/collector.py" >"$capture_file" 2>"$BUFFER/collector.err" &
 collector_job=$!
 collector_rc=0

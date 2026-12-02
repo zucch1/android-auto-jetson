@@ -345,7 +345,7 @@ class Cli(unittest.TestCase):
         display[-1]["dropped"] = 3
         with tempfile.TemporaryDirectory() as tmp:
             r, d = Path(tmp) / "r.jsonl", Path(tmp) / "d.jsonl"
-            r.write_text("".join(json.dumps(e) + "\n" for e in end(receiver)) + "not json\n")
+            r.write_text("".join(json.dumps(e) + "\n" for e in end(receiver)))
             d.write_text("".join(json.dumps(e) + "\n" for e in display))
             out = subprocess.run([sys.executable, "-B", str(ROOT / "tools/perf/aa_video_pacing.py"),
                                   "--receiver", str(r), "--display", str(d)],
@@ -353,6 +353,298 @@ class Cli(unittest.TestCase):
         report = json.loads(out)
         self.assertEqual((report["presented_joined"], report["late"]), (30, 0))
         self.assertEqual((report["display_dropped"], report["receiver_dropped"], report["complete"]), (3, 0, True))
+
+
+class SummarizeAndSoakReport(unittest.TestCase):
+    def _write_jsonl(self, path: Path, records: list[dict]) -> None:
+        path.write_text("".join(json.dumps(e) + "\n" for e in records), encoding="utf-8")
+
+    def test_summarize_files_present_missing_corrupt_and_io_errors(self):
+        receiver, offers = steady(T0, 33_333_333, 20, 5 * MS)
+        display = Presenter(phase=7 * MS).play(offers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r, d = root / pacing.RECEIVER_LOG_NAME, root / pacing.DISPLAY_LOG_NAME
+            # Missing both.
+            res = pacing.summarize_files(r, d)
+            self.assertEqual(res, {"available": False, "reason": "pacing_logs_missing"})
+            # Present and complete.
+            self._write_jsonl(r, end(receiver))
+            self._write_jsonl(d, display)
+            res = pacing.summarize_files(r, d)
+            self.assertTrue(res["available"])
+            self.assertTrue(res["complete"])
+            self.assertEqual((res["presented_joined"], res["presented_unjoined"], res["late"]), (20, 0, 0))
+            self.assertIn("joined=20/20", pacing.format_summary(res))
+            # Missing display only.
+            d.unlink()
+            self.assertEqual(pacing.summarize_files(r, d),
+                             {"available": False, "reason": "display_pacing_log_missing"})
+            # Corrupt / truncated display log (no pacing_log_end).
+            d.write_text("{corrupt\nnot json\n", encoding="utf-8")
+            corrupt = pacing.summarize_files(r, d)
+            self.assertFalse(corrupt["available"])
+            self.assertEqual(corrupt["reason"], "pacing_log_corrupt")
+            self.assertFalse(corrupt["complete"])
+            # P2-c: malformed record BEFORE an intact zero-error footer must still be incomplete.
+            d.write_text("{broken json\n" + "".join(json.dumps(e) + "\n" for e in display), encoding="utf-8")
+            corrupt_before_footer = pacing.summarize_files(r, d)
+            self.assertFalse(corrupt_before_footer["available"])
+            self.assertEqual(corrupt_before_footer["reason"], "pacing_log_corrupt")
+            self.assertFalse(corrupt_before_footer["complete"])
+            # P2-c: trailing line AFTER an intact zero-error footer must also be incomplete.
+            d.write_text("".join(json.dumps(e) + "\n" for e in display) + "not json\n", encoding="utf-8")
+            trailing_after_footer = pacing.summarize_files(r, d)
+            self.assertFalse(trailing_after_footer["available"])
+            self.assertEqual(trailing_after_footer["reason"], "pacing_log_corrupt")
+            self.assertFalse(trailing_after_footer["complete"])
+            # io_errors > 0.
+            bad_display = list(display)
+            bad_display[-1] = {**bad_display[-1], "io_errors": 2}
+            self._write_jsonl(d, bad_display)
+            io_err = pacing.summarize_files(r, d)
+            self.assertFalse(io_err["available"])
+            self.assertEqual(io_err["reason"], "pacing_log_io_errors")
+            self.assertEqual(io_err["display_io_errors"], 2)
+            self.assertFalse(io_err["complete"])
+            self.assertIn("pacing_log_io_errors", pacing.format_summary(io_err))
+
+    def test_resource_bounds_and_stale_file_rejection(self):
+        # P2-b: byte, record, and wall-time limits fail closed to available=False.
+        # P3: files predating not_before_ns fail closed as stale.
+        receiver, offers = steady(T0, 33_333_333, 20, 5 * MS)
+        display = Presenter(phase=7 * MS).play(offers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r, d = root / pacing.RECEIVER_LOG_NAME, root / pacing.DISPLAY_LOG_NAME
+            self._write_jsonl(r, end(receiver))
+            self._write_jsonl(d, display)
+
+            too_big = pacing.summarize_files(r, d, max_bytes=128)
+            self.assertEqual(too_big, {"available": False, "reason": "pacing_log_size_limit"})
+
+            too_many = pacing.summarize_files(r, d, max_records=5)
+            self.assertEqual(too_many, {"available": False, "reason": "pacing_log_record_limit"})
+
+            timed_out = pacing.summarize_files(r, d, max_wall_seconds=0.0)
+            self.assertEqual(timed_out, {"available": False, "reason": "pacing_analyzer_timeout"})
+
+            future_ns = max(r.stat().st_mtime_ns, d.stat().st_mtime_ns) + 10_000_000_000
+            stale = pacing.summarize_files(r, d, not_before_ns=future_ns)
+            self.assertEqual(stale, {"available": False, "reason": "receiver_pacing_log_stale"})
+
+    def test_soak_report_attaches_video_pacing_and_cli_exit_parity(self):
+        # P2-a: valid, malformed (including lone surrogate in reason), and absent pacing
+        # produce identical verdicts and CLI exit codes for both PASS and FAIL captures.
+        sys.path.insert(0, str(ROOT / "tests/perf"))
+        import aa_perf_report as reporter  # noqa: E402
+        import aa_perf_schema as schema  # noqa: E402
+        from test_v3_av_contract import v3  # noqa: E402
+        from unittest import mock  # noqa: E402
+
+        receiver, offers = steady(T0, 33_333_333, 30, 60 * MS)  # every frame late (>2 refreshes)
+        display = Presenter(phase=7 * MS).play(offers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r, d = root / pacing.RECEIVER_LOG_NAME, root / pacing.DISPLAY_LOG_NAME
+            self._write_jsonl(r, end(receiver))
+            self._write_jsonl(d, display)
+            summary = pacing.summarize_files(r, d)
+            self.assertTrue(summary["available"])
+            self.assertEqual(summary["late"], 30)
+
+            deep: dict = {"leaf": 1}
+            for _ in range(700):
+                deep = {"next": deep}
+
+            variants = {
+                "none": None,
+                "valid": summary,
+                "missing": {"available": False, "reason": "pacing_logs_missing"},
+                "surrogate": {"available": False, "reason": "bad-\ud800-surrogate"},
+                "deep_nested": {"available": False, "reason": "deep", "causes": deep},
+                "corrupt_type": "not-a-dict",
+                "extra_field": {"available": True, "unexpected": 1},
+                "available_true_bare": {"available": True},
+                "available_true_incomplete": {**summary, "complete": False},
+                "available_true_io_errors": {**summary, "display_io_errors": 1},
+                "available_false_no_reason": {"available": False},
+                "available_false_empty_reason": {"available": False, "reason": ""},
+            }
+            for base_name, base_cap, expected_rc, expected_verdict in (
+                ("pass", v3(1800), 0, "PASS"),
+                ("fail", v3(1800, audio=None), 1, "FAIL"),
+            ):
+                for var_name, vp_value in variants.items():
+                    with self.subTest(base=base_name, variant=var_name):
+                        cap = dict(base_cap)
+                        if vp_value is not None:
+                            cap["video_pacing"] = vp_value
+                        cap_path = root / f"{base_name}-{var_name}-cap.json"
+                        out_path = root / f"{base_name}-{var_name}-out.json"
+                        if var_name == "deep_nested":
+                            # Build deeply nested JSON text without hitting Python's json.dumps recursion limit.
+                            base_json = json.dumps(base_cap)[:-1]
+                            nested_json = '{"a":' * 700 + '1' + '}' * 700
+                            cap_path.write_text(
+                                f'{base_json},"video_pacing":{{"available":false,"reason":"deep","causes":{nested_json}}}}}',
+                                encoding="utf-8",
+                            )
+                        else:
+                            cap_path.write_text(json.dumps(cap), encoding="utf-8")
+                        proc = subprocess.run(
+                            [sys.executable, "-B", str(ROOT / "tools/perf/aa_perf_report.py"),
+                             "--capture", str(cap_path), "--out", str(out_path),
+                             "--now", "2026-12-02T00:00:00Z"],
+                            capture_output=True, text=True, check=False)
+                        self.assertEqual(proc.returncode, expected_rc, proc.stdout + proc.stderr)
+                        doc = json.loads(out_path.read_text(encoding="utf-8"))
+                        self.assertEqual(doc["verdict"], expected_verdict)
+                        self.assertEqual(doc["invalid_telemetry"], [])
+                        self.assertEqual(schema.validate(doc, schema.load_schema(schema.SCHEMA_V3)), [])
+                        if var_name == "valid":
+                            self.assertEqual(doc["video_pacing"], summary)
+                            self.assertIn("video_pacing: joined=30/30", proc.stdout)
+                        elif var_name == "none":
+                            self.assertNotIn("video_pacing", doc)
+                        elif var_name != "missing":
+                            self.assertEqual(doc["video_pacing"], {"available": False, "reason": "invalid"})
+
+            # P3: schema directly rejects inconsistent video_pacing states.
+            v3_schema = schema.load_schema(schema.SCHEMA_V3)
+            base_doc = reporter.build_result(v3(1800), duration_requested="30m", now="2026-12-02T00:00:00Z",
+                                             capture_path=None, capture_sha256=None)
+            self.assertNotIn("video_pacing", base_doc)
+            self.assertEqual(schema.validate(base_doc, v3_schema), [])
+            for bad_vp in (
+                {"available": True},
+                {**summary, "complete": False},
+                {**summary, "receiver_io_errors": 1},
+                {**summary, "display_io_errors": 1},
+                {"available": False},
+                {"available": False, "reason": ""},
+            ):
+                with self.subTest(schema_reject=bad_vp):
+                    self.assertTrue(schema.validate({**base_doc, "video_pacing": bad_vp}, v3_schema))
+
+            # P2-a: a v3 schema lacking the optional video_pacing property still accepts the report.
+            v3_without_pacing = schema.load_schema(schema.SCHEMA_V3)
+            v3_without_pacing = json.loads(json.dumps(v3_without_pacing))
+            v3_without_pacing["properties"].pop("video_pacing", None)
+            v3_without_pacing["$defs"].pop("video_pacing", None)
+            cap = v3(1800)
+            cap["video_pacing"] = summary
+            with mock.patch.object(schema, "load_schema", return_value=v3_without_pacing):
+                doc = reporter.build_result(cap, duration_requested="30m", now="2026-12-02T00:00:00Z",
+                                            capture_path=None, capture_sha256=None)
+            self.assertEqual(doc["verdict"], "PASS")
+            self.assertNotIn("video_pacing", doc)
+
+    def _collector_args(self, rec_script: Path, disp_script: Path, state_dir: Path,
+                        *, video_pacing: bool) -> object:
+        import argparse  # noqa: E402
+        return argparse.Namespace(
+            receiver=str(rec_script), display=str(disp_script), no_display=False,
+            port="1-2.1", transport="wired", phone_id=None, ap_interface=None, ap_channel=None,
+            duration_seconds=1, interval=0.1, store=None, state_dir=str(state_dir),
+            video_socket=None, input_socket=None, phone_serial=None, workload="none",
+            media_uri=None, media_type=None, media_component=None, geo_uri=None,
+            thermal_policy="strict-all-zones", startup_timeout_seconds=2,
+            build_dir=None, build_dir_verified_locally=None, allow_unoptimized_build=False,
+            run_file=None, run_file_record=None, video_pacing=video_pacing,
+        )
+
+    def test_collector_opt_in_default_uninstrumented_and_no_stale_evidence(self):
+        # P1: default run sets no pacing env vars (even if set in parent env) and attaches nothing.
+        # P3: second opt-in stage in the same state_dir whose binaries emit no pacing logs
+        #     fails closed to pacing_logs_missing instead of reusing stage 1's files.
+        import aa_projection_collect as collect  # noqa: E402
+        import os  # noqa: E402
+        from unittest import mock  # noqa: E402
+
+        receiver_recs, offers = steady(T0, 33_333_333, 12, 5 * MS)
+        display_recs = Presenter(phase=7 * MS).play(offers)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            rec_emit = root / "fake_rec_emit.py"
+            disp_emit = root / "fake_disp_emit.py"
+            rec_quiet = root / "fake_rec_quiet.py"
+            disp_quiet = root / "fake_disp_quiet.py"
+            rec_emit.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, time\n"
+                "assert 'AA_DISPLAY_PACING_LOG' not in os.environ\n"
+                "p = os.environ['AA_RECEIVER_PACING_LOG']\n"
+                f"recs = {json.dumps(end(receiver_recs))!r}\n"
+                "with open(p, 'w') as f:\n"
+                "    for e in json.loads(recs): f.write(json.dumps(e) + '\\n')\n"
+                "print(json.dumps({'event': 'ready'}), flush=True)\n"
+                "time.sleep(0.4)\n"
+                "print(json.dumps({'event': 'log_complete', 'runtime_dropped': 0, 'state_overflow': 0,"
+                "'media_rate_limited': 0, 'media_backpressure': 0, 'shutdown_dropped': 0,"
+                "'max_delivery_lag_ms': 0}), flush=True)\n",
+                encoding="utf-8",
+            )
+            disp_emit.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, time\n"
+                "assert 'AA_RECEIVER_PACING_LOG' not in os.environ\n"
+                "p = os.environ['AA_DISPLAY_PACING_LOG']\n"
+                f"recs = {json.dumps(display_recs)!r}\n"
+                "with open(p, 'w') as f:\n"
+                "    for e in json.loads(recs): f.write(json.dumps(e) + '\\n')\n"
+                "time.sleep(0.4)\n"
+                "print(json.dumps({'event': 'telemetry_complete'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            rec_quiet.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, time\n"
+                "assert 'AA_DISPLAY_PACING_LOG' not in os.environ\n"
+                "if os.environ.get('EXPECT_NO_PACING_ENV') == '1':\n"
+                "    assert 'AA_RECEIVER_PACING_LOG' not in os.environ\n"
+                "print(json.dumps({'event': 'ready'}), flush=True)\n"
+                "time.sleep(0.4)\n"
+                "print(json.dumps({'event': 'log_complete', 'runtime_dropped': 0, 'state_overflow': 0,"
+                "'media_rate_limited': 0, 'media_backpressure': 0, 'shutdown_dropped': 0,"
+                "'max_delivery_lag_ms': 0}), flush=True)\n",
+                encoding="utf-8",
+            )
+            disp_quiet.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, time\n"
+                "assert 'AA_RECEIVER_PACING_LOG' not in os.environ\n"
+                "if os.environ.get('EXPECT_NO_PACING_ENV') == '1':\n"
+                "    assert 'AA_DISPLAY_PACING_LOG' not in os.environ\n"
+                "time.sleep(0.4)\n"
+                "print(json.dumps({'event': 'telemetry_complete'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            for script in (rec_emit, disp_emit, rec_quiet, disp_quiet):
+                script.chmod(0o755)
+
+            # 1. Default (opt-out) run: strips ambient pacing env vars and attaches nothing.
+            with mock.patch.dict(os.environ, {
+                "AA_RECEIVER_PACING_LOG": "/tmp/should-not-leak-r",
+                "AA_DISPLAY_PACING_LOG": "/tmp/should-not-leak-d",
+                "EXPECT_NO_PACING_ENV": "1",
+            }):
+                default_cap = collect.collect(
+                    self._collector_args(rec_quiet, disp_quiet, state_dir, video_pacing=False))
+            self.assertNotIn("video_pacing", default_cap)
+
+            # 2. Stage 1 (opt-in): emits pacing logs into state_dir.
+            stage1 = collect.collect(
+                self._collector_args(rec_emit, disp_emit, state_dir, video_pacing=True))
+            self.assertTrue(stage1["video_pacing"]["available"], stage1["video_pacing"])
+            self.assertEqual((stage1["video_pacing"]["presented_joined"], stage1["video_pacing"]["complete"]),
+                             (12, True))
+
+            # 3. Stage 2 (opt-in, same state_dir): binaries emit NO pacing logs -> must not reuse stage 1.
+            stage2 = collect.collect(
+                self._collector_args(rec_quiet, disp_quiet, state_dir, video_pacing=True))
+            self.assertEqual(stage2["video_pacing"], {"available": False, "reason": "pacing_logs_missing"})
 
 
 if __name__ == "__main__":

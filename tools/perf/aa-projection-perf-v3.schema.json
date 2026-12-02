@@ -752,9 +752,233 @@
         "receiver",
         "harness_launch_to_active"
       ]
+    },
+    "video_pacing": {
+      "$ref": "#/$defs/video_pacing"
     }
   },
   "$defs": {
+    "pacing_percentiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "p50",
+        "p99",
+        "max"
+      ],
+      "properties": {
+        "p50": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "p99": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "pacing_causes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "discarded",
+        "stream_change",
+        "presenter_stall",
+        "unjoined",
+        "late",
+        "source_burst",
+        "phase_collision",
+        "indeterminate"
+      ],
+      "properties": {
+        "discarded": {
+          "$ref": "#/$defs/count"
+        },
+        "stream_change": {
+          "$ref": "#/$defs/count"
+        },
+        "presenter_stall": {
+          "$ref": "#/$defs/count"
+        },
+        "unjoined": {
+          "$ref": "#/$defs/count"
+        },
+        "late": {
+          "$ref": "#/$defs/count"
+        },
+        "source_burst": {
+          "$ref": "#/$defs/count"
+        },
+        "phase_collision": {
+          "$ref": "#/$defs/count"
+        },
+        "indeterminate": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "video_pacing": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "available",
+            "release_records",
+            "ambiguous_keys",
+            "outcomes",
+            "presented",
+            "presented_joined",
+            "presented_unjoined",
+            "late",
+            "late_unjudged",
+            "lateness_ms",
+            "spacing_error_ms",
+            "lost",
+            "causes",
+            "receiver_dropped",
+            "display_dropped",
+            "receiver_io_errors",
+            "display_io_errors",
+            "complete"
+          ],
+          "properties": {
+            "available": {
+              "const": true
+            },
+            "release_records": {
+              "$ref": "#/$defs/count"
+            },
+            "ambiguous_keys": {
+              "$ref": "#/$defs/count"
+            },
+            "outcomes": {
+              "$ref": "#/$defs/count"
+            },
+            "presented": {
+              "$ref": "#/$defs/count"
+            },
+            "presented_joined": {
+              "$ref": "#/$defs/count"
+            },
+            "presented_unjoined": {
+              "$ref": "#/$defs/count"
+            },
+            "late": {
+              "$ref": "#/$defs/bound"
+            },
+            "late_unjudged": {
+              "$ref": "#/$defs/count"
+            },
+            "lateness_ms": {
+              "$ref": "#/$defs/pacing_percentiles"
+            },
+            "spacing_error_ms": {
+              "$ref": "#/$defs/pacing_percentiles"
+            },
+            "lost": {
+              "$ref": "#/$defs/count"
+            },
+            "causes": {
+              "$ref": "#/$defs/pacing_causes"
+            },
+            "receiver_dropped": {
+              "$ref": "#/$defs/count"
+            },
+            "display_dropped": {
+              "$ref": "#/$defs/count"
+            },
+            "receiver_io_errors": {
+              "const": 0
+            },
+            "display_io_errors": {
+              "const": 0
+            },
+            "complete": {
+              "const": true
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "available",
+            "reason"
+          ],
+          "properties": {
+            "available": {
+              "const": false
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1
+            },
+            "release_records": {
+              "$ref": "#/$defs/count"
+            },
+            "ambiguous_keys": {
+              "$ref": "#/$defs/count"
+            },
+            "outcomes": {
+              "$ref": "#/$defs/count"
+            },
+            "presented": {
+              "$ref": "#/$defs/count"
+            },
+            "presented_joined": {
+              "$ref": "#/$defs/count"
+            },
+            "presented_unjoined": {
+              "$ref": "#/$defs/count"
+            },
+            "late": {
+              "$ref": "#/$defs/bound"
+            },
+            "late_unjudged": {
+              "$ref": "#/$defs/count"
+            },
+            "lateness_ms": {
+              "$ref": "#/$defs/pacing_percentiles"
+            },
+            "spacing_error_ms": {
+              "$ref": "#/$defs/pacing_percentiles"
+            },
+            "lost": {
+              "$ref": "#/$defs/count"
+            },
+            "causes": {
+              "$ref": "#/$defs/pacing_causes"
+            },
+            "receiver_dropped": {
+              "$ref": "#/$defs/bound"
+            },
+            "display_dropped": {
+              "$ref": "#/$defs/bound"
+            },
+            "receiver_io_errors": {
+              "$ref": "#/$defs/bound"
+            },
+            "display_io_errors": {
+              "$ref": "#/$defs/bound"
+            },
+            "complete": {
+              "type": "boolean"
+            }
+          }
+        }
+      ]
+    },
     "count": {
       "type": "integer",
       "minimum": 0
