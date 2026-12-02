@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // #85 PR 7 (docs/gpu-video.md §12): the presenter's one-slot record of what it
-// did with each frame, the droppable telemetry lane it writes to, and a replay
+// did with each frame, the isolated file log it is written to, and a replay
 // of the A26 Wi-Fi capture through the real #256 content clock. Lateness and
 // causes are judged by tools/perf/aa_video_pacing.py (tests/perf).
+#include <aa/diagnostics/PacingLog.hpp>
 #include <aa/display/PresentationPacing.hpp>
-#include <aa/display/TelemetryWriter.hpp>
 
 #include "VideoContentClock.hpp"
 
@@ -15,6 +15,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -25,182 +27,171 @@
 namespace {
 
 using aa::display::PresentationPacing;
-using aa::display::TelemetryWriter;
+using aa::diagnostics::RecordFileLog;
 
 constexpr std::int64_t kMs = 1'000'000;
 constexpr std::int64_t kRefresh = 16'666'667;
 constexpr std::int64_t kT0 = 10'000 * kMs;
 
-TEST(PresentationPacing, EveryOfferEndsPresentedSupersededOrDiscarded) {
+using Kind = PresentationPacing::Kind;
+
+TEST(PresentationPacing, EveryOfferGetsExactlyOneOutcome) {
     PresentationPacing pacing;
     pacing.set_refresh_ns(kRefresh);
-    EXPECT_FALSE(pacing.begin_stream(1, kT0));
+    pacing.set_generation(1);
     EXPECT_FALSE(pacing.offer(1, 100, kT0 + 1 * kMs));
     const auto replaced = pacing.offer(2, 200, kT0 + 3 * kMs);
     ASSERT_TRUE(replaced);
+    EXPECT_EQ(replaced->kind, Kind::superseded);
     EXPECT_EQ(replaced->frame, 1U);
-    EXPECT_EQ(replaced->timestamp_ns, 100U);
     EXPECT_EQ(replaced->by_frame, 2U);
     EXPECT_EQ(replaced->by_timestamp_ns, 200U);
     EXPECT_EQ(replaced->offered_ns, kT0 + 1 * kMs);
-    EXPECT_EQ(replaced->lost_ns, kT0 + 3 * kMs);
+    EXPECT_EQ(replaced->at_ns, kT0 + 3 * kMs);
     EXPECT_EQ(replaced->owed_since_ns, kT0 + 1 * kMs);
-    EXPECT_FALSE(replaced->last_pass_ns); // no pass yet in this stream
+    EXPECT_EQ(replaced->last_pass_ns, 0); // no pass yet
     EXPECT_EQ(replaced->refresh_ns, kRefresh);
-    EXPECT_EQ(replaced->generation, 1U);
-
     // A third frame before any pass: still owed since the first.
     const auto again = pacing.offer(3, 300, kT0 + 5 * kMs);
     ASSERT_TRUE(again);
     EXPECT_EQ(again->owed_since_ns, kT0 + 1 * kMs);
 
-    EXPECT_TRUE(pacing.pass(kT0 + 16 * kMs));
+    const auto drawn = pacing.pass(kT0 + 16 * kMs);
+    ASSERT_TRUE(drawn);
+    EXPECT_EQ(drawn->kind, Kind::presented);
+    EXPECT_EQ(drawn->frame, 3U);
+    EXPECT_EQ(drawn->at_ns, kT0 + 16 * kMs);
     EXPECT_FALSE(pacing.pass(kT0 + 33 * kMs)); // a redraw presents nothing new
+
     EXPECT_FALSE(pacing.offer(4, 400, kT0 + 40 * kMs));
-    const auto replaced_after_pass = pacing.offer(5, 500, kT0 + 45 * kMs);
-    ASSERT_TRUE(replaced_after_pass);
-    EXPECT_EQ(replaced_after_pass->last_pass_ns, kT0 + 16 * kMs);
-    EXPECT_EQ(replaced_after_pass->owed_since_ns, kT0 + 40 * kMs);
-
-    // Stop before paint: the pending frame gets its terminal disposition.
-    const auto discarded = pacing.end_stream(kT0 + 50 * kMs);
-    ASSERT_TRUE(discarded);
-    EXPECT_EQ(discarded->frame, 5U);
-    EXPECT_EQ(discarded->disposition, PresentationPacing::Disposition::stream_end);
-    EXPECT_FALSE(discarded->by_frame);
-    EXPECT_FALSE(pacing.end_stream(kT0 + 51 * kMs));
-    EXPECT_FALSE(pacing.pass(kT0 + 60 * kMs));
-
-    const auto& stats = pacing.stats();
-    EXPECT_EQ(stats.offered, 5U);
-    EXPECT_EQ(stats.presented + stats.superseded + stats.stream_end, stats.offered);
+    const auto dropped = pacing.discard(kT0 + 41 * kMs);
+    ASSERT_TRUE(dropped);
+    EXPECT_EQ(dropped->kind, Kind::discarded);
+    EXPECT_EQ(dropped->frame, 4U);
+    EXPECT_EQ(dropped->last_pass_ns, kT0 + 16 * kMs);
+    EXPECT_FALSE(pacing.discard(kT0 + 42 * kMs));
+    EXPECT_FALSE(pacing.pass(kT0 + 50 * kMs));
 }
 
-TEST(PresentationPacing, NewStreamDiscardsThePendingFrameAndForgetsThePresenterPhase) {
-    // An in-place decoder reopen with increasing timestamps is still a new
-    // generation: the old frame is discarded, not superseded by the new one.
+TEST(PresentationPacing, APendingFrameKeepsItsGenerationAcrossAStreamChange) {
+    // Profile reopen: the widget still paints the frame it holds, so the
+    // recorder neither discards it nor moves it to the new generation.
     PresentationPacing pacing;
-    static_cast<void>(pacing.begin_stream(1, kT0));
+    pacing.set_generation(1);
+    EXPECT_FALSE(pacing.offer(10, 1000, kT0));
+    pacing.set_generation(2);
+    const auto drawn = pacing.pass(kT0 + 10 * kMs);
+    ASSERT_TRUE(drawn);
+    EXPECT_EQ(drawn->kind, Kind::presented);
+    EXPECT_EQ(drawn->generation, 1U);
+    EXPECT_FALSE(pacing.discard(kT0 + 11 * kMs));
+    EXPECT_FALSE(pacing.offer(11, 1001, kT0 + 20 * kMs));
+    const auto next = pacing.pass(kT0 + 30 * kMs);
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->generation, 2U);
+}
+
+TEST(PresentationPacing, RefreshIsTheOneInEffectAtEachOutcome) {
+    PresentationPacing pacing;
     EXPECT_FALSE(pacing.offer(1, 100, kT0));
-    EXPECT_TRUE(pacing.pass(kT0 + 10 * kMs));
-    EXPECT_FALSE(pacing.offer(2, 200, kT0 + 20 * kMs));
-    const auto discarded = pacing.begin_stream(2, kT0 + 25 * kMs);
-    ASSERT_TRUE(discarded);
-    EXPECT_EQ(discarded->frame, 2U);
-    EXPECT_EQ(discarded->generation, 1U);
-    EXPECT_EQ(PresentationPacing::lost_json(*discarded).rfind("{\"event\":\"video_stream_discarded\"", 0), 0U);
-    EXPECT_EQ(pacing.generation(), 2U);
-    EXPECT_FALSE(pacing.offer(3, 300, kT0 + 30 * kMs));
-    const auto replaced = pacing.offer(4, 400, kT0 + 31 * kMs);
-    ASSERT_TRUE(replaced);
-    EXPECT_EQ(replaced->generation, 2U);
-    EXPECT_FALSE(replaced->last_pass_ns); // the old stream's pass does not count
-}
-
-TEST(PresentationPacing, UnknownRefreshIsReportedAsUnknown) {
-    PresentationPacing pacing;
-    EXPECT_FALSE(pacing.refresh_ns());
     pacing.set_refresh_ns(kRefresh);
-    EXPECT_EQ(pacing.refresh_ns(), kRefresh);
-    pacing.set_refresh_ns(std::nullopt); // e.g. moved to a screen with no rate
-    EXPECT_FALSE(pacing.refresh_ns());
+    const auto a = pacing.pass(kT0 + kMs);
+    ASSERT_TRUE(a);
+    EXPECT_EQ(a->refresh_ns, kRefresh);
+    pacing.set_refresh_ns(std::nullopt); // moved to a screen with no rate
+    EXPECT_FALSE(pacing.offer(2, 200, kT0 + 2 * kMs));
+    const auto b = pacing.pass(kT0 + 3 * kMs);
+    ASSERT_TRUE(b);
+    EXPECT_EQ(b->refresh_ns, 0);
+    EXPECT_NE(PresentationPacing::json(*b).find("\"refresh_ns\":null"), std::string::npos);
     pacing.set_refresh_ns(0);
-    EXPECT_FALSE(pacing.refresh_ns());
-    EXPECT_FALSE(pacing.offer(1, 100, kT0));
-    const auto replaced = pacing.offer(2, 200, kT0 + kMs);
-    ASSERT_TRUE(replaced);
-    EXPECT_NE(PresentationPacing::lost_json(*replaced).find("\"refresh_ns\":null"), std::string::npos);
+    EXPECT_FALSE(pacing.offer(3, 300, kT0 + 4 * kMs));
+    EXPECT_EQ(pacing.pass(kT0 + 5 * kMs)->refresh_ns, 0);
 }
 
 TEST(PresentationPacing, TimestampsAreCarriedUnchangedOverTheWholeUnsignedRange) {
-    // No conversion, no arithmetic: 2^63 and above stay exact (UBSan-clean).
     PresentationPacing pacing;
     constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
     constexpr std::uint64_t kHigh = std::uint64_t{1} << 63;
     EXPECT_FALSE(pacing.offer(1, kHigh, kT0));
     const auto replaced = pacing.offer(2, kMax, kT0 + kMs);
     ASSERT_TRUE(replaced);
-    EXPECT_EQ(replaced->timestamp_ns, kHigh);
-    EXPECT_EQ(replaced->by_timestamp_ns, kMax);
-    const auto json = PresentationPacing::lost_json(*replaced);
+    const auto json = PresentationPacing::json(*replaced);
     EXPECT_NE(json.find("\"timestamp_ns\":9223372036854775808,"), std::string::npos) << json;
     EXPECT_NE(json.find("\"by_timestamp_ns\":18446744073709551615,"), std::string::npos) << json;
 }
 
-TEST(PresentationPacing, RecordsAndSummary) {
+TEST(PresentationPacing, OutcomeJson) {
     PresentationPacing pacing;
     pacing.set_refresh_ns(kRefresh);
-    static_cast<void>(pacing.begin_stream(3, kT0));
-    EXPECT_FALSE(pacing.take_summary(kT0, 0));
+    pacing.set_generation(3);
     EXPECT_FALSE(pacing.offer(1, 100, kT0 + kMs));
     const auto replaced = pacing.offer(2, 200, kT0 + 2 * kMs);
     ASSERT_TRUE(replaced);
-    EXPECT_EQ(PresentationPacing::lost_json(*replaced),
-              "{\"event\":\"video_superseded\",\"frame\":1,\"timestamp_ns\":100,\"generation\":3,"
-              "\"offered_ns\":10001000000,\"lost_ns\":10002000000,\"by_frame\":2,\"by_timestamp_ns\":200,"
+    EXPECT_EQ(PresentationPacing::json(*replaced),
+              "{\"event\":\"video_outcome\",\"kind\":\"superseded\",\"frame\":1,\"timestamp_ns\":100,"
+              "\"generation\":3,\"offered_ns\":10001000000,\"at_ns\":10002000000,\"by_frame\":2,"
+              "\"by_timestamp_ns\":200,\"owed_since_ns\":10001000000,\"last_pass_ns\":null,"
+              "\"refresh_ns\":16666667}\n");
+    EXPECT_EQ(PresentationPacing::json(*pacing.pass(kT0 + 16 * kMs)),
+              "{\"event\":\"video_outcome\",\"kind\":\"presented\",\"frame\":2,\"timestamp_ns\":200,"
+              "\"generation\":3,\"offered_ns\":10002000000,\"at_ns\":10016000000,"
               "\"owed_since_ns\":10001000000,\"last_pass_ns\":null,\"refresh_ns\":16666667}\n");
-    EXPECT_FALSE(pacing.take_summary(kT0 + 3 * kMs, 0)); // anchors the interval
-    EXPECT_TRUE(pacing.pass(kT0 + 16 * kMs));
-    EXPECT_FALSE(pacing.take_summary(kT0 + 900 * kMs, 0));
-    const auto summary = pacing.take_summary(kT0 + 1'004 * kMs, 7);
-    ASSERT_TRUE(summary);
-    EXPECT_EQ(*summary,
-              "{\"event\":\"video_pacing\",\"generation\":3,\"refresh_ns\":16666667,\"offered\":2,"
-              "\"presented\":1,\"superseded\":1,\"stream_end\":0,\"records_dropped\":7}\n");
-    EXPECT_FALSE(pacing.take_summary(kT0 + 3'000 * kMs, 7)); // nothing offered since
 }
 
-// ---- The writer's droppable lane (finding: pacing must never displace
-// qualification records, and is never written on the GUI thread).
+// ---- The isolated file log.
 
-TEST(TelemetryWriterDroppable, BurstOnASlowSinkNeverDisplacesMainRecords) {
-    std::mutex mutex;
-    std::vector<std::string> written;
-    std::atomic<bool> slow{true};
-    TelemetryWriter writer(
-        [&](const std::string& line) {
-            if (slow.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
-            std::lock_guard lock(mutex);
-            written.push_back(line);
-            return true;
-        },
-        /*capacity=*/8, /*droppable_capacity=*/4);
-    writer.set_completion_record("{\"event\":\"telemetry_complete\"}");
-    // A 60 fps supersession burst far beyond the lane, interleaved with the
-    // legacy records the main queue must keep.
-    std::size_t accepted_droppable = 0;
-    for (int i = 0; i < 200; ++i) {
-        if (writer.enqueue_droppable("{\"event\":\"video_superseded\",\"frame\":" + std::to_string(i) + "}")) {
-            ++accepted_droppable;
-        }
-        if (i % 40 == 0) {
-            ASSERT_TRUE(writer.enqueue("{\"event\":\"video_presented\",\"frame\":" + std::to_string(i) + "}"));
-            ASSERT_TRUE(writer.drain(std::chrono::seconds{2}));
-        }
+struct Probe final {
+    std::uint64_t value;
+};
+std::string probe_json(const Probe& probe) { return "{\"v\":" + std::to_string(probe.value) + "}\n"; }
+
+std::string read_file(const std::string& path) {
+    std::ifstream in(path);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+TEST(RecordFileLog, WritesInOrderAndEndsWithTheDropCount) {
+    const auto path = testing::TempDir() + "pacing_log_order.jsonl";
+    {
+        auto log = RecordFileLog<Probe>::open(path, probe_json, 8);
+        ASSERT_TRUE(log);
+        for (std::uint64_t i = 1; i <= 3; ++i) { EXPECT_TRUE(log->push(Probe{i})); }
+        log->flush();
+        EXPECT_EQ(read_file(path), "{\"v\":1}\n{\"v\":2}\n{\"v\":3}\n");
     }
-    slow.store(false);
-    EXPECT_TRUE(writer.close(std::chrono::seconds{5}));
-    EXPECT_FALSE(writer.failed());
-    EXPECT_EQ(writer.undelivered(), 0U);
-    EXPECT_GT(writer.droppable_dropped(), 0U);
-    EXPECT_EQ(accepted_droppable + writer.droppable_dropped(), 200U);
-
-    std::lock_guard lock(mutex);
-    std::size_t presented = 0;
-    for (const auto& line : written) { presented += line.find("video_presented") != std::string::npos; }
-    EXPECT_EQ(presented, 5U);
-    ASSERT_GE(written.size(), 2U);
-    EXPECT_EQ(written[written.size() - 2],
-              "{\"event\":\"telemetry_droppable_dropped\",\"dropped\":" +
-                  std::to_string(writer.droppable_dropped()) + "}\n");
-    EXPECT_EQ(written.back(), "{\"event\":\"telemetry_complete\"}\n");
+    EXPECT_EQ(read_file(path), "{\"v\":1}\n{\"v\":2}\n{\"v\":3}\n{\"event\":\"pacing_log_end\",\"dropped\":0}\n");
 }
 
-TEST(TelemetryWriterDroppable, ClosedOrFailedWriterDropsAndCounts) {
-    TelemetryWriter writer([](const std::string&) { return true; });
-    EXPECT_TRUE(writer.close());
-    EXPECT_FALSE(writer.enqueue_droppable("{\"event\":\"video_pacing\"}"));
-    EXPECT_EQ(writer.droppable_dropped(), 1U);
+TEST(RecordFileLog, AFullRingDropsAndCountsWithoutWaiting) {
+    // The writer is held inside a format call; pushes beyond the ring drop at once.
+    static std::mutex gate;
+    std::unique_lock hold(gate);
+    const auto path = testing::TempDir() + "pacing_log_full.jsonl";
+    std::uint64_t dropped = 0;
+    {
+        auto log = RecordFileLog<Probe>::open(path, [](const Probe& probe) {
+            std::lock_guard wait(gate);
+            return probe_json(probe);
+        }, 4);
+        ASSERT_TRUE(log);
+        EXPECT_TRUE(log->push(Probe{0})); // the writer takes it and blocks in format
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto before = std::chrono::steady_clock::now();
+        std::size_t accepted = 0;
+        for (std::uint64_t i = 1; i <= 100; ++i) { accepted += log->push(Probe{i}) ? 1U : 0U; }
+        EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::milliseconds(50));
+        EXPECT_EQ(accepted, 4U);
+        dropped = log->dropped();
+        EXPECT_EQ(dropped, 96U);
+        hold.unlock();
+    }
+    const auto text = read_file(path);
+    EXPECT_NE(text.find("{\"event\":\"pacing_log_end\",\"dropped\":96}\n"), std::string::npos) << text;
+}
+
+TEST(RecordFileLog, AnUnopenableFileGivesNoLog) {
+    EXPECT_FALSE(RecordFileLog<Probe>::open("/nonexistent-dir/pacing.jsonl", probe_json));
 }
 
 // ---- Schedule replay: the A26 Wi-Fi capture through the #256 content clock.
@@ -252,16 +243,16 @@ std::vector<Frame> replay_capture(bool phone_pacing) {
 }
 
 struct Played final {
-    std::vector<PresentationPacing::Lost> lost{};
+    std::size_t offered{};
+    std::size_t superseded{};
     std::vector<std::pair<std::size_t, std::int64_t>> drawn{}; // frame index, pass time
-    PresentationPacing::Stats stats{};
 };
 
 // The recorder driven at 60 Hz passes, offers first at the same instant.
 Played play(const std::vector<Frame>& frames, std::int64_t phase) {
     PresentationPacing pacing;
     pacing.set_refresh_ns(kRefresh);
-    static_cast<void>(pacing.begin_stream(1, frames.front().offered));
+    pacing.set_generation(1);
     Played run;
     std::int64_t vsync = frames.front().offered - frames.front().offered % kRefresh + phase;
     const std::int64_t end = frames.back().offered + 100 * kMs;
@@ -269,16 +260,14 @@ Played play(const std::vector<Frame>& frames, std::int64_t phase) {
     std::optional<std::size_t> pending;
     while (next < frames.size() || vsync <= end) {
         if (next < frames.size() && (vsync > end || frames[next].offered <= vsync)) {
-            if (auto lost = pacing.offer(next + 1, frames[next].stamp, frames[next].offered)) {
-                run.lost.push_back(*lost);
-            }
+            if (pacing.offer(next + 1, frames[next].stamp, frames[next].offered)) { ++run.superseded; }
+            ++run.offered;
             pending = next++;
             continue;
         }
         if (pacing.pass(vsync)) { run.drawn.emplace_back(*pending, vsync); }
         vsync += kRefresh;
     }
-    run.stats = pacing.stats();
     return run;
 }
 
@@ -294,11 +283,11 @@ TEST(PresentationPacingReplay, PhonePacingIsSmoothAgainstThePhoneAndOnTimeAgains
     const Played arrival = play(arrival_frames, 4 * kMs);
     ASSERT_GT(phone_frames.size(), 2'000U);
     for (const auto* run : {&phone, &arrival}) {
-        EXPECT_EQ(run->stats.presented + run->stats.superseded + run->stats.stream_end, run->stats.offered);
+        EXPECT_EQ(run->drawn.size() + run->superseded, run->offered);
     }
     // 1 of 2,159 superseded against 390 (at the time of writing).
-    EXPECT_LE(phone.stats.superseded, 5U);
-    EXPECT_GT(arrival.stats.superseded, 300U);
+    EXPECT_LE(phone.superseded, 5U);
+    EXPECT_GT(arrival.superseded, 300U);
 
     // Smoothness against the phone's own spacing, after the first 10 s as in
     // #256: p99 8.4 ms against 116.6 ms.

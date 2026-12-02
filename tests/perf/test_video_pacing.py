@@ -25,158 +25,209 @@ REFRESH = 16_666_667
 T0 = 10_000 * MS
 
 
-def release(stamp: int, slot: int, epoch: int = 1, arrived: int | None = None) -> dict:
-    return {"event": "video_release", "timestamp_ns": stamp, "slot_ns": slot,
-            "arrived_ns": slot if arrived is None else arrived, "released_ns": slot, "stream_epoch": epoch}
+def release(frame: int, stamp: int, slot: int, epoch: int = 1) -> dict:
+    return {"event": "video_release", "frame": frame, "timestamp_ns": stamp, "stream_epoch": epoch,
+            "slot_ns": slot, "arrived_ns": slot, "released_ns": slot}
 
 
 class Presenter:
-    """The display's one-slot mailbox and its records (PresentationPacing), on a vsync."""
+    """The display's one-slot mailbox and its video_outcome records, on a vsync.
 
-    def __init__(self, refresh: int | None = REFRESH, phase: int = 0) -> None:
-        self.refresh, self.phase = refresh, phase
+    A pass at a vsync draws the pending frame only when it was offered at
+    least `latch` before it (a renderer that samples the mailbox early)."""
+
+    def __init__(self, refresh: int | None = REFRESH, phase: int = 0, latch: int = 0) -> None:
+        self.refresh, self.phase, self.latch = refresh, phase, latch
         self.records: list[dict] = []
         self.pending: dict | None = None
         self.owed_since = 0
         self.last_pass: int | None = None
-        self.frame = 0
 
-    def offer(self, stamp: int, at: int) -> None:
-        self.frame += 1
+    def _record(self, kind: str, at: int, **extra) -> dict:
+        p = self.pending
+        record = {"event": "video_outcome", "kind": kind, "frame": p["frame"], "timestamp_ns": p["stamp"],
+                  "generation": 1, "offered_ns": p["at"], "at_ns": at, **extra,
+                  "owed_since_ns": self.owed_since, "last_pass_ns": self.last_pass, "refresh_ns": self.refresh}
+        self.records.append(record)
+        return record
+
+    def offer(self, frame: int, stamp: int, at: int) -> None:
         if self.pending is not None:
-            self.records.append({"event": "video_superseded", "frame": self.pending["frame"],
-                                 "timestamp_ns": self.pending["stamp"], "generation": 1,
-                                 "offered_ns": self.pending["at"], "lost_ns": at, "by_frame": self.frame,
-                                 "by_timestamp_ns": stamp, "owed_since_ns": self.owed_since,
-                                 "last_pass_ns": self.last_pass, "refresh_ns": self.refresh})
+            self._record("superseded", at, by_frame=frame, by_timestamp_ns=stamp)
         else:
             self.owed_since = at
-        self.pending = {"frame": self.frame, "stamp": stamp, "at": at}
+        self.pending = {"frame": frame, "stamp": stamp, "at": at}
 
     def draw(self, at: int) -> None:
-        if self.pending is None:
+        if self.pending is None or self.pending["at"] > at - self.latch:
             return
-        self.records.append({"event": "video_presented", "frame": self.pending["frame"],
-                             "scheduled_ns": self.pending["stamp"], "completed_ns": at})
+        self._record("presented", at)
         self.pending = None
         self.last_pass = at
 
-    def play(self, offers: list[tuple[int, int]], stall: tuple[int, int] | None = None) -> list[dict]:
+    def play(self, offers: list[tuple[int, int, int]], stall: tuple[int, int] | None = None) -> list[dict]:
         period = self.refresh or REFRESH
-        vsync = offers[0][1] - offers[0][1] % period + self.phase
-        end = offers[-1][1] + 100 * MS
+        vsync = offers[0][2] - offers[0][2] % period + self.phase
+        end = offers[-1][2] + 100 * MS
         index = 0
         while index < len(offers) or vsync <= end:
-            if index < len(offers) and (vsync > end or offers[index][1] <= vsync):
+            if index < len(offers) and (vsync > end or offers[index][2] <= vsync):
                 self.offer(*offers[index])
                 index += 1
                 continue
             if stall is None or not stall[0] <= vsync < stall[1]:
                 self.draw(vsync)
             vsync += period
-        self.records.append({"event": "video_pacing", "generation": 1, "refresh_ns": self.refresh,
-                             "records_dropped": 0})
+        self.records.append({"event": "pacing_log_end", "dropped": 0})
         return self.records
 
 
-def steady(start: int, step: int, frames: int, offset: int, hold: int = 120 * MS) -> tuple[list[dict], list[tuple[int, int]]]:
+def steady(start: int, step: int, frames: int, offset: int, hold: int = 120 * MS,
+           first_frame: int = 1, epoch: int = 1) -> tuple[list[dict], list[tuple[int, int, int]]]:
     """Frames whose slots are stamp + hold, offered `offset` after the slot."""
     receiver, offers = [], []
     for i in range(frames):
         stamp = start + i * step
-        receiver.append(release(stamp, stamp + hold))
-        offers.append((stamp, stamp + hold + offset))
+        receiver.append(release(first_frame + i, stamp, stamp + hold, epoch))
+        offers.append((first_frame + i, stamp, stamp + hold + offset))
     return receiver, offers
+
+
+def end(records: list[dict]) -> list[dict]:
+    return records + [{"event": "pacing_log_end", "dropped": 0}]
 
 
 class Lateness(unittest.TestCase):
     def test_on_time_feed(self):
         receiver, offers = steady(T0, 33_333_333, 300, 5 * MS)
-        report = pacing.analyze(receiver, Presenter(phase=7 * MS).play(offers))
-        self.assertEqual(report["presented"], 300)
-        self.assertEqual(report["presented_joined"], 300)
-        self.assertEqual(report["late"], 0)
-        self.assertEqual(report["lost"], 0)
+        report = pacing.analyze(end(receiver), Presenter(phase=7 * MS).play(offers))
+        self.assertEqual((report["presented"], report["presented_joined"], report["late"], report["lost"]),
+                         (300, 300, 0, 0))
         self.assertLess(report["spacing_error_ms"]["p99"], 17)
+        self.assertTrue(report["complete"])
 
     def test_slow_drain_stays_late(self):
-        # Sol's case: a backlog draining 0.2 ms a frame from 100 ms late is
-        # reported as about 100-94 ms late for its whole length, never rebased.
+        # Sol: a backlog draining 0.2 ms a frame from 100 ms late stays about
+        # 100-94 ms late for its whole length.
         receiver, offers = steady(T0, 33_333_333, 32, 0)
-        offers = [(stamp, at + 100 * MS - i * MS // 5) for i, (stamp, at) in enumerate(offers)]
-        report = pacing.analyze(receiver, Presenter(phase=3 * MS).play(offers))
+        offers = [(f, stamp, at + 100 * MS - i * MS // 5) for i, (f, stamp, at) in enumerate(offers)]
+        records = Presenter(phase=3 * MS).play(offers)
+        report = pacing.analyze(receiver, records)
         self.assertEqual(report["late"], 32)
-        self.assertGreater(report["lateness_ms"]["p50"], 93.0)
-        lateness = [e["completed_ns"] - (e["scheduled_ns"] + 120 * MS)
-                    for e in Presenter(phase=3 * MS).play(offers) if e["event"] == "video_presented"]
+        lateness = [r["at_ns"] - (r["timestamp_ns"] + 120 * MS) for r in records if r.get("kind") == "presented"]
         self.assertGreater(min(lateness), 93 * MS)
 
     def test_decoder_delay_and_longer_hold_are_told_apart(self):
-        # The same paint times: once because decode got 40 ms slower (late),
-        # once because the receiver's hold rose by 40 ms (on time).
         receiver, offers = steady(T0, 33_333_333, 90, 45 * MS, hold=120 * MS)
         slow = pacing.analyze(receiver, Presenter(phase=7 * MS).play(offers))
-        receiver_hold, offers_hold = steady(T0, 33_333_333, 90, 5 * MS, hold=160 * MS)
-        held = pacing.analyze(receiver_hold, Presenter(phase=7 * MS).play(offers_hold))
-        self.assertEqual(slow["late"], 90)
-        self.assertEqual(held["late"], 0)
+        receiver, offers = steady(T0, 33_333_333, 90, 5 * MS, hold=160 * MS)
+        held = pacing.analyze(receiver, Presenter(phase=7 * MS).play(offers))
+        self.assertEqual((slow["late"], held["late"]), (90, 0))
 
     def test_late_burst_after_a_drought(self):
         receiver, offers = steady(T0, REFRESH, 120, 5 * MS)
-        released = offers[60][1] + 600 * MS
-        offers = offers[:60] + [(stamp, max(at, released + (i * 2 * MS))) for i, (stamp, at) in enumerate(offers[60:])]
+        released = offers[60][2] + 600 * MS
+        offers = offers[:60] + [(f, s, max(at, released + i * 2 * MS)) for i, (f, s, at) in enumerate(offers[60:])]
         report = pacing.analyze(receiver, Presenter(phase=4 * MS).play(offers))
         self.assertGreater(report["causes"]["late"], 10)
         self.assertEqual(report["causes"]["phase_collision"], 0)
         self.assertEqual(report["causes"]["presenter_stall"], 0)
         self.assertGreater(report["lateness_ms"]["max"], 500)
 
-    def test_clock_discontinuity_and_new_stream(self):
-        # A new receiver stream whose timestamps restart lower: every frame
-        # still joins on its own slot; nothing is late.
+    def test_paint_is_judged_with_the_refresh_in_effect_then(self):
+        # 40 ms after the slot: late at 60 Hz (2 x 16.7), on time at 24 Hz (2 x 41.7).
+        receiver, offers = steady(T0, 100 * MS, 2, 40 * MS)
+        records = [{"event": "video_outcome", "kind": "presented", "frame": f, "timestamp_ns": s, "generation": 1,
+                    "offered_ns": at, "at_ns": at, "owed_since_ns": at, "last_pass_ns": None,
+                    "refresh_ns": refresh} for (f, s, at), refresh in zip(offers, (REFRESH, 41_666_667))]
+        report = pacing.analyze(receiver, end(records))
+        self.assertEqual(report["late"], 1)
+
+
+class Joining(unittest.TestCase):
+    def test_new_stream_with_restarted_timestamps(self):
         receiver, offers = steady(T0, 33_333_333, 60, 5 * MS)
-        later = offers[-1][1] + 200 * MS
-        second = [release(T0 - 5_000 * MS + i * 33_333_333, later + i * 33_333_333, epoch=2) for i in range(60)]
-        offers += [(r["timestamp_ns"], r["slot_ns"] + 5 * MS) for r in second]
+        later = offers[-1][2] + 200 * MS
+        second = [release(61 + i, T0 - 5_000 * MS + i * 33_333_333, later + i * 33_333_333, epoch=2)
+                  for i in range(60)]
+        offers += [(r["frame"], r["timestamp_ns"], r["slot_ns"] + 5 * MS) for r in second]
         report = pacing.analyze(receiver + second, Presenter(phase=9 * MS).play(offers))
-        self.assertEqual(report["presented_joined"], 120)
-        self.assertEqual(report["late"], 0)
+        self.assertEqual((report["presented_joined"], report["late"]), (120, 0))
+
+    def test_missing_record_is_unjoined_never_another_streams(self):
+        # Sol's fixtures: frame 5's record is missing; another stream has a
+        # record with its timestamp (or its id) whose slot is 908 ms later or
+        # 892 ms earlier. Neither may be used.
+        receiver, offers = steady(T0, 33_333_333, 10, 5 * MS)
+        missing = receiver.pop(4)
+        receiver.append(release(905, missing["timestamp_ns"], missing["slot_ns"] + 908 * MS, epoch=2))
+        receiver.append(release(5, missing["timestamp_ns"] + 1, missing["slot_ns"] - 892 * MS, epoch=2))
+        report = pacing.analyze(receiver, Presenter(phase=7 * MS).play(offers))
+        self.assertEqual(report["presented_unjoined"], 1)
+        self.assertEqual(report["presented_joined"], 9)
+        self.assertLess(report["lateness_ms"]["max"], 40)
+
+    def test_duplicate_keys_are_not_joined(self):
+        releases, ambiguous = pacing.releases_by_key([release(1, 100, T0), release(1, 100, T0 + MS)])
+        self.assertEqual((releases, ambiguous), ({}, 1))
+
+    def test_nothing_joined_is_not_judged(self):
+        _, offers = steady(T0, 33_333_333, 10, 5 * MS)
+        report = pacing.analyze([], Presenter().play(offers))
+        self.assertEqual(report["presented_unjoined"], 10)
+        self.assertIsNone(report["late"])
+        self.assertFalse(report["complete"])
 
 
 class Causes(unittest.TestCase):
     def lost(self, **overrides) -> dict:
-        record = {"event": "video_superseded", "frame": 1, "timestamp_ns": 100, "generation": 1,
-                  "offered_ns": T0 + 2 * MS, "lost_ns": T0 + 12 * MS, "by_frame": 2, "by_timestamp_ns": 200,
-                  "owed_since_ns": T0 + 2 * MS, "last_pass_ns": T0 - 14 * MS, "refresh_ns": REFRESH}
+        # A arrives 2 ms after its slot; the next pass is expected at +2.7 ms
+        # (last pass at -14 ms); B arrives at +12 ms, 2 ms after its slot.
+        record = {"event": "video_outcome", "kind": "superseded", "frame": 1, "timestamp_ns": 100,
+                  "generation": 1, "offered_ns": T0 + 2 * MS, "at_ns": T0 + 12 * MS, "by_frame": 2,
+                  "by_timestamp_ns": 200, "owed_since_ns": T0 + 2 * MS, "last_pass_ns": T0 - 14 * MS,
+                  "refresh_ns": REFRESH}
         record.update(overrides)
         return record
 
-    def slots(self, a: int = T0, b: int = T0 + REFRESH, epoch_b: int = 1) -> dict:
-        return pacing.slots_by_timestamp([release(100, a), release(200, b, epoch=epoch_b)])[0]
+    def releases(self, a: int = T0, b: int = T0 + 10 * MS, epoch_b: int = 1) -> dict:
+        return pacing.releases_by_key([release(1, 100, a), release(2, 200, b, epoch_b)])[0]
 
     def test_each_cause(self):
-        self.assertEqual(pacing.classify(self.lost(), self.slots()), "phase_collision")
-        self.assertEqual(pacing.classify(self.lost(), self.slots(b=T0 + 3 * MS)), "source_burst")
-        self.assertEqual(pacing.classify(self.lost(offered_ns=T0 + 20 * MS, owed_since_ns=T0 + 20 * MS,
-                                                   lost_ns=T0 + 25 * MS), self.slots()), "late")
-        self.assertEqual(pacing.classify(self.lost(lost_ns=T0 + 30 * MS), self.slots()), "presenter_stall")
-        self.assertEqual(pacing.classify(self.lost(), self.slots(epoch_b=2)), "stream_change")
-        self.assertEqual(pacing.classify(self.lost(event="video_stream_discarded"), self.slots()), "stream_end")
-        self.assertEqual(pacing.classify(self.lost(timestamp_ns=999), self.slots()), "unjoined")
-        self.assertEqual(pacing.classify(self.lost(by_timestamp_ns=999), self.slots()), "unjoined")
+        c = pacing.classify
+        self.assertEqual(c(self.lost(), self.releases()), "phase_collision")
+        self.assertEqual(c(self.lost(), self.releases(b=T0 + 3 * MS)), "source_burst")
+        self.assertEqual(c(self.lost(offered_ns=T0 + 20 * MS, owed_since_ns=T0 + 20 * MS, at_ns=T0 + 25 * MS),
+                           self.releases(b=T0 + 20 * MS)), "late")
+        self.assertEqual(c(self.lost(at_ns=T0 + 30 * MS), self.releases()), "presenter_stall")
+        self.assertEqual(c(self.lost(), self.releases(epoch_b=2)), "stream_change")
+        self.assertEqual(c(self.lost(kind="discarded"), self.releases()), "discarded")
+        self.assertEqual(c(self.lost(timestamp_ns=999), self.releases()), "unjoined")
+        self.assertEqual(c(self.lost(by_frame=3), self.releases()), "unjoined")
 
-    def test_phase_needs_a_known_refresh_and_pass(self):
-        self.assertEqual(pacing.classify(self.lost(refresh_ns=None), self.slots()), "indeterminate")
-        self.assertEqual(pacing.classify(self.lost(last_pass_ns=None), self.slots()), "indeterminate")
+    def test_phase_collision_needs_the_expected_pass_between_and_an_on_time_replacement(self):
+        c = pacing.classify
+        self.assertEqual(c(self.lost(refresh_ns=None), self.releases()), "indeterminate")
+        self.assertEqual(c(self.lost(last_pass_ns=None), self.releases()), "indeterminate")
+        # Both offers before the next expected pass (+2.7 ms): no pass was due between them.
+        self.assertEqual(c(self.lost(offered_ns=T0 - 8 * MS, owed_since_ns=T0 - 8 * MS, at_ns=T0 + 1 * MS),
+                           self.releases(a=T0 - 10 * MS, b=T0)), "indeterminate")
+        # The replacement itself was more than a refresh late (A on time, slots spaced).
+        self.assertEqual(c(self.lost(), self.releases(a=T0 - 14 * MS, b=T0 - 5 * MS)), "indeterminate")
 
-    def test_duplicate_timestamps_are_not_joined(self):
-        slots, ambiguous = pacing.slots_by_timestamp([release(100, T0), release(100, T0 + MS)])
-        self.assertEqual(slots, {})
-        self.assertEqual(ambiguous, 1)
+    def test_phase_collision_in_a_played_feed(self):
+        # 60 fps on 60 Hz, a renderer latching 4 ms before vsync; every other
+        # frame arrives just after a latch and the next just before the next
+        # latch: both on time, a pass was due between them, one is lost.
+        receiver, offers = steady(T0, REFRESH, 600, 0, hold=120 * MS)
+        offers = [(f, s, at + (-3 if i % 2 == 0 else -5) * MS) for i, (f, s, at) in enumerate(offers)]
+        report = pacing.analyze(receiver, Presenter(phase=(T0 + 120 * MS) % REFRESH, latch=4 * MS).play(offers))
+        self.assertGreater(report["causes"]["phase_collision"], 100)
+        self.assertEqual(report["causes"]["late"] + report["causes"]["presenter_stall"], 0)
 
     def test_presenter_stall_in_a_played_feed(self):
         receiver, offers = steady(T0, REFRESH, 120, 2 * MS)
-        start = offers[40][1] + 1
+        start = offers[40][2] + 1
         report = pacing.analyze(receiver, Presenter(phase=REFRESH // 2).play(offers, (start, start + 100 * MS)))
         self.assertGreaterEqual(report["causes"]["presenter_stall"], 4)
 
@@ -188,12 +239,12 @@ def capture() -> list[tuple[int, int, int]]:
     return [tuple(int(v) for v in m) for m in re.findall(r"\{(-?\d+),(-?\d+),(-?\d+)\}", text)]
 
 
-def replay(phone_pacing: bool, hold: int = 200 * MS) -> tuple[list[dict], list[tuple[int, int]], list[int]]:
+def replay(phone_pacing: bool, hold: int = 200 * MS) -> tuple[list[dict], list[tuple[int, int, int]]]:
     """Receiver release, simplified: phone time + the least (arrival - phone time) of the
     last 4 s (no slew, no restarts), stamps strictly increasing; slot = stamp + hold;
     released at the slot, never before arrival, never over the 400 ms cap, in order;
     decoded 6 ms later, one at a time."""
-    receiver, offers, phone_times = [], [], []
+    receiver, offers = [], []
     arrival, phone = T0, 1_000_000_000
     window: list[tuple[int, int]] = []
     last_stamp = last_release = last_offer = 0
@@ -209,28 +260,26 @@ def replay(phone_pacing: bool, hold: int = 200 * MS) -> tuple[list[dict], list[t
         slot = stamp + hold
         last_release = max(last_release, min(arrival + 400 * MS, max(arrival, slot)))
         last_offer = max(last_release + 6 * MS, last_offer + 2 * MS)
-        receiver.append(release(stamp, slot, arrived=arrival))
-        offers.append((stamp, last_offer))
-        phone_times.append(phone)
-    return receiver, offers, phone_times
+        frame = len(receiver) + 1
+        receiver.append(release(frame, stamp, slot))
+        offers.append((frame, stamp, last_offer))
+    return receiver, offers
 
 
 class Replay(unittest.TestCase):
     def test_phone_pacing_is_smooth_and_arrival_pacing_bunches(self):
-        receiver, offers, _ = replay(True)
+        receiver, offers = replay(True)
         phone = pacing.analyze(receiver, Presenter(phase=4 * MS).play(offers))
-        receiver, offers, _ = replay(False)
+        receiver, offers = replay(False)
         arrival = pacing.analyze(receiver, Presenter(phase=4 * MS).play(offers))
         for report in (phone, arrival):
             self.assertEqual(report["presented"] + report["lost"], len(offers))
             self.assertEqual(report["presented_unjoined"], 0)
             self.assertEqual(report["causes"]["presenter_stall"], 0)
             self.assertEqual(report["causes"]["unjoined"], 0)
-        # Arrival stamps put the bunches into the schedule itself.
         self.assertGreater(arrival["causes"]["source_burst"], 250)
         self.assertLessEqual(phone["lost"], 10)
         self.assertEqual(phone["causes"]["source_burst"], 0)
-        # Smoothness against the receiver's schedule.
         self.assertLessEqual(phone["spacing_error_ms"]["p99"], 17.0)
 
 
@@ -238,24 +287,17 @@ class Cli(unittest.TestCase):
     def test_files(self):
         receiver, offers = steady(T0, 33_333_333, 30, 5 * MS)
         display = Presenter(phase=7 * MS).play(offers)
-        display.append({"event": "telemetry_droppable_dropped", "dropped": 3})
+        display[-1]["dropped"] = 3
         with tempfile.TemporaryDirectory() as tmp:
             r, d = Path(tmp) / "r.jsonl", Path(tmp) / "d.jsonl"
-            r.write_text("".join(json.dumps(e) + "\n" for e in receiver) + "not json\n")
+            r.write_text("".join(json.dumps(e) + "\n" for e in end(receiver)) + "not json\n")
             d.write_text("".join(json.dumps(e) + "\n" for e in display))
             out = subprocess.run([sys.executable, "-B", str(ROOT / "tools/perf/aa_video_pacing.py"),
                                   "--receiver", str(r), "--display", str(d)],
                                  check=True, capture_output=True, text=True).stdout
         report = json.loads(out)
-        self.assertEqual(report["presented_joined"], 30)
-        self.assertEqual(report["late"], 0)
-        self.assertEqual(report["display_records_dropped"], 3)
-
-    def test_nothing_joined_is_not_judged(self):
-        _, offers = steady(T0, 33_333_333, 10, 5 * MS)
-        report = pacing.analyze([], Presenter().play(offers))
-        self.assertEqual(report["presented_unjoined"], 10)
-        self.assertIsNone(report["late"])
+        self.assertEqual((report["presented_joined"], report["late"]), (30, 0))
+        self.assertEqual((report["display_dropped"], report["receiver_dropped"], report["complete"]), (3, 0, True))
 
 
 if __name__ == "__main__":

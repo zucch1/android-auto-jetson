@@ -6,39 +6,45 @@
 # ///
 """Presentation pacing against the receiver's schedule (#85 PR 7, docs/gpu-video.md §12).
 
-Report only; it gates nothing. The receiver logs, for every frame it held,
-the slot it scheduled it for (``video_release``: ``timestamp_ns``, the wire
-timestamp; ``slot_ns``, content time + hold; ``arrived_ns``; ``released_ns``;
-``stream_epoch``). The display logs what it did with each frame:
-``video_presented`` (``scheduled_ns`` is the same wire timestamp,
-``completed_ns`` the paint end), and for every frame it never drew a
-``video_superseded`` or ``video_stream_discarded`` record (offered and lost
-times, the frame that replaced it, the oldest frame owed a pass, the last pass
-and the presenter's refresh, ``null`` when unknown). Both use the steady clock
-of one host. This joins the two on the wire timestamp:
+Report only; it gates nothing. Both inputs are the opt-in pacing files, never
+the qualification logs:
 
-* lateness of a presented frame = paint end - its slot. It includes socket,
-  decode and presenter time; nothing is inferred from the frames themselves,
-  so a backlog draining slowly stays late and a longer hold is not lateness;
-* late: painted more than LATE_REFRESHES (2) presenter refreshes after the
-  slot: one refresh is allowed for socket and decode, one for waiting for the
-  next pass (unknown refresh: not judged);
-* spacing error: for consecutive presented frames, |paint spacing - slot
-  spacing| (smoothness against the schedule);
-* the cause of each lost frame, the first that applies:
-  ``stream_end`` (the stream ended while it was pending),
+* the receiver's (``AA_RECEIVER_PACING_LOG``): one ``video_release`` per held
+  frame: ``frame`` (the AU id that crosses the video socket), ``timestamp_ns``
+  (the wire timestamp), ``stream_epoch``, ``slot_ns`` (content time + hold),
+  ``arrived_ns``, ``released_ns``;
+* the display's (``AA_DISPLAY_PACING_LOG``): one ``video_outcome`` per offered
+  frame, ``kind`` presented, superseded or discarded, with ``frame``,
+  ``timestamp_ns``, ``offered_ns``, ``at_ns`` (drawn, replaced or discarded),
+  the replacement (``by_frame``, ``by_timestamp_ns``), the oldest frame owed a
+  pass, the last pass and the presenter's refresh at that moment (``null``:
+  unknown).
+
+Each file ends with ``pacing_log_end`` and its drop count. Both use the steady
+clock of one host. A display record joins a receiver record only when both
+the AU id and the wire timestamp match; a duplicate key is dropped as
+ambiguous, and a frame without a match is ``unjoined``, never matched to
+another stream.
+
+* lateness of a presented frame = paint - its slot (socket, decode and
+  presenter time; nothing is inferred from the frames, so a backlog draining
+  slowly stays late and a longer hold is not lateness);
+* late: more than LATE_REFRESHES (2) of that paint's refreshes after the slot,
+  one for socket and decode and one for the next pass (unknown refresh: not
+  judged);
+* spacing error: |paint spacing - slot spacing| of consecutive presented frames;
+* the cause of each frame not presented, the first that applies:
+  ``discarded`` (the presenter dropped it at a stream end),
   ``stream_change`` (it and its replacement belong to different receiver streams),
   ``presenter_stall`` (no pass for 1.5 refreshes since the oldest frame owed one),
-  ``unjoined`` (no slot for it or, where needed, for its replacement),
-  ``indeterminate`` (refresh unknown, or no pass yet in this stream to show
-  the presenter's phase),
+  ``unjoined`` (no slot for it or for its replacement),
   ``late`` (it entered the mailbox more than a refresh after its slot),
   ``source_burst`` (the two slots are under half a refresh apart),
-  ``phase_collision`` (both on schedule and spaced, but no pass fell between).
-
-Receiver media telemetry is rate-limited and may drop records (counted in its
-media_telemetry_dropped records); a frame without a slot is reported as
-unjoined, never guessed.
+  ``phase_collision`` (both on time, at most a refresh after their slots, and
+  the presenter's next expected pass after the first fell before the second
+  arrived),
+  ``indeterminate`` (anything else, including an unknown refresh or no pass
+  yet to give the presenter's phase).
 """
 from __future__ import annotations
 
@@ -49,9 +55,8 @@ from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 
-CAUSES = ("stream_end", "stream_change", "presenter_stall", "unjoined", "indeterminate", "late",
-          "source_burst", "phase_collision")
-LOST_EVENTS = ("video_superseded", "video_stream_discarded")
+CAUSES = ("discarded", "stream_change", "presenter_stall", "unjoined", "late", "source_burst",
+          "phase_collision", "indeterminate")
 LATE_REFRESHES = 2
 
 
@@ -73,123 +78,134 @@ def _int(value) -> int | None:
     return value if type(value) is int else None
 
 
+def _positive(value) -> int | None:
+    value = _int(value)
+    return value if value is not None and value > 0 else None
+
+
 def _percentile(values: list[int], share: float) -> float | None:
     if not values:
         return None
     ordered = sorted(values)
-    index = min(len(ordered) - 1, int(len(ordered) * share))
-    return ordered[index] / 1e6
+    return ordered[min(len(ordered) - 1, int(len(ordered) * share))] / 1e6
 
 
-def slots_by_timestamp(receiver: Iterable[dict]) -> tuple[dict[int, dict], int]:
-    """Release records by wire timestamp; a timestamp seen twice is ambiguous and dropped."""
-    slots: dict[int, dict] = {}
-    ambiguous: set[int] = set()
+def releases_by_key(receiver: Iterable[dict]) -> tuple[dict[tuple[int, int], dict], int]:
+    """Release records by (AU id, wire timestamp); a key seen twice is ambiguous and dropped."""
+    out: dict[tuple[int, int], dict] = {}
+    ambiguous: set[tuple[int, int]] = set()
     for event in receiver:
         if event.get("event") != "video_release":
             continue
-        stamp, slot = _int(event.get("timestamp_ns")), _int(event.get("slot_ns"))
-        if stamp is None or slot is None:
+        frame, stamp, slot = _int(event.get("frame")), _int(event.get("timestamp_ns")), _int(event.get("slot_ns"))
+        if frame is None or stamp is None or slot is None:
             continue
-        if stamp in slots or stamp in ambiguous:
-            ambiguous.add(stamp)
-            slots.pop(stamp, None)
+        key = (frame, stamp)
+        if key in out or key in ambiguous:
+            ambiguous.add(key)
+            out.pop(key, None)
             continue
-        slots[stamp] = event
-    return slots, len(ambiguous)
+        out[key] = event
+    return out, len(ambiguous)
 
 
-def classify(lost: dict, slots: dict[int, dict]) -> str:
-    if lost.get("event") == "video_stream_discarded":
-        return "stream_end"
-    a = slots.get(_int(lost.get("timestamp_ns")))
-    b = slots.get(_int(lost.get("by_timestamp_ns")))
+def _key(frame, stamp) -> tuple[int, int] | None:
+    frame, stamp = _int(frame), _int(stamp)
+    return None if frame is None or stamp is None else (frame, stamp)
+
+
+def classify(outcome: dict, releases: dict[tuple[int, int], dict]) -> str:
+    if outcome.get("kind") == "discarded":
+        return "discarded"
+    a = releases.get(_key(outcome.get("frame"), outcome.get("timestamp_ns")))
+    b = releases.get(_key(outcome.get("by_frame"), outcome.get("by_timestamp_ns")))
     if a is not None and b is not None and a.get("stream_epoch") != b.get("stream_epoch"):
         return "stream_change"
-    refresh = _int(lost.get("refresh_ns"))
-    if refresh is not None and refresh <= 0:
-        refresh = None
-    lost_ns, owed = _int(lost.get("lost_ns")), _int(lost.get("owed_since_ns"))
-    if refresh is not None and lost_ns is not None and owed is not None and 2 * (lost_ns - owed) >= 3 * refresh:
+    refresh = _positive(outcome.get("refresh_ns"))
+    at, owed = _int(outcome.get("at_ns")), _int(outcome.get("owed_since_ns"))
+    if refresh is not None and at is not None and owed is not None and 2 * (at - owed) >= 3 * refresh:
         return "presenter_stall"
-    if a is None:
+    if a is None or b is None:
         return "unjoined"
     if refresh is None:
         return "indeterminate"
-    offered = _int(lost.get("offered_ns"))
-    if offered is not None and offered - a["slot_ns"] > refresh:
+    offered = _int(outcome.get("offered_ns"))
+    if offered is None or at is None:
+        return "indeterminate"
+    if offered - a["slot_ns"] > refresh:
         return "late"
-    if b is None:
-        return "unjoined"
     if 2 * (b["slot_ns"] - a["slot_ns"]) < refresh:
         return "source_burst"
-    if _int(lost.get("last_pass_ns")) is None:
+    last_pass = _positive(outcome.get("last_pass_ns"))
+    if last_pass is None or at - b["slot_ns"] > refresh:
         return "indeterminate"
-    return "phase_collision"
+    # The presenter's next expected pass after the first frame arrived.
+    expected = last_pass + ((offered - last_pass) // refresh + 1) * refresh
+    if offered < expected <= at:
+        return "phase_collision"
+    return "indeterminate"
 
 
 def analyze(receiver: Iterable[dict], display: Iterable[dict]) -> dict:
-    display = list(display)
-    slots, ambiguous = slots_by_timestamp(receiver)
-    refreshes = [_int(e.get("refresh_ns")) for e in display
-                 if e.get("event") in (*LOST_EVENTS, "video_pacing")]
-    known = [r for r in refreshes if r is not None and r > 0]
-    # The presenter's refresh for judging painted frames: the last one it reported.
-    refresh = known[-1] if known else None
+    receiver, display = list(receiver), list(display)
+    releases, ambiguous = releases_by_key(receiver)
+    outcomes = [e for e in display if e.get("event") == "video_outcome"]
+    receiver_end = next((e for e in receiver if e.get("event") == "pacing_log_end"), None)
+    display_end = next((e for e in display if e.get("event") == "pacing_log_end"), None)
 
     lateness: list[int] = []
-    late = 0
-    unjoined_presented = 0
+    late = unjudged = unjoined = 0
     spacing: list[int] = []
     previous: tuple[int, int] | None = None
     presented = 0
-    for event in display:
-        if event.get("event") != "video_presented":
+    causes = Counter({cause: 0 for cause in CAUSES})
+    for outcome in outcomes:
+        if outcome.get("kind") != "presented":
+            causes[classify(outcome, releases)] += 1
             continue
         presented += 1
-        stamp, done = _int(event.get("scheduled_ns")), _int(event.get("completed_ns"))
-        slot = slots.get(stamp)
-        if slot is None or done is None:
-            unjoined_presented += 1
+        release = releases.get(_key(outcome.get("frame"), outcome.get("timestamp_ns")))
+        at = _int(outcome.get("at_ns"))
+        if release is None or at is None:
+            unjoined += 1
             previous = None
             continue
-        value = done - slot["slot_ns"]
+        value = at - release["slot_ns"]
         lateness.append(value)
-        if refresh is not None and value > LATE_REFRESHES * refresh:
+        refresh = _positive(outcome.get("refresh_ns"))
+        if refresh is None:
+            unjudged += 1
+        elif value > LATE_REFRESHES * refresh:
             late += 1
         if previous is not None:
-            spacing.append(abs((done - previous[0]) - (slot["slot_ns"] - previous[1])))
-        previous = (done, slot["slot_ns"])
+            spacing.append(abs((at - previous[0]) - (release["slot_ns"] - previous[1])))
+        previous = (at, release["slot_ns"])
 
-    causes = Counter({cause: 0 for cause in CAUSES})
-    lost = [e for e in display if e.get("event") in LOST_EVENTS]
-    for event in lost:
-        causes[classify(event, slots)] += 1
-    dropped = [e for e in display if e.get("event") == "telemetry_droppable_dropped"]
-    summaries = [e for e in display if e.get("event") == "video_pacing"]
     return {
-        "refresh_ns": refresh,
-        "release_records": len(slots),
-        "ambiguous_timestamps": ambiguous,
+        "release_records": len(releases),
+        "ambiguous_keys": ambiguous,
+        "outcomes": len(outcomes),
         "presented": presented,
         "presented_joined": len(lateness),
-        "presented_unjoined": unjoined_presented,
-        "late": late if refresh is not None and lateness else None,
+        "presented_unjoined": unjoined,
+        "late": late if lateness else None,
+        "late_unjudged": unjudged,
         "lateness_ms": {"p50": _percentile(lateness, 0.50), "p99": _percentile(lateness, 0.99),
                         "max": max(lateness) / 1e6 if lateness else None},
         "spacing_error_ms": {"p50": _percentile(spacing, 0.50), "p99": _percentile(spacing, 0.99),
                              "max": max(spacing) / 1e6 if spacing else None},
-        "lost": len(lost),
+        "lost": len(outcomes) - presented,
         "causes": dict(causes),
-        "display_records_dropped": (sum(_int(e.get("dropped")) or 0 for e in dropped)
-                                    or (_int(summaries[-1].get("records_dropped")) if summaries else 0) or 0),
+        "receiver_dropped": _int(receiver_end.get("dropped")) if receiver_end else None,
+        "display_dropped": _int(display_end.get("dropped")) if display_end else None,
+        "complete": receiver_end is not None and display_end is not None,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--receiver", type=Path, required=True, help="receiver JSONL log")
-    parser.add_argument("--display", type=Path, required=True, help="display JSONL log")
+    parser.add_argument("--receiver", type=Path, required=True, help="receiver pacing file")
+    parser.add_argument("--display", type=Path, required=True, help="display pacing file")
     args = parser.parse_args(argv)
     print(json.dumps(analyze(read_jsonl(args.receiver), read_jsonl(args.display)), sort_keys=True))
     return 0

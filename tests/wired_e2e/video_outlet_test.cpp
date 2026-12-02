@@ -14,6 +14,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <fstream>
+#include <iterator>
+#include <regex>
 #include <fcntl.h>
 #include <new>
 #include <sys/socket.h>
@@ -2344,37 +2347,62 @@ TEST(WiredReceiver, PresentationDelayHoldsVideoForThePlayoutDepthWithItsArrivalS
     EXPECT_FALSE(complete(Milliseconds{20}));
 }
 
-// #85 PR 7 (§12): every held frame's scheduled slot is logged with the wire
-// timestamp the consumer receives, on the rate-limited media lane, so the
-// display's paint can be judged against it (tools/perf/aa_video_pacing.py).
-TEST(WiredReceiver, HeldFramesLogTheirReleaseSlotByWireTimestamp) {
+// #85 PR 7 (§12): with the opt-in pacing log, every held frame's slot goes to
+// that file with the AU id the consumer receives; no receiver log changes.
+// Off (the default), nothing is recorded and the logs are the same.
+TEST(WiredReceiver, PacingLogRecordsHeldFramesWithTheirAuIdAndNothingElseChanges) {
     using namespace std::chrono_literals;
-    std::vector<std::pair<std::string, std::string>> media;
-    VideoOutlet outlet{[](const std::string&) {}, [&](std::string_view kind, const std::string& line) {
-        media.emplace_back(std::string{kind}, line);
-    }};
-    auto now = std::chrono::steady_clock::time_point{} + 10s;
-    VideoOutlet::IdrRecoveryHooks hooks;
-    hooks.clock = [&] { return now; };
-    outlet.set_idr_recovery(std::move(hooks));
-    auto pair = videotest::make_pair({});
-    ASSERT_TRUE(pair);
-    outlet.install(std::move(pair.value().producer));
-    outlet.set_presentation_delay(120ms);
-    const p::MessageHeader header{p::ChannelRole::video, 1, aa::core::Nanoseconds{5'000'000'000}};
-    ASSERT_TRUE(outlet.on_message({header, wiredtest::kVideoIdr}));
-    now += 125ms; // released 5 ms after its slot
-    ASSERT_TRUE(outlet.service_pending());
-    const auto record = std::find_if(media.begin(), media.end(), [](const auto& entry) {
-        return entry.first == "video_release";
-    });
-    ASSERT_NE(record, media.end());
-    EXPECT_EQ(record->second.rfind("{\"event\":\"video_release\",\"timestamp_ns\":5000000000,"
-                                   "\"slot_ns\":10120000000,\"arrived_ns\":10000000000,"
-                                   "\"released_ns\":10125000000,\"stream_epoch\":", 0), 0U) << record->second;
-    EXPECT_EQ(std::count_if(media.begin(), media.end(), [](const auto& entry) {
-        return entry.first == "video_release";
-    }), 1);
+    const auto run = [](std::shared_ptr<aa::wired_receiver::ReleaseLog> pacing) {
+        std::vector<std::string> lines;
+        std::uint64_t frame = 0;
+        {
+            VideoOutlet outlet{[&](const std::string& line) { lines.push_back("log " + line); },
+                               [&](std::string_view kind, const std::string& line) {
+                                   lines.push_back("media " + std::string{kind} + " " + line);
+                               }};
+            auto now = std::chrono::steady_clock::time_point{} + 10s;
+            VideoOutlet::IdrRecoveryHooks hooks;
+            hooks.clock = [&] { return now; };
+            outlet.set_idr_recovery(std::move(hooks));
+            if (pacing) { outlet.set_release_log(pacing); }
+            auto pair = videotest::make_pair({});
+            EXPECT_TRUE(pair);
+            outlet.install(std::move(pair.value().producer));
+            outlet.set_presentation_delay(120ms);
+            EXPECT_TRUE(outlet.on_message({p::MessageHeader{p::ChannelRole::video, 1,
+                                                            aa::core::Nanoseconds{5'000'000'000}},
+                                           wiredtest::kVideoIdr}));
+            now += 125ms; // released 5 ms after its slot
+            EXPECT_TRUE(outlet.service_pending());
+            const auto received = pair.value().consumer.receive(Milliseconds{500});
+            EXPECT_TRUE(received && received.value() == aa::ipc::ReceiveStatus::complete);
+            frame = pair.value().consumer.access_unit().frame;
+            outlet.close();
+        }
+        return std::make_pair(lines, frame);
+    };
+    const auto off = run(nullptr);
+    const auto path = testing::TempDir() + "receiver_pacing.jsonl";
+    std::shared_ptr<aa::wired_receiver::ReleaseLog> log =
+        aa::wired_receiver::ReleaseLog::open(path, aa::wired_receiver::release_record_json);
+    ASSERT_TRUE(log);
+    const auto on = run(log);
+    log.reset(); // drains and ends the file
+    // The receiver's own logs are the same either way, but for times.
+    const auto strip = [](std::vector<std::string> lines) {
+        for (auto& line : lines) { line = std::regex_replace(line, std::regex{"[0-9]{6,}"}, "N"); }
+        return lines;
+    };
+    EXPECT_EQ(strip(on.first), strip(off.first));
+    for (const auto& line : on.first) { EXPECT_EQ(line.find("video_release"), std::string::npos) << line; }
+    std::ifstream in(path);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    EXPECT_TRUE(std::regex_match(text, std::regex{
+        "\\{\"event\":\"video_release\",\"frame\":" + std::to_string(on.second) +
+        ",\"timestamp_ns\":5000000000,\"stream_epoch\":[0-9]+,\"slot_ns\":10120000000,"
+        "\"arrived_ns\":10000000000,\"released_ns\":10125000000\\}\n"
+        "\\{\"event\":\"pacing_log_end\",\"dropped\":0\\}\n"})) << text;
+    EXPECT_GT(on.second, 0U);
 }
 
 // Without a delay (wired) a frame is forwarded during on_message as before.

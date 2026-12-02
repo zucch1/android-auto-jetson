@@ -3,119 +3,57 @@
 
 namespace aa::display {
 
-namespace {
-
-std::string number_or_null(const std::optional<std::int64_t>& value) {
-    return value ? std::to_string(*value) : std::string{"null"};
-}
-
-std::string number_or_null(const std::optional<std::uint64_t>& value) {
-    return value ? std::to_string(*value) : std::string{"null"};
-}
-
-} // namespace
-
 void PresentationPacing::set_refresh_ns(std::optional<std::int64_t> refresh_ns) noexcept {
-    refresh_ns_ = refresh_ns && *refresh_ns > 0 ? refresh_ns : std::nullopt;
+    refresh_ns_ = refresh_ns && *refresh_ns > 0 ? *refresh_ns : 0;
 }
 
-PresentationPacing::Lost PresentationPacing::lose(const Pending& old, std::int64_t now_ns,
-                                                  Disposition disposition) {
-    Lost lost{};
-    lost.frame = old.frame;
-    lost.timestamp_ns = old.timestamp_ns;
-    lost.generation = generation_;
-    lost.offered_ns = old.offered_ns;
-    lost.lost_ns = now_ns;
-    lost.owed_since_ns = owed_since_ns_;
-    lost.last_pass_ns = last_pass_ns_;
-    lost.refresh_ns = refresh_ns_;
-    lost.disposition = disposition;
-    if (disposition == Disposition::superseded) {
-        ++stats_.superseded;
-    } else {
-        ++stats_.stream_end;
-    }
-    return lost;
+PresentationPacing::Outcome PresentationPacing::outcome(Kind kind, std::int64_t now_ns) const noexcept {
+    return Outcome{kind, pending_->frame, pending_->timestamp_ns, pending_->generation, pending_->offered_ns,
+                   now_ns, 0, 0, owed_since_ns_, last_pass_ns_, refresh_ns_};
 }
 
-std::optional<PresentationPacing::Lost> PresentationPacing::offer(std::uint64_t frame, std::uint64_t timestamp_ns,
-                                                                 std::int64_t now_ns) {
-    ++stats_.offered;
-    std::optional<Lost> replaced;
+std::optional<PresentationPacing::Outcome> PresentationPacing::offer(std::uint64_t frame, std::uint64_t timestamp_ns,
+                                                                    std::int64_t now_ns) noexcept {
+    std::optional<Outcome> replaced;
     if (pending_) {
-        replaced = lose(*pending_, now_ns, Disposition::superseded);
+        replaced = outcome(Kind::superseded, now_ns);
         replaced->by_frame = frame;
         replaced->by_timestamp_ns = timestamp_ns;
     } else {
         owed_since_ns_ = now_ns;
     }
-    pending_ = Pending{frame, timestamp_ns, now_ns};
+    pending_ = Pending{frame, timestamp_ns, generation_, now_ns};
     return replaced;
 }
 
-bool PresentationPacing::pass(std::int64_t now_ns) {
-    if (!pending_) { return false; }
+std::optional<PresentationPacing::Outcome> PresentationPacing::pass(std::int64_t now_ns) noexcept {
+    if (!pending_) { return std::nullopt; }
+    auto drawn = outcome(Kind::presented, now_ns);
     pending_.reset();
     last_pass_ns_ = now_ns;
-    ++stats_.presented;
-    return true;
+    return drawn;
 }
 
-std::optional<PresentationPacing::Lost> PresentationPacing::end_stream(std::int64_t now_ns) {
-    std::optional<Lost> lost;
-    if (pending_) { lost = lose(*pending_, now_ns, Disposition::stream_end); }
+std::optional<PresentationPacing::Outcome> PresentationPacing::discard(std::int64_t now_ns) noexcept {
+    if (!pending_) { return std::nullopt; }
+    auto dropped = outcome(Kind::discarded, now_ns);
     pending_.reset();
-    last_pass_ns_.reset();
-    return lost;
+    return dropped;
 }
 
-std::optional<PresentationPacing::Lost> PresentationPacing::begin_stream(std::uint64_t generation,
-                                                                        std::int64_t now_ns) {
-    auto lost = end_stream(now_ns);
-    generation_ = generation;
-    return lost;
-}
-
-std::optional<std::string> PresentationPacing::take_summary(std::int64_t now_ns, std::uint64_t records_dropped,
-                                                            std::int64_t interval_ns) {
-    if (!last_summary_ns_) {
-        if (stats_.offered == 0) { return std::nullopt; }
-        last_summary_ns_ = now_ns;
-        return std::nullopt;
+std::string PresentationPacing::json(const Outcome& o) {
+    const char* kind = o.kind == Kind::presented ? "presented" : o.kind == Kind::superseded ? "superseded" : "discarded";
+    std::string line = std::string{"{\"event\":\"video_outcome\",\"kind\":\""} + kind +
+        "\",\"frame\":" + std::to_string(o.frame) + ",\"timestamp_ns\":" + std::to_string(o.timestamp_ns) +
+        ",\"generation\":" + std::to_string(o.generation) + ",\"offered_ns\":" + std::to_string(o.offered_ns) +
+        ",\"at_ns\":" + std::to_string(o.at_ns);
+    if (o.kind == Kind::superseded) {
+        line += ",\"by_frame\":" + std::to_string(o.by_frame) + ",\"by_timestamp_ns\":" + std::to_string(o.by_timestamp_ns);
     }
-    if (now_ns - *last_summary_ns_ < interval_ns || stats_.offered == offered_at_summary_) { return std::nullopt; }
-    last_summary_ns_ = now_ns;
-    offered_at_summary_ = stats_.offered;
-    return "{\"event\":\"video_pacing\",\"generation\":" + std::to_string(generation_) +
-        ",\"refresh_ns\":" + number_or_null(refresh_ns_) +
-        ",\"offered\":" + std::to_string(stats_.offered) +
-        ",\"presented\":" + std::to_string(stats_.presented) +
-        ",\"superseded\":" + std::to_string(stats_.superseded) +
-        ",\"stream_end\":" + std::to_string(stats_.stream_end) +
-        ",\"records_dropped\":" + std::to_string(records_dropped) + "}\n";
-}
-
-std::string_view PresentationPacing::disposition_name(Disposition disposition) noexcept {
-    switch (disposition) {
-    case Disposition::superseded: return "superseded";
-    case Disposition::stream_end: return "stream_end";
-    }
-    return "unknown";
-}
-
-std::string PresentationPacing::lost_json(const Lost& record) {
-    const char* event = record.disposition == Disposition::superseded ? "video_superseded" : "video_stream_discarded";
-    return std::string{"{\"event\":\""} + event + "\",\"frame\":" + std::to_string(record.frame) +
-        ",\"timestamp_ns\":" + std::to_string(record.timestamp_ns) +
-        ",\"generation\":" + std::to_string(record.generation) +
-        ",\"offered_ns\":" + std::to_string(record.offered_ns) +
-        ",\"lost_ns\":" + std::to_string(record.lost_ns) +
-        ",\"by_frame\":" + number_or_null(record.by_frame) +
-        ",\"by_timestamp_ns\":" + number_or_null(record.by_timestamp_ns) +
-        ",\"owed_since_ns\":" + std::to_string(record.owed_since_ns) +
-        ",\"last_pass_ns\":" + number_or_null(record.last_pass_ns) +
-        ",\"refresh_ns\":" + number_or_null(record.refresh_ns) + "}\n";
+    line += ",\"owed_since_ns\":" + std::to_string(o.owed_since_ns) + ",\"last_pass_ns\":" +
+        (o.last_pass_ns != 0 ? std::to_string(o.last_pass_ns) : std::string{"null"}) + ",\"refresh_ns\":" +
+        (o.refresh_ns != 0 ? std::to_string(o.refresh_ns) : std::string{"null"}) + "}\n";
+    return line;
 }
 
 } // namespace aa::display

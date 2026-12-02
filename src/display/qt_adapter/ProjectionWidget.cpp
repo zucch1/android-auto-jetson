@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace aa::display::qt_adapter {
@@ -149,6 +150,14 @@ ProjectionWidget::ProjectionWidget(InputSink& input, protocol::VideoProfile caps
     setFocusPolicy(Qt::StrongFocus);
     setCursor(Qt::CrossCursor);
     connect(&fps_expiry_, &QTimer::timeout, this, [this] { expire_stale_fps(); });
+    // #85 PR 7: opt-in pacing evidence in its own file. Unset: nothing at all.
+    if (const char* path = std::getenv("AA_DISPLAY_PACING_LOG"); path != nullptr && *path != '\0') {
+        if (auto log = PacingLog::open(path, PresentationPacing::json)) {
+            pacing_log_ = std::move(log);
+        } else {
+            std::fprintf(stderr, "AA_DISPLAY_PACING_LOG: cannot open %s; pacing log disabled\n", path);
+        }
+    }
     fps_expiry_.start(500);
 }
 
@@ -165,16 +174,14 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
     pending_ = frame.i420;
     pending_frame_ = frame.frame;
     pending_timestamp_ns_ = frame.timestamp_ns;
-    presentation_pending_ = true;
-    // §12: the widget keeps one pending frame; one not painted yet is
-    // superseded here and recorded.
-    const QScreen* shown_on = screen();
-    pacing_.set_refresh_ns(shown_on != nullptr && shown_on->refreshRate() > 1.0
-        ? std::optional<std::int64_t>{static_cast<std::int64_t>(1e9 / shown_on->refreshRate())}
-        : std::nullopt);
-    if (const auto replaced = pacing_.offer(frame.frame, frame.timestamp_ns, steady_now_ns())) {
-        write_pacing(PresentationPacing::lost_json(*replaced));
+    if (pacing_log_) {
+        // §12: one pending frame; an undrawn one is superseded here.
+        sample_refresh();
+        if (const auto replaced = pacing_.offer(frame.frame, frame.timestamp_ns, steady_now_ns())) {
+            static_cast<void>(pacing_log_->push(*replaced));
+        }
     }
+    presentation_pending_ = true;
     frame_ = QImage{};
     update();
 }
@@ -189,11 +196,13 @@ void ProjectionWidget::set_status(DisplayState state) {
     if (state == DisplayState::idle || state == DisplayState::unavailable) {
         pending_.clear();
         frame_ = QImage{};
+        if (pacing_log_ && presentation_pending_) {
+            if (const auto dropped = pacing_.discard(steady_now_ns())) {
+                static_cast<void>(pacing_log_->push(*dropped));
+            }
+        }
         presentation_pending_ = false;
         fps_meter_.reset();
-        if (const auto discarded = pacing_.end_stream(steady_now_ns())) {
-            write_pacing(PresentationPacing::lost_json(*discarded));
-        }
     }
     if (isWindow()) {
         setWindowTitle(QStringLiteral("Android Auto dummy display (test only) - %1").arg(status_));
@@ -274,34 +283,27 @@ void ProjectionWidget::paintEvent(QPaintEvent*) {
             static_cast<void>(telemetry_writer_->enqueue(std::move(line)));
         }
         presentation_pending_ = false;
-    }
-    if (!frame_.isNull()) {
-        const auto passed = steady_now_ns();
-        static_cast<void>(pacing_.pass(passed));
-        const auto dropped = pacing_dropped_ + (telemetry_writer_ != nullptr ? telemetry_writer_->droppable_dropped() : 0);
-        if (auto summary = pacing_.take_summary(passed, dropped)) {
-            write_pacing(std::move(*summary));
+        if (pacing_log_) {
+            sample_refresh(); // the period in effect for this paint
+            if (const auto drawn = pacing_.pass(completed)) { static_cast<void>(pacing_log_->push(*drawn)); }
         }
     }
 }
 
-void ProjectionWidget::on_video_stream(std::uint64_t generation) {
-    const auto now = steady_now_ns();
-    const auto discarded = generation == 0 ? pacing_.end_stream(now) : pacing_.begin_stream(generation, now);
-    if (discarded) {
-        write_pacing(PresentationPacing::lost_json(*discarded));
-    }
+void ProjectionWidget::sample_refresh() noexcept {
+    const QScreen* shown_on = screen();
+    pacing_.set_refresh_ns(shown_on != nullptr && shown_on->refreshRate() > 1.0
+        ? std::optional<std::int64_t>{static_cast<std::int64_t>(1e9 / shown_on->refreshRate())}
+        : std::nullopt);
 }
 
-// Pacing records take the writer's droppable lane: they never displace a
-// presentation or control record and are never written on this thread. With
-// no writer they are counted, not written.
-void ProjectionWidget::write_pacing(std::string line) {
-    if (telemetry_writer_ == nullptr) {
-        ++pacing_dropped_;
-        return;
-    }
-    static_cast<void>(telemetry_writer_->enqueue_droppable(std::move(line)));
+void ProjectionWidget::on_video_stream(std::uint64_t generation) {
+    // A frame already pending stays the widget's and keeps its generation.
+    pacing_.set_generation(generation);
+}
+
+void ProjectionWidget::set_pacing_log(std::shared_ptr<PacingLog> log) noexcept {
+    pacing_log_ = std::move(log);
 }
 
 void ProjectionWidget::paint_placeholder(QPainter& painter) const {
