@@ -5,6 +5,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <unistd.h>
 
@@ -19,16 +21,18 @@ inline std::atomic<bool> render_fault_exit_cancelled{false};
 inline void cancel_render_fault_exit() noexcept { render_fault_exit_cancelled.store(true); }
 
 template<class RequestQuit>
-void exit_on_render_fault(TelemetryWriter& telemetry, RequestQuit request_quit) {
+void exit_on_render_fault(TelemetryWriter& telemetry, std::string_view code, std::string_view cause,
+                         RequestQuit request_quit) {
     using namespace std::chrono_literals;
-    // The render watchdog can report while Qt is blocked in a basic render
-    // loop. Give the writer bounded time to publish the fault before arming
-    // a fallback that does not depend on Qt or on application object lifetime.
-    static_cast<void>(telemetry.drain(150ms));
+    // Arm the fallback before enqueue or drain can block on the writer mutex.
     std::thread([] {
         std::this_thread::sleep_for(750ms);
         if (!render_fault_exit_cancelled.load()) { _exit(kRestartRequiredExit); }
     }).detach();
+    static_cast<void>(telemetry.enqueue(
+        "{\"event\":\"display_error\",\"stage\":\"render\",\"code\":\"" + std::string(code) +
+        "\",\"cause\":\"" + std::string(cause) + "\"}"));
+    static_cast<void>(telemetry.drain(150ms));
     request_quit();
 }
 

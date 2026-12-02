@@ -223,7 +223,8 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
     update();
 }
 
-void ProjectionWidget::enable_gpu_upload(TelemetryWriter& writer, std::function<void()> request_exit) {
+void ProjectionWidget::enable_gpu_upload(
+    TelemetryWriter& writer, std::function<void(std::string_view, std::string_view)> report_fault) {
     using quick_video::UploadEvent;
     using Stage = UploadEvent::Stage;
     upload_stats_ = std::make_shared<UploadStats>();
@@ -238,12 +239,9 @@ void ProjectionWidget::enable_gpu_upload(TelemetryWriter& writer, std::function<
         [item = upload_item_](int width) { item->setWidth(width); });
     QObject::connect(upload_window_, &QWindow::heightChanged, upload_item_,
         [item = upload_item_](int height) { item->setHeight(height); });
-    upload_item_->enable_upload([&writer, stats = upload_stats_, request_exit](const UploadEvent& event) {
+    upload_item_->enable_upload([&writer, stats = upload_stats_, report_fault](const UploadEvent& event) {
         if (event.stage == Stage::fault) {
-            static_cast<void>(writer.enqueue(
-                "{\"event\":\"display_error\",\"stage\":\"render\",\"code\":\"restart_required\",\"cause\":\"" +
-                std::string(event.reason) + "\"}"));
-            request_exit();
+            report_fault("restart_required", event.reason);
             return;
         }
         const auto& frame = event.frame;
@@ -294,10 +292,8 @@ void ProjectionWidget::enable_gpu_upload(TelemetryWriter& writer, std::function<
         static_cast<void>(writer.enqueue(line + "}"));
     });
     QObject::connect(upload_window_, &QQuickWindow::sceneGraphError, this,
-        [&writer, request_exit](QQuickWindow::SceneGraphError, const QString&) {
-            static_cast<void>(writer.enqueue(
-                "{\"event\":\"display_error\",\"stage\":\"render\",\"code\":\"opengl_rhi_unavailable\",\"cause\":\"gpu_upload requires the OpenGL RHI\"}"));
-            request_exit();
+        [report_fault](QQuickWindow::SceneGraphError, const QString&) {
+            report_fault("opengl_rhi_unavailable", "gpu_upload requires the OpenGL RHI");
         });
     upload_container_ = QWidget::createWindowContainer(upload_window_, this);
     upload_item_->set_upload_host_visible(isVisible() && !isMinimized());
