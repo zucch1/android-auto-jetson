@@ -6,7 +6,9 @@ shared projection-session path. Host tests cover scripted peers and recovery.
 Wireless projection ran live on a Galaxy A26 over Wi-Fi on Jetson L4T R39.2.2.
 The [November 30, 2026 run](https://github.com/zucch1/android-auto-jetson/issues/186#issuecomment-7276853530)
 completed 30 minutes and failed only audio latency (271.7 ms against a 200 ms
-limit). The two-hour soak was not run in that session.
+limit). The two-hour soak was not run in that session. The video load was light
+(188 kbit/s at 1280x720 30 fps, [#274](https://github.com/zucch1/android-auto-jetson/issues/274)),
+so the run does not show performance at a realistic bit rate.
 
 The [capability report](capability-gate.md) records the owner-approved reduced
 scope for wireless AP startup and client association. Wireless performance and

@@ -308,6 +308,10 @@ class MovingMap:
         self.adb = adb
         self.media = ["-d", media_uri] + (["-t", media_type] if media_type else [])
         self.media += ["-n", media_component] if media_component else []
+        # VLC resumes a file where it last stopped, so a file played by earlier runs reaches its
+        # end in the middle of this one (media_stalled:av_pairs). from_start is VLC's extra;
+        # other players ignore it. A relaunch starts over too, so one file covers any run shorter than itself.
+        self.media += ["--ez", "from_start", "true"]
         self.media_package = media_package(media_component)
         self.geo_uri = geo_uri
         # Wired sessions reset the phone's USB to mtp before and after the run
