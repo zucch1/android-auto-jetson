@@ -48,6 +48,7 @@ private:
     class Watchdog;
     void fault(const char* reason);
     void draw_started(bool consuming);
+    void expect_swap();
 
     const UploadObserver observer_;
     std::mutex mutex_;

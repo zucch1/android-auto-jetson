@@ -158,6 +158,12 @@ public:
         ready_.notify_one();
     }
 
+    void swap_progress(bool expected) {
+        const std::lock_guard lock(mutex_);
+        swap_since_ = expected ? std::optional{Clock::now()} : std::nullopt;
+        ready_.notify_one();
+    }
+
     class DriverCall final {
     public:
         explicit DriverCall(Watchdog& watcher) : watcher_(watcher) { progress(); }
@@ -202,16 +208,19 @@ private:
     void run(std::stop_token stop) {
         std::unique_lock lock(mutex_);
         while (!stop.stop_requested()) {
-            if (entries_.empty() && !driver_since_ && !pending_since_) {
+            if (entries_.empty() && !driver_since_ && !pending_since_ && !swap_since_) {
                 ready_.wait(lock, [&] {
-                    return stop.stop_requested() || !entries_.empty() || driver_since_ || pending_since_;
+                    return stop.stop_requested() || !entries_.empty() || driver_since_ || pending_since_ || swap_since_;
                 });
             } else {
                 ready_.wait_for(lock, 2ms);
             }
             const auto expired = [](const auto& since) { return since && Clock::now() - *since >= 500ms; };
-            if (!stop.stop_requested() && (expired(driver_since_) || expired(pending_since_))) {
-                const char* reason = expired(driver_since_) ? "opengl_driver_timeout" : "render_progress_timeout";
+            if (!stop.stop_requested() && (expired(driver_since_) || expired(pending_since_) ||
+                                           expired(swap_since_))) {
+                const char* reason = expired(driver_since_) ? "opengl_driver_timeout"
+                    : expired(swap_since_) ? "swap_progress_timeout" : "render_progress_timeout";
+                swap_since_.reset();
                 driver_since_.reset();
                 pending_since_.reset();
                 lock.unlock();
@@ -249,6 +258,7 @@ private:
     std::vector<Entry> entries_;
     std::optional<Clock::time_point> driver_since_;
     std::optional<Clock::time_point> pending_since_;
+    std::optional<Clock::time_point> swap_since_;
     std::jthread worker_;
 };
 
@@ -317,6 +327,11 @@ void UploadScene::draw_started(bool consuming) {
     watchdog_->frame_progress(pending_.has_value());
 }
 
+void UploadScene::expect_swap() {
+    const std::lock_guard lock(mutex_);
+    if (visible_) { watchdog_->swap_progress(true); }
+}
+
 void UploadScene::emit_event(const UploadEvent& event) const {
     if (observer_) { observer_(event); }
 }
@@ -352,6 +367,7 @@ void UploadScene::set_visible(bool visible) {
         visible_ = visible;
         if (!visible) {
             watchdog_->frame_progress(false);
+            watchdog_->swap_progress(false);
             detach_ = true;
             hidden = std::exchange(pending_, {});
         }
@@ -534,12 +550,14 @@ public:
             return;
         }
         slot->latest.cover(std::move(fence));
-        if (draw_succeeded && !slot->queued && !scene_->faulted()) {
-            awaiting_swap_ = slot;
+        if (draw_succeeded && !scene_->faulted()) {
+            scene_->expect_swap();
+            if (!slot->queued) { awaiting_swap_ = slot; }
         }
     }
 
     void swapped() {
+        watcher_.swap_progress(false);
         auto* slot = std::exchange(awaiting_swap_, nullptr);
         if (!slot || scene_->faulted()) { return; }
         slot->queued = true;
@@ -550,6 +568,7 @@ public:
     }
 
     void release() {
+        watcher_.swap_progress(false);
         discard_pending(UploadEvent::Stage::dropped, "scene_invalidated");
         retire_current(UploadEvent::Stage::dropped);
         auto* context = QOpenGLContext::currentContext();

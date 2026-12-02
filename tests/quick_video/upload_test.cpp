@@ -123,6 +123,62 @@ TEST(UploadPixels, BlockedPassFaultsBeforeFirstFenceAndRejectsMoreFrames) {
     EXPECT_EQ(uploads.load(), 0U);
 }
 
+TEST(UploadPixels, BlockedSwapFaultsAfterGettingFenceCoverage) {
+    std::atomic<unsigned> queued{0};
+    std::atomic<unsigned> faults{0};
+    std::atomic<const char*> reason{};
+    std::atomic<qint64> fault_ms{};
+    QElapsedTimer blocked;
+    QQuickWindow window;
+    window.setGeometry(0, 0, 4, 4);
+    VideoItem item(window.contentItem());
+    item.setSize(QSizeF(4, 4));
+    item.enable_upload([&](const UploadEvent& event) {
+        if (event.stage == UploadEvent::Stage::queued) { ++queued; }
+        if (event.stage == UploadEvent::Stage::fault) {
+            reason = event.reason;
+            fault_ms = blocked.elapsed();
+            ++faults;
+        }
+    });
+    auto pixels = std::make_shared<consumer::UploadFrame>();
+    pixels->planes = {{{0, 4}, {16, 2}, {20, 2}}};
+    pixels->bytes.resize(24, 128);
+    consumer::DecodedFrame frame;
+    frame.width = 4;
+    frame.height = 4;
+    frame.upload = pixels;
+    const auto wait = [](auto done) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!done() && timer.elapsed() < 3000) {
+            QGuiApplication::processEvents();
+            QThread::msleep(5);
+        }
+        return done();
+    };
+    window.show();
+    ASSERT_TRUE(wait([&] { return window.isExposed(); }));
+    item.publish(frame);
+    ASSERT_TRUE(wait([&] { return queued.load() == 1; }));
+    // The item's finish_pass connection is already installed. Block this
+    // later afterRendering slot before the basic loop can emit frameSwapped.
+    bool stall = true;
+    QObject::connect(&window, &QQuickWindow::afterRendering, &window, [&] {
+        if (std::exchange(stall, false)) {
+            blocked.start();
+            QThread::msleep(700);
+        }
+    }, Qt::DirectConnection);
+    ++frame.frame;
+    item.publish(frame);
+    ASSERT_TRUE(wait([&] { return faults.load() != 0; }));
+    EXPECT_EQ(faults.load(), 1U);
+    EXPECT_STREQ(reason.load(), "swap_progress_timeout");
+    EXPECT_LT(fault_ms.load(), 1000);
+    EXPECT_EQ(queued.load(), 1U);
+}
+
 TEST(UploadPixels, VisibleUnexposedWindowDisposesFramesAndResumesOnExpose) {
     std::atomic<unsigned> queued{0};
     std::atomic<unsigned> hidden{0};
