@@ -817,8 +817,7 @@ def case_diagnostics(args: argparse.Namespace) -> None:
                     errors = [event for event in display.events[offset:]
                               if event.get("event") == "display_error"]
                 print(f"{args.case} attempt={attempt + 1} errors={len(errors)}", flush=True)
-                assert errors == [{"event": "display_error", "stage": "start", "code": code,
-                                   "video_path": "software"}], errors
+                assert errors == [{"event": "display_error", "stage": "start", "code": code}], errors
                 receiver.await_output(lambda event: event.get("event") == "state"
                                       and event.get("projection") == "stopped", timeout=10)
             assert display.stop() == 0
@@ -826,7 +825,7 @@ def case_diagnostics(args: argparse.Namespace) -> None:
             assert not [event for event in receiver.events
                         if event.get("event") == "video_accepted"], receiver.events
         for event in errors:
-            assert set(event) == {"event", "stage", "code", "video_path"}, event
+            assert set(event) == {"event", "stage", "code"}, event
 
 
 def case_sigterm(args):
@@ -852,7 +851,7 @@ def case_sigterm(args):
         assert code == 0, (code, drain_stderr(display))
         with display.lock:
             events = list(display.events)
-        assert events and events[-1].get("event") == "telemetry_complete", events[-5:]
+        assert events and events[-1] == {"event": "telemetry_complete"}, events[-5:]
         assert sum(1 for e in events if e.get("event") == "telemetry_complete") == 1, events[-5:]
 
 
@@ -872,7 +871,7 @@ def case_worker_fault(args):
 
         if kind == "open-wedge":
             display.await_output(lambda event: event == {
-                "event": "display_error", "stage": "start", "code": "channel_decode_timeout", "video_path": "software"
+                "event": "display_error", "stage": "start", "code": "channel_decode_timeout"
             }, timeout=30)
             # Give the outstanding open its one-second quarantine grace.
             time.sleep(1.1)
@@ -894,14 +893,14 @@ def case_worker_fault(args):
             with open(marker, "w", encoding="utf-8"):
                 pass
             display.await_output(lambda event: event == {
-                "event": "display_error", "stage": "pump", "code": "channel_decode_timeout", "video_path": "software"
+                "event": "display_error", "stage": "pump", "code": "channel_decode_timeout"
             }, timeout=10)
             display.await_status(lambda status: status["state"] == "idle", timeout=10)
 
         assert display.proc.poll() is None, "the first worker fault must leave the display running"
         display.send("start")
         display.await_output(lambda event: event == {
-            "event": "display_error", "stage": "start", "code": "restart_required", "video_path": "software"
+            "event": "display_error", "stage": "start", "code": "restart_required"
         }, timeout=10)
         assert display.proc.wait(timeout=10) == 1
 

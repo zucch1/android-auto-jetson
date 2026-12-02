@@ -41,6 +41,8 @@ namespace {
 using aa::display::DisplayState;
 
 void annotate_video_path(std::string& line, aa::display::VideoPath path) {
+    // Control replies, errors and the terminal completion record have existing schemas.
+    if (!line.starts_with("{\"event\":\"video_")) { return; }
     const auto end = line.find_last_not_of("\r\n");
     if (end != std::string::npos && line.front() == '{' && line[end] == '}' &&
         line.find("\"video_path\":") == std::string::npos) {
