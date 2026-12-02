@@ -37,7 +37,8 @@ if(NOT CMAKE_CROSSCOMPILING AND NOT TARGET aareceiver-consumer)
 endif()
 
 set(AA_DISPLAY_SOURCES
-    src/display/DisplayController.cpp)
+    src/display/DisplayController.cpp
+    src/display/PresentationPacing.cpp)
 set(AA_DISPLAY_QT_SOURCES
     src/display/qt_adapter/ProjectionWidget.cpp)
 set(AA_DISPLAY_APP_SOURCES
@@ -145,6 +146,17 @@ if(NOT CMAKE_CROSSCOMPILING)
 
     list(APPEND AA_DISPLAY_WARN_TARGETS
         aareceiver-display-qt aa-dummy-display aa-test-receiver aa_dummy_display_test)
+
+    # #85 PR 7 (docs/gpu-video.md §12): presentation pacing, on a fake clock;
+    # the replay reuses the receiver's content clock and the A26 capture.
+    add_executable(aa_presentation_pacing_test tests/display/presentation_pacing_test.cpp)
+    target_link_libraries(aa_presentation_pacing_test PRIVATE aareceiver-display GTest::gtest_main)
+    target_include_directories(aa_presentation_pacing_test PRIVATE
+        "${CMAKE_SOURCE_DIR}/tools/wired-receiver" "${CMAKE_SOURCE_DIR}/tests/wireless_e2e")
+    set_target_properties(aa_presentation_pacing_test PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+    add_test(NAME presentation_pacing COMMAND aa_presentation_pacing_test)
+    list(APPEND AA_DISPLAY_WARN_TARGETS aa_presentation_pacing_test)
 endif()
 
 foreach(target IN LISTS AA_DISPLAY_WARN_TARGETS)

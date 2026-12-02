@@ -15,10 +15,12 @@
 #include <QRectF>
 #include <QQuickPaintedItem>
 #include <QQuickWindow>
+#include <QScreen>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <string>
 
@@ -175,6 +177,14 @@ ProjectionWidget::ProjectionWidget(InputSink& input, protocol::VideoProfile caps
     setFocusPolicy(Qt::StrongFocus);
     setCursor(Qt::CrossCursor);
     connect(&fps_expiry_, &QTimer::timeout, this, [this] { expire_stale_fps(); });
+    // #85 PR 7: opt-in pacing evidence in its own file. Unset: nothing at all.
+    if (const char* path = std::getenv("AA_DISPLAY_PACING_LOG"); path != nullptr && *path != '\0') {
+        if (auto log = PacingLog::open(path, PresentationPacing::json)) {
+            pacing_log_ = std::move(log);
+        } else {
+            std::fprintf(stderr, "AA_DISPLAY_PACING_LOG: cannot open %s; pacing log disabled\n", path);
+        }
+    }
     fps_expiry_.start(500);
 }
 
@@ -201,6 +211,13 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
     pending_ = frame.i420;
     pending_frame_ = frame.frame;
     pending_timestamp_ns_ = frame.timestamp_ns;
+    if (pacing_log_) {
+        // §12: one pending frame; an undrawn one is superseded here.
+        sample_refresh();
+        if (const auto replaced = pacing_.offer(frame.frame, frame.timestamp_ns, steady_now_ns())) {
+            static_cast<void>(pacing_log_->push(*replaced));
+        }
+    }
     presentation_pending_ = true;
     frame_ = QImage{};
     update();
@@ -367,6 +384,10 @@ void ProjectionWidget::set_status(DisplayState state) {
         }
         pending_.clear();
         frame_ = QImage{};
+        if (pacing_log_) {
+            finish_pending_pacing();
+            pacing_.forget_phase();
+        }
         presentation_pending_ = false;
         fps_meter_.reset();
     }
@@ -455,7 +476,45 @@ void ProjectionWidget::paintEvent(QPaintEvent*) {
             static_cast<void>(telemetry_writer_->enqueue(std::move(line)));
         }
         presentation_pending_ = false;
+        if (pacing_log_) {
+            sample_refresh(); // the period in effect for this paint
+            if (const auto drawn = pacing_.pass(completed)) { static_cast<void>(pacing_log_->push(*drawn)); }
+        }
     }
+}
+
+void ProjectionWidget::sample_refresh() noexcept {
+    const QScreen* shown_on = screen();
+    pacing_.set_refresh_ns(shown_on != nullptr && shown_on->refreshRate() > 1.0
+        ? std::optional<std::int64_t>{static_cast<std::int64_t>(1e9 / shown_on->refreshRate())}
+        : std::nullopt);
+}
+
+void ProjectionWidget::on_video_stream(std::uint64_t generation) {
+    // A frame already pending stays the widget's and keeps its generation;
+    // the presenter's phase is unknown across the boundary.
+    pacing_.set_generation(generation);
+    pacing_.forget_phase();
+}
+
+void ProjectionWidget::set_pacing_log(std::shared_ptr<PacingLog> log) noexcept {
+    // A frame offered into the old log ends there.
+    if (pacing_log_ && log != pacing_log_) { finish_pending_pacing(); }
+    pacing_log_ = std::move(log);
+}
+
+// The widget's pending frame will never be painted (idle, the log is
+// replaced, or the widget is destroyed): its one outcome is `discarded`.
+void ProjectionWidget::finish_pending_pacing() noexcept {
+    if (pacing_log_ && presentation_pending_) {
+        if (const auto dropped = pacing_.discard(steady_now_ns())) {
+            static_cast<void>(pacing_log_->push(*dropped));
+        }
+    }
+}
+
+ProjectionWidget::~ProjectionWidget() {
+    finish_pending_pacing();
 }
 
 void ProjectionWidget::paint_placeholder(QPainter& painter) const {
