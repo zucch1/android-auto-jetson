@@ -385,6 +385,72 @@ Healthy teardown has a **1 s** deadline.
 - **Receiver restart.** The socket closes and the stream ends through the healthy path. The display re-registers
   (#214).
 
+**As implemented in PR 4a (route A core, no hardware wiring).** `libaareceiver-consumer-gpu`
+(`cmake/GpuVideoBackend.cmake`, headers in `include/aa/consumer/gpu/`) holds the rules of §2-§9 that do not need the
+decoder or EGL. It includes no NVIDIA, GStreamer, EGL or Qt header, uses only the C++ library and the Linux UAPI
+(`linux/sync_file.h`), and builds in host and cross builds. Nothing calls it yet, so no behaviour changes.
+- **Paths and refusals** (`VideoPath.hpp`). `decide_video_path` never falls back from a named path; `automatic` takes
+  the first ranked path that is runnable and eligible and records a cause for each path it passed over. The zero-copy
+  status reports `not_built`, `runtime_missing` and `layout_unqualified` separately, in that order, and is never
+  eligible for `automatic` in this build. The backend's own switch, `AA_ENABLE_GPU_V4L2`, is OFF and has no effect
+  until PR 4b.
+- **Descriptor** (`FrameDescriptor.hpp`). §3's checks are made with overflow-safe arithmetic. A non-zero crop origin is
+  `crop_unsupported`. Colour follows §3, including the defaults for "unspecified". `same_layout` compares everything
+  except the frame identity.
+- **Allowlist** (`LayoutAllowlist.hpp`, `PlatformProbe.hpp`). Entries are keyed as rule 2 says. Each fixes the modifier
+  and derives pitch, plane-1 offset and minimum allocation size from alignments; the reported `bytesperline` is never
+  used. A lookup is refused `layout_unqualified` with one cause: `unknown_configuration`, `platform_unlisted`,
+  `ambiguous_entries`, `fingerprint_changed`, `entry_not_approved` or `derivation_invalid`. Entries carry a status.
+  A `provisional` entry is derived only by `find_for_qualification_harness`. The status travels through `check_pool`,
+  and a production open (`OpenAdmission::production`) refuses a provisional pool as `entry_not_approved`. **The shipped allowlist is empty** until the
+  owner approves entries. The fingerprint comes from `/etc/nv_tegra_release`, the dpkg database, `uname` and the EGL
+  vendor and version that the presentation library supplies. `check_pool` runs the per-pool checks (plane count,
+  distinct allocations, sizes, offsets, no aliasing, one inode per fd across the pool, enough buffers for the reserve
+  plus three credits). It assigns allocation IDs that are never fd numbers. A descriptor that names one fd under two
+  allocation IDs is refused.
+- **Opening a qualified-layout handle** (`QualifiedOpen.hpp`). §8 steps 0-5 form a state machine. The worker makes
+  the V4L2 calls and reports what happened; the class decides what may follow. Each handle has its own instance.
+  Identity (inode and size) is recorded per buffer index. Every dequeue carries its observed identity, which must
+  match the recorded one exactly, and the restart is checked per index, so a swap or a resized allocation is caught. The causes are listed in the header.
+- **Leases** (`FrameLease.hpp`). `mark_submitted` takes the graphics context, so one `ContextFinished` per
+  participating context can be required. `retire` also takes a list of proofs. A proof comes from
+  `FrameLease::finished`, taken after `glFinish`. It is bound to that lease and to the lease's latest submission on
+  that context: a redraw makes it stale, and it never covers another lease.
+  - Lease operations never call the backend. A released buffer waits as `returning` until the decode owner's next
+    `acquire`, `poll` or `shutdown` requeues it. That happens after every fence of the pass has been seen, so a fault
+    found later in the pass cancels it. Each return is decided again right before its own QBUF. A fault or stop
+    cancels every return not yet issued, even while an earlier QBUF of the batch is blocked, without waiting for it.
+    Only issued requeues are counted. `shutdown` stops admission before it polls, and it waits for any requeue in
+    flight before reclaiming.
+  - A pool dropped without `shutdown` closes each healthy export once. Exports that are still retiring or quarantined
+    go to `keep_unresolved_exports`.
+  - A fence is polled off the GUI and render threads (`CapturePool::poll`). A pending fence past 500 ms, an error
+    status or an invalid fd quarantines the buffer and faults the generation.
+  - After a fault, or once admission stops, nothing is requeued.
+  - At the credit cap a fresh output is requeued unsampled and counted.
+  - A colour change within a pool faults the pool.
+  - Teardown closes each distinct fd once, and only when nothing is outstanding or quarantined. Otherwise, or past
+    its deadline, it reports `restart_required`.
+- **Faults** (`Supervisor.hpp`). These hold §9's watchdog classification (hiding pauses only render progress; a
+  detach stays watched), the one-slot latest-wins mailbox, and
+  replacement admission within a pool and byte budget. A second fault while an earlier faulted pool is still live
+  gives `restart_required`.
+- **Evidence tool.** `tools/gpu-layout-probe/` is operator tooling run on the Jetson. It records what allowlist
+  entries need: the fingerprint; the capture format, crop, minimum buffers, granted count, and per plane its offset,
+  inode and allocation size; the EGL modifier list; and a modifier × pitch sweep with PSNR against a software decode.
+  It also runs §8's first measurement: STREAMOFF, then STREAMON without REQBUFS into a real IDR with other parameter
+  sets. Its build inputs are public headers, with libv4l2 loaded by `dlopen`.
+  - The coded format comes from `VIDIOC_ENUM_FMT`: `HEVC`, or the `H265` that E3 recorded. `S_FMT` must keep it.
+  - A pixel pass needs the requested number of frames (`--sweep-frames`, `--check-frames`), each imported and
+    compared. A short decode is reported as insufficient evidence; the requirement is never shrunk.
+  - `restart_pass` needs a complete drain with no timeout, no SOURCE_CHANGE after the restart, the same per-index
+    identities, and the requested pictures with a pixel pass.
+  - The restart clips must have different parameter sets, or the experiment is not run.
+  - Identities after the restart are observed again with a fresh `EXPBUF`.
+- **Left for PR 4b** (validated on the Jetson): the V4L2 adapter behind `PoolBackend`, the known IDRs per class, the
+  worker integration (mailbox, held AU, stream changes, §7 limits), the presenter's EGL import, fence creation and
+  `ContextFinished`, and every hardware test in §8 and §16.
+
 ## 10. Presentation modes and default eligibility [P]
 
 Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick item.

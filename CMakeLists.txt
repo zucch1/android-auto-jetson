@@ -193,6 +193,9 @@ add_subdirectory(tools/aa-decode-probe)
 # cmake/DecodeDependencies.cmake (loaded there) owns the sanctioned target
 # GStreamer metadata binding that aareceiver-consumer consumes in cross builds.
 include(cmake/ConsumerDecode.cmake)
+# #85 PR 4a: GPU decode backend core (no GStreamer, NVIDIA, EGL or Qt input;
+# built in host and cross builds).
+include(cmake/GpuVideoBackend.cmake)
 # Task 24 dummy display follows the consumer: its host chain requires
 # TARGET aareceiver-consumer (see the integration contract in the module).
 include(cmake/QuickVideoPrototype.cmake)
