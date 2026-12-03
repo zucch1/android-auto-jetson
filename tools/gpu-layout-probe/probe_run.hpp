@@ -631,6 +631,7 @@ inline std::string decode_json(const FeedResult& result, const DecodeEvidence& e
         + ",\"pictures_requested\":" + std::to_string(evidence.requested)
         + ",\"empty_buffers\":" + std::to_string(result.empty_buffers)
         + ",\"error_buffers\":" + std::to_string(result.error_buffers)
+        + ",\"drain_refused\":" + json_bool(evidence.drain_issued && !evidence.drain_accepted)
         + ",\"io_failures\":" + json_strings(result.io_failures)
         + ",\"source_changes\":" + std::to_string(result.source_changes)
         + ",\"eos_events\":" + std::to_string(result.eos_events)
