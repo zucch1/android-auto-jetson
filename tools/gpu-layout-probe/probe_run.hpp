@@ -67,7 +67,7 @@ struct Candidate {
     std::uint32_t pitch{};
     // results
     unsigned attempts{}, frames{}, import_failures{}, compared{};
-    std::vector<std::uint64_t> hashes; // of the sampled pixels, one per imported frame
+    std::vector<PixelSample> samples; // one per imported frame
     double psnr_min{1e9}, psnr_sum{}, edge_min{1e9}, flipped_max{-1.0};
     int last_error{kEglSuccess};
 };
@@ -322,10 +322,11 @@ inline void setup_capture(Session& session, std::uint32_t extra) {
     session.capture_streaming = true;
 }
 
-// One drain request and what followed until the next one (or the end).
+// The drain request of one decode and what followed it.
 struct DrainAttempt {
     DrainMethod method{};
     int error{}; // errno of the request, 0 when accepted
+    bool capture_streaming{};
     unsigned pictures_before{}, pictures_after{}, outputs_outstanding_before{};
     unsigned eos_events{};
     bool last_seen{};
@@ -340,20 +341,23 @@ struct MarkerBuffer {
 
 struct FeedResult {
     unsigned aus_queued{}, pictures{}, empty_buffers{}, error_buffers{}, source_changes{}, eos_events{};
-    bool last_seen{}, outputs_back{}, timed_out{}, idle_ended{};
+    bool last_seen{}, outputs_back{}, timed_out{}, idle_ended{}, capture_streamed{};
+    unsigned quiet_ms{};
     std::optional<unsigned> pictures_at_eos_event; // pictures dequeued when it first arrived
     unsigned outputs_outstanding{};
-    std::vector<DrainAttempt> drains;
+    std::optional<DrainAttempt> drain;
     std::vector<MarkerBuffer> markers;
     std::set<int> capture_errnos_after_drain; // distinct CAPTURE DQBUF errno values
-    std::vector<std::uint64_t> picture_inodes;
+    std::vector<std::uint64_t> queued_ids, returned_ids; // picture timestamps
+    std::vector<std::string> io_failures;
 };
 
 struct FeedPolicy {
     std::uint32_t extra_buffers{2};
-    std::vector<DrainMethod> drains; // tried in order until CAPTURE returns LAST
-    std::chrono::milliseconds idle{3000}; // no progress for this long ends a drain attempt
-    std::chrono::seconds limit{30};       // overall, not counting time spent on pixels
+    DrainMethod drain{DrainMethod::decoder_cmd_stop}; // one method per decode
+    std::chrono::milliseconds idle{3000};             // no progress for this long ends the decode
+    std::chrono::seconds limit{30};                   // overall, not counting time spent on pixels
+    std::uint64_t timestamp_base{1};                  // access unit n is queued as base + n; never 0
 };
 
 inline unsigned outputs_queued(const Session& session) {
@@ -362,7 +366,7 @@ inline unsigned outputs_queued(const Session& session) {
 }
 
 // Queues one OUTPUT buffer of `bytes` bytes already copied into its mapping.
-inline bool queue_output(Session& session, OutputBuffer& output, std::uint32_t bytes, std::size_t timestamp_us) {
+inline bool queue_output(Session& session, OutputBuffer& output, std::uint32_t bytes, std::uint64_t timestamp_us) {
     v4l2_plane planes[VIDEO_MAX_PLANES]{};
     planes[0].bytesused = bytes;
     v4l2_buffer buffer{};
@@ -380,9 +384,9 @@ inline bool queue_output(Session& session, OutputBuffer& output, std::uint32_t b
     return true;
 }
 
-// Sends one drain request. nullopt: it could not be sent yet (no free OUTPUT
+// Sends the drain request. nullopt: it could not be sent yet (no free OUTPUT
 // buffer for the empty-buffer method).
-inline std::optional<int> request_drain(Session& session, DrainMethod method, std::size_t timestamp_us) {
+inline std::optional<int> request_drain(Session& session, DrainMethod method, std::uint64_t timestamp_us) {
     if (method == DrainMethod::decoder_cmd_stop) {
         v4l2_decoder_cmd command{};
         command.cmd = V4L2_DEC_CMD_STOP;
@@ -396,28 +400,28 @@ inline std::optional<int> request_drain(Session& session, DrainMethod method, st
     return std::nullopt;
 }
 
+inline void record_io_failure(FeedResult& result, const std::string& what, int error) {
+    const std::string text = what + " failed: errno " + std::to_string(error) + " (" + std::strerror(error) + ")";
+    if (std::find(result.io_failures.begin(), result.io_failures.end(), text) == result.io_failures.end()
+        && result.io_failures.size() < 8) {
+        result.io_failures.push_back(text);
+    }
+}
+
+// Decodes one clip and drains it with one method. The drain follows the
+// stateful decoder interface: requested only once CAPTURE is streaming (before
+// that STOP may succeed without draining), CAPTURE requeued throughout, no
+// CAPTURE dequeue after LAST, and OUTPUT buffers collected to the end.
 template<class OnPicture>
 FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const std::vector<AccessUnit>& units,
                 const FeedPolicy& policy, OnPicture&& on_picture) {
     using Clock = std::chrono::steady_clock;
     FeedResult result;
     std::size_t next = 0;
-    std::size_t method = 0;
-    bool requested = false; // the current drain method has been sent
     const auto started = Clock::now();
     auto last_progress = started;
-    auto attempt_started = started;
+    auto drain_started = started;
     Clock::duration on_pixels{};
-    const auto close_attempt = [&] {
-        if (!requested || result.drains.empty()) {
-            return;
-        }
-        DrainAttempt& attempt = result.drains.back();
-        attempt.pictures_after = result.pictures - attempt.pictures_before;
-        attempt.last_seen = result.last_seen;
-        attempt.waited_ms = static_cast<long>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - attempt_started).count());
-    };
     for (;;) {
         if (Clock::now() - started - on_pixels > policy.limit) {
             result.timed_out = true;
@@ -432,9 +436,37 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
             buffer.length = 1;
             buffer.m.planes = planes;
             if (xioctl(session, VIDIOC_DQBUF, &buffer) != 0) {
+                if (errno != EAGAIN) {
+                    record_io_failure(result, "VIDIOC_DQBUF(OUTPUT)", errno);
+                }
                 break;
             }
             session.output.at(buffer.index).queued = false;
+            progressed = true;
+        }
+        for (;;) { // events
+            v4l2_event event{};
+            if (xioctl(session, VIDIOC_DQEVENT, &event) != 0) {
+                if (errno != ENOENT && errno != EAGAIN) {
+                    record_io_failure(result, "VIDIOC_DQEVENT", errno);
+                }
+                break;
+            }
+            if (event.type == V4L2_EVENT_SOURCE_CHANGE) {
+                ++result.source_changes;
+                ++session.source_changes;
+                if (!session.capture_streaming) {
+                    setup_capture(session, policy.extra_buffers);
+                }
+            } else if (event.type == V4L2_EVENT_EOS) {
+                ++result.eos_events;
+                if (result.drain) {
+                    ++result.drain->eos_events;
+                    if (!result.pictures_at_eos_event) {
+                        result.pictures_at_eos_event = result.pictures;
+                    }
+                }
+            }
             progressed = true;
         }
         for (auto& output : session.output) { // next access units
@@ -450,91 +482,75 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
                 die("access unit %zu (%zu bytes) exceeds the OUTPUT buffer (%zu)", next, bytes, output.length);
             }
             std::memcpy(output.map, clip.data() + unit.begin, bytes);
-            if (!queue_output(session, output, static_cast<std::uint32_t>(bytes), next)) {
+            if (!queue_output(session, output, static_cast<std::uint32_t>(bytes), policy.timestamp_base + next)) {
                 break; // retried on the next pass
+            }
+            if (unit.has_picture) {
+                result.queued_ids.push_back(policy.timestamp_base + next);
             }
             ++next;
             ++result.aus_queued;
             progressed = true;
         }
-        if (next >= units.size() && !requested && method < policy.drains.size()) {
+        if (next >= units.size() && !result.drain && session.capture_streaming) {
             const unsigned outstanding = outputs_queued(session);
-            if (const auto error = request_drain(session, policy.drains[method], next)) {
-                requested = true;
-                attempt_started = Clock::now();
-                last_progress = attempt_started;
-                result.drains.push_back(DrainAttempt{policy.drains[method], *error, result.pictures, 0, outstanding, 0,
-                                                     false, 0});
+            if (const auto error = request_drain(session, policy.drain, policy.timestamp_base + next)) {
+                drain_started = Clock::now();
+                result.drain = DrainAttempt{policy.drain, *error, session.capture_streaming, result.pictures, 0,
+                                            outstanding, 0, false, 0};
+                progressed = true;
             }
         }
-        for (;;) { // events
-            v4l2_event event{};
-            if (xioctl(session, VIDIOC_DQEVENT, &event) != 0) {
+        while (session.capture_streaming && !result.last_seen) {
+            v4l2_plane planes[VIDEO_MAX_PLANES]{};
+            v4l2_buffer buffer{};
+            buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+            buffer.memory = V4L2_MEMORY_MMAP;
+            buffer.length = session.capture_format.fmt.pix_mp.num_planes;
+            buffer.m.planes = planes;
+            if (xioctl(session, VIDIOC_DQBUF, &buffer) != 0) {
+                const int error = errno;
+                if (result.drain) {
+                    result.capture_errnos_after_drain.insert(error);
+                }
+                if (error != EAGAIN) {
+                    record_io_failure(result, "VIDIOC_DQBUF(CAPTURE)", error);
+                }
                 break;
             }
-            if (event.type == V4L2_EVENT_SOURCE_CHANGE) {
-                ++result.source_changes;
-                ++session.source_changes;
-                if (!session.capture_streaming) {
-                    setup_capture(session, policy.extra_buffers);
-                }
-            } else if (event.type == V4L2_EVENT_EOS) {
-                ++result.eos_events;
-                if (requested) {
-                    ++result.drains.back().eos_events;
-                    if (!result.pictures_at_eos_event) {
-                        result.pictures_at_eos_event = result.pictures;
-                    }
-                }
-            }
             progressed = true;
-        }
-        if (session.capture_streaming) {
-            for (;;) {
-                v4l2_plane planes[VIDEO_MAX_PLANES]{};
-                v4l2_buffer buffer{};
-                buffer.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
-                buffer.memory = V4L2_MEMORY_MMAP;
-                buffer.length = session.capture_format.fmt.pix_mp.num_planes;
-                buffer.m.planes = planes;
-                if (xioctl(session, VIDIOC_DQBUF, &buffer) != 0) {
-                    if (requested) {
-                        result.capture_errnos_after_drain.insert(errno);
-                    }
-                    break;
-                }
-                progressed = true;
-                Picture picture;
-                picture.index = buffer.index;
-                picture.timestamp_us = static_cast<std::uint64_t>(buffer.timestamp.tv_sec) * 1000000U
-                    + static_cast<std::uint64_t>(buffer.timestamp.tv_usec);
-                for (std::uint32_t plane = 0; plane < buffer.length; ++plane) {
-                    picture.bytesused.push_back(planes[plane].bytesused);
-                    picture.data_offset.push_back(planes[plane].data_offset);
-                }
-                picture.last = (buffer.flags & V4L2_BUF_FLAG_LAST) != 0;
-                picture.error = (buffer.flags & V4L2_BUF_FLAG_ERROR) != 0;
-                const bool has_picture = !picture.bytesused.empty() && picture.bytesused[0] > 0;
-                if ((!has_picture || picture.last || picture.error) && result.markers.size() < 8) {
-                    result.markers.push_back(MarkerBuffer{buffer.flags, has_picture ? picture.bytesused[0] : 0, requested});
-                }
-                if (picture.last) {
-                    result.last_seen = true;
-                }
-                if (picture.error) {
-                    ++result.error_buffers;
-                } else if (has_picture) {
-                    ++result.pictures;
-                    result.picture_inodes.push_back(session.capture.at(buffer.index).planes.at(0).inode);
-                    const auto before = Clock::now();
-                    on_picture(picture);
-                    on_pixels += Clock::now() - before;
-                } else {
-                    ++result.empty_buffers;
-                }
-                if (!picture.last) {
-                    queue_capture(session, buffer.index);
-                }
+            Picture picture;
+            picture.index = buffer.index;
+            picture.timestamp_us = static_cast<std::uint64_t>(buffer.timestamp.tv_sec) * 1000000U
+                + static_cast<std::uint64_t>(buffer.timestamp.tv_usec);
+            for (std::uint32_t plane = 0; plane < buffer.length; ++plane) {
+                picture.bytesused.push_back(planes[plane].bytesused);
+                picture.data_offset.push_back(planes[plane].data_offset);
+            }
+            picture.last = (buffer.flags & V4L2_BUF_FLAG_LAST) != 0;
+            picture.error = (buffer.flags & V4L2_BUF_FLAG_ERROR) != 0;
+            const bool has_picture = !picture.bytesused.empty() && picture.bytesused[0] > 0;
+            if ((!has_picture || picture.last || picture.error) && result.markers.size() < 8) {
+                result.markers.push_back(
+                    MarkerBuffer{buffer.flags, has_picture ? picture.bytesused[0] : 0, result.drain.has_value()});
+            }
+            if (picture.last) {
+                result.last_seen = true;
+            }
+            if (picture.error) {
+                ++result.error_buffers;
+            } else if (has_picture) {
+                ++result.pictures;
+                result.returned_ids.push_back(picture.timestamp_us);
+                const auto before = Clock::now();
+                on_picture(picture);
+                on_pixels += Clock::now() - before;
+            } else {
+                ++result.empty_buffers;
+            }
+            if (!picture.last && !queue_capture(session, buffer.index)) {
+                record_io_failure(result, "VIDIOC_QBUF(CAPTURE " + std::to_string(buffer.index) + ") after dequeue",
+                                  errno);
             }
         }
         if (result.last_seen && outputs_queued(session) == 0) {
@@ -545,45 +561,48 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
             continue;
         }
         if (next >= units.size() && Clock::now() - last_progress >= policy.idle) {
-            // The idle bound: either try the next drain method, or give up.
-            if (on_drain_idle(requested, result.last_seen, method, policy.drains.size()) == IdleStep::next_method) {
-                close_attempt();
-                ++method;
-                requested = false;
-                last_progress = Clock::now();
-            } else {
-                result.idle_ended = true;
-                break;
-            }
+            result.idle_ended = true;
+            result.quiet_ms = static_cast<unsigned>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - last_progress).count());
+            break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
-    close_attempt();
+    if (result.drain) {
+        result.drain->pictures_after = result.pictures - result.drain->pictures_before;
+        result.drain->last_seen = result.last_seen;
+        result.drain->waited_ms = static_cast<long>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - drain_started).count());
+    }
+    result.capture_streamed = session.capture_streaming;
     result.outputs_outstanding = outputs_queued(session);
     result.outputs_back = result.outputs_outstanding == 0;
     return result;
 }
 
-inline DecodeEvidence evidence_of(const FeedResult& result, const std::vector<AccessUnit>& units, unsigned requested) {
-    DecodeEvidence evidence;
-    evidence.aus_total = static_cast<unsigned>(units.size());
-    evidence.aus_queued = result.aus_queued;
-    evidence.expected = expected_pictures(units);
-    evidence.requested = requested;
-    evidence.pictures = result.pictures;
-    evidence.error_buffers = result.error_buffers;
-    evidence.drain_issued = !result.drains.empty();
-    evidence.drain_accepted = std::any_of(result.drains.begin(), result.drains.end(),
-                                          [](const DrainAttempt& attempt) { return attempt.error == 0; });
-    evidence.last_seen = result.last_seen;
-    evidence.outputs_back = result.outputs_back;
-    evidence.timed_out = result.timed_out;
-    evidence.idle_ended = result.idle_ended;
-    evidence.eos_event = result.pictures_at_eos_event.has_value();
-    return evidence;
+// Frames in a tightly packed I420 file of the visible size; nullopt when there
+// is no file or it does not hold a whole number of them.
+inline std::optional<unsigned> reference_frames(const std::string& path, unsigned width, unsigned height) {
+    if (path.empty() || width == 0 || height == 0) {
+        return std::nullopt;
+    }
+    struct stat info{};
+    if (stat(path.c_str(), &info) != 0) {
+        return std::nullopt;
+    }
+    const std::uint64_t size = static_cast<std::uint64_t>(info.st_size);
+    const std::uint64_t frame = i420_bytes(width, height);
+    if (size % frame != 0) {
+        return std::nullopt;
+    }
+    return static_cast<unsigned>(size / frame);
 }
 
 inline std::string json_bool(bool value) { return value ? "true" : "false"; }
+
+inline std::string json_optional(const std::optional<unsigned>& value) {
+    return value ? std::to_string(*value) : std::string{"null"};
+}
 
 inline std::string json_strings(const std::vector<std::string>& values) {
     std::string text = "[";
@@ -594,35 +613,50 @@ inline std::string json_strings(const std::vector<std::string>& values) {
 }
 
 // The members of a decode record, without braces.
-inline std::string decode_json(const FeedResult& result, const DecodeEvidence& evidence, const DecodeVerdict& verdict) {
-    std::string json = "\"aus_total\":" + std::to_string(evidence.aus_total)
+inline std::string decode_json(const FeedResult& result, const DecodeEvidence& evidence, const DecodeVerdict& verdict,
+                               DrainMethod method) {
+    const IdentityCheck identities = check_identities(evidence.queued_ids, evidence.returned_ids);
+    std::string json = "\"drain_method\":" + json_string(drain_method_name(method))
+        + ",\"aus_total\":" + std::to_string(evidence.aus_total)
         + ",\"aus_queued\":" + std::to_string(result.aus_queued)
         + ",\"pictures\":" + std::to_string(result.pictures)
-        + ",\"pictures_expected\":" + std::to_string(evidence.expected)
+        + ",\"pictures_expected\":" + std::to_string(evidence.expected())
+        + ",\"expected_source\":" + json_string(evidence.independent_source())
+        + ",\"pictures_generated\":" + json_optional(evidence.generated_pictures)
+        + ",\"pictures_in_reference\":" + json_optional(evidence.reference_pictures)
+        + ",\"pictures_splitter\":" + std::to_string(evidence.splitter_pictures)
+        + ",\"identities_missing\":" + std::to_string(identities.missing.size())
+        + ",\"identities_repeated\":" + std::to_string(identities.repeated.size())
+        + ",\"identities_unknown\":" + std::to_string(identities.unknown.size())
         + ",\"pictures_requested\":" + std::to_string(evidence.requested)
         + ",\"empty_buffers\":" + std::to_string(result.empty_buffers)
         + ",\"error_buffers\":" + std::to_string(result.error_buffers)
+        + ",\"io_failures\":" + json_strings(result.io_failures)
         + ",\"source_changes\":" + std::to_string(result.source_changes)
         + ",\"eos_events\":" + std::to_string(result.eos_events)
         + ",\"pictures_after_eos_event\":"
         + (result.pictures_at_eos_event ? std::to_string(result.pictures - *result.pictures_at_eos_event)
                                         : std::string{"null"})
+        + ",\"capture_streamed\":" + json_bool(result.capture_streamed)
         + ",\"last_seen\":" + json_bool(result.last_seen)
         + ",\"outputs_back_after_drain\":" + json_bool(result.outputs_back)
         + ",\"outputs_outstanding\":" + std::to_string(result.outputs_outstanding)
         + ",\"timed_out\":" + json_bool(result.timed_out)
         + ",\"idle_bound_reached\":" + json_bool(result.idle_ended)
+        + ",\"quiet_ms\":" + std::to_string(result.quiet_ms)
+        + ",\"idle_bound_ms\":" + std::to_string(evidence.idle_ms)
+        + ",\"qualifying_idle_ms\":" + std::to_string(evidence.qualifying_idle_ms)
         + ",\"drain_complete\":" + json_bool(verdict.completion != Completion::none)
         + ",\"completion_basis\":" + json_string(completion_name(verdict.completion))
         + ",\"completion_notes\":" + json_strings(verdict.notes)
         + ",\"drain_completed_by\":"
-        + (result.last_seen && !result.drains.empty() ? json_string(drain_method_name(result.drains.back().method))
-                                                      : std::string{"null"})
+        + (result.last_seen && result.drain ? json_string(drain_method_name(result.drain->method)) : std::string{"null"})
         + ",\"drain_attempts\":[";
-    for (std::size_t i = 0; i < result.drains.size(); ++i) {
-        const DrainAttempt& attempt = result.drains[i];
-        json += (i != 0 ? "," : "") + std::string{"{\"method\":"} + json_string(drain_method_name(attempt.method))
+    if (result.drain) {
+        const DrainAttempt& attempt = *result.drain;
+        json += std::string{"{\"method\":"} + json_string(drain_method_name(attempt.method))
             + ",\"request_errno\":" + std::to_string(attempt.error)
+            + ",\"capture_streaming_at_request\":" + json_bool(attempt.capture_streaming)
             + ",\"pictures_before\":" + std::to_string(attempt.pictures_before)
             + ",\"pictures_after\":" + std::to_string(attempt.pictures_after)
             + ",\"outputs_outstanding_before\":" + std::to_string(attempt.outputs_outstanding_before)
@@ -668,15 +702,17 @@ inline bool restart_without_reqbufs(Session& session) {
     return xioctl(session, VIDIOC_STREAMON, &capture) == 0 && xioctl(session, VIDIOC_STREAMON, &output) == 0;
 }
 
-// A fresh look at one indexed allocation: EXPBUF plane 0, fstat and lseek.
-// The new fd is closed unless the library handed back an fd it already gave
-// us (E3 saw one fd shared by both planes), which `held_fd_returned` records.
+// A fresh look at one plane of one indexed allocation: EXPBUF, fstat and
+// lseek. The new fd is closed unless the library handed back an fd it already
+// gave us (E3 saw one fd shared by both planes), which `held_fd_returned`
+// records.
 inline std::optional<std::pair<std::uint64_t, std::uint64_t>> observe_identity(Session& session, std::uint32_t index,
-                                                                         bool& held_fd_returned) {
+                                                                               std::uint32_t plane,
+                                                                               bool& held_fd_returned) {
     v4l2_exportbuffer exported{};
     exported.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     exported.index = index;
-    exported.plane = 0;
+    exported.plane = plane;
     exported.flags = O_RDONLY | O_CLOEXEC;
     if (xioctl(session, VIDIOC_EXPBUF, &exported) != 0) {
         return std::nullopt;
@@ -687,8 +723,8 @@ inline std::optional<std::pair<std::uint64_t, std::uint64_t>> observe_identity(S
     lseek(exported.fd, 0, SEEK_SET);
     bool held = false;
     for (const auto& buffer : session.capture) {
-        for (const auto& plane : buffer.planes) {
-            held = held || plane.fd == exported.fd;
+        for (const auto& each : buffer.planes) {
+            held = held || each.fd == exported.fd;
         }
     }
     if (held) {
@@ -701,6 +737,32 @@ inline std::optional<std::pair<std::uint64_t, std::uint64_t>> observe_identity(S
     }
     return std::pair<std::uint64_t, std::uint64_t>{static_cast<std::uint64_t>(info.st_ino),
                                                    static_cast<std::uint64_t>(end)};
+}
+
+// The identities recorded at allocation, for every plane of every index.
+inline IdentityMap recorded_identities(const Session& session) {
+    IdentityMap recorded;
+    for (const auto& buffer : session.capture) {
+        for (std::uint32_t plane = 0; plane < buffer.planes.size(); ++plane) {
+            recorded[{buffer.index, plane}] = {buffer.planes[plane].inode, buffer.planes[plane].allocation_size};
+        }
+    }
+    return recorded;
+}
+
+// Observes every plane of `index` again; true when all equal the record.
+inline bool buffer_unchanged(Session& session, const IdentityMap& recorded, std::uint32_t index,
+                             bool& held_fd_returned) {
+    if (index >= session.capture.size()) {
+        return false;
+    }
+    bool unchanged = true;
+    for (std::uint32_t plane = 0; plane < session.capture[index].planes.size(); ++plane) {
+        const auto observed = observe_identity(session, index, plane, held_fd_returned);
+        const auto expected = recorded.find({index, plane});
+        unchanged = unchanged && observed && expected != recorded.end() && expected->second == *observed;
+    }
+    return unchanged;
 }
 
 // STREAMOFF both queues, then close every fd once (planes may share one, E3).
@@ -763,7 +825,8 @@ struct RunConfig {
     std::optional<unsigned> expected_pictures, second_expected_pictures;
     unsigned sweep_frames{3}, check_frames{30};
     std::uint32_t extra_buffers{2}, output_buffers{6};
-    // Tried in this order; the next one only if the previous never produced LAST.
+    // Each is tried on a fresh handle until one finishes the drain; the measured
+    // decode then uses that one alone.
     std::vector<DrainMethod> drains{*parse_drains("auto")};
     unsigned idle_ms{3000}, limit_s{30};
     unsigned qualifying_idle_ms{3000}; // the idle bound measured on the target
@@ -791,7 +854,7 @@ inline bool passes(const Candidate& candidate, unsigned required, double thresho
 
 inline ImportRecord record_of(const Candidate& candidate) {
     return ImportRecord{candidate.has_modifier, candidate.modifier, candidate.pitch, candidate.attempts,
-                        candidate.hashes};
+                        candidate.samples};
 }
 
 inline std::vector<ImportRecord> records_of(const std::vector<Candidate>& candidates) {
@@ -807,7 +870,8 @@ inline std::string modifier_json(bool has_modifier, std::uint64_t modifier) {
     return has_modifier ? json_string(hex64(modifier)) : std::string{"null"};
 }
 
-inline std::string candidate_json(const Candidate& candidate, unsigned required, double threshold, int import_class) {
+inline std::string candidate_json(const Candidate& candidate, unsigned required, double threshold, int match_class,
+                                  unsigned indices_total) {
     const CandidateVerdict verdict = judge(evidence_of(candidate), required, threshold);
     const bool pass = verdict.pixel_pass;
     std::string text = "{\"modifier\":";
@@ -825,13 +889,11 @@ inline std::string candidate_json(const Candidate& candidate, unsigned required,
         text += ",\"edge_min_db\":" + json_number(candidate.edge_min);
         text += ",\"flipped_max_db\":" + json_number(candidate.flipped_max);
     }
-    // Candidates sharing a class sampled bit-identical pixels on every frame.
-    text += ",\"import_class\":" + (import_class < 0 ? std::string{"null"} : std::to_string(import_class));
-    if (!candidate.hashes.empty()) {
-        text += ",\"pixels_fnv1a64\":" + json_string(hex64(fnv1a64(
-            reinterpret_cast<const std::uint8_t*>(candidate.hashes.data()),
-            candidate.hashes.size() * sizeof(std::uint64_t))));
-    }
+    // Candidates sharing a class gave matching sampled pixels on these frames
+    // and indices; null when this candidate's sample is too small to compare.
+    text += ",\"sampled_frames\":" + std::to_string(candidate.samples.size()) + ",\"sampled_indices\":"
+        + std::to_string(distinct_indices(candidate.samples)) + ",\"indices_total\":" + std::to_string(indices_total);
+    text += ",\"matching_class\":" + (match_class < 0 ? std::string{"null"} : std::to_string(match_class));
     text += ",\"evidence_complete\":";
     text += verdict.evidence_complete ? "true" : "false";
     text += ",\"pixel_pass\":";
@@ -864,7 +926,7 @@ inline void compare(Candidate& candidate, Sampler& sampler, const Session& sessi
         return;
     }
     ++candidate.frames;
-    candidate.hashes.push_back(fnv1a64(rgba.data(), rgba.size()));
+    candidate.samples.push_back(PixelSample{display_index, picture.index, fnv1a64(rgba.data(), rgba.size())});
     const auto expected = reference.frame(display_index);
     if (!expected) {
         return;
@@ -880,19 +942,20 @@ inline void compare(Candidate& candidate, Sampler& sampler, const Session& sessi
     candidate.flipped_max = std::max(candidate.flipped_max, flipped);
 }
 
-inline std::string candidates_json(const std::vector<Candidate>& candidates, unsigned required, double threshold) {
-    const auto classes = import_classes(records_of(candidates));
+inline std::string candidates_json(const std::vector<Candidate>& candidates, unsigned required, double threshold,
+                                   const SampleScope& scope) {
+    const auto classes = matching_classes(records_of(candidates), scope);
     std::string json = "[";
     for (std::size_t i = 0; i < candidates.size(); ++i) {
-        json += (i != 0 ? "," : "") + candidate_json(candidates[i], required, threshold, classes[i]);
+        json += (i != 0 ? "," : "") + candidate_json(candidates[i], required, threshold, classes[i], scope.indices_total);
     }
     return json + "]";
 }
 
-inline std::string pitch_json(const std::vector<Candidate>& sweep) {
+inline std::string pitch_json(const std::vector<Candidate>& sweep, const SampleScope& scope) {
     std::string json = "[";
     bool first = true;
-    for (const auto& finding : pitch_findings(records_of(sweep))) {
+    for (const auto& finding : pitch_findings(records_of(sweep), scope)) {
         const auto list = [](const std::vector<std::uint32_t>& values) {
             std::string text = "[";
             for (std::size_t i = 0; i < values.size(); ++i) {
@@ -901,13 +964,52 @@ inline std::string pitch_json(const std::vector<Candidate>& sweep) {
             return text + "]";
         };
         json += (first ? "" : ",") + std::string{"{\"modifier\":"}
-            + modifier_json(finding.has_modifier, finding.modifier) + ",\"pitch_ignored_for_modifier\":"
-            + (finding.effect == PitchEffect::untested ? "null" : finding.effect == PitchEffect::ignored ? "true" : "false")
-            + ",\"pitches_compared\":" + list(finding.compared) + ",\"pitches_import_failed\":" + list(finding.failed)
-            + ",\"frames_compared\":" + std::to_string(finding.frames) + "}";
+            + modifier_json(finding.has_modifier, finding.modifier) + ",\"finding\":"
+            + json_string(pitch_effect_name(finding.effect)) + ",\"pitches_compared\":" + list(finding.compared)
+            + ",\"pitches_import_failed\":" + list(finding.failed) + ",\"frames_compared\":"
+            + std::to_string(finding.frames) + ",\"indices_covered\":" + std::to_string(finding.indices)
+            + ",\"indices_total\":" + std::to_string(scope.indices_total) + ",\"untested_reason\":"
+            + (finding.untested_reason.empty() ? std::string{"null"} : json_string(finding.untested_reason)) + "}";
         first = false;
     }
     return json + "]";
+}
+
+// What one decode of `units` observed, judged with this run's settings.
+inline DecodeEvidence decode_evidence(const FeedResult& result, const std::vector<AccessUnit>& units,
+                                      const Session& session, const RunConfig& options,
+                                      const std::optional<unsigned>& generated, const std::string& reference) {
+    DecodeEvidence evidence;
+    evidence.aus_total = static_cast<unsigned>(units.size());
+    evidence.aus_queued = result.aus_queued;
+    evidence.splitter_pictures = expected_pictures(units);
+    evidence.generated_pictures = generated;
+    evidence.reference_pictures = reference_frames(reference, session.visible.width, session.visible.height);
+    evidence.requested = options.check_frames;
+    evidence.pictures = result.pictures;
+    evidence.error_buffers = result.error_buffers;
+    evidence.queued_ids = result.queued_ids;
+    evidence.returned_ids = result.returned_ids;
+    evidence.io_failures = result.io_failures;
+    evidence.capture_streamed = result.capture_streamed;
+    evidence.drain_issued = result.drain.has_value();
+    evidence.drain_accepted = result.drain && result.drain->error == 0;
+    evidence.last_seen = result.last_seen;
+    evidence.outputs_back = result.outputs_back;
+    evidence.timed_out = result.timed_out;
+    evidence.idle_ended = result.idle_ended;
+    evidence.eos_event = result.pictures_at_eos_event.has_value();
+    evidence.quiet_ms = result.quiet_ms;
+    evidence.idle_ms = options.idle_ms;
+    evidence.qualifying_idle_ms = options.qualifying_idle_ms;
+    return evidence;
+}
+
+inline void append_reasons(std::vector<std::string>& to, const std::string& prefix,
+                           const std::vector<std::string>& reasons) {
+    for (const auto& reason : reasons) {
+        to.push_back(prefix + reason);
+    }
 }
 
 inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConfig& options) {
@@ -916,6 +1018,37 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
     if (units.empty() || !units.front().random_access) {
         die("%s does not start with a random-access access unit", options.clip_path.c_str());
     }
+    if (options.drains.empty()) {
+        die("no drain method given");
+    }
+    const std::chrono::milliseconds idle{options.idle_ms};
+    // The overall limit leaves room for the idle bound.
+    const auto limit = std::chrono::seconds{options.limit_s} + std::chrono::ceil<std::chrono::seconds>(idle);
+    FeedPolicy policy{options.extra_buffers, options.drains.back(), idle, limit, 1};
+    std::vector<std::string> failures;
+    std::vector<std::string> incomplete;
+
+    // Every method but the last is first tried alone, on a fresh handle and
+    // without pixel work; the first that finishes the drain is measured.
+    std::string trials = "[";
+    for (std::size_t i = 0; i + 1 < options.drains.size(); ++i) {
+        Session trial;
+        open_session(trial, api, options.device, options.codec, options.output_buffers);
+        policy.drain = options.drains[i];
+        const auto result = feed(trial, clip, units, policy, [](const Picture&) {});
+        const auto evidence = decode_evidence(result, units, trial, options, options.expected_pictures, options.reference);
+        const auto verdict = assess_decode(evidence);
+        trials += (i != 0 ? "," : "") + std::string{"{\"method\":"} + json_string(drain_method_name(policy.drain)) + ","
+            + decode_json(result, evidence, verdict, policy.drain) + "}";
+        append_reasons(failures, std::string{"trial "} + drain_method_name(policy.drain) + ": ", verdict.integrity);
+        close_session(trial);
+        if (verdict.completion != Completion::none) {
+            break;
+        }
+        policy.drain = options.drains.back();
+    }
+    trials += "]";
+
     Session session;
     open_session(session, api, options.device, options.codec, options.output_buffers);
 
@@ -970,40 +1103,52 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
         reference.bt709 = options.bt709;
     }
 
-    // The overall limit leaves room for every drain method's idle bound.
-    const std::chrono::milliseconds idle{options.idle_ms};
-    const auto limit = std::chrono::seconds{options.limit_s}
-        + std::chrono::ceil<std::chrono::seconds>(idle * static_cast<long>(options.drains.size()));
-    const FeedPolicy policy{options.extra_buffers, options.drains, idle, limit};
+    std::set<std::uint32_t> swept_indices;
     const auto first = feed(session, clip, units, policy, [&](const Picture& picture) {
         if (candidates.empty()) {
             build_candidates();
             reference.width = session.visible.width;
             reference.height = session.visible.height;
         }
-        if (display_index < options.sweep_frames) {
+        const bool unswept = swept_indices.count(picture.index) == 0;
+        if (unswept || planned_sweep_frame(display_index, options.sweep_frames, options.check_frames)) {
             for (auto& candidate : candidates) {
                 compare(candidate, sampler, session, picture, display_index, reference, drm_format, options.bt709);
             }
-        } else if (display_index < options.check_frames) {
-            if (display_index == options.sweep_frames) {
-                for (auto& candidate : candidates) {
-                    if (passes(candidate, options.sweep_frames, threshold) || (reference.file == nullptr && candidate.import_failures == 0
-                                                         && candidate.frames > 0)) {
-                        passing.push_back(candidate);
-                    }
-                }
-            }
+            swept_indices.insert(picture.index);
+        }
+        if (display_index >= options.sweep_frames && display_index < options.check_frames) {
             for (auto& candidate : passing) {
                 compare(candidate, sampler, session, picture, display_index, reference, drm_format, options.bt709);
             }
         }
+        // The selection gate: the leading frames, which are all swept.
+        if (display_index + 1 == options.sweep_frames) {
+            for (auto& candidate : candidates) {
+                if (passes(candidate, options.sweep_frames, threshold)
+                    || (reference.file == nullptr && candidate.import_failures == 0 && candidate.frames > 0)) {
+                    passing.push_back(candidate);
+                }
+            }
+        }
         ++display_index;
     });
-    const DecodeEvidence first_evidence = evidence_of(first, units, options.check_frames);
+    const DecodeEvidence first_evidence =
+        decode_evidence(first, units, session, options, options.expected_pictures, options.reference);
     const DecodeVerdict first_verdict = assess_decode(first_evidence);
-    std::vector<std::string> failures = first_verdict.failures;
-    std::vector<std::string> incomplete = first_verdict.incomplete;
+    append_reasons(failures, "", first_verdict.failures);
+    append_reasons(incomplete, "", first_verdict.incomplete);
+    const auto passed = [&](const std::vector<Candidate>& checked) {
+        return std::any_of(checked.begin(), checked.end(), [&](const Candidate& candidate) {
+            return passes(candidate, options.check_frames, threshold);
+        });
+    };
+    if (reference.file != nullptr && first_verdict.complete() && !passed(passing)) {
+        failures.emplace_back("no candidate passed the pixel gate on the first decode");
+    }
+    const unsigned granted = static_cast<unsigned>(session.capture.size());
+    const SampleScope sweep_scope{planned_sweep_frames(options.sweep_frames, options.check_frames), granted};
+    const SampleScope checked_scope{options.check_frames, granted};
 
     std::string json = "{\"probe_version\":1";
     json += ",\"clip\":{\"path\":" + json_string(options.clip_path) + ",\"codec\":"
@@ -1069,11 +1214,12 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
     }
     json += "}";
     json += ",\"eos_event_subscribed\":" + json_bool(session.eos_subscribed);
-    json += ",\"decode\":{" + decode_json(first, first_evidence, first_verdict) + "}";
+    json += ",\"trials\":" + trials;
+    json += ",\"decode\":{" + decode_json(first, first_evidence, first_verdict, policy.drain) + "}";
     json += ",\"pixel_threshold_db\":" + json_number(threshold);
-    json += ",\"sweep\":" + candidates_json(candidates, options.sweep_frames, threshold);
-    json += ",\"pitch_sensitivity\":" + pitch_json(candidates);
-    json += ",\"checked\":" + candidates_json(passing, options.check_frames, threshold);
+    json += ",\"sweep\":" + candidates_json(candidates, options.sweep_frames, threshold, sweep_scope);
+    json += ",\"pitch_sensitivity\":" + pitch_json(candidates, sweep_scope);
+    json += ",\"checked\":" + candidates_json(passing, options.check_frames, threshold, checked_scope);
 
     if (!options.second_clip_path.empty()) {
         // §8 "measured first": does the pool survive a restart into a real IDR
@@ -1082,8 +1228,8 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
         const auto second_units = split_access_units(second, options.codec);
         std::string skip;
         if (!first_verdict.all_expected_pictures) {
-            skip = "the first decode delivered " + std::to_string(first.pictures) + " of "
-                + std::to_string(first_evidence.expected) + " expected pictures";
+            skip = "the first decode did not return exactly the expected pictures ("
+                + std::to_string(first.pictures) + " of " + std::to_string(first_evidence.expected()) + ")";
         } else if (!first_verdict.failures.empty()) {
             skip = "the first decode failed: " + first_verdict.failures.front();
         } else if (first_verdict.completion == Completion::none) {
@@ -1091,12 +1237,9 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
         } else if (second_units.empty()) {
             skip = "the second clip has no access unit";
         }
-        // Identities recorded at allocation, per index; after the restart they
-        // are observed again by a fresh EXPBUF + fstat, never from that record.
-        IdentityMap recorded;
-        for (const auto& buffer : session.capture) {
-            recorded[buffer.index] = {buffer.planes.at(0).inode, buffer.planes.at(0).allocation_size};
-        }
+        // Identities recorded at allocation, per index and plane; after the
+        // restart they are observed again by a fresh EXPBUF + fstat.
+        const IdentityMap recorded = recorded_identities(session);
         const unsigned changes_before = session.source_changes;
         bool restarted = false;
         if (skip.empty()) {
@@ -1105,12 +1248,14 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
                 failures.push_back(std::string{"reopen: restart without REQBUFS failed: "} + std::strerror(errno));
             }
         }
-        IdentityMap after_restart;
         bool held_fd_returned = false;
+        IdentityMap after_restart;
         if (restarted) {
             for (const auto& buffer : session.capture) {
-                if (const auto identity = observe_identity(session, buffer.index, held_fd_returned)) {
-                    after_restart[buffer.index] = *identity;
+                for (std::uint32_t plane = 0; plane < buffer.planes.size(); ++plane) {
+                    if (const auto identity = observe_identity(session, buffer.index, plane, held_fd_returned)) {
+                        after_restart[{buffer.index, plane}] = *identity;
+                    }
                 }
             }
         }
@@ -1118,6 +1263,9 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
         Reference second_reference;
         if (!options.second_reference.empty()) {
             second_reference.file = std::fopen(options.second_reference.c_str(), "rb");
+            if (second_reference.file == nullptr) {
+                die("cannot open reference %s", options.second_reference.c_str());
+            }
             second_reference.width = session.visible.width;
             second_reference.height = session.visible.height;
             second_reference.bt709 = options.bt709;
@@ -1136,10 +1284,10 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
         bool unrecorded = false;
         FeedResult reopened;
         if (restarted) {
+            // Other timestamps than the first clip's: a stale picture is unknown.
+            policy.timestamp_base = 1000000;
             reopened = feed(session, second, second_units, policy, [&](const Picture& picture) {
-                const auto observed = observe_identity(session, picture.index, held_fd_returned);
-                const auto expected = recorded.find(picture.index);
-                unrecorded = unrecorded || !observed || expected == recorded.end() || expected->second != *observed;
+                unrecorded = !buffer_unchanged(session, recorded, picture.index, held_fd_returned) || unrecorded;
                 if (second_index < options.check_frames) {
                     for (auto& candidate : reopen_candidates) {
                         compare(candidate, sampler, session, picture, second_index, second_reference, drm_format,
@@ -1149,44 +1297,47 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
                 ++second_index;
             });
         }
-        const DecodeEvidence evidence = evidence_of(reopened, second_units, options.check_frames);
+        const DecodeEvidence evidence = decode_evidence(reopened, second_units, session, options,
+                                                        options.second_expected_pictures, options.second_reference);
         const DecodeVerdict verdict = assess_decode(evidence);
+        const bool pixels_checked = reference.file != nullptr && second_reference.file != nullptr;
+        const RestartEvidence restart_evidence{restarted,       first_verdict,  verdict,
+                                               session.source_changes - changes_before,
+                                               identities_kept, unrecorded,     pixels_checked,
+                                               passed(reopen_candidates)};
+        const RestartVerdict restart = assess_restart(restart_evidence);
         if (restarted) {
-            for (const auto& reason : verdict.failures) {
-                failures.push_back("reopen: " + reason);
-            }
-            for (const auto& reason : verdict.incomplete) {
-                incomplete.push_back("reopen: " + reason);
-            }
+            append_reasons(failures, "reopen: ", restart.failures);
+            append_reasons(incomplete, "reopen: ", restart.incomplete);
         } else if (!skip.empty()) {
             incomplete.push_back("reopen not run: " + skip);
         }
-        bool any_pixel_pass = false;
-        for (const auto& candidate : reopen_candidates) {
-            any_pixel_pass = any_pixel_pass || passes(candidate, options.check_frames, threshold);
-        }
-        const RestartEvidence restart{restarted, verdict.completion, reopened.outputs_back, reopened.timed_out,
-                                      session.source_changes - changes_before, identities_kept, unrecorded,
-                                      reopened.pictures, options.check_frames, any_pixel_pass};
         json += ",\"reopen\":{\"second_clip\":" + json_string(options.second_clip_path) + ",\"ran\":" + json_bool(restarted)
             + ",\"skip_reason\":" + (skip.empty() ? std::string{"null"} : json_string(skip))
             + ",\"restarted_without_reqbufs\":" + json_bool(restarted) + ",\"source_changes_after_restart\":"
             + std::to_string(session.source_changes - changes_before) + ","
-            + decode_json(reopened, evidence, verdict)
+            + decode_json(reopened, evidence, verdict, policy.drain)
+            + ",\"identity_planes_checked\":" + std::to_string(after_restart.size())
             + ",\"identities_after_restart_match\":" + json_bool(identities_kept)
             + ",\"reexport_returned_held_fd\":" + json_bool(held_fd_returned)
             + ",\"output_from_unrecorded_buffer\":" + json_bool(unrecorded) + ",\"checked\":"
-            + candidates_json(reopen_candidates, options.check_frames, threshold)
-            + ",\"restart_fail_reasons\":" + json_strings(restarted ? restart_failures(restart)
-                                                                    : std::vector<std::string>{})
-            + ",\"restart_pass\":" + json_bool(restart_evidence_pass(restart)) + "}";
+            + candidates_json(reopen_candidates, options.check_frames, threshold, checked_scope)
+            + ",\"pixels_checked\":" + json_bool(pixels_checked)
+            + ",\"drains_clean\":" + json_bool(restart_drains_clean(restart_evidence))
+            + ",\"restart_fail_reasons\":" + json_strings(restarted ? restart.reasons() : std::vector<std::string>{})
+            + ",\"restart_pass\":" + json_bool(restart.pass()) + "}";
         if (second_reference.file != nullptr) {
             std::fclose(second_reference.file);
         }
     }
-    const int status = exit_code(!failures.empty(), !incomplete.empty());
-    const std::string outcome = status == kExitComplete ? "complete" : status == kExitFailed ? "failed" : "incomplete";
-    json += ",\"result\":{\"outcome\":" + json_string(outcome) + ",\"exit_code\":" + std::to_string(status)
+    const bool decode_only = options.reference.empty()
+        || (!options.second_clip_path.empty() && options.second_reference.empty());
+    const Outcome outcome =
+        outcome_of(!failures.empty(), options.idle_ms < options.qualifying_idle_ms, !incomplete.empty(), decode_only);
+    if (decode_only && failures.empty()) {
+        incomplete.emplace_back("decode only: pixels were not checked, so this is no layout evidence");
+    }
+    json += ",\"result\":{\"outcome\":" + json_string(outcome.name) + ",\"exit_code\":" + std::to_string(outcome.status)
         + ",\"failure_reasons\":" + json_strings(failures) + ",\"incomplete_reasons\":" + json_strings(incomplete)
         + "}";
     json += "}\n";
@@ -1196,7 +1347,7 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
     }
     close_session(session);
 
-    std::string line = "gpu-layout-probe: result: " + outcome;
+    std::string line = std::string{"gpu-layout-probe: result: "} + outcome.name;
     const char* separator = ": ";
     for (const auto* reasons : {&failures, &incomplete}) {
         for (const auto& reason : *reasons) {
@@ -1204,7 +1355,7 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
             separator = "; ";
         }
     }
-    return RunReport{status, json, line};
+    return RunReport{outcome.status, json, line};
 }
 
 } // namespace aa::gpu_probe

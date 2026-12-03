@@ -108,9 +108,10 @@ PY
 exit_meaning() { # status
     case "$1" in
         0) echo "evidence complete" ;;
-        1) echo "decoder failure" ;;
+        1) echo "decoder or restart failure" ;;
         2) echo "setup error" ;;
         3) echo "evidence incomplete" ;;
+        4) echo "decoded only, no pixel evidence" ;;
         *) echo "probe crashed or was killed" ;;
     esac
 }
@@ -135,14 +136,24 @@ def print_decode(label, decode):
     drained = (f"LAST from {decode['drain_completed_by']}" if decode.get('drain_completed_by')
                else ('LAST seen' if decode.get('last_seen') else 'no LAST'))
     drained += f", completion basis {decode.get('completion_basis', 'not recorded')}"
-    print(f"{label}: pictures {decode['pictures']} (expected {decode['pictures_expected']}, "
-          f"requested {decode['pictures_requested']}); access units {decode['aus_queued']}/{decode['aus_total']}; "
+    print(f"{label}: pictures {decode['pictures']} (expected {decode['pictures_expected']} from "
+          f"{decode.get('expected_source', 'not recorded')}, requested {decode['pictures_requested']}); "
+          f"access units {decode['aus_queued']}/{decode['aus_total']}; "
           f"drain {'complete' if decode['drain_complete'] else 'INCOMPLETE'}: {drained}, "
           f"OUTPUT outstanding {decode['outputs_outstanding']}, error buffers {decode['error_buffers']}, "
           f"timed_out={decode['timed_out']}")
+    print(f"  picture timestamps: missing {decode.get('identities_missing')}, repeated "
+          f"{decode.get('identities_repeated')}, unknown {decode.get('identities_unknown')}; counts: generation "
+          f"{decode.get('pictures_generated')}, software decode {decode.get('pictures_in_reference')}, splitter "
+          f"{decode.get('pictures_splitter')}; quiet period {decode.get('quiet_ms')} ms "
+          f"(qualifying {decode.get('qualifying_idle_ms')} ms)")
+    for failure in decode.get('io_failures', []):
+        print(f'  I/O failure: {failure}')
     for attempt in decode.get('drain_attempts', []):
-        print(f"  drain request {attempt['method']}: errno {attempt['request_errno']}, pictures before/after "
-              f"{attempt['pictures_before']}/{attempt['pictures_after']}, LAST={attempt['last_seen']}, "
+        print(f"  drain request {attempt['method']}: errno {attempt['request_errno']}, CAPTURE streaming "
+              f"{attempt.get('capture_streaming_at_request')}, pictures before/after "
+              f"{attempt['pictures_before']}/{attempt['pictures_after']}, OUTPUT outstanding at request "
+              f"{attempt.get('outputs_outstanding_before')}, LAST={attempt['last_seen']}, "
               f"EOS events {attempt['eos_events']}, waited {attempt['waited_ms']} ms")
     if decode.get('pictures_after_eos_event') is not None:
         print(f"  pictures dequeued after V4L2_EVENT_EOS: {decode['pictures_after_eos_event']}")
@@ -152,26 +163,28 @@ def print_decode(label, decode):
         print(f"  CAPTURE marker buffer: flags {marker['flags']} bytesused {marker['bytesused']} "
               f"after_drain_request={marker['after_drain_request']}")
 
+def sample_text(entry, frames_key, indices_key):
+    return f"{entry.get(frames_key)} frames / {entry.get(indices_key)} of {entry.get('indices_total')} CAPTURE indices"
+
 def print_pitch(findings):
     # One line per distinct finding, listing the modifiers it holds for.
     lines = {}
     for finding in findings:
         compared = ','.join(map(str, finding['pitches_compared'])) or 'none'
         failed = ','.join(map(str, finding['pitches_import_failed']))
-        ignored = finding['pitch_ignored_for_modifier']
-        if ignored is True:
-            text = ('pitch_ignored_for_modifier', f"pitches {compared} gave bit-identical pixels over "
-                    f"{finding['frames_compared']} frames; they are one measurement")
-        elif ignored is False:
-            text = ('pitch_changes_pixels_for_modifier', f'pitches compared: {compared}')
+        suffix = f'; import failed at {failed}' if failed else ''
+        if finding['finding'] == 'matching_sampled_pixels':
+            text = (f"pitch: matching sampled pixels over {sample_text(finding, 'frames_compared', 'indices_covered')} "
+                    f"(not layout equivalence), pitches {compared}{suffix}")
+        elif finding['finding'] == 'pixels_differ':
+            text = f'pitch: sampled pixels differ, pitches {compared}{suffix}'
         elif finding['pitches_compared']:
-            text = ('pitch_effect_untested_for_modifier', f'only pitch {compared} imported'
-                    + (f'; import failed at {failed}' if failed else ''))
+            text = f"pitch: effect untested ({finding.get('untested_reason')}), pitches {compared}{suffix}"
         else:
             continue
         lines.setdefault(text, []).append(finding['modifier'] or 'no-modifier')
-    for (label, detail), modifiers in lines.items():
-        print(f"{label}={','.join(modifiers)}: {detail}")
+    for text, modifiers in lines.items():
+        print(f"{text}: {','.join(modifiers)}")
 
 def print_passes(label, checked, threshold):
     passing = [c for c in checked if c.get('pixel_pass')]
@@ -180,12 +193,12 @@ def print_passes(label, checked, threshold):
         return
     classes = {}
     for position, candidate in enumerate(passing):
-        key = candidate.get('import_class')
+        key = candidate.get('matching_class')
         classes.setdefault(('alone', position) if key is None else ('class', key), []).append(candidate)
-    print(f'{label}PASS: {len(passing)} candidate(s), {len(classes)} distinct import result(s)')
-    for number, members in enumerate(classes.values(), 1):
+    print(f'{label}PASS: {len(passing)} candidate(s), {len(classes)} group(s) of sampled-pixel results')
+    for number, (key, members) in enumerate(classes.items(), 1):
         first = members[0]
-        print(f"{label}PASS result {number}: frames={first['frames_compared']} psnr_min={first.get('psnr_min_db')} "
+        print(f"{label}PASS group {number}: frames={first['frames_compared']} psnr_min={first.get('psnr_min_db')} "
               f"edge_min={first.get('edge_min_db')} flipped_max={first.get('flipped_max_db')}")
         for member in members:
             print(f"    modifier={member['modifier']} pitch={member['pitch']}")
@@ -193,11 +206,15 @@ def print_passes(label, checked, threshold):
         if flipped is not None and float(flipped) >= threshold:
             print('    orientation not shown by this content: the vertically flipped comparison also reaches '
                   f'the {threshold} dB gate')
-        if len(members) > 1:
+        if key[0] == 'alone':
+            print('    sample too small to compare this candidate with others')
+        elif len(members) > 1:
+            sample = sample_text(first, 'sampled_frames', 'sampled_indices')
+            print(f'    these {len(members)} candidates: matching sampled pixels over {sample}; '
+                  'counted as one result, not as layout equivalence')
             modifiers = sorted({str(m['modifier']) for m in members})
-            print(f"    these {len(members)} candidates sampled bit-identical pixels: one result, not independent passes")
             if len(modifiers) > 1:
-                print(f"    modifiers bit-identical: {', '.join(modifiers)}")
+                print(f"    modifiers with matching sampled pixels over {sample}: {', '.join(modifiers)}")
 
 for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
     try:
@@ -218,8 +235,12 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
     inodes_per_buffer = sorted({len({p['inode'] for p in b['planes']}) for b in buffers})
     print(f"allocation sizes: {sizes}; distinct inodes per buffer: {inodes_per_buffer}; "
           f"plane1 offset: {capture.get('plane1_offset')}; row alignments by pitch: {capture.get('plane1_row_alignments')}")
+    for number, trial in enumerate(data.get('trials', []), 1):
+        print_decode(f"drain trial {number} ({trial['method']}, fresh handle, no pixel work)", trial)
+        for reason in trial.get('failure_reasons', []) + trial.get('incomplete_reasons', []):
+            print(f'  trial: {reason}')
     decode = data.get('decode', {})
-    print_decode('decode', decode)
+    print_decode(f"measured decode ({decode.get('drain_method', 'method not recorded')})", decode)
     result = data.get('result')
     if result:
         print(f"result: {result['outcome']} (exit {result['exit_code']})")
@@ -238,9 +259,12 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
     else:
         basis = reopen.get('completion_basis', 'not recorded')
         caveat = (' (NOT by V4L2_BUF_FLAG_LAST, which design §8 step 2 names)'
-                  if basis == 'all_expected_pictures_then_idle_without_last' else '')
+                  if basis.endswith('without_last') else '')
         print(f"reopen (§8 measured first): restart_pass={reopen.get('restart_pass')} completion basis {basis}{caveat} "
               f"restarted_without_reqbufs={reopen['restarted_without_reqbufs']} "
+              f"drains_clean={reopen.get('drains_clean')} pixels_checked={reopen.get('pixels_checked')} "
+              f"error_buffers={reopen.get('error_buffers')} first_error_buffers={decode.get('error_buffers')} "
+              f"identity_planes_checked={reopen.get('identity_planes_checked')} "
               f"source_changes_after_restart={reopen['source_changes_after_restart']} "
               f"identities_after_restart_match={reopen.get('identities_after_restart_match')} "
               f"reexport_returned_held_fd={reopen.get('reexport_returned_held_fd')} "

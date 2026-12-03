@@ -286,8 +286,9 @@ void usage() {
                "       [--second-clip FILE --second-reference I420] [--modifier HEX]... [--pitch N]...\n"
                "       [--matrix bt709|bt601] [--bit-depth 8|10] [--sweep-frames N] [--check-frames N]\n"
                "       [--extra-buffers N] [--drain auto|LIST of cmd-stop,empty-output] [--idle-ms N] [--limit-s N]\n"
-               "       [--out FILE.json]\n"
-               "exit: 0 evidence complete, 1 decoder failure, 2 setup error, 3 evidence incomplete\n",
+               "       [--expected-pictures N] [--second-expected-pictures N] [--out FILE.json]\n"
+               "exit: 0 evidence complete, 1 decoder or restart failure, 2 setup error, 3 evidence incomplete,\n"
+               "      4 decoded only (no pixel check, so no layout evidence)\n",
                stderr);
     std::exit(2);
 }
@@ -354,6 +355,10 @@ RunConfig parse(int argc, char** argv, std::string& out) {
                 usage();
             }
             options.drains = *drains;
+        } else if (arg == "--expected-pictures") {
+            options.expected_pictures = static_cast<unsigned>(number());
+        } else if (arg == "--second-expected-pictures") {
+            options.second_expected_pictures = static_cast<unsigned>(number());
         } else if (arg == "--idle-ms") {
             options.idle_ms = static_cast<unsigned>(number());
         } else if (arg == "--limit-s") {

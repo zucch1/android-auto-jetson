@@ -126,39 +126,16 @@ int main() {
         const CandidateVerdict full = judge(PixelEvidence{60, 60, 60, 59.3, 58.9}, 60, 50.0);
         expect(full.evidence_complete && full.pixel_pass, "complete evidence passes");
 
-        RestartEvidence restart{true, Completion::last_flag, true, false, 0, true, false, 60, 60, true};
-        expect(restart_evidence_pass(restart), "complete restart evidence passes");
-        auto broken = restart;
-        broken.pictures = 20; // truncated, pixels otherwise perfect
-        expect(!restart_evidence_pass(broken), "truncated restart decode fails");
-        broken = restart;
-        broken.timed_out = true;
-        expect(!restart_evidence_pass(broken), "timed-out drain fails");
-        broken = restart;
-        broken.completion = Completion::none;
-        expect(!restart_evidence_pass(broken), "an unfinished drain fails");
-        broken = restart;
-        broken.outputs_back = false;
-        expect(!restart_evidence_pass(broken), "OUTPUT buffers outstanding fails");
-        broken = restart;
-        broken.source_changes_after_restart = 1;
-        expect(!restart_evidence_pass(broken), "SOURCE_CHANGE after restart fails");
-        broken = restart;
-        broken.identities_match = false;
-        expect(!restart_evidence_pass(broken), "changed per-index identities fail");
-        broken = restart;
-        broken.output_from_unrecorded_buffer = true;
-        expect(!restart_evidence_pass(broken), "output from an unrecorded buffer fails");
-        broken = restart;
-        broken.any_pixel_pass = false;
-        expect(!restart_evidence_pass(broken), "no pixel pass fails");
     }
     {
         // Review P2-7: swapped allocations keep the inode set, not the map.
-        const IdentityMap before{{0, {10, 4096}}, {1, {11, 4096}}};
-        IdentityMap swapped{{0, {11, 4096}}, {1, {10, 4096}}};
+        const IdentityMap before{{{0, 0}, {10, 4096}}, {{0, 1}, {10, 4096}}, {{1, 0}, {11, 4096}}};
+        const IdentityMap swapped{{{0, 0}, {11, 4096}}, {{0, 1}, {10, 4096}}, {{1, 0}, {10, 4096}}};
+        IdentityMap chroma = before;
+        chroma[{0, 1}] = {12, 4096};
         expect(same_identities(before, before), "unchanged identities match");
         expect(!same_identities(before, swapped), "swapped indices differ");
+        expect(!same_identities(before, chroma), "plane 1 alone moving differs");
         expect(!same_identities({}, {}), "nothing observed is no match");
     }
     {
@@ -169,6 +146,7 @@ int main() {
         data.insert(data.end(), {0, 0, 0, 1, 0x09, 0xf0});
         const auto units = split_access_units(data, Codec::h264);
         expect(units.size() == 4 && expected_pictures(units) == 3, "a trailing AUD expects no picture");
+        expect(i420_bytes(16, 16) == 384 && i420_bytes(3, 3) == 17, "I420 frame size, odd sizes rounded up");
     }
     const auto mentions = [](const std::vector<std::string>& reasons, const char* text) {
         for (const auto& reason : reasons) {
@@ -178,82 +156,138 @@ int main() {
         }
         return false;
     };
+    // A 70-picture clip decoded completely and drained to LAST.
+    const auto complete_decode = [] {
+        DecodeEvidence evidence;
+        evidence.aus_total = evidence.aus_queued = evidence.splitter_pictures = evidence.pictures = 70;
+        evidence.generated_pictures = 70;
+        evidence.reference_pictures = 70;
+        evidence.requested = 60;
+        for (std::uint64_t id = 1; id <= 70; ++id) {
+            evidence.queued_ids.push_back(id);
+        }
+        evidence.returned_ids = evidence.queued_ids;
+        evidence.capture_streamed = evidence.drain_issued = evidence.drain_accepted = true;
+        evidence.last_seen = evidence.outputs_back = true;
+        return evidence;
+    };
+    // The same without LAST, ended by the measured idle bound.
+    const auto idle_decode = [&complete_decode] {
+        DecodeEvidence evidence = complete_decode();
+        evidence.last_seen = false;
+        evidence.idle_ended = evidence.eos_event = true;
+        evidence.quiet_ms = 3001;
+        return evidence;
+    };
+    const auto lose_last_picture = [](DecodeEvidence& evidence) {
+        --evidence.pictures;
+        evidence.returned_ids.pop_back();
+    };
     {
         // The first Jetson run: 69 pictures of a 70-AU clip, 60 requested, no
-        // LAST, time limit. Enough pictures, incomplete drain: never "69 of 60
-        // requested" as a shortfall.
-        const DecodeEvidence run{70, 70, 70, 60, 69, 0, true, true, false, true, true, false, false};
+        // LAST, time limit. Never "69 of 60 requested" as a shortfall.
+        DecodeEvidence run = idle_decode();
+        lose_last_picture(run);
+        run.idle_ended = false;
+        run.timed_out = true;
         const DecodeVerdict verdict = assess_decode(run);
         expect(verdict.enough_pictures && !verdict.all_expected_pictures && verdict.completion == Completion::none,
                "69 pictures: enough, but one missing and no drain");
         expect(!mentions(verdict.incomplete, "fewer pictures than requested"), "69 >= 60 is no request shortfall");
         expect(mentions(verdict.incomplete, "pictures missing: 69 of 70 expected"), "the missing picture is named");
+        expect(mentions(verdict.incomplete, "timestamp of 1 queued access unit(s), first 70"), "and identified");
         expect(mentions(verdict.incomplete, "never returned V4L2_BUF_FLAG_LAST"), "the missing LAST is named");
         expect(mentions(verdict.incomplete, "time limit reached"), "the time limit is named");
         expect(verdict.failures.empty() && !verdict.complete(), "incomplete, not failed");
     }
     {
-        const DecodeEvidence good{70, 70, 70, 60, 70, 0, true, true, true, true, false, false, false};
-        expect(assess_decode(good).complete() && assess_decode(good).completion == Completion::last_flag
-                   && assess_decode(good).notes.empty(),
+        const DecodeVerdict good = assess_decode(complete_decode());
+        expect(good.complete() && good.completion == Completion::last_flag && good.notes.empty(),
                "all pictures, LAST and OUTPUT back is complete");
-        // Measured on L4T R39.2.2: no LAST ever. All pictures, OUTPUT back and
-        // the idle bound complete the decode, labelled.
-        auto idle = good;
-        idle.last_seen = false;
-        idle.idle_ended = true;
-        idle.eos_event = true;
-        const DecodeVerdict without_last = assess_decode(idle);
-        expect(without_last.complete() && without_last.completion == Completion::all_pictures_then_idle,
-               "all pictures then idle completes without LAST");
-        expect(mentions(without_last.notes, "WITHOUT V4L2_BUF_FLAG_LAST") && mentions(without_last.notes, "V4L2_EVENT_EOS arrived"),
+        const DecodeVerdict idle = assess_decode(idle_decode());
+        expect(idle.complete() && idle.completion == Completion::all_pictures_then_idle,
+               "all pictures then the measured idle bound completes without LAST");
+        expect(mentions(idle.notes, "WITHOUT V4L2_BUF_FLAG_LAST") && mentions(idle.notes, "V4L2_EVENT_EOS arrived"),
                "the weaker basis is labelled");
-        auto weaker = idle;
-        weaker.pictures = 69;
+        auto weaker = idle_decode();
+        lose_last_picture(weaker);
         expect(completion_of(weaker) == Completion::none, "a missing picture is not completed by idling");
-        weaker = idle;
+        weaker = idle_decode();
+        weaker.returned_ids[1] = weaker.returned_ids[0];
+        expect(completion_of(weaker) == Completion::none, "the right total with a repeat is not complete");
+        expect(mentions(assess_decode(weaker).failures, "picture timestamp 1 was returned 2 times"), "repeat named");
+        weaker = idle_decode();
         weaker.idle_ended = false;
         expect(completion_of(weaker) == Completion::none, "no idle bound, no completion without LAST");
-        weaker = idle;
+        weaker = idle_decode();
         weaker.outputs_back = false;
         expect(completion_of(weaker) == Completion::none, "an OUTPUT buffer outstanding blocks it");
-        weaker = idle;
+        weaker = idle_decode();
         weaker.timed_out = true;
         expect(completion_of(weaker) == Completion::none, "a time limit is never completion");
-        weaker = idle;
+        weaker = idle_decode();
         weaker.drain_accepted = false;
         expect(completion_of(weaker) == Completion::none, "no accepted drain request, no completion");
-        auto changed = good;
+        weaker = idle_decode();
+        weaker.io_failures = {"VIDIOC_DQBUF(CAPTURE) failed: errno 5"};
+        expect(completion_of(weaker) == Completion::none && !assess_decode(weaker).failures.empty(),
+               "an I/O error is a failure, never completion");
+        weaker = idle_decode();
+        weaker.generated_pictures.reset();
+        weaker.reference_pictures.reset();
+        expect(completion_of(weaker) == Completion::none
+                   && mentions(assess_decode(weaker).incomplete, "no independent picture count"),
+               "the splitter's own count is not enough");
+        weaker = idle_decode();
+        weaker.generated_pictures = 71;
+        expect(completion_of(weaker) == Completion::none
+                   && mentions(assess_decode(weaker).incomplete, "splitter found 70")
+                   && mentions(assess_decode(weaker).incomplete, "disagree"),
+               "a splitter undercount and disagreeing counts are named");
+        weaker = idle_decode();
+        weaker.idle_ms = 100;
+        const DecodeVerdict diagnostic = assess_decode(weaker);
+        expect(diagnostic.completion == Completion::short_idle && diagnostic.diagnostic && !diagnostic.complete()
+                   && mentions(diagnostic.incomplete, "diagnostic run"),
+               "a shorter idle bound is diagnostic only");
+        weaker = idle_decode();
+        weaker.quiet_ms = 2999;
+        expect(completion_of(weaker) == Completion::short_idle, "the quiet period is measured, not assumed");
+        auto changed = complete_decode();
         changed.requested = 90;
-        auto verdict = assess_decode(changed);
-        expect(mentions(verdict.incomplete, "fewer pictures than requested: 70 decoded, 90 requested"),
-               "request shortfall named");
-        expect(!mentions(verdict.incomplete, "drain incomplete"), "a complete drain is not blamed");
-        changed = good;
+        expect(mentions(assess_decode(changed).incomplete, "fewer pictures than requested: 70 decoded, 90 requested")
+                   && !mentions(assess_decode(changed).incomplete, "drain incomplete"),
+               "request shortfall named, a complete drain not blamed");
+        changed = complete_decode();
         changed.outputs_back = false;
-        verdict = assess_decode(changed);
-        expect(mentions(verdict.incomplete, "OUTPUT buffers were still outstanding") && mentions(verdict.incomplete, "idle bound"),
+        changed.idle_ended = true;
+        expect(mentions(assess_decode(changed).incomplete, "OUTPUT buffers were still outstanding"),
                "outstanding OUTPUT buffers named");
-        changed = good;
-        changed.pictures = 69;
-        expect(!assess_decode(changed).complete(), "LAST with a picture missing is incomplete");
-        changed = good;
+        changed = complete_decode();
         changed.error_buffers = 1;
         expect(!assess_decode(changed).failures.empty(), "an ERROR buffer is a failure");
-        changed = good;
+        changed = complete_decode();
         changed.pictures = 0;
+        changed.returned_ids.clear();
         expect(!assess_decode(changed).failures.empty(), "no picture at all is a failure");
-        changed = good;
+        changed = complete_decode();
         changed.pictures = 71;
-        expect(!assess_decode(changed).failures.empty(), "more pictures than access units is a failure");
-        changed = good;
+        changed.returned_ids.push_back(99);
+        expect(mentions(assess_decode(changed).failures, "more pictures than expected")
+                   && mentions(assess_decode(changed).failures, "timestamp no access unit was queued with"),
+               "extra and unknown pictures are failures");
+        changed = idle_decode();
         changed.drain_accepted = false;
-        changed.last_seen = false;
-        changed.idle_ended = true;
-        expect(mentions(assess_decode(changed).failures, "refused every drain request"), "refused drain is a failure");
-        expect(exit_code(false, false) == kExitComplete && exit_code(true, true) == kExitFailed
-                   && exit_code(false, true) == kExitIncomplete,
-               "exit codes: failure outranks incomplete");
+        const DecodeVerdict refused = assess_decode(changed);
+        expect(mentions(refused.failures, "refused the drain request") && refused.integrity.empty(),
+               "a refused drain fails the method, not the decoder's integrity");
+    }
+    {
+        expect(outcome_of(true, true, true, true).status == kExitFailed, "failure outranks everything");
+        expect(std::string{outcome_of(false, true, false, false).name} == "diagnostic", "diagnostic named");
+        expect(outcome_of(false, false, true, true).status == kExitIncomplete, "incomplete outranks decode-only");
+        expect(outcome_of(false, false, false, true).status == kExitDecodeOnly, "decode only is not exit 0");
+        expect(outcome_of(false, false, false, false).status == kExitComplete, "complete");
     }
     {
         using Methods = std::vector<DrainMethod>;
@@ -265,47 +299,113 @@ int main() {
         expect(!parse_drains("") && !parse_drains("cmd-stop,") && !parse_drains("eos"), "unknown drain names refused");
     }
     {
-        expect(on_drain_idle(true, false, 0, 2) == IdleStep::next_method, "no LAST: try the next drain method");
-        expect(on_drain_idle(true, false, 1, 2) == IdleStep::give_up, "no method left");
-        expect(on_drain_idle(true, true, 0, 2) == IdleStep::give_up, "LAST seen: no second drain");
-        expect(on_drain_idle(false, false, 0, 2) == IdleStep::give_up, "a drain that could not be sent ends the wait");
-    }
-    {
-        RestartEvidence restart{true, Completion::none, true, false, 0, true, false, 59, 60, true};
-        const auto reasons = restart_failures(restart);
-        expect(reasons.size() == 2 && mentions(reasons, "did not complete") && mentions(reasons, "59 decoded, 60 requested"),
-               "each unmet restart condition is named once");
+        // §8: both phases need no ERROR buffer and a cleanly finished drain.
+        const RestartEvidence good{true, assess_decode(idle_decode()), assess_decode(idle_decode()), 0, true, false,
+                                   true, true};
+        expect(assess_restart(good).pass() && assess_restart(good).reasons().empty(), "complete restart passes");
+        auto broken = good;
+        auto errored = complete_decode();
+        errored.error_buffers = 1;
+        broken.before = assess_decode(errored);
+        expect(!assess_restart(broken).pass(), "an ERROR buffer before the restart blocks the pass");
+        broken = good;
+        auto unfinished = complete_decode();
+        unfinished.outputs_back = false;
+        broken.before = assess_decode(unfinished);
+        expect(!assess_restart(broken).pass(), "an unfinished drain before the restart blocks the pass");
+        broken = good;
+        broken.decode = assess_decode(errored);
+        expect(!assess_restart(broken).pass() && !assess_restart(broken).failures.empty(),
+               "an ERROR buffer after the restart fails it");
+        broken = good;
+        auto lost = complete_decode(); // LAST, 69 of 70, 60 requested
+        lose_last_picture(lost);
+        broken.decode = assess_decode(lost);
+        expect(!assess_restart(broken).pass(), "LAST with a picture missing is no restart pass");
+        // Both drains clean, as the owner's bot required of #295: STOP (or the
+        // drain request) accepted, no errored buffer even on LAST, no time limit.
+        for (const bool before : {true, false}) {
+            for (const int fault : {0, 1, 2}) {
+                auto dirty = complete_decode();
+                dirty.drain_accepted = fault != 0;
+                dirty.error_buffers = fault == 1 ? 1U : 0U;
+                dirty.timed_out = fault == 2;
+                broken = good;
+                (before ? broken.before : broken.decode) = assess_decode(dirty);
+                expect(!restart_drains_clean(broken) && !assess_restart(broken).pass(),
+                       "an unclean drain in either phase is no restart pass");
+            }
+        }
+        expect(restart_drains_clean(good), "two clean drains");
+        broken = good;
+        broken.source_changes_after_restart = 1;
+        expect(!assess_restart(broken).failures.empty(), "SOURCE_CHANGE after restart fails");
+        broken = good;
+        broken.identities_match = false;
+        expect(!assess_restart(broken).failures.empty(), "changed identities fail");
+        broken = good;
+        broken.output_from_unrecorded_buffer = true;
+        expect(!assess_restart(broken).failures.empty(), "output from an unrecorded buffer fails");
+        broken = good;
+        broken.any_pixel_pass = false;
+        expect(!assess_restart(broken).failures.empty(), "no pixel pass fails");
+        broken = good;
+        broken.pixels_checked = false;
+        expect(!assess_restart(broken).pass() && mentions(assess_restart(broken).reasons(), "no pixel check"),
+               "without a pixel check there is no pass, and it says why");
+        broken = good;
+        broken.restarted = false;
+        expect(!assess_restart(broken).pass(), "no restart, no pass");
     }
     {
         const std::uint8_t bytes[] = {'a'};
         expect(fnv1a64(bytes, 1) == 0xaf63dc4c8601ec8cULL, "FNV-1a 64 reference value");
-        const auto record = [](std::uint64_t modifier, std::uint32_t pitch, std::vector<std::uint64_t> hashes,
+        const std::vector<PixelSample> same{{0, 0, 7}, {1, 1, 8}};
+        const std::vector<PixelSample> other{{0, 0, 7}, {1, 1, 9}};
+        const auto record = [](std::uint64_t modifier, std::uint32_t pitch, std::vector<PixelSample> samples,
                                unsigned attempts = 2) {
-            return ImportRecord{true, modifier, pitch, attempts, std::move(hashes)};
+            return ImportRecord{true, modifier, pitch, attempts, std::move(samples)};
         };
-        // Modifiers 1 and 2 import bit-identically at both pitches; modifier 3
-        // changes with the pitch; modifier 4 imports at one pitch only.
+        // Modifiers 1 and 2 sample alike at both pitches; modifier 3 changes
+        // with the pitch; modifier 4 imports at one pitch only.
         const std::vector<ImportRecord> records{
-            record(1, 1920, {7, 8}), record(1, 2048, {7, 8}), record(2, 1920, {7, 8}), record(2, 2048, {7, 8}),
-            record(3, 1920, {7, 8}), record(3, 2048, {7, 9}), record(4, 1920, {5, 5}), record(4, 2048, {}),
+            record(1, 1920, same), record(1, 2048, same), record(2, 1920, same), record(2, 2048, same),
+            record(3, 1920, same), record(3, 2048, other), record(4, 1920, same), record(4, 2048, {}),
         };
-        const auto findings = pitch_findings(records);
+        const SampleScope scope{2, 2};
+        const auto findings = pitch_findings(records, scope);
         expect(findings.size() == 4, "one finding per modifier");
         if (findings.size() == 4) {
-            expect(findings[0].effect == PitchEffect::ignored && findings[0].compared.size() == 2, "pitch ignored");
-            expect(findings[1].effect == PitchEffect::ignored, "pitch ignored for the second modifier");
-            expect(findings[2].effect == PitchEffect::changes_pixels, "pitch changes the pixels");
+            expect(findings[0].effect == PitchEffect::matching && findings[0].frames == 2 && findings[0].indices == 2,
+                   "matching, with the sample stated");
+            expect(findings[2].effect == PitchEffect::pixels_differ, "pitch changes the pixels");
             expect(findings[3].effect == PitchEffect::untested && findings[3].failed == std::vector<std::uint32_t>{2048},
                    "one imported pitch proves nothing; the failed one is listed");
         }
-        const auto classes = import_classes(records);
-        expect(classes.size() == 8 && classes[0] == 0 && classes[1] == 0 && classes[2] == 0 && classes[3] == 0
-                   && classes[4] == 0 && classes[5] == 1 && classes[6] == 2 && classes[7] == -1,
-               "bit-identical candidates share one class; a failed import has none");
-        expect(import_classes({record(1, 64, {7}, 2)})[0] == -1, "a missing frame is no class");
+        const auto few_frames = pitch_findings(records, SampleScope{3, 2});
+        expect(few_frames[0].effect == PitchEffect::untested
+                   && few_frames[0].untested_reason == "sampled 2 of the 3 frames needed",
+               "too few frames prove no match");
+        expect(few_frames[2].effect == PitchEffect::pixels_differ, "a difference is conclusive on any sample");
+        expect(pitch_findings(records, SampleScope{2, 7})[0].untested_reason == "covered 2 of 7 CAPTURE indices",
+               "every CAPTURE index must be sampled");
+        const auto classes = matching_classes(records, scope);
+        expect(classes == std::vector<int>({0, 0, 0, 0, 0, 1, 0, -1}),
+               "matching candidates share one class; a failed import has none");
+        expect(matching_classes(records, SampleScope{2, 3})[0] == -1, "an uncovered sample is in no class");
         // A modifier attribute that is absent is its own entry, not modifier 0.
-        expect(pitch_findings({ImportRecord{false, 0, 64, 1, {1}}, ImportRecord{true, 0, 128, 1, {1}}}).size() == 2,
+        expect(pitch_findings({ImportRecord{false, 0, 64, 1, {{0, 0, 1}}}, ImportRecord{true, 0, 128, 1, {{0, 0, 1}}}},
+                              SampleScope{1, 1})
+                       .size()
+                   == 2,
                "no-modifier and LINEAR (0) are distinct");
+    }
+    {
+        expect(planned_sweep_frame(0, 3, 60) && planned_sweep_frame(2, 3, 60) && !planned_sweep_frame(3, 3, 60),
+               "the sweep takes the leading frames");
+        expect(planned_sweep_frame(7, 3, 60) && planned_sweep_frame(59, 3, 60) && !planned_sweep_frame(60, 3, 60),
+               "then frames spread to the last checked one");
+        expect(planned_sweep_frames(3, 60) == 12, "12 planned frames of 60");
     }
     {
         // The whole run against the mock decoder as measured.
@@ -313,6 +413,118 @@ int main() {
         const RunReport report = scenario.run();
         expect(report.status == kExitComplete, "mock run: complete");
         expect(report.json.find("\"restart_pass\":true") != std::string::npos, "mock run: restart passes");
+    }
+    // ---- whole runs against the mock decoder (review of PR #299) --------------
+    const auto has = [](const RunReport& report, const char* text) { return report.json.find(text) != std::string::npos; };
+    const auto restart_passed = [&has](const RunReport& report) { return has(report, "\"restart_pass\":true"); };
+    {
+        // P2-1: totals alone call a run complete with a picture missing.
+        mock::Knobs knobs;
+        knobs.duplicate_timestamp_at = 1;
+        const RunReport report = mock::Scenario{}.run(knobs);
+        expect(report.status == kExitFailed, "P2-1: a repeated picture timestamp fails the run");
+        expect(has(report, "returned 2 times"), "P2-1: the repeated identity is named");
+        knobs = {};
+        knobs.unknown_timestamp_at = 2;
+        expect(mock::Scenario{}.run(knobs).status == kExitFailed, "P2-1: a timestamp nobody queued fails the run");
+        knobs = {};
+        knobs.capture_error_at_end = true;
+        expect(mock::Scenario{}.run(knobs).status == kExitFailed, "P2-1: an unexpected CAPTURE dequeue error fails");
+        knobs = {};
+        knobs.fail_requeue_after = 3;
+        expect(mock::Scenario{}.run(knobs).status == kExitFailed, "P2-1: a failed CAPTURE requeue fails");
+    }
+    {
+        mock::Scenario zero;
+        zero.config.idle_ms = 0;
+        zero.config.qualifying_idle_ms = 3000;
+        const RunReport report = zero.run();
+        expect(report.status == kExitIncomplete, "P2-1: an idle bound below the measured one never qualifies");
+        expect(has(report, "\"outcome\":\"diagnostic\""), "P2-1: a shorter idle bound is labelled diagnostic");
+        // The splitter sees one picture fewer than generation produced.
+        mock::Scenario undercount;
+        undercount.config.expected_pictures = undercount.pictures + 1;
+        expect(undercount.run().status == kExitIncomplete, "P2-1: the generated count is checked, not the splitter's");
+        // No generation count: the software decode's frame count stands in.
+        mock::Scenario reference_count{8, 9};
+        reference_count.config.expected_pictures.reset();
+        expect(reference_count.run().status == kExitIncomplete, "P2-1: the reference's frame count is checked");
+    }
+    {
+        // P2-2: a short clip queues everything before CAPTURE is streaming.
+        mock::Scenario scenario{3};
+        scenario.config.drains = {DrainMethod::decoder_cmd_stop};
+        mock::Knobs knobs;
+        knobs.stop_flushes = true;
+        knobs.sets_last = true;
+        const RunReport report = scenario.run(knobs);
+        expect(mock::state().stops > 0 && mock::state().stops_before_capture_streaming == 0,
+               "P2-2: STOP waits for CAPTURE STREAMON");
+        expect(report.status == kExitComplete && has(report, "\"drain_completed_by\":\"decoder_cmd_stop\""),
+               "P2-2: a STOP sent while streaming drains");
+        expect(mock::state().capture_dequeues_after_last == 0, "P2-2: no CAPTURE dequeue after LAST");
+        // An inconclusive STOP is followed by a fresh trial, not mixed with it.
+        const RunReport measured = mock::Scenario{}.run();
+        expect(mock::state().opens >= 2 && has(measured, "\"trials\":[{\"method\":\"decoder_cmd_stop\""),
+               "P2-2: the empty buffer is tried on a fresh handle");
+        const auto decode = measured.json.find("\"decode\":{");
+        expect(decode != std::string::npos
+                   && measured.json.find("decoder_cmd_stop", decode) > measured.json.find("\"sweep\":", decode),
+               "P2-2: the measured decode saw one drain request only");
+    }
+    {
+        // P2-3: a second decode that lost a picture is not a restart pass.
+        mock::Knobs knobs;
+        knobs.sets_last = true;
+        knobs.stop_flushes = true;
+        knobs.restart_drops_picture = 7; // past --check-frames: the pixel gate still passes
+        RunReport report = mock::Scenario{}.run(knobs);
+        expect(!restart_passed(report), "P2-3: 7 of 8 pictures after the restart is no pass");
+        expect(report.status != kExitComplete, "P2-3: and not exit 0");
+        // Complete second decodes that fail the restart must not exit 0.
+        knobs = {};
+        knobs.restart_source_change = true;
+        report = mock::Scenario{}.run(knobs);
+        expect(!restart_passed(report) && report.status == kExitFailed, "P2-3: SOURCE_CHANGE after restart fails");
+        knobs = {};
+        knobs.restart_replaces_plane = 0;
+        report = mock::Scenario{}.run(knobs);
+        expect(!restart_passed(report) && report.status == kExitFailed, "P2-3: changed identities fail");
+        knobs = {};
+        knobs.second_clip_garbage = true;
+        report = mock::Scenario{}.run(knobs);
+        expect(!restart_passed(report) && report.status == kExitFailed, "P2-3: wrong pixels after restart fail");
+        // Without references nothing about the layout was checked.
+        mock::Scenario decode_only;
+        decode_only.config.reference.clear();
+        decode_only.config.second_reference.clear();
+        report = decode_only.run();
+        expect(report.status == kExitDecodeOnly && has(report, "\"outcome\":\"decode_only\""),
+               "P2-3: a run without pixel checks says so");
+        mock::Scenario half;
+        half.config.second_reference.clear();
+        expect(half.run().status == kExitDecodeOnly, "P2-3: a restart without pixel checks says so");
+    }
+    {
+        // P2-4: only plane 1 of one index moved to another allocation.
+        mock::Knobs knobs;
+        knobs.restart_replaces_plane = 1;
+        const RunReport report = mock::Scenario{}.run(knobs);
+        expect(!restart_passed(report) && report.status == kExitFailed, "P2-4: every plane's identity is checked");
+    }
+    {
+        // P3: pitch matters only on a CAPTURE index the first frames never use.
+        mock::Knobs knobs;
+        knobs.pitch_matters_on_index = 4;
+        RunReport report = mock::Scenario{}.run(knobs);
+        expect(has(report, "\"finding\":\"pixels_differ\""), "P3: the sweep covers every CAPTURE index");
+        report = mock::Scenario{}.run();
+        expect(has(report, "\"finding\":\"matching_sampled_pixels\"") && has(report, "\"indices_covered\":5,\"indices_total\":5"),
+               "P3: a match states its frames and indices");
+        // Three pictures cannot cover five indices.
+        report = mock::Scenario{3}.run();
+        expect(has(report, "\"finding\":\"untested\"") && !has(report, "\"finding\":\"matching_sampled_pixels\""),
+               "P3: an uncovered sample proves no match");
     }
     if (failures != 0) {
         std::fprintf(stderr, "%d self-test failure(s)\n", failures);

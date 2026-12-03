@@ -10,6 +10,9 @@
 #   DISPLAY=:0 tools/gpu-layout-probe/run-probe.sh [--out DIR] [--codecs "h264 h265"]
 #       [--sizes "1280x720 1920x1080 800x480 2560x1440"] [--frames N] [--device DEV]
 #       [--drain auto|LIST of cmd-stop,empty-output] [--idle-ms N] [--clip CODEC:WIDTHxHEIGHT:PATH]...
+# Each drain method but the last is first tried alone on a fresh handle; the
+# first that finishes the drain is the one measured. An --idle-ms below 3000
+# makes the run diagnostic.
 #
 # Per codec and size it encodes two short asymmetric clips in software (same
 # size, different parameter sets), decodes reference I420 in software, and
@@ -78,12 +81,18 @@ sha256sum "$probe" >> "$out/platform.txt"
 # Names the sources even when run from a copy without git.
 (cd "$here" && sha256sum probe.cpp probe_core.hpp probe-lib.sh run-probe.sh) >> "$out/platform.txt"
 
-run_probe() { # name codec clip reference second second_reference
+run_probe() { # name codec clip reference second second_reference generated_pictures
     local json="$out/json/$1.json" status=0
     local args=(--device "$device" --codec "$2" --clip "$3" --check-frames "$frames" --drain "$drain" --idle-ms "$idle_ms" --out "$json")
     [ -n "$4" ] && args+=(--reference "$4")
     [ -n "$5" ] && args+=(--second-clip "$5")
     [ -n "$6" ] && args+=(--second-reference "$6")
+    # The generated clips' picture count, independent of the probe's splitter;
+    # for user clips the software decode's frame count stands in.
+    if [ -n "$7" ]; then
+        args+=(--expected-pictures "$7")
+        [ -n "$5" ] && args+=(--second-expected-pictures "$7")
+    fi
     "$probe" "${args[@]}" > "$out/logs/$1.log" 2>&1 || status=$?
     log "probe $1: exit $status, $(exit_meaning "$status") ($json)"
     log "    $(probe_reason "$out/logs/$1.log")"
@@ -118,7 +127,7 @@ for codec in $codecs; do
             ref_a=""
             ref_b=""
         fi
-        run_probe "$name" "$codec" "$a" "$ref_a" "$b" "$ref_b"
+        run_probe "$name" "$codec" "$a" "$ref_a" "$b" "$ref_b" $(( frames + 10 ))
         # References are large (hundreds of MB at 1440p): keep their digests, not the bytes.
         for reference in $ref_a $ref_b; do
             sha256sum "$reference" >> "$out/references-sha256.txt"
@@ -133,7 +142,7 @@ for entry in "${user_clips[@]}"; do
     name="user-$codec-$(basename "$path")"
     ref="$out/clips/$name.i420"
     make_reference "$codec" "$path" "$ref" || ref=""
-    run_probe "$name" "$codec" "$path" "$ref" "" ""
+    run_probe "$name" "$codec" "$path" "$ref" "" "" ""
     if [ -n "$ref" ]; then
         sha256sum "$ref" >> "$out/references-sha256.txt"
         rm -f "$ref"
