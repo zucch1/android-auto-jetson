@@ -20,8 +20,10 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <functional>
 #include <future>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -275,13 +277,47 @@ TEST(UploadPixels, TelemetryMutexStallExitsProcess) {
     EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
 }
 
-// #292: a fence observation whose telemetry enqueue blocks must not keep the
-// watchdog from its deadline checks. The child blocks the telemetry writer,
-// waits until the observation is stuck inside it, then stalls rendering; the
-// render fault and the 750 ms exit fallback must still end the process.
+// #292: fence-observation telemetry must never hold up fault detection, scene
+// destruction or frame memory. Each case runs in a child process that holds
+// its TelemetryWriter mutex forever, so every enqueue blocks.
 constexpr auto blocked_observation_env = "AA_TEST_UPLOAD_BLOCKED_FENCE_OBSERVATION";
 
-void run_blocked_fence_observation_child(const QString& path) {
+// steady_clock is CLOCK_MONOTONIC here, so parent and child stamps compare.
+std::uint64_t monotonic_ns() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+// The child cannot use gtest assertions: a failed child exits 1, which is
+// also kRestartRequiredExit.
+void child_require(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("child_check_failed:%s\n", what);
+        std::fflush(stdout);
+        _exit(3);
+    }
+}
+
+template<class Done>
+bool wait_until(Done done) {
+    QElapsedTimer timer;
+    timer.start();
+    while (!done()) {
+        if (timer.elapsed() > 2000) { return false; }
+        QThread::msleep(1);
+    }
+    return true;
+}
+
+consumer::DecodedFrame upload_frame(std::size_t bytes = 0) {
+    consumer::DecodedFrame frame;
+    auto upload = std::make_shared<consumer::UploadFrame>();
+    upload->bytes.resize(bytes);
+    frame.upload = std::move(upload);
+    return frame;
+}
+
+[[noreturn]] void run_blocked_fence_observation_child(const QString& mode) {
     TelemetryWriter writer;
     std::promise<void> locked;
     auto writer_locked = locked.get_future();
@@ -300,78 +336,185 @@ void run_blocked_fence_observation_child(const QString& path) {
             if (!observed.exchange(true)) { entered.set_value(); }
             static_cast<void>(writer.enqueue("{\"event\":\"video_fence_seen\"}")); // Blocks.
         } else if (event.stage == UploadEvent::Stage::fault) {
-            std::printf("render_fault:%s\n", event.reason);
+            std::printf("render_fault:%s:%llu\n", event.reason,
+                        static_cast<unsigned long long>(monotonic_ns()));
             std::fflush(stdout);
             report_render_fault(writer, event);
         }
     });
-    consumer::DecodedFrame frame;
-    frame.upload = std::make_shared<consumer::UploadFrame>();
-    UploadEvent observation{UploadEvent::Stage::fence_seen, frame};
-    const auto signal = UploadSceneTestAccess::watch_pending_fence(*scene, observation);
-    ASSERT_TRUE(signal);
-    if (path == "watchdog") {
-        signal(); // The watchdog thread itself observes the fence.
-    } else {
-        // Context teardown confirms the pending fence on the render thread.
-        std::thread([scene] { UploadSceneTestAccess::confirm_context_finished(*scene); }).detach();
-    }
-    ASSERT_EQ(observation_blocked.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    const auto pending_fences = [&] { return UploadSceneTestAccess::pending_fences(*scene); };
+    const auto observe_one = [&] {
+        const auto signal = UploadSceneTestAccess::watch_pending_fence(
+            *scene, UploadEvent{UploadEvent::Stage::fence_seen, upload_frame()});
+        child_require(static_cast<bool>(signal), "fence_queued");
+        signal();
+        child_require(wait_until([&] { return pending_fences() == 0; }), "fence_observed");
+    };
+    // The render thread delivers observations; park it inside a blocked enqueue.
+    const auto block_render_thread_in_telemetry = [&](bool confirm) {
+        std::thread([scene, confirm] {
+            if (confirm) { UploadSceneTestAccess::confirm_context_finished(*scene); }
+            UploadSceneTestAccess::deliver_observations(*scene);
+        }).detach();
+        child_require(observation_blocked.wait_for(std::chrono::seconds(2)) == std::future_status::ready,
+                      "observation_blocked");
+    };
 
+    if (mode == "shutdown") {
+        // P2-1: an observation is waiting while telemetry is blocked; clean
+        // teardown then drops the last reference. Destruction must not wait.
+        observe_one();
+        { const UploadScene::Teardown teardown{scene}; }
+        const auto lost = scene->lost_observations();
+        scene.reset();
+        std::printf("scene_destroyed lost=%llu\n", static_cast<unsigned long long>(lost->load()));
+        std::fflush(stdout);
+        _exit(0);
+    }
+    if (mode == "backlog") {
+        // P2-2: with telemetry blocked, covered fences must not keep frame
+        // buffers alive, and observations beyond the backlog count as lost.
+        observe_one();
+        block_render_thread_in_telemetry(false);
+        std::vector<std::weak_ptr<const consumer::UploadFrame>> buffers;
+        for (int round = 0; round < 2; ++round) {
+            std::vector<std::function<void()>> fence_signals;
+            for (int i = 0; i < 32; ++i) {
+                const auto frame = upload_frame(64 * 1024);
+                buffers.push_back(frame.upload);
+                fence_signals.push_back(UploadSceneTestAccess::watch_pending_fence(
+                    *scene, UploadEvent{UploadEvent::Stage::fence_seen, frame}));
+                child_require(static_cast<bool>(fence_signals.back()), "backlog_fence_queued");
+            }
+            for (const auto& signal : fence_signals) { signal(); }
+            child_require(wait_until([&] { return pending_fences() == 0; }), "backlog_observed");
+        }
+        const auto alive = std::count_if(buffers.begin(), buffers.end(),
+                                         [](const auto& buffer) { return !buffer.expired(); });
+        std::printf("backlog buffers_alive=%td lost=%llu\n", alive,
+                    static_cast<unsigned long long>(scene->lost_observations()->load()));
+        std::fflush(stdout);
+        _exit(0);
+    }
+
+    // Render stall while an observation is stuck in telemetry: on the
+    // watchdog path (fence signalled) or on context release (confirmed).
+    if (mode == "watchdog") {
+        observe_one();
+    } else {
+        child_require(static_cast<bool>(UploadSceneTestAccess::watch_pending_fence(
+                          *scene, UploadEvent{UploadEvent::Stage::fence_seen, upload_frame()})),
+                      "fence_queued");
+    }
+    block_render_thread_in_telemetry(mode != "watchdog");
     scene->set_visible(true);
-    scene->publish(frame); // Expects a draw that never comes.
-    std::puts("render_stall_started");
+    const auto onset = monotonic_ns();
+    scene->publish(upload_frame()); // Expects a draw that never comes.
+    std::printf("render_stall_started:%llu\n", static_cast<unsigned long long>(onset));
     std::fflush(stdout);
     QThread::sleep(5);
     _exit(2); // The watchdog's exit fallback should have fired by now.
 }
 
-void expect_blocked_fence_observation_exit(const char* path) {
+struct ChildRun {
+    QByteArray output;
+    bool finished{};
+    int exit_code{-1};
+    QProcess::ExitStatus status{QProcess::CrashExit};
+    std::uint64_t finished_ns{};
+};
+
+ChildRun run_blocked_observation_child(const char* mode, const char* test) {
     auto env = QProcessEnvironment::systemEnvironment();
-    env.insert(blocked_observation_env, path);
+    env.insert(blocked_observation_env, mode);
     QProcess child;
     child.setProcessEnvironment(env);
-    child.start(QGuiApplication::applicationFilePath(),
-                {QString("--gtest_filter=UploadPixels.BlockedFenceObservation*")});
-    ASSERT_TRUE(child.waitForStarted());
-    QByteArray output;
-    QElapsedTimer timer;
-    timer.start();
-    while (!output.contains("render_stall_started") && child.state() != QProcess::NotRunning &&
-           timer.elapsed() < 3000) {
-        child.waitForReadyRead(100);
-        output += child.readAllStandardOutput();
+    child.start(QGuiApplication::applicationFilePath(), {QString("--gtest_filter=") + test});
+    ChildRun run;
+    if (!child.waitForStarted()) { return run; }
+    // The parent's own bound on the whole child; timings come from the child.
+    run.finished = child.waitForFinished(6000);
+    run.finished_ns = monotonic_ns();
+    if (!run.finished) {
+        child.kill();
+        child.waitForFinished(1000);
     }
-    ASSERT_TRUE(output.contains("render_stall_started"))
-        << output.constData() << child.readAllStandardError().constData();
-    timer.restart();
-    // Nominal: fault at 500 ms, fallback exit 750 ms later. Allow scheduling
-    // headroom like the other exit tests; before #292 the child hung here.
-    ASSERT_TRUE(child.state() == QProcess::NotRunning || child.waitForFinished(3000))
-        << output.constData();
-    const auto exit_ms = timer.elapsed();
-    output += child.readAllStandardOutput();
-    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
-    EXPECT_EQ(child.exitCode(), kRestartRequiredExit) << output.constData();
-    EXPECT_EQ(output.count("render_fault:render_progress_timeout"), 1) << output.constData();
-    EXPECT_GE(exit_ms, 1000) << "fault or fallback fired early";
-    EXPECT_LT(exit_ms, 3000);
+    run.output = child.readAllStandardOutput() + child.readAllStandardError();
+    run.exit_code = child.exitCode();
+    run.status = child.exitStatus();
+    return run;
+}
+
+std::uint64_t stamp_after(const QByteArray& output, const QByteArray& marker) {
+    const auto at = output.indexOf(marker);
+    if (at < 0) { return 0; }
+    auto end = at + marker.size();
+    while (end < output.size() && output[end] >= '0' && output[end] <= '9') { ++end; }
+    return output.mid(at + marker.size(), end - at - marker.size()).toULongLong();
+}
+
+void expect_blocked_observation_stall_exit(const char* mode, const char* test) {
+    using namespace std::chrono_literals;
+    const auto run = run_blocked_observation_child(mode, test);
+    ASSERT_TRUE(run.finished) << "child hung: " << run.output.constData();
+    EXPECT_EQ(run.status, QProcess::NormalExit);
+    EXPECT_EQ(run.exit_code, kRestartRequiredExit) << run.output.constData();
+    EXPECT_EQ(run.output.count("render_fault:"), 1) << run.output.constData();
+    const auto onset = stamp_after(run.output, "render_stall_started:");
+    const auto fault = stamp_after(run.output, "render_fault:render_progress_timeout:");
+    ASSERT_NE(onset, 0U) << run.output.constData();
+    ASSERT_NE(fault, 0U) << run.output.constData();
+    const auto ns = [](auto duration) {
+        return static_cast<std::uint64_t>(std::chrono::nanoseconds(duration).count());
+    };
+    // Both stamps come from the child, so parent scheduling cannot move them.
+    EXPECT_GE(fault - onset, ns(500ms));
+    EXPECT_LT(fault - onset, ns(1500ms));
+    // The fallback exits 750 ms after the fault. The parent sees the exit no
+    // earlier than it happened, so this lower bound cannot flake; the upper
+    // bound leaves scheduling headroom like the other exit tests.
+    EXPECT_GE(run.finished_ns - fault, ns(750ms));
+    EXPECT_LT(run.finished_ns - onset, ns(3000ms));
 }
 
 TEST(UploadPixels, BlockedFenceObservationOnWatchdogStillFaultsAndExits) {
     if (qEnvironmentVariableIsSet(blocked_observation_env)) {
         run_blocked_fence_observation_child(qEnvironmentVariable(blocked_observation_env));
-        return;
     }
-    expect_blocked_fence_observation_exit("watchdog");
+    expect_blocked_observation_stall_exit(
+        "watchdog", "UploadPixels.BlockedFenceObservationOnWatchdogStillFaultsAndExits");
 }
 
 TEST(UploadPixels, BlockedFenceObservationOnContextFinishStillFaultsAndExits) {
     if (qEnvironmentVariableIsSet(blocked_observation_env)) {
         run_blocked_fence_observation_child(qEnvironmentVariable(blocked_observation_env));
-        return;
     }
-    expect_blocked_fence_observation_exit("confirm");
+    expect_blocked_observation_stall_exit(
+        "confirm", "UploadPixels.BlockedFenceObservationOnContextFinishStillFaultsAndExits");
+}
+
+TEST(UploadPixels, BlockedTelemetryDoesNotHoldSceneDestruction) {
+    if (qEnvironmentVariableIsSet(blocked_observation_env)) {
+        run_blocked_fence_observation_child(qEnvironmentVariable(blocked_observation_env));
+    }
+    const auto run = run_blocked_observation_child(
+        "shutdown", "UploadPixels.BlockedTelemetryDoesNotHoldSceneDestruction");
+    ASSERT_TRUE(run.finished) << "scene destruction hung: " << run.output.constData();
+    EXPECT_EQ(run.status, QProcess::NormalExit);
+    EXPECT_EQ(run.exit_code, 0) << run.output.constData();
+    EXPECT_TRUE(run.output.contains("scene_destroyed lost=1")) << run.output.constData();
+}
+
+TEST(UploadPixels, BlockedTelemetryBacklogReleasesBuffersAndCountsLoss) {
+    if (qEnvironmentVariableIsSet(blocked_observation_env)) {
+        run_blocked_fence_observation_child(qEnvironmentVariable(blocked_observation_env));
+    }
+    const auto run = run_blocked_observation_child(
+        "backlog", "UploadPixels.BlockedTelemetryBacklogReleasesBuffersAndCountsLoss");
+    ASSERT_TRUE(run.finished) << "child hung: " << run.output.constData();
+    EXPECT_EQ(run.exit_code, 0) << run.output.constData();
+    // 64 covered while delivery is stuck on the first: 32 fit the backlog.
+    EXPECT_TRUE(run.output.contains("backlog buffers_alive=0 lost=32")) << run.output.constData();
 }
 
 TEST(UploadPixels, CleanShutdownCancelsFaultExit) {
