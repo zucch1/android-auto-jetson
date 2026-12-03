@@ -1238,8 +1238,11 @@ int main(int argc, char** argv) {
         reference.bt709 = options.bt709;
     }
 
-    const FeedPolicy policy{options.extra_buffers, options.drains, std::chrono::milliseconds{options.idle_ms},
-                            std::chrono::seconds{options.limit_s}};
+    // The overall limit leaves room for every drain method's idle bound.
+    const std::chrono::milliseconds idle{options.idle_ms};
+    const auto limit = std::chrono::seconds{options.limit_s}
+        + std::chrono::ceil<std::chrono::seconds>(idle * static_cast<long>(options.drains.size()));
+    const FeedPolicy policy{options.extra_buffers, options.drains, idle, limit};
     const auto first = feed(session, clip, units, policy, [&](const Picture& picture) {
         if (candidates.empty()) {
             build_candidates();

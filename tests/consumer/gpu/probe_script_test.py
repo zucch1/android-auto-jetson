@@ -110,7 +110,8 @@ def main() -> int:
                                pictures_after_eos_event=0), ran=True, restart_pass=False, restarted_without_reqbufs=True,
                         source_changes_after_restart=0, identities_after_restart_match=False,
                         reexport_returned_held_fd=True, output_from_unrecorded_buffer=False,
-                        restart_fail_reasons=['per-index allocation identities changed'], checked=[]))))
+                        restart_fail_reasons=['per-index allocation identities changed'],
+                        checked=[dict(candidate('0xd', 1920, 0), flipped_max_db=56.2)]))))
         (evidence / 'h265-800x480.json').write_text(json.dumps(dict(
             header, decode=decode(), checked=[],
             result={'outcome': 'incomplete', 'exit_code': 3, 'failure_reasons': [],
@@ -129,6 +130,8 @@ def main() -> int:
                        'modifiers bit-identical: 0xa, 0xb', 'restart not passed: per-index allocation identities',
                        'reopen (§8 measured first): not run: the first decode delivered 69 of 70 expected pictures'):
             check(needle in summary.stdout, f'summary lacks {needle!r}: {summary.stdout!r}')
+        check(summary.stdout.count('orientation not shown by this content') == 1,
+              f'only the symmetric content is called out: {summary.stdout!r}')
         check('69 of 60' not in summary.stdout, f'summary words a surplus as a shortfall: {summary.stdout!r}')
 
         # Exit statuses read as words, with the probe's own last message.

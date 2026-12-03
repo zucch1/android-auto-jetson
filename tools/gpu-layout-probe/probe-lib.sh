@@ -173,7 +173,7 @@ def print_pitch(findings):
     for (label, detail), modifiers in lines.items():
         print(f"{label}={','.join(modifiers)}: {detail}")
 
-def print_passes(label, checked):
+def print_passes(label, checked, threshold):
     passing = [c for c in checked if c.get('pixel_pass')]
     if not passing:
         print(f'{label}no candidate passed the pixel gate on the checked frames')
@@ -189,6 +189,10 @@ def print_passes(label, checked):
               f"edge_min={first.get('edge_min_db')} flipped_max={first.get('flipped_max_db')}")
         for member in members:
             print(f"    modifier={member['modifier']} pitch={member['pitch']}")
+        flipped = first.get('flipped_max_db')
+        if flipped is not None and float(flipped) >= threshold:
+            print('    orientation not shown by this content: the vertically flipped comparison also reaches '
+                  f'the {threshold} dB gate')
         if len(members) > 1:
             modifiers = sorted({str(m['modifier']) for m in members})
             print(f"    these {len(members)} candidates sampled bit-identical pixels: one result, not independent passes")
@@ -224,7 +228,8 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
         for reason in result['incomplete_reasons']:
             print(f"INSUFFICIENT EVIDENCE: {reason}")
     print_pitch(data.get('pitch_sensitivity', []))
-    print_passes('', data.get('checked', []))
+    threshold = data.get('pixel_threshold_db', 50.0)
+    print_passes('', data.get('checked', []), threshold)
     reopen = data.get('reopen')
     if not reopen:
         print('reopen (§8 measured first): not run: no second clip was given')
@@ -243,6 +248,6 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
         print_decode('reopen decode', reopen)
         for reason in reopen.get('restart_fail_reasons', []):
             print(f"restart not passed: {reason}")
-        print_passes('reopen ', reopen.get('checked', []))
+        print_passes('reopen ', reopen.get('checked', []), threshold)
 PY
 }
