@@ -444,7 +444,7 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
 | `decoded_ns` | Decoder handed the frame out (DQBUF or pull returned). This is `video_decode_completed` for GPU paths |
 | `drawn_ns` | First successful scene draw of that frame: the render pass that samples it (direct) or draws its blit target. Blit issue and completion are recorded separately |
 | `queued_ns` | `QQuickWindow::frameSwapped` after that draw: the swap is **queued**, not on screen |
-| `fence_seen_ns` | Fence observed signalled. It includes polling delay, and its order relative to `queued_ns` is not fixed |
+| `fence_seen_ns` | Fence observed signalled. It includes polling delay, and its order relative to `queued_ns` is not fixed. The line itself is written by the render thread at the next swap or context release, never by the watchdog. If telemetry stalls, at most 32 observations wait; `observations_lost` on the next line counts the ones dropped, and the log is incomplete |
 | scanout | Unmeasured under X11 compositing [M: E11] |
 
 - **One presentation per frame.** It is emitted once for each frame that was drawn successfully and queued.
