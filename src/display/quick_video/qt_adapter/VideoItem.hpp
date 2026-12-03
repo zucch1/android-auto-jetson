@@ -28,6 +28,7 @@ public:
     [[nodiscard]] std::uint64_t superseded() const;
 
 private:
+    friend struct UploadSceneTestAccess;
     class Scene;
     class Node;
 

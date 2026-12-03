@@ -854,6 +854,7 @@
           ],
           "properties": {
             "available": {
+              "type": "boolean",
               "const": true
             },
             "release_records": {
@@ -899,12 +900,15 @@
               "$ref": "#/$defs/count"
             },
             "receiver_io_errors": {
+              "type": "integer",
               "const": 0
             },
             "display_io_errors": {
+              "type": "integer",
               "const": 0
             },
             "complete": {
+              "type": "boolean",
               "const": true
             }
           }
@@ -918,6 +922,7 @@
           ],
           "properties": {
             "available": {
+              "type": "boolean",
               "const": false
             },
             "reason": {
