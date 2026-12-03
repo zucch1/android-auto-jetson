@@ -24,6 +24,8 @@ public:
     // Returns the publication token its UploadEvents carry (0: none).
     std::uint64_t publish(const consumer::DecodedFrame& frame);
     void clear_upload();
+    // #290: whether publications carry pacing tokens and times (a pacing log is set).
+    void set_upload_pacing(bool on);
     [[nodiscard]] UploadScene::Teardown begin_upload_teardown();
     [[nodiscard]] std::uint64_t superseded() const;
 
