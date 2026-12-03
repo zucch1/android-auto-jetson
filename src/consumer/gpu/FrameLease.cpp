@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <utility>
 
@@ -101,6 +102,12 @@ void FrameLease::report_import(bool ok) {
 }
 
 // ---- CapturePool --------------------------------------------------------------
+
+namespace {
+// Pools are told apart by serial, never by address: a freed pool's address
+// can be reused by the next one.
+std::atomic<std::uint64_t> g_pool_serials{0};
+} // namespace
 //
 // Ownership of requeues: a lease operation (usually on the render thread)
 // only moves its buffer to `returning`. The decode owner's calls (acquire,
@@ -120,7 +127,7 @@ std::shared_ptr<CapturePool> CapturePool::create(CapturePoolConfig config, std::
 
 CapturePool::CapturePool(Private, CapturePoolConfig config, std::vector<QualifiedBuffer> buffers,
                          Dependencies dependencies)
-    : config_(config), deps_(std::move(dependencies)) {
+    : config_(config), deps_(std::move(dependencies)), serial_(g_pool_serials.fetch_add(1) + 1) {
     slots_.reserve(buffers.size());
     for (QualifiedBuffer& buffer : buffers) {
         Slot slot;
@@ -170,6 +177,17 @@ void CapturePool::fault_locked(Refusal cause) {
     if (!fault_) {
         fault_ = std::move(cause);
     }
+    cancel_returns_locked();
+}
+
+void CapturePool::cancel_returns_locked() {
+    // Returns not yet issued never reach a faulted or stopped handle. This
+    // takes only mutex_, so it never waits behind a backend call in flight.
+    for (Slot& slot : slots_) {
+        if (slot.owner == BufferOwner::returning) {
+            slot.owner = BufferOwner::idle;
+        }
+    }
 }
 
 void CapturePool::quarantine_locked(Slot& slot) {
@@ -199,9 +217,8 @@ void CapturePool::flush_returns_locked(Actions& actions) {
             slot.owner = BufferOwner::idle;
             continue;
         }
-        slot.owner = BufferOwner::decoder;
+        // Staged only: run() decides again, per return, right before its QBUF.
         actions.requeue.push_back(slot.buffer.index);
-        ++counters_.requeues;
     }
 }
 
@@ -227,8 +244,25 @@ std::uint64_t CapturePool::retired_bytes_locked() const {
 }
 
 void CapturePool::run(const Actions& actions) {
-    // Caller holds backend_mutex_, not mutex_.
+    // Caller holds backend_mutex_, not mutex_. Each return crosses its own
+    // admission boundary under mutex_: a fault or stop that arrived while an
+    // earlier QBUF of the batch was blocked cancels this one (it stays idle and
+    // is not counted). Only issued requeues are counted.
     for (const std::uint32_t index : actions.requeue) {
+        {
+            const std::lock_guard lock{mutex_};
+            const auto slot = std::find_if(slots_.begin(), slots_.end(),
+                                           [index](const Slot& candidate) { return candidate.buffer.index == index; });
+            if (slot == slots_.end() || slot->owner != BufferOwner::returning) {
+                continue;
+            }
+            if (fault_ || !admitting_) {
+                slot->owner = BufferOwner::idle;
+                continue;
+            }
+            slot->owner = BufferOwner::decoder;
+            ++counters_.requeues;
+        }
         deps_.backend->requeue(index);
     }
     for (const int fd : actions.close) {
@@ -341,7 +375,7 @@ std::optional<ContextFinished> CapturePool::lease_finished(std::uint32_t index, 
             submission = latest;
         }
     }
-    return ContextFinished{witness.context, this, index, token, submission};
+    return ContextFinished{witness.context, serial_, index, token, submission};
 }
 
 void CapturePool::lease_return_unused(std::uint32_t index, std::uint64_t token) {
@@ -384,7 +418,7 @@ void CapturePool::lease_retire_proofs(std::uint32_t index, std::uint64_t token, 
     // another lease or pool, covers nothing.
     const bool covered = std::all_of(slot->contexts.begin(), slot->contexts.end(), [&](const auto& entry) {
         return std::any_of(proofs.begin(), proofs.end(), [&](const ContextFinished& proof) {
-            return proof.pool_ == this && proof.index_ == index && proof.token_ == token
+            return proof.pool_ == serial_ && proof.index_ == index && proof.token_ == token
                 && proof.context_ == entry.first && proof.submission_ == entry.second;
         });
     });
@@ -495,6 +529,7 @@ std::optional<Refusal> CapturePool::fault() const {
 void CapturePool::stop_admission() {
     const std::lock_guard lock{mutex_};
     admitting_ = false;
+    cancel_returns_locked();
 }
 
 CapturePool::Teardown CapturePool::shutdown(Clock::time_point deadline) {
@@ -505,6 +540,7 @@ CapturePool::Teardown CapturePool::shutdown(Clock::time_point deadline) {
     {
         const std::lock_guard lock{mutex_};
         admitting_ = false; // first: nothing signalled from here on is requeued
+        cancel_returns_locked();
         if (reclaimed_) {
             return Teardown::reclaimed;
         }

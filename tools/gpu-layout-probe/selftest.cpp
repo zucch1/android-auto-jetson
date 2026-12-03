@@ -114,6 +114,45 @@ int main() {
         expect(!pixel_pass(evidence, 3, 50.0), "edge strip below threshold fails");
     }
     {
+        // Bot P2: a truncated decode with perfect pixels is incomplete
+        // evidence, not a pass. (The old gate shrank `required` to the 20
+        // pictures that arrived, which passed.)
+        const PixelEvidence truncated{20, 20, 20, 59.3, 58.9};
+        expect(pixel_pass(truncated, 20, 50.0), "the shrunken gate would have passed it");
+        const CandidateVerdict verdict = judge(truncated, 60, 50.0);
+        expect(!verdict.evidence_complete, "20 of 60 frames is incomplete evidence");
+        expect(!verdict.pixel_pass, "incomplete evidence is no pass");
+        const CandidateVerdict full = judge(PixelEvidence{60, 60, 60, 59.3, 58.9}, 60, 50.0);
+        expect(full.evidence_complete && full.pixel_pass, "complete evidence passes");
+
+        RestartEvidence restart{true, true, true, false, 0, true, false, 60, 60, true};
+        expect(restart_evidence_pass(restart), "complete restart evidence passes");
+        auto broken = restart;
+        broken.pictures = 20; // truncated, pixels otherwise perfect
+        expect(!restart_evidence_pass(broken), "truncated restart decode fails");
+        broken = restart;
+        broken.timed_out = true;
+        expect(!restart_evidence_pass(broken), "timed-out drain fails");
+        broken = restart;
+        broken.last_seen = false;
+        expect(!restart_evidence_pass(broken), "no LAST fails");
+        broken = restart;
+        broken.outputs_back = false;
+        expect(!restart_evidence_pass(broken), "OUTPUT buffers outstanding fails");
+        broken = restart;
+        broken.source_changes_after_restart = 1;
+        expect(!restart_evidence_pass(broken), "SOURCE_CHANGE after restart fails");
+        broken = restart;
+        broken.identities_match = false;
+        expect(!restart_evidence_pass(broken), "changed per-index identities fail");
+        broken = restart;
+        broken.output_from_unrecorded_buffer = true;
+        expect(!restart_evidence_pass(broken), "output from an unrecorded buffer fails");
+        broken = restart;
+        broken.any_pixel_pass = false;
+        expect(!restart_evidence_pass(broken), "no pixel pass fails");
+    }
+    {
         // Review P2-7: swapped allocations keep the inode set, not the map.
         const IdentityMap before{{0, {10, 4096}}, {1, {11, 4096}}};
         IdentityMap swapped{{0, {11, 4096}}, {1, {10, 4096}}};

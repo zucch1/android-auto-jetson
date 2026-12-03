@@ -9,7 +9,7 @@ QualifiedOpen::QualifiedOpen(std::uint64_t capture_generation, Clock::time_point
 
 bool QualifiedOpen::recorded(const CaptureEvent& event) const {
     const auto found = identities_.find(event.buffer_index);
-    return found != identities_.end() && found->second.inode == event.inode;
+    return found != identities_.end() && found->second == event.identity;
 }
 
 std::optional<Refusal> QualifiedOpen::refuse(std::string cause) {
@@ -135,7 +135,7 @@ std::optional<Refusal> QualifiedOpen::capture_dequeued(const CaptureEvent& event
         if (event.matched_input && *event.matched_input != known_au_id_) {
             return refuse("unexpected_picture");
         }
-        known_frame_inode_ = event.inode;
+        known_frame_inode_ = event.identity.inode;
     }
     last_seen_ = event.last;
     return std::nullopt;

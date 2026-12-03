@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,11 @@ def main() -> int:
         check(result.returncode == 0, f'package_version aborted the script: rc={result.returncode} {result.stderr}')
         check('version=absent' in result.stdout and 'after' in result.stdout,
               f'uninstalled package not reported absent: {result.stdout!r}')
+        # #297 F3: also called directly, where errexit applies (inside $(...)
+        # it does not), so an aborting lookup fails this check.
+        direct = bash('package_version aa-no-such-package-85\necho after')
+        check(direct.returncode == 0 and direct.stdout.split() == ['absent', 'after'],
+              f'direct package_version call aborted: rc={direct.returncode} {direct.stdout!r}')
         installed = bash('package_version bash')
         check(installed.returncode == 0 and installed.stdout.strip() not in ('', 'absent'),
               f'installed package not found: {installed.stdout!r}')
@@ -68,6 +74,24 @@ def main() -> int:
             result = bash('parameter_sets_differ "$@"', codec, str(files[first]), str(files[second]))
             check(result.returncode == expected,
                   f'parameter_sets_differ {codec} {first} {second}: rc={result.returncode}, want {expected}')
+
+        # #297 F6: the summary shows the restart identity results.
+        evidence = base / 'json'
+        evidence.mkdir()
+        (evidence / 'h264-1920x1080.json').write_text(json.dumps({
+            'egl': {'vendor': 'V', 'version': '1.5', 'modifiers': []},
+            'capture': {'buffers': []},
+            'decode': {'pictures': 20, 'pictures_requested': 60, 'insufficient_evidence': True},
+            'checked': [],
+            'reopen': {'restart_pass': False, 'restarted_without_reqbufs': True, 'source_changes_after_restart': 0,
+                       'pictures': 20, 'aus_queued': 70, 'last_seen': True, 'timed_out': False,
+                       'identities_after_restart_match': False, 'reexport_returned_held_fd': True,
+                       'output_from_unrecorded_buffer': False, 'checked': []}}))
+        summary = bash('summarize_evidence "$1"', str(evidence))
+        check(summary.returncode == 0, f'summarize_evidence failed: {summary.stderr}')
+        for needle in ('identities_after_restart_match=False', 'reexport_returned_held_fd=True',
+                       'restart_pass=False', 'INSUFFICIENT EVIDENCE: 20 of 60'):
+            check(needle in summary.stdout, f'summary lacks {needle!r}: {summary.stdout!r}')
 
         if shutil.which('gst-launch-1.0'):
             for codec in ('h264', 'h265'):

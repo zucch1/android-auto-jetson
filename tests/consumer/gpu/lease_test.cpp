@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <future>
 #include <set>
 #include <thread>
 
@@ -377,6 +378,84 @@ TEST_F(LeaseTest, ShutdownWaitsForAnInFlightRequeue) {
     EXPECT_EQ(gated->closed_while_requeuing, 0U);
     EXPECT_EQ(gated->requeues, 1U);
     EXPECT_EQ(gated->closed.size(), 8U);
+}
+
+std::shared_ptr<CapturePool> gated_pool(const std::shared_ptr<PoolBackend>& backend,
+                                        const std::shared_ptr<FenceProbe>& fences, const FakeClock& clock) {
+    auto entry = test::test_entry();
+    entry.progress_reserve = 0;
+    auto check = check_pool(*derive_layout(entry, 1920, 1088), test::test_pool(8));
+    CapturePoolConfig config;
+    config.stream_id = kStream;
+    config.capture_generation = kGeneration;
+    return CapturePool::create(config, std::move(check.buffers), {backend, fences, clock.fn()});
+}
+
+// Bot P1 / #297 F1: a fault or stop that arrives while the first QBUF of a
+// return batch is blocked cancels the rest of the batch. Fault reporting
+// never waits on the wedged backend call.
+class ReturnBatchFault : public LeaseTest, public ::testing::WithParamInterface<int> {};
+
+TEST_P(ReturnBatchFault, OnlyTheIssuedRequeueHappens) {
+    auto gated = std::make_shared<GatedBackend>();
+    pool = gated_pool(gated, fences, clock);
+    auto submitted = acquire(2);
+    submitted.mark_submitted(1);
+    {
+        // Acquire both before releasing either: an acquire flushes pending
+        // returns, which would block this thread in the gated backend.
+        auto first = acquire(0);
+        auto second = acquire(1);
+    } // both returning, none issued yet
+    std::thread decode([this] { pool->poll(); });
+    {
+        std::unique_lock lock{gated->mutex};
+        gated->changed.wait(lock, [&] { return gated->entered; });
+    }
+    // Raised while requeue(0) is blocked inside the backend.
+    auto raised = std::async(std::launch::async, [&] {
+        switch (GetParam()) {
+        case 0: pool->fault_generation(Refusal{GpuRefusal::generation_faulted, "decoder_error"}); break;
+        case 1: pool->stop_admission(); break;
+        default: { auto dropped = std::move(submitted); } break; // render-side lease fault
+        }
+    });
+    const bool returned = raised.wait_for(2s) == std::future_status::ready;
+    {
+        const std::lock_guard lock{gated->mutex};
+        gated->released = true;
+    }
+    gated->changed.notify_all();
+    decode.join();
+    raised.wait();
+    EXPECT_TRUE(returned) << "fault reporting waited on the blocked backend call";
+    EXPECT_EQ(gated->requeues, 1U);
+    EXPECT_EQ(pool->owner_of(0), BufferOwner::decoder);
+    EXPECT_EQ(pool->owner_of(1), BufferOwner::idle);
+    EXPECT_EQ(pool->counters().requeues, 1U);
+    pool->poll();
+    EXPECT_EQ(gated->requeues, 1U);
+}
+
+INSTANTIATE_TEST_SUITE_P(FaultStopOrDrop, ReturnBatchFault, ::testing::Values(0, 1, 2));
+
+// #297 F4: a proof from another pool covers nothing, even when its index,
+// token, context and submission number all match.
+TEST_F(LeaseTest, ProofFromAnotherPoolCoversNothing) {
+    auto other = make_pool(8);
+    auto mine = acquire(0);
+    auto result = other->acquire(id(0), ResolvedColour{});
+    ASSERT_TRUE(std::holds_alternative<FrameLease>(result));
+    auto& theirs = std::get<FrameLease>(result);
+    mine.mark_submitted(1);
+    theirs.mark_submitted(1);
+    auto foreign = theirs.finished(finished_on(1));
+    ASSERT_TRUE(foreign);
+    std::move(mine).retire(*foreign);
+    pool->poll();
+    EXPECT_EQ(pool->owner_of(0), BufferOwner::quarantined);
+    EXPECT_EQ(backend->requeues_of(0), 0U);
+    std::move(theirs).retire(*theirs.finished(finished_on(1)));
 }
 
 // Review P2-5: dropping a pool that was never torn down still closes healthy

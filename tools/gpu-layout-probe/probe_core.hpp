@@ -243,6 +243,43 @@ inline bool pixel_pass(const PixelEvidence& evidence, unsigned required, double 
         && evidence.compared == evidence.attempts && evidence.psnr_min >= threshold && evidence.edge_min >= threshold;
 }
 
+// `requested` is the count asked for (--sweep-frames / --check-frames). It
+// is never shrunk to what a short decode produced: missing frames make the
+// evidence incomplete, and incomplete evidence is never a pass.
+struct CandidateVerdict {
+    bool evidence_complete{};
+    bool pixel_pass{};
+};
+
+inline CandidateVerdict judge(const PixelEvidence& evidence, unsigned requested, double threshold) {
+    return CandidateVerdict{requested > 0 && evidence.attempts >= requested,
+                            pixel_pass(evidence, requested, threshold)};
+}
+
+// §8 "measured first" as one verdict: the restart is evidence only with a
+// complete drain and no timeout, no SOURCE_CHANGE after the restart, the
+// same per-index allocations (re-observed), every output from a recorded
+// buffer, the requested number of pictures, and a pixel pass on them.
+struct RestartEvidence {
+    bool restarted{};
+    bool last_seen{};
+    bool outputs_back{};
+    bool timed_out{};
+    unsigned source_changes_after_restart{};
+    bool identities_match{};
+    bool output_from_unrecorded_buffer{};
+    unsigned pictures{};
+    unsigned requested{};
+    bool any_pixel_pass{};
+};
+
+inline bool restart_evidence_pass(const RestartEvidence& evidence) {
+    return evidence.restarted && evidence.last_seen && evidence.outputs_back && !evidence.timed_out
+        && evidence.source_changes_after_restart == 0 && evidence.identities_match
+        && !evidence.output_from_unrecorded_buffer && evidence.requested > 0
+        && evidence.pictures >= evidence.requested && evidence.any_pixel_pass;
+}
+
 // Buffer index -> (inode, allocation size), observed by a fresh EXPBUF + fstat.
 using IdentityMap = std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>;
 

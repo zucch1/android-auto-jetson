@@ -410,15 +410,17 @@ decoder or EGL. It includes no NVIDIA, GStreamer, EGL or Qt header, uses only th
   allocation IDs is refused.
 - **Opening a qualified-layout handle** (`QualifiedOpen.hpp`). §8 steps 0-5 form a state machine. The worker makes
   the V4L2 calls and reports what happened; the class decides what may follow. Each handle has its own instance.
-  Identity (inode and size) is recorded per buffer index and checked per index on every dequeue and across the
-  restart, so swapping two allocations is caught. The causes are listed in the header.
+  Identity (inode and size) is recorded per buffer index. Every dequeue carries its observed identity, which must
+  match the recorded one exactly, and the restart is checked per index, so a swap or a resized allocation is caught. The causes are listed in the header.
 - **Leases** (`FrameLease.hpp`). `mark_submitted` takes the graphics context, so one `ContextFinished` per
   participating context can be required. `retire` also takes a list of proofs. A proof comes from
   `FrameLease::finished`, taken after `glFinish`. It is bound to that lease and to the lease's latest submission on
   that context: a redraw makes it stale, and it never covers another lease.
   - Lease operations never call the backend. A released buffer waits as `returning` until the decode owner's next
     `acquire`, `poll` or `shutdown` requeues it. That happens after every fence of the pass has been seen, so a fault
-    found later in the pass cancels it. `shutdown` stops admission before it polls, and it waits for any requeue in
+    found later in the pass cancels it. Each return is decided again right before its own QBUF. A fault or stop
+    cancels every return not yet issued, even while an earlier QBUF of the batch is blocked, without waiting for it.
+    Only issued requeues are counted. `shutdown` stops admission before it polls, and it waits for any requeue in
     flight before reclaiming.
   - A pool dropped without `shutdown` closes each healthy export once. Exports that are still retiring or quarantined
     go to `keep_unresolved_exports`.
@@ -439,7 +441,10 @@ decoder or EGL. It includes no NVIDIA, GStreamer, EGL or Qt header, uses only th
   It also runs §8's first measurement: STREAMOFF, then STREAMON without REQBUFS into a real IDR with other parameter
   sets. Its build inputs are public headers, with libv4l2 loaded by `dlopen`.
   - The coded format comes from `VIDIOC_ENUM_FMT`: `HEVC`, or the `H265` that E3 recorded. `S_FMT` must keep it.
-  - A pixel pass needs every attempted frame imported and compared.
+  - A pixel pass needs the requested number of frames (`--sweep-frames`, `--check-frames`), each imported and
+    compared. A short decode is reported as insufficient evidence; the requirement is never shrunk.
+  - `restart_pass` needs a complete drain with no timeout, no SOURCE_CHANGE after the restart, the same per-index
+    identities, and the requested pictures with a pixel pass.
   - The restart clips must have different parameter sets, or the experiment is not run.
   - Identities after the restart are observed again with a fresh `EXPBUF`.
 - **Left for PR 4b** (validated on the Jetson): the V4L2 adapter behind `PoolBackend`, the known IDRs per class, the

@@ -64,11 +64,11 @@ public:
 
 private:
     friend class CapturePool;
-    ContextFinished(GraphicsContextId context, const void* pool, std::uint32_t index, std::uint64_t token,
+    ContextFinished(GraphicsContextId context, std::uint64_t pool, std::uint32_t index, std::uint64_t token,
                     std::uint64_t submission) noexcept
         : context_(context), pool_(pool), index_(index), token_(token), submission_(submission) {}
     GraphicsContextId context_;
-    const void* pool_;
+    std::uint64_t pool_; // pool serial, never an address
     std::uint32_t index_;
     std::uint64_t token_;
     std::uint64_t submission_;
@@ -97,7 +97,13 @@ public:
     // per dequeue, only from the decode owner's calls (acquire, poll,
     // shutdown), never from a lease operation on the render thread.
     virtual void requeue(std::uint32_t buffer_index) = 0;
-    // Close one exported fd. Called once per distinct fd, only at reclaim.
+    // Close one exported fd, once per distinct fd. Called from shutdown()
+    // when the pool is reclaimed, and from ~CapturePool for an unreclaimed
+    // pool's healthy exports. The destructor runs wherever the last reference
+    // goes, which can be the render thread dropping its final lease, so the
+    // implementation must be safe on any thread and must not block on the
+    // decode owner. Exports still retiring or quarantined are never closed
+    // here; they go to Dependencies::keep_unresolved_exports (same thread rules).
     virtual void close_fd(int fd) = 0;
 };
 
@@ -267,6 +273,7 @@ private:
     void quarantine_locked(Slot& slot);
     void give_back_locked(Slot& slot);
     void flush_returns_locked(Actions& actions);
+    void cancel_returns_locked();
     void poll_fences_locked();
     void note_outstanding_locked();
     void run(const Actions& actions);
@@ -286,6 +293,7 @@ private:
     // Held by the decode owner's calls across their backend work, so a
     // shutdown never reclaims while a requeue is in flight. Taken before mutex_.
     std::mutex backend_mutex_;
+    const std::uint64_t serial_;
     mutable std::mutex mutex_;
     std::vector<Slot> slots_;
     std::optional<Refusal> fault_;

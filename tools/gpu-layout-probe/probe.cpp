@@ -846,7 +846,8 @@ bool passes(const Candidate& candidate, unsigned required, double threshold) {
 }
 
 std::string candidate_json(const Candidate& candidate, unsigned required, double threshold) {
-    const bool pass = passes(candidate, required, threshold);
+    const CandidateVerdict verdict = judge(evidence_of(candidate), required, threshold);
+    const bool pass = verdict.pixel_pass;
     std::string text = "{\"modifier\":";
     text += candidate.has_modifier ? json_string(hex64(candidate.modifier)) : "null";
     text += ",\"pitch\":" + std::to_string(candidate.pitch);
@@ -862,6 +863,8 @@ std::string candidate_json(const Candidate& candidate, unsigned required, double
         text += ",\"edge_min_db\":" + json_number(candidate.edge_min);
         text += ",\"flipped_max_db\":" + json_number(candidate.flipped_max);
     }
+    text += ",\"evidence_complete\":";
+    text += verdict.evidence_complete ? "true" : "false";
     text += ",\"pixel_pass\":";
     text += pass ? "true" : "false";
     return text + "}";
@@ -1069,14 +1072,16 @@ int main(int argc, char** argv) {
         + ",\"error_buffers\":" + std::to_string(first.error_buffers) + ",\"source_changes\":"
         + std::to_string(first.source_changes) + ",\"last_seen\":" + (first.last_seen ? "true" : "false")
         + ",\"outputs_back_after_stop\":" + (first.outputs_back ? "true" : "false") + ",\"stop_failed\":"
-        + (first.stop_failed ? "true" : "false") + ",\"timed_out\":" + (first.timed_out ? "true" : "false") + "}";
+        + (first.stop_failed ? "true" : "false") + ",\"timed_out\":" + (first.timed_out ? "true" : "false")
+        + ",\"pictures_requested\":" + std::to_string(options.check_frames) + ",\"insufficient_evidence\":"
+        + (first.pictures < options.check_frames || first.timed_out ? "true" : "false") + "}";
     json += ",\"pixel_threshold_db\":" + json_number(threshold) + ",\"sweep\":[";
     for (std::size_t i = 0; i < candidates.size(); ++i) {
-        json += (i != 0 ? "," : "") + candidate_json(candidates[i], std::min(options.sweep_frames, first.pictures), threshold);
+        json += (i != 0 ? "," : "") + candidate_json(candidates[i], options.sweep_frames, threshold);
     }
     json += "],\"checked\":[";
     for (std::size_t i = 0; i < passing.size(); ++i) {
-        json += (i != 0 ? "," : "") + candidate_json(passing[i], std::min(options.check_frames, first.pictures), threshold);
+        json += (i != 0 ? "," : "") + candidate_json(passing[i], options.check_frames, threshold);
     }
     json += "]";
 
@@ -1112,7 +1117,7 @@ int main(int argc, char** argv) {
         }
         std::vector<Candidate> reopen_candidates;
         for (const auto& candidate : passing) {
-            if (passes(candidate, std::min(options.check_frames, first.pictures), threshold)) {
+            if (passes(candidate, options.check_frames, threshold)) {
                 Candidate fresh;
                 fresh.has_modifier = candidate.has_modifier;
                 fresh.modifier = candidate.modifier;
@@ -1147,10 +1152,17 @@ int main(int argc, char** argv) {
             + ",\"identities_after_restart_match\":" + (identities_kept ? "true" : "false")
             + ",\"reexport_returned_held_fd\":" + (held_fd_returned ? "true" : "false")
             + ",\"output_from_unrecorded_buffer\":" + (unrecorded ? "true" : "false") + ",\"checked\":[";
+        bool any_pixel_pass = false;
         for (std::size_t i = 0; i < reopen_candidates.size(); ++i) {
-            json += (i != 0 ? "," : "") + candidate_json(reopen_candidates[i], std::min(options.check_frames, reopened.pictures), threshold);
+            json += (i != 0 ? "," : "") + candidate_json(reopen_candidates[i], options.check_frames, threshold);
+            any_pixel_pass = any_pixel_pass || passes(reopen_candidates[i], options.check_frames, threshold);
         }
-        json += "]}";
+        const RestartEvidence evidence{restarted, reopened.last_seen, reopened.outputs_back, reopened.timed_out,
+                                       session.source_changes - changes_before, identities_kept, unrecorded,
+                                       reopened.pictures, options.check_frames, any_pixel_pass};
+        json += "],\"restart_pass\":";
+        json += restart_evidence_pass(evidence) ? "true" : "false";
+        json += "}";
         if (second_reference.file != nullptr) {
             std::fclose(second_reference.file);
         }

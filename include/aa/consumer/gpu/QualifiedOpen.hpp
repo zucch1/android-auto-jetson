@@ -27,16 +27,6 @@ struct HeldAu final {
     std::size_t bytes{};
 };
 
-// One CAPTURE dequeue as the backend saw it.
-struct CaptureEvent final {
-    std::uint32_t buffer_index{};
-    std::uint64_t inode{};
-    std::uint32_t bytesused{};
-    bool last{};  // V4L2_BUF_FLAG_LAST
-    bool error{}; // V4L2_BUF_FLAG_ERROR
-    std::optional<std::uint64_t> matched_input{}; // AU id the output maps to, if any
-};
-
 // The identity of one indexed CAPTURE allocation (fstat inode, lseek size).
 struct BufferIdentity final {
     std::uint64_t inode{};
@@ -45,6 +35,18 @@ struct BufferIdentity final {
     [[nodiscard]] friend bool operator==(const BufferIdentity&, const BufferIdentity&) = default;
 };
 using PoolIdentities = std::map<std::uint32_t, BufferIdentity>; // by buffer index
+
+// One CAPTURE dequeue as the backend saw it. `identity` is the dequeued
+// buffer's observed allocation identity; drain and publication require it to
+// match the identity recorded at that index exactly (inode AND size).
+struct CaptureEvent final {
+    std::uint32_t buffer_index{};
+    BufferIdentity identity{};
+    std::uint32_t bytesused{};
+    bool last{};  // V4L2_BUF_FLAG_LAST
+    bool error{}; // V4L2_BUF_FLAG_ERROR
+    std::optional<std::uint64_t> matched_input{}; // AU id the output maps to, if any
+};
 
 // Who may open with a layout. Only the qualification harness may use a
 // provisional (not owner-approved) allowlist entry.

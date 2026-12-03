@@ -10,6 +10,7 @@ namespace {
 
 using namespace std::chrono_literals;
 
+constexpr std::uint64_t kSize = 3317760; // test_pool's allocation size
 constexpr std::uint64_t kKnownAu = 0xffff'0000'0000'0001ULL;
 const Clock::time_point kOpened{Clock::duration{1'000'000}};
 
@@ -51,8 +52,8 @@ void to_drained(QualifiedOpen& open, const PoolCheck& check) {
     ASSERT_FALSE(open.pool_allocated(check));
     ASSERT_FALSE(open.stop_issued(2));
     ASSERT_FALSE(open.output_returned());
-    ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, 5000, 3133440, false, false, kKnownAu}));
-    ASSERT_FALSE(open.capture_dequeued(CaptureEvent{1, 5001, 0, true, false, std::nullopt}));
+    ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 3133440, false, false, kKnownAu}));
+    ASSERT_FALSE(open.capture_dequeued(CaptureEvent{1, {5001, kSize}, 0, true, false, std::nullopt}));
     ASSERT_FALSE(open.output_returned());
     ASSERT_FALSE(open.finish_drain());
 }
@@ -71,14 +72,14 @@ TEST(QualifiedOpen, FullSequenceArmsAndPublishesOnlyRealOutput) {
     to_armed(open, check);
     EXPECT_EQ(open.step(), OpenStep::armed);
     EXPECT_EQ(open.known_frame_inode(), 5000U);
-    EXPECT_TRUE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, 1}));
+    EXPECT_TRUE(open.may_publish(CaptureEvent{0, {5000, kSize}, 3133440, false, false, 1}));
     // The known IDR's identity is reserved; it never publishes.
-    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, kKnownAu}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, {5000, kSize}, 3133440, false, false, kKnownAu}));
     // Unmatched, errored, empty or unrecorded output never publishes.
-    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, std::nullopt}));
-    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, true, 2}));
-    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 0, false, false, 2}));
-    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 9999, 3133440, false, false, 2}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, {5000, kSize}, 3133440, false, false, std::nullopt}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, {5000, kSize}, 3133440, false, true, 2}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, {5000, kSize}, 0, false, false, 2}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, {9999, kSize}, 3133440, false, false, 2}));
     EXPECT_FALSE(open.tick(kOpened + 10s)); // the deadline ends at step 5
 }
 
@@ -100,7 +101,7 @@ TEST(QualifiedOpen, OutOfOrderStepsRefuse) {
     QualifiedOpen open{21, kOpened};
     EXPECT_EQ(open.stop_issued(1), unqualified("sequence_violation"));
     EXPECT_EQ(open.step(), OpenStep::refused);
-    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 1, false, false, 1}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, {5000, kSize}, 1, false, false, 1}));
 }
 
 TEST(QualifiedOpen, PoolBeforeSourceChangeRefuses) {
@@ -124,7 +125,7 @@ TEST(QualifiedOpen, SourceChangeInjectedAfterStepTwoRefusesBeforePublication) {
     to_drained(open, check);
     ASSERT_FALSE(open.known_frame_checked(true));
     EXPECT_EQ(open.source_change(), unqualified("source_change_after_known_idr"));
-    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, 1}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, {5000, kSize}, 3133440, false, false, 1}));
     EXPECT_EQ(open.known_frame_retired(), unqualified("source_change_after_known_idr"));
 }
 
@@ -133,14 +134,14 @@ TEST(QualifiedOpen, HeldAuChangingThePoolIsPoolReplaced) {
     QualifiedOpen open{21, kOpened};
     to_armed(open, check);
     EXPECT_EQ(open.source_change(), unqualified("pool_replaced"));
-    EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, 1}));
+    EXPECT_FALSE(open.may_publish(CaptureEvent{0, {5000, kSize}, 3133440, false, false, 1}));
 }
 
 TEST(QualifiedOpen, SourceChangeAfterPublicationRefusesTheHandle) {
     const auto check = checked_pool();
     QualifiedOpen open{21, kOpened};
     to_armed(open, check);
-    ASSERT_TRUE(open.may_publish(CaptureEvent{0, 5000, 3133440, false, false, 1}));
+    ASSERT_TRUE(open.may_publish(CaptureEvent{0, {5000, kSize}, 3133440, false, false, 1}));
     EXPECT_EQ(open.source_change(), unqualified("source_change_after_known_idr"));
 }
 
@@ -167,26 +168,26 @@ TEST(QualifiedOpen, DrainRules) {
     {
         QualifiedOpen open{21, kOpened};
         start(open);
-        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, 42, 10, false, false, kKnownAu}),
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, {42, kSize}, 10, false, false, kKnownAu}),
                   unqualified("unrecorded_buffer"));
     }
     {
         QualifiedOpen open{21, kOpened};
         start(open);
-        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, 5000, 10, false, true, kKnownAu}),
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 10, false, true, kKnownAu}),
                   unqualified("known_frame_decode_error"));
     }
     {
         QualifiedOpen open{21, kOpened};
         start(open);
-        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, 5000, 10, false, false, kKnownAu}));
-        EXPECT_EQ(open.capture_dequeued(CaptureEvent{1, 5001, 10, false, false, std::nullopt}),
+        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 10, false, false, kKnownAu}));
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{1, {5001, kSize}, 10, false, false, std::nullopt}),
                   unqualified("unexpected_picture"));
     }
     {
         QualifiedOpen open{21, kOpened};
         start(open);
-        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, 5000, 0, true, false, std::nullopt}));
+        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 0, true, false, std::nullopt}));
         ASSERT_FALSE(open.output_returned());
         EXPECT_EQ(open.finish_drain(), unqualified("known_frame_missing"));
     }
@@ -195,7 +196,7 @@ TEST(QualifiedOpen, DrainRules) {
         // must be back too.
         QualifiedOpen open{21, kOpened};
         start(open);
-        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, 5000, 10, true, false, kKnownAu}));
+        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 10, true, false, kKnownAu}));
         EXPECT_EQ(open.finish_drain(), unqualified("sequence_violation"));
     }
     {
@@ -247,8 +248,8 @@ TEST(QualifiedOpen, IdentityIsCheckedPerIndex) {
     {
         QualifiedOpen open{21, kOpened};
         to_armed(open, check);
-        EXPECT_FALSE(open.may_publish(CaptureEvent{0, 5001, 3133440, false, false, 1})); // index 1's inode
-        EXPECT_TRUE(open.may_publish(CaptureEvent{1, 5001, 3133440, false, false, 1}));
+        EXPECT_FALSE(open.may_publish(CaptureEvent{0, {5001, kSize}, 3133440, false, false, 1})); // index 1's inode
+        EXPECT_TRUE(open.may_publish(CaptureEvent{1, {5001, kSize}, 3133440, false, false, 1}));
     }
     {
         QualifiedOpen open{21, kOpened};
@@ -257,7 +258,7 @@ TEST(QualifiedOpen, IdentityIsCheckedPerIndex) {
         ASSERT_FALSE(open.source_change());
         ASSERT_FALSE(open.pool_allocated(check));
         ASSERT_FALSE(open.stop_issued(1));
-        EXPECT_EQ(open.capture_dequeued(CaptureEvent{2, 5000, 10, false, false, kKnownAu}),
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{2, {5000, kSize}, 10, false, false, kKnownAu}),
                   unqualified("unrecorded_buffer"));
     }
     {
@@ -269,6 +270,28 @@ TEST(QualifiedOpen, IdentityIsCheckedPerIndex) {
         auto resized = identities_of(check);
         resized[3].size += 4096;
         EXPECT_EQ(open.restarted(false, resized), unqualified("pool_identity_changed"));
+    }
+}
+
+// Bot P2: the same index and inode with another size is another allocation,
+// on every dequeue: during the drain and at publication.
+TEST(QualifiedOpen, DequeueChecksTheWholeIdentity) {
+    const auto check = checked_pool();
+    {
+        QualifiedOpen open{21, kOpened};
+        to_armed(open, check);
+        EXPECT_TRUE(open.may_publish(CaptureEvent{2, {5002, kSize}, 3133440, false, false, 1}));
+        EXPECT_FALSE(open.may_publish(CaptureEvent{2, {5002, kSize + 4096}, 3133440, false, false, 1}));
+    }
+    {
+        QualifiedOpen open{21, kOpened};
+        ASSERT_FALSE(open.hold(idr()));
+        ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
+        ASSERT_FALSE(open.source_change());
+        ASSERT_FALSE(open.pool_allocated(check));
+        ASSERT_FALSE(open.stop_issued(1));
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, {5000, kSize - 4096}, 10, false, false, kKnownAu}),
+                  unqualified("unrecorded_buffer"));
     }
 }
 
@@ -324,7 +347,7 @@ TEST(QualifiedOpen, ANewHandleInheritsNothing) {
     to_armed(first, check);
     QualifiedOpen second{22, kOpened + 2s};
     EXPECT_EQ(second.step(), OpenStep::waiting_for_entry);
-    EXPECT_FALSE(second.may_publish(CaptureEvent{0, 5000, 3133440, false, false, 1}));
+    EXPECT_FALSE(second.may_publish(CaptureEvent{0, {5000, kSize}, 3133440, false, false, 1}));
     EXPECT_EQ(second.capture_generation(), 22U);
 }
 

@@ -135,44 +135,7 @@ done
 (cd "$out/clips" && sha256sum ./* > ../clips-sha256.txt 2>/dev/null) || true
 
 # ---- summary ----------------------------------------------------------------------
-python3 -I - "$out/json" >> "$summary" <<'PY'
-import json, pathlib, sys
-for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
-    try:
-        data = json.loads(path.read_text())
-    except ValueError as error:
-        print(f'\n{path.name}: unreadable ({error})')
-        continue
-    capture = data.get('capture', {})
-    print(f"\n== {path.stem} ==")
-    print(f"egl: {data['egl']['vendor']} {data['egl']['version']}; listed modifiers: "
-          + ', '.join(m['modifier'] for m in data['egl']['modifiers']))
-    print(f"capture: {capture.get('pixelformat')} {capture.get('width')}x{capture.get('height')} "
-          f"planes={capture.get('num_planes')} bytesperline={capture.get('bytesperline')} "
-          f"visible={capture.get('visible')} min_buffers={capture.get('min_buffers_for_capture')} "
-          f"granted={capture.get('granted')}")
-    buffers = capture.get('buffers', [])
-    sizes = sorted({p['allocation_size'] for b in buffers for p in b['planes']})
-    inodes_per_buffer = sorted({len({p['inode'] for p in b['planes']}) for b in buffers})
-    print(f"allocation sizes: {sizes}; distinct inodes per buffer: {inodes_per_buffer}; "
-          f"plane1 offset: {capture.get('plane1_offset')}; row alignments by pitch: {capture.get('plane1_row_alignments')}")
-    decode = data.get('decode', {})
-    print(f"decode: {decode}")
-    passing = [c for c in data.get('checked', []) if c.get('pixel_pass')]
-    for candidate in passing:
-        print(f"PASS modifier={candidate['modifier']} pitch={candidate['pitch']} frames={candidate['frames_compared']} "
-              f"psnr_min={candidate.get('psnr_min_db')} edge_min={candidate.get('edge_min_db')} "
-              f"flipped_max={candidate.get('flipped_max_db')}")
-    if not passing:
-        print('no candidate passed the pixel gate on the checked frames')
-    reopen = data.get('reopen')
-    if reopen:
-        print(f"reopen (§8 measured first): restarted_without_reqbufs={reopen['restarted_without_reqbufs']} "
-              f"source_changes_after_restart={reopen['source_changes_after_restart']} "
-              f"pictures={reopen['pictures']}/{reopen['aus_queued']} "
-              f"unrecorded_buffer={reopen['output_from_unrecorded_buffer']} "
-              f"pixel_pass={[c['pixel_pass'] for c in reopen['checked']]}")
-PY
+summarize_evidence "$out/json" >> "$summary"
 log ""
 log "Evidence in $out (summary.txt, platform.txt, json/, logs/, clips-sha256.txt)."
 log "Nothing here approves an allowlist entry; the owner decides from this evidence."

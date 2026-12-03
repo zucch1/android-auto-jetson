@@ -103,3 +103,51 @@ if not first or not second:
 sys.exit(0 if first != second else 1)
 PY
 }
+
+# Human summary of every probe JSON in a directory (run-probe.sh summary.txt).
+summarize_evidence() { # json_dir
+    python3 -I - "$1" <<'PY'
+import json, pathlib, sys
+for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
+    try:
+        data = json.loads(path.read_text())
+    except ValueError as error:
+        print(f'\n{path.name}: unreadable ({error})')
+        continue
+    capture = data.get('capture', {})
+    print(f"\n== {path.stem} ==")
+    print(f"egl: {data['egl']['vendor']} {data['egl']['version']}; listed modifiers: "
+          + ', '.join(m['modifier'] for m in data['egl']['modifiers']))
+    print(f"capture: {capture.get('pixelformat')} {capture.get('width')}x{capture.get('height')} "
+          f"planes={capture.get('num_planes')} bytesperline={capture.get('bytesperline')} "
+          f"visible={capture.get('visible')} min_buffers={capture.get('min_buffers_for_capture')} "
+          f"granted={capture.get('granted')}")
+    buffers = capture.get('buffers', [])
+    sizes = sorted({p['allocation_size'] for b in buffers for p in b['planes']})
+    inodes_per_buffer = sorted({len({p['inode'] for p in b['planes']}) for b in buffers})
+    print(f"allocation sizes: {sizes}; distinct inodes per buffer: {inodes_per_buffer}; "
+          f"plane1 offset: {capture.get('plane1_offset')}; row alignments by pitch: {capture.get('plane1_row_alignments')}")
+    decode = data.get('decode', {})
+    print(f"decode: {decode}")
+    if decode.get('insufficient_evidence'):
+        print(f"INSUFFICIENT EVIDENCE: {decode.get('pictures')} of {decode.get('pictures_requested')} requested pictures")
+    passing = [c for c in data.get('checked', []) if c.get('pixel_pass')]
+    for candidate in passing:
+        print(f"PASS modifier={candidate['modifier']} pitch={candidate['pitch']} frames={candidate['frames_compared']} "
+              f"psnr_min={candidate.get('psnr_min_db')} edge_min={candidate.get('edge_min_db')} "
+              f"flipped_max={candidate.get('flipped_max_db')}")
+    if not passing:
+        print('no candidate passed the pixel gate on the checked frames')
+    reopen = data.get('reopen')
+    if reopen:
+        print(f"reopen (§8 measured first): restart_pass={reopen.get('restart_pass')} "
+              f"restarted_without_reqbufs={reopen['restarted_without_reqbufs']} "
+              f"source_changes_after_restart={reopen['source_changes_after_restart']} "
+              f"pictures={reopen['pictures']}/{reopen['aus_queued']} "
+              f"last_seen={reopen.get('last_seen')} timed_out={reopen.get('timed_out')} "
+              f"identities_after_restart_match={reopen.get('identities_after_restart_match')} "
+              f"reexport_returned_held_fd={reopen.get('reexport_returned_held_fd')} "
+              f"unrecorded_buffer={reopen['output_from_unrecorded_buffer']} "
+              f"pixel_pass={[c['pixel_pass'] for c in reopen['checked']]}")
+PY
+}
