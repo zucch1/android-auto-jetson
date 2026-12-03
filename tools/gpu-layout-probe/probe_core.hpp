@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace aa::gpu_probe {
@@ -86,6 +87,7 @@ struct AccessUnit {
     std::size_t begin{}; // includes the leading start code
     std::size_t end{};
     bool random_access{};
+    bool has_picture{}; // carries a VCL NAL, so one output picture is expected
 };
 
 // Access units in decode order. An AU begins at an AU-starting non-VCL NAL or
@@ -97,12 +99,13 @@ inline std::vector<AccessUnit> split_access_units(const std::vector<std::uint8_t
     for (const NalUnit& nal : nals) {
         const std::size_t with_start_code = nal.start >= 4 && data[nal.start - 4] == 0 ? nal.start - 4 : nal.start - 3;
         if (units.empty() || (have_vcl && starts_access_unit(nal, codec))) {
-            units.push_back(AccessUnit{with_start_code, nal.end, false});
+            units.push_back(AccessUnit{with_start_code, nal.end, false, false});
             have_vcl = false;
         }
         units.back().end = nal.end;
         if (nal.vcl) {
             have_vcl = true;
+            units.back().has_picture = true;
             const bool irap = codec == Codec::h264 ? nal.type == 5 : (nal.type >= 16 && nal.type <= 23);
             units.back().random_access = units.back().random_access || irap;
         }
@@ -273,18 +276,239 @@ struct RestartEvidence {
     bool any_pixel_pass{};
 };
 
-inline bool restart_evidence_pass(const RestartEvidence& evidence) {
-    return evidence.restarted && evidence.last_seen && evidence.outputs_back && !evidence.timed_out
-        && evidence.source_changes_after_restart == 0 && evidence.identities_match
-        && !evidence.output_from_unrecorded_buffer && evidence.requested > 0
-        && evidence.pictures >= evidence.requested && evidence.any_pixel_pass;
+// Every unmet condition, named; empty means the restart evidence passes.
+inline std::vector<std::string> restart_failures(const RestartEvidence& evidence) {
+    std::vector<std::string> reasons;
+    const auto need = [&reasons](bool condition, std::string reason) {
+        if (!condition) {
+            reasons.push_back(std::move(reason));
+        }
+    };
+    need(evidence.restarted, "the restart did not happen");
+    need(evidence.last_seen, "the drain after the restart never returned LAST");
+    need(evidence.outputs_back, "OUTPUT buffers did not all come back after the restart");
+    need(!evidence.timed_out, "the decode after the restart hit the time limit");
+    need(evidence.source_changes_after_restart == 0, "SOURCE_CHANGE after the restart");
+    need(evidence.identities_match, "per-index allocation identities changed");
+    need(!evidence.output_from_unrecorded_buffer, "output came from an unrecorded buffer");
+    need(evidence.requested > 0 && evidence.pictures >= evidence.requested,
+         "fewer pictures than requested after the restart: " + std::to_string(evidence.pictures) + " decoded, "
+             + std::to_string(evidence.requested) + " requested");
+    need(evidence.any_pixel_pass, "no candidate passed the pixel gate after the restart");
+    return reasons;
 }
+
+inline bool restart_evidence_pass(const RestartEvidence& evidence) { return restart_failures(evidence).empty(); }
 
 // Buffer index -> (inode, allocation size), observed by a fresh EXPBUF + fstat.
 using IdentityMap = std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>;
 
 inline bool same_identities(const IdentityMap& before, const IdentityMap& after) {
     return !before.empty() && before == after;
+}
+
+// ---- drain and completeness --------------------------------------------------
+
+// How a drain was asked for. Both are public V4L2: the decoder command of the
+// stateful decoder interface, and the older convention of an OUTPUT buffer
+// queued with bytesused 0 as end of stream.
+enum class DrainMethod { decoder_cmd_stop, empty_output_buffer };
+
+inline const char* drain_method_name(DrainMethod method) {
+    return method == DrainMethod::decoder_cmd_stop ? "decoder_cmd_stop" : "empty_output_buffer";
+}
+
+inline unsigned expected_pictures(const std::vector<AccessUnit>& units) {
+    return static_cast<unsigned>(
+        std::count_if(units.begin(), units.end(), [](const AccessUnit& unit) { return unit.has_picture; }));
+}
+
+// What to do when a decode with every access unit queued has been idle for the
+// idle bound: send the next drain method if this one never produced LAST,
+// otherwise stop waiting.
+enum class IdleStep { next_method, give_up };
+
+inline IdleStep on_drain_idle(bool requested, bool last_seen, std::size_t method, std::size_t methods) {
+    return requested && !last_seen && method + 1 < methods ? IdleStep::next_method : IdleStep::give_up;
+}
+
+// What one decode (one clip fed and drained) was observed to do.
+struct DecodeEvidence {
+    unsigned aus_total{};
+    unsigned aus_queued{};
+    unsigned expected{};  // one picture per access unit that carries one
+    unsigned requested{}; // --check-frames
+    unsigned pictures{};
+    unsigned error_buffers{};
+    bool drain_issued{};
+    bool drain_accepted{}; // at least one drain method was accepted
+    bool last_seen{};      // CAPTURE returned V4L2_BUF_FLAG_LAST
+    bool outputs_back{};   // every queued OUTPUT buffer came back
+    bool timed_out{};      // the overall time limit ended the decode
+};
+
+// The drain is complete only with CAPTURE's LAST and every OUTPUT buffer back.
+inline bool drain_complete(const DecodeEvidence& evidence) {
+    return evidence.last_seen && evidence.outputs_back && !evidence.timed_out;
+}
+
+// "Incomplete" means the run proves less than asked; "failed" means the
+// decoder did something wrong. Each reason names one cause.
+struct DecodeVerdict {
+    bool enough_pictures{};       // >= requested
+    bool all_expected_pictures{}; // exactly one per picture access unit
+    bool drain_complete{};
+    std::vector<std::string> failures;
+    std::vector<std::string> incomplete;
+    [[nodiscard]] bool complete() const { return failures.empty() && incomplete.empty(); }
+};
+
+inline DecodeVerdict assess_decode(const DecodeEvidence& evidence) {
+    DecodeVerdict verdict;
+    verdict.enough_pictures = evidence.requested > 0 && evidence.pictures >= evidence.requested;
+    verdict.all_expected_pictures = evidence.expected > 0 && evidence.pictures == evidence.expected;
+    verdict.drain_complete = drain_complete(evidence);
+    const auto count = [](unsigned value) { return std::to_string(value); };
+    if (evidence.error_buffers > 0) {
+        verdict.failures.push_back("decoder returned " + count(evidence.error_buffers) + " CAPTURE buffer(s) flagged ERROR");
+    }
+    if (evidence.pictures == 0) {
+        verdict.failures.push_back("no picture was decoded (" + count(evidence.aus_queued) + " of "
+                                   + count(evidence.aus_total) + " access units queued)");
+    }
+    if (evidence.pictures > evidence.expected) {
+        verdict.failures.push_back("more pictures than access units with a picture: " + count(evidence.pictures)
+                                   + " of " + count(evidence.expected) + " expected");
+    }
+    if (evidence.drain_issued && !evidence.drain_accepted) {
+        verdict.failures.push_back("the decoder refused every drain request");
+    }
+    if (evidence.aus_queued < evidence.aus_total) {
+        verdict.incomplete.push_back("only " + count(evidence.aus_queued) + " of " + count(evidence.aus_total)
+                                     + " access units were accepted");
+    }
+    if (!verdict.enough_pictures) {
+        verdict.incomplete.push_back("fewer pictures than requested: " + count(evidence.pictures) + " decoded, "
+                                     + count(evidence.requested) + " requested");
+    }
+    if (evidence.pictures < evidence.expected) {
+        verdict.incomplete.push_back("pictures missing: " + count(evidence.pictures) + " of "
+                                     + count(evidence.expected) + " expected from the clip");
+    }
+    if (!verdict.drain_complete) {
+        std::string why;
+        if (!evidence.drain_issued) {
+            why = "no drain was issued";
+        } else if (!evidence.last_seen) {
+            why = "CAPTURE never returned V4L2_BUF_FLAG_LAST";
+        } else if (!evidence.outputs_back) {
+            why = "OUTPUT buffers were still outstanding after LAST";
+        } else {
+            why = "the time limit ended the decode";
+        }
+        verdict.incomplete.push_back("drain incomplete: " + why
+                                     + (evidence.timed_out ? " (time limit reached)" : " (idle bound reached)"));
+    }
+    return verdict;
+}
+
+// Probe exit codes. 2 is kept for setup errors (die()).
+constexpr int kExitComplete = 0;
+constexpr int kExitFailed = 1;
+constexpr int kExitIncomplete = 3;
+
+inline int exit_code(bool failed, bool incomplete) {
+    return failed ? kExitFailed : (incomplete ? kExitIncomplete : kExitComplete);
+}
+
+// ---- bit-identical imports ---------------------------------------------------
+
+inline std::uint64_t fnv1a64(const std::uint8_t* data, std::size_t size, std::uint64_t hash = 0xcbf29ce484222325ULL) {
+    for (std::size_t i = 0; i < size; ++i) {
+        hash = (hash ^ data[i]) * 0x00000100000001b3ULL;
+    }
+    return hash;
+}
+
+// One (modifier, pitch) candidate's sampled pixels: a hash per attempted frame.
+struct ImportRecord {
+    bool has_modifier{};
+    std::uint64_t modifier{};
+    std::uint32_t pitch{};
+    unsigned attempts{};
+    std::vector<std::uint64_t> frame_hashes; // one per successful import
+    [[nodiscard]] bool complete() const { return attempts > 0 && frame_hashes.size() == attempts; }
+};
+
+enum class PitchEffect {
+    untested, // fewer than two pitches imported every frame
+    ignored,  // every imported pitch gave bit-identical frames
+    changes_pixels,
+};
+
+struct PitchFinding {
+    bool has_modifier{};
+    std::uint64_t modifier{};
+    PitchEffect effect{PitchEffect::untested};
+    std::vector<std::uint32_t> compared; // pitches that imported every frame
+    std::vector<std::uint32_t> failed;   // pitches with an import failure
+    unsigned frames{};
+};
+
+// Per modifier: does the pitch passed to EGL change what is sampled?
+inline std::vector<PitchFinding> pitch_findings(const std::vector<ImportRecord>& records) {
+    std::vector<PitchFinding> findings;
+    std::vector<const ImportRecord*> first;
+    for (const ImportRecord& record : records) {
+        std::size_t index = 0;
+        while (index < findings.size()
+               && !(findings[index].has_modifier == record.has_modifier && findings[index].modifier == record.modifier)) {
+            ++index;
+        }
+        if (index == findings.size()) {
+            findings.push_back(PitchFinding{record.has_modifier, record.modifier, PitchEffect::untested, {}, {}, 0});
+            first.push_back(nullptr);
+        }
+        PitchFinding& finding = findings[index];
+        if (!record.complete()) {
+            if (record.attempts > 0) {
+                finding.failed.push_back(record.pitch);
+            }
+            continue;
+        }
+        finding.compared.push_back(record.pitch);
+        if (first[index] == nullptr) {
+            first[index] = &record;
+            finding.frames = static_cast<unsigned>(record.frame_hashes.size());
+        } else if (record.frame_hashes != first[index]->frame_hashes) {
+            finding.effect = PitchEffect::changes_pixels;
+        } else if (finding.effect == PitchEffect::untested) {
+            finding.effect = PitchEffect::ignored;
+        }
+    }
+    return findings;
+}
+
+// Candidates grouped by bit-identical output over the same frames: members of
+// one class are one measurement, not independent results. Candidates with an
+// import failure belong to no class (-1).
+inline std::vector<int> import_classes(const std::vector<ImportRecord>& records) {
+    std::vector<int> classes(records.size(), -1);
+    std::vector<std::size_t> representatives;
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        if (!records[i].complete()) {
+            continue;
+        }
+        std::size_t match = 0;
+        while (match < representatives.size() && records[representatives[match]].frame_hashes != records[i].frame_hashes) {
+            ++match;
+        }
+        if (match == representatives.size()) {
+            representatives.push_back(i);
+        }
+        classes[i] = static_cast<int>(match);
+    }
+    return classes;
 }
 
 inline std::string json_string(std::string_view text) {

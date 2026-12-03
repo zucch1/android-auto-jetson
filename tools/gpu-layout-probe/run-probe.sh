@@ -9,7 +9,7 @@
 # server, E1/E11), with nothing else using the decoder:
 #   DISPLAY=:0 tools/gpu-layout-probe/run-probe.sh [--out DIR] [--codecs "h264 h265"]
 #       [--sizes "1280x720 1920x1080 800x480 2560x1440"] [--frames N] [--device DEV]
-#       [--clip CODEC:WIDTHxHEIGHT:PATH]...
+#       [--drain auto|cmd-stop|empty-output] [--clip CODEC:WIDTHxHEIGHT:PATH]...
 #
 # Per codec and size it encodes two short asymmetric clips in software (same
 # size, different parameter sets), decodes reference I420 in software, and
@@ -26,6 +26,7 @@ codecs="h264 h265"
 sizes="1280x720 1920x1080 800x480 2560x1440"
 frames=60
 device=/dev/v4l2-nvdec
+drain=auto
 user_clips=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -34,6 +35,7 @@ while [ $# -gt 0 ]; do
         --sizes) sizes=$2; shift 2 ;;
         --frames) frames=$2; shift 2 ;;
         --device) device=$2; shift 2 ;;
+        --drain) drain=$2; shift 2 ;;
         --clip) user_clips+=("$2"); shift 2 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
@@ -74,12 +76,13 @@ sha256sum "$probe" >> "$out/platform.txt"
 
 run_probe() { # name codec clip reference second second_reference
     local json="$out/json/$1.json" status=0
-    local args=(--device "$device" --codec "$2" --clip "$3" --check-frames "$frames" --out "$json")
+    local args=(--device "$device" --codec "$2" --clip "$3" --check-frames "$frames" --drain "$drain" --out "$json")
     [ -n "$4" ] && args+=(--reference "$4")
     [ -n "$5" ] && args+=(--second-clip "$5")
     [ -n "$6" ] && args+=(--second-reference "$6")
     "$probe" "${args[@]}" > "$out/logs/$1.log" 2>&1 || status=$?
-    log "probe $1: exit $status ($json)"
+    log "probe $1: exit $status, $(exit_meaning "$status") ($json)"
+    log "    $(probe_reason "$out/logs/$1.log")"
 }
 
 for codec in $codecs; do

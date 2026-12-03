@@ -160,6 +160,114 @@ int main() {
         expect(!same_identities(before, swapped), "swapped indices differ");
         expect(!same_identities({}, {}), "nothing observed is no match");
     }
+    {
+        // One picture is expected per access unit that carries one: trailing
+        // non-VCL NAL units open a unit that expects none.
+        auto data = h264_stream();
+        expect(expected_pictures(split_access_units(data, Codec::h264)) == 3, "three pictures expected");
+        data.insert(data.end(), {0, 0, 0, 1, 0x09, 0xf0});
+        const auto units = split_access_units(data, Codec::h264);
+        expect(units.size() == 4 && expected_pictures(units) == 3, "a trailing AUD expects no picture");
+    }
+    const auto mentions = [](const std::vector<std::string>& reasons, const char* text) {
+        for (const auto& reason : reasons) {
+            if (reason.find(text) != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+    {
+        // The first Jetson run: 69 pictures of a 70-AU clip, 60 requested, no
+        // LAST, time limit. Enough pictures, incomplete drain: never "69 of 60
+        // requested" as a shortfall.
+        const DecodeEvidence run{70, 70, 70, 60, 69, 0, true, true, false, false, true};
+        const DecodeVerdict verdict = assess_decode(run);
+        expect(verdict.enough_pictures && !verdict.all_expected_pictures && !verdict.drain_complete,
+               "69 pictures: enough, but one missing and no drain");
+        expect(!mentions(verdict.incomplete, "fewer pictures than requested"), "69 >= 60 is no request shortfall");
+        expect(mentions(verdict.incomplete, "pictures missing: 69 of 70 expected"), "the missing picture is named");
+        expect(mentions(verdict.incomplete, "never returned V4L2_BUF_FLAG_LAST"), "the missing LAST is named");
+        expect(mentions(verdict.incomplete, "time limit reached"), "the time limit is named");
+        expect(verdict.failures.empty() && !verdict.complete(), "incomplete, not failed");
+    }
+    {
+        const DecodeEvidence good{70, 70, 70, 60, 70, 0, true, true, true, true, false};
+        expect(assess_decode(good).complete(), "all pictures, LAST and OUTPUT back is complete");
+        auto changed = good;
+        changed.requested = 90;
+        auto verdict = assess_decode(changed);
+        expect(mentions(verdict.incomplete, "fewer pictures than requested: 70 decoded, 90 requested"),
+               "request shortfall named");
+        expect(!mentions(verdict.incomplete, "drain incomplete"), "a complete drain is not blamed");
+        changed = good;
+        changed.outputs_back = false;
+        verdict = assess_decode(changed);
+        expect(mentions(verdict.incomplete, "OUTPUT buffers were still outstanding") && mentions(verdict.incomplete, "idle bound"),
+               "outstanding OUTPUT buffers named");
+        changed = good;
+        changed.pictures = 69;
+        expect(!assess_decode(changed).complete(), "LAST with a picture missing is incomplete");
+        changed = good;
+        changed.error_buffers = 1;
+        expect(!assess_decode(changed).failures.empty(), "an ERROR buffer is a failure");
+        changed = good;
+        changed.pictures = 0;
+        expect(!assess_decode(changed).failures.empty(), "no picture at all is a failure");
+        changed = good;
+        changed.pictures = 71;
+        expect(!assess_decode(changed).failures.empty(), "more pictures than access units is a failure");
+        changed = good;
+        changed.drain_accepted = false;
+        changed.last_seen = false;
+        expect(mentions(assess_decode(changed).failures, "refused every drain request"), "refused drain is a failure");
+        expect(exit_code(false, false) == kExitComplete && exit_code(true, true) == kExitFailed
+                   && exit_code(false, true) == kExitIncomplete,
+               "exit codes: failure outranks incomplete");
+    }
+    {
+        expect(on_drain_idle(true, false, 0, 2) == IdleStep::next_method, "no LAST: try the next drain method");
+        expect(on_drain_idle(true, false, 1, 2) == IdleStep::give_up, "no method left");
+        expect(on_drain_idle(true, true, 0, 2) == IdleStep::give_up, "LAST seen: no second drain");
+        expect(on_drain_idle(false, false, 0, 2) == IdleStep::give_up, "a drain that could not be sent ends the wait");
+    }
+    {
+        RestartEvidence restart{true, false, true, false, 0, true, false, 59, 60, true};
+        const auto reasons = restart_failures(restart);
+        expect(reasons.size() == 2 && mentions(reasons, "never returned LAST") && mentions(reasons, "59 decoded, 60 requested"),
+               "each unmet restart condition is named once");
+    }
+    {
+        const std::uint8_t bytes[] = {'a'};
+        expect(fnv1a64(bytes, 1) == 0xaf63dc4c8601ec8cULL, "FNV-1a 64 reference value");
+        const auto record = [](std::uint64_t modifier, std::uint32_t pitch, std::vector<std::uint64_t> hashes,
+                               unsigned attempts = 2) {
+            return ImportRecord{true, modifier, pitch, attempts, std::move(hashes)};
+        };
+        // Modifiers 1 and 2 import bit-identically at both pitches; modifier 3
+        // changes with the pitch; modifier 4 imports at one pitch only.
+        const std::vector<ImportRecord> records{
+            record(1, 1920, {7, 8}), record(1, 2048, {7, 8}), record(2, 1920, {7, 8}), record(2, 2048, {7, 8}),
+            record(3, 1920, {7, 8}), record(3, 2048, {7, 9}), record(4, 1920, {5, 5}), record(4, 2048, {}),
+        };
+        const auto findings = pitch_findings(records);
+        expect(findings.size() == 4, "one finding per modifier");
+        if (findings.size() == 4) {
+            expect(findings[0].effect == PitchEffect::ignored && findings[0].compared.size() == 2, "pitch ignored");
+            expect(findings[1].effect == PitchEffect::ignored, "pitch ignored for the second modifier");
+            expect(findings[2].effect == PitchEffect::changes_pixels, "pitch changes the pixels");
+            expect(findings[3].effect == PitchEffect::untested && findings[3].failed == std::vector<std::uint32_t>{2048},
+                   "one imported pitch proves nothing; the failed one is listed");
+        }
+        const auto classes = import_classes(records);
+        expect(classes.size() == 8 && classes[0] == 0 && classes[1] == 0 && classes[2] == 0 && classes[3] == 0
+                   && classes[4] == 0 && classes[5] == 1 && classes[6] == 2 && classes[7] == -1,
+               "bit-identical candidates share one class; a failed import has none");
+        expect(import_classes({record(1, 64, {7}, 2)})[0] == -1, "a missing frame is no class");
+        // A modifier attribute that is absent is its own entry, not modifier 0.
+        expect(pitch_findings({ImportRecord{false, 0, 64, 1, {1}}, ImportRecord{true, 0, 128, 1, {1}}}).size() == 2,
+               "no-modifier and LINEAR (0) are distinct");
+    }
     if (failures != 0) {
         std::fprintf(stderr, "%d self-test failure(s)\n", failures);
         return EXIT_FAILURE;
