@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Host self-test of the probe's pure helpers (ctest consumer_gpu_layout_probe_selftest).
+#include "mock_decoder.hpp"
 #include "probe_core.hpp"
 
 #include <cstdio>
@@ -305,6 +306,13 @@ int main() {
         // A modifier attribute that is absent is its own entry, not modifier 0.
         expect(pitch_findings({ImportRecord{false, 0, 64, 1, {1}}, ImportRecord{true, 0, 128, 1, {1}}}).size() == 2,
                "no-modifier and LINEAR (0) are distinct");
+    }
+    {
+        // The whole run against the mock decoder as measured.
+        mock::Scenario scenario;
+        const RunReport report = scenario.run();
+        expect(report.status == kExitComplete, "mock run: complete");
+        expect(report.json.find("\"restart_pass\":true") != std::string::npos, "mock run: restart passes");
     }
     if (failures != 0) {
         std::fprintf(stderr, "%d self-test failure(s)\n", failures);
