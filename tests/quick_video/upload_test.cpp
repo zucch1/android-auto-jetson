@@ -421,8 +421,15 @@ void expect_teardown_stall_exit(const char* mode, const char* filter,
         if (!output.contains(marker) && child.state() == QProcess::NotRunning &&
             child.exitStatus() == QProcess::NormalExit && child.exitCode() == kFaultBeforeStallExit) {
             output += child.readAllStandardOutput();
+            // Only a warm-up driver timeout is an environmental early fault.
+            ASSERT_TRUE(output.contains("fault_before_stall opengl_driver_timeout")) << output.constData();
             skipped += "attempt " + QByteArray::number(attempt) + ": " + output;
             continue;
+        }
+        if (slow_first_warmup) {
+            // The injection must have produced the early fault on attempt 1.
+            EXPECT_TRUE(skipped.startsWith("attempt 1: ") &&
+                        skipped.contains("fault_before_stall opengl_driver_timeout")) << skipped.constData();
         }
         ASSERT_TRUE(output.contains(marker)) << skipped.constData() << output.constData()
                                              << child.readAllStandardError().constData();

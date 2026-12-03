@@ -88,7 +88,7 @@ private:
     std::atomic<bool> faulted_{};
     std::atomic<bool> pacing_{};
     std::function<std::uint64_t()> clock_;
-    // publish's calls to watchdog_->expect_frame() (a test checkpoint).
+    // publish's calls to watchdog_->expect_frame() while pacing (a test checkpoint).
     std::uint64_t frames_expected_{};
     std::unique_ptr<Watchdog> watchdog_;
 };

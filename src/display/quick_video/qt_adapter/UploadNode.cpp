@@ -381,9 +381,11 @@ std::uint64_t UploadScene::publish(const consumer::DecodedFrame& frame) {
             superseded = std::exchange(pending_, frame);
             // The replacement time is the mailbox exchange itself, not after
             // the watchdog call and the unlock.
-            if (superseded && pacing) { superseded_ns = pacing_now(); }
+            if (pacing) {
+                if (superseded) { superseded_ns = pacing_now(); }
+                ++frames_expected_; // test checkpoint, pacing only
+            }
             superseded_publication = std::exchange(pending_publication_, publication);
-            ++frames_expected_;
             watchdog_->expect_frame();
         } else {
             hidden = true;
