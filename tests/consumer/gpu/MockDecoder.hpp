@@ -48,6 +48,9 @@ struct MockKnobs {
     std::optional<std::uint64_t> drop_timestamp{}; // a stream picture never comes out
     int source_change_before_picture{-1};          // raised before this stream picture (0 first)
     bool output_error_on_stream{false};
+    bool second_source_change{false};  // queued right behind the known IDR's
+    unsigned stream_flush_again{0};    // EAGAIN this many times for a flush after the restart
+    bool keep_stream_outputs{false};   // OUTPUT buffers of stream AUs never come back
 };
 
 class MockDecoder final : public V4l2Device {
@@ -92,6 +95,7 @@ public:
     int ioctl(int fd, unsigned long request, void* argument) override {
         gate(request, argument);
         const std::lock_guard lock{mutex_};
+        ++ioctls_;
         const auto found = handles_.find(fd);
         if (found == handles_.end()) {
             return fail(EBADF);
@@ -99,6 +103,7 @@ public:
         return handle(*found->second, request, argument);
     }
 
+    unsigned ioctls() const { return locked(ioctls_); } // those that reached the device
     unsigned opens() const { return locked(opens_); }
     unsigned closes() const { return locked(closes_); }
     unsigned capture_reqbufs() const { return locked(capture_reqbufs_); }
@@ -189,11 +194,20 @@ private:
         return -1;
     }
 
+    void raise_source_change(Handle& h) {
+        h.events.push_back(V4L2_EVENT_SOURCE_CHANGE);
+        if (knobs_.second_source_change) {
+            h.events.push_back(V4L2_EVENT_SOURCE_CHANGE);
+        }
+    }
+
     void advance(Handle& h) {
         while (h.output_streaming && !h.pending.empty()) {
             const Input input = h.pending.front();
             h.pending.pop_front();
-            h.outputs_done.push_back(input.index);
+            if (!(knobs_.keep_stream_outputs && h.restarted && !input.empty)) {
+                h.outputs_done.push_back(input.index);
+            }
             if (input.empty) {
                 ++flushes_;
                 h.flush = true;
@@ -342,6 +356,10 @@ private:
                 + static_cast<std::uint64_t>(buffer->timestamp.tv_usec);
             const std::uint32_t used = buffer->m.planes[0].bytesused;
             input.empty = used == 0;
+            if (input.empty && h.restarted && flush_refusals_ < knobs_.stream_flush_again) {
+                ++flush_refusals_;
+                return fail(EAGAIN);
+            }
             output_ids_.push_back(input.timestamp);
             if (!input.empty) {
                 const auto* data = static_cast<const std::uint8_t*>(h.outputs.at(buffer->index).first);
@@ -352,12 +370,12 @@ private:
                     h.source_change_pending = true; // a lone AU raises nothing (measured)
                 } else if (h.source_change_pending) {
                     h.source_change_pending = false;
-                    h.events.push_back(V4L2_EVENT_SOURCE_CHANGE);
+                    raise_source_change(h);
                 }
             }
             if (input.empty && h.source_change_pending) {
                 h.source_change_pending = false;
-                h.events.push_back(V4L2_EVENT_SOURCE_CHANGE);
+                raise_source_change(h);
             }
             h.pending.push_back(input);
             return 0;
@@ -411,6 +429,8 @@ private:
     unsigned restarts_{};
     unsigned flushes_{};
     unsigned capture_qbufs_{};
+    unsigned ioctls_{};
+    unsigned flush_refusals_{};
 
     std::mutex gate_mutex_;
     std::condition_variable gate_changed_;

@@ -145,14 +145,18 @@ struct Handle {
     ResolvedColour colour{};
     std::map<std::uint64_t, Meta> in_flight; // by OUTPUT timestamp, oldest first
     std::uint64_t next_id{kFirstId};
-    std::optional<DrainTracker> drain;
-    steady_clock::time_point drain_deadline{};
+    std::optional<DrainTracker> drain; // armed once the flush buffer is queued
+    // Set when the end of the stream or a change first asks for the drain.
+    std::optional<Clock::time_point> drain_deadline;
     bool drain_for_change{};
 };
 
 struct Retiring {
     Handle handle;
+    // Until detach is announced: how long the mailbox may still deliver this
+    // generation's last picture. After it: the teardown deadline.
     Clock::time_point deadline{};
+    bool detached{};
 };
 
 } // namespace
@@ -254,6 +258,13 @@ private:
         if (pool) {
             pool->fault_generation(Refusal{GpuRefusal::restart_required, "decoder_call_blocked"});
         }
+        // After the fault, so returning the unused lease never requeues it.
+        std::optional<ZeroCopyPicture> pending;
+        {
+            const std::lock_guard lock{shared.mutex};
+            pending = shared.mailbox.take();
+        }
+        pending.reset();
         shared.emit(JsonLine{"gpu_fault"}.add("cause", "decoder_call_blocked").add("call", call).add("result",
                                                                                                  "restart_required"));
     }
@@ -275,11 +286,7 @@ private:
         handle_.reset();
         count_lost(handle, &ZeroCopyReport::lost_fault);
         drop_mailbox();
-        if (watchdog_->stalled()) {
-            abandon(std::move(handle));
-        } else {
-            retire(std::move(handle));
-        }
+        retire(std::move(handle));
     }
 
     void abandon(Handle handle) {
@@ -309,6 +316,10 @@ private:
     }
 
     void retire(Handle handle) {
+        if (watchdog_->stalled()) {
+            abandon(std::move(handle));
+            return;
+        }
         if (!handle.pool) {
             if (handle.decoder) {
                 handle.decoder->close();
@@ -316,14 +327,40 @@ private:
             return;
         }
         handle.pool->stop_admission();
-        if (shared_->config.on_detach) {
-            shared_->config.on_detach(handle.generation);
-        }
         {
             const std::lock_guard lock{shared_->mutex};
             shared_->report.pool = handle.pool->counters();
         }
-        retiring_.push_back(Retiring{std::move(handle), Clock::now() + shared_->config.timing.teardown});
+        Retiring retiring{std::move(handle), Clock::now() + shared_->config.timing.final_pickup, false};
+        static_cast<void>(detach(retiring));
+        retiring_.push_back(std::move(retiring));
+    }
+
+    // §9 steps 1-2: the mailbox entry of the generation is resolved first (the
+    // caller takes it, or after `final_pickup` it goes back unused); only then
+    // is detach announced and the teardown clock started. A caller that never
+    // pumps therefore cannot run out the teardown with a frame it never had.
+    bool detach(Retiring& retiring) {
+        std::optional<ZeroCopyPicture> unclaimed;
+        {
+            const std::lock_guard lock{shared_->mutex};
+            const ZeroCopyPicture* pending = shared_->mailbox.peek();
+            if (pending != nullptr
+                && pending->slot->frame().identity.capture_generation == retiring.handle.generation) {
+                if (!shared_->stop && Clock::now() < retiring.deadline) {
+                    return false;
+                }
+                unclaimed = shared_->mailbox.take();
+                ++shared_->report.superseded;
+            }
+        }
+        unclaimed.reset(); // outside the session mutex: returns the unused lease
+        if (shared_->config.on_detach) {
+            shared_->config.on_detach(retiring.handle.generation);
+        }
+        retiring.detached = true;
+        retiring.deadline = Clock::now() + shared_->config.timing.teardown;
+        return true;
     }
 
     // §9 healthy shutdown of retired handles, one non-blocking step each.
@@ -331,6 +368,13 @@ private:
         bool progressed = false;
         for (auto it = retiring_.begin(); it != retiring_.end();) {
             Handle& handle = it->handle;
+            if (!it->detached) {
+                if (!detach(*it)) {
+                    ++it;
+                    continue;
+                }
+                progressed = true;
+            }
             const auto teardown = handle.pool->shutdown(it->deadline);
             if (teardown == CapturePool::Teardown::pending) {
                 ++it;
@@ -369,6 +413,9 @@ private:
 
     // A fault of the running generation (§9).
     void fault(Refusal cause, std::uint64_t ZeroCopyReport::*lost = &ZeroCopyReport::lost_fault) {
+        if (watchdog_->stalled()) {
+            return; // restart_required already: the main loop abandons the handle
+        }
         Handle handle = std::move(*handle_);
         handle_.reset();
         const auto issued = shared_->runtime.state->report_fault(handle.generation, cause);
@@ -446,9 +493,10 @@ private:
             .add("admission", shared_->runtime.admission == OpenAdmission::production ? "production"
                                                                                        : "qualification_harness");
         const char* phase = "open_device"; // reported with a refusal
+        std::uint64_t unproven_bytes = 0;  // allocations the GPU may still read
         const auto refuse = [&](const Refusal& refusal) {
             line.add("phase", phase);
-            open_failed(std::move(handle), refusal, line, opened_at);
+            open_failed(std::move(handle), refusal, line, opened_at, unproven_bytes);
         };
         const auto mark = [&](const char* key) { line.number(key, milliseconds_since(opened_at)); };
         const auto colour = resolve_colour(sequence.colour, sequence.visible.height);
@@ -502,7 +550,13 @@ private:
                 progressed = true;
             }
             v4l2::Event event;
-            for (Io io = device.dequeue_event(event); io != Io::again && !check; io = device.dequeue_event(event)) {
+            // Exactly the events handled are dequeued: the ones behind the
+            // first SOURCE_CHANGE belong to the drain below.
+            while (!check) {
+                const Io io = device.dequeue_event(event);
+                if (io == Io::again) {
+                    break;
+                }
                 if (io == Io::failed) {
                     return refuse(device_failed());
                 }
@@ -656,12 +710,21 @@ private:
         if (watchdog_->stalled()) {
             return refuse(Refusal{GpuRefusal::restart_required, "known_frame_check_blocked"});
         }
+        // The checker's GPU use of the allocation is over only with a valid
+        // finish witness; without one the handle is never closed (§9).
+        const bool retired = ContextFinished::witness_valid(verdict.witness);
+        if (verdict.gpu_touched && !retired) {
+            line.add("known_frame_gpu_use", "unproven");
+            for (const QualifiedBuffer& each : check->buffers) {
+                unproven_bytes += each.allocation_size;
+            }
+        }
         if (auto refused = open.known_frame_checked(verdict.imported && verdict.pixels.pass())) {
             return refuse(*refused);
         }
         // Step 3: its retirement, then restart without REQBUFS.
         phase = "restart";
-        if (auto refused = open.known_frame_retired(ContextFinished::witness_valid(verdict.witness))) {
+        if (auto refused = open.known_frame_retired(retired)) {
             return refuse(*refused);
         }
         mark("checked_at_ms");
@@ -717,10 +780,28 @@ private:
         shared_->emit(line.add("result", "armed").number("open_ms", milliseconds_since(opened_at)));
     }
 
-    void open_failed(Handle handle, const Refusal& refusal, JsonLine& line, steady_clock::time_point opened_at) {
+    // Keeps a handle whose allocations the GPU may still be reading: decoder
+    // and exports are never closed, and the pool stays in the live budget.
+    void quarantine_open(Handle handle, std::uint64_t bytes, const Refusal& refusal) {
+        const std::uint64_t generation = handle.generation;
+        if (shared_->runtime.state->admit_pool(generation, bytes)) {
+            shared_->runtime.state->teardown_overdue(); // no room to account for it
+        } else {
+            static_cast<void>(shared_->runtime.state->report_fault(generation, refusal));
+        }
+        abandon(std::move(handle));
+        shared_->emit(JsonLine{"gpu_pool_unresolved"}
+                          .number("capture_generation", generation)
+                          .add("cause", "known_frame_gpu_use_unproven"));
+    }
+
+    void open_failed(Handle handle, const Refusal& refusal, JsonLine& line, steady_clock::time_point opened_at,
+                     std::uint64_t unproven_bytes) {
         const bool blocked = watchdog_->stalled();
         const std::string detail = handle.decoder ? handle.decoder->last_error() : std::string{};
-        if (blocked) {
+        if (unproven_bytes != 0) {
+            quarantine_open(std::move(handle), unproven_bytes, refusal);
+        } else if (blocked) {
             abandon(std::move(handle));
         } else if (handle.decoder) {
             handle.decoder->close();
@@ -758,6 +839,9 @@ private:
 
     // One pass over the running handle. True when anything happened.
     bool service() {
+        if (watchdog_->stalled()) {
+            return false;
+        }
         Handle& handle = *handle_;
         StatefulDecoder& device = *handle.decoder;
         bool progressed = false;
@@ -861,6 +945,9 @@ private:
         }
         if (handle.drain) {
             progressed = finish_drain() || progressed;
+        } else if (handle.drain_deadline && Clock::now() >= *handle.drain_deadline) {
+            expire_unqueued_drain();
+            progressed = true;
         }
         return progressed;
     }
@@ -877,24 +964,26 @@ private:
                 const std::lock_guard lock{shared_->mutex};
                 if (!shared_->intake.empty()) {
                     unit = &shared_->intake.front();
-                } else {
-                    ending = shared_->eos_requested;
                 }
+                ending = shared_->eos_requested;
             }
-            if (ending) {
-                start_drain(false);
+            // §8: a changed configuration detected before submission. Nothing
+            // from the changed AU on reaches this handle.
+            const bool change = unit != nullptr && changes_configuration(*unit, handle.parameter_sets);
+            // The drain's budget runs from the request, including any wait for
+            // OUTPUT buffers before the flush can be queued.
+            if ((ending || change) && !handle.drain_deadline) {
+                handle.drain_deadline = Clock::now() + shared_->config.timing.drain_deadline;
+            }
+            if (change || (ending && unit == nullptr)) {
+                if (!start_drain(change)) {
+                    return true;
+                }
                 progressed = true;
                 return handle_.has_value();
             }
             if (unit == nullptr) {
                 return true;
-            }
-            // §8: a changed configuration detected before submission. Nothing
-            // from the changed AU on reaches this handle.
-            if (changes_configuration(*unit, handle.parameter_sets)) {
-                start_drain(true);
-                progressed = true;
-                return handle_.has_value();
             }
             if (!device.output_free()) {
                 return true;
@@ -920,43 +1009,75 @@ private:
         }
     }
 
-    void start_drain(bool for_change) {
+    // Queues the flush buffer and arms the drain. False while no OUTPUT slot
+    // takes it yet (retried on the next pass, within the drain deadline).
+    bool start_drain(bool for_change) {
         Handle& handle = *handle_;
         if (!handle.decoder->output_free()) {
-            return; // retried on the next pass
+            return false;
         }
-        if (handle.decoder->queue_output({}, kFlushId) != Io::ok) {
+        const Io io = handle.decoder->queue_output({}, kFlushId);
+        if (io == Io::again) {
+            return false;
+        }
+        if (io == Io::failed) {
             fault(Refusal{GpuRefusal::generation_faulted, "decoder_error:" + handle.decoder->last_error()});
-            return;
+            return true;
         }
         std::vector<std::uint64_t> expected;
         expected.reserve(handle.in_flight.size());
         for (const auto& [id, meta] : handle.in_flight) {
             expected.push_back(id);
         }
-        const auto now = Clock::now();
         handle.drain.emplace(std::move(expected), handle.decoder->outputs_queued(),
-                             shared_->config.timing.drain_idle, now);
-        handle.drain_deadline = now + shared_->config.timing.drain_deadline;
+                             shared_->config.timing.drain_idle, Clock::now());
         handle.drain_for_change = for_change;
+        return true;
     }
 
     bool finish_drain() {
         Handle& handle = *handle_;
         const auto now = Clock::now();
         const DrainBasis basis = handle.drain->complete(now);
-        if (basis == DrainBasis::none && now < handle.drain_deadline) {
+        if (basis == DrainBasis::none && now < *handle.drain_deadline) {
             return false;
         }
-        const bool change = handle.drain_for_change;
-        const std::size_t lost = handle.in_flight.size();
+        end_drain(basis, handle.drain_for_change, handle.drain->outputs_outstanding(), handle.drain->longest_gap(),
+                  0);
+        return true;
+    }
+
+    // The deadline passed before the flush could even be queued. At the end of
+    // the stream the AUs still waiting for an OUTPUT buffer are lost with it.
+    void expire_unqueued_drain() {
+        Handle& handle = *handle_;
+        bool change = false;
+        std::size_t unsent = 0;
+        std::deque<Unit> dropped;
+        {
+            const std::lock_guard lock{shared_->mutex};
+            change = !shared_->intake.empty()
+                && changes_configuration(shared_->intake.front(), handle.parameter_sets);
+            if (!change) {
+                unsent = shared_->intake.size();
+                dropped.swap(shared_->intake);
+                shared_->intake_bytes = 0;
+            }
+        }
+        end_drain(DrainBasis::none, change, handle.decoder->outputs_queued(), std::chrono::microseconds{0}, unsent);
+    }
+
+    void end_drain(DrainBasis basis, bool change, std::uint32_t outputs_outstanding,
+                   std::chrono::microseconds longest_gap, std::size_t unsent) {
+        Handle& handle = *handle_;
+        const std::size_t lost = handle.in_flight.size() + unsent;
         shared_->emit(JsonLine{"gpu_drain"}
                           .add("reason", change ? "stream_change" : "end_of_stream")
                           .add("drain_basis", drain_basis_name(basis))
                           .add("result", basis == DrainBasis::none ? "drain_incomplete" : "complete")
                           .number("pictures_missing", lost)
-                          .number("outputs_outstanding", handle.drain->outputs_outstanding())
-                          .number("longest_gap_us", handle.drain->longest_gap().count()));
+                          .number("outputs_outstanding", outputs_outstanding)
+                          .number("longest_gap_us", longest_gap.count()));
         Handle finished = std::move(handle);
         handle_.reset();
         {
@@ -981,7 +1102,6 @@ private:
             shared_->drained = true;
             shared_->changed.notify_all();
         }
-        return true;
     }
 
     // False after a fault.
@@ -1018,16 +1138,24 @@ private:
                                 meta.submitted_ns,
                                 decoded_ns,
                                 std::make_shared<PictureSlot>(std::move(std::get<FrameLease>(acquired)))};
+        // A call inside acquire() may have returned only after the watchdog
+        // gave the path up: nothing is published from then on.
+        const bool blocked = watchdog_->stalled();
         std::optional<ZeroCopyPicture> displaced;
         {
             const std::lock_guard lock{shared_->mutex};
-            displaced = shared_->mailbox.publish(std::move(picture));
-            shared_->report.superseded += displaced ? 1U : 0U;
-            ++shared_->report.pictures_published;
-            shared_->changed.notify_all();
+            if (!blocked && !shared_->terminal) {
+                displaced = shared_->mailbox.publish(std::move(picture));
+                shared_->report.superseded += displaced ? 1U : 0U;
+                ++shared_->report.pictures_published;
+                shared_->changed.notify_all();
+                fault_streak_ = 0;
+                return true;
+            }
         }
-        fault_streak_ = 0;
-        return true;
+        // The late lease goes back unused to a pool that requeues nothing.
+        handle.pool->fault_generation(Refusal{GpuRefusal::restart_required, "path_stopped"});
+        return false;
     }
 
     static void idle(bool progressed) {
@@ -1037,11 +1165,11 @@ private:
     }
 
     void shut_down() {
+        drop_mailbox();
         if (handle_) {
             count_lost(*handle_, &ZeroCopyReport::lost_close);
             abandon_or_retire_current_for_close();
         }
-        drop_mailbox();
         std::deque<Unit> dropped;
         {
             const std::lock_guard lock{shared_->mutex};
@@ -1072,12 +1200,8 @@ private:
     void abandon_or_retire_current_for_close() {
         Handle handle = std::move(*handle_);
         handle_.reset();
-        if (watchdog_->stalled()) {
-            abandon(std::move(handle));
-        } else {
-            handle.in_flight.clear();
-            retire(std::move(handle));
-        }
+        handle.in_flight.clear();
+        retire(std::move(handle));
     }
 
     // Beyond the decoder's minimum: the presenter's credits and one buffer in
@@ -1163,6 +1287,11 @@ core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
     Unit accepted{unit.frame, unit.sequence, unit.timestamp_ns, {}, std::move(info), steady_clock::now()};
     const bool entry = eligible(accepted, codec);
     if (shared_->need_entry && !entry) {
+        if (accepted.info.random_access && accepted.info.has_sps && accepted.info.has_pps
+            && !accepted.info.references_resolved) {
+            shared_->report.last_refusal =
+                describe(Refusal{GpuRefusal::layout_unqualified, "not_entry_point:unresolved_parameter_sets"});
+        }
         ++shared_->report.discarded_awaiting_idr;
         shared_->report.awaiting_idr = true;
         return Error{ErrorCode::ipc_consumer_rejected};
@@ -1253,6 +1382,9 @@ void ZeroCopySession::close() noexcept {
         shared_->stop = true;
         pending = shared_->mailbox.take();
         shared_->changed.notify_all();
+        lock.unlock();
+        pending.reset(); // returned before the teardown is waited for
+        lock.lock();
         const auto teardown = shared_->config.timing.teardown;
         acknowledged = shared_->changed.wait_for(lock, teardown,
                                                  [this] { return shared_->stop_acknowledged || shared_->finished; });
@@ -1261,7 +1393,6 @@ void ZeroCopySession::close() noexcept {
         finished = shared_->changed.wait_for(lock, std::chrono::milliseconds{acknowledged ? 50 : 0},
                                              [this] { return shared_->finished; });
     }
-    pending.reset();
     if (finished) {
         thread_.join();
         return;

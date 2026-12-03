@@ -251,7 +251,7 @@ consumer::gpu::GraphicsContextId EglKnownFrameChecker::context_id(std::string& e
 }
 
 bool EglKnownFrameChecker::sample(const consumer::gpu::GpuFrame& frame, const consumer::gpu::Rect& region,
-                                  std::vector<std::uint8_t>& rgba, std::string& error) {
+                                  std::vector<std::uint8_t>& rgba, std::string& error, GpuUse* use) {
     const Context* context = current(error);
     if (context == nullptr) {
         return false;
@@ -265,6 +265,9 @@ bool EglKnownFrameChecker::sample(const consumer::gpu::GpuFrame& frame, const co
     const EGLImageKHR image = importer_.create(frame, error);
     if (image == EGL_NO_IMAGE_KHR) {
         return false;
+    }
+    if (use != nullptr) {
+        use->touched = true;
     }
     GLuint texture = 0;
     gl.GenTextures(1, &texture);
@@ -321,6 +324,14 @@ bool EglKnownFrameChecker::sample(const consumer::gpu::GpuFrame& frame, const co
         error = "framebuffer incomplete";
     }
     gl.Finish();
+    const GLenum finished = gl.GetError();
+    if (finished != GL_NO_ERROR) {
+        ok = false;
+        error = code_error("gl_finish", finished);
+    }
+    if (!ok && use != nullptr) {
+        use->failed = true; // a GL error after the import: completion unproven
+    }
     gl.DeleteTextures(1, &texture); // drops the texture's hold on the image
     importer_.destroy(image);
     return ok;
@@ -348,14 +359,19 @@ consumer::gpu::KnownFrameVerdict EglKnownFrameChecker::check(const consumer::gpu
     const auto patches = consumer::gpu::known_patches(frame.visible.width, frame.visible.height);
     std::vector<std::uint8_t> rgba;
     verdict.imported = true;
+    GpuUse use;
     for (std::size_t patch = 0; patch < patches.size(); ++patch) {
-        if (!sample(frame, patches[patch], rgba, verdict.detail)) {
+        if (!sample(frame, patches[patch], rgba, verdict.detail, &use)) {
             verdict.imported = false;
             break;
         }
         consumer::gpu::compare_known_patch(patch, rgba, verdict.pixels);
     }
     verdict.witness = finish();
+    verdict.gpu_touched = use.touched;
+    if (use.failed) {
+        verdict.witness.finish_returned_without_error = false;
+    }
     return verdict;
 }
 

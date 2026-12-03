@@ -123,6 +123,9 @@ struct ZeroCopyTiming final {
     std::chrono::milliseconds drain_idle{kDrainIdle};
     std::chrono::milliseconds drain_deadline{1000}; // end of stream and detected changes
     std::chrono::milliseconds retention{5000};      // an accepted AU without output
+    // How long a retiring generation's last published picture waits to be
+    // taken before it goes back unused and detach is announced.
+    std::chrono::milliseconds final_pickup{100};
     std::chrono::milliseconds teardown{1000};       // §9 healthy teardown
 };
 

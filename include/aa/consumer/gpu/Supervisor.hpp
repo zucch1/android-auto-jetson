@@ -33,6 +33,7 @@ public:
         return value;
     }
     [[nodiscard]] bool pending() const noexcept { return slot_.has_value(); }
+    [[nodiscard]] const T* peek() const noexcept { return slot_ ? &*slot_ : nullptr; }
     [[nodiscard]] std::uint64_t superseded() const noexcept { return superseded_; }
 
 private:

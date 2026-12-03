@@ -70,6 +70,68 @@ TEST(Bitstream, ParameterSetsAreCollectedWithoutStartCodeZeros) {
     EXPECT_EQ(types, (std::set<unsigned>{32, 33, 34}));
 }
 
+// Replaces the first NAL of `type` in `au` with `nal` (header included).
+std::vector<std::uint8_t> with_nal(VideoCodec codec, std::span<const std::uint8_t> au, unsigned type,
+                                   const std::vector<std::uint8_t>& nal) {
+    std::vector<std::uint8_t> out{au.begin(), au.end()};
+    for (std::size_t at = 0; at + 3 < out.size(); ++at) {
+        if (out[at] != 0 || out[at + 1] != 0 || out[at + 2] != 1) {
+            continue;
+        }
+        const std::size_t begin = at + 3;
+        const unsigned found = codec == VideoCodec::h264 ? out[begin] & 0x1fU : (out[begin] >> 1U) & 0x3fU;
+        if (found != type) {
+            continue;
+        }
+        std::size_t end = begin;
+        while (end + 2 < out.size() && !(out[end] == 0 && out[end + 1] == 0 && out[end + 2] <= 1)) {
+            ++end;
+        }
+        if (end + 2 >= out.size()) {
+            end = out.size();
+        }
+        out.erase(out.begin() + static_cast<std::ptrdiff_t>(begin), out.begin() + static_cast<std::ptrdiff_t>(end));
+        out.insert(out.begin() + static_cast<std::ptrdiff_t>(begin), nal.begin(), nal.end());
+        return out;
+    }
+    ADD_FAILURE() << "no NAL of type " << type;
+    return out;
+}
+
+// Self-configuring means the slices' own chain is in the AU, not merely that
+// sets of each kind are.
+TEST(Bitstream, SlicesMustReferenceParameterSetsTheAccessUnitCarries) {
+    const KnownIdr* avc = find_known_idr(VideoCodec::h264, 8, 1280, 720);
+    const auto good = inspect_access_unit(VideoCodec::h264, avc->access_unit);
+    EXPECT_TRUE(good.references_resolved);
+    const std::uint8_t pps_header = good.parameter_sets.back().front();
+    // H.264 PPS: ue(pps_id) ue(sps_id), stop bit. "010 1 1" and "1 010 1".
+    for (const std::uint8_t ids : {std::uint8_t{0x58}, std::uint8_t{0xa8}}) {
+        const auto au = with_nal(VideoCodec::h264, avc->access_unit, 8, {pps_header, ids});
+        const auto info = inspect_access_unit(VideoCodec::h264, au);
+        ASSERT_FALSE(info.error);
+        EXPECT_TRUE(info.has_sps && info.has_pps && info.random_access);
+        EXPECT_FALSE(info.references_resolved) << int{ids};
+        EXPECT_FALSE(info.self_configuring(VideoCodec::h264)) << int{ids};
+    }
+    const KnownIdr* hevc = find_known_idr(VideoCodec::h265, 8, 1280, 720);
+    const auto original = inspect_access_unit(VideoCodec::h265, hevc->access_unit);
+    EXPECT_TRUE(original.references_resolved);
+    ASSERT_EQ(original.parameter_sets.size(), 3U);
+    // Another VPS ID than the SPS references: the four bits after the header.
+    auto vps = original.parameter_sets[0];
+    vps[2] ^= 0x10;
+    const auto other_vps = inspect_access_unit(VideoCodec::h265, with_nal(VideoCodec::h265, hevc->access_unit, 32, vps));
+    EXPECT_TRUE(other_vps.has_vps);
+    EXPECT_FALSE(other_vps.self_configuring(VideoCodec::h265));
+    // A PPS under another ID than the slices use: ue(1) ue(0), stop bit.
+    const auto other_pps = inspect_access_unit(
+        VideoCodec::h265,
+        with_nal(VideoCodec::h265, hevc->access_unit, 34, {original.parameter_sets[2][0], original.parameter_sets[2][1], 0x58}));
+    EXPECT_TRUE(other_pps.has_pps);
+    EXPECT_FALSE(other_pps.self_configuring(VideoCodec::h265));
+}
+
 TEST(Bitstream, TruncatedOrForeignInputIsAnError) {
     const std::vector<std::uint8_t> cut{0, 0, 1, 0x67, 0x42};
     EXPECT_TRUE(inspect_access_unit(VideoCodec::h264, cut).error);

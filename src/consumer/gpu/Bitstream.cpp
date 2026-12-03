@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
+#include <set>
 #include <vector>
 
 namespace aa::consumer::gpu {
@@ -153,12 +155,12 @@ bool apply_crop(SequenceInfo& info, std::uint32_t left, std::uint32_t right, std
     return true;
 }
 
-std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, SequenceInfo& info) {
+std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, SequenceInfo& info, std::uint32_t& id) {
     Bits bits(payload);
     info.profile_idc = static_cast<std::uint8_t>(bits.u(8));
     bits.skip(8); // constraint flags
     info.level_idc = static_cast<std::uint8_t>(bits.u(8));
-    bits.ue(); // seq_parameter_set_id
+    id = bits.ue(); // seq_parameter_set_id
     switch (info.profile_idc) {
     case 44: case 83: case 86: case 100: case 110: case 118: case 122:
     case 128: case 134: case 135: case 138: case 139: case 144: case 244: {
@@ -316,16 +318,17 @@ bool short_term_ref_pic_sets(Bits& bits, std::uint32_t count) {
     return bits.good();
 }
 
-std::optional<std::string> h265_sps(std::span<const std::uint8_t> payload, SequenceInfo& info) {
+std::optional<std::string> h265_sps(std::span<const std::uint8_t> payload, SequenceInfo& info, std::uint32_t& id,
+                                    std::uint32_t& vps_id) {
     Bits bits(payload);
-    bits.skip(4); // sps_video_parameter_set_id
+    vps_id = bits.u(4); // sps_video_parameter_set_id
     const std::uint32_t sub_layers_minus1 = bits.u(3);
     if (sub_layers_minus1 > 6) {
         return "h265_sps:sub_layers";
     }
     bits.skip(1); // sps_temporal_id_nesting_flag
     profile_tier_level(bits, sub_layers_minus1, info);
-    bits.ue(); // sps_seq_parameter_set_id
+    id = bits.ue(); // sps_seq_parameter_set_id
     if (bits.ue() != 1) {
         return "h265_sps:chroma_format";
     }
@@ -394,6 +397,83 @@ std::optional<std::string> h265_sps(std::span<const std::uint8_t> payload, Seque
     return bits.good() ? std::nullopt : std::optional<std::string>{"h265_sps:truncated"};
 }
 
+// The parameter sets an access unit has carried so far, by ID, and whether
+// every slice found its chain among them.
+class References final {
+public:
+    explicit References(bool h264) : h264_(h264) {}
+
+    void vps(std::span<const std::uint8_t> payload) {
+        Bits bits(payload);
+        const std::uint32_t id = bits.u(4);
+        if (bits.good()) {
+            vps_.insert(id);
+        }
+    }
+    void sps(std::uint32_t id, std::uint32_t vps_id, const SequenceInfo& info) {
+        if (id <= (h264_ ? 31U : 15U)) {
+            sps_[id] = Sps{vps_id, info};
+        }
+    }
+    void pps(std::span<const std::uint8_t> payload) {
+        Bits bits(payload.first(std::min(payload.size(), kHeaderBytes)));
+        const std::uint32_t id = bits.ue();
+        const std::uint32_t sps_id = bits.ue();
+        if (bits.good() && id <= (h264_ ? 255U : 63U)) {
+            pps_[id] = sps_id;
+        }
+    }
+    void slice(unsigned type, std::span<const std::uint8_t> payload) {
+        Bits bits(payload.first(std::min(payload.size(), kHeaderBytes)));
+        std::uint32_t id = 0;
+        if (h264_) {
+            if (type != 1 && type != 5) {
+                return unresolved(); // data partitions: not a stream v1 follows
+            }
+            bits.ue(); // first_mb_in_slice
+            bits.ue(); // slice_type
+            id = bits.ue();
+        } else {
+            if (type > 21 || (type > 9 && type < 16)) {
+                return unresolved(); // reserved: the header syntax is unknown
+            }
+            bits.skip(1); // first_slice_segment_in_pic_flag
+            if (type >= 16) {
+                bits.skip(1); // no_output_of_prior_pics_flag
+            }
+            id = bits.ue(); // slice_pic_parameter_set_id
+        }
+        const auto pps = bits.good() ? pps_.find(id) : pps_.end();
+        const auto sps = pps != pps_.end() ? sps_.find(pps->second) : sps_.end();
+        if (sps == sps_.end() || (!h264_ && vps_.count(sps->second.vps) == 0)) {
+            return unresolved();
+        }
+        if (active_ && *active_ != sps->second.info) {
+            return unresolved();
+        }
+        active_ = sps->second.info;
+    }
+    // The SPS all slices reference, when every one of them resolved.
+    [[nodiscard]] std::optional<SequenceInfo> active() const {
+        return unresolved_ ? std::nullopt : active_;
+    }
+
+private:
+    static constexpr std::size_t kHeaderBytes = 64; // far past the IDs read here
+    struct Sps {
+        std::uint32_t vps{};
+        SequenceInfo info{};
+    };
+    void unresolved() { unresolved_ = true; }
+
+    const bool h264_;
+    std::set<std::uint32_t> vps_;
+    std::map<std::uint32_t, Sps> sps_;
+    std::map<std::uint32_t, std::uint32_t> pps_; // PPS ID -> SPS ID
+    std::optional<SequenceInfo> active_;
+    bool unresolved_{};
+};
+
 } // namespace
 
 AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const std::uint8_t> data) {
@@ -403,6 +483,7 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
         info.error = "codec";
         return info;
     }
+    References references{h264};
     constexpr std::array<std::uint8_t, 3> prefix{0, 0, 1};
     auto start = std::search(data.begin(), data.end(), prefix.begin(), prefix.end());
     while (start != data.end()) {
@@ -414,6 +495,14 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
             const unsigned type = h264 ? (*nal & 0x1fU) : ((*nal >> 1U) & 0x3fU);
             const bool vcl = h264 ? (type >= 1 && type <= 5) : type <= 31;
             info.has_picture = info.has_picture || vcl;
+            const std::span<const std::uint8_t> payload{&*nal + header, size - header};
+            if (vcl) {
+                references.slice(type, payload);
+            } else if (type == (h264 ? 8U : 34U)) {
+                references.pps(payload);
+            } else if (!h264 && type == 32) {
+                references.vps(payload);
+            }
             info.random_access = info.random_access || (h264 ? type == 5 : (type >= 16 && type <= 21));
             info.has_vps = info.has_vps || (!h264 && type == 32);
             info.has_pps = info.has_pps || type == (h264 ? 8U : 34U);
@@ -426,11 +515,15 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
             }
             if (type == (h264 ? 7U : 33U)) {
                 info.has_sps = true;
-                const std::span<const std::uint8_t> payload{&*nal + header, size - header};
                 SequenceInfo sequence;
+                std::uint32_t id = 0;
+                std::uint32_t vps_id = 0;
                 std::optional<std::string> error = payload.size() > kMaxSpsBytes
                     ? std::optional<std::string>{"sps_size"}
-                    : (h264 ? h264_sps(payload, sequence) : h265_sps(payload, sequence));
+                    : (h264 ? h264_sps(payload, sequence, id) : h265_sps(payload, sequence, id, vps_id));
+                if (!error) {
+                    references.sps(id, vps_id, sequence);
+                }
                 if (error) {
                     info.error = std::move(error);
                 } else if (info.sequence && *info.sequence != sequence) {
@@ -441,6 +534,10 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
             }
         }
         start = next;
+    }
+    if (const auto active = references.active()) {
+        info.references_resolved = true;
+        info.sequence = active; // geometry and colour of the set actually used
     }
     return info;
 }

@@ -59,7 +59,9 @@ private:
     std::jthread thread_;
 };
 
-// Every device call watched.
+// Every device call watched. After a stall nothing more reaches the device: the
+// call that stalled may return late, and its caller must not queue, dequeue or
+// close anything on a handle already given up (-1, ENODEV).
 class WatchedDevice final : public V4l2Device {
 public:
     WatchedDevice(std::shared_ptr<V4l2Device> device, std::shared_ptr<CallWatchdog> watchdog);

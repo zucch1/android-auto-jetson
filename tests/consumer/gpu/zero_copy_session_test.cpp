@@ -10,6 +10,8 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+
 #include <fstream>
 #include <iterator>
 #include <thread>
@@ -31,6 +33,7 @@ public:
         verdict.imported = imported;
         verdict.pixels = PatternResult{1000, pass ? 0U : 500U, pass ? 1U : 200U};
         verdict.witness = ContextFinishWitness{7, true, true, retired, false};
+        verdict.gpu_touched = touched;
         return verdict;
     }
     unsigned checks() const {
@@ -44,6 +47,7 @@ public:
     bool imported{true};
     bool pass{true};
     bool retired{true};
+    bool touched{true};
 
 private:
     mutable std::mutex mutex_;
@@ -202,6 +206,18 @@ struct Harness {
         std::vector<ZeroCopyPicture> taken;
         const std::lock_guard lock{mutex};
         taken.swap(pictures);
+    }
+    // Waits without pumping: the caller takes nothing.
+    template<class Done>
+    static bool wait_until(Done done, std::chrono::milliseconds budget = 5s) {
+        const auto deadline = std::chrono::steady_clock::now() + budget;
+        while (!done()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                return false;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
     }
     bool saw_event(const std::string& text) {
         const std::lock_guard lock{mutex};
@@ -371,24 +387,183 @@ TEST(ZeroCopySession, AHoldingPresenterCostsOnlyItsCreditsAndDecodeContinues) {
 }
 
 TEST(ZeroCopySession, AKnownFrameMismatchIsATypedTerminalRefusalAndNothingPublishes) {
-    for (const int variant : {0, 1, 2}) {
+    struct Case {
+        bool pass, imported, retired, touched;
+        const char* refusal;
+        bool quarantined; // GPU use unproven: the handle and its exports are kept
+    };
+    constexpr const char* mismatch = "layout_unqualified (cause known_frame_mismatch)";
+    constexpr const char* unretired = "layout_unqualified (cause known_frame_unretired)";
+    for (const Case& each : {Case{false, true, true, true, mismatch, false},
+                             Case{true, false, false, false, mismatch, false}, // never reached the GPU
+                             Case{true, true, false, true, unretired, true},
+                             Case{false, true, false, true, mismatch, true},
+                             Case{true, false, false, true, mismatch, true}}) {
+        SCOPED_TRACE(testing::Message() << each.pass << each.imported << each.retired << each.touched);
         Harness harness;
-        harness.checker->pass = variant != 0;
-        harness.checker->imported = variant != 1;
-        harness.checker->retired = variant != 2;
+        harness.checker->pass = each.pass;
+        harness.checker->imported = each.imported;
+        harness.checker->retired = each.retired;
+        harness.checker->touched = each.touched;
         harness.open();
         ASSERT_TRUE(harness.submit(idr_au()));
         ASSERT_TRUE(harness.pump_until([&] { return !harness.errors.empty(); }));
         EXPECT_EQ(harness.errors.front(), ErrorCode::channel_unsupported_capability);
         const auto report = harness.session->report();
         EXPECT_EQ(report.worker_fault, ErrorCode::channel_unsupported_capability);
-        EXPECT_EQ(report.last_refusal, variant == 2 ? "layout_unqualified (cause known_frame_unretired)"
-                                                    : "layout_unqualified (cause known_frame_mismatch)");
+        EXPECT_EQ(report.last_refusal, each.refusal);
         EXPECT_EQ(report.pictures_published, 0U);
         EXPECT_EQ(harness.delivered(), 0U);
-        EXPECT_EQ(harness.decoder->closes(), harness.decoder->opens());
+        harness.session->close();
+        EXPECT_EQ(harness.decoder->closes(), each.quarantined ? 0U : harness.decoder->opens());
+        EXPECT_EQ(harness.saw_event("gpu_pool_unresolved"), each.quarantined);
+        if (each.quarantined) {
+            for (const auto& plane : {harness.checker->frame().planes[0], harness.checker->frame().planes[1]}) {
+                EXPECT_NE(fcntl(plane.fd, F_GETFD), -1);
+            }
+        }
         EXPECT_FALSE(harness.state->restart_required());
     }
+}
+
+// §8: only one SOURCE_CHANGE is the known IDR's; one queued right behind it
+// must not be swallowed.
+TEST(ZeroCopySession, ASecondSourceChangeBehindTheKnownIdrsRefusesTheOpen) {
+    test::MockKnobs knobs;
+    knobs.second_source_change = true;
+    Harness harness{knobs};
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); }));
+    EXPECT_EQ(harness.session->report().last_refusal, "layout_unqualified (cause source_change_after_known_idr)");
+    EXPECT_EQ(harness.session->report().opens, 0U);
+    EXPECT_EQ(harness.delivered(), 0U);
+}
+
+// An IDR whose slices use PPS 0 while it carries only PPS 1 would decode with
+// the PPS 0 the known IDR left in the decoder.
+TEST(ZeroCopySession, AnIdrThatDoesNotCarryTheSetsItsSlicesReferenceIsNotAnEntryPoint) {
+    const auto original = idr_au();
+    const auto info = inspect_access_unit(VideoCodec::h264, original);
+    const auto& pps = info.parameter_sets.back();
+    auto changed = original;
+    const auto at = std::search(changed.begin(), changed.end(), pps.begin(), pps.end());
+    ASSERT_NE(at, changed.end());
+    // pic_parameter_set_id ue(1) "010", seq_parameter_set_id ue(0) "1", stop bit.
+    const std::vector<std::uint8_t> other{pps.front(), 0x58};
+    const auto tail = changed.erase(at, at + static_cast<std::ptrdiff_t>(pps.size()));
+    changed.insert(tail, other.begin(), other.end());
+    Harness harness;
+    harness.open();
+    const auto refused = harness.submit(changed);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().code(), ErrorCode::ipc_consumer_rejected);
+    EXPECT_EQ(harness.session->report().last_refusal,
+              "layout_unqualified (cause not_entry_point:unresolved_parameter_sets)");
+    EXPECT_EQ(harness.decoder->opens(), 0U);
+    ASSERT_TRUE(harness.submit(original));
+}
+
+// A requeue inside acquire() that returns only after the watchdog gave up must
+// not let the new lease out, nor anything more reach the device.
+TEST(ZeroCopySession, ALeaseStagedByATimedOutCallIsNeverPublished) {
+    Harness harness;
+    auto config = harness.config();
+    config.timing.call_limit = 200ms;
+    config.timing.teardown = 300ms;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.session->report().pictures_published == 1; }));
+    harness.decoder->block(VIDIOC_QBUF, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    ASSERT_TRUE(harness.submit(p_au())); // supersedes picture 1: acquire() requeues it
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.session->report().worker_fault.has_value(); }));
+    const unsigned reached = harness.decoder->ioctls();
+    harness.decoder->release();
+    harness.session->close();
+    EXPECT_EQ(harness.session->report().pictures_published, 1U);
+    EXPECT_EQ(harness.decoder->ioctls(), reached + 1); // only the call that was stuck
+    EXPECT_EQ(harness.delivered(), 0U);
+}
+
+TEST(ZeroCopySession, AStallWithdrawsThePictureNobodyTookYet) {
+    Harness harness;
+    auto config = harness.config();
+    config.timing.call_limit = 200ms;
+    config.timing.teardown = 300ms;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.session->report().pictures_published == 1; }));
+    harness.decoder->block(VIDIOC_DQEVENT);
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.saw_event("decoder_call_blocked"); }));
+    const auto pumped = harness.session->pump(core::Milliseconds{0});
+    ASSERT_FALSE(pumped.has_value());
+    EXPECT_EQ(pumped.error().code(), ErrorCode::restart_required);
+    EXPECT_EQ(harness.delivered(), 0U);
+    harness.decoder->release();
+}
+
+// §9: the last picture still in the mailbox goes back before the teardown
+// clock starts, so a caller that stops pumping costs no restart.
+TEST(ZeroCopySession, AnUntakenFinalPictureDoesNotRunOutTheTeardown) {
+    Harness harness;
+    auto config = harness.config();
+    config.timing.teardown = 200ms;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.session->end_of_stream().has_value());
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.saw_event("gpu_pool_reclaimed")
+                                              || harness.state->restart_required(); }));
+    EXPECT_FALSE(harness.state->restart_required());
+    EXPECT_TRUE(harness.saw_event("gpu_pool_reclaimed"));
+    const auto report = harness.session->report();
+    EXPECT_EQ(report.pictures_published, 1U);
+    EXPECT_EQ(report.superseded, 1U);
+}
+
+// The wait for an OUTPUT buffer to carry the flush is part of the drain.
+TEST(ZeroCopySession, AFlushThatFindsNoOutputBufferEndsAtTheDrainDeadline) {
+    for (const int waiting : {0, 3}) { // nothing, or more AUs, still unsent at the end
+        SCOPED_TRACE(waiting);
+        test::MockKnobs knobs;
+        knobs.keep_stream_outputs = true;
+        Harness harness{knobs};
+        auto config = harness.config();
+        config.timing.drain_deadline = 200ms;
+        harness.open(std::move(config));
+        ASSERT_TRUE(harness.submit(idr_au()));
+        const std::vector<std::uint8_t> no_picture{0, 0, 0, 1, 0x06, 0x05, 0x01, 0x00, 0x80};
+        for (int i = 0; i < 5 + waiting; ++i) { // with the IDR, all six buffers
+            ASSERT_TRUE(harness.submit(no_picture));
+        }
+        const auto asked = std::chrono::steady_clock::now();
+        ASSERT_TRUE(harness.session->end_of_stream().has_value());
+        ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }, 3s));
+        EXPECT_LT(std::chrono::steady_clock::now() - asked, 2s);
+        const auto report = harness.session->report();
+        EXPECT_EQ(report.end_drain_basis, DrainBasis::none);
+        EXPECT_EQ(report.lost_eos, 1U + static_cast<unsigned>(waiting));
+        EXPECT_TRUE(harness.saw_event("\"result\":\"drain_incomplete\""));
+    }
+}
+
+TEST(ZeroCopySession, ATransientlyRefusedFlushIsRetriedWithinTheDrain) {
+    test::MockKnobs knobs;
+    knobs.stream_flush_again = 3;
+    Harness harness{knobs};
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.session->end_of_stream().has_value());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }));
+    const auto report = harness.session->report();
+    EXPECT_EQ(report.faults, 0U) << report.last_refusal;
+    EXPECT_EQ(report.lost_eos, 0U);
+    EXPECT_NE(report.end_drain_basis, DrainBasis::none);
+    EXPECT_EQ(report.pictures_published, 2U);
 }
 
 TEST(ZeroCopySession, AReplacedPoolAfterTheHeldAuRefusesWithoutRetrying) {

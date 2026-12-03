@@ -31,11 +31,17 @@ public:
 
     // The calling thread's context, created on first use (0: it cannot be).
     [[nodiscard]] consumer::gpu::GraphicsContextId context_id(std::string& error);
+    // What a sample did with the allocation: `touched` once it was imported,
+    // `failed` when a GL error afterwards leaves completion unproven.
+    struct GpuUse final {
+        bool touched{};
+        bool failed{};
+    };
     // Imports `frame` on the calling thread and samples `region` of the visible
     // picture 1:1 into RGBA8, rows top to bottom. The import is destroyed
     // before returning; finish() proves the GPU work done.
     [[nodiscard]] bool sample(const consumer::gpu::GpuFrame& frame, const consumer::gpu::Rect& region,
-                              std::vector<std::uint8_t>& rgba, std::string& error);
+                              std::vector<std::uint8_t>& rgba, std::string& error, GpuUse* use = nullptr);
     // glFinish on the calling thread's context.
     [[nodiscard]] consumer::gpu::ContextFinishWitness finish();
 
