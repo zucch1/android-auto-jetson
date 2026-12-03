@@ -11,7 +11,10 @@
 
 Each class (codec x visible size, 8 bit) is one IDR access unit of a fixed
 pattern: five patches of pseudo-random flat 16x16 cells (corners and centre) on
-flat grey, BT.709 limited range in the VUI. The pattern function is the same as
+flat grey, BT.709 limited range in the VUI. The encoders are given a long GOP so
+the sequence has one reference frame, as real streams do: an all-intra IDR
+(max_dec_frame_buffering 0) makes the Jetson decoder allocate a larger pool than
+a real stream's parameter sets need, and the held AU then replaces it. The pattern function is the same as
 `known_cell`/`known_patches` in src/consumer/gpu/KnownFrame.cpp.
 
 --out encodes with the host's GStreamer x264enc/x265enc, then drops SEI NAL
@@ -126,10 +129,10 @@ def encode(codec: str, width: int, height: int, scratch: Path) -> bytes:
               "colorimetry=bt709", "!"]
     if codec == "h264":
         encoder = ["x264enc", "pass=quant", "quantizer=8", "speed-preset=slow", "ref=1", "bframes=0",
-                   "key-int-max=1", "byte-stream=true", "aud=false", "!",
+                   "key-int-max=60", "byte-stream=true", "aud=false", "!",
                    "video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au", "!"]
     else:
-        encoder = ["x265enc", "speed-preset=medium", "tune=psnr", "key-int-max=1",
+        encoder = ["x265enc", "speed-preset=medium", "tune=psnr", "key-int-max=60",
                    "option-string=qp=8:bframes=0:ref=1:info=0:sao=0:no-open-gop=1", "!",
                    "video/x-h265,stream-format=byte-stream,alignment=au", "!"]
     gst([*source, *encoder, "filesink", f"location={out}"])

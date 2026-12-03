@@ -201,6 +201,36 @@ std::unique_ptr<Clip> clip(VideoCodec codec, unsigned width, unsigned height, un
     return result;
 }
 
+// A committed H.264 fixture and its software decode.
+std::unique_ptr<Clip> clip_from_file(const std::string& path, unsigned width, unsigned height) {
+    const char* tmp = std::getenv("TMPDIR");
+    const std::filesystem::path directory = std::filesystem::path{tmp != nullptr ? tmp : "/tmp"} / "aa-gpu-hw";
+    std::filesystem::create_directories(directory);
+    const auto raw = directory / "fixture.i420";
+    if (!shell("gst-launch-1.0 -q filesrc location=" + path
+               + " ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=I420 ! filesink location="
+               + raw.string())) {
+        return nullptr;
+    }
+    const auto bytes = read(path);
+    const auto reference = read(raw);
+    std::filesystem::remove(raw);
+    auto result = std::make_unique<Clip>();
+    for (const auto& unit : gpu_probe::split_access_units(bytes, gpu_probe::Codec::h264)) {
+        result->units.emplace_back(bytes.begin() + static_cast<std::ptrdiff_t>(unit.begin),
+                                   bytes.begin() + static_cast<std::ptrdiff_t>(unit.end));
+    }
+    const std::size_t frame = std::size_t{width} * height * 3 / 2;
+    for (std::size_t at = 0; at + frame <= reference.size(); at += frame) {
+        result->references.emplace_back(reference.begin() + static_cast<std::ptrdiff_t>(at),
+                                        reference.begin() + static_cast<std::ptrdiff_t>(at + frame));
+    }
+    if (result->units.empty() || result->units.size() != result->references.size()) {
+        return nullptr;
+    }
+    return result;
+}
+
 struct Pixels {
     double whole{1e9};
     double edge{1e9};
@@ -346,8 +376,9 @@ struct Presenter {
         }
         return frames;
     }
-    // Feeds AU after AU, taking each picture before the next but one (the
-    // decoder holds one picture until the next AU or the drain).
+    // Feeds AU after AU, letting each pass bring out a picture before the next:
+    // the decoder holds one or two pictures, depending on the stream, until
+    // later AUs or the drain.
     bool decode_all(const std::vector<std::vector<std::uint8_t>>& units,
                     const std::vector<std::vector<std::uint8_t>>& references, std::uint64_t first = 1) {
         std::uint64_t last_seen = first - 1;
@@ -360,15 +391,13 @@ struct Presenter {
             if (!submit(units[i])) {
                 return false;
             }
-            if (i >= 1) {
-                const std::uint64_t wanted = first + i - 1;
-                if (!pump_until([&] {
-                        take();
-                        return last_seen >= wanted;
-                    })) {
-                    return false;
-                }
-            }
+            const std::uint64_t before = last_seen;
+            static_cast<void>(pump_until(
+                [&] {
+                    take();
+                    return last_seen > before;
+                },
+                i == 0 ? 20ms : 100ms));
         }
         if (!session->end_of_stream().has_value()) {
             return false;
@@ -693,6 +722,101 @@ TEST(Hardware, MeasuresWhetherAPictureWaitsForTheNextAccessUnit) {
             }
         }
     }
+}
+
+// §8 step 4: what a stream does after the known IDR and the restart: a second
+// SOURCE_CHANGE (and after which AU), and how many AUs each picture is held.
+TEST(Hardware, MeasuresWhichStreamsKeepTheKnownPoolAndTheirHold) {
+    AA_HW_OR_SKIP();
+    constexpr std::size_t kUnits = 10;
+    const auto encoded = clip(VideoCodec::h264, 1280, 720, kUnits);
+    const auto fixture = clip_from_file(AA_GPU_TEST_FIXTURE_720P, 1280, 720);
+    ASSERT_NE(encoded, nullptr);
+    ASSERT_NE(fixture, nullptr);
+    const KnownIdr* known = find_known_idr(VideoCodec::h264, 8, 1280, 720);
+    ASSERT_NE(known, nullptr);
+    for (const auto& [name, stream] : {std::pair<const char*, const Clip*>{"x264 BT.709 clip", encoded.get()},
+                                       std::pair<const char*, const Clip*>{"720p baseline fixture", fixture.get()}}) {
+        auto opened = v4l2::StatefulDecoder::open(platform().device, kDecoderDevice, VideoCodec::h264, 6,
+                                                  4U * 1024U * 1024U);
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<v4l2::StatefulDecoder>>(opened));
+        auto& decoder = *std::get<std::unique_ptr<v4l2::StatefulDecoder>>(opened);
+        ASSERT_EQ(decoder.queue_output(known->access_unit, 1), v4l2::Io::ok);
+        ASSERT_EQ(decoder.queue_output({}, 2), v4l2::Io::ok);
+        std::uint32_t min_buffers = 0;
+        unsigned known_pictures = 0;
+        unsigned pictures = 0;
+        long change_after_au = -1;
+        std::size_t sent = 0;
+        const auto service = [&](std::chrono::milliseconds window, bool restarted) {
+            const auto until = std::chrono::steady_clock::now() + window;
+            while (std::chrono::steady_clock::now() < until) {
+                bool flag = false;
+                while (decoder.dequeue_output(flag) == v4l2::Io::ok) {
+                }
+                v4l2::Event event;
+                while (decoder.dequeue_event(event) == v4l2::Io::ok) {
+                    if (!event.source_change) {
+                        continue;
+                    }
+                    if (restarted && change_after_au < 0) {
+                        change_after_au = static_cast<long>(sent);
+                    } else if (!decoder.capture_streaming()) {
+                        auto setup = decoder.setup_capture(4);
+                        ASSERT_TRUE(std::holds_alternative<v4l2::CaptureSetup>(setup));
+                        min_buffers = std::get<v4l2::CaptureSetup>(setup).min_buffers;
+                    }
+                }
+                v4l2::Dequeued buffer;
+                while (decoder.dequeue_capture(buffer) == v4l2::Io::ok) {
+                    if (buffer.bytesused != 0) {
+                        ++(restarted ? pictures : known_pictures);
+                    }
+                    if (restarted) {
+                        ASSERT_EQ(decoder.queue_capture(buffer.index), v4l2::Io::ok);
+                    }
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+        };
+        service(500ms, false);
+        ASSERT_EQ(known_pictures, 1U);
+        ASSERT_TRUE(decoder.restart());
+        std::string out_after;
+        for (std::size_t i = 0; i < kUnits; ++i) {
+            ASSERT_EQ(decoder.queue_output(stream->units[i], 16 + i), v4l2::Io::ok);
+            sent = i + 1;
+            service(100ms, true);
+            out_after += std::to_string(pictures) + ' ';
+        }
+        ASSERT_EQ(decoder.queue_output({}, 2), v4l2::Io::ok);
+        service(500ms, true);
+        std::cout << "[hw] known IDR (min " << min_buffers << ") -> " << name << ": SOURCE_CHANGE after AU "
+                  << change_after_au << ", pictures out after AU 1.." << kUnits << ": " << out_after
+                  << "total with flush " << pictures << std::endl;
+        EXPECT_EQ(change_after_au, -1);
+        EXPECT_EQ(pictures, kUnits);
+    }
+}
+
+// The repository's 720p baseline fixture, with no colour description (as phones
+// often send) and POC type 0: it opens, keeps the pool and its pixels match.
+TEST(Hardware, TheBaselineFixtureOpensAndDecodes) {
+    AA_HW_OR_SKIP();
+    const auto fixture = clip_from_file(AA_GPU_TEST_FIXTURE_720P, 1280, 720);
+    ASSERT_NE(fixture, nullptr);
+    Presenter run;
+    ASSERT_TRUE(run.open(run.runtime(), run.config(VideoCodec::h264, 1280, 720)));
+    const bool decoded = run.decode_all(fixture->units, fixture->references);
+    run.print_events();
+    const auto report = run.session->report();
+    ASSERT_TRUE(decoded) << report.last_refusal << " published " << report.pictures_published;
+    EXPECT_EQ(report.opens, 1U) << report.last_refusal;
+    EXPECT_EQ(report.pictures_published, fixture->units.size());
+    std::cout << "[hw] baseline fixture: compared " << run.pixels.compared << " psnr_min " << run.pixels.whole
+              << " edge_min " << run.pixels.edge << std::endl;
+    EXPECT_GE(run.pixels.whole, 50.0);
+    EXPECT_GE(run.pixels.edge, 50.0);
 }
 
 // #300 "still to measure": V4L2_DEC_CMD_STOP on the single known IDR. Record only.

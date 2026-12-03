@@ -150,6 +150,8 @@ if(NOT CMAKE_CROSSCOMPILING)
         add_executable(aa_gpu_hw_test tests/consumer/gpu/hardware/zero_copy_hw_test.cpp)
         target_link_libraries(aa_gpu_hw_test PRIVATE aareceiver-consumer-gpu-v4l2 aa_gpu_import GTest::gtest_main)
         target_include_directories(aa_gpu_hw_test PRIVATE tools/gpu-layout-probe src/consumer/v4l2_adapter)
+        target_compile_definitions(aa_gpu_hw_test PRIVATE
+            AA_GPU_TEST_FIXTURE_720P="${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264")
         set_target_properties(aa_gpu_hw_test PROPERTIES
             CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
         list(APPEND AA_GPU_VIDEO_TARGETS aa_gpu_hw_test)
