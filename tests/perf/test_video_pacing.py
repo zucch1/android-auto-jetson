@@ -566,6 +566,12 @@ class SummarizeAndSoakReport(unittest.TestCase):
                 {**summary, "display_io_errors": 1},
                 {"available": False},
                 {"available": False, "reason": ""},
+                # #293: explicit types stop const matching across bool/number (1 == True, 0 == 0.0).
+                {**summary, "available": 1},
+                {**summary, "complete": 1},
+                {**summary, "receiver_io_errors": 0.0},
+                {**summary, "display_io_errors": 0.0},
+                {"available": 0, "reason": "invalid"},
             ):
                 with self.subTest(schema_reject=bad_vp):
                     self.assertTrue(schema.validate({**base_doc, "video_pacing": bad_vp}, v3_schema))
