@@ -30,8 +30,16 @@ namespace {
 
 constexpr auto teardown_case_env = "AA_TEST_UPLOAD_TEARDOWN";
 constexpr auto stall_shader_env = "AA_TEST_UPLOAD_STALL_SHADER_DELETE";
+// Test-only: one watched GL call in the shader child's warm-up runs past the
+// driver deadline, as a slow software-GL runner can (#298 CI).
+constexpr auto slow_warmup_env = "AA_TEST_UPLOAD_SLOW_WARMUP";
+// A child whose renderer faulted before its injected stall began: the
+// precondition failed, not the behaviour under test.
+constexpr int kFaultBeforeStallExit = 77;
+std::atomic<bool> stall_started{false};
 
 [[noreturn]] void block_teardown(const char* marker) {
+    stall_started = true;
     std::puts(marker);
     std::fflush(stdout);
     for (;;) { QThread::sleep(10); }
@@ -46,6 +54,10 @@ void QOpenGLShaderProgram::bindAttributeLocation(const char* name, int location)
     static const auto bind = reinterpret_cast<Bind>(
         dlsym(RTLD_NEXT, "_ZN20QOpenGLShaderProgram21bindAttributeLocationEPKci"));
     bind(this, name, location);
+    if (qEnvironmentVariable(teardown_case_env) == "shader" && std::strcmp(name, "corner") == 0 &&
+        qEnvironmentVariableIsSet(slow_warmup_env) && !qEnvironmentVariableIsSet(stall_shader_env)) {
+        QThread::msleep(700); // inside initialize's watched driver call
+    }
     if (qEnvironmentVariable(teardown_case_env) == "shader" && std::strcmp(name, "corner") == 0) {
         QObject::connect(this, &QObject::destroyed, qApp, [] {
             if (qEnvironmentVariableIsSet(stall_shader_env)) { block_teardown("shader_destruction_blocked"); }
@@ -382,28 +394,48 @@ TEST(UploadPixels, CleanShutdownCancelsFaultExit) {
     EXPECT_EQ(child.exitCode(), 0) << child.readAllStandardOutput().constData();
 }
 
+// A stall injected at teardown ends the process through the restart
+// fallback with `cause`. A child whose renderer faulted before the stall
+// began (a watched GL call in its warm-up ran past the driver deadline on a
+// slow software-GL runner) exits kFaultBeforeStallExit instead; that attempt
+// says nothing about the stall, so it is retried (at most 3 attempts). The
+// attempt that reaches the stall must still end with exactly `cause`.
 void expect_teardown_stall_exit(const char* mode, const char* filter,
-                                const char* marker, const char* cause) {
-    auto env = QProcessEnvironment::systemEnvironment();
-    env.insert(teardown_case_env, mode);
-    QProcess child;
-    child.setProcessEnvironment(env);
-    child.start(QGuiApplication::applicationFilePath(), {filter});
-    ASSERT_TRUE(child.waitForStarted());
-    QElapsedTimer timeout;
-    timeout.start();
-    QByteArray output;
-    while (!output.contains(marker) && child.state() != QProcess::NotRunning && timeout.elapsed() < 3000) {
-        child.waitForReadyRead(100);
+                                const char* marker, const char* cause, bool slow_first_warmup = false) {
+    QByteArray skipped;
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert(teardown_case_env, mode);
+        if (slow_first_warmup && attempt == 1) { env.insert(slow_warmup_env, "1"); }
+        QProcess child;
+        child.setProcessEnvironment(env);
+        child.start(QGuiApplication::applicationFilePath(), {filter});
+        ASSERT_TRUE(child.waitForStarted());
+        QElapsedTimer timeout;
+        timeout.start();
+        QByteArray output;
+        while (!output.contains(marker) && child.state() != QProcess::NotRunning && timeout.elapsed() < 3000) {
+            child.waitForReadyRead(100);
+            output += child.readAllStandardOutput();
+        }
+        if (!output.contains(marker) && child.state() == QProcess::NotRunning &&
+            child.exitStatus() == QProcess::NormalExit && child.exitCode() == kFaultBeforeStallExit) {
+            output += child.readAllStandardOutput();
+            skipped += "attempt " + QByteArray::number(attempt) + ": " + output;
+            continue;
+        }
+        ASSERT_TRUE(output.contains(marker)) << skipped.constData() << output.constData()
+                                             << child.readAllStandardError().constData();
+        ASSERT_TRUE(child.state() == QProcess::NotRunning || child.waitForFinished(3000));
         output += child.readAllStandardOutput();
+        EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
+        EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
+        EXPECT_EQ(output.count(QByteArray("\"code\":\"restart_required\",\"cause\":\"") + cause + "\""), 1)
+            << output.constData();
+        if (!skipped.isEmpty()) { std::printf("retried after a fault before the stall:\n%s", skipped.constData()); }
+        return;
     }
-    ASSERT_TRUE(output.contains(marker)) << output.constData() << child.readAllStandardError().constData();
-    ASSERT_TRUE(child.state() == QProcess::NotRunning || child.waitForFinished(3000));
-    output += child.readAllStandardOutput();
-    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
-    EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
-    EXPECT_EQ(output.count(QByteArray("\"code\":\"restart_required\",\"cause\":\"") + cause + "\""), 1)
-        << output.constData();
+    FAIL() << "every attempt faulted before the stall:\n" << skipped.constData();
 }
 
 class DetachWindow final : public QQuickWindow {
@@ -449,6 +481,11 @@ TEST(UploadPixels, ShaderDestructionStallExitsProcess) {
     item->enable_upload([&](const UploadEvent& event) {
         if (event.stage == UploadEvent::Stage::queued) { queued = true; }
         if (event.stage == UploadEvent::Stage::fence_seen) { covered = true; }
+        if (event.stage == UploadEvent::Stage::fault && !stall_started) {
+            std::printf("fault_before_stall %s\n", event.reason ? event.reason : "");
+            std::fflush(stdout);
+            _exit(kFaultBeforeStallExit);
+        }
         report_render_fault(writer, event);
     });
     window->show();
@@ -477,6 +514,15 @@ TEST(UploadPixels, ShaderDestructionStallExitsProcess) {
     qputenv(stall_shader_env, "1");
     window.reset();
     FAIL() << "the program destructor did not block";
+}
+
+TEST(UploadPixels, ShaderDestructionStallIsCheckedPastASlowWarmUp) {
+    // #298 CI: a child's warm-up ran a watched GL call past the driver
+    // deadline, so it ended with opengl_driver_timeout before the shader
+    // stall began. Inject that on the first attempt: the test retries it and
+    // still requires the stall's own cause from the attempt that reaches it.
+    expect_teardown_stall_exit("shader", "--gtest_filter=UploadPixels.ShaderDestructionStallExitsProcess",
+                               "shader_destruction_blocked", "opengl_driver_timeout", true);
 }
 
 TEST(UploadPixels, CleanTeardownDisarmsWatchdog) {
