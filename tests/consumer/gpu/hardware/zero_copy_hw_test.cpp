@@ -391,13 +391,16 @@ struct Presenter {
             if (!submit(units[i])) {
                 return false;
             }
+            // The first AU is held until the handle is armed (§8): AUs queued
+            // behind it would reach the decoder in one burst, and the one-slot
+            // mailbox would supersede pictures before they are compared.
             const std::uint64_t before = last_seen;
             static_cast<void>(pump_until(
                 [&] {
                     take();
-                    return last_seen > before;
+                    return i == 0 ? session->report().opens != 0 : last_seen > before;
                 },
-                i == 0 ? 20ms : 100ms));
+                i == 0 ? 2s : 100ms));
         }
         if (!session->end_of_stream().has_value()) {
             return false;
