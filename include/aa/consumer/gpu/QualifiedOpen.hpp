@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <aa/consumer/gpu/Drain.hpp>
 #include <aa/consumer/gpu/FrameLease.hpp>
 #include <aa/consumer/gpu/LayoutAllowlist.hpp>
 #include <aa/consumer/gpu/VideoPath.hpp>
@@ -57,8 +58,8 @@ enum class OpenStep : std::uint8_t {
     held,                // step 0: held AU recorded, known IDR not yet submitted
     known_idr_submitted, // step 1: waiting for the one allowed SOURCE_CHANGE and the pool
     pool_recorded,       // step 1 done: buffer identities recorded
-    draining,            // step 2: STOP issued
-    drained,             // step 2: LAST seen and every pre-STOP OUTPUT buffer back
+    draining,            // step 2: drain requested
+    drained,             // step 2: drain complete (§8 "Drain completion")
     known_frame_checked, // step 2: pixels checked through the real import path
     known_frame_retired, // step 3: its retirement completed
     restarted,           // step 3: STREAMOFF/STREAMON without REQBUFS
@@ -74,13 +75,15 @@ enum class OpenStep : std::uint8_t {
 // a cause: `not_entry_point`, `sequence_violation`, `source_change_after_known_idr`,
 // `pool_replaced`, `pool_check:<what>`, `unrecorded_buffer`,
 // `entry_not_approved`, `known_frame_decode_error`, `unexpected_picture`, `known_frame_missing`,
-// `known_frame_mismatch`, `pool_reallocated`, `pool_identity_changed`,
+// `drain_incomplete`, `known_frame_mismatch`, `known_frame_unretired`, `pool_reallocated`,
+// `pool_identity_changed`,
 // `header_transition`, `validation_timeout`.
 class QualifiedOpen final {
 public:
     QualifiedOpen(std::uint64_t capture_generation, Clock::time_point opened_at,
                   std::chrono::milliseconds deadline = std::chrono::milliseconds{1000},
-                  OpenAdmission admission = OpenAdmission::production);
+                  OpenAdmission admission = OpenAdmission::production,
+                  std::chrono::milliseconds drain_idle = kDrainIdle);
 
     // Step 0. Only a random-access, self-configuring AU is an entry point.
     std::optional<Refusal> hold(const HeldAu& au);
@@ -92,14 +95,25 @@ public:
     // Records each index's identity. In production a pool derived from a
     // provisional entry is refused (`entry_not_approved`).
     std::optional<Refusal> pool_allocated(const PoolCheck& check);
-    // Step 2.
-    std::optional<Refusal> stop_issued(std::uint32_t pre_stop_output_buffers);
-    std::optional<Refusal> output_returned();
-    std::optional<Refusal> capture_dequeued(const CaptureEvent& event);
-    std::optional<Refusal> finish_drain();
+    // Step 2. The drain is tracked from here, once CAPTURE is streaming.
+    // The request is an empty OUTPUT buffer (#300), which the L4T R39.2.2
+    // decoder needs queued with the known IDR to decode it at all, or
+    // V4L2_DEC_CMD_STOP issued at this point. `outputs_outstanding`: OUTPUT
+    // buffers still queued now, the empty flush buffer included.
+    std::optional<Refusal> drain_issued(std::uint32_t outputs_outstanding, Clock::time_point now);
+    std::optional<Refusal> output_returned(Clock::time_point now);
+    std::optional<Refusal> capture_dequeued(const CaptureEvent& event, Clock::time_point now);
+    void eos_event(Clock::time_point now); // recorded; never completes a drain
+    // LAST and every OUTPUT buffer back, or without LAST the known picture,
+    // every OUTPUT buffer back and the idle bound of quiet (DrainTracker).
+    [[nodiscard]] bool drain_complete(Clock::time_point now) const;
+    // `drain_incomplete` when called before drain_complete().
+    std::optional<Refusal> finish_drain(Clock::time_point now);
     std::optional<Refusal> known_frame_checked(bool pixels_ok);
     // Step 3.
-    std::optional<Refusal> known_frame_retired();
+    // `proven`: the checker finished its context (a valid ContextFinished
+    // witness); false is `known_frame_unretired`.
+    std::optional<Refusal> known_frame_retired(bool proven = true);
     // `identities`: observed again per index after the restart.
     std::optional<Refusal> restarted(bool reqbufs_issued, const PoolIdentities& identities);
     // Steps 4-5. `headers_replace_known`: the held AU carries every active
@@ -110,7 +124,8 @@ public:
     // recorded allocation at its index, after step 5.
     [[nodiscard]] bool may_publish(const CaptureEvent& event);
 
-    // The 1 s deadline from open to step 5 (validation_timeout).
+    // The 1 s deadline from open to step 5: `drain_incomplete` while the
+    // known IDR's drain is outstanding, else `validation_timeout`.
     std::optional<Refusal> tick(Clock::time_point now);
 
     [[nodiscard]] OpenStep step() const noexcept { return step_; }
@@ -118,6 +133,9 @@ public:
     [[nodiscard]] std::uint64_t capture_generation() const noexcept { return capture_generation_; }
     [[nodiscard]] const std::optional<HeldAu>& held() const noexcept { return held_; }
     [[nodiscard]] std::optional<std::uint64_t> known_frame_inode() const noexcept { return known_frame_inode_; }
+    [[nodiscard]] std::optional<std::uint32_t> known_frame_index() const noexcept { return known_frame_index_; }
+    [[nodiscard]] DrainBasis drain_basis() const noexcept { return drain_basis_; }
+    [[nodiscard]] const std::optional<DrainTracker>& drain() const noexcept { return drain_; }
 
 private:
     std::optional<Refusal> refuse(std::string cause);
@@ -134,9 +152,11 @@ private:
     std::uint64_t known_au_id_{};
     unsigned source_changes_{};
     PoolIdentities identities_{};
-    std::uint32_t pending_output_{};
-    bool last_seen_{};
+    std::chrono::milliseconds drain_idle_;
+    std::optional<DrainTracker> drain_{};
+    DrainBasis drain_basis_{DrainBasis::none};
     std::optional<std::uint64_t> known_frame_inode_{};
+    std::optional<std::uint32_t> known_frame_index_{};
     bool published_any_{};
 };
 

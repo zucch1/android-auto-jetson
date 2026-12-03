@@ -273,7 +273,18 @@ void CapturePool::run(const Actions& actions) {
 std::variant<FrameLease, Refusal> CapturePool::acquire(const FrameIdentity& identity, const ResolvedColour& colour) {
     std::variant<FrameLease, Refusal> result{std::in_place_type<Refusal>,
                                              Refusal{GpuRefusal::generation_faulted, "unknown_buffer"}};
-    const std::lock_guard backend_lock{backend_mutex_};
+    std::unique_lock backend_lock{backend_mutex_, std::defer_lock};
+    if (!backend_lock.try_lock_for(config_.backend_wait)) {
+        const std::lock_guard lock{mutex_};
+        fault_locked(Refusal{GpuRefusal::generation_faulted, "backend_call_blocked"});
+        for (Slot& slot : slots_) {
+            if (slot.buffer.index == identity.buffer_index && slot.owner == BufferOwner::decoder) {
+                slot.owner = BufferOwner::idle; // the dequeued buffer is never requeued
+            }
+        }
+        result.emplace<Refusal>(Refusal{GpuRefusal::generation_faulted, "backend_call_blocked"});
+        return result;
+    }
     Actions actions;
     {
         const std::lock_guard lock{mutex_};
@@ -504,14 +515,17 @@ void CapturePool::poll_fences_locked() {
 }
 
 void CapturePool::poll() {
-    const std::lock_guard backend_lock{backend_mutex_};
+    const std::unique_lock backend_lock{backend_mutex_, std::try_to_lock};
     Actions actions;
     {
         const std::lock_guard lock{mutex_};
         poll_fences_locked();
         // Returns are decided only after every fence of this pass is seen, so
-        // a fault found later in the pass cancels them.
-        flush_returns_locked(actions);
+        // a fault found later in the pass cancels them. With a backend call in
+        // flight they stay `returning` for the next owner call.
+        if (backend_lock.owns_lock()) {
+            flush_returns_locked(actions);
+        }
     }
     run(actions);
 }
@@ -533,8 +547,14 @@ void CapturePool::stop_admission() {
 }
 
 CapturePool::Teardown CapturePool::shutdown(Clock::time_point deadline) {
-    // Waits for any decode-owner call still making backend calls.
-    const std::lock_guard backend_lock{backend_mutex_};
+    stop_admission(); // first, and without waiting for a backend call
+    // Waits for any decode-owner call still making backend calls, never past
+    // the deadline (#297 F2).
+    std::unique_lock backend_lock{backend_mutex_, std::defer_lock};
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - deps_.now());
+    if (!backend_lock.try_lock_for(std::max(remaining, std::chrono::milliseconds{0}))) {
+        return Teardown::restart_required;
+    }
     Actions actions;
     Teardown result = Teardown::pending;
     {

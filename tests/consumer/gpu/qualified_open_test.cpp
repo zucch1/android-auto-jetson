@@ -13,6 +13,7 @@ using namespace std::chrono_literals;
 constexpr std::uint64_t kSize = 3317760; // test_pool's allocation size
 constexpr std::uint64_t kKnownAu = 0xffff'0000'0000'0001ULL;
 const Clock::time_point kOpened{Clock::duration{1'000'000}};
+const Clock::time_point kDrainStart{Clock::duration{2'000'000}};
 
 HeldAu idr() {
     HeldAu au;
@@ -50,12 +51,12 @@ void to_drained(QualifiedOpen& open, const PoolCheck& check) {
     ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
     ASSERT_FALSE(open.source_change());
     ASSERT_FALSE(open.pool_allocated(check));
-    ASSERT_FALSE(open.stop_issued(2));
-    ASSERT_FALSE(open.output_returned());
-    ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 3133440, false, false, kKnownAu}));
-    ASSERT_FALSE(open.capture_dequeued(CaptureEvent{1, {5001, kSize}, 0, true, false, std::nullopt}));
-    ASSERT_FALSE(open.output_returned());
-    ASSERT_FALSE(open.finish_drain());
+    ASSERT_FALSE(open.drain_issued(2, kDrainStart));
+    ASSERT_FALSE(open.output_returned(kDrainStart));
+    ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 3133440, false, false, kKnownAu}, kDrainStart));
+    ASSERT_FALSE(open.capture_dequeued(CaptureEvent{1, {5001, kSize}, 0, true, false, std::nullopt}, kDrainStart));
+    ASSERT_FALSE(open.output_returned(kDrainStart));
+    ASSERT_FALSE(open.finish_drain(kDrainStart));
 }
 
 void to_armed(QualifiedOpen& open, const PoolCheck& check) {
@@ -99,7 +100,7 @@ TEST(QualifiedOpen, OnlyRandomAccessSelfConfiguringAusAreHeld) {
 
 TEST(QualifiedOpen, OutOfOrderStepsRefuse) {
     QualifiedOpen open{21, kOpened};
-    EXPECT_EQ(open.stop_issued(1), unqualified("sequence_violation"));
+    EXPECT_EQ(open.drain_issued(1, kDrainStart), unqualified("sequence_violation"));
     EXPECT_EQ(open.step(), OpenStep::refused);
     EXPECT_FALSE(open.may_publish(CaptureEvent{0, {5000, kSize}, 1, false, false, 1}));
 }
@@ -163,48 +164,128 @@ TEST(QualifiedOpen, DrainRules) {
         ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
         ASSERT_FALSE(open.source_change());
         ASSERT_FALSE(open.pool_allocated(check));
-        ASSERT_FALSE(open.stop_issued(1));
+        ASSERT_FALSE(open.drain_issued(1, kDrainStart));
     };
     {
         QualifiedOpen open{21, kOpened};
         start(open);
-        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, {42, kSize}, 10, false, false, kKnownAu}),
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, {42, kSize}, 10, false, false, kKnownAu}, kDrainStart),
                   unqualified("unrecorded_buffer"));
     }
     {
         QualifiedOpen open{21, kOpened};
         start(open);
-        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 10, false, true, kKnownAu}),
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 10, false, true, kKnownAu}, kDrainStart),
                   unqualified("known_frame_decode_error"));
     }
     {
         QualifiedOpen open{21, kOpened};
         start(open);
-        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 10, false, false, kKnownAu}));
-        EXPECT_EQ(open.capture_dequeued(CaptureEvent{1, {5001, kSize}, 10, false, false, std::nullopt}),
+        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 10, false, false, kKnownAu}, kDrainStart));
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{1, {5001, kSize}, 10, false, false, std::nullopt}, kDrainStart),
                   unqualified("unexpected_picture"));
     }
     {
         QualifiedOpen open{21, kOpened};
         start(open);
-        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 0, true, false, std::nullopt}));
-        ASSERT_FALSE(open.output_returned());
-        EXPECT_EQ(open.finish_drain(), unqualified("known_frame_missing"));
+        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 0, true, false, std::nullopt}, kDrainStart));
+        ASSERT_FALSE(open.output_returned(kDrainStart));
+        EXPECT_EQ(open.finish_drain(kDrainStart), unqualified("known_frame_missing"));
     }
     {
-        // LAST alone is not a complete drain: every pre-STOP OUTPUT buffer
-        // must be back too.
+        // LAST alone is not a complete drain: every OUTPUT buffer queued when
+        // the drain was requested must be back too.
         QualifiedOpen open{21, kOpened};
         start(open);
-        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 10, true, false, kKnownAu}));
-        EXPECT_EQ(open.finish_drain(), unqualified("sequence_violation"));
+        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 10, true, false, kKnownAu}, kDrainStart));
+        EXPECT_FALSE(open.drain_complete(kDrainStart + 10s));
+        EXPECT_EQ(open.finish_drain(kDrainStart + 10s), unqualified("drain_incomplete"));
     }
     {
         QualifiedOpen open{21, kOpened};
         start(open);
-        ASSERT_FALSE(open.output_returned());
-        EXPECT_EQ(open.output_returned(), unqualified("sequence_violation"));
+        ASSERT_FALSE(open.output_returned(kDrainStart));
+        EXPECT_EQ(open.output_returned(kDrainStart), unqualified("sequence_violation"));
     }
+}
+
+// #300: the L4T R39.2.2 decoder never sets LAST.
+TEST(QualifiedOpen, DrainWithoutLastCompletesOnTheExactSetAndQuiet) {
+    const auto check = checked_pool();
+    const auto start = [&check](QualifiedOpen& open) {
+        ASSERT_FALSE(open.hold(idr()));
+        ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
+        ASSERT_FALSE(open.source_change());
+        ASSERT_FALSE(open.pool_allocated(check));
+        ASSERT_FALSE(open.drain_issued(2, kDrainStart));
+    };
+    const CaptureEvent known{0, {5000, kSize}, 3133440, false, false, kKnownAu};
+    {
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        ASSERT_FALSE(open.output_returned(kDrainStart + 1ms));
+        ASSERT_FALSE(open.output_returned(kDrainStart + 2ms));
+        // The EOS event alone is never a complete drain.
+        open.eos_event(kDrainStart + 3ms);
+        EXPECT_FALSE(open.drain_complete(kDrainStart + 900ms));
+        // A picture may follow the EOS event.
+        ASSERT_FALSE(open.capture_dequeued(known, kDrainStart + 4ms));
+        EXPECT_FALSE(open.drain_complete(kDrainStart + 4ms + kDrainIdle - 1ms));
+        ASSERT_TRUE(open.drain_complete(kDrainStart + 4ms + kDrainIdle));
+        ASSERT_FALSE(open.finish_drain(kDrainStart + 4ms + kDrainIdle));
+        EXPECT_EQ(open.drain_basis(), DrainBasis::all_pictures_then_idle_without_last);
+        EXPECT_EQ(open.known_frame_index(), 0U);
+    }
+    {
+        // An OUTPUT buffer still outstanding: never complete.
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        ASSERT_FALSE(open.capture_dequeued(known, kDrainStart));
+        ASSERT_FALSE(open.output_returned(kDrainStart));
+        EXPECT_FALSE(open.drain_complete(kDrainStart + 900ms));
+        EXPECT_EQ(open.tick(kOpened + 1s), unqualified("drain_incomplete"));
+    }
+    {
+        // The same picture twice is not the exact set.
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        ASSERT_FALSE(open.capture_dequeued(known, kDrainStart));
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{1, {5001, kSize}, 10, false, false, kKnownAu}, kDrainStart),
+                  unqualified("unexpected_picture"));
+    }
+    {
+        // An unmatched picture is not the known IDR's.
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 10, false, false, std::nullopt}, kDrainStart),
+                  unqualified("unexpected_picture"));
+    }
+    {
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        ASSERT_FALSE(open.output_returned(kDrainStart));
+        ASSERT_FALSE(open.output_returned(kDrainStart));
+        EXPECT_EQ(open.finish_drain(kDrainStart + 900ms), unqualified("drain_incomplete"));
+    }
+    {
+        // LAST, where a decoder sets it, needs no quiet period.
+        QualifiedOpen open{21, kOpened};
+        start(open);
+        ASSERT_FALSE(open.capture_dequeued(CaptureEvent{0, {5000, kSize}, 3133440, true, false, kKnownAu}, kDrainStart));
+        ASSERT_FALSE(open.output_returned(kDrainStart));
+        ASSERT_FALSE(open.output_returned(kDrainStart));
+        ASSERT_TRUE(open.drain_complete(kDrainStart));
+        ASSERT_FALSE(open.finish_drain(kDrainStart));
+        EXPECT_EQ(open.drain_basis(), DrainBasis::last_flag);
+    }
+}
+
+TEST(QualifiedOpen, UnprovenKnownFrameRetirementRefuses) {
+    const auto check = checked_pool();
+    QualifiedOpen open{21, kOpened};
+    to_drained(open, check);
+    ASSERT_FALSE(open.known_frame_checked(true));
+    EXPECT_EQ(open.known_frame_retired(false), unqualified("known_frame_unretired"));
 }
 
 TEST(QualifiedOpen, PixelMismatchRefuses) {
@@ -257,8 +338,8 @@ TEST(QualifiedOpen, IdentityIsCheckedPerIndex) {
         ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
         ASSERT_FALSE(open.source_change());
         ASSERT_FALSE(open.pool_allocated(check));
-        ASSERT_FALSE(open.stop_issued(1));
-        EXPECT_EQ(open.capture_dequeued(CaptureEvent{2, {5000, kSize}, 10, false, false, kKnownAu}),
+        ASSERT_FALSE(open.drain_issued(1, kDrainStart));
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{2, {5000, kSize}, 10, false, false, kKnownAu}, kDrainStart),
                   unqualified("unrecorded_buffer"));
     }
     {
@@ -289,8 +370,8 @@ TEST(QualifiedOpen, DequeueChecksTheWholeIdentity) {
         ASSERT_FALSE(open.known_idr_submitted(kKnownAu));
         ASSERT_FALSE(open.source_change());
         ASSERT_FALSE(open.pool_allocated(check));
-        ASSERT_FALSE(open.stop_issued(1));
-        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, {5000, kSize - 4096}, 10, false, false, kKnownAu}),
+        ASSERT_FALSE(open.drain_issued(1, kDrainStart));
+        EXPECT_EQ(open.capture_dequeued(CaptureEvent{0, {5000, kSize - 4096}, 10, false, false, kKnownAu}, kDrainStart),
                   unqualified("unrecorded_buffer"));
     }
 }

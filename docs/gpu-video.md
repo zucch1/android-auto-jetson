@@ -1,6 +1,6 @@
 # GPU video: hardware decode, GPU presentation and zero copy (#85)
 
-This contract defines required behaviour for PRs 2-10 of #85. Nothing in it is implemented yet. A change to a rule
+This contract defines required behaviour for PRs 2-10 of #85. The "As implemented" blocks say what exists. A change to a rule
 and to the acceptance checks it affects travels in the same PR as an edit of this file.
 
 Tags:
@@ -250,15 +250,17 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   Reference AUs are never skipped to pace display.
 - **Opening a qualified-layout handle** (first open, and every reopen). The first real self-configuring random-access
   AU is **held by the worker, not submitted**, until step 5.
-  1. Open a new handle with a new `capture_generation`. Submit the built-in known IDR that matches the held AU's
-     codec, profile, bit depth, coded size and DPB parameters. The `SOURCE_CHANGE` it causes is the only one allowed.
-     Allocate the capture pool and record its buffer identities (inode and size).
-  2. With both queues streaming, issue `V4L2_DEC_CMD_STOP` after queuing the known IDR (a decoder may hold a picture
-     back until it drains). Service both queues until CAPTURE returns `V4L2_BUF_FLAG_LAST` **and** every pre-STOP
-     OUTPUT buffer has come back; only then is the drain complete. Take the identified non-empty picture, sample it
-     through the real import path with the allowlist entry's layout, and check a small region. Its identity is
-     reserved: it never reaches the mailbox, pacing, presentation telemetry, startup credit or a decoded-frame
-     callback.
+  1. Open a new handle with a new `capture_generation`. Submit the built-in known IDR of the held AU's class
+     (codec, bit depth and visible size), with the drain request right behind it (step 2). A held AU whose profile
+     or DPB parameters need another pool raises a second `SOURCE_CHANGE`, which refuses the handle. The
+     `SOURCE_CHANGE` the known IDR causes is the only one allowed. Allocate the capture pool and record its buffer
+     identities (inode and size).
+  2. Drain the known IDR (**Drain completion**, below). The request is an empty OUTPUT buffer (`bytesused` 0) queued
+     with the IDR: the L4T R39.2.2 decoder raises no `SOURCE_CHANGE` and decodes nothing for a lone access unit, and
+     `V4L2_DEC_CMD_STOP` does not flush it [M: E14, E15]. With CAPTURE streaming, service both queues until the drain
+     is complete. Take the identified non-empty picture, sample it through the real import path with the allowlist
+     entry's layout, and check a small region. Its identity is reserved: it never reaches the mailbox, pacing,
+     presentation telemetry, startup credit or a decoded-frame callback.
   3. Complete its retirement (§4). `STREAMOFF` both queues, which empties them. Keep the same indexed CAPTURE
      allocations and plane identities: no `REQBUFS`. Requeue the CAPTURE buffers that are safe, then `STREAMON` both.
   4. Restarting is a seek and does not clear the driver's parameter sets. The held AU must therefore carry every
@@ -270,21 +272,31 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
     report a colour or crop change with the same backing; refusing those too is a choice of this contract. If
     the held AU itself caused it, this configuration cannot be validated this way: `layout_unqualified` (cause
     `pool_replaced`), without retrying the same probe.
-  - **Deadline:** 1 s from open to step 5, else `layout_unqualified` (cause `validation_timeout`). AUs that wait count
-    against §7's byte and age limits. When those run out, the held AUs are dropped and counted, and one recovery
+  - **Deadline:** 1 s from open to step 5, else `layout_unqualified` (cause `validation_timeout`, or
+    `drain_incomplete` when it passes during step 2). AUs that wait count against §7's byte and age limits. When those run out, the held AUs are dropped and counted, and one recovery
     keyframe is requested through the existing rate-limited coordinator.
-  - **Not measured yet:** whether the decoder keeps its pool from the known IDR to a real IDR with other parameter
-    sets, and whether steps 3-4 leave it clean. PR 4 measures this **first**, for each allowlist class. If no class
-    keeps its pool, route A has no acceptable validation and stays unavailable until the owner approves another rule
-    for §3. The per-pool check is not dropped silently.
+  - **Measured for H.264 and H.265 at 800x480, 1280x720, 1920x1080 and 2560x1440** [M: E14, E15]: the decoder keeps
+    its pool from the known IDR to a real IDR with other parameter sets, and steps 3-4 leave it clean. A class where
+    it does not keep the pool is refused (`pool_replaced`). The per-pool check is not dropped silently.
+- **Drain completion** (known IDR, end of stream, and changes detected before submission). The drain is complete:
+  - when CAPTURE has returned `V4L2_BUF_FLAG_LAST` and every OUTPUT buffer queued at the request is back (the
+    preferred basis, `v4l2_buf_flag_last`); or, without LAST,
+  - when every expected picture has arrived exactly once, by timestamp (for the known IDR only its own; for a stream
+    every accepted AU with a picture that has not come out yet), every such OUTPUT buffer is back, and nothing has
+    been dequeued for the idle bound of **100 ms** (`kDrainIdle`; basis
+    `all_expected_pictures_then_idle_without_last`). The L4T R39.2.2 decoder never sets LAST [M: E14]; the longest
+    silence inside any measured drain was 29 ms [M: E15].
+  - `V4L2_EVENT_EOS` is recorded but never completes a drain: a picture may follow it [M: E14].
+  - An unknown, unmatched or repeated picture refuses the drain. One still incomplete at its deadline (1 s for the
+    stream drains) is `drain_incomplete`: its missing AUs are counted lost and the handle is not reused.
 - **Profile change.** A new `unit.profile` with an IDR (`docs/INTEGRATION-CONTRACT.md` §4) gives a new stream: the
   old one goes through §9's healthy shutdown, then a new one opens as above.
 - **In-stream configuration change** (not expected from Android Auto; inferred, not measured). Both routes handle it by
   **reopening, not by reallocating on a live handle**:
   - **Detected before submission (the normal case).** The worker compares each AU's decoder configuration with the
     running one. Parameter sets may arrive before the IDR, so detection is codec-neutral, not "parse the SPS of each
-    IDR". From the changed AU on, nothing reaches the old handle. The old handle is drained (STOP, then LAST and
-    all OUTPUT buffers back) and its pictures go to the mailbox in order. Then §9's healthy shutdown runs. What opens
+    IDR". From the changed AU on, nothing reaches the old handle. The old handle is drained (**Drain completion**)
+    and its pictures go to the mailbox in order. Then §9's healthy shutdown runs. What opens
     the new handle depends on the changed AU:
     - **It is an eligible random-access AU** (**Eligible** and the leading-picture rule below apply). It
       becomes the held AU. Apart from its own undecodable leading pictures, no AU is lost if this fits §7's limits.
@@ -447,9 +459,47 @@ decoder or EGL. It includes no NVIDIA, GStreamer, EGL or Qt header, uses only th
     identities, and the requested pictures with a pixel pass.
   - The restart clips must have different parameter sets, or the experiment is not run.
   - Identities after the restart are observed again with a fresh `EXPBUF`.
-- **Left for PR 4b** (validated on the Jetson): the V4L2 adapter behind `PoolBackend`, the known IDRs per class, the
-  worker integration (mailbox, held AU, stream changes, §7 limits), the presenter's EGL import, fence creation and
-  `ContextFinished`, and every hardware test in §8 and §16.
+- **Left for PR 4b** at the time of 4a: see the blocks below.
+
+**As implemented in PR 4b-1 (V4L2 backend, measured drain, bounded calls).** Nothing in the reference display calls it
+yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-2.
+- **Libraries.** `aareceiver-consumer-gpu` gains the drain rule (`Drain.hpp`), Annex-B inspection (`Bitstream.hpp`:
+  NAL types, parameter sets, and from the SPS the coded and visible size, bit depth and VUI colour), the built-in
+  known IDRs (`KnownFrame.hpp`), the backend call watchdog (`CallWatchdog.hpp`) and an operator's provisional
+  allowlist file (`QualificationAllowlist.hpp`). `aareceiver-consumer-gpu-v4l2` (`src/consumer/v4l2_adapter/`) holds
+  the stateful decoder and the session (`ZeroCopySession.hpp`). Both build in host CI against the public UAPI;
+  `libv4l2.so.0` is loaded with `dlopen` (on the Jetson it resolves to NVIDIA's `libnvv4l2`). The presentation
+  library's import and known-frame checker are `src/display/gpu_import/` (Khronos EGL and GL headers, linked to
+  libEGL only).
+- **Known IDRs.** One per class (H.264 constrained baseline and H.265 main, 8 bit, at the four sizes), encoded in
+  software by `tools/gpu-known-idr/generate.py` and verified against the pattern with a software decoder
+  (`consumer_gpu_known_idr`). Five 192x192 patches of random flat cells (corners and centre) on grey; the check
+  samples each cell's interior through the real import and fails above 0.5% of pixels off by more than 8 levels.
+- **Colour** comes from the stream's SPS VUI (the decoder's own colour fields are not used, #279).
+- **Allowlist.** An entry may fix explicit plane-1 offset and allocation size for one coded size (800x480). The
+  qualification file only yields provisional entries; the shipped allowlist stays empty.
+- **Session.** One decode owner thread makes every backend call. Intake is bounded (4 MiB, 5 s retention); frames
+  reach the caller through the one-slot mailbox; the pending entry goes back before a credit is spent; capture pools
+  are `MIN_BUFFERS_FOR_CAPTURE` + 4 (three credits and one in transit).
+- **Stream changes.** A parameter set that differs from the handle's (byte comparison; repeats are not changes) is
+  detected before submission: drain, then reopen at that AU if it is a self-configuring random-access AU, else drop
+  until one (`lost_stream_change`) and request a keyframe. A change the decoder reports (`SOURCE_CHANGE`) faults the
+  handle, counts what was in flight and reopens at the next eligible AU. Three faults without a published picture
+  stop the path. **Not implemented:** retaining headers sent ahead of their IDR, leading-picture drops, the 5 s
+  `stream_change_key_timeout`, and the missed path's drain to LAST (this decoder never sets it).
+- **Faults and hangs (#297 F2).** Every device call, and the known-frame check, runs under the call watchdog (the 1 s
+  open deadline while opening, 500 ms after). A stuck call gives one fault, `restart_required`; `close()` returns
+  within the teardown bound and the stuck owner's resources are never released. `CapturePool`'s backend lock is timed:
+  `poll` never waits, `acquire` faults after 500 ms (`backend_call_blocked`), and `shutdown` reports
+  `restart_required` at its deadline. A retired pool is announced to the presenter (`on_detach`, §9 step 2) and has
+  1 s to be released.
+- **Measured limitation: one access unit of hold.** This decoder returns each picture only after the next access unit
+  is queued; delimiters, an end-of-sequence NAL and the public display-delay controls (refused) do not change it [M:
+  E15]. Decode latency is therefore at least one frame interval, which §16's decode targets do not allow. It blocks
+  `automatic` eligibility until solved with a public interface or accepted by the owner.
+- **Left for PR 4b-2 and later:** the presenter's import cache, fences and `ContextFinished`, the display decode
+  session and `--video-path=gpu_zero_copy`, the copy counters and harness of §16 gate 2, the 100-reopen and §8 change
+  matrix of gates 4-5 in full (E15 covers part), telemetry gate 7, and PR 8-10.
 
 ## 10. Presentation modes and default eligibility [P]
 
@@ -974,3 +1024,31 @@ calls with their caller, and non-null `glTexImage2D`/`glTexSubImage2D`. 120 fram
   proprietary (nvidia-l4t-multimedia-openrm).
 - `gst-nvvideo4linux2` is LGPLv2; `libnvv4l2` is LGPL-2.1; `v4l2_nv_extensions.h` is BSD-3-Clause.
 - Agreement: `/usr/src/jetson_multimedia_api/Tegra_Software_License_Agreement-Tegra-Linux.txt`, §1.1(d) and §2.4.
+
+**E14. Layout probe and drain** (probe `probefix-9`, #299 and #300, 2026-12-02/03; H.264 and H.265 at 800x480,
+1280x720, 1920x1080 and 2560x1440).
+- `V4L2_DEC_CMD_STOP` with CAPTURE streaming returned success but did not flush: 69 of 70 pictures, no LAST, no EOS.
+  An empty OUTPUT buffer flushed all 70 and returned every OUTPUT buffer; `V4L2_EVENT_EOS` was raised, with up to one
+  picture after it. `V4L2_BUF_FLAG_LAST` never appeared.
+- STREAMOFF then STREAMON without `REQBUFS` into an IDR with other parameter sets kept every per-index identity,
+  raised no `SOURCE_CHANGE`, and gave correct pixels.
+- Modifier `0x0300000000606014` gave reference-matching pixels in every row. At 800x480 the plane-1 offset (442,368)
+  follows no row alignment.
+
+**E15. Route A backend on the Jetson** (PR 4b-1 hardware tests `aa_gpu_hw_test`, 2026-12-03, the platform of E14;
+provisional entries derived from E14).
+- All 8 classes: open with the known IDR (0 mismatched pixels, largest error 2 levels), LAST-less drain, restart
+  without `REQBUFS`, then 30 clip pictures each with whole-frame PSNR ≥ 70.7 dB and edge strips ≥ 67.2 dB against a
+  software decode. With the known IDRs `MIN_BUFFERS_FOR_CAPTURE` was 7 and 11 buffers were granted.
+- Opens took 156-227 ms, and 490 ms for the first (checker context creation). 100 reopens at 1080p H.264:
+  166-263 ms, of which the drain took 112-118 ms, 100 ms of that being the idle bound.
+- Longest silence inside a drain: 29 ms (2560x1440 H.264, end of stream). With a 2 s bound, ten runs each at 1080p
+  H.264 and 1440p H.265 saw 20 ms at most.
+- A lone known IDR raised no `SOURCE_CHANGE` within 1.5 s. With the empty buffer behind it, `SOURCE_CHANGE` came after
+  3-4 ms and the picture and EOS after 23-31 ms. With an access-unit delimiter appended, `SOURCE_CHANGE` came but the
+  picture waited for the flush. `CMD_STOP` could not be issued on a lone IDR (CAPTURE is never set up).
+- Stream pictures sent 100 ms apart came out only after the next AU was queued (none before it; median latency
+  105-113 ms): plain, with a delimiter in its own buffer, with an end-of-sequence NAL, and with
+  `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)`, which the decoder refused.
+- A 5 s presenter pause holding its three credits: 150 of 150 paced AUs decoded (H.264 and H.265 720p).
+- A wrong modifier (`0x0300000000606010`) was refused as `known_frame_mismatch` before anything was published.
