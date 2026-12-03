@@ -13,6 +13,7 @@
 #include <QThread>
 #include <QWidget>
 #include <gtest/gtest.h>
+#include <gtest/gtest-spi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -33,10 +34,14 @@ constexpr auto stall_shader_env = "AA_TEST_UPLOAD_STALL_SHADER_DELETE";
 // Test-only: one watched GL call in the shader child's warm-up runs past the
 // driver deadline, as a slow software-GL runner can (#298 CI).
 constexpr auto slow_warmup_env = "AA_TEST_UPLOAD_SLOW_WARMUP";
-// A child whose renderer faulted before its injected stall began: the
-// precondition failed, not the behaviour under test.
+// Test-only: a watched call in the shader child's teardown runs past the
+// driver deadline before the injected stall (a teardown regression).
+constexpr auto slow_teardown_env = "AA_TEST_UPLOAD_SLOW_TEARDOWN";
+// A child whose renderer faulted during its warm-up, before teardown began:
+// the precondition failed, not the behaviour under test.
 constexpr int kFaultBeforeStallExit = 77;
 std::atomic<bool> stall_started{false};
+std::atomic<bool> teardown_started{false};
 
 [[noreturn]] void block_teardown(const char* marker) {
     stall_started = true;
@@ -60,7 +65,11 @@ void QOpenGLShaderProgram::bindAttributeLocation(const char* name, int location)
     }
     if (qEnvironmentVariable(teardown_case_env) == "shader" && std::strcmp(name, "corner") == 0) {
         QObject::connect(this, &QObject::destroyed, qApp, [] {
-            if (qEnvironmentVariableIsSet(stall_shader_env)) { block_teardown("shader_destruction_blocked"); }
+            if (qEnvironmentVariableIsSet(stall_shader_env)) {
+                // Past the deadline and the fallback's exit, before the stall.
+                if (qEnvironmentVariableIsSet(slow_teardown_env)) { QThread::msleep(2000); }
+                block_teardown("shader_destruction_blocked");
+            }
         }, Qt::DirectConnection);
     }
 }
@@ -712,18 +721,21 @@ TEST(UploadPixels, CleanShutdownCancelsFaultExit) {
 }
 
 // A stall injected at teardown ends the process through the restart
-// fallback with `cause`. A child whose renderer faulted before the stall
-// began (a watched GL call in its warm-up ran past the driver deadline on a
-// slow software-GL runner) exits kFaultBeforeStallExit instead; that attempt
-// says nothing about the stall, so it is retried (at most 3 attempts). The
-// attempt that reaches the stall must still end with exactly `cause`.
-void expect_teardown_stall_exit(const char* mode, const char* filter,
-                                const char* marker, const char* cause, bool slow_first_warmup = false) {
+// fallback with `cause`. A child whose renderer faulted during its warm-up,
+// before teardown began (a watched GL call ran past the driver deadline on
+// a slow software-GL runner) exits kFaultBeforeStallExit instead; that
+// attempt says nothing about the stall, so it is retried (at most 3
+// attempts). A fault once teardown has begun is never retried. The attempt
+// that reaches the stall must still end with exactly `cause`.
+// first_attempt_env: a test-only injection set on attempt 1 only.
+void expect_teardown_stall_exit(const char* mode, const char* filter, const char* marker, const char* cause,
+                                const char* first_attempt_env = nullptr) {
+    const bool slow_first_warmup = first_attempt_env == slow_warmup_env;
     QByteArray skipped;
     for (int attempt = 1; attempt <= 3; ++attempt) {
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert(teardown_case_env, mode);
-        if (slow_first_warmup && attempt == 1) { env.insert(slow_warmup_env, "1"); }
+        if (first_attempt_env && attempt == 1) { env.insert(first_attempt_env, "1"); }
         QProcess child;
         child.setProcessEnvironment(env);
         child.start(QGuiApplication::applicationFilePath(), {filter});
@@ -805,7 +817,7 @@ TEST(UploadPixels, ShaderDestructionStallExitsProcess) {
     item->enable_upload([&](const UploadEvent& event) {
         if (event.stage == UploadEvent::Stage::queued) { queued = true; }
         if (event.stage == UploadEvent::Stage::fence_seen) { covered = true; }
-        if (event.stage == UploadEvent::Stage::fault && !stall_started) {
+        if (event.stage == UploadEvent::Stage::fault && !teardown_started) {
             std::printf("fault_before_stall %s\n", event.reason ? event.reason : "");
             std::fflush(stdout);
             _exit(kFaultBeforeStallExit);
@@ -836,6 +848,7 @@ TEST(UploadPixels, ShaderDestructionStallExitsProcess) {
     // With no frame or swap pending, scene invalidation must still watch the
     // shader delete, even when it runs outside an explicit native detach.
     qputenv(stall_shader_env, "1");
+    teardown_started = true; // from here on, a fault is not a warm-up fault
     window.reset();
     FAIL() << "the program destructor did not block";
 }
@@ -846,7 +859,17 @@ TEST(UploadPixels, ShaderDestructionStallIsCheckedPastASlowWarmUp) {
     // stall began. Inject that on the first attempt: the test retries it and
     // still requires the stall's own cause from the attempt that reaches it.
     expect_teardown_stall_exit("shader", "--gtest_filter=UploadPixels.ShaderDestructionStallExitsProcess",
-                               "shader_destruction_blocked", "opengl_driver_timeout", true);
+                               "shader_destruction_blocked", "opengl_driver_timeout", slow_warmup_env);
+}
+
+TEST(UploadPixels, ShaderTeardownTimeoutBeforeTheStallIsNotRetried) {
+    // #298 bot review: a driver timeout in the real teardown (here injected
+    // in the shader destructor, before the stall marker) is not a warm-up
+    // fault. It must fail the check, not be retried into a later pass.
+    EXPECT_FATAL_FAILURE(
+        expect_teardown_stall_exit("shader", "--gtest_filter=UploadPixels.ShaderDestructionStallExitsProcess",
+                                   "shader_destruction_blocked", "opengl_driver_timeout", slow_teardown_env),
+        "output.contains(marker)");
 }
 
 TEST(UploadPixels, CleanTeardownDisarmsWatchdog) {
