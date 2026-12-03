@@ -77,6 +77,10 @@ struct KnownFrameVerdict final {
     // Taken after glFinish on the checker's context: the known frame's
     // retirement (§8 step 3).
     ContextFinishWitness witness{};
+    // Whether the allocation was ever handed to EGL or GL. Left true unless
+    // the checker knows it was not: touched without a valid witness
+    // quarantines the handle and its exports.
+    bool gpu_touched{true};
     std::string detail{};
 };
 

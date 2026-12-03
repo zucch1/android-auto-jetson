@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/consumer/gpu/CallWatchdog.hpp>
 
+#include <cerrno>
 #include <utility>
 
 namespace aa::consumer::gpu {
@@ -62,17 +63,36 @@ void CallWatchdog::run(const std::stop_token& stop) {
 WatchedDevice::WatchedDevice(std::shared_ptr<V4l2Device> device, std::shared_ptr<CallWatchdog> watchdog)
     : device_(std::move(device)), watchdog_(std::move(watchdog)) {}
 
+namespace {
+bool given_up(const CallWatchdog& watchdog) {
+    if (!watchdog.stalled()) {
+        return false;
+    }
+    errno = ENODEV;
+    return true;
+}
+} // namespace
+
 int WatchedDevice::open(const char* path, int flags) {
+    if (given_up(*watchdog_)) {
+        return -1;
+    }
     const CallWatchdog::Scope scope{*watchdog_, "v4l2_open"};
     return device_->open(path, flags);
 }
 
 int WatchedDevice::close(int fd) {
+    if (given_up(*watchdog_)) {
+        return -1;
+    }
     const CallWatchdog::Scope scope{*watchdog_, "v4l2_close"};
     return device_->close(fd);
 }
 
 int WatchedDevice::ioctl(int fd, unsigned long request, void* argument) {
+    if (given_up(*watchdog_)) {
+        return -1;
+    }
     const CallWatchdog::Scope scope{*watchdog_, "v4l2_ioctl"};
     return device_->ioctl(fd, request, argument);
 }

@@ -463,6 +463,9 @@ TEST(Hardware, MeasuresTheDrainGapsBehindTheIdleBound) {
             ASSERT_TRUE(run.decode_all(units, fixture->references)) << run.session->report().last_refusal;
             known.push_back(Presenter::field(run.event("gpu_open"), "drain_longest_gap_us"));
             stream.push_back(Presenter::field(run.event("gpu_drain"), "longest_gap_us"));
+            // A missing measurement (-1) must not pass as a short gap.
+            ASSERT_GE(known.back(), 0) << run.event("gpu_open");
+            ASSERT_GE(stream.back(), 0) << run.event("gpu_drain");
         }
         const long known_max = *std::max_element(known.begin(), known.end());
         const long stream_max = *std::max_element(stream.begin(), stream.end());
@@ -475,7 +478,7 @@ TEST(Hardware, MeasuresTheDrainGapsBehindTheIdleBound) {
 }
 
 // What makes the decoder raise SOURCE_CHANGE and output a single access unit
-// (§8 steps 1-2). Record only.
+// (§8 steps 1-2). Asserts the behaviour the open sequence relies on (E15).
 TEST(Hardware, MeasuresWhatBringsOutASingleKnownIdr) {
     AA_HW_OR_SKIP();
     enum class Then { nothing, flush, same_again, delimiter };
@@ -554,13 +557,30 @@ TEST(Hardware, MeasuresWhatBringsOutASingleKnownIdr) {
                       << ": source_change_ms " << source_at << " first_picture_ms " << picture_at << " pictures "
                       << pictures << " eos_ms " << eos_at << " later_flush_ms " << flush_at << " outputs_back "
                       << returned << " queued " << decoder.outputs_queued() << std::endl;
+            SCOPED_TRACE(name);
+            if (then == Then::nothing) {
+                EXPECT_EQ(source_at, -1);
+                EXPECT_EQ(pictures, 0U);
+                continue;
+            }
+            EXPECT_GE(source_at, 0);
+            EXPECT_GE(eos_at, 0);
+            EXPECT_EQ(pictures, then == Then::same_again ? 2U : 1U);
+            ASSERT_GE(picture_at, 0);
+            if (then == Then::same_again) { // the second AU brings out the first
+                EXPECT_LT(picture_at, flush_at);
+            } else if (then == Then::delimiter) { // only a flush does
+                ASSERT_GE(flush_at, 0);
+                EXPECT_GE(picture_at, flush_at);
+            }
         }
     }
 }
 
 // Whether a stream picture comes out before the next access unit is queued:
 // AUs 100 ms apart, plain, with the public display-delay controls set to 0, and
-// with an access-unit delimiter in its own buffer after each AU. Record only.
+// with an access-unit delimiter in its own buffer after each AU. Asserts the
+// measured hold (E15): a change here reopens §8's latency limitation.
 TEST(Hardware, MeasuresWhetherAPictureWaitsForTheNextAccessUnit) {
     AA_HW_OR_SKIP();
     for (const auto codec : {VideoCodec::h264, VideoCodec::h265}) {
@@ -630,6 +650,14 @@ TEST(Hardware, MeasuresWhetherAPictureWaitsForTheNextAccessUnit) {
                           << ": pictures " << pictures << "/" << fixture->units.size() << " out_before_next_au "
                           << before_next << " latency_ms median "
                           << (latencies.empty() ? -1 : latencies[latencies.size() / 2]) << std::endl;
+                EXPECT_EQ(pictures, fixture->units.size() - 1); // the last one is still held
+                EXPECT_EQ(before_next, 0U);
+                ASSERT_FALSE(latencies.empty());
+                EXPECT_GE(latencies[latencies.size() / 2], 100);
+                if (variant == 2) {
+                    EXPECT_NE(controls.find("enable=S_CTRL:"), std::string::npos) << controls; // refused
+                    EXPECT_NE(controls.find("zero=S_CTRL:"), std::string::npos) << controls;
+                }
             }
         }
     }
@@ -646,8 +674,13 @@ TEST(Hardware, MeasuresWhichStreamsKeepTheKnownPoolAndTheirHold) {
     ASSERT_NE(fixture, nullptr);
     const KnownIdr* known = find_known_idr(VideoCodec::h264, 8, 1280, 720);
     ASSERT_NE(known, nullptr);
-    for (const auto& [name, stream] : {std::pair<const char*, const Clip*>{"x264 BT.709 clip", encoded.get()},
-                                       std::pair<const char*, const Clip*>{"720p baseline fixture", fixture.get()}}) {
+    struct Stream {
+        const char* name;
+        const Clip* clip;
+        unsigned hold; // AUs a picture waits for
+    };
+    for (const auto& [name, stream, hold] : {Stream{"x264 BT.709 clip", encoded.get(), 1},
+                                             Stream{"720p baseline fixture", fixture.get(), 2}}) {
         auto opened = v4l2::StatefulDecoder::open(platform().device, kDecoderDevice, VideoCodec::h264, 6,
                                                   4U * 1024U * 1024U);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<v4l2::StatefulDecoder>>(opened));
@@ -699,6 +732,7 @@ TEST(Hardware, MeasuresWhichStreamsKeepTheKnownPoolAndTheirHold) {
             sent = i + 1;
             service(100ms, true);
             out_after += std::to_string(pictures) + ' ';
+            EXPECT_EQ(pictures, sent > hold ? sent - hold : 0U) << name << " after AU " << sent;
         }
         ASSERT_EQ(decoder.queue_output({}, 2), v4l2::Io::ok);
         service(500ms, true);
@@ -706,7 +740,7 @@ TEST(Hardware, MeasuresWhichStreamsKeepTheKnownPoolAndTheirHold) {
                   << change_after_au << ", pictures out after AU 1.." << kUnits << ": " << out_after
                   << "total with flush " << pictures << std::endl;
         EXPECT_EQ(change_after_au, -1);
-        EXPECT_EQ(pictures, kUnits);
+        EXPECT_EQ(pictures, kUnits) << name; // the flush brings out the rest
     }
 }
 
