@@ -149,6 +149,16 @@ if(NOT CMAKE_CROSSCOMPILING)
         add_test(NAME dummy_display_zero_copy_sessions COMMAND aa_zero_copy_display_test)
         set_tests_properties(dummy_display_zero_copy_sessions PROPERTIES
             ENVIRONMENT "PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent" TIMEOUT 60)
+        add_executable(aa_zero_copy_window_test tests/quick_video/zero_copy_window_test.cpp)
+        target_link_libraries(aa_zero_copy_window_test PRIVATE aareceiver-display-qt aa_quick_video GTest::gtest)
+        target_include_directories(aa_zero_copy_window_test PRIVATE src/display/qt_adapter)
+        set_target_properties(aa_zero_copy_window_test PROPERTIES
+            CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+        list(APPEND AA_DISPLAY_WARN_TARGETS aa_zero_copy_window_test)
+        add_test(NAME dummy_display_zero_copy_window COMMAND aa_zero_copy_window_test)
+        set_tests_properties(dummy_display_zero_copy_window PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
+            TIMEOUT 60)
         if(AA_ENABLE_GPU_V4L2)
             # Jetson hardware test of the zero-copy node (skips elsewhere).
             add_executable(aa_zero_copy_quick_hw_test tests/quick_video/zero_copy_quick_hw_test.cpp)
