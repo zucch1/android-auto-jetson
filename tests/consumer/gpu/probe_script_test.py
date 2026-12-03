@@ -81,16 +81,19 @@ def main() -> int:
         (evidence / 'h264-1920x1080.json').write_text(json.dumps({
             'egl': {'vendor': 'V', 'version': '1.5', 'modifiers': []},
             'capture': {'buffers': []},
-            'decode': {'pictures': 20, 'pictures_requested': 60, 'insufficient_evidence': True},
+            'decode': {'pictures': 20, 'pictures_requested': 60, 'insufficient_evidence': True,
+                       'error_buffers': 0, 'stop_failed': False},
             'checked': [],
             'reopen': {'restart_pass': False, 'restarted_without_reqbufs': True, 'source_changes_after_restart': 0,
                        'pictures': 20, 'aus_queued': 70, 'last_seen': True, 'timed_out': False,
                        'identities_after_restart_match': False, 'reexport_returned_held_fd': True,
-                       'output_from_unrecorded_buffer': False, 'checked': []}}))
+                       'output_from_unrecorded_buffer': False, 'checked': [], 'error_buffers': 1,
+                       'stop_failed': False, 'drains_clean': False}}))
         summary = bash('summarize_evidence "$1"', str(evidence))
         check(summary.returncode == 0, f'summarize_evidence failed: {summary.stderr}')
         for needle in ('identities_after_restart_match=False', 'reexport_returned_held_fd=True',
-                       'restart_pass=False', 'INSUFFICIENT EVIDENCE: 20 of 60'):
+                       'restart_pass=False', 'INSUFFICIENT EVIDENCE: 20 of 60', 'drains_clean=False',
+                       'error_buffers=1', 'first_stop_failed=False'):
             check(needle in summary.stdout, f'summary lacks {needle!r}: {summary.stdout!r}')
 
         if shutil.which('gst-launch-1.0'):

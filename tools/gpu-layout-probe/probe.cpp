@@ -1159,8 +1159,14 @@ int main(int argc, char** argv) {
         }
         const RestartEvidence evidence{restarted, reopened.last_seen, reopened.outputs_back, reopened.timed_out,
                                        session.source_changes - changes_before, identities_kept, unrecorded,
-                                       reopened.pictures, options.check_frames, any_pixel_pass};
-        json += "],\"restart_pass\":";
+                                       reopened.pictures, options.check_frames, any_pixel_pass,
+                                       reopened.error_buffers, reopened.stop_failed, first.error_buffers,
+                                       first.stop_failed, first.timed_out};
+        json += "],\"stop_failed\":";
+        json += reopened.stop_failed ? "true" : "false";
+        json += ",\"drains_clean\":";
+        json += restart_drains_clean(evidence) ? "true" : "false";
+        json += ",\"restart_pass\":";
         json += restart_evidence_pass(evidence) ? "true" : "false";
         json += "}";
         if (second_reference.file != nullptr) {

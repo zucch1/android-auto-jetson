@@ -259,7 +259,10 @@ inline CandidateVerdict judge(const PixelEvidence& evidence, unsigned requested,
 // §8 "measured first" as one verdict: the restart is evidence only with a
 // complete drain and no timeout, no SOURCE_CHANGE after the restart, the
 // same per-index allocations (re-observed), every output from a recorded
-// buffer, the requested number of pictures, and a pixel pass on them.
+// buffer, the requested number of pictures, and a pixel pass on them. Both
+// phases must also drain cleanly: STOP accepted and no CAPTURE buffer flagged
+// V4L2_BUF_FLAG_ERROR (an errored buffer, even an errored LAST, is never
+// evidence, and pixel comparisons skip it).
 struct RestartEvidence {
     bool restarted{};
     bool last_seen{};
@@ -271,13 +274,23 @@ struct RestartEvidence {
     unsigned pictures{};
     unsigned requested{};
     bool any_pixel_pass{};
+    unsigned error_buffers{};       // after the restart
+    bool stop_failed{};             // after the restart
+    unsigned first_error_buffers{}; // the original drain
+    bool first_stop_failed{};
+    bool first_timed_out{};
 };
+
+inline bool restart_drains_clean(const RestartEvidence& evidence) {
+    return evidence.error_buffers == 0 && !evidence.stop_failed && evidence.first_error_buffers == 0
+        && !evidence.first_stop_failed && !evidence.first_timed_out;
+}
 
 inline bool restart_evidence_pass(const RestartEvidence& evidence) {
     return evidence.restarted && evidence.last_seen && evidence.outputs_back && !evidence.timed_out
         && evidence.source_changes_after_restart == 0 && evidence.identities_match
         && !evidence.output_from_unrecorded_buffer && evidence.requested > 0
-        && evidence.pictures >= evidence.requested && evidence.any_pixel_pass;
+        && evidence.pictures >= evidence.requested && evidence.any_pixel_pass && restart_drains_clean(evidence);
 }
 
 // Buffer index -> (inode, allocation size), observed by a fresh EXPBUF + fstat.

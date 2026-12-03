@@ -151,6 +151,24 @@ int main() {
         broken = restart;
         broken.any_pixel_pass = false;
         expect(!restart_evidence_pass(broken), "no pixel pass fails");
+        // Bot P2: full pixel evidence plus one errored CAPTURE buffer (for
+        // example an errored LAST after the requested sample) is no pass, in
+        // either phase; neither is a refused STOP.
+        broken = restart;
+        broken.error_buffers = 1;
+        expect(!restart_evidence_pass(broken), "an errored buffer after the restart fails");
+        broken = restart;
+        broken.first_error_buffers = 1;
+        expect(!restart_evidence_pass(broken), "an errored buffer in the original drain fails");
+        broken = restart;
+        broken.stop_failed = true;
+        expect(!restart_evidence_pass(broken), "a refused STOP after the restart fails");
+        broken = restart;
+        broken.first_stop_failed = true;
+        expect(!restart_evidence_pass(broken), "a refused STOP in the original drain fails");
+        broken = restart;
+        broken.first_timed_out = true;
+        expect(!restart_evidence_pass(broken), "a timed-out original drain fails");
     }
     {
         // Review P2-7: swapped allocations keep the inode set, not the map.
