@@ -475,6 +475,10 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   software by `tools/gpu-known-idr/generate.py` and verified against the pattern with a software decoder
   (`consumer_gpu_known_idr`). Five 192x192 patches of random flat cells (corners and centre) on grey; the check
   samples each cell's interior through the real import and fails above 0.5% of pixels off by more than 8 levels.
+  Each has **one reference frame**. The decoder sizes the pool from the DPB parameters: all-intra known IDRs (no
+  reference frame) got a larger pool than the repository's baseline fixture needs, and its held AU replaced it [M:
+  E15]. A stream whose parameter sets need yet another pool is still refused (`pool_replaced`); the phones' actual
+  parameter sets have not been tried.
 - **Colour** comes from the stream's SPS VUI (the decoder's own colour fields are not used, #279).
 - **Allowlist.** An entry may fix explicit plane-1 offset and allocation size for one coded size (800x480). The
   qualification file only yields provisional entries; the shipped allowlist stays empty.
@@ -493,10 +497,10 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   `poll` never waits, `acquire` faults after 500 ms (`backend_call_blocked`), and `shutdown` reports
   `restart_required` at its deadline. A retired pool is announced to the presenter (`on_detach`, §9 step 2) and has
   1 s to be released.
-- **Measured limitation: one access unit of hold.** This decoder returns each picture only after the next access unit
-  is queued; delimiters, an end-of-sequence NAL and the public display-delay controls (refused) do not change it [M:
-  E15]. Decode latency is therefore at least one frame interval, which §16's decode targets do not allow. It blocks
-  `automatic` eligibility until solved with a public interface or accepted by the owner.
+- **Measured limitation: the decoder holds pictures.** It returns a picture only after one more access unit is queued
+  (two for the baseline fixture); delimiters, an end-of-sequence NAL and the public display-delay controls (refused)
+  do not change it [M: E15]. Decode latency is therefore at least one frame interval, which §16's decode targets do
+  not allow. It blocks `automatic` eligibility until solved with a public interface or accepted by the owner.
 - **Left for PR 4b-2 and later:** the presenter's import cache, fences and `ContextFinished`, the display decode
   session and `--video-path=gpu_zero_copy`, the copy counters and harness of §16 gate 2, the 100-reopen and §8 change
   matrix of gates 4-5 in full (E15 covers part), telemetry gate 7, and PR 8-10.
@@ -1038,17 +1042,21 @@ calls with their caller, and non-null `glTexImage2D`/`glTexSubImage2D`. 120 fram
 **E15. Route A backend on the Jetson** (PR 4b-1 hardware tests `aa_gpu_hw_test`, 2026-12-03, the platform of E14;
 provisional entries derived from E14).
 - All 8 classes: open with the known IDR (0 mismatched pixels, largest error 2 levels), LAST-less drain, restart
-  without `REQBUFS`, then 30 clip pictures each with whole-frame PSNR ≥ 70.7 dB and edge strips ≥ 67.2 dB against a
-  software decode. With the known IDRs `MIN_BUFFERS_FOR_CAPTURE` was 7 and 11 buffers were granted.
-- Opens took 156-227 ms, and 490 ms for the first (checker context creation). 100 reopens at 1080p H.264:
-  166-263 ms, of which the drain took 112-118 ms, 100 ms of that being the idle bound.
+  without `REQBUFS`, then 30 clip pictures each with whole-frame PSNR ≥ 70.7 dB and edge strips ≥ 67.3 dB against a
+  software decode. `MIN_BUFFERS_FOR_CAPTURE` with the known IDRs: 5 for H.264 (9 granted), 7 for H.265 (11 granted).
+- The repository's 720p baseline fixture (no colour description, POC type 0): 90 of 90 pictures, PSNR ≥ 79.7 dB.
+  With earlier all-intra known IDRs (no reference frame, `MIN_BUFFERS` 7) its held AU raised `SOURCE_CHANGE`.
+- Opens took 147-206 ms (490 ms for the first of one process: checker context creation). 100 reopens at 1080p H.264:
+  163-199 ms, of which the drain took 110-120 ms, 100 ms of that being the idle bound.
 - Longest silence inside a drain: 29 ms (2560x1440 H.264, end of stream). With a 2 s bound, ten runs each at 1080p
-  H.264 and 1440p H.265 saw 20 ms at most.
+  H.264 and 1440p H.265 saw 20.3 ms at most.
 - A lone known IDR raised no `SOURCE_CHANGE` within 1.5 s. With the empty buffer behind it, `SOURCE_CHANGE` came after
-  3-4 ms and the picture and EOS after 23-31 ms. With an access-unit delimiter appended, `SOURCE_CHANGE` came but the
+  3-4 ms and the picture and EOS after 23-32 ms. With an access-unit delimiter appended, `SOURCE_CHANGE` came but the
   picture waited for the flush. `CMD_STOP` could not be issued on a lone IDR (CAPTURE is never set up).
-- Stream pictures sent 100 ms apart came out only after the next AU was queued (none before it; median latency
-  105-113 ms): plain, with a delimiter in its own buffer, with an end-of-sequence NAL, and with
-  `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)`, which the decoder refused.
+- Pictures of access units sent 100 ms apart: one AU behind for x264 clips (median latency 105-113 ms), two for the
+  baseline fixture. Delimiters, a delimiter in its own buffer, an end-of-sequence NAL (development run only) and
+  `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)`, which the decoder refused, did not change it.
 - A 5 s presenter pause holding its three credits: 150 of 150 paced AUs decoded (H.264 and H.265 720p).
 - A wrong modifier (`0x0300000000606010`) was refused as `known_frame_mismatch` before anything was published.
+- One open took 1015 ms (`drain_incomplete`; device open 359 ms, capture setup 558 ms) while the test harness held
+  every class's reference clips in memory; it was not seen after the harness stopped doing that.
