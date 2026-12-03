@@ -259,47 +259,6 @@ inline CandidateVerdict judge(const PixelEvidence& evidence, unsigned requested,
                             pixel_pass(evidence, requested, threshold)};
 }
 
-// §8 "measured first" as one verdict: the restart is evidence only with a
-// complete drain and no timeout, no SOURCE_CHANGE after the restart, the
-// same per-index allocations (re-observed), every output from a recorded
-// buffer, the requested number of pictures, and a pixel pass on them.
-struct RestartEvidence {
-    bool restarted{};
-    bool last_seen{};
-    bool outputs_back{};
-    bool timed_out{};
-    unsigned source_changes_after_restart{};
-    bool identities_match{};
-    bool output_from_unrecorded_buffer{};
-    unsigned pictures{};
-    unsigned requested{};
-    bool any_pixel_pass{};
-};
-
-// Every unmet condition, named; empty means the restart evidence passes.
-inline std::vector<std::string> restart_failures(const RestartEvidence& evidence) {
-    std::vector<std::string> reasons;
-    const auto need = [&reasons](bool condition, std::string reason) {
-        if (!condition) {
-            reasons.push_back(std::move(reason));
-        }
-    };
-    need(evidence.restarted, "the restart did not happen");
-    need(evidence.last_seen, "the drain after the restart never returned LAST");
-    need(evidence.outputs_back, "OUTPUT buffers did not all come back after the restart");
-    need(!evidence.timed_out, "the decode after the restart hit the time limit");
-    need(evidence.source_changes_after_restart == 0, "SOURCE_CHANGE after the restart");
-    need(evidence.identities_match, "per-index allocation identities changed");
-    need(!evidence.output_from_unrecorded_buffer, "output came from an unrecorded buffer");
-    need(evidence.requested > 0 && evidence.pictures >= evidence.requested,
-         "fewer pictures than requested after the restart: " + std::to_string(evidence.pictures) + " decoded, "
-             + std::to_string(evidence.requested) + " requested");
-    need(evidence.any_pixel_pass, "no candidate passed the pixel gate after the restart");
-    return reasons;
-}
-
-inline bool restart_evidence_pass(const RestartEvidence& evidence) { return restart_failures(evidence).empty(); }
-
 // Buffer index -> (inode, allocation size), observed by a fresh EXPBUF + fstat.
 using IdentityMap = std::map<std::uint32_t, std::pair<std::uint64_t, std::uint64_t>>;
 
@@ -316,6 +275,30 @@ enum class DrainMethod { decoder_cmd_stop, empty_output_buffer };
 
 inline const char* drain_method_name(DrainMethod method) {
     return method == DrainMethod::decoder_cmd_stop ? "decoder_cmd_stop" : "empty_output_buffer";
+}
+
+// --drain: "auto" (the decoder command, then the empty buffer) or a comma
+// separated order of "cmd-stop" and "empty-output".
+inline std::optional<std::vector<DrainMethod>> parse_drains(std::string_view text) {
+    if (text == "auto") {
+        return std::vector<DrainMethod>{DrainMethod::decoder_cmd_stop, DrainMethod::empty_output_buffer};
+    }
+    std::vector<DrainMethod> methods;
+    for (;;) {
+        const auto comma = text.find(',');
+        const auto name = text.substr(0, comma);
+        if (name == "cmd-stop") {
+            methods.push_back(DrainMethod::decoder_cmd_stop);
+        } else if (name == "empty-output") {
+            methods.push_back(DrainMethod::empty_output_buffer);
+        } else {
+            return std::nullopt;
+        }
+        if (comma == std::string_view::npos) {
+            return methods;
+        }
+        text.remove_prefix(comma + 1);
+    }
 }
 
 inline unsigned expected_pictures(const std::vector<AccessUnit>& units) {
@@ -345,11 +328,41 @@ struct DecodeEvidence {
     bool last_seen{};      // CAPTURE returned V4L2_BUF_FLAG_LAST
     bool outputs_back{};   // every queued OUTPUT buffer came back
     bool timed_out{};      // the overall time limit ended the decode
+    bool idle_ended{};     // the idle bound ended the wait
+    bool eos_event{};      // V4L2_EVENT_EOS arrived after a drain request
 };
 
-// The drain is complete only with CAPTURE's LAST and every OUTPUT buffer back.
-inline bool drain_complete(const DecodeEvidence& evidence) {
-    return evidence.last_seen && evidence.outputs_back && !evidence.timed_out;
+// On what grounds a decode counts as finished.
+enum class Completion {
+    none,
+    last_flag, // CAPTURE returned LAST and every OUTPUT buffer came back
+    // No LAST at all, but every expected picture and every OUTPUT buffer came
+    // back after an accepted drain request and then nothing happened for the
+    // idle bound. Weaker than LAST and always labelled as such: first measured
+    // on the L4T R39.2.2 decoder, which never set LAST.
+    all_pictures_then_idle,
+};
+
+inline const char* completion_name(Completion completion) {
+    switch (completion) {
+    case Completion::last_flag: return "v4l2_buf_flag_last";
+    case Completion::all_pictures_then_idle: return "all_expected_pictures_then_idle_without_last";
+    case Completion::none: break;
+    }
+    return "none";
+}
+
+inline Completion completion_of(const DecodeEvidence& evidence) {
+    if (evidence.timed_out || !evidence.outputs_back) {
+        return Completion::none;
+    }
+    if (evidence.last_seen) {
+        return Completion::last_flag;
+    }
+    return evidence.drain_accepted && evidence.idle_ended && evidence.expected > 0
+            && evidence.pictures == evidence.expected
+        ? Completion::all_pictures_then_idle
+        : Completion::none;
 }
 
 // "Incomplete" means the run proves less than asked; "failed" means the
@@ -357,7 +370,8 @@ inline bool drain_complete(const DecodeEvidence& evidence) {
 struct DecodeVerdict {
     bool enough_pictures{};       // >= requested
     bool all_expected_pictures{}; // exactly one per picture access unit
-    bool drain_complete{};
+    Completion completion{Completion::none};
+    std::vector<std::string> notes; // how it completed, when not by LAST
     std::vector<std::string> failures;
     std::vector<std::string> incomplete;
     [[nodiscard]] bool complete() const { return failures.empty() && incomplete.empty(); }
@@ -367,7 +381,7 @@ inline DecodeVerdict assess_decode(const DecodeEvidence& evidence) {
     DecodeVerdict verdict;
     verdict.enough_pictures = evidence.requested > 0 && evidence.pictures >= evidence.requested;
     verdict.all_expected_pictures = evidence.expected > 0 && evidence.pictures == evidence.expected;
-    verdict.drain_complete = drain_complete(evidence);
+    verdict.completion = completion_of(evidence);
     const auto count = [](unsigned value) { return std::to_string(value); };
     if (evidence.error_buffers > 0) {
         verdict.failures.push_back("decoder returned " + count(evidence.error_buffers) + " CAPTURE buffer(s) flagged ERROR");
@@ -395,15 +409,22 @@ inline DecodeVerdict assess_decode(const DecodeEvidence& evidence) {
         verdict.incomplete.push_back("pictures missing: " + count(evidence.pictures) + " of "
                                      + count(evidence.expected) + " expected from the clip");
     }
-    if (!verdict.drain_complete) {
+    if (verdict.completion == Completion::all_pictures_then_idle) {
+        verdict.notes.push_back("completed WITHOUT V4L2_BUF_FLAG_LAST: all " + count(evidence.expected)
+                                + " expected pictures and all OUTPUT buffers came back, "
+                                + (evidence.eos_event ? "V4L2_EVENT_EOS arrived" : "no V4L2_EVENT_EOS")
+                                + ", then the idle bound passed");
+    } else if (verdict.completion == Completion::none) {
         std::string why;
         if (!evidence.drain_issued) {
             why = "no drain was issued";
         } else if (!evidence.last_seen) {
             why = "CAPTURE never returned V4L2_BUF_FLAG_LAST";
-        } else if (!evidence.outputs_back) {
-            why = "OUTPUT buffers were still outstanding after LAST";
-        } else {
+        }
+        if (!evidence.outputs_back) {
+            why += (why.empty() ? "" : " and ") + std::string{"OUTPUT buffers were still outstanding"};
+        }
+        if (why.empty()) {
             why = "the time limit ended the decode";
         }
         verdict.incomplete.push_back("drain incomplete: " + why
@@ -420,6 +441,47 @@ constexpr int kExitIncomplete = 3;
 inline int exit_code(bool failed, bool incomplete) {
     return failed ? kExitFailed : (incomplete ? kExitIncomplete : kExitComplete);
 }
+
+// §8 "measured first" as one verdict: the restart is evidence only with a
+// finished drain (see Completion) and no timeout, no SOURCE_CHANGE after the restart, the
+// same per-index allocations (re-observed), every output from a recorded
+// buffer, the requested number of pictures, and a pixel pass on them.
+struct RestartEvidence {
+    bool restarted{};
+    Completion completion{Completion::none}; // of the decode after the restart
+    bool outputs_back{};
+    bool timed_out{};
+    unsigned source_changes_after_restart{};
+    bool identities_match{};
+    bool output_from_unrecorded_buffer{};
+    unsigned pictures{};
+    unsigned requested{};
+    bool any_pixel_pass{};
+};
+
+// Every unmet condition, named; empty means the restart evidence passes.
+inline std::vector<std::string> restart_failures(const RestartEvidence& evidence) {
+    std::vector<std::string> reasons;
+    const auto need = [&reasons](bool condition, std::string reason) {
+        if (!condition) {
+            reasons.push_back(std::move(reason));
+        }
+    };
+    need(evidence.restarted, "the restart did not happen");
+    need(evidence.completion != Completion::none, "the drain after the restart did not complete");
+    need(evidence.outputs_back, "OUTPUT buffers did not all come back after the restart");
+    need(!evidence.timed_out, "the decode after the restart hit the time limit");
+    need(evidence.source_changes_after_restart == 0, "SOURCE_CHANGE after the restart");
+    need(evidence.identities_match, "per-index allocation identities changed");
+    need(!evidence.output_from_unrecorded_buffer, "output came from an unrecorded buffer");
+    need(evidence.requested > 0 && evidence.pictures >= evidence.requested,
+         "fewer pictures than requested after the restart: " + std::to_string(evidence.pictures) + " decoded, "
+             + std::to_string(evidence.requested) + " requested");
+    need(evidence.any_pixel_pass, "no candidate passed the pixel gate after the restart");
+    return reasons;
+}
+
+inline bool restart_evidence_pass(const RestartEvidence& evidence) { return restart_failures(evidence).empty(); }
 
 // ---- bit-identical imports ---------------------------------------------------
 

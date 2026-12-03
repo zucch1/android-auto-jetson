@@ -81,6 +81,7 @@ def main() -> int:
             record = {'aus_total': 70, 'aus_queued': 70, 'pictures': 69, 'pictures_expected': 70,
                       'pictures_requested': 60, 'drain_complete': False, 'drain_completed_by': None,
                       'last_seen': False, 'outputs_outstanding': 0, 'error_buffers': 0, 'timed_out': True,
+                      'completion_basis': 'none', 'completion_notes': [], 'pictures_after_eos_event': None,
                       'drain_attempts': [{'method': 'decoder_cmd_stop', 'request_errno': 0, 'pictures_before': 69,
                                           'pictures_after': 0, 'last_seen': False, 'eos_events': 0, 'waited_ms': 3000}],
                       'marker_buffers': [{'flags': '0x0000000000100000', 'bytesused': 0, 'after_drain_request': True}]}
@@ -104,7 +105,9 @@ def main() -> int:
                 {'modifier': '0xc', 'pitch_ignored_for_modifier': None, 'pitches_compared': [1920],
                  'pitches_import_failed': [2048], 'frames_compared': 3}],
             checked=[candidate('0xa', 1920, 0), candidate('0xa', 2048, 0), candidate('0xb', 1920, 0)],
-            reopen=dict(decode(), ran=True, restart_pass=False, restarted_without_reqbufs=True,
+            reopen=dict(decode(completion_basis='all_expected_pictures_then_idle_without_last',
+                               completion_notes=['completed WITHOUT V4L2_BUF_FLAG_LAST: why'],
+                               pictures_after_eos_event=0), ran=True, restart_pass=False, restarted_without_reqbufs=True,
                         source_changes_after_restart=0, identities_after_restart_match=False,
                         reexport_returned_held_fd=True, output_from_unrecorded_buffer=False,
                         restart_fail_reasons=['per-index allocation identities changed'], checked=[]))))
@@ -119,7 +122,9 @@ def main() -> int:
                        'restart_pass=False', f'INSUFFICIENT EVIDENCE: {reason}', 'result: incomplete (exit 3)',
                        'drain INCOMPLETE: no LAST', 'drain request decoder_cmd_stop: errno 0',
                        'pitch_ignored_for_modifier=0xa: pitches 1920,2048 gave bit-identical pixels',
-                       'pitch effect untested for modifier=0xc: only pitch 1920 imported; import failed at 2048',
+                       'pitch_effect_untested_for_modifier=0xc: only pitch 1920 imported; import failed at 2048',
+                       'completion basis all_expected_pictures_then_idle_without_last (NOT by V4L2_BUF_FLAG_LAST',
+                       'NOTE: completed WITHOUT V4L2_BUF_FLAG_LAST: why', 'pictures dequeued after V4L2_EVENT_EOS: 0',
                        'PASS: 3 candidate(s), 1 distinct import result(s)', 'not independent passes',
                        'modifiers bit-identical: 0xa, 0xb', 'restart not passed: per-index allocation identities',
                        'reopen (§8 measured first): not run: the first decode delivered 69 of 70 expected pictures'):

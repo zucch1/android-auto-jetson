@@ -551,6 +551,7 @@ struct MarkerBuffer {
 struct FeedResult {
     unsigned aus_queued{}, pictures{}, empty_buffers{}, error_buffers{}, source_changes{}, eos_events{};
     bool last_seen{}, outputs_back{}, timed_out{}, idle_ended{};
+    std::optional<unsigned> pictures_at_eos_event; // pictures dequeued when it first arrived
     unsigned outputs_outstanding{};
     std::vector<DrainAttempt> drains;
     std::vector<MarkerBuffer> markers;
@@ -691,6 +692,9 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
                 ++result.eos_events;
                 if (requested) {
                     ++result.drains.back().eos_events;
+                    if (!result.pictures_at_eos_event) {
+                        result.pictures_at_eos_event = result.pictures;
+                    }
                 }
             }
             progressed = true;
@@ -744,7 +748,6 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
             }
         }
         if (result.last_seen && outputs_queued(session) == 0) {
-            result.outputs_back = true;
             break;
         }
         if (progressed) {
@@ -767,6 +770,7 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
     }
     close_attempt();
     result.outputs_outstanding = outputs_queued(session);
+    result.outputs_back = result.outputs_outstanding == 0;
     return result;
 }
 
@@ -784,6 +788,8 @@ DecodeEvidence evidence_of(const FeedResult& result, const std::vector<AccessUni
     evidence.last_seen = result.last_seen;
     evidence.outputs_back = result.outputs_back;
     evidence.timed_out = result.timed_out;
+    evidence.idle_ended = result.idle_ended;
+    evidence.eos_event = result.pictures_at_eos_event.has_value();
     return evidence;
 }
 
@@ -808,12 +814,17 @@ std::string decode_json(const FeedResult& result, const DecodeEvidence& evidence
         + ",\"error_buffers\":" + std::to_string(result.error_buffers)
         + ",\"source_changes\":" + std::to_string(result.source_changes)
         + ",\"eos_events\":" + std::to_string(result.eos_events)
+        + ",\"pictures_after_eos_event\":"
+        + (result.pictures_at_eos_event ? std::to_string(result.pictures - *result.pictures_at_eos_event)
+                                        : std::string{"null"})
         + ",\"last_seen\":" + json_bool(result.last_seen)
         + ",\"outputs_back_after_drain\":" + json_bool(result.outputs_back)
         + ",\"outputs_outstanding\":" + std::to_string(result.outputs_outstanding)
         + ",\"timed_out\":" + json_bool(result.timed_out)
         + ",\"idle_bound_reached\":" + json_bool(result.idle_ended)
-        + ",\"drain_complete\":" + json_bool(verdict.drain_complete)
+        + ",\"drain_complete\":" + json_bool(verdict.completion != Completion::none)
+        + ",\"completion_basis\":" + json_string(completion_name(verdict.completion))
+        + ",\"completion_notes\":" + json_strings(verdict.notes)
         + ",\"drain_completed_by\":"
         + (result.last_seen && !result.drains.empty() ? json_string(drain_method_name(result.drains.back().method))
                                                       : std::string{"null"})
@@ -937,7 +948,7 @@ struct Options {
     unsigned sweep_frames{3}, check_frames{30};
     std::uint32_t extra_buffers{2}, output_buffers{6};
     // Tried in this order; the next one only if the previous never produced LAST.
-    std::vector<DrainMethod> drains{DrainMethod::decoder_cmd_stop, DrainMethod::empty_output_buffer};
+    std::vector<DrainMethod> drains{*parse_drains("auto")};
     unsigned idle_ms{3000}, limit_s{30};
     bool bt709{true};
     unsigned bit_depth{8};
@@ -949,7 +960,7 @@ void usage() {
     std::fputs("usage: gpu-layout-probe --clip FILE --codec h264|h265 [--reference I420] [--device DEV]\n"
                "       [--second-clip FILE --second-reference I420] [--modifier HEX]... [--pitch N]...\n"
                "       [--matrix bt709|bt601] [--bit-depth 8|10] [--sweep-frames N] [--check-frames N]\n"
-               "       [--extra-buffers N] [--drain auto|cmd-stop|empty-output] [--idle-ms N] [--limit-s N]\n"
+               "       [--extra-buffers N] [--drain auto|LIST of cmd-stop,empty-output] [--idle-ms N] [--limit-s N]\n"
                "       [--out FILE.json]\n"
                "exit: 0 evidence complete, 1 decoder failure, 2 setup error, 3 evidence incomplete\n",
                stderr);
@@ -1013,14 +1024,11 @@ Options parse(int argc, char** argv) {
         } else if (arg == "--extra-buffers") {
             options.extra_buffers = static_cast<std::uint32_t>(number());
         } else if (arg == "--drain") {
-            const std::string drain = value();
-            if (drain == "cmd-stop") {
-                options.drains = {DrainMethod::decoder_cmd_stop};
-            } else if (drain == "empty-output") {
-                options.drains = {DrainMethod::empty_output_buffer};
-            } else if (drain != "auto") {
+            const auto drains = parse_drains(value());
+            if (!drains) {
                 usage();
             }
+            options.drains = *drains;
         } else if (arg == "--idle-ms") {
             options.idle_ms = static_cast<unsigned>(number());
         } else if (arg == "--limit-s") {
@@ -1351,7 +1359,7 @@ int main(int argc, char** argv) {
                 + std::to_string(first_evidence.expected) + " expected pictures";
         } else if (!first_verdict.failures.empty()) {
             skip = "the first decode failed: " + first_verdict.failures.front();
-        } else if (!first_verdict.drain_complete) {
+        } else if (first_verdict.completion == Completion::none) {
             skip = "the first decode's drain did not complete";
         } else if (second_units.empty()) {
             skip = "the second clip has no access unit";
@@ -1430,7 +1438,7 @@ int main(int argc, char** argv) {
         for (const auto& candidate : reopen_candidates) {
             any_pixel_pass = any_pixel_pass || passes(candidate, options.check_frames, threshold);
         }
-        const RestartEvidence restart{restarted, reopened.last_seen, reopened.outputs_back, reopened.timed_out,
+        const RestartEvidence restart{restarted, verdict.completion, reopened.outputs_back, reopened.timed_out,
                                       session.source_changes - changes_before, identities_kept, unrecorded,
                                       reopened.pictures, options.check_frames, any_pixel_pass};
         json += ",\"reopen\":{\"second_clip\":" + json_string(options.second_clip) + ",\"ran\":" + json_bool(restarted)

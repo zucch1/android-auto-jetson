@@ -9,7 +9,7 @@
 # server, E1/E11), with nothing else using the decoder:
 #   DISPLAY=:0 tools/gpu-layout-probe/run-probe.sh [--out DIR] [--codecs "h264 h265"]
 #       [--sizes "1280x720 1920x1080 800x480 2560x1440"] [--frames N] [--device DEV]
-#       [--drain auto|cmd-stop|empty-output] [--clip CODEC:WIDTHxHEIGHT:PATH]...
+#       [--drain auto|LIST of cmd-stop,empty-output] [--idle-ms N] [--clip CODEC:WIDTHxHEIGHT:PATH]...
 #
 # Per codec and size it encodes two short asymmetric clips in software (same
 # size, different parameter sets), decodes reference I420 in software, and
@@ -27,6 +27,7 @@ sizes="1280x720 1920x1080 800x480 2560x1440"
 frames=60
 device=/dev/v4l2-nvdec
 drain=auto
+idle_ms=3000
 user_clips=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -36,6 +37,7 @@ while [ $# -gt 0 ]; do
         --frames) frames=$2; shift 2 ;;
         --device) device=$2; shift 2 ;;
         --drain) drain=$2; shift 2 ;;
+        --idle-ms) idle_ms=$2; shift 2 ;;
         --clip) user_clips+=("$2"); shift 2 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
@@ -73,10 +75,12 @@ cat "$out/platform.txt" >> "$summary"
 "$here/build-probe.sh" "$out/bin" > "$out/logs/build.log" 2>&1 || { cat "$out/logs/build.log" >&2; exit 2; }
 probe="$out/bin/gpu-layout-probe"
 sha256sum "$probe" >> "$out/platform.txt"
+# Names the sources even when run from a copy without git.
+(cd "$here" && sha256sum probe.cpp probe_core.hpp probe-lib.sh run-probe.sh) >> "$out/platform.txt"
 
 run_probe() { # name codec clip reference second second_reference
     local json="$out/json/$1.json" status=0
-    local args=(--device "$device" --codec "$2" --clip "$3" --check-frames "$frames" --drain "$drain" --out "$json")
+    local args=(--device "$device" --codec "$2" --clip "$3" --check-frames "$frames" --drain "$drain" --idle-ms "$idle_ms" --out "$json")
     [ -n "$4" ] && args+=(--reference "$4")
     [ -n "$5" ] && args+=(--second-clip "$5")
     [ -n "$6" ] && args+=(--second-reference "$6")

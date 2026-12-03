@@ -125,7 +125,7 @@ int main() {
         const CandidateVerdict full = judge(PixelEvidence{60, 60, 60, 59.3, 58.9}, 60, 50.0);
         expect(full.evidence_complete && full.pixel_pass, "complete evidence passes");
 
-        RestartEvidence restart{true, true, true, false, 0, true, false, 60, 60, true};
+        RestartEvidence restart{true, Completion::last_flag, true, false, 0, true, false, 60, 60, true};
         expect(restart_evidence_pass(restart), "complete restart evidence passes");
         auto broken = restart;
         broken.pictures = 20; // truncated, pixels otherwise perfect
@@ -134,8 +134,8 @@ int main() {
         broken.timed_out = true;
         expect(!restart_evidence_pass(broken), "timed-out drain fails");
         broken = restart;
-        broken.last_seen = false;
-        expect(!restart_evidence_pass(broken), "no LAST fails");
+        broken.completion = Completion::none;
+        expect(!restart_evidence_pass(broken), "an unfinished drain fails");
         broken = restart;
         broken.outputs_back = false;
         expect(!restart_evidence_pass(broken), "OUTPUT buffers outstanding fails");
@@ -181,9 +181,9 @@ int main() {
         // The first Jetson run: 69 pictures of a 70-AU clip, 60 requested, no
         // LAST, time limit. Enough pictures, incomplete drain: never "69 of 60
         // requested" as a shortfall.
-        const DecodeEvidence run{70, 70, 70, 60, 69, 0, true, true, false, false, true};
+        const DecodeEvidence run{70, 70, 70, 60, 69, 0, true, true, false, true, true, false, false};
         const DecodeVerdict verdict = assess_decode(run);
-        expect(verdict.enough_pictures && !verdict.all_expected_pictures && !verdict.drain_complete,
+        expect(verdict.enough_pictures && !verdict.all_expected_pictures && verdict.completion == Completion::none,
                "69 pictures: enough, but one missing and no drain");
         expect(!mentions(verdict.incomplete, "fewer pictures than requested"), "69 >= 60 is no request shortfall");
         expect(mentions(verdict.incomplete, "pictures missing: 69 of 70 expected"), "the missing picture is named");
@@ -192,8 +192,36 @@ int main() {
         expect(verdict.failures.empty() && !verdict.complete(), "incomplete, not failed");
     }
     {
-        const DecodeEvidence good{70, 70, 70, 60, 70, 0, true, true, true, true, false};
-        expect(assess_decode(good).complete(), "all pictures, LAST and OUTPUT back is complete");
+        const DecodeEvidence good{70, 70, 70, 60, 70, 0, true, true, true, true, false, false, false};
+        expect(assess_decode(good).complete() && assess_decode(good).completion == Completion::last_flag
+                   && assess_decode(good).notes.empty(),
+               "all pictures, LAST and OUTPUT back is complete");
+        // Measured on L4T R39.2.2: no LAST ever. All pictures, OUTPUT back and
+        // the idle bound complete the decode, labelled.
+        auto idle = good;
+        idle.last_seen = false;
+        idle.idle_ended = true;
+        idle.eos_event = true;
+        const DecodeVerdict without_last = assess_decode(idle);
+        expect(without_last.complete() && without_last.completion == Completion::all_pictures_then_idle,
+               "all pictures then idle completes without LAST");
+        expect(mentions(without_last.notes, "WITHOUT V4L2_BUF_FLAG_LAST") && mentions(without_last.notes, "V4L2_EVENT_EOS arrived"),
+               "the weaker basis is labelled");
+        auto weaker = idle;
+        weaker.pictures = 69;
+        expect(completion_of(weaker) == Completion::none, "a missing picture is not completed by idling");
+        weaker = idle;
+        weaker.idle_ended = false;
+        expect(completion_of(weaker) == Completion::none, "no idle bound, no completion without LAST");
+        weaker = idle;
+        weaker.outputs_back = false;
+        expect(completion_of(weaker) == Completion::none, "an OUTPUT buffer outstanding blocks it");
+        weaker = idle;
+        weaker.timed_out = true;
+        expect(completion_of(weaker) == Completion::none, "a time limit is never completion");
+        weaker = idle;
+        weaker.drain_accepted = false;
+        expect(completion_of(weaker) == Completion::none, "no accepted drain request, no completion");
         auto changed = good;
         changed.requested = 90;
         auto verdict = assess_decode(changed);
@@ -220,10 +248,20 @@ int main() {
         changed = good;
         changed.drain_accepted = false;
         changed.last_seen = false;
+        changed.idle_ended = true;
         expect(mentions(assess_decode(changed).failures, "refused every drain request"), "refused drain is a failure");
         expect(exit_code(false, false) == kExitComplete && exit_code(true, true) == kExitFailed
                    && exit_code(false, true) == kExitIncomplete,
                "exit codes: failure outranks incomplete");
+    }
+    {
+        using Methods = std::vector<DrainMethod>;
+        expect(parse_drains("auto") == Methods{DrainMethod::decoder_cmd_stop, DrainMethod::empty_output_buffer},
+               "auto tries the decoder command first");
+        expect(parse_drains("empty-output,cmd-stop")
+                   == Methods{DrainMethod::empty_output_buffer, DrainMethod::decoder_cmd_stop},
+               "an explicit order is kept");
+        expect(!parse_drains("") && !parse_drains("cmd-stop,") && !parse_drains("eos"), "unknown drain names refused");
     }
     {
         expect(on_drain_idle(true, false, 0, 2) == IdleStep::next_method, "no LAST: try the next drain method");
@@ -232,9 +270,9 @@ int main() {
         expect(on_drain_idle(false, false, 0, 2) == IdleStep::give_up, "a drain that could not be sent ends the wait");
     }
     {
-        RestartEvidence restart{true, false, true, false, 0, true, false, 59, 60, true};
+        RestartEvidence restart{true, Completion::none, true, false, 0, true, false, 59, 60, true};
         const auto reasons = restart_failures(restart);
-        expect(reasons.size() == 2 && mentions(reasons, "never returned LAST") && mentions(reasons, "59 decoded, 60 requested"),
+        expect(reasons.size() == 2 && mentions(reasons, "did not complete") && mentions(reasons, "59 decoded, 60 requested"),
                "each unmet restart condition is named once");
     }
     {

@@ -134,6 +134,7 @@ def print_decode(label, decode):
         return
     drained = (f"LAST from {decode['drain_completed_by']}" if decode.get('drain_completed_by')
                else ('LAST seen' if decode.get('last_seen') else 'no LAST'))
+    drained += f", completion basis {decode.get('completion_basis', 'not recorded')}"
     print(f"{label}: pictures {decode['pictures']} (expected {decode['pictures_expected']}, "
           f"requested {decode['pictures_requested']}); access units {decode['aus_queued']}/{decode['aus_total']}; "
           f"drain {'complete' if decode['drain_complete'] else 'INCOMPLETE'}: {drained}, "
@@ -143,9 +144,34 @@ def print_decode(label, decode):
         print(f"  drain request {attempt['method']}: errno {attempt['request_errno']}, pictures before/after "
               f"{attempt['pictures_before']}/{attempt['pictures_after']}, LAST={attempt['last_seen']}, "
               f"EOS events {attempt['eos_events']}, waited {attempt['waited_ms']} ms")
+    if decode.get('pictures_after_eos_event') is not None:
+        print(f"  pictures dequeued after V4L2_EVENT_EOS: {decode['pictures_after_eos_event']}")
+    for note in decode.get('completion_notes', []):
+        print(f'  NOTE: {note}')
     for marker in decode.get('marker_buffers', []):
         print(f"  CAPTURE marker buffer: flags {marker['flags']} bytesused {marker['bytesused']} "
               f"after_drain_request={marker['after_drain_request']}")
+
+def print_pitch(findings):
+    # One line per distinct finding, listing the modifiers it holds for.
+    lines = {}
+    for finding in findings:
+        compared = ','.join(map(str, finding['pitches_compared'])) or 'none'
+        failed = ','.join(map(str, finding['pitches_import_failed']))
+        ignored = finding['pitch_ignored_for_modifier']
+        if ignored is True:
+            text = ('pitch_ignored_for_modifier', f"pitches {compared} gave bit-identical pixels over "
+                    f"{finding['frames_compared']} frames; they are one measurement")
+        elif ignored is False:
+            text = ('pitch_changes_pixels_for_modifier', f'pitches compared: {compared}')
+        elif finding['pitches_compared']:
+            text = ('pitch_effect_untested_for_modifier', f'only pitch {compared} imported'
+                    + (f'; import failed at {failed}' if failed else ''))
+        else:
+            continue
+        lines.setdefault(text, []).append(finding['modifier'] or 'no-modifier')
+    for (label, detail), modifiers in lines.items():
+        print(f"{label}={','.join(modifiers)}: {detail}")
 
 def print_passes(label, checked):
     passing = [c for c in checked if c.get('pixel_pass')]
@@ -197,19 +223,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
             print(f"FAILURE: {reason}")
         for reason in result['incomplete_reasons']:
             print(f"INSUFFICIENT EVIDENCE: {reason}")
-    for finding in data.get('pitch_sensitivity', []):
-        name = finding['modifier'] or 'no-modifier'
-        compared = ','.join(map(str, finding['pitches_compared'])) or 'none'
-        failed = ','.join(map(str, finding['pitches_import_failed']))
-        ignored = finding['pitch_ignored_for_modifier']
-        if ignored is True:
-            print(f"pitch_ignored_for_modifier={name}: pitches {compared} gave bit-identical pixels "
-                  f"over {finding['frames_compared']} frames; they are one measurement")
-        elif ignored is False:
-            print(f"pitch changes the pixels for modifier={name} (pitches compared: {compared})")
-        elif finding['pitches_compared']:
-            print(f"pitch effect untested for modifier={name}: only pitch {compared} imported"
-                  + (f"; import failed at {failed}" if failed else ''))
+    print_pitch(data.get('pitch_sensitivity', []))
     print_passes('', data.get('checked', []))
     reopen = data.get('reopen')
     if not reopen:
@@ -217,7 +231,10 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
     elif not reopen.get('ran', True):
         print(f"reopen (§8 measured first): not run: {reopen.get('skip_reason') or 'the restart itself failed (see FAILURE)'}")
     else:
-        print(f"reopen (§8 measured first): restart_pass={reopen.get('restart_pass')} "
+        basis = reopen.get('completion_basis', 'not recorded')
+        caveat = (' (NOT by V4L2_BUF_FLAG_LAST, which design §8 step 2 names)'
+                  if basis == 'all_expected_pictures_then_idle_without_last' else '')
+        print(f"reopen (§8 measured first): restart_pass={reopen.get('restart_pass')} completion basis {basis}{caveat} "
               f"restarted_without_reqbufs={reopen['restarted_without_reqbufs']} "
               f"source_changes_after_restart={reopen['source_changes_after_restart']} "
               f"identities_after_restart_match={reopen.get('identities_after_restart_match')} "
