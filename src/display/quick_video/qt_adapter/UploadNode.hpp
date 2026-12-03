@@ -39,6 +39,7 @@ struct UploadEvent final {
 using UploadObserver = std::function<void(const UploadEvent&)>;
 
 class UploadScene;
+class VideoItem;
 
 // Test seam (#292): drive the watchdog's fence-observation paths without a GPU.
 struct UploadSceneTestAccess final {
@@ -49,6 +50,7 @@ struct UploadSceneTestAccess final {
     // What the render thread does after a swap or context release.
     static void deliver_observations(UploadScene& scene);
     static std::size_t pending_fences(UploadScene& scene);
+    static UploadScene& scene(VideoItem& item); // The item's upload scene (enable_upload first).
 };
 
 class UploadScene final {

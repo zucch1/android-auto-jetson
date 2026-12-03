@@ -239,10 +239,10 @@ public:
     }
 
     // Render thread only (#292): emit queued fence observations, one at a
-    // time and with the watchdog mutex released. A consumer that blocks here
-    // blocks the render thread like any other render-thread event, which the
-    // render, swap and teardown deadlines already cover; the watchdog thread
-    // itself never waits on telemetry.
+    // time and with the watchdog mutex released. Each callback runs under its
+    // own delivery deadline: after a swap or a context release no other
+    // deadline may be armed, so a consumer that wedges here still ends in a
+    // render fault. The watchdog thread itself never waits on telemetry.
     void deliver_observations() {
         for (;;) {
             UploadEvent event;
@@ -252,7 +252,10 @@ public:
                 event = std::move(observed_.front());
                 observed_.pop_front();
                 event.observations_lost = std::exchange(unreported_lost_, 0);
+                delivery_since_ = Clock::now();
             }
+            ready_.notify_one();
+            const DeliveryCall delivering(*this);
             scene_.emit_event(event);
         }
     }
@@ -266,6 +269,21 @@ private:
     struct Entry {
         std::shared_ptr<Fence> fence;
         std::optional<UploadEvent> event;
+    };
+
+    // Disarms the delivery deadline when a callback returns (or throws).
+    class DeliveryCall final {
+    public:
+        explicit DeliveryCall(Watchdog& watcher) : watcher_(watcher) {}
+        ~DeliveryCall() {
+            const std::lock_guard lock(watcher_.mutex_);
+            watcher_.delivery_since_.reset();
+        }
+        DeliveryCall(const DeliveryCall&) = delete;
+        DeliveryCall& operator=(const DeliveryCall&) = delete;
+
+    private:
+        Watchdog& watcher_;
     };
 
     // Caller holds mutex_. Never waits on telemetry.
@@ -282,7 +300,8 @@ private:
     void run(std::stop_token stop) {
         std::unique_lock lock(mutex_);
         const auto expecting_progress = [&] {
-            return !entries_.empty() || driver_since_ || pending_since_ || swap_since_ || teardown_since_;
+            return !entries_.empty() || driver_since_ || pending_since_ || swap_since_ || teardown_since_ ||
+                delivery_since_;
         };
         while (!stop.stop_requested()) {
             if (!expecting_progress()) {
@@ -292,11 +311,14 @@ private:
             }
             const auto expired = [](const auto& since) { return since && Clock::now() - *since >= 500ms; };
             if (!stop.stop_requested() && (expired(driver_since_) || expired(pending_since_) ||
-                                           expired(swap_since_) || expired(teardown_since_))) {
+                                           expired(swap_since_) || expired(teardown_since_) ||
+                                           expired(delivery_since_))) {
                 const char* reason = expired(driver_since_) ? "opengl_driver_timeout"
                     : expired(teardown_since_) ? "teardown_progress_timeout"
+                    : expired(delivery_since_) ? "telemetry_delivery_timeout"
                     : expired(swap_since_) ? "swap_progress_timeout" : "render_progress_timeout";
                 teardown_since_.reset();
+                delivery_since_.reset();
                 swap_since_.reset();
                 driver_since_.reset();
                 pending_since_.reset();
@@ -344,6 +366,7 @@ private:
     std::optional<Clock::time_point> pending_since_;
     std::optional<Clock::time_point> swap_since_;
     std::optional<Clock::time_point> teardown_since_;
+    std::optional<Clock::time_point> delivery_since_;
     std::jthread worker_;
 };
 
