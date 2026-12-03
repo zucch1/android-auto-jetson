@@ -485,6 +485,13 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
 - **Session.** One decode owner thread makes every backend call. Intake is bounded (4 MiB, 5 s retention); frames
   reach the caller through the one-slot mailbox; the pending entry goes back before a credit is spent; capture pools
   are `MIN_BUFFERS_FOR_CAPTURE` + 4 (three credits and one in transit).
+- **Entry points.** A held AU must carry, ahead of each slice, the PPS that slice references, that PPS's SPS and (for
+  H.265) that SPS's VPS; otherwise a set with the same ID left by the known IDR would be used silently. An AU that
+  does not prove this (including slice types the check cannot follow) is not an entry point. Geometry and colour come
+  from the referenced SPS.
+- **Known-frame retirement.** If the check handed the allocation to EGL or GL and returns no valid finish witness, the
+  handle is refused and quarantined whatever the pixels said: the decoder and its exports are never closed, and the
+  pool stays in the live budget as faulted.
 - **Stream changes.** A parameter set that differs from the handle's (byte comparison; repeats are not changes) is
   detected before submission: drain, then reopen at that AU if it is a self-configuring random-access AU, else drop
   until one (`lost_stream_change`) and request a keyframe. A change the decoder reports (`SOURCE_CHANGE`) faults the
@@ -495,8 +502,12 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   open deadline while opening, 500 ms after). A stuck call gives one fault, `restart_required`; `close()` returns
   within the teardown bound and the stuck owner's resources are never released. `CapturePool`'s backend lock is timed:
   `poll` never waits, `acquire` faults after 500 ms (`backend_call_blocked`), and `shutdown` reports
-  `restart_required` at its deadline. A retired pool is announced to the presenter (`on_detach`, §9 step 2) and has
-  1 s to be released.
+  `restart_required` at its deadline. After a stall nothing more is called on the device, no picture is published
+  and an untaken one is withdrawn.
+- **Retirement.** The retiring generation's picture still in the mailbox may be taken for 100 ms; then it goes back
+  unused. Only after that is detach announced to the presenter (`on_detach`, §9 step 2) and the 1 s teardown started.
+- **Drain budget.** The 1 s of an end-of-stream or change drain runs from the request, including any wait for an
+  OUTPUT buffer to carry the flush (`EAGAIN` is retried); past it the drain is `drain_incomplete`.
 - **Measured limitation: the decoder holds pictures.** It returns a picture only after one more access unit is queued
   (two for the baseline fixture); delimiters, an end-of-sequence NAL and the public display-delay controls (refused)
   do not change it [M: E15]. Decode latency is therefore at least one frame interval, which §16's decode targets do
