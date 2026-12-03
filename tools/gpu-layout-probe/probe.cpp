@@ -287,8 +287,8 @@ void usage() {
                "       [--matrix bt709|bt601] [--bit-depth 8|10] [--sweep-frames N] [--check-frames N]\n"
                "       [--extra-buffers N] [--drain auto|LIST of cmd-stop,empty-output] [--idle-ms N] [--limit-s N]\n"
                "       [--expected-pictures N] [--second-expected-pictures N] [--out FILE.json]\n"
-               "exit: 0 evidence complete, 1 decoder or restart failure, 2 setup error, 3 evidence incomplete,\n"
-               "      4 decoded only (no pixel check, so no layout evidence)\n",
+               "exit: 0 evidence complete, 1 decoder or restart failure, 2 setup error, 3 evidence incomplete\n"
+               "      (including a picture lost after the restart), 4 decoded only (no pixel check)\n",
                stderr);
     std::exit(2);
 }

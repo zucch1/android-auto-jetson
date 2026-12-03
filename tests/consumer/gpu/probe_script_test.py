@@ -83,7 +83,8 @@ def main() -> int:
                       'pictures_in_reference': 70, 'pictures_splitter': 70, 'identities_missing': 1,
                       'identities_repeated': 0, 'identities_unknown': 0, 'pictures_requested': 60,
                       'drain_complete': False, 'drain_completed_by': None, 'last_seen': False,
-                      'outputs_outstanding': 0, 'error_buffers': 0, 'drain_refused': False, 'timed_out': True,
+                      'outputs_outstanding': 0, 'error_buffers': 0, 'output_error_buffers': 2,
+                      'drain_refused': False, 'timed_out': True,
                       'quiet_ms': 0,
                       'qualifying_idle_ms': 3000, 'io_failures': ['VIDIOC_DQBUF(CAPTURE) failed: errno 5'],
                       'completion_basis': 'none', 'completion_notes': [], 'pictures_after_eos_event': None,
@@ -107,7 +108,14 @@ def main() -> int:
 
         evidence = base / 'json'
         evidence.mkdir()
-        header = {'egl': {'vendor': 'V', 'version': '1.5', 'modifiers': []}, 'capture': {'buffers': []}}
+        header = {'probe_version': 2, 'egl': {'vendor': 'V', 'version': '1.5', 'modifiers': []},
+                  'capture': {'buffers': []}}
+        # Version-1 evidence left in a reused output directory (its pitch
+        # records have no 'finding') is skipped with one line, not a crash.
+        (evidence / 'a-old.json').write_text(json.dumps({
+            'probe_version': 1, 'egl': header['egl'], 'capture': {'buffers': []}, 'decode': {'pictures': 69},
+            'pitch_sensitivity': [{'modifier': '0xa', 'pitch_ignored_for_modifier': True,
+                                   'pitches_compared': [1920], 'pitches_import_failed': [], 'frames_compared': 3}]}))
         reason = 'pictures missing: 69 of 70 expected from the clip'
         trial = dict(decode(drain_method='decoder_cmd_stop'), method='decoder_cmd_stop', failure_reasons=[],
                      incomplete_reasons=['drain incomplete: trial reason'])
@@ -154,7 +162,10 @@ def main() -> int:
                        'completion basis all_expected_pictures_then_idle_without_last (NOT by V4L2_BUF_FLAG_LAST',
                        'NOTE: completed WITHOUT V4L2_BUF_FLAG_LAST: why', 'pictures dequeued after V4L2_EVENT_EOS: 0',
                        'restart not passed: per-index, per-plane allocation identities',
-                       'reopen (§8 measured first): not run: why not'):
+                       'reopen (§8 measured first): not run: why not', 'error buffers CAPTURE 1 OUTPUT 2',
+                       'output_error_buffers=2', 'first_output_error_buffers=2',
+                       'a-old.json: skipped, unsupported evidence format (probe_version 1; this summary reads 2)',
+                       '== h265-800x480 =='):
             check(needle in summary.stdout, f'summary lacks {needle!r}: {summary.stdout!r}')
         check(summary.stdout.count('orientation not shown by this content') == 1,
               f'only the symmetric content is called out: {summary.stdout!r}')

@@ -283,6 +283,18 @@ int main() {
                "a refused drain fails the method, not the decoder's integrity");
     }
     {
+        expect(selects_drain(assess_decode(complete_decode())) && selects_drain(assess_decode(idle_decode())),
+               "a clean drain with every picture selects its method");
+        DecodeEvidence lossy = complete_decode(); // LAST, OUTPUT back, 69 of 70
+        lose_last_picture(lossy);
+        expect(assess_decode(lossy).completion == Completion::last_flag && !selects_drain(assess_decode(lossy)),
+               "LAST alone never selects a method");
+        DecodeEvidence errored = idle_decode();
+        errored.output_error_buffers = 1;
+        expect(completion_of(errored) == Completion::none && !selects_drain(assess_decode(errored)),
+               "an OUTPUT error blocks completion without LAST and the selection");
+    }
+    {
         expect(outcome_of(true, true, true, true).status == kExitFailed, "failure outranks everything");
         expect(std::string{outcome_of(false, true, false, false).name} == "diagnostic", "diagnostic named");
         expect(outcome_of(false, false, true, true).status == kExitIncomplete, "incomplete outranks decode-only");
@@ -325,11 +337,12 @@ int main() {
         // Both drains clean, as the owner's bot required of #295: STOP (or the
         // drain request) accepted, no errored buffer even on LAST, no time limit.
         for (const bool before : {true, false}) {
-            for (const int fault : {0, 1, 2}) {
+            for (const int fault : {0, 1, 2, 3}) {
                 auto dirty = complete_decode();
                 dirty.drain_accepted = fault != 0;
                 dirty.error_buffers = fault == 1 ? 1U : 0U;
                 dirty.timed_out = fault == 2;
+                dirty.output_error_buffers = fault == 3 ? 1U : 0U;
                 broken = good;
                 (before ? broken.before : broken.decode) = assess_decode(dirty);
                 expect(!restart_drains_clean(broken) && !assess_restart(broken).pass(),
@@ -471,6 +484,35 @@ int main() {
         expect(decode != std::string::npos
                    && measured.json.find("decoder_cmd_stop", decode) > measured.json.find("\"sweep\":", decode),
                "P2-2: the measured decode saw one drain request only");
+        // LAST alone never selects a method: this STOP drains to LAST with all
+        // OUTPUT buffers back, but loses a picture. The empty buffer does not.
+        mock::Knobs lossy;
+        lossy.stop_loses_picture = true;
+        const RunReport fallback = mock::Scenario{}.run(lossy);
+        expect(mock::state().opens == 2 && has(fallback, "\"decode\":{\"drain_method\":\"empty_output_buffer\""),
+               "P2-a: a STOP that reached LAST with a picture missing is not selected");
+        expect(fallback.status == kExitComplete && restart_passed(fallback), "P2-a: the next method completes the run");
+    }
+    {
+        // An OUTPUT buffer flagged ERROR is as unclean as a CAPTURE one, in
+        // the drain trial, the measured decode and the decode after a restart.
+        mock::Knobs knobs;
+        knobs.output_error_after_restart = true;
+        RunReport report = mock::Scenario{}.run(knobs);
+        expect(report.status == kExitFailed && !restart_passed(report) && has(report, "\"drains_clean\":false"),
+               "P2-b: an OUTPUT error after the restart fails the run and drains_clean");
+        expect(has(report, "OUTPUT buffer(s) flagged ERROR"), "P2-b: it is reported");
+        mock::Scenario single;
+        single.config.drains = {DrainMethod::empty_output_buffer};
+        knobs = {};
+        knobs.output_error_on_open = 1;
+        report = single.run(knobs);
+        expect(report.status == kExitFailed && !restart_passed(report) && has(report, "\"drains_clean\":false")
+                   && has(report, "\"output_error_buffers\":1"),
+               "P2-b: an OUTPUT error in the measured decode fails the run, counted");
+        report = mock::Scenario{}.run(knobs); // auto: handle 1 is the STOP trial
+        expect(report.status == kExitFailed && has(report, "trial decoder_cmd_stop: decoder returned 1 OUTPUT"),
+               "P2-b: an OUTPUT error in a drain trial fails the run");
     }
     {
         // P2-3: a second decode that lost a picture is not a restart pass.
@@ -480,7 +522,7 @@ int main() {
         knobs.restart_drops_picture = 7; // past --check-frames: the pixel gate still passes
         RunReport report = mock::Scenario{}.run(knobs);
         expect(!restart_passed(report), "P2-3: 7 of 8 pictures after the restart is no pass");
-        expect(report.status != kExitComplete, "P2-3: and not exit 0");
+        expect(report.status == kExitIncomplete, "P2-3: a picture lost after the restart is exit 3, as before it");
         // Complete second decodes that fail the restart must not exit 0.
         knobs = {};
         knobs.restart_source_change = true;

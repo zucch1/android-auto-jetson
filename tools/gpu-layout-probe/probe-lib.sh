@@ -140,7 +140,8 @@ def print_decode(label, decode):
           f"{decode.get('expected_source', 'not recorded')}, requested {decode['pictures_requested']}); "
           f"access units {decode['aus_queued']}/{decode['aus_total']}; "
           f"drain {'complete' if decode['drain_complete'] else 'INCOMPLETE'}: {drained}, "
-          f"OUTPUT outstanding {decode['outputs_outstanding']}, error buffers {decode['error_buffers']}, "
+          f"OUTPUT outstanding {decode['outputs_outstanding']}, error buffers CAPTURE {decode['error_buffers']} "
+          f"OUTPUT {decode.get('output_error_buffers')}, "
           f"timed_out={decode['timed_out']}")
     print(f"  picture timestamps: missing {decode.get('identities_missing')}, repeated "
           f"{decode.get('identities_repeated')}, unknown {decode.get('identities_unknown')}; counts: generation "
@@ -222,6 +223,10 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
     except ValueError as error:
         print(f'\n{path.name}: unreadable ({error})')
         continue
+    version = data.get('probe_version') if isinstance(data, dict) else None
+    if version != 2:
+        print(f'\n{path.name}: skipped, unsupported evidence format (probe_version {version}; this summary reads 2)')
+        continue
     capture = data.get('capture', {})
     print(f"\n== {path.stem} ==")
     print(f"egl: {data['egl']['vendor']} {data['egl']['version']}; listed modifiers: "
@@ -263,7 +268,9 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
         print(f"reopen (§8 measured first): restart_pass={reopen.get('restart_pass')} completion basis {basis}{caveat} "
               f"restarted_without_reqbufs={reopen['restarted_without_reqbufs']} "
               f"drains_clean={reopen.get('drains_clean')} pixels_checked={reopen.get('pixels_checked')} "
-              f"error_buffers={reopen.get('error_buffers')} drain_refused={reopen.get('drain_refused')} "
+              f"error_buffers={reopen.get('error_buffers')} output_error_buffers={reopen.get('output_error_buffers')} "
+              f"drain_refused={reopen.get('drain_refused')} "
+              f"first_output_error_buffers={decode.get('output_error_buffers')} "
               f"first_error_buffers={decode.get('error_buffers')} first_drain_refused={decode.get('drain_refused')} "
               f"identity_planes_checked={reopen.get('identity_planes_checked')} "
               f"source_changes_after_restart={reopen['source_changes_after_restart']} "

@@ -24,6 +24,9 @@ struct Knobs {
     unsigned min_buffers{3};       // granted CAPTURE buffers: this + 2
     bool stop_flushes{false};      // STOP (with CAPTURE streaming) flushes
     bool sets_last{false};         // a drain ends with V4L2_BUF_FLAG_LAST
+    bool stop_loses_picture{false}; // STOP drains to LAST but drops the last picture
+    int output_error_on_open{0};    // handle number (1 first) whose first OUTPUT return is flagged ERROR
+    bool output_error_after_restart{false};
     int duplicate_timestamp_at{-1}; // this picture repeats the previous one's timestamp
     int unknown_timestamp_at{-1};   // this picture carries a timestamp nobody queued
     bool capture_error_at_end{false}; // CAPTURE DQBUF: EIO instead of EAGAIN once all is out
@@ -52,7 +55,7 @@ struct Done {
 
 struct Handle {
     bool output_streaming{}, capture_streaming{}, source_change_raised{}, draining{}, eos_due{}, last_emitted{},
-        last_dequeued{};
+        last_dequeued{}, lossy_drain{}, output_error_sent{};
     unsigned streamoffs{}, restarts{}, data_inputs{}, emitted{}, dequeued{};
     std::deque<Input> pending;
     std::deque<std::uint32_t> outputs_done, capture_free;
@@ -107,6 +110,9 @@ inline void advance() {
            && !handle.capture_free.empty()) {
         const Input input = handle.decoded.front();
         handle.decoded.pop_front();
+        if (handle.lossy_drain && handle.decoded.empty()) {
+            continue;
+        }
         if (handle.restarts > 0 && static_cast<int>(input.ordinal) == knobs.restart_drops_picture) {
             continue;
         }
@@ -127,7 +133,7 @@ inline void advance() {
         handle.capture_done.push_back(Done{index, timestamp, true, last});
     }
     if (handle.draining && handle.decoded.empty() && handle.capture_streaming) {
-        if (knobs.sets_last && !handle.last_emitted && !handle.capture_free.empty()) {
+        if ((knobs.sets_last || handle.lossy_drain) && !handle.last_emitted && !handle.capture_free.empty()) {
             handle.capture_done.push_back(Done{handle.capture_free.front(), 0, false, true});
             handle.capture_free.pop_front();
             handle.last_emitted = true;
@@ -221,6 +227,7 @@ inline int ioctl_call(int, unsigned long request, ...) {
             if (handle.streamoffs >= 2) {
                 handle.streamoffs = 0;
                 ++handle.restarts;
+                handle.output_error_sent = false;
                 if (knobs.restart_source_change) {
                     handle.events.push_back(V4L2_EVENT_SOURCE_CHANGE);
                 }
@@ -242,7 +249,7 @@ inline int ioctl_call(int, unsigned long request, ...) {
             handle.outputs_done.clear();
             handle.decoded.clear();
             handle.events.clear();
-            handle.draining = handle.eos_due = false;
+            handle.draining = handle.eos_due = handle.lossy_drain = false;
             handle.data_inputs = handle.emitted = 0;
         } else {
             handle.capture_streaming = false;
@@ -278,6 +285,11 @@ inline int ioctl_call(int, unsigned long request, ...) {
             }
             buffer->index = handle.outputs_done.front();
             handle.outputs_done.pop_front();
+            const bool flag = handle.restarts > 0
+                ? knobs.output_error_after_restart
+                : static_cast<int>(mock.opens) == knobs.output_error_on_open;
+            buffer->flags = flag && !handle.output_error_sent ? V4L2_BUF_FLAG_ERROR : 0;
+            handle.output_error_sent = handle.output_error_sent || flag;
             return 0;
         }
         if (handle.last_dequeued) {
@@ -313,8 +325,9 @@ inline int ioctl_call(int, unsigned long request, ...) {
         ++mock.stops;
         if (!handle.capture_streaming) {
             ++mock.stops_before_capture_streaming; // succeeds without draining
-        } else if (knobs.stop_flushes) {
+        } else if (knobs.stop_flushes || knobs.stop_loses_picture) {
             handle.draining = true;
+            handle.lossy_drain = knobs.stop_loses_picture;
         }
         return 0;
     default:

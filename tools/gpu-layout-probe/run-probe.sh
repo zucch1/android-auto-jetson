@@ -11,8 +11,20 @@
 #       [--sizes "1280x720 1920x1080 800x480 2560x1440"] [--frames N] [--device DEV]
 #       [--drain auto|LIST of cmd-stop,empty-output] [--idle-ms N] [--clip CODEC:WIDTHxHEIGHT:PATH]...
 # Each drain method but the last is first tried alone on a fresh handle; the
-# first that finishes the drain is the one measured. An --idle-ms below 3000
-# makes the run diagnostic.
+# first with an accepted request, a clean drain and every expected picture back
+# exactly once is the one measured, else the last. An --idle-ms below 3000 makes
+# the run diagnostic.
+#
+# Each row's probe exit status (this script itself only fails on setup errors):
+#   0 evidence complete
+#   1 decoder or restart failure: an ERROR buffer on either queue, an I/O
+#     failure, wrong, repeated or extra pictures, no pixel pass, or after the
+#     restart a SOURCE_CHANGE or moved or unrecorded allocations
+#   2 setup error
+#   3 evidence incomplete or diagnostic: anything missing or unfinished in
+#     either decode. A picture lost after the restart is 3 (restart_pass=false),
+#     as a picture lost before it is; 1 wins when both apply.
+#   4 decoded only: no pixel check, so no layout evidence
 #
 # Per codec and size it encodes two short asymmetric clips in software (same
 # size, different parameter sets), decodes reference I420 in software, and

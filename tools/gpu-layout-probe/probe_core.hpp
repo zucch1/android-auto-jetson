@@ -354,7 +354,8 @@ struct DecodeEvidence {
     std::optional<unsigned> reference_pictures; // frames of the software decode
     unsigned requested{};                       // --check-frames
     unsigned pictures{};
-    unsigned error_buffers{};
+    unsigned error_buffers{};        // CAPTURE buffers flagged V4L2_BUF_FLAG_ERROR
+    unsigned output_error_buffers{}; // OUTPUT buffers returned with that flag
     std::vector<std::uint64_t> queued_ids, returned_ids; // timestamps
     std::vector<std::string> io_failures;                // unexpected dequeue errors, failed requeues
     bool capture_streamed{};
@@ -416,7 +417,8 @@ inline Completion completion_of(const DecodeEvidence& evidence) {
     if (evidence.last_seen) {
         return Completion::last_flag;
     }
-    if (!evidence.drain_accepted || !evidence.idle_ended || evidence.error_buffers != 0 || !exact_pictures(evidence)) {
+    if (!evidence.drain_accepted || !evidence.idle_ended || evidence.error_buffers != 0
+        || evidence.output_error_buffers != 0 || !exact_pictures(evidence)) {
         return Completion::none;
     }
     return evidence.idle_ms >= evidence.qualifying_idle_ms && evidence.quiet_ms >= evidence.qualifying_idle_ms
@@ -428,7 +430,8 @@ inline Completion completion_of(const DecodeEvidence& evidence) {
 // decoder did something wrong. Each reason names one cause.
 struct DecodeVerdict {
     // The drain request was accepted, the drain finished, and there was no
-    // ERROR buffer (an errored LAST included), I/O failure or time limit.
+    // ERROR buffer on either queue (an errored LAST included), I/O failure or
+    // time limit.
     bool clean_drain{};
     bool enough_pictures{};       // >= requested
     bool all_expected_pictures{}; // exactly the independently expected ones, each once
@@ -447,13 +450,17 @@ inline DecodeVerdict assess_decode(const DecodeEvidence& evidence) {
     verdict.all_expected_pictures = exact_pictures(evidence);
     verdict.completion = completion_of(evidence);
     verdict.clean_drain = verdict.completion != Completion::none && evidence.drain_accepted
-        && evidence.error_buffers == 0 && !evidence.timed_out;
+        && evidence.error_buffers == 0 && evidence.output_error_buffers == 0 && !evidence.timed_out;
     verdict.diagnostic = evidence.idle_ms < evidence.qualifying_idle_ms;
     const auto count = [](std::uint64_t value) { return std::to_string(value); };
     const IdentityCheck identities = check_identities(evidence.queued_ids, evidence.returned_ids);
     verdict.integrity = evidence.io_failures;
     if (evidence.error_buffers > 0) {
         verdict.integrity.push_back("decoder returned " + count(evidence.error_buffers) + " CAPTURE buffer(s) flagged ERROR");
+    }
+    if (evidence.output_error_buffers > 0) {
+        verdict.integrity.push_back("decoder returned " + count(evidence.output_error_buffers)
+                                    + " OUTPUT buffer(s) flagged ERROR");
     }
     for (const std::uint64_t id : identities.repeated) {
         const auto times = std::count(evidence.returned_ids.begin(), evidence.returned_ids.end(), id);
@@ -542,7 +549,18 @@ inline DecodeVerdict assess_decode(const DecodeEvidence& evidence) {
     return verdict;
 }
 
-// Probe exit codes. 2 is kept for setup errors (die()).
+// A drain method is selected for the measured decode only after its request was
+// accepted, the drain was clean and every independently expected picture came
+// back exactly once. LAST alone is never enough.
+inline bool selects_drain(const DecodeVerdict& verdict) {
+    return verdict.clean_drain && verdict.all_expected_pictures;
+}
+
+// Probe exit codes. 2 is kept for setup errors (die()). 1 is for something the
+// decoder or the restart did wrong (ERROR buffer, I/O failure, wrong, repeated
+// or extra pictures, failed pixel gate, SOURCE_CHANGE or moved allocations after
+// the restart); 3 is for anything missing or unfinished in either decode,
+// including a picture lost after the restart.
 constexpr int kExitComplete = 0;
 constexpr int kExitFailed = 1;
 constexpr int kExitIncomplete = 3;
@@ -620,7 +638,8 @@ inline RestartVerdict assess_restart(const RestartEvidence& evidence) {
     }
     if (!restart_drains_clean(evidence)) {
         verdict.incomplete.emplace_back(
-            "both drains must be clean: request accepted, no ERROR buffer and no time limit, before and after");
+            "both drains must be clean: request accepted, no ERROR buffer on either queue and no time limit, "
+            "before and after");
     }
     if (evidence.decode.completion == Completion::none && verdict.incomplete.empty()) {
         verdict.incomplete.emplace_back("the drain after the restart did not complete");

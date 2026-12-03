@@ -341,6 +341,7 @@ struct MarkerBuffer {
 
 struct FeedResult {
     unsigned aus_queued{}, pictures{}, empty_buffers{}, error_buffers{}, source_changes{}, eos_events{};
+    unsigned output_error_buffers{};
     bool last_seen{}, outputs_back{}, timed_out{}, idle_ended{}, capture_streamed{};
     unsigned quiet_ms{};
     std::optional<unsigned> pictures_at_eos_event; // pictures dequeued when it first arrived
@@ -440,6 +441,9 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
                     record_io_failure(result, "VIDIOC_DQBUF(OUTPUT)", errno);
                 }
                 break;
+            }
+            if ((buffer.flags & V4L2_BUF_FLAG_ERROR) != 0) {
+                ++result.output_error_buffers;
             }
             session.output.at(buffer.index).queued = false;
             progressed = true;
@@ -631,6 +635,7 @@ inline std::string decode_json(const FeedResult& result, const DecodeEvidence& e
         + ",\"pictures_requested\":" + std::to_string(evidence.requested)
         + ",\"empty_buffers\":" + std::to_string(result.empty_buffers)
         + ",\"error_buffers\":" + std::to_string(result.error_buffers)
+        + ",\"output_error_buffers\":" + std::to_string(result.output_error_buffers)
         + ",\"drain_refused\":" + json_bool(evidence.drain_issued && !evidence.drain_accepted)
         + ",\"io_failures\":" + json_strings(result.io_failures)
         + ",\"source_changes\":" + std::to_string(result.source_changes)
@@ -826,8 +831,8 @@ struct RunConfig {
     std::optional<unsigned> expected_pictures, second_expected_pictures;
     unsigned sweep_frames{3}, check_frames{30};
     std::uint32_t extra_buffers{2}, output_buffers{6};
-    // Each is tried on a fresh handle until one finishes the drain; the measured
-    // decode then uses that one alone.
+    // Each is tried on a fresh handle until selects_drain() accepts one; the
+    // measured decode then uses that one alone.
     std::vector<DrainMethod> drains{*parse_drains("auto")};
     unsigned idle_ms{3000}, limit_s{30};
     unsigned qualifying_idle_ms{3000}; // the idle bound measured on the target
@@ -989,6 +994,7 @@ inline DecodeEvidence decode_evidence(const FeedResult& result, const std::vecto
     evidence.requested = options.check_frames;
     evidence.pictures = result.pictures;
     evidence.error_buffers = result.error_buffers;
+    evidence.output_error_buffers = result.output_error_buffers;
     evidence.queued_ids = result.queued_ids;
     evidence.returned_ids = result.returned_ids;
     evidence.io_failures = result.io_failures;
@@ -1030,7 +1036,8 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
     std::vector<std::string> incomplete;
 
     // Every method but the last is first tried alone, on a fresh handle and
-    // without pixel work; the first that finishes the drain is measured.
+    // without pixel work; the first that selects_drain() accepts is measured,
+    // else the last.
     std::string trials = "[";
     for (std::size_t i = 0; i + 1 < options.drains.size(); ++i) {
         Session trial;
@@ -1043,7 +1050,7 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
             + decode_json(result, evidence, verdict, policy.drain) + "}";
         append_reasons(failures, std::string{"trial "} + drain_method_name(policy.drain) + ": ", verdict.integrity);
         close_session(trial);
-        if (verdict.completion != Completion::none) {
+        if (selects_drain(verdict)) {
             break;
         }
         policy.drain = options.drains.back();
@@ -1151,7 +1158,7 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
     const SampleScope sweep_scope{planned_sweep_frames(options.sweep_frames, options.check_frames), granted};
     const SampleScope checked_scope{options.check_frames, granted};
 
-    std::string json = "{\"probe_version\":1";
+    std::string json = "{\"probe_version\":2";
     json += ",\"clip\":{\"path\":" + json_string(options.clip_path) + ",\"codec\":"
         + json_string(options.codec == Codec::h264 ? "h264" : "h265") + ",\"bytes\":" + std::to_string(clip.size())
         + ",\"access_units\":" + std::to_string(units.size()) + ",\"bit_depth\":" + std::to_string(options.bit_depth)
