@@ -193,7 +193,7 @@ private:
 struct ProjectionWidgetTestAccess final {
     [[nodiscard]] static std::unique_lock<std::mutex> lock_upload_stats(ProjectionWidget& widget);
     [[nodiscard]] static QQuickWindow* upload_window(ProjectionWidget& widget) noexcept;
-    [[nodiscard]] static std::shared_ptr<quick_video::UploadScene> upload_scene(ProjectionWidget& widget);
+    [[nodiscard]] static quick_video::UploadScene* upload_scene(ProjectionWidget& widget);
 };
 
 } // namespace aa::display::qt_adapter

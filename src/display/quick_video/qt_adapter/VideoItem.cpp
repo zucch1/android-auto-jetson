@@ -247,6 +247,10 @@ void VideoItem::clear_upload() {
     }
 }
 
+UploadScene& UploadSceneTestAccess::scene(VideoItem& item) {
+    return *item.upload_;
+}
+
 UploadScene::Teardown VideoItem::begin_upload_teardown() {
     return UploadScene::Teardown{upload_};
 }

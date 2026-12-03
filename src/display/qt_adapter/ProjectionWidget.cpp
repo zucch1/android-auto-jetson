@@ -331,6 +331,9 @@ void ProjectionWidget::enable_gpu_upload(
                 ",\"count\":" + std::to_string(++stats->painted);
         } else if (event.stage == Stage::fence_seen) {
             line += ",\"fence_seen_ns\":" + std::to_string(event.observed_ns);
+            if (event.observations_lost) {
+                line += ",\"observations_lost\":" + std::to_string(event.observations_lost);
+            }
         } else if (event.stage == Stage::quarantined) {
             line += ",\"lease_dropped_unfenced\":1,\"buffers_quarantined\":1";
         } else {
@@ -942,8 +945,8 @@ QQuickWindow* ProjectionWidgetTestAccess::upload_window(ProjectionWidget& widget
     return widget.upload_window_;
 }
 
-std::shared_ptr<quick_video::UploadScene> ProjectionWidgetTestAccess::upload_scene(ProjectionWidget& widget) {
-    return widget.upload_item_ ? widget.upload_item_->upload_scene() : nullptr;
+quick_video::UploadScene* ProjectionWidgetTestAccess::upload_scene(ProjectionWidget& widget) {
+    return widget.upload_item_ ? &quick_video::UploadSceneTestAccess::scene(*widget.upload_item_) : nullptr;
 }
 
 } // namespace aa::display::qt_adapter

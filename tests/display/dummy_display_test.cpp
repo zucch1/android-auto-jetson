@@ -67,14 +67,6 @@
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>
 
-namespace aa::display::quick_video {
-// #290: a render thread held by a test barrier reports progress, so the
-// watchdog's render deadline does not run during the hold.
-struct UploadSceneTestAccess {
-    static void acknowledge_progress(UploadScene& scene) { scene.draw_started(true); }
-};
-} // namespace aa::display::quick_video
-
 namespace {
 
 using namespace aa::display;

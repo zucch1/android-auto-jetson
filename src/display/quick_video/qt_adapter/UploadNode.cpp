@@ -18,12 +18,14 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <limits>
 #include <linux/sync_file.h>
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace aa::display::quick_video {
 namespace {
@@ -117,6 +119,28 @@ Coverage poll_fence(const Fence& fence) {
     return info.status > 0 ? Coverage::covered : Coverage::pending;
 }
 
+// Fence observations are telemetry only. A queued fence keeps a copy of the
+// frame's metadata, never its pixel buffers or a reference to the frame's
+// upload, so a stalled telemetry consumer cannot keep frame memory alive (#292).
+UploadEvent telemetry_only(UploadEvent event) {
+    event.frame.i420 = {};
+    if (const auto& upload = event.frame.upload) {
+        auto info = std::make_shared<consumer::UploadFrame>();
+        info->planes = upload->planes;
+        info->matrix = upload->matrix;
+        info->range = upload->range;
+        info->chroma_cosited_x = upload->chroma_cosited_x;
+        info->chroma_cosited_y = upload->chroma_cosited_y;
+        info->cpu_copies = upload->cpu_copies;
+        info->cpu_copied_bytes = upload->cpu_copied_bytes;
+        info->stream_id = upload->stream_id;
+        info->submitted_ns = upload->submitted_ns;
+        info->decoded_ns = upload->decoded_ns;
+        event.frame.upload = std::move(info);
+    }
+    return event;
+}
+
 } // namespace
 
 class UploadScene::Watchdog final {
@@ -129,6 +153,12 @@ public:
             worker_.request_stop();
         }
         ready_.notify_one();
+        // The worker never calls the observer for observations (only for
+        // faults), so this join never waits on telemetry.
+        worker_.join();
+        // Nobody is left to deliver what is still queued: drop it, counted.
+        const std::lock_guard lock(mutex_);
+        scene_.lost_observations_->fetch_add(observed_.size());
     }
 
     bool watch(const std::shared_ptr<Fence>& fence, std::optional<UploadEvent> event) {
@@ -139,6 +169,7 @@ public:
             }
             return true;
         }
+        if (event) { event = telemetry_only(std::move(*event)); }
         const std::lock_guard lock(mutex_);
         if (entries_.size() == 32) { return false; }
         entries_.push_back({fence, std::move(event)});
@@ -202,24 +233,75 @@ public:
         const std::lock_guard lock(mutex_);
         for (auto& entry : entries_) {
             entry.fence->status.store(Coverage::covered);
-            if (entry.event) {
-                entry.event->observed_ns = now_ns();
-                scene_.emit_event(*entry.event);
-            }
+            if (entry.event) { queue_observation(std::move(*entry.event)); }
         }
         entries_.clear();
     }
 
+    // Render thread only (#292): emit queued fence observations, one at a
+    // time and with the watchdog mutex released. Each callback runs under its
+    // own delivery deadline: after a swap or a context release no other
+    // deadline may be armed, so a consumer that wedges here still ends in a
+    // render fault. The watchdog thread itself never waits on telemetry.
+    void deliver_observations() {
+        for (;;) {
+            UploadEvent event;
+            {
+                const std::lock_guard lock(mutex_);
+                if (observed_.empty()) { return; }
+                event = std::move(observed_.front());
+                observed_.pop_front();
+                event.observations_lost = std::exchange(unreported_lost_, 0);
+                delivery_since_ = Clock::now();
+            }
+            ready_.notify_one();
+            const DeliveryCall delivering(*this);
+            scene_.emit_event(event);
+        }
+    }
+
 private:
+    friend struct aa::display::quick_video::UploadSceneTestAccess;
+
+    // Bounds observations awaiting the render thread; more are counted lost.
+    static constexpr std::size_t observation_backlog = 32;
+
     struct Entry {
         std::shared_ptr<Fence> fence;
         std::optional<UploadEvent> event;
     };
 
+    // Disarms the delivery deadline when a callback returns (or throws).
+    class DeliveryCall final {
+    public:
+        explicit DeliveryCall(Watchdog& watcher) : watcher_(watcher) {}
+        ~DeliveryCall() {
+            const std::lock_guard lock(watcher_.mutex_);
+            watcher_.delivery_since_.reset();
+        }
+        DeliveryCall(const DeliveryCall&) = delete;
+        DeliveryCall& operator=(const DeliveryCall&) = delete;
+
+    private:
+        Watchdog& watcher_;
+    };
+
+    // Caller holds mutex_. Never waits on telemetry.
+    void queue_observation(UploadEvent event) {
+        if (observed_.size() >= observation_backlog) {
+            ++unreported_lost_;
+            scene_.lost_observations_->fetch_add(1);
+            return;
+        }
+        event.observed_ns = now_ns();
+        observed_.push_back(std::move(event));
+    }
+
     void run(std::stop_token stop) {
         std::unique_lock lock(mutex_);
         const auto expecting_progress = [&] {
-            return !entries_.empty() || driver_since_ || pending_since_ || swap_since_ || teardown_since_;
+            return !entries_.empty() || driver_since_ || pending_since_ || swap_since_ || teardown_since_ ||
+                delivery_since_;
         };
         while (!stop.stop_requested()) {
             if (!expecting_progress()) {
@@ -229,11 +311,14 @@ private:
             }
             const auto expired = [](const auto& since) { return since && Clock::now() - *since >= 500ms; };
             if (!stop.stop_requested() && (expired(driver_since_) || expired(pending_since_) ||
-                                           expired(swap_since_) || expired(teardown_since_))) {
+                                           expired(swap_since_) || expired(teardown_since_) ||
+                                           expired(delivery_since_))) {
                 const char* reason = expired(driver_since_) ? "opengl_driver_timeout"
                     : expired(teardown_since_) ? "teardown_progress_timeout"
+                    : expired(delivery_since_) ? "telemetry_delivery_timeout"
                     : expired(swap_since_) ? "swap_progress_timeout" : "render_progress_timeout";
                 teardown_since_.reset();
+                delivery_since_.reset();
                 swap_since_.reset();
                 driver_since_.reset();
                 pending_since_.reset();
@@ -241,9 +326,12 @@ private:
                 scene_.fault(reason);
                 lock.lock();
             }
+            const char* fence_fault = nullptr;
             for (auto it = entries_.begin(); it != entries_.end();) {
                 const auto& fence = it->fence;
-                const auto status = poll_fence(*fence);
+                // A fence already marked covered needs no poll (test seam, #292).
+                const auto status = fence->status.load() == Coverage::covered ? Coverage::covered
+                                                                               : poll_fence(*fence);
                 if (status == Coverage::pending && Clock::now() - fence->inserted < 500ms &&
                     !stop.stop_requested()) {
                     ++it;
@@ -251,17 +339,19 @@ private:
                 }
                 if (status != Coverage::covered) {
                     fence->status.store(Coverage::failed);
-                    if (!stop.stop_requested()) {
-                        scene_.fault(status == Coverage::pending ? "fence_timeout" : "fence_error");
+                    if (!stop.stop_requested() && !fence_fault) {
+                        fence_fault = status == Coverage::pending ? "fence_timeout" : "fence_error";
                     }
                 } else {
                     fence->status.store(Coverage::covered);
-                    if (it->event) {
-                        it->event->observed_ns = now_ns();
-                        scene_.emit_event(*it->event);
-                    }
+                    if (it->event) { queue_observation(std::move(*it->event)); }
                 }
                 it = entries_.erase(it);
+            }
+            if (fence_fault) {
+                lock.unlock();
+                scene_.fault(fence_fault);
+                lock.lock();
             }
         }
     }
@@ -270,12 +360,46 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     std::vector<Entry> entries_;
+    std::deque<UploadEvent> observed_;
+    std::uint64_t unreported_lost_{};
     std::optional<Clock::time_point> driver_since_;
     std::optional<Clock::time_point> pending_since_;
     std::optional<Clock::time_point> swap_since_;
     std::optional<Clock::time_point> teardown_since_;
+    std::optional<Clock::time_point> delivery_since_;
     std::jthread worker_;
 };
+
+std::function<void()> UploadSceneTestAccess::watch_pending_fence(UploadScene& scene, UploadEvent event) {
+    auto fence = std::make_shared<Fence>(-1);
+    if (!scene.watchdog_->watch(fence, std::move(event))) { return {}; }
+    return [fence] { fence->status.store(Coverage::covered); };
+}
+
+void UploadSceneTestAccess::confirm_context_finished(UploadScene& scene) {
+    scene.watchdog_->confirm_context_finished();
+}
+
+void UploadSceneTestAccess::deliver_observations(UploadScene& scene) {
+    scene.watchdog_->deliver_observations();
+}
+
+std::size_t UploadSceneTestAccess::pending_fences(UploadScene& scene) {
+    const std::lock_guard lock(scene.watchdog_->mutex_);
+    return scene.watchdog_->entries_.size();
+}
+
+void UploadSceneTestAccess::set_clock(UploadScene& scene, std::function<std::uint64_t()> clock) {
+    scene.clock_ = std::move(clock);
+}
+
+std::uint64_t UploadSceneTestAccess::frames_expected(const UploadScene& scene) {
+    return scene.frames_expected_;
+}
+
+void UploadSceneTestAccess::acknowledge_progress(UploadScene& scene) {
+    scene.draw_started(true);
+}
 
 namespace {
 
@@ -646,12 +770,14 @@ public:
     void swapped() {
         watcher_.swap_progress(false);
         auto* slot = std::exchange(awaiting_swap_, nullptr);
-        if (!slot || scene_->faulted()) { return; }
-        slot->queued = true;
-        auto event = slot->event;
-        event.stage = UploadEvent::Stage::queued;
-        event.observed_ns = now_ns();
-        scene_->emit_event(event);
+        if (slot && !scene_->faulted()) {
+            slot->queued = true;
+            auto event = slot->event;
+            event.stage = UploadEvent::Stage::queued;
+            event.observed_ns = now_ns();
+            scene_->emit_event(event);
+        }
+        watcher_.deliver_observations();
     }
 
     void release() {
@@ -696,6 +822,8 @@ public:
         used_ = nullptr;
         first_draw_ = false;
         draw_succeeded_ = false;
+        watched.reset();
+        watcher_.deliver_observations();
     }
 
 private:
