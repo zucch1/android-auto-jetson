@@ -10,16 +10,6 @@
 
 namespace aa::consumer::gpu {
 
-std::optional<FrameLease> PictureSlot::take() {
-    const std::lock_guard lock{mutex_};
-    std::optional<FrameLease> lease;
-    if (lease_) {
-        lease.emplace(std::move(*lease_));
-        lease_.reset();
-    }
-    return lease;
-}
-
 GpuPathState::GpuPathState(GpuPathSupervisor::Budget budget) : supervisor_(budget) {}
 
 GpuPathState::~GpuPathState() {

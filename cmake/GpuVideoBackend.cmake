@@ -101,7 +101,8 @@ if(NOT CMAKE_CROSSCOMPILING)
     if(AA_GPU_IMPORT_FOUND AND AA_HAVE_GLCOREARB)
         add_library(aa_gpu_import STATIC
             src/display/gpu_import/DmabufImport.cpp
-            src/display/gpu_import/EglKnownFrameChecker.cpp)
+            src/display/gpu_import/EglKnownFrameChecker.cpp
+            src/display/gpu_import/ZeroCopyPresenter.cpp)
         set_target_properties(aa_gpu_import PROPERTIES
             CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
             POSITION_INDEPENDENT_CODE ON)
@@ -135,13 +136,15 @@ if(NOT CMAKE_CROSSCOMPILING)
             TIMEOUT 120)
     endif()
     if(TARGET aa_gpu_import)
-        add_executable(aa_gpu_import_test tests/consumer/gpu/dmabuf_attributes_test.cpp)
+        add_executable(aa_gpu_import_test tests/consumer/gpu/dmabuf_attributes_test.cpp
+            tests/display/zero_copy_presenter_test.cpp)
         target_link_libraries(aa_gpu_import_test PRIVATE aa_gpu_import GTest::gtest_main)
         set_target_properties(aa_gpu_import_test PROPERTIES
             CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
         list(APPEND AA_GPU_VIDEO_TARGETS aa_gpu_import_test)
-        add_test(NAME consumer_gpu_import_attributes COMMAND aa_gpu_import_test)
-        set_tests_properties(consumer_gpu_import_attributes PROPERTIES TIMEOUT 60)
+        add_test(NAME consumer_gpu_import_and_presenter COMMAND aa_gpu_import_test)
+        set_tests_properties(consumer_gpu_import_and_presenter PROPERTIES
+            ENVIRONMENT "PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent" TIMEOUT 60)
     endif()
     # Jetson hardware tests of the real backend; every case skips without
     # AA_GPU_HW_TESTS=1. Not registered with ctest: they need the decoder, the

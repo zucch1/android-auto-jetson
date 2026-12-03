@@ -18,6 +18,10 @@
 
 namespace aa::consumer {
 
+namespace gpu {
+struct ZeroCopyPicture; // aa/consumer/gpu/ZeroCopyPicture.hpp
+}
+
 // Consumer-side GStreamer video decode helper (libaareceiver-consumer). It
 // consumes reassembled encoded access units as delivered by the task-22 video
 // channel (aa::ipc::VideoAccessUnit) and hands decoded frames back through a
@@ -156,6 +160,9 @@ struct DecodedFrame final {
     std::vector<std::uint8_t> i420{};
     std::uint8_t fps{30};
     std::shared_ptr<const UploadFrame> upload{};
+    // The zero-copy path (docs/gpu-video.md §2): a leased decoder allocation
+    // instead of pixels; i420 and upload stay empty.
+    std::shared_ptr<const gpu::ZeroCopyPicture> gpu{};
 };
 
 using FrameCallback = std::function<void(const DecodedFrame&)>;

@@ -13,6 +13,7 @@
 #include <aa/consumer/gpu/QualifiedOpen.hpp>
 #include <aa/consumer/gpu/Supervisor.hpp>
 #include <aa/consumer/gpu/V4l2Device.hpp>
+#include <aa/consumer/gpu/ZeroCopyPicture.hpp>
 #include <aa/core/Result.hpp>
 #include <aa/core/Time.hpp>
 #include <aa/ipc/VideoSocket.hpp>
@@ -32,33 +33,6 @@
 namespace aa::consumer::gpu {
 
 inline constexpr const char* kDecoderDevice = "/dev/v4l2-nvdec";
-
-// A published frame's lease. The presenter takes it exactly once; a slot
-// dropped untaken returns the unused buffer to the decoder (§4).
-class PictureSlot final {
-public:
-    explicit PictureSlot(FrameLease lease) : frame_(lease.frame()), lease_(std::move(lease)) {}
-    [[nodiscard]] std::optional<FrameLease> take();
-    [[nodiscard]] const GpuFrame& frame() const noexcept { return frame_; }
-
-private:
-    const GpuFrame frame_;
-    std::mutex mutex_;
-    std::optional<FrameLease> lease_;
-};
-
-struct ZeroCopyPicture final {
-    std::uint64_t frame{}; // the AU's channel identity (§11)
-    std::uint64_t sequence{};
-    std::uint64_t timestamp_ns{};
-    std::uint16_t width{}; // visible
-    std::uint16_t height{};
-    std::uint8_t fps{30};
-    std::uint64_t stream_id{};
-    std::uint64_t submitted_ns{}; // QBUF of the AU
-    std::uint64_t decoded_ns{};   // DQBUF of the picture
-    std::shared_ptr<PictureSlot> slot{};
-};
 
 // The GPU path's process-wide state (§9): pool budget and faults, restart
 // requests, owner threads still tearing down after close(), and resources that

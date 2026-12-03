@@ -244,10 +244,7 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
     update();
 }
 
-void ProjectionWidget::enable_gpu_upload(
-    TelemetryWriter& writer, std::function<void(std::string_view, std::string_view)> report_fault) {
-    using quick_video::UploadEvent;
-    using Stage = UploadEvent::Stage;
+void ProjectionWidget::create_video_window() {
     upload_stats_ = std::make_shared<UploadStats>();
     upload_window_ = new QQuickWindow;
     upload_window_->setColor(Qt::black);
@@ -260,6 +257,25 @@ void ProjectionWidget::enable_gpu_upload(
         [item = upload_item_](int width) { item->setWidth(width); });
     QObject::connect(upload_window_, &QWindow::heightChanged, upload_item_,
         [item = upload_item_](int height) { item->setHeight(height); });
+}
+
+void ProjectionWidget::finish_video_window() {
+    upload_container_ = QWidget::createWindowContainer(upload_window_, this);
+    upload_item_->set_upload_host_visible(isVisible() && !isMinimized());
+    upload_container_->setFocusPolicy(Qt::StrongFocus);
+    upload_container_->setGeometry(video_rect());
+    QObject::connect(upload_window_, &QWindow::screenChanged, this,
+        [this](QScreen* screen) { track_upload_screen(screen); });
+    track_upload_screen(upload_window_->screen());
+    sync_upload_pacing();
+    update_upload_hud();
+}
+
+void ProjectionWidget::enable_gpu_upload(
+    TelemetryWriter& writer, std::function<void(std::string_view, std::string_view)> report_fault) {
+    using quick_video::UploadEvent;
+    using Stage = UploadEvent::Stage;
+    create_video_window();
     upload_item_->enable_upload([&writer, stats = upload_stats_, report_fault](const UploadEvent& event) {
         if (stats->pacing.load(std::memory_order_relaxed)) {
             // #282: hand a publication's terminal disposition to the GUI
@@ -348,15 +364,71 @@ void ProjectionWidget::enable_gpu_upload(
         [report_fault](QQuickWindow::SceneGraphError, const QString&) {
             report_fault("opengl_rhi_unavailable", "gpu_upload requires the OpenGL RHI");
         });
-    upload_container_ = QWidget::createWindowContainer(upload_window_, this);
-    upload_item_->set_upload_host_visible(isVisible() && !isMinimized());
-    upload_container_->setFocusPolicy(Qt::StrongFocus);
-    upload_container_->setGeometry(video_rect());
-    QObject::connect(upload_window_, &QWindow::screenChanged, this,
-        [this](QScreen* screen) { track_upload_screen(screen); });
-    track_upload_screen(upload_window_->screen());
-    sync_upload_pacing();
-    update_upload_hud();
+    finish_video_window();
+}
+
+void ProjectionWidget::enable_zero_copy(
+    TelemetryWriter& writer, std::function<void(std::string_view, std::string_view)> report_fault) {
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    using gpu_import::PresenterEvent;
+    create_video_window();
+    upload_item_->enable_zero_copy(
+        [&writer, stats = upload_stats_](const PresenterEvent& event) {
+            // §11: one video_presented per picture drawn and queued; every
+            // other picture has a disposition. Any thread; never blocks.
+            const auto& picture = event.picture;
+            const bool queued = event.stage == PresenterEvent::Stage::queued;
+            std::string line = std::string{"{\"event\":\""} +
+                (queued ? "video_presented" : "video_zero_copy_disposition") +
+                "\",\"frame\":" + std::to_string(picture.frame) +
+                ",\"sequence\":" + std::to_string(picture.sequence) +
+                ",\"stream_id\":" + std::to_string(picture.stream_id) +
+                ",\"capture_generation\":" + std::to_string(picture.capture_generation) +
+                ",\"scheduled_ns\":" + std::to_string(picture.timestamp_ns) +
+                ",\"submitted_ns\":" + std::to_string(picture.submitted_ns) +
+                ",\"decoded_ns\":" + std::to_string(picture.decoded_ns) +
+                ",\"cpu_copies\":0,\"cpu_copied_bytes\":0,\"gl_uploads\":0";
+            if (event.drawn_ns) {
+                line += ",\"drawn_ns\":" + std::to_string(event.drawn_ns);
+            }
+            if (queued) {
+                const std::lock_guard lock(stats->mutex);
+                stats->meter.note(static_cast<std::int64_t>(event.observed_ns));
+                line += ",\"queued_ns\":" + std::to_string(event.observed_ns) +
+                    ",\"completed_ns\":" + std::to_string(event.observed_ns) +
+                    ",\"count\":" + std::to_string(++stats->painted);
+            } else {
+                const char* disposition = event.stage == PresenterEvent::Stage::superseded ? "superseded"
+                    : event.stage == PresenterEvent::Stage::hidden ? "hidden"
+                    : event.stage == PresenterEvent::Stage::dropped ? "dropped" : "failed";
+                line += ",\"disposition\":\"" + std::string(disposition) + "\"";
+            }
+            if (event.reason) {
+                line += ",\"cause\":\"" + std::string(event.reason) + "\"";
+            }
+            static_cast<void>(writer.enqueue(line + "}"));
+        },
+        [report_fault](std::string_view cause) { report_fault("restart_required", cause); });
+    QObject::connect(upload_window_, &QQuickWindow::sceneGraphError, this,
+        [report_fault](QQuickWindow::SceneGraphError, const QString&) {
+            report_fault("opengl_rhi_unavailable", "gpu_zero_copy requires the OpenGL ES RHI");
+        });
+    finish_video_window();
+#else
+    static_cast<void>(writer);
+    report_fault("channel_unsupported_capability", "gpu_zero_copy: not_built");
+#endif
+}
+
+std::function<void(std::uint64_t)> ProjectionWidget::zero_copy_detach() {
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    if (upload_item_) {
+        if (auto scene = upload_item_->zero_copy_scene()) {
+            return [scene](std::uint64_t generation) { scene->presenter().detach(generation); };
+        }
+    }
+#endif
+    return {};
 }
 
 void ProjectionWidget::clear_video_frame() {

@@ -21,8 +21,17 @@ check("--video-path=software", "--decoder-backend", "nvidia", status=2, message=
 check("--decoder-backend", "nvidia", "--decoder", "software", "--video-path=software",
       status=2, message="conflicting")
 check("--video-path=unknown", status=2, message="invalid")
-for path in ("gpu_zero_copy", "gpu_blit"):
-    check(f"--video-path={path}", status=2, message=f"{path} is not implemented")
+check("--video-path=gpu_blit", status=2, message="gpu_blit is not implemented")
+# Route A (#85 PR 4b): explicit only, and refused typed in this configuration
+# (not_built without AA_ENABLE_GPU_V4L2; otherwise a runtime or layout cause).
+check("--video-path=gpu_zero_copy", status=2, message="gpu_zero_copy: ")
+check("--video-path=gpu_zero_copy", "--gpu-qualification-allowlist=/nonexistent", status=2,
+      message="gpu_zero_copy: ")
+check("--video-path=gpu_zero_copy", "--decoder-backend", "software", status=2, message="conflicting")
+check("--video-path=gpu_zero_copy", status=2, message="OpenGL RHI", QT_QUICK_BACKEND="software")
+check("--video-path=software", "--gpu-qualification-allowlist=x", status=2,
+      message="needs --video-path=gpu_zero_copy")
+check("--gpu-qualification-allowlist", "x", status=2, message="needs --video-path=gpu_zero_copy")
 check("--video-path=gpu_upload", "--decoder-backend", "nvidia", status=2,
       message="OpenGL RHI", QSG_RHI_BACKEND="vulkan")
 check("--video-path=gpu_upload", status=2, message="OpenGL RHI", QT_QUICK_BACKEND="software")

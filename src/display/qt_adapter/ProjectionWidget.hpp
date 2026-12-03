@@ -66,6 +66,13 @@ public:
     void enable_gpu_upload(TelemetryWriter& writer,
                            std::function<void(std::string_view code, std::string_view cause)> report_fault);
     void clear_video_frame();
+    // --video-path=gpu_zero_copy (docs/gpu-video.md §5): the same video window,
+    // sampling the decoder's leased allocations. Without route A's node in this
+    // build it reports a fault.
+    void enable_zero_copy(TelemetryWriter& writer,
+                          std::function<void(std::string_view, std::string_view)> report_fault);
+    // §9 step 2 for the decode sessions (any thread).
+    [[nodiscard]] std::function<void(std::uint64_t)> zero_copy_detach();
     void stop_gpu_upload();
     void on_video_stream(std::uint64_t generation) override;
 
@@ -155,6 +162,8 @@ private:
     QWidget* upload_container_{};
     QQuickWindow* upload_window_{};
     quick_video::VideoItem* upload_item_{};
+    void create_video_window(); // the Qt Quick window of the GPU paths
+    void finish_video_window();
     class UploadHud;
     struct UploadStats;
     UploadHud* upload_hud_{};

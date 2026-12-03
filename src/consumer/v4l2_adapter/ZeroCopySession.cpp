@@ -1015,6 +1015,7 @@ private:
                                 static_cast<std::uint16_t>(handle.sequence.visible.height),
                                 caps.fps,
                                 shared_->stream_id,
+                                handle.generation,
                                 meta.submitted_ns,
                                 decoded_ns,
                                 std::make_shared<PictureSlot>(std::move(std::get<FrameLease>(acquired)))};
