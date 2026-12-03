@@ -70,10 +70,13 @@ public:
 
 private:
     friend class UploadNode;
+    friend struct UploadSceneTestAccess; // #290 tests: clock, checkpoint, progress
     class Watchdog;
     void fault(const char* reason);
     void draw_started(bool consuming);
     void expect_swap();
+    // Pacing-only event time (#290): clock_ when a test set one.
+    [[nodiscard]] std::uint64_t pacing_now() const;
 
     const UploadObserver observer_;
     std::mutex mutex_;
@@ -84,6 +87,9 @@ private:
     bool detach_{};
     std::atomic<bool> faulted_{};
     std::atomic<bool> pacing_{};
+    std::function<std::uint64_t()> clock_;
+    // publish's calls to watchdog_->expect_frame() (a test checkpoint).
+    std::uint64_t frames_expected_{};
     std::unique_ptr<Watchdog> watchdog_;
 };
 

@@ -20,8 +20,10 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#include <functional>
 #include <future>
 #include <thread>
+#include <mutex>
 #include <vector>
 
 namespace {
@@ -60,19 +62,29 @@ struct TelemetryWriterTestAccess {
 } // namespace aa::display
 
 namespace aa::display::quick_video {
+
+// #290: the scene's pacing clock and its watchdog checkpoint.
+struct UploadSceneTestAccess {
+    static void set_clock(UploadScene& scene, std::function<std::uint64_t()> clock) {
+        scene.clock_ = std::move(clock);
+    }
+    static std::uint64_t frames_expected(const UploadScene& scene) { return scene.frames_expected_; }
+};
+
 namespace {
 
-std::uint64_t steady_ns() {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
 TEST(UploadScenePacing, TokensAndTimesOnlyWhilePacingAndSupersessionAtTheExchange) {
-    // #290 item 3: with no pacing log, publish takes no pacing token or time;
-    // with one, a mailbox supersession is stamped at the exchange (within
-    // the publish call that replaced it) and names its replacement.
+    // #290 item 3: with no pacing log, publish takes no pacing token or time.
+    // With one, a mailbox supersession is stamped at the exchange - before
+    // publish arms the watchdog for the replacement - and names it.
     std::vector<UploadEvent> events;
     auto scene = std::make_shared<UploadScene>([&](const UploadEvent& event) { events.push_back(event); });
+    std::uint64_t ticks = 1'000'000;
+    std::vector<std::uint64_t> expected_at_tick; // watchdog checkpoint per clock read
+    UploadSceneTestAccess::set_clock(*scene, [&, raw = scene.get()] {
+        expected_at_tick.push_back(UploadSceneTestAccess::frames_expected(*raw));
+        return ++ticks;
+    });
     scene->set_visible(true);
     const auto frame = [](std::uint64_t id) {
         consumer::DecodedFrame decoded;
@@ -90,11 +102,11 @@ TEST(UploadScenePacing, TokensAndTimesOnlyWhilePacingAndSupersessionAtTheExchang
     EXPECT_EQ(events[0].publication, 0U);
     EXPECT_EQ(events[0].by_publication, 0U);
     EXPECT_EQ(events[0].by_frame, 0U);
+    EXPECT_TRUE(expected_at_tick.empty()); // no clock reads while off
 
     scene->set_pacing(true);
-    const auto before = steady_ns();
+    const auto expected_before = UploadSceneTestAccess::frames_expected(*scene);
     const auto third = scene->publish(frame(3));
-    const auto after = steady_ns();
     EXPECT_NE(third, 0U);
     ASSERT_EQ(events.size(), 2U);
     EXPECT_EQ(events[1].frame.frame, 2U);
@@ -102,20 +114,25 @@ TEST(UploadScenePacing, TokensAndTimesOnlyWhilePacingAndSupersessionAtTheExchang
     EXPECT_EQ(events[1].by_publication, third);
     EXPECT_EQ(events[1].by_frame, 3U);
     EXPECT_EQ(events[1].by_timestamp_ns, 3000U);
-    EXPECT_GE(events[1].observed_ns, before);
-    EXPECT_LE(events[1].observed_ns, after);
+    // One clock read, taken before this publish armed the watchdog.
+    ASSERT_EQ(expected_at_tick.size(), 1U);
+    EXPECT_EQ(events[1].observed_ns, 1'000'001U);
+    EXPECT_EQ(expected_at_tick[0], expected_before);
+    EXPECT_EQ(UploadSceneTestAccess::frames_expected(*scene), expected_before + 1);
 
     const auto fourth = scene->publish(frame(4));
     ASSERT_EQ(events.size(), 3U);
     EXPECT_EQ(events[2].publication, third);
     EXPECT_EQ(events[2].by_publication, fourth);
     EXPECT_GT(fourth, third);
+    ASSERT_EQ(expected_at_tick.size(), 2U);
+    EXPECT_EQ(expected_at_tick[1], expected_before + 1);
 
     scene->clear();
     ASSERT_EQ(events.size(), 4U);
     EXPECT_EQ(events[3].stage, UploadEvent::Stage::dropped);
     EXPECT_EQ(events[3].publication, fourth);
-    EXPECT_NE(events[3].observed_ns, 0U);
+    EXPECT_EQ(events[3].observed_ns, 1'000'003U);
 
     scene->set_pacing(false);
     EXPECT_EQ(scene->publish(frame(5)), 0U);
@@ -124,6 +141,7 @@ TEST(UploadScenePacing, TokensAndTimesOnlyWhilePacingAndSupersessionAtTheExchang
     EXPECT_EQ(events[4].stage, UploadEvent::Stage::hidden);
     EXPECT_EQ(events[4].observed_ns, 0U);
     EXPECT_EQ(events[4].publication, 0U);
+    EXPECT_EQ(expected_at_tick.size(), 3U);
 }
 
 TEST(UploadPolicy, LatestPassMustBeCoveredBeforeTextureReuse) {
@@ -662,6 +680,81 @@ TEST(UploadPixels, TransparentAncestorDisposesPendingFramesAndResumesWhenOpaque)
     item.publish(frame);
     EXPECT_TRUE(wait([&] { return queued.load() == 2; }));
     EXPECT_EQ(faults.load(), 0U);
+}
+
+TEST(UploadPixels, RendererDispositionTimesAndReplacementsArePacingOnly) {
+    // #290 P2-1: a frame the renderer disposes of (here: hidden by a
+    // transparent ancestor after publication) carries no disposition time
+    // or replacement without pacing; with pacing it has both its token and time.
+    std::mutex mutex;
+    std::vector<UploadEvent> hidden;
+    std::atomic<unsigned> queued{};
+    std::atomic<unsigned> faults{};
+    QQuickWindow window;
+    window.setGeometry(0, 0, 4, 4);
+    QQuickItem parent(window.contentItem());
+    parent.setSize(QSizeF(4, 4));
+    VideoItem item(&parent);
+    item.setSize(QSizeF(4, 4));
+    item.enable_upload([&](const UploadEvent& event) {
+        if (event.stage == UploadEvent::Stage::queued) { ++queued; }
+        if (event.stage == UploadEvent::Stage::fault) { ++faults; }
+        if (event.stage == UploadEvent::Stage::hidden) {
+            const std::lock_guard lock(mutex);
+            hidden.push_back(event);
+        }
+    });
+    const auto hidden_count = [&] {
+        const std::lock_guard lock(mutex);
+        return hidden.size();
+    };
+    const auto wait = [](auto done) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!done() && timer.elapsed() < 3000) {
+            QGuiApplication::processEvents();
+            QThread::msleep(5);
+        }
+        return done();
+    };
+    auto pixels = std::make_shared<consumer::UploadFrame>();
+    pixels->planes = {{{0, 4}, {16, 2}, {20, 2}}};
+    pixels->bytes.resize(24, 128);
+    consumer::DecodedFrame frame;
+    frame.width = 4;
+    frame.height = 4;
+    frame.upload = pixels;
+
+    window.show();
+    ASSERT_TRUE(wait([&] { return window.isExposed(); }));
+    for (const bool pacing : {false, true}) {
+        SCOPED_TRACE(pacing ? "pacing" : "no pacing");
+        item.set_upload_pacing(pacing);
+        parent.setOpacity(1.0);
+        const auto drawn = queued.load();
+        ++frame.frame;
+        item.publish(frame);
+        ASSERT_TRUE(wait([&] { return queued.load() == drawn + 1; }));
+        const auto before = hidden_count();
+        ++frame.frame;
+        const auto publication = item.publish(frame);
+        parent.setOpacity(0.0);
+        ASSERT_TRUE(wait([&] { return hidden_count() > before || faults.load(); }));
+        ASSERT_EQ(faults.load(), 0U);
+        const std::lock_guard lock(mutex);
+        const auto& event = hidden[before];
+        EXPECT_EQ(event.frame.frame, frame.frame);
+        EXPECT_EQ(event.publication, publication);
+        EXPECT_EQ(event.by_publication, 0U);
+        EXPECT_EQ(event.by_frame, 0U);
+        if (pacing) {
+            EXPECT_NE(event.publication, 0U);
+            EXPECT_NE(event.observed_ns, 0U);
+        } else {
+            EXPECT_EQ(event.publication, 0U);
+            EXPECT_EQ(event.observed_ns, 0U);
+        }
+    }
 }
 
 TEST(UploadPixels, SharedVideoItemDrawsPaddedPlanesWithCorrectOrientation) {

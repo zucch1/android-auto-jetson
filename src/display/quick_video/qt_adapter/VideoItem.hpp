@@ -28,6 +28,8 @@ public:
     void set_upload_pacing(bool on);
     [[nodiscard]] UploadScene::Teardown begin_upload_teardown();
     [[nodiscard]] std::uint64_t superseded() const;
+    // Tests (#290): the upload scene, when enabled.
+    [[nodiscard]] const std::shared_ptr<UploadScene>& upload_scene() const { return upload_; }
 
 private:
     class Scene;

@@ -942,4 +942,8 @@ QQuickWindow* ProjectionWidgetTestAccess::upload_window(ProjectionWidget& widget
     return widget.upload_window_;
 }
 
+std::shared_ptr<quick_video::UploadScene> ProjectionWidgetTestAccess::upload_scene(ProjectionWidget& widget) {
+    return widget.upload_item_ ? widget.upload_item_->upload_scene() : nullptr;
+}
+
 } // namespace aa::display::qt_adapter

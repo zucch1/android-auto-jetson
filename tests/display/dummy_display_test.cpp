@@ -27,6 +27,7 @@
 #include "../../tools/dummy-display/decode_loss.hpp"
 #include "../../tools/dummy-display/pump_timer.hpp"
 #include "../../tools/dummy-display/render_fault_exit.hpp"
+#include "qt_adapter/UploadNode.hpp"
 #include "../../tools/dummy-display/shutdown_outcome.hpp"
 #include "../../tools/dummy-display/test_control.hpp"
 
@@ -50,6 +51,7 @@
 #include <filesystem>
 #include <iterator>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <map>
 #include <memory>
@@ -64,6 +66,14 @@
 
 #include <gtest/gtest.h>
 #include <gtest/gtest-spi.h>
+
+namespace aa::display::quick_video {
+// #290: a render thread held by a test barrier reports progress, so the
+// watchdog's render deadline does not run during the hold.
+struct UploadSceneTestAccess {
+    static void acknowledge_progress(UploadScene& scene) { scene.draw_started(true); }
+};
+} // namespace aa::display::quick_video
 
 namespace {
 
@@ -334,6 +344,7 @@ class GpuUploadHarness final {
     std::vector<std::string> lines_;
     std::unique_ptr<TelemetryWriter> writer_;
     std::shared_ptr<aa::consumer::UploadFrame> pixels_{std::make_shared<aa::consumer::UploadFrame>()};
+    std::string fault_;
 
 public:
     std::atomic<bool> faulted{};
@@ -365,6 +376,10 @@ public:
         widget = std::make_unique<qt_adapter::ProjectionWidget>(input_, VideoProfile{4, 4, 30});
         if (log) { widget->set_pacing_log(log); }
         widget->enable_gpu_upload(*writer_, [this, restart_fallback](std::string_view code, std::string_view cause) {
+            {
+                const std::lock_guard lock(mutex_);
+                fault_ = std::string(code) + "/" + std::string(cause);
+            }
             faulted = true;
             if (!restart_fallback) { return; }
             exit_on_render_fault(*writer_, code, cause, [] {
@@ -396,6 +411,16 @@ public:
         const std::lock_guard lock(mutex_);
         return static_cast<std::size_t>(std::count_if(lines_.begin(), lines_.end(),
             [&](const std::string& line) { return line.rfind(prefix, 0) == 0; }));
+    }
+    // For failure messages: the fault, if any, and a frame's telemetry.
+    std::string describe(std::uint64_t frame) {
+        const std::lock_guard lock(mutex_);
+        std::string text = "fault: " + (fault_.empty() ? std::string{"none"} : fault_) + "\n";
+        const auto tag = "\"frame\":" + std::to_string(frame) + ",";
+        for (const auto& line : lines_) {
+            if (line.find(tag) != std::string::npos) { text += line + "\n"; }
+        }
+        return text;
     }
     bool presented(std::uint64_t frame) {
         return telemetry_count("{\"event\":\"video_presented\",\"frame\":" + std::to_string(frame) + ",") != 0;
@@ -602,6 +627,9 @@ TEST(GpuUploadPacingThreaded, ReportsCrossingALogSwapStayInTheirOwnPublication) 
 // orders GUI-thread work against the render side without sleeps. While it
 // holds, the GUI thread must not process events (a sync would wait on the
 // render thread); the guard only turns a broken test into a failure.
+// hold_watchdog_free() is the on_reached for an upload widget: the held
+// render thread reports progress, so the hold may outlast the watchdog's
+// 500 ms render deadline (tests hold longer than that on purpose).
 class RenderBarrier final {
     struct State final {
         std::atomic<bool> armed{};
@@ -618,12 +646,16 @@ class RenderBarrier final {
     bool released_{};
 
 public:
-    explicit RenderBarrier(QQuickWindow* window) {
+    // on_reached runs on the render thread when it is held, before the GUI
+    // thread is told.
+    RenderBarrier(QQuickWindow* window, std::function<void()> on_reached) {
         synced_ = QObject::connect(window, &QQuickWindow::afterSynchronizing, window, [state = state_] {
             if (state->armed.exchange(false)) { state->synced = true; }
         }, Qt::DirectConnection);
-        rendering_ = QObject::connect(window, &QQuickWindow::beforeRendering, window, [state = state_] {
+        rendering_ = QObject::connect(window, &QQuickWindow::beforeRendering, window,
+                                      [state = state_, on_reached = std::move(on_reached)] {
             if (!state->synced.exchange(false)) { return; }
+            if (on_reached) { on_reached(); }
             state->reached.set_value();
             if (state->released.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
                 state->guard_expired = true;
@@ -657,6 +689,15 @@ public:
     [[nodiscard]] bool guard_expired() const { return state_->guard_expired.load(); }
 };
 
+std::function<void()> hold_watchdog_free(qt_adapter::ProjectionWidget& widget) {
+    return [scene = qt_adapter::ProjectionWidgetTestAccess::upload_scene(widget)] {
+        if (scene) { quick_video::UploadSceneTestAccess::acknowledge_progress(*scene); }
+    };
+}
+
+// Longer than the watchdog's render deadline (500 ms).
+constexpr auto kPastWatchdogDeadline = std::chrono::milliseconds(650);
+
 TEST(GpuUploadPacingThreaded, AStaleRenderReportAcrossALogSwapIsIgnoredNotCounted) {
     // #290 item 4: the render thread has taken frame 5 but not reported it
     // when the GUI thread swaps the log. Log A ends 5 as discarded; the late
@@ -673,20 +714,21 @@ TEST(GpuUploadPacingThreaded, AStaleRenderReportAcrossALogSwapIsIgnoredNotCounte
         h.warm_up();
         auto* window = qt_adapter::ProjectionWidgetTestAccess::upload_window(*h.widget);
         ASSERT_NE(window, nullptr);
-        RenderBarrier barrier(window);
+        RenderBarrier barrier(window, hold_watchdog_free(*h.widget));
         barrier.arm();
         h.publish(5);
-        ASSERT_TRUE(barrier.wait_reached());
+        ASSERT_TRUE(barrier.wait_reached()) << h.describe(5);
         EXPECT_FALSE(h.presented(5));
         h.widget->set_pacing_log(log_b); // no events processed while held
         log_a.reset();
+        std::this_thread::sleep_for(kPastWatchdogDeadline); // the hold is not wall-clock bound
         barrier.release();
         // The observer pushes the report before the telemetry line.
-        EXPECT_TRUE(h.pump_until([&] { return h.presented(5); }));
+        ASSERT_TRUE(h.pump_until([&] { return h.presented(5); })) << h.describe(5);
         h.publish(6); // drains the stale report into log B first
-        EXPECT_TRUE(h.pump_until([&] { return h.presented(6); }));
+        ASSERT_TRUE(h.pump_until([&] { return h.presented(6); })) << h.describe(6);
         EXPECT_FALSE(barrier.guard_expired());
-        ASSERT_FALSE(h.faulted);
+        ASSERT_FALSE(h.faulted) << h.describe(5);
         warmups = h.warmups;
         static_cast<void>(h.stop());
     }
@@ -718,18 +760,20 @@ TEST(GpuUploadPacingThreaded, ARenderFaultWhileTheGuiHoldsTheUploadLockStillRest
         ASSERT_FALSE(h.faulted);
         auto* window = qt_adapter::ProjectionWidgetTestAccess::upload_window(*h.widget);
         ASSERT_NE(window, nullptr);
-        RenderBarrier barrier(window);
+        RenderBarrier barrier(window, hold_watchdog_free(*h.widget));
         barrier.arm();
         h.publish(9, 0, 3); // odd width: the GL upload fails in this pass
-        ASSERT_TRUE(barrier.wait_reached());
+        ASSERT_TRUE(barrier.wait_reached()) << h.describe(9);
         const auto held = qt_adapter::ProjectionWidgetTestAccess::lock_upload_stats(*h.widget);
-        ASSERT_FALSE(h.faulted);
+        std::this_thread::sleep_for(kPastWatchdogDeadline); // the hold is not wall-clock bound
+        ASSERT_FALSE(h.faulted) << h.describe(9);
         std::puts("gui_lock_held");
         std::fflush(stdout);
         barrier.release();
         for (;;) { std::this_thread::sleep_for(std::chrono::seconds(10)); }
     }
 
+    static_cast<void>(qt_app()); // applicationFilePath needs the application
     auto env = QProcessEnvironment::systemEnvironment();
     env.insert(child_env, "1");
     QProcess child;

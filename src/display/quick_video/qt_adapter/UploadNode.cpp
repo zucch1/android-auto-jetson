@@ -355,6 +355,10 @@ void UploadScene::expect_swap() {
     if (visible_) { watchdog_->swap_progress(true); }
 }
 
+std::uint64_t UploadScene::pacing_now() const {
+    return clock_ ? clock_() : now_ns();
+}
+
 void UploadScene::emit_event(const UploadEvent& event) const {
     if (observer_) { observer_(event); }
 }
@@ -377,8 +381,9 @@ std::uint64_t UploadScene::publish(const consumer::DecodedFrame& frame) {
             superseded = std::exchange(pending_, frame);
             // The replacement time is the mailbox exchange itself, not after
             // the watchdog call and the unlock.
-            if (superseded && pacing) { superseded_ns = now_ns(); }
+            if (superseded && pacing) { superseded_ns = pacing_now(); }
             superseded_publication = std::exchange(pending_publication_, publication);
+            ++frames_expected_;
             watchdog_->expect_frame();
         } else {
             hidden = true;
@@ -399,7 +404,7 @@ std::uint64_t UploadScene::publish(const consumer::DecodedFrame& frame) {
         event.publication = publication;
         emit_event(event);
     } else if (hidden) {
-        UploadEvent event{UploadEvent::Stage::hidden, frame, 0, pacing ? now_ns() : 0};
+        UploadEvent event{UploadEvent::Stage::hidden, frame, 0, pacing ? pacing_now() : 0};
         event.publication = publication;
         emit_event(event);
     }
@@ -422,7 +427,7 @@ void UploadScene::set_visible(bool visible) {
         }
     }
     if (hidden) {
-        UploadEvent event{UploadEvent::Stage::hidden, *hidden, 0, pacing() ? now_ns() : 0};
+        UploadEvent event{UploadEvent::Stage::hidden, *hidden, 0, pacing() ? pacing_now() : 0};
         event.publication = publication;
         emit_event(event);
     }
@@ -439,7 +444,7 @@ void UploadScene::clear() {
         publication = std::exchange(pending_publication_, 0);
     }
     if (dropped) {
-        UploadEvent event{UploadEvent::Stage::dropped, *dropped, 0, pacing() ? now_ns() : 0, 0, "stream_ended"};
+        UploadEvent event{UploadEvent::Stage::dropped, *dropped, 0, pacing() ? pacing_now() : 0, 0, "stream_ended"};
         event.publication = publication;
         emit_event(event);
     }
@@ -711,11 +716,20 @@ private:
         event.by_timestamp_ns = by.timestamp_ns;
     }
 
+    // #290: disposition time and replacement are pacing-only: filled for a
+    // publication with a pacing token while pacing is on.
+    [[nodiscard]] bool paced(const UploadEvent& event) const {
+        return event.publication != 0 && scene_->pacing();
+    }
+
     void discard_pending(UploadEvent::Stage stage, const char* reason = nullptr, Replacement by = {}) {
         if (pending_) {
-            UploadEvent event{stage, *pending_, 0, now_ns(), 0, reason};
+            UploadEvent event{stage, *pending_, 0, 0, 0, reason};
             event.publication = std::exchange(pending_publication_, 0);
-            replaced_by(event, by);
+            if (paced(event)) {
+                event.observed_ns = scene_->pacing_now();
+                replaced_by(event, by);
+            }
             scene_->emit_event(event);
             pending_.reset();
         }
@@ -725,8 +739,10 @@ private:
         if (current_ && !current_->queued) {
             auto event = current_->event;
             event.stage = stage;
-            if (scene_->pacing()) { event.observed_ns = now_ns(); }
-            replaced_by(event, by);
+            if (paced(event)) {
+                event.observed_ns = scene_->pacing_now();
+                replaced_by(event, by);
+            }
             scene_->emit_event(event);
         }
         current_ = nullptr;
