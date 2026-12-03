@@ -576,6 +576,8 @@ with the pacing logs off (the default) no output of the receiver or the display 
     in.
   - The observer hands each publication's terminal report (`queued`, `superseded` with the publication that actually
     replaced it and when, or `hidden`/`dropped`/`failed`) to a lock-free ring. It never waits on the GUI thread.
+    A mailbox replacement is timed at the exchange itself (#290). With no pacing log set, publications carry no
+    token and the scene takes no pacing-only timestamps.
   - The GUI thread drains the ring on publish, on stream and idle changes, on the 500 ms HUD timer, at teardown, at a
     log swap and on destruction.
   - An outcome reads the last pass before it unless a phase reset (stream boundary, idle, refresh change, discard)

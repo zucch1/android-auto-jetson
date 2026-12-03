@@ -51,6 +51,11 @@ struct UploadSceneTestAccess final {
     static void deliver_observations(UploadScene& scene);
     static std::size_t pending_fences(UploadScene& scene);
     static UploadScene& scene(VideoItem& item); // The item's upload scene (enable_upload first).
+    // #290: the scene's pacing clock, publish's watchdog checkpoint, and a
+    // held render thread reporting progress (barrier tests).
+    static void set_clock(UploadScene& scene, std::function<std::uint64_t()> clock);
+    static std::uint64_t frames_expected(const UploadScene& scene);
+    static void acknowledge_progress(UploadScene& scene);
 };
 
 class UploadScene final {
@@ -61,6 +66,10 @@ public:
     std::uint64_t publish(const consumer::DecodedFrame& frame);
     void set_visible(bool visible);
     void clear();
+    // #290: a pacing log is set (GUI thread). Off, publications carry no
+    // token and pacing-only event times are not taken.
+    void set_pacing(bool on) { pacing_.store(on, std::memory_order_relaxed); }
+    [[nodiscard]] bool pacing() const { return pacing_.load(std::memory_order_relaxed); }
 
     // Keep the scene and its watchdog alive across Qt's native window deletion.
     class Teardown final {
@@ -97,6 +106,8 @@ private:
     void fault(const char* reason);
     void draw_started(bool consuming);
     void expect_swap();
+    // Pacing-only event time (#290): clock_ when a test set one.
+    [[nodiscard]] std::uint64_t pacing_now() const;
 
     const UploadObserver observer_;
     std::mutex mutex_;
@@ -106,6 +117,10 @@ private:
     bool visible_{};
     bool detach_{};
     std::atomic<bool> faulted_{};
+    std::atomic<bool> pacing_{};
+    std::function<std::uint64_t()> clock_;
+    // publish's calls to watchdog_->expect_frame() while pacing (a test checkpoint).
+    std::uint64_t frames_expected_{};
     // Declared before watchdog_, which counts its final drops on destruction.
     const std::shared_ptr<std::atomic<std::uint64_t>> lost_observations_{
         std::make_shared<std::atomic<std::uint64_t>>(0)};

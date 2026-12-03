@@ -13,6 +13,7 @@
 #include <QThread>
 #include <QWidget>
 #include <gtest/gtest.h>
+#include <gtest/gtest-spi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -23,14 +24,27 @@
 #include <functional>
 #include <future>
 #include <thread>
+#include <mutex>
 #include <vector>
 
 namespace {
 
 constexpr auto teardown_case_env = "AA_TEST_UPLOAD_TEARDOWN";
 constexpr auto stall_shader_env = "AA_TEST_UPLOAD_STALL_SHADER_DELETE";
+// Test-only: one watched GL call in the shader child's warm-up runs past the
+// driver deadline, as a slow software-GL runner can (#298 CI).
+constexpr auto slow_warmup_env = "AA_TEST_UPLOAD_SLOW_WARMUP";
+// Test-only: a watched call in the shader child's teardown runs past the
+// driver deadline before the injected stall (a teardown regression).
+constexpr auto slow_teardown_env = "AA_TEST_UPLOAD_SLOW_TEARDOWN";
+// A child whose renderer faulted during its warm-up, before teardown began:
+// the precondition failed, not the behaviour under test.
+constexpr int kFaultBeforeStallExit = 77;
+std::atomic<bool> stall_started{false};
+std::atomic<bool> teardown_started{false};
 
 [[noreturn]] void block_teardown(const char* marker) {
+    stall_started = true;
     std::puts(marker);
     std::fflush(stdout);
     for (;;) { QThread::sleep(10); }
@@ -45,9 +59,17 @@ void QOpenGLShaderProgram::bindAttributeLocation(const char* name, int location)
     static const auto bind = reinterpret_cast<Bind>(
         dlsym(RTLD_NEXT, "_ZN20QOpenGLShaderProgram21bindAttributeLocationEPKci"));
     bind(this, name, location);
+    if (qEnvironmentVariable(teardown_case_env) == "shader" && std::strcmp(name, "corner") == 0 &&
+        qEnvironmentVariableIsSet(slow_warmup_env) && !qEnvironmentVariableIsSet(stall_shader_env)) {
+        QThread::msleep(700); // inside initialize's watched driver call
+    }
     if (qEnvironmentVariable(teardown_case_env) == "shader" && std::strcmp(name, "corner") == 0) {
         QObject::connect(this, &QObject::destroyed, qApp, [] {
-            if (qEnvironmentVariableIsSet(stall_shader_env)) { block_teardown("shader_destruction_blocked"); }
+            if (qEnvironmentVariableIsSet(stall_shader_env)) {
+                // Past the deadline and the fallback's exit, before the stall.
+                if (qEnvironmentVariableIsSet(slow_teardown_env)) { QThread::msleep(2000); }
+                block_teardown("shader_destruction_blocked");
+            }
         }, Qt::DirectConnection);
     }
 }
@@ -61,7 +83,79 @@ struct TelemetryWriterTestAccess {
 } // namespace aa::display
 
 namespace aa::display::quick_video {
+
 namespace {
+
+TEST(UploadScenePacing, TokensAndTimesOnlyWhilePacingAndSupersessionAtTheExchange) {
+    // #290 item 3: with no pacing log, publish takes no pacing token or time.
+    // With one, a mailbox supersession is stamped at the exchange - before
+    // publish arms the watchdog for the replacement - and names it.
+    std::vector<UploadEvent> events;
+    auto scene = std::make_shared<UploadScene>([&](const UploadEvent& event) { events.push_back(event); });
+    std::uint64_t ticks = 1'000'000;
+    std::vector<std::uint64_t> expected_at_tick; // watchdog checkpoint per clock read
+    UploadSceneTestAccess::set_clock(*scene, [&, raw = scene.get()] {
+        expected_at_tick.push_back(UploadSceneTestAccess::frames_expected(*raw));
+        return ++ticks;
+    });
+    scene->set_visible(true);
+    const auto frame = [](std::uint64_t id) {
+        consumer::DecodedFrame decoded;
+        decoded.upload = std::make_shared<consumer::UploadFrame>();
+        decoded.frame = id;
+        decoded.timestamp_ns = id * 1000;
+        return decoded;
+    };
+    EXPECT_EQ(scene->publish(frame(1)), 0U);
+    EXPECT_EQ(scene->publish(frame(2)), 0U);
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events[0].stage, UploadEvent::Stage::superseded);
+    EXPECT_EQ(events[0].frame.frame, 1U);
+    EXPECT_EQ(events[0].observed_ns, 0U);
+    EXPECT_EQ(events[0].publication, 0U);
+    EXPECT_EQ(events[0].by_publication, 0U);
+    EXPECT_EQ(events[0].by_frame, 0U);
+    EXPECT_TRUE(expected_at_tick.empty()); // no clock reads while off
+
+    scene->set_pacing(true);
+    const auto expected_before = UploadSceneTestAccess::frames_expected(*scene);
+    const auto third = scene->publish(frame(3));
+    EXPECT_NE(third, 0U);
+    ASSERT_EQ(events.size(), 2U);
+    EXPECT_EQ(events[1].frame.frame, 2U);
+    EXPECT_EQ(events[1].publication, 0U); // published before pacing began
+    EXPECT_EQ(events[1].by_publication, third);
+    EXPECT_EQ(events[1].by_frame, 3U);
+    EXPECT_EQ(events[1].by_timestamp_ns, 3000U);
+    // One clock read, taken before this publish armed the watchdog.
+    ASSERT_EQ(expected_at_tick.size(), 1U);
+    EXPECT_EQ(events[1].observed_ns, 1'000'001U);
+    EXPECT_EQ(expected_at_tick[0], expected_before);
+    EXPECT_EQ(UploadSceneTestAccess::frames_expected(*scene), expected_before + 1);
+
+    const auto fourth = scene->publish(frame(4));
+    ASSERT_EQ(events.size(), 3U);
+    EXPECT_EQ(events[2].publication, third);
+    EXPECT_EQ(events[2].by_publication, fourth);
+    EXPECT_GT(fourth, third);
+    ASSERT_EQ(expected_at_tick.size(), 2U);
+    EXPECT_EQ(expected_at_tick[1], expected_before + 1);
+
+    scene->clear();
+    ASSERT_EQ(events.size(), 4U);
+    EXPECT_EQ(events[3].stage, UploadEvent::Stage::dropped);
+    EXPECT_EQ(events[3].publication, fourth);
+    EXPECT_EQ(events[3].observed_ns, 1'000'003U);
+
+    scene->set_pacing(false);
+    EXPECT_EQ(scene->publish(frame(5)), 0U);
+    scene->set_visible(false);
+    ASSERT_EQ(events.size(), 5U);
+    EXPECT_EQ(events[4].stage, UploadEvent::Stage::hidden);
+    EXPECT_EQ(events[4].observed_ns, 0U);
+    EXPECT_EQ(events[4].publication, 0U);
+    EXPECT_EQ(expected_at_tick.size(), 3U);
+}
 
 TEST(UploadPolicy, LatestPassMustBeCoveredBeforeTextureReuse) {
     enum class Fence { pending, covered, errored };
@@ -626,28 +720,58 @@ TEST(UploadPixels, CleanShutdownCancelsFaultExit) {
     EXPECT_EQ(child.exitCode(), 0) << child.readAllStandardOutput().constData();
 }
 
-void expect_teardown_stall_exit(const char* mode, const char* filter,
-                                const char* marker, const char* cause) {
-    auto env = QProcessEnvironment::systemEnvironment();
-    env.insert(teardown_case_env, mode);
-    QProcess child;
-    child.setProcessEnvironment(env);
-    child.start(QGuiApplication::applicationFilePath(), {filter});
-    ASSERT_TRUE(child.waitForStarted());
-    QElapsedTimer timeout;
-    timeout.start();
-    QByteArray output;
-    while (!output.contains(marker) && child.state() != QProcess::NotRunning && timeout.elapsed() < 3000) {
-        child.waitForReadyRead(100);
+// A stall injected at teardown ends the process through the restart
+// fallback with `cause`. A child whose renderer faulted during its warm-up,
+// before teardown began (a watched GL call ran past the driver deadline on
+// a slow software-GL runner) exits kFaultBeforeStallExit instead; that
+// attempt says nothing about the stall, so it is retried (at most 3
+// attempts). A fault once teardown has begun is never retried. The attempt
+// that reaches the stall must still end with exactly `cause`.
+// first_attempt_env: a test-only injection set on attempt 1 only.
+void expect_teardown_stall_exit(const char* mode, const char* filter, const char* marker, const char* cause,
+                                const char* first_attempt_env = nullptr) {
+    const bool slow_first_warmup = first_attempt_env == slow_warmup_env;
+    QByteArray skipped;
+    for (int attempt = 1; attempt <= 3; ++attempt) {
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert(teardown_case_env, mode);
+        if (first_attempt_env && attempt == 1) { env.insert(first_attempt_env, "1"); }
+        QProcess child;
+        child.setProcessEnvironment(env);
+        child.start(QGuiApplication::applicationFilePath(), {filter});
+        ASSERT_TRUE(child.waitForStarted());
+        QElapsedTimer timeout;
+        timeout.start();
+        QByteArray output;
+        while (!output.contains(marker) && child.state() != QProcess::NotRunning && timeout.elapsed() < 3000) {
+            child.waitForReadyRead(100);
+            output += child.readAllStandardOutput();
+        }
+        if (!output.contains(marker) && child.state() == QProcess::NotRunning &&
+            child.exitStatus() == QProcess::NormalExit && child.exitCode() == kFaultBeforeStallExit) {
+            output += child.readAllStandardOutput();
+            // Only a warm-up driver timeout is an environmental early fault.
+            ASSERT_TRUE(output.contains("fault_before_stall opengl_driver_timeout")) << output.constData();
+            skipped += "attempt " + QByteArray::number(attempt) + ": " + output;
+            continue;
+        }
+        if (slow_first_warmup) {
+            // The injection must have produced the early fault on attempt 1.
+            EXPECT_TRUE(skipped.startsWith("attempt 1: ") &&
+                        skipped.contains("fault_before_stall opengl_driver_timeout")) << skipped.constData();
+        }
+        ASSERT_TRUE(output.contains(marker)) << skipped.constData() << output.constData()
+                                             << child.readAllStandardError().constData();
+        ASSERT_TRUE(child.state() == QProcess::NotRunning || child.waitForFinished(3000));
         output += child.readAllStandardOutput();
+        EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
+        EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
+        EXPECT_EQ(output.count(QByteArray("\"code\":\"restart_required\",\"cause\":\"") + cause + "\""), 1)
+            << output.constData();
+        if (!skipped.isEmpty()) { std::printf("retried after a fault before the stall:\n%s", skipped.constData()); }
+        return;
     }
-    ASSERT_TRUE(output.contains(marker)) << output.constData() << child.readAllStandardError().constData();
-    ASSERT_TRUE(child.state() == QProcess::NotRunning || child.waitForFinished(3000));
-    output += child.readAllStandardOutput();
-    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
-    EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
-    EXPECT_EQ(output.count(QByteArray("\"code\":\"restart_required\",\"cause\":\"") + cause + "\""), 1)
-        << output.constData();
+    FAIL() << "every attempt faulted before the stall:\n" << skipped.constData();
 }
 
 class DetachWindow final : public QQuickWindow {
@@ -693,6 +817,11 @@ TEST(UploadPixels, ShaderDestructionStallExitsProcess) {
     item->enable_upload([&](const UploadEvent& event) {
         if (event.stage == UploadEvent::Stage::queued) { queued = true; }
         if (event.stage == UploadEvent::Stage::fence_seen) { covered = true; }
+        if (event.stage == UploadEvent::Stage::fault && !teardown_started) {
+            std::printf("fault_before_stall %s\n", event.reason ? event.reason : "");
+            std::fflush(stdout);
+            _exit(kFaultBeforeStallExit);
+        }
         report_render_fault(writer, event);
     });
     window->show();
@@ -719,8 +848,28 @@ TEST(UploadPixels, ShaderDestructionStallExitsProcess) {
     // With no frame or swap pending, scene invalidation must still watch the
     // shader delete, even when it runs outside an explicit native detach.
     qputenv(stall_shader_env, "1");
+    teardown_started = true; // from here on, a fault is not a warm-up fault
     window.reset();
     FAIL() << "the program destructor did not block";
+}
+
+TEST(UploadPixels, ShaderDestructionStallIsCheckedPastASlowWarmUp) {
+    // #298 CI: a child's warm-up ran a watched GL call past the driver
+    // deadline, so it ended with opengl_driver_timeout before the shader
+    // stall began. Inject that on the first attempt: the test retries it and
+    // still requires the stall's own cause from the attempt that reaches it.
+    expect_teardown_stall_exit("shader", "--gtest_filter=UploadPixels.ShaderDestructionStallExitsProcess",
+                               "shader_destruction_blocked", "opengl_driver_timeout", slow_warmup_env);
+}
+
+TEST(UploadPixels, ShaderTeardownTimeoutBeforeTheStallIsNotRetried) {
+    // #298 bot review: a driver timeout in the real teardown (here injected
+    // in the shader destructor, before the stall marker) is not a warm-up
+    // fault. It must fail the check, not be retried into a later pass.
+    EXPECT_FATAL_FAILURE(
+        expect_teardown_stall_exit("shader", "--gtest_filter=UploadPixels.ShaderDestructionStallExitsProcess",
+                                   "shader_destruction_blocked", "opengl_driver_timeout", slow_teardown_env),
+        "output.contains(marker)");
 }
 
 TEST(UploadPixels, CleanTeardownDisarmsWatchdog) {
@@ -924,6 +1073,81 @@ TEST(UploadPixels, TransparentAncestorDisposesPendingFramesAndResumesWhenOpaque)
     item.publish(frame);
     EXPECT_TRUE(wait([&] { return queued.load() == 2; }));
     EXPECT_EQ(faults.load(), 0U);
+}
+
+TEST(UploadPixels, RendererDispositionTimesAndReplacementsArePacingOnly) {
+    // #290 P2-1: a frame the renderer disposes of (here: hidden by a
+    // transparent ancestor after publication) carries no disposition time
+    // or replacement without pacing; with pacing it has both its token and time.
+    std::mutex mutex;
+    std::vector<UploadEvent> hidden;
+    std::atomic<unsigned> queued{};
+    std::atomic<unsigned> faults{};
+    QQuickWindow window;
+    window.setGeometry(0, 0, 4, 4);
+    QQuickItem parent(window.contentItem());
+    parent.setSize(QSizeF(4, 4));
+    VideoItem item(&parent);
+    item.setSize(QSizeF(4, 4));
+    item.enable_upload([&](const UploadEvent& event) {
+        if (event.stage == UploadEvent::Stage::queued) { ++queued; }
+        if (event.stage == UploadEvent::Stage::fault) { ++faults; }
+        if (event.stage == UploadEvent::Stage::hidden) {
+            const std::lock_guard lock(mutex);
+            hidden.push_back(event);
+        }
+    });
+    const auto hidden_count = [&] {
+        const std::lock_guard lock(mutex);
+        return hidden.size();
+    };
+    const auto wait = [](auto done) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!done() && timer.elapsed() < 3000) {
+            QGuiApplication::processEvents();
+            QThread::msleep(5);
+        }
+        return done();
+    };
+    auto pixels = std::make_shared<consumer::UploadFrame>();
+    pixels->planes = {{{0, 4}, {16, 2}, {20, 2}}};
+    pixels->bytes.resize(24, 128);
+    consumer::DecodedFrame frame;
+    frame.width = 4;
+    frame.height = 4;
+    frame.upload = pixels;
+
+    window.show();
+    ASSERT_TRUE(wait([&] { return window.isExposed(); }));
+    for (const bool pacing : {false, true}) {
+        SCOPED_TRACE(pacing ? "pacing" : "no pacing");
+        item.set_upload_pacing(pacing);
+        parent.setOpacity(1.0);
+        const auto drawn = queued.load();
+        ++frame.frame;
+        item.publish(frame);
+        ASSERT_TRUE(wait([&] { return queued.load() == drawn + 1; }));
+        const auto before = hidden_count();
+        ++frame.frame;
+        const auto publication = item.publish(frame);
+        parent.setOpacity(0.0);
+        ASSERT_TRUE(wait([&] { return hidden_count() > before || faults.load(); }));
+        ASSERT_EQ(faults.load(), 0U);
+        const std::lock_guard lock(mutex);
+        const auto& event = hidden[before];
+        EXPECT_EQ(event.frame.frame, frame.frame);
+        EXPECT_EQ(event.publication, publication);
+        EXPECT_EQ(event.by_publication, 0U);
+        EXPECT_EQ(event.by_frame, 0U);
+        if (pacing) {
+            EXPECT_NE(event.publication, 0U);
+            EXPECT_NE(event.observed_ns, 0U);
+        } else {
+            EXPECT_EQ(event.publication, 0U);
+            EXPECT_EQ(event.observed_ns, 0U);
+        }
+    }
 }
 
 TEST(UploadPixels, SharedVideoItemDrawsPaddedPlanesWithCorrectOrientation) {

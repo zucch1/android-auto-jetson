@@ -389,6 +389,18 @@ std::size_t UploadSceneTestAccess::pending_fences(UploadScene& scene) {
     return scene.watchdog_->entries_.size();
 }
 
+void UploadSceneTestAccess::set_clock(UploadScene& scene, std::function<std::uint64_t()> clock) {
+    scene.clock_ = std::move(clock);
+}
+
+std::uint64_t UploadSceneTestAccess::frames_expected(const UploadScene& scene) {
+    return scene.frames_expected_;
+}
+
+void UploadSceneTestAccess::acknowledge_progress(UploadScene& scene) {
+    scene.draw_started(true);
+}
+
 namespace {
 
 constexpr auto vertex_shader = R"(
@@ -467,23 +479,36 @@ void UploadScene::expect_swap() {
     if (visible_) { watchdog_->swap_progress(true); }
 }
 
+std::uint64_t UploadScene::pacing_now() const {
+    return clock_ ? clock_() : now_ns();
+}
+
 void UploadScene::emit_event(const UploadEvent& event) const {
     if (observer_) { observer_(event); }
 }
 
 std::uint64_t UploadScene::publish(const consumer::DecodedFrame& frame) {
     if (!frame.upload) { return 0; }
+    // #290: tokens and pacing-only times only while a pacing log is set.
+    const bool pacing = pacing_.load(std::memory_order_relaxed);
     std::optional<consumer::DecodedFrame> superseded;
     std::uint64_t superseded_publication = 0;
+    std::uint64_t superseded_ns = 0;
     std::uint64_t publication = 0;
     bool hidden = false;
     bool faulted = false;
     {
         const std::lock_guard lock(mutex_);
-        publication = ++next_publication_;
+        if (pacing) { publication = ++next_publication_; }
         faulted = faulted_.load();
         if (visible_ && !faulted) {
             superseded = std::exchange(pending_, frame);
+            // The replacement time is the mailbox exchange itself, not after
+            // the watchdog call and the unlock.
+            if (pacing) {
+                if (superseded) { superseded_ns = pacing_now(); }
+                ++frames_expected_; // test checkpoint, pacing only
+            }
             superseded_publication = std::exchange(pending_publication_, publication);
             watchdog_->expect_frame();
         } else {
@@ -491,11 +516,13 @@ std::uint64_t UploadScene::publish(const consumer::DecodedFrame& frame) {
         }
     }
     if (superseded) {
-        UploadEvent event{UploadEvent::Stage::superseded, *superseded, 0, now_ns()};
-        event.publication = superseded_publication;
-        event.by_publication = publication;
-        event.by_frame = frame.frame;
-        event.by_timestamp_ns = frame.timestamp_ns;
+        UploadEvent event{UploadEvent::Stage::superseded, *superseded, 0, superseded_ns};
+        if (pacing) {
+            event.publication = superseded_publication;
+            event.by_publication = publication;
+            event.by_frame = frame.frame;
+            event.by_timestamp_ns = frame.timestamp_ns;
+        }
         emit_event(event);
     }
     if (faulted) {
@@ -503,7 +530,7 @@ std::uint64_t UploadScene::publish(const consumer::DecodedFrame& frame) {
         event.publication = publication;
         emit_event(event);
     } else if (hidden) {
-        UploadEvent event{UploadEvent::Stage::hidden, frame, 0, now_ns()};
+        UploadEvent event{UploadEvent::Stage::hidden, frame, 0, pacing ? pacing_now() : 0};
         event.publication = publication;
         emit_event(event);
     }
@@ -526,7 +553,7 @@ void UploadScene::set_visible(bool visible) {
         }
     }
     if (hidden) {
-        UploadEvent event{UploadEvent::Stage::hidden, *hidden, 0, now_ns()};
+        UploadEvent event{UploadEvent::Stage::hidden, *hidden, 0, pacing() ? pacing_now() : 0};
         event.publication = publication;
         emit_event(event);
     }
@@ -543,7 +570,7 @@ void UploadScene::clear() {
         publication = std::exchange(pending_publication_, 0);
     }
     if (dropped) {
-        UploadEvent event{UploadEvent::Stage::dropped, *dropped, 0, now_ns(), 0, "stream_ended"};
+        UploadEvent event{UploadEvent::Stage::dropped, *dropped, 0, pacing() ? pacing_now() : 0, 0, "stream_ended"};
         event.publication = publication;
         emit_event(event);
     }
@@ -819,11 +846,20 @@ private:
         event.by_timestamp_ns = by.timestamp_ns;
     }
 
+    // #290: disposition time and replacement are pacing-only: filled for a
+    // publication with a pacing token while pacing is on.
+    [[nodiscard]] bool paced(const UploadEvent& event) const {
+        return event.publication != 0 && scene_->pacing();
+    }
+
     void discard_pending(UploadEvent::Stage stage, const char* reason = nullptr, Replacement by = {}) {
         if (pending_) {
-            UploadEvent event{stage, *pending_, 0, now_ns(), 0, reason};
+            UploadEvent event{stage, *pending_, 0, 0, 0, reason};
             event.publication = std::exchange(pending_publication_, 0);
-            replaced_by(event, by);
+            if (paced(event)) {
+                event.observed_ns = scene_->pacing_now();
+                replaced_by(event, by);
+            }
             scene_->emit_event(event);
             pending_.reset();
         }
@@ -833,8 +869,10 @@ private:
         if (current_ && !current_->queued) {
             auto event = current_->event;
             event.stage = stage;
-            event.observed_ns = now_ns();
-            replaced_by(event, by);
+            if (paced(event)) {
+                event.observed_ns = scene_->pacing_now();
+                replaced_by(event, by);
+            }
             scene_->emit_event(event);
         }
         current_ = nullptr;
