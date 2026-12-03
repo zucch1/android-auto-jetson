@@ -524,6 +524,40 @@ TEST(ZeroCopySession, AnUntakenFinalPictureDoesNotRunOutTheTeardown) {
     EXPECT_EQ(report.superseded, 1U);
 }
 
+// §11: the completion of the pass that drew a picture reaches the session's
+// observer with that picture's identity.
+TEST(ZeroCopySession, AWatchedFenceIsReportedAsSeenForItsPicture) {
+    Harness harness;
+    std::mutex mutex;
+    std::vector<FrameIdentity> seen;
+    auto config = harness.config();
+    config.on_fence_seen = [&](const FrameIdentity& identity, std::uint64_t) {
+        const std::lock_guard lock{mutex};
+        seen.push_back(identity);
+    };
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() == 1; }));
+    std::optional<FrameLease> lease = harness.take_first();
+    ASSERT_TRUE(lease);
+    lease->mark_submitted(1);
+    const int fd = test::make_fd();
+    harness.fences->signal_same_file(fd);
+    auto fence = SyncFd::adopt(fd);
+    lease->watch_fence(*fence);
+    ASSERT_TRUE(Harness::wait_until([&] {
+        const std::lock_guard lock{mutex};
+        return !seen.empty();
+    }));
+    {
+        const std::lock_guard lock{mutex};
+        EXPECT_EQ(seen.front().frame, 1U);
+        EXPECT_EQ(seen.front().capture_generation, lease->frame().identity.capture_generation);
+    }
+    std::move(*lease).retire(std::move(*fence));
+}
+
 // The wait for an OUTPUT buffer to carry the flush is part of the drain.
 TEST(ZeroCopySession, AFlushThatFindsNoOutputBufferEndsAtTheDrainDeadline) {
     for (const int waiting : {0, 3}) { // nothing, or more AUs, still unsent at the end

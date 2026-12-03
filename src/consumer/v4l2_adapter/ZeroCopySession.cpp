@@ -186,6 +186,16 @@ struct ZeroCopySession::Shared {
     ZeroCopyReport report;
     std::weak_ptr<CapturePool> pool;
 
+    // A decoded picture that will not reach the caller. Not under the mutex:
+    // it also returns an unused lease.
+    void dropped(std::optional<ZeroCopyPicture>& picture, const char* disposition, const char* cause) const {
+        if (picture && config.on_dropped) {
+            ZeroCopyPicture record = *picture;
+            record.slot.reset();
+            config.on_dropped(record, disposition, cause);
+        }
+        picture.reset();
+    }
     void emit(const JsonLine& line) const {
         if (config.on_event) {
             config.on_event(line.str());
@@ -264,7 +274,7 @@ private:
             const std::lock_guard lock{shared.mutex};
             pending = shared.mailbox.take();
         }
-        pending.reset();
+        shared.dropped(pending, "dropped", "decoder_call_blocked");
         shared.emit(JsonLine{"gpu_fault"}.add("cause", "decoder_call_blocked").add("call", call).add("result",
                                                                                                  "restart_required"));
     }
@@ -307,7 +317,7 @@ private:
             const std::lock_guard lock{shared_->mutex};
             pending = shared_->mailbox.take();
         }
-        // Destroyed here, outside the session mutex: returns the unused lease.
+        shared_->dropped(pending, "dropped", "generation_retired");
     }
 
     void count_lost(const Handle& handle, std::uint64_t ZeroCopyReport::*counter) {
@@ -354,7 +364,7 @@ private:
                 ++shared_->report.superseded;
             }
         }
-        unclaimed.reset(); // outside the session mutex: returns the unused lease
+        shared_->dropped(unclaimed, "dropped", "unclaimed_at_retire");
         if (shared_->config.on_detach) {
             shared_->config.on_detach(retiring.handle.generation);
         }
@@ -759,6 +769,13 @@ private:
         dependencies.keep_unresolved_exports = [state](std::vector<int> fds) {
             state->keep_forever(std::make_shared<std::vector<int>>(std::move(fds)));
         };
+        if (shared_->config.on_fence_seen) {
+            dependencies.fence_seen = [seen = shared_->config.on_fence_seen](const FrameIdentity& identity,
+                                                                             Clock::time_point at) {
+                seen(identity, static_cast<std::uint64_t>(
+                                   std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count()));
+            };
+        }
         handle.pool = CapturePool::create(CapturePoolConfig{shared_->stream_id, handle.generation}, check->buffers,
                                           std::move(dependencies));
         if (!handle.pool) {
@@ -1106,39 +1123,38 @@ private:
 
     // False after a fault.
     bool publish(Handle& handle, std::uint32_t index, const Meta& meta) {
+        const std::uint64_t decoded_ns = now_ns();
+        const auto& caps = shared_->config.caps;
+        std::optional<ZeroCopyPicture> picture{ZeroCopyPicture{
+            meta.frame, meta.sequence, meta.timestamp_ns, static_cast<std::uint16_t>(handle.sequence.visible.width),
+            static_cast<std::uint16_t>(handle.sequence.visible.height), caps.fps, shared_->stream_id,
+            handle.generation, meta.submitted_ns, decoded_ns, nullptr}};
+        if (shared_->config.on_decoded) {
+            shared_->config.on_decoded(*picture);
+        }
         std::optional<ZeroCopyPicture> pending;
         {
             const std::lock_guard lock{shared_->mutex};
             pending = shared_->mailbox.take();
             shared_->report.superseded += pending ? 1U : 0U;
         }
-        pending.reset(); // §6: the pending entry goes back before a credit is spent
-        const std::uint64_t decoded_ns = now_ns();
+        shared_->dropped(pending, "superseded", "session_mailbox"); // §6: back before a credit is spent
         auto acquired = handle.pool->acquire(
             FrameIdentity{shared_->stream_id, handle.generation, index, meta.frame, meta.sequence, meta.timestamp_ns},
             meta.colour);
         if (auto* refused = std::get_if<Refusal>(&acquired)) {
             if (refused->code == GpuRefusal::credits_exhausted) {
+                shared_->dropped(picture, "dropped", "credits_exhausted");
                 const std::lock_guard lock{shared_->mutex};
                 ++shared_->report.dropped_credits;
                 return true;
             }
+            shared_->dropped(picture, "dropped", "pool_fault");
             const auto cause = handle.pool->fault();
             fault(cause ? *cause : *refused);
             return false;
         }
-        const auto& caps = shared_->config.caps;
-        ZeroCopyPicture picture{meta.frame,
-                                meta.sequence,
-                                meta.timestamp_ns,
-                                static_cast<std::uint16_t>(handle.sequence.visible.width),
-                                static_cast<std::uint16_t>(handle.sequence.visible.height),
-                                caps.fps,
-                                shared_->stream_id,
-                                handle.generation,
-                                meta.submitted_ns,
-                                decoded_ns,
-                                std::make_shared<PictureSlot>(std::move(std::get<FrameLease>(acquired)))};
+        auto slot = std::make_shared<PictureSlot>(std::move(std::get<FrameLease>(acquired)));
         // A call inside acquire() may have returned only after the watchdog
         // gave the path up: nothing is published from then on.
         const bool blocked = watchdog_->stalled();
@@ -1146,16 +1162,23 @@ private:
         {
             const std::lock_guard lock{shared_->mutex};
             if (!blocked && !shared_->terminal) {
-                displaced = shared_->mailbox.publish(std::move(picture));
+                ZeroCopyPicture published = *picture;
+                published.slot = slot;
+                displaced = shared_->mailbox.publish(std::move(published));
                 shared_->report.superseded += displaced ? 1U : 0U;
                 ++shared_->report.pictures_published;
                 shared_->changed.notify_all();
                 fault_streak_ = 0;
-                return true;
+                picture.reset();
             }
+        }
+        shared_->dropped(displaced, "superseded", "session_mailbox");
+        if (!picture) {
+            return true;
         }
         // The late lease goes back unused to a pool that requeues nothing.
         handle.pool->fault_generation(Refusal{GpuRefusal::restart_required, "path_stopped"});
+        shared_->dropped(picture, "dropped", "path_stopped");
         return false;
     }
 
@@ -1384,7 +1407,7 @@ void ZeroCopySession::close() noexcept {
         pending = shared_->mailbox.take();
         shared_->changed.notify_all();
         lock.unlock();
-        pending.reset(); // returned before the teardown is waited for
+        shared_->dropped(pending, "dropped", "closed"); // returned before the teardown is waited for
         lock.lock();
         const auto teardown = shared_->config.timing.teardown;
         acknowledged = shared_->changed.wait_for(lock, teardown,

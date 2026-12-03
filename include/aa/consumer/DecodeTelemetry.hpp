@@ -31,6 +31,9 @@ struct DecodeCompletion final {
     DecodeExecution execution{DecodeExecution::synchronous};
     std::optional<std::uint64_t> cpu_copies{};
     std::optional<std::uint64_t> cpu_copied_bytes{};
+    // §8: new whenever the decoder's backing changes, also within a stream.
+    // Unset where the stream has one backing: the session identity serves.
+    std::optional<std::uint64_t> capture_generation{};
 };
 
 using DecodeCompletionObserver = std::function<void(const DecodeCompletion&)>;
@@ -65,7 +68,7 @@ inline std::string decode_completion_json(const DecodeCompletion& event) {
         line += ",\"cpu_copies\":" + optional_ns(event.cpu_copies) +
             ",\"cpu_copied_bytes\":" + optional_ns(event.cpu_copied_bytes) +
             ",\"gl_uploads\":0,\"stream_id\":" + std::to_string(event.session_ns) +
-            ",\"capture_generation\":" + std::to_string(event.session_ns) +
+            ",\"capture_generation\":" + std::to_string(event.capture_generation.value_or(event.session_ns)) +
             ",\"decoded_ns\":" + std::to_string(event.completed_ns) +
             ",\"scheduled_ns\":" + std::to_string(event.timestamp_ns);
     }

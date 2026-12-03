@@ -27,6 +27,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -106,6 +107,15 @@ struct ZeroCopyTiming final {
 struct ZeroCopyConfig final {
     protocol::VideoProfile caps{};
     std::function<void(const ZeroCopyPicture&)> on_picture{}; // on the pump() caller's thread
+    // §16 gate 7, at the decoder boundary: every decoded picture (without its
+    // slot), and every one that never reaches on_picture, with its disposition
+    // ("superseded" or "dropped") and cause. From the owner, watchdog or
+    // closing thread; must not block.
+    std::function<void(const ZeroCopyPicture&)> on_decoded{};
+    std::function<void(const ZeroCopyPicture&, std::string_view disposition, std::string_view cause)> on_dropped{};
+    // §11 `fence_seen`: the presenter's pass that drew a picture was observed
+    // complete. From the owner or render thread; must not block.
+    std::function<void(const FrameIdentity&, std::uint64_t observed_ns)> on_fence_seen{};
     // §9 step 2: a capture pool is being retired (stream change, fault, end of
     // stream or close). The presenter drops every frame of this generation and
     // retires what it submitted, within the teardown bound. Called from the

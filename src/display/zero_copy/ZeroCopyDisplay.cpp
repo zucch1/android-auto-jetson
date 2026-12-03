@@ -7,6 +7,8 @@
 #include <aa/consumer/gpu/QualificationAllowlist.hpp>
 #include <aa/consumer/gpu/ZeroCopyPicture.hpp>
 
+#include <string>
+#include <string_view>
 #include <utility>
 
 namespace aa::display::zero_copy {
@@ -31,6 +33,15 @@ ErrorCode code_of(const consumer::Refusal& refusal) {
     case GpuRefusal::restart_required: return ErrorCode::restart_required;
     default: return ErrorCode::channel_unsupported_capability;
     }
+}
+
+// §11: the identity every point of a picture carries.
+std::string identity_fields(std::uint64_t frame, std::uint64_t sequence, std::uint64_t stream_id,
+                            std::uint64_t capture_generation, std::uint64_t timestamp_ns) {
+    return "\"frame\":" + std::to_string(frame) + ",\"sequence\":" + std::to_string(sequence)
+        + ",\"stream_id\":" + std::to_string(stream_id)
+        + ",\"capture_generation\":" + std::to_string(capture_generation)
+        + ",\"scheduled_ns\":" + std::to_string(timestamp_ns);
 }
 
 class Session final : public DecodeSession {
@@ -144,11 +155,13 @@ DecodeSessionFactory decode_sessions(gpu::ZeroCopyRuntime runtime, SessionHooks 
         session.timing = timing;
         session.on_event = hooks.on_event;
         session.on_detach = hooks.on_detach;
-        session.on_picture = [on_frame = config.on_frame, on_completion = config.on_completion](
-                                 const gpu::ZeroCopyPicture& picture) {
-            if (on_completion) {
+        // §16 gate 7: decode completion and mailbox drops at the decoder
+        // boundary, so a superseded picture keeps its record.
+        if (config.on_completion) {
+            session.on_decoded = [on_completion = config.on_completion](const gpu::ZeroCopyPicture& picture) {
                 consumer::DecodeCompletion completion;
                 completion.session_ns = picture.stream_id;
+                completion.capture_generation = picture.capture_generation;
                 completion.frame = picture.frame;
                 completion.sequence = picture.sequence;
                 completion.timestamp_ns = picture.timestamp_ns;
@@ -158,7 +171,24 @@ DecodeSessionFactory decode_sessions(gpu::ZeroCopyRuntime runtime, SessionHooks 
                 completion.cpu_copies = 0;
                 completion.cpu_copied_bytes = 0;
                 on_completion(completion);
-            }
+            };
+        }
+        if (hooks.on_event) {
+            session.on_dropped = [emit = hooks.on_event](const gpu::ZeroCopyPicture& picture,
+                                                         std::string_view disposition, std::string_view cause) {
+                emit("{\"event\":\"video_zero_copy_disposition\"," + identity_fields(picture.frame, picture.sequence,
+                         picture.stream_id, picture.capture_generation, picture.timestamp_ns)
+                     + ",\"submitted_ns\":" + std::to_string(picture.submitted_ns)
+                     + ",\"decoded_ns\":" + std::to_string(picture.decoded_ns) + ",\"disposition\":\""
+                     + std::string{disposition} + "\",\"cause\":\"" + std::string{cause} + "\"}");
+            };
+            session.on_fence_seen = [emit = hooks.on_event](const gpu::FrameIdentity& frame, std::uint64_t observed_ns) {
+                emit("{\"event\":\"video_fence_seen\"," + identity_fields(frame.frame, frame.sequence, frame.stream_id,
+                         frame.capture_generation, frame.timestamp_ns)
+                     + ",\"fence_seen_ns\":" + std::to_string(observed_ns) + "}");
+            };
+        }
+        session.on_picture = [on_frame = config.on_frame](const gpu::ZeroCopyPicture& picture) {
             if (on_frame) {
                 consumer::DecodedFrame frame;
                 frame.frame = picture.frame;

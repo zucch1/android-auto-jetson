@@ -10,8 +10,11 @@
 #include <aa/consumer/gpu/KnownFrame.hpp>
 #include <aa/consumer/gpu/ZeroCopyPicture.hpp>
 
+#include <aa/consumer/gpu/Bitstream.hpp>
+
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <thread>
 
 namespace aa::display::zero_copy {
@@ -115,6 +118,95 @@ TEST(ZeroCopyDisplay, SessionsDeliverLeasedPicturesThroughTheDecodeSeam) {
     EXPECT_FALSE(value.state->restart_required());
     const std::lock_guard lock{mutex};
     EXPECT_EQ(detached.size(), 1U);
+}
+
+// §16 gate 7: a picture the caller never pumps still has its decode record and
+// a disposition, both naming the stream and the capture generation.
+TEST(ZeroCopyDisplay, PicturesNobodyPumpsKeepTheirDecodeAndDispositionRecords) {
+    auto decoder = std::make_shared<test::MockDecoder>();
+    const auto value = runtime(decoder);
+    std::mutex mutex;
+    std::vector<consumer::DecodeCompletion> completions;
+    std::vector<std::string> events;
+    SessionHooks hooks;
+    hooks.on_event = [&](std::string line) {
+        const std::lock_guard lock{mutex};
+        events.push_back(std::move(line));
+    };
+    consumer::gpu::ZeroCopyTiming timing;
+    timing.drain_idle = 20ms;
+    timing.final_pickup = 20ms;
+    consumer::DecodeConfig config;
+    config.caps = protocol::VideoProfile{1280, 720, 30};
+    config.on_completion = [&](const consumer::DecodeCompletion& completion) {
+        const std::lock_guard lock{mutex};
+        completions.push_back(completion);
+    };
+    auto opened = decode_sessions(value, hooks, timing)(config);
+    ASSERT_TRUE(opened.has_value());
+    auto& session = *opened.value();
+    // The same stream reopens: another picture parameter set at frame 3.
+    auto changed = idr();
+    const auto pps = gpu::inspect_access_unit(protocol::VideoCodec::h264, changed).parameter_sets.back();
+    const auto at = std::search(changed.begin(), changed.end(), pps.begin(), pps.end());
+    ASSERT_NE(at, changed.end());
+    at[static_cast<std::ptrdiff_t>(pps.size()) - 1] ^= 0x01;
+    const std::vector<std::uint8_t> p_au{0, 0, 0, 1, 0x41, 0x9a, 0x21, 0x40};
+    std::uint64_t frame = 0;
+    for (const auto& payload : {idr(), p_au, changed, p_au}) {
+        ipc::VideoAccessUnit unit;
+        unit.frame = ++frame;
+        unit.sequence = frame;
+        unit.timestamp_ns = frame * 1000;
+        unit.payload = payload;
+        ASSERT_TRUE(session.submit(unit).has_value());
+    }
+    ASSERT_TRUE(session.end_of_stream().has_value());
+    const auto count = [&](const std::string& what) {
+        std::size_t found = 0;
+        for (const auto& line : events) {
+            found += line.find(what) != std::string::npos ? 1U : 0U;
+        }
+        return found;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    for (;;) {
+        {
+            const std::lock_guard lock{mutex};
+            if (count("gpu_pool_reclaimed") == 2) {
+                break;
+            }
+        }
+        ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+        std::this_thread::sleep_for(1ms);
+    }
+    session.close();
+    EXPECT_EQ(value.state->join_retired(5s), 0U);
+    const std::lock_guard lock{mutex};
+    ASSERT_EQ(completions.size(), 4U);
+    for (const auto& completion : completions) {
+        ASSERT_TRUE(completion.capture_generation);
+        EXPECT_EQ(completion.session_ns, completions[0].session_ns); // one stream
+    }
+    EXPECT_EQ(completions[0].capture_generation, completions[1].capture_generation);
+    EXPECT_EQ(completions[2].capture_generation, completions[3].capture_generation);
+    EXPECT_NE(completions[0].capture_generation, completions[2].capture_generation);
+    const std::string stream = "\"stream_id\":" + std::to_string(completions[0].session_ns) + ",";
+    const auto identity = [&](const consumer::DecodeCompletion& completion) {
+        return "\"frame\":" + std::to_string(completion.frame) + ",\"sequence\":" + std::to_string(completion.sequence)
+            + "," + stream + "\"capture_generation\":" + std::to_string(*completion.capture_generation) + ",";
+    };
+    EXPECT_EQ(count("video_zero_copy_disposition"), 4U);
+    for (const auto& completion : completions) {
+        const std::string line = consumer::decode_completion_json(completion);
+        EXPECT_NE(line.find(stream), std::string::npos) << line;
+        EXPECT_NE(line.find("\"capture_generation\":" + std::to_string(*completion.capture_generation) + ","),
+                  std::string::npos)
+            << line;
+        EXPECT_EQ(count(identity(completion)), 1U) << identity(completion); // its one disposition
+    }
+    EXPECT_EQ(count("\"disposition\":\"superseded\",\"cause\":\"session_mailbox\""), 2U);
+    EXPECT_EQ(count("\"cause\":\"unclaimed_at_retire\""), 2U);
 }
 
 TEST(ZeroCopyDisplay, AnUnlistedLayoutIsRefusedAtOpen) {
