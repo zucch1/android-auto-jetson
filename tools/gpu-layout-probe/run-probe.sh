@@ -79,7 +79,7 @@ cat "$out/platform.txt" >> "$summary"
 probe="$out/bin/gpu-layout-probe"
 sha256sum "$probe" >> "$out/platform.txt"
 # Names the sources even when run from a copy without git.
-(cd "$here" && sha256sum probe.cpp probe_core.hpp probe-lib.sh run-probe.sh) >> "$out/platform.txt"
+(cd "$here" && sha256sum -- *.cpp *.hpp *.sh) >> "$out/platform.txt"
 
 run_probe() { # name codec clip reference second second_reference generated_pictures
     local json="$out/json/$1.json" status=0
