@@ -147,6 +147,25 @@ struct CapturePoolConfig final {
 
 class CapturePool;
 
+// §9 steps 3-4: held by whoever imported allocations of a pool into a graphics
+// API. The pool is not reclaimed, so its exports are not closed, until the hold
+// is released: after GPU completion and after the imports are destroyed. A hold
+// dropped unreleased holds for good.
+class ImportHold final {
+public:
+    ImportHold(ImportHold&&) noexcept = default;
+    ImportHold& operator=(ImportHold&&) = delete;
+    ImportHold(const ImportHold&) = delete;
+    ImportHold& operator=(const ImportHold&) = delete;
+    ~ImportHold() = default;
+    void release() &&;
+
+private:
+    friend class FrameLease;
+    explicit ImportHold(std::shared_ptr<CapturePool> pool) noexcept : pool_(std::move(pool)) {}
+    std::shared_ptr<CapturePool> pool_;
+};
+
 // Move-only; owns the buffer until it is retired (§2, §4).
 class FrameLease final {
 public:
@@ -182,6 +201,14 @@ public:
     // failures on this allocation fault the generation (`import_failed`).
     void report_import(bool ok);
 
+    // Nothing for a moved-from lease.
+    [[nodiscard]] std::optional<ImportHold> hold_import() const;
+    // §11 `fence_seen`: the pool polls its own duplicate of the fence after a
+    // pass that sampled this lease, and reports when it signals.
+    void watch_fence(const SyncFd& fence) const;
+    // The same observation where a glFinish proof covers the pass.
+    void report_covered() const;
+
 private:
     friend class CapturePool;
     FrameLease(std::shared_ptr<CapturePool> pool, std::uint32_t index, std::uint64_t token, GpuFrame frame);
@@ -205,6 +232,9 @@ public:
         // quarantined) when an unreclaimed pool is destroyed: the owner of
         // fault recovery keeps them. Healthy exports are closed by the pool.
         std::function<void(std::vector<int>)> keep_unresolved_exports{};
+        // A watched or covered pass of a lease was observed complete (any
+        // thread; must not block).
+        std::function<void(const FrameIdentity&, Clock::time_point)> fence_seen{};
     };
 
     [[nodiscard]] static std::shared_ptr<CapturePool> create(CapturePoolConfig config,
@@ -258,6 +288,9 @@ public:
 
 private:
     friend class FrameLease;
+    friend class ImportHold;
+
+    static constexpr std::size_t kWatchedFences = 16; // finite bound (§6)
 
     struct Slot {
         QualifiedBuffer buffer;
@@ -273,6 +306,7 @@ private:
     struct Actions {
         std::vector<std::uint32_t> requeue;
         std::vector<int> close;
+        std::vector<FrameIdentity> seen;
     };
 
     Slot* slot_for(std::uint32_t index, std::uint64_t token);
@@ -282,6 +316,9 @@ private:
     void flush_returns_locked(Actions& actions);
     void cancel_returns_locked();
     void poll_fences_locked();
+    void poll_watched_locked(Actions& actions);
+    void report_seen(const std::vector<FrameIdentity>& seen) const;
+    void import_released();
     void note_outstanding_locked();
     void run(const Actions& actions);
     std::uint64_t retired_bytes_locked() const;
@@ -310,6 +347,8 @@ private:
     bool reclaimed_{};
     std::uint64_t next_token_{1};
     PoolCounters counters_{};
+    std::uint32_t import_holds_{};
+    std::vector<std::pair<FrameIdentity, SyncFd>> watched_;
     std::vector<double> fence_waits_ms_;
     std::size_t fence_wait_next_{};
 };

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/consumer/gpu/FrameLease.hpp>
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -101,6 +102,42 @@ void FrameLease::report_import(bool ok) {
     }
 }
 
+std::optional<ImportHold> FrameLease::hold_import() const {
+    if (!pool_) {
+        return std::nullopt;
+    }
+    const std::lock_guard lock{pool_->mutex_};
+    ++pool_->import_holds_;
+    return ImportHold{pool_};
+}
+
+void FrameLease::watch_fence(const SyncFd& fence) const {
+    if (!pool_ || !pool_->deps_.fence_seen) {
+        return;
+    }
+    auto duplicate = SyncFd::adopt(::fcntl(fence.get(), F_DUPFD_CLOEXEC, 0));
+    if (!duplicate) {
+        return;
+    }
+    const std::lock_guard lock{pool_->mutex_};
+    if (pool_->watched_.size() >= CapturePool::kWatchedFences) {
+        pool_->watched_.erase(pool_->watched_.begin());
+    }
+    pool_->watched_.emplace_back(frame_.identity, std::move(*duplicate));
+}
+
+void FrameLease::report_covered() const {
+    if (pool_) {
+        pool_->report_seen({frame_.identity});
+    }
+}
+
+void ImportHold::release() && {
+    if (auto pool = std::move(pool_)) {
+        pool->import_released();
+    }
+}
+
 // ---- CapturePool --------------------------------------------------------------
 
 namespace {
@@ -142,11 +179,13 @@ CapturePool::~CapturePool() {
         return;
     }
     // No lease can be alive here (each holds the pool). Healthy exports are
-    // closed once; exports a GPU may still use are handed on, never closed.
+    // closed once; exports a GPU or an unreleased import may still use are
+    // handed on, never closed.
     std::vector<int> healthy;
     std::vector<int> unresolved;
     for (const Slot& slot : slots_) {
-        const bool unsafe = slot.owner == BufferOwner::retiring || slot.owner == BufferOwner::quarantined;
+        const bool unsafe = import_holds_ != 0 || slot.owner == BufferOwner::retiring
+            || slot.owner == BufferOwner::quarantined;
         for (const int fd : slot.buffer.distinct_fds) {
             auto& target = unsafe ? unresolved : healthy;
             if (std::find(target.begin(), target.end(), fd) == target.end()) {
@@ -267,6 +306,39 @@ void CapturePool::run(const Actions& actions) {
     }
     for (const int fd : actions.close) {
         deps_.backend->close_fd(fd);
+    }
+    report_seen(actions.seen);
+}
+
+void CapturePool::report_seen(const std::vector<FrameIdentity>& seen) const {
+    if (!deps_.fence_seen) {
+        return;
+    }
+    const Clock::time_point now = deps_.now();
+    for (const FrameIdentity& identity : seen) {
+        deps_.fence_seen(identity, now);
+    }
+}
+
+void CapturePool::poll_watched_locked(Actions& actions) {
+    for (auto it = watched_.begin(); it != watched_.end();) {
+        const FenceStatus status = deps_.fences->poll(it->second.get());
+        if (status == FenceStatus::pending) {
+            ++it;
+            continue;
+        }
+        // An errored fence is the lease's retirement to judge, not seen.
+        if (status == FenceStatus::signalled) {
+            actions.seen.push_back(it->first);
+        }
+        it = watched_.erase(it);
+    }
+}
+
+void CapturePool::import_released() {
+    const std::lock_guard lock{mutex_};
+    if (import_holds_ != 0) {
+        --import_holds_;
     }
 }
 
@@ -519,6 +591,7 @@ void CapturePool::poll() {
     Actions actions;
     {
         const std::lock_guard lock{mutex_};
+        poll_watched_locked(actions);
         poll_fences_locked();
         // Returns are decided only after every fence of this pass is seen, so
         // a fault found later in the pass cancels them. With a backend call in
@@ -564,9 +637,11 @@ CapturePool::Teardown CapturePool::shutdown(Clock::time_point deadline) {
         if (reclaimed_) {
             return Teardown::reclaimed;
         }
+        poll_watched_locked(actions);
         poll_fences_locked();
         flush_returns_locked(actions); // only cancels: admission is stopped
-        bool unresolved = false;
+        // §9: import ownership resolves with the render side's release.
+        bool unresolved = import_holds_ != 0;
         bool quarantined = false;
         for (const Slot& slot : slots_) {
             unresolved = unresolved || slot.owner == BufferOwner::presenter || slot.owner == BufferOwner::retiring;

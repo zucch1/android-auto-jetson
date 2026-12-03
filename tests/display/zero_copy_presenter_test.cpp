@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <map>
+#include <set>
 
 namespace aa::display::gpu_import {
 namespace {
@@ -26,7 +27,8 @@ public:
         }
         ++imports;
         imported_allocations.push_back(frame.planes[0].allocation_id);
-        return Import{++next_image, static_cast<std::uint32_t>(next_image)};
+        ++next_image;
+        return Import{next_image, static_cast<std::uint32_t>(next_image), 1, group_of(current)};
     }
     bool rebind(const Import&) override {
         ++rebinds;
@@ -46,7 +48,22 @@ public:
         ++finishes;
         return gpu::ContextFinishWitness{current, live, live, live, false};
     }
-    void destroy(const Import&) override { ++destroyed; }
+    bool owns(const Import& import) override { return current != 0 && group_of(current) == import.share_group; }
+    bool share_group_alive(const Import& import) override { return dead_groups.count(import.share_group) == 0; }
+    void delete_texture(const Import& import) override {
+        EXPECT_TRUE(owns(import)) << "a texture name deleted outside its share group";
+        ++textures_deleted;
+    }
+    bool destroy_image(const Import& import) override {
+        EXPECT_EQ(import.display, 1U);
+        ++destroyed;
+        return true;
+    }
+    // A context is its own share group unless listed.
+    std::uint64_t group_of(gpu::GraphicsContextId context) const {
+        const auto found = groups.find(context);
+        return found == groups.end() ? context : found->second;
+    }
 
     std::shared_ptr<test::FakeFences> fences;
     gpu::GraphicsContextId current{5};
@@ -58,7 +75,10 @@ public:
     unsigned imports{};
     unsigned rebinds{};
     unsigned finishes{};
-    unsigned destroyed{};
+    unsigned destroyed{}; // EGLImages
+    unsigned textures_deleted{};
+    std::map<gpu::GraphicsContextId, std::uint64_t> groups;
+    std::set<std::uint64_t> dead_groups;
     std::uintptr_t next_image{};
     int last_fence{-1};
     std::vector<std::uint64_t> imported_allocations;
@@ -69,6 +89,7 @@ struct Fixture {
     std::shared_ptr<test::FakeFences> fences = std::make_shared<test::FakeFences>();
     std::shared_ptr<gpu::CapturePool> pool;
     std::vector<PresenterEvent> events;
+    std::vector<std::uint64_t> seen; // frames whose drawing pass was observed complete
     unsigned wakes{};
     FakeGl gl;
     std::unique_ptr<ZeroCopyPresenter> presenter = std::make_unique<ZeroCopyPresenter>(
@@ -82,6 +103,9 @@ struct Fixture {
         gpu::CapturePool::Dependencies dependencies;
         dependencies.backend = backend;
         dependencies.fences = fences;
+        dependencies.fence_seen = [this](const gpu::FrameIdentity& identity, gpu::Clock::time_point) {
+            seen.push_back(identity.frame);
+        };
         pool = gpu::CapturePool::create(gpu::CapturePoolConfig{1, 9}, check.buffers, std::move(dependencies));
     }
     gpu::ZeroCopyPicture picture(std::uint32_t index, std::uint64_t frame) {
@@ -105,6 +129,9 @@ struct Fixture {
     std::size_t requeues(std::uint32_t index) {
         pool->poll();
         return backend->requeues_of(index);
+    }
+    gpu::CapturePool::Teardown shutdown() {
+        return pool->shutdown(gpu::Clock::now() + std::chrono::seconds{10});
     }
     std::vector<Stage> stages() const {
         std::vector<Stage> result;
@@ -277,9 +304,110 @@ TEST(ZeroCopyPresenter, ReleaseOnALiveContextFinishesAndALostOneKeepsOnlyCovered
     f.presenter->publish(drawing);
     ASSERT_TRUE(f.presenter->prepare(f.gl)); // 1 is retired by its fence
     EXPECT_EQ(f.requeues(1), 1U);
-    f.presenter->context_lost(); // 2 was used and never covered
+    f.presenter->context_lost(f.gl); // 2 was used and never covered
     EXPECT_EQ(f.pool->owner_of(2), gpu::BufferOwner::quarantined);
     EXPECT_TRUE(f.pool->fault());
+}
+
+// §9 steps 3-4: the lease can be gone long before the render side has run, and
+// the pool still must not close its exports under a live import.
+TEST(ZeroCopyPresenter, APoolWaitsForTheRenderSideToDestroyItsImports) {
+    Fixture f;
+    f.presenter->publish(f.picture(0, 1));
+    ASSERT_TRUE(f.pass());
+    f.presenter->clear();
+    f.presenter->process(f.gl); // the stream ended: the last lease is returned
+    EXPECT_EQ(f.requeues(0), 1U);
+    f.presenter->detach(9);
+    EXPECT_TRUE(f.presenter->release_pending());
+    EXPECT_EQ(f.shutdown(), gpu::CapturePool::Teardown::pending); // the render job has not run
+    EXPECT_TRUE(f.backend->closed.empty());
+    f.presenter->process(f.gl);
+    EXPECT_EQ(f.gl.destroyed, 1U);
+    EXPECT_EQ(f.gl.textures_deleted, 1U);
+    EXPECT_FALSE(f.presenter->release_pending());
+    EXPECT_EQ(f.shutdown(), gpu::CapturePool::Teardown::reclaimed);
+}
+
+TEST(ZeroCopyPresenter, APresenterGoneWithImportsAliveNeverReleasesThePool) {
+    Fixture f;
+    f.presenter->publish(f.picture(0, 1));
+    ASSERT_TRUE(f.pass());
+    f.presenter->clear();
+    f.presenter->process(f.gl);
+    f.presenter.reset();
+    EXPECT_EQ(f.pool->shutdown(gpu::Clock::now()), gpu::CapturePool::Teardown::restart_required);
+    EXPECT_TRUE(f.backend->closed.empty());
+}
+
+TEST(ZeroCopyPresenter, UnderAReplacementContextOnlyTheImageGoesUntilTheOwningGroupDoes) {
+    Fixture f;
+    f.presenter->publish(f.picture(0, 1));
+    ASSERT_TRUE(f.pass()); // context 5
+    f.gl.current = 6;      // a replacement that shares nothing with it
+    f.presenter->detach(9);
+    f.presenter->process(f.gl);
+    EXPECT_EQ(f.gl.destroyed, 1U); // the EGLImage, on its own display
+    EXPECT_EQ(f.gl.textures_deleted, 0U);
+    EXPECT_EQ(f.requeues(0), 1U);  // the lease's fence covered it
+    EXPECT_EQ(f.shutdown(), gpu::CapturePool::Teardown::pending); // context 5 may still hold the texture
+    f.gl.dead_groups.insert(5);
+    f.presenter->process(f.gl);
+    EXPECT_EQ(f.gl.textures_deleted, 0U); // it went with its group
+    EXPECT_EQ(f.shutdown(), gpu::CapturePool::Teardown::reclaimed);
+}
+
+TEST(ZeroCopyPresenter, ASharingContextMayDeleteTheTextures) {
+    Fixture f;
+    f.presenter->publish(f.picture(0, 1));
+    ASSERT_TRUE(f.pass());
+    f.gl.current = 6;
+    f.gl.groups = {{6, 5}};
+    f.presenter->detach(9);
+    f.presenter->process(f.gl);
+    EXPECT_EQ(f.gl.destroyed, 1U);
+    EXPECT_EQ(f.gl.textures_deleted, 1U);
+    EXPECT_EQ(f.shutdown(), gpu::CapturePool::Teardown::reclaimed);
+}
+
+TEST(ZeroCopyPresenter, AContextLossStillDestroysTheImagesBeforeThePoolIsAcknowledged) {
+    Fixture f;
+    f.presenter->publish(f.picture(0, 1));
+    ASSERT_TRUE(f.pass());
+    f.gl.current = 0; // lost, nothing current
+    f.presenter->context_lost(f.gl);
+    EXPECT_EQ(f.gl.destroyed, 1U);
+    EXPECT_EQ(f.gl.textures_deleted, 0U);
+    f.presenter->detach(9);
+    EXPECT_EQ(f.shutdown(), gpu::CapturePool::Teardown::pending);
+    f.gl.dead_groups.insert(5);
+    f.gl.current = 8;
+    f.presenter->process(f.gl);
+    EXPECT_EQ(f.shutdown(), gpu::CapturePool::Teardown::reclaimed);
+}
+
+// §11 fence_seen: once per picture, for the pass that first drew it, while it
+// is still displayed.
+TEST(ZeroCopyPresenter, TheDrawingPassIsObservedOnceWithFencesOrWithFinish) {
+    for (const bool native : {true, false}) {
+        SCOPED_TRACE(native);
+        Fixture f;
+        f.gl.native = native;
+        f.gl.signal = false;
+        f.presenter->publish(f.picture(0, 1));
+        ASSERT_TRUE(f.pass());
+        if (native) {
+            f.pool->poll();
+            EXPECT_TRUE(f.seen.empty()); // not signalled yet
+            // The pool polls its own duplicate of the fence.
+            f.fences->signal_same_file(f.gl.last_fence);
+        }
+        f.pool->poll();
+        EXPECT_EQ(f.seen, std::vector<std::uint64_t>{1});
+        ASSERT_TRUE(f.pass()); // a redraw is not observed again
+        f.pool->poll();
+        EXPECT_EQ(f.seen, std::vector<std::uint64_t>{1});
+    }
 }
 
 TEST(ZeroCopyPresenter, AVisiblePictureNoPassTakesIsAStall) {

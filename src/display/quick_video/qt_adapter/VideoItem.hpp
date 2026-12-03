@@ -31,6 +31,8 @@ public:
     // scene-graph node; the upload visibility and clear calls apply to it.
     void enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observer, ZeroCopyFault fault);
     [[nodiscard]] std::shared_ptr<ZeroCopyScene> zero_copy_scene() const { return zero_copy_; }
+    // Held around the window's teardown (nothing without route A).
+    [[nodiscard]] std::unique_ptr<ZeroCopyScene::Teardown> begin_zero_copy_teardown();
 #endif
     void set_upload_host_visible(bool visible);
     // Returns the publication token its UploadEvents carry (0: none).
@@ -55,6 +57,9 @@ private:
     std::shared_ptr<UploadScene> upload_;
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
     void wake_zero_copy();
+    // A window that cannot render runs no render job: its scene graph is
+    // invalidated instead, which releases on the render thread (§9).
+    void release_unrenderable();
     std::shared_ptr<ZeroCopyScene> zero_copy_;
     QTimer zero_copy_progress_;
 #endif

@@ -14,20 +14,28 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace aa::display::gpu_import {
 
-// An imported allocation: an EGLImage and the external texture bound to it.
+// An imported allocation: an EGLImage and the external texture bound to it,
+// with the EGLDisplay that owns the image and the context share group that
+// owns the texture name.
 struct Import final {
     std::uintptr_t image{};
     std::uint32_t texture{};
+    std::uintptr_t display{};
+    std::uint64_t share_group{};
 };
 
-// The GL side. Called on the render thread only, with its context current.
+// The GL side. Called on the render thread only, with its context current
+// except where noted.
 class PresenterGl {
 public:
     PresenterGl() = default;
@@ -46,7 +54,15 @@ public:
     [[nodiscard]] virtual std::optional<consumer::gpu::SyncFd> fence() = 0;
     // glFinish and what it observed.
     [[nodiscard]] virtual consumer::gpu::ContextFinishWitness finish() = 0;
-    virtual void destroy(const Import& import) = 0;
+    // Whether the current context owns the import's texture name or shares
+    // with its owner: only then may it be deleted.
+    [[nodiscard]] virtual bool owns(const Import& import) = 0;
+    // Whether the import's share group still exists (needs no current
+    // context). A gone group took its texture names with it.
+    [[nodiscard]] virtual bool share_group_alive(const Import& import) = 0;
+    virtual void delete_texture(const Import& import) = 0;
+    // eglDestroyImage on the import's own display (needs no current context).
+    [[nodiscard]] virtual bool destroy_image(const Import& import) = 0;
 };
 
 struct PresenterEvent final {
@@ -99,6 +115,9 @@ public:
     // A visible pending picture no render pass has taken for `limit`.
     [[nodiscard]] bool render_stalled(std::chrono::steady_clock::time_point now,
                                       std::chrono::milliseconds limit = std::chrono::milliseconds{500}) const;
+    // Whether the render thread still owes a release: a detach, a clear or a
+    // hidden presenter with a lease or imports.
+    [[nodiscard]] bool release_pending() const;
     [[nodiscard]] PresenterCounters counters() const;
 
     // ---- Render thread ----
@@ -113,8 +132,10 @@ public:
     void swapped();
     // A live context going away (§5 "Context loss"): finish, retire, destroy.
     void release(PresenterGl& gl);
-    // A context lost or absent: no proof; unfenced submitted leases quarantine.
-    void context_lost();
+    // A context lost, replaced or absent: no proof; unfenced submitted leases
+    // quarantine. Images go on their own display; texture names only on their
+    // share group, now or once it is current or gone.
+    void context_lost(PresenterGl& gl);
 
 private:
     struct Current {
@@ -125,15 +146,30 @@ private:
         bool fresh{true}; // promoted since its last bind
         bool queued{};
         bool failed{}; // a failed disposition was reported
+        bool watched{}; // its drawing pass's completion is being observed
         std::uint64_t drawn_ns{};
     };
 
     void report(PresenterEvent::Stage stage, const consumer::gpu::ZeroCopyPicture& picture, std::uint64_t drawn_ns = 0,
               const char* reason = nullptr) const;
     void retire_current(PresenterGl& gl, PresenterEvent::Stage stage, const char* reason);
-    void destroy_imports(PresenterGl& gl, const std::set<std::uint64_t>& generations, bool all);
+    // False when the GPU could not be proved idle: nothing was destroyed.
+    [[nodiscard]] bool destroy_imports(PresenterGl& gl, const std::set<std::uint64_t>& generations, bool all);
+    void orphan_imports();
+    // Destroys what can be destroyed of the orphaned imports, then releases
+    // the pool hold of every generation with no import left.
+    void settle(PresenterGl& gl);
     [[nodiscard]] bool detached_locked(std::uint64_t generation) const;
     void count(std::uint64_t PresenterCounters::*counter);
+    void note_holding(); // render thread: mirrors current_ and the imports
+    // Runs note_holding() on leaving a render-thread call.
+    struct Mirror {
+        ZeroCopyPresenter& presenter;
+        explicit Mirror(ZeroCopyPresenter& owner) : presenter(owner) {}
+        ~Mirror() { presenter.note_holding(); }
+        Mirror(const Mirror&) = delete;
+        Mirror& operator=(const Mirror&) = delete;
+    };
 
     const Observer observer_;
     const Wake wake_;
@@ -145,14 +181,21 @@ private:
     bool clear_requested_{};
     std::set<std::uint64_t> detaching_;     // detached, not yet processed
     std::deque<std::uint64_t> detached_;    // recently processed generations
+    bool holding_{};                        // a lease or an import is alive
+    bool displaying_{};                     // a lease is displayed
     PresenterCounters counters_{};
 
     // Render thread only.
     std::optional<Current> current_;
     std::unordered_map<consumer::gpu::ImportCacheKey, Import, consumer::gpu::ImportCacheKeyHash> imports_;
+    std::vector<std::pair<std::uint64_t, Import>> orphaned_; // by capture generation
+    // One per generation with an import: the pool waits for its release. Left
+    // unreleased (this presenter gone with imports alive) it holds for good.
+    std::map<std::uint64_t, consumer::gpu::ImportHold> holds_;
     consumer::gpu::GraphicsContextId context_{};
     std::uint64_t graphics_generation_{1};
     bool used_{};         // the current lease was used in this pass
+    bool drew_{};         // and drawn successfully in it
     bool awaiting_swap_{};
 };
 

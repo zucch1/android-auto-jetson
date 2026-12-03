@@ -443,6 +443,10 @@ void ProjectionWidget::stop_gpu_upload() {
     if (!upload_container_) { return; }
     {
         const auto teardown = upload_item_->begin_upload_teardown();
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+        // Deleting the window waits for the render thread (§9).
+        const auto zero_copy_teardown = upload_item_->begin_zero_copy_teardown();
+#endif
         upload_item_->clear_upload();
         delete upload_container_;
         upload_container_ = nullptr;

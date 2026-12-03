@@ -148,6 +148,20 @@ bool ZeroCopyPresenter::render_stalled(std::chrono::steady_clock::time_point now
     return visible_ && pending_since_ && now - *pending_since_ >= limit;
 }
 
+bool ZeroCopyPresenter::release_pending() const {
+    const std::lock_guard lock{mutex_};
+    // A hidden presenter keeps its imports; only the lease must go.
+    return !detaching_.empty() ? holding_ : (clear_requested_ || !visible_) && displaying_;
+}
+
+void ZeroCopyPresenter::note_holding() {
+    const bool displaying = current_.has_value();
+    const bool holding = displaying || !imports_.empty() || !orphaned_.empty();
+    const std::lock_guard lock{mutex_};
+    displaying_ = displaying;
+    holding_ = holding;
+}
+
 PresenterCounters ZeroCopyPresenter::counters() const {
     const std::lock_guard lock{mutex_};
     return counters_;
@@ -174,28 +188,72 @@ void ZeroCopyPresenter::retire_current(PresenterGl& gl, PresenterEvent::Stage st
     awaiting_swap_ = false;
 }
 
-void ZeroCopyPresenter::destroy_imports(PresenterGl& gl, const std::set<std::uint64_t>& generations, bool all) {
-    std::vector<Import> doomed;
-    for (auto it = imports_.begin(); it != imports_.end();) {
-        if (all || generations.count(it->first.capture_generation) != 0) {
-            doomed.push_back(it->second);
-            it = imports_.erase(it);
+bool ZeroCopyPresenter::destroy_imports(PresenterGl& gl, const std::set<std::uint64_t>& generations, bool all) {
+    const auto doomed = [&](const auto& entry) { return all || generations.count(entry.first.capture_generation) != 0; };
+    if (std::any_of(imports_.begin(), imports_.end(), doomed)) {
+        // §9 step 3: destroyed once safe, after the GPU is done with them.
+        if (!consumer::gpu::ContextFinished::witness_valid(gl.finish())) {
+            return false;
+        }
+        for (auto it = imports_.begin(); it != imports_.end();) {
+            if (doomed(*it)) {
+                orphaned_.emplace_back(it->first.capture_generation, it->second);
+                it = imports_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    settle(gl);
+    return true;
+}
+
+void ZeroCopyPresenter::orphan_imports() {
+    for (const auto& [key, import] : imports_) {
+        orphaned_.emplace_back(key.capture_generation, import);
+    }
+    imports_.clear();
+}
+
+void ZeroCopyPresenter::settle(PresenterGl& gl) {
+    for (auto it = orphaned_.begin(); it != orphaned_.end();) {
+        Import& import = it->second;
+        if (import.image != 0 && gl.destroy_image(import)) {
+            import.image = 0;
+        }
+        if (import.texture != 0) {
+            if (gl.owns(import)) {
+                gl.delete_texture(import);
+                import.texture = 0;
+            } else if (!gl.share_group_alive(import)) {
+                import.texture = 0; // gone with its share group
+            }
+        }
+        if (import.image == 0 && import.texture == 0) {
+            count(&PresenterCounters::images_destroyed);
+            it = orphaned_.erase(it);
         } else {
             ++it;
         }
     }
-    if (doomed.empty()) {
-        return;
-    }
-    // §9 step 3: destroyed once safe, after the GPU is done with them.
-    static_cast<void>(gl.finish());
-    for (const Import& import : doomed) {
-        gl.destroy(import);
-        count(&PresenterCounters::images_destroyed);
+    for (auto it = holds_.begin(); it != holds_.end();) {
+        const std::uint64_t generation = it->first;
+        const bool imported =
+            std::any_of(imports_.begin(), imports_.end(),
+                        [generation](const auto& entry) { return entry.first.capture_generation == generation; })
+            || std::any_of(orphaned_.begin(), orphaned_.end(),
+                           [generation](const auto& entry) { return entry.first == generation; });
+        if (imported) {
+            ++it;
+        } else {
+            std::move(it->second).release();
+            it = holds_.erase(it);
+        }
     }
 }
 
 void ZeroCopyPresenter::process(PresenterGl& gl) {
+    const Mirror mirror{*this};
     std::set<std::uint64_t> detaching;
     bool clear = false;
     bool hidden = false;
@@ -215,12 +273,15 @@ void ZeroCopyPresenter::process(PresenterGl& gl) {
         }
     }
     if (detaching.empty()) {
+        settle(gl);
         return;
     }
     if (current_ && detaching.count(generation_of(current_->picture)) != 0) {
         return; // in this pass: finish_pass() processes it
     }
-    destroy_imports(gl, detaching, false);
+    if (!destroy_imports(gl, detaching, false)) {
+        return; // tried again; meanwhile the pool waits
+    }
     const std::lock_guard lock{mutex_};
     for (const std::uint64_t generation : detaching) {
         detaching_.erase(generation);
@@ -232,9 +293,10 @@ void ZeroCopyPresenter::process(PresenterGl& gl) {
 }
 
 std::optional<Draw> ZeroCopyPresenter::prepare(PresenterGl& gl) {
+    const Mirror mirror{*this};
     const auto context = gl.context();
     if (context == 0 || (context_ != 0 && context != context_)) {
-        context_lost();
+        context_lost(gl);
         if (context == 0) {
             return std::nullopt;
         }
@@ -251,8 +313,7 @@ std::optional<Draw> ZeroCopyPresenter::prepare(PresenterGl& gl) {
         // §5: the displayed lease is replaced; its latest cover retires it.
         retire_current(gl, PresenterEvent::Stage::superseded, nullptr);
         if (auto lease = next->slot->take()) {
-            current_.emplace(Current{std::move(*lease), without_slot(*next), std::nullopt, std::nullopt, true, false,
-                                     false, 0});
+            current_.emplace(Current{std::move(*lease), without_slot(*next), std::nullopt, std::nullopt});
             current_->picture.slot = next->slot; // keeps the descriptor, not the lease
         } else {
             report(PresenterEvent::Stage::dropped, *next, 0, "lease_taken");
@@ -267,16 +328,19 @@ std::optional<Draw> ZeroCopyPresenter::prepare(PresenterGl& gl) {
     current_->fence.reset();
     current_->proof.reset();
     used_ = true;
+    drew_ = false;
     const consumer::gpu::GpuFrame frame = current_->lease.frame();
     const consumer::gpu::ImportCacheKey key{graphics_generation_, frame.identity.capture_generation,
                                             frame.planes[0].allocation_id};
     auto found = imports_.find(key);
     if (found != imports_.end() && current_->fresh && !gl.rebind(found->second)) {
-        static_cast<void>(gl.finish());
-        gl.destroy(found->second);
-        count(&PresenterCounters::images_destroyed);
+        if (!consumer::gpu::ContextFinished::witness_valid(gl.finish())) {
+            return std::nullopt;
+        }
+        orphaned_.emplace_back(key.capture_generation, found->second);
         imports_.erase(found);
         found = imports_.end();
+        settle(gl);
     }
     if (found == imports_.end()) {
         const auto imported = gl.import(frame);
@@ -292,6 +356,11 @@ std::optional<Draw> ZeroCopyPresenter::prepare(PresenterGl& gl) {
         }
         count(&PresenterCounters::images_created);
         found = imports_.emplace(key, *imported).first;
+        if (holds_.count(key.capture_generation) == 0) {
+            if (auto hold = current_->lease.hold_import()) {
+                holds_.emplace(key.capture_generation, std::move(*hold));
+            }
+        }
     } else if (current_->fresh) {
         current_->lease.report_import(true);
     }
@@ -313,10 +382,12 @@ void ZeroCopyPresenter::drawn(bool ok) {
     if (current_->drawn_ns == 0) {
         current_->drawn_ns = now_ns();
     }
+    drew_ = true;
     awaiting_swap_ = !current_->queued;
 }
 
 void ZeroCopyPresenter::finish_pass(PresenterGl& gl) {
+    const Mirror mirror{*this};
     if (!used_) {
         process(gl);
         return;
@@ -324,16 +395,26 @@ void ZeroCopyPresenter::finish_pass(PresenterGl& gl) {
     used_ = false;
     if (current_) {
         if (gl.context() != context_) {
-            context_lost();
+            context_lost(gl);
             return;
         }
+        // §11: the completion of the first pass that drew the picture.
+        const bool observe = drew_ && !current_->watched;
         if (gl.native_fences()) {
             if (auto fence = gl.fence()) {
+                if (observe) {
+                    current_->lease.watch_fence(*fence);
+                    current_->watched = true;
+                }
                 current_->fence.emplace(std::move(*fence));
                 count(&PresenterCounters::fences);
             }
             // Without it the lease stays submitted until a later cover.
         } else if (const auto proof = current_->lease.finished(gl.finish())) {
+            if (observe) {
+                current_->lease.report_covered();
+                current_->watched = true;
+            }
             current_->proof.emplace(*proof);
             count(&PresenterCounters::finish_proofs);
         }
@@ -352,6 +433,7 @@ void ZeroCopyPresenter::swapped() {
 }
 
 void ZeroCopyPresenter::release(PresenterGl& gl) {
+    const Mirror mirror{*this};
     std::optional<consumer::gpu::ZeroCopyPicture> dropped;
     {
         const std::lock_guard lock{mutex_};
@@ -369,9 +451,12 @@ void ZeroCopyPresenter::release(PresenterGl& gl) {
         current_->proof.reset();
         retire_current(gl, PresenterEvent::Stage::dropped, "scene_invalidated");
     } else if (current_) {
-        context_lost();
+        context_lost(gl);
     }
-    destroy_imports(gl, {}, true);
+    if (!destroy_imports(gl, {}, true)) {
+        orphan_imports(); // no proof: the images go, the pools may still wait
+        settle(gl);
+    }
     context_ = 0;
     ++graphics_generation_;
     const std::lock_guard lock{mutex_};
@@ -381,7 +466,8 @@ void ZeroCopyPresenter::release(PresenterGl& gl) {
     detaching_.clear();
 }
 
-void ZeroCopyPresenter::context_lost() {
+void ZeroCopyPresenter::context_lost(PresenterGl& gl) {
+    const Mirror mirror{*this};
     if (current_) {
         if (!current_->queued && !current_->failed) {
             report(PresenterEvent::Stage::failed, current_->picture, current_->drawn_ns, "context_lost");
@@ -397,7 +483,8 @@ void ZeroCopyPresenter::context_lost() {
         }
         current_.reset();
     }
-    imports_.clear(); // gone with the context
+    orphan_imports();
+    settle(gl);
     context_ = 0;
     used_ = false;
     awaiting_swap_ = false;

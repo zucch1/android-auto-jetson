@@ -7,7 +7,9 @@
 #include <EGL/eglext.h>
 #include <QByteArray>
 #include <QOpenGLContext>
+#include <QOpenGLContextGroup>
 #include <QOpenGLExtraFunctions>
+#include <QPointer>
 #include <QOpenGLShaderProgram>
 #include <QQuickWindow>
 #include <QVector2D>
@@ -17,6 +19,7 @@
 #include <optional>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace aa::display::quick_video {
 
@@ -76,6 +79,7 @@ public:
         importer_.emplace(*importer);
         program_.reset();
         context_ = current;
+        group_ = group_of(current->shareGroup());
         id_ = g_context_ids.fetch_add(1) + 1;
         return true;
     }
@@ -107,7 +111,8 @@ public:
             importer_->destroy(image);
             return std::nullopt;
         }
-        return gpu_import::Import{reinterpret_cast<std::uintptr_t>(image), texture};
+        return gpu_import::Import{reinterpret_cast<std::uintptr_t>(image), texture,
+                                  reinterpret_cast<std::uintptr_t>(importer_->display()), group_};
     }
 
     bool rebind(const gpu_import::Import& import) override {
@@ -165,10 +170,30 @@ public:
         return witness;
     }
 
-    void destroy(const gpu_import::Import& import) override {
+    bool owns(const gpu_import::Import& import) override {
+        auto* current = QOpenGLContext::currentContext();
+        return current && group_of(current->shareGroup()) == import.share_group;
+    }
+
+    bool share_group_alive(const gpu_import::Import& import) override {
+        for (const auto& [id, group] : groups_) {
+            if (id == import.share_group) {
+                return !group.isNull();
+            }
+        }
+        return false;
+    }
+
+    void delete_texture(const gpu_import::Import& import) override {
         const GLuint texture = import.texture;
-        functions().glDeleteTextures(1, &texture);
-        importer_->destroy(reinterpret_cast<EGLImageKHR>(import.image));
+        QOpenGLContext::currentContext()->extraFunctions()->glDeleteTextures(1, &texture);
+    }
+
+    bool destroy_image(const gpu_import::Import& import) override {
+        const auto destroy = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
+        return destroy
+            && destroy(reinterpret_cast<EGLDisplay>(import.display), reinterpret_cast<EGLImageKHR>(import.image))
+                == EGL_TRUE;
     }
 
     QOpenGLExtraFunctions& functions() { return *context_->extraFunctions(); }
@@ -197,7 +222,21 @@ public:
     }
 
 private:
+    // A share group keeps its id while Qt keeps the group object: the
+    // pointer of a destroyed one is never mistaken for it.
+    std::uint64_t group_of(QOpenGLContextGroup* group) {
+        for (const auto& [id, known] : groups_) {
+            if (!known.isNull() && known.data() == group) {
+                return id;
+            }
+        }
+        groups_.emplace_back(groups_.size() + 1, group);
+        return groups_.back().first;
+    }
+
     QOpenGLContext* context_{};
+    std::vector<std::pair<std::uint64_t, QPointer<QOpenGLContextGroup>>> groups_;
+    std::uint64_t group_{};
     consumer::gpu::GraphicsContextId id_{};
     std::optional<gpu_import::DmabufImporter> importer_;
     std::unique_ptr<QOpenGLShaderProgram> program_;
@@ -211,7 +250,24 @@ std::shared_ptr<ZeroCopyScene> ZeroCopyScene::create(gpu_import::ZeroCopyPresent
 
 ZeroCopyScene::ZeroCopyScene(gpu_import::ZeroCopyPresenter::Observer observer, ZeroCopyFault fault)
     : fault_(std::move(fault)), presenter_(std::move(observer), [this] { wake(); }),
-      gl_(std::make_unique<Gl>()), watchdog_([this](const std::string&) { this->fault("opengl_driver_timeout"); }) {}
+      gl_(std::make_unique<Gl>()), watchdog_([this](const std::string&) { this->fault("opengl_driver_timeout"); }),
+      frame_watchdog_([this](const std::string&) { this->fault("swap_progress_timeout"); }),
+      teardown_watchdog_([this](const std::string&) { this->fault("teardown_progress_timeout"); }) {}
+
+ZeroCopyScene::Teardown::Teardown(std::shared_ptr<ZeroCopyScene> scene)
+    : scene_(std::move(scene)),
+      watched_(std::make_unique<consumer::gpu::CallWatchdog::Scope>(scene_->teardown_watchdog_,
+                                                                     "zero_copy_teardown")) {}
+
+ZeroCopyScene::Teardown::~Teardown() = default;
+
+void ZeroCopyScene::frame_started() {
+    if (!frame_) {
+        frame_.emplace(frame_watchdog_, "zero_copy_frame");
+    }
+}
+
+void ZeroCopyScene::frame_completed() { frame_.reset(); }
 
 ZeroCopyScene::~ZeroCopyScene() = default;
 
@@ -262,6 +318,9 @@ void ZeroCopyScene::process_pending() {
 
 void ZeroCopyScene::render(const QSGRenderNode::RenderState& state, const QSGRenderNode& node, const QMatrix4x4& model,
                            QSize viewport) {
+    // §9: the frame this node is part of is watched until Qt has submitted
+    // and swapped it, past the last call made here.
+    frame_started();
     if (faulted() || node.inheritedOpacity() <= 0.0F || node.rect().isEmpty()
         || (state.scissorEnabled() && state.scissorRect().isEmpty())) {
         return;
@@ -358,15 +417,19 @@ void ZeroCopyScene::after_rendering() {
     }
 }
 
-void ZeroCopyScene::swapped() { presenter_.swapped(); }
+void ZeroCopyScene::swapped() {
+    frame_completed();
+    presenter_.swapped();
+}
 
 void ZeroCopyScene::invalidate() {
+    frame_completed(); // no frame of this scene graph is submitted any more
     const consumer::gpu::CallWatchdog::Scope scope{watchdog_, "zero_copy_invalidate"};
     std::string error;
     if (QOpenGLContext::currentContext() && gl_->bind(error)) {
         presenter_.release(*gl_);
     } else {
-        presenter_.context_lost();
+        presenter_.context_lost(*gl_);
     }
     gl_->forget();
 }
@@ -377,6 +440,9 @@ ZeroCopyNode::ZeroCopyNode(QQuickWindow* window, std::shared_ptr<ZeroCopyScene> 
         [scene = scene_] { scene->after_rendering(); }, Qt::DirectConnection);
     swapped_ = QObject::connect(window, &QQuickWindow::frameSwapped, window,
         [scene = scene_] { scene->swapped(); }, Qt::DirectConnection);
+    // After endFrame(), also for frames that are not swapped (grabs).
+    frame_end_ = QObject::connect(window, &QQuickWindow::afterFrameEnd, window,
+        [scene = scene_] { scene->frame_completed(); }, Qt::DirectConnection);
     invalidated_ = QObject::connect(window, &QQuickWindow::sceneGraphInvalidated, window,
         [scene = scene_] { scene->invalidate(); }, Qt::DirectConnection);
 }
@@ -384,6 +450,7 @@ ZeroCopyNode::ZeroCopyNode(QQuickWindow* window, std::shared_ptr<ZeroCopyScene> 
 ZeroCopyNode::~ZeroCopyNode() {
     QObject::disconnect(after_rendering_);
     QObject::disconnect(swapped_);
+    QObject::disconnect(frame_end_);
     QObject::disconnect(invalidated_);
     releaseResources();
 }

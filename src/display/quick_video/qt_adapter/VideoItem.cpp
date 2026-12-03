@@ -229,7 +229,10 @@ void VideoItem::enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observe
     zero_copy_->set_wake([this] {
         QMetaObject::invokeMethod(this, [this] { wake_zero_copy(); }, Qt::QueuedConnection);
     });
-    connect(&zero_copy_progress_, &QTimer::timeout, this, [this] { zero_copy_->check_progress(); });
+    connect(&zero_copy_progress_, &QTimer::timeout, this, [this] {
+        release_unrenderable();
+        zero_copy_->check_progress();
+    });
     zero_copy_progress_.start(100);
     update_visibility();
 }
@@ -239,9 +242,31 @@ void VideoItem::enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observe
 void VideoItem::wake_zero_copy() {
     update();
     if (auto* quick_window = window()) {
+        if (!quick_window->isExposed()) {
+            release_unrenderable();
+            return;
+        }
         quick_window->scheduleRenderJob(QRunnable::create([scene = zero_copy_] { scene->process_pending(); }),
                                         QQuickWindow::NoStage);
     }
+}
+
+// Qt deletes a render job unrun when the window stopped being renderable
+// (stop, disconnect, minimize) and may keep the scene graph, with the lease
+// and imports in it. The progress timer also lands here for a job posted just
+// before that.
+void VideoItem::release_unrenderable() {
+    auto* quick_window = window();
+    if (!quick_window || quick_window->isExposed() || !zero_copy_->presenter().release_pending()) {
+        return;
+    }
+    const ZeroCopyScene::Teardown watched{zero_copy_};
+    quick_window->setPersistentSceneGraph(false);
+    quick_window->releaseResources();
+}
+
+std::unique_ptr<ZeroCopyScene::Teardown> VideoItem::begin_zero_copy_teardown() {
+    return zero_copy_ ? std::make_unique<ZeroCopyScene::Teardown>(zero_copy_) : nullptr;
 }
 #endif
 

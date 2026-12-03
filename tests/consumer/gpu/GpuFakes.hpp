@@ -4,11 +4,13 @@
 #include <aa/consumer/gpu/FrameLease.hpp>
 #include <aa/consumer/gpu/LayoutAllowlist.hpp>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <set>
 #include <vector>
 
 namespace aa::consumer::gpu::test {
@@ -49,7 +51,22 @@ public:
         const std::lock_guard lock{mutex};
         ++polls;
         const auto found = status.find(fd);
-        return found == status.end() ? FenceStatus::pending : found->second;
+        if (found != status.end()) {
+            return found->second;
+        }
+        struct stat info {};
+        if (fstat(fd, &info) == 0 && signalled_files.count(info.st_ino) != 0) {
+            return FenceStatus::signalled;
+        }
+        return FenceStatus::pending;
+    }
+    // Signals the file behind `fd`, so duplicates of it see it too.
+    void signal_same_file(int fd) {
+        struct stat info {};
+        if (fstat(fd, &info) == 0) {
+            const std::lock_guard lock{mutex};
+            signalled_files.insert(info.st_ino);
+        }
     }
     void set(int fd, FenceStatus value) {
         const std::lock_guard lock{mutex};
@@ -58,6 +75,7 @@ public:
 
     std::mutex mutex;
     std::map<int, FenceStatus> status;
+    std::set<ino_t> signalled_files;
     unsigned polls{};
 };
 
