@@ -63,8 +63,10 @@ void CallWatchdog::run(const std::stop_token& stop) {
 WatchedDevice::WatchedDevice(std::shared_ptr<V4l2Device> device, std::shared_ptr<CallWatchdog> watchdog)
     : device_(std::move(device)), watchdog_(std::move(watchdog)) {}
 
+bool WatchedDevice::given_up() const { return watchdog_->stalled(); }
+
 namespace {
-bool given_up(const CallWatchdog& watchdog) {
+bool refused_after_stall(const CallWatchdog& watchdog) {
     if (!watchdog.stalled()) {
         return false;
     }
@@ -74,7 +76,7 @@ bool given_up(const CallWatchdog& watchdog) {
 } // namespace
 
 int WatchedDevice::open(const char* path, int flags) {
-    if (given_up(*watchdog_)) {
+    if (refused_after_stall(*watchdog_)) {
         return -1;
     }
     const CallWatchdog::Scope scope{*watchdog_, "v4l2_open"};
@@ -82,7 +84,7 @@ int WatchedDevice::open(const char* path, int flags) {
 }
 
 int WatchedDevice::close(int fd) {
-    if (given_up(*watchdog_)) {
+    if (refused_after_stall(*watchdog_)) {
         return -1;
     }
     const CallWatchdog::Scope scope{*watchdog_, "v4l2_close"};
@@ -90,7 +92,7 @@ int WatchedDevice::close(int fd) {
 }
 
 int WatchedDevice::ioctl(int fd, unsigned long request, void* argument) {
-    if (given_up(*watchdog_)) {
+    if (refused_after_stall(*watchdog_)) {
         return -1;
     }
     const CallWatchdog::Scope scope{*watchdog_, "v4l2_ioctl"};

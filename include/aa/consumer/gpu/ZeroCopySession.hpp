@@ -52,6 +52,7 @@ public:
     [[nodiscard]] std::optional<Refusal> report_fault(std::uint64_t capture_generation, Refusal cause);
     void teardown_overdue();
     [[nodiscard]] bool restart_required() const;
+    [[nodiscard]] std::uint32_t live_pools() const; // reserved in the budget
 
     // An owner thread that outlived close(). `finished_by` waits for it.
     void adopt(std::thread owner, std::function<bool(std::chrono::steady_clock::time_point)> finished_by);
