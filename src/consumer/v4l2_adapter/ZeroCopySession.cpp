@@ -870,7 +870,8 @@ private:
             const std::lock_guard lock{shared_->mutex};
             // A stalled open is the watchdog's fault, counted and published
             // with its cause; what the late call returned is only recorded.
-            if (shared_->stop || blocked) {
+            // Asked again here: the stall may have come from the cleanup above.
+            if (shared_->stop || watchdog_->stalled()) {
                 return;
             }
             shared_->report.last_refusal = describe(refusal);
