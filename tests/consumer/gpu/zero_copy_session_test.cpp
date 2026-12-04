@@ -978,6 +978,12 @@ TEST(ZeroCopySession, ACleanupThatStallsKeepsTheDecodersAllocations) {
         ASSERT_GE(exports.size(), partial_open ? 6U : 15U); // 6 OUTPUT, and 9 CAPTURE
         harness.decoder->release();
         ASSERT_TRUE(Harness::wait_until([&] { return harness.saw_event("\"result\":\"refused\""); }));
+        // Once the cleanup has unwound, and before close() would hide it: the
+        // stall is the one fault, also when it came after the refusal.
+        std::this_thread::sleep_for(100ms);
+        const auto report = harness.session->report();
+        EXPECT_EQ(report.faults, 1U);
+        EXPECT_EQ(report.last_refusal, "restart_required (cause decoder_call_blocked:v4l2_ioctl)");
         harness.session->close();
         EXPECT_EQ(harness.state->join_retired(5s), 0U);
         for (std::size_t i = 0; i < exports.size(); ++i) {
