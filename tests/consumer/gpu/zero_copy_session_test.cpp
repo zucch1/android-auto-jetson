@@ -12,6 +12,7 @@
 
 #include <fcntl.h>
 
+#include <atomic>
 #include <fstream>
 #include <iterator>
 #include <thread>
@@ -522,6 +523,161 @@ TEST(ZeroCopySession, AnUntakenFinalPictureDoesNotRunOutTheTeardown) {
     const auto report = harness.session->report();
     EXPECT_EQ(report.pictures_published, 1U);
     EXPECT_EQ(report.superseded, 1U);
+}
+
+// The stall's terminal state and the withdrawal of the untaken picture are one
+// step: a pump() at the first moment it can see the one cannot take the other.
+TEST(ZeroCopySession, PumpDuringTheStallTransitionTakesNoPicture) {
+    Harness harness;
+    std::atomic<int> pumped{0}; // 1: refused restart_required, 2: anything else
+    auto config = harness.config();
+    config.timing.call_limit = 200ms;
+    config.timing.teardown = 300ms;
+    config.on_restart_required = [&] {
+        const auto result = harness.session->pump(core::Milliseconds{0});
+        pumped = !result.has_value() && result.error().code() == ErrorCode::restart_required ? 1 : 2;
+    };
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.session->report().pictures_published == 1; }));
+    harness.decoder->block(VIDIOC_DQEVENT);
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    ASSERT_TRUE(Harness::wait_until([&] { return pumped != 0; }));
+    EXPECT_EQ(pumped, 1);
+    EXPECT_EQ(harness.delivered(), 0U);
+    harness.decoder->release();
+}
+
+// §9: capacity is reserved before a pool is allocated or imported.
+TEST(ZeroCopySession, AnExhaustedPoolBudgetAllocatesAndImportsNothing) {
+    for (const bool by_bytes : {false, true}) {
+        SCOPED_TRACE(by_bytes);
+        Harness harness;
+        if (by_bytes) {
+            ASSERT_FALSE(harness.state->admit_pool(1000001, 256ULL * 1024 * 1024 - 4096));
+        } else {
+            ASSERT_FALSE(harness.state->admit_pool(1000001, 1));
+            ASSERT_FALSE(harness.state->admit_pool(1000002, 1));
+        }
+        harness.open();
+        ASSERT_TRUE(harness.submit(idr_au()));
+        ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); }));
+        EXPECT_EQ(harness.session->report().last_refusal,
+                  std::string{"restart_required (cause "} + (by_bytes ? "live_byte_budget)" : "live_pool_budget)"));
+        EXPECT_EQ(harness.decoder->capture_reqbufs(), 0U);
+        EXPECT_EQ(harness.checker->checks(), 0U);
+        harness.session->close();
+        EXPECT_EQ(harness.decoder->closes(), harness.decoder->opens());
+    }
+}
+
+TEST(ZeroCopySession, AReservationReturnsOnlyWithAProvenClose) {
+    for (const bool unproven : {false, true}) {
+        SCOPED_TRACE(unproven);
+        Harness harness;
+        harness.checker->pass = false;
+        harness.checker->retired = !unproven;
+        harness.open();
+        ASSERT_TRUE(harness.submit(idr_au()));
+        ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); }));
+        harness.session->close();
+        ASSERT_FALSE(harness.state->admit_pool(1000001, 1));
+        // A quarantined open keeps its place in the two-pool budget.
+        EXPECT_EQ(harness.state->admit_pool(1000002, 1).has_value(), unproven);
+    }
+}
+
+// A generation already retiring when a later call stalls is never reported
+// reclaimed: its decoder cannot be closed any more.
+TEST(ZeroCopySession, AfterAStallARetiringGenerationIsNotReclaimed) {
+    Harness harness;
+    auto config = harness.config();
+    config.timing.call_limit = 200ms;
+    config.timing.teardown = 2s;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() == 1; }));
+    std::optional<FrameLease> lease = harness.take_first(); // keeps the first generation retiring
+    ASSERT_TRUE(lease);
+    ASSERT_TRUE(harness.submit(other_idr_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().opens == 2; }));
+    harness.drop_pictures();
+    harness.decoder->block(VIDIOC_QBUF, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.session->report().worker_fault.has_value(); }));
+    lease.reset();
+    harness.decoder->release();
+    harness.session->close();
+    EXPECT_EQ(harness.state->join_retired(5s), 0U);
+    EXPECT_FALSE(harness.saw_event("gpu_pool_reclaimed"));
+}
+
+// §9: the end of stream's second runs from end_of_stream(), wherever the owner
+// is then, and a completion seen after it does not count.
+TEST(ZeroCopySession, TheEndOfStreamDeadlineRunsFromTheRequest) {
+    for (const bool draining : {false, true}) { // the owner late to notice, or late to see it complete
+        SCOPED_TRACE(draining);
+        Harness harness;
+        auto config = harness.config();
+        config.timing.call_limit = 3s;
+        config.timing.drain_idle = 200ms;
+        config.timing.drain_deadline = 400ms;
+        harness.open(std::move(config));
+        ASSERT_TRUE(harness.submit(idr_au()));
+        ASSERT_TRUE(harness.submit(p_au()));
+        ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() == 1; }));
+        harness.drop_pictures();
+        if (!draining) {
+            harness.decoder->block(VIDIOC_DQEVENT);
+            ASSERT_TRUE(harness.decoder->wait_blocked());
+        }
+        ASSERT_TRUE(harness.session->end_of_stream().has_value());
+        if (draining) {
+            ASSERT_TRUE(Harness::wait_until([&] { return harness.decoder->flushes() == 2; }));
+            std::this_thread::sleep_for(30ms);
+            harness.decoder->block(VIDIOC_DQEVENT);
+            ASSERT_TRUE(harness.decoder->wait_blocked());
+        }
+        std::this_thread::sleep_for(600ms);
+        harness.decoder->release();
+        ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }));
+        EXPECT_EQ(harness.session->report().end_drain_basis, DrainBasis::none);
+        EXPECT_TRUE(harness.saw_event("\"result\":\"drain_incomplete\""));
+        EXPECT_FALSE(harness.state->restart_required());
+    }
+}
+
+// §8: switching an ID back to content an earlier definition in the same held AU
+// had is a change.
+TEST(ZeroCopySession, SwitchingAParameterSetBackToAReplacedDefinitionReopens) {
+    const auto original = idr_au();
+    const auto info = inspect_access_unit(VideoCodec::h264, original);
+    ASSERT_EQ(info.parameter_sets.size(), 2U);
+    const auto& pps = info.parameter_sets.back(); // B
+    auto other = pps;                             // A
+    other.back() ^= 0x01;
+    const auto at = std::search(original.begin(), original.end(), pps.begin(), pps.end());
+    ASSERT_NE(at, original.end());
+    const auto offset = at - original.begin();
+    auto twice = original; // ... A, B, slices
+    std::vector<std::uint8_t> insert = other;
+    insert.insert(insert.end(), {0, 0, 0, 1});
+    twice.insert(twice.begin() + offset, insert.begin(), insert.end());
+    auto back = original; // ... A, slices
+    std::copy(other.begin(), other.end(), back.begin() + offset);
+    Harness harness;
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(twice));
+    ASSERT_TRUE(harness.submit(twice)); // the same again: no change
+    ASSERT_TRUE(harness.submit(back));
+    ASSERT_TRUE(harness.session->end_of_stream().has_value());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }));
+    EXPECT_EQ(harness.session->report().opens, 2U) << harness.session->report().last_refusal;
+    EXPECT_EQ(harness.session->report().pictures_published, 3U);
 }
 
 // The wait for an OUTPUT buffer to carry the flush is part of the drain.

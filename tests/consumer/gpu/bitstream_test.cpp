@@ -132,6 +132,84 @@ TEST(Bitstream, SlicesMustReferenceParameterSetsTheAccessUnitCarries) {
     EXPECT_FALSE(other_pps.self_configuring(VideoCodec::h265));
 }
 
+// The Annex-B NAL units of `au`, header first.
+std::vector<std::vector<std::uint8_t>> nals_of(std::span<const std::uint8_t> au) {
+    std::vector<std::vector<std::uint8_t>> result;
+    std::size_t begin = 0;
+    for (std::size_t at = 0; at + 2 < au.size(); ++at) {
+        if (au[at] != 0 || au[at + 1] != 0 || au[at + 2] != 1) {
+            continue;
+        }
+        if (begin != 0) {
+            std::size_t end = at;
+            while (end > begin && au[end - 1] == 0) {
+                --end;
+            }
+            result.emplace_back(au.begin() + static_cast<std::ptrdiff_t>(begin),
+                                au.begin() + static_cast<std::ptrdiff_t>(end));
+        }
+        begin = at + 3;
+        at += 2;
+    }
+    result.emplace_back(au.begin() + static_cast<std::ptrdiff_t>(begin), au.end());
+    return result;
+}
+
+std::vector<std::uint8_t> joined(const std::vector<std::vector<std::uint8_t>>& nals) {
+    std::vector<std::uint8_t> au;
+    for (const auto& nal : nals) {
+        au.insert(au.end(), {0, 0, 0, 1});
+        au.insert(au.end(), nal.begin(), nal.end());
+    }
+    return au;
+}
+
+TEST(Bitstream, ALaterDefinitionOfAnIdReplacesTheEarlierOne) {
+    const KnownIdr* idr = find_known_idr(VideoCodec::h264, 8, 1280, 720);
+    auto nals = nals_of(idr->access_unit);
+    ASSERT_EQ(nals.size(), 3U); // SPS, PPS, IDR slice
+    auto other = nals[1];
+    other.back() ^= 0x01;
+    const auto info = inspect_access_unit(VideoCodec::h264, joined({nals[0], other, nals[1], nals[2]}));
+    EXPECT_TRUE(info.self_configuring(VideoCodec::h264));
+    EXPECT_EQ(info.parameter_sets, (std::vector<std::vector<std::uint8_t>>{nals[0], nals[1]}));
+}
+
+TEST(Bitstream, SetsADecoderWouldSkipOrThatComeTooEarlyProveNothing) {
+    const KnownIdr* avc = find_known_idr(VideoCodec::h264, 8, 1280, 720);
+    const auto h264 = nals_of(avc->access_unit);
+    ASSERT_EQ(h264.size(), 3U);
+    auto forbidden = h264[1];
+    forbidden[0] |= 0x80;
+    EXPECT_FALSE(inspect_access_unit(VideoCodec::h264, joined({h264[0], forbidden, h264[2]})).references_resolved);
+    EXPECT_FALSE(inspect_access_unit(VideoCodec::h264, joined({h264[1], h264[0], h264[2]})).references_resolved);
+    const KnownIdr* hevc = find_known_idr(VideoCodec::h265, 8, 1280, 720);
+    const auto h265 = nals_of(hevc->access_unit);
+    ASSERT_GE(h265.size(), 4U); // VPS, SPS, PPS, slices
+    EXPECT_TRUE(inspect_access_unit(VideoCodec::h265, joined(h265)).references_resolved);
+    for (const std::size_t set : {std::size_t{0}, std::size_t{1}, std::size_t{2}, std::size_t{3}}) {
+        for (const int damage : {0, 1, 2}) {
+            auto nals = h265;
+            if (damage == 0) {
+                nals[set][1] |= 0x08; // nuh_layer_id 1
+            } else if (damage == 1) {
+                nals[set][1] &= static_cast<std::uint8_t>(~0x07U); // nuh_temporal_id_plus1 0
+            } else {
+                nals[set][0] |= 0x80;
+            }
+            EXPECT_FALSE(inspect_access_unit(VideoCodec::h265, joined(nals)).references_resolved)
+                << set << ' ' << damage;
+        }
+    }
+    auto early = h265;
+    std::swap(early[0], early[1]); // the SPS ahead of its VPS
+    std::swap(early[1], early[2]); // and the PPS ahead of the VPS too
+    EXPECT_FALSE(inspect_access_unit(VideoCodec::h265, joined(early)).references_resolved);
+    auto before = h265;
+    std::swap(before[1], before[2]); // the PPS ahead of its SPS
+    EXPECT_FALSE(inspect_access_unit(VideoCodec::h265, joined(before)).references_resolved);
+}
+
 TEST(Bitstream, TruncatedOrForeignInputIsAnError) {
     const std::vector<std::uint8_t> cut{0, 0, 1, 0x67, 0x42};
     EXPECT_TRUE(inspect_access_unit(VideoCodec::h264, cut).error);
