@@ -68,6 +68,7 @@ public:
     [[nodiscard]] int open(const char* path, int flags) override;
     int close(int fd) override;
     [[nodiscard]] int ioctl(int fd, unsigned long request, void* argument) override;
+    [[nodiscard]] bool given_up() const override;
 
 private:
     const std::shared_ptr<V4l2Device> device_;

@@ -508,7 +508,10 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   `poll` never waits, `acquire` faults after 500 ms (`backend_call_blocked`), and `shutdown` reports
   `restart_required` at its deadline. After a stall nothing more is called on the device, no picture is published
   and an untaken one is withdrawn in the same step that makes the stall visible; a retiring generation is abandoned,
-  never reported reclaimed.
+  never reported reclaimed. A decoder cleanup whose call stalls, even if it returns, keeps every export and mapping.
+  The stall is the one fault of its open, with its cause.
+- **Recovery already queued.** A handle that opens on an IDR queued before the fault takes what follows it, unless a
+  unit was refused in between.
 - **Retirement.** The retiring generation's picture still in the mailbox may be taken for 100 ms; then it goes back
   unused. Only after that is detach announced to the presenter (`on_detach`, §9 step 2) and the 1 s teardown started.
 - **Drain budget.** The 1 s of an end-of-stream drain runs from `end_of_stream()`, a change drain's from its

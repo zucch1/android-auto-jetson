@@ -173,6 +173,9 @@ struct ZeroCopySession::Shared {
     std::size_t intake_bytes{};
     std::optional<std::uint64_t> last_timestamp;
     bool need_entry{true};
+    // A unit was refused for want of an entry since the last accepted one: the
+    // intake does not continue past what it holds.
+    bool intake_gap{};
     bool eos_requested{};
     // Set with eos_requested: the end-of-stream drain's absolute deadline.
     Clock::time_point eos_deadline{};
@@ -233,6 +236,9 @@ public:
             bool progressed = retire_tick();
             if (terminal()) {
                 abandon_or_retire_current();
+            } else if (watchdog_->stalled()) {
+                // The watchdog's handler is publishing the stall: nothing more
+                // is opened or serviced.
             } else if (handle_) {
                 progressed = service() || progressed;
             } else {
@@ -795,7 +801,12 @@ private:
             shared_->report.open_drain_basis = open.drain_basis();
             shared_->report.min_capture_buffers = setup->min_buffers;
             shared_->report.granted_capture_buffers = setup->granted;
-            shared_->report.awaiting_idr = false;
+            // The held AU may have been queued before the loss it recovers
+            // from: intake continues from it, unless a unit was refused since.
+            if (!shared_->intake_gap) {
+                shared_->need_entry = false;
+            }
+            shared_->report.awaiting_idr = shared_->need_entry;
         }
         watchdog_->set_limit(timing.call_limit);
         handle_.emplace(std::move(handle));
@@ -857,14 +868,14 @@ private:
         std::deque<Unit> dropped;
         {
             const std::lock_guard lock{shared_->mutex};
-            if (shared_->stop) {
+            // A stalled open is the watchdog's fault, counted and published
+            // with its cause; what the late call returned is only recorded.
+            if (shared_->stop || blocked) {
                 return;
             }
             shared_->report.last_refusal = describe(refusal);
             ++shared_->report.faults;
-            if (blocked) {
-                shared_->stop_path_locked(ErrorCode::restart_required, describe(refusal));
-            } else if (!transient(refusal)) {
+            if (!transient(refusal)) {
                 shared_->stop_path_locked(error_code_of(refusal), describe(refusal));
             } else {
                 // §8: the waiting AUs are dropped and counted, and one
@@ -1350,6 +1361,7 @@ core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
             shared_->report.last_refusal =
                 describe(Refusal{GpuRefusal::layout_unqualified, "not_entry_point:unresolved_parameter_sets"});
         }
+        shared_->intake_gap = true;
         ++shared_->report.discarded_awaiting_idr;
         shared_->report.awaiting_idr = true;
         return Error{ErrorCode::ipc_consumer_rejected};
@@ -1363,6 +1375,7 @@ core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
     shared_->intake.push_back(std::move(accepted));
     shared_->last_timestamp = unit.timestamp_ns;
     if (entry) {
+        shared_->intake_gap = false;
         shared_->need_entry = false;
         shared_->report.awaiting_idr = false;
     }

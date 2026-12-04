@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 
 #include <atomic>
 #include <fstream>
@@ -890,8 +891,111 @@ TEST(ZeroCopySession, AHungCallDuringTheOpenIsBoundedByTheOpenDeadline) {
     ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); }));
     EXPECT_LT(std::chrono::steady_clock::now() - started, 2s);
     EXPECT_EQ(harness.session->report().worker_fault, ErrorCode::restart_required);
-    harness.session->close();
+    // The call returns late and the owner unwinds the open: still one fault,
+    // with the stall as its cause.
     harness.decoder->release();
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.saw_event("\"result\":\"refused\""); }));
+    std::this_thread::sleep_for(20ms);
+    const auto report = harness.session->report();
+    EXPECT_EQ(report.faults, 1U);
+    EXPECT_EQ(report.last_refusal, "restart_required (cause decoder_call_blocked:v4l2_ioctl)");
+    harness.session->close();
+}
+
+// Mappings of a mock export's memory in this process.
+std::size_t mappings_of(ino_t inode) {
+    std::ifstream maps{"/proc/self/maps"};
+    std::size_t count = 0;
+    for (std::string line; std::getline(maps, line);) {
+        count += line.find(" " + std::to_string(inode) + " ") != std::string::npos
+                && line.find("mock-decoder") != std::string::npos
+            ? 1U
+            : 0U;
+    }
+    return count;
+}
+
+// §9: a STREAMOFF that stalls during cleanup and returns late proves nothing
+// stopped: no export or mapping is released and the reservation stays.
+TEST(ZeroCopySession, ACleanupThatStallsKeepsTheDecodersAllocations) {
+    for (const bool partial_open : {false, true}) { // a refused open, or an open that never completed
+        SCOPED_TRACE(partial_open);
+        Harness harness;
+        harness.checker->pass = false;
+        auto config = harness.config();
+        config.timing.open_deadline = 300ms;
+        config.timing.teardown = 200ms;
+        harness.open(std::move(config));
+        harness.decoder->block(partial_open ? VIDIOC_SUBSCRIBE_EVENT : VIDIOC_STREAMOFF);
+        ASSERT_TRUE(harness.submit(idr_au()));
+        ASSERT_TRUE(harness.decoder->wait_blocked());
+        ASSERT_TRUE(Harness::wait_until([&] { return harness.session->report().worker_fault.has_value(); }));
+        // What the decoder holds while stuck (a plane's duplicate export it
+        // closed during the open is not among them).
+        std::vector<std::pair<int, ino_t>> exports;
+        std::vector<std::size_t> mapped;
+        for (const auto& [fd, inode] : harness.decoder->exported_fds()) {
+            struct stat info {};
+            if (fstat(fd, &info) == 0 && info.st_ino == inode) {
+                exports.emplace_back(fd, inode);
+                mapped.push_back(mappings_of(inode));
+            }
+        }
+        ASSERT_GE(exports.size(), partial_open ? 6U : 15U); // 6 OUTPUT, and 9 CAPTURE
+        harness.decoder->release();
+        ASSERT_TRUE(Harness::wait_until([&] { return harness.saw_event("\"result\":\"refused\""); }));
+        harness.session->close();
+        EXPECT_EQ(harness.state->join_retired(5s), 0U);
+        for (std::size_t i = 0; i < exports.size(); ++i) {
+            struct stat info {};
+            ASSERT_EQ(fstat(exports[i].first, &info), 0) << i;
+            EXPECT_EQ(info.st_ino, exports[i].second) << i;
+            EXPECT_EQ(mappings_of(exports[i].second), mapped[i]) << i;
+        }
+        EXPECT_EQ(harness.state->live_pools(), partial_open ? 0U : 1U);
+        EXPECT_EQ(harness.decoder->closes(), 0U);
+    }
+}
+
+// §7: an IDR already queued when a fault comes is the recovery: what follows it
+// is accepted, unless something was refused in between.
+TEST(ZeroCopySession, AQueuedRecoveryIdrReopensTheIntake) {
+    for (const bool refused_meanwhile : {false, true}) {
+        SCOPED_TRACE(refused_meanwhile);
+        test::MockKnobs knobs;
+        knobs.keep_stream_outputs = true;
+        Harness harness{knobs};
+        harness.release_delivered = true;
+        auto config = harness.config();
+        config.timing.retention = 1500ms;
+        config.timing.open_deadline = 4s;
+        harness.open(std::move(config));
+        ASSERT_TRUE(harness.submit(idr_au()));
+        ASSERT_TRUE(Harness::wait_until([&] { return harness.session->report().opens == 1; }));
+        const std::vector<std::uint8_t> no_picture{0, 0, 0, 1, 0x06, 0x05, 0x01, 0x00, 0x80};
+        for (int i = 0; i < 5; ++i) { // with the first IDR, all six OUTPUT buffers
+            ASSERT_TRUE(harness.submit(no_picture));
+        }
+        // Later, so that its own retention outlasts the first IDR's.
+        std::this_thread::sleep_for(800ms);
+        ASSERT_TRUE(harness.submit(idr_au())); // waits in the intake
+        if (refused_meanwhile) {
+            harness.decoder->block(VIDIOC_G_CROP); // holds the reopen
+        }
+        ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().faults == 1; }));
+        if (refused_meanwhile) {
+            ASSERT_TRUE(harness.decoder->wait_blocked());
+            EXPECT_FALSE(harness.submit(p_au()).has_value());
+            harness.decoder->release();
+        }
+        ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().opens == 2; }));
+        EXPECT_EQ(harness.session->report().awaiting_idr, refused_meanwhile);
+        const auto next = harness.submit(p_au());
+        EXPECT_EQ(next.has_value(), !refused_meanwhile);
+        if (refused_meanwhile) {
+            EXPECT_EQ(next.error().code(), ErrorCode::ipc_consumer_rejected);
+        }
+    }
 }
 
 TEST(ZeroCopySession, CloseWhileThePresenterStillHoldsALeaseReclaimsAfterItRetires) {

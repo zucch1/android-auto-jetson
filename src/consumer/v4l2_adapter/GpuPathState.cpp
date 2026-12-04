@@ -59,6 +59,11 @@ void GpuPathState::teardown_overdue() {
     supervisor_.teardown_overdue();
 }
 
+std::uint32_t GpuPathState::live_pools() const {
+    const std::lock_guard lock{mutex_};
+    return supervisor_.live_pools();
+}
+
 bool GpuPathState::restart_required() const {
     const std::lock_guard lock{mutex_};
     return supervisor_.restart_required();

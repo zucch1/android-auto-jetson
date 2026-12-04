@@ -192,7 +192,15 @@ bool StatefulDecoder::close() noexcept {
     if (fd_ < 0) {
         return closed_;
     }
-    stream_off();
+    if (!device_->given_up()) {
+        stream_off();
+    }
+    // §9: a call that stalled before or during the STREAMOFFs, even one that
+    // returned late, leaves the decoder unproven: keep every fd and mapping.
+    if (device_->given_up()) {
+        abandoned_ = true;
+        return false;
+    }
     if (exports_owned_) {
         std::vector<int> closed;
         for (const auto& planes : captures_) {

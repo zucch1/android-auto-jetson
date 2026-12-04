@@ -21,6 +21,9 @@ public:
     [[nodiscard]] virtual int open(const char* path, int flags) = 0;
     virtual int close(int fd) = 0;
     [[nodiscard]] virtual int ioctl(int fd, unsigned long request, void* argument) = 0;
+    // True once a call stalled and the handles are given up (§9): the decoder
+    // is not proven stopped, so nothing of it may be released.
+    [[nodiscard]] virtual bool given_up() const { return false; }
 };
 
 struct V4l2DeviceResult final {

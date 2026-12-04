@@ -14,6 +14,7 @@
 
 #include <linux/videodev2.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -110,6 +111,11 @@ public:
     unsigned restarts() const { return locked(restarts_); }
     unsigned flushes() const { return locked(flushes_); }
     unsigned capture_queued_total() const { return locked(capture_qbufs_); }
+    // Every fd handed out by EXPBUF, with the inode it named then.
+    std::vector<std::pair<int, ino_t>> exported_fds() const {
+        const std::lock_guard lock{mutex_};
+        return exported_;
+    }
     std::vector<std::uint64_t> output_timestamps() const {
         const std::lock_guard lock{mutex_};
         return output_ids_;
@@ -192,6 +198,13 @@ private:
     static int fail(int error) {
         errno = error;
         return -1;
+    }
+
+    void note_export(int fd) {
+        struct stat info {};
+        if (fstat(fd, &info) == 0) {
+            exported_.emplace_back(fd, info.st_ino);
+        }
     }
 
     void raise_source_change(Handle& h) {
@@ -283,9 +296,11 @@ private:
                 void* map = mmap(nullptr, h.output_bytes, PROT_READ, MAP_SHARED, fd, 0);
                 h.outputs[exported->index] = {map, h.output_bytes};
                 exported->fd = fd;
+                note_export(fd);
                 return 0;
             }
             exported->fd = dup(h.allocations.at(exported->index));
+            note_export(exported->fd);
             return 0;
         }
         case VIDIOC_G_FMT: {
@@ -430,6 +445,7 @@ private:
     unsigned flushes_{};
     unsigned capture_qbufs_{};
     unsigned ioctls_{};
+    std::vector<std::pair<int, ino_t>> exported_;
     unsigned flush_refusals_{};
 
     std::mutex gate_mutex_;
