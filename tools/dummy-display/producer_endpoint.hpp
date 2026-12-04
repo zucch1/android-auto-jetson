@@ -6,12 +6,18 @@
 // writer, and what its annotator captures, are gone (docs/gpu-video.md §9):
 // after disable() returns, nothing they send reaches them.
 
+#include "render_fault_exit.hpp"
+
 #include <aa/display/TelemetryWriter.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace aa::display {
@@ -39,6 +45,10 @@ public:
         const std::lock_guard lock{mutex_};
         writer_ = nullptr;
     }
+    // A render fault owes a process restart. Latched without waiting for the
+    // writer, and read by the shutdown verdict.
+    void require_restart() noexcept { restart_owed_.store(true); }
+    [[nodiscard]] bool restart_owed() const noexcept { return restart_owed_.load(); }
     // What arrived after disable().
     [[nodiscard]] std::size_t refused() const {
         const std::lock_guard lock{mutex_};
@@ -49,27 +59,55 @@ private:
     mutable std::mutex mutex_;
     TelemetryWriter* writer_;
     std::size_t refused_{};
+    std::atomic<bool> restart_owed_{};
 };
+
+// The zero-copy presenter's render fault handler. The restart is latched first:
+// the fault may come from the window's teardown, after the event loop returned,
+// where asking it to quit does nothing and a teardown that then returns cancels
+// the forced exit.
+template<class RequestQuit>
+[[nodiscard]] std::function<void(std::string_view, std::string_view)> zero_copy_render_fault(
+    std::shared_ptr<ProducerEndpoint> producers, RequestQuit request_quit) {
+    return [producers = std::move(producers), request_quit](std::string_view code, std::string_view cause) {
+        producers->require_restart();
+        producers->with_writer(
+            [&](TelemetryWriter& writer) { exit_on_render_fault(writer, code, cause, request_quit); });
+    };
+}
 
 // Ends the zero-copy producers after the display's teardown: waits `budget` for
 // retired decode owners, then disables their endpoint. True when the run needs
-// a process restart (an owner still running, or the path already requires
-// one): the log then says so and gets no completion record. `State` is
-// consumer::gpu::GpuPathState.
+// a process restart (an owner still running, a render fault, or the decoder
+// path already requires one): the log then says so and gets no completion
+// record. `State` is consumer::gpu::GpuPathState.
 template<class State>
 [[nodiscard]] bool settle_decoder_owners(State& state, ProducerEndpoint& producers, TelemetryWriter& telemetry,
                                          std::chrono::milliseconds budget) {
     const std::size_t running = state.join_retired(budget);
-    const bool restart = running != 0 || state.restart_required();
+    const bool renderer = producers.restart_owed();
+    const bool restart = running != 0 || renderer || state.restart_required();
     if (restart) {
         telemetry.set_completion_record({});
         static_cast<void>(telemetry.enqueue(
             "{\"event\":\"display_error\",\"stage\":\"shutdown\",\"code\":\"restart_required\",\"cause\":\""
-            + std::string{running != 0 ? "decoder_owner_outstanding" : "gpu_path_restart_required"}
+            + std::string{running != 0 ? "decoder_owner_outstanding"
+                          : renderer   ? "renderer_restart_required"
+                                       : "gpu_path_restart_required"}
             + "\",\"decoder_owners\":" + std::to_string(running) + "}"));
     }
     producers.disable();
     return restart;
+}
+
+// The zero-copy run's exit status, once the video window and the controller are
+// torn down: `outcome` of the event loop, or restart-required in place of a
+// success.
+template<class State>
+[[nodiscard]] int zero_copy_verdict(int outcome, State& state, ProducerEndpoint& producers, TelemetryWriter& telemetry,
+                                    std::chrono::milliseconds budget) {
+    const bool restart = settle_decoder_owners(state, producers, telemetry, budget);
+    return restart && outcome == 0 ? kRestartRequiredExit : outcome;
 }
 
 } // namespace aa::display

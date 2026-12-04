@@ -539,8 +539,9 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   group, or it went with that group. Under a replacement context that shares nothing with it the hold stays, and the
   teardown deadline decides.
 - **Shutdown.** Decode owners and the presenter reach telemetry only through an endpoint that is disabled before the
-  writer goes. If an owner is still running 1.5 s after teardown, or the path requires a restart, the run exits
-  restart-required and its log has no `telemetry_complete`.
+  writer goes. A render fault latches restart-required there as it is raised, also from the window's teardown after
+  the event loop returned. If an owner is still running 1.5 s after teardown, or the renderer or decoder path requires
+  a restart, the run exits restart-required and its log has no `telemetry_complete`.
 - **A window that cannot render** runs no render job (Qt deletes it) and may keep its scene graph. A stop,
   disconnect or minimize then invalidates the scene graph, which releases on the render thread.
 - **Qt Quick** (`ZeroCopyNode`, in the shared `VideoItem`): a `QSGRenderNode` with `samplerExternalOES` on an OpenGL ES

@@ -446,14 +446,10 @@ int display_main(int argc, char** argv) {
 #ifdef AA_DISPLAY_ZERO_COPY
     if (zero_copy) {
         widget.enable_zero_copy([producers](std::string line) { producers->enqueue(std::move(line)); },
-                                [&app, producers](std::string_view code, std::string_view cause) {
-            producers->with_writer([&](aa::display::TelemetryWriter& writer) {
-                aa::display::exit_on_render_fault(writer, code, cause, [&app] {
-                    QMetaObject::invokeMethod(&app, [&app] { app.exit(aa::display::kRestartRequiredExit); },
-                                              Qt::QueuedConnection);
-                });
-            });
-        });
+                                aa::display::zero_copy_render_fault(producers, [&app] {
+            QMetaObject::invokeMethod(&app, [&app] { app.exit(aa::display::kRestartRequiredExit); },
+                                      Qt::QueuedConnection);
+        }));
         aa::display::zero_copy::SessionHooks hooks;
         hooks.on_event = [producers](std::string line) { producers->enqueue(std::move(line)); };
         hooks.on_detach = widget.zero_copy_detach();
@@ -750,12 +746,11 @@ int display_main(int argc, char** argv) {
     }
 #ifdef AA_DISPLAY_ZERO_COPY
     // Decode owners still tearing down after close() (bounded by §9). One
-    // still running, or a restart owed, is not a clean shutdown.
-    if (zero_copy
-        && aa::display::settle_decoder_owners(*aa::consumer::gpu::GpuPathState::process(), *producers, telemetry,
-                                              std::chrono::milliseconds{1500})
-        && outcome == 0) {
-        outcome = aa::display::kRestartRequiredExit;
+    // still running, or a restart the renderer or decoder owes, is not a clean
+    // shutdown.
+    if (zero_copy) {
+        outcome = aa::display::zero_copy_verdict(outcome, *aa::consumer::gpu::GpuPathState::process(), *producers,
+                                                 telemetry, std::chrono::milliseconds{1500});
     }
 #endif
     producers->disable();

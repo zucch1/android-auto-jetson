@@ -259,7 +259,14 @@ ZeroCopyScene::Teardown::Teardown(std::shared_ptr<ZeroCopyScene> scene)
       watched_(std::make_unique<consumer::gpu::CallWatchdog::Scope>(scene_->teardown_watchdog_,
                                                                      "zero_copy_teardown")) {}
 
-ZeroCopyScene::Teardown::~Teardown() = default;
+ZeroCopyScene::Teardown::~Teardown() {
+    watched_.reset();
+    // Past its limit the fault handler has returned before the caller goes on,
+    // also when the watchdog thread had not got to it yet.
+    if (scene_->teardown_watchdog_.stalled()) {
+        scene_->fault("teardown_progress_timeout");
+    }
+}
 
 void ZeroCopyScene::frame_started() {
     if (!frame_) {
@@ -284,6 +291,7 @@ void ZeroCopyScene::wake() {
 }
 
 void ZeroCopyScene::fault(std::string_view cause) {
+    const std::lock_guard lock{fault_mutex_};
     if (!faulted_.exchange(true) && fault_) {
         fault_(cause);
     }

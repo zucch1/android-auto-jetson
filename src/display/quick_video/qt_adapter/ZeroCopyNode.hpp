@@ -45,7 +45,7 @@ public:
 
     private:
         const std::shared_ptr<ZeroCopyScene> scene_;
-        const std::unique_ptr<consumer::gpu::CallWatchdog::Scope> watched_;
+        std::unique_ptr<consumer::gpu::CallWatchdog::Scope> watched_;
     };
 
     // Any thread.
@@ -75,6 +75,7 @@ private:
     Gl* current_gl();
 
     const ZeroCopyFault fault_;
+    std::mutex fault_mutex_; // held while fault_ runs
     gpu_import::ZeroCopyPresenter presenter_;
     std::mutex wake_mutex_;
     std::function<void()> wake_;

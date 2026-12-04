@@ -150,7 +150,8 @@ if(NOT CMAKE_CROSSCOMPILING)
         set_tests_properties(dummy_display_zero_copy_sessions PROPERTIES
             ENVIRONMENT "PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent" TIMEOUT 60)
         add_executable(aa_zero_copy_window_test tests/quick_video/zero_copy_window_test.cpp)
-        target_link_libraries(aa_zero_copy_window_test PRIVATE aareceiver-display-qt aa_quick_video GTest::gtest)
+        target_link_libraries(aa_zero_copy_window_test PRIVATE aareceiver-display-qt aa_quick_video aa_zero_copy_display
+            GTest::gtest)
         target_include_directories(aa_zero_copy_window_test PRIVATE src/display/qt_adapter)
         set_target_properties(aa_zero_copy_window_test PROPERTIES
             CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
