@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -82,7 +83,11 @@ public:
     // QUERYBUF and EXPBUF per plane (fstat inode, lseek size), queue all and
     // STREAMON. Exports the same inode twice are kept once (E3: one fd for
     // both planes).
-    [[nodiscard]] std::variant<CaptureSetup, Refusal> setup_capture(std::uint32_t extra_buffers);
+    // `reserve`, if given, is asked for an upper bound of the pool's bytes
+    // before REQBUFS; a refusal allocates nothing.
+    using Reserve = std::function<std::optional<Refusal>(std::uint64_t bytes)>;
+    [[nodiscard]] std::variant<CaptureSetup, Refusal> setup_capture(std::uint32_t extra_buffers,
+                                                                    const Reserve& reserve = {});
     [[nodiscard]] bool capture_streaming() const noexcept { return capture_streaming_; }
     [[nodiscard]] Io dequeue_capture(Dequeued& buffer);
     [[nodiscard]] Io queue_capture(std::uint32_t index);
@@ -100,7 +105,8 @@ public:
     // The CAPTURE exports are now owned (and closed) by a CapturePool.
     void release_exports() noexcept { exports_owned_ = false; }
     // STREAMOFF both, unmap and close OUTPUT, close owned exports and the node.
-    void close() noexcept;
+    // True once the node is closed; false when abandoned or the close failed.
+    bool close() noexcept;
     // Keeps every fd and mapping: resources a GPU or a blocked call may still
     // use (§9 "keep unsafe resources"). Nothing more is called on the device.
     void abandon() noexcept { abandoned_ = true; }
@@ -136,6 +142,7 @@ private:
     bool capture_streaming_{};
     bool exports_owned_{true};
     bool abandoned_{};
+    bool closed_{true}; // no node open, or closed
     std::string last_error_;
 };
 

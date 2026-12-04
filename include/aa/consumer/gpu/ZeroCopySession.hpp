@@ -47,6 +47,7 @@ public:
     [[nodiscard]] static const std::shared_ptr<GpuPathState>& process();
 
     [[nodiscard]] std::optional<Refusal> admit_pool(std::uint64_t capture_generation, std::uint64_t bytes);
+    [[nodiscard]] std::optional<Refusal> resize_pool(std::uint64_t capture_generation, std::uint64_t bytes);
     void pool_reclaimed(std::uint64_t capture_generation);
     [[nodiscard]] std::optional<Refusal> report_fault(std::uint64_t capture_generation, Refusal cause);
     void teardown_overdue();
@@ -123,6 +124,10 @@ struct ZeroCopyConfig final {
     std::function<void(std::uint64_t capture_generation)> on_detach{};
     // One JSON object per line, from the owner or watchdog thread; must not block.
     std::function<void(std::string)> on_event{};
+    // From the watchdog thread when a stalled call has made restart_required
+    // visible to the caller, before the stalled generation is torn down; must
+    // not block.
+    std::function<void()> on_restart_required{};
     ZeroCopyTiming timing{};
     std::uint32_t output_buffers{6};
     std::size_t output_buffer_bytes{ipc::kMaxAccessUnitBytes};

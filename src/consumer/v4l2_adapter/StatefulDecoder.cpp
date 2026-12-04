@@ -185,9 +185,12 @@ void StatefulDecoder::stream_off() noexcept {
     capture_streaming_ = false;
 }
 
-void StatefulDecoder::close() noexcept {
-    if (abandoned_ || fd_ < 0) {
-        return;
+bool StatefulDecoder::close() noexcept {
+    if (abandoned_) {
+        return false;
+    }
+    if (fd_ < 0) {
+        return closed_;
     }
     stream_off();
     if (exports_owned_) {
@@ -207,8 +210,9 @@ void StatefulDecoder::close() noexcept {
         ::close(output.fd);
     }
     outputs_.clear();
-    static_cast<void>(device_->close(fd_));
+    closed_ = device_->close(fd_) == 0;
     fd_ = -1;
+    return closed_;
 }
 
 bool StatefulDecoder::output_free() const noexcept {
@@ -291,7 +295,8 @@ Io StatefulDecoder::dequeue_event(Event& event) {
     return Io::ok;
 }
 
-std::variant<CaptureSetup, Refusal> StatefulDecoder::setup_capture(std::uint32_t extra_buffers) {
+std::variant<CaptureSetup, Refusal> StatefulDecoder::setup_capture(std::uint32_t extra_buffers,
+                                                                   const Reserve& reserve) {
     const auto unusable = [this](const std::string& what) {
         return Refusal{GpuRefusal::layout_unqualified, "pool_check:" + what};
     };
@@ -343,6 +348,19 @@ std::variant<CaptureSetup, Refusal> StatefulDecoder::setup_capture(std::uint32_t
     request.memory = V4L2_MEMORY_MMAP;
     request.count = setup.min_buffers + extra_buffers;
     setup.pool.requested = request.count;
+    if (reserve) {
+        // Block-linear NV12 pads both planes: 256 in each direction covers the
+        // observed allocations; a larger reported size wins.
+        const auto up = [](std::uint64_t value) { return (value + 255) / 256 * 256; };
+        std::uint64_t reported = 0;
+        for (std::uint32_t plane = 0; plane < pix.num_planes; ++plane) {
+            reported += pix.plane_fmt[plane].sizeimage;
+        }
+        const std::uint64_t padded = up(pix.width) * (up(pix.height) + up((std::uint64_t{pix.height} + 1) / 2));
+        if (auto refused = reserve(std::max(reported, padded) * request.count)) {
+            return *refused;
+        }
+    }
     if (!call(VIDIOC_REQBUFS, &request, "REQBUFS(CAPTURE)")) {
         return missing(last_error_);
     }

@@ -7,6 +7,7 @@
 #include <array>
 #include <map>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace aa::consumer::gpu {
@@ -403,25 +404,37 @@ class References final {
 public:
     explicit References(bool h264) : h264_(h264) {}
 
-    void vps(std::span<const std::uint8_t> payload) {
+    // A NAL a base-layer decoder would skip or reject: nothing is proven.
+    void unresolved() { unresolved_ = true; }
+    std::optional<std::uint32_t> vps(std::span<const std::uint8_t> payload) {
         Bits bits(payload);
         const std::uint32_t id = bits.u(4);
-        if (bits.good()) {
-            vps_.insert(id);
+        if (!bits.good()) {
+            return std::nullopt;
         }
+        vps_.insert(id);
+        return id;
     }
     void sps(std::uint32_t id, std::uint32_t vps_id, const SequenceInfo& info) {
         if (id <= (h264_ ? 31U : 15U)) {
             sps_[id] = Sps{vps_id, info};
         }
     }
-    void pps(std::span<const std::uint8_t> payload) {
+    // Counts only behind the SPS (and, H.265, that SPS's VPS) it references.
+    std::optional<std::uint32_t> pps(std::span<const std::uint8_t> payload) {
         Bits bits(payload.first(std::min(payload.size(), kHeaderBytes)));
         const std::uint32_t id = bits.ue();
         const std::uint32_t sps_id = bits.ue();
-        if (bits.good() && id <= (h264_ ? 255U : 63U)) {
-            pps_[id] = sps_id;
+        if (!bits.good() || id > (h264_ ? 255U : 63U)) {
+            return std::nullopt;
         }
+        const auto sps = sps_.find(sps_id);
+        if (sps != sps_.end() && (h264_ || vps_.count(sps->second.vps) != 0)) {
+            pps_[id] = sps_id;
+        } else {
+            pps_.erase(id);
+        }
+        return id;
     }
     void slice(unsigned type, std::span<const std::uint8_t> payload) {
         Bits bits(payload.first(std::min(payload.size(), kHeaderBytes)));
@@ -464,8 +477,6 @@ private:
         std::uint32_t vps{};
         SequenceInfo info{};
     };
-    void unresolved() { unresolved_ = true; }
-
     const bool h264_;
     std::set<std::uint32_t> vps_;
     std::map<std::uint32_t, Sps> sps_;
@@ -484,6 +495,9 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
         return info;
     }
     References references{h264};
+    // (type, ID) of each entry of info.parameter_sets: a later definition of
+    // an ID replaces the earlier one, as in the decoder.
+    std::vector<std::pair<unsigned, std::optional<std::uint32_t>>> keys;
     constexpr std::array<std::uint8_t, 3> prefix{0, 0, 1};
     auto start = std::search(data.begin(), data.end(), prefix.begin(), prefix.end());
     while (start != data.end()) {
@@ -496,33 +510,36 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
             const bool vcl = h264 ? (type >= 1 && type <= 5) : type <= 31;
             info.has_picture = info.has_picture || vcl;
             const std::span<const std::uint8_t> payload{&*nal + header, size - header};
-            if (vcl) {
+            const bool set = h264 ? (type == 7 || type == 8) : (type >= 32 && type <= 34);
+            // forbidden_zero_bit; H.265 also nuh_layer_id 0 and a temporal ID.
+            const bool foreign = (*nal & 0x80U) != 0
+                || (!h264 && ((*nal & 0x01U) != 0 || (*(nal + 1) & 0xf8U) != 0 || (*(nal + 1) & 0x07U) == 0));
+            std::optional<std::uint32_t> id;
+            if (foreign && (vcl || set)) {
+                references.unresolved();
+            } else if (vcl) {
                 references.slice(type, payload);
             } else if (type == (h264 ? 8U : 34U)) {
-                references.pps(payload);
+                id = references.pps(payload);
             } else if (!h264 && type == 32) {
-                references.vps(payload);
+                id = references.vps(payload);
             }
             info.random_access = info.random_access || (h264 ? type == 5 : (type >= 16 && type <= 21));
             info.has_vps = info.has_vps || (!h264 && type == 32);
             info.has_pps = info.has_pps || type == (h264 ? 8U : 34U);
-            if (h264 ? (type == 7 || type == 8) : (type >= 32 && type <= 34)) {
-                std::size_t length = size;
-                while (length > header && *(nal + static_cast<std::ptrdiff_t>(length - 1)) == 0) {
-                    --length; // zeros before the next start code
-                }
-                info.parameter_sets.emplace_back(nal, nal + static_cast<std::ptrdiff_t>(length));
-            }
             if (type == (h264 ? 7U : 33U)) {
                 info.has_sps = true;
                 SequenceInfo sequence;
-                std::uint32_t id = 0;
+                std::uint32_t sps_id = 0;
                 std::uint32_t vps_id = 0;
                 std::optional<std::string> error = payload.size() > kMaxSpsBytes
                     ? std::optional<std::string>{"sps_size"}
-                    : (h264 ? h264_sps(payload, sequence, id) : h265_sps(payload, sequence, id, vps_id));
+                    : (h264 ? h264_sps(payload, sequence, sps_id) : h265_sps(payload, sequence, sps_id, vps_id));
                 if (!error) {
-                    references.sps(id, vps_id, sequence);
+                    id = sps_id;
+                    if (!foreign) {
+                        references.sps(sps_id, vps_id, sequence);
+                    }
                 }
                 if (error) {
                     info.error = std::move(error);
@@ -531,6 +548,19 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
                 } else {
                     info.sequence = sequence;
                 }
+            }
+            if (set) {
+                std::size_t length = size;
+                while (length > header && *(nal + static_cast<std::ptrdiff_t>(length - 1)) == 0) {
+                    --length; // zeros before the next start code
+                }
+                const std::pair<unsigned, std::optional<std::uint32_t>> key{type, id};
+                if (const auto earlier = std::find(keys.begin(), keys.end(), key); id && earlier != keys.end()) {
+                    info.parameter_sets.erase(info.parameter_sets.begin() + (earlier - keys.begin()));
+                    keys.erase(earlier);
+                }
+                keys.push_back(key);
+                info.parameter_sets.emplace_back(nal, nal + static_cast<std::ptrdiff_t>(length));
             }
         }
         start = next;

@@ -29,6 +29,11 @@ std::optional<Refusal> GpuPathState::admit_pool(std::uint64_t capture_generation
     return supervisor_.admit_pool(capture_generation, bytes);
 }
 
+std::optional<Refusal> GpuPathState::resize_pool(std::uint64_t capture_generation, std::uint64_t bytes) {
+    const std::lock_guard lock{mutex_};
+    return supervisor_.resize_pool(capture_generation, bytes);
+}
+
 void GpuPathState::pool_reclaimed(std::uint64_t capture_generation) {
     const std::lock_guard lock{mutex_};
     supervisor_.pool_reclaimed(capture_generation);

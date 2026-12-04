@@ -174,6 +174,8 @@ struct ZeroCopySession::Shared {
     std::optional<std::uint64_t> last_timestamp;
     bool need_entry{true};
     bool eos_requested{};
+    // Set with eos_requested: the end-of-stream drain's absolute deadline.
+    Clock::time_point eos_deadline{};
     bool stop{};
     bool closed{};
     // owner -> caller
@@ -258,22 +260,23 @@ private:
     static void stalled(Shared& shared, const std::string& call) {
         shared.runtime.state->teardown_overdue();
         std::shared_ptr<CapturePool> pool;
+        std::optional<ZeroCopyPicture> pending;
         {
             const std::lock_guard lock{shared.mutex};
             shared.stop_path_locked(ErrorCode::restart_required,
                                     describe(Refusal{GpuRefusal::restart_required, "decoder_call_blocked:" + call}));
             ++shared.report.faults;
             pool = shared.pool.lock();
+            // Together with the terminal state: no pump() takes it any more.
+            pending = shared.mailbox.take();
+        }
+        if (shared.config.on_restart_required) {
+            shared.config.on_restart_required();
         }
         if (pool) {
             pool->fault_generation(Refusal{GpuRefusal::restart_required, "decoder_call_blocked"});
         }
         // After the fault, so returning the unused lease never requeues it.
-        std::optional<ZeroCopyPicture> pending;
-        {
-            const std::lock_guard lock{shared.mutex};
-            pending = shared.mailbox.take();
-        }
         shared.dropped(pending, "dropped", "decoder_call_blocked");
         shared.emit(JsonLine{"gpu_fault"}.add("cause", "decoder_call_blocked").add("call", call).add("result",
                                                                                                  "restart_required"));
@@ -332,7 +335,7 @@ private:
         }
         if (!handle.pool) {
             if (handle.decoder) {
-                handle.decoder->close();
+                static_cast<void>(close_and_release(*handle.decoder, handle.generation));
             }
             return;
         }
@@ -378,6 +381,13 @@ private:
         bool progressed = false;
         for (auto it = retiring_.begin(); it != retiring_.end();) {
             Handle& handle = it->handle;
+            if (watchdog_->stalled()) {
+                // Nothing reaches the device any more: no teardown is proven.
+                abandon(std::move(handle));
+                it = retiring_.erase(it);
+                progressed = true;
+                continue;
+            }
             if (!it->detached) {
                 if (!detach(*it)) {
                     ++it;
@@ -397,9 +407,12 @@ private:
                 shared_->report.pool = counters;
             }
             if (teardown == CapturePool::Teardown::reclaimed) {
-                handle.decoder->close();
-                shared_->runtime.state->pool_reclaimed(handle.generation);
-                shared_->emit(JsonLine{"gpu_pool_reclaimed"}.number("capture_generation", handle.generation));
+                const bool closed = close_and_release(*handle.decoder, handle.generation);
+                shared_->emit(JsonLine{closed ? "gpu_pool_reclaimed" : "gpu_pool_unresolved"}
+                                  .number("capture_generation", handle.generation));
+                if (!closed) {
+                    abandon(std::move(handle));
+                }
             } else {
                 // Quarantined buffers keep the pool live in the budget; a
                 // teardown stuck without them needs a process restart.
@@ -454,6 +467,7 @@ private:
 
     // No handle: wait for an eligible AU and open one for it.
     bool entry() {
+        std::deque<Unit> expired; // freed outside the mutex
         Unit* held = nullptr;
         {
             const std::lock_guard lock{shared_->mutex};
@@ -464,6 +478,17 @@ private:
                     return true;
                 }
                 return false;
+            }
+            if (shared_->eos_requested && Clock::now() >= shared_->eos_deadline) {
+                // No handle is opened past the end of stream's deadline.
+                shared_->report.lost_eos += shared_->intake.size();
+                shared_->report.end_drain_basis = DrainBasis::none;
+                shared_->report.last_refusal = "drain_incomplete";
+                shared_->loss_notice = true;
+                expired.swap(shared_->intake);
+                shared_->intake_bytes = 0;
+                shared_->changed.notify_all();
+                return true;
             }
             Unit& front = shared_->intake.front();
             if (!eligible(front, shared_->config.caps.codec)) {
@@ -503,10 +528,10 @@ private:
             .add("admission", shared_->runtime.admission == OpenAdmission::production ? "production"
                                                                                        : "qualification_harness");
         const char* phase = "open_device"; // reported with a refusal
-        std::uint64_t unproven_bytes = 0;  // allocations the GPU may still read
+        bool unproven = false;             // the GPU may still read the allocations
         const auto refuse = [&](const Refusal& refusal) {
             line.add("phase", phase);
-            open_failed(std::move(handle), refusal, line, opened_at, unproven_bytes);
+            open_failed(std::move(handle), refusal, line, opened_at, unproven);
         };
         const auto mark = [&](const char* key) { line.number(key, milliseconds_since(opened_at)); };
         const auto colour = resolve_colour(sequence.colour, sequence.visible.height);
@@ -578,11 +603,18 @@ private:
                 if (auto refused = open.source_change()) {
                     return refuse(*refused);
                 }
-                auto captured = device.setup_capture(kCaptureExtra);
+                // §9: capacity is reserved, on an upper bound, before the pool is
+                // allocated or touched; the bytes are reconciled right after.
+                auto captured = device.setup_capture(kCaptureExtra, [&](std::uint64_t bound) {
+                    return shared_->runtime.state->admit_pool(handle.generation, bound);
+                });
                 if (auto* refused = std::get_if<Refusal>(&captured)) {
                     return refuse(*refused);
                 }
                 setup = std::get<v4l2::CaptureSetup>(std::move(captured));
+                if (auto refused = shared_->runtime.state->resize_pool(handle.generation, allocated(setup->pool))) {
+                    return refuse(*refused);
+                }
                 line.add("capture_format", setup->pixelformat)
                     .number("pool_width", setup->pool.coded_width)
                     .number("pool_height", setup->pool.coded_height)
@@ -725,9 +757,7 @@ private:
         const bool retired = ContextFinished::witness_valid(verdict.witness);
         if (verdict.gpu_touched && !retired) {
             line.add("known_frame_gpu_use", "unproven");
-            for (const QualifiedBuffer& each : check->buffers) {
-                unproven_bytes += each.allocation_size;
-            }
+            unproven = true;
         }
         if (auto refused = open.known_frame_checked(verdict.imported && verdict.pixels.pass())) {
             return refuse(*refused);
@@ -754,13 +784,6 @@ private:
         if (auto refused = open.submit_held(held.info.self_configuring(config.caps.codec), Clock::now())) {
             return refuse(*refused);
         }
-        std::uint64_t bytes = 0;
-        for (const QualifiedBuffer& each : check->buffers) {
-            bytes += each.allocation_size;
-        }
-        if (auto refused = shared_->runtime.state->admit_pool(handle.generation, bytes)) {
-            return refuse(*refused);
-        }
         handle.backend = std::make_shared<DecoderBackend>(handle.decoder);
         CapturePool::Dependencies dependencies;
         dependencies.backend = handle.backend;
@@ -779,7 +802,6 @@ private:
         handle.pool = CapturePool::create(CapturePoolConfig{shared_->stream_id, handle.generation}, check->buffers,
                                           std::move(dependencies));
         if (!handle.pool) {
-            shared_->runtime.state->pool_reclaimed(handle.generation);
             return refuse(Refusal{GpuRefusal::layout_unqualified, "pool_check:empty"});
         }
         handle.decoder->release_exports();
@@ -797,15 +819,36 @@ private:
         shared_->emit(line.add("result", "armed").number("open_ms", milliseconds_since(opened_at)));
     }
 
+    // Distinct allocations of an observed pool (planes may share one).
+    static std::uint64_t allocated(const ObservedPool& pool) {
+        std::map<std::uint64_t, std::uint64_t> by_inode;
+        for (const ObservedBuffer& buffer : pool.buffers) {
+            for (const ObservedPlane& plane : buffer.planes) {
+                by_inode[plane.inode] = plane.allocation_size;
+            }
+        }
+        std::uint64_t bytes = 0;
+        for (const auto& [inode, size] : by_inode) {
+            bytes += size;
+        }
+        return bytes;
+    }
+
+    // §9: a decoder's reservation returns to the budget only when it is proven
+    // closed; a close given up by the watchdog is not.
+    bool close_and_release(StatefulDecoder& decoder, std::uint64_t generation) {
+        if (!decoder.close() || watchdog_->stalled()) {
+            return false;
+        }
+        shared_->runtime.state->pool_reclaimed(generation);
+        return true;
+    }
+
     // Keeps a handle whose allocations the GPU may still be reading: decoder
     // and exports are never closed, and the pool stays in the live budget.
-    void quarantine_open(Handle handle, std::uint64_t bytes, const Refusal& refusal) {
+    void quarantine_open(Handle handle, const Refusal& refusal) {
         const std::uint64_t generation = handle.generation;
-        if (shared_->runtime.state->admit_pool(generation, bytes)) {
-            shared_->runtime.state->teardown_overdue(); // no room to account for it
-        } else {
-            static_cast<void>(shared_->runtime.state->report_fault(generation, refusal));
-        }
+        static_cast<void>(shared_->runtime.state->report_fault(generation, refusal));
         abandon(std::move(handle));
         shared_->emit(JsonLine{"gpu_pool_unresolved"}
                           .number("capture_generation", generation)
@@ -813,15 +856,15 @@ private:
     }
 
     void open_failed(Handle handle, const Refusal& refusal, JsonLine& line, steady_clock::time_point opened_at,
-                     std::uint64_t unproven_bytes) {
+                     bool unproven) {
         const bool blocked = watchdog_->stalled();
         const std::string detail = handle.decoder ? handle.decoder->last_error() : std::string{};
-        if (unproven_bytes != 0) {
-            quarantine_open(std::move(handle), unproven_bytes, refusal);
+        if (unproven) {
+            quarantine_open(std::move(handle), refusal);
         } else if (blocked) {
             abandon(std::move(handle));
         } else if (handle.decoder) {
-            handle.decoder->close();
+            static_cast<void>(close_and_release(*handle.decoder, handle.generation));
         }
         watchdog_->set_limit(shared_->config.timing.call_limit);
         shared_->emit(line.add("result", "refused")
@@ -946,6 +989,13 @@ private:
         if (!handle.drain && !feed(progressed)) {
             return true;
         }
+        if (handle.drain) {
+            // An end of stream accepted while a change drains still bounds it.
+            const std::lock_guard lock{shared_->mutex};
+            if (shared_->eos_requested && shared_->eos_deadline < *handle.drain_deadline) {
+                handle.drain_deadline = shared_->eos_deadline;
+            }
+        }
         handle.pool->poll();
         if (handle.backend->failed()) {
             return device_fault("decoder_error:requeue");
@@ -977,20 +1027,26 @@ private:
         for (;;) {
             Unit* unit = nullptr;
             bool ending = false;
+            Clock::time_point eos_deadline{};
             {
                 const std::lock_guard lock{shared_->mutex};
                 if (!shared_->intake.empty()) {
                     unit = &shared_->intake.front();
                 }
                 ending = shared_->eos_requested;
+                eos_deadline = shared_->eos_deadline;
             }
             // §8: a changed configuration detected before submission. Nothing
             // from the changed AU on reaches this handle.
             const bool change = unit != nullptr && changes_configuration(*unit, handle.parameter_sets);
             // The drain's budget runs from the request, including any wait for
-            // OUTPUT buffers before the flush can be queued.
-            if ((ending || change) && !handle.drain_deadline) {
+            // OUTPUT buffers before the flush can be queued: for the end of the
+            // stream from end_of_stream() itself, for a change from here.
+            if (change && !handle.drain_deadline) {
                 handle.drain_deadline = Clock::now() + shared_->config.timing.drain_deadline;
+            }
+            if (ending && (!handle.drain_deadline || eos_deadline < *handle.drain_deadline)) {
+                handle.drain_deadline = eos_deadline;
             }
             if (change || (ending && unit == nullptr)) {
                 if (!start_drain(change)) {
@@ -1055,8 +1111,10 @@ private:
     bool finish_drain() {
         Handle& handle = *handle_;
         const auto now = Clock::now();
-        const DrainBasis basis = handle.drain->complete(now);
-        if (basis == DrainBasis::none && now < *handle.drain_deadline) {
+        // A completion observed past the deadline is no completion.
+        const bool expired = now >= *handle.drain_deadline;
+        const DrainBasis basis = expired ? DrainBasis::none : handle.drain->complete(now);
+        if (basis == DrainBasis::none && !expired) {
             return false;
         }
         end_drain(basis, handle.drain_for_change, handle.drain->outputs_outstanding(), handle.drain->longest_gap(),
@@ -1341,7 +1399,10 @@ core::Result<void> ZeroCopySession::end_of_stream() {
     if (shared_->closed) {
         return Error{ErrorCode::invalid_argument};
     }
-    shared_->eos_requested = true;
+    if (!shared_->eos_requested) {
+        shared_->eos_requested = true;
+        shared_->eos_deadline = Clock::now() + shared_->config.timing.drain_deadline;
+    }
     shared_->changed.notify_all();
     return {};
 }
@@ -1356,7 +1417,9 @@ core::Result<std::size_t> ZeroCopySession::pump(core::Milliseconds wait) {
         shared_->changed.wait_for(lock, std::chrono::milliseconds{wait.count}, [this] {
             return shared_->mailbox.pending() || shared_->loss_notice || shared_->terminal || shared_->drained;
         });
-        if (shared_->terminal && !shared_->mailbox.pending()) {
+        // A terminal state takes precedence over a pending picture: the owner
+        // withdraws that.
+        if (shared_->terminal) {
             return Error{*shared_->terminal};
         }
         picture = shared_->mailbox.take();

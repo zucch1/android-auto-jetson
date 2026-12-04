@@ -38,8 +38,9 @@ struct AccessUnitInfo final {
     // From the SPS the AU's slices reference; without that proof (or without
     // slices), from the last SPS in the AU.
     std::optional<SequenceInfo> sequence{};
-    // Every VPS, SPS and PPS NAL (header included, trailing zeros removed): the
-    // decoder configuration an AU carries (§8 "In-stream configuration change").
+    // The VPS, SPS and PPS NALs (header included, trailing zeros removed), the
+    // latest definition of each ID only: the decoder configuration an AU leaves
+    // behind (§8 "In-stream configuration change").
     std::vector<std::vector<std::uint8_t>> parameter_sets{};
     // A present SPS that does not parse, or is outside v1 (4:2:0 only).
     std::optional<std::string> error{};
