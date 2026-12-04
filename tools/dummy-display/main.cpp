@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "pipeline_options.hpp"
+#include "producer_endpoint.hpp"
 #include "../json_stdout.hpp"
 #include "../video_capabilities.hpp"
 #include <aa/config/VideoProfiles.hpp>
@@ -411,8 +412,11 @@ int display_main(int argc, char** argv) {
     config.on_video_endpoint = [&telemetry](const aa::ipc::VideoEndpoint& event) {
         static_cast<void>(telemetry.enqueue(aa::ipc::video_endpoint_json(event)));
     };
-    config.on_decode_completion = [&telemetry](const aa::consumer::DecodeCompletion& event) {
-        static_cast<void>(telemetry.enqueue(aa::consumer::decode_completion_json(event)));
+    // What decode owners and the zero-copy presenter send goes through here:
+    // an adopted owner can outlive everything declared in this function.
+    const auto producers = std::make_shared<aa::display::ProducerEndpoint>(telemetry);
+    config.on_decode_completion = [producers](const aa::consumer::DecodeCompletion& event) {
+        producers->enqueue(aa::consumer::decode_completion_json(event));
     };
     config.on_diagnostic = [&telemetry](std::string line) {
         // Emission stamp at the source (CLOCK_MONOTONIC), as on the receiver.
@@ -441,14 +445,17 @@ int display_main(int argc, char** argv) {
     aa::display::DecodeSessionFactory decode_sessions = aa::display::helper_decode_sessions();
 #ifdef AA_DISPLAY_ZERO_COPY
     if (zero_copy) {
-        widget.enable_zero_copy(telemetry, [&app, &telemetry](std::string_view code, std::string_view cause) {
-            aa::display::exit_on_render_fault(telemetry, code, cause, [&app] {
-                QMetaObject::invokeMethod(&app, [&app] { app.exit(aa::display::kRestartRequiredExit); },
-                                          Qt::QueuedConnection);
+        widget.enable_zero_copy([producers](std::string line) { producers->enqueue(std::move(line)); },
+                                [&app, producers](std::string_view code, std::string_view cause) {
+            producers->with_writer([&](aa::display::TelemetryWriter& writer) {
+                aa::display::exit_on_render_fault(writer, code, cause, [&app] {
+                    QMetaObject::invokeMethod(&app, [&app] { app.exit(aa::display::kRestartRequiredExit); },
+                                              Qt::QueuedConnection);
+                });
             });
         });
         aa::display::zero_copy::SessionHooks hooks;
-        hooks.on_event = [&telemetry](std::string line) { static_cast<void>(telemetry.enqueue(std::move(line))); };
+        hooks.on_event = [producers](std::string line) { producers->enqueue(std::move(line)); };
         hooks.on_detach = widget.zero_copy_detach();
         decode_sessions = aa::display::zero_copy::decode_sessions(zero_copy_setup->runtime, std::move(hooks));
         static_cast<void>(telemetry.enqueue(
@@ -742,11 +749,16 @@ int display_main(int argc, char** argv) {
         controller.reset();
     }
 #ifdef AA_DISPLAY_ZERO_COPY
-    // Decode owners still tearing down after close() (bounded by §9).
-    if (zero_copy) {
-        static_cast<void>(aa::consumer::gpu::GpuPathState::process()->join_retired(std::chrono::milliseconds{1500}));
+    // Decode owners still tearing down after close() (bounded by §9). One
+    // still running, or a restart owed, is not a clean shutdown.
+    if (zero_copy
+        && aa::display::settle_decoder_owners(*aa::consumer::gpu::GpuPathState::process(), *producers, telemetry,
+                                              std::chrono::milliseconds{1500})
+        && outcome == 0) {
+        outcome = aa::display::kRestartRequiredExit;
     }
 #endif
+    producers->disable();
     widget.set_telemetry_writer(nullptr);
     errors->attach(nullptr);
     return aa::display::shutdown::finish(outcome, diagnostics, telemetry,

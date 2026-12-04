@@ -145,7 +145,9 @@ private:
         std::optional<consumer::gpu::ContextFinished> proof;
         bool fresh{true}; // promoted since its last bind
         bool queued{};
-        bool failed{}; // a failed disposition was reported
+        // A failed import or draw that a later pass may still make good: it is
+        // the picture's disposition only if it retires without a swap.
+        const char* failure{};
         bool watched{}; // its drawing pass's completion is being observed
         std::uint64_t drawn_ns{};
     };

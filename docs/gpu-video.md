@@ -535,6 +535,9 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   the generation is gone. An image is destroyed on the display that owns it; a texture name only under its own share
   group, or it went with that group. Under a replacement context that shares nothing with it the hold stays, and the
   teardown deadline decides.
+- **Shutdown.** Decode owners and the presenter reach telemetry only through an endpoint that is disabled before the
+  writer goes. If an owner is still running 1.5 s after teardown, or the path requires a restart, the run exits
+  restart-required and its log has no `telemetry_complete`.
 - **A window that cannot render** runs no render job (Qt deletes it) and may keep its scene graph. A stop,
   disconnect or minimize then invalidates the scene graph, which releases on the render thread.
 - **Qt Quick** (`ZeroCopyNode`, in the shared `VideoItem`): a `QSGRenderNode` with `samplerExternalOES` on an OpenGL ES
@@ -554,7 +557,9 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   the queued swap with `drawn_ns`; `video_zero_copy_disposition` for every picture not presented, from the decoder
   side (mailbox, credits, retirement) or the presenter; `video_fence_seen` when the fence of the first pass that drew
   a picture is observed signalled (polled by the decode owner), or at its `glFinish` proof. Each carries `stream_id`
-  and `capture_generation`. The session's `gpu_open`, `gpu_drain`, `gpu_fault` and pool records go with them.
+  and `capture_generation`. A picture gets one terminal record: a failed import or draw that a later pass makes good
+  is only counted, and `failed` is its disposition only if it retires without a swap. The session's `gpu_open`,
+  `gpu_drain`, `gpu_fault` and pool records go with them.
   **Not implemented:** §12 pacing records, and the HUD beyond the frame rate.
 - **Sampling.** Nearest when the picture is drawn 1:1 (as the known-frame check samples it), linear when scaled.
 - **Not yet covered** (§16): gate 2 (copy harness; the path makes no application copy by construction but that is

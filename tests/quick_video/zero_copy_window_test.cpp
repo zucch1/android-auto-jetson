@@ -98,7 +98,8 @@ TEST(ZeroCopyWindow, ABlockedWindowTeardownIsARenderFault) {
         TelemetryWriter writer([](const std::string&) { return true; });
         ipc::InputSender input;
         auto widget = std::make_unique<qt_adapter::ProjectionWidget>(input, protocol::VideoProfile{1280, 720, 30});
-        widget->enable_zero_copy(writer, [&faults](std::string_view, std::string_view cause) {
+        widget->enable_zero_copy([&writer](std::string line) { static_cast<void>(writer.enqueue(std::move(line))); },
+                                 [&faults](std::string_view, std::string_view cause) {
             faults.add(std::string{cause});
         });
         widget->resize(320, 180);

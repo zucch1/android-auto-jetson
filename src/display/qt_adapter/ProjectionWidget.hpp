@@ -69,7 +69,9 @@ public:
     // --video-path=gpu_zero_copy (docs/gpu-video.md §5): the same video window,
     // sampling the decoder's leased allocations. Without route A's node in this
     // build it reports a fault.
-    void enable_zero_copy(TelemetryWriter& writer,
+    // `record` gets each telemetry line from any thread, and must stay safe to
+    // call for as long as a decode owner holds the presenter.
+    void enable_zero_copy(std::function<void(std::string)> record,
                           std::function<void(std::string_view, std::string_view)> report_fault);
     // §9 step 2 for the decode sessions (any thread).
     [[nodiscard]] std::function<void(std::uint64_t)> zero_copy_detach();

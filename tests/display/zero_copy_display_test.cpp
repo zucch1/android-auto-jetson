@@ -12,7 +12,11 @@
 
 #include <aa/consumer/gpu/Bitstream.hpp>
 
+#include "../../tools/dummy-display/producer_endpoint.hpp"
+
 #include <gtest/gtest.h>
+
+#include <linux/videodev2.h>
 
 #include <algorithm>
 #include <thread>
@@ -207,6 +211,96 @@ TEST(ZeroCopyDisplay, PicturesNobodyPumpsKeepTheirDecodeAndDispositionRecords) {
     }
     EXPECT_EQ(count("\"disposition\":\"superseded\",\"cause\":\"session_mailbox\""), 2U);
     EXPECT_EQ(count("\"cause\":\"unclaimed_at_retire\""), 2U);
+}
+
+// §9: a decode owner stuck in its teardown past the display's budget, resuming
+// after the writer is gone. The run is not clean, and nothing it sends later
+// reaches the writer.
+TEST(ZeroCopyDisplay, AnOwnerResumingAfterTheShutdownBudgetReachesNothing) {
+    auto decoder = std::make_shared<test::MockDecoder>();
+    const auto value = runtime(decoder);
+    std::mutex mutex;
+    std::vector<std::string> written;
+    auto telemetry = std::make_unique<TelemetryWriter>([&](const std::string& line) {
+        const std::lock_guard lock{mutex};
+        written.push_back(line);
+        return true;
+    });
+    telemetry->set_completion_record("{\"event\":\"telemetry_complete\"}");
+    const auto producers = std::make_shared<ProducerEndpoint>(*telemetry);
+    SessionHooks hooks;
+    hooks.on_event = [producers](std::string line) { producers->enqueue(std::move(line)); };
+    consumer::gpu::ZeroCopyTiming timing;
+    timing.call_limit = 20s; // the call is slow, not yet a watchdog stall
+    timing.teardown = 300ms;
+    consumer::DecodeConfig config;
+    config.caps = protocol::VideoProfile{1280, 720, 30};
+    unsigned frames = 0;
+    config.on_frame = [&](const consumer::DecodedFrame&) { ++frames; };
+    config.on_completion = [producers](const consumer::DecodeCompletion& completion) {
+        producers->enqueue(consumer::decode_completion_json(completion));
+    };
+    auto opened = decode_sessions(value, hooks, timing)(config);
+    ASSERT_TRUE(opened.has_value());
+    auto session = std::move(opened.value());
+    std::uint64_t frame = 0;
+    for (const auto& payload : {idr(), std::vector<std::uint8_t>{0, 0, 0, 1, 0x41, 0x9a, 0x21, 0x40}}) {
+        ipc::VideoAccessUnit unit;
+        unit.frame = ++frame;
+        unit.sequence = frame;
+        unit.timestamp_ns = frame * 1000;
+        unit.payload = payload;
+        ASSERT_TRUE(session->submit(unit).has_value());
+    }
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (frames == 0 && std::chrono::steady_clock::now() < deadline) {
+        ASSERT_TRUE(session->pump(core::Milliseconds{5}).has_value());
+    }
+    ASSERT_EQ(frames, 1U);
+    decoder->block(VIDIOC_STREAMOFF); // the decoder's close
+    session->close();
+    ASSERT_TRUE(decoder->wait_blocked());
+    EXPECT_FALSE(value.state->restart_required());
+    EXPECT_TRUE(settle_decoder_owners(*value.state, *producers, *telemetry, 100ms));
+    EXPECT_TRUE(telemetry->close());
+    const std::size_t before = [&] {
+        const std::lock_guard lock{mutex};
+        return written.size();
+    }();
+    EXPECT_EQ(telemetry->undelivered(), 0U);
+    {
+        const std::lock_guard lock{mutex};
+        for (const auto& line : written) {
+            EXPECT_EQ(line.find("telemetry_complete"), std::string::npos) << line;
+        }
+        ASSERT_FALSE(written.empty());
+        EXPECT_NE(written.back().find("decoder_owner_outstanding"), std::string::npos) << written.back();
+    }
+    const std::size_t refused = producers->refused();
+    telemetry.reset(); // display_main returns
+    decoder->release();
+    EXPECT_EQ(value.state->join_retired(10s), 0U);
+    EXPECT_GT(producers->refused(), refused); // it did try
+    const std::lock_guard lock{mutex};
+    EXPECT_EQ(written.size(), before);
+}
+
+TEST(ZeroCopyDisplay, AHealthyShutdownKeepsItsCompletionRecord) {
+    auto state = std::make_shared<consumer::gpu::GpuPathState>();
+    std::mutex mutex;
+    std::vector<std::string> written;
+    TelemetryWriter telemetry([&](const std::string& line) {
+        const std::lock_guard lock{mutex};
+        written.push_back(line);
+        return true;
+    });
+    telemetry.set_completion_record("{\"event\":\"telemetry_complete\"}");
+    ProducerEndpoint producers{telemetry};
+    EXPECT_FALSE(settle_decoder_owners(*state, producers, telemetry, 100ms));
+    EXPECT_TRUE(telemetry.close());
+    const std::lock_guard lock{mutex};
+    ASSERT_EQ(written.size(), 1U);
+    EXPECT_NE(written.front().find("telemetry_complete"), std::string::npos);
 }
 
 TEST(ZeroCopyDisplay, AnUnlistedLayoutIsRefusedAtOpen) {

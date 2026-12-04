@@ -171,8 +171,10 @@ void ZeroCopyPresenter::retire_current(PresenterGl& gl, PresenterEvent::Stage st
     if (!current_) {
         return;
     }
-    if (!current_->queued && !current_->failed) {
-        report(stage, current_->picture, current_->drawn_ns, reason);
+    if (!current_->queued) {
+        // §16 gate 7: one terminal record per picture.
+        report(current_->failure != nullptr ? PresenterEvent::Stage::failed : stage, current_->picture,
+               current_->drawn_ns, current_->failure != nullptr ? current_->failure : reason);
     }
     if (current_->fence) {
         std::move(current_->lease).retire(std::move(*current_->fence));
@@ -348,10 +350,7 @@ std::optional<Draw> ZeroCopyPresenter::prepare(PresenterGl& gl) {
         if (!imported) {
             // §4: a failed import is never cached; the next pass tries again.
             count(&PresenterCounters::import_failures);
-            if (!current_->failed) {
-                current_->failed = true;
-                report(PresenterEvent::Stage::failed, current_->picture, 0, "import_failed");
-            }
+            current_->failure = "import_failed";
             return std::nullopt;
         }
         count(&PresenterCounters::images_created);
@@ -373,12 +372,10 @@ void ZeroCopyPresenter::drawn(bool ok) {
         return;
     }
     if (!ok) {
-        if (!current_->failed && !current_->queued) {
-            current_->failed = true;
-            report(PresenterEvent::Stage::failed, current_->picture, 0, "draw_failed");
-        }
+        current_->failure = "draw_failed";
         return;
     }
+    current_->failure = nullptr;
     if (current_->drawn_ns == 0) {
         current_->drawn_ns = now_ns();
     }
@@ -469,8 +466,9 @@ void ZeroCopyPresenter::release(PresenterGl& gl) {
 void ZeroCopyPresenter::context_lost(PresenterGl& gl) {
     const Mirror mirror{*this};
     if (current_) {
-        if (!current_->queued && !current_->failed) {
-            report(PresenterEvent::Stage::failed, current_->picture, current_->drawn_ns, "context_lost");
+        if (!current_->queued) {
+            report(PresenterEvent::Stage::failed, current_->picture, current_->drawn_ns,
+                   current_->failure != nullptr ? current_->failure : "context_lost");
         }
         // A cover taken before the loss still holds; without one the lease's
         // destructor quarantines it and faults its generation.

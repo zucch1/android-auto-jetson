@@ -236,7 +236,33 @@ TEST(ZeroCopyPresenter, ThreeFailedImportsFaultTheGeneration) {
     EXPECT_FALSE(f.pass());
     ASSERT_TRUE(f.pool->fault());
     EXPECT_EQ(f.pool->fault()->code, consumer::GpuRefusal::import_failed);
+    EXPECT_TRUE(f.events.empty()); // still retrying: no disposition yet
+    f.presenter->detach(9);
+    f.presenter->process(f.gl);
     EXPECT_EQ(f.stages(), std::vector<Stage>{Stage::failed}); // reported once
+    EXPECT_STREQ(f.events.front().reason, "import_failed");
+}
+
+// §16 gate 7: a failure a later pass makes good is not a disposition.
+TEST(ZeroCopyPresenter, APictureThatImportsOnTheRetryHasOnlyItsQueuedRecord) {
+    Fixture f;
+    f.gl.fail_imports = 1;
+    f.presenter->publish(f.picture(0, 1));
+    EXPECT_FALSE(f.pass());
+    ASSERT_TRUE(f.pass());
+    f.presenter->clear();
+    f.presenter->process(f.gl);
+    EXPECT_EQ(f.stages(), std::vector<Stage>{Stage::queued});
+}
+
+TEST(ZeroCopyPresenter, ADrawnPictureThatFailsAndNeverSwapsIsFailedOnce) {
+    Fixture f;
+    f.presenter->publish(f.picture(0, 1));
+    EXPECT_TRUE(f.pass(false));
+    EXPECT_TRUE(f.pass(false));
+    f.presenter->publish(f.picture(1, 2));
+    ASSERT_TRUE(f.pass());
+    EXPECT_EQ(f.stages(), (std::vector<Stage>{Stage::failed, Stage::queued}));
 }
 
 TEST(ZeroCopyPresenter, ADetachedGenerationIsFinishedImportsDestroyedAndNeverUsedAgain) {

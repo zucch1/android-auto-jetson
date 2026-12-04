@@ -368,12 +368,12 @@ void ProjectionWidget::enable_gpu_upload(
 }
 
 void ProjectionWidget::enable_zero_copy(
-    TelemetryWriter& writer, std::function<void(std::string_view, std::string_view)> report_fault) {
+    std::function<void(std::string)> record, std::function<void(std::string_view, std::string_view)> report_fault) {
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
     using gpu_import::PresenterEvent;
     create_video_window();
     upload_item_->enable_zero_copy(
-        [&writer, stats = upload_stats_](const PresenterEvent& event) {
+        [record = std::move(record), stats = upload_stats_](const PresenterEvent& event) {
             // §11: one video_presented per picture drawn and queued; every
             // other picture has a disposition. Any thread; never blocks.
             const auto& picture = event.picture;
@@ -406,7 +406,7 @@ void ProjectionWidget::enable_zero_copy(
             if (event.reason) {
                 line += ",\"cause\":\"" + std::string(event.reason) + "\"";
             }
-            static_cast<void>(writer.enqueue(line + "}"));
+            record(line + "}");
         },
         [report_fault](std::string_view cause) { report_fault("restart_required", cause); });
     QObject::connect(upload_window_, &QQuickWindow::sceneGraphError, this,
@@ -415,7 +415,7 @@ void ProjectionWidget::enable_zero_copy(
         });
     finish_video_window();
 #else
-    static_cast<void>(writer);
+    static_cast<void>(record);
     report_fault("channel_unsupported_capability", "gpu_zero_copy: not_built");
 #endif
 }
