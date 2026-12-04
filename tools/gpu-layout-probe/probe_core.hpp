@@ -362,6 +362,9 @@ struct DecodeEvidence {
     bool drain_issued{};
     bool drain_accepted{};
     bool last_seen{};    // CAPTURE returned V4L2_BUF_FLAG_LAST
+    // That LAST did not follow an accepted drain request, or came in a decode
+    // with a SOURCE_CHANGE while CAPTURE was streaming (a boundary LAST).
+    bool unsolicited_last{};
     bool outputs_back{}; // every queued OUTPUT buffer came back
     bool timed_out{};    // the overall time limit ended the decode
     bool idle_ended{};   // the idle bound ended the wait
@@ -382,7 +385,7 @@ struct DecodeEvidence {
 // On what grounds a decode counts as finished.
 enum class Completion {
     none,
-    last_flag, // CAPTURE returned LAST and every OUTPUT buffer came back
+    last_flag, // CAPTURE returned the drain's LAST and every OUTPUT buffer came back
     // No LAST at all, but exactly the independently expected pictures (each
     // timestamp once) and every OUTPUT buffer came back after an accepted drain
     // request, with no I/O error, and then nothing happened for the qualifying
@@ -415,7 +418,8 @@ inline Completion completion_of(const DecodeEvidence& evidence) {
         return Completion::none;
     }
     if (evidence.last_seen) {
-        return Completion::last_flag;
+        // Any other LAST ended the CAPTURE queue without draining anything.
+        return evidence.drain_accepted && !evidence.unsolicited_last ? Completion::last_flag : Completion::none;
     }
     if (!evidence.drain_accepted || !evidence.idle_ended || evidence.error_buffers != 0
         || evidence.output_error_buffers != 0 || !exact_pictures(evidence)) {
@@ -472,15 +476,17 @@ inline DecodeVerdict assess_decode(const DecodeEvidence& evidence) {
                                     + " picture(s) carry a timestamp no access unit was queued with, first "
                                     + count(identities.unknown.front()));
     }
-    if (evidence.pictures == 0) {
-        verdict.integrity.push_back("no picture was decoded (" + count(evidence.aus_queued) + " of "
-                                    + count(evidence.aus_total) + " access units queued)");
-    }
     if (evidence.pictures > evidence.expected()) {
         verdict.integrity.push_back("more pictures than expected: " + count(evidence.pictures) + " of "
                                     + count(evidence.expected()));
     }
     verdict.failures = verdict.integrity;
+    // A failure of this decode, but not integrity: a method that does not flush
+    // withholds a one-picture clip's only picture.
+    if (evidence.pictures == 0) {
+        verdict.failures.push_back("no picture was decoded (" + count(evidence.aus_queued) + " of "
+                                   + count(evidence.aus_total) + " access units queued)");
+    }
     if (evidence.drain_issued && !evidence.drain_accepted) {
         verdict.failures.push_back("the decoder refused the drain request");
     }
@@ -533,6 +539,9 @@ inline DecodeVerdict assess_decode(const DecodeEvidence& evidence) {
             add(evidence.capture_streamed ? "no drain was issued" : "CAPTURE never started streaming, so no drain was issued");
         } else if (!evidence.last_seen) {
             add("CAPTURE never returned V4L2_BUF_FLAG_LAST");
+        }
+        if (evidence.last_seen && (!evidence.drain_accepted || evidence.unsolicited_last)) {
+            add("CAPTURE returned a LAST that is not the drain's (no accepted request before it, or a SOURCE_CHANGE)");
         }
         if (!evidence.outputs_back) {
             add("OUTPUT buffers were still outstanding");

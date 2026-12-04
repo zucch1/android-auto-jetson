@@ -343,6 +343,7 @@ struct FeedResult {
     unsigned aus_queued{}, pictures{}, empty_buffers{}, error_buffers{}, source_changes{}, eos_events{};
     unsigned output_error_buffers{};
     bool last_seen{}, outputs_back{}, timed_out{}, idle_ended{}, capture_streamed{};
+    bool unsolicited_last{}, source_change_while_streaming{};
     unsigned quiet_ms{};
     std::optional<unsigned> pictures_at_eos_event; // pictures dequeued when it first arrived
     unsigned outputs_outstanding{};
@@ -386,7 +387,7 @@ inline bool queue_output(Session& session, OutputBuffer& output, std::uint32_t b
 }
 
 // Sends the drain request. nullopt: it could not be sent yet (no free OUTPUT
-// buffer for the empty-buffer method).
+// buffer for the empty-buffer method, or its QBUF said EAGAIN).
 inline std::optional<int> request_drain(Session& session, DrainMethod method, std::uint64_t timestamp_us) {
     if (method == DrainMethod::decoder_cmd_stop) {
         v4l2_decoder_cmd command{};
@@ -395,7 +396,10 @@ inline std::optional<int> request_drain(Session& session, DrainMethod method, st
     }
     for (auto& output : session.output) {
         if (!output.queued) {
-            return queue_output(session, output, 0, timestamp_us) ? 0 : errno;
+            if (queue_output(session, output, 0, timestamp_us)) {
+                return 0;
+            }
+            return errno == EAGAIN ? std::nullopt : std::optional<int>{errno};
         }
     }
     return std::nullopt;
@@ -411,18 +415,53 @@ inline void record_io_failure(FeedResult& result, const std::string& what, int e
 
 // Decodes one clip and drains it with one method. The drain follows the
 // stateful decoder interface: requested only once CAPTURE is streaming (before
-// that STOP may succeed without draining), CAPTURE requeued throughout, no
-// CAPTURE dequeue after LAST, and OUTPUT buffers collected to the end.
+// that STOP may succeed without draining) and after what CAPTURE already holds
+// was dequeued, CAPTURE requeued throughout, no CAPTURE dequeue after LAST, and
+// OUTPUT buffers collected to the end. Only a LAST dequeued after an accepted
+// request counts as the drain's. EAGAIN from an OUTPUT QBUF is retried; any
+// other error is an I/O failure and ends the decode.
 template<class OnPicture>
 FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const std::vector<AccessUnit>& units,
                 const FeedPolicy& policy, OnPicture&& on_picture) {
     using Clock = std::chrono::steady_clock;
     FeedResult result;
     std::size_t next = 0;
+    bool broken = false; // an OUTPUT QBUF failed for good
     const auto started = Clock::now();
     auto last_progress = started;
     auto drain_started = started;
     Clock::duration on_pixels{};
+    const auto poll_events = [&] {
+        bool any = false;
+        for (;;) {
+            v4l2_event event{};
+            if (xioctl(session, VIDIOC_DQEVENT, &event) != 0) {
+                if (errno != ENOENT && errno != EAGAIN) {
+                    record_io_failure(result, "VIDIOC_DQEVENT", errno);
+                }
+                break;
+            }
+            if (event.type == V4L2_EVENT_SOURCE_CHANGE) {
+                ++result.source_changes;
+                ++session.source_changes;
+                result.source_change_while_streaming =
+                    result.source_change_while_streaming || session.capture_streaming;
+                if (!session.capture_streaming) {
+                    setup_capture(session, policy.extra_buffers);
+                }
+            } else if (event.type == V4L2_EVENT_EOS) {
+                ++result.eos_events;
+                if (result.drain) {
+                    ++result.drain->eos_events;
+                    if (!result.pictures_at_eos_event) {
+                        result.pictures_at_eos_event = result.pictures;
+                    }
+                }
+            }
+            any = true;
+        }
+        return any;
+    };
     for (;;) {
         if (Clock::now() - started - on_pixels > policy.limit) {
             result.timed_out = true;
@@ -448,31 +487,7 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
             session.output.at(buffer.index).queued = false;
             progressed = true;
         }
-        for (;;) { // events
-            v4l2_event event{};
-            if (xioctl(session, VIDIOC_DQEVENT, &event) != 0) {
-                if (errno != ENOENT && errno != EAGAIN) {
-                    record_io_failure(result, "VIDIOC_DQEVENT", errno);
-                }
-                break;
-            }
-            if (event.type == V4L2_EVENT_SOURCE_CHANGE) {
-                ++result.source_changes;
-                ++session.source_changes;
-                if (!session.capture_streaming) {
-                    setup_capture(session, policy.extra_buffers);
-                }
-            } else if (event.type == V4L2_EVENT_EOS) {
-                ++result.eos_events;
-                if (result.drain) {
-                    ++result.drain->eos_events;
-                    if (!result.pictures_at_eos_event) {
-                        result.pictures_at_eos_event = result.pictures;
-                    }
-                }
-            }
-            progressed = true;
-        }
+        progressed = poll_events() || progressed;
         for (auto& output : session.output) { // next access units
             if (next >= units.size()) {
                 break;
@@ -487,7 +502,11 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
             }
             std::memcpy(output.map, clip.data() + unit.begin, bytes);
             if (!queue_output(session, output, static_cast<std::uint32_t>(bytes), policy.timestamp_base + next)) {
-                break; // retried on the next pass
+                if (errno != EAGAIN) {
+                    record_io_failure(result, "VIDIOC_QBUF(OUTPUT)", errno);
+                    broken = true;
+                }
+                break; // EAGAIN is retried on the next pass
             }
             if (unit.has_picture) {
                 result.queued_ids.push_back(policy.timestamp_base + next);
@@ -496,14 +515,8 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
             ++result.aus_queued;
             progressed = true;
         }
-        if (next >= units.size() && !result.drain && session.capture_streaming) {
-            const unsigned outstanding = outputs_queued(session);
-            if (const auto error = request_drain(session, policy.drain, policy.timestamp_base + next)) {
-                drain_started = Clock::now();
-                result.drain = DrainAttempt{policy.drain, *error, session.capture_streaming, result.pictures, 0,
-                                            outstanding, 0, false, 0};
-                progressed = true;
-            }
+        if (broken) {
+            break;
         }
         while (session.capture_streaming && !result.last_seen) {
             v4l2_plane planes[VIDEO_MAX_PLANES]{};
@@ -540,6 +553,7 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
             }
             if (picture.last) {
                 result.last_seen = true;
+                result.unsolicited_last = !result.drain || result.drain->error != 0;
             }
             if (picture.error) {
                 ++result.error_buffers;
@@ -557,6 +571,21 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
                                   errno);
             }
         }
+        if (next >= units.size() && !result.drain && session.capture_streaming && !result.last_seen) {
+            const unsigned outstanding = outputs_queued(session);
+            if (const auto error = request_drain(session, policy.drain, policy.timestamp_base + next)) {
+                drain_started = Clock::now();
+                result.drain = DrainAttempt{policy.drain, *error, session.capture_streaming, result.pictures, 0,
+                                            outstanding, 0, false, 0};
+                progressed = true;
+                if (*error != 0 && policy.drain == DrainMethod::empty_output_buffer) {
+                    record_io_failure(result, "VIDIOC_QBUF(OUTPUT, end of stream)", *error);
+                }
+            }
+        }
+        if (result.last_seen) {
+            progressed = poll_events() || progressed; // a SOURCE_CHANGE that came with it
+        }
         if (result.last_seen && outputs_queued(session) == 0) {
             break;
         }
@@ -572,9 +601,10 @@ FeedResult feed(Session& session, const std::vector<std::uint8_t>& clip, const s
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{1});
     }
+    result.unsolicited_last = result.unsolicited_last || (result.last_seen && result.source_change_while_streaming);
     if (result.drain) {
         result.drain->pictures_after = result.pictures - result.drain->pictures_before;
-        result.drain->last_seen = result.last_seen;
+        result.drain->last_seen = result.last_seen && !result.unsolicited_last;
         result.drain->waited_ms = static_cast<long>(
             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - drain_started).count());
     }
@@ -645,6 +675,7 @@ inline std::string decode_json(const FeedResult& result, const DecodeEvidence& e
                                         : std::string{"null"})
         + ",\"capture_streamed\":" + json_bool(result.capture_streamed)
         + ",\"last_seen\":" + json_bool(result.last_seen)
+        + ",\"unsolicited_last\":" + json_bool(result.unsolicited_last)
         + ",\"outputs_back_after_drain\":" + json_bool(result.outputs_back)
         + ",\"outputs_outstanding\":" + std::to_string(result.outputs_outstanding)
         + ",\"timed_out\":" + json_bool(result.timed_out)
@@ -656,7 +687,9 @@ inline std::string decode_json(const FeedResult& result, const DecodeEvidence& e
         + ",\"completion_basis\":" + json_string(completion_name(verdict.completion))
         + ",\"completion_notes\":" + json_strings(verdict.notes)
         + ",\"drain_completed_by\":"
-        + (result.last_seen && result.drain ? json_string(drain_method_name(result.drain->method)) : std::string{"null"})
+        + (verdict.completion == Completion::last_flag && result.drain
+               ? json_string(drain_method_name(result.drain->method))
+               : std::string{"null"})
         + ",\"drain_attempts\":[";
     if (result.drain) {
         const DrainAttempt& attempt = *result.drain;
@@ -1002,6 +1035,7 @@ inline DecodeEvidence decode_evidence(const FeedResult& result, const std::vecto
     evidence.drain_issued = result.drain.has_value();
     evidence.drain_accepted = result.drain && result.drain->error == 0;
     evidence.last_seen = result.last_seen;
+    evidence.unsolicited_last = result.unsolicited_last;
     evidence.outputs_back = result.outputs_back;
     evidence.timed_out = result.timed_out;
     evidence.idle_ended = result.idle_ended;

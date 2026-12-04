@@ -27,6 +27,11 @@ struct Knobs {
     bool stop_loses_picture{false}; // STOP drains to LAST but drops the last picture
     int output_error_on_open{0};    // handle number (1 first) whose first OUTPUT return is flagged ERROR
     bool output_error_after_restart{false};
+    unsigned unsolicited_last_at{0}; // this AU's picture (1 first) is emitted with LAST, no drain asked
+    bool drain_raises_source_change{false}; // a drain also raises SOURCE_CHANGE (a boundary LAST)
+    int output_qbuf_error_at{-1};    // the OUTPUT QBUF of this AU (0 first) fails
+    int output_qbuf_errno{EIO};
+    bool output_qbuf_error_persists{false}; // else it fails once
     int duplicate_timestamp_at{-1}; // this picture repeats the previous one's timestamp
     int unknown_timestamp_at{-1};   // this picture carries a timestamp nobody queued
     bool capture_error_at_end{false}; // CAPTURE DQBUF: EIO instead of EAGAIN once all is out
@@ -55,7 +60,7 @@ struct Done {
 
 struct Handle {
     bool output_streaming{}, capture_streaming{}, source_change_raised{}, draining{}, eos_due{}, last_emitted{},
-        last_dequeued{}, lossy_drain{}, output_error_sent{};
+        last_dequeued{}, lossy_drain{}, output_error_sent{}, drain_change_sent{}, qbuf_error_sent{};
     unsigned streamoffs{}, restarts{}, data_inputs{}, emitted{}, dequeued{};
     std::deque<Input> pending;
     std::deque<std::uint32_t> outputs_done, capture_free;
@@ -105,7 +110,12 @@ inline void advance() {
             handle.events.push_back(V4L2_EVENT_SOURCE_CHANGE);
         }
     }
-    const std::size_t held = handle.draining ? 0 : 1;
+    if (handle.draining && knobs.drain_raises_source_change && !handle.drain_change_sent) {
+        handle.drain_change_sent = true;
+        handle.events.push_back(V4L2_EVENT_SOURCE_CHANGE);
+    }
+    const bool eager = knobs.unsolicited_last_at > 0 && handle.data_inputs >= knobs.unsolicited_last_at;
+    const std::size_t held = handle.draining || eager ? 0 : 1;
     while (handle.output_streaming && handle.capture_streaming && !handle.last_emitted && handle.decoded.size() > held
            && !handle.capture_free.empty()) {
         const Input input = handle.decoded.front();
@@ -128,7 +138,8 @@ inline void advance() {
         handle.previous_timestamp = timestamp;
         ++handle.emitted;
         handle.content[index] = input.ordinal;
-        const bool last = knobs.sets_last && handle.draining && handle.decoded.empty();
+        const bool last = (knobs.sets_last && handle.draining && handle.decoded.empty())
+            || input.ordinal + 1 == knobs.unsolicited_last_at;
         handle.last_emitted = last;
         handle.capture_done.push_back(Done{index, timestamp, true, last});
     }
@@ -273,6 +284,11 @@ inline int ioctl_call(int, unsigned long request, ...) {
         const std::uint64_t timestamp = static_cast<std::uint64_t>(buffer->timestamp.tv_sec) * 1000000U
             + static_cast<std::uint64_t>(buffer->timestamp.tv_usec);
         const bool end = buffer->m.planes[0].bytesused == 0;
+        if (!end && static_cast<int>(handle.data_inputs) == knobs.output_qbuf_error_at
+            && (knobs.output_qbuf_error_persists || !handle.qbuf_error_sent)) {
+            handle.qbuf_error_sent = true;
+            return fail(knobs.output_qbuf_errno);
+        }
         handle.pending.push_back(Input{buffer->index, timestamp, end ? 0 : handle.data_inputs++, end});
         return 0;
     }

@@ -283,6 +283,22 @@ int main() {
                "a refused drain fails the method, not the decoder's integrity");
     }
     {
+        // LAST completes a decode only as the answer to an accepted request.
+        auto stray = complete_decode();
+        stray.drain_issued = stray.drain_accepted = false;
+        expect(completion_of(stray) == Completion::none && !assess_decode(stray).complete()
+                   && mentions(assess_decode(stray).incomplete, "a LAST that is not the drain's"),
+               "LAST with no drain issued completes nothing");
+        stray = complete_decode();
+        stray.unsolicited_last = true;
+        expect(completion_of(stray) == Completion::none, "a LAST before the request completes nothing");
+        auto empty = complete_decode();
+        empty.pictures = 0;
+        empty.returned_ids.clear();
+        expect(assess_decode(empty).integrity.empty() && !assess_decode(empty).failures.empty(),
+               "no picture fails the decode without being method-independent");
+    }
+    {
         expect(selects_drain(assess_decode(complete_decode())) && selects_drain(assess_decode(idle_decode())),
                "a clean drain with every picture selects its method");
         DecodeEvidence lossy = complete_decode(); // LAST, OUTPUT back, 69 of 70
@@ -567,6 +583,77 @@ int main() {
         report = mock::Scenario{3}.run();
         expect(has(report, "\"finding\":\"untested\"") && !has(report, "\"finding\":\"matching_sampled_pixels\""),
                "P3: an uncovered sample proves no match");
+    }
+    // ---- owner-bot review of 4ce97034 -----------------------------------------
+    {
+        // §8's single IDR: STOP withholds the only picture, the empty buffer
+        // delivers it. The exploratory trial's shortfall is not the run's.
+        mock::Scenario single{1};
+        single.config.sweep_frames = 1;
+        const RunReport report = single.run();
+        expect(mock::state().opens == 2 && has(report, "\"decode\":{\"drain_method\":\"empty_output_buffer\""),
+               "bot-1: the one-picture clip falls back to the empty buffer");
+        expect(report.status == kExitComplete && restart_passed(report),
+               "bot-1: a zero-picture STOP trial does not poison the fallback");
+        // The same zero pictures from the measured decode stay a failure.
+        mock::Scenario stop_only{1};
+        stop_only.config.sweep_frames = 1;
+        stop_only.config.drains = {DrainMethod::decoder_cmd_stop};
+        expect(stop_only.run().status == kExitFailed, "bot-1: a measured decode with no picture still fails");
+    }
+    {
+        // LAST before any drain request: two OUTPUT buffers are both busy when
+        // the eighth AU is queued, so the empty buffer cannot go out yet.
+        mock::Scenario scenario;
+        scenario.config.output_buffers = 2;
+        scenario.config.drains = {DrainMethod::empty_output_buffer};
+        mock::Knobs knobs;
+        knobs.unsolicited_last_at = 8;
+        RunReport report = scenario.run(knobs);
+        expect(report.status != kExitComplete && !restart_passed(report),
+               "bot-2: a LAST before the drain request completes nothing");
+        expect(!has(report, "\"drain_completed_by\":\"") && has(report, "\"unsolicited_last\":true")
+                   && !has(report, "\"last_seen\":true,\"waited_ms\""),
+               "bot-2: no method is credited with it");
+        // With a free slot the request would follow in the same pass: the LAST
+        // already waiting is still dequeued first.
+        mock::Scenario roomy{4};
+        roomy.config.drains = {DrainMethod::decoder_cmd_stop};
+        knobs.unsolicited_last_at = 4;
+        report = roomy.run(knobs);
+        expect(report.status != kExitComplete && !restart_passed(report),
+               "bot-2: a LAST already waiting is not credited to STOP");
+        // A LAST at a source-change boundary is no drain either.
+        mock::Scenario boundary;
+        boundary.config.drains = {DrainMethod::empty_output_buffer};
+        knobs = {};
+        knobs.sets_last = true;
+        knobs.drain_raises_source_change = true;
+        report = boundary.run(knobs);
+        expect(report.status != kExitComplete && !restart_passed(report) && has(report, "\"unsolicited_last\":true"),
+               "bot-2: a LAST with a SOURCE_CHANGE does not qualify the drain");
+    }
+    {
+        // An OUTPUT QBUF error other than EAGAIN is an I/O failure.
+        mock::Scenario once;
+        once.config.drains = {DrainMethod::empty_output_buffer};
+        mock::Knobs knobs;
+        knobs.output_qbuf_error_at = 2;
+        RunReport report = once.run(knobs);
+        expect(report.status == kExitFailed && !restart_passed(report)
+                   && has(report, "VIDIOC_QBUF(OUTPUT) failed: errno 5"),
+               "bot-3: a one-shot EIO on the third AU fails the run");
+        knobs.output_qbuf_error_persists = true;
+        mock::Scenario always;
+        always.config.drains = {DrainMethod::empty_output_buffer};
+        report = always.run(knobs);
+        expect(report.status == kExitFailed && has(report, "VIDIOC_QBUF(OUTPUT) failed: errno 5"),
+               "bot-3: a persistent EIO is an I/O failure, not just a short run");
+        knobs = {};
+        knobs.output_qbuf_error_at = 2;
+        knobs.output_qbuf_errno = EAGAIN;
+        mock::Scenario transient;
+        expect(transient.run(knobs).status == kExitComplete, "bot-3: EAGAIN is retried");
     }
     if (failures != 0) {
         std::fprintf(stderr, "%d self-test failure(s)\n", failures);
