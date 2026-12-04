@@ -365,6 +365,9 @@ struct DecodeEvidence {
     // That LAST did not follow an accepted drain request, or came in a decode
     // with a SOURCE_CHANGE while CAPTURE was streaming (a boundary LAST).
     bool unsolicited_last{};
+    // The CAPTURE format or pool may no longer describe the output, and the
+    // probe does not renegotiate: no completion basis holds.
+    bool source_change_while_streaming{};
     bool outputs_back{}; // every queued OUTPUT buffer came back
     bool timed_out{};    // the overall time limit ended the decode
     bool idle_ended{};   // the idle bound ended the wait
@@ -414,7 +417,8 @@ inline bool exact_pictures(const DecodeEvidence& evidence) {
 }
 
 inline Completion completion_of(const DecodeEvidence& evidence) {
-    if (evidence.timed_out || !evidence.outputs_back || !evidence.io_failures.empty()) {
+    if (evidence.timed_out || !evidence.outputs_back || !evidence.io_failures.empty()
+        || evidence.source_change_while_streaming) {
         return Completion::none;
     }
     if (evidence.last_seen) {
@@ -542,6 +546,9 @@ inline DecodeVerdict assess_decode(const DecodeEvidence& evidence) {
         }
         if (evidence.last_seen && (!evidence.drain_accepted || evidence.unsolicited_last)) {
             add("CAPTURE returned a LAST that is not the drain's (no accepted request before it, or a SOURCE_CHANGE)");
+        }
+        if (evidence.source_change_while_streaming) {
+            add("a SOURCE_CHANGE while CAPTURE was streaming, which the probe does not renegotiate");
         }
         if (!evidence.outputs_back) {
             add("OUTPUT buffers were still outstanding");

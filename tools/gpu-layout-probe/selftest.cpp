@@ -289,6 +289,11 @@ int main() {
         expect(completion_of(stray) == Completion::none && !assess_decode(stray).complete()
                    && mentions(assess_decode(stray).incomplete, "a LAST that is not the drain's"),
                "LAST with no drain issued completes nothing");
+        for (auto changed : {complete_decode(), idle_decode()}) {
+            changed.source_change_while_streaming = true;
+            expect(completion_of(changed) == Completion::none && !selects_drain(assess_decode(changed)),
+                   "a SOURCE_CHANGE while streaming disqualifies both completion bases");
+        }
         stray = complete_decode();
         stray.unsolicited_last = true;
         expect(completion_of(stray) == Completion::none, "a LAST before the request completes nothing");
@@ -632,6 +637,21 @@ int main() {
         report = boundary.run(knobs);
         expect(report.status != kExitComplete && !restart_passed(report) && has(report, "\"unsolicited_last\":true"),
                "bot-2: a LAST with a SOURCE_CHANGE does not qualify the drain");
+        // The same boundary without LAST: the pool is not renegotiated, so
+        // idling with every picture back completes nothing either.
+        mock::Scenario silent;
+        silent.config.drains = {DrainMethod::empty_output_buffer};
+        knobs = {};
+        knobs.drain_raises_source_change = true;
+        report = silent.run(knobs);
+        const auto measured = report.json.find("\"decode\":{");
+        const auto sweep = report.json.find("\"sweep\":");
+        expect(measured != std::string::npos
+                   && report.json.find("\"completion_basis\":\"none\"", measured) < sweep,
+               "bot-4: a SOURCE_CHANGE while streaming blocks completion without LAST");
+        expect(report.status == kExitIncomplete && !restart_passed(report) && has(report, "\"drains_clean\":false")
+                   && has(report, "SOURCE_CHANGE while CAPTURE was streaming"),
+               "bot-4: no restart pass on that pool, and the cause is named");
     }
     {
         // An OUTPUT QBUF error other than EAGAIN is an I/O failure.

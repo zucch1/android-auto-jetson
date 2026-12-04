@@ -676,6 +676,7 @@ inline std::string decode_json(const FeedResult& result, const DecodeEvidence& e
         + ",\"capture_streamed\":" + json_bool(result.capture_streamed)
         + ",\"last_seen\":" + json_bool(result.last_seen)
         + ",\"unsolicited_last\":" + json_bool(result.unsolicited_last)
+        + ",\"source_change_while_streaming\":" + json_bool(result.source_change_while_streaming)
         + ",\"outputs_back_after_drain\":" + json_bool(result.outputs_back)
         + ",\"outputs_outstanding\":" + std::to_string(result.outputs_outstanding)
         + ",\"timed_out\":" + json_bool(result.timed_out)
@@ -1036,6 +1037,7 @@ inline DecodeEvidence decode_evidence(const FeedResult& result, const std::vecto
     evidence.drain_accepted = result.drain && result.drain->error == 0;
     evidence.last_seen = result.last_seen;
     evidence.unsolicited_last = result.unsolicited_last;
+    evidence.source_change_while_streaming = result.source_change_while_streaming;
     evidence.outputs_back = result.outputs_back;
     evidence.timed_out = result.timed_out;
     evidence.idle_ended = result.idle_ended;
