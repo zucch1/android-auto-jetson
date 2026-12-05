@@ -509,7 +509,11 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
             const unsigned type = h264 ? (*nal & 0x1fU) : ((*nal >> 1U) & 0x3fU);
             const bool vcl = h264 ? (type >= 1 && type <= 5) : type <= 31;
             info.has_picture = info.has_picture || vcl;
-            const std::span<const std::uint8_t> payload{&*nal + header, size - header};
+            std::size_t length = size;
+            while (length > header && *(nal + static_cast<std::ptrdiff_t>(length - 1)) == 0) {
+                --length; // zeros before the next start code, never header bits
+            }
+            const std::span<const std::uint8_t> payload{&*nal + header, length - header};
             const bool set = h264 ? (type == 7 || type == 8) : (type >= 32 && type <= 34);
             // forbidden_zero_bit; H.265 also nuh_layer_id 0 and a temporal ID.
             const bool foreign = (*nal & 0x80U) != 0
@@ -550,10 +554,6 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
                 }
             }
             if (set) {
-                std::size_t length = size;
-                while (length > header && *(nal + static_cast<std::ptrdiff_t>(length - 1)) == 0) {
-                    --length; // zeros before the next start code
-                }
                 const std::pair<unsigned, std::optional<std::uint32_t>> key{type, id};
                 if (const auto earlier = std::find(keys.begin(), keys.end(), key); id && earlier != keys.end()) {
                     info.parameter_sets.erase(info.parameter_sets.begin() + (earlier - keys.begin()));
