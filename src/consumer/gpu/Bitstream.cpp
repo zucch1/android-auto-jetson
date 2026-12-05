@@ -504,17 +504,16 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
         const auto nal = start + 3;
         const auto next = std::search(nal, data.end(), prefix.begin(), prefix.end());
         const std::size_t header = h264 ? 1U : 2U;
-        const auto size = static_cast<std::size_t>(next - nal);
-        if (size < header) {
+        auto length = static_cast<std::size_t>(next - nal);
+        while (length > 0 && *(nal + static_cast<std::ptrdiff_t>(length - 1)) == 0) {
+            --length; // the next start code's zero_byte or trailing zeros, never NAL bytes
+        }
+        if (length < header) {
             references.unresolved(); // a start code without a whole NAL header
         } else {
             const unsigned type = h264 ? (*nal & 0x1fU) : ((*nal >> 1U) & 0x3fU);
             const bool vcl = h264 ? (type >= 1 && type <= 5) : type <= 31;
             info.has_picture = info.has_picture || vcl;
-            std::size_t length = size;
-            while (length > header && *(nal + static_cast<std::ptrdiff_t>(length - 1)) == 0) {
-                --length; // zeros before the next start code, never header bits
-            }
             const std::span<const std::uint8_t> payload{&*nal + header, length - header};
             const bool set = h264 ? (type == 7 || type == 8) : (type >= 32 && type <= 34);
             // forbidden_zero_bit; H.265 also nuh_layer_id 0 and a temporal ID.

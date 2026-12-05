@@ -532,23 +532,36 @@ TEST(Bitstream, AnIncompleteNalHeaderProvesNothing) {
         const auto idr = joined(h.original);
         ASSERT_TRUE(inspect_exact(codec, idr).self_configuring(codec));
         // A start code with nothing behind it and, H.265, with half a header.
-        std::vector<std::vector<std::uint8_t>> tails{{0, 0, 1}, {0, 0, 0, 1}};
+        std::vector<std::vector<std::uint8_t>> empties{{0, 0, 1}, {0, 0, 0, 1}};
         if (!h.h264) {
-            tails.push_back({0, 0, 1, 0x26});
+            empties.push_back({0, 0, 1, 0x26});
         }
-        for (const auto& tail : tails) {
-            SCOPED_TRACE(testing::PrintToString(tail));
-            auto au = idr;
-            au.insert(au.end(), tail.begin(), tail.end());
-            const auto appended = inspect_exact(codec, au);
-            EXPECT_TRUE(appended.random_access);
-            EXPECT_FALSE(appended.references_resolved);
-            EXPECT_FALSE(appended.self_configuring(codec));
-            au = tail; // and ahead of the IDR's first start code
-            au.insert(au.end(), {0, 0, 1});
-            au.insert(au.end(), idr.begin() + 4, idr.end());
-            EXPECT_FALSE(inspect_exact(codec, au).references_resolved);
+        for (const auto& empty : empties) {
+            SCOPED_TRACE(testing::PrintToString(empty));
+            // Followed only by the end of the AU, or by trailing zeros.
+            for (const std::size_t zeros : {0U, 1U, 2U, 5U}) {
+                auto au = idr;
+                au.insert(au.end(), empty.begin(), empty.end());
+                au.insert(au.end(), zeros, 0);
+                const auto appended = inspect_exact(codec, au);
+                EXPECT_TRUE(appended.random_access);
+                EXPECT_FALSE(appended.references_resolved) << zeros;
+                EXPECT_FALSE(appended.self_configuring(codec)) << zeros;
+            }
+            // Followed by a three- or four-byte start code (`joined` writes four).
+            for (const std::ptrdiff_t skipped : {1, 0}) {
+                auto au = empty;
+                au.insert(au.end(), idr.begin() + skipped, idr.end());
+                const auto prefixed = inspect_exact(codec, au);
+                EXPECT_TRUE(prefixed.random_access);
+                EXPECT_FALSE(prefixed.references_resolved) << skipped;
+                EXPECT_FALSE(prefixed.self_configuring(codec)) << skipped;
+            }
         }
+        // Four-byte start codes everywhere and zeros at the end add no NAL.
+        auto trailed = idr;
+        trailed.insert(trailed.end(), 5, 0);
+        EXPECT_TRUE(inspect_exact(codec, trailed).self_configuring(codec));
         // Zero padding behind a whole NAL is not another NAL.
         std::vector<std::uint8_t> padded;
         for (const auto& nal : h.original) {
