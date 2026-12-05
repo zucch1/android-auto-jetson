@@ -395,13 +395,15 @@ void ZeroCopyPresenter::finish_pass(PresenterGl& gl) {
             context_lost(gl);
             return;
         }
-        // §11: the completion of the first pass that drew the picture.
+        // §11: the completion of the first pass that drew the picture. Without
+        // a cover for that pass there is no observation: a redraw is never
+        // reported in its place.
         const bool observe = drew_ && !current_->watched;
+        current_->watched = current_->watched || drew_;
         if (gl.native_fences()) {
             if (auto fence = gl.fence()) {
                 if (observe) {
                     current_->lease.watch_fence(*fence);
-                    current_->watched = true;
                 }
                 current_->fence.emplace(std::move(*fence));
                 count(&PresenterCounters::fences);
@@ -410,7 +412,6 @@ void ZeroCopyPresenter::finish_pass(PresenterGl& gl) {
         } else if (const auto proof = current_->lease.finished(gl.finish())) {
             if (observe) {
                 current_->lease.report_covered();
-                current_->watched = true;
             }
             current_->proof.emplace(*proof);
             count(&PresenterCounters::finish_proofs);
@@ -451,7 +452,13 @@ void ZeroCopyPresenter::release(PresenterGl& gl) {
         context_lost(gl);
     }
     if (!destroy_imports(gl, {}, true)) {
-        orphan_imports(); // no proof: the images go, the pools may still wait
+        // No proof, and no later chance to take one here: the images are
+        // destroyed and their pool holds released now. An uncovered current
+        // lease was quarantined above, and the retirement fences of earlier
+        // leases still hold back reclaim. A texture this context cannot delete
+        // keeps its hold; so does an image eglDestroyImageKHR fails on: settle()
+        // keeps both, and tries again on the next render-thread call.
+        orphan_imports();
         settle(gl);
     }
     context_ = 0;

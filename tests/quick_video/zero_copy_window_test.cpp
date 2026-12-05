@@ -8,6 +8,8 @@
 
 #include <aa/consumer/gpu/ZeroCopySession.hpp>
 
+#include "../consumer/gpu/GpuFakes.hpp"
+
 #include "ProjectionWidget.hpp"
 #include "qt_adapter/VideoItem.hpp"
 
@@ -58,6 +60,261 @@ bool events_until(Done done, std::chrono::milliseconds budget) {
         std::this_thread::sleep_for(1ms);
     }
     return done();
+}
+
+// The presenter's GL side with nothing real behind it: the item's own cannot
+// import on the software backend. Its imports name no image and no texture, so
+// the item's releases never reach EGL with them.
+class FakeGl final : public gpu_import::PresenterGl {
+public:
+    consumer::gpu::GraphicsContextId context() override { return 5; }
+    std::optional<gpu_import::Import> import(const consumer::gpu::GpuFrame&) override { return gpu_import::Import{}; }
+    bool rebind(const gpu_import::Import&) override { return true; }
+    bool native_fences() override { return false; }
+    std::optional<consumer::gpu::SyncFd> fence() override { return std::nullopt; }
+    consumer::gpu::ContextFinishWitness finish() override {
+        return consumer::gpu::ContextFinishWitness{5, live, live, live, false};
+    }
+    bool owns(const gpu_import::Import&) override { return true; }
+    bool share_group_alive(const gpu_import::Import&) override { return true; }
+    void delete_texture(const gpu_import::Import&) override {}
+    bool destroy_image(const gpu_import::Import&) override { return true; }
+
+    bool live{true};
+};
+
+// A shown zero-copy item whose presenter displays one picture of generation 9.
+std::shared_ptr<consumer::gpu::CapturePool> capture_pool(std::uint64_t generation) {
+    namespace gpu = consumer::gpu;
+    auto entry = gpu::test::test_entry();
+    entry.progress_reserve = 0;
+    auto check = gpu::check_pool(*gpu::derive_layout(entry, 1920, 1088), gpu::test::test_pool(6));
+    gpu::CapturePool::Dependencies dependencies;
+    dependencies.backend = std::make_shared<gpu::test::FakeBackend>();
+    dependencies.fences = std::make_shared<gpu::test::FakeFences>();
+    return gpu::CapturePool::create(gpu::CapturePoolConfig{1, generation}, check.buffers, std::move(dependencies));
+}
+
+struct DisplayingItem {
+    FakeGl gl;
+    std::shared_ptr<consumer::gpu::CapturePool> pool;
+    QQuickWindow window;
+    quick_video::VideoItem* item{};
+
+    void start() {
+        pool = capture_pool(9);
+        window.resize(320, 180);
+        item = new quick_video::VideoItem(window.contentItem());
+        item->setSize(QSizeF(320, 180));
+        item->enable_zero_copy([](const gpu_import::PresenterEvent&) {}, [](std::string_view) {});
+        window.show();
+        ASSERT_TRUE(events_until([this] { return window.isExposed(); }, 2s));
+        static_cast<void>(events_until([] { return false; }, 200ms));
+        display(0);
+    }
+    // One drawn pass over a new picture in pool buffer `index`.
+    void display(std::uint32_t index) {
+        namespace gpu = consumer::gpu;
+        const std::uint64_t frame = index + 1U;
+        const std::uint64_t generation = pool->capture_generation();
+        auto acquired =
+            pool->acquire(gpu::FrameIdentity{1, generation, index, frame, frame, frame}, gpu::ResolvedColour{});
+        gpu::ZeroCopyPicture picture;
+        picture.frame = frame;
+        picture.capture_generation = generation;
+        picture.slot = std::make_shared<gpu::PictureSlot>(std::move(std::get<gpu::FrameLease>(acquired)));
+        auto& presenter = item->zero_copy_scene()->presenter();
+        presenter.publish(picture);
+        ASSERT_TRUE(presenter.prepare(gl));
+        presenter.drawn(true);
+        presenter.finish_pass(gl);
+    }
+};
+
+using Ticks = quick_video::ZeroCopyItemTestAccess;
+
+void settle_events(std::chrono::milliseconds time = 50ms) {
+    static_cast<void>(events_until([] { return false; }, time));
+}
+
+// A detach of what is displayed, whose render job gets no proof.
+void detach_without_proof(DisplayingItem& shown) {
+    auto& presenter = shown.item->zero_copy_scene()->presenter();
+    shown.gl.live = false;
+    presenter.detach(shown.pool->capture_generation());
+    presenter.process(shown.gl);
+    ASSERT_TRUE(presenter.release_pending());
+}
+
+// #305: a detach whose proof failed is tried again by the item's progress
+// timer, with no new frame and no other wake.
+TEST(ZeroCopyWindow, AReleaseWhoseProofFailedIsTriedAgainWithoutAFrame) {
+    DisplayingItem shown;
+    shown.start();
+    ASSERT_FALSE(HasFatalFailure());
+    detach_without_proof(shown);
+    ASSERT_FALSE(HasFatalFailure());
+    settle_events(); // the detach's own wake
+    auto attempts = Ticks::release_attempts(*shown.item);
+    EXPECT_TRUE(events_until([&] { return Ticks::release_attempts(*shown.item) >= attempts + 2; }, 2s));
+    auto& presenter = shown.item->zero_copy_scene()->presenter();
+    shown.gl.live = true;
+    presenter.process(shown.gl);
+    ASSERT_FALSE(presenter.release_pending());
+    settle_events();
+    attempts = Ticks::release_attempts(*shown.item);
+    settle_events(350ms);
+    EXPECT_EQ(Ticks::release_attempts(*shown.item), attempts);
+}
+
+// A hidden window gets one attempt per tick, and none after 1 s of ticks that
+// released nothing, until something new is owed. The software backend keeps the
+// node through releaseResources().
+TEST(ZeroCopyWindow, AHiddenWindowGetsOneReleaseAttemptPerTickAndThenNone) {
+    DisplayingItem shown;
+    shown.start();
+    ASSERT_FALSE(HasFatalFailure());
+    Ticks::stop_progress_timer(*shown.item);
+    shown.window.hide();
+    ASSERT_TRUE(events_until([&] { return !shown.window.isExposed(); }, 2s));
+    settle_events(); // the wakes of hiding
+    auto& presenter = shown.item->zero_copy_scene()->presenter();
+    ASSERT_TRUE(presenter.release_pending());
+    const auto tick = [&] {
+        const auto before = Ticks::release_attempts(*shown.item);
+        Ticks::progress_tick(*shown.item);
+        settle_events(5ms); // anything the tick queued counts against it
+        return Ticks::release_attempts(*shown.item) - before;
+    };
+    for (int round = 0; round < 2; ++round) {
+        SCOPED_TRACE(round);
+        for (int i = 0; i < 10; ++i) {
+            EXPECT_EQ(tick(), 1U) << i;
+        }
+        for (int i = 0; i < 5; ++i) {
+            EXPECT_EQ(tick(), 0U) << i;
+        }
+        ASSERT_TRUE(presenter.release_pending());
+        presenter.clear(); // a new wake: ticks try again
+        settle_events();
+    }
+}
+
+// An item moved to another window while the one it left still has its node: that
+// window's render thread may be in the scene, so no retry until it cleaned up.
+TEST(ZeroCopyWindow, NoRetryWhileTheWindowTheItemLeftStillHasItsNode) {
+    DisplayingItem shown;
+    QQuickWindow other;
+    shown.start();
+    ASSERT_FALSE(HasFatalFailure());
+    other.resize(320, 180);
+    other.show();
+    ASSERT_TRUE(events_until([&] { return other.isExposed(); }, 2s));
+    Ticks::stop_progress_timer(*shown.item);
+    detach_without_proof(shown);
+    ASSERT_FALSE(HasFatalFailure());
+    settle_events();
+    const auto scene = shown.item->zero_copy_scene();
+    shown.item->setParentItem(other.contentItem());
+    // No events yet: the left window has not synchronised.
+    ASSERT_EQ(scene->nodes(&other).elsewhere, 1U);
+    auto attempts = Ticks::release_attempts(*shown.item);
+    Ticks::progress_tick(*shown.item);
+    Ticks::wake(*shown.item); // a fresh detach or clear
+    EXPECT_EQ(Ticks::release_attempts(*shown.item), attempts);
+    ASSERT_TRUE(events_until([&] { return scene->nodes(&other).elsewhere == 0 && scene->nodes(&other).here == 1; }, 2s));
+    // The left window's node released what was displayed; owe a release again.
+    shown.gl.live = true;
+    scene->presenter().process(shown.gl);
+    shown.pool = capture_pool(10);
+    shown.display(0);
+    detach_without_proof(shown);
+    ASSERT_FALSE(HasFatalFailure());
+    settle_events();
+    attempts = Ticks::release_attempts(*shown.item);
+    Ticks::progress_tick(*shown.item);
+    EXPECT_EQ(Ticks::release_attempts(*shown.item), attempts + 1);
+    shown.gl.live = true;
+    scene->presenter().process(shown.gl);
+    shown.item->setParentItem(shown.window.contentItem()); // `other` goes first
+}
+
+// A render job still queued when the item moves must not run on the window it
+// left, also while that window alone still has a node. The software backend
+// runs a scheduled job at once, so the test holds the job and runs it itself.
+TEST(ZeroCopyWindow, AJobQueuedBeforeAMoveDoesNothingOnTheWindowTheItemLeft) {
+    for (const bool removed : {false, true}) {
+        SCOPED_TRACE(removed);
+        DisplayingItem shown;
+        QQuickWindow other;
+        shown.start();
+        ASSERT_FALSE(HasFatalFailure());
+        other.resize(320, 180);
+        other.show();
+        ASSERT_TRUE(events_until([&] { return other.isExposed(); }, 2s));
+        Ticks::stop_progress_timer(*shown.item);
+        const auto scene = shown.item->zero_copy_scene();
+        auto passes = scene->pending_passes();
+        Ticks::release_job(*shown.item)->run(); // not moved: it runs
+        EXPECT_EQ(scene->pending_passes(), passes + 1);
+        const auto queued = Ticks::release_job(*shown.item);
+        shown.item->setParentItem(removed ? nullptr : other.contentItem());
+        // No events yet: only the window left has a node.
+        ASSERT_EQ(scene->nodes(&shown.window).here, 1U);
+        ASSERT_EQ(scene->nodes(&shown.window).elsewhere, 0U);
+        passes = scene->pending_passes();
+        queued->run();
+        EXPECT_EQ(scene->pending_passes(), passes);
+        shown.item->setParentItem(shown.window.contentItem()); // `other` goes first
+    }
+}
+
+// #305: persistence is off only to release while the window cannot render.
+TEST(ZeroCopyWindow, TheSceneGraphIsPersistentAgainOnceTheWindowIsExposed) {
+    for (const bool persistent : {true, false}) {
+        SCOPED_TRACE(persistent);
+        DisplayingItem shown;
+        shown.window.setPersistentSceneGraph(persistent); // the host's choice
+        shown.start();
+        ASSERT_FALSE(HasFatalFailure());
+        for (std::uint32_t round = 0; round < 2; ++round) {
+            if (round > 0) {
+                settle_events(200ms);
+                shown.display(round); // the next hide has something to release
+                ASSERT_FALSE(HasFatalFailure());
+            }
+            shown.window.hide();
+            ASSERT_TRUE(events_until(
+                [&shown] { return !shown.window.isExposed() && !shown.window.isPersistentSceneGraph(); }, 2s));
+            shown.window.show();
+            EXPECT_TRUE(events_until(
+                [&] { return shown.window.isExposed() && shown.window.isPersistentSceneGraph() == persistent; }, 2s));
+        }
+    }
+}
+
+// An item removed from its hidden window, or destroyed, leaves the window's
+// setting as it found it.
+TEST(ZeroCopyWindow, AnItemRemovedOrDestroyedWhileHiddenRestoresPersistence) {
+    for (const bool destroy : {false, true}) {
+        SCOPED_TRACE(destroy);
+        DisplayingItem shown;
+        shown.start();
+        ASSERT_FALSE(HasFatalFailure());
+        shown.window.hide();
+        ASSERT_TRUE(events_until(
+            [&shown] { return !shown.window.isExposed() && !shown.window.isPersistentSceneGraph(); }, 2s));
+        if (destroy) {
+            delete shown.item;
+        } else {
+            shown.item->setParentItem(nullptr);
+        }
+        EXPECT_TRUE(shown.window.isPersistentSceneGraph());
+        EXPECT_FALSE(shown.window.isExposed());
+        if (!destroy) {
+            delete shown.item;
+        }
+    }
 }
 
 // A frame submission that outlasts the watchdog, after every call the node

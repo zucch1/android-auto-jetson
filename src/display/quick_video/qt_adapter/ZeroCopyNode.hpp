@@ -14,11 +14,13 @@
 #include <QSGRenderNode>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 class QQuickWindow;
 class QOpenGLShaderProgram;
@@ -55,11 +57,25 @@ public:
     void set_wake(std::function<void()> wake);
     // The item's 100 ms check: render progress while visible (§9).
     void check_progress();
+    // The scene's existing nodes, in `window` and in any other. A window the
+    // item left keeps its node, and may use this scene on its render thread,
+    // until it cleans the node up or invalidates its scene graph.
+    struct Nodes {
+        std::size_t here{};
+        std::size_t elsewhere{};
+    };
+    [[nodiscard]] Nodes nodes(const QQuickWindow* window) const;
+    // GUI thread: the window the item is in now (null: none).
+    void set_window(const QQuickWindow* window);
     void fault(std::string_view cause);
     [[nodiscard]] bool faulted() const noexcept { return faulted_.load(); }
 
     // Render thread, with Qt's context current.
     void process_pending(); // detaches and releases without drawing
+    // A render job scheduled for `window`: process_pending(), unless the item
+    // has left that window since or another window still has a node.
+    void process_pending_in(const QQuickWindow* window);
+    [[nodiscard]] std::uint64_t pending_passes() const noexcept { return pending_passes_.load(); } // for tests
     void render(const QSGRenderNode::RenderState& state, const QSGRenderNode& node, const QMatrix4x4& model,
                 QSize viewport);
     void after_rendering();
@@ -68,10 +84,13 @@ public:
     void invalidate();
 
 private:
+    friend class ZeroCopyNode;
     class Gl;
     ZeroCopyScene(gpu_import::ZeroCopyPresenter::Observer observer, ZeroCopyFault fault);
     void wake();
     void frame_started();
+    void node_created(const QQuickWindow* window);
+    void node_destroyed(const QQuickWindow* window);
     Gl* current_gl();
 
     const ZeroCopyFault fault_;
@@ -80,6 +99,10 @@ private:
     std::mutex wake_mutex_;
     std::function<void()> wake_;
     std::atomic<bool> faulted_{};
+    mutable std::mutex nodes_mutex_;
+    std::vector<const QQuickWindow*> node_windows_; // one per node; only compared
+    const QQuickWindow* item_window_{};            // under nodes_mutex_; only compared
+    std::atomic<std::uint64_t> pending_passes_{};  // process_pending() calls
     std::unique_ptr<Gl> gl_; // render thread only
     consumer::gpu::CallWatchdog watchdog_;
     consumer::gpu::CallWatchdog frame_watchdog_;

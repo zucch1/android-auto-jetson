@@ -543,7 +543,14 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   the event loop returned. If an owner is still running 1.5 s after teardown, or the renderer or decoder path requires
   a restart, the run exits restart-required and its log has no `telemetry_complete`.
 - **A window that cannot render** runs no render job (Qt deletes it) and may keep its scene graph. A stop,
-  disconnect or minimize then invalidates the scene graph, which releases on the render thread.
+  disconnect or minimize then invalidates the scene graph, which releases on the render thread. Scene-graph
+  persistence is turned off only for that, and restored once the window is exposed again (or the item leaves it).
+  Qt reports no change of the setting, so a host that sets it off while the item has it off is overwritten.
+- **Retried releases.** The item's 100 ms check tries a release still owed again (a detach whose `glFinish` gave no
+  proof, with or without another frame): one attempt per tick, through the item's current window. After a window
+  change, that retry and a fresh detach or clear wait until the window left has destroyed its node, and a render job
+  still queued on that window does nothing. For a window that cannot render it retries only while the item has a node
+  there, for at most 10 ticks, until something new is owed.
 - **Qt Quick** (`ZeroCopyNode`, in the shared `VideoItem`): a `QSGRenderNode` with `samplerExternalOES` on an OpenGL ES
   context. GL calls run under the call watchdog; a stuck call, a visible picture no pass takes for 500 ms, a frame
   the node rendered in that Qt has not submitted and swapped within 500 ms, or a blocked window teardown (500 ms) is
@@ -561,8 +568,11 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   the queued swap with `drawn_ns`; `video_zero_copy_disposition` for every picture not presented, from the decoder
   side (mailbox, credits, retirement) or the presenter; `video_fence_seen` when the fence of the first pass that drew
   a picture is observed signalled (polled by the decode owner), or at its `glFinish` proof. Each carries `stream_id`
-  and `capture_generation`. A picture gets one terminal record: a failed import or draw that a later pass makes good
-  is only counted, and `failed` is its disposition only if it retires without a swap. The session's `gpu_open`,
+  and `capture_generation`. `video_fence_seen` is best effort and its absence has no record of its own: it is
+  missing when that first pass got no fence or proof (a later redraw is never reported instead), when the watched
+  fence could not be duplicated, ended in an error, was pushed out by the 16-fence bound, or was still pending when
+  the pool stopped being polled. A picture gets one terminal record: a failed import or draw that a later pass makes
+  good is only counted, and `failed` is its disposition only if it retires without a swap. The session's `gpu_open`,
   `gpu_drain`, `gpu_fault` and pool records go with them.
   **Not implemented:** §12 pacing records, and the HUD beyond the frame rate.
 - **Sampling.** Nearest when the picture is drawn 1:1 (as the known-frame check samples it), linear when scaled.

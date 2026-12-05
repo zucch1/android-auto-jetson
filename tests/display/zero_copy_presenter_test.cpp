@@ -436,6 +436,55 @@ TEST(ZeroCopyPresenter, TheDrawingPassIsObservedOnceWithFencesOrWithFinish) {
     }
 }
 
+// #305: a pass without a cover leaves that picture unobserved; a redraw is not
+// reported as the pass that first drew it.
+TEST(ZeroCopyPresenter, ARedrawIsNotObservedInPlaceOfAnUncoveredFirstPass) {
+    for (const bool native : {true, false}) {
+        SCOPED_TRACE(native);
+        Fixture f;
+        f.gl.native = native;
+        f.gl.signal = false;
+        f.gl.fail_fence = native;
+        f.gl.live = native; // without native fences: no proof either
+        f.presenter->publish(f.picture(0, 1));
+        ASSERT_TRUE(f.pass());
+        f.gl.fail_fence = false;
+        f.gl.live = true;
+        ASSERT_TRUE(f.pass()); // covered, but not the first pass
+        if (native) {
+            f.fences->signal_same_file(f.gl.last_fence);
+        }
+        f.pool->poll();
+        EXPECT_TRUE(f.seen.empty());
+        f.presenter->publish(f.picture(1, 2)); // the next picture is observed
+        ASSERT_TRUE(f.pass());
+        if (native) {
+            f.fences->signal_same_file(f.gl.last_fence);
+        }
+        f.pool->poll();
+        EXPECT_EQ(f.seen, std::vector<std::uint64_t>{2});
+    }
+}
+
+// #305: without a proof at a context release the imports and their pool hold go
+// at once; an earlier lease's retirement fence still holds back reclaim.
+TEST(ZeroCopyPresenter, AReleaseWithoutProofDestroysImportsAndOnlyFencesHoldReclaim) {
+    Fixture f;
+    f.gl.signal = false;
+    f.presenter->publish(f.picture(0, 1));
+    ASSERT_TRUE(f.pass());
+    f.presenter->clear();
+    f.presenter->process(f.gl); // retired with its fence, not yet signalled
+    f.gl.live = false;
+    f.presenter->release(f.gl);
+    EXPECT_EQ(f.gl.destroyed, 1U);
+    EXPECT_EQ(f.gl.textures_deleted, 1U);
+    EXPECT_EQ(f.presenter->counters().quarantined, 0U);
+    EXPECT_EQ(f.shutdown(), gpu::CapturePool::Teardown::pending);
+    f.fences->set(f.gl.last_fence, gpu::FenceStatus::signalled);
+    EXPECT_EQ(f.shutdown(), gpu::CapturePool::Teardown::reclaimed);
+}
+
 TEST(ZeroCopyPresenter, AVisiblePictureNoPassTakesIsAStall) {
     Fixture f;
     const auto now = std::chrono::steady_clock::now();

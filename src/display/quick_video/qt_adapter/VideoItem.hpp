@@ -6,7 +6,10 @@
 
 #include <QPointer>
 #include <QQuickItem>
+#include <QRunnable>
 #include <QTimer>
+
+#include <memory>
 
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
 #include "ZeroCopyNode.hpp"
@@ -45,6 +48,9 @@ public:
 
 private:
     friend struct UploadSceneTestAccess;
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    friend struct ZeroCopyItemTestAccess;
+#endif
     class Scene;
     class Node;
 
@@ -57,9 +63,19 @@ private:
     std::shared_ptr<UploadScene> upload_;
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
     void wake_zero_copy();
+    void zero_copy_tick(); // the 100 ms progress timer
+    void retry_release();
+    [[nodiscard]] QRunnable* release_job(const QQuickWindow* window) const; // for `window`, the item's now
+    void post_release_job(QQuickWindow* window);
     // A window that cannot render runs no render job: its scene graph is
     // invalidated instead, which releases on the render thread (§9).
     void release_unrenderable();
+    void restore_persistent_scene_graph();
+    QPointer<QQuickWindow> persistence_disabled_; // by release_unrenderable()
+    // Ticks that retry the release of an unexposed window: 1 s of them.
+    static constexpr unsigned kUnrenderableRetries = 10;
+    unsigned unrenderable_retries_{};
+    std::uint64_t release_attempts_{}; // render jobs posted and scene graphs released
     std::shared_ptr<ZeroCopyScene> zero_copy_;
     QTimer zero_copy_progress_;
 #endif
@@ -69,5 +85,17 @@ private:
     std::uint64_t superseded_{};
     bool upload_host_visible_{true};
 };
+
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+// Lets a test run the progress timer's ticks itself and count what they ask for.
+struct ZeroCopyItemTestAccess {
+    static void stop_progress_timer(VideoItem& item);
+    static void progress_tick(VideoItem& item);
+    static void wake(VideoItem& item); // as a detach or clear asks, without the queue
+    // The render job the item would schedule on its window now, to run later.
+    [[nodiscard]] static std::unique_ptr<QRunnable> release_job(VideoItem& item);
+    [[nodiscard]] static std::uint64_t release_attempts(const VideoItem& item);
+};
+#endif
 
 } // namespace aa::display::quick_video

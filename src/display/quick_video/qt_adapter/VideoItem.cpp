@@ -216,6 +216,7 @@ VideoItem::~VideoItem() {
     }
     if (upload_) { upload_->set_visible(false); }
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
+    restore_persistent_scene_graph();
     if (zero_copy_) {
         zero_copy_->set_wake({}); // no further posts to this item
         zero_copy_->presenter().set_visible(false);
@@ -226,13 +227,11 @@ VideoItem::~VideoItem() {
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
 void VideoItem::enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observer, ZeroCopyFault fault) {
     zero_copy_ = ZeroCopyScene::create(std::move(observer), std::move(fault));
+    zero_copy_->set_window(window());
     zero_copy_->set_wake([this] {
         QMetaObject::invokeMethod(this, [this] { wake_zero_copy(); }, Qt::QueuedConnection);
     });
-    connect(&zero_copy_progress_, &QTimer::timeout, this, [this] {
-        release_unrenderable();
-        zero_copy_->check_progress();
-    });
+    connect(&zero_copy_progress_, &QTimer::timeout, this, &VideoItem::zero_copy_tick);
     zero_copy_progress_.start(100);
     update_visibility();
 }
@@ -241,28 +240,85 @@ void VideoItem::enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observe
 // when no new frame asks for a pass.
 void VideoItem::wake_zero_copy() {
     update();
-    if (auto* quick_window = window()) {
-        if (!quick_window->isExposed()) {
-            release_unrenderable();
-            return;
-        }
-        quick_window->scheduleRenderJob(QRunnable::create([scene = zero_copy_] { scene->process_pending(); }),
-                                        QQuickWindow::NoStage);
+    unrenderable_retries_ = 0; // something new is owed
+    auto* quick_window = window();
+    if (!quick_window || zero_copy_->nodes(quick_window).elsewhere != 0) {
+        return; // a window the item left still has its node: the retry takes it up
+    }
+    if (!quick_window->isExposed()) {
+        release_unrenderable();
+        return;
+    }
+    post_release_job(quick_window);
+}
+
+QRunnable* VideoItem::release_job(const QQuickWindow* quick_window) const {
+    return QRunnable::create([scene = zero_copy_, quick_window] { scene->process_pending_in(quick_window); });
+}
+
+void VideoItem::post_release_job(QQuickWindow* quick_window) {
+    ++release_attempts_;
+    quick_window->scheduleRenderJob(release_job(quick_window), QQuickWindow::NoStage);
+}
+
+void VideoItem::zero_copy_tick() {
+    retry_release();
+    zero_copy_->check_progress();
+}
+
+// A release still owed (a proof that failed, or a render job Qt deleted when
+// the window stopped being renderable) is tried again, once per tick and only
+// through the item's window. After a window change it waits for the old
+// window's node: that render thread may still be in the scene.
+void VideoItem::retry_release() {
+    if (!zero_copy_->presenter().release_pending()) {
+        unrenderable_retries_ = 0;
+        return;
+    }
+    auto* quick_window = window();
+    if (!quick_window) {
+        return;
+    }
+    const auto nodes = zero_copy_->nodes(quick_window);
+    if (nodes.elsewhere != 0) {
+        return;
+    }
+    if (quick_window->isExposed()) {
+        unrenderable_retries_ = 0;
+        post_release_job(quick_window);
+    } else if (nodes.here != 0 && unrenderable_retries_ < kUnrenderableRetries) {
+        // Without a node there is nothing an invalidation reaches; one that
+        // has not taken within these ticks is not going to.
+        ++unrenderable_retries_;
+        release_unrenderable();
     }
 }
 
 // Qt deletes a render job unrun when the window stopped being renderable
 // (stop, disconnect, minimize) and may keep the scene graph, with the lease
-// and imports in it. The progress timer also lands here for a job posted just
-// before that.
+// and imports in it.
 void VideoItem::release_unrenderable() {
     auto* quick_window = window();
     if (!quick_window || quick_window->isExposed() || !zero_copy_->presenter().release_pending()) {
         return;
     }
+    ++release_attempts_;
     const ZeroCopyScene::Teardown watched{zero_copy_};
-    quick_window->setPersistentSceneGraph(false);
+    if (quick_window->isPersistentSceneGraph()) {
+        persistence_disabled_ = quick_window;
+        quick_window->setPersistentSceneGraph(false);
+    }
     quick_window->releaseResources();
+}
+
+// Only the item's own `false` is undone: a host's `true` already stands. Qt
+// reports no change of this setting, so a host's own `false`, set while the
+// item's was in effect, looks the same and is overwritten here.
+void VideoItem::restore_persistent_scene_graph() {
+    if (persistence_disabled_ && !persistence_disabled_->isPersistentSceneGraph()) {
+        persistence_disabled_->setPersistentSceneGraph(true);
+    }
+    persistence_disabled_.clear();
 }
 
 std::unique_ptr<ZeroCopyScene::Teardown> VideoItem::begin_zero_copy_teardown() {
@@ -317,6 +373,28 @@ void VideoItem::clear_upload() {
     }
 }
 
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+void ZeroCopyItemTestAccess::stop_progress_timer(VideoItem& item) {
+    item.zero_copy_progress_.stop();
+}
+
+void ZeroCopyItemTestAccess::progress_tick(VideoItem& item) {
+    item.zero_copy_tick();
+}
+
+void ZeroCopyItemTestAccess::wake(VideoItem& item) {
+    item.wake_zero_copy();
+}
+
+std::unique_ptr<QRunnable> ZeroCopyItemTestAccess::release_job(VideoItem& item) {
+    return std::unique_ptr<QRunnable>{item.release_job(item.window())};
+}
+
+std::uint64_t ZeroCopyItemTestAccess::release_attempts(const VideoItem& item) {
+    return item.release_attempts_;
+}
+#endif
+
 UploadScene& UploadSceneTestAccess::scene(VideoItem& item) {
     return *item.upload_;
 }
@@ -327,6 +405,12 @@ UploadScene::Teardown VideoItem::begin_upload_teardown() {
 
 void VideoItem::attach(QQuickWindow* window) {
     if (observed_window_) { observed_window_->removeEventFilter(this); }
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    restore_persistent_scene_graph(); // the window being left keeps its setting
+    if (zero_copy_) {
+        zero_copy_->set_window(window); // jobs queued on the window being left do nothing
+    }
+#endif
     observed_window_ = window;
     disconnect(visibility_);
     disconnect(invalidation_);
@@ -362,6 +446,11 @@ void VideoItem::update_visibility() {
                              !boundingRect().isEmpty() && has_opacity(this));
     }
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
+    // release_unrenderable() turned persistence off only to release while the
+    // window could not render: later releases must not wipe the scene graph.
+    if (quick_window && quick_window->isExposed()) {
+        restore_persistent_scene_graph();
+    }
     if (zero_copy_) {
         zero_copy_->presenter().set_visible(visible_window && upload_host_visible_ && quick_window->isExposed() &&
                                             !boundingRect().isEmpty() && has_opacity(this));
