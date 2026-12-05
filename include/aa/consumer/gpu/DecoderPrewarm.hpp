@@ -17,7 +17,7 @@ class DecoderPrewarm final : public V4l2Device {
 
 public:
     enum class Trigger { startup, session };
-    enum class Wait { none, finished, timed_out, skipped, stopped };
+    enum class Wait { none, finished, timed_out, skipped, interrupted, session_deadline };
     using Log = std::function<void(std::string)>;
 
     DecoderPrewarm(std::shared_ptr<V4l2Device> device, std::string path,
@@ -34,10 +34,13 @@ public:
         ~Opening();
         Opening(const Opening&) = delete;
         Opening& operator=(const Opening&) = delete;
-        [[nodiscard]] Wait wait(std::stop_token stop) const;
+        [[nodiscard]] Wait wait(std::stop_token changed,
+                                std::chrono::steady_clock::time_point session_deadline =
+                                    std::chrono::steady_clock::time_point::max()) const;
 
     private:
         const DecoderPrewarm* prewarm_;
+        const std::chrono::steady_clock::time_point deadline_;
     };
 
     int open(const char* path, int flags) override;

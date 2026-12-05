@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <linux/videodev2.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -119,7 +120,8 @@ bool DecoderPrewarm::start(Trigger trigger) noexcept {
     }
 }
 
-DecoderPrewarm::Opening::Opening(const DecoderPrewarm* prewarm) : prewarm_(prewarm) {
+DecoderPrewarm::Opening::Opening(const DecoderPrewarm* prewarm)
+    : prewarm_(prewarm), deadline_(prewarm ? Clock::now() + prewarm->wait_limit_ : Clock::time_point{}) {
     if (prewarm_) {
         const std::lock_guard lock{prewarm_->state_->mutex};
         ++prewarm_->state_->busy;
@@ -133,7 +135,7 @@ DecoderPrewarm::Opening::~Opening() {
     }
 }
 
-DecoderPrewarm::Wait DecoderPrewarm::Opening::wait(std::stop_token stop) const {
+DecoderPrewarm::Wait DecoderPrewarm::Opening::wait(std::stop_token changed, Clock::time_point session_deadline) const {
     if (!prewarm_) {
         return Wait::none;
     }
@@ -144,13 +146,17 @@ DecoderPrewarm::Wait DecoderPrewarm::Opening::wait(std::stop_token stop) const {
     }
     const auto worker = state.active->id;
     const auto still_active = [&state, worker] { return state.active && state.active->id == worker; };
-    const bool changed = state.changed.wait_for(lock, stop, prewarm_->wait_limit_, [&] {
+    const auto deadline = std::min(deadline_, session_deadline);
+    const bool worker_changed = state.changed.wait_until(lock, changed, deadline, [&] {
         return !still_active() || state.active->delay != State::Delay::pending;
     });
-    if (stop.stop_requested()) {
-        return Wait::stopped;
+    if (changed.stop_requested()) {
+        return Wait::interrupted;
     }
-    if (!changed) {
+    if (!worker_changed) {
+        if (session_deadline <= deadline_) {
+            return Wait::session_deadline;
+        }
         // Release any other waiters on this worker and skip future waits
         // until a new worker starts.
         state.active->delay = State::Delay::timed_out;

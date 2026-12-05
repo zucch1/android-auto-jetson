@@ -182,6 +182,7 @@ struct ZeroCopySession::Shared {
     // Set with eos_requested: the end-of-stream drain's absolute deadline.
     Clock::time_point eos_deadline{};
     std::stop_source stop;
+    std::stop_source prewarm_wait_changed;
     bool closed{};
     // owner -> caller
     LatestMailbox<ZeroCopyPicture> mailbox;
@@ -209,12 +210,17 @@ struct ZeroCopySession::Shared {
         }
     }
     // Caller holds mutex.
+    bool decoder_open_cancelled_locked() const {
+        return closed || terminal || (eos_requested && Clock::now() >= eos_deadline);
+    }
+    // Caller holds mutex.
     void stop_path_locked(ErrorCode code, const std::string& why) {
         if (!terminal || code == ErrorCode::restart_required) {
             terminal = code;
             report.worker_fault = code;
             report.last_refusal = why;
         }
+        prewarm_wait_changed.request_stop();
         changed.notify_all();
     }
     void stop_path(const Refusal& refusal) {
@@ -518,32 +524,56 @@ private:
         return true;
     }
 
+    bool wait_for_prewarm(const DecoderPrewarm::Opening& opening) {
+        // Both opens can load NVIDIA's plugin and libraries. Wait before
+        // starting either the qualified-open deadline or the call watchdog.
+        const auto started = Clock::now();
+        const auto emit_wait = [&](const char* outcome) {
+            shared_->emit(JsonLine{"gpu_decoder_prewarm_wait"}
+                              .add("result", outcome)
+                              .number("duration_ms", milliseconds_since(started)));
+        };
+        bool interrupted = false;
+        for (;;) {
+            std::stop_token changed;
+            auto deadline = Clock::time_point::max();
+            bool cancelled;
+            {
+                const std::lock_guard lock{shared_->mutex};
+                cancelled = shared_->decoder_open_cancelled_locked();
+                changed = shared_->prewarm_wait_changed.get_token();
+                if (shared_->eos_requested) {
+                    deadline = shared_->eos_deadline;
+                }
+            }
+            if (cancelled) {
+                if (interrupted) {
+                    emit_wait("cancelled");
+                }
+                return false;
+            }
+            const auto result = opening.wait(changed, deadline);
+            switch (result) {
+            case DecoderPrewarm::Wait::interrupted:
+                interrupted = true;
+                continue; // EOS can shorten the wait without ending it.
+            case DecoderPrewarm::Wait::session_deadline:
+                emit_wait("eos_deadline");
+                return false;
+            case DecoderPrewarm::Wait::finished: emit_wait("finished"); break;
+            case DecoderPrewarm::Wait::timed_out: emit_wait("timed_out"); break;
+            case DecoderPrewarm::Wait::skipped: emit_wait("skipped_stuck_prewarm"); break;
+            case DecoderPrewarm::Wait::none: break;
+            }
+            return true;
+        }
+    }
+
     // §8 "Opening a qualified-layout handle", steps 0-5.
     void open_handle(const Unit& held) {
         const DecoderPrewarm::Opening opening{shared_->runtime.prewarm.get()};
-        if (shared_->runtime.prewarm) {
-            // Both opens can load NVIDIA's plugin and libraries. Wait before
-            // starting either the qualified-open deadline or the call watchdog.
-            const auto started = Clock::now();
-            const auto result = opening.wait(shared_->stop.get_token());
-            const char* outcome = nullptr;
-            switch (result) {
-            case DecoderPrewarm::Wait::finished: outcome = "finished"; break;
-            case DecoderPrewarm::Wait::timed_out: outcome = "timed_out"; break;
-            case DecoderPrewarm::Wait::skipped: outcome = "skipped_stuck_prewarm"; break;
-            case DecoderPrewarm::Wait::none:
-            case DecoderPrewarm::Wait::stopped: break;
-            }
-            if (outcome) {
-                shared_->emit(JsonLine{"gpu_decoder_prewarm_wait"}
-                                  .add("result", outcome)
-                                  .number("duration_ms", milliseconds_since(started)));
-            }
-            const std::lock_guard lock{shared_->mutex};
-            if (shared_->stop.stop_requested()
-                || (shared_->eos_requested && Clock::now() >= shared_->eos_deadline)) {
-                return;
-            }
+        if (shared_->runtime.prewarm && !wait_for_prewarm(opening)) {
+            return;
         }
         const auto& config = shared_->config;
         const auto& timing = config.timing;
@@ -587,6 +617,12 @@ private:
                                                sequence.visible.height);
         if (known == nullptr) {
             return refuse(Refusal{GpuRefusal::layout_unqualified, "known_idr_unavailable"});
+        }
+        {
+            const std::lock_guard lock{shared_->mutex};
+            if (shared_->decoder_open_cancelled_locked()) {
+                return;
+            }
         }
         auto decoder = StatefulDecoder::open(device_, shared_->runtime.device_path, config.caps.codec,
                                              config.output_buffers, config.output_buffer_bytes);
@@ -1449,8 +1485,15 @@ core::Result<void> ZeroCopySession::end_of_stream() {
         return Error{ErrorCode::invalid_argument};
     }
     if (!shared_->eos_requested) {
+        const auto deadline = Clock::now() + shared_->config.timing.drain_deadline;
+        if (shared_->runtime.prewarm) {
+            // Wake the owner to use the absolute EOS deadline. Further
+            // cancellation will signal the replacement token.
+            auto waiting = std::exchange(shared_->prewarm_wait_changed, std::stop_source{});
+            waiting.request_stop();
+        }
         shared_->eos_requested = true;
-        shared_->eos_deadline = Clock::now() + shared_->config.timing.drain_deadline;
+        shared_->eos_deadline = deadline;
     }
     shared_->changed.notify_all();
     return {};
@@ -1516,6 +1559,7 @@ void ZeroCopySession::close() noexcept {
         }
         shared_->closed = true;
         shared_->stop.request_stop();
+        shared_->prewarm_wait_changed.request_stop();
         pending = shared_->mailbox.take();
         shared_->changed.notify_all();
         lock.unlock();
