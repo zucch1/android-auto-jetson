@@ -46,9 +46,10 @@ struct AccessUnitInfo final {
     std::optional<std::string> error{};
 
     // Every slice's PPS, that PPS's SPS and (H.265) that SPS's VPS appear in
-    // this AU ahead of the slice. False without slices, and for slice types or
-    // headers that cannot be followed. A decoder would silently use a set with
-    // the same ID left over from an earlier stream, such as the known IDR's.
+    // this AU ahead of the slice. False without slices, for slice types or
+    // headers that cannot be followed, and for a start code without a whole NAL
+    // header. A decoder would silently use a set with the same ID left over
+    // from an earlier stream, such as the known IDR's.
     bool references_resolved{};
 
     // Carries every parameter set a decoder needs to start here: SPS and PPS,

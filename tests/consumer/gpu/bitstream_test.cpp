@@ -525,6 +525,41 @@ TEST(Bitstream, OverlongExpGolombCodesAreRejected) {
     }
 }
 
+TEST(Bitstream, AnIncompleteNalHeaderProvesNothing) {
+    for (const VideoCodec codec : kCodecs) {
+        SCOPED_TRACE(static_cast<int>(codec));
+        const Headers h{codec};
+        const auto idr = joined(h.original);
+        ASSERT_TRUE(inspect_exact(codec, idr).self_configuring(codec));
+        // A start code with nothing behind it and, H.265, with half a header.
+        std::vector<std::vector<std::uint8_t>> tails{{0, 0, 1}, {0, 0, 0, 1}};
+        if (!h.h264) {
+            tails.push_back({0, 0, 1, 0x26});
+        }
+        for (const auto& tail : tails) {
+            SCOPED_TRACE(testing::PrintToString(tail));
+            auto au = idr;
+            au.insert(au.end(), tail.begin(), tail.end());
+            const auto appended = inspect_exact(codec, au);
+            EXPECT_TRUE(appended.random_access);
+            EXPECT_FALSE(appended.references_resolved);
+            EXPECT_FALSE(appended.self_configuring(codec));
+            au = tail; // and ahead of the IDR's first start code
+            au.insert(au.end(), {0, 0, 1});
+            au.insert(au.end(), idr.begin() + 4, idr.end());
+            EXPECT_FALSE(inspect_exact(codec, au).references_resolved);
+        }
+        // Zero padding behind a whole NAL is not another NAL.
+        std::vector<std::uint8_t> padded;
+        for (const auto& nal : h.original) {
+            padded.insert(padded.end(), {0, 0, 0, 0, 0, 1});
+            padded.insert(padded.end(), nal.begin(), nal.end());
+        }
+        padded.insert(padded.end(), 5, 0);
+        EXPECT_TRUE(inspect_exact(codec, padded).self_configuring(codec));
+    }
+}
+
 TEST(Bitstream, TruncatedOrForeignInputIsAnError) {
     const std::vector<std::uint8_t> cut{0, 0, 1, 0x67, 0x42};
     EXPECT_TRUE(inspect_access_unit(VideoCodec::h264, cut).error);

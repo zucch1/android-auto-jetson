@@ -505,7 +505,9 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
         const auto next = std::search(nal, data.end(), prefix.begin(), prefix.end());
         const std::size_t header = h264 ? 1U : 2U;
         const auto size = static_cast<std::size_t>(next - nal);
-        if (size >= header) {
+        if (size < header) {
+            references.unresolved(); // a start code without a whole NAL header
+        } else {
             const unsigned type = h264 ? (*nal & 0x1fU) : ((*nal >> 1U) & 0x3fU);
             const bool vcl = h264 ? (type >= 1 && type <= 5) : type <= 31;
             info.has_picture = info.has_picture || vcl;
