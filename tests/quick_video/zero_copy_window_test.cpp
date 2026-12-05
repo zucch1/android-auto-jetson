@@ -220,6 +220,7 @@ TEST(ZeroCopyWindow, NoRetryWhileTheWindowTheItemLeftStillHasItsNode) {
     ASSERT_EQ(scene->nodes(&other).elsewhere, 1U);
     auto attempts = Ticks::release_attempts(*shown.item);
     Ticks::progress_tick(*shown.item);
+    Ticks::wake(*shown.item); // a fresh detach or clear
     EXPECT_EQ(Ticks::release_attempts(*shown.item), attempts);
     ASSERT_TRUE(events_until([&] { return scene->nodes(&other).elsewhere == 0 && scene->nodes(&other).here == 1; }, 2s));
     // The left window's node released what was displayed; owe a release again.
@@ -236,6 +237,36 @@ TEST(ZeroCopyWindow, NoRetryWhileTheWindowTheItemLeftStillHasItsNode) {
     shown.gl.live = true;
     scene->presenter().process(shown.gl);
     shown.item->setParentItem(shown.window.contentItem()); // `other` goes first
+}
+
+// A render job still queued when the item moves must not run on the window it
+// left, also while that window alone still has a node. The software backend
+// runs a scheduled job at once, so the test holds the job and runs it itself.
+TEST(ZeroCopyWindow, AJobQueuedBeforeAMoveDoesNothingOnTheWindowTheItemLeft) {
+    for (const bool removed : {false, true}) {
+        SCOPED_TRACE(removed);
+        DisplayingItem shown;
+        QQuickWindow other;
+        shown.start();
+        ASSERT_FALSE(HasFatalFailure());
+        other.resize(320, 180);
+        other.show();
+        ASSERT_TRUE(events_until([&] { return other.isExposed(); }, 2s));
+        Ticks::stop_progress_timer(*shown.item);
+        const auto scene = shown.item->zero_copy_scene();
+        auto passes = scene->pending_passes();
+        Ticks::release_job(*shown.item)->run(); // not moved: it runs
+        EXPECT_EQ(scene->pending_passes(), passes + 1);
+        const auto queued = Ticks::release_job(*shown.item);
+        shown.item->setParentItem(removed ? nullptr : other.contentItem());
+        // No events yet: only the window left has a node.
+        ASSERT_EQ(scene->nodes(&shown.window).here, 1U);
+        ASSERT_EQ(scene->nodes(&shown.window).elsewhere, 0U);
+        passes = scene->pending_passes();
+        queued->run();
+        EXPECT_EQ(scene->pending_passes(), passes);
+        shown.item->setParentItem(shown.window.contentItem()); // `other` goes first
+    }
 }
 
 // #305: persistence is off only to release while the window cannot render.

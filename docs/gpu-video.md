@@ -548,8 +548,9 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   Qt reports no change of the setting, so a host that sets it off while the item has it off is overwritten.
 - **Retried releases.** The item's 100 ms check tries a release still owed again (a detach whose `glFinish` gave no
   proof, with or without another frame): one attempt per tick, through the item's current window. After a window
-  change it waits until the window left has destroyed its node. For a window that cannot render it tries only while
-  the item has a node there, for at most 10 ticks, until something new is owed.
+  change, that retry and a fresh detach or clear wait until the window left has destroyed its node, and a render job
+  still queued on that window does nothing. For a window that cannot render it retries only while the item has a node
+  there, for at most 10 ticks, until something new is owed.
 - **Qt Quick** (`ZeroCopyNode`, in the shared `VideoItem`): a `QSGRenderNode` with `samplerExternalOES` on an OpenGL ES
   context. GL calls run under the call watchdog; a stuck call, a visible picture no pass takes for 500 ms, a frame
   the node rendered in that Qt has not submitted and swapped within 500 ms, or a blocked window teardown (500 ms) is

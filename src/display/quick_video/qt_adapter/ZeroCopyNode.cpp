@@ -297,6 +297,23 @@ ZeroCopyScene::Nodes ZeroCopyScene::nodes(const QQuickWindow* window) const {
     return Nodes{here, node_windows_.size() - here};
 }
 
+void ZeroCopyScene::set_window(const QQuickWindow* window) {
+    const std::lock_guard lock{nodes_mutex_};
+    item_window_ = window;
+}
+
+void ZeroCopyScene::process_pending_in(const QQuickWindow* window) {
+    {
+        const std::lock_guard lock{nodes_mutex_};
+        if (window != item_window_
+            || std::any_of(node_windows_.begin(), node_windows_.end(),
+                           [window](const QQuickWindow* node) { return node != window; })) {
+            return;
+        }
+    }
+    process_pending();
+}
+
 void ZeroCopyScene::node_created(const QQuickWindow* window) {
     const std::lock_guard lock{nodes_mutex_};
     node_windows_.push_back(window);
@@ -335,6 +352,7 @@ ZeroCopyScene::Gl* ZeroCopyScene::current_gl() {
 }
 
 void ZeroCopyScene::process_pending() {
+    ++pending_passes_;
     if (!QOpenGLContext::currentContext()) {
         return;
     }

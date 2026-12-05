@@ -14,6 +14,7 @@
 #include <QSGRenderNode>
 
 #include <atomic>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -64,11 +65,17 @@ public:
         std::size_t elsewhere{};
     };
     [[nodiscard]] Nodes nodes(const QQuickWindow* window) const;
+    // GUI thread: the window the item is in now (null: none).
+    void set_window(const QQuickWindow* window);
     void fault(std::string_view cause);
     [[nodiscard]] bool faulted() const noexcept { return faulted_.load(); }
 
     // Render thread, with Qt's context current.
     void process_pending(); // detaches and releases without drawing
+    // A render job scheduled for `window`: process_pending(), unless the item
+    // has left that window since or another window still has a node.
+    void process_pending_in(const QQuickWindow* window);
+    [[nodiscard]] std::uint64_t pending_passes() const noexcept { return pending_passes_.load(); } // for tests
     void render(const QSGRenderNode::RenderState& state, const QSGRenderNode& node, const QMatrix4x4& model,
                 QSize viewport);
     void after_rendering();
@@ -94,6 +101,8 @@ private:
     std::atomic<bool> faulted_{};
     mutable std::mutex nodes_mutex_;
     std::vector<const QQuickWindow*> node_windows_; // one per node; only compared
+    const QQuickWindow* item_window_{};            // under nodes_mutex_; only compared
+    std::atomic<std::uint64_t> pending_passes_{};  // process_pending() calls
     std::unique_ptr<Gl> gl_; // render thread only
     consumer::gpu::CallWatchdog watchdog_;
     consumer::gpu::CallWatchdog frame_watchdog_;

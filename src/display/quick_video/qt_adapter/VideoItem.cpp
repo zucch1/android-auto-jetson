@@ -227,6 +227,7 @@ VideoItem::~VideoItem() {
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
 void VideoItem::enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observer, ZeroCopyFault fault) {
     zero_copy_ = ZeroCopyScene::create(std::move(observer), std::move(fault));
+    zero_copy_->set_window(window());
     zero_copy_->set_wake([this] {
         QMetaObject::invokeMethod(this, [this] { wake_zero_copy(); }, Qt::QueuedConnection);
     });
@@ -240,15 +241,24 @@ void VideoItem::enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observe
 void VideoItem::wake_zero_copy() {
     update();
     unrenderable_retries_ = 0; // something new is owed
-    if (auto* quick_window = window()) {
-        if (!quick_window->isExposed()) {
-            release_unrenderable();
-            return;
-        }
-        ++release_attempts_;
-        quick_window->scheduleRenderJob(QRunnable::create([scene = zero_copy_] { scene->process_pending(); }),
-                                        QQuickWindow::NoStage);
+    auto* quick_window = window();
+    if (!quick_window || zero_copy_->nodes(quick_window).elsewhere != 0) {
+        return; // a window the item left still has its node: the retry takes it up
     }
+    if (!quick_window->isExposed()) {
+        release_unrenderable();
+        return;
+    }
+    post_release_job(quick_window);
+}
+
+QRunnable* VideoItem::release_job(const QQuickWindow* quick_window) const {
+    return QRunnable::create([scene = zero_copy_, quick_window] { scene->process_pending_in(quick_window); });
+}
+
+void VideoItem::post_release_job(QQuickWindow* quick_window) {
+    ++release_attempts_;
+    quick_window->scheduleRenderJob(release_job(quick_window), QQuickWindow::NoStage);
 }
 
 void VideoItem::zero_copy_tick() {
@@ -275,13 +285,7 @@ void VideoItem::retry_release() {
     }
     if (quick_window->isExposed()) {
         unrenderable_retries_ = 0;
-        ++release_attempts_;
-        quick_window->scheduleRenderJob(QRunnable::create([scene = zero_copy_, quick_window] {
-                                            if (scene->nodes(quick_window).elsewhere == 0) {
-                                                scene->process_pending();
-                                            }
-                                        }),
-                                        QQuickWindow::NoStage);
+        post_release_job(quick_window);
     } else if (nodes.here != 0 && unrenderable_retries_ < kUnrenderableRetries) {
         // Without a node there is nothing an invalidation reaches; one that
         // has not taken within these ticks is not going to.
@@ -378,6 +382,14 @@ void ZeroCopyItemTestAccess::progress_tick(VideoItem& item) {
     item.zero_copy_tick();
 }
 
+void ZeroCopyItemTestAccess::wake(VideoItem& item) {
+    item.wake_zero_copy();
+}
+
+std::unique_ptr<QRunnable> ZeroCopyItemTestAccess::release_job(VideoItem& item) {
+    return std::unique_ptr<QRunnable>{item.release_job(item.window())};
+}
+
 std::uint64_t ZeroCopyItemTestAccess::release_attempts(const VideoItem& item) {
     return item.release_attempts_;
 }
@@ -395,6 +407,9 @@ void VideoItem::attach(QQuickWindow* window) {
     if (observed_window_) { observed_window_->removeEventFilter(this); }
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
     restore_persistent_scene_graph(); // the window being left keeps its setting
+    if (zero_copy_) {
+        zero_copy_->set_window(window); // jobs queued on the window being left do nothing
+    }
 #endif
     observed_window_ = window;
     disconnect(visibility_);

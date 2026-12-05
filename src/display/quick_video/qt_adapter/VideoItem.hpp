@@ -6,7 +6,10 @@
 
 #include <QPointer>
 #include <QQuickItem>
+#include <QRunnable>
 #include <QTimer>
+
+#include <memory>
 
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
 #include "ZeroCopyNode.hpp"
@@ -62,6 +65,8 @@ private:
     void wake_zero_copy();
     void zero_copy_tick(); // the 100 ms progress timer
     void retry_release();
+    [[nodiscard]] QRunnable* release_job(const QQuickWindow* window) const; // for `window`, the item's now
+    void post_release_job(QQuickWindow* window);
     // A window that cannot render runs no render job: its scene graph is
     // invalidated instead, which releases on the render thread (§9).
     void release_unrenderable();
@@ -86,6 +91,9 @@ private:
 struct ZeroCopyItemTestAccess {
     static void stop_progress_timer(VideoItem& item);
     static void progress_tick(VideoItem& item);
+    static void wake(VideoItem& item); // as a detach or clear asks, without the queue
+    // The render job the item would schedule on its window now, to run later.
+    [[nodiscard]] static std::unique_ptr<QRunnable> release_job(VideoItem& item);
     [[nodiscard]] static std::uint64_t release_attempts(const VideoItem& item);
 };
 #endif
