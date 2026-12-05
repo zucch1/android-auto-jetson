@@ -34,6 +34,10 @@ struct PipelineOptions final {
     std::optional<Decoder> decoder_request{};
     bool presentation_explicit{};
     std::optional<VideoPath> video_path{};
+    // --video-path=gpu_zero_copy only: an operator's file of provisional
+    // allowlist entries for hardware testing. Without it only the shipped,
+    // owner-approved allowlist is used.
+    std::optional<std::string> gpu_qualification_allowlist{};
 };
 struct PipelineRefusal final {
     ErrorCode code;
@@ -50,6 +54,13 @@ inline bool parse_pipeline_option(PipelineOptions& o, std::string_view option, s
             }
         }
         return false;
+    }
+    if (option == "--gpu-qualification-allowlist") {
+        if (value.empty() || (o.gpu_qualification_allowlist && *o.gpu_qualification_allowlist != value)) {
+            return false;
+        }
+        o.gpu_qualification_allowlist = std::string(value);
+        return true;
     }
     if (option == "--decoder" || option == "--decoder-backend") {
         o.legacy_decoder_backend = option == "--decoder-backend";
@@ -72,6 +83,10 @@ inline bool parse_pipeline_option(PipelineOptions& o, std::string_view option, s
     return true;
 }
 inline std::optional<PipelineRefusal> resolve_video_path(PipelineOptions& options) {
+    if (options.gpu_qualification_allowlist && options.video_path != VideoPath::gpu_zero_copy) {
+        return PipelineRefusal{ErrorCode::config_invalid,
+            "--gpu-qualification-allowlist needs --video-path=gpu_zero_copy"};
+    }
     if (!options.video_path) { return {}; }
     const auto path = *options.video_path;
     const auto decoder = path == VideoPath::automatic ? Decoder::automatic
@@ -84,7 +99,7 @@ inline std::optional<PipelineRefusal> resolve_video_path(PipelineOptions& option
         (options.presentation_explicit && options.presentation != presentation)) {
         return PipelineRefusal{ErrorCode::config_invalid, "conflicting --video-path and pipeline flags"};
     }
-    if (path == VideoPath::gpu_zero_copy || path == VideoPath::gpu_blit) {
+    if (path == VideoPath::gpu_blit) {
         return PipelineRefusal{ErrorCode::channel_unsupported_capability,
             std::string(video_path_name(path)) + " is not implemented yet"};
     }
@@ -174,6 +189,15 @@ inline std::string format_unavailable_codec(const PipelineOptions& o,
 inline std::optional<PipelineRefusal> check_pipeline(
     const PipelineOptions& o,
     std::span<const std::pair<std::optional<protocol::VideoCodec>, const consumer::DecodeReport*>> hosts) {
+    if (o.video_path == VideoPath::gpu_zero_copy) {
+        // Route A needs no GStreamer decoder: its admission (build, runtime and
+        // layout) is the zero-copy setup, which refuses typed.
+        if (o.media_thread != MediaThread::gui) {
+            return PipelineRefusal{ErrorCode::channel_unsupported_capability,
+                "worker media thread is not yet implemented"};
+        }
+        return {};
+    }
     if (o.presentation == Presentation::zerocopy && o.decoder != Decoder::hardware) {
         return PipelineRefusal{ErrorCode::config_invalid, "zerocopy requires --decoder hardware"};
     }

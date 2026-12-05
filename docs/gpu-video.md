@@ -521,9 +521,55 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   (two for the baseline fixture); delimiters, an end-of-sequence NAL and the public display-delay controls (refused)
   do not change it [M: E15]. Decode latency is therefore at least one frame interval, which §16's decode targets do
   not allow. It blocks `automatic` eligibility until solved with a public interface or accepted by the owner.
-- **Left for PR 4b-2 and later:** the presenter's import cache, fences and `ContextFinished`, the display decode
-  session and `--video-path=gpu_zero_copy`, the copy counters and harness of §16 gate 2, the 100-reopen and §8 change
-  matrix of gates 4-5 in full (E15 covers part), telemetry gate 7, and PR 8-10.
+- **Left for PR 4b-2:** the presenter (import cache, fences, `ContextFinished`), the display decode session and
+  `--video-path=gpu_zero_copy`.
+
+**As implemented in PR 4b-2 (presentation and wiring).**
+- **Presenter** (`src/display/gpu_import/ZeroCopyPresenter.hpp`, no Qt): one pending picture, latest wins; the
+  displayed lease is marked submitted before every pass that samples it; after the pass, one native fence
+  (`EGL_SYNC_NATIVE_FENCE_ANDROID`, flush, dup, destroy) or, without the extension, a `glFinish` proof; a failed
+  fence voids the earlier one and the replacement falls back to `glFinish`. Imports are cached per
+  `(graphics generation, capture generation, allocation)`, rebound for each new picture of an allocation, and
+  destroyed after `glFinish` when their generation is detached. Detach, hide and clear release the displayed lease
+  on the render thread, woken by a render job even without a new frame. A live context going away finishes and
+  retires; a lost one keeps only covered leases and quarantines the rest.
+- **Render acknowledgement.** While it holds an import of a capture generation, the presenter holds that pool: the
+  decode owner cannot reclaim it or close its exports. The hold is released only when every EGLImage and texture of
+  the generation is gone. An image is destroyed on the display that owns it; a texture name only under its own share
+  group, or it went with that group. Under a replacement context that shares nothing with it the hold stays, and the
+  teardown deadline decides.
+- **Shutdown.** Decode owners and the presenter reach telemetry only through an endpoint that is disabled before the
+  writer goes. A render fault latches restart-required there as it is raised, also from the window's teardown after
+  the event loop returned. If an owner is still running 1.5 s after teardown, or the renderer or decoder path requires
+  a restart, the run exits restart-required and its log has no `telemetry_complete`.
+- **A window that cannot render** runs no render job (Qt deletes it) and may keep its scene graph. A stop,
+  disconnect or minimize then invalidates the scene graph, which releases on the render thread.
+- **Qt Quick** (`ZeroCopyNode`, in the shared `VideoItem`): a `QSGRenderNode` with `samplerExternalOES` on an OpenGL ES
+  context. GL calls run under the call watchdog; a stuck call, a visible picture no pass takes for 500 ms, a frame
+  the node rendered in that Qt has not submitted and swapped within 500 ms, or a blocked window teardown (500 ms) is
+  a render fault (`restart_required`, exit as `gpu_upload`).
+- **Selection.** `--video-path=gpu_zero_copy` only, never `automatic`. Without `AA_ENABLE_GPU_V4L2` it is refused
+  `not_built`. Otherwise it needs EGL on X11 (`QT_XCB_GL_INTEGRATION=xcb_egl`, set if unset), libv4l2, the decoder,
+  the platform fingerprint and an allowlist entry for every offered profile; any failure is a typed refusal before
+  start, and the platform fingerprint is printed with it. The default allowlist is the shipped one (empty today, so
+  every request is refused `layout_unqualified (cause unknown_configuration)`).
+- **Qualification runs.** `--gpu-qualification-allowlist=FILE` (only with this path) uses the file's provisional
+  entries instead, with the harness's admission; the run says `QUALIFICATION RUN` on stderr and
+  `"admission":"qualification_harness"` in telemetry. A file cannot carry approval, and nothing reads one without the
+  flag.
+- **Telemetry.** `video_decode_completed` (copies 0) at the decoder, for every decoded picture; `video_presented` at
+  the queued swap with `drawn_ns`; `video_zero_copy_disposition` for every picture not presented, from the decoder
+  side (mailbox, credits, retirement) or the presenter; `video_fence_seen` when the fence of the first pass that drew
+  a picture is observed signalled (polled by the decode owner), or at its `glFinish` proof. Each carries `stream_id`
+  and `capture_generation`. A picture gets one terminal record: a failed import or draw that a later pass makes good
+  is only counted, and `failed` is its disposition only if it retires without a swap. The session's `gpu_open`,
+  `gpu_drain`, `gpu_fault` and pool records go with them.
+  **Not implemented:** §12 pacing records, and the HUD beyond the frame rate.
+- **Sampling.** Nearest when the picture is drawn 1:1 (as the known-frame check samples it), linear when scaled.
+- **Not yet covered** (§16): gate 2 (copy harness; the path makes no application copy by construction but that is
+  not measured), gate 4's blocked-detach and healthy-teardown timings in the display, gate 5 in full (resizes,
+  reordered pictures, the §8 change matrix), gate 7 measured over a run, the real scene of §10, live phone runs, and
+  PR 8-10.
 
 ## 10. Presentation modes and default eligibility [P]
 
@@ -554,6 +600,8 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
     A midstream change that affects rendering is refused as `colour_unsupported` until the CPU adapter can
     associate colour metadata with reordered output.
 - **Flags.** `--video-path=automatic|gpu_zero_copy|gpu_blit|gpu_upload|nvdec_cpu|software`, one value per row.
+  `--gpu-qualification-allowlist=FILE` accompanies `gpu_zero_copy` in hardware tests only (§9, "As implemented in
+  PR 4b-2").
   - The existing `--decoder-backend` keeps its meaning when `--video-path` is absent: `software` is A, `nvidia` is B,
     and `automatic` is today's rule.
   - Giving both with conflicting values is a usage error.

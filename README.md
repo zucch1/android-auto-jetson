@@ -59,7 +59,13 @@ presentation path. `gpu_upload` uses the NVIDIA decoder and decode worker with t
 8-bit I420 plane uploads to the Qt Quick OpenGL RHI. `automatic` retains CPU presentation
 and chooses the decoder with the existing policy. The legacy `--decoder-backend` flag
 works as before when `--video-path` is absent. An incompatible combination is a usage
-error. `gpu_zero_copy` and `gpu_blit` are reserved and refused by this build.
+error. `gpu_blit` is reserved and refused.
+
+`gpu_zero_copy` ([docs/gpu-video.md](docs/gpu-video.md)) samples the Jetson decoder's own
+buffers through V4L2 and EGL dma-buf import. It is never chosen automatically. It exists
+only in builds configured with `-DAA_ENABLE_GPU_V4L2=ON`, needs EGL on X11, and refuses
+any platform or layout without an owner-approved allowlist entry (none yet). For hardware
+testing only, `--gpu-qualification-allowlist=FILE` uses an operator's provisional entries.
 
 ### Reproducing public CI checks locally
 

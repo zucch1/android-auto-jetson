@@ -129,6 +129,53 @@ if(NOT CMAKE_CROSSCOMPILING)
     set_target_properties(aa-dummy-display PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
 
+    # #85 PR 4b-2 (docs/gpu-video.md §10): route A's display wiring. Built (and
+    # tested against a mock decoder) wherever its libraries build; linked into
+    # the display only with AA_ENABLE_GPU_V4L2, so the default build refuses
+    # --video-path=gpu_zero_copy as not_built.
+    if(TARGET aa_gpu_import AND TARGET aareceiver-consumer-gpu-v4l2)
+        add_library(aa_zero_copy_display STATIC src/display/zero_copy/ZeroCopyDisplay.cpp)
+        set_target_properties(aa_zero_copy_display PROPERTIES
+            CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+        target_include_directories(aa_zero_copy_display PUBLIC "${CMAKE_SOURCE_DIR}/src/display/zero_copy")
+        target_link_libraries(aa_zero_copy_display PUBLIC aareceiver-display aareceiver-consumer-gpu-v4l2
+            PRIVATE aa_gpu_import)
+        list(APPEND AA_DISPLAY_WARN_TARGETS aa_zero_copy_display)
+        add_executable(aa_zero_copy_display_test tests/display/zero_copy_display_test.cpp)
+        target_link_libraries(aa_zero_copy_display_test PRIVATE aa_zero_copy_display GTest::gtest_main)
+        set_target_properties(aa_zero_copy_display_test PROPERTIES
+            CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+        list(APPEND AA_DISPLAY_WARN_TARGETS aa_zero_copy_display_test)
+        add_test(NAME dummy_display_zero_copy_sessions COMMAND aa_zero_copy_display_test)
+        set_tests_properties(dummy_display_zero_copy_sessions PROPERTIES
+            ENVIRONMENT "PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent" TIMEOUT 60)
+        add_executable(aa_zero_copy_window_test tests/quick_video/zero_copy_window_test.cpp)
+        target_link_libraries(aa_zero_copy_window_test PRIVATE aareceiver-display-qt aa_quick_video aa_zero_copy_display
+            GTest::gtest)
+        target_include_directories(aa_zero_copy_window_test PRIVATE src/display/qt_adapter)
+        set_target_properties(aa_zero_copy_window_test PROPERTIES
+            CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+        list(APPEND AA_DISPLAY_WARN_TARGETS aa_zero_copy_window_test)
+        add_test(NAME dummy_display_zero_copy_window COMMAND aa_zero_copy_window_test)
+        set_tests_properties(dummy_display_zero_copy_window PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
+            TIMEOUT 60)
+        if(AA_ENABLE_GPU_V4L2)
+            # Jetson hardware test of the zero-copy node (skips elsewhere).
+            add_executable(aa_zero_copy_quick_hw_test tests/quick_video/zero_copy_quick_hw_test.cpp)
+            target_link_libraries(aa_zero_copy_quick_hw_test PRIVATE aa_zero_copy_display aa_quick_video GTest::gtest)
+            target_include_directories(aa_zero_copy_quick_hw_test PRIVATE
+                tests/consumer/gpu/hardware tools/gpu-layout-probe)
+            set_target_properties(aa_zero_copy_quick_hw_test PROPERTIES
+                CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+            list(APPEND AA_DISPLAY_WARN_TARGETS aa_zero_copy_quick_hw_test)
+            target_link_libraries(aa-dummy-display PRIVATE aa_zero_copy_display)
+            target_compile_definitions(aa-dummy-display PRIVATE AA_DISPLAY_ZERO_COPY=1)
+        endif()
+    elseif(AA_ENABLE_GPU_V4L2)
+        message(FATAL_ERROR "AA_ZERO_COPY_DISPLAY_MISSING: AA_ENABLE_GPU_V4L2 needs the EGL import and V4L2 libraries")
+    endif()
+
     # TEST-ONLY runnable receiver-side integration (task 24 F4): serves the
     # shipped display executable end-to-end outside the gtest harness.
     add_executable(aa-test-receiver ${AA_TEST_RECEIVER_SOURCES})

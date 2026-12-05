@@ -13,6 +13,7 @@
 #include <aa/consumer/gpu/QualifiedOpen.hpp>
 #include <aa/consumer/gpu/Supervisor.hpp>
 #include <aa/consumer/gpu/V4l2Device.hpp>
+#include <aa/consumer/gpu/ZeroCopyPicture.hpp>
 #include <aa/core/Result.hpp>
 #include <aa/core/Time.hpp>
 #include <aa/ipc/VideoSocket.hpp>
@@ -26,39 +27,13 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 namespace aa::consumer::gpu {
 
 inline constexpr const char* kDecoderDevice = "/dev/v4l2-nvdec";
-
-// A published frame's lease. The presenter takes it exactly once; a slot
-// dropped untaken returns the unused buffer to the decoder (§4).
-class PictureSlot final {
-public:
-    explicit PictureSlot(FrameLease lease) : frame_(lease.frame()), lease_(std::move(lease)) {}
-    [[nodiscard]] std::optional<FrameLease> take();
-    [[nodiscard]] const GpuFrame& frame() const noexcept { return frame_; }
-
-private:
-    const GpuFrame frame_;
-    std::mutex mutex_;
-    std::optional<FrameLease> lease_;
-};
-
-struct ZeroCopyPicture final {
-    std::uint64_t frame{}; // the AU's channel identity (§11)
-    std::uint64_t sequence{};
-    std::uint64_t timestamp_ns{};
-    std::uint16_t width{}; // visible
-    std::uint16_t height{};
-    std::uint8_t fps{30};
-    std::uint64_t stream_id{};
-    std::uint64_t submitted_ns{}; // QBUF of the AU
-    std::uint64_t decoded_ns{};   // DQBUF of the picture
-    std::shared_ptr<PictureSlot> slot{};
-};
 
 // The GPU path's process-wide state (§9): pool budget and faults, restart
 // requests, owner threads still tearing down after close(), and resources that
@@ -134,6 +109,15 @@ struct ZeroCopyTiming final {
 struct ZeroCopyConfig final {
     protocol::VideoProfile caps{};
     std::function<void(const ZeroCopyPicture&)> on_picture{}; // on the pump() caller's thread
+    // §16 gate 7, at the decoder boundary: every decoded picture (without its
+    // slot), and every one that never reaches on_picture, with its disposition
+    // ("superseded" or "dropped") and cause. From the owner, watchdog or
+    // closing thread; must not block.
+    std::function<void(const ZeroCopyPicture&)> on_decoded{};
+    std::function<void(const ZeroCopyPicture&, std::string_view disposition, std::string_view cause)> on_dropped{};
+    // §11 `fence_seen`: the presenter's pass that drew a picture was observed
+    // complete. From the owner or render thread; must not block.
+    std::function<void(const FrameIdentity&, std::uint64_t observed_ns)> on_fence_seen{};
     // §9 step 2: a capture pool is being retired (stream change, fault, end of
     // stream or close). The presenter drops every frame of this generation and
     // retires what it submitted, within the teardown bound. Called from the

@@ -5,6 +5,7 @@
 #include "UploadNode.hpp"
 
 #include <QEvent>
+#include <QRunnable>
 #include <QMatrix4x4>
 #include <QPainter>
 #include <QQuickRenderTarget>
@@ -214,7 +215,60 @@ VideoItem::~VideoItem() {
         scene_->set_visible(false);
     }
     if (upload_) { upload_->set_visible(false); }
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    if (zero_copy_) {
+        zero_copy_->set_wake({}); // no further posts to this item
+        zero_copy_->presenter().set_visible(false);
+    }
+#endif
 }
+
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+void VideoItem::enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observer, ZeroCopyFault fault) {
+    zero_copy_ = ZeroCopyScene::create(std::move(observer), std::move(fault));
+    zero_copy_->set_wake([this] {
+        QMetaObject::invokeMethod(this, [this] { wake_zero_copy(); }, Qt::QueuedConnection);
+    });
+    connect(&zero_copy_progress_, &QTimer::timeout, this, [this] {
+        release_unrenderable();
+        zero_copy_->check_progress();
+    });
+    zero_copy_progress_.start(100);
+    update_visibility();
+}
+
+// §9 step 2: the render thread releases a detached or hidden generation even
+// when no new frame asks for a pass.
+void VideoItem::wake_zero_copy() {
+    update();
+    if (auto* quick_window = window()) {
+        if (!quick_window->isExposed()) {
+            release_unrenderable();
+            return;
+        }
+        quick_window->scheduleRenderJob(QRunnable::create([scene = zero_copy_] { scene->process_pending(); }),
+                                        QQuickWindow::NoStage);
+    }
+}
+
+// Qt deletes a render job unrun when the window stopped being renderable
+// (stop, disconnect, minimize) and may keep the scene graph, with the lease
+// and imports in it. The progress timer also lands here for a job posted just
+// before that.
+void VideoItem::release_unrenderable() {
+    auto* quick_window = window();
+    if (!quick_window || quick_window->isExposed() || !zero_copy_->presenter().release_pending()) {
+        return;
+    }
+    const ZeroCopyScene::Teardown watched{zero_copy_};
+    quick_window->setPersistentSceneGraph(false);
+    quick_window->releaseResources();
+}
+
+std::unique_ptr<ZeroCopyScene::Teardown> VideoItem::begin_zero_copy_teardown() {
+    return zero_copy_ ? std::make_unique<ZeroCopyScene::Teardown>(zero_copy_) : nullptr;
+}
+#endif
 
 void VideoItem::enable_upload(UploadObserver observer) {
     upload_ = std::make_shared<UploadScene>(std::move(observer));
@@ -227,6 +281,16 @@ void VideoItem::set_upload_host_visible(bool visible) {
 }
 
 std::uint64_t VideoItem::publish(const consumer::DecodedFrame& frame) {
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    if (zero_copy_) {
+        update_visibility();
+        if (frame.gpu) {
+            zero_copy_->presenter().publish(*frame.gpu);
+            update();
+        }
+        return 0;
+    }
+#endif
     std::uint64_t publication = 0;
     if (upload_) {
         update_visibility();
@@ -241,6 +305,12 @@ void VideoItem::set_upload_pacing(bool on) {
 }
 
 void VideoItem::clear_upload() {
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    if (zero_copy_) {
+        zero_copy_->presenter().clear();
+        update();
+    }
+#endif
     if (upload_) {
         upload_->clear();
         update();
@@ -291,6 +361,12 @@ void VideoItem::update_visibility() {
         upload_->set_visible(visible_window && upload_host_visible_ && quick_window->isExposed() &&
                              !boundingRect().isEmpty() && has_opacity(this));
     }
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    if (zero_copy_) {
+        zero_copy_->presenter().set_visible(visible_window && upload_host_visible_ && quick_window->isExposed() &&
+                                            !boundingRect().isEmpty() && has_opacity(this));
+    }
+#endif
     if (scene_) {
         // The software prototype also supports an offscreen render-control target.
         scene_->set_visible(visible_window ||
@@ -312,6 +388,13 @@ std::uint64_t VideoItem::superseded() const {
 }
 
 QSGNode* VideoItem::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    if (zero_copy_) {
+        auto* node = old ? static_cast<ZeroCopyNode*>(old) : new ZeroCopyNode(window(), zero_copy_);
+        node->sync(boundingRect());
+        return node;
+    }
+#endif
     if (upload_) {
         auto* node = old ? static_cast<UploadNode*>(old) : new UploadNode(window(), upload_);
         node->sync(boundingRect());

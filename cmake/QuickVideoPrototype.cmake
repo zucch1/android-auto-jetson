@@ -20,6 +20,13 @@ add_executable(aa_quick_video_prototype_test
 target_link_libraries(aa_quick_video_prototype_test PRIVATE
     aa_quick_video Qt6::Widgets GTest::gtest ${CMAKE_DL_LIBS})
 
+# Route A's zero-copy node (docs/gpu-video.md §5), where the EGL import builds.
+if(TARGET aa_gpu_import)
+    target_sources(aa_quick_video PRIVATE src/display/quick_video/qt_adapter/ZeroCopyNode.cpp)
+    target_link_libraries(aa_quick_video PUBLIC aa_gpu_import)
+    target_compile_definitions(aa_quick_video PUBLIC AA_QUICK_VIDEO_ZERO_COPY=1)
+endif()
+
 foreach(target aa_quick_video aa_quick_video_prototype_test)
     set_target_properties(${target} PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
