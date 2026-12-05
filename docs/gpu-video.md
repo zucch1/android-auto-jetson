@@ -606,6 +606,16 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   - A decoder that returned a picture without waiting would show it early. The Jetson decoder has not done so [M].
   - A replay of that run's receiver and decoder times with this rule gives 4 ms at p50 and 31 ms at p99, but late
     arrivals still leave 3 pairs above 90 ms and one 5 s window with a high mean. Only a live run can pass §16.
+  - In the first live run with this rule, lateness against the slot was 2 ms at p50 and 97 ms at p99 (32 ms on the
+    CPU path right after). Of the pictures more than 50 ms late, 482 of 494 waited for a next unit that arrived too
+    late. That run had no audio pairs.
+- **Presenter pickup.** Qt holds a window update request for 5 ms before the render pass. The decoder returns some
+  pictures in pairs, which the 5 ms pump offers one tick apart, so the one-picture presenter replaced the first of a
+  pair before any pass took it; with early release 332 pictures were lost that way and the painted rate fell below
+  its floor. On this path the display sets `QT_QPA_UPDATE_IDLE_TIME=0` if unset (`update_idle_ms` in
+  `gpu_zero_copy_runtime`). The presenter, its one pending picture, leases and fences are unchanged. A replay of that
+  run's offer times with a pass starting within 3 ms loses none; if a second swap within one refresh waited for the
+  next one, it would lose up to 16 (the CPU path lost 8). Not yet measured on the Jetson.
 - **Sampling.** Nearest when the picture is drawn 1:1 (as the known-frame check samples it), linear when scaled.
 - **Not yet covered** (§16): gate 2 (copy harness; the path makes no application copy by construction but that is
   not measured), gate 4's blocked-detach and healthy-teardown timings in the display, gate 5 in full (resizes,
