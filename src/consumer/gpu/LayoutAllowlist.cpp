@@ -76,6 +76,28 @@ const LayoutAllowlist& LayoutAllowlist::shipped() {
     return allowlist;
 }
 
+namespace {
+DerivedLayout derived(const LayoutEntry& entry, std::uint32_t coded_width, std::uint32_t coded_height,
+                      std::uint32_t pitch, std::uint64_t plane1_offset, std::uint64_t allocation) {
+    DerivedLayout layout;
+    layout.fourcc = entry.fourcc;
+    layout.bit_depth = entry.bit_depth;
+    layout.modifier = entry.modifier;
+    layout.coded_width = coded_width;
+    layout.coded_height = coded_height;
+    layout.pitch = pitch;
+    layout.plane1_offset = plane1_offset;
+    layout.min_allocation_size = allocation;
+    layout.allocation_size_exact = entry.allocation_size_exact;
+    layout.plane_count = entry.plane_count;
+    layout.distinct_fds = entry.distinct_fds;
+    layout.progress_reserve = entry.progress_reserve;
+    layout.status = entry.status;
+    layout.evidence = entry.evidence;
+    return layout;
+}
+} // namespace
+
 std::optional<DerivedLayout> derive_layout(const LayoutEntry& entry, std::uint32_t coded_width,
                                            std::uint32_t coded_height) {
     std::uint64_t bytes_per_sample = 0;
@@ -88,13 +110,33 @@ std::optional<DerivedLayout> derive_layout(const LayoutEntry& entry, std::uint32
     }
     // Route A exports one allocation for both planes (E3). Other shapes need
     // their own derivation rule before an entry can name them.
+    const bool fixed = entry.fixed_plane1_offset != 0 || entry.fixed_allocation_size != 0;
     if (entry.plane_count != 2 || entry.distinct_fds != 1 || entry.modifier == kModifierInvalid
-        || entry.pitch_alignment == 0 || entry.plane1_row_alignment == 0 || entry.chroma_row_alignment == 0
-        || entry.allocation_alignment == 0 || coded_width == 0 || coded_height == 0 || coded_width % 2 != 0
+        || entry.pitch_alignment == 0 || coded_width == 0 || coded_height == 0 || coded_width % 2 != 0
         || coded_height % 2 != 0) {
         return std::nullopt;
     }
+    if (fixed
+            ? entry.fixed_plane1_offset == 0 || entry.fixed_allocation_size <= entry.fixed_plane1_offset
+                || entry.min_coded_width != entry.max_coded_width || entry.min_coded_height != entry.max_coded_height
+            : entry.plane1_row_alignment == 0 || entry.chroma_row_alignment == 0 || entry.allocation_alignment == 0) {
+        return std::nullopt;
+    }
     const auto pitch = align_up(std::uint64_t{coded_width} * bytes_per_sample, entry.pitch_alignment);
+    if (fixed) {
+        if (!pitch || *pitch > std::numeric_limits<std::uint32_t>::max()) {
+            return std::nullopt;
+        }
+        // Each plane must fit the room the fixed offsets leave it.
+        const auto luma = multiply(*pitch, coded_height);
+        const auto chroma = multiply(*pitch, coded_height / 2U);
+        if (!luma || !chroma || *luma > entry.fixed_plane1_offset
+            || *chroma > entry.fixed_allocation_size - entry.fixed_plane1_offset) {
+            return std::nullopt;
+        }
+        return derived(entry, coded_width, coded_height, static_cast<std::uint32_t>(*pitch),
+                       entry.fixed_plane1_offset, entry.fixed_allocation_size);
+    }
     const auto luma_rows = align_up(coded_height, entry.plane1_row_alignment);
     const auto chroma_rows = align_up(coded_height / 2U, entry.chroma_row_alignment);
     if (!pitch || !luma_rows || !chroma_rows || *pitch > std::numeric_limits<std::uint32_t>::max()) {
@@ -109,22 +151,7 @@ std::optional<DerivedLayout> derive_layout(const LayoutEntry& entry, std::uint32
     if (!allocation) {
         return std::nullopt;
     }
-    DerivedLayout layout;
-    layout.fourcc = entry.fourcc;
-    layout.bit_depth = entry.bit_depth;
-    layout.modifier = entry.modifier;
-    layout.coded_width = coded_width;
-    layout.coded_height = coded_height;
-    layout.pitch = static_cast<std::uint32_t>(*pitch);
-    layout.plane1_offset = *plane1_offset;
-    layout.min_allocation_size = *allocation;
-    layout.allocation_size_exact = entry.allocation_size_exact;
-    layout.plane_count = entry.plane_count;
-    layout.distinct_fds = entry.distinct_fds;
-    layout.progress_reserve = entry.progress_reserve;
-    layout.status = entry.status;
-    layout.evidence = entry.evidence;
-    return layout;
+    return derived(entry, coded_width, coded_height, static_cast<std::uint32_t>(*pitch), *plane1_offset, *allocation);
 }
 
 LayoutLookup LayoutAllowlist::find(const LayoutQuery& query) const { return lookup(query, false); }

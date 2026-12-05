@@ -90,6 +90,22 @@ std::optional<Refusal> GpuPathSupervisor::admit_pool(std::uint64_t capture_gener
     return std::nullopt;
 }
 
+std::optional<Refusal> GpuPathSupervisor::resize_pool(std::uint64_t capture_generation, std::uint64_t bytes) {
+    const auto found = pools_.find(capture_generation);
+    if (found == pools_.end()) {
+        return Refusal{GpuRefusal::generation_faulted, "generation_not_reserved"};
+    }
+    std::uint64_t others = 0;
+    for (const auto& [generation, pool] : pools_) {
+        others += generation == capture_generation ? 0 : pool.bytes;
+    }
+    if (bytes > budget_.max_live_bytes || others > budget_.max_live_bytes - bytes) {
+        return Refusal{GpuRefusal::restart_required, "live_byte_budget"};
+    }
+    found->second.bytes = bytes;
+    return std::nullopt;
+}
+
 void GpuPathSupervisor::pool_reclaimed(std::uint64_t capture_generation) { pools_.erase(capture_generation); }
 
 std::optional<Refusal> GpuPathSupervisor::report_fault(std::uint64_t capture_generation, Refusal cause) {

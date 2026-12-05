@@ -33,6 +33,7 @@ public:
         return value;
     }
     [[nodiscard]] bool pending() const noexcept { return slot_.has_value(); }
+    [[nodiscard]] const T* peek() const noexcept { return slot_ ? &*slot_ : nullptr; }
     [[nodiscard]] std::uint64_t superseded() const noexcept { return superseded_; }
 
 private:
@@ -85,6 +86,8 @@ public:
     GpuPathSupervisor() : GpuPathSupervisor(Budget{}) {}
 
     [[nodiscard]] std::optional<Refusal> admit_pool(std::uint64_t capture_generation, std::uint64_t bytes);
+    // The bytes of a reserved pool once they are known.
+    [[nodiscard]] std::optional<Refusal> resize_pool(std::uint64_t capture_generation, std::uint64_t bytes);
     void pool_reclaimed(std::uint64_t capture_generation);
 
     // Returns the typed fault to issue now, or nothing when this episode

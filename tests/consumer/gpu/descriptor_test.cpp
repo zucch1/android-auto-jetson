@@ -240,8 +240,12 @@ TEST(GpuVideoPath, ZeroCopyCausesInOrderAndNeverEligibleYet) {
     EXPECT_FALSE(runnable.eligible_for_automatic);
 }
 
-TEST(GpuVideoPath, DefaultBuildDoesNotBuildTheBackend) {
-    EXPECT_FALSE(gpu_v4l2_backend_built());
+TEST(GpuVideoPath, TheBackendSwitchIsOffByDefault) {
+#if AA_ENABLE_GPU_V4L2
+    EXPECT_TRUE(gpu_v4l2_backend_built());
+#else
+    EXPECT_FALSE(gpu_v4l2_backend_built()); // the CMake default
+#endif
     EXPECT_EQ(video_path_name(VideoPath::gpu_zero_copy), "gpu_zero_copy");
     EXPECT_EQ(describe(Refusal{GpuRefusal::layout_unqualified, "fingerprint_changed"}),
               "layout_unqualified (cause fingerprint_changed)");

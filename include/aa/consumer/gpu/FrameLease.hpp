@@ -138,6 +138,9 @@ struct CapturePoolConfig final {
     std::uint64_t capture_generation{};
     std::uint32_t credits{kPresenterCredits};
     std::chrono::milliseconds fence_timeout{500};
+    // #297 F2: the longest an owner call waits behind another backend call
+    // (a stuck QBUF) before faulting the generation.
+    std::chrono::milliseconds backend_wait{500};
     std::size_t fence_wait_samples{1024}; // finite bound (§6)
     std::uint32_t import_failure_limit{3};
 };
@@ -211,11 +214,14 @@ public:
     // The backend dequeued `identity.buffer_index` with a decoded picture.
     // At the credit cap the picture is dropped unsampled, requeued and
     // counted (§6). After a fault the buffer stays with the pool, idle.
+    // Waits at most backend_wait for another backend call in flight; past it
+    // the generation faults (`backend_call_blocked`).
     [[nodiscard]] std::variant<FrameLease, Refusal> acquire(const FrameIdentity& identity,
                                                             const ResolvedColour& colour);
 
     // Off the GUI and render threads: polls retiring fences, requeues
-    // signalled buffers, quarantines errored and timed-out ones. Never blocks.
+    // signalled buffers, quarantines errored and timed-out ones. Never blocks:
+    // while another backend call is in flight, returns wait for the next call.
     void poll();
 
     // Decoder error, watchdog or stream-change fault from the owner (§9).
@@ -229,7 +235,8 @@ public:
     // not `pending`. `reclaimed`: every presenter use resolved and each
     // distinct fd closed exactly once. Past `deadline` with work unresolved,
     // or with quarantined buffers (unsafe resources are kept), it is
-    // `restart_required`.
+    // `restart_required`. A backend call still in flight at `deadline` is
+    // `restart_required` too (#297 F2): shutdown never waits past it.
     [[nodiscard]] Teardown shutdown(Clock::time_point deadline);
 
     [[nodiscard]] PoolCounters counters() const;
@@ -291,8 +298,9 @@ private:
     const CapturePoolConfig config_;
     Dependencies deps_;
     // Held by the decode owner's calls across their backend work, so a
-    // shutdown never reclaims while a requeue is in flight. Taken before mutex_.
-    std::mutex backend_mutex_;
+    // shutdown never reclaims while a requeue is in flight. Taken before mutex_,
+    // always with a bound: a stuck backend call never hangs another caller.
+    std::timed_mutex backend_mutex_;
     const std::uint64_t serial_;
     mutable std::mutex mutex_;
     std::vector<Slot> slots_;

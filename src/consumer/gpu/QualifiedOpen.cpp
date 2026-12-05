@@ -4,8 +4,10 @@
 namespace aa::consumer::gpu {
 
 QualifiedOpen::QualifiedOpen(std::uint64_t capture_generation, Clock::time_point opened_at,
-                             std::chrono::milliseconds deadline, OpenAdmission admission)
-    : capture_generation_(capture_generation), opened_at_(opened_at), deadline_(deadline), admission_(admission) {}
+                             std::chrono::milliseconds deadline, OpenAdmission admission,
+                             std::chrono::milliseconds drain_idle)
+    : capture_generation_(capture_generation), opened_at_(opened_at), deadline_(deadline), admission_(admission),
+      drain_idle_(drain_idle) {}
 
 bool QualifiedOpen::recorded(const CaptureEvent& event) const {
     const auto found = identities_.find(event.buffer_index);
@@ -95,27 +97,26 @@ std::optional<Refusal> QualifiedOpen::pool_allocated(const PoolCheck& check) {
     return std::nullopt;
 }
 
-std::optional<Refusal> QualifiedOpen::stop_issued(std::uint32_t pre_stop_output_buffers) {
+std::optional<Refusal> QualifiedOpen::drain_issued(std::uint32_t outputs_outstanding, Clock::time_point now) {
     if (auto refused = expect(OpenStep::pool_recorded)) {
         return refused;
     }
-    pending_output_ = pre_stop_output_buffers;
+    drain_.emplace(std::vector<std::uint64_t>{known_au_id_}, outputs_outstanding, drain_idle_, now);
     step_ = OpenStep::draining;
     return std::nullopt;
 }
 
-std::optional<Refusal> QualifiedOpen::output_returned() {
+std::optional<Refusal> QualifiedOpen::output_returned(Clock::time_point now) {
     if (auto refused = expect(OpenStep::draining)) {
         return refused;
     }
-    if (pending_output_ == 0) {
-        return refuse("sequence_violation");
+    if (auto cause = drain_->output_returned(now)) {
+        return refuse(*cause);
     }
-    --pending_output_;
     return std::nullopt;
 }
 
-std::optional<Refusal> QualifiedOpen::capture_dequeued(const CaptureEvent& event) {
+std::optional<Refusal> QualifiedOpen::capture_dequeued(const CaptureEvent& event, Clock::time_point now) {
     if (auto refused = expect(OpenStep::draining)) {
         return refused;
     }
@@ -125,32 +126,43 @@ std::optional<Refusal> QualifiedOpen::capture_dequeued(const CaptureEvent& event
     if (event.error) {
         return refuse("known_frame_decode_error");
     }
-    if (last_seen_) {
-        return refuse("sequence_violation");
-    }
-    if (event.bytesused > 0) {
-        if (known_frame_inode_) {
-            return refuse("unexpected_picture");
+    if (event.bytesused == 0) {
+        if (auto cause = drain_->empty_capture(event.last, now)) {
+            return refuse(*cause);
         }
-        if (event.matched_input && *event.matched_input != known_au_id_) {
-            return refuse("unexpected_picture");
-        }
-        known_frame_inode_ = event.identity.inode;
+        return std::nullopt;
     }
-    last_seen_ = event.last;
+    // The exact set: only the known IDR's picture, by timestamp, once.
+    if (auto cause = drain_->picture(event.matched_input, event.last, now)) {
+        return refuse(*cause);
+    }
+    known_frame_inode_ = event.identity.inode;
+    known_frame_index_ = event.buffer_index;
     return std::nullopt;
 }
 
-std::optional<Refusal> QualifiedOpen::finish_drain() {
+void QualifiedOpen::eos_event(Clock::time_point now) {
+    if (!refusal_ && step_ == OpenStep::draining) {
+        drain_->eos_event(now);
+    }
+}
+
+bool QualifiedOpen::drain_complete(Clock::time_point now) const {
+    return !refusal_ && step_ == OpenStep::draining && drain_->complete(now) != DrainBasis::none;
+}
+
+std::optional<Refusal> QualifiedOpen::finish_drain(Clock::time_point now) {
     if (auto refused = expect(OpenStep::draining)) {
         return refused;
     }
-    if (!last_seen_ || pending_output_ != 0) {
-        return refuse("sequence_violation");
+    const DrainBasis basis = drain_->complete(now);
+    if (basis == DrainBasis::none) {
+        return refuse("drain_incomplete");
     }
     if (!known_frame_inode_) {
         return refuse("known_frame_missing");
     }
+    drain_basis_ = basis;
     step_ = OpenStep::drained;
     return std::nullopt;
 }
@@ -166,9 +178,12 @@ std::optional<Refusal> QualifiedOpen::known_frame_checked(bool pixels_ok) {
     return std::nullopt;
 }
 
-std::optional<Refusal> QualifiedOpen::known_frame_retired() {
+std::optional<Refusal> QualifiedOpen::known_frame_retired(bool proven) {
     if (auto refused = expect(OpenStep::known_frame_checked)) {
         return refused;
+    }
+    if (!proven) {
+        return refuse("known_frame_unretired");
     }
     step_ = OpenStep::known_frame_retired;
     return std::nullopt;
@@ -219,7 +234,7 @@ std::optional<Refusal> QualifiedOpen::tick(Clock::time_point now) {
         return refusal_;
     }
     if (step_ != OpenStep::armed && now - opened_at_ >= deadline_) {
-        return refuse("validation_timeout");
+        return refuse(step_ == OpenStep::draining ? "drain_incomplete" : "validation_timeout");
     }
     return std::nullopt;
 }

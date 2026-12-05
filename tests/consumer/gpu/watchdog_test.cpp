@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// #297 F2: hung backend calls are bounded, by the independent call watchdog and
+// by CapturePool's timed backend lock.
+#include "GpuFakes.hpp"
+
+#include <aa/consumer/gpu/CallWatchdog.hpp>
+#include <aa/consumer/gpu/FrameLease.hpp>
+
+#include <gtest/gtest.h>
+
+#include <condition_variable>
+#include <future>
+#include <thread>
+
+namespace aa::consumer::gpu {
+namespace {
+
+using namespace std::chrono_literals;
+
+class Gate final {
+public:
+    void wait() {
+        std::unique_lock lock{mutex_};
+        entered_ = true;
+        changed_.notify_all();
+        changed_.wait(lock, [this] { return open_; });
+    }
+    bool entered() {
+        std::unique_lock lock{mutex_};
+        return changed_.wait_for(lock, 5s, [this] { return entered_; });
+    }
+    void release() {
+        const std::lock_guard lock{mutex_};
+        open_ = true;
+        changed_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool entered_{};
+    bool open_{};
+};
+
+class GatedBackend final : public PoolBackend {
+public:
+    explicit GatedBackend(Gate& gate) : gate_(gate) {}
+    void requeue(std::uint32_t) override {
+        ++requeues;
+        gate_.wait();
+    }
+    void close_fd(int) override { ++closes; }
+    std::atomic<unsigned> requeues{};
+    std::atomic<unsigned> closes{};
+
+private:
+    Gate& gate_;
+};
+
+TEST(CallWatchdog, ReportsOneStallForACallPastItsLimit) {
+    std::promise<std::string> stalled;
+    std::atomic<unsigned> reports{};
+    CallWatchdog watchdog{[&](const std::string& call) {
+                              if (reports.fetch_add(1) == 0) {
+                                  stalled.set_value(call);
+                              }
+                          },
+                          50ms};
+    {
+        const CallWatchdog::Scope quick{watchdog, "quick"};
+    }
+    const auto started = std::chrono::steady_clock::now();
+    {
+        const CallWatchdog::Scope outer{watchdog, "stuck"};
+        const CallWatchdog::Scope nested{watchdog, "nested"};
+        auto future = stalled.get_future();
+        ASSERT_EQ(future.wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(future.get(), "stuck");
+        EXPECT_GE(std::chrono::steady_clock::now() - started, 50ms);
+        std::this_thread::sleep_for(100ms);
+    }
+    EXPECT_TRUE(watchdog.stalled());
+    EXPECT_EQ(reports.load(), 1U);
+}
+
+TEST(CallWatchdog, ShortCallsNeverStall) {
+    std::atomic<unsigned> reports{};
+    CallWatchdog watchdog{[&](const std::string&) { ++reports; }, 200ms};
+    for (int i = 0; i < 100; ++i) {
+        const CallWatchdog::Scope scope{watchdog, "call"};
+    }
+    std::this_thread::sleep_for(300ms); // idle time is not a call
+    EXPECT_EQ(reports.load(), 0U);
+}
+
+struct GatedPool {
+    Gate gate;
+    std::shared_ptr<GatedBackend> backend = std::make_shared<GatedBackend>(gate);
+    std::shared_ptr<test::FakeFences> fences = std::make_shared<test::FakeFences>();
+    std::shared_ptr<CapturePool> pool;
+    GatedPool() {
+        auto entry = test::test_entry();
+        entry.progress_reserve = 0;
+        auto check = check_pool(*derive_layout(entry, 1920, 1088), test::test_pool(5));
+        CapturePool::Dependencies dependencies;
+        dependencies.backend = backend;
+        dependencies.fences = fences;
+        CapturePoolConfig config{1, 2};
+        config.backend_wait = 100ms;
+        pool = CapturePool::create(config, check.buffers, std::move(dependencies));
+    }
+    FrameLease acquire(std::uint32_t index) {
+        auto result = pool->acquire(FrameIdentity{1, 2, index, 1, 1, 1}, ResolvedColour{});
+        return std::move(std::get<FrameLease>(result));
+    }
+};
+
+// The F2 scenario: a stuck QBUF while the pool returns a buffer.
+TEST(BoundedBackendCalls, ShutdownAndPollNeverWaitPastAStuckRequeue) {
+    GatedPool fixture;
+    {
+        FrameLease lease = fixture.acquire(0);
+        std::move(lease).return_unused();
+    }
+    std::thread owner{[&] { fixture.pool->poll(); }}; // issues the QBUF, which hangs
+    ASSERT_TRUE(fixture.gate.entered());
+
+    const auto polled = std::chrono::steady_clock::now();
+    fixture.pool->poll(); // never blocks behind it
+    EXPECT_LT(std::chrono::steady_clock::now() - polled, 50ms);
+
+    const auto started = std::chrono::steady_clock::now();
+    EXPECT_EQ(fixture.pool->shutdown(Clock::now() + 200ms), CapturePool::Teardown::restart_required);
+    const auto waited = std::chrono::steady_clock::now() - started;
+    EXPECT_GE(waited, 150ms);
+    EXPECT_LT(waited, 2s);
+    EXPECT_EQ(fixture.backend->closes.load(), 0U);
+    fixture.gate.release();
+    owner.join();
+    EXPECT_EQ(fixture.backend->requeues.load(), 1U);
+}
+
+TEST(BoundedBackendCalls, AcquireFaultsInsteadOfWaitingForever) {
+    GatedPool fixture;
+    FrameLease first = fixture.acquire(0);
+    std::move(first).return_unused();
+    std::thread owner{[&] { fixture.pool->poll(); }};
+    ASSERT_TRUE(fixture.gate.entered());
+    const auto started = std::chrono::steady_clock::now();
+    const auto result = fixture.pool->acquire(FrameIdentity{1, 2, 1, 2, 2, 2}, ResolvedColour{});
+    EXPECT_LT(std::chrono::steady_clock::now() - started, 2s);
+    ASSERT_TRUE(std::holds_alternative<Refusal>(result));
+    EXPECT_EQ(std::get<Refusal>(result).cause, "backend_call_blocked");
+    EXPECT_EQ(fixture.pool->owner_of(1), BufferOwner::idle);
+    ASSERT_TRUE(fixture.pool->fault());
+    fixture.gate.release();
+    owner.join();
+    EXPECT_EQ(fixture.backend->requeues.load(), 1U); // nothing after the fault
+}
+
+} // namespace
+} // namespace aa::consumer::gpu

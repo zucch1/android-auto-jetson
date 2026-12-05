@@ -68,6 +68,11 @@ struct LayoutEntry final {
     std::uint32_t chroma_row_alignment{}; // chroma extent = pitch * align(coded_height / 2, this)
     std::uint64_t allocation_alignment{1};
     bool allocation_size_exact{};         // size == align(chroma end, allocation_alignment)
+    // Explicit offsets, for a size whose measured offsets no alignment gives
+    // (800x480, #85 evidence). Both set or both 0; only for a class of one
+    // coded size. They replace the row and allocation alignments.
+    std::uint64_t fixed_plane1_offset{};
+    std::uint64_t fixed_allocation_size{};
     std::uint32_t progress_reserve{};     // buffers the decoder needs to make progress (§6)
 
     EntryStatus status{EntryStatus::provisional};
