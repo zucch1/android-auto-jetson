@@ -53,6 +53,8 @@ struct MockKnobs {
     unsigned stream_flush_again{0};    // EAGAIN this many times for a flush after the restart
     bool keep_stream_outputs{false};   // OUTPUT buffers of stream AUs never come back
     bool fail_querycap{false};
+    bool fail_open{false};
+    bool fail_close{false};
 };
 
 class MockDecoder final : public V4l2Device {
@@ -70,6 +72,7 @@ public:
         gate_type_ = type;
         released_ = false;
     }
+    void block_open() { block(0); } // one shot; another handle can still open
     bool wait_blocked(std::chrono::milliseconds budget = std::chrono::seconds{5}) {
         std::unique_lock lock{gate_mutex_};
         return gate_changed_.wait_for(lock, budget, [this] { return blocked_; });
@@ -77,13 +80,17 @@ public:
     void release() {
         const std::lock_guard lock{gate_mutex_};
         released_ = true;
-        gate_request_ = 0;
+        gate_request_.reset();
         gate_changed_.notify_all();
     }
 
     int open(const char*, int) override {
+        gate(0, nullptr);
         const std::lock_guard lock{mutex_};
         ++opens_;
+        if (knobs_.fail_open) {
+            return fail(EIO);
+        }
         const int fd = mock_memfd(1);
         handles_[fd] = std::make_unique<Handle>();
         return fd;
@@ -92,7 +99,8 @@ public:
         const std::lock_guard lock{mutex_};
         ++closes_;
         handles_.erase(fd);
-        return ::close(fd);
+        const int result = ::close(fd);
+        return knobs_.fail_close ? fail(EIO) : result;
     }
     int ioctl(int fd, unsigned long request, void* argument) override {
         gate(request, argument);
@@ -189,6 +197,9 @@ private:
         if (gate_type_ != 0 && (request == VIDIOC_QBUF || request == VIDIOC_DQBUF)
             && static_cast<v4l2_buffer*>(argument)->type != gate_type_) {
             return;
+        }
+        if (request == 0) {
+            gate_request_.reset();
         }
         blocked_ = true;
         gate_changed_.notify_all();
@@ -453,7 +464,7 @@ private:
 
     std::mutex gate_mutex_;
     std::condition_variable gate_changed_;
-    unsigned long gate_request_{};
+    std::optional<unsigned long> gate_request_;
     std::uint32_t gate_type_{};
     bool blocked_{};
     bool released_{true};

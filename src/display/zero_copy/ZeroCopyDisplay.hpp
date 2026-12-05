@@ -34,8 +34,10 @@ struct SetupFailure final {
 // `qualification_allowlist` only the shipped, owner-approved allowlist is used.
 // With it, ONLY that file's provisional entries, opened with the qualification
 // harness's admission: an operator's explicit hardware test, never a default.
+// Enable pre-warm when the caller is starting the selected zero-copy path.
 [[nodiscard]] std::variant<Setup, SetupFailure> prepare(const std::optional<std::string>& qualification_allowlist,
-                                                        std::span<const protocol::VideoProfile> profiles);
+                                                        std::span<const protocol::VideoProfile> profiles,
+                                                        bool enable_prewarm = false);
 
 struct SessionHooks final {
     std::function<void(std::string)> on_event{};          // telemetry lines; must not block

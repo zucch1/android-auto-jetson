@@ -100,7 +100,8 @@ private:
 } // namespace
 
 std::variant<Setup, SetupFailure> prepare(const std::optional<std::string>& qualification_allowlist,
-                                          std::span<const protocol::VideoProfile> profiles) {
+                                          std::span<const protocol::VideoProfile> profiles,
+                                          bool enable_prewarm) {
     using consumer::GpuRefusal;
     using consumer::Refusal;
     if (!consumer::gpu_v4l2_backend_built()) {
@@ -145,8 +146,9 @@ std::variant<Setup, SetupFailure> prepare(const std::optional<std::string>& qual
                                + setup.fingerprint);
         }
     }
-    setup.runtime.prewarm = std::make_shared<gpu::DecoderPrewarm>(
-        setup.runtime.device, setup.runtime.device_path, gpu::make_libv4l2_device);
+    if (enable_prewarm) {
+        setup.runtime.prewarm = std::make_shared<gpu::DecoderPrewarm>(setup.runtime.device, setup.runtime.device_path);
+    }
     return setup;
 }
 

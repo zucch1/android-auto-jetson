@@ -3,19 +3,37 @@
 
 #include <aa/consumer/gpu/V4l2Device.hpp>
 
-#include <atomic>
+#include <chrono>
+#include <stop_token>
 
 namespace aa::consumer::gpu {
 
+inline constexpr std::chrono::milliseconds kDecoderPrewarmWait{3000};
+
 // Tracks real decoder handles and runs a separate throwaway open when idle.
-// The real device calls never synchronize with the pre-warm worker.
 class DecoderPrewarm final : public V4l2Device {
+    struct State;
+
 public:
     enum class Trigger { startup, session };
-    using LoadDevice = V4l2DeviceResult (*)();
+    enum class Wait { idle, finished, timed_out, stopped };
 
-    DecoderPrewarm(std::shared_ptr<V4l2Device> device, std::string path, LoadDevice startup_loader = nullptr);
+    DecoderPrewarm(std::shared_ptr<V4l2Device> device, std::string path,
+                   std::chrono::milliseconds wait_limit = kDecoderPrewarmWait);
     bool start(Trigger trigger) noexcept; // true if a worker was launched
+
+    // Prevents a new pre-warm from starting between the wait and the real open.
+    class Opening final {
+    public:
+        explicit Opening(const DecoderPrewarm* prewarm);
+        ~Opening();
+        Opening(const Opening&) = delete;
+        Opening& operator=(const Opening&) = delete;
+        [[nodiscard]] Wait wait(std::stop_token stop) const;
+
+    private:
+        const DecoderPrewarm* prewarm_;
+    };
 
     int open(const char* path, int flags) override;
     int close(int fd) override;
@@ -25,9 +43,8 @@ public:
 private:
     const std::shared_ptr<V4l2Device> device_;
     const std::string path_;
-    const LoadDevice startup_loader_;
-    const std::shared_ptr<std::atomic_bool> running_{std::make_shared<std::atomic_bool>(false)};
-    std::atomic_uint handles_{0}; // includes real opens and closes in flight
+    const std::chrono::milliseconds wait_limit_;
+    const std::shared_ptr<State> state_;
 };
 
 } // namespace aa::consumer::gpu

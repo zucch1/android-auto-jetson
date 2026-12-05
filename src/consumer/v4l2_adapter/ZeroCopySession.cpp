@@ -18,6 +18,7 @@
 #include <deque>
 #include <map>
 #include <sstream>
+#include <stop_token>
 #include <utility>
 
 namespace aa::consumer::gpu {
@@ -180,7 +181,7 @@ struct ZeroCopySession::Shared {
     bool eos_requested{};
     // Set with eos_requested: the end-of-stream drain's absolute deadline.
     Clock::time_point eos_deadline{};
-    bool stop{};
+    std::stop_source stop;
     bool closed{};
     // owner -> caller
     LatestMailbox<ZeroCopyPicture> mailbox;
@@ -237,10 +238,15 @@ public:
         watchdog_ = std::make_shared<CallWatchdog>(
             [shared](const std::string& call) { stalled(*shared, call); }, shared->config.timing.open_deadline);
         device_ = std::make_shared<WatchedDevice>(shared->runtime.device, watchdog_);
+        // Create the owner and its watchdog thread before starting a session
+        // pre-warm. The watchdog stays idle until the first backend call.
+        if (shared->runtime.prewarm && !shared->stop.stop_requested()) {
+            shared->runtime.prewarm->start(DecoderPrewarm::Trigger::session);
+        }
         for (;;) {
             {
                 const std::lock_guard lock{shared_->mutex};
-                if (shared_->stop) {
+                if (shared_->stop.stop_requested()) {
                     break;
                 }
             }
@@ -295,7 +301,7 @@ private:
     }
     [[nodiscard]] bool stopping() {
         const std::lock_guard lock{shared_->mutex};
-        return shared_->stop || shared_->terminal.has_value();
+        return shared_->stop.stop_requested() || shared_->terminal.has_value();
     }
 
     void abandon_or_retire_current() {
@@ -367,7 +373,7 @@ private:
             const ZeroCopyPicture* pending = shared_->mailbox.peek();
             if (pending != nullptr
                 && pending->slot->frame().identity.capture_generation == retiring.handle.generation) {
-                if (!shared_->stop && Clock::now() < retiring.deadline) {
+                if (!shared_->stop.stop_requested() && Clock::now() < retiring.deadline) {
                     return false;
                 }
                 unclaimed = shared_->mailbox.take();
@@ -514,6 +520,23 @@ private:
 
     // §8 "Opening a qualified-layout handle", steps 0-5.
     void open_handle(const Unit& held) {
+        const DecoderPrewarm::Opening opening{shared_->runtime.prewarm.get()};
+        if (shared_->runtime.prewarm) {
+            // Both opens can load NVIDIA's plugin and libraries. Wait before
+            // starting either the qualified-open deadline or the call watchdog.
+            const auto started = Clock::now();
+            const auto result = opening.wait(shared_->stop.get_token());
+            if (result == DecoderPrewarm::Wait::finished || result == DecoderPrewarm::Wait::timed_out) {
+                shared_->emit(JsonLine{"gpu_decoder_prewarm_wait"}
+                                  .add("result", result == DecoderPrewarm::Wait::finished ? "finished" : "timed_out")
+                                  .number("duration_ms", milliseconds_since(started)));
+            }
+            const std::lock_guard lock{shared_->mutex};
+            if (shared_->stop.stop_requested()
+                || (shared_->eos_requested && Clock::now() >= shared_->eos_deadline)) {
+                return;
+            }
+        }
         const auto& config = shared_->config;
         const auto& timing = config.timing;
         watchdog_->set_limit(timing.open_deadline);
@@ -889,7 +912,7 @@ private:
             // A stalled open is the watchdog's fault, counted and published
             // with its cause; what the late call returned is only recorded.
             // Asked again here: the stall may have come from the cleanup above.
-            if (shared_->stop || watchdog_->stalled()) {
+            if (shared_->stop.stop_requested() || watchdog_->stalled()) {
                 return;
             }
             shared_->report.last_refusal = describe(refusal);
@@ -1335,7 +1358,6 @@ core::Result<std::unique_ptr<ZeroCopySession>> ZeroCopySession::open(ZeroCopyRun
         return Error{ErrorCode::invalid_argument};
     }
     if (runtime.prewarm) {
-        runtime.prewarm->start(DecoderPrewarm::Trigger::session);
         runtime.device = runtime.prewarm;
     }
     auto shared = std::make_shared<Shared>();
@@ -1485,7 +1507,7 @@ void ZeroCopySession::close() noexcept {
             return;
         }
         shared_->closed = true;
-        shared_->stop = true;
+        shared_->stop.request_stop();
         pending = shared_->mailbox.take();
         shared_->changed.notify_all();
         lock.unlock();

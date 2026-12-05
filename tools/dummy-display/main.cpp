@@ -345,7 +345,8 @@ int display_main(int argc, char** argv) {
 #ifdef AA_DISPLAY_ZERO_COPY
     std::optional<aa::display::zero_copy::Setup> zero_copy_setup;
     if (zero_copy) {
-        auto prepared = aa::display::zero_copy::prepare(pipeline.gpu_qualification_allowlist, video_profiles);
+        auto prepared = aa::display::zero_copy::prepare(pipeline.gpu_qualification_allowlist, video_profiles,
+                                                        !check_only);
         if (const auto* failure = std::get_if<aa::display::zero_copy::SetupFailure>(&prepared)) {
             std::fprintf(stderr, "%s: %s\n", aa::to_string(failure->code).data(), failure->message.c_str());
             return 2;

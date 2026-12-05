@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/consumer/gpu/DecoderPrewarm.hpp>
-#include <aa/ipc/VideoSocket.hpp>
 
 #include <fcntl.h>
 #include <linux/videodev2.h>
@@ -8,7 +7,9 @@
 
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -34,16 +35,8 @@ void warm_decoder(V4l2Device& device, const std::string& path, DecoderPrewarm::T
     const char* result = "ok";
     int error = 0;
     v4l2_capability capability{};
-    v4l2_format format{};
-    format.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-    format.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264;
-    format.fmt.pix_mp.num_planes = 1;
-    format.fmt.pix_mp.plane_fmt[0].sizeimage = static_cast<std::uint32_t>(ipc::kMaxAccessUnitBytes);
     if (device.ioctl(fd, VIDIOC_QUERYCAP, &capability) != 0) {
         result = "querycap_failed";
-        error = errno;
-    } else if (device.ioctl(fd, VIDIOC_S_FMT, &format) != 0) {
-        result = "set_format_failed";
         error = errno;
     }
     if (device.close(fd) != 0 && error == 0) {
@@ -55,53 +48,103 @@ void warm_decoder(V4l2Device& device, const std::string& path, DecoderPrewarm::T
 
 } // namespace
 
-DecoderPrewarm::DecoderPrewarm(std::shared_ptr<V4l2Device> device, std::string path, LoadDevice startup_loader)
-    : device_(std::move(device)), path_(std::move(path)), startup_loader_(startup_loader) {}
+struct DecoderPrewarm::State {
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    bool running{};
+    unsigned busy{}; // real handles and reservations made before opening
+
+    void finished() {
+        const std::lock_guard lock{mutex};
+        running = false;
+        changed.notify_all();
+    }
+};
+
+DecoderPrewarm::DecoderPrewarm(std::shared_ptr<V4l2Device> device, std::string path,
+                               std::chrono::milliseconds wait_limit)
+    : device_(std::move(device)), path_(std::move(path)), wait_limit_(wait_limit), state_(std::make_shared<State>()) {}
 
 bool DecoderPrewarm::start(Trigger trigger) noexcept {
-    if (handles_.load() != 0 || running_->exchange(true)) {
-        return false;
+    {
+        const std::lock_guard lock{state_->mutex};
+        if (state_->busy != 0 || state_->running) {
+            return false;
+        }
+        state_->running = true;
     }
     const auto started = Clock::now();
     try {
-        const auto load = trigger == Trigger::startup ? startup_loader_ : nullptr;
         // The driver call can stall indefinitely. The worker owns everything it
         // uses, so shutdown needs neither a join nor a callback into the display.
-        std::thread([running = running_, device = device_, path = path_, load, trigger, started] {
+        std::thread([state = state_, device = device_, path = path_, trigger, started] {
+            log_prewarm(trigger, started, "started");
             try {
-                auto backend = load != nullptr ? load().device : device;
-                if (backend) {
-                    warm_decoder(*backend, path, trigger, started);
-                } else {
-                    log_prewarm(trigger, started, "load_failed");
-                }
+                warm_decoder(*device, path, trigger, started);
             } catch (...) {
                 log_prewarm(trigger, started, "worker_failed");
             }
-            running->store(false);
+            state->finished();
         }).detach();
         return true;
     } catch (...) {
-        running_->store(false);
+        state_->finished();
         log_prewarm(trigger, started, "thread_start_failed");
         return false;
     }
 }
 
+DecoderPrewarm::Opening::Opening(const DecoderPrewarm* prewarm) : prewarm_(prewarm) {
+    if (prewarm_) {
+        const std::lock_guard lock{prewarm_->state_->mutex};
+        ++prewarm_->state_->busy;
+    }
+}
+
+DecoderPrewarm::Opening::~Opening() {
+    if (prewarm_) {
+        const std::lock_guard lock{prewarm_->state_->mutex};
+        --prewarm_->state_->busy;
+    }
+}
+
+DecoderPrewarm::Wait DecoderPrewarm::Opening::wait(std::stop_token stop) const {
+    if (!prewarm_) {
+        return Wait::idle;
+    }
+    auto& state = *prewarm_->state_;
+    std::unique_lock lock{state.mutex};
+    if (!state.running) {
+        return Wait::idle;
+    }
+    if (state.changed.wait_for(lock, stop, prewarm_->wait_limit_, [&state] { return !state.running; })) {
+        return Wait::finished;
+    }
+    return stop.stop_requested() ? Wait::stopped : Wait::timed_out;
+}
+
 int DecoderPrewarm::open(const char* path, int flags) {
-    ++handles_;
+    {
+        const std::lock_guard lock{state_->mutex};
+        ++state_->busy;
+    }
     const int fd = device_->open(path, flags);
     if (fd < 0) {
-        --handles_;
+        const int error = errno;
+        const std::lock_guard lock{state_->mutex};
+        --state_->busy;
+        errno = error;
     }
     return fd;
 }
 
 int DecoderPrewarm::close(int fd) {
     const int result = device_->close(fd);
-    if (result == 0) {
-        --handles_;
-    }
+    const int error = errno;
+    // Linux releases the descriptor even when close reports a late error.
+    const std::lock_guard lock{state_->mutex};
+    --state_->busy;
+    errno = error;
     return result;
 }
 

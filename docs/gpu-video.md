@@ -250,10 +250,14 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   Reference AUs are never skipped to pace display.
 - **Cold decoder open (#306, PR 8).** With explicit `--video-path=gpu_zero_copy`, the display starts a background
   pre-warm after startup admission and repeats it at session creation if no decoder is open and no pre-warm is
-  running. The worker opens a throwaway decoder through libv4l2, runs `QUERYCAP` and one H.264 OUTPUT `S_FMT`,
-  then closes it without allocating buffers. This warms the NVIDIA multimedia and CUDA libraries in the page cache.
-  The `gpu_decoder_prewarm` stderr line records the trigger, duration and result. Qualified opens proceed independently
-  under their existing watchdog, and pre-warm failures do not affect admission or GPU fault accounting.
+  running. The worker uses the loaded libv4l2 device for a throwaway open, `QUERYCAP` and close. This warms the
+  NVIDIA multimedia and CUDA libraries in the page cache. The `gpu_decoder_prewarm` stderr lines record the start,
+  trigger, duration and result. A stuck worker suppresses later pre-warms until it finishes.
+  The pre-warm and qualified open share the NVIDIA library-loader path, so the decode owner waits for an in-flight
+  pre-warm before starting the qualified-open deadline and watchdog. The wait is a new, non-approved tunable
+  (`kDecoderPrewarmWait`, currently 3 s). At the bound, the owner logs `gpu_decoder_prewarm_wait` with
+  `result=timed_out` and proceeds under the existing watchdog. Shutdown cancels the wait and leaves a stalled worker
+  detached. Pre-warm failures do not affect admission or GPU fault accounting.
 - **Opening a qualified-layout handle** (first open, and every reopen). The first real self-configuring random-access
   AU is **held by the worker, not submitted**, until step 5.
   1. Open a new handle with a new `capture_generation`. Submit the built-in known IDR of the held AU's class
