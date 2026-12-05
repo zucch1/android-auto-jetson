@@ -609,13 +609,24 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   - In the first live run with this rule, lateness against the slot was 2 ms at p50 and 97 ms at p99 (32 ms on the
     CPU path right after). Of the pictures more than 50 ms late, 482 of 494 waited for a next unit that arrived too
     late. That run had no audio pairs.
+  - In the next run, with the presenter pickup below, signed A/V on its audio pairs (43% coverage) was -2 ms at p50
+    and 35 ms at p99, but 7 pairs were above 90 ms (up to 173 ms). All came within 0.5 s of the phone starting audio,
+    while the audio delay was still climbing (120 to 227 ms), and unit N+1 arrived 53 to 140 ms after picture N's
+    slot. Decoder, pump and presenter added 14 to 26 ms after it arrived. Releasing video earlier or later cannot help
+    such a picture; only a longer audio delay at that moment, or a decoder that does not wait, can.
+  - A replay with continuous audio over the arrival times of five 300 s wireless runs predicts, for a steady hold of
+    200 ms, p99 35 to 40 ms and 8 to 19 pairs above 90 ms (0 to 3 on the CPU path); for 300 ms, 0 to 5 (0 on the CPU
+    path). So p99 and the 5 s mean should pass and the 90 ms maximum often would not; at a steady 150 ms p99 would
+    fail too (56 to 84 ms). The replay keeps the hold constant; it does not model the audio delay growing during a
+    stall.
 - **Presenter pickup.** Qt holds a window update request for 5 ms before the render pass. The decoder returns some
   pictures in pairs, which the 5 ms pump offers one tick apart, so the one-picture presenter replaced the first of a
   pair before any pass took it; with early release 332 pictures were lost that way and the painted rate fell below
   its floor. On this path the display sets `QT_QPA_UPDATE_IDLE_TIME=0` if unset (`update_idle_ms` in
   `gpu_zero_copy_runtime`). The presenter, its one pending picture, leases and fences are unchanged. A replay of that
   run's offer times with a pass starting within 3 ms loses none; if a second swap within one refresh waited for the
-  next one, it would lose up to 16 (the CPU path lost 8). Not yet measured on the Jetson.
+  next one, it would lose up to 16 (the CPU path lost 8). A live run with the setting lost 2 pictures, with a minimum
+  painted rate of 28.5 fps.
 - **Sampling.** Nearest when the picture is drawn 1:1 (as the known-frame check samples it), linear when scaled.
 - **Not yet covered** (§16): gate 2 (copy harness; the path makes no application copy by construction but that is
   not measured), gate 4's blocked-detach and healthy-teardown timings in the display, gate 5 in full (resizes,
