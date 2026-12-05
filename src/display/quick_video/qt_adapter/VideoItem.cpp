@@ -216,6 +216,7 @@ VideoItem::~VideoItem() {
     }
     if (upload_) { upload_->set_visible(false); }
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
+    restore_persistent_scene_graph();
     if (zero_copy_) {
         zero_copy_->set_wake({}); // no further posts to this item
         zero_copy_->presenter().set_visible(false);
@@ -261,8 +262,18 @@ void VideoItem::release_unrenderable() {
         return;
     }
     const ZeroCopyScene::Teardown watched{zero_copy_};
-    quick_window->setPersistentSceneGraph(false);
+    if (quick_window->isPersistentSceneGraph()) {
+        persistence_disabled_ = quick_window;
+        quick_window->setPersistentSceneGraph(false);
+    }
     quick_window->releaseResources();
+}
+
+void VideoItem::restore_persistent_scene_graph() {
+    if (persistence_disabled_) {
+        persistence_disabled_->setPersistentSceneGraph(true);
+        persistence_disabled_.clear();
+    }
 }
 
 std::unique_ptr<ZeroCopyScene::Teardown> VideoItem::begin_zero_copy_teardown() {
@@ -327,6 +338,9 @@ UploadScene::Teardown VideoItem::begin_upload_teardown() {
 
 void VideoItem::attach(QQuickWindow* window) {
     if (observed_window_) { observed_window_->removeEventFilter(this); }
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    restore_persistent_scene_graph(); // the window being left keeps its setting
+#endif
     observed_window_ = window;
     disconnect(visibility_);
     disconnect(invalidation_);
@@ -362,6 +376,11 @@ void VideoItem::update_visibility() {
                              !boundingRect().isEmpty() && has_opacity(this));
     }
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
+    // release_unrenderable() turned persistence off only to release while the
+    // window could not render: later releases must not wipe the scene graph.
+    if (quick_window && quick_window->isExposed()) {
+        restore_persistent_scene_graph();
+    }
     if (zero_copy_) {
         zero_copy_->presenter().set_visible(visible_window && upload_host_visible_ && quick_window->isExposed() &&
                                             !boundingRect().isEmpty() && has_opacity(this));

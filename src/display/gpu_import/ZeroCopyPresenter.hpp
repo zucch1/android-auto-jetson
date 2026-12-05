@@ -148,7 +148,7 @@ private:
         // A failed import or draw that a later pass may still make good: it is
         // the picture's disposition only if it retires without a swap.
         const char* failure{};
-        bool watched{}; // its drawing pass's completion is being observed
+        bool watched{}; // its first drawing pass has ended: no later one is observed
         std::uint64_t drawn_ns{};
     };
 

@@ -60,6 +60,8 @@ private:
     // A window that cannot render runs no render job: its scene graph is
     // invalidated instead, which releases on the render thread (§9).
     void release_unrenderable();
+    void restore_persistent_scene_graph();
+    QPointer<QQuickWindow> persistence_disabled_; // by release_unrenderable()
     std::shared_ptr<ZeroCopyScene> zero_copy_;
     QTimer zero_copy_progress_;
 #endif

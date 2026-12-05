@@ -298,6 +298,11 @@ void ZeroCopyScene::fault(std::string_view cause) {
 }
 
 void ZeroCopyScene::check_progress() {
+    // A release whose glFinish proof failed stays owed: ask again, without
+    // waiting for another render job or frame.
+    if (presenter_.release_pending()) {
+        wake();
+    }
     if (!faulted() && presenter_.render_stalled(std::chrono::steady_clock::now())) {
         fault("render_progress_timeout");
     }

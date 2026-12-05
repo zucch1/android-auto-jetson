@@ -53,7 +53,8 @@ public:
     // How to ask the item's window for a render pass; cleared before the item
     // goes. Called under the scene's lock.
     void set_wake(std::function<void()> wake);
-    // The item's 100 ms check: render progress while visible (§9).
+    // The item's 100 ms check: an owed release is asked for again, and render
+    // progress while visible (§9).
     void check_progress();
     void fault(std::string_view cause);
     [[nodiscard]] bool faulted() const noexcept { return faulted_.load(); }

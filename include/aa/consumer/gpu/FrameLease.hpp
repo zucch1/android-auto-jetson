@@ -204,7 +204,10 @@ public:
     // Nothing for a moved-from lease.
     [[nodiscard]] std::optional<ImportHold> hold_import() const;
     // §11 `fence_seen`: the pool polls its own duplicate of the fence after a
-    // pass that sampled this lease, and reports when it signals.
+    // pass that sampled this lease, and reports when it signals. Best effort:
+    // nothing is reported, and nothing records the omission, if the fence
+    // cannot be duplicated, ends in an error, is pushed out by newer ones
+    // (16 are watched) or is still pending when polling stops.
     void watch_fence(const SyncFd& fence) const;
     // The same observation where a glFinish proof covers the pass.
     void report_covered() const;
