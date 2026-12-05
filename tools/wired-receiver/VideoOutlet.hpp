@@ -699,6 +699,10 @@ public:
         had_backpressure_ = false;
         producer_installed_at_ = now_locked();
         sequence_ = std::max(sequence_, producer.last_frame_id());
+        if (const auto units = producer.limits().decoder_hold_units; units > 0) {
+            defer_media({}, "{\"event\":\"video_decoder_hold\",\"units\":" + std::to_string(units) +
+                                ",\"margin_ms\":" + std::to_string(kHeldDecoderMargin.count()) + "}");
+        }
         producer_.emplace(std::move(producer));
         if (profile_) {
             configure_buffer_locked(*profile_);
@@ -853,25 +857,63 @@ private:
         std::chrono::nanoseconds hold;
         std::chrono::nanoseconds requested;
     };
-    [[nodiscard]] FrontHold front_hold_locked(const DelayedMessage& front) const {
-        const auto requested = requested_delay_locked(front.header.timestamp);
-        auto hold = std::min(requested, std::chrono::nanoseconds{max_delay_});
-        if (last_released_) {
-            const auto spacing = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                front.content - last_released_->content);
-            hold = std::max(hold, last_released_->hold - std::max(std::chrono::nanoseconds{0}, spacing) / 2);
-        }
+
+    // The least hold a frame at `content` may get after the last release.
+    [[nodiscard]] std::chrono::nanoseconds slew_floor_locked(std::chrono::steady_clock::time_point content) const {
+        if (!last_released_) { return std::chrono::nanoseconds{0}; }
+        const auto spacing =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(content - last_released_->content);
+        return std::max(std::chrono::nanoseconds{0},
+                        last_released_->hold - std::max(std::chrono::nanoseconds{0}, spacing) / 2);
+    }
+
+    // `requested` under the cap, raised to the slew floor and, when paced,
+    // clipped to the cap counted from the frame's arrival.
+    [[nodiscard]] std::chrono::nanoseconds bounded_hold_locked(std::chrono::nanoseconds requested,
+                                                               std::chrono::steady_clock::time_point content,
+                                                               std::chrono::steady_clock::time_point ingress,
+                                                               std::chrono::nanoseconds floor) const {
+        auto hold = std::max(std::min(requested, std::chrono::nanoseconds{max_delay_}), floor);
         if (pacing_) {
             // Both bounds only rise from frame to frame, so the slot does too.
-            const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                front.ingress + max_delay_ - front.content);
+            const auto left =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(ingress + max_delay_ - content);
             hold = std::max(std::chrono::nanoseconds{0}, std::min(hold, left));
         }
-        return {hold, requested};
+        return hold;
+    }
+
+    [[nodiscard]] FrontHold front_hold_locked(const DelayedMessage& front) const {
+        const auto requested = requested_delay_locked(front.header.timestamp);
+        return {bounded_hold_locked(requested, front.content, front.ingress, slew_floor_locked(front.content)),
+                requested};
     }
 
     void note_released_locked(const DelayedMessage& front, std::chrono::nanoseconds hold) {
-        last_released_ = ReleasedHold{front.content, hold};
+        const auto floor = slew_floor_locked(front.content);
+        last_released_ = ReleasedHold{front.content, hold, front.header.timestamp, front.ingress, floor};
+    }
+
+    // A consumer whose decoder returns a picture only once the next unit is
+    // queued (NegotiatedLimits::decoder_hold_units) gets each unit this long
+    // before the previous unit's slot, for the socket, decode and present
+    // time of that previous picture (docs/gpu-video.md "Measured limitation").
+    static constexpr std::chrono::milliseconds kHeldDecoderMargin{20};
+
+    // When the front frame, held for `hold`, leaves: at its slot (content +
+    // hold). For a held decoder also no later than kHeldDecoderMargin before
+    // the previous frame's slot, since this unit is what returns that picture.
+    // The previous hold is read again: the audio it pairs with may have been
+    // written since that frame left early.
+    [[nodiscard]] std::chrono::steady_clock::time_point
+    release_time_locked(const DelayedMessage& front, std::chrono::nanoseconds hold) const {
+        using Duration = std::chrono::steady_clock::duration;
+        const auto slot = front.content + std::chrono::duration_cast<Duration>(hold);
+        if (!last_released_ || !producer_ || producer_->limits().decoder_hold_units == 0) { return slot; }
+        const auto& last = *last_released_;
+        const auto previous =
+            bounded_hold_locked(requested_delay_locked(last.timestamp), last.content, last.ingress, last.floor);
+        return std::min(slot, last.content + std::chrono::duration_cast<Duration>(previous - kHeldDecoderMargin));
     }
 
     // Counts and logs a frame whose requested hold the cap clips (once per
@@ -926,10 +968,11 @@ private:
             const auto hold = front_hold_locked(delayed_.front());
             const auto slot = delayed_.front().content
                 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(hold.hold);
-            if (slot > now) { break; }
+            const auto leaves = release_time_locked(delayed_.front(), hold.hold);
+            if (leaves > now) { break; }
             // A paced frame can arrive after its slot: that is the link's
             // lateness, counted apart from a late release.
-            const auto due = std::max(slot, delayed_.front().arrived);
+            const auto due = std::max(leaves, delayed_.front().arrived);
             if (pacing_ && slot < delayed_.front().arrived) { ++missed_slots_; }
             // Count and log any release more than 20 ms after its due, with
             // the path that released it and how long ago the owner's
@@ -1023,9 +1066,7 @@ private:
             // failure on the session thread just like a delivery error.
             try {
                 const auto now = now_locked();
-                const auto due = delayed_.front().content
-                    + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                          front_hold_locked(delayed_.front()).hold);
+                const auto due = release_time_locked(delayed_.front(), front_hold_locked(delayed_.front()).hold);
                 if (due > now) {
                     release_cv_.wait_for(lock, std::min<std::chrono::steady_clock::duration>(
                                                    due - now, kReleaseTimerSlice));
@@ -1540,6 +1581,10 @@ private:
     struct ReleasedHold final {
         std::chrono::steady_clock::time_point content;
         std::chrono::nanoseconds hold;
+        // What release_time_locked needs to read this hold again.
+        core::Nanoseconds timestamp;
+        std::chrono::steady_clock::time_point ingress;
+        std::chrono::nanoseconds floor;
     };
     std::optional<ReleasedHold> last_released_{};
     std::optional<VideoContentClock> pacing_{}; // absent: arrival pacing

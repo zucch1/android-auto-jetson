@@ -217,7 +217,7 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
     if (upload_item_) {
         upload_container_->setGeometry(video_rect());
         upload_container_->show();
-        if (!pacing_log_ || !frame.upload) {
+        if (!pacing_log_ || (!frame.upload && !frame.gpu)) {
             upload_item_->publish(frame);
             return;
         }
@@ -378,6 +378,23 @@ void ProjectionWidget::enable_zero_copy(
             // other picture has a disposition. Any thread; never blocks.
             const auto& picture = event.picture;
             const bool queued = event.stage == PresenterEvent::Stage::queued;
+            if (stats->pacing.load(std::memory_order_relaxed) && event.publication != 0) {
+                // §12: the publication's terminal disposition, handed to the
+                // GUI thread as on the upload path. Lock-free.
+                UploadPacing::Report report{event.publication, UploadPacing::Fate::dropped,
+                                            static_cast<std::int64_t>(event.observed_ns)};
+                if (queued) {
+                    report.fate = UploadPacing::Fate::drawn;
+                    if (event.drawn_ns) { report.at_ns = static_cast<std::int64_t>(event.drawn_ns); }
+                    report.refresh_ns = stats->refresh_ns.load(std::memory_order_acquire);
+                } else if (event.stage == PresenterEvent::Stage::superseded) {
+                    report.fate = UploadPacing::Fate::superseded;
+                    report.by_frame = event.by_frame;
+                    report.by_timestamp_ns = event.by_timestamp_ns;
+                    report.by_publication = event.by_publication;
+                }
+                static_cast<void>(stats->reports.push(report));
+            }
             std::string line = std::string{"{\"event\":\""} +
                 (queued ? "video_presented" : "video_zero_copy_disposition") +
                 "\",\"frame\":" + std::to_string(picture.frame) +

@@ -125,6 +125,9 @@ struct DisplayConfig final {
     consumer::DecodeCompletionObserver on_decode_completion{};
     std::function<void(std::string)> on_diagnostic{};
     std::function<std::chrono::steady_clock::time_point()> clock{};
+    // Offered to the receiver in the video limits exchange
+    // (ipc::NegotiatedLimits::decoder_hold_units).
+    std::uint32_t video_decoder_hold_units{0};
 };
 
 // Dummy display consumer (task 24). Projection control ALWAYS travels the

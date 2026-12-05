@@ -340,11 +340,12 @@ std::uint64_t VideoItem::publish(const consumer::DecodedFrame& frame) {
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
     if (zero_copy_) {
         update_visibility();
+        std::uint64_t publication = 0;
         if (frame.gpu) {
-            zero_copy_->presenter().publish(*frame.gpu);
+            publication = zero_copy_->presenter().publish(*frame.gpu);
             update();
         }
-        return 0;
+        return publication;
     }
 #endif
     std::uint64_t publication = 0;

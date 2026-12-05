@@ -242,7 +242,7 @@ Both media/input sockets use `AF_UNIX` `SOCK_SEQPACKET`, live in `$XDG_RUNTIME_D
 
 #### Video Limits Record Layout
 
-Sent by both sides immediately after `SO_PEERCRED` passes (32 bytes, big-endian). Effective limits are per-field `min(local, peer)`; handshake failure closes the connection. The server tracks the limits-exchange deadline (2 s) independently of non-blocking listener polling so a consumer preempted between `connect()` and sending its `AAL1` record is not closed prematurely.
+Sent by both sides immediately after `SO_PEERCRED` passes (32 bytes, big-endian). Effective limits are per-field `min(local, peer)` (except `decoder_hold_units`, below); handshake failure closes the connection. The server tracks the limits-exchange deadline (2 s) independently of non-blocking listener polling so a consumer preempted between `connect()` and sending its `AAL1` record is not closed prematurely.
 
 | Field | Offset | Size | Description |
 | --- | --- | --- | --- |
@@ -253,8 +253,10 @@ Sent by both sides immediately after `SO_PEERCRED` passes (32 bytes, big-endian)
 | `max_datagram_payload` | `12` | `4` | Fragment payload cap (`u32`, `1024..16384`). |
 | `max_access_unit_bytes` | `16` | `4` | Reassembled AU cap (`u32`, `1..4194304`). |
 | `socket_budget_bytes` | `20` | `4` | Kernel socket buffer budget (`u32`, `1..262144`). |
-| `reserved_0` | `24` | `4` | Reserved (`u32 = 0`). |
-| `reserved_1` | `28` | `4` | Reserved (`u32 = 0`). |
+| `decoder_hold_units` | `24` | `4` | `u32`, `0..1`. `0` (default): none. `1`: the consumer's decoder returns a picture only after the next access unit is queued, so a receiver that holds video releases each unit no later than 20 ms before the previous unit's slot. |
+| `reserved_0` | `28` | `4` | Reserved (`u32 = 0`). |
+
+A non-zero `decoder_hold_units` is the one field that is not a minimum: the effective value is the larger offer. Receivers older than this field reject a non-zero value, so upgrade the receiver before a consumer that sends it (only `--video-path=gpu_zero_copy` of the reference display does).
 
 #### Video Fragment Header Layout
 

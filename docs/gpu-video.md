@@ -535,6 +535,7 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   (two for the baseline fixture); delimiters, an end-of-sequence NAL and the public display-delay controls (refused)
   do not change it [M: E15]. Decode latency is therefore at least one frame interval, which §16's decode targets do
   not allow. It blocks `automatic` eligibility until solved with a public interface or accepted by the owner.
+  For A/V the receiver releases video early (below, "Held decoder"); that does not shorten decode latency.
 - **Left for PR 4b-2:** the presenter (import cache, fences, `ContextFinished`), the display decode session and
   `--video-path=gpu_zero_copy`.
 
@@ -588,7 +589,23 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   the pool stopped being polled. A picture gets one terminal record: a failed import or draw that a later pass makes
   good is only counted, and `failed` is its disposition only if it retires without a swap. The session's `gpu_open`,
   `gpu_drain`, `gpu_fault` and pool records go with them.
-  **Not implemented:** §12 pacing records, and the HUD beyond the frame rate.
+  With a display pacing log set, every picture the presenter was given also gets its §12 record.
+  **Not implemented:** the HUD beyond the frame rate.
+- **Held decoder (A/V).** The receiver sends each access unit at its slot (§12), and this decoder returns picture N
+  only once unit N+1 is queued, so every picture was a frame interval late against the audio. On a wireless 720p30
+  phone run, signed A/V was 57 ms at p50 and 120 ms at p99 (19 and 34 ms on the CPU path), and submit-to-decoded
+  was 44 ms at p50 (6 ms). The display therefore declares `decoder_hold_units = 1` in the video limits exchange
+  (`docs/INTEGRATION-CONTRACT.md`). The receiver then releases each unit no later than 20 ms before the previous
+  unit's slot, reading that slot's hold again. Slots, timestamps, the audio playout and the A/V limits do not
+  change, the consumer still holds nothing, and consumers that declare nothing are served as before. What remains:
+  - Unit N+1 has to reach the receiver about one frame interval plus 20 ms sooner than it would on the CPU path.
+    When it arrives after picture N's slot, that picture is late by the difference.
+  - The last picture before a pause in the stream stays in the decoder until the next unit arrives.
+  - Where the decoder holds two units (about 4% of the pictures in that run), the picture is about a frame interval
+    later than the rest.
+  - A decoder that returned a picture without waiting would show it early. The Jetson decoder has not done so [M].
+  - A replay of that run's receiver and decoder times with this rule gives 4 ms at p50 and 31 ms at p99, but late
+    arrivals still leave 3 pairs above 90 ms and one 5 s window with a high mean. Only a live run can pass §16.
 - **Sampling.** Nearest when the picture is drawn 1:1 (as the known-frame check samples it), linear when scaled.
 - **Not yet covered** (§16): gate 2 (copy harness; the path makes no application copy by construction but that is
   not measured), gate 4's blocked-detach and healthy-teardown timings in the display, gate 5 in full (resizes,
@@ -673,7 +690,9 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
 ## 12. Pacing [P]
 
 - **#256 is a code dependency of PR 7.** The receiver's content-time release is the only jitter hold. The consumer
-  adds none: the GPU mailbox is one slot, and the presenter draws the newest frame at its next pass.
+  adds none: the GPU mailbox is one slot, and the presenter draws the newest frame at its next pass. For a consumer
+  whose decoder holds pictures, the receiver releases units earlier (§9, "Held decoder"); the slot stays content
+  time + hold.
 - **Staleness** is judged against the frame's scheduled content deadline, not its arrival.
 - **Supersession** is measured by cause. Counts alone cannot show a vsync phase collision.
 - **Swap-wait yield policy** (`__GL_YIELD`) is a deployment configuration. It is measured in the real scene before
@@ -741,6 +760,9 @@ with the pacing logs off (the default) no output of the receiver or the display 
   - Reports lost in a full handoff ring, and publications a full window ends unresolved, are counted into the
     display log's `dropped`, so that file is never complete without them.
   - With no log, the observer reads one flag and does nothing else.
+  For `--video-path=gpu_zero_copy` the presenter gives each publication its token and names the replacement and the
+  time of the exchange; the display builds and writes the records exactly as for `gpu_upload`. A picture the decode
+  session drops before the presenter has it (mailbox, credits, retirement) has only its telemetry disposition.
 - **Replay** of the A26 Wi-Fi capture (the #256 fixture, receiver release simplified, 200 ms hold, 60 Hz passes):
   phone pacing leaves 1 of 2,159 frames superseded and a p99 of 8.4 ms between a drawn frame's spacing and the
   phone's, with paint within two refreshes of its slot at p99; arrival pacing gives 390 superseded (about 325

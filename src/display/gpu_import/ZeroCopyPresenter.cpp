@@ -34,11 +34,19 @@ ZeroCopyPresenter::ZeroCopyPresenter(Observer observer, Wake wake)
 // A lease still held here has no cover: the lease's destructor quarantines it.
 ZeroCopyPresenter::~ZeroCopyPresenter() = default;
 
-void ZeroCopyPresenter::report(PresenterEvent::Stage stage, const consumer::gpu::ZeroCopyPicture& picture,
-                             std::uint64_t drawn_ns, const char* reason) const {
-    if (observer_) {
-        observer_(PresenterEvent{stage, without_slot(picture), drawn_ns, now_ns(), reason});
+void ZeroCopyPresenter::report(PresenterEvent::Stage stage, const Published& published, std::uint64_t drawn_ns,
+                               const char* reason, const Published* by, std::uint64_t observed_ns) const {
+    if (!observer_) {
+        return;
     }
+    PresenterEvent event{stage, without_slot(published.picture), drawn_ns, observed_ns ? observed_ns : now_ns(),
+                         reason, published.publication};
+    if (by != nullptr) {
+        event.by_frame = by->picture.frame;
+        event.by_timestamp_ns = by->picture.timestamp_ns;
+        event.by_publication = by->publication;
+    }
+    observer_(event);
 }
 
 void ZeroCopyPresenter::count(std::uint64_t PresenterCounters::*counter) {
@@ -51,25 +59,31 @@ bool ZeroCopyPresenter::detached_locked(std::uint64_t generation) const {
         || std::find(detached_.begin(), detached_.end(), generation) != detached_.end();
 }
 
-void ZeroCopyPresenter::publish(const consumer::gpu::ZeroCopyPicture& picture) {
+std::uint64_t ZeroCopyPresenter::publish(const consumer::gpu::ZeroCopyPicture& picture) {
     if (!picture.slot) {
-        return;
+        return 0;
     }
-    std::optional<consumer::gpu::ZeroCopyPicture> displaced;
+    std::optional<Published> displaced;
+    Published offered{picture};
+    std::uint64_t replaced_ns = 0;
     PresenterEvent::Stage refused{};
     const char* reason = nullptr;
     bool accepted = false;
     {
         const std::lock_guard lock{mutex_};
         ++counters_.published;
+        offered.publication = ++publications_;
         if (!visible_) {
             refused = PresenterEvent::Stage::hidden;
         } else if (detached_locked(generation_of(picture))) {
             refused = PresenterEvent::Stage::dropped;
             reason = "generation_detached";
         } else {
-            displaced = std::exchange(pending_, picture);
+            displaced = std::exchange(pending_, offered);
             counters_.superseded += displaced ? 1U : 0U;
+            if (displaced) {
+                replaced_ns = now_ns(); // §12 (#290): timed at the exchange
+            }
             if (!pending_since_) {
                 pending_since_ = std::chrono::steady_clock::now();
             }
@@ -77,22 +91,23 @@ void ZeroCopyPresenter::publish(const consumer::gpu::ZeroCopyPicture& picture) {
         }
     }
     if (displaced) {
-        report(PresenterEvent::Stage::superseded, *displaced);
+        report(PresenterEvent::Stage::superseded, *displaced, 0, nullptr, &offered, replaced_ns);
     }
     if (!accepted) {
-        report(refused, picture, 0, reason);
+        report(refused, offered, 0, reason);
     }
     // Dropped pictures return their unused lease with the last slot reference.
+    return offered.publication;
 }
 
 void ZeroCopyPresenter::detach(std::uint64_t capture_generation) {
-    std::optional<consumer::gpu::ZeroCopyPicture> dropped;
+    std::optional<Published> dropped;
     {
         const std::lock_guard lock{mutex_};
         if (!detached_locked(capture_generation)) {
             detaching_.insert(capture_generation);
         }
-        if (pending_ && generation_of(*pending_) == capture_generation) {
+        if (pending_ && generation_of(pending_->picture) == capture_generation) {
             dropped = std::exchange(pending_, std::nullopt);
             pending_since_.reset();
         }
@@ -106,7 +121,7 @@ void ZeroCopyPresenter::detach(std::uint64_t capture_generation) {
 }
 
 void ZeroCopyPresenter::clear() {
-    std::optional<consumer::gpu::ZeroCopyPicture> dropped;
+    std::optional<Published> dropped;
     {
         const std::lock_guard lock{mutex_};
         dropped = std::exchange(pending_, std::nullopt);
@@ -122,7 +137,7 @@ void ZeroCopyPresenter::clear() {
 }
 
 void ZeroCopyPresenter::set_visible(bool visible) {
-    std::optional<consumer::gpu::ZeroCopyPicture> dropped;
+    std::optional<Published> dropped;
     {
         const std::lock_guard lock{mutex_};
         if (visible_ == visible) {
@@ -167,14 +182,16 @@ PresenterCounters ZeroCopyPresenter::counters() const {
     return counters_;
 }
 
-void ZeroCopyPresenter::retire_current(PresenterGl& gl, PresenterEvent::Stage stage, const char* reason) {
+void ZeroCopyPresenter::retire_current(PresenterGl& gl, PresenterEvent::Stage stage, const char* reason,
+                                       const Published* by) {
     if (!current_) {
         return;
     }
     if (!current_->queued) {
         // §16 gate 7: one terminal record per picture.
-        report(current_->failure != nullptr ? PresenterEvent::Stage::failed : stage, current_->picture,
-               current_->drawn_ns, current_->failure != nullptr ? current_->failure : reason);
+        const bool failed = current_->failure != nullptr;
+        report(failed ? PresenterEvent::Stage::failed : stage, current_->shown, current_->drawn_ns,
+               failed ? current_->failure : reason, failed ? nullptr : by);
     }
     if (current_->fence) {
         std::move(current_->lease).retire(std::move(*current_->fence));
@@ -266,7 +283,7 @@ void ZeroCopyPresenter::process(PresenterGl& gl) {
         hidden = !visible_;
     }
     if (current_ && !used_) {
-        if (detaching.count(generation_of(current_->picture)) != 0) {
+        if (detaching.count(generation_of(current_->shown.picture)) != 0) {
             retire_current(gl, PresenterEvent::Stage::dropped, "generation_detached");
         } else if (clear) {
             retire_current(gl, PresenterEvent::Stage::dropped, "stream_ended");
@@ -278,7 +295,7 @@ void ZeroCopyPresenter::process(PresenterGl& gl) {
         settle(gl);
         return;
     }
-    if (current_ && detaching.count(generation_of(current_->picture)) != 0) {
+    if (current_ && detaching.count(generation_of(current_->shown.picture)) != 0) {
         return; // in this pass: finish_pass() processes it
     }
     if (!destroy_imports(gl, detaching, false)) {
@@ -305,7 +322,7 @@ std::optional<Draw> ZeroCopyPresenter::prepare(PresenterGl& gl) {
     }
     context_ = context;
     process(gl);
-    std::optional<consumer::gpu::ZeroCopyPicture> next;
+    std::optional<Published> next;
     {
         const std::lock_guard lock{mutex_};
         next = std::exchange(pending_, std::nullopt);
@@ -313,10 +330,10 @@ std::optional<Draw> ZeroCopyPresenter::prepare(PresenterGl& gl) {
     }
     if (next) {
         // §5: the displayed lease is replaced; its latest cover retires it.
-        retire_current(gl, PresenterEvent::Stage::superseded, nullptr);
-        if (auto lease = next->slot->take()) {
-            current_.emplace(Current{std::move(*lease), without_slot(*next), std::nullopt, std::nullopt});
-            current_->picture.slot = next->slot; // keeps the descriptor, not the lease
+        retire_current(gl, PresenterEvent::Stage::superseded, nullptr, &*next);
+        if (auto lease = next->picture.slot->take()) {
+            // The kept picture's slot keeps the descriptor, not the lease.
+            current_.emplace(Current{std::move(*lease), std::move(*next), std::nullopt, std::nullopt});
         } else {
             report(PresenterEvent::Stage::dropped, *next, 0, "lease_taken");
         }
@@ -427,12 +444,12 @@ void ZeroCopyPresenter::swapped() {
     awaiting_swap_ = false;
     current_->queued = true;
     count(&PresenterCounters::queued);
-    report(PresenterEvent::Stage::queued, current_->picture, current_->drawn_ns);
+    report(PresenterEvent::Stage::queued, current_->shown, current_->drawn_ns);
 }
 
 void ZeroCopyPresenter::release(PresenterGl& gl) {
     const Mirror mirror{*this};
-    std::optional<consumer::gpu::ZeroCopyPicture> dropped;
+    std::optional<Published> dropped;
     {
         const std::lock_guard lock{mutex_};
         dropped = std::exchange(pending_, std::nullopt);
@@ -474,7 +491,7 @@ void ZeroCopyPresenter::context_lost(PresenterGl& gl) {
     const Mirror mirror{*this};
     if (current_) {
         if (!current_->queued) {
-            report(PresenterEvent::Stage::failed, current_->picture, current_->drawn_ns,
+            report(PresenterEvent::Stage::failed, current_->shown, current_->drawn_ns,
                    current_->failure != nullptr ? current_->failure : "context_lost");
         }
         // A cover taken before the loss still holds; without one the lease's

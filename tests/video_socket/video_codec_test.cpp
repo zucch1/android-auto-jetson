@@ -123,6 +123,34 @@ TEST(VideoCodec, LimitsRecordRoundTrip) {
     EXPECT_EQ(bad.error().code(), aa::ErrorCode::transport_malformed_frame);
 }
 
+TEST(VideoCodec, LimitsRecordCarriesTheDecoderHold) {
+    NegotiatedLimits offered{};
+    std::array<std::uint8_t, kLimitsRecordBytes> record{};
+    encode_limits_record(record, offered);
+    // Without a hold the record is the one older peers send and accept.
+    for (std::size_t i = 24; i < record.size(); ++i) { EXPECT_EQ(record[i], 0U) << i; }
+    offered.decoder_hold_units = 1;
+    encode_limits_record(record, offered);
+    EXPECT_EQ(record[27], 1U);
+    const auto decoded = decode_limits_record(record);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded.value(), offered);
+    auto bad = record;
+    bad[27] = 2; // above kMaxDecoderHoldUnits
+    EXPECT_FALSE(decode_limits_record(bad));
+    bad = record;
+    bad[31] = 1; // reserved
+    EXPECT_FALSE(decode_limits_record(bad));
+    // It is the consumer's requirement: either side's offer carries it.
+    for (const auto& agreed : {negotiate_limits({}, offered), negotiate_limits(offered, {})}) {
+        ASSERT_TRUE(agreed);
+        EXPECT_EQ(agreed.value().decoder_hold_units, 1U);
+    }
+    const auto neither = negotiate_limits({}, {});
+    ASSERT_TRUE(neither);
+    EXPECT_EQ(neither.value().decoder_hold_units, 0U);
+}
+
 TEST(VideoCodec, LimitsRecordRejectsOutOfRangeOffer) {
     NegotiatedLimits over{};
     over.max_datagram_payload = static_cast<std::uint32_t>(kMaxDatagramPayload + 1);

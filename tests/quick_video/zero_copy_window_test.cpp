@@ -23,7 +23,10 @@
 #include <QTimer>
 
 #include <chrono>
+#include <fstream>
+#include <iterator>
 #include <mutex>
+#include <regex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -352,6 +355,80 @@ TEST(ZeroCopyWindow, AFrameStuckAfterTheNodesPassIsARenderFault) {
     redraw_for(300ms);
     ASSERT_FALSE(stall);
     EXPECT_EQ(faults.all(), std::vector<std::string>{"swap_progress_timeout"});
+}
+
+// §12: the zero-copy path writes the same per-frame pacing outcomes as the
+// other presenters, so a receiver release record finds its display record.
+TEST(ZeroCopyWindow, EveryFrameGivenToTheWidgetHasOnePacingRecord) {
+    namespace gpu = consumer::gpu;
+    TelemetryWriter writer([](const std::string&) { return true; });
+    ipc::InputSender input;
+    auto widget = std::make_unique<qt_adapter::ProjectionWidget>(input, protocol::VideoProfile{1280, 720, 30});
+    const auto path = testing::TempDir() + "display_zero_copy_pacing.jsonl";
+    widget->set_pacing_log(qt_adapter::ProjectionWidget::PacingLog::open(path, PresentationPacing::json));
+    widget->enable_zero_copy([&writer](std::string line) { static_cast<void>(writer.enqueue(std::move(line))); },
+                             [](std::string_view, std::string_view) {});
+    widget->resize(320, 180);
+    widget->show();
+    static_cast<void>(events_until([] { return false; }, 200ms));
+    quick_video::VideoItem* item = nullptr;
+    for (QWindow* each : QGuiApplication::allWindows()) {
+        if (auto* window = qobject_cast<QQuickWindow*>(each)) {
+            for (QQuickItem* child : window->contentItem()->childItems()) {
+                item = item ? item : dynamic_cast<quick_video::VideoItem*>(child);
+            }
+        }
+    }
+    ASSERT_NE(item, nullptr);
+    widget->on_video_stream(1);
+    const auto pool = capture_pool(9);
+    const auto give = [&](std::uint32_t index, std::uint64_t number) {
+        auto acquired = pool->acquire(gpu::FrameIdentity{1, 9, index, number, number, number}, gpu::ResolvedColour{});
+        auto picture = std::make_shared<gpu::ZeroCopyPicture>();
+        picture->frame = number;
+        picture->timestamp_ns = number * 1000;
+        picture->capture_generation = 9;
+        picture->slot = std::make_shared<gpu::PictureSlot>(std::move(std::get<gpu::FrameLease>(acquired)));
+        consumer::DecodedFrame frame{};
+        frame.frame = number;
+        frame.timestamp_ns = number * 1000;
+        frame.width = 1280;
+        frame.height = 720;
+        frame.gpu = std::move(picture);
+        widget->on_frame(frame);
+    };
+    // No event runs in between: the item's own render cannot take a picture.
+    FakeGl gl;
+    auto& presenter = item->zero_copy_scene()->presenter();
+    give(0, 1);
+    give(1, 2); // replaces 1 in the presenter's mailbox
+    ASSERT_TRUE(presenter.prepare(gl));
+    presenter.drawn(true);
+    presenter.finish_pass(gl);
+    presenter.swapped();
+    give(2, 3);
+    widget->clear_video_frame(); // the stream ended with 3 pending
+    widget->set_pacing_log(nullptr);
+    presenter.release(gl);
+    widget->stop_gpu_upload();
+    widget.reset();
+    std::ifstream in(path);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const auto record = [](const char* kind, int number) {
+        return std::string{"\\{\"event\":\"video_outcome\",\"kind\":\""} + kind + "\",\"frame\":" +
+            std::to_string(number) + ",\"timestamp_ns\":" + std::to_string(number * 1000) + ",\"generation\":1,";
+    };
+    EXPECT_TRUE(std::regex_search(text, std::regex{record("superseded", 1) +
+        "\"offered_ns\":[0-9]+,\"at_ns\":[0-9]+,\"by_frame\":2,\"by_timestamp_ns\":2000,"})) << text;
+    EXPECT_TRUE(std::regex_search(text, std::regex{record("presented", 2)})) << text;
+    EXPECT_TRUE(std::regex_search(text, std::regex{record("discarded", 3)})) << text;
+    std::size_t records = 0;
+    for (auto at = text.find("\"video_outcome\""); at != std::string::npos;
+         at = text.find("\"video_outcome\"", at + 1)) {
+        ++records;
+    }
+    EXPECT_EQ(records, 3U) << text;
+    EXPECT_NE(text.find("{\"event\":\"pacing_log_end\",\"dropped\":0,\"io_errors\":0}\n"), std::string::npos) << text;
 }
 
 TEST(ZeroCopyWindow, ABlockedWindowTeardownIsARenderFault) {

@@ -3169,12 +3169,14 @@ struct PacedOutlet final {
     std::optional<std::uint64_t> generation{1};
     std::optional<videotest::Pair> pair{};
 
-    explicit PacedOutlet(bool pacing) {
+    explicit PacedOutlet(bool pacing, std::uint32_t decoder_hold_units = 0) {
         VideoOutlet::IdrRecoveryHooks hooks;
         hooks.clock = [this] { return now; };
         outlet.set_idr_recovery(std::move(hooks));
         outlet.set_phone_pacing(pacing);
-        auto made = videotest::make_pair({});
+        aa::ipc::NegotiatedLimits limits{};
+        limits.decoder_hold_units = decoder_hold_units;
+        auto made = videotest::make_pair(limits);
         if (!made) { std::abort(); }
         pair.emplace(std::move(made.value()));
         outlet.install(std::move(pair->producer));
@@ -5157,6 +5159,114 @@ TEST(WiredReceiver, FourCodecsStartupThroughRealAvSinkAtZeroAndHeldDelay) {
             EXPECT_EQ(outlet.idr_snapshot().total_requests, reqs_after);
         }
     }
+}
+
+// #85: a consumer whose decoder returns a picture only once the next unit is
+// queued gets each unit 20 ms before the previous unit's slot. Its own slot
+// and the stamps do not move; a consumer without a hold is released as before.
+TEST(WiredReceiver, HeldDecoderConsumerGetsEachUnitAheadOfThePreviousSlot) {
+    using namespace std::chrono_literals;
+    for (const std::uint32_t units : {0U, 1U}) {
+        PacedOutlet f{true, units};
+        f.outlet.set_presentation_delay(200ms);
+        std::uint64_t phone = 50'000'000;
+        for (int n = 0; n < 30; ++n) {
+            ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+            phone += 33'000;
+            ASSERT_NO_FATAL_FAILURE(f.advance(33));
+        }
+        ASSERT_NO_FATAL_FAILURE(f.advance(300));
+        ASSERT_EQ(f.released.size(), 30U) << units;
+        // Nothing is queued before the first unit: it leaves at its own slot.
+        EXPECT_EQ(f.released[0].second - f.released[0].first, 200 * kMs) << units;
+        for (std::size_t i = 8; i < f.released.size(); ++i) {
+            const auto own = f.released[i].second - f.released[i].first;
+            const auto previous = f.released[i].second - f.released[i - 1].first;
+            if (units == 0) {
+                EXPECT_LE(std::abs(own - 200 * kMs), kMs) << i;
+            } else {
+                EXPECT_LE(std::abs(previous - 180 * kMs), kMs) << i;
+                EXPECT_LT(own, 150 * kMs) << i;
+            }
+        }
+        EXPECT_EQ(f.outlet.late_releases(), 0U) << units;
+        EXPECT_EQ(f.outlet.missed_slots(), 0U) << units;
+    }
+}
+
+// The previous unit's hold is read again when its successor is checked (the
+// audio it pairs with may have been written since it left early), and the
+// pacing record keeps the successor's own slot.
+TEST(WiredReceiver, HeldDecoderReleaseReadsThePreviousHoldAgain) {
+    using namespace std::chrono_literals;
+    auto now = std::chrono::steady_clock::time_point{} + 10s;
+    const auto start = now;
+    std::chrono::nanoseconds offset = 120ms;
+    std::vector<std::string> logs;
+    VideoOutlet outlet{[&](const std::string& line) { logs.push_back(line); }};
+    VideoOutlet::IdrRecoveryHooks hooks;
+    hooks.clock = [&] { return now; };
+    outlet.set_idr_recovery(std::move(hooks));
+    const auto path = testing::TempDir() + "held_decoder_pacing.jsonl";
+    std::shared_ptr<aa::wired_receiver::ReleaseLog> records =
+        aa::wired_receiver::ReleaseLog::open(path, aa::wired_receiver::release_record_json);
+    ASSERT_TRUE(records);
+    outlet.set_release_log(records);
+    aa::ipc::NegotiatedLimits limits{};
+    limits.decoder_hold_units = 1;
+    auto pair = videotest::make_pair(limits);
+    ASSERT_TRUE(pair);
+    outlet.install(std::move(pair.value().producer));
+    outlet.set_presentation_delay_source([&](aa::core::Nanoseconds) { return offset; });
+    const auto sent = [&](std::uint64_t stamp) {
+        const auto received = pair.value().consumer.receive(Milliseconds{0});
+        return received && received.value() == aa::ipc::ReceiveStatus::complete &&
+               pair.value().consumer.access_unit().timestamp_ns == stamp;
+    };
+    const auto at = [&](std::chrono::milliseconds time) {
+        now = start + time;
+        return outlet.release_held().has_value();
+    };
+    const auto frame = [&](std::uint64_t stamp) {
+        const p::MessageHeader header{p::ChannelRole::video, stamp,
+                                      aa::core::Nanoseconds{static_cast<std::int64_t>(stamp)}};
+        return outlet.on_message({header, wiredtest::kVideoIdr}).has_value();
+    };
+    ASSERT_TRUE(frame(1));
+    ASSERT_TRUE(at(33ms));
+    ASSERT_TRUE(frame(2));
+    ASSERT_TRUE(at(66ms));
+    ASSERT_TRUE(frame(3));
+    ASSERT_TRUE(at(119ms));
+    EXPECT_FALSE(sent(1));
+    // The first at its slot, and the second with it: 100 ms (the first slot
+    // less 20 ms) has passed.
+    ASSERT_TRUE(at(120ms));
+    EXPECT_TRUE(sent(1));
+    EXPECT_TRUE(sent(2));
+    // The third would leave at 133 ms (the second slot, 153 ms, less 20 ms).
+    // The audio moved: the second pairs 200 ms after its arrival.
+    offset = 200ms;
+    ASSERT_TRUE(at(212ms));
+    EXPECT_FALSE(sent(3));
+    ASSERT_TRUE(at(213ms));
+    EXPECT_TRUE(sent(3));
+    EXPECT_EQ(outlet.late_releases(), 0U);
+    EXPECT_NE(std::find(logs.begin(), logs.end(),
+                        "{\"event\":\"video_decoder_hold\",\"units\":1,\"margin_ms\":20}"),
+              logs.end());
+    outlet.close();
+    records.reset();
+    outlet.set_release_log(nullptr); // drains and ends the file
+    std::ifstream in(path);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const auto ns = [&](std::chrono::milliseconds time) {
+        return std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  (start + time).time_since_epoch()).count());
+    };
+    EXPECT_NE(text.find("\"slot_ns\":" + ns(266ms) + ",\"arrived_ns\":" + ns(66ms) +
+                        ",\"released_ns\":" + ns(213ms)),
+              std::string::npos) << text;
 }
 
 } // namespace

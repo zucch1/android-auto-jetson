@@ -309,8 +309,10 @@ core::Result<void> DisplayController::start_projection(const ipc::VideoSocketPat
         impl_->rollback_projection_start();
         return session.error();
     }
+    ipc::NegotiatedLimits offered{};
+    offered.decoder_hold_units = impl_->config.video_decoder_hold_units;
     auto connected = ipc::connect_video_consumer(
-        video_socket, ipc::VideoClientOptions{{}, ipc::current_uid(), Milliseconds{5000}});
+        video_socket, ipc::VideoClientOptions{offered, ipc::current_uid(), Milliseconds{5000}});
     if (!connected.has_value()) {
         session.value()->close();
         impl_->rollback_projection_start();

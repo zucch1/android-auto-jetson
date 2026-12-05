@@ -74,6 +74,12 @@ struct PresenterEvent final {
     std::uint64_t drawn_ns{};
     std::uint64_t observed_ns{};
     const char* reason{};
+    // The picture's publish() token. `superseded` also names the picture that
+    // replaced it, and observed_ns is when it did (§12 pacing records).
+    std::uint64_t publication{};
+    std::uint64_t by_frame{};
+    std::uint64_t by_timestamp_ns{};
+    std::uint64_t by_publication{};
 };
 
 struct PresenterCounters final {
@@ -105,8 +111,9 @@ public:
 
     // ---- Any thread ----
     // Latest wins: a pending picture replaced here goes back unused. Hidden,
-    // or of a detached generation: not accepted.
-    void publish(const consumer::gpu::ZeroCopyPicture& picture);
+    // or of a detached generation: not accepted. Returns the publication token
+    // its events carry, accepted or not (0: no slot, no events).
+    std::uint64_t publish(const consumer::gpu::ZeroCopyPicture& picture);
     // §9 step 2: no new use of this generation; what was submitted is retired
     // and its imports destroyed on the next render-thread call.
     void detach(std::uint64_t capture_generation);
@@ -138,9 +145,14 @@ public:
     void context_lost(PresenterGl& gl);
 
 private:
+    // A picture and the publication that brought it.
+    struct Published {
+        consumer::gpu::ZeroCopyPicture picture;
+        std::uint64_t publication{};
+    };
     struct Current {
         consumer::gpu::FrameLease lease;
-        consumer::gpu::ZeroCopyPicture picture;
+        Published shown;
         std::optional<consumer::gpu::SyncFd> fence;
         std::optional<consumer::gpu::ContextFinished> proof;
         bool fresh{true}; // promoted since its last bind
@@ -152,9 +164,11 @@ private:
         std::uint64_t drawn_ns{};
     };
 
-    void report(PresenterEvent::Stage stage, const consumer::gpu::ZeroCopyPicture& picture, std::uint64_t drawn_ns = 0,
-              const char* reason = nullptr) const;
-    void retire_current(PresenterGl& gl, PresenterEvent::Stage stage, const char* reason);
+    // `by`: the replacement of a superseded picture. observed_ns 0: now.
+    void report(PresenterEvent::Stage stage, const Published& published, std::uint64_t drawn_ns = 0,
+                const char* reason = nullptr, const Published* by = nullptr, std::uint64_t observed_ns = 0) const;
+    void retire_current(PresenterGl& gl, PresenterEvent::Stage stage, const char* reason,
+                        const Published* by = nullptr);
     // False when the GPU could not be proved idle: nothing was destroyed.
     [[nodiscard]] bool destroy_imports(PresenterGl& gl, const std::set<std::uint64_t>& generations, bool all);
     void orphan_imports();
@@ -177,7 +191,8 @@ private:
     const Wake wake_;
 
     mutable std::mutex mutex_;
-    std::optional<consumer::gpu::ZeroCopyPicture> pending_;
+    std::optional<Published> pending_;
+    std::uint64_t publications_{};
     std::optional<std::chrono::steady_clock::time_point> pending_since_;
     bool visible_{true};
     bool clear_requested_{};

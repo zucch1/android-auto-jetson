@@ -172,6 +172,59 @@ TEST(ZeroCopyPresenter, ALatestPublicationWinsAndTheReplacedOneGoesBackUnused) {
     EXPECT_EQ(f.presenter->counters().superseded, 1U);
 }
 
+// §12: the pacing records are built from these.
+TEST(ZeroCopyPresenter, EveryPublicationHasATokenAndItsReplacementIsNamedWithTheTime) {
+    Fixture f;
+    const auto publish = [&](std::uint32_t index, std::uint64_t frame) {
+        auto picture = f.picture(index, frame);
+        picture.timestamp_ns = frame * 1000;
+        return f.presenter->publish(picture);
+    };
+    const auto now = [] {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+    };
+    const auto first = publish(0, 1);
+    const auto before = now();
+    const auto second = publish(1, 2); // replaced in the mailbox
+    const auto after = now();
+    EXPECT_NE(first, 0U);
+    EXPECT_GT(second, first);
+    ASSERT_EQ(f.events.size(), 1U);
+    EXPECT_EQ(f.events[0].stage, Stage::superseded);
+    EXPECT_EQ(f.events[0].publication, first);
+    EXPECT_EQ(f.events[0].by_publication, second);
+    EXPECT_EQ(f.events[0].by_frame, 2U);
+    EXPECT_EQ(f.events[0].by_timestamp_ns, 2000U);
+    EXPECT_GE(f.events[0].observed_ns, before);
+    EXPECT_LE(f.events[0].observed_ns, after);
+    // Drawn, but the next one is promoted before its swap.
+    ASSERT_TRUE(f.presenter->prepare(f.gl));
+    f.presenter->drawn(true);
+    f.presenter->finish_pass(f.gl);
+    const auto third = publish(2, 3);
+    ASSERT_TRUE(f.pass());
+    ASSERT_EQ(f.events.size(), 3U);
+    EXPECT_EQ(f.events[1].stage, Stage::superseded);
+    EXPECT_EQ(f.events[1].publication, second);
+    EXPECT_EQ(f.events[1].by_publication, third);
+    EXPECT_EQ(f.events[2].stage, Stage::queued);
+    EXPECT_EQ(f.events[2].publication, third);
+    // Refused and dropped publications are settled under their own tokens.
+    const auto fourth = publish(3, 4);
+    f.presenter->set_visible(false);
+    const auto fifth = publish(4, 5);
+    ASSERT_EQ(f.events.size(), 5U);
+    EXPECT_EQ(f.events[3].stage, Stage::hidden);
+    EXPECT_EQ(f.events[3].publication, fourth);
+    EXPECT_EQ(f.events[4].stage, Stage::hidden);
+    EXPECT_EQ(f.events[4].publication, fifth);
+    EXPECT_EQ(f.events[4].by_publication, 0U);
+    EXPECT_EQ(f.presenter->publish(gpu::ZeroCopyPicture{}), 0U); // no slot, no events
+    EXPECT_EQ(f.events.size(), 5U);
+}
+
 TEST(ZeroCopyPresenter, ARedrawMakesTheEarlierFenceObsolete) {
     Fixture f;
     f.presenter->publish(f.picture(0, 1));
