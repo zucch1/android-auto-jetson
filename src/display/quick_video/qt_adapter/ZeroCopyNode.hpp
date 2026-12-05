@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 
 class QQuickWindow;
 class QOpenGLShaderProgram;
@@ -53,9 +54,16 @@ public:
     // How to ask the item's window for a render pass; cleared before the item
     // goes. Called under the scene's lock.
     void set_wake(std::function<void()> wake);
-    // The item's 100 ms check: an owed release is asked for again, and render
-    // progress while visible (§9).
+    // The item's 100 ms check: render progress while visible (§9).
     void check_progress();
+    // The scene's existing nodes, in `window` and in any other. A window the
+    // item left keeps its node, and may use this scene on its render thread,
+    // until it cleans the node up or invalidates its scene graph.
+    struct Nodes {
+        std::size_t here{};
+        std::size_t elsewhere{};
+    };
+    [[nodiscard]] Nodes nodes(const QQuickWindow* window) const;
     void fault(std::string_view cause);
     [[nodiscard]] bool faulted() const noexcept { return faulted_.load(); }
 
@@ -69,10 +77,13 @@ public:
     void invalidate();
 
 private:
+    friend class ZeroCopyNode;
     class Gl;
     ZeroCopyScene(gpu_import::ZeroCopyPresenter::Observer observer, ZeroCopyFault fault);
     void wake();
     void frame_started();
+    void node_created(const QQuickWindow* window);
+    void node_destroyed(const QQuickWindow* window);
     Gl* current_gl();
 
     const ZeroCopyFault fault_;
@@ -81,6 +92,8 @@ private:
     std::mutex wake_mutex_;
     std::function<void()> wake_;
     std::atomic<bool> faulted_{};
+    mutable std::mutex nodes_mutex_;
+    std::vector<const QQuickWindow*> node_windows_; // one per node; only compared
     std::unique_ptr<Gl> gl_; // render thread only
     consumer::gpu::CallWatchdog watchdog_;
     consumer::gpu::CallWatchdog frame_watchdog_;

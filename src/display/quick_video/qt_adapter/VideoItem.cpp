@@ -230,10 +230,7 @@ void VideoItem::enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observe
     zero_copy_->set_wake([this] {
         QMetaObject::invokeMethod(this, [this] { wake_zero_copy(); }, Qt::QueuedConnection);
     });
-    connect(&zero_copy_progress_, &QTimer::timeout, this, [this] {
-        release_unrenderable();
-        zero_copy_->check_progress();
-    });
+    connect(&zero_copy_progress_, &QTimer::timeout, this, &VideoItem::zero_copy_tick);
     zero_copy_progress_.start(100);
     update_visibility();
 }
@@ -242,25 +239,66 @@ void VideoItem::enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observe
 // when no new frame asks for a pass.
 void VideoItem::wake_zero_copy() {
     update();
+    unrenderable_retries_ = 0; // something new is owed
     if (auto* quick_window = window()) {
         if (!quick_window->isExposed()) {
             release_unrenderable();
             return;
         }
+        ++release_attempts_;
         quick_window->scheduleRenderJob(QRunnable::create([scene = zero_copy_] { scene->process_pending(); }),
                                         QQuickWindow::NoStage);
     }
 }
 
+void VideoItem::zero_copy_tick() {
+    retry_release();
+    zero_copy_->check_progress();
+}
+
+// A release still owed (a proof that failed, or a render job Qt deleted when
+// the window stopped being renderable) is tried again, once per tick and only
+// through the item's window. After a window change it waits for the old
+// window's node: that render thread may still be in the scene.
+void VideoItem::retry_release() {
+    if (!zero_copy_->presenter().release_pending()) {
+        unrenderable_retries_ = 0;
+        return;
+    }
+    auto* quick_window = window();
+    if (!quick_window) {
+        return;
+    }
+    const auto nodes = zero_copy_->nodes(quick_window);
+    if (nodes.elsewhere != 0) {
+        return;
+    }
+    if (quick_window->isExposed()) {
+        unrenderable_retries_ = 0;
+        ++release_attempts_;
+        quick_window->scheduleRenderJob(QRunnable::create([scene = zero_copy_, quick_window] {
+                                            if (scene->nodes(quick_window).elsewhere == 0) {
+                                                scene->process_pending();
+                                            }
+                                        }),
+                                        QQuickWindow::NoStage);
+    } else if (nodes.here != 0 && unrenderable_retries_ < kUnrenderableRetries) {
+        // Without a node there is nothing an invalidation reaches; one that
+        // has not taken within these ticks is not going to.
+        ++unrenderable_retries_;
+        release_unrenderable();
+    }
+}
+
 // Qt deletes a render job unrun when the window stopped being renderable
 // (stop, disconnect, minimize) and may keep the scene graph, with the lease
-// and imports in it. The progress timer also lands here for a job posted just
-// before that.
+// and imports in it.
 void VideoItem::release_unrenderable() {
     auto* quick_window = window();
     if (!quick_window || quick_window->isExposed() || !zero_copy_->presenter().release_pending()) {
         return;
     }
+    ++release_attempts_;
     const ZeroCopyScene::Teardown watched{zero_copy_};
     if (quick_window->isPersistentSceneGraph()) {
         persistence_disabled_ = quick_window;
@@ -269,11 +307,14 @@ void VideoItem::release_unrenderable() {
     quick_window->releaseResources();
 }
 
+// Only the item's own `false` is undone: a host's `true` already stands. Qt
+// reports no change of this setting, so a host's own `false`, set while the
+// item's was in effect, looks the same and is overwritten here.
 void VideoItem::restore_persistent_scene_graph() {
-    if (persistence_disabled_) {
+    if (persistence_disabled_ && !persistence_disabled_->isPersistentSceneGraph()) {
         persistence_disabled_->setPersistentSceneGraph(true);
-        persistence_disabled_.clear();
     }
+    persistence_disabled_.clear();
 }
 
 std::unique_ptr<ZeroCopyScene::Teardown> VideoItem::begin_zero_copy_teardown() {
@@ -327,6 +368,20 @@ void VideoItem::clear_upload() {
         update();
     }
 }
+
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+void ZeroCopyItemTestAccess::stop_progress_timer(VideoItem& item) {
+    item.zero_copy_progress_.stop();
+}
+
+void ZeroCopyItemTestAccess::progress_tick(VideoItem& item) {
+    item.zero_copy_tick();
+}
+
+std::uint64_t ZeroCopyItemTestAccess::release_attempts(const VideoItem& item) {
+    return item.release_attempts_;
+}
+#endif
 
 UploadScene& UploadSceneTestAccess::scene(VideoItem& item) {
     return *item.upload_;

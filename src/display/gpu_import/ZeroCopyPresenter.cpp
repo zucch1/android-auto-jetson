@@ -456,7 +456,8 @@ void ZeroCopyPresenter::release(PresenterGl& gl) {
         // destroyed and their pool holds released now. An uncovered current
         // lease was quarantined above, and the retirement fences of earlier
         // leases still hold back reclaim. A texture this context cannot delete
-        // keeps its hold.
+        // keeps its hold; so does an image eglDestroyImageKHR fails on: settle()
+        // keeps both, and tries again on the next render-thread call.
         orphan_imports();
         settle(gl);
     }

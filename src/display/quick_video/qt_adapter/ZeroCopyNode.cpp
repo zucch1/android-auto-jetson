@@ -14,6 +14,7 @@
 #include <QQuickWindow>
 #include <QVector2D>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <optional>
@@ -290,6 +291,25 @@ void ZeroCopyScene::wake() {
     }
 }
 
+ZeroCopyScene::Nodes ZeroCopyScene::nodes(const QQuickWindow* window) const {
+    const std::lock_guard lock{nodes_mutex_};
+    const auto here = static_cast<std::size_t>(std::count(node_windows_.begin(), node_windows_.end(), window));
+    return Nodes{here, node_windows_.size() - here};
+}
+
+void ZeroCopyScene::node_created(const QQuickWindow* window) {
+    const std::lock_guard lock{nodes_mutex_};
+    node_windows_.push_back(window);
+}
+
+void ZeroCopyScene::node_destroyed(const QQuickWindow* window) {
+    const std::lock_guard lock{nodes_mutex_};
+    const auto found = std::find(node_windows_.begin(), node_windows_.end(), window);
+    if (found != node_windows_.end()) {
+        node_windows_.erase(found);
+    }
+}
+
 void ZeroCopyScene::fault(std::string_view cause) {
     const std::lock_guard lock{fault_mutex_};
     if (!faulted_.exchange(true) && fault_) {
@@ -298,11 +318,6 @@ void ZeroCopyScene::fault(std::string_view cause) {
 }
 
 void ZeroCopyScene::check_progress() {
-    // A release whose glFinish proof failed stays owed: ask again, without
-    // waiting for another render job or frame.
-    if (presenter_.release_pending()) {
-        wake();
-    }
     if (!faulted() && presenter_.render_stalled(std::chrono::steady_clock::now())) {
         fault("render_progress_timeout");
     }
@@ -458,6 +473,7 @@ ZeroCopyNode::ZeroCopyNode(QQuickWindow* window, std::shared_ptr<ZeroCopyScene> 
         [scene = scene_] { scene->frame_completed(); }, Qt::DirectConnection);
     invalidated_ = QObject::connect(window, &QQuickWindow::sceneGraphInvalidated, window,
         [scene = scene_] { scene->invalidate(); }, Qt::DirectConnection);
+    scene_->node_created(window_);
 }
 
 ZeroCopyNode::~ZeroCopyNode() {
@@ -466,6 +482,7 @@ ZeroCopyNode::~ZeroCopyNode() {
     QObject::disconnect(frame_end_);
     QObject::disconnect(invalidated_);
     releaseResources();
+    scene_->node_destroyed(window_); // its window's cleanup is done
 }
 
 void ZeroCopyNode::sync(QRectF rect) {
