@@ -4,6 +4,7 @@
 #include <aa/consumer/gpu/V4l2Device.hpp>
 
 #include <chrono>
+#include <functional>
 #include <stop_token>
 
 namespace aa::consumer::gpu {
@@ -16,10 +17,14 @@ class DecoderPrewarm final : public V4l2Device {
 
 public:
     enum class Trigger { startup, session };
-    enum class Wait { idle, finished, timed_out, stopped };
+    enum class Wait { none, finished, timed_out, skipped, stopped };
+    using Log = std::function<void(std::string)>;
 
     DecoderPrewarm(std::shared_ptr<V4l2Device> device, std::string path,
                    std::chrono::milliseconds wait_limit = kDecoderPrewarmWait);
+    // Set before publishing the runtime. The callback must enqueue without
+    // waiting for its sink and remain safe after the display shuts down.
+    void set_log(Log log);
     bool start(Trigger trigger) noexcept; // true if a worker was launched
 
     // Prevents a new pre-warm from starting between the wait and the real open.
@@ -45,6 +50,7 @@ private:
     const std::string path_;
     const std::chrono::milliseconds wait_limit_;
     const std::shared_ptr<State> state_;
+    Log log_;
 };
 
 } // namespace aa::consumer::gpu

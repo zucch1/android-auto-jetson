@@ -526,9 +526,17 @@ private:
             // starting either the qualified-open deadline or the call watchdog.
             const auto started = Clock::now();
             const auto result = opening.wait(shared_->stop.get_token());
-            if (result == DecoderPrewarm::Wait::finished || result == DecoderPrewarm::Wait::timed_out) {
+            const char* outcome = nullptr;
+            switch (result) {
+            case DecoderPrewarm::Wait::finished: outcome = "finished"; break;
+            case DecoderPrewarm::Wait::timed_out: outcome = "timed_out"; break;
+            case DecoderPrewarm::Wait::skipped: outcome = "skipped_stuck_prewarm"; break;
+            case DecoderPrewarm::Wait::none:
+            case DecoderPrewarm::Wait::stopped: break;
+            }
+            if (outcome) {
                 shared_->emit(JsonLine{"gpu_decoder_prewarm_wait"}
-                                  .add("result", result == DecoderPrewarm::Wait::finished ? "finished" : "timed_out")
+                                  .add("result", outcome)
                                   .number("duration_ms", milliseconds_since(started)));
             }
             const std::lock_guard lock{shared_->mutex};

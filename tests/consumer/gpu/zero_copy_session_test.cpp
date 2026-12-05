@@ -296,9 +296,9 @@ TEST(DecoderPrewarm, WaitsForWarmupBeforeStartingTheOpenDeadline) {
     EXPECT_FALSE(harness.state->restart_required());
 }
 
-TEST(DecoderPrewarm, OpensAfterTheBoundEvenIfWarmupIsStillStuck) {
+TEST(DecoderPrewarm, AStuckWorkerDelaysOnlyTheFirstQualifiedOpen) {
     Harness harness;
-    constexpr auto wait_limit = 200ms;
+    constexpr auto wait_limit = 500ms;
     harness.prewarm = std::make_shared<DecoderPrewarm>(harness.decoder, harness.runtime().device_path, wait_limit);
     harness.decoder->block_open();
     ASSERT_TRUE(harness.prewarm->start(DecoderPrewarm::Trigger::startup));
@@ -316,6 +316,19 @@ TEST(DecoderPrewarm, OpensAfterTheBoundEvenIfWarmupIsStillStuck) {
     EXPECT_EQ(harness.decoder->closes(), 0U);
     EXPECT_EQ(harness.session->report().faults, 0U);
     EXPECT_FALSE(harness.state->restart_required());
+
+    harness.drop_pictures();
+    harness.session.reset();
+    ASSERT_EQ(harness.state->join_retired(5s), 0U);
+    ASSERT_EQ(harness.decoder->closes(), 1U);
+    harness.open();
+    ASSERT_TRUE(harness.session);
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    ASSERT_TRUE(harness.submit(p_au()).has_value());
+    EXPECT_TRUE(Harness::wait_until([&] { return harness.decoder->opens() == 2; }, wait_limit / 2));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() != 0; }));
+    EXPECT_TRUE(harness.saw_event("\"event\":\"gpu_decoder_prewarm_wait\",\"result\":\"skipped_stuck_prewarm\""));
+    EXPECT_EQ(DecoderPrewarm::Opening{harness.prewarm.get()}.wait({}), DecoderPrewarm::Wait::none);
 }
 
 TEST(DecoderPrewarm, ShutdownCancelsTheWaitAndCanLeaveABlockedOpenBehind) {

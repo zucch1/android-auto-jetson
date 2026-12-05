@@ -43,4 +43,4 @@ for path in ("software", "automatic"):
                           input="quit\n", text=True, capture_output=True, timeout=15)
     assert proc.returncode == 0, proc
     assert any(json.loads(line).get("event") == "ready" for line in proc.stdout.splitlines()), proc
-    assert "gpu_decoder_prewarm" not in proc.stderr, proc
+    assert "gpu_decoder_prewarm" not in proc.stdout + proc.stderr, proc
