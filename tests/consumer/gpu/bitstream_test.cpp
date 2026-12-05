@@ -4,6 +4,11 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <initializer_list>
+#include <memory>
 #include <set>
 #include <vector>
 
@@ -208,6 +213,364 @@ TEST(Bitstream, SetsADecoderWouldSkipOrThatComeTooEarlyProveNothing) {
     auto before = h265;
     std::swap(before[1], before[2]); // the PPS ahead of its SPS
     EXPECT_FALSE(inspect_access_unit(VideoCodec::h265, joined(before)).references_resolved);
+}
+
+// RBSP bits, written out as a NAL unit with stop bit and emulation prevention.
+class NalWriter final {
+public:
+    NalWriter& bit(bool value) {
+        written_.push_back(value);
+        return *this;
+    }
+    NalWriter& bits(std::uint64_t value, unsigned width) {
+        for (unsigned i = width; i-- > 0;) {
+            bit(((value >> i) & 1U) != 0);
+        }
+        return *this;
+    }
+    NalWriter& repeat(bool value, unsigned count) {
+        written_.insert(written_.end(), count, value);
+        return *this;
+    }
+    NalWriter& ue(std::uint32_t value) {
+        const std::uint64_t code = std::uint64_t{value} + 1;
+        const auto width = static_cast<unsigned>(std::bit_width(code));
+        return repeat(false, width - 1).bits(code, width);
+    }
+    [[nodiscard]] std::vector<std::uint8_t> nal(std::vector<std::uint8_t> out) const {
+        auto rbsp = written_;
+        rbsp.push_back(true); // rbsp_stop_one_bit
+        rbsp.resize((rbsp.size() + 7) / 8 * 8);
+        unsigned zeros = 0;
+        for (std::size_t at = 0; at < rbsp.size(); at += 8) {
+            unsigned byte = 0;
+            for (std::size_t i = at; i < at + 8; ++i) {
+                byte = (byte << 1U) | (rbsp[i] ? 1U : 0U);
+            }
+            if (zeros >= 2 && byte <= 3) {
+                out.push_back(3);
+                zeros = 0;
+            }
+            out.push_back(static_cast<std::uint8_t>(byte));
+            zeros = byte == 0 ? zeros + 1 : 0;
+        }
+        return out;
+    }
+
+private:
+    std::vector<bool> written_;
+};
+
+// The 720p known IDR's sets, and hand-written PPS and slice headers around them.
+struct Headers final {
+    explicit Headers(VideoCodec c) : codec(c), h264(c == VideoCodec::h264) {
+        original = nals_of(find_known_idr(codec, 8, 1280, 720)->access_unit);
+        const auto& slice_nal = original.at(h264 ? 2 : 3);
+        slice_header.assign(slice_nal.begin(), slice_nal.begin() + (h264 ? 1 : 2));
+        const auto& pps_nal = original.at(h264 ? 1 : 2);
+        pps_header.assign(pps_nal.begin(), pps_nal.begin() + (h264 ? 1 : 2));
+    }
+    [[nodiscard]] std::vector<std::uint8_t> vps() const { return original.at(0); } // H.265 only
+    // The known SPS under another seq_parameter_set_id.
+    [[nodiscard]] std::vector<std::uint8_t> sps(std::uint32_t id) const {
+        const auto& nal = original.at(h264 ? 0 : 1);
+        const std::size_t header = h264 ? 1 : 2;
+        std::vector<bool> bits;
+        unsigned zeros = 0;
+        for (std::size_t at = header; at < nal.size(); ++at) {
+            if (zeros >= 2 && nal[at] == 3) {
+                zeros = 0;
+                continue;
+            }
+            for (unsigned i = 8; i-- > 0;) {
+                bits.push_back(((unsigned{nal[at]} >> i) & 1U) != 0);
+            }
+            zeros = nal[at] == 0 ? zeros + 1 : 0;
+        }
+        if (!h264) {
+            EXPECT_EQ((nal[2] >> 1U) & 7U, 0U); // one sub-layer: a 96-bit profile_tier_level
+        }
+        const std::size_t id_at = sps_id_bit();
+        EXPECT_TRUE(bits.at(id_at)); // the known SPS has ID 0, a single one bit
+        std::size_t stop = bits.size() - 1;
+        while (!bits[stop]) {
+            --stop;
+        }
+        NalWriter writer;
+        for (std::size_t at = 0; at < id_at; ++at) {
+            writer.bit(bits[at]);
+        }
+        writer.ue(id);
+        for (std::size_t at = id_at + 1; at < stop; ++at) {
+            writer.bit(bits[at]);
+        }
+        return writer.nal({nal.begin(), nal.begin() + static_cast<std::ptrdiff_t>(header)});
+    }
+    // Bits of the SPS RBSP ahead of seq_parameter_set_id.
+    [[nodiscard]] std::size_t sps_id_bit() const { return h264 ? 24 : 4 + 3 + 1 + 96; }
+    [[nodiscard]] std::vector<std::uint8_t> pps(std::uint32_t id, std::uint32_t sps_id) const {
+        return NalWriter{}.ue(id).ue(sps_id).nal(pps_header);
+    }
+    // The slice header fields ahead of the PPS ID.
+    [[nodiscard]] NalWriter slice_start(bool first = true) const {
+        NalWriter writer;
+        if (h264) {
+            writer.ue(first ? 0 : 40).ue(7); // first_mb_in_slice, slice_type I
+        } else {
+            writer.bit(first).bit(false); // first_slice_segment, no_output_of_prior_pics (IRAP)
+        }
+        return writer;
+    }
+    [[nodiscard]] std::vector<std::uint8_t> slice(std::uint32_t pps_id, bool first = true) const {
+        return slice_start(first).ue(pps_id).nal(slice_header);
+    }
+    // The VPS (H.265) and the SPS under each of `sps_ids`.
+    [[nodiscard]] std::vector<std::vector<std::uint8_t>> sequence_sets(
+        std::initializer_list<std::uint32_t> sps_ids = {0}) const {
+        std::vector<std::vector<std::uint8_t>> nals;
+        if (!h264) {
+            nals.push_back(vps());
+        }
+        for (const std::uint32_t id : sps_ids) {
+            nals.push_back(sps(id));
+        }
+        return nals;
+    }
+
+    VideoCodec codec;
+    bool h264;
+    std::vector<std::vector<std::uint8_t>> original;
+    std::vector<std::uint8_t> slice_header;
+    std::vector<std::uint8_t> pps_header;
+};
+
+std::vector<std::vector<std::uint8_t>> plus(std::vector<std::vector<std::uint8_t>> nals,
+                                            std::initializer_list<std::vector<std::uint8_t>> more) {
+    nals.insert(nals.end(), more);
+    return nals;
+}
+
+// From a buffer of exactly the AU's size, so a sanitizer sees any read past it.
+AccessUnitInfo inspect_exact(VideoCodec codec, const std::vector<std::uint8_t>& au) {
+    const auto exact = std::make_unique<std::uint8_t[]>(au.size());
+    std::copy(au.begin(), au.end(), exact.get());
+    return inspect_access_unit(codec, {exact.get(), au.size()});
+}
+
+bool resolves(VideoCodec codec, const std::vector<std::vector<std::uint8_t>>& nals) {
+    return inspect_exact(codec, joined(nals)).references_resolved;
+}
+
+constexpr std::array kCodecs{VideoCodec::h264, VideoCodec::h265};
+
+TEST(Bitstream, SlicesUnderTwoPpsOfOneSpsResolve) {
+    for (const VideoCodec codec : kCodecs) {
+        SCOPED_TRACE(static_cast<int>(codec));
+        const Headers h{codec};
+        const auto au = plus(h.sequence_sets(), {h.pps(0, 0), h.pps(1, 0), h.slice(0), h.slice(1, false)});
+        const auto info = inspect_exact(codec, joined(au));
+        ASSERT_FALSE(info.error) << *info.error;
+        EXPECT_TRUE(info.references_resolved);
+        EXPECT_TRUE(info.self_configuring(codec));
+        EXPECT_EQ(info.parameter_sets.size(), h.h264 ? 3U : 4U);
+        EXPECT_EQ(info.sequence, inspect_access_unit(codec, joined(h.original)).sequence);
+        // Each slice needs its own PPS.
+        for (const std::uint32_t only : {0U, 1U}) {
+            EXPECT_FALSE(resolves(codec, plus(h.sequence_sets(), {h.pps(only, 0), h.slice(0), h.slice(1, false)})))
+                << only;
+        }
+    }
+}
+
+TEST(Bitstream, SlicesUnderTwoPpsOfTwoSpsNeedBothSps) {
+    for (const VideoCodec codec : kCodecs) {
+        SCOPED_TRACE(static_cast<int>(codec));
+        const Headers h{codec};
+        EXPECT_EQ(h.sps(0), h.original.at(h.h264 ? 0 : 1)); // the rewrite is faithful
+        const auto tail = {h.pps(0, 0), h.pps(1, 1), h.slice(0), h.slice(1, false)};
+        const auto info = inspect_exact(codec, joined(plus(h.sequence_sets({0, 1}), tail)));
+        ASSERT_FALSE(info.error) << *info.error;
+        EXPECT_TRUE(info.references_resolved);
+        EXPECT_TRUE(info.self_configuring(codec));
+        EXPECT_EQ(info.parameter_sets.size(), h.h264 ? 4U : 5U);
+        for (const std::uint32_t only : {0U, 1U}) {
+            const auto missing = inspect_exact(codec, joined(plus(h.sequence_sets({only}), tail)));
+            ASSERT_FALSE(missing.error) << *missing.error;
+            EXPECT_TRUE(missing.has_sps) << only;
+            EXPECT_FALSE(missing.references_resolved) << only;
+            EXPECT_FALSE(missing.self_configuring(codec)) << only;
+        }
+    }
+}
+
+TEST(Bitstream, ATruncatedSliceHeaderProvesNothing) {
+    for (const VideoCodec codec : kCodecs) {
+        SCOPED_TRACE(static_cast<int>(codec));
+        const Headers h{codec};
+        const std::uint32_t id = h.h264 ? 200 : 63; // an ID that spans a byte boundary
+        const auto sets = plus(h.sequence_sets(), {h.pps(0, 0), h.pps(id, 0)});
+        const auto whole = h.slice(id);
+        ASSERT_TRUE(resolves(codec, plus(sets, {whole})));
+        for (std::size_t length = h.slice_header.size(); length < whole.size(); ++length) {
+            const std::vector<std::uint8_t> cut{whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(length)};
+            EXPECT_FALSE(resolves(codec, plus(sets, {cut}))) << length;
+            EXPECT_FALSE(resolves(codec, plus(sets, {h.slice(0), cut}))) << length; // one bad slice is enough
+            EXPECT_FALSE(resolves(codec, plus(sets, {cut, h.slice(0, false)}))) << length;
+        }
+    }
+}
+
+// Zero bytes between NAL units (here the first byte of a four-byte start code)
+// are not part of the header: they must not complete a cut Exp-Golomb code.
+TEST(Bitstream, ZerosAfterACutHeaderDoNotCompleteIt) {
+    for (const VideoCodec codec : kCodecs) {
+        SCOPED_TRACE(static_cast<int>(codec));
+        const Headers h{codec};
+        // A slice cut inside its PPS ID, which zeros would turn into `slice_id`.
+        const std::uint32_t slice_id = h.h264 ? 1 : 31;
+        auto slice = h.slice_header;
+        if (h.h264) {
+            slice.push_back(0x99); // "1", "00110" (slice_type), "01" of "010"
+        } else {
+            slice.push_back(0x81); // flags "10", "000001" of ue(31)
+        }
+        const auto sets = plus(h.sequence_sets(), {h.pps(0, 0), h.pps(slice_id, 0)});
+        EXPECT_FALSE(resolves(codec, plus(sets, {slice})));
+        EXPECT_FALSE(resolves(codec, plus(sets, {slice, h.slice(0, false)})));
+        auto padded = joined(plus(sets, {slice}));
+        padded.insert(padded.end(), 3, 0);
+        EXPECT_FALSE(inspect_exact(codec, padded).references_resolved);
+        // A PPS cut inside its SPS ID: pps_id 3, "001" of ue(3).
+        auto pps = h.pps_header;
+        pps.push_back(0x21);
+        EXPECT_FALSE(resolves(codec, plus(h.sequence_sets({3}), {pps, h.slice(3)})));
+    }
+}
+
+TEST(Bitstream, ATruncatedPpsProvesNothing) {
+    for (const VideoCodec codec : kCodecs) {
+        SCOPED_TRACE(static_cast<int>(codec));
+        const Headers h{codec};
+        const std::uint32_t id = h.h264 ? 200 : 63;
+        const auto sets = h.sequence_sets({3});
+        const auto whole = h.pps(id, 3);
+        ASSERT_TRUE(resolves(codec, plus(sets, {whole, h.slice(id)})));
+        for (std::size_t length = h.pps_header.size(); length < whole.size(); ++length) {
+            const std::vector<std::uint8_t> cut{whole.begin(), whole.begin() + static_cast<std::ptrdiff_t>(length)};
+            EXPECT_FALSE(resolves(codec, plus(sets, {cut, h.slice(id)}))) << length;
+            EXPECT_FALSE(resolves(codec, plus(sets, {h.slice(id), cut}))) << length;
+        }
+    }
+}
+
+TEST(Bitstream, APpsWithAnOutOfRangeIdProvesNothing) {
+    for (const VideoCodec codec : kCodecs) {
+        SCOPED_TRACE(static_cast<int>(codec));
+        const Headers h{codec};
+        const std::uint32_t sps_limit = h.h264 ? 32 : 16;
+        for (const std::uint32_t sps_id : {sps_limit, 1000U, 0xfffffffeU}) {
+            SCOPED_TRACE(sps_id);
+            EXPECT_FALSE(resolves(codec, plus(h.sequence_sets(), {h.pps(0, sps_id), h.slice(0)})));
+            // Not even behind an SPS that claims the same ID.
+            EXPECT_FALSE(resolves(codec, plus(h.sequence_sets({sps_id}), {h.pps(0, sps_id), h.slice(0)})));
+            // And as a redefinition it withdraws the good PPS.
+            EXPECT_FALSE(resolves(codec, plus(h.sequence_sets(), {h.pps(0, 0), h.pps(0, sps_id), h.slice(0)})));
+        }
+        const std::uint32_t pps_limit = h.h264 ? 256 : 64;
+        EXPECT_TRUE(resolves(codec, plus(h.sequence_sets(), {h.pps(pps_limit - 1, 0), h.slice(pps_limit - 1)})));
+        EXPECT_FALSE(resolves(codec, plus(h.sequence_sets(), {h.pps(pps_limit, 0), h.slice(pps_limit)})));
+    }
+}
+
+TEST(Bitstream, OverlongExpGolombCodesAreRejected) {
+    for (const VideoCodec codec : kCodecs) {
+        SCOPED_TRACE(static_cast<int>(codec));
+        const Headers h{codec};
+        const auto good = plus(h.sequence_sets(), {h.pps(0, 0)});
+        for (const unsigned zeros : {32U, 33U, 64U, 4096U}) {
+            SCOPED_TRACE(zeros);
+            const auto garbage = [zeros](NalWriter writer, const std::vector<std::uint8_t>& header) {
+                return writer.repeat(false, zeros).repeat(true, 64).nal(header);
+            };
+            // In every Exp-Golomb field of the slice header.
+            std::vector<std::vector<std::uint8_t>> slices{garbage(h.slice_start(), h.slice_header)};
+            if (h.h264) {
+                slices.push_back(garbage(NalWriter{}, h.slice_header));         // first_mb_in_slice
+                slices.push_back(garbage(NalWriter{}.ue(0), h.slice_header));   // slice_type
+            }
+            for (const auto& slice : slices) {
+                EXPECT_FALSE(resolves(codec, plus(good, {slice})));
+                EXPECT_FALSE(resolves(codec, plus(good, {h.slice(0), slice})));
+            }
+            // As the PPS ID and as the SPS ID of a PPS.
+            for (const auto& pps : {garbage(NalWriter{}, h.pps_header), garbage(NalWriter{}.ue(0), h.pps_header)}) {
+                EXPECT_FALSE(resolves(codec, plus(h.sequence_sets(), {pps, h.slice(0)})));
+            }
+            // As the SPS ID of the SPS itself, behind the fields ahead of it.
+            NalWriter writer;
+            if (h.h264) {
+                writer.bits(66, 8).bits(0, 8).bits(31, 8); // profile, constraints, level
+            } else {
+                writer.bits(0, 4).bits(0, 3).bit(true); // VPS ID, sub-layers, nesting
+                for (unsigned i = 0; i < 12; ++i) {
+                    writer.bits(1, 8); // profile_tier_level, only skipped over
+                }
+            }
+            auto nals = h.sequence_sets();
+            nals.back() = garbage(writer, {nals.back().begin(), nals.back().begin() + (h.h264 ? 1 : 2)});
+            const auto info = inspect_exact(codec, joined(plus(nals, {h.pps(0, 0), h.slice(0)})));
+            EXPECT_TRUE(info.error);
+            EXPECT_FALSE(info.references_resolved);
+        }
+    }
+}
+
+TEST(Bitstream, AnIncompleteNalHeaderProvesNothing) {
+    for (const VideoCodec codec : kCodecs) {
+        SCOPED_TRACE(static_cast<int>(codec));
+        const Headers h{codec};
+        const auto idr = joined(h.original);
+        ASSERT_TRUE(inspect_exact(codec, idr).self_configuring(codec));
+        // A start code with nothing behind it and, H.265, with half a header.
+        std::vector<std::vector<std::uint8_t>> empties{{0, 0, 1}, {0, 0, 0, 1}};
+        if (!h.h264) {
+            empties.push_back({0, 0, 1, 0x26});
+        }
+        for (const auto& empty : empties) {
+            SCOPED_TRACE(testing::PrintToString(empty));
+            // Followed only by the end of the AU, or by trailing zeros.
+            for (const std::size_t zeros : {0U, 1U, 2U, 5U}) {
+                auto au = idr;
+                au.insert(au.end(), empty.begin(), empty.end());
+                au.insert(au.end(), zeros, 0);
+                const auto appended = inspect_exact(codec, au);
+                EXPECT_TRUE(appended.random_access);
+                EXPECT_FALSE(appended.references_resolved) << zeros;
+                EXPECT_FALSE(appended.self_configuring(codec)) << zeros;
+            }
+            // Followed by a three- or four-byte start code (`joined` writes four).
+            for (const std::ptrdiff_t skipped : {1, 0}) {
+                auto au = empty;
+                au.insert(au.end(), idr.begin() + skipped, idr.end());
+                const auto prefixed = inspect_exact(codec, au);
+                EXPECT_TRUE(prefixed.random_access);
+                EXPECT_FALSE(prefixed.references_resolved) << skipped;
+                EXPECT_FALSE(prefixed.self_configuring(codec)) << skipped;
+            }
+        }
+        // Four-byte start codes everywhere and zeros at the end add no NAL.
+        auto trailed = idr;
+        trailed.insert(trailed.end(), 5, 0);
+        EXPECT_TRUE(inspect_exact(codec, trailed).self_configuring(codec));
+        // Zero padding behind a whole NAL is not another NAL.
+        std::vector<std::uint8_t> padded;
+        for (const auto& nal : h.original) {
+            padded.insert(padded.end(), {0, 0, 0, 0, 0, 1});
+            padded.insert(padded.end(), nal.begin(), nal.end());
+        }
+        padded.insert(padded.end(), 5, 0);
+        EXPECT_TRUE(inspect_exact(codec, padded).self_configuring(codec));
+    }
 }
 
 TEST(Bitstream, TruncatedOrForeignInputIsAnError) {
