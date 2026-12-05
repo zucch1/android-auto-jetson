@@ -81,7 +81,7 @@ struct Rig {
     void start(unsigned frames) {
         const protocol::VideoProfile profile{kWidth, kHeight, 30};
         auto prepared = zero_copy::prepare(std::string{std::getenv("AA_GPU_QUALIFICATION_ALLOWLIST")},
-                                           std::span{&profile, 1});
+                                           std::span{&profile, 1}, /*enable_prewarm=*/true);
         ASSERT_TRUE(std::holds_alternative<zero_copy::Setup>(prepared))
             << std::get<zero_copy::SetupFailure>(prepared).message;
         auto& setup = std::get<zero_copy::Setup>(prepared);

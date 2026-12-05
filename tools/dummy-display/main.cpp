@@ -32,6 +32,7 @@
 #include <QTimer>
 #ifdef AA_DISPLAY_ZERO_COPY
 #include "ZeroCopyDisplay.hpp"
+#include <aa/consumer/gpu/DecoderPrewarm.hpp>
 #include <QSurfaceFormat>
 #endif
 
@@ -344,7 +345,8 @@ int display_main(int argc, char** argv) {
 #ifdef AA_DISPLAY_ZERO_COPY
     std::optional<aa::display::zero_copy::Setup> zero_copy_setup;
     if (zero_copy) {
-        auto prepared = aa::display::zero_copy::prepare(pipeline.gpu_qualification_allowlist, video_profiles);
+        auto prepared = aa::display::zero_copy::prepare(pipeline.gpu_qualification_allowlist, video_profiles,
+                                                        !check_only);
         if (const auto* failure = std::get_if<aa::display::zero_copy::SetupFailure>(&prepared)) {
             std::fprintf(stderr, "%s: %s\n", aa::to_string(failure->code).data(), failure->message.c_str());
             return 2;
@@ -415,6 +417,13 @@ int display_main(int argc, char** argv) {
     // What decode owners and the zero-copy presenter send goes through here:
     // an adopted owner can outlive everything declared in this function.
     const auto producers = std::make_shared<aa::display::ProducerEndpoint>(telemetry);
+#ifdef AA_DISPLAY_ZERO_COPY
+    if (zero_copy_setup) {
+        auto& prewarm = *zero_copy_setup->runtime.prewarm;
+        prewarm.set_log([producers](std::string line) { producers->enqueue(std::move(line)); });
+        prewarm.start(aa::consumer::gpu::DecoderPrewarm::Trigger::startup);
+    }
+#endif
     config.on_decode_completion = [producers](const aa::consumer::DecodeCompletion& event) {
         producers->enqueue(aa::consumer::decode_completion_json(event));
     };

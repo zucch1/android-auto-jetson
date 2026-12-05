@@ -3,6 +3,7 @@
 
 #include "EglKnownFrameChecker.hpp"
 
+#include <aa/consumer/gpu/DecoderPrewarm.hpp>
 #include <aa/consumer/gpu/PlatformProbe.hpp>
 #include <aa/consumer/gpu/QualificationAllowlist.hpp>
 #include <aa/consumer/gpu/ZeroCopyPicture.hpp>
@@ -99,7 +100,8 @@ private:
 } // namespace
 
 std::variant<Setup, SetupFailure> prepare(const std::optional<std::string>& qualification_allowlist,
-                                          std::span<const protocol::VideoProfile> profiles) {
+                                          std::span<const protocol::VideoProfile> profiles,
+                                          bool enable_prewarm) {
     using consumer::GpuRefusal;
     using consumer::Refusal;
     if (!consumer::gpu_v4l2_backend_built()) {
@@ -143,6 +145,9 @@ std::variant<Setup, SetupFailure> prepare(const std::optional<std::string>& qual
                                + std::string{protocol::codec_name(profile.codec)} + "; platform fingerprint "
                                + setup.fingerprint);
         }
+    }
+    if (enable_prewarm) {
+        setup.runtime.prewarm = std::make_shared<gpu::DecoderPrewarm>(setup.runtime.device, setup.runtime.device_path);
     }
     return setup;
 }

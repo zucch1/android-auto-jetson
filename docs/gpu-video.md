@@ -248,6 +248,20 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   stream's wait.
 - **Output identity** follows codec-specific parsing and framing, including reordered, hidden and multiple outputs.
   Reference AUs are never skipped to pace display.
+- **Cold decoder open (#306, PR 8).** With explicit `--video-path=gpu_zero_copy`, the display starts a background
+  pre-warm after startup admission and repeats it at session creation if no decoder is open and no pre-warm is
+  running. The worker uses the loaded libv4l2 device for a throwaway open, `QUERYCAP` and close. This warms the
+  NVIDIA multimedia and CUDA libraries in the page cache. The queued `gpu_decoder_prewarm` telemetry records the
+  worker ID, start, trigger, duration and result.
+  The pre-warm and qualified open share the NVIDIA library-loader path, so the decode owner waits for an in-flight
+  pre-warm before starting the qualified-open deadline and watchdog. The wait is a new, non-approved tunable
+  (`kDecoderPrewarmWait`, currently 3 s). At the bound, the owner logs `gpu_decoder_prewarm_wait` with
+  `result=timed_out` and proceeds under the existing watchdog. A stuck pre-warm delays only the first qualified open
+  by up to 3 s and suppresses further pre-warms until it finishes. The first skipped wait logs
+  `result=skipped_stuck_prewarm`. With a warm cache, the session pre-warm adds about 12–15 ms before the first frame
+  while the real open waits for it. End-of-stream caps the wait at the remaining drain budget. A terminal refusal
+  or shutdown cancels the wait. These session limits leave the worker's timeout status alone, and shutdown leaves
+  a stalled worker detached. Pre-warm failures do not affect admission or GPU fault accounting.
 - **Opening a qualified-layout handle** (first open, and every reopen). The first real self-configuring random-access
   AU is **held by the worker, not submitted**, until step 5.
   1. Open a new handle with a new `capture_generation`. Submit the built-in known IDR of the held AU's class

@@ -7,6 +7,7 @@
 #include "../consumer/gpu/GpuFakes.hpp"
 #include "../consumer/gpu/MockDecoder.hpp"
 
+#include <aa/consumer/gpu/DecoderPrewarm.hpp>
 #include <aa/consumer/gpu/KnownFrame.hpp>
 #include <aa/consumer/gpu/ZeroCopyPicture.hpp>
 
@@ -19,6 +20,7 @@
 #include <linux/videodev2.h>
 
 #include <algorithm>
+#include <future>
 #include <thread>
 
 namespace aa::display::zero_copy {
@@ -70,6 +72,46 @@ TEST(ZeroCopyDisplay, DefaultBuildRefusesTheSetupAsNotBuilt) {
     ASSERT_TRUE(std::holds_alternative<SetupFailure>(result));
     EXPECT_EQ(std::get<SetupFailure>(result).code, ErrorCode::channel_unsupported_capability);
     EXPECT_EQ(std::get<SetupFailure>(result).message, "gpu_zero_copy: not_built (cause AA_ENABLE_GPU_V4L2)");
+}
+
+TEST(ZeroCopyDisplay, ABlockedTelemetrySinkDoesNotHoldTheDecoderPrewarm) {
+    std::promise<void> sink_started;
+    auto entered = sink_started.get_future();
+    std::promise<void> release_sink;
+    auto unblocked = release_sink.get_future().share();
+    std::vector<std::string> written;
+    TelemetryWriter telemetry{[&](const std::string& line) {
+        if (written.empty()) {
+            sink_started.set_value();
+            unblocked.wait();
+        }
+        written.push_back(line);
+        return true;
+    }};
+    const auto producers = std::make_shared<ProducerEndpoint>(telemetry);
+    const auto decoder = std::make_shared<test::MockDecoder>();
+    gpu::DecoderPrewarm prewarm{decoder, "/dev/null"};
+    auto result_queued = std::make_shared<std::promise<void>>();
+    auto finished = result_queued->get_future();
+    prewarm.set_log([producers, result_queued](std::string line) {
+        const bool final = line.find("\"result\":\"ok\"") != std::string::npos;
+        producers->enqueue(std::move(line));
+        if (final) {
+            result_queued->set_value();
+        }
+    });
+
+    EXPECT_TRUE(prewarm.start(gpu::DecoderPrewarm::Trigger::startup));
+    EXPECT_EQ(entered.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(finished.wait_for(2s), std::future_status::ready);
+    EXPECT_EQ(decoder->closes(), 1U);
+    EXPECT_EQ(gpu::DecoderPrewarm::Opening{&prewarm}.wait({}), gpu::DecoderPrewarm::Wait::none);
+    release_sink.set_value();
+    producers->disable();
+    ASSERT_TRUE(telemetry.close());
+    ASSERT_EQ(written.size(), 2U);
+    EXPECT_NE(written.front().find("\"result\":\"started\""), std::string::npos);
+    EXPECT_NE(written.back().find("\"result\":\"ok\""), std::string::npos);
 }
 
 TEST(ZeroCopyDisplay, SessionsDeliverLeasedPicturesThroughTheDecodeSeam) {

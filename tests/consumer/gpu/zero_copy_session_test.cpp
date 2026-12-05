@@ -7,6 +7,7 @@
 
 #include <aa/consumer/gpu/ZeroCopySession.hpp>
 #include <aa/consumer/gpu/Bitstream.hpp>
+#include <aa/consumer/gpu/DecoderPrewarm.hpp>
 
 #include <gtest/gtest.h>
 
@@ -15,6 +16,7 @@
 
 #include <atomic>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <thread>
 
@@ -100,6 +102,7 @@ struct Harness {
     std::shared_ptr<FakeChecker> checker = std::make_shared<FakeChecker>();
     std::shared_ptr<test::FakeFences> fences = std::make_shared<test::FakeFences>();
     std::shared_ptr<GpuPathState> state = std::make_shared<GpuPathState>();
+    std::shared_ptr<DecoderPrewarm> prewarm;
     std::mutex mutex;
     std::vector<ZeroCopyPicture> pictures; // delivered and still held
     std::vector<std::uint64_t> seen;       // every delivered frame id
@@ -129,6 +132,7 @@ struct Harness {
         runtime.platform = test::test_platform();
         runtime.allowlist = std::make_shared<LayoutAllowlist>(std::vector<LayoutEntry>{mock_entry(status)});
         runtime.state = state;
+        runtime.prewarm = prewarm;
         return runtime;
     }
     ZeroCopyConfig config() {
@@ -232,6 +236,246 @@ struct Harness {
     }
     std::vector<ErrorCode> errors;
 };
+
+TEST(DecoderPrewarm, OnlyAnOptedInRuntimeWarmsBeforeTheFirstAccessUnit) {
+    Harness unconfigured;
+    unconfigured.open();
+    ASSERT_TRUE(unconfigured.session);
+    unconfigured.session->close();
+    EXPECT_EQ(unconfigured.decoder->opens(), 0U);
+
+    Harness opted_in;
+    opted_in.prewarm = std::make_shared<DecoderPrewarm>(opted_in.decoder, opted_in.runtime().device_path);
+    ASSERT_TRUE(opted_in.prewarm->start(DecoderPrewarm::Trigger::startup));
+    ASSERT_TRUE(Harness::wait_until([&] { return opted_in.decoder->closes() == 1; }));
+    EXPECT_EQ(opted_in.decoder->ioctls(), 1U); // QUERYCAP only
+
+    // Once the startup attempt finishes, a session can try again.
+    ASSERT_TRUE(Harness::wait_until([&] { return opted_in.prewarm->start(DecoderPrewarm::Trigger::session); }));
+    ASSERT_TRUE(Harness::wait_until([&] { return opted_in.decoder->closes() == 2; }));
+    EXPECT_EQ(opted_in.decoder->ioctls(), 2U);
+}
+
+TEST(DecoderPrewarm, SessionStartAttemptsAWarmupAndIgnoresItsFailure) {
+    Harness harness{test::MockKnobs{.fail_querycap = true}};
+    harness.prewarm = std::make_shared<DecoderPrewarm>(harness.decoder, harness.runtime().device_path);
+    harness.open();
+    ASSERT_TRUE(harness.session);
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.decoder->closes() == 1; }));
+    EXPECT_EQ(harness.decoder->ioctls(), 1U);
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    ASSERT_TRUE(harness.submit(p_au()).has_value());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() != 0; }));
+    EXPECT_EQ(harness.session->report().faults, 0U);
+    EXPECT_FALSE(harness.state->restart_required());
+    EXPECT_FALSE(harness.prewarm->start(DecoderPrewarm::Trigger::session));
+}
+
+TEST(DecoderPrewarm, WaitsForWarmupBeforeStartingTheOpenDeadline) {
+    Harness harness;
+    harness.prewarm = std::make_shared<DecoderPrewarm>(harness.decoder, harness.runtime().device_path);
+    harness.decoder->block_open();
+    ASSERT_TRUE(harness.prewarm->start(DecoderPrewarm::Trigger::startup));
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    EXPECT_FALSE(harness.prewarm->start(DecoderPrewarm::Trigger::session));
+    auto config = harness.config();
+    config.timing.open_deadline = 300ms;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.session);
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    ASSERT_TRUE(harness.submit(p_au()).has_value());
+    // Hold pre-warm past the test's open deadline. Neither the real open nor
+    // its deadline has started.
+    EXPECT_FALSE(Harness::wait_until([&] { return harness.decoder->opens() != 0; }, 400ms));
+    harness.decoder->release();
+    ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() != 0; }));
+    EXPECT_EQ(harness.decoder->opens(), 2U);
+    EXPECT_EQ(harness.decoder->closes(), 1U);
+    EXPECT_TRUE(harness.saw_event("\"event\":\"gpu_decoder_prewarm_wait\",\"result\":\"finished\""));
+    EXPECT_EQ(harness.session->report().faults, 0U);
+    EXPECT_FALSE(harness.state->restart_required());
+}
+
+TEST(DecoderPrewarm, AStuckWorkerDelaysOnlyTheFirstQualifiedOpen) {
+    Harness harness;
+    constexpr auto wait_limit = 500ms;
+    harness.prewarm = std::make_shared<DecoderPrewarm>(harness.decoder, harness.runtime().device_path, wait_limit);
+    harness.decoder->block_open();
+    ASSERT_TRUE(harness.prewarm->start(DecoderPrewarm::Trigger::startup));
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    harness.open();
+    ASSERT_TRUE(harness.session);
+    const auto started = std::chrono::steady_clock::now();
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    ASSERT_TRUE(harness.submit(p_au()).has_value());
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.decoder->opens() == 1; }));
+    EXPECT_GE(std::chrono::steady_clock::now() - started, wait_limit);
+    ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() != 0; }));
+    EXPECT_TRUE(harness.saw_event("\"event\":\"gpu_decoder_prewarm_wait\",\"result\":\"timed_out\""));
+    EXPECT_EQ(harness.decoder->opens(), 1U); // the real open only
+    EXPECT_EQ(harness.decoder->closes(), 0U);
+    EXPECT_EQ(harness.session->report().faults, 0U);
+    EXPECT_FALSE(harness.state->restart_required());
+
+    harness.drop_pictures();
+    harness.session.reset();
+    ASSERT_EQ(harness.state->join_retired(5s), 0U);
+    ASSERT_EQ(harness.decoder->closes(), 1U);
+    harness.open();
+    ASSERT_TRUE(harness.session);
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    ASSERT_TRUE(harness.submit(p_au()).has_value());
+    EXPECT_TRUE(Harness::wait_until([&] { return harness.decoder->opens() == 2; }, wait_limit / 2));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() != 0; }));
+    EXPECT_TRUE(harness.saw_event("\"event\":\"gpu_decoder_prewarm_wait\",\"result\":\"skipped_stuck_prewarm\""));
+    EXPECT_EQ(DecoderPrewarm::Opening{harness.prewarm.get()}.wait({}), DecoderPrewarm::Wait::none);
+}
+
+TEST(DecoderPrewarm, EosBoundsTheWaitAndAccountsForTheHeldIdr) {
+    Harness harness;
+    harness.prewarm = std::make_shared<DecoderPrewarm>(harness.decoder, harness.runtime().device_path);
+    harness.decoder->block_open();
+    ASSERT_TRUE(harness.prewarm->start(DecoderPrewarm::Trigger::startup));
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    auto config = harness.config();
+    constexpr auto drain_limit = 150ms;
+    config.timing.drain_deadline = drain_limit;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.session);
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    EXPECT_FALSE(Harness::wait_until([&] { return harness.decoder->opens() != 0; }, 75ms));
+
+    ASSERT_TRUE(harness.session->end_of_stream().has_value());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }, drain_limit + 150ms));
+    EXPECT_EQ(harness.session->report().lost_eos, 1U);
+    EXPECT_EQ(harness.session->report().last_refusal, "drain_incomplete");
+    EXPECT_EQ(harness.session->report().end_drain_basis, DrainBasis::none);
+    EXPECT_TRUE(harness.saw_event("\"result\":\"eos_deadline\""));
+    EXPECT_FALSE(harness.saw_event("\"result\":\"timed_out\""));
+    EXPECT_EQ(harness.decoder->opens(), 0U);
+}
+
+TEST(DecoderPrewarm, EosDoesNotMakeTheNextSessionSkipTheWait) {
+    Harness harness;
+    harness.prewarm = std::make_shared<DecoderPrewarm>(harness.decoder, harness.runtime().device_path);
+    harness.decoder->block_open();
+    ASSERT_TRUE(harness.prewarm->start(DecoderPrewarm::Trigger::startup));
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    auto config = harness.config();
+    config.timing.drain_deadline = 75ms;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.session);
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    ASSERT_TRUE(harness.session->end_of_stream().has_value());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }, 400ms));
+    ASSERT_TRUE(harness.saw_event("\"result\":\"eos_deadline\""));
+    harness.session.reset();
+
+    harness.open();
+    ASSERT_TRUE(harness.session);
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    ASSERT_TRUE(harness.submit(p_au()).has_value());
+    EXPECT_FALSE(Harness::wait_until([&] { return harness.decoder->opens() != 0; }, 100ms));
+    harness.decoder->release();
+    ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() != 0; }));
+    EXPECT_TRUE(harness.saw_event("\"event\":\"gpu_decoder_prewarm_wait\",\"result\":\"finished\""));
+    EXPECT_FALSE(harness.saw_event("\"result\":\"skipped_stuck_prewarm\""));
+}
+
+TEST(DecoderPrewarm, ARefusedAccessUnitCancelsTheWaitAndPreventsTheRealOpen) {
+    Harness harness;
+    harness.prewarm = std::make_shared<DecoderPrewarm>(harness.decoder, harness.runtime().device_path);
+    harness.decoder->block_open();
+    ASSERT_TRUE(harness.prewarm->start(DecoderPrewarm::Trigger::startup));
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    harness.open();
+    ASSERT_TRUE(harness.session);
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    EXPECT_FALSE(Harness::wait_until([&] { return harness.decoder->opens() != 0; }, 100ms));
+
+    const auto refused = harness.submit({0, 0, 1, 0x67, 0x42}); // truncated SPS
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().code(), ErrorCode::codec_unsupported);
+    ASSERT_TRUE(Harness::wait_until([&] {
+        return harness.saw_event("\"event\":\"gpu_decoder_prewarm_wait\",\"result\":\"cancelled\"");
+    }, 300ms));
+    EXPECT_EQ(harness.decoder->opens(), 0U);
+    harness.decoder->release();
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.decoder->closes() == 1; }));
+    EXPECT_FALSE(Harness::wait_until([&] { return harness.decoder->opens() > 1; }, 100ms));
+    EXPECT_EQ(harness.session->report().worker_fault, ErrorCode::codec_unsupported);
+    EXPECT_FALSE(harness.state->restart_required());
+}
+
+TEST(DecoderPrewarm, ShutdownCancelsTheWaitAndCanLeaveABlockedOpenBehind) {
+    Harness harness;
+    harness.prewarm = std::make_shared<DecoderPrewarm>(harness.decoder, harness.runtime().device_path);
+    harness.decoder->block_open();
+    ASSERT_TRUE(harness.prewarm->start(DecoderPrewarm::Trigger::startup));
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    auto config = harness.config();
+    config.timing.teardown = 200ms;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.session);
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    EXPECT_FALSE(Harness::wait_until([&] { return harness.decoder->opens() != 0; }, 100ms));
+    auto shutdown = std::async(std::launch::async,
+                               [session = std::move(harness.session), prewarm = std::move(harness.prewarm)]() mutable {
+        session.reset();
+        prewarm.reset();
+    });
+    EXPECT_EQ(shutdown.wait_for(500ms), std::future_status::ready);
+    EXPECT_FALSE(harness.state->restart_required());
+    EXPECT_EQ(harness.decoder->opens(), 0U);
+    EXPECT_EQ(harness.decoder->closes(), 0U);
+    harness.decoder->release();
+    shutdown.get();
+    EXPECT_TRUE(Harness::wait_until([&] { return harness.decoder->closes() == 1; }));
+}
+
+TEST(DecoderPrewarm, ClosingTheDecoderLetsTheNextSessionPrewarm) {
+    Harness harness;
+    harness.prewarm = std::make_shared<DecoderPrewarm>(harness.decoder, harness.runtime().device_path);
+    harness.open();
+    ASSERT_TRUE(harness.session);
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.decoder->closes() == 1; }));
+    ASSERT_TRUE(harness.submit(idr_au()).has_value());
+    ASSERT_TRUE(harness.submit(p_au()).has_value());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() != 0; }));
+    EXPECT_FALSE(harness.prewarm->start(DecoderPrewarm::Trigger::session));
+    harness.drop_pictures();
+    harness.session.reset();
+    ASSERT_EQ(harness.state->join_retired(5s), 0U);
+    ASSERT_EQ(harness.decoder->closes(), 2U);
+
+    harness.open();
+    ASSERT_TRUE(Harness::wait_until([&] { return harness.decoder->closes() == 3; }));
+    EXPECT_EQ(harness.decoder->opens(), 3U);
+}
+
+TEST(DecoderPrewarm, AFailedRealOpenDoesNotPreventAnotherWarmup) {
+    auto decoder = std::make_shared<MockDecoder>(test::MockKnobs{.fail_open = true});
+    DecoderPrewarm prewarm{decoder, "/dev/null"};
+    const int result = prewarm.open("/dev/null", O_RDWR);
+    const int error = errno;
+    EXPECT_EQ(result, -1);
+    EXPECT_EQ(error, EIO);
+    ASSERT_TRUE(prewarm.start(DecoderPrewarm::Trigger::session));
+    EXPECT_TRUE(Harness::wait_until([&] { return decoder->opens() == 2; }));
+}
+
+TEST(DecoderPrewarm, AFailedRealCloseDoesNotPreventAnotherWarmup) {
+    auto decoder = std::make_shared<MockDecoder>(test::MockKnobs{.fail_close = true});
+    DecoderPrewarm prewarm{decoder, "/dev/null"};
+    const int fd = prewarm.open("/dev/null", O_RDWR);
+    ASSERT_GE(fd, 0);
+    const int result = prewarm.close(fd);
+    const int error = errno;
+    EXPECT_EQ(result, -1);
+    EXPECT_EQ(error, EIO);
+    ASSERT_TRUE(prewarm.start(DecoderPrewarm::Trigger::session));
+    EXPECT_TRUE(Harness::wait_until([&] { return decoder->closes() == 2; }));
+}
 
 TEST(ZeroCopyAdmission, RefusalsAreTypedAndOnlyTheHarnessTakesProvisionalEntries) {
     Harness harness;

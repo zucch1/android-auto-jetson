@@ -33,6 +33,8 @@
 
 namespace aa::consumer::gpu {
 
+class DecoderPrewarm;
+
 inline constexpr const char* kDecoderDevice = "/dev/v4l2-nvdec";
 
 // The GPU path's process-wide state (§9): pool budget and faults, restart
@@ -85,6 +87,7 @@ struct ZeroCopyRuntime final {
     // explicit choice for hardware testing, never a product default.
     OpenAdmission admission{OpenAdmission::production};
     std::shared_ptr<GpuPathState> state{}; // null: GpuPathState::process()
+    std::shared_ptr<DecoderPrewarm> prewarm{}; // opt-in for the display process
 };
 
 // Whether an explicit zero-copy request for `profile` could run now: runtime

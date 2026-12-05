@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import json
 import os
 import subprocess
 import sys
@@ -35,3 +36,11 @@ check("--gpu-qualification-allowlist", "x", status=2, message="needs --video-pat
 check("--video-path=gpu_upload", "--decoder-backend", "nvidia", status=2,
       message="OpenGL RHI", QSG_RHI_BACKEND="vulkan")
 check("--video-path=gpu_upload", status=2, message="OpenGL RHI", QT_QUICK_BACKEND="software")
+
+
+for path in ("software", "automatic"):
+    proc = subprocess.run([sys.argv[1], f"--video-path={path}", "--test-only-control-stdin"],
+                          input="quit\n", text=True, capture_output=True, timeout=15)
+    assert proc.returncode == 0, proc
+    assert any(json.loads(line).get("event") == "ready" for line in proc.stdout.splitlines()), proc
+    assert "gpu_decoder_prewarm" not in proc.stdout + proc.stderr, proc
