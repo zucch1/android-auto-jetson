@@ -9,6 +9,7 @@
 
 #include <aa/consumer/gpu/Bitstream.hpp>
 #include <aa/consumer/gpu/CallWatchdog.hpp>
+#include <aa/consumer/gpu/DecoderPrewarm.hpp>
 
 #include <unistd.h>
 
@@ -1332,6 +1333,10 @@ core::Result<std::unique_ptr<ZeroCopySession>> ZeroCopySession::open(ZeroCopyRun
     if (config.output_buffers == 0 || config.output_buffer_bytes == 0 || config.intake_bytes == 0
         || config.fault_attempts == 0) {
         return Error{ErrorCode::invalid_argument};
+    }
+    if (runtime.prewarm) {
+        runtime.prewarm->start(DecoderPrewarm::Trigger::session);
+        runtime.device = runtime.prewarm;
     }
     auto shared = std::make_shared<Shared>();
     shared->runtime = std::move(runtime);

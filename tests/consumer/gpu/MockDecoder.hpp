@@ -52,6 +52,7 @@ struct MockKnobs {
     bool second_source_change{false};  // queued right behind the known IDR's
     unsigned stream_flush_again{0};    // EAGAIN this many times for a flush after the restart
     bool keep_stream_outputs{false};   // OUTPUT buffers of stream AUs never come back
+    bool fail_querycap{false};
 };
 
 class MockDecoder final : public V4l2Device {
@@ -255,6 +256,8 @@ private:
 
     int handle(Handle& h, unsigned long request, void* argument) {
         switch (request) {
+        case VIDIOC_QUERYCAP:
+            return knobs_.fail_querycap ? fail(EIO) : 0;
         case VIDIOC_ENUM_FMT: {
             auto* description = static_cast<v4l2_fmtdesc*>(argument);
             if (description->index > 1) {

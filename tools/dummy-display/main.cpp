@@ -32,6 +32,7 @@
 #include <QTimer>
 #ifdef AA_DISPLAY_ZERO_COPY
 #include "ZeroCopyDisplay.hpp"
+#include <aa/consumer/gpu/DecoderPrewarm.hpp>
 #include <QSurfaceFormat>
 #endif
 
@@ -372,6 +373,11 @@ int display_main(int argc, char** argv) {
 #endif
         return aa::tools::write_all(json, status + "\n") ? 0 : 1;
     }
+#ifdef AA_DISPLAY_ZERO_COPY
+    if (zero_copy_setup) {
+        zero_copy_setup->runtime.prewarm->start(aa::consumer::gpu::DecoderPrewarm::Trigger::startup);
+    }
+#endif
     std::atomic<VideoPath> effective_path{zero_copy ? VideoPath::gpu_zero_copy
         : gpu_upload ? VideoPath::gpu_upload
         : decoder_backend == aa::consumer::DecodeBackend::nvidia ? VideoPath::nvdec_cpu

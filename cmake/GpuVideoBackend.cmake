@@ -51,6 +51,7 @@ set(AA_GPU_VIDEO_TEST_SOURCES
     tests/consumer/gpu/known_frame_test.cpp
     tests/consumer/gpu/watchdog_test.cpp)
 set(AA_GPU_V4L2_SOURCES
+    src/consumer/v4l2_adapter/DecoderPrewarm.cpp
     src/consumer/v4l2_adapter/Libv4l2Device.cpp
     src/consumer/v4l2_adapter/StatefulDecoder.cpp
     src/consumer/v4l2_adapter/GpuPathState.cpp

@@ -3,6 +3,7 @@
 
 #include "EglKnownFrameChecker.hpp"
 
+#include <aa/consumer/gpu/DecoderPrewarm.hpp>
 #include <aa/consumer/gpu/PlatformProbe.hpp>
 #include <aa/consumer/gpu/QualificationAllowlist.hpp>
 #include <aa/consumer/gpu/ZeroCopyPicture.hpp>
@@ -144,6 +145,8 @@ std::variant<Setup, SetupFailure> prepare(const std::optional<std::string>& qual
                                + setup.fingerprint);
         }
     }
+    setup.runtime.prewarm = std::make_shared<gpu::DecoderPrewarm>(
+        setup.runtime.device, setup.runtime.device_path, gpu::make_libv4l2_device);
     return setup;
 }
 

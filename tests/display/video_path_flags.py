@@ -8,6 +8,7 @@ def check(*opts, status, message=None, **env):
     proc = subprocess.run([sys.argv[1], *opts, "--check-pipeline"], text=True,
                           capture_output=True, timeout=15, env={**os.environ, **env})
     assert proc.returncode == status, proc
+    assert "gpu_decoder_prewarm" not in proc.stderr, proc
     if message:
         assert message in proc.stderr, proc
 

@@ -248,6 +248,12 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
   stream's wait.
 - **Output identity** follows codec-specific parsing and framing, including reordered, hidden and multiple outputs.
   Reference AUs are never skipped to pace display.
+- **Cold decoder open (#306, PR 8).** With explicit `--video-path=gpu_zero_copy`, the display starts a background
+  pre-warm after startup admission and repeats it at session creation if no decoder is open and no pre-warm is
+  running. The worker opens a throwaway decoder through libv4l2, runs `QUERYCAP` and one H.264 OUTPUT `S_FMT`,
+  then closes it without allocating buffers. This warms the NVIDIA multimedia and CUDA libraries in the page cache.
+  The `gpu_decoder_prewarm` stderr line records the trigger, duration and result. Qualified opens proceed independently
+  under their existing watchdog, and pre-warm failures do not affect admission or GPU fault accounting.
 - **Opening a qualified-layout handle** (first open, and every reopen). The first real self-configuring random-access
   AU is **held by the worker, not submitted**, until step 5.
   1. Open a new handle with a new `capture_generation`. Submit the built-in known IDR of the held AU's class
