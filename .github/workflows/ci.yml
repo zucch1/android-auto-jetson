@@ -6,11 +6,10 @@ name: CI
 on:
   pull_request:
     branches: [main, 'aa/**']
-    # Include `edited` so retargeting a PR triggers a fresh run against the new base/merge
-    # result rather than retaining stale green required checks from the previous base (strict
-    # up-to-date is off). Title/body edits also emit `edited` and rerun CI; `concurrency`
-    # below cancels any superseded in-progress run. Never filter `edited` with job-level `if:`
-    # skips on required jobs: a skipped required job counts as passing.
+    # Keep `edited` so base-branch retargeting always runs CI against the new
+    # base (the PR concurrency group below cancels any superseded run cleanly).
+    # Never filter required jobs with job-level `if:` skips: a skipped required job
+    # counts as passing.
     types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
@@ -31,10 +30,12 @@ defaults:
     shell: bash
 
 jobs:
-  host-build-test:
-    name: ci/host-build-test
+  host-build-test-shard-1:
+    name: ci/host-build-test-shard (1/4)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
+    outputs:
+      done: ${{ steps.complete.outputs.done }}
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -44,7 +45,148 @@ jobs:
           # historical credential (read-only) from blob OIDs pinned in
           # third_party/provenance/inventory.json to plant re-encodings.
           fetch-depth: 0
-      - name: Provision host-only AASDK and decode smoke dependencies
+      - name: Run host build and test shard 1/4
+        uses: ./.github/actions/host-build-test-shard
+        with:
+          shard: '1'
+          save-ccache: 'true'
+      - name: Record shard 1 completion
+        id: complete
+        run: echo "done=shard-1" >> "$GITHUB_OUTPUT"
+
+  host-build-test-shard-2:
+    name: ci/host-build-test-shard (2/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      done: ${{ steps.complete.outputs.done }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Run host build and test shard 2/4
+        uses: ./.github/actions/host-build-test-shard
+        with:
+          shard: '2'
+      - name: Record shard 2 completion
+        id: complete
+        run: echo "done=shard-2" >> "$GITHUB_OUTPUT"
+
+  host-build-test-shard-3:
+    name: ci/host-build-test-shard (3/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      done: ${{ steps.complete.outputs.done }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Run host build and test shard 3/4
+        uses: ./.github/actions/host-build-test-shard
+        with:
+          shard: '3'
+      - name: Record shard 3 completion
+        id: complete
+        run: echo "done=shard-3" >> "$GITHUB_OUTPUT"
+
+  host-build-test-shard-4:
+    name: ci/host-build-test-shard (4/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      done: ${{ steps.complete.outputs.done }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Run host build and test shard 4/4
+        uses: ./.github/actions/host-build-test-shard
+        with:
+          shard: '4'
+      - name: Record shard 4 completion
+        id: complete
+        run: echo "done=shard-4" >> "$GITHUB_OUTPUT"
+
+  # Required aggregator context keeping the exact name `ci/host-build-test`.
+  # The shards and IPC benchmark job prove completion with explicit outputs.
+  # `if: always()` ensures the gate sees failed or skipped dependencies and
+  # fails when any required result is missing.
+  host-build-test:
+    name: ci/host-build-test
+    needs:
+      - host-build-test-shard-1
+      - host-build-test-shard-2
+      - host-build-test-shard-3
+      - host-build-test-shard-4
+      - ipc-bench-600
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require completion from the four host shards and IPC benchmark
+        env:
+          SHARD_1_RESULT: ${{ needs.host-build-test-shard-1.result }}
+          SHARD_2_RESULT: ${{ needs.host-build-test-shard-2.result }}
+          SHARD_3_RESULT: ${{ needs.host-build-test-shard-3.result }}
+          SHARD_4_RESULT: ${{ needs.host-build-test-shard-4.result }}
+          SHARD_1_DONE: ${{ needs.host-build-test-shard-1.outputs.done }}
+          SHARD_2_DONE: ${{ needs.host-build-test-shard-2.outputs.done }}
+          SHARD_3_DONE: ${{ needs.host-build-test-shard-3.outputs.done }}
+          SHARD_4_DONE: ${{ needs.host-build-test-shard-4.outputs.done }}
+          IPC_BENCH_RESULT: ${{ needs.ipc-bench-600.result }}
+          IPC_BENCH_DONE: ${{ needs.ipc-bench-600.outputs.done }}
+        run: |
+          set -euo pipefail
+          failed=0
+          for n in 1 2 3 4; do
+            res_var="SHARD_${n}_RESULT"
+            done_var="SHARD_${n}_DONE"
+            res="${!res_var:-}"
+            done_val="${!done_var:-}"
+            if [ "$res" != "success" ] || [ "$done_val" != "shard-${n}" ]; then
+              echo "::error::host-build-test-shard-${n} did not prove completion (result='${res}', done='${done_val}', expected 'success'/'shard-${n}')" >&2
+              failed=1
+            fi
+          done
+          case "$IPC_BENCH_RESULT:$IPC_BENCH_DONE:$GITHUB_EVENT_NAME" in
+            success:passed:*|success:unchanged:pull_request) ;;
+            *)
+              echo "::error::ipc-bench-600 did not prove completion (result='$IPC_BENCH_RESULT', done='$IPC_BENCH_DONE')" >&2
+              failed=1
+              ;;
+          esac
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+
+  # Run alongside the host shards. Only a positive unchanged classification on a PR
+  # can skip the 600 s IPC throughput profile.
+  ipc-bench-600:
+    name: ci/ipc-bench-600
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPRESSLEVEL: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NODIRECT: "true"
+    outputs:
+      done: ${{ steps.complete.outputs.done }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Provision host build dependencies for aa-ipc-bench
         env:
           APT_UPDATE_S: "180"
           APT_DL_S: "300"
@@ -56,188 +198,101 @@ jobs:
             libprotobuf-dev protobuf-compiler libboost-system-dev libboost-log-dev \
             libssl-dev libusb-1.0-0-dev pkg-config libgstreamer1.0-dev \
             libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-bad \
-            gstreamer1.0-plugins-good gstreamer1.0-pipewire pipewire-bin wireplumber \
-            pipewire-pulse pulseaudio-utils dbus-daemon qt6-base-dev qt6-declarative-dev libegl-dev xvfb xauth valgrind \
-            g++-aarch64-linux-gnu binutils ccache lintian
-          lintian --version
-          protoc --version
-          valgrind --version
-          dpkg-query -W libprotobuf-dev protobuf-compiler libboost-system-dev \
-            libboost-log-dev libssl-dev libusb-1.0-0-dev libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-bad \
-            gstreamer1.0-plugins-good gstreamer1.0-pipewire pipewire-bin wireplumber \
-            pipewire-pulse pulseaudio-utils dbus-daemon qt6-base-dev qt6-declarative-dev libegl-dev xvfb xauth valgrind
-          gst-inspect-1.0 openh264dec
-          gst-inspect-1.0 h264parse
-          gst-inspect-1.0 pipewiresink
-          gst-inspect-1.0 pulsesink
+            gstreamer1.0-plugins-good gstreamer1.0-pipewire dbus-daemon \
+            qt6-base-dev qt6-declarative-dev libegl-dev binutils ccache
+      - name: Restore locked GoogleTest archive cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/aa-deps
+          key: googletest-${{ hashFiles('deps/manifest.lock') }}
+      - name: Fetch and verify locked GoogleTest archive
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/aa-deps"
+          archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+              https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+              --output "$archive"
+          fi
+          python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
+      - name: Configure the IPC benchmark build
+        env:
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
+        run: |
+          set -euo pipefail
+          cmake --preset host-dev -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Compare the IPC benchmark against the pull request base
+        id: classify
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
+        run: |
+          set -euo pipefail
+          base_tree="$RUNNER_TEMP/ipc-bench-base"
+          decision=run
+          if ! git diff --quiet "$PR_BASE_SHA" HEAD -- .github/workflows/ci.yml \
+              tools/ci/apt-fallback.sh tools/ci/ipc_bench_gate.py; then
+            echo 'ipc-bench-gate RUN: workflow, provisioning or classifier differs from base (or the diff failed)'
+          elif git worktree add --detach "$base_tree" "$PR_BASE_SHA" \
+              && (cd "$base_tree" && cmake --preset host-dev \
+                    -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
+                    -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+                    >"$RUNNER_TEMP/ipc-bench-base-configure.log" 2>&1) \
+              && python3 -B tools/ci/ipc_bench_gate.py \
+                    --base-src "$base_tree" --base-build "$base_tree/build/host-dev" \
+                    --head-src "$PWD" --head-build build/host-dev; then
+            decision=unchanged
+          else
+            tail -n 20 "$RUNNER_TEMP/ipc-bench-base-configure.log" 2>/dev/null || true
+          fi
+          git worktree remove --force "$base_tree" 2>/dev/null || true
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
       - name: Identify compiler cache inputs
         id: compiler
+        if: steps.classify.outputs.decision != 'unchanged'
         run: |
           set -euo pipefail
           identity="$( { g++ --version; sha256sum "$(readlink -f "$(command -v g++)")"; } | sha256sum | cut -d ' ' -f 1)"
           echo "identity=$identity" >> "$GITHUB_OUTPUT"
       - name: Restore compiler objects
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        if: steps.classify.outputs.decision != 'unchanged'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
-          # ccache validates every object by content (CCACHE_COMPILERCHECK=content,
-          # preprocessor mode), so a broader fallback key cannot produce a wrong
-          # object; it only avoids a cold build whenever any CMake file changes.
           restore-keys: |
             ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
             ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
-      - name: Configure compiler cache
+      - name: Build and run 600 s IPC throughput gate
+        id: profile
+        if: steps.classify.outputs.decision != 'unchanged'
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
         run: |
           set -euo pipefail
-          # Objects only: source staging/hash/provenance gates still run every time.
-          # Preprocessor mode rechecks headers; no sloppiness or ignored inputs.
-          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
-          echo 'CCACHE_MAXSIZE=500M' >> "$GITHUB_ENV"
-          echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
-          echo 'CCACHE_NODIRECT=true' >> "$GITHUB_ENV"
-      - name: Fetch and verify locked GoogleTest archive
+          cmake --build --preset host-dev --parallel 4 --target aa-ipc-bench
+          ctest --test-dir build/host-dev --no-tests=error --output-on-failure -V \
+            -R '^ipc-bench-happy-600$' -j 1
+          ccache --show-stats
+      - name: Record IPC benchmark completion
+        id: complete
+        env:
+          DECISION: ${{ steps.classify.outputs.decision }}
+          PROFILE_OUTCOME: ${{ steps.profile.outcome }}
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/googletest-v1.15.2.tar.gz"
-          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-            https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
-            --output "$archive"
-          python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
-      - name: Start user-session audio runtime for the audio pipeline tests
-        run: |
-          set -euo pipefail
-          # The audio pipeline route tests open the DEFAULT output of the user
-          # session: pipewiresink streams are auto-linked by the session
-          # manager and the explicit-pulse route drives pulsesink against a
-          # Pulse server. The bare runner has no audio runtime and no
-          # Audio/Sink at all, so start one here and leave the daemons running
-          # for the test step; pipewire-pulse also provides the auto_null /
-          # Dummy Output fallback sink the routes land on. The isolated
-          # backend tests spawn their own daemons but need the same packages
-          # (pipewire binary + /usr/share/pipewire/pipewire.conf template,
-          # wireplumber, dbus-daemon) installed here.
-          if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
-            XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"
-            mkdir -p "$XDG_RUNTIME_DIR"
-          fi
-          chmod 700 "$XDG_RUNTIME_DIR"
-          export XDG_RUNTIME_DIR
-          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
-          # wireplumber exits immediately without a session bus, so give the
-          # daemons a private one (same shape as the isolation harness).
-          export DBUS_SESSION_BUS_ADDRESS="$(dbus-daemon --session --fork --print-address)"
-          nohup pipewire >"$RUNNER_TEMP/pipewire.log" 2>&1 &
-          deadline=$((SECONDS + 15))
-          while [ "$SECONDS" -lt "$deadline" ]; do
-            if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then break; fi
-            sleep 0.2
-          done
-          test -S "$XDG_RUNTIME_DIR/pipewire-0"
-          nohup wireplumber >"$RUNNER_TEMP/wireplumber.log" 2>&1 &
-          nohup pipewire-pulse >"$RUNNER_TEMP/pipewire-pulse.log" 2>&1 &
-          # Bounded two-gate readiness: wall-clock deadline of 30 s (probe
-          # execution time counts against the budget), every wpctl/pactl call
-          # wrapped in `timeout 5s`, so a stalled connection cannot hang the
-          # step. Both gates must pass:
-          #   1. default-sink-resolves - `wpctl inspect '@DEFAULT_AUDIO_SINK@'`
-          #      resolves the default Audio/Sink directly (non-zero until
-          #      wireplumber adopts the auto_null / Dummy Output fallback);
-          #      no `wpctl status` section parsing, so a stray `*` outside
-          #      Sinks cannot satisfy the gate;
-          #   2. pulse-round-trip - `pactl info` proves pipewire-pulse still
-          #      accepts Pulse connections. wpctl alone can pass while
-          #      pipewire-pulse is dead, but the explicit-pulse route drives
-          #      pulsesink against that server. Never wait forever.
-          ready=""
-          deadline=$((SECONDS + 30))
-          while [ "$SECONDS" -lt "$deadline" ]; do
-            if timeout 5s wpctl inspect '@DEFAULT_AUDIO_SINK@' >/dev/null 2>&1 \
-                && timeout 5s pactl info >/dev/null 2>&1; then
-              ready=1
-              break
-            fi
-            if [ "$SECONDS" -ge "$deadline" ]; then break; fi
-            sleep 0.5
-          done
-          if [ -z "$ready" ]; then
-            echo "::error::audio runtime not ready within the bounded wait (default Audio/Sink + Pulse connection)" >&2
-            tail -n 20 "$RUNNER_TEMP"/pipewire.log "$RUNNER_TEMP"/wireplumber.log \
-              "$RUNNER_TEMP"/pipewire-pulse.log || true
-            timeout 5s wpctl inspect '@DEFAULT_AUDIO_SINK@' || true
-            timeout 5s wpctl status || true
-            timeout 5s pactl info || true
+          if [ "$PROFILE_OUTCOME" = 'success' ]; then
+            echo 'done=passed' >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = 'pull_request' ] &&
+               [ "$DECISION" = 'unchanged' ] && [ "$PROFILE_OUTCOME" = 'skipped' ]; then
+            echo 'done=unchanged' >> "$GITHUB_OUTPUT"
+          else
+            echo '::error::IPC benchmark did not pass and no unchanged PR was confirmed' >&2
             exit 1
           fi
-          timeout 5s wpctl status
-          timeout 5s wpctl inspect '@DEFAULT_AUDIO_SINK@' >/dev/null
-          timeout 5s pactl info
-      - name: Configure, build and qualify native AASDK and host foundation
-        env:
-          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/googletest-v1.15.2.tar.gz
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: |
-          set -euo pipefail
-          cmake --preset host-dev -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build --preset host-dev --parallel 4
-          python3 -B tests/media/assert_decode_coverage.py build/host-dev
-          python3 -B tests/ipc/assert_ipc_coverage.py build/host-dev
-          python3 -B tests/wireless/assert_coverage.py build/host-dev
-          ctest --test-dir build/host-dev -R aasdk_abi --output-on-failure -V
-          # Mandatory input-sensor memcheck qualification (gate r1): run the
-          # dedicated memcheck gate first, verbose and serial (memcheck must
-          # not race its own leak scan). It FAILS (never skips) when valgrind
-          # is missing or a run claims SKIPPED.
-          ctest --test-dir build/host-dev --no-tests=error --output-on-failure -V \
-            -R '^input_sensors_memory$' -j 1
-          # input_sensors_memory is excluded here: it already ran above (avoid a double
-          # memcheck pass), and its sentinel semantics are qualified by that step.
-          exclude='^input_sensors_memory$'
-          # ipc-bench-happy-600 is the 600 s IPC throughput gate (~10 minutes). It runs
-          # on every push to main and on workflow_dispatch. On a pull request
-          # it runs unless tools/ci/ipc_bench_gate.py proves the PR leaves the benchmark
-          # unchanged: it configures the PR base in a scratch worktree and compares the
-          # bench sources, every ninja command that builds aa-ipc-bench (flags, defines,
-          # link line) and the test registration against this merge result. Any
-          # difference or error runs the gate. Every other test, including
-          # input_sensors_memory above, runs on every PR. A PR that edits this
-          # workflow or its apt provisioning helper always runs the gate: both
-          # trees use the PR's runner image and provisioning, so changes to
-          # that environment would not show up in the build comparison.
-          bench='run'
-          if [ "$GITHUB_EVENT_NAME" = 'pull_request' ]; then
-            base_tree="$RUNNER_TEMP/ipc-bench-base"
-            if ! git diff --quiet "$PR_BASE_SHA" HEAD -- .github/workflows/ci.yml tools/ci/apt-fallback.sh; then
-              echo 'ipc-bench-gate RUN: CI workflow or apt helper differs from the PR base (or the diff failed)'
-            elif git worktree add --detach "$base_tree" "$PR_BASE_SHA" \
-                && (cd "$base_tree" && cmake --preset host-dev \
-                      -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
-                      -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-                      >"$RUNNER_TEMP/ipc-bench-base-configure.log" 2>&1) \
-                && python3 -B tools/ci/ipc_bench_gate.py \
-                      --base-src "$base_tree" --base-build "$base_tree/build/host-dev" \
-                      --head-src "$PWD" --head-build build/host-dev; then
-              bench='deferred'
-              exclude='^(input_sensors_memory|ipc-bench-happy-600)$'
-            else
-              tail -n 20 "$RUNNER_TEMP/ipc-bench-base-configure.log" 2>/dev/null || true
-            fi
-            git worktree remove --force "$base_tree" 2>/dev/null || true
-          fi
-          echo "ipc-bench-happy-600: $bench (event: $GITHUB_EVENT_NAME)"
-          {
-            echo '## ci/host-build-test'
-            echo
-            if [ "$bench" = 'deferred' ]; then
-              echo '- `ipc-bench-happy-600`: deferred to the post-merge run on `main` (sources, build commands and registration identical to the PR base).'
-            else
-              echo '- `ipc-bench-happy-600`: ran in this job.'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-          ctest --preset host-dev --output-on-failure --parallel 4 -E "$exclude"
-          ccache --show-stats
 
   host-release-build:
     name: ci/host-release-build
@@ -271,26 +326,36 @@ jobs:
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/ccache
-          # Keep release and debug objects in separate caches. ccache checks inputs by content.
+          # Keep release and debug objects in separate caches. Preprocessing checks current includes.
           key: ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
           restore-keys: |
             ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
             ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
+      - name: Restore locked GoogleTest archive cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/aa-deps
+          key: googletest-${{ hashFiles('deps/manifest.lock') }}
       - name: Fetch and verify locked GoogleTest archive
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/googletest-v1.15.2.tar.gz"
-          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-            https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
-            --output "$archive"
+          mkdir -p "$RUNNER_TEMP/aa-deps"
+          archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+              https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+              --output "$archive"
+          fi
           python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
       - name: Build host release product targets
         env:
           CC: gcc-13
           CXX: g++-13
-          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/googletest-v1.15.2.tar.gz
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
           CCACHE_DIR: ${{ runner.temp }}/ccache
-          CCACHE_MAXSIZE: 500M
+          CCACHE_MAXSIZE: 2G
+          CCACHE_COMPRESS: "true"
+          CCACHE_COMPRESSLEVEL: "1"
           CCACHE_COMPILERCHECK: content
           CCACHE_NODIRECT: "true"
         run: |
@@ -325,19 +390,27 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tests/media/cross_decode_overlay.py --scratch "$RUNNER_TEMP/decode-overlay-cross"
+      - name: Restore locked GoogleTest archive cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/aa-deps
+          key: googletest-${{ hashFiles('deps/manifest.lock') }}
       - name: Fetch and verify locked GoogleTest archive for root integration
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/googletest-v1.15.2.tar.gz"
-          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-            https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
-            --output "$archive"
+          mkdir -p "$RUNNER_TEMP/aa-deps"
+          archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+              https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+              --output "$archive"
+          fi
           python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
       - name: Require full root cross provenance with an external overlay
         run: |
           set -euo pipefail
           python3 -B tests/media/cross_decode_overlay.py --root-project \
-            --archive "$RUNNER_TEMP/googletest-v1.15.2.tar.gz" \
+            --archive "$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz" \
             --scratch "$RUNNER_TEMP/decode-root-cross"
 
   # M5 (trusted validators). A SEPARATE job on a fresh runner: nothing from the PR is executed
@@ -542,13 +615,21 @@ jobs:
           apt_get_install --no-install-recommends -y ninja-build cmake \
             g++-aarch64-linux-gnu pkg-config binutils
           aarch64-linux-gnu-g++ --version
+      - name: Restore locked GoogleTest archive cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/aa-deps
+          key: googletest-${{ hashFiles('deps/manifest.lock') }}
       - name: Fetch and verify locked GoogleTest archive
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/googletest-v1.15.2.tar.gz"
-          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-            https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
-            --output "$archive"
+          mkdir -p "$RUNNER_TEMP/aa-deps"
+          archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+              https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+              --output "$archive"
+          fi
           python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
       - name: Generate fixture sysroot into RUNNER_TEMP (fixture-not-target)
         run: |
@@ -578,7 +659,7 @@ jobs:
           PY
       - name: Configure and cross-build against the fixture sysroot
         env:
-          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/googletest-v1.15.2.tar.gz
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
         run: |
           set -euo pipefail
           export PKG_CONFIG_PATH=
@@ -589,7 +670,7 @@ jobs:
           cmake --build --preset jetson-aarch64
       - name: Cross-build IPC libraries explicitly and verify the cross inventory
         env:
-          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/googletest-v1.15.2.tar.gz
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
         run: |
           set -euo pipefail
           cmake --build --preset jetson-aarch64 --target aa_ipc_control aa_ipc_dbus
