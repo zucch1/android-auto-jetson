@@ -106,6 +106,9 @@ that allocation. Any check that fails is a typed refusal.
      - Module: the first, most specific `/proc/device-tree/compatible` entry.
      - Decoder library: the path `dlopen("libv4l2.so.0")` resolves to (realpath) and a content identity of that
        file (`fnv1a64:<hex>:<bytes>`). This identifies the build; it is not an authenticity check.
+       - The identity is of the file the loader mapped: the path is opened once, and that descriptor's device and
+         inode must equal those of the library's mapping in `/proc/self/maps` (not ` (deleted)`) before it is
+         hashed. A library replaced at that path after `dlopen` (a package upgrade or rollback) has no identity.
    - A module or library identity that is missing or unreadable is refused as `fingerprint_changed`, never matched.
    - `automatic` then uses the next qualified path, with the cause recorded.
 4. **What the check proves.** A known-frame check, per pool or at start-up, only guards against regressions
