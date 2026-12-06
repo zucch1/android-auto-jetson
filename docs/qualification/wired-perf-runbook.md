@@ -174,7 +174,7 @@ constants in the tool:
 
 | Constant | Criterion |
 | --- | --- |
-| `PAINTED_DELIVERY_MIN_RATIO` = 0.95, `ARRIVAL_FPS_MIN_RATIO` = 0.25, `CONTINUOUS_MOTION_MAX_GAP_S` = 1.0, `CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ` = 0.25, `DRAIN_ALLOWANCE_S` = 1.1, `MAX_FRAME_PAINT_LATENCY_S` = 1.0, `WINDOW_S` = 10, `FPS_STARTUP_GRACE_S` = 10 | every full 10 s window from first paint + 10 s to the end of the drive presents >= 95 % of the picture-bearing frames (VCL NALs) that reached receiver ingress (`video_ingress`, before hold/pending queues), matched by `frame` ID, scored in the arrival's window, and painted within 1.0 s of ingress (`0 <= completed_ns - observed_ns <= MAX_FRAME_PAINT_LATENCY_S`); the runner keeps receiver and display alive and logging for `DRAIN_ALLOWANCE_S` (1.1 s) past the scored end so every final-window frame has its 1.0 s paint horizon observed (frames whose 1.0 s horizon extends past the end of `display.log` count as unknown/BLOCKED, never lost or delivered). Arrivals must stay >= 25 % of the validated negotiated fps active in that window (every `video_profile` is validated: fps 1–240, resolution 1–16384; any invalid profile BLOCKs, and a window spanning a profile change uses the higher fps). Drives with scored windows must include a continuous-motion phase covering the tail with completed drags >= 0.25 Hz (missing/under-dragged phases BLOCK, never PASS), and once accepted no ingress gap across the full expected continuous-motion tail may exceed 1.0 s. Zero scored windows is an explicit unscored BLOCKED result; malformed records or an ingress count mismatch against `video_ingress_summary` also BLOCK |
+| `PAINTED_DELIVERY_MIN_RATIO` = 0.95, `ARRIVAL_FPS_MIN_RATIO` = 0.25, `CONTINUOUS_MOTION_MAX_GAP_S` = 1.0, `CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ` = 0.25, `CONTINUOUS_MOTION_MAX_DRAG_GAP_S` = 10.0, `HOLD_CAP_S` = 0.7, `PROFILE_CHANGE_MARGIN_S` = 0.3, `DRAIN_ALLOWANCE_S` = 1.1, `MAX_FRAME_PAINT_LATENCY_S` = 1.0, `WINDOW_S` = 10, `FPS_STARTUP_GRACE_S` = 10 | every full 10 s window from first paint + 10 s to the end of the drive presents >= 95 % of the picture-bearing frames (VCL NALs) that reached receiver ingress (`video_ingress`, before hold/pending queues), matched by `frame` ID, scored in the arrival's window, and painted within 1.0 s of ingress (`0 <= completed_ns - observed_ns <= MAX_FRAME_PAINT_LATENCY_S`); the runner keeps receiver and display alive and logging for `DRAIN_ALLOWANCE_S` (1.1 s) past the scored end so every final-window frame has its 1.0 s paint horizon observed (frames whose 1.0 s horizon extends past the end of `display.log` count as unknown/BLOCKED, never lost or delivered). Arrivals must stay >= 25 % of the validated negotiated fps active in that window (every `video_profile` is validated: fps 1–240, resolution 1–16384; any invalid profile BLOCKs, and each profile change at time `t` is treated as possibly effective anywhere in `[t - HOLD_CAP_S - PROFILE_CHANGE_MARGIN_S, t]` so every overlapping window uses the stricter floor). Drives with scored windows must include a continuous-motion phase covering the tail with completed drags >= 0.25 Hz and persisted `drag_ns` whose boundary/internal gaps across the expected tail stay <= `CONTINUOUS_MOTION_MAX_DRAG_GAP_S` (missing/under-dragged/gapped phases BLOCK, never PASS), and once accepted no ingress gap across the full expected continuous-motion tail may exceed 1.0 s. Zero scored windows is an explicit unscored BLOCKED result; malformed records or an ingress count mismatch against `video_ingress_summary` also BLOCK |
 | `WAITING_IDR_MAX_S` = 1.0 | no `waiting_idr` episode (producer or consumer) lasts > 1 s inside the drive. An episode starts at the earlier of its first stamped `idr_requested` and (`idr_recovered` − `latency_ms`). A recovery with no logged request still counts: the display emits one even when every request failed. When `latency_ms` is absent, negative, nonfinite or not a number, the episode is taken as open since `active`, even with a logged request, because the wait can predate its first successful request. An unrecovered episode runs from its first request to the window end. Every episode is intersected with [`active`, window end] |
 | — | no session drop: both processes alive at window end, the full window ran, no `disconnected` session state and no `terminal_error` inside it |
 | `AV_MEAN_WINDOW_S` = 5, `AV_MEAN_MAX_ABS_MS` = 40 | (a) the signed mean skew of every full 5 s window in the drive is within ±40 ms |
@@ -379,15 +379,21 @@ end treats unpainted frames in the truncated tail as unknown/BLOCKED, never lost
 or delivered). Delivery must be >= 95 % (`PAINTED_DELIVERY_MIN_RATIO`), and
 per-window arrivals must stay >= 25 % of the validated negotiated fps in effect
 for that window (`ARRIVAL_FPS_MIN_RATIO`; every `video_profile` record is
-validated with fps in 1–240 and width/height in 1–16384 or the run BLOCKs, and a
-window spanning a profile change uses the higher fps). At
+validated with fps in 1–240 and width/height in 1–16384 or the run BLOCKs, and
+because `VideoOutlet` logs `video_profile` after the 700 ms lossless hold
+`kLosslessVideoHoldCap`, each profile change at time `t` is treated as possibly
+effective anywhere in `[t - HOLD_CAP_S - PROFILE_CHANGE_MARGIN_S, t]` so every
+overlapping window uses the stricter floor). At
 session end, `VideoOutlet` writes a lossless `video_ingress_summary` count;
 malformed records or an unexplained count mismatch BLOCK the run. For the last
 60 s of the drive (capped at half for shorter runs), `aa_moving_map.py` drags
 continuously with no idle pause until the phase end (sending a best-effort
 `touch up` on cutoff and counting a drag only after a full `touch up`). Any
 drive with scored windows must record that continuous-motion phase with
-completed drags >= `CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ` (0.25 Hz) or it BLOCKs;
+completed drags >= `CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ` (0.25 Hz) and
+persisted `drag_ns` whose boundary and internal gaps across the expected tail
+stay <= `CONTINUOUS_MOTION_MAX_DRAG_GAP_S` (`MAX_DRAG_GAP_S`, 10 s) or it
+BLOCKs;
 once accepted, no gap between ingress frames across the full expected
 continuous-motion tail may exceed
 `CONTINUOUS_MOTION_MAX_GAP_S` (1.0 s — 20x the ~50 ms p99 gap seen at 1080p60

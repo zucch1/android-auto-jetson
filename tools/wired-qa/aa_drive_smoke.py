@@ -129,6 +129,19 @@ CONTINUOUS_MOTION_MAX_GAP_S = 1.0
 # aa_moving_map.MIN_DRAG_RATE_HZ (0.25 Hz) leaves headroom for media relaunches
 # while blocking drives with zero or stalled continuous-motion input.
 CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ = moving_map.MIN_DRAG_RATE_HZ
+# Maximum gap between completed drags across the expected continuous-motion
+# tail (expected start -> first drag, between drags, last drag -> scored end).
+# Reusing aa_moving_map.MAX_DRAG_GAP_S (10.0 s) matches the soak continuity
+# bound and leaves headroom for synchronous media relaunches (two ``am start``
+# calls, ~2-6 s) inside MovingMap.step(), while still catching stalled or
+# edge-concentrated stimulus (continuous mode completes ~2 drags/s, ~0.5 s gap).
+CONTINUOUS_MOTION_MAX_DRAG_GAP_S = moving_map.MAX_DRAG_GAP_S
+# Receiver lossless video hold cap (tools/media_playout_options.hpp:
+# kLosslessVideoHoldCap = 700 ms) plus margin. VideoOutlet emits video_profile
+# in deliver_locked after this hold, so a profile change at time t may have
+# taken effect at ingress anywhere in [t - HOLD_CAP_S - margin, t].
+HOLD_CAP_S = 0.7
+PROFILE_CHANGE_MARGIN_S = 0.3
 # Drain tail past the scored drive end so frames arriving near the end of the
 # final window have at least MAX_FRAME_PAINT_LATENCY_S (1.0 s) of display
 # logging to finish decoding and painting before teardown (#85).
@@ -304,19 +317,24 @@ def _profile_effective_ns(receiver: list[dict], idx: int,
 
 def _window_negotiated_fps(profile_timeline: list[tuple[int, int, dict]],
                            lo: int, hi: int) -> int:
-    """Strictest negotiated fps active during ``[lo, hi)`` (higher fps wins across a change)."""
-    at_lo: dict | None = None
-    spanning: list[int] = []
-    for eff_ns, _idx, prof in profile_timeline:
-        if eff_ns <= lo:
-            at_lo = prof
-        elif eff_ns < hi:
-            spanning.append(prof["fps"])
-        else:
-            break
-    if at_lo is None:
-        at_lo = profile_timeline[0][2]
-    return max([at_lo["fps"], *spanning])
+    """Strictest negotiated fps possibly active during ``[lo, hi)``.
+
+    VideoOutlet emits ``video_profile`` in ``deliver_locked`` after the
+    lossless hold (``kLosslessVideoHoldCap``, ``HOLD_CAP_S``), so a profile
+    change recorded at ``t`` may have taken effect at ingress anywhere in
+    ``[t - HOLD_CAP_S - PROFILE_CHANGE_MARGIN_S, t]``. Every window overlapping
+    that uncertainty interval uses the stricter of the old and new floors.
+    """
+    uncertainty_ns = int(round((HOLD_CAP_S + PROFILE_CHANGE_MARGIN_S) * 1e9))
+    active_fps: list[int] = []
+    last_idx = len(profile_timeline) - 1
+    for i, (eff_ns, _idx, prof) in enumerate(profile_timeline):
+        earliest_start = None if i == 0 else eff_ns - uncertainty_ns
+        latest_end = None if i == last_idx else profile_timeline[i + 1][0]
+        if ((earliest_start is None or earliest_start < hi)
+                and (latest_end is None or latest_end > lo)):
+            active_fps.append(prof["fps"])
+    return max(active_fps) if active_fps else profile_timeline[0][2]["fps"]
 
 
 def idr_time(item: dict) -> int:
@@ -655,8 +673,11 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                 max(1, int(math.ceil(exp_cm_scored_s * CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ)))
                 if cm_required else 0
             )
+            cm_gap_lo = exp_lo
+            cm_gap_hi = min(exp_hi, limit)
             cm_evidence_issue: str | None = None
             cm_confirmed = False
+            cm_max_drag_gap_s: float | None = None
             if cm_required:
                 if not phase_valid:
                     cm_evidence_issue = "continuous_motion_missing"
@@ -669,13 +690,20 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                     elif phase["drags"] < cm_min_drags:
                         cm_evidence_issue = "continuous_motion_insufficient_drags"
                     else:
-                        cm_confirmed = True
+                        cm_max_drag_gap_s = (
+                            moving_map.max_drag_gap_s(phase.get("drag_ns"), cm_gap_lo, cm_gap_hi)
+                            if cm_gap_hi > cm_gap_lo else None
+                        )
+                        if cm_max_drag_gap_s is None:
+                            cm_evidence_issue = "continuous_motion_drag_timestamps_missing"
+                        elif cm_max_drag_gap_s > CONTINUOUS_MOTION_MAX_DRAG_GAP_S:
+                            cm_evidence_issue = "continuous_motion_drag_gap"
+                        else:
+                            cm_confirmed = True
             # Once continuous-motion evidence is accepted, enforce the max-gap
             # bound across the FULL expected tail (exp_lo..scored end), never
             # only the recorded sub-span, so a freeze in an unrecorded edge
             # cannot slip through.
-            cm_gap_lo = exp_lo
-            cm_gap_hi = min(exp_hi, limit)
             cm_over_gaps: list[tuple[int, int, float]] = []
             if cm_confirmed and cm_gap_hi > cm_gap_lo:
                 g0 = bisect.bisect_right(ingress_times, cm_gap_lo)
@@ -786,6 +814,9 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                 continuous_motion_max_gap_limit_s=CONTINUOUS_MOTION_MAX_GAP_S,
                 continuous_motion_max_gap_s=(round(cm_max_gap_s, 4)
                                              if cm_max_gap_s is not None else None),
+                continuous_motion_max_drag_gap_limit_s=CONTINUOUS_MOTION_MAX_DRAG_GAP_S,
+                continuous_motion_max_drag_gap_s=(round(cm_max_drag_gap_s, 4)
+                                                  if cm_max_drag_gap_s is not None else None),
                 continuous_motion_drags=(phase["drags"] if phase_valid else None),
                 continuous_motion_min_drags=cm_min_drags,
                 negotiated_fps=summary_fps,
@@ -1505,6 +1536,9 @@ def _run_cli(args) -> int:
                       "arrival_fps_min_ratio": ARRIVAL_FPS_MIN_RATIO,
                       "continuous_motion_max_gap_s": CONTINUOUS_MOTION_MAX_GAP_S,
                       "continuous_motion_min_drag_rate_hz": CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ,
+                      "continuous_motion_max_drag_gap_s": CONTINUOUS_MOTION_MAX_DRAG_GAP_S,
+                      "profile_change_hold_cap_s": HOLD_CAP_S,
+                      "profile_change_margin_s": PROFILE_CHANGE_MARGIN_S,
                       "drain_allowance_s": DRAIN_ALLOWANCE_S,
                       "max_frame_paint_latency_s": MAX_FRAME_PAINT_LATENCY_S,
                       "fps_startup_grace_s": FPS_STARTUP_GRACE_S,
@@ -1767,6 +1801,8 @@ def _run_cli(args) -> int:
                 "end_ns": phase_end_ns,
                 "duration_s": (phase_end_ns - phase_start_ns) / 1e9,
                 "drags": workload.continuous_drags,
+                "drag_ns": [t for t in workload.drag_ns
+                            if phase_start_ns <= t <= phase_end_ns],
             }
         if "first_paint" in dx:
             run["first_paint_ns"] = dx["first_paint"]

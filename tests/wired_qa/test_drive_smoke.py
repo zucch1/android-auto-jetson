@@ -171,11 +171,14 @@ class Run:
             p_start, p_end = smoke.moving_map.continuous_motion_bounds_ns(drive_start, self.duration)
             if p_end > p_start:
                 phase_s = (p_end - p_start) / S
+                drags = max(1, int(phase_s * 2))
+                step_ns = (p_end - p_start) // (drags + 1)
                 run_doc["continuous_motion_phase"] = {
                     "start_ns": p_start,
                     "end_ns": p_end,
                     "duration_s": phase_s,
-                    "drags": max(1, int(phase_s * 2)),
+                    "drags": drags,
+                    "drag_ns": [p_start + (i + 1) * step_ns for i in range(drags)],
                 }
         (directory / "run.json").write_text(json.dumps(run_doc))
         return directory
@@ -183,6 +186,12 @@ class Run:
 
 def criterion(result: dict, name: str) -> dict:
     return next(c for c in result["criteria"] if c["name"] == name)
+
+
+def even_drags(start_ns: int, end_ns: int, count: int) -> list[int]:
+    """``count`` evenly spaced completed drag timestamps strictly inside (start_ns, end_ns)."""
+    step = (end_ns - start_ns) // (count + 1)
+    return [start_ns + (i + 1) * step for i in range(count)]
 
 
 class AnalyzerTests(unittest.TestCase):
@@ -426,6 +435,7 @@ class AnalyzerTests(unittest.TestCase):
         run.paints = sorted(keep_p + burst)
         run.run["continuous_motion_phase"] = {
             "start_ns": p_start, "end_ns": p_end, "duration_s": 60.0, "drags": 120,
+            "drag_ns": even_drags(p_start, p_end, 120),
         }
         result = self.analyze(run)
         self.assertEqual(result["verdict"], "PASS", result["criteria"])
@@ -474,6 +484,7 @@ class AnalyzerTests(unittest.TestCase):
         p_start, p_end = smoke.moving_map.continuous_motion_bounds_ns(run.first, run.duration)
         run.run["continuous_motion_phase"] = {
             "start_ns": p_start, "end_ns": p_end, "duration_s": 30.0, "drags": 60,
+            "drag_ns": even_drags(p_start, p_end, 60),
         }
         # Healthy control passes.
         healthy = self.analyze(run)
@@ -823,6 +834,7 @@ class AnalyzerTests(unittest.TestCase):
         early_end = make_frozen(114.0)
         early_end.run["continuous_motion_phase"] = {
             "start_ns": p_start, "end_ns": p_start + 54 * S, "duration_s": 54.0, "drags": 100,
+            "drag_ns": even_drags(p_start, p_start + 54 * S, 100),
         }
         early_res = self.analyze(early_end)
         early_fps = criterion(early_res, "painted_fps_per_window")
@@ -837,6 +849,7 @@ class AnalyzerTests(unittest.TestCase):
         late_start = make_frozen(60.0)
         late_start.run["continuous_motion_phase"] = {
             "start_ns": p_start + 6 * S, "end_ns": p_end, "duration_s": 54.0, "drags": 100,
+            "drag_ns": even_drags(p_start + 6 * S, p_end, 100),
         }
         late_res = self.analyze(late_start)
         late_fps = criterion(late_res, "painted_fps_per_window")
@@ -1029,6 +1042,161 @@ class AnalyzerTests(unittest.TestCase):
                     self.assertEqual(res_bad["verdict"], "BLOCKED", (bad_later, res_bad))
                     self.assertIn("painted_fps_per_window:video_profile_malformed", res_bad["blocked_on"])
                     self.assertIsNone(criterion(res_bad, "painted_fps_per_window")["passed"])
+
+    def test_r4_p2_1_held_profile_change_straddling_window_boundary_fails(self) -> None:
+        # Round-4 P2-1 regression: production receiver logs emit_ns on video_profile
+        # in VideoOutlet::deliver_locked after the lossless hold (up to 700 ms,
+        # kLosslessVideoHoldCap). A 30->60 fps change at t=39.8 s held until
+        # emit_ns=40.4 s has uncertainty interval [39.4, 40.4] overlapping [30, 40),
+        # so [30, 40) MUST use the stricter 60 fps floor (15.0) and FAIL at 10 fps.
+        run = Run(fps=30, arrival_fps=10, painted_fps=10, duration=60)
+        run.receiver[3] = {
+            "event": "video_profile", "width": 1280, "height": 720,
+            "fps": 30, "codec": "h264", "emit_ns": ACTIVE,
+        }
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-held-profile-") as directory:
+            out = run.write(Path(directory))
+            rec_lines = (out / "receiver.log").read_text().splitlines()
+            emit_at_ns = run.first + int(40.4 * S)
+            held_prof = json.dumps({
+                "event": "video_profile", "width": 1920, "height": 1080,
+                "fps": 60, "codec": "h264", "emit_ns": emit_at_ns,
+            }, separators=(",", ":"))
+            inserted = False
+            updated = []
+            for line in rec_lines:
+                if not inserted and line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "video_ipc_send" and ev.get("observed_ns", 0) >= emit_at_ns:
+                        updated.append(held_prof)
+                        inserted = True
+                updated.append(line)
+            self.assertTrue(inserted)
+            (out / "receiver.log").write_text("\n".join(updated) + "\n")
+            res = smoke.analyze_dir(out)
+            c_fps = criterion(res, "painted_fps_per_window")
+            self.assertEqual(res["verdict"], "FAIL", res["criteria"])
+            self.assertFalse(c_fps["passed"])
+            # [10,20) and [20,30) pass at 10 >= 7.5; [30,40) straddles [39.4,40.4] -> FAIL at 15.0.
+            self.assertEqual([w["start_offset_s"] for w in c_fps["failing_windows"]], [30, 40, 50])
+            for w in c_fps["failing_windows"]:
+                self.assertEqual(w["reason"], "arrival_below_floor")
+                self.assertEqual(w["arrival_floor_fps"], 15.0)
+
+        # Symmetric downgrade (60->30 fps) held across the boundary (emit_ns=40.4 s):
+        # both [30, 40) and [40, 50) overlap [39.4, 40.4] and require 15.0 fps; [50, 60) uses 7.5.
+        down = Run(fps=60, arrival_fps=20, painted_fps=20, duration=60, width=1920, height=1080)
+        down.receiver[3] = {
+            "event": "video_profile", "width": 1920, "height": 1080,
+            "fps": 60, "codec": "h264", "emit_ns": ACTIVE,
+        }
+        t40 = down.first + 40 * S
+        down.arrivals = ([t for t in down.arrivals if t < t40]
+                         + [t40 + int(i * S / 10) for i in range(int(21 * 10))])
+        down.paints = list(down.arrivals)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-held-down-") as directory:
+            out = down.write(Path(directory))
+            rec_lines = (out / "receiver.log").read_text().splitlines()
+            emit_at_ns = down.first + int(40.4 * S)
+            held_down = json.dumps({
+                "event": "video_profile", "width": 1280, "height": 720,
+                "fps": 30, "codec": "h264", "emit_ns": emit_at_ns,
+            }, separators=(",", ":"))
+            inserted = False
+            updated = []
+            for line in rec_lines:
+                if not inserted and line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "video_ipc_send" and ev.get("observed_ns", 0) >= emit_at_ns:
+                        updated.append(held_down)
+                        inserted = True
+                updated.append(line)
+            self.assertTrue(inserted)
+            (out / "receiver.log").write_text("\n".join(updated) + "\n")
+            res_down = smoke.analyze_dir(out)
+            c_down = criterion(res_down, "painted_fps_per_window")
+            self.assertEqual(res_down["verdict"], "FAIL", res_down["criteria"])
+            self.assertEqual([w["start_offset_s"] for w in c_down["failing_windows"]], [40])
+            self.assertEqual(c_down["failing_windows"][0]["arrival_floor_fps"], 15.0)
+
+    def test_r4_p2_2_continuous_motion_drag_continuity_blocks_edge_clustered(self) -> None:
+        # Round-4 P2-2 regression: 15+ drags concentrated at one edge of a 60 s tail
+        # pass the aggregate count check but MUST be BLOCKED on drag continuity,
+        # whereas normal continuous drags (~2 drags/s) PASS.
+        base = Run(fps=30, arrival_fps=30, painted_fps=30, duration=120)
+        p_start, p_end = smoke.moving_map.continuous_motion_bounds_ns(base.first, 120)
+        self.assertEqual((p_end - p_start) // S, 60)
+
+        # Normal continuous drags (~2/s across the 60 s tail) PASS.
+        self.assertEqual(self.analyze(base)["verdict"], "PASS")
+
+        # Healthy continuous drags with one 5 s media-relaunch pause (<= MAX_DRAG_GAP_S) PASS.
+        relaunch = Run(fps=30, arrival_fps=30, painted_fps=30, duration=120)
+        drags_with_relaunch = [
+            t for t in even_drags(p_start, p_end, 120)
+            if not (p_start + 25 * S <= t <= p_start + 30 * S)
+        ]
+        relaunch.run["continuous_motion_phase"] = {
+            "start_ns": p_start, "end_ns": p_end, "duration_s": 60.0,
+            "drags": len(drags_with_relaunch), "drag_ns": drags_with_relaunch,
+        }
+        self.assertEqual(self.analyze(relaunch)["verdict"], "PASS")
+
+        # 20 drags (>= 15 min) packed into the first 8 s -> ~52 s trailing gap -> BLOCKED.
+        front = Run(fps=30, arrival_fps=30, painted_fps=30, duration=120)
+        front.run["continuous_motion_phase"] = {
+            "start_ns": p_start, "end_ns": p_end, "duration_s": 60.0,
+            "drags": 20, "drag_ns": even_drags(p_start, p_start + 8 * S, 20),
+        }
+        res_front = self.analyze(front)
+        c_front = criterion(res_front, "painted_fps_per_window")
+        self.assertEqual(res_front["verdict"], "BLOCKED", res_front)
+        self.assertIn("painted_fps_per_window:continuous_motion_drag_gap", res_front["blocked_on"])
+        self.assertIsNone(c_front["passed"])
+        self.assertGreater(c_front["continuous_motion_max_drag_gap_s"], 50.0)
+
+        # 20 drags packed into the last 8 s -> ~52 s leading gap -> BLOCKED.
+        back = Run(fps=30, arrival_fps=30, painted_fps=30, duration=120)
+        back.run["continuous_motion_phase"] = {
+            "start_ns": p_start, "end_ns": p_end, "duration_s": 60.0,
+            "drags": 20, "drag_ns": even_drags(p_end - 8 * S, p_end, 20),
+        }
+        res_back = self.analyze(back)
+        self.assertEqual(res_back["verdict"], "BLOCKED", res_back)
+        self.assertIn("painted_fps_per_window:continuous_motion_drag_gap", res_back["blocked_on"])
+
+        # Internal 12 s gap (> 10 s bound) with high total drag count -> BLOCKED.
+        hole = Run(fps=30, arrival_fps=30, painted_fps=30, duration=120)
+        hole_drags = [
+            t for t in even_drags(p_start, p_end, 120)
+            if not (p_start + 20 * S <= t <= p_start + 32 * S)
+        ]
+        hole.run["continuous_motion_phase"] = {
+            "start_ns": p_start, "end_ns": p_end, "duration_s": 60.0,
+            "drags": len(hole_drags), "drag_ns": hole_drags,
+        }
+        res_hole = self.analyze(hole)
+        self.assertEqual(res_hole["verdict"], "BLOCKED", res_hole)
+        self.assertIn("painted_fps_per_window:continuous_motion_drag_gap", res_hole["blocked_on"])
+
+        # Missing or malformed drag_ns -> BLOCKED, never PASS.
+        for label, bad_drag_ns in (
+            ("missing", None),
+            ("unsorted", [p_start + 20 * S, p_start + 10 * S]),
+            ("bool", [True, p_start + 10 * S]),
+        ):
+            with self.subTest(bad_drag_ns=label):
+                bad = Run(fps=30, arrival_fps=30, painted_fps=30, duration=120)
+                phase_doc: dict = {
+                    "start_ns": p_start, "end_ns": p_end, "duration_s": 60.0, "drags": 120,
+                }
+                if bad_drag_ns is not None:
+                    phase_doc["drag_ns"] = bad_drag_ns
+                bad.run["continuous_motion_phase"] = phase_doc
+                res_bad = self.analyze(bad)
+                self.assertEqual(res_bad["verdict"], "BLOCKED", res_bad)
+                self.assertIn("painted_fps_per_window:continuous_motion_drag_timestamps_missing",
+                              res_bad["blocked_on"])
 
     def test_waiting_idr_longer_than_one_second_fails(self) -> None:
         for episode, passed in (((0.4, None), True), ((1.5, None), False),
@@ -2145,6 +2313,12 @@ class RunnerSignalTests(unittest.TestCase):
             run_doc = json.loads((root / "out" / "run.json").read_text())
             phase = run_doc["continuous_motion_phase"]
             self.assertGreater(phase["drags"], 0, phase)
+            drag_ns = phase.get("drag_ns")
+            self.assertIsInstance(drag_ns, list, phase)
+            self.assertGreater(len(drag_ns), 0, phase)
+            self.assertTrue(all(type(t) is int and phase["start_ns"] <= t <= phase["end_ns"]
+                                for t in drag_ns), phase)
+            self.assertEqual(drag_ns, sorted(drag_ns), phase)
             # Window ran through the >= 1.0 s drain tail past phase_end_ns...
             self.assertGreaterEqual(run_doc["window_end_ns"] - phase["end_ns"], 1_000_000_000, run_doc)
             # ...yet no touch input was written after phase_end_ns (+ small pipe scheduling jitter).
