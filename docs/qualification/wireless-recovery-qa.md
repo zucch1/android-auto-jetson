@@ -388,10 +388,12 @@ previous one ended (the collector drops a write whose schedule does not
 advance), and the video hold that follows it only ever rises in arrival +
 hold. `presented_ns - scheduled_ns` therefore includes the offset, and so
 does the display's paint latency for the held video. The signed contract
-(5 s mean within 40 ms, p99 50 ms, drive smoke max 90 ms, soak at most 1 pair
-over 90 ms per 30 min and none over 150 ms) measures the same thing as on
-wired and is not relaxed. `--video-delay-ms 0` keeps video at arrival; the
-contract then sees the audio lag and fails, so the offset is never hidden.
+(5 s mean within 40 ms and p99 at most 50 ms) measures the same skew on
+wireless and wired. The drive smoke applies these two limits after a 10 s
+grace and allows one short episode over 90 ms across the drive. The soak
+allows one pair over 90 ms per 30 min of active measurement. Both enforce
+150 ms across the full measurement. With `--video-delay-ms 0`, video stays
+at arrival and the resulting audio lag fails the contract.
 
 The #60 stall bypass: under lossless playout (both receivers since #230) the
 credit goes out on receipt through any stall the sink recovers from, and the

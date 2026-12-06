@@ -280,7 +280,7 @@ def main() -> int:
     for spike in (False, True):
         audio = audio_events(70, spike)
         matched = video_events(66, spike, DEPTH_NS, random.Random(7))
-        for clause in ("cap", "soak_rate"):
+        for clause in ("drive_episode", "soak_rate"):
             result = judge(smoke, contract, audio, matched, clause)
             assert result["passed"], (spike, clause, result)
             assert result["coverage"] >= contract.AV_COVERAGE_MIN, result
@@ -288,7 +288,7 @@ def main() -> int:
         # The video hold and the playout offset cancel: the median skew is the
         # paint-versus-sink difference, not the buffer.
         unheld = video_events(66, spike, 0, random.Random(7))
-        result = judge(smoke, contract, audio, unheld, "cap")
+        result = judge(smoke, contract, audio, unheld, "drive_episode")
         assert not result["passed"], result
         assert result["signed_p50_ms"] < -100, result
 
@@ -297,12 +297,12 @@ def main() -> int:
     for burst in (2, 3, 4, 5):
         audio, offset = burst_audio_events(70, burst)
         followed = video_events(66, False, offset, random.Random(burst))
-        for clause in ("cap", "soak_rate"):
+        for clause in ("drive_episode", "soak_rate"):
             result = judge(smoke, contract, audio, followed, clause)
             assert result["passed"], (burst, clause, result)
             assert abs(result["signed_p50_ms"]) < 20, (burst, result)
         fixed = video_events(66, False, DEPTH_NS, random.Random(burst))
-        result = judge(smoke, contract, audio, fixed, "cap")
+        result = judge(smoke, contract, audio, fixed, "drive_episode")
         if burst >= 3:
             assert not result["passed"], (burst, result)
         assert result["signed_p50_ms"] < -((burst - 1) * CHUNK_NS / 1e6) + 20, (burst, result)
@@ -312,10 +312,12 @@ def main() -> int:
     for high, low in ((295_000_000, 167_000_000), (400_000_000, 120_000_000)):
         drop_at = START_NS + 30 * 1_000_000_000
         old_audio = step_audio_events(70, high, low, drop_at, slewed=False)
-        old_result = judge(smoke, contract, old_audio, outlet_video(66, old_audio, new_outlet=False), "cap")
-        assert not old_result["passed"] and old_result["signed_max_ms"] > 90, (high, low, old_result)
+        old_result = judge(smoke, contract, old_audio, outlet_video(66, old_audio, new_outlet=False), "drive_episode")
+        # The old outlet's regression is the excursion itself. Since #332 a
+        # drive smoke accepts one short episode, so check the pairs, not the verdict.
+        assert old_result["excursions"] >= 1 and old_result["signed_max_ms"] > 90, (high, low, old_result)
         new_audio = step_audio_events(70, high, low, drop_at, slewed=True)
-        for clause in ("cap", "soak_rate"):
+        for clause in ("drive_episode", "soak_rate"):
             new_result = judge(smoke, contract, new_audio, outlet_video(66, new_audio, new_outlet=True), clause)
             assert new_result["passed"], (high, low, clause, new_result)
             assert new_result["signed_max_ms"] < 20, (high, low, new_result)
@@ -323,12 +325,12 @@ def main() -> int:
     # Neon P1 #1 (round 4): an underrun's gap at a 295 ms offset (window 11's
     # p99) with video arriving all through it. Held for the old offset across
     # the gap, the frames after the resume sit above the audio's lower offset
-    # and fail the cap; following the router's line across the gap they pass.
+    # and go over 90 ms; following the router's line across the gap they pass.
     for content_gap in (350_000_000, 500_000_000):
         audio = gap_audio_events(70, 295_000_000, START_NS + 30 * 1_000_000_000, content_gap)
-        flat = judge(smoke, contract, audio, outlet_video_lookup(66, audio, follow_router=False), "cap")
-        assert not flat["passed"] and flat["signed_max_ms"] > 90, (content_gap, flat)
-        for clause in ("cap", "soak_rate"):
+        flat = judge(smoke, contract, audio, outlet_video_lookup(66, audio, follow_router=False), "drive_episode")
+        assert flat["excursions"] >= 1 and flat["signed_max_ms"] > 90, (content_gap, flat)
+        for clause in ("drive_episode", "soak_rate"):
             followed = judge(smoke, contract, audio, outlet_video_lookup(66, audio, follow_router=True), clause)
             assert followed["passed"], (content_gap, clause, followed)
             assert followed["signed_max_ms"] < 30, (content_gap, followed)
@@ -381,7 +383,7 @@ def main() -> int:
          "completed_ns": START_NS + n * FRAME_NS + wired_depth + PAINT_NS}
         for n in range(66 * 1_000_000_000 // FRAME_NS)
     ]
-    for clause in ("cap", "soak_rate"):
+    for clause in ("drive_episode", "soak_rate"):
         res = judge(smoke, contract, wired_playout_audio, wired_matched_video, clause)
         assert res["passed"], ("wired_playout", clause, res)
         assert abs(res["signed_p50_ms"]) < 15, res
@@ -396,7 +398,7 @@ def main() -> int:
     peak = max(a["playout_offset_ns"] for a in deep_audio)
     assert wired_depth + 6 * CHUNK_NS < peak <= HOLD_CAP_NS, peak
     assert deep_audio[-1]["_end_offset"] < wired_depth + 15_000_000, deep_audio[-1]
-    for clause in ("cap", "soak_rate"):
+    for clause in ("drive_episode", "soak_rate"):
         res = judge(smoke, contract, deep_audio, outlet_video(66, deep_audio, new_outlet=True), clause)
         assert res["passed"], ("lossless_backlog", clause, res)
         assert res["abs_max_ms"] <= 50.0, res
@@ -405,12 +407,12 @@ def main() -> int:
     wired_cap = wired_hold_cap(root)
     burst_audio = lossless_backlog_audio_events(70, wired_depth, burst=16)
     assert HOLD_CAP_NS < max(a["playout_offset_ns"] for a in burst_audio) <= wired_cap
-    for clause in ("cap", "soak_rate"):
+    for clause in ("drive_episode", "soak_rate"):
         res = judge(smoke, contract, burst_audio,
                     outlet_video(66, burst_audio, new_outlet=True, cap=wired_cap), clause)
         assert res["passed"], ("sixteen_chunk_burst", clause, res)
         assert res["abs_max_ms"] <= 50.0, res
-    clipped = judge(smoke, contract, burst_audio, outlet_video(66, burst_audio, new_outlet=True), "cap")
+    clipped = judge(smoke, contract, burst_audio, outlet_video(66, burst_audio, new_outlet=True), "drive_episode")
     assert not clipped["passed"] and clipped["abs_max_ms"] > 150.0, clipped
 
     # Wireless lossless playout (#230): the deepest burst the phone can deliver
@@ -423,15 +425,15 @@ def main() -> int:
     wifi_audio = lossless_backlog_audio_events(70, wireless_depth, burst=12)
     wifi_peak = max(a["playout_offset_ns"] for a in wifi_audio)
     assert HOLD_CAP_NS < wifi_peak <= wired_cap - 100_000_000, wifi_peak
-    for clause in ("cap", "soak_rate"):
+    for clause in ("drive_episode", "soak_rate"):
         res = judge(smoke, contract, wifi_audio,
                     outlet_video(66, wifi_audio, new_outlet=True, cap=wired_cap), clause)
         assert res["passed"], ("wireless_twelve_chunk_burst", clause, res)
         assert res["abs_max_ms"] <= 50.0, res
-    wifi_clipped = judge(smoke, contract, wifi_audio, outlet_video(66, wifi_audio, new_outlet=True), "cap")
+    wifi_clipped = judge(smoke, contract, wifi_audio, outlet_video(66, wifi_audio, new_outlet=True), "drive_episode")
     assert not wifi_clipped["passed"] and wifi_clipped["abs_max_ms"] > 150.0, wifi_clipped
 
-    stuck = judge(smoke, contract, deep_audio, wired_matched_video, "cap")
+    stuck = judge(smoke, contract, deep_audio, wired_matched_video, "drive_episode")
     assert not stuck["passed"], stuck
     wired_unheld_video = [
         {"event": "video_presented",
@@ -439,7 +441,7 @@ def main() -> int:
          "completed_ns": START_NS + n * FRAME_NS + PAINT_NS}
         for n in range(66 * 1_000_000_000 // FRAME_NS)
     ]
-    unheld = judge(smoke, contract, wired_playout_audio, wired_unheld_video, "cap")
+    unheld = judge(smoke, contract, wired_playout_audio, wired_unheld_video, "drive_episode")
     assert not unheld["passed"] and unheld["signed_p50_ms"] < -40, unheld
 
     # Legacy arrival-model wired records (--audio-playout-ms 0, no playout_offset_ns) keep their meaning.
@@ -451,7 +453,7 @@ def main() -> int:
     wired_video = [{"event": "video_presented", "scheduled_ns": START_NS + n * FRAME_NS,
                     "completed_ns": START_NS + n * FRAME_NS + PAINT_NS}
                    for n in range(66 * 1_000_000_000 // FRAME_NS)]
-    assert judge(smoke, contract, wired, wired_video, "cap")["passed"]
+    assert judge(smoke, contract, wired, wired_video, "drive_episode")["passed"]
     print("playout A/V alignment: ok")
     return 0
 
