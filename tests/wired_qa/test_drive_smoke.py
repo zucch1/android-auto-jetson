@@ -41,7 +41,7 @@ class Run:
     """Writes one runner output directory (receiver.log, display.log, idr-events.jsonl, run.json)."""
 
     def __init__(self, fps: int = 30, painted_fps: float | None = None, duration: int = 600,
-                 width: int = 1280, height: int = 720):
+                 width: int = 1280, height: int = 720, arrival_fps: float | None = None):
         self.fps, self.duration = fps, duration
         self.first = ACTIVE + 2 * S
         self.receiver = ["Opening in BLOCKING MODE ",
@@ -54,9 +54,12 @@ class Run:
                     "window_end_ns": self.first + duration * S + S // 2,
                     "receiver_alive_at_end": True, "display_alive_at_end": True,
                     "receiver_exit": 0, "display_exit": 0}
-        rate = painted_fps or fps
+        rate = painted_fps if painted_fps is not None else fps
+        arrive_rate = arrival_fps if arrival_fps is not None else fps
         count = int((duration + 1) * rate)
+        arrive_count = int((duration + 1) * arrive_rate)
         self.paints = [self.first + int(i * S / rate) for i in range(count)]
+        self.arrivals = [self.first + int(i * S / arrive_rate) for i in range(arrive_count)]
         # Media plays for the whole drive by default with a constant +12 ms skew.
         self.media_on, self.skew_ms = True, (lambda at_s: 12.0)
         self.audio_from_s, self.audio_until_s = -1.0, None
@@ -68,6 +71,12 @@ class Run:
 
     def freeze(self, at_s: float, seconds: float) -> "Run":
         lo, hi = self.first + int(at_s * S), self.first + int((at_s + seconds) * S)
+        self.paints = [t for t in self.paints if not lo <= t < hi]
+        return self
+
+    def stall_arrivals(self, at_s: float, seconds: float) -> "Run":
+        lo, hi = self.first + int(at_s * S), self.first + int((at_s + seconds) * S)
+        self.arrivals = [t for t in self.arrivals if not lo <= t < hi]
         self.paints = [t for t in self.paints if not lo <= t < hi]
         return self
 
@@ -105,6 +114,9 @@ class Run:
             display.append({"event": "video_presented", "frame": frame, "scheduled_ns": t - delay,
                             "completed_ns": t, "count": 1})
         receiver = list(self.receiver)
+        for frame, t in enumerate(self.arrivals):
+            receiver.append({"event": "video_ipc_send", "frame": frame, "observed_ns": t,
+                             "timestamp_ns": t, "payload_bytes": 4096})
         if self.media_on and self.paints:
             slot = 42_666_666
             start = self.first + int(self.audio_from_s * S)
@@ -148,11 +160,15 @@ class AnalyzerTests(unittest.TestCase):
     def test_healthy_default_profile_passes_every_window(self) -> None:
         # Given ten minutes of 720p30 painting at the negotiated rate.
         result = self.analyze(Run())
-        # Then the 59 windows after the 10 s startup grace clear the 27 fps floor
-        # and the signed A/V contract passes with full audio coverage.
+        # Then the 59 windows after the 10 s startup grace pass the arrival-relative
+        # delivery ratio and arrival floor, and the signed A/V contract passes.
         fps = criterion(result, "painted_fps_per_window")
         self.assertEqual(result["verdict"], "PASS", result["criteria"])
-        self.assertEqual((fps["windows"], fps["expected_windows"], fps["floor_fps"]), (59, 59, 27.0))
+        self.assertEqual((fps["windows"], fps["expected_windows"], fps["delivery_min_ratio"],
+                          fps["arrival_floor_fps"]), (59, 59, 0.95, 7.5))
+        self.assertAlmostEqual(fps["min_delivery_ratio"], 1.0, places=3)
+        self.assertAlmostEqual(fps["min_arrival_fps"], 30.0, places=3)
+        self.assertAlmostEqual(fps["min_fps"], 30.0, places=3)
         av = criterion(result, "av_signed_contract")
         self.assertTrue(av["passed"], av)
         self.assertAlmostEqual(av["coverage"], 1.0, places=3)
@@ -320,11 +336,82 @@ class AnalyzerTests(unittest.TestCase):
         self.assertFalse(criterion(result, "waiting_idr_max")["passed"])
 
     def test_sixty_fps_profile_painting_fifty_fails(self) -> None:
-        # Given today's healthy 1080p60 throughput (about 50 painted fps, #79/#85).
-        result = self.analyze(Run(fps=60, painted_fps=50, width=1920, height=1080))
-        # Then the unchanged 90 % rule fails it: the gate does not qualify 60 fps.
-        self.assertFalse(criterion(result, "painted_fps_per_window")["passed"])
-        self.assertEqual(criterion(result, "painted_fps_per_window")["floor_fps"], 54.0)
+        # Given a 60 fps source where the display paints only 50 fps (83.3% delivery).
+        result = self.analyze(Run(fps=60, arrival_fps=60, painted_fps=50, width=1920, height=1080))
+        fps = criterion(result, "painted_fps_per_window")
+        self.assertFalse(fps["passed"])
+        self.assertEqual(fps["delivery_min_ratio"], 0.95)
+        self.assertLess(fps["min_delivery_ratio"], 0.95)
+        self.assertEqual(fps["failing_windows"][0]["reason"], "delivery_below_ratio")
+
+    def test_46_fps_source_fully_presented_at_60_fps_passes(self) -> None:
+        # Issue #85: a 1080p60 run where the phone sends 46 fps and the display
+        # presents every arrived frame passes the arrival-relative gate.
+        result = self.analyze(Run(fps=60, arrival_fps=46, painted_fps=46, width=1920, height=1080))
+        fps = criterion(result, "painted_fps_per_window")
+        self.assertEqual(result["verdict"], "PASS", result["criteria"])
+        self.assertTrue(fps["passed"], fps)
+        self.assertGreaterEqual(fps["min_delivery_ratio"], smoke.PAINTED_DELIVERY_MIN_RATIO)
+        self.assertAlmostEqual(fps["min_fps"], 46.0, places=2)
+        self.assertAlmostEqual(fps["min_arrival_fps"], 46.0, places=2)
+
+    def test_60_fps_source_with_10_percent_presentation_loss_fails(self) -> None:
+        # Issue #85: a 60 fps source with 10% presentation loss (54 painted / 60 arrived)
+        # fails the 95% arrival-relative delivery gate.
+        result = self.analyze(Run(fps=60, arrival_fps=60, painted_fps=54, width=1920, height=1080))
+        fps = criterion(result, "painted_fps_per_window")
+        self.assertEqual(result["verdict"], "FAIL", result["criteria"])
+        self.assertFalse(fps["passed"])
+        self.assertAlmostEqual(fps["min_delivery_ratio"], 0.9, places=3)
+        self.assertEqual(fps["failing_windows"][0]["reason"], "delivery_below_ratio")
+
+    def test_stalled_window_fails_even_when_all_arrivals_presented(self) -> None:
+        # A window whose arrivals fall below ARRIVAL_FPS_MIN_RATIO (25% of negotiated)
+        # fails as arrival_below_floor, never as a vacuous 100% delivery pass.
+        for stall_s, expect_ratio in ((8.0, 1.0), (10.0, None)):
+            with self.subTest(stall_s=stall_s):
+                run = Run(fps=60, arrival_fps=60, painted_fps=60, duration=60,
+                          width=1920, height=1080).stall_arrivals(30.0, stall_s)
+                result = self.analyze(run)
+                fps = criterion(result, "painted_fps_per_window")
+                self.assertEqual(result["verdict"], "FAIL", result["criteria"])
+                self.assertFalse(fps["passed"])
+                self.assertEqual([w["start_offset_s"] for w in fps["failing_windows"]], [30])
+                self.assertEqual(fps["failing_windows"][0]["reason"], "arrival_below_floor")
+                self.assertEqual(fps["failing_windows"][0]["delivery_ratio"], expect_ratio)
+
+    def test_result_json_fields_and_continuous_motion_arrival_fps(self) -> None:
+        # Report arrival fps per window, painted fps per window, delivery ratios,
+        # and the continuous-motion phase's source arrival rate (all non-gating).
+        run = Run(fps=60, arrival_fps=46, painted_fps=46, duration=600, width=1920, height=1080)
+        p_start, p_end = smoke.moving_map.continuous_motion_bounds_ns(run.first, run.duration)
+        # Replace the last 60 s with a 58 fps source fully presented.
+        keep_a = [t for t in run.arrivals if t < p_start or t >= p_end]
+        keep_p = [t for t in run.paints if t < p_start or t >= p_end]
+        burst = [p_start + int(i * S / 58) for i in range(int(60 * 58))]
+        run.arrivals = sorted(keep_a + burst)
+        run.paints = sorted(keep_p + burst)
+        run.run["continuous_motion_phase"] = {
+            "start_ns": p_start, "end_ns": p_end, "duration_s": 60.0, "drags": 120,
+        }
+        result = self.analyze(run)
+        self.assertEqual(result["verdict"], "PASS", result["criteria"])
+        measured = result["measured"]
+        self.assertEqual(len(measured["painted_fps_windows"]), 59)
+        self.assertEqual(len(measured["arrival_fps_windows"]), 59)
+        self.assertEqual(len(measured["delivery_ratio_windows"]), 59)
+        self.assertAlmostEqual(measured["arrival_fps"], (540 * 46 + 60 * 58) / 600, places=0)
+        self.assertAlmostEqual(measured["continuous_motion_arrival_fps"], 58.0, places=1)
+        self.assertAlmostEqual(measured["continuous_motion_duration_s"], 60.0, places=2)
+
+    def test_lost_receiver_media_blocks_passing_delivery_ratio(self) -> None:
+        # Lost video_ipc_send records could hide a delivery-ratio failure, so a
+        # passing fps criterion with receiver media loss is BLOCKED, never PASS.
+        run = Run(duration=60)
+        run.receiver_tail = [dict(LOG_COMPLETE, media_backpressure=2)]
+        result = self.analyze(run)
+        self.assertEqual(result["verdict"], "BLOCKED", result["criteria"])
+        self.assertIn("painted_fps_per_window:media_telemetry_lost", result["blocked_on"])
 
     def test_waiting_idr_longer_than_one_second_fails(self) -> None:
         for episode, passed in (((0.4, None), True), ((1.5, None), False),
@@ -454,6 +541,7 @@ class AnalyzerTests(unittest.TestCase):
         # Given the first paint 22 s after active (there is no first-paint deadline).
         run = Run()
         run.paints = [t + 20 * S for t in run.paints]
+        run.arrivals = [t + 20 * S for t in run.arrivals]
         run.run["window_end_ns"] += 20 * S
         result = self.analyze(run)
         self.assertEqual(result["verdict"], "PASS", result["criteria"])
@@ -1010,6 +1098,9 @@ if os.environ.get("FAKE_RECEIVER_HEALTHY_STREAM"):
     start = time.monotonic_ns()
     slot = 40_000_000
     next_slot = start - 1_000_000_000
+    vperiod = 1_000_000_000 // 30
+    next_video = start
+    vframe = 0
     overflow_at = start + int(float(os.environ.get("FAKE_RECEIVER_OVERFLOW_AT_S", "6.4")) * 1e9)
     while not state["stopping"]:
         now = time.monotonic_ns()
@@ -1018,6 +1109,11 @@ if os.environ.get("FAKE_RECEIVER_HEALTHY_STREAM"):
                   '"completed_ns":%d,"presented_ns":%d}'
                   % (next_slot, next_slot + slot, next_slot, next_slot + 10_000_000), flush=True)
             next_slot += slot
+        while next_video <= now:
+            print('{"event":"video_ipc_send","frame":%d,"observed_ns":%d,"timestamp_ns":%d,'
+                  '"payload_bytes":4096}' % (vframe, next_video, next_video), flush=True)
+            vframe += 1
+            next_video += vperiod
         if overflow_mode and now >= overflow_at:
             # Overflow submit_pending near cutoff: idr_* records are lost, g_running becomes false,
             # and teardown completes shortly after the cutoff exiting 1 (or stderr errno=105).

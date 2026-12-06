@@ -33,9 +33,8 @@ Subcommands:
 The pass criteria are the named constants below. The gate qualifies the
 receiver's **default video offer**, whose primary profile is
 ``QUALIFIED_PROFILE`` (1280x720@30 H.264), which is also what the soak stages
-negotiate. 1080p60 and 1440p60 do not paint 90 % of 60 fps on the Orin Nano
-today, even when healthy (#79, #85), so a smoke run with a ``--video-profiles``
-override is reported normally but never satisfies the gate.
+negotiate. A smoke run with a ``--video-profiles`` override is a diagnostic
+override: it is analyzed and reported normally, but never satisfies the gate.
 
 ``--transport wired|wireless`` (default wired) picks the session's transport
 (tools/perf/aa_transport.py). Wireless launches ``aa-wireless-receiver`` for
@@ -105,14 +104,18 @@ SCHEMA = "aa-drive-smoke/2"
 
 # ---- Pass criteria (#137). Do not edit to make a run pass. ------------------
 DEFAULT_DURATION_S = 600
-# Painted fps is counted in consecutive WINDOW_S windows starting
+# Painted delivery is checked in consecutive WINDOW_S windows starting
 # FPS_STARTUP_GRACE_S after the first painted frame, to the end of the drive.
-# Every full window must reach this share of the negotiated fps. Healthy A26
-# runs at the default 720p30 paint 29.8-30.1 fps after startup (2026-11-16), so
-# the 27 fps floor has margin, and a one-second freeze in a window (at most 27
-# of 30 frames) fails.
+# In each full window, presented frames (video_presented) must be at least
+# PAINTED_DELIVERY_MIN_RATIO of the frames that arrived at the receiver video
+# outlet (video_ipc_send), and arrival rate must be at least
+# ARRIVAL_FPS_MIN_RATIO of the negotiated fps so a stalled stream cannot pass
+# vacuously (#85, owner decision 2026-12-06).
 WINDOW_S = 10
-PAINTED_FPS_MIN_RATIO = 0.90
+PAINTED_DELIVERY_MIN_RATIO = 0.95
+ARRIVAL_FPS_MIN_RATIO = 0.25
+# Legacy alias retained for callers that import the old constant name.
+PAINTED_FPS_MIN_RATIO = PAINTED_DELIVERY_MIN_RATIO
 # The grace applies to the fps criterion only. The phone's encoder ramps up
 # after the stream starts. In the 2026-11-16 A26 drive smoke it paused for
 # 853 ms 0.1 s after the first frame. It sent 267 frames in the first 10 s and
@@ -138,6 +141,7 @@ window_means = av_contract.window_means
 # tools/perf/aa_moving_map.py, shared with the soak stages.
 MEDIA_RELAUNCH_SILENCE_S = moving_map.MEDIA_RELAUNCH_SILENCE_S
 STIMULUS_PERIOD_S = moving_map.STIMULUS_PERIOD_S
+CONTINUOUS_MOTION_S = moving_map.CONTINUOUS_MOTION_S
 CONTROL_WRITE_TIMEOUT_S = moving_map.CONTROL_WRITE_TIMEOUT_S
 # Operational bounds, not pass criteria. There is no first-paint deadline: the
 # runner waits this long before it starts the drive clock, and it restarts the
@@ -355,26 +359,59 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     end_ns = start_ns + int(duration_s * 1e9) if start_ns else None
     stopped_ns = run.get("window_end_ns")
 
-    # 1. Painted fps per window, after the startup grace.
+    # 1. Painted delivery per window (arrival-relative), after the startup grace (#85).
+    arrivals = sorted(e["observed_ns"] for e in receiver
+                      if e.get("event") == "video_ipc_send"
+                      and type(e.get("observed_ns")) is int)
     windows: list[float] = []
+    arrival_windows: list[float] = []
+    delivery_ratios: list[float | None] = []
+    confirmed_delivery_fail = False
     if start_ns and negotiated_fps:
         times = [e["completed_ns"] for e in paints]
         width = WINDOW_S * 10**9
         grace = FPS_STARTUP_GRACE_S * 10**9
         limit = min(end_ns, stopped_ns or end_ns)
+        arrival_floor = ARRIVAL_FPS_MIN_RATIO * negotiated_fps
+        failing = []
         for k in range(max(0, int((limit - start_ns - grace) // width))):
             lo = start_ns + grace + k * width
-            count = bisect.bisect_left(times, lo + width) - bisect.bisect_left(times, lo)
-            windows.append(count / WINDOW_S)
-        floor = PAINTED_FPS_MIN_RATIO * negotiated_fps
-        failing = [{"window": k, "start_offset_s": FPS_STARTUP_GRACE_S + k * WINDOW_S,
-                    "painted_fps": fps} for k, fps in enumerate(windows) if fps < floor]
+            paint_count = bisect.bisect_left(times, lo + width) - bisect.bisect_left(times, lo)
+            arrival_count = bisect.bisect_left(arrivals, lo + width) - bisect.bisect_left(arrivals, lo)
+            painted_fps = paint_count / WINDOW_S
+            arrival_fps = arrival_count / WINDOW_S
+            ratio = round(paint_count / arrival_count, 4) if arrival_count > 0 else None
+            windows.append(painted_fps)
+            arrival_windows.append(arrival_fps)
+            delivery_ratios.append(ratio)
+            arrival_ok = arrival_fps >= arrival_floor
+            delivery_ok = arrival_count > 0 and (paint_count / arrival_count) >= PAINTED_DELIVERY_MIN_RATIO
+            if arrival_count > 0 and not delivery_ok:
+                confirmed_delivery_fail = True
+            if not arrival_ok or not delivery_ok:
+                reason = "arrival_below_floor" if not arrival_ok else "delivery_below_ratio"
+                failing.append({
+                    "window": k,
+                    "start_offset_s": FPS_STARTUP_GRACE_S + k * WINDOW_S,
+                    "painted_fps": painted_fps,
+                    "arrival_fps": arrival_fps,
+                    "delivery_ratio": ratio,
+                    "reason": reason,
+                })
         expected = int((duration_s - FPS_STARTUP_GRACE_S) // WINDOW_S)
+        valid_ratios = [r for r in delivery_ratios if r is not None]
         criteria.append(_criterion(
             "painted_fps_per_window", not failing and len(windows) == expected,
-            floor_fps=floor, negotiated_fps=negotiated_fps, startup_grace_s=FPS_STARTUP_GRACE_S,
+            delivery_min_ratio=PAINTED_DELIVERY_MIN_RATIO,
+            arrival_floor_fps=arrival_floor,
+            floor_fps=arrival_floor,
+            negotiated_fps=negotiated_fps,
+            startup_grace_s=FPS_STARTUP_GRACE_S,
             windows=len(windows), expected_windows=expected,
-            min_fps=min(windows) if windows else None, failing_windows=failing[:20]))
+            min_delivery_ratio=min(valid_ratios) if valid_ratios else None,
+            min_arrival_fps=min(arrival_windows) if arrival_windows else None,
+            min_fps=min(windows) if windows else None,
+            failing_windows=failing[:20]))
     else:
         criteria.append(_criterion(
             "painted_fps_per_window", False,
@@ -466,10 +503,19 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     by_name = {c["name"]: c for c in criteria}
     tainted: dict[str, str] = {}
     fps = by_name["painted_fps_per_window"]
-    # Lost paints can only lower fps (a PASS stands); a lost profile only
-    # removes the criterion's input.
-    if fps["passed"] is False and (display_lost or (profile is None and receiver_state)):
-        tainted["painted_fps_per_window"] = "display_log_incomplete" if display_lost else "receiver_state_log_lost"
+    # Lost video_ipc_send records can only lower recorded arrivals, which raises
+    # delivery_ratio (could fake a PASS) or lowers arrival_fps (could cause a
+    # false arrival-floor failure), but cannot cause a delivery-ratio failure
+    # when the display log is complete. Lost paints can only lower delivery_ratio.
+    if fps["passed"] is True and receiver_media:
+        tainted["painted_fps_per_window"] = "media_telemetry_lost"
+    elif fps["passed"] is False:
+        if display_lost:
+            tainted["painted_fps_per_window"] = "display_log_incomplete"
+        elif profile is None and receiver_state:
+            tainted["painted_fps_per_window"] = "receiver_state_log_lost"
+        elif receiver_media and not confirmed_delivery_fail:
+            tainted["painted_fps_per_window"] = "media_telemetry_lost"
     # A lost request or recovery can open or close an episode: either way. A
     # missing sidecar only removes the runner's own copy: with complete,
     # stamped logs a confirmed episode stays FAIL (#90 review 5). A mismatch
@@ -542,7 +588,25 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     for c in criteria:
         if c["name"] in tainted:
             c["inconclusive"] = tainted[c["name"]]
-    seconds = (min(cutoff, stopped_ns or cutoff) - start_ns) / 1e9 if start_ns and cutoff else None
+    drive_stop = min(cutoff, stopped_ns or cutoff) if cutoff else None
+    seconds = (drive_stop - start_ns) / 1e9 if start_ns and drive_stop else None
+    arrival_fps_total = (
+        (bisect.bisect_left(arrivals, drive_stop + 1) - bisect.bisect_left(arrivals, start_ns)) / seconds
+        if seconds and start_ns and drive_stop else None
+    )
+    phase = run.get("continuous_motion_phase")
+    continuous_motion_arrival_fps = None
+    continuous_motion_duration_s = None
+    if (isinstance(phase, dict)
+            and type(phase.get("start_ns")) is int
+            and type(phase.get("end_ns")) is int
+            and phase["end_ns"] > phase["start_ns"]):
+        p_start = phase["start_ns"]
+        p_end = min(phase["end_ns"], stopped_ns or phase["end_ns"])
+        if p_end > p_start:
+            continuous_motion_duration_s = (p_end - p_start) / 1e9
+            p_count = bisect.bisect_left(arrivals, p_end) - bisect.bisect_left(arrivals, p_start)
+            continuous_motion_arrival_fps = p_count / continuous_motion_duration_s
     return {
         "verdict": verdict,
         "display_exit": display_exit if type(display_exit) is int else None,
@@ -559,6 +623,11 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
             "painted_fps": (sum(1 for e in window_paints if e["completed_ns"] >= start_ns) / seconds
                             if seconds else None),
             "painted_fps_windows": windows,
+            "arrival_fps": arrival_fps_total,
+            "arrival_fps_windows": arrival_windows,
+            "delivery_ratio_windows": delivery_ratios,
+            "continuous_motion_arrival_fps": continuous_motion_arrival_fps,
+            "continuous_motion_duration_s": continuous_motion_duration_s,
             "idr_event_counts": {name: sum(1 for x in stamped if x["event"].get("event") == name)
                                  for name in ("idr_wait_started", "idr_requested", "idr_escalated",
                                               "idr_recovered", "idr_transition_failed")},
@@ -1022,7 +1091,10 @@ def _run_cli(args) -> int:
     base: dict = {"schema": SCHEMA, "transport": args.transport, "duration_s": args.duration,
                   "port": None if wireless else args.port,
                   "video_profiles": args.video_profiles, "criteria_constants": {
-                      "window_s": WINDOW_S, "painted_fps_min_ratio": PAINTED_FPS_MIN_RATIO,
+                      "window_s": WINDOW_S,
+                      "painted_delivery_min_ratio": PAINTED_DELIVERY_MIN_RATIO,
+                      "arrival_fps_min_ratio": ARRIVAL_FPS_MIN_RATIO,
+                      "painted_fps_min_ratio": PAINTED_DELIVERY_MIN_RATIO,
                       "fps_startup_grace_s": FPS_STARTUP_GRACE_S,
                       "waiting_idr_max_s": WAITING_IDR_MAX_S,
                       "av_mean_window_s": AV_MEAN_WINDOW_S, "av_mean_max_abs_ms": AV_MEAN_MAX_ABS_MS,
@@ -1229,17 +1301,30 @@ def _run_cli(args) -> int:
             dx.pop("first_paint", None)  # the drive is the first paint after preparation
         _wait(lambda: "first_paint" in dx, FIRST_PAINT_WAIT_S, stop, receiver, display)
         span = int(args.duration * 1e9) + 5 * 10**8
-        end = dx.get("first_paint", time.monotonic_ns()) + span
+        drive_start = dx.get("first_paint", time.monotonic_ns())
+        end = drive_start + span
+        phase_start_ns, phase_end_ns = moving_map.continuous_motion_bounds_ns(
+            drive_start, args.duration)
+        def drive_sleep(seconds: float) -> bool:
+            remaining = (end - time.monotonic_ns()) / 1e9
+            if remaining <= 0:
+                return False
+            return stop.sleep(min(seconds, remaining)) and time.monotonic_ns() < end
+
         print(f"drive smoke: active, window {args.duration} s", file=sys.stderr, flush=True)
         while (not stop and time.monotonic_ns() < end
                and receiver.poll() is None and display.poll() is None):
-            if "first_paint" in dx:  # a late first paint restarts the drive clock
-                end = max(end, dx["first_paint"] + span)
-            # Drag the map once a second and keep media playing for the whole
-            # drive; coverage (AV_COVERAGE_MIN) still judges any gaps.
+            if "first_paint" in dx and dx["first_paint"] != drive_start:
+                drive_start = dx["first_paint"]
+                end = max(end, drive_start + span)
+                phase_start_ns, phase_end_ns = moving_map.continuous_motion_bounds_ns(
+                    drive_start, args.duration)
+            continuous = phase_end_ns > phase_start_ns and time.monotonic_ns() >= phase_start_ns
+            # Drag the map once a second (continuously during the final phase)
+            # and keep media playing for the whole drive; coverage still judges gaps.
             outcome = workload.step(control, last_audio_ns=rx.get("last_audio"),
                                     since_ns=run["active_ns"], stopped=lambda: bool(stop),
-                                    sleep=stop.sleep)
+                                    sleep=drive_sleep, continuous=continuous)
             if outcome == "stalled":
                 run["failure"] = "display control input stalled"
                 break
@@ -1248,7 +1333,15 @@ def _run_cli(args) -> int:
                 break
             if outcome == "phone_failed":
                 break  # workload.phone_failure: BLOCKED below
-            time.sleep(0.1)
+            if not continuous:
+                time.sleep(0.1)
+        if phase_end_ns > phase_start_ns:
+            run["continuous_motion_phase"] = {
+                "start_ns": phase_start_ns,
+                "end_ns": phase_end_ns,
+                "duration_s": (phase_end_ns - phase_start_ns) / 1e9,
+                "drags": workload.continuous_drags,
+            }
         if "first_paint" in dx:
             run["first_paint_ns"] = dx["first_paint"]
         run["window_end_ns"] = time.monotonic_ns()
@@ -1393,6 +1486,7 @@ def _print_summary(result: dict) -> None:
     for c in result.get("criteria", []):
         state = {True: "pass", False: "FAIL", None: "n/a"}[c["passed"]]
         extra = {k: v for k, v in c.items() if k in (
+            "min_delivery_ratio", "delivery_min_ratio", "min_arrival_fps", "arrival_floor_fps",
             "min_fps", "floor_fps", "longest_s", "pairs", "reason", "windows", "clauses",
             "coverage", "abs_p99_ms", "abs_max_ms", "worst_window_mean_ms",
             "judged_windows", "estimate_min_ms", "estimate_max_ms")}

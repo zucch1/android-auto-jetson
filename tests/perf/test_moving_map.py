@@ -280,6 +280,46 @@ def test_step_drags_once_per_period_and_reports_stalls() -> None:
         os.close(write_fd)
 
 
+def test_continuous_motion_schedules_drags_without_idle() -> None:
+    # Phase bounds: last 60 s of a 600 s drive, capped at half for shorter drives.
+    assert mm.continuous_motion_duration_s(600) == 60.0
+    assert mm.continuous_motion_duration_s(120) == 60.0
+    assert mm.continuous_motion_duration_s(30) == 15.0
+    assert mm.continuous_motion_duration_s(0) == 0.0
+    start = 1000 * 10**9
+    assert mm.continuous_motion_bounds_ns(start, 600) == (start + 540 * 10**9, start + 600 * 10**9)
+
+    # In continuous mode, consecutive step() calls never return "idle", alternate
+    # within DRAG_POINTS/DRAG_Y, keep drag gaps well under MAX_DRAG_GAP_S, and
+    # still run media keep-alive when audio goes silent.
+    adb = Adb()
+    work = workload(adb)
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    try:
+        now = time.monotonic_ns()
+        for expected_step in range(4):
+            outcome = work.step(write_fd, last_audio_ns=now, since_ns=now,
+                                stopped=lambda: False, sleep=lambda seconds: True,
+                                continuous=True)
+            assert outcome == "sent", (expected_step, outcome)
+        assert work.drags == 4 and work.continuous_drags == 4
+        lines = os.read(read_fd, 65536).decode().splitlines()
+        expected = [line for step in range(4) for line in mm.drag_lines(step)]
+        assert lines == expected, (lines[:10], expected[:10])
+        gap = mm.max_drag_gap_s(work.drag_ns, work.drag_ns[0], work.drag_ns[-1])
+        assert gap is not None and gap < mm.MAX_DRAG_GAP_S, gap
+        # Media keep-alive still runs during continuous motion.
+        silence = int(mm.MEDIA_RELAUNCH_SILENCE_S * 10**9)
+        work._relaunched_ns = now - 2 * silence
+        outcome = work.step(write_fd, last_audio_ns=now - 2 * silence, since_ns=now - 2 * silence,
+                            stopped=lambda: False, sleep=lambda seconds: True, continuous=True)
+        assert outcome == "sent" and work.media_relaunches == 1
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
 def test_audio_watch_sees_only_new_audio_lines() -> None:
     with tempfile.TemporaryDirectory(prefix="audio-watch-") as directory:
         log = Path(directory) / "receiver.log"

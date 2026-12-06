@@ -122,8 +122,11 @@ receiver or display is running, or when the phone is not on `--port`. It
 then opens Google Maps on the phone with a `geo:` intent and launches
 `aa-wired-receiver` and `aa-dummy-display` (on the owner's session display).
 While the window runs it drags the map once a second over the display's test
-control channel. Media is required (`--media-uri`): the A/V contract needs
-audio across the whole drive.
+control channel, then switches to continuous back-to-back drags with no idle
+pause for the last `CONTINUOUS_MOTION_S` (60 s, capped at half the drive for
+shorter runs) so the phone is pushed toward its negotiated frame rate (#85).
+Media is required (`--media-uri`): the A/V contract needs audio across the
+whole drive.
 
 **Media for the whole drive.** When no audio write has arrived for
 `MEDIA_RELAUNCH_SILENCE_S` (5 s) during the drive, the runner re-sends the
@@ -171,7 +174,7 @@ constants in the tool:
 
 | Constant | Criterion |
 | --- | --- |
-| `PAINTED_FPS_MIN_RATIO` = 0.90, `WINDOW_S` = 10, `FPS_STARTUP_GRACE_S` = 10 | every full 10 s window from first paint + 10 s to the end of the drive paints >= 90 % of the **negotiated** fps (59 windows in 600 s) |
+| `PAINTED_DELIVERY_MIN_RATIO` = 0.95, `ARRIVAL_FPS_MIN_RATIO` = 0.25, `WINDOW_S` = 10, `FPS_STARTUP_GRACE_S` = 10 | every full 10 s window from first paint + 10 s to the end of the drive presents >= 95 % of the frames that arrived at the receiver video outlet (`video_ipc_send`), and receives >= 25 % of the negotiated fps so a stalled stream cannot pass vacuously (59 windows in 600 s; #85). Absolute painted fps, arrival fps per window, and the continuous-motion phase arrival fps are reported without gating |
 | `WAITING_IDR_MAX_S` = 1.0 | no `waiting_idr` episode (producer or consumer) lasts > 1 s inside the drive. An episode starts at the earlier of its first stamped `idr_requested` and (`idr_recovered` − `latency_ms`). A recovery with no logged request still counts: the display emits one even when every request failed. When `latency_ms` is absent, negative, nonfinite or not a number, the episode is taken as open since `active`, even with a logged request, because the wait can predate its first successful request. An unrecovered episode runs from its first request to the window end. Every episode is intersected with [`active`, window end] |
 | — | no session drop: both processes alive at window end, the full window ran, no `disconnected` session state and no `terminal_error` inside it |
 | `AV_MEAN_WINDOW_S` = 5, `AV_MEAN_MAX_ABS_MS` = 40 | (a) the signed mean skew of every full 5 s window in the drive is within ±40 ms |
@@ -360,14 +363,24 @@ window, so without the grace the phone's start-up ramp decides the verdict by
 chance. **This deviates from the #137 issue text ("per 10 s window"); the owner
 may veto it.**
 
+**Arrival-relative fps gate and continuous-motion phase (#85).** Android phones
+send video frames only when the projected screen changes, so even a healthy
+1080p60 pipeline sees bursty arrival rates below 54 fps during periodic map
+drags. The `painted_fps_per_window` criterion therefore compares presented
+frames (`video_presented`) against frames that arrived at the receiver video
+outlet (`video_ipc_send`, already logged without `--video-pacing`) in each
+scored 10 s window: delivery must be >= 95 % (`PAINTED_DELIVERY_MIN_RATIO`),
+and arrivals must stay >= 25 % of the negotiated fps (`ARRIVAL_FPS_MIN_RATIO`)
+so a stalled stream still fails. For the last 60 s of the drive (capped at half
+for shorter runs), `aa_moving_map.py` drags continuously with no idle pause
+between drags; `measured.continuous_motion_arrival_fps` reports the source rate
+reached in that phase without gating.
+
 **The gate qualifies the receiver's default video offer**, whose primary
 profile is `1280x720@30:h264` and which the soak stages also negotiate. Healthy
 A26 runs on 2026-11-16 painted 29.8–30.1 fps per window at 720p30 after the
-grace. At 1080p60
-and 1440p60 the Orin Nano paints only about 50 and 36 fps even when healthy
-(#79, #85), so the unchanged 90 % rule fails those profiles. A run with
-`--video-profiles` is analyzed and reported as usual, but it can never satisfy
-the soak gate.
+grace. A run with `--video-profiles` is analyzed and reported as usual, but it
+never satisfies the soak gate.
 
 The soak launcher enforces the gate. Every live `aa-projection-perf.sh` stage
 needs `--drive-smoke <result.json>` (or `AA_DRIVE_SMOKE`). Before the collector

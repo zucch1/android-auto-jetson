@@ -43,6 +43,11 @@ from collections.abc import Callable
 from pathlib import Path
 
 STIMULUS_PERIOD_S = 1.0
+# Continuous-motion phase (#85): for the last CONTINUOUS_MOTION_S of a drive
+# (capped at half the drive for short diagnostic runs), drags run back-to-back
+# with no STIMULUS_PERIOD_S idle gap so the projected screen changes every
+# refresh and pushes the phone toward the negotiated fps.
+CONTINUOUS_MOTION_S = 60
 # Drag from x=A to x=B at y=260 in DRAG_STEPS moves, DRAG_STEP_S apart, then
 # back on the next stimulus: the phone keeps encoding a moving map.
 DRAG_POINTS = (440, 700)
@@ -297,6 +302,20 @@ def drag_lines(step: int) -> list[str]:
     return lines + [f"touch up {b} {DRAG_Y}"]
 
 
+def continuous_motion_duration_s(duration_s: float) -> float:
+    """Length of the continuous-motion tail phase for a drive of ``duration_s``."""
+    if duration_s <= 0:
+        return 0.0
+    return min(float(CONTINUOUS_MOTION_S), duration_s / 2.0)
+
+
+def continuous_motion_bounds_ns(start_ns: int, duration_s: float) -> tuple[int, int]:
+    """Half-open monotonic window [start, end) of the continuous-motion phase."""
+    end_ns = start_ns + int(duration_s * 1e9)
+    phase_s = continuous_motion_duration_s(duration_s)
+    return end_ns - int(phase_s * 1e9), end_ns
+
+
 class MovingMap:
     """Phone intents, map drags and media keep-alive for one run."""
 
@@ -321,6 +340,7 @@ class MovingMap:
         self.usb_reset = usb_reset
         self.media_relaunches = 0
         self.drags = 0
+        self.continuous_drags = 0
         # Monotonic time of every completed drag (continuity evidence).
         self.drag_ns: list[int] = []
         # The first required phone command that failed ("<step>: <why>"): the
@@ -473,8 +493,12 @@ class MovingMap:
         return False
 
     def step(self, control_fd: int, *, last_audio_ns: int | None, since_ns: int,
-             stopped: Callable[[], bool], sleep: Callable[[float], bool]) -> str:
+             stopped: Callable[[], bool], sleep: Callable[[float], bool],
+             continuous: bool = False) -> str:
         """One tick: media keep-alive, and a drag when one is due.
+
+        When ``continuous`` is True, drags run back-to-back with no
+        ``STIMULUS_PERIOD_S`` idle pause between them (#85).
 
         Returns the control outcome ("sent", "stalled", "stopped", "closed"),
         "phone_failed" once a required phone command failed (the workload is
@@ -485,7 +509,8 @@ class MovingMap:
             return "phone_failed"
         if stopped():
             return "stopped"
-        if self._last_drag is not None and time.monotonic() - self._last_drag < STIMULUS_PERIOD_S:
+        if (not continuous and self._last_drag is not None
+                and time.monotonic() - self._last_drag < STIMULUS_PERIOD_S):
             return "idle"
         outcome = "sent"
         for line in drag_lines(self.drags):
@@ -494,6 +519,8 @@ class MovingMap:
                 break
         if outcome == "sent":
             self.drags += 1
+            if continuous:
+                self.continuous_drags += 1
             self.drag_ns.append(time.monotonic_ns())
         self._last_drag = time.monotonic()
         return outcome
