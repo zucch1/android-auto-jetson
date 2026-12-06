@@ -46,6 +46,25 @@ cmake --build --preset host-dev
 ctest --preset host-dev --output-on-failure
 ```
 
+Build presets use Ninja's default parallelism (uncapped). On memory-constrained
+hosts such as an 8 GB Jetson, cap parallelism with `--parallel 2` or use the
+`host-release-low-mem` build preset (`cmake --build --preset host-release-low-mem`).
+
+`ccache` is auto-detected at configure time (`AA_USE_CCACHE=ON` by default). If
+`ccache` is not installed, configure proceeds normally without a compiler
+launcher. Pass `-DAA_USE_CCACHE=OFF` to disable it.
+
+The `host-dev`, `host-release`, and `host-asan` test presets run up to 8 tests
+in parallel (`RUN_SERIAL` is still honoured for timing-sensitive suites). For a
+fast local edit-test loop, run the `host-quick` test preset, which excludes
+tests labeled `slow` (soak, `RUN_SERIAL`, and >~15 s integration tests):
+
+```sh
+ctest --preset host-quick
+```
+
+The full `host-dev` suite stays the pre-merge and CI gate.
+
 Each preset has a separate ignored `build/<preset>/` directory and exports `compile_commands.json`. The host build compiles the full receiver suite and test targets:
 
 - GoogleTest / GoogleMock staged dependency targets

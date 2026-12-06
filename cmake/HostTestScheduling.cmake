@@ -73,3 +73,41 @@ foreach(test IN LISTS host_tests)
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()
 endforeach()
+
+# Classify host tests as `slow` (>~15 s or RUN_SERIAL integration/soak) or `fast`
+# so `ctest --preset host-quick` can give a fast local edit-test loop while the
+# full suite stays the pre-merge and CI gate.
+set(_aa_slow_parallel_tests
+    ipc-bench-happy-600
+    ipc-bench-slow-consumer
+    wired_drive_smoke
+    wireless_qa_transport
+    wired_recovery_qa_gates
+    wired_qualification
+    wired_e2e_live_qa_gates
+    ci_relay_sandbox
+    wireless_e2e_audio_worker
+    decode-cross-root-overlay
+    deploy_ssh_harness
+    usb_policy_rollback
+    dummy_display_exec_worker_open-wedge
+    wired_receiver_enrolment
+    wireless_hfp_link_tool)
+get_property(_aa_label_dirs DIRECTORY PROPERTY SUBDIRECTORIES)
+list(PREPEND _aa_label_dirs "${CMAKE_CURRENT_SOURCE_DIR}")
+foreach(_aa_dir IN LISTS _aa_label_dirs)
+    get_property(_aa_dir_tests DIRECTORY "${_aa_dir}" PROPERTY TESTS)
+    foreach(test IN LISTS _aa_dir_tests)
+        get_property(_aa_is_serial TEST "${test}" DIRECTORY "${_aa_dir}" PROPERTY RUN_SERIAL)
+        if(_aa_is_serial OR test IN_LIST _aa_slow_parallel_tests OR test MATCHES "_qa_gates$")
+            set_property(TEST "${test}" DIRECTORY "${_aa_dir}" APPEND PROPERTY LABELS slow)
+        else()
+            set_property(TEST "${test}" DIRECTORY "${_aa_dir}" APPEND PROPERTY LABELS fast)
+        endif()
+    endforeach()
+endforeach()
+unset(_aa_slow_parallel_tests)
+unset(_aa_label_dirs)
+unset(_aa_dir)
+unset(_aa_dir_tests)
+unset(_aa_is_serial)
