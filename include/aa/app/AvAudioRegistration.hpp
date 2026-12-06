@@ -19,7 +19,8 @@ namespace aa::app {
 
 [[nodiscard]] core::Result<void> register_av_sinks(WiredSession& session,
                                                    protocol::MessageSink& video,
-                                                   audio::AudioRenderWorker& audio);
+                                                   audio::AudioRenderWorker& audio,
+                                                   std::uint32_t video_max_unacked = 1);
 
 [[nodiscard]] core::Result<void> service_audio_completions(WiredSession& session,
                                                            audio::AudioRenderWorker& audio,

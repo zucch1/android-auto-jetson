@@ -57,12 +57,15 @@ Policy (wired uses the same lossless playout clock and `--video-delay-ms match`
 with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
 `--audio-playout-ms 0` restores the legacy arrival model on either receiver):
 
-- **Credit window** (`--audio-max-unacked`, default 4): every audio channel
-  advertises `max_unacked` 4, so the phone may keep four chunks
-  unacknowledged. 4 x 42.67 ms = 170 ms of credit, more than a 150 ms round
-  trip and twice window 9's 83 ms spike second, so a spike delays arrivals by
-  its one-way time instead of stalling the phone (window 10: the A26 logged
-  `maxUnackedFramesAllowed: 4`). The render worker reserves all N permits the
+- **Credit window** (`--audio-max-unacked`, default 4; `--video-max-unacked`,
+  default 4): every audio channel and the video channel advertise `max_unacked`
+  4 on wireless (wired stays at 1 on both). For audio, 4 x 42.67 ms = 170 ms of
+  credit is more than a 150 ms round trip and twice window 9's 83 ms spike
+  second, so a spike delays arrivals by its one-way time instead of stalling the
+  phone (window 10: the A26 logged `maxUnackedFramesAllowed: 4`). For video,
+  allowing four frames in flight keeps the phone's encoder from stalling on
+  per-frame Wi-Fi round trips (avoiding late video arrivals and A/V excursions
+  at 1080p60). The render worker reserves all N audio permits the
   phone holds at every channel reset and bypass exit, and scales each role's
   slots and byte reservation by the window, so a chunk the phone may legally
   send is never refused while the sink blocks; `AvSink` holds up to that many

@@ -153,7 +153,8 @@ class WiredSession final {
     // Own the negotiated AV boundary; raw_sink remains non-owning and receives
     // only stripped media. Requires a configured AV descriptor for this role.
     [[nodiscard]] core::Result<void> register_av_sink(protocol::ChannelRole role,
-                                                     protocol::MessageSink &raw_sink);
+                                                     protocol::MessageSink &raw_sink,
+                                                     std::uint32_t max_unacked = 1);
 
     // Opt-in borrowed-view submission; delivery must copy before returning.
     // Complete later on the session thread, never directly from a worker.

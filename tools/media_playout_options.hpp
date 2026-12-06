@@ -21,6 +21,8 @@ inline constexpr std::int64_t kMaxAudioPlayoutMs =
     audio::kMaxPlayoutDepth.count / 1'000'000;
 inline constexpr std::int64_t kMinCatchUpWatermarkMs = 20;
 inline constexpr std::int64_t kMaxCatchUpWatermarkMs = 200;
+inline constexpr std::uint32_t kWirelessVideoCreditWindow = 4;
+inline constexpr std::uint32_t kMaxVideoCreditWindow = 8;
 
 // The longest video hold behind lossless audio (both receivers' default: wired
 // #228, wireless #230). Lossless audio keeps every sample, so after a burst or a
@@ -167,10 +169,12 @@ inline void configure_video_hold(wired_receiver::VideoOutlet& video,
                                                    const PlayoutOptions& options,
                                                    std::uint32_t audio_max_unacked,
                                                    bool follow,
-                                                   std::chrono::milliseconds video_hold) {
+                                                   std::chrono::milliseconds video_hold,
+                                                   std::uint32_t video_max_unacked = 1) {
     return "{\"event\":\"" + std::string{event_name} + "\",\"audio_playout_ms\":" +
            std::to_string(options.audio_playout_ms) +
            ",\"audio_max_unacked\":" + std::to_string(audio_max_unacked) +
+           ",\"video_max_unacked\":" + std::to_string(video_max_unacked) +
            ",\"video_hold\":\"" + (follow ? "match" : "fixed") +
            "\",\"video_delay_ms\":" + std::to_string(video_hold.count()) +
            // Without a hold there is nothing to pace.
