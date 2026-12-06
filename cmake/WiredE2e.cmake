@@ -146,8 +146,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     set_tests_properties(wired_e2e_control PROPERTIES TIMEOUT 120)
     add_test(NAME wired_recovery COMMAND aa_wired_e2e_test --gtest_filter=WiredRecovery.*)
     # Pure unit tests in WiredReceiver that do not need D-Bus or RUN_SERIAL.
+    # StdoutLogLosslessSubmitIsBoundedOnceRunningStopsWithAStuckSink asserts a
+    # real 100 ms wall-clock ceiling and stays in serial wired_receiver.
     set(_aa_wired_receiver_unit_filter
-        "WiredReceiver.StdoutLogByte*:WiredReceiver.StdoutLogEntry*:WiredReceiver.StdoutLogOversize*:WiredReceiver.StdoutLogFlush*:WiredReceiver.StdoutLogFinish*:WiredReceiver.StdoutLogMedia*:WiredReceiver.StdoutLogLossless*:WiredReceiver.StdoutLogShutdown*:WiredReceiver.StdoutLogRequires*:WiredReceiver.StdoutLogTerminal*:WiredReceiver.StdoutLogOwns*:WiredReceiver.StdoutLogBroken*:WiredReceiver.VideoOutlet*:WiredReceiver.ProductionAudioProfiles*")
+        "WiredReceiver.StdoutLogByte*:WiredReceiver.StdoutLogEntry*:WiredReceiver.StdoutLogOversize*:WiredReceiver.StdoutLogFlush*:WiredReceiver.StdoutLogFinish*:WiredReceiver.StdoutLogMedia*:WiredReceiver.StdoutLogShutdown*:WiredReceiver.StdoutLogRequires*:WiredReceiver.StdoutLogTerminal*:WiredReceiver.StdoutLogOwns*:WiredReceiver.StdoutLogBroken*:WiredReceiver.VideoOutlet*:WiredReceiver.ProductionAudioProfiles*")
     add_test(NAME wired_receiver_unit COMMAND aa_wired_e2e_test
         "--gtest_filter=${_aa_wired_receiver_unit_filter}")
     set_tests_properties(wired_receiver_unit PROPERTIES TIMEOUT 60)

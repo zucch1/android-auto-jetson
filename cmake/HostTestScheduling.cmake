@@ -21,9 +21,10 @@ set(idle_host_tests
     dummy_display_startup_readiness wireless_e2e_production wireless_e2e_composed_coordinator
     target_safety_diag_writer
     target_safety_sizing_admission target_safety_sizing_bundle target_safety_sizing_sqlite_stdin
-    # Wired perf suites that assert real-clock wall-time bounds on subprocess stops/timeouts.
-    # Pure schema, contract, freeze, build-guard, and mocked-clock wired_perf_* suites run in parallel.
-    wired_perf_receiver_timing wired_perf_soak_chain wired_perf_moving_map wired_perf_host_preflight
+    # Wired perf suites that assert real-clock wall-time bounds on subprocess stops/timeouts/readiness.
+    # Pure schema, contract, build-guard, and mocked-clock wired_perf_* suites run in parallel.
+    wired_perf_receiver_timing wired_perf_measurement_freeze wired_perf_soak_chain
+    wired_perf_moving_map wired_perf_host_preflight
     wired_perf_remote_stop_launcher wired_perf_remote_stop_fallback wired_perf_remote_stop_production_budget)
 get_property(host_tests DIRECTORY PROPERTY TESTS)
 foreach(test IN LISTS host_tests)
