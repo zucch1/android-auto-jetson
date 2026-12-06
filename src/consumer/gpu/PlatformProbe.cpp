@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/consumer/gpu/PlatformProbe.hpp>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
@@ -40,6 +44,77 @@ std::optional<std::string> read_file(const std::string& path) {
         return std::nullopt;
     }
     return content.str();
+}
+
+struct FileIdentity final {
+    unsigned long major{};
+    unsigned long minor{};
+    unsigned long long inode{};
+    bool operator==(const FileIdentity&) const = default;
+};
+
+// Device and inode of the file-backed mapping holding `address`, from
+// /proc/self/maps. None when no mapping holds it, the mapping is anonymous,
+// or its file was unlinked or replaced (" (deleted)").
+std::optional<FileIdentity> mapping_identity(const void* address) {
+    std::ifstream maps{"/proc/self/maps"};
+    const auto target = reinterpret_cast<std::uintptr_t>(address);
+    std::string line;
+    while (std::getline(maps, line)) {
+        unsigned long long start = 0;
+        unsigned long long end = 0;
+        unsigned long long offset = 0;
+        FileIdentity identity;
+        char perms[5] = {};
+        int path_at = 0;
+        if (std::sscanf(line.c_str(), "%llx-%llx %4s %llx %lx:%lx %llu %n", &start, &end, perms, &offset,
+                        &identity.major, &identity.minor, &identity.inode, &path_at)
+            < 7) {
+            continue;
+        }
+        if (target < start || target >= end) {
+            continue;
+        }
+        const std::string_view path = path_at > 0 ? std::string_view{line}.substr(static_cast<std::size_t>(path_at))
+                                                  : std::string_view{};
+        if (identity.inode == 0 || path.empty() || path.ends_with(" (deleted)")) {
+            return std::nullopt;
+        }
+        return identity;
+    }
+    return std::nullopt;
+}
+
+// Digest of the file at `path`, only when it is the file mapped at `address`:
+// the descriptor that is hashed is the one whose device and inode are
+// compared, so no replacement between check and read goes unnoticed.
+std::optional<std::string> loaded_library_digest(const std::string& path, const void* address) {
+    if (path.empty() || address == nullptr) {
+        return std::nullopt;
+    }
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return std::nullopt;
+    }
+    std::optional<std::string> digest;
+    struct stat status {};
+    if (::fstat(fd, &status) == 0 && S_ISREG(status.st_mode)) {
+        const FileIdentity opened{major(status.st_dev), minor(status.st_dev),
+                                  static_cast<unsigned long long>(status.st_ino)};
+        if (const auto mapped = mapping_identity(address); mapped && *mapped == opened) {
+            std::string content;
+            char buffer[65536];
+            ssize_t got = 0;
+            while ((got = ::read(fd, buffer, sizeof buffer)) > 0) {
+                content.append(buffer, static_cast<std::size_t>(got));
+            }
+            if (got == 0 && !content.empty()) {
+                digest = content_digest(content);
+            }
+        }
+    }
+    ::close(fd);
+    return digest;
 }
 
 } // namespace
@@ -187,11 +262,9 @@ FingerprintResult collect_platform_fingerprint(const FingerprintSources& sources
     if (const auto compatible = read_file(sources.device_tree_compatible_path)) {
         fingerprint.module = parse_device_tree_module(*compatible);
     }
-    if (!sources.decoder_library.empty()) {
-        if (const auto library = read_file(sources.decoder_library); library && !library->empty()) {
-            fingerprint.decoder_library = sources.decoder_library;
-            fingerprint.decoder_library_digest = content_digest(*library);
-        }
+    if (auto digest = loaded_library_digest(sources.decoder_library, sources.decoder_library_address)) {
+        fingerprint.decoder_library = sources.decoder_library;
+        fingerprint.decoder_library_digest = std::move(*digest);
     }
     result.fingerprint = std::move(fingerprint);
     return result;

@@ -34,10 +34,16 @@ struct FingerprintSources final {
     std::optional<std::string> kernel_release_override{}; // tests; default uname(2)
     // NUL-separated list; its first entry is the module identity.
     std::string device_tree_compatible_path{"/proc/device-tree/compatible"};
-    // The decoder library the process loaded (V4l2DeviceResult::library). Its
-    // content is read for the digest. Empty or unreadable leaves the identity
+    // The decoder library the process loaded (V4l2DeviceResult::library) and
+    // an address inside its mapping (V4l2DeviceResult::library_address). The
+    // digest is of the file the loader mapped: the path is opened once, and
+    // that descriptor's device and inode must equal those of the mapping
+    // holding the address in /proc/self/maps (not " (deleted)") before its
+    // bytes are hashed. A path replaced after dlopen (a package upgrade or
+    // rollback), a missing address, or an unreadable file leaves the identity
     // empty, which the allowlist refuses (`fingerprint_changed`).
     std::string decoder_library;
+    const void* decoder_library_address{};
 };
 
 // First entry of a NUL-separated device-tree `compatible` property; empty

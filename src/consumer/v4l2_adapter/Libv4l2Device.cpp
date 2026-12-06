@@ -44,6 +44,8 @@ V4l2DeviceResult make_libv4l2_device() {
         char resolved[PATH_MAX];
         // §15 "record the actual ... resolved libraries".
         result.library = realpath(map->l_name, resolved) != nullptr ? resolved : map->l_name;
+        // Ties the fingerprint's library digest to the mapping, not the path.
+        result.library_address = map->l_ld;
     }
     const auto open = reinterpret_cast<Libv4l2Device::Open>(dlsym(library, "v4l2_open"));
     const auto close = reinterpret_cast<Libv4l2Device::Close>(dlsym(library, "v4l2_close"));

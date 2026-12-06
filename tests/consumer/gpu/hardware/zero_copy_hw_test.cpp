@@ -87,6 +87,7 @@ const Platform& platform() {
         sources.egl_vendor = value.checker->facts().vendor;
         sources.egl_version = value.checker->facts().version;
         sources.decoder_library = value.libv4l2;
+        sources.decoder_library_address = library.library_address;
         const auto collected = collect_platform_fingerprint(sources);
         if (!collected.fingerprint) {
             value.skip = describe(*collected.refusal);
@@ -1195,8 +1196,38 @@ TEST(Hardware, WritesTheEvidenceEntriesAsAQualificationAllowlist) {
     }
     std::ofstream{out} << format_qualification_allowlist(evidence_entries());
     const auto parsed = load_qualification_allowlist(out);
-    EXPECT_TRUE(parsed.error.empty()) << parsed.error;
-    EXPECT_EQ(parsed.entries.size(), 8U);
+    ASSERT_TRUE(parsed.error.empty()) << parsed.error;
+    ASSERT_EQ(parsed.entries.size(), 8U);
+    // Each entry names the module and the decoder library with its identity,
+    // and the harness lookup on this platform takes it: an export missing
+    // either would only ever be refused (`fingerprint_changed`).
+    const auto field = [](const std::string& canonical, std::string_view name) {
+        const std::string tag = ";" + std::string{name} + "=";
+        const auto at = canonical.find(tag);
+        if (at == std::string::npos) {
+            return std::string{};
+        }
+        const auto from = at + tag.size();
+        return canonical.substr(from, canonical.find(';', from) - from);
+    };
+    const LayoutAllowlist allowlist{parsed.entries};
+    for (const auto& entry : parsed.entries) {
+        const auto label = std::to_string(entry.max_coded_width) + "x" + std::to_string(entry.max_coded_height)
+            + (entry.codec == VideoCodec::h264 ? " h264" : " h265");
+        EXPECT_FALSE(field(entry.fingerprint, "module").empty()) << label << ": " << entry.fingerprint;
+        EXPECT_FALSE(field(entry.fingerprint, "decoder_library").empty()) << label << ": " << entry.fingerprint;
+        EXPECT_TRUE(field(entry.fingerprint, "decoder_library_digest").starts_with("fnv1a64:"))
+            << label << ": " << entry.fingerprint;
+        LayoutQuery query;
+        query.platform = platform().fingerprint;
+        query.route = entry.route;
+        query.codec = entry.codec;
+        query.bit_depth = entry.bit_depth;
+        query.coded_width = entry.max_coded_width;
+        query.coded_height = entry.max_coded_height;
+        const auto lookup = allowlist.find_for_qualification_harness(query);
+        EXPECT_TRUE(lookup.layout) << label << ": " << (lookup.refusal ? describe(*lookup.refusal) : "");
+    }
 }
 
 } // namespace

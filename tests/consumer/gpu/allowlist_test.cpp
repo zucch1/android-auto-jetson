@@ -7,11 +7,15 @@
 
 #include <gtest/gtest.h>
 
+#include <dlfcn.h>
+#include <link.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <string_view>
@@ -515,6 +519,65 @@ private:
     std::string path_;
 };
 
+std::string file_bytes(const std::string& path) {
+    std::ifstream stream{path, std::ios::binary};
+    return {std::istreambuf_iterator<char>{stream}, std::istreambuf_iterator<char>{}};
+}
+
+// A private directory for library copies, removed with everything in it.
+class TempDir final {
+public:
+    TempDir() {
+        const char* base = std::getenv("TMPDIR");
+        path_ = std::string{base != nullptr ? base : "/tmp"} + "/aa-gpu-lib-XXXXXX";
+        EXPECT_NE(::mkdtemp(path_.data()), nullptr);
+    }
+    ~TempDir() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path_, ignored);
+    }
+    [[nodiscard]] std::string file(const std::string& name) const { return path_ + "/" + name; }
+
+private:
+    std::string path_;
+};
+
+// dlopen of `path` and the address the production loader hands the
+// fingerprint (Libv4l2Device: the link map's dynamic section).
+class LoadedLibrary final {
+public:
+    explicit LoadedLibrary(const std::string& path) : handle_{::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL)} {
+        EXPECT_NE(handle_, nullptr) << ::dlerror();
+        link_map* map = nullptr;
+        if (handle_ != nullptr && ::dlinfo(handle_, RTLD_DI_LINKMAP, &map) == 0 && map != nullptr) {
+            address_ = map->l_ld;
+        }
+    }
+    ~LoadedLibrary() {
+        if (handle_ != nullptr) {
+            ::dlclose(handle_);
+        }
+    }
+    LoadedLibrary(const LoadedLibrary&) = delete;
+    LoadedLibrary& operator=(const LoadedLibrary&) = delete;
+    [[nodiscard]] const void* address() const { return address_; }
+    [[nodiscard]] int build() const {
+        const auto build = reinterpret_cast<int (*)()>(::dlsym(handle_, "aa_digest_test_library_build"));
+        return build != nullptr ? build() : 0;
+    }
+
+private:
+    void* handle_;
+    const void* address_{};
+};
+
+// Copy over `to` by rename, as dpkg installs a file: the old inode stays
+// mapped, the path names a new one.
+void replace_by_rename(const std::string& from, const std::string& to) {
+    std::filesystem::copy_file(from, to + ".dpkg-new", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::rename(to + ".dpkg-new", to);
+}
+
 TEST(GpuFingerprint, CollectsFromPublicSources) {
     const TempFile release{"# R39 (release), REVISION: 2.2, GCID: 48648412, BOARD: generic\n"};
     const TempFile status{"Package: nvidia-l4t-multimedia\nStatus: install ok installed\nVersion: 39.2.2-x\n"};
@@ -525,26 +588,42 @@ TEST(GpuFingerprint, CollectsFromPublicSources) {
     sources.egl_version = "1.5";
     sources.kernel_release_override = "6.8.12-tegra";
     const TempFile compatible{std::string{"nvidia,p3768-0000+p3767-0005-super\0nvidia,tegra234\0", 51}};
-    const TempFile library{"library bytes"};
+    const TempDir directory;
+    const auto library = directory.file("libdecoder.so");
+    std::filesystem::copy_file(AA_GPU_TEST_DIGEST_LIBRARY_1, library);
+    const LoadedLibrary loaded{library};
     sources.device_tree_compatible_path = compatible.path();
-    sources.decoder_library = library.path();
+    sources.decoder_library = library;
+    sources.decoder_library_address = loaded.address();
     const auto result = collect_platform_fingerprint(sources);
     ASSERT_TRUE(result.fingerprint) << describe(*result.refusal);
     EXPECT_EQ(result.fingerprint->l4t_release, "R39.2.2");
     EXPECT_EQ(result.fingerprint->package_version(kMultimediaPackage), "39.2.2-x");
     EXPECT_EQ(result.fingerprint->module, "nvidia,p3768-0000+p3767-0005-super");
-    EXPECT_EQ(result.fingerprint->decoder_library, library.path());
-    EXPECT_EQ(result.fingerprint->decoder_library_digest, content_digest("library bytes"));
+    EXPECT_EQ(result.fingerprint->decoder_library, library);
+    EXPECT_EQ(result.fingerprint->decoder_library_digest, content_digest(file_bytes(library)));
 
     // Unreadable module or library: recorded empty, which the allowlist refuses.
     auto unknown = sources;
     unknown.device_tree_compatible_path = compatible.path() + ".absent";
-    unknown.decoder_library = library.path() + ".absent";
+    unknown.decoder_library = library + ".absent";
     const auto partial = collect_platform_fingerprint(unknown);
     ASSERT_TRUE(partial.fingerprint);
     EXPECT_TRUE(partial.fingerprint->module.empty());
     EXPECT_TRUE(partial.fingerprint->decoder_library.empty());
     EXPECT_TRUE(partial.fingerprint->decoder_library_digest.empty());
+    // A library file the process never loaded, or no mapping address.
+    const TempFile unloaded{"library bytes"};
+    auto not_mapped = sources;
+    not_mapped.decoder_library = unloaded.path();
+    const auto other_file = collect_platform_fingerprint(not_mapped);
+    ASSERT_TRUE(other_file.fingerprint);
+    EXPECT_TRUE(other_file.fingerprint->decoder_library_digest.empty());
+    auto no_address = sources;
+    no_address.decoder_library_address = nullptr;
+    const auto unaddressed = collect_platform_fingerprint(no_address);
+    ASSERT_TRUE(unaddressed.fingerprint);
+    EXPECT_TRUE(unaddressed.fingerprint->decoder_library_digest.empty());
 
     sources.kernel_release_override.reset();
     EXPECT_TRUE(collect_platform_fingerprint(sources).fingerprint); // real uname
@@ -562,6 +641,109 @@ TEST(GpuFingerprint, CollectsFromPublicSources) {
     bare.dpkg_status_path = no_multimedia.path();
     EXPECT_EQ(collect_platform_fingerprint(bare).refusal,
               (Refusal{GpuRefusal::runtime_missing, "multimedia_package_missing"}));
+}
+
+
+// The library identity is of the code the process runs. Fingerprints of a
+// decoder library loaded from `path` through `loaded`.
+FingerprintResult fingerprint_with_library(const std::string& path, const LoadedLibrary& loaded) {
+    static const TempFile release{"# R39 (release), REVISION: 2.2, GCID: 48648412, BOARD: generic\n"};
+    static const TempFile status{"Package: nvidia-l4t-multimedia\nStatus: install ok installed\nVersion: 39.2.2-x\n"};
+    FingerprintSources sources;
+    sources.nv_tegra_release_path = release.path();
+    sources.dpkg_status_path = status.path();
+    sources.egl_vendor = "NVIDIA";
+    sources.egl_version = "1.5";
+    sources.kernel_release_override = "6.8.12-tegra";
+    sources.decoder_library = path;
+    sources.decoder_library_address = loaded.address();
+    return collect_platform_fingerprint(sources);
+}
+
+// An allowlist whose one approved entry was recorded on `recorded`.
+LayoutLookup look_up_on(const PlatformFingerprint& recorded, const PlatformFingerprint& running) {
+    auto entry = entry_on_test_platform();
+    entry.fingerprint = recorded.canonical();
+    entry.multimedia_version = recorded.package_version(kMultimediaPackage);
+    const LayoutAllowlist allowlist{{entry}};
+    auto query = query_1080p();
+    query.platform = running;
+    return allowlist.find(query);
+}
+
+TEST(GpuFingerprint, AnUnchangedLoadedLibraryIsIdentifiedByItsMappedFile) {
+    const TempDir directory;
+    const auto path = directory.file("libnvv4l2.so");
+    std::filesystem::copy_file(AA_GPU_TEST_DIGEST_LIBRARY_1, path);
+    const LoadedLibrary loaded{path};
+    ASSERT_EQ(loaded.build(), 1);
+    const auto result = fingerprint_with_library(path, loaded);
+    ASSERT_TRUE(result.fingerprint) << describe(*result.refusal);
+    EXPECT_EQ(result.fingerprint->decoder_library, path);
+    EXPECT_EQ(result.fingerprint->decoder_library_digest, content_digest(file_bytes(AA_GPU_TEST_DIGEST_LIBRARY_1)));
+    auto platform = *result.fingerprint;
+    platform.module = "test,module";
+    EXPECT_TRUE(look_up_on(platform, platform).layout);
+}
+
+// A package upgrade or rollback after dlopen: the path now holds another
+// build while the process still runs the old one. Hashing the path would
+// describe code that is not running; the identity is refused instead.
+TEST(GpuFingerprint, ALibraryReplacedAfterLoadHasNoIdentityAndIsRefused) {
+    const TempDir directory;
+    const auto path = directory.file("libnvv4l2.so");
+    std::filesystem::copy_file(AA_GPU_TEST_DIGEST_LIBRARY_1, path);
+    const LoadedLibrary loaded{path};
+    ASSERT_EQ(loaded.build(), 1);
+    auto before = fingerprint_with_library(path, loaded);
+    ASSERT_TRUE(before.fingerprint);
+    ASSERT_FALSE(before.fingerprint->decoder_library_digest.empty());
+    before.fingerprint->module = "test,module";
+
+    replace_by_rename(AA_GPU_TEST_DIGEST_LIBRARY_2, path);
+    ASSERT_EQ(loaded.build(), 1); // still the old code
+    auto after = fingerprint_with_library(path, loaded);
+    ASSERT_TRUE(after.fingerprint);
+    EXPECT_TRUE(after.fingerprint->decoder_library.empty());
+    EXPECT_TRUE(after.fingerprint->decoder_library_digest.empty());
+    after.fingerprint->module = "test,module";
+    EXPECT_EQ(look_up_on(*before.fingerprint, *after.fingerprint).refusal, unqualified("fingerprint_changed"));
+
+    // Nor is the file now at the path admitted: an entry recorded for build 2
+    // (what hashing the path would report) does not match a process running
+    // build 1.
+    auto replacement = *before.fingerprint;
+    replacement.decoder_library_digest = content_digest(file_bytes(path));
+    ASSERT_EQ(replacement.decoder_library_digest, content_digest(file_bytes(AA_GPU_TEST_DIGEST_LIBRARY_2)));
+    EXPECT_EQ(look_up_on(replacement, *after.fingerprint).refusal, unqualified("fingerprint_changed"));
+}
+
+// libv4l2.so.0 -> libnvv4l2.so style: a symlink that keeps pointing at the
+// loaded file identifies it; one moved to another build after load does not.
+TEST(GpuFingerprint, AStableSymlinkToTheLoadedLibraryIsIdentified) {
+    const TempDir directory;
+    const auto target = directory.file("libnvv4l2.so");
+    const auto link = directory.file("libv4l2.so.0");
+    std::filesystem::copy_file(AA_GPU_TEST_DIGEST_LIBRARY_1, target);
+    std::filesystem::create_symlink("libnvv4l2.so", link);
+    const LoadedLibrary loaded{link};
+    ASSERT_EQ(loaded.build(), 1);
+    const auto through_link = fingerprint_with_library(link, loaded);
+    ASSERT_TRUE(through_link.fingerprint);
+    EXPECT_EQ(through_link.fingerprint->decoder_library, link);
+    EXPECT_EQ(through_link.fingerprint->decoder_library_digest,
+              content_digest(file_bytes(AA_GPU_TEST_DIGEST_LIBRARY_1)));
+    const auto resolved = fingerprint_with_library(target, loaded);
+    ASSERT_TRUE(resolved.fingerprint);
+    EXPECT_EQ(resolved.fingerprint->decoder_library_digest, through_link.fingerprint->decoder_library_digest);
+
+    const auto other = directory.file("libnvv4l2-other.so");
+    std::filesystem::copy_file(AA_GPU_TEST_DIGEST_LIBRARY_2, other);
+    std::filesystem::remove(link);
+    std::filesystem::create_symlink("libnvv4l2-other.so", link);
+    const auto moved = fingerprint_with_library(link, loaded);
+    ASSERT_TRUE(moved.fingerprint);
+    EXPECT_TRUE(moved.fingerprint->decoder_library_digest.empty());
 }
 
 } // namespace
