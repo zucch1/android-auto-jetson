@@ -142,9 +142,14 @@ HU_KEY_PATH=<credential path> tools/wired-qa/aa_drive_smoke.py run \
     --serial <adb serial> --port 1-2.1 --build-dir "$AA_BUILD_DIR" \
     --display-env ":0,/run/user/$(id -u)/gdm/Xauthority" \
     --media-uri file:///sdcard/Music/<tone>.opus --media-type audio/ogg \
-    --media-component org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity \
+    --media-component org.videolan.vlc/org.videolan.vlc.StartActivity \
     --out "$XDG_RUNTIME_DIR/drive-smoke-$(date +%Y%m%dT%H%M%S)"
 ```
+
+Start VLC through `StartActivity`, not `gui.video.VideoPlayerActivity`. With an
+audio-only file the video player closes itself about a second after launch and
+pauses, so the drive keeps relaunching media and A/V coverage falls to about 40%.
+`StartActivity` hands the file to VLC's background player, which keeps playing.
 
 The drive is 600 s by default (`--duration`), measured from the first painted
 frame. There is no first-paint deadline: the latency from `active` to the
@@ -886,7 +891,7 @@ SOAK_SSH_HOST=zucchi@127.0.0.1   # on the Jetson; else the Jetson's ssh target
 tools/perf/aa_soak_chain.py --out "$RUN_DIR/chain" --host "$SOAK_SSH_HOST" \
     --phone-serial "$SOAK_PHONE_SERIAL" --drive-smoke "$DRIVE_SMOKE_RESULT" \
     --media-uri file:///sdcard/Music/<tone>.opus --media-type audio/ogg \
-    --media-component org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity \
+    --media-component org.videolan.vlc/org.videolan.vlc.StartActivity \
     --receiver "$AA_BUILD_DIR/aa-wired-receiver" --display "$AA_BUILD_DIR/aa-dummy-display" \
     --build-dir "$AA_BUILD_DIR" --store "$STORE" --thermal-policy orin-nano-cv-unavailable/1 \
     --provenance "$RUN_DIR/provenance.json" --display-env ":0,/run/user/$(id -u)/gdm/Xauthority"
@@ -1015,7 +1020,7 @@ From the development checkout (bounded ssh, fail-closed):
 ```bash
 # SOAK_MEDIA_COMPONENT is PKG/ACTIVITY playing $SOAK_MEDIA_URI (required: the
 # cleanup stops and verifies this player), e.g.
-# org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity.
+# org.videolan.vlc/org.videolan.vlc.StartActivity.
 
 # Bound, read-only prerequisite check (safe to run anytime).
 tools/perf/aa-projection-perf.sh --readiness-only --out /tmp/task-32-readiness.json
