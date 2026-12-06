@@ -67,8 +67,10 @@ if(AA_ENABLE_DEB_PACKAGE)
     unset(_aa_real)
     unset(_aa_spelling)
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
-    # Normalize the source root so different worktrees share ccache hits.
-    add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
+    # Normalize the source root in debug info only. -ffile-prefix-map would
+    # also rewrite __FILE__, which test fixture loaders use to find their
+    # files from the build directory, so it must not be used here.
+    add_compile_options("-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=.")
 endif()
 set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST "${AA_DEPENDENCY_STAGE}/googletest" CACHE PATH "Verified source" FORCE)
 set(AASDK_TEST ON)
