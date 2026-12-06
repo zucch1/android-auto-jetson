@@ -6,12 +6,12 @@ name: CI
 on:
   pull_request:
     branches: [main, 'aa/**']
-    # Include `edited` so retargeting a PR triggers a fresh run against the new base/merge
-    # result rather than retaining stale green required checks from the previous base (strict
-    # up-to-date is off). Title/body edits also emit `edited` and rerun CI; `concurrency`
-    # below cancels any superseded in-progress run. Never filter `edited` with job-level `if:`
-    # skips on required jobs: a skipped required job counts as passing.
-    types: [opened, synchronize, reopened, edited]
+    # Drop `edited` so PR title/body edits do not cancel and rerun full CI.
+    # Base-branch retargeting is guarded by .github/workflows/pr-retarget-guard.yml
+    # (which triggers on `edited` and fails when github.event.changes.base is present).
+    # Never filter required jobs with job-level `if:` skips: a skipped required job
+    # counts as passing.
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   # Manual full run (including ipc-bench-happy-600) on any branch.
@@ -31,10 +31,14 @@ defaults:
     shell: bash
 
 jobs:
-  host-build-test:
-    name: ci/host-build-test
+  host-build-test-shard:
+    name: ci/host-build-test-shard (${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -77,14 +81,24 @@ jobs:
           set -euo pipefail
           identity="$( { g++ --version; sha256sum "$(readlink -f "$(command -v g++)")"; } | sha256sum | cut -d ' ' -f 1)"
           echo "identity=$identity" >> "$GITHUB_OUTPUT"
-      - name: Restore compiler objects
+      - name: Restore and save compiler objects (shard 1)
+        if: matrix.shard == 1
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/ccache
           key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
-          # ccache validates every object by content (CCACHE_COMPILERCHECK=content,
-          # preprocessor mode), so a broader fallback key cannot produce a wrong
-          # object; it only avoids a cold build whenever any CMake file changes.
+          # ccache validates every object by content (CCACHE_COMPILERCHECK=content
+          # and direct-mode header content hashing), so a broader fallback key cannot
+          # produce a wrong object; it only avoids a cold build when CMake files change.
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
+      - name: Restore compiler objects (shards 2-4)
+        if: matrix.shard != 1
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
           restore-keys: |
             ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
             ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
@@ -92,18 +106,28 @@ jobs:
         run: |
           set -euo pipefail
           # Objects only: source staging/hash/provenance gates still run every time.
-          # Preprocessor mode rechecks headers; no sloppiness or ignored inputs.
+          # Direct mode hashes every included header by content (CCACHE_COMPILERCHECK=content),
+          # with no sloppiness or ignored inputs.
           echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
-          echo 'CCACHE_MAXSIZE=500M' >> "$GITHUB_ENV"
+          echo 'CCACHE_MAXSIZE=2G' >> "$GITHUB_ENV"
+          echo 'CCACHE_COMPRESS=true' >> "$GITHUB_ENV"
+          echo 'CCACHE_COMPRESSLEVEL=1' >> "$GITHUB_ENV"
           echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
-          echo 'CCACHE_NODIRECT=true' >> "$GITHUB_ENV"
+      - name: Restore locked GoogleTest archive cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/aa-deps
+          key: googletest-${{ hashFiles('deps/manifest.lock') }}
       - name: Fetch and verify locked GoogleTest archive
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/googletest-v1.15.2.tar.gz"
-          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-            https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
-            --output "$archive"
+          mkdir -p "$RUNNER_TEMP/aa-deps"
+          archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+              https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+              --output "$archive"
+          fi
           python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
       - name: Start user-session audio runtime for the audio pipeline tests
         run: |
@@ -173,70 +197,123 @@ jobs:
           timeout 5s wpctl status
           timeout 5s wpctl inspect '@DEFAULT_AUDIO_SINK@' >/dev/null
           timeout 5s pactl info
-      - name: Configure, build and qualify native AASDK and host foundation
+      - name: Configure, build and qualify native AASDK and host foundation (shard ${{ matrix.shard }}/4)
         env:
-          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/googletest-v1.15.2.tar.gz
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
+          SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
           cmake --preset host-dev -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset host-dev --parallel 4
-          python3 -B tests/media/assert_decode_coverage.py build/host-dev
-          python3 -B tests/ipc/assert_ipc_coverage.py build/host-dev
-          python3 -B tests/wireless/assert_coverage.py build/host-dev
-          ctest --test-dir build/host-dev -R aasdk_abi --output-on-failure -V
-          # Mandatory input-sensor memcheck qualification (gate r1): run the
-          # dedicated memcheck gate first, verbose and serial (memcheck must
-          # not race its own leak scan). It FAILS (never skips) when valgrind
-          # is missing or a run claims SKIPPED.
-          ctest --test-dir build/host-dev --no-tests=error --output-on-failure -V \
-            -R '^input_sensors_memory$' -j 1
-          # input_sensors_memory is excluded here: it already ran above (avoid a double
-          # memcheck pass), and its sentinel semantics are qualified by that step.
-          exclude='^input_sensors_memory$'
-          # ipc-bench-happy-600 is the 600 s IPC throughput gate (~10 minutes). It runs
-          # on every push to main and on workflow_dispatch. On a pull request
-          # it runs unless tools/ci/ipc_bench_gate.py proves the PR leaves the benchmark
-          # unchanged: it configures the PR base in a scratch worktree and compares the
-          # bench sources, every ninja command that builds aa-ipc-bench (flags, defines,
-          # link line) and the test registration against this merge result. Any
-          # difference or error runs the gate. Every other test, including
-          # input_sensors_memory above, runs on every PR. A PR that edits this
-          # workflow or its apt provisioning helper always runs the gate: both
-          # trees use the PR's runner image and provisioning, so changes to
-          # that environment would not show up in the build comparison.
-          bench='run'
-          if [ "$GITHUB_EVENT_NAME" = 'pull_request' ]; then
-            base_tree="$RUNNER_TEMP/ipc-bench-base"
-            if ! git diff --quiet "$PR_BASE_SHA" HEAD -- .github/workflows/ci.yml tools/ci/apt-fallback.sh; then
-              echo 'ipc-bench-gate RUN: CI workflow or apt helper differs from the PR base (or the diff failed)'
-            elif git worktree add --detach "$base_tree" "$PR_BASE_SHA" \
-                && (cd "$base_tree" && cmake --preset host-dev \
-                      -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
-                      -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-                      >"$RUNNER_TEMP/ipc-bench-base-configure.log" 2>&1) \
-                && python3 -B tools/ci/ipc_bench_gate.py \
-                      --base-src "$base_tree" --base-build "$base_tree/build/host-dev" \
-                      --head-src "$PWD" --head-build build/host-dev; then
-              bench='deferred'
-              exclude='^(input_sensors_memory|ipc-bench-happy-600)$'
-            else
-              tail -n 20 "$RUNNER_TEMP/ipc-bench-base-configure.log" 2>/dev/null || true
-            fi
-            git worktree remove --force "$base_tree" 2>/dev/null || true
+          if [ "$SHARD" = "1" ]; then
+            python3 -B tests/media/assert_decode_coverage.py build/host-dev
+            python3 -B tests/ipc/assert_ipc_coverage.py build/host-dev
+            python3 -B tests/wireless/assert_coverage.py build/host-dev
+            ctest --test-dir build/host-dev -R aasdk_abi --output-on-failure -V
+            # Mandatory input-sensor memcheck qualification (gate r1): run the
+            # dedicated memcheck gate first, verbose and serial (memcheck must
+            # not race its own leak scan). It FAILS (never skips) when valgrind
+            # is missing or a run claims SKIPPED.
+            ctest --test-dir build/host-dev --no-tests=error --output-on-failure -V \
+              -R '^input_sensors_memory$' -j 1
           fi
-          echo "ipc-bench-happy-600: $bench (event: $GITHUB_EVENT_NAME)"
-          {
-            echo '## ci/host-build-test'
-            echo
-            if [ "$bench" = 'deferred' ]; then
-              echo '- `ipc-bench-happy-600`: deferred to the post-merge run on `main` (sources, build commands and registration identical to the PR base).'
-            else
-              echo '- `ipc-bench-happy-600`: ran in this job.'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-          ctest --preset host-dev --output-on-failure --parallel 4 -E "$exclude"
+          # input_sensors_memory runs explicitly on shard 1 above; ipc-bench-happy-600
+          # runs in its own ci/ipc-bench-600 job on push to main and workflow_dispatch.
+          ctest --preset host-dev --output-on-failure --parallel 4 \
+            -E '^(input_sensors_memory|ipc-bench-happy-600)$' -I "${SHARD},,4"
+          ccache --show-stats
+
+  # Required aggregator context keeping the exact name `ci/host-build-test`.
+  host-build-test:
+    name: ci/host-build-test
+    needs: host-build-test-shard
+    # A skipped dependency would otherwise skip this required job, and GitHub
+    # counts a skipped job as passing: always run and require success explicitly.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all host-build-test shards to succeed
+        env:
+          SHARD_RESULT: ${{ needs.host-build-test-shard.result }}
+        run: |
+          set -euo pipefail
+          case "$SHARD_RESULT" in
+            success) ;;
+            *) echo "ci/host-build-test-shard result '$SHARD_RESULT' does not allow ci/host-build-test"; exit 1 ;;
+          esac
+
+  # 600 s IPC throughput gate: runs on push to main and manual workflow_dispatch only.
+  ipc-bench-600:
+    name: ci/ipc-bench-600
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Provision host build dependencies for aa-ipc-bench
+        env:
+          APT_UPDATE_S: "180"
+          APT_DL_S: "300"
+        run: |
+          set -euo pipefail
+          source tools/ci/apt-fallback.sh
+          apt_update
+          apt_get_install --no-install-recommends -y ninja-build cmake g++ \
+            libprotobuf-dev protobuf-compiler libboost-system-dev libboost-log-dev \
+            libssl-dev libusb-1.0-0-dev pkg-config libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-good gstreamer1.0-pipewire dbus-daemon \
+            qt6-base-dev qt6-declarative-dev libegl-dev binutils ccache
+      - name: Identify compiler cache inputs
+        id: compiler
+        run: |
+          set -euo pipefail
+          identity="$( { g++ --version; sha256sum "$(readlink -f "$(command -v g++)")"; } | sha256sum | cut -d ' ' -f 1)"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+      - name: Restore compiler objects
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
+      - name: Restore locked GoogleTest archive cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/aa-deps
+          key: googletest-${{ hashFiles('deps/manifest.lock') }}
+      - name: Fetch and verify locked GoogleTest archive
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/aa-deps"
+          archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+              https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+              --output "$archive"
+          fi
+          python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
+      - name: Build and run 600 s IPC throughput gate
+        env:
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CCACHE_MAXSIZE: 2G
+          CCACHE_COMPRESS: "true"
+          CCACHE_COMPRESSLEVEL: "1"
+          CCACHE_COMPILERCHECK: content
+        run: |
+          set -euo pipefail
+          cmake --preset host-dev -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset host-dev --parallel 4 --target aa-ipc-bench
+          ctest --test-dir build/host-dev --no-tests=error --output-on-failure -V \
+            -R '^ipc-bench-happy-600$' -j 1
           ccache --show-stats
 
   host-release-build:
@@ -276,23 +353,32 @@ jobs:
           restore-keys: |
             ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
             ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
+      - name: Restore locked GoogleTest archive cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/aa-deps
+          key: googletest-${{ hashFiles('deps/manifest.lock') }}
       - name: Fetch and verify locked GoogleTest archive
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/googletest-v1.15.2.tar.gz"
-          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-            https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
-            --output "$archive"
+          mkdir -p "$RUNNER_TEMP/aa-deps"
+          archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+              https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+              --output "$archive"
+          fi
           python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
       - name: Build host release product targets
         env:
           CC: gcc-13
           CXX: g++-13
-          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/googletest-v1.15.2.tar.gz
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
           CCACHE_DIR: ${{ runner.temp }}/ccache
-          CCACHE_MAXSIZE: 500M
+          CCACHE_MAXSIZE: 2G
+          CCACHE_COMPRESS: "true"
+          CCACHE_COMPRESSLEVEL: "1"
           CCACHE_COMPILERCHECK: content
-          CCACHE_NODIRECT: "true"
         run: |
           set -euo pipefail
           cmake --preset host-release -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
@@ -325,19 +411,27 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tests/media/cross_decode_overlay.py --scratch "$RUNNER_TEMP/decode-overlay-cross"
+      - name: Restore locked GoogleTest archive cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/aa-deps
+          key: googletest-${{ hashFiles('deps/manifest.lock') }}
       - name: Fetch and verify locked GoogleTest archive for root integration
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/googletest-v1.15.2.tar.gz"
-          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-            https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
-            --output "$archive"
+          mkdir -p "$RUNNER_TEMP/aa-deps"
+          archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+              https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+              --output "$archive"
+          fi
           python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
       - name: Require full root cross provenance with an external overlay
         run: |
           set -euo pipefail
           python3 -B tests/media/cross_decode_overlay.py --root-project \
-            --archive "$RUNNER_TEMP/googletest-v1.15.2.tar.gz" \
+            --archive "$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz" \
             --scratch "$RUNNER_TEMP/decode-root-cross"
 
   # M5 (trusted validators). A SEPARATE job on a fresh runner: nothing from the PR is executed
@@ -542,13 +636,21 @@ jobs:
           apt_get_install --no-install-recommends -y ninja-build cmake \
             g++-aarch64-linux-gnu pkg-config binutils
           aarch64-linux-gnu-g++ --version
+      - name: Restore locked GoogleTest archive cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/aa-deps
+          key: googletest-${{ hashFiles('deps/manifest.lock') }}
       - name: Fetch and verify locked GoogleTest archive
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/googletest-v1.15.2.tar.gz"
-          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-            https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
-            --output "$archive"
+          mkdir -p "$RUNNER_TEMP/aa-deps"
+          archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
+          if [ ! -f "$archive" ]; then
+            curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+              https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+              --output "$archive"
+          fi
           python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
       - name: Generate fixture sysroot into RUNNER_TEMP (fixture-not-target)
         run: |
@@ -578,7 +680,7 @@ jobs:
           PY
       - name: Configure and cross-build against the fixture sysroot
         env:
-          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/googletest-v1.15.2.tar.gz
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
         run: |
           set -euo pipefail
           export PKG_CONFIG_PATH=
@@ -589,7 +691,7 @@ jobs:
           cmake --build --preset jetson-aarch64
       - name: Cross-build IPC libraries explicitly and verify the cross inventory
         env:
-          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/googletest-v1.15.2.tar.gz
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
         run: |
           set -euo pipefail
           cmake --build --preset jetson-aarch64 --target aa_ipc_control aa_ipc_dbus

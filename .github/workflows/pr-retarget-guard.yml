@@ -1,0 +1,30 @@
+name: PR Base Retarget Guard
+
+# Separate from ci.yml so PR title/body edits do not cancel or rerun full CI.
+# When a PR's base branch is retargeted (e.g. a stacked PR retargeted to main
+# after its parent merges), github.event.changes.base is present and this
+# non-required check fails loudly so the PR is not merged on stale CI results.
+on:
+  pull_request:
+    branches: [main, 'aa/**']
+    types: [edited]
+
+permissions:
+  contents: read
+
+jobs:
+  retarget-guard:
+    name: ci/pr-retarget-guard
+    if: ${{ github.event.changes.base != null }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Flag stale CI after base branch retarget
+        env:
+          OLD_BASE: ${{ github.event.changes.base.ref.from }}
+          NEW_BASE: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          echo "::error::PR base changed from '${OLD_BASE}' to '${NEW_BASE}' at head ${HEAD_SHA}. Previous CI results ran against '${OLD_BASE}' and are stale; push a commit or merge/rebase onto '${NEW_BASE}' to trigger a fresh CI run." >&2
+          exit 1

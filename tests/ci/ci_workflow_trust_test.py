@@ -21,6 +21,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github' / 'workflows' / 'ci.yml'
+RETARGET_WORKFLOW = ROOT / '.github' / 'workflows' / 'pr-retarget-guard.yml'
 
 
 def check(condition: bool, message: str, detail: str = '') -> None:
@@ -41,13 +42,34 @@ def main() -> int:
     doc = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
     jobs = doc['jobs']
 
-    for job_id in ('host-build-test', 'base-validators', 'arm64-cross-fixture'):
+    for job_id in ('host-build-test-shard', 'base-validators', 'arm64-cross-fixture'):
         job = jobs.get(job_id)
         check(job is not None, f'ci.yml is missing required/gating job {job_id!r}')
         check('needs' not in job,
               f'job {job_id!r} must not depend on a job that runs PR code or could skip it')
         check('if' not in job,
               f'job {job_id!r} must not have a job-level `if:` (a skipped required job counts as passing)')
+    host_gate = jobs.get('host-build-test')
+    check(host_gate is not None and host_gate.get('name') == 'ci/host-build-test',
+          'ci.yml must report the required ci/host-build-test aggregator context')
+    check(host_gate.get('needs') == 'host-build-test-shard'
+          or 'host-build-test-shard' in host_gate.get('needs', []),
+          'ci/host-build-test must depend on host-build-test-shard')
+    host_gate_if = str(host_gate.get('if', '')).strip()
+    check(host_gate_if in ('!cancelled()', '${{ !cancelled() }}'),
+          'ci/host-build-test `if:` must be `!cancelled()` so a skipped dependency cannot skip the required check')
+    host_gate_first = host_gate['steps'][0]
+    check('needs.host-build-test-shard.result' in str(host_gate_first.get('env', {})) and 'run' in host_gate_first,
+          'ci/host-build-test must explicitly check needs.host-build-test-shard.result')
+    for result in ('success', 'skipped', 'failure', 'cancelled', ''):
+        done = subprocess.run(
+            ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', host_gate_first['run']],
+            env={'PATH': '/usr/bin:/bin', 'SHARD_RESULT': result},
+            capture_output=True, text=True, check=False,
+        )
+        check((done.returncode == 0) == (result == 'success'),
+              f'host-build-test gate: result={result!r} returned {done.returncode}',
+              done.stdout + done.stderr)
     release = jobs.get('host-release-build')
     check(release is not None and release.get('name') == 'ci/host-release-build',
           'ci.yml must report the host release build context')
@@ -57,9 +79,17 @@ def main() -> int:
     triggers = doc.get('on', doc.get(True))
     check({'pull_request', 'push', 'workflow_dispatch'} <= set(triggers), 'unexpected trigger set', str(triggers))
     pr_types = set(triggers['pull_request'].get('types', []))
-    check(pr_types == {'opened', 'synchronize', 'reopened', 'edited'},
-          'pull_request types must include `edited` (opened/synchronize/reopened/edited) so retargeting '
-          'reruns CI instead of reusing stale green required checks, without job-level `if:` skips')
+    check(pr_types == {'opened', 'synchronize', 'reopened'},
+          'ci.yml pull_request types must be opened/synchronize/reopened (title/body edits do not rerun CI; '
+          'base retargeting is guarded by pr-retarget-guard.yml)')
+    check(RETARGET_WORKFLOW.is_file(), 'pr-retarget-guard.yml must exist to guard base-branch retargeting')
+    retarget_doc = yaml.safe_load(RETARGET_WORKFLOW.read_text(encoding='utf-8'))
+    retarget_triggers = retarget_doc.get('on', retarget_doc.get(True))
+    check(set(retarget_triggers['pull_request'].get('types', [])) == {'edited'},
+          'pr-retarget-guard.yml must trigger on pull_request edited')
+    retarget_job = retarget_doc['jobs']['retarget-guard']
+    check('github.event.changes.base' in str(retarget_job.get('if', '')),
+          'pr-retarget-guard.yml must act when github.event.changes.base is present')
     steps = trusted['steps']
     runs = [s for s in steps if 'run' in s]
     uses = [s for s in steps if 'uses' in s]
