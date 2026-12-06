@@ -49,19 +49,28 @@ def select_shard(cases: list[unittest.TestCase], shard_idx: int, shard_total: in
     return [case for i, case in enumerate(cases) if (i % shard_total) + 1 == shard_idx]
 
 
-def main(argv: list[str] | None = None) -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run shard K/N of a unittest discover inventory.")
     parser.add_argument("--start-dir", required=True, type=Path)
     parser.add_argument("--pattern", default="test_*.py")
     parser.add_argument("--shard", required=True, help="1-based shard spec K/N")
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
 
+
+def select_cases_for_argv(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[unittest.TestCase], list[unittest.TestCase]]:
+    """Parse runner CLI arguments, discover all cases, and return (args, all_cases, selected_cases)."""
+    args = parse_args(argv)
     shard_idx, shard_total = parse_shard(args.shard)
     cases = discover_sorted_cases(args.start_dir, args.pattern)
+    selected = select_shard(cases, shard_idx, shard_total)
+    return args, cases, selected
+
+
+def main(argv: list[str] | None = None) -> int:
+    args, cases, selected = select_cases_for_argv(argv)
     if not cases:
         print(f"error: no unittest cases discovered in {args.start_dir} ({args.pattern})", file=sys.stderr)
         return 2
-    selected = select_shard(cases, shard_idx, shard_total)
     result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(selected))
     return 0 if result.wasSuccessful() else 1
 

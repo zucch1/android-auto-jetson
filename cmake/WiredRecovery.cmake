@@ -66,10 +66,13 @@ if(NOT CMAKE_CROSSCOMPILING)
         COMMAND aa_wired_recovery_test --gtest_filter=WiredRecoveryRealClock.*)
     foreach(shard RANGE 1 4)
         add_test(NAME wired_recovery_qa_gates_${shard} COMMAND "${Python3_EXECUTABLE}" -B
-            "${CMAKE_SOURCE_DIR}/tests/wired_e2e/test_recovery_qa_gates.py"
-            "${CMAKE_SOURCE_DIR}/tools/wired-qa/run-wired-recovery-qa.sh"
+            "${CMAKE_SOURCE_DIR}/tests/common/run_unittest_shard.py"
+            --start-dir "${CMAKE_SOURCE_DIR}/tests/wired_e2e"
+            --pattern "test_recovery_qa_gates.py"
             --shard "${shard}/4")
-        set_tests_properties(wired_recovery_qa_gates_${shard} PROPERTIES TIMEOUT 180)
+        set_tests_properties(wired_recovery_qa_gates_${shard} PROPERTIES
+            TIMEOUT 180
+            ENVIRONMENT "AA_WIRED_RECOVERY_QA_SCRIPT=${CMAKE_SOURCE_DIR}/tools/wired-qa/run-wired-recovery-qa.sh")
     endforeach()
     set_tests_properties(
         wired_recovery_unplug_replug wired_recovery_receiver_restart

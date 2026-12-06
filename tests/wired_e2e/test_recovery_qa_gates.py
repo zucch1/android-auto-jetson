@@ -310,8 +310,11 @@ printf '%s' "$now" > "$state/clock"
 """
 
 
+DEFAULT_SCRIPT = Path(__file__).resolve().parents[2] / "tools/wired-qa/run-wired-recovery-qa.sh"
+
+
 class RecoveryQaGates(unittest.TestCase):
-    script = ""
+    script = Path(os.environ.get("AA_WIRED_RECOVERY_QA_SCRIPT") or DEFAULT_SCRIPT)
     recovery_scenarios = ("receiver_restart", "consumer_restart", "usb_unplug_replug",
                           "phone_lock_unlock", "phone_aa_restart", "unknown_phone")
     # run-wired-receiver logs identifier/port values through the repository
@@ -1430,17 +1433,9 @@ class RecoveryQaGates(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        raise SystemExit("usage: test_recovery_qa_gates.py <run-wired-recovery-qa.sh> [--shard K/N]")
-    RecoveryQaGates.script = Path(sys.argv[1])
-    names = sorted(unittest.defaultTestLoader.getTestCaseNames(RecoveryQaGates))
-    if len(sys.argv) == 4 and sys.argv[2] == "--shard":
-        shard_idx_s, shard_total_s = sys.argv[3].split("/", 1)
-        shard_idx, shard_total = int(shard_idx_s), int(shard_total_s)
-        if not (1 <= shard_idx <= shard_total):
-            raise SystemExit(f"invalid shard {sys.argv[3]}")
-        names = [name for i, name in enumerate(names) if (i % shard_total) + 1 == shard_idx]
-    elif len(sys.argv) != 2:
-        raise SystemExit("usage: test_recovery_qa_gates.py <run-wired-recovery-qa.sh> [--shard K/N]")
-    suite = unittest.TestSuite(RecoveryQaGates(name) for name in names)
+    if len(sys.argv) > 2:
+        raise SystemExit("usage: test_recovery_qa_gates.py [<run-wired-recovery-qa.sh>]")
+    if len(sys.argv) == 2:
+        RecoveryQaGates.script = Path(sys.argv[1])
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
