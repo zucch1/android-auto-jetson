@@ -39,9 +39,14 @@ void ZeroCopyPresenter::report(PresenterEvent::Stage stage, const Published& pub
     if (!observer_) {
         return;
     }
-    PresenterEvent event{stage, without_slot(published.picture), drawn_ns, observed_ns ? observed_ns : now_ns(),
-                         reason, published.publication};
-    if (by != nullptr) {
+    // Nothing uses the time or the replacement of a superseded picture without
+    // a token (pacing off): no clock read, nothing filled in.
+    const bool unpaced = stage == PresenterEvent::Stage::superseded && published.publication == 0;
+    if (observed_ns == 0 && !unpaced) {
+        observed_ns = now_ns();
+    }
+    PresenterEvent event{stage, without_slot(published.picture), drawn_ns, observed_ns, reason, published.publication};
+    if (by != nullptr && !unpaced) {
         event.by_frame = by->picture.frame;
         event.by_timestamp_ns = by->picture.timestamp_ns;
         event.by_publication = by->publication;

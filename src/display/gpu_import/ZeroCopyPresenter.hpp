@@ -76,8 +76,9 @@ struct PresenterEvent final {
     std::uint64_t observed_ns{};
     const char* reason{};
     // The picture's publish() token (0: published with pacing off).
-    // `superseded` also names the picture that replaced it, and with pacing on
-    // observed_ns is when it did (§12 pacing records).
+    // `superseded` with a token also names the picture that replaced it, and
+    // observed_ns is when it did (§12 pacing records); without one, observed_ns
+    // and the by_ fields are 0.
     std::uint64_t publication{};
     std::uint64_t by_frame{};
     std::uint64_t by_timestamp_ns{};
