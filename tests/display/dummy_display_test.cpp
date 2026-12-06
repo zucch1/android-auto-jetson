@@ -1834,17 +1834,25 @@ TEST(DummyDisplayContractRender, ZeroCopyWindowUpdatesAreNotHeldBackUnlessTheOpe
     const QByteArray before = qgetenv(pickup::kIdleTimeVariable);
     const bool was_set = qEnvironmentVariableIsSet(pickup::kIdleTimeVariable);
 
-    // Unset: Qt would hold every update for its default idle time.
+    // Unset: no override until the path sets its own.
     qunsetenv(pickup::kIdleTimeVariable);
-    EXPECT_EQ(pickup::idle_ms(), pickup::kQtDefaultIdleMs);
+    EXPECT_EQ(pickup::configured_idle_ms(), std::nullopt);
     pickup::configure_zero_copy();
     EXPECT_EQ(qgetenv(pickup::kIdleTimeVariable), QByteArray("0"));
-    EXPECT_EQ(pickup::idle_ms(), 0);
+    EXPECT_EQ(pickup::configured_idle_ms(), 0);
 
     // An operator's value stays.
     qputenv(pickup::kIdleTimeVariable, "3");
     pickup::configure_zero_copy();
-    EXPECT_EQ(pickup::idle_ms(), 3);
+    EXPECT_EQ(pickup::configured_idle_ms(), 3);
+
+    // So does one without a number, which is no override: nothing to report.
+    for (const char* value : {"", "soon"}) {
+        qputenv(pickup::kIdleTimeVariable, value);
+        pickup::configure_zero_copy();
+        EXPECT_EQ(qgetenv(pickup::kIdleTimeVariable), QByteArray(value));
+        EXPECT_EQ(pickup::configured_idle_ms(), std::nullopt) << value;
+    }
 
     if (was_set) {
         qputenv(pickup::kIdleTimeVariable, before);

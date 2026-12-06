@@ -2,7 +2,8 @@
 #pragma once
 
 // How soon the zero-copy path's window takes up a new picture (#85). Qt holds
-// each window update request for 5 ms by default. The presenter keeps one
+// each window update request before the pass (5 ms by default on the measured
+// Qt 6.4; it differs between versions and screens). The presenter keeps one
 // pending picture, latest wins, and when two pictures leave the decoder close
 // together the 5 ms pump offers them one tick apart, so the first was replaced
 // before any render pass took it (docs/gpu-video.md, "Presenter pickup"). With
@@ -11,10 +12,11 @@
 
 #include <QtGlobal>
 
+#include <optional>
+
 namespace aa::display::pickup {
 
 inline constexpr char kIdleTimeVariable[] = "QT_QPA_UPDATE_IDLE_TIME";
-inline constexpr int kQtDefaultIdleMs = 5;
 
 // Call before the first window update: Qt reads the variable once. A value the
 // operator set stays.
@@ -24,11 +26,12 @@ inline void configure_zero_copy() {
     }
 }
 
-// The idle time Qt will apply.
-inline int idle_ms() {
-    bool set = false;
-    const int value = qEnvironmentVariableIntValue(kIdleTimeVariable, &set);
-    return set ? value : kQtDefaultIdleMs;
+// The configured override. Empty when the variable holds no number: Qt then
+// picks its own idle time.
+inline std::optional<int> configured_idle_ms() {
+    bool numeric = false;
+    const int value = qEnvironmentVariableIntValue(kIdleTimeVariable, &numeric);
+    return numeric ? std::optional<int>{value} : std::nullopt;
 }
 
 }  // namespace aa::display::pickup

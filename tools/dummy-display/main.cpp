@@ -465,11 +465,12 @@ int display_main(int argc, char** argv) {
         hooks.on_event = [producers](std::string line) { producers->enqueue(std::move(line)); };
         hooks.on_detach = widget.zero_copy_detach();
         decode_sessions = aa::display::zero_copy::decode_sessions(zero_copy_setup->runtime, std::move(hooks));
+        const auto update_idle_ms = aa::display::pickup::configured_idle_ms();
         static_cast<void>(telemetry.enqueue(
             "{\"event\":\"gpu_zero_copy_runtime\",\"libv4l2\":\"" + zero_copy_setup->library +
             "\",\"admission\":\"" +
             (zero_copy_setup->qualification ? "qualification_harness" : "production") +
-            "\",\"update_idle_ms\":" + std::to_string(aa::display::pickup::idle_ms()) + "}"));
+            "\",\"update_idle_ms\":" + (update_idle_ms ? std::to_string(*update_idle_ms) : "null") + "}"));
     }
 #endif
 

@@ -595,12 +595,13 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   is coming as a separate decoder change. Releasing each unit early at the receiver was also tried live and is not in
   the code: on audio pairs covering 43% of the run, -2 ms at p50 and 35 ms at p99, but 7 pairs above 90 ms (up to
   173 ms), each where the next unit arrived late just after the phone started audio.
-- **Presenter pickup.** Qt holds a window update request for 5 ms before the render pass. When two pictures leave the
-  decoder close together, the 5 ms pump offers them one tick apart and the one-picture presenter replaces the first
-  before any pass takes it: 66 pictures in the 300 s run above, and 332 in the early-release trial, where pairs were
-  common. On this path the display sets `QT_QPA_UPDATE_IDLE_TIME=0` if unset (`update_idle_ms` in
-  `gpu_zero_copy_runtime`). The presenter, its one pending picture, leases and fences are unchanged. With the setting,
-  a later run of that trial lost 2 pictures, with a minimum painted rate of 28.5 fps. It has not been run live
+- **Presenter pickup.** On the measured setup (Qt 6.4) Qt holds a window update request for 5 ms before the render
+  pass; other versions and screens differ. When two pictures leave the decoder close together, the 5 ms pump offers
+  them one tick apart and the one-picture presenter replaces the first before any pass takes it: 66 pictures in the 300
+  s run above, and 332 in the early-release trial, where pairs were common. On this path the display sets
+  `QT_QPA_UPDATE_IDLE_TIME=0` if unset (`update_idle_ms` in `gpu_zero_copy_runtime` is the configured override, `null`
+  when the variable holds no number). The presenter, its one pending picture, leases and fences are unchanged. With the
+  setting, a later run of that trial lost 2 pictures, with a minimum painted rate of 28.5 fps. It has not been run live
   without the early release.
 - **Sampling.** Nearest when the picture is drawn 1:1 (as the known-frame check samples it), linear when scaled.
 - **Not yet covered** (§16): gate 2 (copy harness; the path makes no application copy by construction but that is
