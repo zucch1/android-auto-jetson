@@ -120,7 +120,8 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(aa_consumer_gpu_test PRIVATE aareceiver-consumer-gpu GTest::gtest_main)
     target_compile_definitions(aa_consumer_gpu_test PRIVATE
         AA_ENABLE_GPU_V4L2=$<IF:$<BOOL:${AA_ENABLE_GPU_V4L2}>,1,0>
-        AA_GPU_TEST_MEDIA_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/media")
+        AA_GPU_TEST_MEDIA_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/media"
+        AA_GPU_TEST_QUALIFICATION_FILE="${CMAKE_SOURCE_DIR}/tests/fixtures/gpu/route-a-qualification-allowlist.txt")
     set_target_properties(aa_consumer_gpu_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     list(APPEND AA_GPU_VIDEO_TARGETS aa_consumer_gpu_test)

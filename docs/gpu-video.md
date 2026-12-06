@@ -110,6 +110,26 @@ How a layout is derived matters: size, offsets and pitch are constraints, and mo
 EGL modifier query names what the importer accepts, not how a buffer was allocated [M: E3]. An allowlist entry
 records the full modifier (block height, kind, generation, sector layout, compression) and its evidence.
 
+**Shipped entries (route A).** The owner approved 8 entries on 2026-12-04 (#85). They shipped once #302 and #303
+merged and a live A26 `gpu_zero_copy` drive passed (2026-12-06, 600 s, wireless). They are in
+`LayoutAllowlist::shipped()`:
+- H.264 and H.265, 8 bit, one coded size each: 800x480, 1280x720, 1920x1088 (1080p) and 2560x1440.
+- Each imports NM12 as NV12 with modifier `0x0300000000606014` on both planes, in one shared allocation.
+- Each is tied to one exact platform fingerprint: Orin Nano, L4T R39.2.2, `nvidia-l4t-multimedia`
+  39.2.2-20261112230500, kernel 6.8.12-1029-tegra, NVIDIA EGL 1.5, `/dev/v4l2-nvdec` through libnvv4l2. Another
+  L4T, kernel or library build is refused (`fingerprint_changed` or `platform_unlisted`).
+
+| Coded size | Pitch | Plane-1 offset | Allocation | Progress reserve (H.264 / H.265) |
+|---|---|---|---|---|
+| 800x480 | 800 | 442,368 (fixed) | 679,936 (fixed) | 5 / 7 |
+| 1280x720 | 1280 | 983,040 | 1,474,560 | 5 / 7 |
+| 1920x1088 | 1920 | 2,211,840 | 3,440,640 | 5 / 7 |
+| 2560x1440 | 2560 | 3,932,160 | 5,898,240 | 5 / 7 |
+
+The values are the ones the probe runs measured (`probefix-9`/`-10`/`-11`, #299; E14) and that every qualification
+run used. At 800x480 no row alignment gives the measured offset, so that entry names it explicitly. The pool checks and
+the known-frame check still run on every new pool. `gpu_zero_copy` stays opt-in and is never chosen by `automatic`.
+
 A route to investigate in PR 4, not yet probed: capture into buffers we allocate with a known interoperable layout
 (`V4L2_MEMORY_DMABUF`). It would need proof that the decoder accepts and respects that layout, plus its own acquire,
 fence and staging-copy validation.
@@ -438,8 +458,8 @@ decoder or EGL. It includes no NVIDIA, GStreamer, EGL or Qt header, uses only th
   used. A lookup is refused `layout_unqualified` with one cause: `unknown_configuration`, `platform_unlisted`,
   `ambiguous_entries`, `fingerprint_changed`, `entry_not_approved` or `derivation_invalid`. Entries carry a status.
   A `provisional` entry is derived only by `find_for_qualification_harness`. The status travels through `check_pool`,
-  and a production open (`OpenAdmission::production`) refuses a provisional pool as `entry_not_approved`. **The shipped allowlist is empty** until the
-  owner approves entries. The fingerprint comes from `/etc/nv_tegra_release`, the dpkg database, `uname` and the EGL
+  and a production open (`OpenAdmission::production`) refuses a provisional pool as `entry_not_approved`. The shipped allowlist was empty in PR 4a;
+  it now holds the 8 approved entries (§3, "Shipped entries"). The fingerprint comes from `/etc/nv_tegra_release`, the dpkg database, `uname` and the EGL
   vendor and version that the presentation library supplies. `check_pool` runs the per-pool checks (plane count,
   distinct allocations, sizes, offsets, no aliasing, one inode per fd across the pool, enough buffers for the reserve
   plus three credits). It assigns allocation IDs that are never fd numbers. A descriptor that names one fd under two
@@ -505,7 +525,7 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   parameter sets have not been tried.
 - **Colour** comes from the stream's SPS VUI (the decoder's own colour fields are not used, #279).
 - **Allowlist.** An entry may fix explicit plane-1 offset and allocation size for one coded size (800x480). The
-  qualification file only yields provisional entries; the shipped allowlist stays empty.
+  qualification file only yields provisional entries. The shipped allowlist holds only approved entries (§3).
 - **Session.** One decode owner thread makes every backend call. Intake is bounded (4 MiB, 5 s retention); frames
   reach the caller through the one-slot mailbox; the pending entry goes back before a credit is spent; capture pools
   are `MIN_BUFFERS_FOR_CAPTURE` + 4 (three credits and one in transit).
@@ -684,8 +704,8 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
 - **Selection.** `--video-path=gpu_zero_copy` only, never `automatic`. Without `AA_ENABLE_GPU_V4L2` it is refused
   `not_built`. Otherwise it needs EGL on X11 (`QT_XCB_GL_INTEGRATION=xcb_egl`, set if unset), libv4l2, the decoder,
   the platform fingerprint and an allowlist entry for every offered profile; any failure is a typed refusal before
-  start, and the platform fingerprint is printed with it. The default allowlist is the shipped one (empty today, so
-  every request is refused `layout_unqualified (cause unknown_configuration)`).
+  start, and the platform fingerprint is printed with it. The default allowlist is the shipped one (§3, "Shipped entries"):
+  the 8 approved classes on their exact platform. Anything else is refused `layout_unqualified`, with its cause.
 - **Qualification runs.** `--gpu-qualification-allowlist=FILE` (only with this path) uses the file's provisional
   entries instead, with the harness's admission; the run says `QUALIFICATION RUN` on stderr and
   `"admission":"qualification_harness"` in telemetry. A file cannot carry approval, and nothing reads one without the

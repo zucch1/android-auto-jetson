@@ -2,8 +2,10 @@
 // Jetson hardware test of route A in the Qt Quick item (#85 PR 4b-2): the real
 // decoder and EGL import behind the display's decode sessions, drawn by the
 // zero-copy node in a window and grabbed back, compared with a software decode.
-// Skips unless AA_GPU_HW_TESTS=1 and AA_GPU_QUALIFICATION_ALLOWLIST names an
-// allowlist file (aa_gpu_hw_test writes one). Opens a 1280x720 window on DISPLAY.
+// Skips unless AA_GPU_HW_TESTS=1. With AA_GPU_QUALIFICATION_ALLOWLIST naming an
+// allowlist file (aa_gpu_hw_test writes one) it opens that file's provisional
+// entries as a qualification run; without it, a production open of the shipped,
+// owner-approved allowlist. Opens a 1280x720 window on DISPLAY.
 // The aa:: headers first: Qt's `signals` keyword macro would rewrite them.
 #include "ZeroCopyDisplay.hpp"
 #include "qt_adapter/VideoItem.hpp"
@@ -22,6 +24,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <thread>
 
 namespace aa::display::quick_video {
@@ -60,8 +63,13 @@ constexpr unsigned kStrip = 8; // the edge strips: bottom rows, right columns
 
 bool hardware_requested() {
     const char* enabled = std::getenv("AA_GPU_HW_TESTS");
-    return enabled != nullptr && std::string_view{enabled} == "1"
-        && std::getenv("AA_GPU_QUALIFICATION_ALLOWLIST") != nullptr;
+    return enabled != nullptr && std::string_view{enabled} == "1";
+}
+
+// The operator's provisional file, or none: the shipped allowlist.
+std::optional<std::string> qualification_file() {
+    const char* path = std::getenv("AA_GPU_QUALIFICATION_ALLOWLIST");
+    return path != nullptr ? std::optional<std::string>{path} : std::nullopt;
 }
 
 // A 720p window with the zero-copy item and a real decode session feeding it.
@@ -80,11 +88,16 @@ struct Rig {
 
     void start(unsigned frames) {
         const protocol::VideoProfile profile{kWidth, kHeight, 30};
-        auto prepared = zero_copy::prepare(std::string{std::getenv("AA_GPU_QUALIFICATION_ALLOWLIST")},
-                                           std::span{&profile, 1}, /*enable_prewarm=*/true);
+        const auto file = qualification_file();
+        auto prepared = zero_copy::prepare(file, std::span{&profile, 1}, /*enable_prewarm=*/true);
         ASSERT_TRUE(std::holds_alternative<zero_copy::Setup>(prepared))
             << std::get<zero_copy::SetupFailure>(prepared).message;
         auto& setup = std::get<zero_copy::Setup>(prepared);
+        ASSERT_EQ(setup.qualification, file.has_value());
+        ASSERT_EQ(setup.runtime.admission, file ? gpu::OpenAdmission::qualification_harness
+                                                : gpu::OpenAdmission::production);
+        std::cout << "[hw] admission " << (file ? "qualification_harness (file)" : "production (shipped allowlist)")
+                  << std::endl;
         fixture = gpu::hardware::clip(protocol::VideoCodec::h264, kWidth, kHeight, frames);
         ASSERT_NE(fixture, nullptr);
         window.setColor(Qt::black);
@@ -171,7 +184,7 @@ struct Rig {
 
 TEST(ZeroCopyQuickHardware, TheItemPaintsTheDecodersAllocationPixelExactly) {
     if (!hardware_requested()) {
-        GTEST_SKIP() << "set AA_GPU_HW_TESTS=1 and AA_GPU_QUALIFICATION_ALLOWLIST on the Jetson";
+        GTEST_SKIP() << "set AA_GPU_HW_TESTS=1 on the Jetson";
     }
     constexpr unsigned kFrames = 60;
     Rig rig;
@@ -255,7 +268,7 @@ TEST(ZeroCopyQuickHardware, TheItemPaintsTheDecodersAllocationPixelExactly) {
 // discards render jobs then; the lease and imports must still go in time.
 TEST(ZeroCopyQuickHardware, AStopWhileMinimizedReleasesWithoutARestart) {
     if (!hardware_requested()) {
-        GTEST_SKIP() << "set AA_GPU_HW_TESTS=1 and AA_GPU_QUALIFICATION_ALLOWLIST on the Jetson";
+        GTEST_SKIP() << "set AA_GPU_HW_TESTS=1 on the Jetson";
     }
     Rig rig;
     rig.start(10);

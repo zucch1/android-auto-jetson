@@ -120,9 +120,10 @@ class LayoutAllowlist final {
 public:
     explicit LayoutAllowlist(std::vector<LayoutEntry> entries);
 
-    // The owner-approved entries compiled into this build. EMPTY until the
-    // owner approves entries from Jetson evidence, so every production lookup
-    // is refused `layout_unqualified` and nothing changes by default.
+    // The owner-approved entries compiled into this build: H.264 and H.265,
+    // 8 bit, at 800x480, 1280x720, 1920x1088 and 2560x1440, on one exact
+    // platform fingerprint (#85, approved 2026-12-04). Any other class or
+    // platform is refused `layout_unqualified`. Route A stays opt-in.
     [[nodiscard]] static const LayoutAllowlist& shipped();
 
     // Production lookup: provisional entries are refused (`entry_not_approved`).

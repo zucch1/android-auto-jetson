@@ -485,13 +485,13 @@ TEST(ZeroCopyAdmission, RefusalsAreTypedAndOnlyTheHarnessTakesProvisionalEntries
     Harness harness;
     const protocol::VideoProfile caps{1280, 720, 30};
     auto runtime = harness.runtime();
-    runtime.allowlist = nullptr; // the shipped (empty) allowlist
-    EXPECT_EQ(check_zero_copy(runtime, caps), (Refusal{GpuRefusal::layout_unqualified, "unknown_configuration"}));
+    runtime.allowlist = nullptr; // the shipped allowlist, which names another platform
+    EXPECT_EQ(check_zero_copy(runtime, caps), (Refusal{GpuRefusal::layout_unqualified, "platform_unlisted"}));
     Refusal refused;
     const auto opened = ZeroCopySession::open(runtime, harness.config(), &refused);
     ASSERT_FALSE(opened.has_value());
     EXPECT_EQ(opened.error().code(), ErrorCode::channel_unsupported_capability);
-    EXPECT_EQ(refused.cause, "unknown_configuration");
+    EXPECT_EQ(refused.cause, "platform_unlisted");
 
     runtime = harness.runtime(EntryStatus::provisional);
     EXPECT_EQ(check_zero_copy(runtime, caps), (Refusal{GpuRefusal::layout_unqualified, "entry_not_approved"}));
@@ -510,6 +510,44 @@ TEST(ZeroCopyAdmission, RefusalsAreTypedAndOnlyTheHarnessTakesProvisionalEntries
     EXPECT_EQ(check_zero_copy(missing, caps), (Refusal{GpuRefusal::runtime_missing, "egl_known_frame_checker"}));
     EXPECT_EQ(check_zero_copy(harness.runtime(), protocol::VideoProfile{1280, 720, 30, VideoCodec::vp9}),
               (Refusal{GpuRefusal::codec_unsupported, "codec"}));
+}
+
+// The shipped, owner-approved entries (#85): a production open on their exact
+// platform takes an approved class, and refuses a changed fingerprint or a
+// class the owner did not approve.
+TEST(ZeroCopyAdmission, AProductionOpenTakesAShippedApprovedClassOnItsPlatformOnly) {
+    Harness harness;
+    harness.release_delivered = true;
+    auto runtime = harness.runtime();
+    runtime.allowlist = nullptr; // LayoutAllowlist::shipped()
+    runtime.platform = test::shipped_platform();
+    ASSERT_EQ(runtime.admission, OpenAdmission::production);
+    const protocol::VideoProfile caps{1280, 720, 30};
+    EXPECT_FALSE(check_zero_copy(runtime, caps));
+    EXPECT_FALSE(check_zero_copy(runtime, protocol::VideoProfile{1920, 1080, 30, VideoCodec::h265}));
+    EXPECT_FALSE(check_zero_copy(runtime, protocol::VideoProfile{800, 480, 30}));
+    EXPECT_EQ(check_zero_copy(runtime, protocol::VideoProfile{720, 1280, 30}),
+              (Refusal{GpuRefusal::layout_unqualified, "unknown_configuration"}));
+    auto changed = runtime;
+    changed.platform.kernel_release = "6.8.12-1030-tegra";
+    EXPECT_EQ(check_zero_copy(changed, caps), (Refusal{GpuRefusal::layout_unqualified, "fingerprint_changed"}));
+    changed = runtime;
+    changed.platform.packages.emplace_back("libv4l-0", "1.26.1");
+    EXPECT_EQ(check_zero_copy(changed, caps), (Refusal{GpuRefusal::layout_unqualified, "fingerprint_changed"}));
+
+    // The whole open: pool check, known frame and pictures, with production
+    // admission against the mock's 1280x720 pool (the measured layout).
+    auto opened = ZeroCopySession::open(runtime, harness.config());
+    ASSERT_TRUE(opened.has_value()) << to_string(opened.error().code());
+    harness.session = std::move(opened.value());
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.session->end_of_stream().has_value());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }));
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty() && harness.frames().back() == 2; }));
+    const ZeroCopyReport report = harness.session->report();
+    EXPECT_FALSE(report.worker_fault) << report.last_refusal;
+    EXPECT_EQ(report.opens, 1U);
 }
 
 TEST(ZeroCopySession, OpensThroughTheQualifiedSequenceDrainsWithoutLastAndNeverPublishesTheKnownFrame) {

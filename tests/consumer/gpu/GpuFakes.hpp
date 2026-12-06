@@ -139,6 +139,23 @@ inline PlatformFingerprint test_platform() {
     return platform;
 }
 
+// The platform the shipped, owner-approved entries name (Orin Nano, L4T R39.2.2).
+inline PlatformFingerprint shipped_platform() {
+    PlatformFingerprint platform;
+    platform.l4t_release = "R39.2.2";
+    platform.packages = {{"libegl1", "1.7.0-1build1"},
+                         {"nvidia-l4t-3d-core", "39.2.2-20261112230500"},
+                         {"nvidia-l4t-core", "39.2.2-20261112230500"},
+                         {"nvidia-l4t-gstreamer", "39.2.2-20261112230500"},
+                         {"nvidia-l4t-kernel", "6.8.12-tegra-39.2.2-20261112230500"},
+                         {"nvidia-l4t-multimedia", "39.2.2-20261112230500"},
+                         {"nvidia-l4t-multimedia-openrm", "39.2.2-20261112230500"}};
+    platform.kernel_release = "6.8.12-1029-tegra";
+    platform.egl_vendor = "NVIDIA";
+    platform.egl_version = "1.5";
+    return platform;
+}
+
 // An observed pool that matches test_entry() at 1920x1088.
 inline ObservedPool test_pool(std::uint32_t buffers, int first_fd = 100, std::uint64_t first_inode = 5000) {
     ObservedPool pool;
