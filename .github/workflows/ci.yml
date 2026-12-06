@@ -6,14 +6,11 @@ name: CI
 on:
   pull_request:
     branches: [main, 'aa/**']
-    # Drop `edited` so PR title/body edits do not cancel and rerun full CI.
-    # Base-branch retargeting is guarded by .github/workflows/pr-retarget-guard.yml
-    # (ci/pr-retarget-guard), which runs on opened/synchronize/reopened/edited and
-    # requires a non-cancelled ci.yml pull_request run for the current head SHA
-    # and base branch created after the latest base_ref_changed event.
+    # Keep `edited` so base-branch retargeting always runs CI against the new
+    # base (the PR concurrency group below cancels any superseded run cleanly).
     # Never filter required jobs with job-level `if:` skips: a skipped required job
     # counts as passing.
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   # Manual full run (including ipc-bench-happy-600) on any branch.
