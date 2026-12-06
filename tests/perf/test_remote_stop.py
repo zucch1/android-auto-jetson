@@ -321,8 +321,10 @@ def test_a_term_resistant_ssh_past_its_bound_is_still_a_collector_timeout() -> N
 
 
 def test_an_adb_cleanup_stall_past_the_budget_is_killed_and_the_phone_restored() -> None:
-    # Given a collector whose cleanup adb command stalls past the cleanup budget.
-    seen = run_launcher_past_its_budget("adb-stall")
+    # Given a collector whose cleanup adb command stalls past the cleanup budget
+    # (shortened stop budgets; production budgets are covered by
+    # test_every_adb_call_stalling_still_restores_usb_and_reports_within_the_limit).
+    seen = run_launcher_past_its_budget("adb-stall", stop_budgets=True)
     # Then the remote stop's fallback killed the collector's group, the stalled
     # adb command with it, and restored the phone itself in order.
     assert "remote-stop: forced" in seen["output"], seen["output"]
@@ -333,7 +335,7 @@ def test_an_adb_cleanup_stall_past_the_budget_is_killed_and_the_phone_restored()
                                f"-s {PHONE} shell svc usb setFunctions mtp"], seen["adb"]
     assert seen["rc"] == 3 and seen["result"]["blocked_on"] == "collector_timeout", seen
     # And when that restore cannot be confirmed, the result says so.
-    seen = run_launcher_past_its_budget("adb-stall", FAKE_ADB_STUCK="org.example.player")
+    seen = run_launcher_past_its_budget("adb-stall", stop_budgets=True, FAKE_ADB_STUCK="org.example.player")
     assert "remote-stop: failed: forced: media_stop_unverified" in seen["output"], seen["output"]
     assert seen["result"]["blocked_on"] == "collector_timeout,remote_cleanup_unconfirmed", seen["result"]
 
@@ -353,10 +355,13 @@ def test_an_acknowledged_stop_relays_the_collectors_cleanup_failures() -> None:
 
 def forced_restore(stall: bool = False, *, transport: str | None = None,
                    caller_transport: str | None = None,
+                   stop_budgets: bool = False,
                    **knobs: str) -> tuple[subprocess.CompletedProcess, list[str], bool]:
     """The fallback restore alone: the recorded collector is already gone.
 
-    With ``stall`` every adb call of the stop hangs until its own timeout."""
+    With ``stall`` every adb call of the stop hangs until its own timeout.
+    With ``stop_budgets`` the stop script's budgets are shortened (same as
+    ``short_budget_launcher``)."""
     with tempfile.TemporaryDirectory(prefix="remote-stop-restore-") as directory:
         root = Path(directory)
         bin_dir = root / "bin"
@@ -375,10 +380,19 @@ def forced_restore(stall: bool = False, *, transport: str | None = None,
         if stall:
             (root / "stall").touch()
             env["FAKE_ADB_STALL_FILE"] = str(root / "stall")
+        stop_script = STOP
+        if stop_budgets:
+            stop_script = root / "aa_remote_stop.sh"
+            text = STOP.read_text()
+            for line, short in (("ADB_COMMAND_S=15 ", "ADB_COMMAND_S=2 "), ("GROUP_WAIT_S=10 ", "GROUP_WAIT_S=2 "),
+                                ("RESTORE_BUDGET_S=85 ", "RESTORE_BUDGET_S=20 ")):
+                assert text.count(line) == 1, line
+                text = text.replace(line, short)
+            stop_script.write_text(text)
         # Under the launcher's own bound for this call (its worst case + 15 s).
-        limit = int(subprocess.run(["bash", str(STOP), "--worst-case", "1", "1"], capture_output=True,
+        limit = int(subprocess.run(["bash", str(stop_script), "--worst-case", "1", "1"], capture_output=True,
                                    text=True, check=True).stdout) + 15
-        cmd = ["timeout", str(limit), "bash", str(STOP), str(run_file), "1", "1"]
+        cmd = ["timeout", str(limit), "bash", str(stop_script), str(run_file), "1", "1"]
         if caller_transport is not None:
             cmd.append(caller_transport)
         started = time.monotonic()
@@ -405,10 +419,12 @@ def test_every_adb_call_stalling_still_restores_usb_and_reports_within_the_limit
 
 def test_a_term_resistant_adb_is_killed_and_the_restore_still_completes() -> None:
     # Sol's reproduction: every adb call hangs and ignores TERM (only KILL ends
-    # it). With the production budgets and explicit wired context, each call is
+    # it). With shortened stop budgets and explicit wired context, each call is
     # KILLed ADB_KILL_GRACE_S after its TERM, the USB restore is still issued last
     # and the outcome reported, inside the script's own worst case.
-    stop, adb, running = forced_restore(stall=True, caller_transport="wired", FAKE_ADB_IGNORE_TERM="1")
+    stop, adb, running = forced_restore(
+        stall=True, caller_transport="wired", stop_budgets=True, FAKE_ADB_IGNORE_TERM="1"
+    )
     worst = stop.limit - 15
     assert stop.returncode == 1 and stop.elapsed < worst, (stop.returncode, stop.elapsed, worst, stop.stdout)
     assert adb[-1] == f"-s {PHONE} shell svc usb setFunctions mtp", adb
@@ -950,7 +966,29 @@ def test_term_during_setup_reaps_in_flight_adb_and_rechecks_after_settle() -> No
 
 
 if __name__ == "__main__":
-    tests = [value for name, value in list(globals().items()) if name.startswith("test_")]
-    for test in tests:
+    all_tests = [(name, value) for name, value in list(globals().items()) if name.startswith("test_")]
+    groups = {
+        "launcher": {
+            "test_a_chain_stop_reaches_the_remote_collector_and_waits_for_its_cleanup",
+            "test_a_hung_remote_collector_is_killed_and_the_phone_restored_anyway",
+            "test_a_collector_timeout_runs_the_remote_stop",
+            "test_a_term_resistant_ssh_past_its_bound_is_still_a_collector_timeout",
+            "test_an_adb_cleanup_stall_past_the_budget_is_killed_and_the_phone_restored",
+            "test_an_acknowledged_stop_relays_the_collectors_cleanup_failures",
+            "test_the_launcher_bounds_its_stop_above_the_scripts_worst_case",
+        },
+        "production_budget": {
+            "test_every_adb_call_stalling_still_restores_usb_and_reports_within_the_limit",
+        },
+    }
+    groups["fallback"] = {name for name, _ in all_tests} - groups["launcher"] - groups["production_budget"]
+    if len(sys.argv) == 1:
+        selected = [value for _, value in all_tests]
+    elif len(sys.argv) == 2 and sys.argv[1] in groups:
+        wanted = groups[sys.argv[1]]
+        selected = [value for name, value in all_tests if name in wanted]
+    else:
+        raise SystemExit(f"usage: {sys.argv[0]} [launcher|fallback|production_budget]")
+    for test in selected:
         test()
-    print(f"PASS {len(tests)} remote stop tests")
+    print(f"PASS {len(selected)} remote stop tests")

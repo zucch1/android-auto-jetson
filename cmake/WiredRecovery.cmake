@@ -64,16 +64,19 @@ if(NOT CMAKE_CROSSCOMPILING)
         COMMAND aa_wired_recovery_test --gtest_filter=WiredRecoveryPhoneLockUnlock.*)
     add_test(NAME wired_recovery_real_clock
         COMMAND aa_wired_recovery_test --gtest_filter=WiredRecoveryRealClock.*)
-    add_test(NAME wired_recovery_qa_gates COMMAND "${Python3_EXECUTABLE}" -B
-        "${CMAKE_SOURCE_DIR}/tests/wired_e2e/test_recovery_qa_gates.py"
-        "${CMAKE_SOURCE_DIR}/tools/wired-qa/run-wired-recovery-qa.sh")
+    foreach(shard RANGE 1 4)
+        add_test(NAME wired_recovery_qa_gates_${shard} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/wired_e2e/test_recovery_qa_gates.py"
+            "${CMAKE_SOURCE_DIR}/tools/wired-qa/run-wired-recovery-qa.sh"
+            --shard "${shard}/4")
+        set_tests_properties(wired_recovery_qa_gates_${shard} PROPERTIES TIMEOUT 180)
+    endforeach()
     set_tests_properties(
         wired_recovery_unplug_replug wired_recovery_receiver_restart
         wired_recovery_consumer_restart wired_recovery_malformed
         wired_recovery_unknown_phone wired_recovery_lock_unlock
-        wired_recovery_real_clock wired_recovery_qa_gates
+        wired_recovery_real_clock
         PROPERTIES TIMEOUT 120)
-    set_tests_properties(wired_recovery_qa_gates PROPERTIES TIMEOUT 300)
 endif()
 
 unset(AA_WIRED_RECOVERY_TEST_SOURCES)

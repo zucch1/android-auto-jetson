@@ -19,9 +19,21 @@ set(idle_host_tests
     # Sub-2 s wall-clock bounds found in review of 1079736.
     dbus_contract_boundary system_helper_unit dummy_display_contract_render
     dummy_display_startup_readiness wireless_e2e_production wireless_e2e_composed_coordinator
-    target_safety_diag_writer)
+    target_safety_diag_writer
+    target_safety_sizing_admission target_safety_sizing_bundle target_safety_sizing_sqlite_stdin
+    # Wired perf suites that assert real-clock wall-time bounds on subprocess stops/timeouts.
+    # Pure schema, contract, freeze, build-guard, and mocked-clock wired_perf_* suites run in parallel.
+    wired_perf_receiver_timing wired_perf_soak_chain wired_perf_moving_map wired_perf_host_preflight
+    wired_perf_remote_stop_launcher wired_perf_remote_stop_fallback wired_perf_remote_stop_production_budget)
 get_property(host_tests DIRECTORY PROPERTY TESTS)
 foreach(test IN LISTS host_tests)
+    # Tag system_helper and wireless_e2e suites so `ctest -L` replaces duplicate aliases.
+    if(test MATCHES "^system_helper_")
+        set_property(TEST "${test}" APPEND PROPERTY LABELS system_helper)
+    endif()
+    if(test MATCHES "^wireless_e2e_")
+        set_property(TEST "${test}" APPEND PROPERTY LABELS wireless_e2e)
+    endif()
     # These routes share the default user-session PipeWire/Pulse runtime.
     if(test MATCHES "^audio_pipeline_")
         set_property(TEST "${test}" APPEND PROPERTY RESOURCE_LOCK aa_session_audio)
@@ -41,17 +53,12 @@ foreach(test IN LISTS host_tests)
     # split DWARF reducing per-call helper hashing, these suites keep real wall-clock budgets
     # and already serialize against each other via aa_wireless_composed, so RUN_SERIAL protects
     # them from unrelated parallel CPU load at minimal runtime cost.
-    # Both the system_helper_* and wireless_e2e_helper_* aliases of the same binaries/filters
-    # (snapshot/nm_ap_private_bus, lifecycle, authority/unit, bootstrap, plus the pre-existing
-    # retirement/bluez/composition pairs) are kept RUN_SERIAL: ctest --preset host-dev runs
-    # both registrations, so leaving either alias parallel would expose the same 250-1000 ms
-    # wall-clock budgets to parallel load. The duplicate registrations themselves are retained
-    # so `ctest -R wireless_e2e` and `ctest -R system_helper` each remain self-contained.
-    if(test MATCHES "^(system_helper_retirement_budget_|wireless_e2e_retirement_|system_helper_bluez_lifecycle_|system_helper_lifecycle_)" OR
+    # The 14 shared helper/retirement suites live once in SystemHelper.cmake with
+    # LABELS "system_helper;wireless_e2e" (no duplicate wireless_e2e_helper_* aliases).
+    if(test MATCHES "^(system_helper_retirement_budget_|system_helper_bluez_lifecycle_|system_helper_lifecycle_)" OR
        test MATCHES "^wireless_e2e_composed_" OR
-       (test MATCHES "^wireless_recovery_" AND NOT test MATCHES "_qa_gates$") OR
-       test MATCHES "^(system_helper_bluez_runtime|wireless_e2e_helper_bluez|system_helper_composed_runtime|wireless_e2e_helper_composition|system_helper_enrolment_retirement)$" OR
-       test MATCHES "^wireless_e2e_helper_(snapshot|CompletedLifecycle|CompletedLoss|CompletedApLoss|FailedReplacement|authority|bootstrap)$" OR
+       (test MATCHES "^wireless_recovery_" AND NOT test MATCHES "_qa_gates(_[0-9]+)?$") OR
+       test MATCHES "^(system_helper_bluez_runtime|system_helper_composed_runtime|system_helper_enrolment_retirement)$" OR
        test MATCHES "^(system_helper_nm_ap_private_bus|system_helper_security|system_helper_private_bus)$")
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()
@@ -63,13 +70,9 @@ foreach(test IN LISTS host_tests)
        test MATCHES "^(system_helper_delivery_policy|system_helper_bond_restart|system_helper_several_bonds|system_helper_named_fallback|wireless_receiver_helper_startup)$")
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()
-    # Target-safety guards watch fixture ancestors and can block if another
-    # test creates scratch files in a shared ancestor such as /tmp
-    # (ancestor_setup_race in tools/target_safety/coverage.py).
-    if(test MATCHES "^target_safety_")
-        set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
-    endif()
-    if(test MATCHES "^wired_perf_" OR test IN_LIST idle_host_tests)
+    # target_safety_* suites each receive an isolated per-test TMPDIR under the build dir
+    # so they run in parallel (target_safety_diag_writer remains in idle_host_tests above).
+    if(test IN_LIST idle_host_tests)
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()
 endforeach()

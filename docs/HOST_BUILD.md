@@ -87,6 +87,10 @@ ctest --preset host-dev -R wired_e2e --output-on-failure
 
 # Target safety test suite
 ctest --preset host-dev -R target_safety --output-on-failure
+
+# Wireless E2E and system helper suites (shared helper tests carry both labels)
+ctest --preset host-dev -L wireless_e2e --output-on-failure
+ctest --preset host-dev -L system_helper --output-on-failure
 ```
 
 ## Static analysis and linting

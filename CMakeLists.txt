@@ -158,8 +158,21 @@ set(AA_TARGET_SAFETY_SUITES
 foreach(suite IN LISTS AA_TARGET_SAFETY_SUITES)
     add_test(NAME target_safety_${suite} COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/target_safety/${suite}.py")
-    set_tests_properties(target_safety_${suite} PROPERTIES TIMEOUT 130)
+    # sizing_admission, sizing_bundle, and sizing_sqlite_stdin enforce the
+    # production ancestor-watch ceiling (discovered + 7 in sizing_validation.py),
+    # which deep checkout paths exceed; they keep the default shallow TMPDIR and
+    # stay RUN_SERIAL in HostTestScheduling.cmake.
+    if(suite MATCHES "^(sizing_admission|sizing_bundle|sizing_sqlite_stdin)$")
+        set_tests_properties(target_safety_${suite} PROPERTIES TIMEOUT 130)
+    else()
+        set(_aa_ts_tmp "${CMAKE_BINARY_DIR}/tmp/target_safety_${suite}")
+        file(MAKE_DIRECTORY "${_aa_ts_tmp}")
+        set_tests_properties(target_safety_${suite} PROPERTIES
+            TIMEOUT 130
+            ENVIRONMENT "TMPDIR=${_aa_ts_tmp}")
+    endif()
 endforeach()
+unset(_aa_ts_tmp)
 add_test(NAME target_safety_coverage COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/target_safety/assert_coverage.py" "${CMAKE_BINARY_DIR}")
 
@@ -226,9 +239,11 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_SOURCE_DIR}/tests/perf/test_v2_${suite}.py")
         set_tests_properties(wired_perf_v2_${suite} PROPERTIES TIMEOUT 120)
     endforeach()
-    add_test(NAME wired_qualification COMMAND "${Python3_EXECUTABLE}" -B
-        -m unittest discover -s "${CMAKE_SOURCE_DIR}/tests/qualification" -v)
-    set_tests_properties(wired_qualification PROPERTIES TIMEOUT 180)
+    foreach(suite coverage privacy thermal_policy v3 wired wireless)
+        add_test(NAME wired_qualification_${suite} COMMAND "${Python3_EXECUTABLE}" -B
+            -m unittest discover -s "${CMAKE_SOURCE_DIR}/tests/qualification" -p "test_${suite}.py" -v)
+        set_tests_properties(wired_qualification_${suite} PROPERTIES TIMEOUT 180)
+    endforeach()
     if(NOT BUILD_TESTING)
         message(FATAL_ERROR "AA_DECODE_COVERAGE: native builds require BUILD_TESTING=ON")
     endif()
