@@ -534,6 +534,12 @@ TEST(ZeroCopyAdmission, AProductionOpenTakesAShippedApprovedClassOnItsPlatformOn
     changed = runtime;
     changed.platform.packages.emplace_back("libv4l-0", "1.26.1");
     EXPECT_EQ(check_zero_copy(changed, caps), (Refusal{GpuRefusal::layout_unqualified, "fingerprint_changed"}));
+    changed = runtime; // an Orin NX on the same software
+    changed.platform.module = "nvidia,p3768-0000+p3767-0000";
+    EXPECT_EQ(check_zero_copy(changed, caps), (Refusal{GpuRefusal::layout_unqualified, "fingerprint_changed"}));
+    changed = runtime;
+    changed.platform.decoder_library_digest = "fnv1a64:0c5c49c53c25f13a:1092504";
+    EXPECT_EQ(check_zero_copy(changed, caps), (Refusal{GpuRefusal::layout_unqualified, "fingerprint_changed"}));
 
     // The whole open: pool check, known frame and pictures, with production
     // admission against the mock's 1280x720 pool (the measured layout).

@@ -136,6 +136,9 @@ inline PlatformFingerprint test_platform() {
     platform.kernel_release = "6.8.12-test";
     platform.egl_vendor = "Test Vendor";
     platform.egl_version = "1.5 test";
+    platform.module = "test,module";
+    platform.decoder_library = "/test/libnvv4l2.so";
+    platform.decoder_library_digest = "fnv1a64:0000000000000000:1";
     return platform;
 }
 
@@ -153,6 +156,9 @@ inline PlatformFingerprint shipped_platform() {
     platform.kernel_release = "6.8.12-1029-tegra";
     platform.egl_vendor = "NVIDIA";
     platform.egl_version = "1.5";
+    platform.module = "nvidia,p3768-0000+p3767-0005-super";
+    platform.decoder_library = "/usr/lib/aarch64-linux-gnu/nvidia/libnvv4l2.so";
+    platform.decoder_library_digest = "fnv1a64:0c5c49c53c25f139:1092504";
     return platform;
 }
 

@@ -101,7 +101,12 @@ that allocation. Any check that fails is a typed refusal.
      that pool only: another handle, another REQBUFS or another pool inherits nothing from it.
 3. **Anything else is refused.** Unknown configuration, failed check or changed platform fingerprint: typed refusal
    `layout_unqualified`.
-   - The fingerprint covers L4T revision, package versions, EGL vendor and version, and kernel release.
+   - The fingerprint covers L4T revision, package versions, EGL vendor and version, kernel release, the Jetson
+     module and the decoder library.
+     - Module: the first, most specific `/proc/device-tree/compatible` entry.
+     - Decoder library: the path `dlopen("libv4l2.so.0")` resolves to (realpath) and a content identity of that
+       file (`fnv1a64:<hex>:<bytes>`). This identifies the build; it is not an authenticity check.
+   - A module or library identity that is missing or unreadable is refused as `fingerprint_changed`, never matched.
    - `automatic` then uses the next qualified path, with the cause recorded.
 4. **What the check proves.** A known-frame check, per pool or at start-up, only guards against regressions
    inside a qualified configuration. It never qualifies a new one.
@@ -115,9 +120,12 @@ merged and a live A26 `gpu_zero_copy` drive passed (2026-12-06, 600 s, wireless)
 `LayoutAllowlist::shipped()`:
 - H.264 and H.265, 8 bit, one coded size each: 800x480, 1280x720, 1920x1088 (1080p) and 2560x1440.
 - Each imports NM12 as NV12 with modifier `0x0300000000606014` on both planes, in one shared allocation.
-- Each is tied to one exact platform fingerprint: Orin Nano, L4T R39.2.2, `nvidia-l4t-multimedia`
-  39.2.2-20261112230500, kernel 6.8.12-1029-tegra, NVIDIA EGL 1.5, `/dev/v4l2-nvdec` through libnvv4l2. Another
-  L4T, kernel or library build is refused (`fingerprint_changed` or `platform_unlisted`).
+- Each is tied to one exact platform fingerprint: L4T R39.2.2, `nvidia-l4t-multimedia` 39.2.2-20261112230500,
+  kernel 6.8.12-1029-tegra, NVIDIA EGL 1.5, and `/dev/v4l2-nvdec` through libnvv4l2.
+  - Module `nvidia,p3768-0000+p3767-0005-super`: the Orin Nano dev kit the owner approved.
+  - Decoder library `/usr/lib/aarch64-linux-gnu/nvidia/libnvv4l2.so`, `fnv1a64:0c5c49c53c25f139:1092504`.
+  - Another module (an Orin NX, say), L4T, kernel or library build is refused (`fingerprint_changed` or
+    `platform_unlisted`), even when every software version matches.
 
 | Coded size | Pitch | Plane-1 offset | Allocation | Progress reserve (H.264 / H.265) |
 |---|---|---|---|---|
@@ -459,8 +467,8 @@ decoder or EGL. It includes no NVIDIA, GStreamer, EGL or Qt header, uses only th
   `ambiguous_entries`, `fingerprint_changed`, `entry_not_approved` or `derivation_invalid`. Entries carry a status.
   A `provisional` entry is derived only by `find_for_qualification_harness`. The status travels through `check_pool`,
   and a production open (`OpenAdmission::production`) refuses a provisional pool as `entry_not_approved`. The shipped allowlist was empty in PR 4a;
-  it now holds the 8 approved entries (§3, "Shipped entries"). The fingerprint comes from `/etc/nv_tegra_release`, the dpkg database, `uname` and the EGL
-  vendor and version that the presentation library supplies. `check_pool` runs the per-pool checks (plane count,
+  it now holds the 8 approved entries (§3, "Shipped entries"). The fingerprint comes from `/etc/nv_tegra_release`, the dpkg database, `uname`, the device tree, the
+  loaded decoder library and the EGL vendor and version that the presentation library supplies. `check_pool` runs the per-pool checks (plane count,
   distinct allocations, sizes, offsets, no aliasing, one inode per fd across the pool, enough buffers for the reserve
   plus three credits). It assigns allocation IDs that are never fd numbers. A descriptor that names one fd under two
   allocation IDs is refused.

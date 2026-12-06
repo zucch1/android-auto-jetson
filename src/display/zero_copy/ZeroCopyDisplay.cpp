@@ -122,6 +122,7 @@ std::variant<Setup, SetupFailure> prepare(const std::optional<std::string>& qual
     gpu::FingerprintSources sources;
     sources.egl_vendor = checker->facts().vendor;
     sources.egl_version = checker->facts().version;
+    sources.decoder_library = library.library;
     const auto fingerprint = gpu::collect_platform_fingerprint(sources);
     if (!fingerprint.fingerprint) {
         return refused(ErrorCode::channel_decode_unavailable, *fingerprint.refusal);

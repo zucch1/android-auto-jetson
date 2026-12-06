@@ -14,6 +14,7 @@
 #include <fstream>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 
 namespace aa::consumer::gpu {
@@ -133,7 +134,13 @@ TEST(GpuAllowlist, ShippedEntriesMatchTheQualificationFile) {
         EXPECT_EQ(entry.bit_depth, measured.bit_depth);
         EXPECT_EQ(entry.max_coded_width, measured.max_coded_width);
         EXPECT_EQ(entry.max_coded_height, measured.max_coded_height);
-        EXPECT_EQ(entry.fingerprint, measured.fingerprint);
+        // The runs recorded the fingerprint before the module and decoder
+        // library were bound; the shipped one extends it with the values of
+        // the same Orin Nano.
+        EXPECT_EQ(entry.fingerprint,
+                  measured.fingerprint + ";module=nvidia,p3768-0000+p3767-0005-super"
+                      ";decoder_library=/usr/lib/aarch64-linux-gnu/nvidia/libnvv4l2.so"
+                      ";decoder_library_digest=fnv1a64:0c5c49c53c25f139:1092504");
         EXPECT_EQ(entry.fourcc, measured.fourcc);
         EXPECT_EQ(entry.modifier, measured.modifier);
         EXPECT_EQ(entry.plane_count, measured.plane_count);
@@ -173,6 +180,22 @@ TEST(GpuAllowlist, TheShippedAllowlistStillRefusesOtherPlatformsAndClasses) {
         EXPECT_EQ(shipped.find_for_qualification_harness(changed).refusal, unqualified("fingerprint_changed"))
             << field;
     }
+    // Another Jetson module (an Orin NX), or another decoder library build or
+    // path, on the same software versions; or an identity that is missing.
+    for (int field = 0; field < 6; ++field) {
+        auto changed = query;
+        switch (field) {
+        case 0: changed.platform.module = "nvidia,p3768-0000+p3767-0000"; break;
+        case 1: changed.platform.module.clear(); break;
+        case 2: changed.platform.decoder_library_digest = "fnv1a64:0c5c49c53c25f13a:1092504"; break;
+        case 3: changed.platform.decoder_library_digest.clear(); break;
+        case 4: changed.platform.decoder_library = "/usr/lib/aarch64-linux-gnu/libv4l2.so.0.0.0"; break;
+        default: changed.platform.decoder_library.clear(); break;
+        }
+        EXPECT_EQ(shipped.find(changed).refusal, unqualified("fingerprint_changed")) << field;
+        EXPECT_EQ(shipped.find_for_qualification_harness(changed).refusal, unqualified("fingerprint_changed"))
+            << field;
+    }
     auto release = query;
     release.platform.l4t_release = "R39.2.3";
     EXPECT_EQ(shipped.find(release).refusal, unqualified("platform_unlisted"));
@@ -206,15 +229,39 @@ TEST(GpuAllowlist, ProvisionalEntriesAreRefusedOutsideTheHarness) {
 
 TEST(GpuAllowlist, AnyFingerprintChangeRefuses) {
     const LayoutAllowlist allowlist{{entry_on_test_platform()}};
-    for (int field = 0; field < 4; ++field) {
+    for (int field = 0; field < 7; ++field) {
         auto query = query_1080p();
         switch (field) {
         case 0: query.platform.kernel_release = "6.8.12-other"; break;
         case 1: query.platform.egl_vendor = "Other"; break;
         case 2: query.platform.egl_version = "1.4"; break;
+        case 3: query.platform.module = "test,other-module"; break;
+        case 4: query.platform.decoder_library = "/other/libnvv4l2.so"; break;
+        case 5: query.platform.decoder_library_digest = "fnv1a64:0000000000000001:1"; break;
         default: query.platform.packages.emplace_back("libv4l-0", "1.26.2"); break;
         }
         EXPECT_EQ(allowlist.find(query).refusal, unqualified("fingerprint_changed")) << field;
+    }
+}
+
+// An entry recorded with an empty module or library identity never admits a
+// platform that reports none: missing is refused, not matched.
+TEST(GpuAllowlist, AMissingModuleOrLibraryIdentityIsRefusedEvenWhenTheEntryMatches) {
+    for (int field = 0; field < 3; ++field) {
+        auto platform = test_platform();
+        switch (field) {
+        case 0: platform.module.clear(); break;
+        case 1: platform.decoder_library.clear(); break;
+        default: platform.decoder_library_digest.clear(); break;
+        }
+        auto entry = entry_on_test_platform();
+        entry.fingerprint = platform.canonical();
+        const LayoutAllowlist allowlist{{entry}};
+        auto query = query_1080p();
+        query.platform = platform;
+        EXPECT_EQ(allowlist.find(query).refusal, unqualified("fingerprint_changed")) << field;
+        EXPECT_EQ(allowlist.find_for_qualification_harness(query).refusal, unqualified("fingerprint_changed"))
+            << field;
     }
 }
 
@@ -410,7 +457,23 @@ TEST(GpuFingerprint, CanonicalFormSortsPackages) {
     EXPECT_EQ(a.canonical(), b.canonical());
     EXPECT_EQ(a.canonical(),
               "l4t=R39.2.2;kernel=6.8.12-test;egl_vendor=Test Vendor;egl_version=1.5 test;"
-              "pkg:nvidia-l4t-core=39.2.2-test;pkg:nvidia-l4t-multimedia=39.2.2-test");
+              "pkg:nvidia-l4t-core=39.2.2-test;pkg:nvidia-l4t-multimedia=39.2.2-test;module=test,module;"
+              "decoder_library=/test/libnvv4l2.so;decoder_library_digest=fnv1a64:0000000000000000:1");
+}
+
+TEST(GpuFingerprint, ModuleIsTheFirstDeviceTreeCompatibleEntry) {
+    using namespace std::string_view_literals;
+    EXPECT_EQ(parse_device_tree_module("nvidia,p3768-0000+p3767-0005-super\0nvidia,p3767-0005\0nvidia,tegra234\0"sv),
+              "nvidia,p3768-0000+p3767-0005-super");
+    EXPECT_EQ(parse_device_tree_module("nvidia,p3767-0000\0"sv), "nvidia,p3767-0000");
+    EXPECT_EQ(parse_device_tree_module(""sv), "");
+    EXPECT_EQ(parse_device_tree_module("\0nvidia,tegra234\0"sv), "");
+}
+
+TEST(GpuFingerprint, ContentDigestIsFnv1a64AndSize) {
+    EXPECT_EQ(content_digest(""), "fnv1a64:cbf29ce484222325:0");
+    EXPECT_EQ(content_digest("a"), "fnv1a64:af63dc4c8601ec8c:1");
+    EXPECT_NE(content_digest("ab"), content_digest("ba"));
 }
 
 TEST(GpuFingerprint, ParsesL4tReleaseOrNothing) {
@@ -461,10 +524,27 @@ TEST(GpuFingerprint, CollectsFromPublicSources) {
     sources.egl_vendor = "NVIDIA";
     sources.egl_version = "1.5";
     sources.kernel_release_override = "6.8.12-tegra";
+    const TempFile compatible{std::string{"nvidia,p3768-0000+p3767-0005-super\0nvidia,tegra234\0", 51}};
+    const TempFile library{"library bytes"};
+    sources.device_tree_compatible_path = compatible.path();
+    sources.decoder_library = library.path();
     const auto result = collect_platform_fingerprint(sources);
     ASSERT_TRUE(result.fingerprint) << describe(*result.refusal);
     EXPECT_EQ(result.fingerprint->l4t_release, "R39.2.2");
     EXPECT_EQ(result.fingerprint->package_version(kMultimediaPackage), "39.2.2-x");
+    EXPECT_EQ(result.fingerprint->module, "nvidia,p3768-0000+p3767-0005-super");
+    EXPECT_EQ(result.fingerprint->decoder_library, library.path());
+    EXPECT_EQ(result.fingerprint->decoder_library_digest, content_digest("library bytes"));
+
+    // Unreadable module or library: recorded empty, which the allowlist refuses.
+    auto unknown = sources;
+    unknown.device_tree_compatible_path = compatible.path() + ".absent";
+    unknown.decoder_library = library.path() + ".absent";
+    const auto partial = collect_platform_fingerprint(unknown);
+    ASSERT_TRUE(partial.fingerprint);
+    EXPECT_TRUE(partial.fingerprint->module.empty());
+    EXPECT_TRUE(partial.fingerprint->decoder_library.empty());
+    EXPECT_TRUE(partial.fingerprint->decoder_library_digest.empty());
 
     sources.kernel_release_override.reset();
     EXPECT_TRUE(collect_platform_fingerprint(sources).fingerprint); // real uname

@@ -32,7 +32,21 @@ struct FingerprintSources final {
     std::string egl_vendor;
     std::string egl_version;
     std::optional<std::string> kernel_release_override{}; // tests; default uname(2)
+    // NUL-separated list; its first entry is the module identity.
+    std::string device_tree_compatible_path{"/proc/device-tree/compatible"};
+    // The decoder library the process loaded (V4l2DeviceResult::library). Its
+    // content is read for the digest. Empty or unreadable leaves the identity
+    // empty, which the allowlist refuses (`fingerprint_changed`).
+    std::string decoder_library;
 };
+
+// First entry of a NUL-separated device-tree `compatible` property; empty
+// when there is none.
+[[nodiscard]] std::string parse_device_tree_module(std::string_view compatible);
+
+// "fnv1a64:<16 lowercase hex>:<byte count>" of `content`: an identity of the
+// library build, not an authenticity check.
+[[nodiscard]] std::string content_digest(std::string_view content);
 
 struct FingerprintResult final {
     std::optional<PlatformFingerprint> fingerprint{};

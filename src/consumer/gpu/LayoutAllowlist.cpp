@@ -54,6 +54,10 @@ std::string PlatformFingerprint::canonical() const {
     for (const auto& [name, version] : sorted) {
         text += ";pkg:" + name + '=' + version;
     }
+    // After the packages, so a fingerprint recorded before these fields were
+    // bound is a prefix of today's.
+    text += ";module=" + module + ";decoder_library=" + decoder_library
+        + ";decoder_library_digest=" + decoder_library_digest;
     return text;
 }
 
@@ -70,14 +74,19 @@ LayoutAllowlist::LayoutAllowlist(std::vector<LayoutEntry> entries) : entries_(st
 
 namespace {
 
-// The platform the approved entries were measured on: Orin Nano, L4T R39.2.2,
-// /dev/v4l2-nvdec through libnvv4l2 (#85, probe runs probefix-9/-10/-11 of #299).
+// The platform the approved entries were measured on: Orin Nano (p3767-0005 on
+// the p3768 carrier), L4T R39.2.2, /dev/v4l2-nvdec through libnvv4l2 (#85,
+// probe runs probefix-9/-10/-11 of #299). The approval covers this module and
+// this library build only.
 constexpr const char* kR3922Multimedia = "39.2.2-20261112230500";
 constexpr const char* kR3922Fingerprint =
     "l4t=R39.2.2;kernel=6.8.12-1029-tegra;egl_vendor=NVIDIA;egl_version=1.5;pkg:libegl1=1.7.0-1build1;"
     "pkg:nvidia-l4t-3d-core=39.2.2-20261112230500;pkg:nvidia-l4t-core=39.2.2-20261112230500;"
     "pkg:nvidia-l4t-gstreamer=39.2.2-20261112230500;pkg:nvidia-l4t-kernel=6.8.12-tegra-39.2.2-20261112230500;"
-    "pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500";
+    "pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500;"
+    "module=nvidia,p3768-0000+p3767-0005-super;"
+    "decoder_library=/usr/lib/aarch64-linux-gnu/nvidia/libnvv4l2.so;"
+    "decoder_library_digest=fnv1a64:0c5c49c53c25f139:1092504";
 constexpr std::uint64_t kR3922Modifier = 0x0300000000606014ULL; // NVIDIA block linear, h4 (E3, E14)
 constexpr const char* kR3922Evidence =
     "#85: owner approval 2026-12-04; layout evidence probefix-9/-10/-11 (#299); live gpu_zero_copy pass 2026-12-06";
@@ -252,7 +261,9 @@ LayoutLookup LayoutAllowlist::lookup(const LayoutQuery& query, bool allow_provis
         return lookup;
     }
     const LayoutEntry& entry = *listed.front();
-    if (entry.fingerprint != query.platform.canonical()) {
+    // Fail closed: an unknown module or decoder library matches no entry.
+    if (query.platform.module.empty() || query.platform.decoder_library.empty()
+        || query.platform.decoder_library_digest.empty() || entry.fingerprint != query.platform.canonical()) {
         lookup.refusal = unqualified("fingerprint_changed");
         return lookup;
     }

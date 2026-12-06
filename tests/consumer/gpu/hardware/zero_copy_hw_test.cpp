@@ -86,6 +86,7 @@ const Platform& platform() {
         FingerprintSources sources;
         sources.egl_vendor = value.checker->facts().vendor;
         sources.egl_version = value.checker->facts().version;
+        sources.decoder_library = value.libv4l2;
         const auto collected = collect_platform_fingerprint(sources);
         if (!collected.fingerprint) {
             value.skip = describe(*collected.refusal);

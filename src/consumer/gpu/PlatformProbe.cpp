@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 
@@ -111,6 +113,21 @@ std::vector<std::pair<std::string, std::string>> parse_dpkg_versions(std::string
     return versions;
 }
 
+std::string parse_device_tree_module(std::string_view compatible) {
+    return std::string{trim(compatible.substr(0, compatible.find('\0')))};
+}
+
+std::string content_digest(std::string_view content) {
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    for (const char byte : content) {
+        hash ^= static_cast<unsigned char>(byte);
+        hash *= 0x100000001b3ULL;
+    }
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(hash));
+    return std::string{"fnv1a64:"} + hex + ':' + std::to_string(content.size());
+}
+
 const std::vector<std::string>& fingerprint_packages() {
     static const std::vector<std::string> packages{
         "nvidia-l4t-core",
@@ -165,6 +182,17 @@ FingerprintResult collect_platform_fingerprint(const FingerprintSources& sources
     }
     fingerprint.egl_vendor = sources.egl_vendor;
     fingerprint.egl_version = sources.egl_version;
+    // Missing module or library identity is recorded empty, never guessed;
+    // the allowlist refuses it (§3 rule 3).
+    if (const auto compatible = read_file(sources.device_tree_compatible_path)) {
+        fingerprint.module = parse_device_tree_module(*compatible);
+    }
+    if (!sources.decoder_library.empty()) {
+        if (const auto library = read_file(sources.decoder_library); library && !library->empty()) {
+            fingerprint.decoder_library = sources.decoder_library;
+            fingerprint.decoder_library_digest = content_digest(*library);
+        }
+    }
     result.fingerprint = std::move(fingerprint);
     return result;
 }
