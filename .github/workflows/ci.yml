@@ -173,7 +173,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPRESS: "true"
       CCACHE_COMPRESSLEVEL: "1"
@@ -270,6 +269,8 @@ jobs:
       - name: Build and run 600 s IPC throughput gate
         id: profile
         if: steps.classify.outputs.decision != 'unchanged'
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
         run: |
           set -euo pipefail
           cmake --build --preset host-dev --parallel 4 --target aa-ipc-bench
