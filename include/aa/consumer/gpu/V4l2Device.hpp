@@ -30,6 +30,7 @@ struct V4l2DeviceResult final {
     std::shared_ptr<V4l2Device> device{};
     std::optional<Refusal> refusal{}; // runtime_missing with the cause
     std::string library{};            // the resolved libv4l2 path, for the record (§15)
+    const void* library_address{};    // inside that library's mapping (its dynamic section)
 };
 
 // libv4l2's public v4l2_open/v4l2_close/v4l2_ioctl, loaded with dlopen of

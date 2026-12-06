@@ -1,0 +1,127 @@
+# aa-gpu-qualification-allowlist 1
+[entry]
+l4t_release = R39.2.2
+multimedia_version = 39.2.2-20261112230500
+codec = h264
+bit_depth = 8
+coded_width = 800
+coded_height = 480
+modifier = 0x300000000606014
+pitch_alignment = 32
+fixed_plane1_offset = 442368
+fixed_allocation_size = 679936
+allocation_size_exact = true
+progress_reserve = 5
+fingerprint = l4t=R39.2.2;kernel=6.8.12-1029-tegra;egl_vendor=NVIDIA;egl_version=1.5;pkg:libegl1=1.7.0-1build1;pkg:nvidia-l4t-3d-core=39.2.2-20261112230500;pkg:nvidia-l4t-core=39.2.2-20261112230500;pkg:nvidia-l4t-gstreamer=39.2.2-20261112230500;pkg:nvidia-l4t-kernel=6.8.12-tegra-39.2.2-20261112230500;pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500
+evidence = #85 layout evidence, probe run probefix-9 (2026-12-02), provisional
+[entry]
+l4t_release = R39.2.2
+multimedia_version = 39.2.2-20261112230500
+codec = h264
+bit_depth = 8
+coded_width = 1280
+coded_height = 720
+modifier = 0x300000000606014
+pitch_alignment = 64
+plane1_row_alignment = 128
+chroma_row_alignment = 128
+allocation_alignment = 1
+allocation_size_exact = true
+progress_reserve = 5
+fingerprint = l4t=R39.2.2;kernel=6.8.12-1029-tegra;egl_vendor=NVIDIA;egl_version=1.5;pkg:libegl1=1.7.0-1build1;pkg:nvidia-l4t-3d-core=39.2.2-20261112230500;pkg:nvidia-l4t-core=39.2.2-20261112230500;pkg:nvidia-l4t-gstreamer=39.2.2-20261112230500;pkg:nvidia-l4t-kernel=6.8.12-tegra-39.2.2-20261112230500;pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500
+evidence = #85 layout evidence, probe run probefix-9 (2026-12-02), provisional
+[entry]
+l4t_release = R39.2.2
+multimedia_version = 39.2.2-20261112230500
+codec = h264
+bit_depth = 8
+coded_width = 1920
+coded_height = 1088
+modifier = 0x300000000606014
+pitch_alignment = 64
+plane1_row_alignment = 128
+chroma_row_alignment = 128
+allocation_alignment = 1
+allocation_size_exact = true
+progress_reserve = 5
+fingerprint = l4t=R39.2.2;kernel=6.8.12-1029-tegra;egl_vendor=NVIDIA;egl_version=1.5;pkg:libegl1=1.7.0-1build1;pkg:nvidia-l4t-3d-core=39.2.2-20261112230500;pkg:nvidia-l4t-core=39.2.2-20261112230500;pkg:nvidia-l4t-gstreamer=39.2.2-20261112230500;pkg:nvidia-l4t-kernel=6.8.12-tegra-39.2.2-20261112230500;pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500
+evidence = #85 layout evidence, probe run probefix-9 (2026-12-02), provisional
+[entry]
+l4t_release = R39.2.2
+multimedia_version = 39.2.2-20261112230500
+codec = h264
+bit_depth = 8
+coded_width = 2560
+coded_height = 1440
+modifier = 0x300000000606014
+pitch_alignment = 64
+plane1_row_alignment = 128
+chroma_row_alignment = 128
+allocation_alignment = 1
+allocation_size_exact = true
+progress_reserve = 5
+fingerprint = l4t=R39.2.2;kernel=6.8.12-1029-tegra;egl_vendor=NVIDIA;egl_version=1.5;pkg:libegl1=1.7.0-1build1;pkg:nvidia-l4t-3d-core=39.2.2-20261112230500;pkg:nvidia-l4t-core=39.2.2-20261112230500;pkg:nvidia-l4t-gstreamer=39.2.2-20261112230500;pkg:nvidia-l4t-kernel=6.8.12-tegra-39.2.2-20261112230500;pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500
+evidence = #85 layout evidence, probe run probefix-9 (2026-12-02), provisional
+[entry]
+l4t_release = R39.2.2
+multimedia_version = 39.2.2-20261112230500
+codec = h265
+bit_depth = 8
+coded_width = 800
+coded_height = 480
+modifier = 0x300000000606014
+pitch_alignment = 32
+fixed_plane1_offset = 442368
+fixed_allocation_size = 679936
+allocation_size_exact = true
+progress_reserve = 7
+fingerprint = l4t=R39.2.2;kernel=6.8.12-1029-tegra;egl_vendor=NVIDIA;egl_version=1.5;pkg:libegl1=1.7.0-1build1;pkg:nvidia-l4t-3d-core=39.2.2-20261112230500;pkg:nvidia-l4t-core=39.2.2-20261112230500;pkg:nvidia-l4t-gstreamer=39.2.2-20261112230500;pkg:nvidia-l4t-kernel=6.8.12-tegra-39.2.2-20261112230500;pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500
+evidence = #85 layout evidence, probe run probefix-9 (2026-12-02), provisional
+[entry]
+l4t_release = R39.2.2
+multimedia_version = 39.2.2-20261112230500
+codec = h265
+bit_depth = 8
+coded_width = 1280
+coded_height = 720
+modifier = 0x300000000606014
+pitch_alignment = 64
+plane1_row_alignment = 128
+chroma_row_alignment = 128
+allocation_alignment = 1
+allocation_size_exact = true
+progress_reserve = 7
+fingerprint = l4t=R39.2.2;kernel=6.8.12-1029-tegra;egl_vendor=NVIDIA;egl_version=1.5;pkg:libegl1=1.7.0-1build1;pkg:nvidia-l4t-3d-core=39.2.2-20261112230500;pkg:nvidia-l4t-core=39.2.2-20261112230500;pkg:nvidia-l4t-gstreamer=39.2.2-20261112230500;pkg:nvidia-l4t-kernel=6.8.12-tegra-39.2.2-20261112230500;pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500
+evidence = #85 layout evidence, probe run probefix-9 (2026-12-02), provisional
+[entry]
+l4t_release = R39.2.2
+multimedia_version = 39.2.2-20261112230500
+codec = h265
+bit_depth = 8
+coded_width = 1920
+coded_height = 1088
+modifier = 0x300000000606014
+pitch_alignment = 64
+plane1_row_alignment = 128
+chroma_row_alignment = 128
+allocation_alignment = 1
+allocation_size_exact = true
+progress_reserve = 7
+fingerprint = l4t=R39.2.2;kernel=6.8.12-1029-tegra;egl_vendor=NVIDIA;egl_version=1.5;pkg:libegl1=1.7.0-1build1;pkg:nvidia-l4t-3d-core=39.2.2-20261112230500;pkg:nvidia-l4t-core=39.2.2-20261112230500;pkg:nvidia-l4t-gstreamer=39.2.2-20261112230500;pkg:nvidia-l4t-kernel=6.8.12-tegra-39.2.2-20261112230500;pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500
+evidence = #85 layout evidence, probe run probefix-9 (2026-12-02), provisional
+[entry]
+l4t_release = R39.2.2
+multimedia_version = 39.2.2-20261112230500
+codec = h265
+bit_depth = 8
+coded_width = 2560
+coded_height = 1440
+modifier = 0x300000000606014
+pitch_alignment = 64
+plane1_row_alignment = 128
+chroma_row_alignment = 128
+allocation_alignment = 1
+allocation_size_exact = true
+progress_reserve = 7
+fingerprint = l4t=R39.2.2;kernel=6.8.12-1029-tegra;egl_vendor=NVIDIA;egl_version=1.5;pkg:libegl1=1.7.0-1build1;pkg:nvidia-l4t-3d-core=39.2.2-20261112230500;pkg:nvidia-l4t-core=39.2.2-20261112230500;pkg:nvidia-l4t-gstreamer=39.2.2-20261112230500;pkg:nvidia-l4t-kernel=6.8.12-tegra-39.2.2-20261112230500;pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500
+evidence = #85 layout evidence, probe run probefix-9 (2026-12-02), provisional

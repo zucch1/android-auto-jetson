@@ -54,6 +54,10 @@ std::string PlatformFingerprint::canonical() const {
     for (const auto& [name, version] : sorted) {
         text += ";pkg:" + name + '=' + version;
     }
+    // After the packages, so a fingerprint recorded before these fields were
+    // bound is a prefix of today's.
+    text += ";module=" + module + ";decoder_library=" + decoder_library
+        + ";decoder_library_digest=" + decoder_library_digest;
     return text;
 }
 
@@ -68,11 +72,78 @@ std::string PlatformFingerprint::package_version(std::string_view name) const {
 
 LayoutAllowlist::LayoutAllowlist(std::vector<LayoutEntry> entries) : entries_(std::move(entries)) {}
 
+namespace {
+
+// The platform the approved entries were measured on: Orin Nano (p3767-0005 on
+// the p3768 carrier), L4T R39.2.2, /dev/v4l2-nvdec through libnvv4l2 (#85,
+// probe runs probefix-9/-10/-11 of #299). The approval covers this module and
+// this library build only.
+constexpr const char* kR3922Multimedia = "39.2.2-20261112230500";
+constexpr const char* kR3922Fingerprint =
+    "l4t=R39.2.2;kernel=6.8.12-1029-tegra;egl_vendor=NVIDIA;egl_version=1.5;pkg:libegl1=1.7.0-1build1;"
+    "pkg:nvidia-l4t-3d-core=39.2.2-20261112230500;pkg:nvidia-l4t-core=39.2.2-20261112230500;"
+    "pkg:nvidia-l4t-gstreamer=39.2.2-20261112230500;pkg:nvidia-l4t-kernel=6.8.12-tegra-39.2.2-20261112230500;"
+    "pkg:nvidia-l4t-multimedia=39.2.2-20261112230500;pkg:nvidia-l4t-multimedia-openrm=39.2.2-20261112230500;"
+    "module=nvidia,p3768-0000+p3767-0005-super;"
+    "decoder_library=/usr/lib/aarch64-linux-gnu/nvidia/libnvv4l2.so;"
+    "decoder_library_digest=fnv1a64:0c5c49c53c25f139:1092504";
+constexpr std::uint64_t kR3922Modifier = 0x0300000000606014ULL; // NVIDIA block linear, h4 (E3, E14)
+constexpr const char* kR3922Evidence =
+    "#85: owner approval 2026-12-04; layout evidence probefix-9/-10/-11 (#299); live gpu_zero_copy pass 2026-12-06";
+
+// One coded size per entry. `fixed` gives explicit plane-1 offset and
+// allocation size (800x480, where no row alignment fits the measurement);
+// otherwise pitch 64 and rows 128 derive the measured offsets and sizes.
+LayoutEntry r3922_entry(protocol::VideoCodec codec, std::uint32_t width, std::uint32_t height, bool fixed) {
+    LayoutEntry entry;
+    entry.l4t_release = "R39.2.2";
+    entry.multimedia_version = kR3922Multimedia;
+    entry.route = DecoderRoute::v4l2;
+    entry.codec = codec;
+    entry.bit_depth = 8;
+    entry.min_coded_width = entry.max_coded_width = width;
+    entry.min_coded_height = entry.max_coded_height = height;
+    entry.fingerprint = kR3922Fingerprint;
+    entry.fourcc = kFourccNv12;
+    entry.modifier = kR3922Modifier;
+    entry.plane_count = 2;
+    entry.distinct_fds = 1;
+    if (fixed) {
+        entry.pitch_alignment = 32;
+        entry.fixed_plane1_offset = 442368;
+        entry.fixed_allocation_size = 679936;
+    } else {
+        entry.pitch_alignment = 64;
+        entry.plane1_row_alignment = 128;
+        entry.chroma_row_alignment = 128;
+        entry.allocation_alignment = 1;
+    }
+    entry.allocation_size_exact = true;
+    // MIN_BUFFERS_FOR_CAPTURE measured with the known IDRs (E15).
+    entry.progress_reserve = codec == protocol::VideoCodec::h264 ? 5U : 7U;
+    entry.status = EntryStatus::approved;
+    entry.evidence = kR3922Evidence;
+    return entry;
+}
+
+std::vector<LayoutEntry> approved_entries() {
+    std::vector<LayoutEntry> entries;
+    for (const auto codec : {protocol::VideoCodec::h264, protocol::VideoCodec::h265}) {
+        entries.push_back(r3922_entry(codec, 800, 480, true));
+        entries.push_back(r3922_entry(codec, 1280, 720, false));
+        entries.push_back(r3922_entry(codec, 1920, 1088, false));
+        entries.push_back(r3922_entry(codec, 2560, 1440, false));
+    }
+    return entries;
+}
+
+} // namespace
+
 const LayoutAllowlist& LayoutAllowlist::shipped() {
-    // Owner-approved entries only (docs/gpu-video.md §3 rule 2). Empty until
-    // the owner approves entries from the Jetson evidence that
-    // tools/gpu-layout-probe collects. Never add a provisional entry here.
-    static const LayoutAllowlist allowlist{std::vector<LayoutEntry>{}};
+    // Owner-approved entries only (docs/gpu-video.md §3 rule 2). Never add a
+    // provisional entry here. Each is tied to one exact platform fingerprint;
+    // any other platform is refused.
+    static const LayoutAllowlist allowlist{approved_entries()};
     return allowlist;
 }
 
@@ -190,7 +261,9 @@ LayoutLookup LayoutAllowlist::lookup(const LayoutQuery& query, bool allow_provis
         return lookup;
     }
     const LayoutEntry& entry = *listed.front();
-    if (entry.fingerprint != query.platform.canonical()) {
+    // Fail closed: an unknown module or decoder library matches no entry.
+    if (query.platform.module.empty() || query.platform.decoder_library.empty()
+        || query.platform.decoder_library_digest.empty() || entry.fingerprint != query.platform.canonical()) {
         lookup.refusal = unqualified("fingerprint_changed");
         return lookup;
     }

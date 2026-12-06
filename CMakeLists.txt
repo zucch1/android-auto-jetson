@@ -29,6 +29,19 @@ if(NOT stage_result EQUAL 0)
 endif()
 # Execute the actual dependency block extracted from patched effective AASDK.
 include(cmake/SysrootGate.cmake)
+option(AA_USE_CCACHE "Use ccache as the C/C++ compiler launcher when available" ON)
+if(AA_USE_CCACHE)
+    find_program(AA_CCACHE_PROGRAM ccache)
+    if(AA_CCACHE_PROGRAM)
+        if(NOT CMAKE_C_COMPILER_LAUNCHER)
+            set(CMAKE_C_COMPILER_LAUNCHER "${AA_CCACHE_PROGRAM}")
+        endif()
+        if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
+            set(CMAKE_CXX_COMPILER_LAUNCHER "${AA_CCACHE_PROGRAM}")
+        endif()
+        message(STATUS "Compiler cache enabled: ${AA_CCACHE_PROGRAM}")
+    endif()
+endif()
 enable_language(C CXX)
 option(AA_ENABLE_DEB_PACKAGE "Expose the Debian package staging component" OFF)
 if(AA_ENABLE_DEB_PACKAGE)
@@ -53,6 +66,11 @@ if(AA_ENABLE_DEB_PACKAGE)
     unset(_aa_prefix)
     unset(_aa_real)
     unset(_aa_spelling)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
+    # Normalize the source root in debug info only. -ffile-prefix-map would
+    # also rewrite __FILE__, which test fixture loaders use to find their
+    # files from the build directory, so it must not be used here.
+    add_compile_options("-fdebug-prefix-map=${CMAKE_SOURCE_DIR}=.")
 endif()
 set(FETCHCONTENT_SOURCE_DIR_GOOGLETEST "${AA_DEPENDENCY_STAGE}/googletest" CACHE PATH "Verified source" FORCE)
 set(AASDK_TEST ON)
@@ -176,6 +194,7 @@ unset(_aa_ts_tmp)
 add_test(NAME target_safety_coverage COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/target_safety/assert_coverage.py" "${CMAKE_BINARY_DIR}")
 
+include(cmake/HostTestLabels.cmake)
 add_subdirectory(tools/aa-ipc-bench)
 # Regression test for the CI classifier that defers ipc-bench-happy-600 on PRs
 # whose build of the benchmark is identical to the PR base.
