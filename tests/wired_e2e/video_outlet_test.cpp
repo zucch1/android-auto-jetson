@@ -203,7 +203,7 @@ TEST(WiredReceiver, ConsumerDisconnectKeepsMediaAckAndReplacementDelivery) {
         ASSERT_TRUE(receive(delivered == 2 ? data : non_idr));
         ASSERT_TRUE(replacement.value().consumer.receive(Milliseconds{500}));
         const auto& unit = replacement.value().consumer.access_unit();
-        EXPECT_EQ(unit.frame, delivered + 2); // Failed send + waiting-IDR consumed frame IDs.
+        EXPECT_EQ(unit.frame, delivered + 3); // Failed send + no-consumer + waiting-IDR consumed frame IDs.
         EXPECT_EQ(unit.timestamp_ns, delivered * 100);
         EXPECT_EQ(unit.idr, delivered == 2);
     }
@@ -233,9 +233,10 @@ TEST(WiredReceiver, VideoOutletRoutesPeriodicRecordsToMediaLogOnly) {
     ASSERT_TRUE(outlet.on_message({{p::ChannelRole::video, 1, {}}, wiredtest::kVideoIdr}));
     // Then they reach the media log by kind and the lifecycle log stays silent.
     EXPECT_TRUE(lifecycle.empty());
-    ASSERT_EQ(media.size(), 2U);
-    EXPECT_EQ(media[0].first, "video_dropped");
-    EXPECT_EQ(media[1].first, "decode_stats");
+    ASSERT_EQ(media.size(), 3U);
+    EXPECT_EQ(media[0].first, "video_ingress");
+    EXPECT_EQ(media[1].first, "video_dropped");
+    EXPECT_EQ(media[2].first, "decode_stats");
 }
 
 TEST(WiredReceiver, VideoOutletFinalDecodeStatsReachLifecycleSinkAfterAPeriodicCopy) {
@@ -248,14 +249,16 @@ TEST(WiredReceiver, VideoOutletFinalDecodeStatsReachLifecycleSinkAfterAPeriodicC
                            media.emplace_back(std::string{kind}, line);
                        }};
     ASSERT_TRUE(outlet.on_message({{p::ChannelRole::video, 1, {}}, wiredtest::kVideoIdr}));
-    ASSERT_EQ(media.size(), 2U);
-    ASSERT_EQ(media[1].second, "{\"event\":\"decode_stats\",\"frame_drops\":1}");
+    ASSERT_EQ(media.size(), 3U);
+    ASSERT_EQ(media[0].first, "video_ingress");
+    ASSERT_EQ(media[2].second, "{\"event\":\"decode_stats\",\"frame_drops\":1}");
     // When the outlet closes (twice: explicit close, then the destructor's).
     outlet.close();
     outlet.close();
-    // Then the final cumulative count reaches the lifecycle sink exactly once.
-    ASSERT_EQ(lifecycle.size(), 1U);
-    EXPECT_EQ(lifecycle.back(), "{\"event\":\"decode_stats\",\"frame_drops\":1}");
+    // Then the final cumulative counts reach the lifecycle sink exactly once.
+    ASSERT_EQ(lifecycle.size(), 2U);
+    EXPECT_EQ(lifecycle[0], "{\"event\":\"video_ingress_summary\",\"frames\":1}");
+    EXPECT_EQ(lifecycle[1], "{\"event\":\"decode_stats\",\"frame_drops\":1}");
 }
 
 TEST(WiredReceiver, VideoOutletUnrelatedSocketIoStillPropagates) {
@@ -5157,6 +5160,75 @@ TEST(WiredReceiver, FourCodecsStartupThroughRealAvSinkAtZeroAndHeldDelay) {
             EXPECT_EQ(outlet.idr_snapshot().total_requests, reqs_after);
         }
     }
+}
+
+TEST(WiredReceiver, VideoOutletIngressCountsPreIpcDropsAndMatchesDeliveredFrameIds) {
+    using namespace std::chrono_literals;
+    std::vector<std::string> lifecycle;
+    std::vector<std::pair<std::string, std::string>> media;
+    VideoOutlet outlet{[&](const std::string& line) { lifecycle.push_back(line); },
+                       [&](std::string_view kind, const std::string& line) {
+                           media.emplace_back(std::string{kind}, line);
+                       }};
+    auto now = std::chrono::steady_clock::time_point{50s};
+    outlet.set_idr_recovery({{}, {}, [&] { return now; }});
+
+    const std::vector<std::byte> non_idr{std::byte{0}, std::byte{0}, std::byte{1},
+                                         std::byte{0x41}, std::byte{0x10}};
+
+    // 1) Frame 1 dropped before any consumer attaches (no_consumer).
+    ASSERT_TRUE(outlet.on_message({{p::ChannelRole::video, 1, {100}}, wiredtest::kVideoIdr}));
+    // 2) Install a consumer with a 40 ms hold; Frame 2 is non-IDR and dropped as
+    //    waiting_idr after release; Frame 3 is IDR and delivered across IPC.
+    auto pair = videotest::make_pair({});
+    ASSERT_TRUE(pair);
+    outlet.install(std::move(pair.value().producer));
+    outlet.set_presentation_delay(40ms);
+
+    now += 16ms;
+    ASSERT_TRUE(outlet.on_message({{p::ChannelRole::video, 2, {200}}, non_idr}));
+    now += 16ms;
+    ASSERT_TRUE(outlet.on_message({{p::ChannelRole::video, 3, {300}}, wiredtest::kVideoIdr}));
+    // Ingress records were emitted before the hold released any frame.
+    std::vector<std::string> ingress_before_release;
+    for (const auto& [kind, line] : media) {
+        if (kind == "video_ingress") { ingress_before_release.push_back(line); }
+    }
+    ASSERT_EQ(ingress_before_release.size(), 3U);
+    EXPECT_EQ(ingress_before_release[0],
+              "{\"event\":\"video_ingress\",\"frame\":1,\"observed_ns\":50000000000}");
+    EXPECT_EQ(ingress_before_release[1],
+              "{\"event\":\"video_ingress\",\"frame\":2,\"observed_ns\":50016000000}");
+    EXPECT_EQ(ingress_before_release[2],
+              "{\"event\":\"video_ingress\",\"frame\":3,\"observed_ns\":50032000000}");
+    EXPECT_EQ(outlet.ingress_units(), 3U);
+
+    // Release held frames: Frame 2 drops (waiting_idr), Frame 3 reaches IPC with frame=3.
+    now += 50ms;
+    ASSERT_TRUE(outlet.service_pending());
+    const auto received = pair.value().consumer.receive(Milliseconds{500});
+    ASSERT_TRUE(received);
+    ASSERT_EQ(received.value(), aa::ipc::ReceiveStatus::complete);
+    EXPECT_EQ(pair.value().consumer.access_unit().frame, 3U);
+
+    // 3) Frame 4 enters the hold and is dropped on close() before ever reaching IPC.
+    now += 16ms;
+    ASSERT_TRUE(outlet.on_message({{p::ChannelRole::video, 4, {400}}, non_idr}));
+    outlet.close();
+    outlet.close(); // Idempotent: summary must be emitted once.
+
+    EXPECT_EQ(outlet.ingress_units(), 4U);
+    std::size_t ingress_records = 0;
+    std::size_t ipc_sends = 0;
+    for (const auto& [kind, line] : media) {
+        if (kind == "video_ingress") { ++ingress_records; }
+        if (kind == "video_ipc_send") { ++ipc_sends; }
+    }
+    EXPECT_EQ(ingress_records, 4U);
+    EXPECT_EQ(ipc_sends, 1U);
+    EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(),
+                         "{\"event\":\"video_ingress_summary\",\"frames\":4}"),
+              1);
 }
 
 } // namespace

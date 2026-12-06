@@ -320,6 +320,53 @@ def test_continuous_motion_schedules_drags_without_idle() -> None:
         os.close(write_fd)
 
 
+def test_cutoff_drag_counts_only_after_touch_up() -> None:
+    adb = Adb()
+    work = workload(adb)
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    try:
+        now = time.monotonic_ns()
+        # Cut off immediately after touch down: must not count as a completed drag.
+        outcome = work.step(write_fd, last_audio_ns=now, since_ns=now,
+                            stopped=lambda: False, sleep=lambda seconds: False, continuous=True)
+        assert outcome == "stopped", outcome
+        assert work.drags == 0 and work.continuous_drags == 0 and work.drag_ns == []
+        sent_lines = os.read(read_fd, 65536).decode().splitlines()
+        assert sent_lines == [mm.drag_lines(0)[0]], sent_lines
+
+        # Cut off mid-drag (after touch down + 2 moves): still not counted.
+        sleeps = [0]
+
+        def cut_mid(_seconds: float) -> bool:
+            sleeps[0] += 1
+            return sleeps[0] < 3
+
+        outcome = work.step(write_fd, last_audio_ns=now, since_ns=now,
+                            stopped=lambda: False, sleep=cut_mid, continuous=True)
+        assert outcome == "stopped", outcome
+        assert work.drags == 0 and work.continuous_drags == 0 and work.drag_ns == []
+        os.read(read_fd, 65536)
+
+        # Deadline reached only on the trailing sleep AFTER touch up succeeded: counts.
+        total_lines = len(mm.drag_lines(0))
+        sleeps2 = [0]
+
+        def cut_after_up(_seconds: float) -> bool:
+            sleeps2[0] += 1
+            return sleeps2[0] < total_lines
+
+        outcome = work.step(write_fd, last_audio_ns=now, since_ns=now,
+                            stopped=lambda: False, sleep=cut_after_up, continuous=True)
+        assert outcome == "sent", outcome
+        assert work.drags == 1 and work.continuous_drags == 1 and len(work.drag_ns) == 1
+        final_lines = os.read(read_fd, 65536).decode().splitlines()
+        assert final_lines == mm.drag_lines(0), final_lines
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
 def test_audio_watch_sees_only_new_audio_lines() -> None:
     with tempfile.TemporaryDirectory(prefix="audio-watch-") as directory:
         log = Path(directory) / "receiver.log"

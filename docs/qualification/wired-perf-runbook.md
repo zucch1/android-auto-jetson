@@ -174,7 +174,7 @@ constants in the tool:
 
 | Constant | Criterion |
 | --- | --- |
-| `PAINTED_DELIVERY_MIN_RATIO` = 0.95, `ARRIVAL_FPS_MIN_RATIO` = 0.25, `WINDOW_S` = 10, `FPS_STARTUP_GRACE_S` = 10 | every full 10 s window from first paint + 10 s to the end of the drive presents >= 95 % of the frames that arrived at the receiver video outlet (`video_ipc_send`), and receives >= 25 % of the negotiated fps so a stalled stream cannot pass vacuously (59 windows in 600 s; #85). Absolute painted fps, arrival fps per window, and the continuous-motion phase arrival fps are reported without gating |
+| `PAINTED_DELIVERY_MIN_RATIO` = 0.95, `ARRIVAL_FPS_MIN_RATIO` = 0.25, `CONTINUOUS_MOTION_MAX_GAP_S` = 1.0, `WINDOW_S` = 10, `FPS_STARTUP_GRACE_S` = 10 | every full 10 s window from first paint + 10 s to the end of the drive presents >= 95 % of the frames that reached receiver ingress (`video_ingress`, before hold/pending queues), matched by `frame` ID and scored in the arrival's window, and receives >= 25 % of the negotiated fps so a stalled stream cannot pass vacuously (59 windows in 600 s; #85). During confirmed continuous motion, no gap between ingress frames may exceed 1.0 s. Zero scored windows is an explicit unscored BLOCKED result, never PASS; malformed records or an ingress count mismatch against `video_ingress_summary` also BLOCK. Per-window arrival fps drives the 25 % floor; absolute painted fps and aggregate continuous-motion arrival fps are report-only |
 | `WAITING_IDR_MAX_S` = 1.0 | no `waiting_idr` episode (producer or consumer) lasts > 1 s inside the drive. An episode starts at the earlier of its first stamped `idr_requested` and (`idr_recovered` − `latency_ms`). A recovery with no logged request still counts: the display emits one even when every request failed. When `latency_ms` is absent, negative, nonfinite or not a number, the episode is taken as open since `active`, even with a logged request, because the wait can predate its first successful request. An unrecovered episode runs from its first request to the window end. Every episode is intersected with [`active`, window end] |
 | — | no session drop: both processes alive at window end, the full window ran, no `disconnected` session state and no `terminal_error` inside it |
 | `AV_MEAN_WINDOW_S` = 5, `AV_MEAN_MAX_ABS_MS` = 40 | (a) the signed mean skew of every full 5 s window in the drive is within ±40 ms |
@@ -366,15 +366,23 @@ may veto it.**
 **Arrival-relative fps gate and continuous-motion phase (#85).** Android phones
 send video frames only when the projected screen changes, so even a healthy
 1080p60 pipeline sees bursty arrival rates below 54 fps during periodic map
-drags. The `painted_fps_per_window` criterion therefore compares presented
-frames (`video_presented`) against frames that arrived at the receiver video
-outlet (`video_ipc_send`, already logged without `--video-pacing`) in each
-scored 10 s window: delivery must be >= 95 % (`PAINTED_DELIVERY_MIN_RATIO`),
-and arrivals must stay >= 25 % of the negotiated fps (`ARRIVAL_FPS_MIN_RATIO`)
-so a stalled stream still fails. For the last 60 s of the drive (capped at half
-for shorter runs), `aa_moving_map.py` drags continuously with no idle pause
-between drags; `measured.continuous_motion_arrival_fps` reports the source rate
-reached in that phase without gating.
+drags. The `painted_fps_per_window` criterion therefore compares unique
+presented frames (`video_presented`) against frames counted at receiver ingress
+(`video_ingress`, logged by `VideoOutlet` before any hold or pending queue),
+joined by `frame` ID and scored in the arrival's 10 s window: delivery must be
+>= 95 % (`PAINTED_DELIVERY_MIN_RATIO`), and per-window arrivals must stay >=
+25 % of the negotiated fps (`ARRIVAL_FPS_MIN_RATIO`) so a stalled stream still
+fails. At session end, `VideoOutlet` writes a lossless `video_ingress_summary`
+count; malformed records or an unexplained count mismatch BLOCK the run. For
+the last 60 s of the drive (capped at half for shorter runs),
+`aa_moving_map.py` drags continuously with no idle pause until the phase end
+(counting a drag only after `touch up`). During confirmed continuous motion, no
+gap between ingress frames may exceed `CONTINUOUS_MOTION_MAX_GAP_S` (1.0 s —
+20x the ~50 ms p99 gap seen at 1080p60 wired, matching `WAITING_IDR_MAX_S`, and
+catching freezes that stay above the 25 % floor). `measured.continuous_motion_arrival_fps`
+reports the aggregate phase arrival rate without gating. A diagnostic shorter
+than `FPS_STARTUP_GRACE_S + WINDOW_S` (0 scored windows) reports an explicit
+unscored BLOCKED result, never PASS.
 
 **The gate qualifies the receiver's default video offer**, whose primary
 profile is `1280x720@30:h264` and which the soak stages also negotiate. Healthy

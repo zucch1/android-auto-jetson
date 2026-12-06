@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -297,6 +298,11 @@ public:
         return capped_holds_;
     }
 
+    [[nodiscard]] std::uint64_t ingress_units() const {
+        std::lock_guard lock(mutex_);
+        return ingress_units_;
+    }
+
     [[nodiscard]] std::size_t delayed_units() const {
         std::lock_guard lock(mutex_);
         return delayed_.size();
@@ -466,8 +472,13 @@ public:
         const std::uint64_t au_epoch = stream_epoch_;
 
         const auto now = now_locked();
+        const std::uint64_t frame_id = ++sequence_;
+        if (!message.payload.empty()) {
+            ++ingress_units_;
+            defer_media("video_ingress", video_ingress_json(frame_id, steady_ns(now)));
+        }
         const bool holding = delay_source_ || delay_.count() > 0;
-        if (!holding && delayed_.empty()) { return deliver_locked(lock, message, au_epoch); }
+        if (!holding && delayed_.empty()) { return deliver_locked(lock, message, au_epoch, frame_id); }
         if (auto released = release_due_locked(lock, now, "arrival"); !released) { return released.error(); }
         // Bounded hold: past it the oldest unit leaves early rather than grow.
         while (!delayed_.empty() && (delayed_.size() >= kMaxDelayedUnits ||
@@ -478,7 +489,7 @@ public:
             while (!delayed_.empty()) {
                 if (auto released = release_front_locked(lock); !released) { return released.error(); }
             }
-            return deliver_locked(lock, message, au_epoch);
+            return deliver_locked(lock, message, au_epoch, frame_id);
         }
         DelayedMessage held{message.header, {message.payload.begin(), message.payload.end()}, now, now, now};
         held.keyframe = classify_locked(message);
@@ -486,6 +497,7 @@ public:
             std::span{reinterpret_cast<const std::uint8_t*>(message.payload.data()), message.payload.size()},
             message.header.video_profile ? message.header.video_profile->codec : protocol::VideoCodec::h264);
         held.stream_epoch = au_epoch;
+        held.frame_id = frame_id;
         if (pacing_) { pace_locked(held); }
         delayed_bytes_ += message.payload.size();
         delayed_.push_back(std::move(held));
@@ -506,6 +518,7 @@ private:
     [[nodiscard]] core::Result<void> deliver_locked(std::unique_lock<std::mutex>& lock,
                                                     const protocol::MessageView& message,
                                                     std::uint64_t au_epoch,
+                                                    std::uint64_t frame_id,
                                                     std::optional<bool> classified = {}) {
         const bool released = classified.has_value(); // from the hold
         const auto releasing = std::exchange(releasing_, std::nullopt);
@@ -547,8 +560,7 @@ private:
             }
         }
 
-        // Validate against the negotiated consumer AU cap before advancing
-        // local sequence_ or copying the payload.
+        // Validate against the negotiated consumer AU cap before copying the payload.
         if (message.payload.size() > producer_->limits().max_access_unit_bytes) {
             if (pending_queue_.empty()) {
                 if (released) { record_drop("release_error", frame_cadence(profile_)); }
@@ -582,7 +594,6 @@ private:
         const auto effective_profile =
             message.header.video_profile ? message.header.video_profile : profile_;
         const bool is_idr = classified ? *classified : classify_locked(message);
-        const std::uint64_t frame_id = ++sequence_;
         if (releasing) {
             auto record = *releasing;
             record.frame = frame_id;
@@ -672,7 +683,11 @@ public:
         const DeferredMedia logs{*this, lock};
         // Frames held for the playout delay belonged to the old consumer (F12),
         // and so does any IDR request deferred for it.
-        if (producer_.has_value()) { clear_delayed_locked("consumer_replaced"); }
+        if (producer_.has_value()) {
+            clear_delayed_locked("consumer_replaced");
+        } else if (!delayed_.empty() && producer.last_frame_id() >= delayed_.front().frame_id) {
+            clear_delayed_locked("consumer_replaced");
+        }
         deferred_idr_reason_.reset();
         last_released_.reset();
         release_error_.reset(); // the timer's error belonged to the old consumer
@@ -736,6 +751,7 @@ public:
         release_error_.reset();
         deferred_idr_reason_.reset();
         last_released_.reset();
+        emit_ingress_summary();
         emit_drops(true);
         idr_coordinator_.reset();
         startup_idr_wait_ = false;
@@ -763,6 +779,7 @@ private:
         bool keyframe{};
         bool idr{}; // a keyframe of the current stream that starts any decoder (#257)
         std::uint64_t stream_epoch{}; // stream identity at ingress (#259)
+        std::uint64_t frame_id{}; // assigned at ingress so drops and paints share one identity
         // Phone pacing: counts the stamps that did not continue the mapping of
         // the frame before (a VideoContentClock restart, or no phone time).
         std::uint64_t mapping{};
@@ -912,7 +929,7 @@ private:
         }
         try {
             return deliver_locked(lock, protocol::MessageView{item.header, item.payload},
-                                  item.stream_epoch, item.keyframe);
+                                  item.stream_epoch, item.frame_id, item.keyframe);
         } catch (const std::bad_alloc&) {
             record_drop("release_error", frame_cadence(profile_));
             throw;
@@ -1378,6 +1395,37 @@ private:
         }
     }
 
+    [[nodiscard]] static std::string video_ingress_json(std::uint64_t frame_id,
+                                                        std::int64_t observed_ns) {
+        char digits[24];
+        std::string line;
+        line.reserve(80);
+        line += "{\"event\":\"video_ingress\",\"frame\":";
+        if (const auto [ptr, ec] = std::to_chars(digits, digits + sizeof(digits), frame_id);
+            ec == std::errc{}) {
+            line.append(digits, ptr);
+        }
+        line += ",\"observed_ns\":";
+        if (const auto [ptr, ec] = std::to_chars(digits, digits + sizeof(digits), observed_ns);
+            ec == std::errc{}) {
+            line.append(digits, ptr);
+        }
+        line += '}';
+        return line;
+    }
+
+    void emit_ingress_summary() noexcept {
+        if (ingress_units_ == 0 || final_ingress_units_ == ingress_units_) {
+            return;
+        }
+        final_ingress_units_ = ingress_units_;
+        try {
+            defer_media(std::string_view{},
+                        "{\"event\":\"video_ingress_summary\",\"frames\":" +
+                            std::to_string(ingress_units_) + "}");
+        } catch (...) {}
+    }
+
     void emit_drops(bool final) noexcept {
         const auto observations = units_ + dropped_;
         // The final cumulative record goes to the lifecycle sink once per count,
@@ -1604,6 +1652,8 @@ private:
     bool has_drop_report_{};
     std::uint64_t exported_observations_{};
     std::uint64_t final_observations_{};
+    std::uint64_t ingress_units_{};
+    std::uint64_t final_ingress_units_{};
 };
 
 } // namespace aa::wired_receiver

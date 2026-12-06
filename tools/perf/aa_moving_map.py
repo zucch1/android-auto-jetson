@@ -512,12 +512,20 @@ class MovingMap:
         if (not continuous and self._last_drag is not None
                 and time.monotonic() - self._last_drag < STIMULUS_PERIOD_S):
             return "idle"
+        lines = drag_lines(self.drags)
         outcome = "sent"
-        for line in drag_lines(self.drags):
+        completed = False
+        for index, line in enumerate(lines):
             outcome = send_control(control_fd, (line + "\n").encode(), stopped)
-            if outcome != "sent" or not sleep(DRAG_STEP_S):
+            if outcome != "sent":
                 break
-        if outcome == "sent":
+            if index == len(lines) - 1:
+                completed = True
+            if not sleep(DRAG_STEP_S):
+                if not completed:
+                    outcome = "stopped"
+                break
+        if completed:
             self.drags += 1
             if continuous:
                 self.continuous_drags += 1
