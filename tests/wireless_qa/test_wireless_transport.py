@@ -624,13 +624,14 @@ class WirelessRunnerTests(unittest.TestCase):
         # The same criteria judge it over a real drive window that starts with a
         # paint after the phone's preparation (Neon P2-3; the single-frame fake
         # never got there). The A/V contract fails: this fake plays no audio. A
-        # 2 s drive has no full 10 s fps window, so that criterion cannot pass
-        # here, but it was judged on post-preparation paints.
+        # 2 s drive has 0 full 10 s fps windows, so painted_fps_per_window is
+        # explicitly unscored (passed=None, reason="no_scored_windows", never PASS).
         failed = sorted(c["name"] for c in result["criteria"] if c["passed"] is False)
-        self.assertEqual(failed, ["av_signed_contract", "painted_fps_per_window"], output)
+        self.assertEqual(failed, ["av_signed_contract"], output)
         fps = base.criterion(result, "painted_fps_per_window")
-        self.assertIn("expected_windows", fps, output)
-        self.assertNotIn("reason", fps, output)
+        self.assertIsNone(fps["passed"], output)
+        self.assertEqual(fps["expected_windows"], 0, output)
+        self.assertEqual(fps["reason"], "no_scored_windows", output)
         self.assertTrue(base.criterion(result, "no_session_drop")["passed"], output)
         self.assertEqual((code, result["verdict"]), (1, "FAIL"), output)
 
@@ -1861,8 +1862,9 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
             result = json.loads((root / "out" / "result.json").read_text())
             run_doc = json.loads((root / "out" / "run.json").read_text())
             failed = sorted(c["name"] for c in result["criteria"] if c["passed"] is False)
-            self.assertEqual((rc, result["verdict"], failed),
-                             (1, "FAIL", ["av_signed_contract", "painted_fps_per_window"]),
+            fps = base.criterion(result, "painted_fps_per_window")
+            self.assertEqual((rc, result["verdict"], failed, fps["passed"], fps.get("reason")),
+                             (1, "FAIL", ["av_signed_contract"], None, "no_scored_windows"),
                              combined)
             self.assertEqual((result["ap_interface"], result["ap_channel"]), ("wlan0", 44))
             self.assertEqual(run_doc["startup_budget_s"], float(transport.WIRELESS_STARTUP_BUDGET_S))

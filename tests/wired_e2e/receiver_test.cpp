@@ -953,13 +953,18 @@ TEST(WiredReceiver, VideoOutletNoConsumerDropsAreNotSent) {
         const auto result = outlet.on_message({{aa::protocol::ChannelRole::video, 1, {}}, payload});
         const auto log = captured_receiver_stdout();
         ASSERT_TRUE(result);
+        const auto ingress_end = log.find('\n');
+        ASSERT_NE(ingress_end, std::string::npos);
+        EXPECT_TRUE(log.starts_with("{\"event\":\"video_ingress\",\"frame\":" +
+                                    std::to_string(index + 1) + ",\"observed_ns\":"));
+        const auto tail = log.substr(ingress_end + 1);
         if (index % 30 == 0) {
-            EXPECT_EQ(log, "{\"event\":\"video_dropped\",\"reason\":\"no_consumer\",\"count\":" +
-                               std::to_string(index + 1) + "}\n" +
-                               "{\"event\":\"decode_stats\",\"frame_drops\":" +
-                               std::to_string(index + 1) + "}\n");
+            EXPECT_EQ(tail, "{\"event\":\"video_dropped\",\"reason\":\"no_consumer\",\"count\":" +
+                                std::to_string(index + 1) + "}\n" +
+                                "{\"event\":\"decode_stats\",\"frame_drops\":" +
+                                std::to_string(index + 1) + "}\n");
         } else {
-            EXPECT_TRUE(log.empty());
+            EXPECT_TRUE(tail.empty());
         }
     }
 }
@@ -979,13 +984,18 @@ TEST(WiredReceiver, VideoOutletWaitingIdrDropsDoNotCountAsSent) {
         const auto result = outlet.on_message({{aa::protocol::ChannelRole::video, 1, {}}, non_idr});
         const auto log = captured_receiver_stdout();
         ASSERT_TRUE(result);
+        const auto ingress_end = log.find('\n');
+        ASSERT_NE(ingress_end, std::string::npos);
+        EXPECT_TRUE(log.starts_with("{\"event\":\"video_ingress\",\"frame\":" +
+                                    std::to_string(index + 1) + ",\"observed_ns\":"));
+        const auto tail = log.substr(ingress_end + 1);
         if (index % 30 == 0) {
-            EXPECT_EQ(log, "{\"event\":\"video_dropped\",\"reason\":\"waiting_idr\",\"count\":" +
-                               std::to_string(index + 1) + "}\n" +
-                               "{\"event\":\"decode_stats\",\"frame_drops\":" +
-                               std::to_string(index + 1) + "}\n");
+            EXPECT_EQ(tail, "{\"event\":\"video_dropped\",\"reason\":\"waiting_idr\",\"count\":" +
+                                std::to_string(index + 1) + "}\n" +
+                                "{\"event\":\"decode_stats\",\"frame_drops\":" +
+                                std::to_string(index + 1) + "}\n");
         } else {
-            EXPECT_TRUE(log.empty());
+            EXPECT_TRUE(tail.empty());
         }
     }
     const auto empty = pair.value().consumer.receive(Milliseconds{0});
@@ -998,10 +1008,15 @@ TEST(WiredReceiver, VideoOutletWaitingIdrDropsDoNotCountAsSent) {
         const auto result = outlet.on_message({{aa::protocol::ChannelRole::video, 1, {123}}, payload});
         const auto log = captured_receiver_stdout();
         ASSERT_TRUE(result);
-        ASSERT_TRUE(log.starts_with("{\"event\":\"video_ipc_send\","));
-        const auto endpoint_end = log.find('\n');
+        const auto ingress_end = log.find('\n');
+        ASSERT_NE(ingress_end, std::string::npos);
+        EXPECT_TRUE(log.starts_with("{\"event\":\"video_ingress\",\"frame\":" +
+                                    std::to_string(31 + delivered) + ",\"observed_ns\":"));
+        const auto after_ingress = log.substr(ingress_end + 1);
+        ASSERT_TRUE(after_ingress.starts_with("{\"event\":\"video_ipc_send\","));
+        const auto endpoint_end = after_ingress.find('\n');
         ASSERT_NE(endpoint_end, std::string::npos);
-        const auto summary = log.substr(endpoint_end + 1);
+        const auto summary = after_ingress.substr(endpoint_end + 1);
         if (delivered % 30 == 1) {
             EXPECT_EQ(summary, "{\"event\":\"video_sent\",\"units\":" +
                                std::to_string(delivered) + "}\n" +
@@ -1040,11 +1055,15 @@ TEST(WiredReceiver, VideoOutletSendErrorsDoNotCountAsSent) {
     const auto sent = outlet.on_message({{aa::protocol::ChannelRole::video, 1, {}}, idr});
     const auto sent_log = captured_receiver_stdout();
     ASSERT_TRUE(sent);
-    ASSERT_TRUE(sent_log.starts_with("{\"event\":\"video_ipc_send\","));
-    const auto endpoint_end = sent_log.find('\n');
+    const auto ingress_end = sent_log.find('\n');
+    ASSERT_NE(ingress_end, std::string::npos);
+    EXPECT_TRUE(sent_log.starts_with("{\"event\":\"video_ingress\",\"frame\":2,\"observed_ns\":"));
+    const auto after_ingress = sent_log.substr(ingress_end + 1);
+    ASSERT_TRUE(after_ingress.starts_with("{\"event\":\"video_ipc_send\","));
+    const auto endpoint_end = after_ingress.find('\n');
     ASSERT_NE(endpoint_end, std::string::npos);
-    EXPECT_EQ(sent_log.substr(endpoint_end + 1), "{\"event\":\"video_sent\",\"units\":1}\n"
-                                               "{\"event\":\"decode_stats\",\"frame_drops\":0}\n");
+    EXPECT_EQ(after_ingress.substr(endpoint_end + 1), "{\"event\":\"video_sent\",\"units\":1}\n"
+                                                       "{\"event\":\"decode_stats\",\"frame_drops\":0}\n");
     const auto received = pair.value().consumer.receive(Milliseconds{500});
     ASSERT_TRUE(received);
     ASSERT_EQ(received.value(), aa::ipc::ReceiveStatus::complete);
