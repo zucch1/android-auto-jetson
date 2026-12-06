@@ -438,7 +438,6 @@ TEST(ManagedWiredWorker, ChildHandoffPreservesUnequalLimitsAndDeliversFragmented
     custom.max_datagram_payload = 4096U;
     custom.max_access_unit_bytes = 128U * 1024U;
     custom.socket_budget_bytes = 192U * 1024U;
-    custom.decoder_hold_units = 1U;
     auto consumer = connect_broker_consumer({video_path.string()}, video.value(), broker, custom);
     ASSERT_TRUE(consumer);
     ASSERT_EQ(broker.limits(), custom);

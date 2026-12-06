@@ -37,11 +37,6 @@ class DecoderPrewarm;
 
 inline constexpr const char* kDecoderDevice = "/dev/v4l2-nvdec";
 
-// This decoder returns picture N only once access unit N+1 is queued
-// (docs/gpu-video.md "Measured limitation"), so the display asks the receiver
-// to release video that much earlier (NegotiatedLimits::decoder_hold_units).
-inline constexpr std::uint32_t kZeroCopyDecoderHoldUnits = 1;
-
 // The GPU path's process-wide state (§9): pool budget and faults, restart
 // requests, owner threads still tearing down after close(), and resources that
 // must never be released.

@@ -125,7 +125,7 @@ void encode_limits_record(std::array<std::uint8_t, kLimitsRecordBytes>& record,
     put(out, 12, limits.max_datagram_payload, 4);
     put(out, 16, limits.max_access_unit_bytes, 4);
     put(out, 20, limits.socket_budget_bytes, 4);
-    put(out, 24, limits.decoder_hold_units, 4);
+    put(out, 24, 0, 4);
     put(out, 28, 0, 4);
 }
 
@@ -145,8 +145,7 @@ decode_limits_record(std::span<const std::uint8_t> record) noexcept {
     limits.max_datagram_payload = static_cast<std::uint32_t>(get<4>(record, 12));
     limits.max_access_unit_bytes = static_cast<std::uint32_t>(get<4>(record, 16));
     limits.socket_budget_bytes = static_cast<std::uint32_t>(get<4>(record, 20));
-    limits.decoder_hold_units = static_cast<std::uint32_t>(get<4>(record, 24));
-    if (limits.decoder_hold_units > kMaxDecoderHoldUnits) {
+    if (get<4>(record, 24) != 0) {
         return malformed();
     }
     if (limits.max_datagram_payload < kMinDatagramPayload ||
@@ -165,7 +164,6 @@ negotiate_limits(const NegotiatedLimits& local, const NegotiatedLimits& peer) no
     agreed.max_datagram_payload = std::min(local.max_datagram_payload, peer.max_datagram_payload);
     agreed.max_access_unit_bytes = std::min(local.max_access_unit_bytes, peer.max_access_unit_bytes);
     agreed.socket_budget_bytes = std::min(local.socket_budget_bytes, peer.socket_budget_bytes);
-    agreed.decoder_hold_units = std::max(local.decoder_hold_units, peer.decoder_hold_units);
     if (agreed.max_datagram_payload < kMinDatagramPayload || agreed.max_access_unit_bytes == 0 ||
         agreed.socket_budget_bytes == 0) {
         return Error{ErrorCode::protocol_negotiation_failed};

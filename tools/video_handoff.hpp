@@ -37,7 +37,6 @@ struct VideoHandoffPacket final {
     std::uint32_t max_datagram_payload{};
     std::uint32_t max_access_unit_bytes{};
     std::uint32_t socket_budget_bytes{};
-    std::uint32_t decoder_hold_units{};
 };
 
 struct VideoHandoffEvent final {
@@ -70,7 +69,6 @@ struct VideoHandoffEvent final {
         .max_datagram_payload = limits.max_datagram_payload,
         .max_access_unit_bytes = limits.max_access_unit_bytes,
         .socket_budget_bytes = limits.socket_budget_bytes,
-        .decoder_hold_units = limits.decoder_hold_units,
     };
     iovec iov{&packet, sizeof(packet)};
     alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * 2)> control{};
@@ -99,7 +97,7 @@ struct VideoHandoffEvent final {
     if (channel_fd < 0) {
         return false;
     }
-    VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::clear), 0, 0, 0, 0};
+    VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::clear), 0, 0, 0};
     iovec iov{&packet, sizeof(packet)};
     msghdr msg{};
     msg.msg_iov = &iov;
@@ -211,7 +209,6 @@ struct VideoHandoffEvent final {
         .max_datagram_payload = packet.max_datagram_payload,
         .max_access_unit_bytes = packet.max_access_unit_bytes,
         .socket_budget_bytes = packet.socket_budget_bytes,
-        .decoder_hold_units = packet.decoder_hold_units,
     };
     if (!ipc::valid_negotiated_limits(limits)) {
         close_all();

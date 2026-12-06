@@ -2435,8 +2435,7 @@ public:
     [[nodiscard]] bool attach(
         const std::string& suffix, aa::ipc::NegotiatedLimits limits = {},
         std::function<void(const std::string&)> on_diagnostic = {},
-        std::function<std::chrono::steady_clock::time_point()> clock = {},
-        std::uint32_t decoder_hold_units = 0) {
+        std::function<std::chrono::steady_clock::time_point()> clock = {}) {
         service = ServiceHarness::start();
         if (!service) {
             return false;
@@ -2449,7 +2448,6 @@ public:
         auto config = test_config(suffix);
         config.on_diagnostic = std::move(on_diagnostic);
         config.clock = std::move(clock);
-        config.video_decoder_hold_units = decoder_hold_units;
         auto attached = DisplayController::attach(
             DisplayController::Deps{client.value(), backpressure_factory(decoder), frames},
             std::move(config));
@@ -3002,19 +3000,6 @@ TEST(DummyDisplayBackpressure, RetryBecomesNonRetryableAndReleasesPendingUnit) {
         EXPECT_EQ(fixture.decoder.submissions.size(), 3U);
         ASSERT_TRUE(fixture.controller->stop_projection().has_value());
         EXPECT_EQ(fixture.decoder.live_sessions, 0U);
-    }
-}
-
-// #85: a display whose decoder holds pictures says so in the limits exchange.
-TEST(DummyDisplayBackpressure, TheVideoLimitsCarryTheDeclaredDecoderHold) {
-    for (const std::uint32_t units : {0U, 1U}) {
-        BackpressureFixture fixture;
-        ASSERT_TRUE(fixture.attach("DecoderHold" + std::to_string(units), {}, {}, {}, units));
-        ASSERT_TRUE(fixture.start({}, true));
-        ASSERT_TRUE(fixture.finish_feeding());
-        ASSERT_TRUE(fixture.live_producer.has_value());
-        EXPECT_EQ(fixture.live_producer->limits().decoder_hold_units, units);
-        ASSERT_TRUE(fixture.controller->stop_projection().has_value());
     }
 }
 

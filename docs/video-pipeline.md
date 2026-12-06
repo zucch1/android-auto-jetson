@@ -150,9 +150,7 @@ same header size: offset 52 holds a big-endian word `resolution << 16 | fps << 8
 | codec`. Resolution IDs are the vendored enum order 1–9 (the table above);
 codec IDs are 3 (H.264), 5 (VP9), 6 (AV1), 7 (H.265). All fragments must carry
 identical metadata. Invalid values and inconsistent fragments are rejected.
-The limits handshake stays version 1. Its word at offset 24 is
-`decoder_hold_units` (0 or 1): only `--video-path=gpu_zero_copy` sends 1, and a
-receiver without the field rejects it. Upgrade receiver and display together:
+The limits handshake stays version 1. Upgrade receiver and display together:
 older displays reject version 2. Legacy producers without metadata retain
 DisplayConfig caps. Protocol validity and observed output-dimension validation
 remain enforced; the old 720p30-only decoder guard is removed.

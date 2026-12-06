@@ -102,18 +102,10 @@ struct PeerCredentials final {
 // queues are the kernel socket buffers (SO_SNDBUF/SO_RCVBUF capped at
 // socket_budget_bytes) plus one bounded reassembly slot; there is no
 // unbounded userspace buffering anywhere.
-// The most later access units a consumer may say its decoder needs queued
-// before it returns a picture (docs/gpu-video.md, "Measured limitation").
-inline constexpr std::uint32_t kMaxDecoderHoldUnits = 1;
-
 struct NegotiatedLimits final {
     std::uint32_t max_datagram_payload{kMaxDatagramPayload};
     std::uint32_t max_access_unit_bytes{kMaxAccessUnitBytes};
     std::uint32_t socket_budget_bytes{kSocketBudgetBytes};
-    // 0 (the default): the consumer's decoder returns a picture on its own.
-    // 1: only once the next access unit is queued, so a producer that holds
-    // video releases each unit that much earlier.
-    std::uint32_t decoder_hold_units{0};
 
     [[nodiscard]] friend constexpr bool operator==(const NegotiatedLimits&,
                                                    const NegotiatedLimits&) noexcept = default;
@@ -125,8 +117,7 @@ struct NegotiatedLimits final {
            limits.max_access_unit_bytes > 0 &&
            limits.max_access_unit_bytes <= kMaxAccessUnitBytes &&
            limits.socket_budget_bytes > 0 &&
-           limits.socket_budget_bytes <= static_cast<std::uint32_t>(kSocketBudgetBytes) &&
-           limits.decoder_hold_units <= kMaxDecoderHoldUnits;
+           limits.socket_budget_bytes <= static_cast<std::uint32_t>(kSocketBudgetBytes);
 }
 
 // Limits-exchange record: fixed 32-byte big-endian record sent by each side
@@ -137,7 +128,7 @@ struct NegotiatedLimits final {
 //   offset 12: max_datagram_payload (u32)
 //   offset 16: max_access_unit_bytes (u32)
 //   offset 20: socket_budget_bytes (u32)
-//   offset 24: decoder_hold_units (u32, 0..kMaxDecoderHoldUnits)
+//   offset 24: reserved (u32 = 0)
 //   offset 28: reserved (u32 = 0)
 inline constexpr std::size_t kLimitsRecordBytes = 32;
 inline constexpr std::uint32_t kLimitsRecordKind = 1;
@@ -178,7 +169,7 @@ void encode_limits_record(std::array<std::uint8_t, kLimitsRecordBytes>& record,
 decode_limits_record(std::span<const std::uint8_t> record) noexcept;
 
 // Effective limits = per-field minimum of both offers (already hard-bounded by
-// decode), except decoder_hold_units, a consumer's requirement: the maximum. Documented in docs/video/video-socket.md.
+// decode). Documented in docs/video/video-socket.md.
 [[nodiscard]] core::Result<NegotiatedLimits>
 negotiate_limits(const NegotiatedLimits& local, const NegotiatedLimits& peer) noexcept;
 

@@ -653,7 +653,6 @@ def check_contract(root: Path) -> list[Violation]:
                 "limits.max_datagram_payload": "max_datagram_payload",
                 "limits.max_access_unit_bytes": "max_access_unit_bytes",
                 "limits.socket_budget_bytes": "socket_budget_bytes",
-                "limits.decoder_hold_units": "decoder_hold_units",
             })
             doc_limits = parse_doc_layout_table(doc, "Video Limits Record Layout")
             if code_limits != doc_limits:
