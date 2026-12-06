@@ -28,8 +28,10 @@ core::Result<void> register_deferred_audio_sinks(WiredSession& session,
 }
 
 core::Result<void> register_av_sinks(WiredSession& session, protocol::MessageSink& video,
-                                     audio::AudioRenderWorker& audio) {
-    if (auto result = session.register_av_sink(protocol::ChannelRole::video, video); !result) {
+                                     audio::AudioRenderWorker& audio,
+                                     std::uint32_t video_max_unacked) {
+    if (auto result = session.register_av_sink(protocol::ChannelRole::video, video, video_max_unacked);
+        !result) {
         return result.error();
     }
     return register_deferred_audio_sinks(session, audio);

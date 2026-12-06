@@ -949,3 +949,67 @@ TEST(AvSinkCreditWindow, StopAndWaitIsTheDefaultWindow) {
     EXPECT_EQ(over.error().code(), aa::ErrorCode::ipc_queue_full);
     EXPECT_EQ(aa::channels::DeferredAvDelivery{}.window, 1u);
 }
+
+TEST(AvSinkCreditWindow, VideoAdvertisesConfiguredWindowAndClampsZeroToOne) {
+    const std::array<std::uint32_t, 2> indices{0, 1};
+    {
+        Raw raw;
+        std::vector<Bytes> sent;
+        aa::channels::AvSink sink{video(), raw, [&](Bytes bytes) -> aa::core::Result<void> {
+            sent.push_back(std::move(bytes));
+            return {};
+        }, 4};
+        ASSERT_TRUE(sink.on_message({{p::ChannelRole::video, 1, aa::core::Nanoseconds{10}},
+                                     p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()}));
+        ASSERT_EQ(sent.size(), 2u);
+        EXPECT_EQ(sent[0], p::encode_av_sink_ready(indices, 4).value());
+        EXPECT_NE(sent[0], p::encode_av_sink_ready(indices, 1).value());
+        ASSERT_TRUE(sink.on_message({{p::ChannelRole::video, 2, aa::core::Nanoseconds{20}},
+                                     p::encode(p::AvSinkStart{-7, 0}).value()}));
+        for (int i = 0; i < 4; ++i) {
+            ASSERT_TRUE(sink.on_message({{p::ChannelRole::video, static_cast<std::uint64_t>(3 + i),
+                                          aa::core::Nanoseconds{30 + i}}, data()}));
+        }
+        EXPECT_EQ(raw.received.size(), 4u);
+        EXPECT_EQ(sent.size(), 6u);
+        EXPECT_EQ(sent.back(), p::encode_av_sink_ack(-7).value());
+    }
+    for (const std::uint32_t configured : {0u, 1u}) {
+        Raw raw;
+        std::vector<Bytes> sent;
+        aa::channels::AvSink sink{video(), raw, [&](Bytes bytes) -> aa::core::Result<void> {
+            sent.push_back(std::move(bytes));
+            return {};
+        }, configured};
+        ASSERT_TRUE(sink.on_message({{p::ChannelRole::video, 1, aa::core::Nanoseconds{10}},
+                                     p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()}));
+        ASSERT_EQ(sent.size(), 2u);
+        EXPECT_EQ(sent[0], p::encode_av_sink_ready(indices, 1).value());
+    }
+}
+
+TEST(AvSinkCreditWindow, VideoDeferredReadyObservationMatchesAdvertisedWindow) {
+    DeliveryRecorder delivery;
+    std::vector<Bytes> sent;
+    std::vector<aa::channels::AvObservation> observed;
+    auto callbacks = delivery.callbacks();
+    callbacks.window = 4;
+    callbacks.observe = [&](const aa::channels::AvObservation& value) {
+        observed.push_back(value);
+    };
+    aa::channels::AvSink sink{video(), std::move(callbacks),
+                              [&](Bytes bytes) -> aa::core::Result<void> {
+                                  sent.push_back(std::move(bytes));
+                                  return {};
+                              }};
+    ASSERT_TRUE(sink.on_message({{p::ChannelRole::video, 1, aa::core::Nanoseconds{10}},
+                                 p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()}));
+    const std::array<std::uint32_t, 2> indices{0, 1};
+    ASSERT_EQ(sent.size(), 2u);
+    EXPECT_EQ(sent[0], p::encode_av_sink_ready(indices, 4).value());
+    const auto ready = std::find_if(observed.begin(), observed.end(), [](const auto& ev) {
+        return ev.event == aa::channels::AvCreditEvent::ready;
+    });
+    ASSERT_NE(ready, observed.end());
+    EXPECT_EQ(ready->count, 4u);
+}

@@ -217,7 +217,8 @@ core::Result<void> WiredSession::register_sink(protocol::ChannelRole role,
 }
 
 core::Result<void> WiredSession::register_av_sink(protocol::ChannelRole role,
-                                                  protocol::MessageSink &raw_sink) {
+                                                  protocol::MessageSink &raw_sink,
+                                                  std::uint32_t max_unacked) {
     if (!negotiator_ || sinks_.contains(role)) { return bad_argument(); }
     switch (role) {
     case protocol::ChannelRole::video:
@@ -233,7 +234,7 @@ core::Result<void> WiredSession::register_av_sink(protocol::ChannelRole role,
     auto wrapper = std::make_unique<channels::AvSink>(*service, raw_sink,
         [this, role](std::vector<std::byte> payload) {
             return send_channel_payload(role, std::move(payload));
-        });
+        }, max_unacked);
     if (role == protocol::ChannelRole::video) {
         wrapper->set_on_video_start(config_.on_video_start);
     }

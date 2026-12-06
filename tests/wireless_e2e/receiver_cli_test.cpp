@@ -81,6 +81,29 @@ TEST(WirelessReceiverCli, VideoPacingIsOnByDefaultAndReportedByThePolicy) {
     EXPECT_FALSE(aa::tools::PlayoutOptions{}.video_pacing); // the wired default
 }
 
+TEST(WirelessReceiverCli, VideoMaxUnackedDefaultsToFourAndLogsInPolicy) {
+    const auto parse = [](auto... extra) {
+        const std::array argv{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1", extra...};
+        return wr::parse_options(static_cast<int>(argv.size()), argv.data());
+    };
+    ASSERT_TRUE(parse());
+    EXPECT_EQ(parse()->video_max_unacked, 4u);
+    EXPECT_EQ(parse("--video-max-unacked", "1")->video_max_unacked, 1u);
+    EXPECT_EQ(parse("--video-max-unacked", "8")->video_max_unacked, 8u);
+    for (const auto *bad : {"0", "9", "-1", "abc", "4x"}) {
+        EXPECT_FALSE(parse("--video-max-unacked", bad)) << bad;
+    }
+    EXPECT_FALSE(parse("--video-max-unacked"));
+    const auto wireless = aa::tools::media_policy_json(
+        "wireless_media_policy", {120, 0, std::nullopt, true}, 4, true,
+        std::chrono::milliseconds{120}, 4);
+    EXPECT_NE(wireless.find("\"audio_max_unacked\":4,\"video_max_unacked\":4,"), std::string::npos);
+    const auto wired = aa::tools::media_policy_json(
+        "wired_media_policy", {60, 0, std::nullopt, false}, 1, true,
+        std::chrono::milliseconds{60});
+    EXPECT_NE(wired.find("\"audio_max_unacked\":1,\"video_max_unacked\":1,"), std::string::npos);
+}
+
 #if defined(AA_WIRELESS_ALLOW_HELPER_BUS_ADDRESS) && AA_WIRELESS_ALLOW_HELPER_BUS_ADDRESS
 
 TEST(WirelessReceiverCli, TestBuildAllowsHelperBusAddressOverride) {

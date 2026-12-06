@@ -4169,7 +4169,7 @@ TEST(WiredReceiver, ActualMainTransientStallIndependentCadenceAndWorstCaseBurst)
             EXPECT_EQ(result.output.find("{\"event\":\"audio_catch_up\","),
                       std::string::npos) << result.output;
             EXPECT_NE(result.output.find("\"event\":\"wired_media_policy\",\"audio_playout_ms\":60,"
-                                         "\"audio_max_unacked\":1,\"video_hold\":\"match\","
+                                         "\"audio_max_unacked\":1,\"video_max_unacked\":1,\"video_hold\":\"match\","
                                          "\"video_delay_ms\":60"),
                       std::string::npos) << result.output;
             EXPECT_NE(result.output.find("\"frames_trimmed\":0,"),
@@ -6817,7 +6817,7 @@ TEST(WiredReceiver, WiredDefaultPlayoutConfigAndPolicy) {
 
     EXPECT_EQ(result.code, 0) << result.output;
     EXPECT_NE(result.output.find("\"event\":\"wired_media_policy\",\"audio_playout_ms\":60,"
-                                 "\"audio_max_unacked\":1,\"video_hold\":\"match\","
+                                 "\"audio_max_unacked\":1,\"video_max_unacked\":1,\"video_hold\":\"match\","
                                  "\"video_delay_ms\":60"),
               std::string::npos) << result.output;
     EXPECT_NE(result.output.find("\"playout_offset_ns\":"), std::string::npos) << result.output;
@@ -6992,7 +6992,7 @@ TEST(WiredReceiver, WiredPlayoutCliOptionsAndArrivalModelOptOut) {
         runtime_extra_args.clear();
         EXPECT_EQ(result.code, 0) << result.output;
         EXPECT_NE(result.output.find("\"event\":\"wired_media_policy\",\"audio_playout_ms\":0,"
-                                     "\"audio_max_unacked\":1,\"video_hold\":\"fixed\","
+                                     "\"audio_max_unacked\":1,\"video_max_unacked\":1,\"video_hold\":\"fixed\","
                                      "\"video_delay_ms\":0"),
                   std::string::npos) << result.output;
     }

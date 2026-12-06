@@ -130,7 +130,10 @@ struct Media final {
     channels::MicrophoneSink microphone{[this](std::vector<std::byte> payload) {
         return send(protocol::ChannelRole::microphone, std::move(payload));
     }};
-    explicit Media(audio::AudioRenderWorker& audio_worker) : audio(audio_worker) {}
+    std::uint32_t video_max_unacked{aa::tools::kWirelessVideoCreditWindow};
+    explicit Media(audio::AudioRenderWorker& audio_worker,
+                   std::uint32_t video_credit_window = aa::tools::kWirelessVideoCreditWindow)
+        : audio(audio_worker), video_max_unacked(video_credit_window) {}
     app::WirelessLink::Config config(
         std::vector<protocol::VideoProfile> profiles = aa::config::default_video_profiles()) {
         using protocol::ChannelRole;
@@ -154,7 +157,7 @@ struct Media final {
     }
     core::Result<void> bind(app::WiredSession& session) {
         audio.begin_session();
-        return app::register_av_sinks(session, video, audio);
+        return app::register_av_sinks(session, video, audio, video_max_unacked);
     }
 };
 } // namespace aa::wireless_receiver

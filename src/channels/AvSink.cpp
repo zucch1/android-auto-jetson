@@ -143,9 +143,10 @@ core::Result<void> AvSink::setup(std::span<const std::byte> payload) {
             if (static_cast<unsigned>(profiles[i].codec) == static_cast<unsigned>(request.value().codec)) { announced_.push_back(i); }
         }
     } else { announced_.push_back(0); }
-    const auto result = send(protocol::encode_av_sink_ready(announced_, video ? 1U : window()));
+    const auto credit_window = window();
+    const auto result = send(protocol::encode_av_sink_ready(announced_, credit_window));
     observe(AvCreditEvent::ready, result ? std::nullopt : std::optional{result.error().code()},
-            video ? 1U : window());
+            credit_window);
     if (!result) { return result.error(); }
     if (video) {
         if (auto result = send(protocol::encode(protocol::VideoFocusNotification{focus_, true})); !result) {

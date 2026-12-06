@@ -1204,6 +1204,25 @@ TEST(WirelessAudioWorker, StopAndWaitCreditPolicyAdvertisesOne) {
     EXPECT_TRUE(audio.finish());
 }
 
+TEST(WirelessAudioWorker, VideoCreditWindowDefaultsToFourAndHonorsOverride) {
+    const std::array<std::uint32_t, 2> video_indices{0, 1};
+    for (const std::uint32_t expected : {4U, 1U}) {
+        auto gate = std::make_shared<SinkGate>();
+        audio::AudioRenderWorker audio{quiet_wireless_config(), {}, fake_router(gate)};
+        ASSERT_TRUE(audio.ready());
+        wr::Media media = expected == 4U ? wr::Media{audio} : wr::Media{audio, expected};
+        SessionHarness h;
+        ASSERT_NO_FATAL_FAILURE(h.start(media));
+        EXPECT_EQ(h.count_payload(0, 99, proto::encode_av_sink_ready(video_indices, expected).value()),
+                  1U);
+        EXPECT_EQ(h.count_payload(0, 99,
+                                  proto::encode_av_sink_ready(video_indices, expected == 4U ? 1U : 4U).value()),
+                  0U);
+        audio.stop();
+        EXPECT_TRUE(audio.finish());
+    }
+}
+
 struct WorkerReplay final {
     audio::RouterStats stats{};
     std::optional<aa::ErrorCode> failure{};

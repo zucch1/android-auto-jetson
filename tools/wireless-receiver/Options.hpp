@@ -48,6 +48,8 @@ inline constexpr const char *usage =
     "                       (default 120, max 180; 0 = arrival-time model)\n"
     "  --audio-max-unacked N  audio credit window advertised to the phone (1..8,\n"
     "                       default 4; 1 = stop-and-wait)\n"
+    "  --video-max-unacked N  video credit window advertised to the phone (1..8,\n"
+    "                       default 4; 1 = stop-and-wait)\n"
     "  --video-delay-ms N|match  hold video before forwarding it so it stays aligned\n"
     "                       with audio (default match: follow the audio playout\n"
     "                       offset, starting at --audio-playout-ms; N: fixed 0..180,\n"
@@ -79,6 +81,7 @@ struct Options final {
     std::int64_t audio_catch_up_watermark_ms{0};
     std::int64_t audio_playout_ms{120};
     std::uint32_t audio_max_unacked{audio::kWirelessCreditWindow};
+    std::uint32_t video_max_unacked{aa::tools::kWirelessVideoCreditWindow};
     std::optional<std::int64_t> video_delay_ms{}; // absent: match the audio playout
     bool video_pacing{true};
     std::int64_t duration_ms{};
@@ -163,6 +166,12 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
                 number == 0 || number > audio::AudioCreditPolicy::kMaxWindow)
                 return std::nullopt;
             options.audio_max_unacked = static_cast<std::uint32_t>(number);
+        } else if (arg == "--video-max-unacked") {
+            std::uint64_t number{};
+            if (!aa::tools::parse_uint64_strict(value, number) ||
+                number == 0 || number > aa::tools::kMaxVideoCreditWindow)
+                return std::nullopt;
+            options.video_max_unacked = static_cast<std::uint32_t>(number);
         } else if (arg == "--video-delay-ms") {
             if (!aa::tools::parse_video_delay_ms(value, options.video_delay_ms))
                 return std::nullopt;

@@ -33,8 +33,10 @@ class AvSink final : public protocol::MessageSink {
 public:
     using Send = std::function<core::Result<void>(std::vector<std::byte>)>;
 
-    AvSink(protocol::ServiceDescriptor service, protocol::MessageSink& raw, Send send)
-        : service_(std::move(service)), raw_(&raw), send_(std::move(send)) {}
+    AvSink(protocol::ServiceDescriptor service, protocol::MessageSink& raw, Send send,
+           std::uint32_t max_unacked = 1)
+        : service_(std::move(service)), raw_(&raw),
+          raw_window_(std::max<std::uint32_t>(1, max_unacked)), send_(std::move(send)) {}
 
     AvSink(protocol::ServiceDescriptor service, DeferredAvDelivery delivery, Send send)
         : service_(std::move(service)), deferred_(std::move(delivery)), send_(std::move(send)) {}
@@ -71,7 +73,7 @@ public:
 
 private:
     [[nodiscard]] std::uint32_t window() const noexcept {
-        return deferred_ ? std::max<std::uint32_t>(1, deferred_->window) : 1;
+        return deferred_ ? std::max<std::uint32_t>(1, deferred_->window) : raw_window_;
     }
     enum class AckFor : std::uint16_t { data = 0, codec_config = 1 };
     void observe(AvCreditEvent event, std::optional<ErrorCode> error = {}, std::uint32_t count = 0) const;
@@ -86,6 +88,7 @@ private:
 
     protocol::ServiceDescriptor service_;
     protocol::MessageSink* raw_{};
+    std::uint32_t raw_window_{1};
     std::optional<DeferredAvDelivery> deferred_;
     Send send_;
     std::function<core::Result<void>()> on_video_start_;

@@ -69,7 +69,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
                                                      audio_sink.failure_context()));
         return 3;
     }
-    Media media{audio_sink};
+    Media media{audio_sink, options.video_max_unacked};
     const aa::tools::PlayoutOptions playout_options{options.audio_playout_ms,
                                                     options.audio_catch_up_watermark_ms,
                                                     options.video_delay_ms,
@@ -92,7 +92,8 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     // video_delay_ms is always a number: the fixed hold, or the hold used
     // until the first playout write when video_hold is "match".
     log_line(aa::tools::media_policy_json("wireless_media_policy", playout_options,
-                                          options.audio_max_unacked, follow, video_hold));
+                                          options.audio_max_unacked, follow, video_hold,
+                                          options.video_max_unacked));
     // Receiver precedes ControlService so its confirmation observer is valid
     // throughout bus dispatch and the bus's final owner teardown.
     auto link_config = media.config(options.video_profiles);
