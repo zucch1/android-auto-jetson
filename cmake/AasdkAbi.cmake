@@ -16,7 +16,13 @@ set(SKIP_BUILD_PROTOBUF ON CACHE BOOL "Use native verified protobuf" FORCE)
 set(SKIP_BUILD_ABSL ON CACHE BOOL "No unpinned Abseil fetch" FORCE)
 set(AASDK_TEST OFF CACHE BOOL "Project ABI suite qualifies production sources" FORCE)
 set(AASDK_VERSION_OVERRIDE "0.0.0-task7" CACHE STRING "Pinned source qualification" FORCE)
+get_property(_aa_saved_rule_launch_compile GLOBAL PROPERTY RULE_LAUNCH_COMPILE)
 add_subdirectory("${AA_DEPENDENCY_STAGE}/aasdk" "${CMAKE_BINARY_DIR}/aasdk" EXCLUDE_FROM_ALL)
+# Upstream AASDK sets global RULE_LAUNCH_COMPILE to ccache unconditionally;
+# restore the parent's setting so AA_USE_CCACHE is the single source of truth
+# (no double `ccache ccache` when ON, and truly disabled when OFF).
+set_property(GLOBAL PROPERTY RULE_LAUNCH_COMPILE "${_aa_saved_rule_launch_compile}")
+unset(_aa_saved_rule_launch_compile)
 # Both upstream directories declare 17; override the actual targets, not a parent default.
 set_target_properties(aasdk aap_protobuf PROPERTIES
     CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)

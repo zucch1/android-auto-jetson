@@ -63,6 +63,7 @@
 #   AA_RELAY_EXTRA_RO       colon-separated extra host paths to expose read-only to bwrap/containers
 #                           (e.g. a toolchain installed outside /usr)
 #   AA_RELAY_STEP_TIMEOUT   seconds allowed per sandboxed step (default 3600)
+#   AA_RELAY_BUILD_JOBS     parallel build jobs for jetson-aarch64 (default 2)
 #
 # Zero secrets in this file: gh resolves credentials from the owner's own auth store, and
 # no sysroot content or credential-bearing path is embedded here.
@@ -109,6 +110,12 @@ usage() {
 }
 
 sandbox_request=${AA_RELAY_SANDBOX:-auto}
+build_jobs=${AA_RELAY_BUILD_JOBS:-2}
+case "$build_jobs" in
+    ''|*[!0-9]*|0*)
+        echo "error: AA_RELAY_BUILD_JOBS must be a positive integer (got '$build_jobs')" >&2
+        exit 64 ;;
+esac
 allowed_authors=("$repo_owner")
 positional=()
 while [ "$#" -gt 0 ]; do
@@ -373,7 +380,7 @@ else
         run_sandbox_step 10-configure cmake --preset jetson-aarch64
     fi
     if [ "$overall_rc" -eq 0 ]; then
-        run_sandbox_step 20-build cmake --build --preset jetson-aarch64
+        run_sandbox_step 20-build cmake --build --preset jetson-aarch64 --parallel "$build_jobs"
     fi
 fi
 # Test hooks replace validation and builds; their results are NEVER attestations.

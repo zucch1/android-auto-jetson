@@ -179,6 +179,7 @@ endforeach()
 add_test(NAME target_safety_coverage COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_SOURCE_DIR}/tests/target_safety/assert_coverage.py" "${CMAKE_BINARY_DIR}")
 
+include(cmake/HostTestLabels.cmake)
 add_subdirectory(tools/aa-ipc-bench)
 # Regression test for the CI classifier that defers ipc-bench-happy-600 on PRs
 # whose build of the benchmark is identical to the PR base.
