@@ -963,6 +963,15 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     # Pairing a subset of slots or frames can move the signed contract either way.
     if receiver_media or display_lost:
         tainted["av_signed_contract"] = "media_telemetry_lost" if receiver_media else "display_log_incomplete"
+    av_crit = by_name["av_signed_contract"]
+    if "av_signed_contract" not in tainted and av_crit["passed"] is False:
+        # A drive too short for one full 5 s window after the startup grace
+        # has nothing to score the window mean on: that is unscored, not a
+        # violation. Every other clause that did fail stays a FAIL.
+        av_clauses = av_crit.get("clauses") or {}
+        unscored = av_crit.get("worst_window_mean_ms") is None
+        if unscored and all(ok for name, ok in av_clauses.items() if name != "window_mean"):
+            tainted["av_signed_contract"] = "no_scored_windows"
     if same_applies:
         if receiver_media or display_lost:
             same_taint = "media_telemetry_lost" if receiver_media else "display_log_incomplete"

@@ -607,6 +607,17 @@ class AnalyzerTests(unittest.TestCase):
         fail_res = self.analyze(Run(duration=19).idr("consumer", 2.0, 2.0))
         self.assertEqual(fail_res["verdict"], "FAIL", fail_res)
 
+    def test_short_drive_av_without_scored_window_is_unscored_not_fail(self) -> None:
+        # #332 review P3: a 12 s drive has no full 5 s window after the 10 s
+        # A/V startup grace. With healthy skew it must stay BLOCKED, not FAIL.
+        res = self.analyze(Run(duration=12))
+        av = criterion(res, "av_signed_contract")
+        self.assertEqual(res["verdict"], "BLOCKED", res)
+        self.assertIsNone(av["worst_window_mean_ms"])
+        self.assertEqual(av["inconclusive"], "no_scored_windows")
+        self.assertIn("av_signed_contract:no_scored_windows", res["blocked_on"])
+        self.assertTrue(av["clauses"]["coverage"] and av["clauses"]["hard_cap"])
+
     def test_p3_3_explicit_threshold_keys_replace_repurposed_floor_fps(self) -> None:
         result = self.analyze(Run(fps=30, duration=60))
         fps = criterion(result, "painted_fps_per_window")
