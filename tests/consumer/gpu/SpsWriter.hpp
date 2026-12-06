@@ -207,13 +207,14 @@ inline std::vector<std::uint8_t> h264_sps(const H264Sps& sps) {
     return nal;
 }
 
-// A Baseline (CAVLC) PPS, ID 0 on SPS 0.
-inline std::vector<std::uint8_t> h264_pps(bool redundant_pic_cnt_present = false) {
+// A Baseline (CAVLC) PPS of ID `id` (0 unless given) on SPS 0.
+inline std::vector<std::uint8_t> h264_pps(bool redundant_pic_cnt_present = false, std::uint32_t id = 0,
+                                          bool bottom_poc_present = false) {
     BitWriter w;
-    w.ue(0);       // pic_parameter_set_id
+    w.ue(id);      // pic_parameter_set_id
     w.ue(0);       // seq_parameter_set_id
     w.flag(false); // entropy_coding_mode_flag
-    w.flag(false); // bottom_field_pic_order_in_frame_present_flag
+    w.flag(bottom_poc_present); // bottom_field_pic_order_in_frame_present_flag
     w.ue(0);       // num_slice_groups_minus1
     w.ue(0);       // num_ref_idx_l0_default_active_minus1
     w.ue(0);       // num_ref_idx_l1_default_active_minus1
@@ -272,6 +273,9 @@ struct H264Slice {
     std::uint32_t pps_id{0};
     unsigned frame_num_bits{4};
     unsigned poc_lsb_bits{6};
+    std::optional<std::int32_t> delta_bottom{}; // behind the POC lsb, for a PPS with the flag
+    std::optional<std::uint32_t> redundant_pic_cnt{}; // for a PPS with redundant_pic_cnt_present_flag
+    std::uint8_t data{0xa5}; // the first byte that stands for the slice data
 };
 inline std::vector<std::uint8_t> h264_slice(const H264Slice& slice) {
     BitWriter w;
@@ -283,7 +287,13 @@ inline std::vector<std::uint8_t> h264_slice(const H264Slice& slice) {
         w.ue(slice.idr_pic_id);
     }
     w.u(slice.poc_lsb_bits, slice.poc_lsb);
-    w.u(8, 0xa5); // slice data
+    if (slice.delta_bottom) {
+        w.se(*slice.delta_bottom);
+    }
+    if (slice.redundant_pic_cnt) {
+        w.ue(*slice.redundant_pic_cnt);
+    }
+    w.u(8, slice.data); // slice data
     w.u(8, 0x5a);
     std::vector<std::uint8_t> nal{static_cast<std::uint8_t>((slice.reference ? 0x20U : 0U) | (slice.idr ? 5U : 1U))};
     const auto payload = w.rbsp();
@@ -331,6 +341,9 @@ struct H265Sps {
     std::uint32_t profile_space{0};
     std::uint32_t profile_idc{1};
     bool reserved_bit{false}; // a set bit among the reserved ones of profile_tier_level
+    // The first 32 of the 44 bits behind the source flags: constraint flags from
+    // profile 4 on (RExt, as an x265 Main Intra stream sets), reserved before.
+    std::uint32_t reserved_high{0};
     std::uint32_t level_idc{93};
     std::uint32_t sub_layer_reserved{0};
     std::vector<RefSet> ref_sets{}; // replaces the one set of `set_pictures`
@@ -362,7 +375,7 @@ inline std::vector<std::uint8_t> h265_sps(const H265Sps& sps) {
     w.u(5, sps.profile_idc);
     w.u(32, 0x60000000);
     w.u(4, 0x9);
-    w.u(32, 0);
+    w.u(32, sps.reserved_high);
     w.u(12, sps.reserved_bit ? 1 : 0);
     w.u(8, sps.level_idc); // general_level_idc
     for (std::uint32_t i = 0; i < sps.sub_layers_minus1; ++i) {

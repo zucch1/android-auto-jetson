@@ -586,7 +586,7 @@ std::vector<std::uint8_t> idr_with_sps(const std::vector<std::uint8_t>& sps) {
 
 // A P slice of the known 720p IDR's stream (header, then filler): the slice
 // header fields come from that IDR's own parameter sets.
-std::vector<std::uint8_t> p_slice(std::uint32_t first_mb, std::uint32_t frame_num = 1) {
+std::vector<std::uint8_t> p_slice(std::uint32_t first_mb, std::uint32_t frame_num = 1, std::uint8_t data = 0xa5) {
     SliceContext context;
     static_cast<void>(inspect_access_unit(VideoCodec::h264, idr_au(), &context));
     const auto& sps = context.sps.begin()->second;
@@ -596,7 +596,8 @@ std::vector<std::uint8_t> p_slice(std::uint32_t first_mb, std::uint32_t frame_nu
                              .poc_lsb = 2 * frame_num,
                              .pps_id = context.pps.begin()->first,
                              .frame_num_bits = sps.frame_num_bits,
-                             .poc_lsb_bits = sps.poc_type == 0 ? sps.poc_lsb_bits : 0U});
+                             .poc_lsb_bits = sps.poc_type == 0 ? sps.poc_lsb_bits : 0U,
+                             .data = data});
 }
 
 std::string event_line(Harness& harness, const std::string& name) {
@@ -836,6 +837,46 @@ TEST(ZeroCopyInputMode, ASliceOrderThatDoesNotStartAtMacroblockZeroIsOnePicture)
     const auto payloads = harness.decoder->output_payloads();
     ASSERT_EQ(payloads.size(), units.size() + 2); // the known IDR, the IDR, the units
     EXPECT_EQ(std::vector<std::vector<std::uint8_t>>(payloads.end() - 3, payloads.end()), units);
+}
+
+// A unit the session refuses never reaches the decoder, so what it carries must
+// not reach the slice context either: a PPS in a unit refused for its timestamp
+// (it is not newer than the last) may not change how the next slices are read.
+// POC type 0, whose slice headers carry delta_pic_order_cnt_bottom when the PPS
+// says so.
+TEST(ZeroCopyInputMode, ARefusedUnitsParameterSetsDoNotChangeHowLaterSlicesAreRead) {
+    const auto entry = idr_with_sps(test::h264_sps({}));
+    SliceContext known;
+    static_cast<void>(inspect_access_unit(VideoCodec::h264, entry, &known));
+    ASSERT_EQ(known.pps.size(), 1U);
+    const std::uint32_t pps_id = known.pps.begin()->first;
+    ASSERT_EQ(known.pps.begin()->second.sps_id, 0U); // the writer's PPS names SPS 0
+    ASSERT_FALSE(known.pps.begin()->second.bottom_poc_present);
+    ASSERT_EQ(known.sps.at(0).poc_type, 0U);
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(entry));
+    // The same PPS ID with bottom_field_pic_order_in_frame_present_flag set,
+    // under a timestamp that is not newer: refused as it is.
+    ipc::VideoAccessUnit stale;
+    stale.frame = 99;
+    stale.sequence = 990;
+    stale.timestamp_ns = 1;
+    stale.payload = annex_b_of({test::h264_pps(false, pps_id, true)});
+    const auto refused = harness.session->submit(stale);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().code(), ErrorCode::invalid_argument);
+    // A two-slice picture whose slices differ only in their data: read with the
+    // refused flag, the first bits of the data would be a delta_bottom that differs.
+    const auto slice = [pps_id](std::uint32_t first_mb, std::uint8_t data) {
+        return test::h264_slice({.first_mb = first_mb, .frame_num = 1, .poc_lsb = 2, .pps_id = pps_id, .data = data});
+    };
+    const auto sliced = annex_b_of({slice(0, 0xa5), slice(1, 0x5a)});
+    ASSERT_TRUE(harness.submit(sliced)) << harness.session->report().last_refusal;
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty() && harness.frames().back() == 2; }));
+    EXPECT_FALSE(harness.session->report().worker_fault);
+    EXPECT_EQ(harness.decoder->output_payloads().back(), sliced);
 }
 
 // A real second picture in the unit is refused whichever order its slices

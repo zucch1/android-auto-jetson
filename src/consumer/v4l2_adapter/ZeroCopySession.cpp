@@ -1485,7 +1485,10 @@ ZeroCopySession::~ZeroCopySession() { close(); }
 core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
     const auto codec = shared_->config.caps.codec;
     const std::lock_guard lock{shared_->mutex};
-    AccessUnitInfo info = inspect_access_unit(codec, unit.payload, &shared_->slice_context);
+    // Read on a copy: the unit's parameter sets reach the session's context only
+    // if the unit is accepted, below. A refused one is never seen by the decoder.
+    SliceContext staged = shared_->slice_context;
+    AccessUnitInfo info = inspect_access_unit(codec, unit.payload, &staged);
     if (shared_->closed || shared_->eos_requested) {
         return Error{ErrorCode::invalid_argument};
     }
@@ -1545,6 +1548,7 @@ core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
     accepted.data = unit.payload;
     shared_->intake_bytes += accepted.data.size();
     shared_->intake.push_back(std::move(accepted));
+    shared_->slice_context = std::move(staged);
     shared_->last_timestamp = unit.timestamp_ns;
     if (entry) {
         shared_->intake_gap = false;

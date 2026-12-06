@@ -82,6 +82,9 @@ struct SliceContext final {
         // redundant_pic_cnt_present_flag, or slice groups (not followed): redundant
         // slices, which repeat a picture's macroblocks, may be there.
         bool redundant_slices{};
+        // redundant_pic_cnt_present_flag itself, known only without slice groups:
+        // every slice header then has redundant_pic_cnt behind the picture order.
+        bool redundant_pic_cnt_present{};
     };
     std::map<std::uint32_t, Sps> sps;
     std::map<std::uint32_t, Pps> pps;
@@ -104,7 +107,8 @@ struct AccessUnitInfo final {
     // missing from its end, which only the next unit shows. H.264 follows
     // §7.4.1.2.4 (a change of frame_num, PPS, reference-ness, picture order
     // count, IDR-ness or idr_pic_id starts a picture), so Baseline arbitrary
-    // slice order (first_mb_in_slice 40, then 0) is one picture. A unit is a
+    // slice order (first_mb_in_slice 40, then 0) is one picture, and so is a
+    // redundant slice (redundant_pic_cnt above 0) on another PPS. A unit is a
     // `continuation` when its first picture has no slice at macroblock 0 (H.265:
     // no first_slice_segment_in_pic_flag). Without the headers of its slices
     // (parameter sets never seen) a second slice at macroblock 0 starts a picture.

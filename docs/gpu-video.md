@@ -629,11 +629,12 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
     - `held_dpb_off`: complete frames refused but `DISABLE_DPB` asked and taken. The hold is still there, with the
       buffer off: pictures arrive in decode order, which the verdict showed to be the output order. This is not the
       default mode.
-    - `partial`: complete frames taken, `DISABLE_DPB` refused. No one-AU hold, but a POC type 0 stream keeps the
-      reorder hold. A POC type 2 stream (or any one with no reordering) comes out without waiting for the next
-      access unit, in order and safe, because the decoded picture buffer is kept. The refusal is logged
-      (`gpu_decoder_control_refused`, `input_mode: partial`) and the handle stays out of `automatic` as before; the
-      code does not change the mode of a refusal.
+    - `partial`: complete frames taken, `DISABLE_DPB` refused. The decoded picture buffer is kept, so pictures stay in
+      output order and safe, and a POC type 0 stream keeps the reorder hold. A stream with no reordering (POC type 2,
+      or none stated) MAY come out before the next access unit, but this is not promised: measurement E15 (a POC
+      type 0 Baseline stream with zero reorder frames) still showed up to one AU of hold with the buffer retained.
+      The refusal is logged (`gpu_decoder_control_refused`, `input_mode: partial`) and the handle stays out of
+      `automatic` as before; the code does not change the mode of a refusal.
   - `gpu_open` logs `complete_frames` and `disable_dpb`, and the SPS facts and verdict: `profile_idc`, `poc_type`,
     `max_num_reorder`, `max_references` (-1 when not stated) and `dpb_gate` (`skippable`, `several_references`,
     `may_reorder` or `unproven`).

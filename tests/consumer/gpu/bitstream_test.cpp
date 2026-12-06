@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <fstream>
 #include <initializer_list>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <vector>
@@ -1089,6 +1091,34 @@ TEST(BitstreamReorder, H264ReservedUnknownAndInconsistentFieldsAreUnproven) {
     EXPECT_EQ(verdict(sps), DpbVerdict::unproven);
 }
 
+// Level 1b is level_idc 9, or level_idc 11 with constraint_set3_flag in the
+// Baseline, Main and Extended profiles: MaxDpbMbs 396, not level 1.1's 900. At
+// 176x144 (99 macroblocks) that is four frames, not nine.
+TEST(BitstreamReorder, H264Level1bHoldsFourFramesAt176x144) {
+    const auto verdict = [](std::uint8_t profile, std::uint8_t constraints, std::uint8_t level, std::uint32_t refs) {
+        return h264_info({.profile_idc = profile,
+                          .constraints = constraints,
+                          .level_idc = level,
+                          .poc_type = 2,
+                          .max_num_ref_frames = refs,
+                          .width_mbs = 11,
+                          .height_mbs = 9,
+                          .vui = false})
+            .dpb;
+    };
+    for (const std::uint8_t profile : {std::uint8_t{66}, std::uint8_t{77}, std::uint8_t{88}}) {
+        SCOPED_TRACE(int{profile});
+        EXPECT_EQ(verdict(profile, 0x10, 11, 5), DpbVerdict::unproven); // 1b: five frames are too many
+        EXPECT_EQ(verdict(profile, 0x10, 11, 4), DpbVerdict::several_references);
+        EXPECT_EQ(verdict(profile, 0x00, 11, 5), DpbVerdict::several_references); // level 1.1
+    }
+    EXPECT_EQ(verdict(66, 0, 9, 5), DpbVerdict::unproven);
+    EXPECT_EQ(verdict(66, 0, 9, 4), DpbVerdict::several_references);
+    EXPECT_EQ(verdict(66, 0xd0, 11, 5), DpbVerdict::unproven); // constrained baseline, set 3
+    // constraint_set3_flag in another profile is not level 1b.
+    EXPECT_EQ(verdict(100, 0x10, 11, 5), DpbVerdict::several_references);
+}
+
 TEST(BitstreamReorder, H265ReservedUnknownAndInconsistentFieldsAreUnproven) {
     const auto verdict = [](const test::H265Sps& sps) { return h265_info(sps).dpb; };
     EXPECT_EQ(verdict(eligible_h265()), DpbVerdict::skippable);
@@ -1119,6 +1149,67 @@ TEST(BitstreamReorder, H265ReservedUnknownAndInconsistentFieldsAreUnproven) {
     EXPECT_NE(verdict(sps), DpbVerdict::unproven);
     sps.max_dec_pic_buffering_minus1 = {6};
     EXPECT_EQ(verdict(sps), DpbVerdict::unproven);
+}
+
+// profile_tier_level() has 44 bits behind the source flags whatever they hold:
+// profiles from 4 on (RExt, which x265's Main Intra is) put constraint flags
+// there, and the level that follows is read from a fixed place.
+TEST(BitstreamReorder, H265ProfileTierLevelAlwaysReadsAllItsReservedBits) {
+    // max_12bit, max_10bit, max_8bit, max_420chroma, intra and lower_bit_rate.
+    auto sps = eligible_h265();
+    sps.profile_idc = 4;
+    sps.reserved_high = 0xea800000U;
+    const auto info = h265_info(sps);
+    ASSERT_TRUE(info.sequence);
+    EXPECT_EQ(info.sequence->visible, (Rect{0, 0, 1280, 720}));
+    EXPECT_EQ(info.sequence->bit_depth, 8);
+    EXPECT_EQ(info.dpb, DpbVerdict::skippable);
+    // Reserved in Main: the verdict goes, the rest is still read where it is.
+    sps.profile_idc = 1;
+    const auto main = h265_info(sps);
+    ASSERT_TRUE(main.sequence);
+    EXPECT_EQ(main.sequence->visible, (Rect{0, 0, 1280, 720}));
+    EXPECT_EQ(main.dpb, DpbVerdict::unproven);
+}
+
+// A real SPS: `ffmpeg -f lavfi -i color=gray:s=1280x720 -frames:v 1 -c:v libx265
+// -x265-params profile=main-intra:keyint=1 -f hevc` (profile_idc 4 with the
+// intra constraint flags), as it came out of the encoder.
+TEST(BitstreamReorder, ARealX265MainIntraSpsParses) {
+    const std::vector<std::uint8_t> nal{0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9f,
+                                        0xa8, 0x00, 0x00, 0x03, 0x00, 0x00, 0x5d, 0xa0, 0x02, 0x80,
+                                        0x80, 0x2d, 0x16, 0x5b, 0xa9, 0x24, 0xca, 0xf0, 0x16, 0x80,
+                                        0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x0f, 0x04};
+    const auto info = inspect_nal(VideoCodec::h265, nal);
+    ASSERT_FALSE(info.error) << *info.error;
+    ASSERT_TRUE(info.sequence);
+    EXPECT_EQ(info.sequence->profile_idc, 4);
+    EXPECT_EQ(info.sequence->visible, (Rect{0, 0, 1280, 720}));
+    EXPECT_EQ(info.sequence->bit_depth, 8);
+}
+
+// Every committed fixture is read to its picture size, by profile or not.
+TEST(Bitstream, TheCommittedFixturesParse) {
+    struct Fixture {
+        const char* file;
+        VideoCodec codec;
+        std::uint32_t width;
+        std::uint32_t height;
+    };
+    for (const Fixture& fixture : {Fixture{"h265_480p30_gray_1f.hevc", VideoCodec::h265, 800, 480},
+                                   Fixture{"h265_1440p60_gray_1f.hevc", VideoCodec::h265, 2560, 1440},
+                                   Fixture{"h264_480p30_full_left_1f.h264", VideoCodec::h264, 800, 480},
+                                   Fixture{"h264_1080p60_gray_1f.h264", VideoCodec::h264, 1920, 1080},
+                                   Fixture{"h264_720p30_baseline_90f.h264", VideoCodec::h264, 1280, 720}}) {
+        SCOPED_TRACE(fixture.file);
+        std::ifstream file{std::string{AA_GPU_TEST_MEDIA_DIR} + "/" + fixture.file, std::ios::binary};
+        ASSERT_TRUE(file.is_open());
+        const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+        const auto info = inspect_access_unit(fixture.codec, bytes);
+        ASSERT_FALSE(info.error) << *info.error;
+        ASSERT_TRUE(info.sequence);
+        EXPECT_EQ(info.sequence->visible, (Rect{0, 0, fixture.width, fixture.height}));
+    }
 }
 
 // H.265 equations 7-61 and 7-62: an entry of the reference set whose shifted POC
@@ -1246,6 +1337,31 @@ TEST(BitstreamFraming, H264RedundantSlicesAreNoNewPicture) {
               PictureFraming::whole);
     EXPECT_EQ(slices.framing({Slices::p(0), Slices::p(0)}), PictureFraming::whole);
     EXPECT_EQ(slices.framing({Slices::p(0, 1), Slices::p(0, 2)}), PictureFraming::several_pictures); // frame_num differs
+}
+
+// A redundant slice (redundant_pic_cnt above 0) may use another PPS and repeat
+// macroblocks of the picture; §7.4.1.2.4 compares primary slices only.
+TEST(BitstreamFraming, H264ARedundantSliceOnAnotherPpsBelongsToThePicture) {
+    SliceContext context;
+    const auto inspect = [&context](std::initializer_list<std::vector<std::uint8_t>> nals) {
+        const auto info = inspect_access_unit(VideoCodec::h264, test::annex_b(nals), &context);
+        EXPECT_FALSE(info.error) << *info.error;
+        return info.framing;
+    };
+    ASSERT_EQ(inspect({test::h264_sps({.vui = false}), test::h264_pps(true, 0), test::h264_pps(true, 1),
+                       test::h264_slice({.idr = true, .frame_num = 0, .poc_lsb = 0, .redundant_pic_cnt = 0})}),
+              PictureFraming::whole);
+    const auto slice = [](std::uint32_t first_mb, std::uint32_t pps_id, std::uint32_t count) {
+        return test::h264_slice({.first_mb = first_mb, .frame_num = 1, .poc_lsb = 2, .pps_id = pps_id,
+                                 .redundant_pic_cnt = count});
+    };
+    // A primary slice at macroblock 0 on PPS 0, a redundant one at 40 on PPS 1.
+    EXPECT_EQ(inspect({slice(0, 0, 0), slice(40, 1, 1)}), PictureFraming::whole);
+    EXPECT_EQ(inspect({slice(0, 0, 0), slice(40, 1, 1), slice(20, 0, 0)}), PictureFraming::whole);
+    // A redundant copy of macroblock 0 is still no new picture.
+    EXPECT_EQ(inspect({slice(0, 0, 0), slice(0, 1, 1)}), PictureFraming::whole);
+    // Two primary slices on different PPS are two pictures.
+    EXPECT_EQ(inspect({slice(0, 0, 0), slice(40, 1, 0)}), PictureFraming::several_pictures);
 }
 
 } // namespace

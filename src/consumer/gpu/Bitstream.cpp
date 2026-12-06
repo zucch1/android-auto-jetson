@@ -246,7 +246,12 @@ struct ParsedSps {
 };
 
 // MaxDpbMbs of an H.264 level (Table A-1); 0 for a level_idc the table lacks.
-std::uint32_t h264_max_dpb_mbs(std::uint32_t level_idc) {
+// Level 1b is level_idc 9, or level_idc 11 with constraint_set3_flag in the
+// Baseline, Main and Extended profiles (A.3.1): 396, not level 1.1's 900.
+std::uint32_t h264_max_dpb_mbs(std::uint32_t level_idc, bool level_1b) {
+    if (level_1b) {
+        return 396;
+    }
     switch (level_idc) {
     case 9: case 10: return 396;
     case 11: return 900;
@@ -306,7 +311,8 @@ std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, Parse
     Bits bits(payload);
     info.profile_idc = static_cast<std::uint8_t>(bits.u(8));
     // constraint_set0..5_flag, then reserved_zero_2bits, which shall be 0.
-    require(sound, (bits.u(8) & 3U) == 0);
+    const std::uint32_t constraints = bits.u(8);
+    require(sound, (constraints & 3U) == 0);
     info.level_idc = static_cast<std::uint8_t>(bits.u(8));
     sps.id = bits.ue(); // seq_parameter_set_id
     require(sound, sps.id <= 31);
@@ -389,7 +395,9 @@ std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, Parse
     info.coded_height = height_units * 16;
     // MaxDpbFrames of the level at this size: max_num_ref_frames and the VUI's
     // max_dec_frame_buffering may not exceed it, and an unknown level is no proof.
-    const std::uint32_t level_mbs = h264_max_dpb_mbs(info.level_idc);
+    const bool level_1b = info.level_idc == 11 && (constraints & 0x10U) != 0
+        && (info.profile_idc == 66 || info.profile_idc == 77 || info.profile_idc == 88);
+    const std::uint32_t level_mbs = h264_max_dpb_mbs(info.level_idc, level_1b);
     const std::uint32_t max_dpb_frames = std::min(level_mbs / (width_mbs * height_units), 16U);
     require(sound, level_mbs != 0 && references <= max_dpb_frames);
     info.visible = Rect{0, 0, info.coded_width, info.coded_height};
@@ -436,8 +444,11 @@ void profile_tier_level(Bits& bits, std::uint32_t sub_layers_minus1, SequenceInf
     require(sound, info.profile_idc >= 1 && info.profile_idc <= 11);
     bits.skip(32 + 4); // compatibility flags, source flags
     // 43 reserved bits and inbld/reserved: constraint flags from profile 4 on.
-    const bool reserved_zero = bits.u(32) == 0 && bits.u(12) == 0;
-    require(sound, reserved_zero || info.profile_idc > 3);
+    // Both are read whatever the first holds: the 44 bits are all there, and the
+    // level that follows is at a fixed place.
+    const std::uint32_t reserved_high = bits.u(32);
+    const std::uint32_t reserved_low = bits.u(12);
+    require(sound, (reserved_high == 0 && reserved_low == 0) || info.profile_idc > 3);
     info.level_idc = static_cast<std::uint8_t>(bits.u(8));
     std::array<bool, 8> profile{};
     std::array<bool, 8> level{};
@@ -826,6 +837,7 @@ struct SliceHead final {
     bool idr{};
     bool reference{}; // nal_ref_idc is not 0
     bool redundant{}; // its PPS allows redundant slices
+    std::uint32_t redundant_pic_cnt{}; // 0 for a primary slice, and when not read
     std::uint32_t pps_id{};
     std::uint32_t frame_num{};
     std::uint32_t idr_pic_id{};
@@ -878,6 +890,9 @@ SliceHead slice_head(bool h264, unsigned type, std::uint8_t nal_header, std::spa
             head.delta[1] = bits.se();
         }
     }
+    if (pps->second.redundant_pic_cnt_present) {
+        head.redundant_pic_cnt = bits.ue();
+    }
     head.complete = bits.good();
     return head;
 }
@@ -886,7 +901,9 @@ SliceHead slice_head(bool h264, unsigned type, std::uint8_t nal_header, std::spa
 // slice `previous`. A second slice at macroblock 0 (`picture_has_start`) starts
 // one too: a picture covers each macroblock once, unless redundant slices exist.
 bool h264_new_picture(const SliceHead& previous, const SliceHead& head, bool picture_has_start) {
-    if (!previous.readable || !head.readable) {
+    // §7.4.1.2.4 compares primary coded slices: a redundant slice (redundant_pic_cnt
+    // above 0) may use another PPS and repeats macroblocks, and starts nothing.
+    if (!previous.readable || !head.readable || head.redundant_pic_cnt != 0) {
         return false;
     }
     if (previous.idr != head.idr || previous.reference != head.reference
@@ -912,6 +929,7 @@ void remember_h264_pps(std::span<const std::uint8_t> payload, SliceContext& cont
     const bool bottom = bits.flag();
     // Past the slice groups (not followed: redundant slices assumed) to the flag.
     bool redundant = bits.ue() != 0; // num_slice_groups_minus1
+    bool count_present = false;
     if (!redundant) {
         bits.ue();    // num_ref_idx_l0_default_active_minus1
         bits.ue();    // num_ref_idx_l1_default_active_minus1
@@ -920,12 +938,13 @@ void remember_h264_pps(std::span<const std::uint8_t> payload, SliceContext& cont
         bits.se();    // pic_init_qs_minus26
         bits.se();    // chroma_qp_index_offset
         bits.skip(2); // deblocking_filter_control_present_flag, constrained_intra_pred_flag
-        redundant = bits.flag(); // redundant_pic_cnt_present_flag
+        count_present = bits.flag(); // redundant_pic_cnt_present_flag
+        redundant = count_present;
     }
     if (id <= 255) {
         context.pps.erase(id);
         if (bits.good() && sps_id <= 31) {
-            context.pps[id] = SliceContext::Pps{sps_id, bottom, redundant};
+            context.pps[id] = SliceContext::Pps{sps_id, bottom, redundant, count_present};
         }
     }
 }
@@ -1098,9 +1117,9 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
                     first_picture = false;
                     picture_at_start = false;
                 }
-                picture_at_start = picture_at_start || head.at_start;
-                if (head.readable) {
-                    last = head;
+                picture_at_start = picture_at_start || (head.at_start && head.redundant_pic_cnt == 0);
+                if (head.readable && head.redundant_pic_cnt == 0) {
+                    last = head; // later slices are compared with a primary one
                 }
                 has_picture_start = true;
             } else if (type == (h264 ? 9U : 35U)) {
