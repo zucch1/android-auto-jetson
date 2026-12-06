@@ -19,7 +19,9 @@ set(idle_host_tests
     # Sub-2 s wall-clock bounds found in review of 1079736.
     dbus_contract_boundary system_helper_unit dummy_display_contract_render
     dummy_display_startup_readiness wireless_e2e_production wireless_e2e_composed_coordinator
-    target_safety_diag_writer
+    target_safety_ceiling_budget target_safety_ceiling_guard target_safety_ceiling_stdin
+    target_safety_diag_frames target_safety_diag_heartbeat target_safety_diag_writer
+    target_safety_sizing_collector
     target_safety_sizing_admission target_safety_sizing_bundle target_safety_sizing_sqlite_stdin
     # Wired perf suites that assert real-clock wall-time bounds on subprocess stops/timeouts/readiness.
     # Pure schema, contract, build-guard, and mocked-clock wired_perf_* suites run in parallel.
@@ -72,7 +74,8 @@ foreach(test IN LISTS host_tests)
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()
     # target_safety_* suites each receive an isolated per-test TMPDIR under the build dir
-    # so they run in parallel (target_safety_diag_writer remains in idle_host_tests above).
+    # so they run in parallel; suites with real elapsed-time bounds or shallow-TMPDIR watch
+    # ceilings remain in idle_host_tests above.
     if(test IN_LIST idle_host_tests)
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()

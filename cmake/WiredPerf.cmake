@@ -74,7 +74,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         add_test(NAME wired_drive_smoke_${shard} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/common/run_unittest_shard.py"
             --start-dir "${CMAKE_SOURCE_DIR}/tests/wired_qa"
-            --pattern "test_drive_smoke.py"
+            --pattern "test*.py"
             --shard "${shard}/4"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/wired_qa")
         set_tests_properties(wired_drive_smoke_${shard} PROPERTIES TIMEOUT 180)
@@ -85,7 +85,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         add_test(NAME wireless_qa_transport_${shard} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/common/run_unittest_shard.py"
             --start-dir "${CMAKE_SOURCE_DIR}/tests/wireless_qa"
-            --pattern "test_wireless_transport.py"
+            --pattern "test*.py"
             --shard "${shard}/4"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/wireless_qa")
         set_tests_properties(wireless_qa_transport_${shard} PROPERTIES TIMEOUT 180)

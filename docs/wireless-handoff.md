@@ -346,14 +346,16 @@ an unrelated pending binding survives. The inherited 1000 ms total attempt,
 
 ```sh
 cmake --build build/host-dev -j2
-ctest --test-dir build/host-dev -R wireless_e2e --output-on-failure
+ctest --test-dir build/host-dev -L wireless_e2e --output-on-failure
 ctest --test-dir build/host-dev -R wireless_recovery --output-on-failure
 qa_dir=$(mktemp -d)
 python3 -B tools/wireless-qa/wireless_recovery_qa.py run --build build/host-dev \
   --out "$qa_dir/wireless-recovery.json"
 ```
 
-The 27 `wireless_e2e` groups run the D6 matrix. The `wireless_recovery` groups
+The 32 `wireless_e2e`-labeled groups (the `wireless_e2e_*` suites plus the 14 shared
+`system_helper_*` lifecycle, snapshot, bootstrap, authority, secrets, BlueZ, and
+retirement suites) run the D6 matrix. The `wireless_recovery` groups
 run R01-R11 plus validator mutation gates; see
 [qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md)
 for the evidence contract and sign-off requirements. One end-to-end case composes the

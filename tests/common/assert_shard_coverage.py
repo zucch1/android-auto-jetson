@@ -16,17 +16,36 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from run_unittest_shard import discover_sorted_cases, parse_shard, select_cases_for_argv  # noqa: E402
 
 SHARDED_SUITES = [
-    ("wired_drive_smoke", 4, ROOT / "tests/wired_qa", "test_drive_smoke.py"),
-    ("wireless_qa_transport", 4, ROOT / "tests/wireless_qa", "test_wireless_transport.py"),
+    ("wired_drive_smoke", 4, ROOT / "tests/wired_qa", "test*.py"),
+    ("wireless_qa_transport", 4, ROOT / "tests/wireless_qa", "test*.py"),
     ("wired_qualification", 6, ROOT / "tests/qualification", "test_*.py"),
     ("wired_recovery_qa_gates", 4, ROOT / "tests/wired_e2e", "test_recovery_qa_gates.py"),
 ]
+
+SERIAL_WIRED_RECEIVER_TIMING_CASES = (
+    "WiredReceiver.StdoutLogLosslessSubmitIsBoundedOnceRunningStopsWithAStuckSink",
+    "WiredReceiver.StdoutLogFinishIsBoundedWhenTheSinkNeverReturns",
+    "WiredReceiver.StdoutLogMediaTelemetryNeverBlocksOnAStalledSink",
+    "WiredReceiver.VideoOutletPerAccessUnitObserverNeverBlocksOnAFullStalledStdoutQueue",
+    "WiredReceiver.StdoutLogShutdownWaitStillDeliversOnAHealthySink",
+    "WiredReceiver.StdoutLogFinishAbandonsStalledSinkWithParkedRecords",
+)
+
+SERIAL_TARGET_SAFETY_TIMING_SUITES = (
+    "target_safety_ceiling_budget",
+    "target_safety_ceiling_guard",
+    "target_safety_ceiling_stdin",
+    "target_safety_diag_frames",
+    "target_safety_diag_heartbeat",
+    "target_safety_diag_writer",
+    "target_safety_sizing_collector",
+)
 
 _CMAKE_TOKEN_RE = re.compile(r'\[=\[(.*?)\]=\]|"((?:[^"\\]|\\.)*)"|([^\s()]+)')
 
 
 def _parse_add_test_tokens(text: str, name: str) -> list[str]:
-    match = re.search(rf'add_test\((?:\[=\[)?{re.escape(name)}(?:\]=\])?([^\n]*)\)', text)
+    match = re.search(rf'add_test\((?:\[=\[{re.escape(name)}\]=\]|{re.escape(name)})(?=\s)([^\n]*)\)', text)
     assert match is not None, f"missing CTest registration for {name}"
     tokens: list[str] = []
     for bracket, quoted, bare in _CMAKE_TOKEN_RE.findall(match.group(1)):
@@ -95,6 +114,70 @@ def _assert_second_recovery_testcase_selected() -> None:
         sys.path[:] = saved_path
 
 
+def _assert_second_module_selected(suite_prefix: str, total: int, src: Path, pattern: str) -> None:
+    """Verify a newly added second test module in a directory-wide suite is selected by a shard."""
+    extra_mod_name = "test_other_regression"
+    extra_cls_name = "_ExtraModuleTestCase"
+    extra_case_name = "test_second_module_is_selected"
+    extra_code = (
+        "import unittest\n\n\n"
+        f"class {extra_cls_name}(unittest.TestCase):\n"
+        f"    def {extra_case_name}(self):\n"
+        "        pass\n"
+    )
+    saved_orig = sys.modules.pop(src.stem, None)
+    saved_extra = sys.modules.pop(extra_mod_name, None)
+    saved_path = list(sys.path)
+    try:
+        with tempfile.TemporaryDirectory(prefix=f"aa-{suite_prefix}-mod-check-") as tmp:
+            tmp_dir = Path(tmp)
+            shutil.copy2(src, tmp_dir / src.name)
+            (tmp_dir / f"{extra_mod_name}.py").write_text(extra_code, encoding="utf-8")
+
+            union_ids: list[str] = []
+            for idx in range(1, total + 1):
+                _, _, selected = select_cases_for_argv([
+                    "--start-dir",
+                    str(tmp_dir),
+                    "--pattern",
+                    pattern,
+                    "--shard",
+                    f"{idx}/{total}",
+                ])
+                union_ids.extend(case.id() for case in selected)
+
+            expected_extra_id = f"{extra_mod_name}.{extra_cls_name}.{extra_case_name}"
+            assert union_ids.count(expected_extra_id) == 1, (
+                f"{suite_prefix}: expected {expected_extra_id} in exactly one shard, got {union_ids.count(expected_extra_id)}"
+            )
+            assert len(union_ids) == len(set(union_ids)), f"{suite_prefix}: duplicate test IDs in scratch shards"
+    finally:
+        sys.modules.pop(src.stem, None)
+        sys.modules.pop(extra_mod_name, None)
+        if saved_orig is not None:
+            sys.modules[src.stem] = saved_orig
+        if saved_extra is not None:
+            sys.modules[extra_mod_name] = saved_extra
+        sys.path[:] = saved_path
+
+
+def _extract_gtest_filter(tokens: list[str], name: str) -> str:
+    for token in tokens:
+        if token.startswith("--gtest_filter="):
+            return token.split("=", 1)[1]
+    raise AssertionError(f"{name}: missing --gtest_filter= in {tokens}")
+
+
+def _assert_run_serial(text: str, name: str) -> None:
+    props = re.search(
+        rf'set_tests_properties\((?:\[=\[{re.escape(name)}\]=\]|{re.escape(name)})(?=\s)[^\n]*\)',
+        text,
+    )
+    assert props is not None and 'RUN_SERIAL "TRUE"' in props.group(0), (
+        f"{name} must be RUN_SERIAL: {props and props.group(0)}"
+    )
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print(f"usage: {argv[0]} <build-dir>", file=sys.stderr)
@@ -135,20 +218,32 @@ def main(argv: list[str]) -> int:
         assert sorted(union_ids) == expected_ids, f"{prefix}: shard union differs from unittest discover"
 
     _assert_second_recovery_testcase_selected()
+    _assert_second_module_selected(
+        "wired_drive_smoke", 4, ROOT / "tests/wired_qa/test_drive_smoke.py", "test*.py"
+    )
+    _assert_second_module_selected(
+        "wireless_qa_transport", 4, ROOT / "tests/wireless_qa/test_wireless_transport.py", "test*.py"
+    )
 
     # Verify tight-clock cases remain serial.
-    freeze_props = re.search(
-        r'set_tests_properties\((?:\[=\[)?wired_perf_measurement_freeze(?:\]=\])?[^\n]*\)',
-        text,
+    _assert_run_serial(text, "wired_perf_measurement_freeze")
+    _assert_run_serial(text, "wired_receiver")
+    for suite in SERIAL_TARGET_SAFETY_TIMING_SUITES:
+        _assert_run_serial(text, suite)
+
+    unit_tokens = _parse_add_test_tokens(text, "wired_receiver_unit")
+    unit_filter = _extract_gtest_filter(unit_tokens, "wired_receiver_unit")
+    assert "*" not in unit_filter and "?" not in unit_filter, (
+        f"wired_receiver_unit must use explicit positive filters without wildcards: {unit_filter}"
     )
-    assert freeze_props is not None and 'RUN_SERIAL "TRUE"' in freeze_props.group(0), (
-        f"wired_perf_measurement_freeze must be RUN_SERIAL: {freeze_props and freeze_props.group(0)}"
+    unit_cases = set(unit_filter.split(":"))
+    serial_tokens = _parse_add_test_tokens(text, "wired_receiver")
+    serial_filter = _extract_gtest_filter(serial_tokens, "wired_receiver")
+    assert serial_filter == f"WiredReceiver.*:ReceiverAudioDispatch.*-{unit_filter}", (
+        f"wired_receiver must be the exact complement of wired_receiver_unit: {serial_filter}"
     )
-    unit_reg = re.search(r'add_test\((?:\[=\[)?wired_receiver_unit(?:\]=\])?[^\n]*\)', text)
-    assert unit_reg is not None, "missing wired_receiver_unit registration"
-    assert "StdoutLogLossless" not in unit_reg.group(0), (
-        f"StdoutLogLosslessSubmitIsBoundedOnceRunningStopsWithAStuckSink must stay serial: {unit_reg.group(0)}"
-    )
+    for case in SERIAL_WIRED_RECEIVER_TIMING_CASES:
+        assert case not in unit_cases, f"{case} must stay in serial wired_receiver, not wired_receiver_unit"
 
     print("unittest shard coverage: PASS")
     return 0
