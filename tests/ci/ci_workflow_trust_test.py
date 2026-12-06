@@ -32,6 +32,79 @@ def check(condition: bool, message: str, detail: str = '') -> None:
         raise SystemExit(1)
 
 
+def check_ipc_bench(job: dict) -> None:
+    check('needs' not in job and 'if' not in job,
+          'the IPC benchmark job must run independently on every CI event')
+    check(job['steps'][0]['with']['fetch-depth'] == 0,
+          'the benchmark checkout must have history for the base commit')
+    check(job['env']['CCACHE_NODIRECT'] == 'true',
+          'the benchmark must resolve includes in the current source tree')
+    check(job['outputs']['done'] == '${{ steps.complete.outputs.done }}',
+          'the benchmark must report its final completion output')
+    steps = {step.get('id'): step for step in job['steps']}
+    classify, profile, complete = (steps[key] for key in ('classify', 'profile', 'complete'))
+    check(job['steps'][-1] is complete, 'benchmark completion must be the final step')
+    check(classify['env']['PR_BASE_SHA'] == '${{ github.event.pull_request.base.sha }}'
+          and classify['if'] == "github.event_name == 'pull_request'",
+          'benchmark classification must use the actual PR base and only run on PRs')
+    check(profile['if'] == "steps.classify.outputs.decision != 'unchanged'",
+          'the benchmark must run unless classification positively reports unchanged')
+    check("-R '^ipc-bench-happy-600$'" in profile['run'] and '--no-tests=error' in profile['run'],
+          'the profile must require and run the 600 s CTest registration')
+    check(complete['env'] == {
+        'DECISION': '${{ steps.classify.outputs.decision }}',
+        'PROFILE_OUTCOME': '${{ steps.profile.outcome }}',
+    }, 'benchmark completion must use the classification and actual profile outcome')
+
+    # Exercise the workflow shell with bounded stand-ins for Git, CMake, and
+    # the classifier. ipc_bench_gate_test.py covers the actual fingerprints.
+    stand_ins = """
+git() {
+    case "$1 $2" in
+        'diff --quiet') return "$DIFF_RC" ;;
+        'worktree add') mkdir -p "$RUNNER_TEMP/ipc-bench-base"; return "$WORKTREE_RC" ;;
+        'worktree remove') return 0 ;;
+        *) return 99 ;;
+    esac
+}
+cmake() { return "$CONFIGURE_RC"; }
+python3() { return "$CLASSIFIER_RC"; }
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp) / 'output'
+
+        def run_step(script: str, extra_env: dict[str, str]) -> tuple[int, str]:
+            output.write_text('', encoding='utf-8')
+            result = subprocess.run(
+                ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', script],
+                env={'PATH': '/usr/bin:/bin', 'GITHUB_OUTPUT': str(output), **extra_env},
+                capture_output=True, text=True, check=False,
+            )
+            return result.returncode, output.read_text(encoding='utf-8').strip()
+
+        for phase, rc in (('', '0'), ('DIFF', '1'), ('DIFF', '128'), ('WORKTREE', '1'),
+                          ('CONFIGURE', '1'), ('CLASSIFIER', '1'), ('CLASSIFIER', '2')):
+            env = dict(RUNNER_TEMP=tmp, PR_BASE_SHA='base-commit', AA_GOOGLETEST_ARCHIVE='archive',
+                       DIFF_RC='0', WORKTREE_RC='0', CONFIGURE_RC='0', CLASSIFIER_RC='0')
+            if phase:
+                env[f'{phase}_RC'] = rc
+            expected = 'decision=run' if phase else 'decision=unchanged'
+            check(run_step(stand_ins + classify['run'], env) == (0, expected),
+                  f'wrong benchmark decision for {phase or "identical inputs"} exit {rc}')
+
+        for event in ('pull_request', 'push', 'workflow_dispatch'):
+            for decision in ('unchanged', 'run', ''):
+                for outcome in ('success', 'failure', 'cancelled', 'skipped', ''):
+                    env = dict(GITHUB_EVENT_NAME=event, DECISION=decision, PROFILE_OUTCOME=outcome)
+                    code, done = run_step(complete['run'], env)
+                    if outcome == 'success':
+                        check((code, done) == (0, 'done=passed'), 'passing benchmark must record completion')
+                    elif (event, decision, outcome) == ('pull_request', 'unchanged', 'skipped'):
+                        check((code, done) == (0, 'done=unchanged'), 'unchanged PR must record completion')
+                    else:
+                        check(code != 0 and not done, f'invalid benchmark completion for {event}/{decision}/{outcome}')
+
+
 def main() -> int:
     try:
         import yaml
@@ -63,8 +136,10 @@ def main() -> int:
     check(host_gate is not None and host_gate.get('name') == 'ci/host-build-test',
           'ci.yml must report the required ci/host-build-test aggregator context')
     gate_needs = host_gate.get('needs')
-    check(isinstance(gate_needs, list) and set(gate_needs) == set(expected_shards) and len(gate_needs) == 4,
-          'ci/host-build-test must depend on all four explicit host-build-test-shard jobs')
+    expected_needs = {*expected_shards, 'ipc-bench-600'}
+    check(isinstance(gate_needs, list) and set(gate_needs) == expected_needs
+          and len(gate_needs) == len(expected_needs),
+          'ci/host-build-test must depend on all four shards and the IPC benchmark')
     host_gate_if = str(host_gate.get('if', '')).strip()
     check(host_gate_if in ('always()', '${{ always() }}'),
           'ci/host-build-test `if:` must be `always()` so a cancelled workflow makes the gate run and fail')
@@ -75,11 +150,16 @@ def main() -> int:
               f'ci/host-build-test must pass needs.host-build-test-shard-{n}.result via env:')
         check(gate_env.get(f'SHARD_{n}_DONE') == f'${{{{ needs.host-build-test-shard-{n}.outputs.done }}}}',
               f'ci/host-build-test must pass needs.host-build-test-shard-{n}.outputs.done via env:')
+    check(gate_env.get('IPC_BENCH_RESULT') == '${{ needs.ipc-bench-600.result }}'
+          and gate_env.get('IPC_BENCH_DONE') == '${{ needs.ipc-bench-600.outputs.done }}',
+          'ci/host-build-test must see the benchmark result and completion output')
     check('run' in host_gate_first, 'ci/host-build-test must have a run step')
 
     def run_host_gate(overrides: dict[str, str]) -> subprocess.CompletedProcess[str]:
         env = {
             'PATH': '/usr/bin:/bin',
+            'GITHUB_EVENT_NAME': 'pull_request',
+            'IPC_BENCH_RESULT': 'success', 'IPC_BENCH_DONE': 'passed',
             'SHARD_1_RESULT': 'success', 'SHARD_1_DONE': 'shard-1',
             'SHARD_2_RESULT': 'success', 'SHARD_2_DONE': 'shard-2',
             'SHARD_3_RESULT': 'success', 'SHARD_3_DONE': 'shard-3',
@@ -105,11 +185,27 @@ def main() -> int:
             check(res.returncode != 0,
                   f'host-build-test gate must fail when shard {n} done={bad_done!r}',
                   res.stdout + res.stderr)
+    for event in ('pull_request', 'push', 'workflow_dispatch'):
+        for result in ('success', 'failure', 'cancelled', 'skipped', ''):
+            for done in ('passed', 'unchanged', 'run', ''):
+                gate = run_host_gate(dict(GITHUB_EVENT_NAME=event, IPC_BENCH_RESULT=result, IPC_BENCH_DONE=done))
+                expected = result == 'success' and (done == 'passed' or (event, done) == ('pull_request', 'unchanged'))
+                check((gate.returncode == 0) == expected,
+                      f'wrong host gate result for benchmark {event}/{result}/{done}', gate.stdout + gate.stderr)
+    check_ipc_bench(jobs['ipc-bench-600'])
     release = jobs.get('host-release-build')
     check(release is not None and release.get('name') == 'ci/host-release-build',
           'ci.yml must report the host release build context')
     check('needs' not in release and 'if' not in release,
           'the host release build must run independently on every CI event')
+    build_release = next(step for step in release['steps'] if step['name'] == 'Build host release product targets')
+    check(build_release['env']['CCACHE_NODIRECT'] == 'true',
+          'the release build must resolve includes in the current source tree')
+    shard_action = ROOT / '.github' / 'actions' / 'host-build-test-shard' / 'action.yml'
+    shard_steps = yaml.safe_load(shard_action.read_text(encoding='utf-8'))['runs']['steps']
+    shard_cache = next(step for step in shard_steps if step['name'] == 'Configure compiler cache')
+    check("CCACHE_NODIRECT=true" in shard_cache['run'],
+          'host shards must resolve includes in the current source tree')
     trusted = jobs['base-validators']
     triggers = doc.get('on', doc.get(True))
     check({'pull_request', 'push', 'workflow_dispatch'} <= set(triggers), 'unexpected trigger set', str(triggers))

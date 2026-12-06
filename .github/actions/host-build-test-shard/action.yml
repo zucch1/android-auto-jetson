@@ -54,10 +54,8 @@ runs:
       with:
         path: ${{ runner.temp }}/ccache
         key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
-        # ccache direct mode hashes the source and previously included headers by
-        # content (with CCACHE_COMPILERCHECK=content), so a broader fallback key
-        # avoids cold builds when CMake files change. Note: direct mode can miss
-        # a newly added header in an earlier -I path that shadows an existing include.
+        # Preprocessor mode resolves includes in the current checkout, so the
+        # fallback can reuse objects even when the CMake files change.
         restore-keys: |
           ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
           ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
@@ -75,14 +73,14 @@ runs:
       run: |
         set -euo pipefail
         # Objects only: source staging/hash/provenance gates still run every time.
-        # Direct mode hashes previously included headers by content (with
-        # CCACHE_COMPILERCHECK=content); note it can miss a newly added header
-        # in an earlier -I path that shadows an existing include.
+        # Resolve includes again so a new header earlier on the search path
+        # cannot reuse an object built with the old header.
         echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
         echo 'CCACHE_MAXSIZE=2G' >> "$GITHUB_ENV"
         echo 'CCACHE_COMPRESS=true' >> "$GITHUB_ENV"
         echo 'CCACHE_COMPRESSLEVEL=1' >> "$GITHUB_ENV"
         echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
+        echo 'CCACHE_NODIRECT=true' >> "$GITHUB_ENV"
     - name: Restore locked GoogleTest archive cache
       uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
       with:
@@ -167,7 +165,7 @@ runs:
             -R '^input_sensors_memory$' -j 1
         fi
         # input_sensors_memory runs explicitly on shard 1 above; ipc-bench-happy-600
-        # runs in its own ci/ipc-bench-600 job on push to main and workflow_dispatch.
+        # is handled by its own ci/ipc-bench-600 job.
         ctest --preset host-dev --output-on-failure --parallel 4 \
           -E '^(input_sensors_memory|ipc-bench-happy-600)$' -I "${SHARD},,4"
         ccache --show-stats

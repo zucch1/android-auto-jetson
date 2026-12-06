@@ -115,9 +115,9 @@ jobs:
         run: echo "done=shard-4" >> "$GITHUB_OUTPUT"
 
   # Required aggregator context keeping the exact name `ci/host-build-test`.
-  # Each shard is an explicit non-matrix job that emits a positive completion
-  # output in its final step; `if: always()` guarantees a cancelled workflow
-  # runs and FAILS this gate instead of skipping it.
+  # The shards and IPC benchmark job prove completion with explicit outputs.
+  # `if: always()` ensures the gate sees failed or skipped dependencies and
+  # fails when any required result is missing.
   host-build-test:
     name: ci/host-build-test
     needs:
@@ -125,11 +125,12 @@ jobs:
       - host-build-test-shard-2
       - host-build-test-shard-3
       - host-build-test-shard-4
+      - ipc-bench-600
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require positive completion from all four host-build-test shards
+      - name: Require completion from the four host shards and IPC benchmark
         env:
           SHARD_1_RESULT: ${{ needs.host-build-test-shard-1.result }}
           SHARD_2_RESULT: ${{ needs.host-build-test-shard-2.result }}
@@ -139,6 +140,8 @@ jobs:
           SHARD_2_DONE: ${{ needs.host-build-test-shard-2.outputs.done }}
           SHARD_3_DONE: ${{ needs.host-build-test-shard-3.outputs.done }}
           SHARD_4_DONE: ${{ needs.host-build-test-shard-4.outputs.done }}
+          IPC_BENCH_RESULT: ${{ needs.ipc-bench-600.result }}
+          IPC_BENCH_DONE: ${{ needs.ipc-bench-600.outputs.done }}
         run: |
           set -euo pipefail
           failed=0
@@ -152,21 +155,38 @@ jobs:
               failed=1
             fi
           done
+          case "$IPC_BENCH_RESULT:$IPC_BENCH_DONE:$GITHUB_EVENT_NAME" in
+            success:passed:*|success:unchanged:pull_request) ;;
+            *)
+              echo "::error::ipc-bench-600 did not prove completion (result='$IPC_BENCH_RESULT', done='$IPC_BENCH_DONE')" >&2
+              failed=1
+              ;;
+          esac
           if [ "$failed" -ne 0 ]; then
             exit 1
           fi
 
-  # 600 s IPC throughput gate: runs on push to main and manual workflow_dispatch only.
+  # Run alongside the host shards. Only a positive unchanged classification on a PR
+  # can skip the 600 s IPC throughput profile.
   ipc-bench-600:
     name: ci/ipc-bench-600
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_COMPRESS: "true"
+      CCACHE_COMPRESSLEVEL: "1"
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NODIRECT: "true"
+    outputs:
+      done: ${{ steps.complete.outputs.done }}
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Provision host build dependencies for aa-ipc-bench
         env:
           APT_UPDATE_S: "180"
@@ -181,20 +201,6 @@ jobs:
             libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-good gstreamer1.0-pipewire dbus-daemon \
             qt6-base-dev qt6-declarative-dev libegl-dev binutils ccache
-      - name: Identify compiler cache inputs
-        id: compiler
-        run: |
-          set -euo pipefail
-          identity="$( { g++ --version; sha256sum "$(readlink -f "$(command -v g++)")"; } | sha256sum | cut -d ' ' -f 1)"
-          echo "identity=$identity" >> "$GITHUB_OUTPUT"
-      - name: Restore compiler objects
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
-          restore-keys: |
-            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
-            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
       - name: Restore locked GoogleTest archive cache
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
@@ -211,22 +217,81 @@ jobs:
               --output "$archive"
           fi
           python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
-      - name: Build and run 600 s IPC throughput gate
+      - name: Configure the IPC benchmark build
         env:
           AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
-          CCACHE_DIR: ${{ runner.temp }}/ccache
-          CCACHE_MAXSIZE: 2G
-          CCACHE_COMPRESS: "true"
-          CCACHE_COMPRESSLEVEL: "1"
-          CCACHE_COMPILERCHECK: content
         run: |
           set -euo pipefail
           cmake --preset host-dev -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+      - name: Compare the IPC benchmark against the pull request base
+        id: classify
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
+        run: |
+          set -euo pipefail
+          base_tree="$RUNNER_TEMP/ipc-bench-base"
+          decision=run
+          if ! git diff --quiet "$PR_BASE_SHA" HEAD -- .github/workflows/ci.yml \
+              tools/ci/apt-fallback.sh tools/ci/ipc_bench_gate.py; then
+            echo 'ipc-bench-gate RUN: workflow, provisioning or classifier differs from base (or the diff failed)'
+          elif git worktree add --detach "$base_tree" "$PR_BASE_SHA" \
+              && (cd "$base_tree" && cmake --preset host-dev \
+                    -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
+                    -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+                    >"$RUNNER_TEMP/ipc-bench-base-configure.log" 2>&1) \
+              && python3 -B tools/ci/ipc_bench_gate.py \
+                    --base-src "$base_tree" --base-build "$base_tree/build/host-dev" \
+                    --head-src "$PWD" --head-build build/host-dev; then
+            decision=unchanged
+          else
+            tail -n 20 "$RUNNER_TEMP/ipc-bench-base-configure.log" 2>/dev/null || true
+          fi
+          git worktree remove --force "$base_tree" 2>/dev/null || true
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+      - name: Identify compiler cache inputs
+        id: compiler
+        if: steps.classify.outputs.decision != 'unchanged'
+        run: |
+          set -euo pipefail
+          identity="$( { g++ --version; sha256sum "$(readlink -f "$(command -v g++)")"; } | sha256sum | cut -d ' ' -f 1)"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
+      - name: Restore compiler objects
+        if: steps.classify.outputs.decision != 'unchanged'
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
+            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
+      - name: Build and run 600 s IPC throughput gate
+        id: profile
+        if: steps.classify.outputs.decision != 'unchanged'
+        run: |
+          set -euo pipefail
           cmake --build --preset host-dev --parallel 4 --target aa-ipc-bench
           ctest --test-dir build/host-dev --no-tests=error --output-on-failure -V \
             -R '^ipc-bench-happy-600$' -j 1
           ccache --show-stats
+      - name: Record IPC benchmark completion
+        id: complete
+        env:
+          DECISION: ${{ steps.classify.outputs.decision }}
+          PROFILE_OUTCOME: ${{ steps.profile.outcome }}
+        run: |
+          set -euo pipefail
+          if [ "$PROFILE_OUTCOME" = 'success' ]; then
+            echo 'done=passed' >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = 'pull_request' ] &&
+               [ "$DECISION" = 'unchanged' ] && [ "$PROFILE_OUTCOME" = 'skipped' ]; then
+            echo 'done=unchanged' >> "$GITHUB_OUTPUT"
+          else
+            echo '::error::IPC benchmark did not pass and no unchanged PR was confirmed' >&2
+            exit 1
+          fi
 
   host-release-build:
     name: ci/host-release-build
@@ -260,7 +325,7 @@ jobs:
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/ccache
-          # Keep release and debug objects in separate caches. ccache checks inputs by content.
+          # Keep release and debug objects in separate caches. Preprocessing checks current includes.
           key: ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
           restore-keys: |
             ccache-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
@@ -291,6 +356,7 @@ jobs:
           CCACHE_COMPRESS: "true"
           CCACHE_COMPRESSLEVEL: "1"
           CCACHE_COMPILERCHECK: content
+          CCACHE_NODIRECT: "true"
         run: |
           set -euo pipefail
           cmake --preset host-release -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
