@@ -674,6 +674,7 @@ TEST(BitstreamReorder, MoreThanOneReferenceKeepsTheBuffer) {
     EXPECT_EQ(h265_info({.max_dec_pic_buffering_minus1 = {2}, .max_num_reorder = {0}}).dpb,
               DpbVerdict::several_references);
     auto two_in_a_set = eligible_h265();
+    two_in_a_set.max_dec_pic_buffering_minus1 = {2}; // room for both
     two_in_a_set.set_pictures = 2;
     EXPECT_EQ(h265_info(two_in_a_set).dpb, DpbVerdict::several_references);
     auto long_term = eligible_h265();
@@ -1001,6 +1002,250 @@ TEST(BitstreamFraming, SplitAndDoubledPicturesAreNamed) {
         EXPECT_EQ(framing(annex_b({first, aud, first})), PictureFraming::several_pictures);
         EXPECT_EQ(framing(annex_b({first, aud, later})), PictureFraming::several_pictures);
     }
+}
+
+// §8 "Decoder input mode": a malformed SPS never proves a single reference.
+// H.265 §7.4.8: a reference picture set cannot name more pictures than the
+// buffer (sps_max_dec_pic_buffering_minus1 of the highest sub-layer) holds
+// beside the current picture.
+TEST(BitstreamReorder, H265ASetLongerThanTheBufferIsUnproven) {
+    // A buffer of one picture and a set with one reference.
+    auto sps = eligible_h265();
+    sps.max_dec_pic_buffering_minus1 = {0};
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::unproven);
+    sps.set_pictures = 0; // intra only: nothing to hold
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::skippable);
+    // The same with the cut at a higher sub-layer, which is the one that counts.
+    sps = {.sub_layers_minus1 = 1, .max_dec_pic_buffering_minus1 = {1, 0}, .max_num_reorder = {0, 0}};
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::unproven);
+    // Two negative and one positive picture in an explicit set, in a buffer of two.
+    sps = eligible_h265();
+    sps.max_dec_pic_buffering_minus1 = {2};
+    sps.ref_sets = {{.negative = {-1, -2}, .positive = {1}}};
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::unproven);
+    // A set predicted from an earlier one counts what it derives.
+    sps = eligible_h265();
+    sps.ref_sets = {{.negative = {-1}}, {.inter = true, .delta_rps = -1, .flags = {{true, true}, {true, true}}}};
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::unproven); // {-2, -1}
+}
+
+// H.265 §7.4.3.2.1: sps_temporal_id_nesting_flag is 1 with one sub-layer.
+TEST(BitstreamReorder, H265TemporalIdNestingIsRequiredWithOneSubLayer) {
+    auto sps = eligible_h265();
+    sps.temporal_id_nesting = false;
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::unproven);
+    sps.sub_layers_minus1 = 1;
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::skippable); // the flag is free with more
+}
+
+// H.264 §7.4.2.1.1: reserved_zero_2bits behind the constraint flags are 0.
+TEST(BitstreamReorder, H264ReservedConstraintBitsAreUnproven) {
+    for (const std::uint8_t constraints : {std::uint8_t{0}, std::uint8_t{0xe0}, std::uint8_t{0xfc}}) {
+        auto sps = eligible_h264();
+        sps.constraints = constraints;
+        EXPECT_EQ(h264_info(sps).dpb, DpbVerdict::skippable) << int{constraints};
+    }
+    for (const std::uint8_t constraints : {std::uint8_t{1}, std::uint8_t{2}, std::uint8_t{0xc3}}) {
+        auto sps = eligible_h264();
+        sps.constraints = constraints;
+        const auto info = h264_info(sps);
+        ASSERT_TRUE(info.sequence) << int{constraints}; // geometry and colour are read as before
+        EXPECT_EQ(info.dpb, DpbVerdict::unproven) << int{constraints};
+    }
+}
+
+// The same kind of "shall" in the rest of the SPS: reserved or unknown values,
+// and values the level contradicts, leave the verdict unproven.
+TEST(BitstreamReorder, H264ReservedUnknownAndInconsistentFieldsAreUnproven) {
+    const auto verdict = [](test::H264Sps sps) { return h264_info(sps).dpb; };
+    EXPECT_EQ(verdict(eligible_h264()), DpbVerdict::skippable);
+    for (const std::uint8_t profile : {std::uint8_t{66}, std::uint8_t{77}, std::uint8_t{88}}) {
+        auto sps = eligible_h264();
+        sps.profile_idc = profile;
+        EXPECT_EQ(verdict(sps), DpbVerdict::skippable) << int{profile};
+    }
+    auto sps = eligible_h264();
+    sps.profile_idc = 99; // not a profile
+    EXPECT_EQ(verdict(sps), DpbVerdict::unproven);
+    for (const std::uint8_t level : {std::uint8_t{0}, std::uint8_t{99}, std::uint8_t{10} /* 396 MBs, 3600 here */}) {
+        sps = eligible_h264();
+        sps.level_idc = level;
+        EXPECT_EQ(verdict(sps), DpbVerdict::unproven) << int{level};
+    }
+    sps = eligible_h264();
+    sps.max_dec_frame_buffering = 6; // level 3.1 at 720p holds five frames
+    EXPECT_EQ(verdict(sps), DpbVerdict::unproven);
+    sps.max_dec_frame_buffering = 5;
+    EXPECT_NE(verdict(sps), DpbVerdict::unproven);
+    sps = eligible_h264();
+    sps.aspect_ratio_idc = 17; // reserved
+    EXPECT_EQ(verdict(sps), DpbVerdict::unproven);
+    for (const std::uint32_t idc : {1U, 16U, 255U}) {
+        sps.aspect_ratio_idc = idc;
+        EXPECT_EQ(verdict(sps), DpbVerdict::skippable) << idc;
+    }
+    sps = eligible_h264();
+    sps.video_format = 6; // reserved
+    EXPECT_EQ(verdict(sps), DpbVerdict::unproven);
+}
+
+TEST(BitstreamReorder, H265ReservedUnknownAndInconsistentFieldsAreUnproven) {
+    const auto verdict = [](const test::H265Sps& sps) { return h265_info(sps).dpb; };
+    EXPECT_EQ(verdict(eligible_h265()), DpbVerdict::skippable);
+    auto sps = eligible_h265();
+    sps.profile_space = 1;
+    EXPECT_EQ(verdict(sps), DpbVerdict::unproven);
+    for (const std::uint32_t profile : {0U, 12U}) {
+        sps = eligible_h265();
+        sps.profile_idc = profile;
+        EXPECT_EQ(verdict(sps), DpbVerdict::unproven) << profile;
+    }
+    sps = eligible_h265();
+    sps.reserved_bit = true; // reserved in Main, a constraint flag from profile 4 on
+    EXPECT_EQ(verdict(sps), DpbVerdict::unproven);
+    sps.profile_idc = 4;
+    EXPECT_EQ(verdict(sps), DpbVerdict::skippable);
+    sps = eligible_h265();
+    sps.sub_layers_minus1 = 1;
+    sps.sub_layer_reserved = 1; // reserved_zero_2bits
+    EXPECT_EQ(verdict(sps), DpbVerdict::unproven);
+    for (const std::uint32_t level : {0U, 94U, 30U /* 1.0: 36864 samples, 921600 here */}) {
+        sps = eligible_h265();
+        sps.level_idc = level;
+        EXPECT_EQ(verdict(sps), DpbVerdict::unproven) << level;
+    }
+    // Level 3.1 at 1280x720 allows six pictures in the buffer.
+    sps = {.max_dec_pic_buffering_minus1 = {5}, .max_num_reorder = {0}};
+    EXPECT_NE(verdict(sps), DpbVerdict::unproven);
+    sps.max_dec_pic_buffering_minus1 = {6};
+    EXPECT_EQ(verdict(sps), DpbVerdict::unproven);
+}
+
+// H.265 equations 7-61 and 7-62: an entry of the reference set whose shifted POC
+// is 0 is in neither list, so it does not count towards the size of the next
+// set. Sets {-1}, {+1} (from {-1} by +1: the shifted -1 is 0), {-1} (from {+1}
+// by -2): reading the third set's flags with the inflated count of the second
+// would take a bit that belongs to the fields behind.
+TEST(BitstreamReorder, H265AShiftedPocOfZeroIsNotCounted) {
+    for (const bool vui : {false, true}) {
+        SCOPED_TRACE(vui);
+        auto sps = eligible_h265();
+        sps.vui = vui;
+        sps.ref_sets = {{.negative = {-1}},
+                        {.inter = true, .delta_rps = 1, .flags = {{true, true}, {true, true}}},
+                        {.inter = true, .delta_rps = -2, .flags = {{true, true}, {false, false}}}};
+        const auto info = h265_info(sps);
+        EXPECT_EQ(info.dpb, DpbVerdict::skippable);
+        EXPECT_EQ(info.order.max_references, std::optional<std::uint32_t>{1});
+        // The same with an explicit second set: the same bits behind it.
+        sps.ref_sets[1] = {.positive = {1}};
+        EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::skippable);
+        // A zero entry that is not used is no different.
+        sps.ref_sets[1] = {.inter = true, .delta_rps = 1, .flags = {{false, false}, {true, true}}};
+        EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::skippable);
+    }
+}
+
+// H.264 §7.4.1.2.4: where a picture starts is a change of frame_num, PPS,
+// reference-ness, picture order count, IDR-ness or idr_pic_id, not
+// first_mb_in_slice 0, which Baseline arbitrary slice order does not keep.
+struct Slices {
+    std::vector<std::uint8_t> sps = test::h264_sps({.vui = false});
+    std::vector<std::uint8_t> pps = test::h264_pps();
+    SliceContext context{};
+
+    // Inspects one unit of the slices (and the parameter sets, when asked), in
+    // the context of the units before.
+    PictureFraming framing(std::initializer_list<std::vector<std::uint8_t>> nals, bool sets = false) {
+        std::vector<std::uint8_t> unit;
+        if (sets) {
+            unit = test::annex_b({sps, pps});
+        }
+        const auto slices = test::annex_b(nals);
+        unit.insert(unit.end(), slices.begin(), slices.end());
+        const auto info = inspect_access_unit(VideoCodec::h264, unit, &context);
+        EXPECT_FALSE(info.error) << *info.error;
+        return info.framing;
+    }
+    static std::vector<std::uint8_t> p(std::uint32_t first_mb, std::uint32_t frame_num = 1, std::uint32_t poc = 2,
+                                       bool reference = true) {
+        return test::h264_slice({.first_mb = first_mb, .reference = reference, .frame_num = frame_num, .poc_lsb = poc});
+    }
+};
+
+TEST(BitstreamFraming, H264BaselineArbitrarySliceOrderIsOnePicture) {
+    for (const bool sets : {true, false}) {
+        SCOPED_TRACE(sets);
+        Slices slices;
+        // The first unit defines the parameter sets: a later one needs none.
+        ASSERT_EQ(slices.framing({test::h264_slice({.idr = true, .frame_num = 0, .poc_lsb = 0})}, true),
+                  PictureFraming::whole);
+        EXPECT_EQ(slices.framing({Slices::p(0)}, sets), PictureFraming::whole);
+        EXPECT_EQ(slices.framing({Slices::p(0), Slices::p(40)}, sets), PictureFraming::whole);
+        // A complete picture sent as slices 40, then 0.
+        EXPECT_EQ(slices.framing({Slices::p(40), Slices::p(0)}, sets), PictureFraming::whole);
+        // Reversed, and in a shuffled order of three.
+        EXPECT_EQ(slices.framing({Slices::p(1), Slices::p(0)}, sets), PictureFraming::whole);
+        EXPECT_EQ(slices.framing({Slices::p(20), Slices::p(0), Slices::p(10)}, sets), PictureFraming::whole);
+        // An IDR in arbitrary order.
+        const auto idr = [](std::uint32_t first_mb) {
+            return test::h264_slice({.first_mb = first_mb, .idr = true, .frame_num = 0, .poc_lsb = 0});
+        };
+        EXPECT_EQ(slices.framing({idr(40), idr(0)}, sets), PictureFraming::whole);
+    }
+    // Without any parameter set ever seen the slice headers cannot be followed:
+    // macroblock 0 alone decides, and still allows the order 40, 0.
+    const std::vector<std::uint8_t> first{0x41, 0x9a, 0x21};
+    const std::vector<std::uint8_t> later{0x41, 0x46, 0x84};
+    SliceContext none;
+    const auto blind = [&none](std::initializer_list<std::vector<std::uint8_t>> nals) {
+        return inspect_access_unit(VideoCodec::h264, test::annex_b(nals), &none).framing;
+    };
+    EXPECT_EQ(blind({later, first}), PictureFraming::whole);
+    EXPECT_EQ(blind({first, later}), PictureFraming::whole);
+    EXPECT_EQ(blind({later}), PictureFraming::continuation);
+    EXPECT_EQ(blind({first, first}), PictureFraming::several_pictures);
+}
+
+TEST(BitstreamFraming, H264EachFieldOfTheFirstSliceRuleStartsAPicture) {
+    Slices slices;
+    ASSERT_EQ(slices.framing({test::h264_slice({.idr = true, .frame_num = 0, .poc_lsb = 0})}, true),
+              PictureFraming::whole);
+    const auto two = [&slices](const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) {
+        return slices.framing({a, b});
+    };
+    // Two pictures, each starting at macroblock 0, and in any slice order.
+    EXPECT_EQ(two(Slices::p(0, 1), Slices::p(0, 2)), PictureFraming::several_pictures);
+    EXPECT_EQ(two(Slices::p(0, 1), Slices::p(5, 2)), PictureFraming::several_pictures); // the second has no start
+    EXPECT_EQ(two(Slices::p(0, 1, 2), Slices::p(7, 1, 4)), PictureFraming::several_pictures);          // POC only
+    EXPECT_EQ(two(Slices::p(0, 1, 2, true), Slices::p(7, 1, 2, false)), PictureFraming::several_pictures); // reference-ness
+    const auto idr = test::h264_slice({.first_mb = 0, .idr = true, .frame_num = 0, .poc_lsb = 0});
+    EXPECT_EQ(two(Slices::p(0), idr), PictureFraming::several_pictures);
+    EXPECT_EQ(two(idr, test::h264_slice({.first_mb = 3, .idr = true, .frame_num = 0, .idr_pic_id = 1, .poc_lsb = 0})),
+              PictureFraming::several_pictures); // idr_pic_id
+    EXPECT_EQ(two(Slices::p(0), test::h264_slice({.first_mb = 3, .frame_num = 1, .poc_lsb = 2, .pps_id = 1})),
+              PictureFraming::several_pictures); // PPS
+    // The same picture twice over, a copy of its macroblock 0 slice.
+    EXPECT_EQ(two(Slices::p(0), Slices::p(0)), PictureFraming::several_pictures);
+    // The first part of a unit that holds only a picture's tail, then a new picture.
+    EXPECT_NE(two(Slices::p(40, 1), Slices::p(0, 2)), PictureFraming::whole);
+    // A delimiter between two slices still ends a picture.
+    EXPECT_EQ(slices.framing({Slices::p(0), std::vector<std::uint8_t>{0x09, 0xf0}, Slices::p(1)}),
+              PictureFraming::several_pictures);
+    // The tail of a picture (no slice at macroblock 0), alone or with more.
+    EXPECT_EQ(slices.framing({Slices::p(40)}), PictureFraming::continuation);
+    EXPECT_EQ(slices.framing({Slices::p(40), Slices::p(41)}), PictureFraming::continuation);
+}
+
+// With redundant_pic_cnt_present_flag a second slice at macroblock 0 may be a
+// redundant copy of the picture's first, and says nothing.
+TEST(BitstreamFraming, H264RedundantSlicesAreNoNewPicture) {
+    Slices slices;
+    slices.pps = test::h264_pps(true);
+    ASSERT_EQ(slices.framing({test::h264_slice({.idr = true, .frame_num = 0, .poc_lsb = 0})}, true),
+              PictureFraming::whole);
+    EXPECT_EQ(slices.framing({Slices::p(0), Slices::p(0)}), PictureFraming::whole);
+    EXPECT_EQ(slices.framing({Slices::p(0, 1), Slices::p(0, 2)}), PictureFraming::several_pictures); // frame_num differs
 }
 
 } // namespace

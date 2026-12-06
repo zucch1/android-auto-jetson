@@ -607,13 +607,20 @@ const char* mode_name(Mode mode) {
     return mode == Mode::legacy ? "legacy" : mode == Mode::complete_frames ? "complete_frames" : "complete_frames+gate";
 }
 // legacy: no control (today's fallback); complete_frames: no DPB control;
-// gated: what the session asks, DISABLE_DPB only for a non-reordering SPS.
+// gated: what the session asks, DISABLE_DPB only for a non-reordering,
+// single-reference SPS whose built-in qualification picture passes the gate too
+// (the built-in H.265 IDRs do not: those streams keep the buffer).
 v4l2::InputMode input_mode(Mode mode, VideoCodec codec, std::span<const std::uint8_t> first_unit) {
     if (mode == Mode::legacy) {
         return {false, false};
     }
     const auto info = inspect_access_unit(codec, first_unit);
-    return {true, mode == Mode::gated && info.dpb == DpbVerdict::skippable};
+    const KnownIdr* known = info.sequence ? find_known_idr(codec, info.sequence->bit_depth,
+                                                            info.sequence->visible.width, info.sequence->visible.height)
+                                          : nullptr;
+    const bool built_in_passes =
+        known != nullptr && inspect_access_unit(codec, known->access_unit).dpb == DpbVerdict::skippable;
+    return {true, mode == Mode::gated && info.dpb == DpbVerdict::skippable && built_in_passes};
 }
 
 // Whether a stream picture comes out before the next access unit is queued:

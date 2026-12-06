@@ -559,14 +559,25 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
       prevention is valid, and every range the parser meets holds: scaling-list deltas, VUI chroma location, timing
       fields, HRD counts, restriction fields, `max_dec_frame_buffering >= max_num_ref_frames` for H.264, and for H.265
       the sub-layer ordering values (each in range, none shrinking towards the higher sub-layers) and no SPS
-      extension. Geometry and colour parse as before; a damaged tail only leaves the verdict `unproven`.
+      extension. It also means nothing reserved, unknown or self-contradicting: a "shall" of the specification that
+      the SPS breaks gives `unproven`, never a verdict. H.264: `reserved_zero_2bits` behind the constraint flags 0,
+      a `profile_idc` the parser knows, a `level_idc` of Table A-1 whose MaxDpbFrames at this picture size covers
+      `max_num_ref_frames` and `max_dec_frame_buffering`, `aspect_ratio_idc` 0-16 or 255, `video_format` 0-5. H.265:
+      `general_profile_space` 0, `general_profile_idc` 1-11 with the reserved bits of profiles 1-3 clear, reserved
+      sub-layer bits 0, `sps_temporal_id_nesting_flag` 1 with one sub-layer, a known `general_level_idc` whose
+      MaxLumaPs holds the picture and whose MaxDpbSize (A-2) holds `sps_max_dec_pic_buffering_minus1 + 1`, coding
+      and transform block sizes in range with the picture a multiple of the minimum coding block, PCM fields in
+      range, and every reference picture set within the buffer (below). Geometry and colour parse as before; a
+      damaged tail, or any of these, only leaves the verdict `unproven`.
     - *Decode order*: H.264 `pic_order_cnt_type` 2, or a VUI `max_num_reorder_frames` of 0. A baseline `profile_idc`
       is **not** proof: it bars B slices, but POC types 0 and 1 can still put I and P pictures out of decode order
       (an all-I Constrained Baseline stream in POC order 0, 4, 2 is displayed 0, 2, 4). H.265: `sps_max_num_reorder_pics`
       0 at **every** signalled sub-layer.
     - *One reference*: H.264 `max_num_ref_frames` at most 1. H.265 `sps_max_dec_pic_buffering_minus1` at most 1 at
-      every signalled sub-layer, no short-term reference picture set naming more than one picture, no long-term
-      pictures, and every PPS of the AU with default active reference counts of one (`num_ref_idx_l0/l1_default_active_minus1`
+      every signalled sub-layer, no short-term reference picture set naming more than one picture (inter-predicted sets
+      are derived by equations 7-61 and 7-62, where an entry whose shifted POC is 0 drops out; a set longer than
+      `sps_max_dec_pic_buffering_minus1`, which could not be held beside the current picture, is malformed:
+      `unproven`), no long-term pictures, and every PPS of the AU with default active reference counts of one (`num_ref_idx_l0/l1_default_active_minus1`
       0). Slice headers can override the counts and carry their own sets, but a conforming slice cannot name more
       pictures than the buffer holds, which the first rule bounds. x265 zerolatency states a buffer of three, so its
       streams keep the buffer; complete frames alone gave them no hold in the measured clips.
@@ -578,19 +589,38 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
     buffers decodes into wrong pixels with no error, and two pictures in one buffer share one timestamp and one
     in-flight record. The receiver forwards each media body with any cached codec headers in front, and the AU
     contract alone does not guarantee that a body is one picture. `ZeroCopySession::submit()` therefore inspects
-    every unit (`PictureFraming`): bytes that do not start at a start code (the rest of a NAL), a first slice that is
-    not a picture start (`first_mb_in_slice` not 0, `first_slice_segment_in_pic_flag` 0, or an unreadable header),
-    a second slice that starts a picture, or any slice behind an access unit delimiter that followed a picture.
-    Several slices of one picture, parameter sets alone, or a delimiter alone are fine. A unit that fails is **refused
+    every unit (`PictureFraming`): bytes that do not start at a start code (the rest of a NAL), a unit whose first
+    picture has no slice at macroblock 0 (`first_mb_in_slice` 0; H.265 `first_slice_segment_in_pic_flag`) or has an
+    unreadable first header, a second picture, or any slice behind an access unit delimiter that followed a picture.
+    A new H.264 picture is found by H.264 §7.4.1.2.4, not by `first_mb_in_slice`: a change of `frame_num`,
+    `pic_parameter_set_id`, `nal_ref_idc` being 0, `pic_order_cnt_lsb` or the delta POC fields, IDR-ness or
+    `idr_pic_id`, or (without redundant slices) a second slice at macroblock 0. So Baseline arbitrary slice order
+    (slices 40 then 0, or 1 then 0, of one picture) is one picture and is accepted. Reading `frame_num` and the POC
+    fields needs the SPS and PPS, which a P unit does not carry: the session keeps a `SliceContext` (the slice-header
+    fields of every SPS and PPS the stream defined) and gives it to every inspection. A unit whose slice headers
+    still cannot be followed falls back to macroblock 0: a second slice there starts a picture. H.265 uses
+    `first_slice_segment_in_pic_flag`, which is exact. Several slices of one picture, parameter sets alone, or a
+    delimiter alone are fine. A unit that fails is **refused
     with a typed fault, never reassembled**: it does not reach the decoder, the path stops with
     `codec_unsupported` (cause `access_unit:split_picture` or `access_unit:several_pictures`; the display exits,
     as for an unsupported colour), and the report's `last_refusal` names it. Reassembly could not be bounded
     without waiting for the next unit, which would bring the hold back; switching the session to byte-stream mode
     would rely on decoder timestamp behaviour that has not been measured, and the old mode did not decode such
     streams either (the continuation's record never matched a picture, so the handle faulted). The
-    first half of a split picture is indistinguishable from a whole picture, so it has already been decoded when its
-    continuation shows the split: at most that one picture was shown wrong, and the stream stops. `queue_output()`
+    first half of a split picture (slices from macroblock 0 on, the rest in the next unit) is indistinguishable from a
+    whole picture: where a slice ends is known only by decoding it. So it is decoded and may be shown, damaged or
+    concealed by the decoder, before its continuation shows the split (that unit has no slice at macroblock 0, or
+    starts a new picture); at most that one picture was shown wrong, and the stream stops. `queue_output()`
     still copies each unit into exactly one buffer and refuses a unit that does not fit, never splitting it.
+  - **The built-in picture runs under the same mode.** The controls last for the handle, and the built-in known IDR
+    (§8 "Opening a qualified-layout handle") is decoded on it before the stream's first access unit. So
+    `DISABLE_DPB` is asked only when the stream's SPS **and** the known IDR's own SPS prove it
+    (`inspect_access_unit()` of the known access unit, `skippable`); otherwise the handle opens with the buffer kept.
+    The built-in H.264 IDRs are `skippable`; the built-in H.265 ones state a buffer of three (`several_references`),
+    so a single-reference H.265 stream keeps the buffer until H.265 pictures with a single-reference SPS are
+    built in. The alternative, a handle opened with the buffer kept for qualification and switched afterwards, does
+    not exist: the control is set before the buffers are requested and is not changed on a running decoder. The
+    qualification semantics (same decoder, same restart, no reopening) stay as they were.
   - **Refused controls are not a fault.** The open goes on with what the decoder keeps. Each refused control is
     logged as `gpu_decoder_control_refused` with `control`, `errno`, the settings that are in effect
     (`complete_frames`, `disable_dpb`: `applied`, `refused` or `not_requested`) and `input_mode`, and counted in the
@@ -600,7 +630,10 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
       buffer off: pictures arrive in decode order, which the verdict showed to be the output order. This is not the
       default mode.
     - `partial`: complete frames taken, `DISABLE_DPB` refused. No one-AU hold, but a POC type 0 stream keeps the
-      reorder hold.
+      reorder hold. A POC type 2 stream (or any one with no reordering) comes out without waiting for the next
+      access unit, in order and safe, because the decoded picture buffer is kept. The refusal is logged
+      (`gpu_decoder_control_refused`, `input_mode: partial`) and the handle stays out of `automatic` as before; the
+      code does not change the mode of a refusal.
   - `gpu_open` logs `complete_frames` and `disable_dpb`, and the SPS facts and verdict: `profile_idc`, `poc_type`,
     `max_num_reorder`, `max_references` (-1 when not stated) and `dpb_gate` (`skippable`, `several_references`,
     `may_reorder` or `unproven`).

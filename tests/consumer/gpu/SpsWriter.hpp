@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace aa::consumer::gpu::test {
@@ -76,6 +78,7 @@ private:
 struct H264Sps {
     std::uint8_t profile_idc{77}; // main: B slices allowed
     std::uint8_t constraints{0}; // constraint_set flags and reserved bits
+    std::uint8_t level_idc{31};
     std::uint32_t poc_type{0};
     std::uint32_t max_num_ref_frames{1};
     std::uint32_t log2_max_frame_num_minus4{0};
@@ -83,6 +86,8 @@ struct H264Sps {
     std::uint32_t width_mbs{80};  // 1280
     std::uint32_t height_mbs{45}; // 720
     bool vui{true};
+    std::optional<std::uint32_t> aspect_ratio_idc{};
+    std::uint32_t video_format{5};
     std::uint32_t chroma_loc{0}; // 0: not signalled
     bool timing{true};
     std::uint32_t time_scale{60};
@@ -100,7 +105,7 @@ inline std::vector<std::uint8_t> h264_sps(const H264Sps& sps) {
     BitWriter w;
     w.u(8, sps.profile_idc);
     w.u(8, sps.constraints);
-    w.u(8, 31);
+    w.u(8, sps.level_idc);
     w.ue(0); // seq_parameter_set_id
     if (sps.profile_idc == 100) {
         w.ue(1);       // chroma_format_idc
@@ -136,10 +141,16 @@ inline std::vector<std::uint8_t> h264_sps(const H264Sps& sps) {
     w.flag(false); // frame_cropping_flag
     w.flag(sps.vui);
     if (sps.vui) {
-        w.flag(false); // aspect_ratio_info_present_flag
+        w.flag(sps.aspect_ratio_idc.has_value()); // aspect_ratio_info_present_flag
+        if (sps.aspect_ratio_idc) {
+            w.u(8, *sps.aspect_ratio_idc);
+            if (*sps.aspect_ratio_idc == 255) {
+                w.u(32, 0x00010001); // sar_width, sar_height
+            }
+        }
         w.flag(false); // overscan_info_present_flag
         w.flag(true);  // video_signal_type_present_flag
-        w.u(3, 5);
+        w.u(3, sps.video_format);
         w.flag(false); // video_full_range_flag
         w.flag(true);  // colour_description_present_flag
         w.u(8, 1);
@@ -197,7 +208,7 @@ inline std::vector<std::uint8_t> h264_sps(const H264Sps& sps) {
 }
 
 // A Baseline (CAVLC) PPS, ID 0 on SPS 0.
-inline std::vector<std::uint8_t> h264_pps() {
+inline std::vector<std::uint8_t> h264_pps(bool redundant_pic_cnt_present = false) {
     BitWriter w;
     w.ue(0);       // pic_parameter_set_id
     w.ue(0);       // seq_parameter_set_id
@@ -210,7 +221,8 @@ inline std::vector<std::uint8_t> h264_pps() {
     w.se(0);       // pic_init_qp_minus26
     w.se(0);       // pic_init_qs_minus26
     w.se(0);       // chroma_qp_index_offset
-    w.u(3, 0);     // deblocking control, constrained intra, redundant pictures
+    w.u(2, 0);     // deblocking control, constrained intra
+    w.flag(redundant_pic_cnt_present);
     std::vector<std::uint8_t> nal{0x68};
     const auto payload = w.rbsp();
     nal.insert(nal.end(), payload.begin(), payload.end());
@@ -247,6 +259,38 @@ inline std::vector<std::uint8_t> h264_intra_picture(bool idr, bool reference, st
     return nal;
 }
 
+// The header of an H.264 P or IDR slice of an H264Sps with frame_num of
+// `frame_num_bits` and POC type 0 with `poc_lsb_bits` (0: POC type 2), then
+// bytes that stand for the slice data: all the inspection reads is the header.
+struct H264Slice {
+    std::uint32_t first_mb{0};
+    bool idr{false};
+    bool reference{true};
+    std::uint32_t frame_num{1};
+    std::uint32_t idr_pic_id{0};
+    std::uint32_t poc_lsb{2};
+    std::uint32_t pps_id{0};
+    unsigned frame_num_bits{4};
+    unsigned poc_lsb_bits{6};
+};
+inline std::vector<std::uint8_t> h264_slice(const H264Slice& slice) {
+    BitWriter w;
+    w.ue(slice.first_mb);
+    w.ue(slice.idr ? 7 : 5); // slice_type: I or P
+    w.ue(slice.pps_id);
+    w.u(slice.frame_num_bits, slice.frame_num);
+    if (slice.idr) {
+        w.ue(slice.idr_pic_id);
+    }
+    w.u(slice.poc_lsb_bits, slice.poc_lsb);
+    w.u(8, 0xa5); // slice data
+    w.u(8, 0x5a);
+    std::vector<std::uint8_t> nal{static_cast<std::uint8_t>((slice.reference ? 0x20U : 0U) | (slice.idr ? 5U : 1U))};
+    const auto payload = w.rbsp();
+    nal.insert(nal.end(), payload.begin(), payload.end());
+    return nal;
+}
+
 // An H.265 PPS, ID 0 on SPS 0, up to the default active reference counts and a
 // minimal rest.
 inline std::vector<std::uint8_t> h265_pps(std::uint32_t list0_minus1 = 0, std::uint32_t list1_minus1 = 0) {
@@ -269,8 +313,27 @@ inline std::vector<std::uint8_t> h265_pps(std::uint32_t list0_minus1 = 0, std::u
     return nal;
 }
 
+// One st_ref_pic_set() of an H265Sps: explicit (delta POCs, nearest first, as
+// DeltaPocS0 and DeltaPocS1), or predicted from the set before it.
+struct RefSet {
+    std::vector<std::int32_t> negative{};
+    std::vector<std::int32_t> positive{};
+    bool inter{false};
+    std::int32_t delta_rps{};
+    // (used_by_curr_pic_flag, use_delta_flag) of each entry of the reference set,
+    // then of delta_rps itself.
+    std::vector<std::pair<bool, bool>> flags{};
+};
+
 struct H265Sps {
     std::uint32_t sub_layers_minus1{0};
+    bool temporal_id_nesting{true};
+    std::uint32_t profile_space{0};
+    std::uint32_t profile_idc{1};
+    bool reserved_bit{false}; // a set bit among the reserved ones of profile_tier_level
+    std::uint32_t level_idc{93};
+    std::uint32_t sub_layer_reserved{0};
+    std::vector<RefSet> ref_sets{}; // replaces the one set of `set_pictures`
     bool ordering_all{true}; // sps_sub_layer_ordering_info_present_flag
     // Per sub-layer (highest last); a missing entry repeats the last.
     std::vector<std::uint32_t> max_dec_pic_buffering_minus1{4};
@@ -292,22 +355,23 @@ inline std::vector<std::uint8_t> h265_sps(const H265Sps& sps) {
     BitWriter w;
     w.u(4, 0); // sps_video_parameter_set_id
     w.u(3, sps.sub_layers_minus1);
-    w.flag(true); // sps_temporal_id_nesting_flag
+    w.flag(sps.temporal_id_nesting); // sps_temporal_id_nesting_flag
     // profile_tier_level(1, sub_layers_minus1)
-    w.u(3, 0);
-    w.u(5, 1); // general_profile_idc: Main
+    w.u(2, sps.profile_space);
+    w.flag(false); // general_tier_flag
+    w.u(5, sps.profile_idc);
     w.u(32, 0x60000000);
     w.u(4, 0x9);
     w.u(32, 0);
-    w.u(12, 0);
-    w.u(8, 93); // general_level_idc
+    w.u(12, sps.reserved_bit ? 1 : 0);
+    w.u(8, sps.level_idc); // general_level_idc
     for (std::uint32_t i = 0; i < sps.sub_layers_minus1; ++i) {
         w.flag(false); // sub_layer_profile_present_flag
         w.flag(false); // sub_layer_level_present_flag
     }
     if (sps.sub_layers_minus1 > 0) {
         for (std::uint32_t i = sps.sub_layers_minus1; i < 8; ++i) {
-            w.u(2, 0);
+            w.u(2, sps.sub_layer_reserved);
         }
     }
     w.ue(0);   // sps_seq_parameter_set_id
@@ -346,12 +410,47 @@ inline std::vector<std::uint8_t> h265_sps(const H265Sps& sps) {
     w.flag(false); // amp_enabled_flag
     w.flag(true);  // sample_adaptive_offset_enabled_flag
     w.flag(false); // pcm_enabled_flag
-    w.ue(1);       // num_short_term_ref_pic_sets
-    w.ue(sps.set_pictures); // num_negative_pics
-    w.ue(0);                // num_positive_pics
-    for (std::uint32_t i = 0; i < sps.set_pictures; ++i) {
-        w.ue(0);      // delta_poc_s0_minus1
-        w.flag(true); // used_by_curr_pic_s0_flag
+    if (sps.ref_sets.empty()) {
+        w.ue(1);                // num_short_term_ref_pic_sets
+        w.ue(sps.set_pictures); // num_negative_pics
+        w.ue(0);                // num_positive_pics
+        for (std::uint32_t i = 0; i < sps.set_pictures; ++i) {
+            w.ue(0);      // delta_poc_s0_minus1
+            w.flag(true); // used_by_curr_pic_s0_flag
+        }
+    } else {
+        w.ue(static_cast<std::uint32_t>(sps.ref_sets.size()));
+        for (std::size_t index = 0; index < sps.ref_sets.size(); ++index) {
+            const RefSet& set = sps.ref_sets[index];
+            if (index != 0) {
+                w.flag(set.inter); // inter_ref_pic_set_prediction_flag
+            }
+            if (set.inter) {
+                w.flag(set.delta_rps < 0); // delta_rps_sign
+                w.ue(static_cast<std::uint32_t>(std::abs(set.delta_rps)) - 1);
+                for (const auto& [used, use_delta] : set.flags) {
+                    w.flag(used);
+                    if (!used) {
+                        w.flag(use_delta);
+                    }
+                }
+            } else {
+                w.ue(static_cast<std::uint32_t>(set.negative.size()));
+                w.ue(static_cast<std::uint32_t>(set.positive.size()));
+                std::int32_t before = 0;
+                for (const std::int32_t poc : set.negative) {
+                    w.ue(static_cast<std::uint32_t>(before - poc - 1)); // delta_poc_s0_minus1
+                    w.flag(true);
+                    before = poc;
+                }
+                before = 0;
+                for (const std::int32_t poc : set.positive) {
+                    w.ue(static_cast<std::uint32_t>(poc - before - 1)); // delta_poc_s1_minus1
+                    w.flag(true);
+                    before = poc;
+                }
+            }
+        }
     }
     w.flag(sps.long_term);
     if (sps.long_term) {

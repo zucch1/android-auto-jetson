@@ -5,6 +5,7 @@
 #include <aa/protocol/Protocol.hpp>
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -62,6 +63,30 @@ enum class PictureFraming : std::uint8_t {
     several_pictures, // a second picture starts, or slices follow a delimiter behind a picture
 };
 
+// The H.264 slice-header fields of the parameter sets a stream has defined so
+// far: what the first-slice-of-a-picture rule (H.264 §7.4.1.2.4) needs to read
+// frame_num and the picture order count from a slice of a unit that carries no
+// parameter sets of its own. One per stream, kept by the caller and given to
+// every inspect_access_unit() call; without it only the parameter sets of the
+// unit itself are known, and the rule falls back to first_mb_in_slice (below).
+struct SliceContext final {
+    struct Sps final {
+        std::uint8_t frame_num_bits{};
+        std::uint8_t poc_type{};
+        std::uint8_t poc_lsb_bits{};
+        bool delta_always_zero{};
+    };
+    struct Pps final {
+        std::uint32_t sps_id{};
+        bool bottom_poc_present{}; // bottom_field_pic_order_in_frame_present_flag
+        // redundant_pic_cnt_present_flag, or slice groups (not followed): redundant
+        // slices, which repeat a picture's macroblocks, may be there.
+        bool redundant_slices{};
+    };
+    std::map<std::uint32_t, Sps> sps;
+    std::map<std::uint32_t, Pps> pps;
+};
+
 struct AccessUnitInfo final {
     bool has_picture{};   // a VCL NAL: one output picture is expected
     bool random_access{}; // H.264 IDR slice; H.265 IRAP
@@ -76,7 +101,13 @@ struct AccessUnitInfo final {
     // later slices may use any of them without a change of configuration.
     DpbVerdict dpb{DpbVerdict::unproven};
     // Whether the unit's slices are one picture; says nothing about slices
-    // missing from its end, which only the next unit shows.
+    // missing from its end, which only the next unit shows. H.264 follows
+    // §7.4.1.2.4 (a change of frame_num, PPS, reference-ness, picture order
+    // count, IDR-ness or idr_pic_id starts a picture), so Baseline arbitrary
+    // slice order (first_mb_in_slice 40, then 0) is one picture. A unit is a
+    // `continuation` when its first picture has no slice at macroblock 0 (H.265:
+    // no first_slice_segment_in_pic_flag). Without the headers of its slices
+    // (parameter sets never seen) a second slice at macroblock 0 starts a picture.
     PictureFraming framing{PictureFraming::whole};
     // The VPS, SPS and PPS NALs (header included, trailing zeros removed), the
     // latest definition of each ID only: the decoder configuration an AU leaves
@@ -101,8 +132,9 @@ struct AccessUnitInfo final {
     }
 };
 
-// H.264 and H.265 only; any other codec gives an `error`.
-[[nodiscard]] AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec,
-                                                 std::span<const std::uint8_t> annex_b);
+// H.264 and H.265 only; any other codec gives an `error`. `context` (H.264) is
+// read and updated with the unit's parameter sets.
+[[nodiscard]] AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const std::uint8_t> annex_b,
+                                                 SliceContext* context = nullptr);
 
 } // namespace aa::consumer::gpu

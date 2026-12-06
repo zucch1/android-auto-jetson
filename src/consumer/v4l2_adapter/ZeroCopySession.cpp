@@ -177,6 +177,9 @@ struct ZeroCopySession::Shared {
     std::deque<Unit> intake;
     std::size_t intake_bytes{};
     std::optional<std::uint64_t> last_timestamp;
+    // The H.264 slice-header fields of the parameter sets the stream has defined,
+    // for picture boundaries inside a unit that carries none of its own.
+    SliceContext slice_context;
     bool need_entry{true};
     // A unit was refused for want of an entry since the last accepted one: the
     // intake does not continue past what it holds.
@@ -635,8 +638,13 @@ private:
         }
         // §8 "Decoder input mode": whole access units always; no decoded
         // picture buffer only for a stream whose parameter sets prove decode
-        // order and a single reference.
-        const v4l2::InputMode mode{true, held.info.dpb == DpbVerdict::skippable};
+        // order and a single reference. The mode lasts for the handle, so it
+        // is also the mode of the built-in picture below, which must pass the
+        // same gate by its own SPS; one that does not (the built-in H.265
+        // pictures state a buffer of three) opens the handle with the buffer kept.
+        const bool dpb_off = held.info.dpb == DpbVerdict::skippable
+            && inspect_access_unit(config.caps.codec, known->access_unit).dpb == DpbVerdict::skippable;
+        const v4l2::InputMode mode{true, dpb_off};
         auto decoder = StatefulDecoder::open(device_, shared_->runtime.device_path, config.caps.codec,
                                              config.output_buffers, config.output_buffer_bytes, mode);
         if (auto* refused = std::get_if<Refusal>(&decoder)) {
@@ -1476,8 +1484,8 @@ ZeroCopySession::~ZeroCopySession() { close(); }
 
 core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
     const auto codec = shared_->config.caps.codec;
-    AccessUnitInfo info = inspect_access_unit(codec, unit.payload);
     const std::lock_guard lock{shared_->mutex};
+    AccessUnitInfo info = inspect_access_unit(codec, unit.payload, &shared_->slice_context);
     if (shared_->closed || shared_->eos_requested) {
         return Error{ErrorCode::invalid_argument};
     }
@@ -1494,6 +1502,8 @@ core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
         // §8 "Decoder input mode": one decoder buffer is one whole picture. A
         // split or doubled picture would decode wrong with no error flag, so
         // the stream stops here; nothing of this unit reaches the decoder.
+        // (Slices in any order are fine: only a unit with no slice at
+        // macroblock 0, or with a second picture, gets here.)
         unsupported = Refusal{GpuRefusal::codec_unsupported,
                               info.framing == PictureFraming::continuation ? "access_unit:split_picture"
                                                                            : "access_unit:several_pictures"};
