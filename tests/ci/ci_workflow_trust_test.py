@@ -12,11 +12,13 @@ Checks the structure of the workflow, then runs the job's real `run` script unde
 with nonexistent validator paths and proves it still FAILS (it must not be satisfiable by shell functions).
 Skips (77) when PyYAML is unavailable.
 """
+import http.server
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,34 +44,70 @@ def main() -> int:
     doc = yaml.safe_load(WORKFLOW.read_text(encoding='utf-8'))
     jobs = doc['jobs']
 
-    for job_id in ('host-build-test-shard', 'base-validators', 'arm64-cross-fixture'):
+    expected_shards = [f'host-build-test-shard-{n}' for n in (1, 2, 3, 4)]
+    for job_id in (*expected_shards, 'base-validators', 'arm64-cross-fixture'):
         job = jobs.get(job_id)
         check(job is not None, f'ci.yml is missing required/gating job {job_id!r}')
         check('needs' not in job,
               f'job {job_id!r} must not depend on a job that runs PR code or could skip it')
         check('if' not in job,
               f'job {job_id!r} must not have a job-level `if:` (a skipped required job counts as passing)')
+    for n, shard_id in enumerate(expected_shards, start=1):
+        shard_job = jobs[shard_id]
+        check('strategy' not in shard_job,
+              f'{shard_id} must be an explicit non-matrix job so a cancelled matrix leg cannot aggregate as success')
+        outputs = shard_job.get('outputs') or {}
+        check('done' in outputs and 'steps.complete.outputs.done' in str(outputs['done']),
+              f'{shard_id} must expose outputs.done from its final completion step')
+        last_step = shard_job['steps'][-1]
+        check(last_step.get('id') == 'complete' and f'done=shard-{n}' in str(last_step.get('run', '')),
+              f'{shard_id} last step must record done=shard-{n} in GITHUB_OUTPUT')
     host_gate = jobs.get('host-build-test')
     check(host_gate is not None and host_gate.get('name') == 'ci/host-build-test',
           'ci.yml must report the required ci/host-build-test aggregator context')
-    check(host_gate.get('needs') == 'host-build-test-shard'
-          or 'host-build-test-shard' in host_gate.get('needs', []),
-          'ci/host-build-test must depend on host-build-test-shard')
+    gate_needs = host_gate.get('needs')
+    check(isinstance(gate_needs, list) and set(gate_needs) == set(expected_shards) and len(gate_needs) == 4,
+          'ci/host-build-test must depend on all four explicit host-build-test-shard jobs')
     host_gate_if = str(host_gate.get('if', '')).strip()
-    check(host_gate_if in ('!cancelled()', '${{ !cancelled() }}'),
-          'ci/host-build-test `if:` must be `!cancelled()` so a skipped dependency cannot skip the required check')
+    check(host_gate_if in ('always()', '${{ always() }}'),
+          'ci/host-build-test `if:` must be `always()` so a cancelled workflow makes the gate run and fail')
     host_gate_first = host_gate['steps'][0]
-    check('needs.host-build-test-shard.result' in str(host_gate_first.get('env', {})) and 'run' in host_gate_first,
-          'ci/host-build-test must explicitly check needs.host-build-test-shard.result')
-    for result in ('success', 'skipped', 'failure', 'cancelled', ''):
-        done = subprocess.run(
+    gate_env = host_gate_first.get('env') or {}
+    for n in (1, 2, 3, 4):
+        check(gate_env.get(f'SHARD_{n}_RESULT') == f'${{{{ needs.host-build-test-shard-{n}.result }}}}',
+              f'ci/host-build-test must pass needs.host-build-test-shard-{n}.result via env:')
+        check(gate_env.get(f'SHARD_{n}_DONE') == f'${{{{ needs.host-build-test-shard-{n}.outputs.done }}}}',
+              f'ci/host-build-test must pass needs.host-build-test-shard-{n}.outputs.done via env:')
+    check('run' in host_gate_first, 'ci/host-build-test must have a run step')
+
+    def run_host_gate(overrides: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        env = {
+            'PATH': '/usr/bin:/bin',
+            'SHARD_1_RESULT': 'success', 'SHARD_1_DONE': 'shard-1',
+            'SHARD_2_RESULT': 'success', 'SHARD_2_DONE': 'shard-2',
+            'SHARD_3_RESULT': 'success', 'SHARD_3_DONE': 'shard-3',
+            'SHARD_4_RESULT': 'success', 'SHARD_4_DONE': 'shard-4',
+            **overrides,
+        }
+        return subprocess.run(
             ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', host_gate_first['run']],
-            env={'PATH': '/usr/bin:/bin', 'SHARD_RESULT': result},
-            capture_output=True, text=True, check=False,
+            env=env, capture_output=True, text=True, check=False,
         )
-        check((done.returncode == 0) == (result == 'success'),
-              f'host-build-test gate: result={result!r} returned {done.returncode}',
-              done.stdout + done.stderr)
+
+    ok_gate = run_host_gate({})
+    check(ok_gate.returncode == 0, 'host-build-test gate must pass when all 4 shards prove completion',
+          ok_gate.stdout + ok_gate.stderr)
+    for n in (1, 2, 3, 4):
+        for bad_res in ('failure', 'cancelled', 'skipped', ''):
+            res = run_host_gate({f'SHARD_{n}_RESULT': bad_res})
+            check(res.returncode != 0,
+                  f'host-build-test gate must fail when shard {n} result={bad_res!r}',
+                  res.stdout + res.stderr)
+        for bad_done in ('', f'shard-{n + 1}', 'ok'):
+            res = run_host_gate({f'SHARD_{n}_DONE': bad_done})
+            check(res.returncode != 0,
+                  f'host-build-test gate must fail when shard {n} done={bad_done!r}',
+                  res.stdout + res.stderr)
     release = jobs.get('host-release-build')
     check(release is not None and release.get('name') == 'ci/host-release-build',
           'ci.yml must report the host release build context')
@@ -85,11 +123,110 @@ def main() -> int:
     check(RETARGET_WORKFLOW.is_file(), 'pr-retarget-guard.yml must exist to guard base-branch retargeting')
     retarget_doc = yaml.safe_load(RETARGET_WORKFLOW.read_text(encoding='utf-8'))
     retarget_triggers = retarget_doc.get('on', retarget_doc.get(True))
-    check(set(retarget_triggers['pull_request'].get('types', [])) == {'edited'},
-          'pr-retarget-guard.yml must trigger on pull_request edited')
+    check(set(retarget_triggers['pull_request'].get('types', [])) == {'opened', 'synchronize', 'reopened', 'edited'},
+          'pr-retarget-guard.yml must trigger on pull_request opened/synchronize/reopened/edited')
+    retarget_perms = retarget_doc.get('permissions') or {}
+    check(retarget_perms.get('actions') == 'read' and retarget_perms.get('pull-requests') == 'read'
+          and all(v == 'read' for v in retarget_perms.values()),
+          'pr-retarget-guard.yml must use strictly read-only permissions (actions: read, pull-requests: read)')
     retarget_job = retarget_doc['jobs']['retarget-guard']
-    check('github.event.changes.base' in str(retarget_job.get('if', '')),
-          'pr-retarget-guard.yml must act when github.event.changes.base is present')
+    check(retarget_job.get('name') == 'ci/pr-retarget-guard',
+          'pr-retarget-guard.yml job must report ci/pr-retarget-guard')
+    check('if' not in retarget_job and 'needs' not in retarget_job,
+          'ci/pr-retarget-guard must not have a job-level `if:` or `needs:` so it can be a required check')
+    retarget_step = retarget_job['steps'][0]
+    retarget_script = retarget_step.get('run', '')
+    check(bool(retarget_script) and '${{' not in retarget_script,
+          'pr-retarget-guard script must not interpolate ${{ }} directly into the shell body')
+
+    # Behavioral check of pr-retarget-guard against a local mock GitHub REST API.
+    mock_state: dict[str, object] = {'events': [], 'runs': []}
+
+    class _MockApiHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if '/issues/' in self.path and '/events' in self.path:
+                payload = mock_state['events']
+            elif '/actions/workflows/ci.yml/runs' in self.path:
+                payload = {'workflow_runs': mock_state['runs']}
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(payload).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _MockApiHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        def run_retarget_guard(events: list[dict], runs: list[dict],
+                               *, base_ref: str = 'main', head_sha: str = 'a' * 40) -> subprocess.CompletedProcess[str]:
+            mock_state['events'] = events
+            mock_state['runs'] = runs
+            env = {
+                'PATH': '/usr/bin:/bin',
+                'GH_TOKEN': 'test-token',
+                'REPO': 'zucch1/android-auto-jetson',
+                'PR_NUMBER': '324',
+                'HEAD_SHA': head_sha,
+                'BASE_REF': base_ref,
+                'CI_RETARGET_GUARD_TEST_MODE': '1',
+                'CI_RETARGET_GUARD_TEST_API_BASE': f'http://127.0.0.1:{port}',
+            }
+            return subprocess.run(
+                ['bash', '--noprofile', '--norc', '-e', '-o', 'pipefail', '-c', retarget_script],
+                env=env, capture_output=True, text=True, check=False,
+            )
+
+        h1 = '1' * 40
+        run_old = {
+            'id': 100, 'head_sha': h1, 'event': 'pull_request', 'status': 'completed',
+            'conclusion': 'success', 'created_at': '2026-12-06T08:00:00Z',
+            'pull_requests': [{'number': 324, 'base': {'ref': 'main'}}],
+        }
+        run_new = {
+            'id': 101, 'head_sha': h1, 'event': 'pull_request', 'status': 'in_progress',
+            'conclusion': None, 'created_at': '2026-12-06T08:10:00Z',
+            'pull_requests': [{'number': 324, 'base': {'ref': 'main'}}],
+        }
+        retarget_ev = [{'event': 'base_ref_changed', 'created_at': '2026-12-06T08:05:00Z'}]
+
+        # 1. Matching run, no retarget -> PASS
+        res = run_retarget_guard([], [run_old], head_sha=h1)
+        check(res.returncode == 0, 'retarget guard must pass when matching ci.yml run exists', res.stdout + res.stderr)
+        # 2. Retarget after last ci.yml run -> FAIL (even if live PR base.ref was mutated on run_old)
+        res = run_retarget_guard(retarget_ev, [run_old], head_sha=h1)
+        check(res.returncode != 0, 'retarget guard must fail when latest ci.yml run predates base_ref_changed',
+              res.stdout + res.stderr)
+        # 3. Subsequent title/body edit (same API facts) -> STILL FAIL
+        res = run_retarget_guard(retarget_ev, [run_old], head_sha=h1)
+        check(res.returncode != 0, 'title/body edit after retarget must still fail', res.stdout + res.stderr)
+        # 4. New ci.yml run created after base_ref_changed -> PASS
+        res = run_retarget_guard(retarget_ev, [run_old, run_new], head_sha=h1)
+        check(res.returncode == 0, 'retarget guard must pass once ci.yml runs after base_ref_changed',
+              res.stdout + res.stderr)
+        # 5. Wrong base ref -> FAIL
+        res = run_retarget_guard([], [run_old], base_ref='aa/other', head_sha=h1)
+        check(res.returncode != 0, 'retarget guard must fail when ci.yml run base ref does not match',
+              res.stdout + res.stderr)
+        # 6. Cancelled ci.yml run -> FAIL
+        run_cancelled = {**run_old, 'conclusion': 'cancelled'}
+        res = run_retarget_guard([], [run_cancelled], head_sha=h1)
+        check(res.returncode != 0, 'retarget guard must not accept a cancelled ci.yml run', res.stdout + res.stderr)
+        # 7. No ci.yml run at all -> FAIL
+        res = run_retarget_guard([], [], head_sha=h1)
+        check(res.returncode != 0, 'retarget guard must fail when no ci.yml run exists', res.stdout + res.stderr)
+    finally:
+        server.shutdown()
+        server.server_close()
     steps = trusted['steps']
     runs = [s for s in steps if 'run' in s]
     uses = [s for s in steps if 'uses' in s]

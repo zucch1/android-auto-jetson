@@ -1,0 +1,173 @@
+name: Host build and test shard
+description: Provision, configure, build, and run one of four host-dev CTest shards.
+
+inputs:
+  shard:
+    description: 1-based shard index (1..4)
+    required: true
+  save-ccache:
+    description: Whether to save the ccache directory back to Actions cache ('true' or 'false')
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Provision host-only AASDK and decode smoke dependencies
+      shell: bash
+      env:
+        APT_UPDATE_S: "180"
+        APT_DL_S: "300"
+      run: |
+        set -euo pipefail
+        source tools/ci/apt-fallback.sh
+        apt_update
+        apt_get_install --no-install-recommends -y ninja-build cmake g++ \
+          libprotobuf-dev protobuf-compiler libboost-system-dev libboost-log-dev \
+          libssl-dev libusb-1.0-0-dev pkg-config libgstreamer1.0-dev \
+          libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-bad \
+          gstreamer1.0-plugins-good gstreamer1.0-pipewire pipewire-bin wireplumber \
+          pipewire-pulse pulseaudio-utils dbus-daemon qt6-base-dev qt6-declarative-dev libegl-dev xvfb xauth valgrind \
+          g++-aarch64-linux-gnu binutils ccache lintian
+        lintian --version
+        protoc --version
+        valgrind --version
+        dpkg-query -W libprotobuf-dev protobuf-compiler libboost-system-dev \
+          libboost-log-dev libssl-dev libusb-1.0-0-dev libgstreamer1.0-dev \
+          libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-bad \
+          gstreamer1.0-plugins-good gstreamer1.0-pipewire pipewire-bin wireplumber \
+          pipewire-pulse pulseaudio-utils dbus-daemon qt6-base-dev qt6-declarative-dev libegl-dev xvfb xauth valgrind
+        gst-inspect-1.0 openh264dec
+        gst-inspect-1.0 h264parse
+        gst-inspect-1.0 pipewiresink
+        gst-inspect-1.0 pulsesink
+    - name: Identify compiler cache inputs
+      id: compiler
+      shell: bash
+      run: |
+        set -euo pipefail
+        identity="$( { g++ --version; sha256sum "$(readlink -f "$(command -v g++)")"; } | sha256sum | cut -d ' ' -f 1)"
+        echo "identity=$identity" >> "$GITHUB_OUTPUT"
+    - name: Restore and save compiler objects (shard 1)
+      if: inputs.save-ccache == 'true'
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
+        # ccache direct mode hashes the source and previously included headers by
+        # content (with CCACHE_COMPILERCHECK=content), so a broader fallback key
+        # avoids cold builds when CMake files change. Note: direct mode can miss
+        # a newly added header in an earlier -I path that shadows an existing include.
+        restore-keys: |
+          ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
+          ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
+    - name: Restore compiler objects (shards 2-4)
+      if: inputs.save-ccache != 'true'
+      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: ${{ runner.temp }}/ccache
+        key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
+        restore-keys: |
+          ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
+          ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
+    - name: Configure compiler cache
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Objects only: source staging/hash/provenance gates still run every time.
+        # Direct mode hashes previously included headers by content (with
+        # CCACHE_COMPILERCHECK=content); note it can miss a newly added header
+        # in an earlier -I path that shadows an existing include.
+        echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+        echo 'CCACHE_MAXSIZE=2G' >> "$GITHUB_ENV"
+        echo 'CCACHE_COMPRESS=true' >> "$GITHUB_ENV"
+        echo 'CCACHE_COMPRESSLEVEL=1' >> "$GITHUB_ENV"
+        echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
+    - name: Restore locked GoogleTest archive cache
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: ${{ runner.temp }}/aa-deps
+        key: googletest-${{ hashFiles('deps/manifest.lock') }}
+    - name: Fetch and verify locked GoogleTest archive
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "$RUNNER_TEMP/aa-deps"
+        archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
+        if [ ! -f "$archive" ]; then
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
+            https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
+            --output "$archive"
+        fi
+        python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
+    - name: Start user-session audio runtime for the audio pipeline tests
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
+          XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"
+          mkdir -p "$XDG_RUNTIME_DIR"
+        fi
+        chmod 700 "$XDG_RUNTIME_DIR"
+        export XDG_RUNTIME_DIR
+        echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+        export DBUS_SESSION_BUS_ADDRESS="$(dbus-daemon --session --fork --print-address)"
+        nohup pipewire >"$RUNNER_TEMP/pipewire.log" 2>&1 &
+        deadline=$((SECONDS + 15))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+          if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then break; fi
+          sleep 0.2
+        done
+        test -S "$XDG_RUNTIME_DIR/pipewire-0"
+        nohup wireplumber >"$RUNNER_TEMP/wireplumber.log" 2>&1 &
+        nohup pipewire-pulse >"$RUNNER_TEMP/pipewire-pulse.log" 2>&1 &
+        ready=""
+        deadline=$((SECONDS + 30))
+        while [ "$SECONDS" -lt "$deadline" ]; do
+          if timeout 5s wpctl inspect '@DEFAULT_AUDIO_SINK@' >/dev/null 2>&1 \
+              && timeout 5s pactl info >/dev/null 2>&1; then
+            ready=1
+            break
+          fi
+          if [ "$SECONDS" -ge "$deadline" ]; then break; fi
+          sleep 0.5
+        done
+        if [ -z "$ready" ]; then
+          echo "::error::audio runtime not ready within the bounded wait (default Audio/Sink + Pulse connection)" >&2
+          tail -n 20 "$RUNNER_TEMP"/pipewire.log "$RUNNER_TEMP"/wireplumber.log \
+            "$RUNNER_TEMP"/pipewire-pulse.log || true
+          timeout 5s wpctl inspect '@DEFAULT_AUDIO_SINK@' || true
+          timeout 5s wpctl status || true
+          timeout 5s pactl info || true
+          exit 1
+        fi
+        timeout 5s wpctl status
+        timeout 5s wpctl inspect '@DEFAULT_AUDIO_SINK@' >/dev/null
+        timeout 5s pactl info
+    - name: Configure, build and qualify native AASDK and host foundation (shard ${{ inputs.shard }}/4)
+      shell: bash
+      env:
+        AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
+        SHARD: ${{ inputs.shard }}
+      run: |
+        set -euo pipefail
+        cmake --preset host-dev -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+        cmake --build --preset host-dev --parallel 4
+        if [ "$SHARD" = "1" ]; then
+          python3 -B tests/media/assert_decode_coverage.py build/host-dev
+          python3 -B tests/ipc/assert_ipc_coverage.py build/host-dev
+          python3 -B tests/wireless/assert_coverage.py build/host-dev
+          ctest --test-dir build/host-dev -R aasdk_abi --output-on-failure -V
+          # Mandatory input-sensor memcheck qualification (gate r1): run the
+          # dedicated memcheck gate first, verbose and serial (memcheck must
+          # not race its own leak scan). It FAILS (never skips) when valgrind
+          # is missing or a run claims SKIPPED.
+          ctest --test-dir build/host-dev --no-tests=error --output-on-failure -V \
+            -R '^input_sensors_memory$' -j 1
+        fi
+        # input_sensors_memory runs explicitly on shard 1 above; ipc-bench-happy-600
+        # runs in its own ci/ipc-bench-600 job on push to main and workflow_dispatch.
+        ctest --preset host-dev --output-on-failure --parallel 4 \
+          -E '^(input_sensors_memory|ipc-bench-happy-600)$' -I "${SHARD},,4"
+        ccache --show-stats

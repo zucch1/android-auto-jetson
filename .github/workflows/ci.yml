@@ -8,7 +8,9 @@ on:
     branches: [main, 'aa/**']
     # Drop `edited` so PR title/body edits do not cancel and rerun full CI.
     # Base-branch retargeting is guarded by .github/workflows/pr-retarget-guard.yml
-    # (which triggers on `edited` and fails when github.event.changes.base is present).
+    # (ci/pr-retarget-guard), which runs on opened/synchronize/reopened/edited and
+    # requires a non-cancelled ci.yml pull_request run for the current head SHA
+    # and base branch created after the latest base_ref_changed event.
     # Never filter required jobs with job-level `if:` skips: a skipped required job
     # counts as passing.
     types: [opened, synchronize, reopened]
@@ -31,14 +33,12 @@ defaults:
     shell: bash
 
 jobs:
-  host-build-test-shard:
-    name: ci/host-build-test-shard (${{ matrix.shard }}/4)
+  host-build-test-shard-1:
+    name: ci/host-build-test-shard (1/4)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
+    outputs:
+      done: ${{ steps.complete.outputs.done }}
     steps:
       - name: Check out source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -48,201 +48,116 @@ jobs:
           # historical credential (read-only) from blob OIDs pinned in
           # third_party/provenance/inventory.json to plant re-encodings.
           fetch-depth: 0
-      - name: Provision host-only AASDK and decode smoke dependencies
-        env:
-          APT_UPDATE_S: "180"
-          APT_DL_S: "300"
-        run: |
-          set -euo pipefail
-          source tools/ci/apt-fallback.sh
-          apt_update
-          apt_get_install --no-install-recommends -y ninja-build cmake g++ \
-            libprotobuf-dev protobuf-compiler libboost-system-dev libboost-log-dev \
-            libssl-dev libusb-1.0-0-dev pkg-config libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-bad \
-            gstreamer1.0-plugins-good gstreamer1.0-pipewire pipewire-bin wireplumber \
-            pipewire-pulse pulseaudio-utils dbus-daemon qt6-base-dev qt6-declarative-dev libegl-dev xvfb xauth valgrind \
-            g++-aarch64-linux-gnu binutils ccache lintian
-          lintian --version
-          protoc --version
-          valgrind --version
-          dpkg-query -W libprotobuf-dev protobuf-compiler libboost-system-dev \
-            libboost-log-dev libssl-dev libusb-1.0-0-dev libgstreamer1.0-dev \
-            libgstreamer-plugins-base1.0-dev gstreamer1.0-tools gstreamer1.0-plugins-bad \
-            gstreamer1.0-plugins-good gstreamer1.0-pipewire pipewire-bin wireplumber \
-            pipewire-pulse pulseaudio-utils dbus-daemon qt6-base-dev qt6-declarative-dev libegl-dev xvfb xauth valgrind
-          gst-inspect-1.0 openh264dec
-          gst-inspect-1.0 h264parse
-          gst-inspect-1.0 pipewiresink
-          gst-inspect-1.0 pulsesink
-      - name: Identify compiler cache inputs
-        id: compiler
-        run: |
-          set -euo pipefail
-          identity="$( { g++ --version; sha256sum "$(readlink -f "$(command -v g++)")"; } | sha256sum | cut -d ' ' -f 1)"
-          echo "identity=$identity" >> "$GITHUB_OUTPUT"
-      - name: Restore and save compiler objects (shard 1)
-        if: matrix.shard == 1
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - name: Run host build and test shard 1/4
+        uses: ./.github/actions/host-build-test-shard
         with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
-          # ccache validates every object by content (CCACHE_COMPILERCHECK=content
-          # and direct-mode header content hashing), so a broader fallback key cannot
-          # produce a wrong object; it only avoids a cold build when CMake files change.
-          restore-keys: |
-            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
-            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
-      - name: Restore compiler objects (shards 2-4)
-        if: matrix.shard != 1
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+          shard: '1'
+          save-ccache: 'true'
+      - name: Record shard 1 completion
+        id: complete
+        run: echo "done=shard-1" >> "$GITHUB_OUTPUT"
+
+  host-build-test-shard-2:
+    name: ci/host-build-test-shard (2/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      done: ${{ steps.complete.outputs.done }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          path: ${{ runner.temp }}/ccache
-          key: ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-${{ github.sha }}
-          restore-keys: |
-            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'deps/manifest.lock') }}-
-            ccache-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.identity }}-
-      - name: Configure compiler cache
-        run: |
-          set -euo pipefail
-          # Objects only: source staging/hash/provenance gates still run every time.
-          # Direct mode hashes every included header by content (CCACHE_COMPILERCHECK=content),
-          # with no sloppiness or ignored inputs.
-          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
-          echo 'CCACHE_MAXSIZE=2G' >> "$GITHUB_ENV"
-          echo 'CCACHE_COMPRESS=true' >> "$GITHUB_ENV"
-          echo 'CCACHE_COMPRESSLEVEL=1' >> "$GITHUB_ENV"
-          echo 'CCACHE_COMPILERCHECK=content' >> "$GITHUB_ENV"
-      - name: Restore locked GoogleTest archive cache
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Run host build and test shard 2/4
+        uses: ./.github/actions/host-build-test-shard
         with:
-          path: ${{ runner.temp }}/aa-deps
-          key: googletest-${{ hashFiles('deps/manifest.lock') }}
-      - name: Fetch and verify locked GoogleTest archive
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/aa-deps"
-          archive="$RUNNER_TEMP/aa-deps/googletest-v1.15.2.tar.gz"
-          if [ ! -f "$archive" ]; then
-            curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' \
-              https://codeload.github.com/google/googletest/tar.gz/refs/tags/v1.15.2 \
-              --output "$archive"
-          fi
-          python3 -B tools/deps/check_manifest.py --lock deps/manifest.lock --archive "$archive"
-      - name: Start user-session audio runtime for the audio pipeline tests
-        run: |
-          set -euo pipefail
-          # The audio pipeline route tests open the DEFAULT output of the user
-          # session: pipewiresink streams are auto-linked by the session
-          # manager and the explicit-pulse route drives pulsesink against a
-          # Pulse server. The bare runner has no audio runtime and no
-          # Audio/Sink at all, so start one here and leave the daemons running
-          # for the test step; pipewire-pulse also provides the auto_null /
-          # Dummy Output fallback sink the routes land on. The isolated
-          # backend tests spawn their own daemons but need the same packages
-          # (pipewire binary + /usr/share/pipewire/pipewire.conf template,
-          # wireplumber, dbus-daemon) installed here.
-          if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$XDG_RUNTIME_DIR" ]; then
-            XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg-runtime"
-            mkdir -p "$XDG_RUNTIME_DIR"
-          fi
-          chmod 700 "$XDG_RUNTIME_DIR"
-          export XDG_RUNTIME_DIR
-          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
-          # wireplumber exits immediately without a session bus, so give the
-          # daemons a private one (same shape as the isolation harness).
-          export DBUS_SESSION_BUS_ADDRESS="$(dbus-daemon --session --fork --print-address)"
-          nohup pipewire >"$RUNNER_TEMP/pipewire.log" 2>&1 &
-          deadline=$((SECONDS + 15))
-          while [ "$SECONDS" -lt "$deadline" ]; do
-            if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then break; fi
-            sleep 0.2
-          done
-          test -S "$XDG_RUNTIME_DIR/pipewire-0"
-          nohup wireplumber >"$RUNNER_TEMP/wireplumber.log" 2>&1 &
-          nohup pipewire-pulse >"$RUNNER_TEMP/pipewire-pulse.log" 2>&1 &
-          # Bounded two-gate readiness: wall-clock deadline of 30 s (probe
-          # execution time counts against the budget), every wpctl/pactl call
-          # wrapped in `timeout 5s`, so a stalled connection cannot hang the
-          # step. Both gates must pass:
-          #   1. default-sink-resolves - `wpctl inspect '@DEFAULT_AUDIO_SINK@'`
-          #      resolves the default Audio/Sink directly (non-zero until
-          #      wireplumber adopts the auto_null / Dummy Output fallback);
-          #      no `wpctl status` section parsing, so a stray `*` outside
-          #      Sinks cannot satisfy the gate;
-          #   2. pulse-round-trip - `pactl info` proves pipewire-pulse still
-          #      accepts Pulse connections. wpctl alone can pass while
-          #      pipewire-pulse is dead, but the explicit-pulse route drives
-          #      pulsesink against that server. Never wait forever.
-          ready=""
-          deadline=$((SECONDS + 30))
-          while [ "$SECONDS" -lt "$deadline" ]; do
-            if timeout 5s wpctl inspect '@DEFAULT_AUDIO_SINK@' >/dev/null 2>&1 \
-                && timeout 5s pactl info >/dev/null 2>&1; then
-              ready=1
-              break
-            fi
-            if [ "$SECONDS" -ge "$deadline" ]; then break; fi
-            sleep 0.5
-          done
-          if [ -z "$ready" ]; then
-            echo "::error::audio runtime not ready within the bounded wait (default Audio/Sink + Pulse connection)" >&2
-            tail -n 20 "$RUNNER_TEMP"/pipewire.log "$RUNNER_TEMP"/wireplumber.log \
-              "$RUNNER_TEMP"/pipewire-pulse.log || true
-            timeout 5s wpctl inspect '@DEFAULT_AUDIO_SINK@' || true
-            timeout 5s wpctl status || true
-            timeout 5s pactl info || true
-            exit 1
-          fi
-          timeout 5s wpctl status
-          timeout 5s wpctl inspect '@DEFAULT_AUDIO_SINK@' >/dev/null
-          timeout 5s pactl info
-      - name: Configure, build and qualify native AASDK and host foundation (shard ${{ matrix.shard }}/4)
-        env:
-          AA_GOOGLETEST_ARCHIVE: ${{ runner.temp }}/aa-deps/googletest-v1.15.2.tar.gz
-          SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-          cmake --preset host-dev -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build --preset host-dev --parallel 4
-          if [ "$SHARD" = "1" ]; then
-            python3 -B tests/media/assert_decode_coverage.py build/host-dev
-            python3 -B tests/ipc/assert_ipc_coverage.py build/host-dev
-            python3 -B tests/wireless/assert_coverage.py build/host-dev
-            ctest --test-dir build/host-dev -R aasdk_abi --output-on-failure -V
-            # Mandatory input-sensor memcheck qualification (gate r1): run the
-            # dedicated memcheck gate first, verbose and serial (memcheck must
-            # not race its own leak scan). It FAILS (never skips) when valgrind
-            # is missing or a run claims SKIPPED.
-            ctest --test-dir build/host-dev --no-tests=error --output-on-failure -V \
-              -R '^input_sensors_memory$' -j 1
-          fi
-          # input_sensors_memory runs explicitly on shard 1 above; ipc-bench-happy-600
-          # runs in its own ci/ipc-bench-600 job on push to main and workflow_dispatch.
-          ctest --preset host-dev --output-on-failure --parallel 4 \
-            -E '^(input_sensors_memory|ipc-bench-happy-600)$' -I "${SHARD},,4"
-          ccache --show-stats
+          shard: '2'
+      - name: Record shard 2 completion
+        id: complete
+        run: echo "done=shard-2" >> "$GITHUB_OUTPUT"
+
+  host-build-test-shard-3:
+    name: ci/host-build-test-shard (3/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      done: ${{ steps.complete.outputs.done }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Run host build and test shard 3/4
+        uses: ./.github/actions/host-build-test-shard
+        with:
+          shard: '3'
+      - name: Record shard 3 completion
+        id: complete
+        run: echo "done=shard-3" >> "$GITHUB_OUTPUT"
+
+  host-build-test-shard-4:
+    name: ci/host-build-test-shard (4/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      done: ${{ steps.complete.outputs.done }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Run host build and test shard 4/4
+        uses: ./.github/actions/host-build-test-shard
+        with:
+          shard: '4'
+      - name: Record shard 4 completion
+        id: complete
+        run: echo "done=shard-4" >> "$GITHUB_OUTPUT"
 
   # Required aggregator context keeping the exact name `ci/host-build-test`.
+  # Each shard is an explicit non-matrix job that emits a positive completion
+  # output in its final step; `if: always()` guarantees a cancelled workflow
+  # runs and FAILS this gate instead of skipping it.
   host-build-test:
     name: ci/host-build-test
-    needs: host-build-test-shard
-    # A skipped dependency would otherwise skip this required job, and GitHub
-    # counts a skipped job as passing: always run and require success explicitly.
-    if: ${{ !cancelled() }}
+    needs:
+      - host-build-test-shard-1
+      - host-build-test-shard-2
+      - host-build-test-shard-3
+      - host-build-test-shard-4
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require all host-build-test shards to succeed
+      - name: Require positive completion from all four host-build-test shards
         env:
-          SHARD_RESULT: ${{ needs.host-build-test-shard.result }}
+          SHARD_1_RESULT: ${{ needs.host-build-test-shard-1.result }}
+          SHARD_2_RESULT: ${{ needs.host-build-test-shard-2.result }}
+          SHARD_3_RESULT: ${{ needs.host-build-test-shard-3.result }}
+          SHARD_4_RESULT: ${{ needs.host-build-test-shard-4.result }}
+          SHARD_1_DONE: ${{ needs.host-build-test-shard-1.outputs.done }}
+          SHARD_2_DONE: ${{ needs.host-build-test-shard-2.outputs.done }}
+          SHARD_3_DONE: ${{ needs.host-build-test-shard-3.outputs.done }}
+          SHARD_4_DONE: ${{ needs.host-build-test-shard-4.outputs.done }}
         run: |
           set -euo pipefail
-          case "$SHARD_RESULT" in
-            success) ;;
-            *) echo "ci/host-build-test-shard result '$SHARD_RESULT' does not allow ci/host-build-test"; exit 1 ;;
-          esac
+          failed=0
+          for n in 1 2 3 4; do
+            res_var="SHARD_${n}_RESULT"
+            done_var="SHARD_${n}_DONE"
+            res="${!res_var:-}"
+            done_val="${!done_var:-}"
+            if [ "$res" != "success" ] || [ "$done_val" != "shard-${n}" ]; then
+              echo "::error::host-build-test-shard-${n} did not prove completion (result='${res}', done='${done_val}', expected 'success'/'shard-${n}')" >&2
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
 
   # 600 s IPC throughput gate: runs on push to main and manual workflow_dispatch only.
   ipc-bench-600:
