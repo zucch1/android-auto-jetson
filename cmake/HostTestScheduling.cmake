@@ -19,9 +19,10 @@ set(idle_host_tests
     # Sub-2 s wall-clock bounds found in review of 1079736.
     dbus_contract_boundary system_helper_unit dummy_display_contract_render
     dummy_display_startup_readiness wireless_e2e_production wireless_e2e_composed_coordinator
-    target_safety_ceiling_budget target_safety_ceiling_guard target_safety_ceiling_stdin
+    target_safety_acquire_blockers target_safety_acquire_integrity
+    target_safety_ceiling_budget target_safety_ceiling_guard target_safety_ceiling_stdin target_safety_ceiling_window
     target_safety_diag_frames target_safety_diag_heartbeat target_safety_diag_writer
-    target_safety_sizing_collector
+    target_safety_sizing_collector target_safety_sizing_rss_lifecycle
     target_safety_sizing_admission target_safety_sizing_bundle target_safety_sizing_sqlite_stdin
     # Wired perf suites that assert real-clock wall-time bounds on subprocess stops/timeouts/readiness.
     # Pure schema, contract, build-guard, and mocked-clock wired_perf_* suites run in parallel.
