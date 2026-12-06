@@ -36,15 +36,24 @@
     }
   ],
   "buildPresets": [
-    {"name": "host-dev", "configurePreset": "host-dev", "jobs": 2},
-    {"name": "host-release", "configurePreset": "host-release", "jobs": 2},
-    {"name": "host-asan", "configurePreset": "host-asan", "jobs": 2},
-    {"name": "jetson-aarch64", "configurePreset": "jetson-aarch64", "jobs": 2}
+    {"name": "host-dev", "configurePreset": "host-dev"},
+    {"name": "host-release", "configurePreset": "host-release"},
+    {"name": "host-release-low-mem", "displayName": "Host Release (2 jobs, safe for 8 GB Jetson)", "configurePreset": "host-release", "jobs": 2},
+    {"name": "host-asan", "configurePreset": "host-asan"},
+    {"name": "jetson-aarch64", "configurePreset": "jetson-aarch64"}
   ],
   "testPresets": [
-    {"name": "host-dev", "configurePreset": "host-dev", "output": {"outputOnFailure": true}, "execution": {"noTestsAction": "error"}},
-    {"name": "host-release", "configurePreset": "host-release", "output": {"outputOnFailure": true}, "execution": {"noTestsAction": "error"}},
-    {"name": "host-asan", "configurePreset": "host-asan", "output": {"outputOnFailure": true}, "execution": {"noTestsAction": "error"}},
-    {"name": "jetson-aarch64", "configurePreset": "jetson-aarch64", "output": {"outputOnFailure": true}}
+    {"name": "host-dev", "configurePreset": "host-dev", "output": {"outputOnFailure": true}, "execution": {"jobs": 8, "noTestsAction": "error"}},
+    {
+      "name": "host-quick",
+      "displayName": "Host Dev fast subset (excludes slow tests)",
+      "configurePreset": "host-dev",
+      "output": {"outputOnFailure": true},
+      "execution": {"jobs": 8, "noTestsAction": "error"},
+      "filter": {"exclude": {"label": "slow"}}
+    },
+    {"name": "host-release", "configurePreset": "host-release", "output": {"outputOnFailure": true}, "execution": {"jobs": 8, "noTestsAction": "error"}},
+    {"name": "host-asan", "configurePreset": "host-asan", "output": {"outputOnFailure": true}, "execution": {"jobs": 8, "noTestsAction": "error"}},
+    {"name": "jetson-aarch64", "configurePreset": "jetson-aarch64", "output": {"outputOnFailure": true}, "execution": {"jobs": 8}}
   ]
 }

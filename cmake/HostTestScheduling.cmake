@@ -73,3 +73,5 @@ foreach(test IN LISTS host_tests)
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()
 endforeach()
+
+aa_label_host_tests()

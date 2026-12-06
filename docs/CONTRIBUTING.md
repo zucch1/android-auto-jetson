@@ -251,6 +251,12 @@ cmake --build --preset host-dev
 ctest --preset host-dev --output-on-failure
 ```
 
+For quick iteration between edits, `ctest --preset host-quick` runs only tests
+without the `slow` label in parallel; run the full `ctest --preset host-dev`
+suite before opening or merging a PR. On 8 GB Jetson hosts, pass `--parallel 2`
+(or use `cmake --build --preset host-release-low-mem`) to avoid running out of
+memory.
+
 CTest runs the host target-safety suites as `target_safety_*`. Tests create
 private scratch directories using the system temporary directory (`TMPDIR` on
 Unix). Acquisition tests use `/tmp` when they need to exercise the target scratch
