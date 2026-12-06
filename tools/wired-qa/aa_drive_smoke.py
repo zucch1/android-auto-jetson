@@ -100,7 +100,7 @@ import aa_video_pacing as video_pacing  # noqa: E402
 from aa_build_guard import (  # noqa: E402
     BuildDirMismatchError, BuildGuardError, require_optimized_build, verify_launched_binaries)
 
-SCHEMA = "aa-drive-smoke/2"
+SCHEMA = "aa-drive-smoke/3"
 
 # ---- Pass criteria (#137). Do not edit to make a run pass. ------------------
 DEFAULT_DURATION_S = 600
@@ -175,7 +175,6 @@ WAITING_IDR_MAX_S = 1.0
 AV_MEAN_WINDOW_S = av_contract.AV_MEAN_WINDOW_S
 AV_MEAN_MAX_ABS_MS = av_contract.AV_MEAN_MAX_ABS_MS
 AV_P99_ABS_MAX_MS = av_contract.AV_P99_ABS_MAX_MS
-AV_MAX_ABS_MS = av_contract.AV_MAX_ABS_MS
 AV_COVERAGE_MIN = av_contract.AV_COVERAGE_MIN
 window_means = av_contract.window_means
 # The moving-map workload (drags, control channel, media keep-alive) lives in
@@ -878,8 +877,8 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     pairs = av_pairs(window_paints, valid_audio)
     av = av_contract.evaluate(pairs,
                               [(slot["scheduled_ns"], slot["scheduled_end_ns"]) for slot in valid_audio],
-                              start_ns, end_ns, max_clause="cap")  # the smoke keeps max <= 90 ms
-    criteria.append(_criterion("av_signed_contract", av.pop("passed"), limits=av_contract.LIMITS,
+                              start_ns, end_ns, max_clause="drive_episode")
+    criteria.append(_criterion("av_signed_contract", av.pop("passed"), limits=av_contract.DRIVE_LIMITS,
                                invalid_audio_slots=invalid_audio, **av))
 
     # 5. Same-content A/V (tools/perf/aa_av_same_content.py): what those pairs
@@ -1544,7 +1543,13 @@ def _run_cli(args) -> int:
                       "fps_startup_grace_s": FPS_STARTUP_GRACE_S,
                       "waiting_idr_max_s": WAITING_IDR_MAX_S,
                       "av_mean_window_s": AV_MEAN_WINDOW_S, "av_mean_max_abs_ms": AV_MEAN_MAX_ABS_MS,
-                      "av_p99_abs_max_ms": AV_P99_ABS_MAX_MS, "av_max_abs_ms": AV_MAX_ABS_MS,
+                      "av_p99_abs_max_ms": AV_P99_ABS_MAX_MS,
+                      "av_startup_grace_s": av_contract.AV_STARTUP_GRACE_S,
+                      "av_excursion_ms": av_contract.AV_EXCURSION_MS,
+                      "av_episode_gap_s": av_contract.AV_EPISODE_GAP_S,
+                      "av_episode_max_pairs": av_contract.AV_EPISODE_MAX_PAIRS,
+                      "av_max_episodes": av_contract.AV_MAX_EPISODES,
+                      "av_hard_cap_ms": av_contract.AV_HARD_CAP_MS,
                       "av_coverage_min": AV_COVERAGE_MIN},
                   "qualified_profile": QUALIFIED_PROFILE if args.video_profiles is None else None}
     if wireless:

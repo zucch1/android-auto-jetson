@@ -177,16 +177,16 @@ constants in the tool:
 | `PAINTED_DELIVERY_MIN_RATIO` = 0.95, `ARRIVAL_FPS_MIN_RATIO` = 0.25, `CONTINUOUS_MOTION_MAX_GAP_S` = 1.0, `CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ` = 0.25, `CONTINUOUS_MOTION_MAX_DRAG_GAP_S` = 10.0, `HOLD_CAP_S` = 0.7, `PROFILE_CHANGE_MARGIN_S` = 0.3, `DRAIN_ALLOWANCE_S` = 1.1, `MAX_FRAME_PAINT_LATENCY_S` = 1.0, `WINDOW_S` = 10, `FPS_STARTUP_GRACE_S` = 10 | every full 10 s window from first paint + 10 s to the end of the drive presents >= 95 % of the picture-bearing frames (VCL NALs) that reached receiver ingress (`video_ingress`, before hold/pending queues), matched by `frame` ID, scored in the arrival's window, and painted within 1.0 s of ingress (`0 <= completed_ns - observed_ns <= MAX_FRAME_PAINT_LATENCY_S`); the runner keeps receiver and display alive and logging for `DRAIN_ALLOWANCE_S` (1.1 s) past the scored end so every final-window frame has its 1.0 s paint horizon observed (frames whose 1.0 s horizon extends past the end of `display.log` count as unknown/BLOCKED, never lost or delivered). Arrivals must stay >= 25 % of the validated negotiated fps active in that window (every `video_profile` is validated: fps 1–240, resolution 1–16384; any invalid profile BLOCKs, and each profile change at time `t` is treated as possibly effective anywhere in `[t - HOLD_CAP_S - PROFILE_CHANGE_MARGIN_S, t]` so every overlapping window uses the stricter floor). Drives with scored windows must include a continuous-motion phase covering the tail with completed drags >= 0.25 Hz and persisted `drag_ns` whose boundary/internal gaps across the expected tail stay <= `CONTINUOUS_MOTION_MAX_DRAG_GAP_S` (missing/under-dragged/gapped phases BLOCK, never PASS), and once accepted no ingress gap across the full expected continuous-motion tail may exceed 1.0 s. Zero scored windows is an explicit unscored BLOCKED result; malformed records or an ingress count mismatch against `video_ingress_summary` also BLOCK |
 | `WAITING_IDR_MAX_S` = 1.0 | no `waiting_idr` episode (producer or consumer) lasts > 1 s inside the drive. An episode starts at the earlier of its first stamped `idr_requested` and (`idr_recovered` − `latency_ms`). A recovery with no logged request still counts: the display emits one even when every request failed. When `latency_ms` is absent, negative, nonfinite or not a number, the episode is taken as open since `active`, even with a logged request, because the wait can predate its first successful request. An unrecovered episode runs from its first request to the window end. Every episode is intersected with [`active`, window end] |
 | — | no session drop: both processes alive at window end, the full window ran, no `disconnected` session state and no `terminal_error` inside it |
-| `AV_MEAN_WINDOW_S` = 5, `AV_MEAN_MAX_ABS_MS` = 40 | (a) the signed mean skew of every full 5 s window in the drive is within ±40 ms |
-| `AV_P99_ABS_MAX_MS` = 50 | (b) the nearest-rank 99th percentile of \|skew\| is <= 50 ms |
-| `AV_MAX_ABS_MS` = 90 | (c) the maximum \|skew\| is <= 90 ms |
+| `AV_STARTUP_GRACE_S` = 10, `AV_MEAN_WINDOW_S` = 5, `AV_MEAN_MAX_ABS_MS` = 40 | (a) every full 5 s window from first paint + 10 s onward has signed mean skew within ±40 ms |
+| `AV_P99_ABS_MAX_MS` = 50 | (b) the nearest-rank 99th percentile of \|skew\| from first paint + 10 s onward is <= 50 ms |
+| `AV_EXCURSION_MS` = 90, `AV_EPISODE_GAP_S` = 0.25, `AV_EPISODE_MAX_PAIRS` = 3, `AV_MAX_EPISODES` = 1, `AV_HARD_CAP_MS` = 150 | (c) the full drive allows one episode of up to three pairs over 90 ms, with gaps of at most 250 ms between successive excursion pairs. Every pair must be at or below 150 ms absolute skew |
 | `AV_COVERAGE_MIN` = 0.90 | audio covers >= 90 % of the drive; no audio, or too little, is a FAIL, never `n/a` |
 | `aa_av_same_content`: `SAME_CONTENT_MAX_ABS_MS` = 40, `WINDOW_S` = 5 (both the window-mean clause's) | `av_same_content`, only when the receiver paces video by the phone's timestamps (wireless default): in every judged 5 s window, \|mean signed skew − mean `av_role_offset_ms`\| <= 40 ms. See below |
 
 ### Same-content A/V with phone pacing (#255, #256)
 
-An added check; the signed contract below, its formula and its limits are
-unchanged. With phone pacing each stream is stamped on its own content clock
+This check uses the signed pairs described below. With phone pacing each
+stream is stamped on its own content clock
 (phone time + a link delay of that role's own: V for video, VideoContentClock's
 slewed envelope; A for audio, the playout's scheduled − playout_offset), so a
 delay only one role gets moves that role's stamps too and the signed pairs do
@@ -242,39 +242,42 @@ Live A26 at `ba947b7a`: pair means 14.3–19.4 ms, offsets 31–37 ms, estimates
   `av_role_offset_ms` series and the v3 report schema is closed. They are gated
   by a smoke of the same build and phone.
 
-### Signed A/V contract (owner decision 2026-11-16)
+### Signed A/V contract
 
-This replaces the drive smoke's former "max \|skew\| <= 50 ms where pairs
-exist" rule (#71 asked for an owner-approved A/V qualification contract). All
-three clauses and coverage must pass.
+The owner approved the signed A/V contract on 2026-11-16 after #71. On
+2026-12-06 after #326, the owner added the startup grace and episode rule.
+The rule accepts one short Wi-Fi delivery blip per drive. Episodes and the
+150 ms hard cap include the startup grace.
 
 - **Skew** is signed: (video `completed_ns` − video `scheduled_ns`) −
   (audio `presented_ns` − audio `scheduled_ns`), in ms. Positive means the
   video endpoint is later than the audio endpoint. A frame pairs with the audio
   slot whose half-open scheduled interval `[scheduled_ns, scheduled_end_ns)`
-  holds the frame's `scheduled_ns`. The population is every painted frame whose
-  paint completed between `active` and first paint + duration. A slot without
+  holds the frame's `scheduled_ns`. The population includes pairs whose
+  paint completed from first paint up to the end of the drive. A slot without
   an integer `presented_ns`, or with an empty interval, is skipped and counted
   in `invalid_audio_slots`. That differs from the perf collector, which
   invalidates the whole A/V metric for such a slot.
 - **5 s mean (a):** for every full half-open window `[t, t + 5 s)` inside the
-  drive `[first paint, first paint + duration]`, the sample mean of the skews of
+  scored span from first paint + 10 s to drive end, the sample mean of the skews of
   pairs whose paint completed inside it: a pair exactly at `t` is inside, one
-  exactly at `t + 5 s` is not, and only full windows inside the drive count.
-  The sweep evaluates the drive start and every change point, where a pair
-  enters (`t = p − 5 s + 1 ns`) or leaves (`t = p + 1 ns`), so every distinct
-  window is visited. A window with a single pair has that pair's skew as its
-  mean. Windows without pairs have no mean; missing audio is judged by
-  coverage.
+  exactly at `t + 5 s` falls outside. The sweep evaluates the start of the
+  scored span and every change point, where a pair enters
+  (`t = p − 5 s + 1 ns`) or leaves (`t = p + 1 ns`). A window with a single
+  pair has that pair's skew as its mean. Coverage detects missing audio.
 - **Coverage:** the duration of the union of the valid audio slots' scheduled
   intervals, intersected with the drive `[first paint, first paint +
   duration]`, divided by the drive length. It shows that valid audio telemetry
   existed, not that a speaker played.
 - **Result fields** (`av_signed_contract` criterion): `signed_p1_ms`,
   `signed_p50_ms`, `signed_p99_ms`, `signed_min_ms`, `signed_max_ms`,
-  `abs_p99_ms`, `abs_max_ms`, `window_mean_min_ms`, `window_mean_max_ms`,
-  `worst_window_mean_ms` (the larger in magnitude), `over_50_ms`, `pairs`,
-  `invalid_audio_slots`, `coverage` and the per-clause `clauses`.
+  `abs_max_ms`, `over_50_ms` and `pairs` cover the full drive. `scored_pairs`,
+  `abs_p99_ms`, `window_mean_min_ms`, `window_mean_max_ms` and
+  `worst_window_mean_ms` cover the span after the grace. The informational
+  `startup` object reports pair count, worst 5 s mean, absolute p99 and
+  absolute max. Each entry in `episodes` has a start offset from first paint,
+  pair count, duration from first to last pair, and maximum absolute skew.
+  The criterion also reports `invalid_audio_slots`, `coverage` and `clauses`.
 
 Rationale for each limit. These are engineering policy: the standards below
 are about sustained, constant offsets between light and sound, and none of
@@ -287,7 +290,7 @@ them prescribes a p99, a rolling mean or a coverage rule.
   statistic; 50 ms is 1.5 frame periods at 30 fps. A maximum has no stable pass
   probability over long runs: #71 records runs failed by 1 frame in 54,200,
   72,277 and 215,896 pairs.
-- **max <= 90 ms:** ITU-R BT.1359-1 (1998) gives approximate average
+- **90 ms excursion threshold:** ITU-R BT.1359-1 (1998) gives approximate average
   thresholds of 45 ms (sound early) / 125 ms (sound late) for detectability and
   90 ms / 185 ms for acceptability. 90 ms is its sound-early acceptability
   bound. Known real regressions (unoptimized builds at 106.8–173.3 ms, the
@@ -445,10 +448,9 @@ the target, and requires:
 The record is strict JSON (`NaN` and `Infinity` are refused), and every field
 the gate reads must be present with the right type (`video_profiles` must be
 present and `null`; `phone_serial`, `display_exit` (integer `0`), and all
-`configuration` keys must be present). The record schema is `aa-drive-smoke/2`:
-records written before the signed A/V contract are refused as
-`drive_smoke_missing`, and earlier `aa-drive-smoke/2` records without integer
-`display_exit` evidence are refused as `drive_smoke_display_exit_missing`. Both
+`configuration` keys must be present). The startup grace and excursion
+episodes use record schema `aa-drive-smoke/3`. The gate refuses older
+records as `drive_smoke_missing`. Both
 binaries must hash on the target to a 64-hex-digit sha256. A display that cannot
 be hashed, or a stage with no display, is blocked.
 
@@ -608,10 +610,8 @@ gated metrics `av_window_mean_abs_ms` (<= 40), `av_p99_abs_ms` (<= 50),
 `av_excursions` and `av_hard_cap_pairs` (the soak's maximum, below) and
 `av_coverage_pct` (>= 90, `op: ge`), and the `av_contract` block carries the
 signed distribution. `av_max_abs_ms` and `av_sync_ms` (the run-cumulative
-maximum) are informational. Three rules differ from the drive smoke, on
-purpose:
-
-- **The maximum is a rate, not a cap** (owner decision 2026-11-17; below).
+maximum) are informational. The soak has no startup grace for signed A/V.
+It counts each excursion pair against a rate allowance for the stage.
 
 - **No audio is a FAIL** in a measured window: coverage is measured as 0 %.
   A run with no active window at all is still BLOCKED, as nothing was measured.
@@ -637,7 +637,7 @@ soak stages, "max |skew| <= 90 ms" is replaced by:
 The constants are in `tools/perf/aa_av_contract.py`. The v3 schema pins them
 in `budgets` and `av_contract.limits`. `aa_av_contract.evaluate(...,
 max_clause="soak_rate")` judges the stage, and the same math with
-`max_clause="cap"` judges the drive smoke. The result reports:
+`max_clause="drive_episode"` judges the drive smoke. The soak result reports:
 
 - the `av_excursions` count against its allowance (`budget_max`);
 - `av_hard_cap_pairs` (budget 0);
@@ -663,9 +663,6 @@ Rationale:
   99.97 %. Under the cap it FAILed. Re-analysed under this rule, the same
   capture has 1 excursion of an allowance of 1, none over 150 ms, and PASSes
   (`~/aa-research/pr152-av-rate-reanalysis-2026-11-17`).
-
-The 10-minute drive smoke keeps the plain max |skew| <= 90 ms: a single pair
-at 90.1 ms still FAILs it. v2 history is unchanged.
 
 **Conflicts with the new workload.** None found in the gates themselves. Two
 operational effects to expect:

@@ -217,10 +217,10 @@ class AnalyzerTests(unittest.TestCase):
         self.assertAlmostEqual(av["signed_p50_ms"], 12.0, places=3)
 
     def test_dropped_audio_slot_cannot_turn_an_av_fail_into_a_pass(self) -> None:
-        # Review probe (#90): a 102 ms excursion fails the signed contract with
+        # Review probe (#90): a 152 ms excursion fails the signed contract with
         # the full stream...
         def spike(at_s: float) -> float:
-            return 102.0 if 15.0 <= at_s < 15.04 else 12.0
+            return 152.0 if 15.0 <= at_s < 15.04 else 12.0
         full = Run(duration=30).skew(spike)
         self.assertEqual(self.analyze(full)["verdict"], "FAIL")
         self.assertFalse(criterion(self.analyze(full), "av_signed_contract")["passed"])
@@ -1257,22 +1257,71 @@ class AnalyzerTests(unittest.TestCase):
         self.assertAlmostEqual(av["abs_p99_ms"], 60.0, places=3)
         self.assertGreater(av["over_50_ms"], 0)
 
-    def test_single_frame_beyond_the_cap_fails_max(self) -> None:
-        av = self.av(Run().skew(lambda at: 95.0 if 200.0 <= at < 200.03 else 12.0))
-        self.assert_only_clause_fails(av, "max_abs")
-        self.assertAlmostEqual(av["abs_max_ms"], 95.0, places=3)
-        # The same frame at 85 ms is within the 90 ms cap.
-        self.assertTrue(self.av(Run().skew(lambda at: 85.0 if 200.0 <= at < 200.03 else 12.0))["passed"])
+    def test_single_frame_beyond_the_cap_fails_even_in_startup(self) -> None:
+        for offset in (5, 20):
+            with self.subTest(offset=offset):
+                av = self.av(Run(duration=40).skew(
+                    lambda at: 151.0 if offset <= at < offset + 0.03 else 12.0))
+                self.assert_only_clause_fails(av, "hard_cap")
+                self.assertAlmostEqual(av["abs_max_ms"], 151.0, places=3)
+                self.assertEqual(av["episodes"][0]["start_offset_s"], offset)
+                self.assertEqual(av["startup"]["abs_max_ms"], 151.0 if offset == 5 else 12.0)
 
-    def test_the_drive_smoke_keeps_the_plain_90_ms_cap(self) -> None:
-        # The soak's excursion rate (owner decision 2026-11-17) is soak-only: one
-        # pair at 90.1 ms still FAILs the 10-minute drive smoke.
-        av = self.av(Run().skew(lambda at: 90.1 if 200.0 <= at < 200.03 else 12.0))
-        self.assert_only_clause_fails(av, "max_abs")
-        self.assertEqual(av["max_clause"], "cap")
-        self.assertEqual(av["excursions"], 1)
-        self.assertNotIn("excursions", av["clauses"])
-        self.assertNotIn("hard_cap", av["clauses"])
+    def test_drive_episodes_group_inclusive_gaps_across_the_grace_boundary(self) -> None:
+        start = 7 * S
+        end = start + 30 * S
+        steady = [(start + i * S // 30, 12.0) for i in range(900)]
+        first = start + 9_750_000_000
+        third = first + 500_000_000
+        spikes = [(first, -100.0), (first + 250_000_000, 110.0), (third, 150.0)]
+        for extra, counts, passed in (
+            ([], [3], True),
+            ([(third + 250_000_000, 100.0)], [4], False),
+            ([(third + 250_000_001, 100.0)], [3, 1], False),
+        ):
+            with self.subTest(counts=counts):
+                av = smoke.av_contract.evaluate(steady + spikes + extra, [(start, end)], start, end)
+                self.assertEqual(av["passed"], passed)
+                if not passed:
+                    self.assert_only_clause_fails(av, "episodes")
+                self.assertEqual([ep["pair_count"] for ep in av["episodes"]], counts)
+                self.assertEqual(av["episodes"][0], {
+                    "start_offset_s": 9.75, "pair_count": counts[0],
+                    "duration_s": 0.75 if counts == [4] else 0.5, "max_abs_skew_ms": 150.0,
+                })
+
+    def test_signed_av_grace_ends_at_exactly_ten_seconds_from_first_paint(self) -> None:
+        for spike_offset, scored in ((9.99, False), (10.0, True)):
+            with self.subTest(spike_offset=spike_offset):
+                run = Run(duration=20, fps=100).skew(
+                    lambda at: 70.0 if at == spike_offset else 12.0)
+                av = self.av(run)
+                self.assertTrue(av["passed"], av)
+                self.assertEqual(av["startup"]["pairs"], 1000)
+                self.assertEqual(av["startup"]["abs_max_ms"], 12.0 if scored else 70.0)
+                # Every 5 s window in the scored span contains 500 pairs.
+                self.assertAlmostEqual(av["worst_window_mean_ms"], 12 + (58 / 500 if scored else 0))
+
+    def test_startup_mean_and_p99_are_informational_but_coverage_is_full_drive(self) -> None:
+        av = self.av(Run(duration=40).skew(lambda at: 65.0 if at < 10 else 12.0))
+        self.assertTrue(av["passed"], av)
+        self.assertEqual(av["abs_p99_ms"], 12.0)
+        self.assertAlmostEqual(av["worst_window_mean_ms"], 12.0)
+        self.assertEqual(av["startup"]["abs_p99_ms"], 65.0)
+        self.assertAlmostEqual(av["startup"]["worst_window_mean_ms"], 65.0)
+        missing_startup = self.av(Run(duration=40).audio(8, None))
+        self.assert_only_clause_fails(missing_startup, "coverage")
+        self.assertAlmostEqual(missing_startup["coverage"], 0.8)
+
+    def test_soak_scores_window_mean_and_p99_from_the_start(self) -> None:
+        end = 30 * S
+        pairs = [(i * S // 30, 65.0 if i < 300 else 12.0) for i in range(900)]
+        av = smoke.av_contract.evaluate(pairs, [(0, end)], 0, end, max_clause="soak_rate")
+        self.assertEqual(av["clauses"], {
+            "coverage": True, "window_mean": False, "p99_abs": False,
+            "excursions": True, "hard_cap": True,
+        })
+        self.assertNotIn("startup", av)
 
     def test_audio_must_cover_90_percent_of_the_drive(self) -> None:
         # No media at all is a FAIL, never n/a.
@@ -1541,7 +1590,8 @@ class GateTests(unittest.TestCase):
     def test_refusals_are_named(self) -> None:
         cases = {
             "drive_smoke_missing": [None, {"schema": "other"},
-                                    record(schema="aa-drive-smoke/1")],  # pre-contract records
+                                    record(schema="aa-drive-smoke/1"),
+                                    record(schema="aa-drive-smoke/2")],  # older criteria
             "drive_smoke_not_passed": [record(verdict="FAIL"), record(verdict="BLOCKED")],
             "drive_smoke_stale": [record(NOW - timedelta(hours=25)), record(NOW + timedelta(hours=1))],
             "drive_smoke_profile": [record(video_profiles="1920x1080@60:h264")],
@@ -2032,9 +2082,10 @@ elif hook == "passing":
     # The drive's own analysis passes, so only the cleanup can stop a PASS.
     aa_drive_smoke.analyze_dir = lambda out: {"verdict": "PASS", "criteria": []}
 elif hook == "overflow":
-    # Exercise real analyze_dir() over short 1s windows so 6s has 6 full windows.
+    # Keep both gates scorable during the six-second fake drive.
     aa_drive_smoke.WINDOW_S = 1
     aa_drive_smoke.FPS_STARTUP_GRACE_S = 0
+    aa_drive_smoke.av_contract.AV_STARTUP_GRACE_S = 0
 sys.exit(aa_drive_smoke.main(sys.argv[2:]))
 """
 
