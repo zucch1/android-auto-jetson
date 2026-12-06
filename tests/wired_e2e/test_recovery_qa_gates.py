@@ -310,8 +310,11 @@ printf '%s' "$now" > "$state/clock"
 """
 
 
+DEFAULT_SCRIPT = Path(__file__).resolve().parents[2] / "tools/wired-qa/run-wired-recovery-qa.sh"
+
+
 class RecoveryQaGates(unittest.TestCase):
-    script = ""
+    script = Path(os.environ.get("AA_WIRED_RECOVERY_QA_SCRIPT") or DEFAULT_SCRIPT)
     recovery_scenarios = ("receiver_restart", "consumer_restart", "usb_unplug_replug",
                           "phone_lock_unlock", "phone_aa_restart", "unknown_phone")
     # run-wired-receiver logs identifier/port values through the repository
@@ -1430,8 +1433,9 @@ class RecoveryQaGates(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        raise SystemExit("usage: test_recovery_qa_gates.py <run-wired-recovery-qa.sh>")
-    RecoveryQaGates.script = Path(sys.argv[1])
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(RecoveryQaGates)
+    if len(sys.argv) > 2:
+        raise SystemExit("usage: test_recovery_qa_gates.py [<run-wired-recovery-qa.sh>]")
+    if len(sys.argv) == 2:
+        RecoveryQaGates.script = Path(sys.argv[1])
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())

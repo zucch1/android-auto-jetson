@@ -145,8 +145,40 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME wired_e2e_microphone COMMAND aa_wired_e2e_test --gtest_filter=WiredMicrophone.*)
     set_tests_properties(wired_e2e_control PROPERTIES TIMEOUT 120)
     add_test(NAME wired_recovery COMMAND aa_wired_e2e_test --gtest_filter=WiredRecovery.*)
+    # Deterministic unit tests in WiredReceiver that do not need D-Bus or RUN_SERIAL.
+    # Explicit positive names only (no wildcards) so real-clock / stalled-sink wait cases
+    # (StdoutLogLosslessSubmitIsBoundedOnceRunningStopsWithAStuckSink,
+    # StdoutLogFinishIsBoundedWhenTheSinkNeverReturns,
+    # StdoutLogMediaTelemetryNeverBlocksOnAStalledSink,
+    # VideoOutletPerAccessUnitObserverNeverBlocksOnAFullStalledStdoutQueue,
+    # StdoutLogShutdownWaitStillDeliversOnAHealthySink,
+    # StdoutLogFinishAbandonsStalledSinkWithParkedRecords) and any newly added tests
+    # stay in serial wired_receiver by default.
+    set(_aa_wired_receiver_unit_cases
+        WiredReceiver.StdoutLogByteCapacityIncludesBlockedFront
+        WiredReceiver.StdoutLogEntryCapacityIncludesBlockedFront
+        WiredReceiver.StdoutLogOversizeRemainsContiguousAcrossCapacityWait
+        WiredReceiver.StdoutLogFlushHandlesPartialWritesAndEintrBeforeFinish
+        WiredReceiver.StdoutLogFinishWaitsForFrontAndJoinsOnlyOnce
+        WiredReceiver.StdoutLogMediaTelemetryIsRateLimitedPerKindAndCounted
+        WiredReceiver.StdoutLogShutdownDropFailsFinishAfterSinkRecoversAndDrains
+        WiredReceiver.StdoutLogRequiresExplicitBinding
+        WiredReceiver.StdoutLogTerminalErrorsWakeFullProducerAndFailEveryBarrier
+        WiredReceiver.StdoutLogOwnsViewsAndCaptureBarriersSeparateFreshScopes
+        WiredReceiver.StdoutLogBrokenPipeFailsWithoutChangingCallerSigpipeMask
+        WiredReceiver.VideoOutletNoConsumerDropsAreNotSent
+        WiredReceiver.VideoOutletWaitingIdrDropsDoNotCountAsSent
+        WiredReceiver.VideoOutletSendErrorsDoNotCountAsSent
+        WiredReceiver.ProductionAudioProfilesMatchWireAndRouterInputs)
+    string(JOIN ":" _aa_wired_receiver_unit_filter ${_aa_wired_receiver_unit_cases})
+    add_test(NAME wired_receiver_unit COMMAND aa_wired_e2e_test
+        "--gtest_filter=${_aa_wired_receiver_unit_filter}")
+    set_tests_properties(wired_receiver_unit PROPERTIES TIMEOUT 60)
     add_test(NAME wired_receiver COMMAND dbus-run-session --
-        $<TARGET_FILE:aa_wired_e2e_test> --gtest_filter=WiredReceiver.*:ReceiverAudioDispatch.*)
+        $<TARGET_FILE:aa_wired_e2e_test>
+        "--gtest_filter=WiredReceiver.*:ReceiverAudioDispatch.*-${_aa_wired_receiver_unit_filter}")
+    unset(_aa_wired_receiver_unit_cases)
+    unset(_aa_wired_receiver_unit_filter)
     # Exercise the receiver retry loop with the production libusb adapter and a fake USB runtime.
     add_test(NAME wired_receiver_usb_recovery COMMAND aa_wired_e2e_test
         --gtest_filter=WiredReceiverUsbRecovery.*)

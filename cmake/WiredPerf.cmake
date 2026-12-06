@@ -55,23 +55,41 @@ if(NOT CMAKE_CROSSCOMPILING)
     # remote collector stop, the #154 host audio/maintenance preflight, the
     # informational #154 catch-up loss, the #266 cutoff poll, and the #85 PR 7
     # presentation pacing join (aa_video_pacing).
-    foreach(suite v3_av_contract cutoff_poll catch_up_loss moving_map soak_chain remote_stop host_preflight
+    foreach(suite v3_av_contract cutoff_poll catch_up_loss moving_map soak_chain host_preflight
                   video_pacing)
         add_test(NAME wired_perf_${suite} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/perf/test_${suite}.py")
         set_tests_properties(wired_perf_${suite} PROPERTIES TIMEOUT 180)
     endforeach()
-    # Its slow-adb regressions run the production stop budgets (~110 s).
-    set_tests_properties(wired_perf_remote_stop PROPERTIES TIMEOUT 300)
-    # #137 moving-map drive smoke: analyzer, pass/fail logic and the soak gate.
-    add_test(NAME wired_drive_smoke COMMAND "${Python3_EXECUTABLE}" -B
-        -m unittest discover -s "${CMAKE_SOURCE_DIR}/tests/wired_qa" -v)
-    set_tests_properties(wired_drive_smoke PROPERTIES TIMEOUT 300)
-    # Wireless transport of the drive smoke and the soak chain (fakes only): its
-    # own entry so the wired suite keeps its margin under its timeout.
-    add_test(NAME wireless_qa_transport COMMAND "${Python3_EXECUTABLE}" -B
-        -m unittest discover -s "${CMAKE_SOURCE_DIR}/tests/wireless_qa" -v)
-    set_tests_properties(wireless_qa_transport PROPERTIES TIMEOUT 300)
+    # Remote stop tests split into 3 entries; only production_budget runs the full
+    # production stop budget (~100 s), while adb-stall regressions use shortened budgets.
+    foreach(group launcher fallback production_budget)
+        add_test(NAME wired_perf_remote_stop_${group} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/perf/test_remote_stop.py" "${group}")
+        set_tests_properties(wired_perf_remote_stop_${group} PROPERTIES TIMEOUT 180)
+    endforeach()
+    # #137 moving-map drive smoke: shard the full unittest discover inventory
+    # across 4 parallel CTest entries so new TestCase classes are never omitted.
+    foreach(shard RANGE 1 4)
+        add_test(NAME wired_drive_smoke_${shard} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/common/run_unittest_shard.py"
+            --start-dir "${CMAKE_SOURCE_DIR}/tests/wired_qa"
+            --pattern "test*.py"
+            --shard "${shard}/4"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/wired_qa")
+        set_tests_properties(wired_drive_smoke_${shard} PROPERTIES TIMEOUT 180)
+    endforeach()
+    # Wireless transport of the drive smoke and the soak chain (fakes only):
+    # shard the full unittest discover inventory across 4 parallel CTest entries.
+    foreach(shard RANGE 1 4)
+        add_test(NAME wireless_qa_transport_${shard} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/common/run_unittest_shard.py"
+            --start-dir "${CMAKE_SOURCE_DIR}/tests/wireless_qa"
+            --pattern "test*.py"
+            --shard "${shard}/4"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/tests/wireless_qa")
+        set_tests_properties(wireless_qa_transport_${shard} PROPERTIES TIMEOUT 180)
+    endforeach()
     foreach(case schema nominal budget_fail duration contract collector media_timing readiness
                  log_integrity)
         add_test(NAME wired_perf_${case} COMMAND "${Python3_EXECUTABLE}" -B
