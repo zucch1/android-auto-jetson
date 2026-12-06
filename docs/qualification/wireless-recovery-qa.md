@@ -63,9 +63,11 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   credit is more than a 150 ms round trip and twice window 9's 83 ms spike
   second, so a spike delays arrivals by its one-way time instead of stalling the
   phone (window 10: the A26 logged `maxUnackedFramesAllowed: 4`). For video,
-  allowing four frames in flight keeps the phone's encoder from stalling on
-  per-frame Wi-Fi round trips (avoiding late video arrivals and A/V excursions
-  at 1080p60). The render worker reserves all N audio permits the
+  allowing four frames in flight lets the phone's encoder keep going during a
+  Wi-Fi round trip. In live A26 1080p60 runs (#326, #85) this raised the frame
+  rate from about 45 to about 50 fps and cut late video arrivals after startup
+  by about two thirds. It does not remove them all: one run still had an A/V
+  pair over 90 ms. The render worker reserves all N audio permits the
   phone holds at every channel reset and bypass exit, and scales each role's
   slots and byte reservation by the window, so a chunk the phone may legally
   send is never refused while the sink blocks; `AvSink` holds up to that many
