@@ -146,13 +146,14 @@ struct Rig {
         const auto all = queued();
         return std::any_of(all.begin(), all.end(), [frame](const auto& event) { return event.picture.frame == frame; });
     }
-    // Submits AU `index` and waits until the picture it brings out was
-    // delivered and its swap queued (the decoder holds one).
+    // Submits AU `index` and waits until its own picture (frame index + 1) was
+    // delivered and its swap queued: with complete frames the decoder holds
+    // none (docs/gpu-video.md §8 "Decoder input mode").
     bool step(std::size_t index) {
-        return submit(index) && (index == 0 || events_until([&] {
+        return submit(index) && events_until([&] {
                    static_cast<void>(session->pump(core::Milliseconds{2}));
-                   return latest == index && swapped(index);
-               }));
+                   return latest == index + 1 && swapped(index + 1);
+               });
     }
     std::size_t lines_with(const std::string& first, const std::string& second) {
         const std::lock_guard lock{mutex};
@@ -183,13 +184,10 @@ TEST(ZeroCopyQuickHardware, TheItemPaintsTheDecodersAllocationPixelExactly) {
     unsigned compared = 0;
     for (std::size_t i = 0; i < kFrames; ++i) {
         ASSERT_TRUE(rig.step(i)) << i << (rig.session->report().worker_fault ? " worker fault" : "");
-        if (i == 0) {
-            continue;
-        }
         const QImage grabbed = rig.window.grabWindow();
         ASSERT_EQ(grabbed.size(), QSize(kWidth, kHeight));
         const auto pixels = rgba_of(grabbed);
-        const auto expected = gpu_probe::i420_to_rgba(rig.fixture->references[i - 1].data(), kWidth, kHeight,
+        const auto expected = gpu_probe::i420_to_rgba(rig.fixture->references[i].data(), kWidth, kHeight,
                                                       gpu_probe::Matrix::bt709);
         const auto psnr = [&](unsigned x, unsigned y) {
             return gpu_probe::psnr_rgba(pixels, expected, kWidth, kHeight, x, y, kWidth, kHeight);
@@ -227,11 +225,10 @@ TEST(ZeroCopyQuickHardware, TheItemPaintsTheDecodersAllocationPixelExactly) {
     for (const auto& fault : rig.faults) {
         ADD_FAILURE() << "render fault " << fault;
     }
-    // Every picture but the drain's last (which §9 may drop) was swapped, once
-    // each and in order.
-    EXPECT_EQ(compared, kFrames - 1);
-    ASSERT_GE(queued.size(), kFrames - 1);
-    ASSERT_LE(queued.size(), kFrames);
+    // No hold: every picture, the last included, was swapped before the end of
+    // the stream, once each and in order.
+    EXPECT_EQ(compared, kFrames);
+    ASSERT_EQ(queued.size(), kFrames);
     EXPECT_EQ(counters.queued, queued.size());
     ASSERT_EQ(rig.completions.size(), kFrames);
     for (std::size_t i = 0; i < queued.size(); ++i) {

@@ -25,9 +25,22 @@ struct SequenceInfo final {
     std::uint8_t profile_idc{};
     std::uint8_t level_idc{};
     SignalledColour colour{};
+    // Output order, for the decoder input mode (docs/gpu-video.md §8 "Decoder
+    // input mode"). H.264 pic_order_cnt_type; none for H.265.
+    std::optional<std::uint8_t> poc_type{};
+    // The reorder depth the SPS states: H.264 VUI max_num_reorder_frames
+    // (only with bitstream_restriction), H.265 sps_max_num_reorder_pics of
+    // the highest sub-layer. None when absent, cut short or out of range.
+    std::optional<std::uint32_t> max_num_reorder{};
 
     [[nodiscard]] friend bool operator==(const SequenceInfo&, const SequenceInfo&) = default;
 };
+
+// True only when the SPS proves that pictures come out in decode order, so
+// the decoder may skip its reorder buffer: H.264 profile_idc 66 (baseline, no
+// B slices), POC type 2, or max_num_reorder_frames 0; H.265
+// sps_max_num_reorder_pics 0. Anything unproven is false.
+[[nodiscard]] bool never_reorders(protocol::VideoCodec codec, const SequenceInfo& sequence) noexcept;
 
 struct AccessUnitInfo final {
     bool has_picture{};   // a VCL NAL: one output picture is expected

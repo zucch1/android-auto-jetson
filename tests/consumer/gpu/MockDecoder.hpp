@@ -4,7 +4,9 @@
 // until the next OUTPUT buffer, one picture is held until the next access unit
 // or an empty OUTPUT buffer, CAPTURE never sets LAST by default, the flush
 // raises EOS, and STREAMOFF/STREAMON without REQBUFS keeps the CAPTURE
-// allocations. Sizes come
+// allocations. By default it refuses NVIDIA's input-mode controls (the
+// fallback); with `accepts_input_mode` it takes them between S_FMT(OUTPUT) and
+// REQBUFS(OUTPUT) only, and complete frames remove the hold. Sizes come
 // from the SPS it is fed. CAPTURE exports are memfds, so identities are real.
 #pragma once
 
@@ -55,7 +57,13 @@ struct MockKnobs {
     bool fail_querycap{false};
     bool fail_open{false};
     bool fail_close{false};
+    bool accepts_input_mode{false}; // S_EXT_CTRLS of the two NVIDIA controls
+    bool refuses_dpb{false};        // with accepts_input_mode: partial
 };
+
+// The NVIDIA control IDs StatefulDecoder sets (docs/gpu-video.md §8).
+inline constexpr std::uint32_t kMockCompleteFrameControl = 0x990b03;
+inline constexpr std::uint32_t kMockDisableDpbControl = 0x990b04;
 
 class MockDecoder final : public V4l2Device {
 public:
@@ -129,6 +137,17 @@ public:
         const std::lock_guard lock{mutex_};
         return output_ids_;
     }
+    // The bytes of every non-empty OUTPUT buffer queued, in order.
+    std::vector<std::vector<std::uint8_t>> output_payloads() const {
+        const std::lock_guard lock{mutex_};
+        return output_payloads_;
+    }
+    // Every S_EXT_CTRLS taken: (id, value).
+    std::vector<std::pair<std::uint32_t, std::int32_t>> controls_set() const {
+        const std::lock_guard lock{mutex_};
+        return controls_set_;
+    }
+    unsigned controls_refused() const { return locked(controls_refused_); }
 
 private:
     struct Input {
@@ -155,6 +174,9 @@ private:
         std::deque<std::uint32_t> events;
         std::optional<SequenceInfo> sequence;
         std::uint32_t output_bytes{};
+        bool output_format_set{};
+        bool output_buffers_requested{};
+        bool complete_frames{};
         bool output_streaming{};
         bool capture_streaming{};
         bool flush{};
@@ -252,8 +274,11 @@ private:
                 h.held.push_back(input.timestamp);
             }
         }
-        // One picture is held back until the flush.
-        while (h.capture_streaming && !h.capture_free.empty() && (h.held.size() > 1 || (h.flush && !h.held.empty()))) {
+        // One picture is held back until the flush, unless every buffer is
+        // known to be a whole access unit.
+        const std::size_t hold = h.complete_frames ? 0U : 1U;
+        while (h.capture_streaming && !h.capture_free.empty()
+               && (h.held.size() > hold || (h.flush && !h.held.empty()))) {
             const std::uint32_t index = h.capture_free.front();
             h.capture_free.pop_front();
             const std::uint64_t timestamp = h.held.front();
@@ -279,11 +304,37 @@ private:
         }
         case VIDIOC_S_FMT:
             h.output_bytes = static_cast<v4l2_format*>(argument)->fmt.pix_mp.plane_fmt[0].sizeimage;
+            h.output_format_set = true;
             return 0;
+        case VIDIOC_S_EXT_CTRLS: {
+            const auto* controls = static_cast<v4l2_ext_controls*>(argument);
+            if (!knobs_.accepts_input_mode || controls->ctrl_class != V4L2_CTRL_CLASS_CODEC || controls->count != 1
+                || !h.output_format_set || h.output_buffers_requested) {
+                ++controls_refused_;
+                return fail(h.output_buffers_requested ? EBUSY : EINVAL);
+            }
+            const v4l2_ext_control& control = controls->controls[0];
+            if (control.id == kMockDisableDpbControl && knobs_.refuses_dpb) {
+                ++controls_refused_;
+                return fail(EINVAL);
+            }
+            if (control.id != kMockCompleteFrameControl && control.id != kMockDisableDpbControl) {
+                ++controls_refused_;
+                return fail(EINVAL);
+            }
+            if (control.id == kMockCompleteFrameControl) {
+                h.complete_frames = control.value == 0;
+            }
+            controls_set_.emplace_back(control.id, control.value);
+            return 0;
+        }
         case VIDIOC_SUBSCRIBE_EVENT:
             return 0;
         case VIDIOC_REQBUFS: {
             auto* buffers = static_cast<v4l2_requestbuffers*>(argument);
+            if (buffers->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+                h.output_buffers_requested = true;
+            }
             if (buffers->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
                 ++capture_reqbufs_;
                 for (std::uint32_t index = 0; index < buffers->count; ++index) {
@@ -392,6 +443,7 @@ private:
             output_ids_.push_back(input.timestamp);
             if (!input.empty) {
                 const auto* data = static_cast<const std::uint8_t*>(h.outputs.at(buffer->index).first);
+                output_payloads_.emplace_back(data, data + used);
                 const auto info = inspect_access_unit(knobs_.codec, {data, used});
                 input.picture = info.has_picture;
                 if (info.sequence && !h.sequence) {
@@ -452,6 +504,9 @@ private:
     mutable std::mutex mutex_;
     std::map<int, std::unique_ptr<Handle>> handles_;
     std::vector<std::uint64_t> output_ids_;
+    std::vector<std::vector<std::uint8_t>> output_payloads_;
+    std::vector<std::pair<std::uint32_t, std::int32_t>> controls_set_;
+    unsigned controls_refused_{};
     unsigned opens_{};
     unsigned closes_{};
     unsigned capture_reqbufs_{};

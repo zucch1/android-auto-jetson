@@ -18,6 +18,17 @@ namespace {
 
 constexpr std::uint32_t kMaxCaptureBuffers = 32;
 
+// Two NVIDIA decoder controls, by number only (owner decision, #85): the IDs
+// are those of NVIDIA's public Jetson V4L2 video decoder API documentation and
+// of the system's v4l2_nv_extensions.h, V4L2_CID_MPEG_BASE + 515 and + 516.
+// No NVIDIA header is included or copied. Both are set with S_EXT_CTRLS in the
+// codec class after S_FMT(OUTPUT) and before REQBUFS(OUTPUT); the L4T R39.2.2
+// decoder refuses them through S_CTRL.
+// V4L2_CID_MPEG_VIDEO_DISABLE_COMPLETE_FRAME_INPUT, set to 0: whole frames.
+constexpr std::uint32_t kNvDisableCompleteFrameInput = 0x990b03;
+// V4L2_CID_MPEG_VIDEO_DISABLE_DPB, set to 1.
+constexpr std::uint32_t kNvDisableDpb = 0x990b04;
+
 std::string fourcc_text(std::uint32_t code) {
     std::string text;
     for (unsigned shift = 0; shift < 32; shift += 8) {
@@ -49,6 +60,15 @@ Refusal missing(std::string cause) { return Refusal{GpuRefusal::runtime_missing,
 
 } // namespace
 
+const char* control_result_name(ControlResult result) noexcept {
+    switch (result) {
+    case ControlResult::applied: return "applied";
+    case ControlResult::refused: return "refused";
+    case ControlResult::not_requested: break;
+    }
+    return "not_requested";
+}
+
 int StatefulDecoder::xioctl(unsigned long request, void* argument) {
     for (;;) {
         const int result = device_->ioctl(fd_, request, argument);
@@ -67,6 +87,22 @@ bool StatefulDecoder::call(unsigned long request, void* argument, const char* na
     return false;
 }
 
+// 0, or the errno of the refusal (-1 when the call left none).
+int StatefulDecoder::set_codec_control(std::uint32_t id, std::int32_t value) {
+    v4l2_ext_control control{};
+    control.id = id;
+    control.value = value;
+    v4l2_ext_controls controls{};
+    controls.ctrl_class = V4L2_CTRL_CLASS_CODEC;
+    controls.count = 1;
+    controls.controls = &control;
+    errno = 0;
+    if (xioctl(VIDIOC_S_EXT_CTRLS, &controls) == 0) {
+        return 0;
+    }
+    return errno != 0 ? errno : -1;
+}
+
 Io StatefulDecoder::failed(const char* name) {
     last_error_ = std::string{name} + ":errno=" + std::to_string(errno);
     return Io::failed;
@@ -74,7 +110,7 @@ Io StatefulDecoder::failed(const char* name) {
 
 std::variant<std::unique_ptr<StatefulDecoder>, Refusal> StatefulDecoder::open(
     std::shared_ptr<V4l2Device> device, const std::string& path, protocol::VideoCodec codec,
-    std::uint32_t output_buffers, std::size_t output_bytes) {
+    std::uint32_t output_buffers, std::size_t output_bytes, InputMode mode) {
     if (!device || output_buffers == 0 || output_bytes == 0 || output_bytes > UINT32_MAX) {
         return missing("decoder_config");
     }
@@ -115,6 +151,18 @@ std::variant<std::unique_ptr<StatefulDecoder>, Refusal> StatefulDecoder::open(
     }
     if (format.fmt.pix_mp.pixelformat != *chosen) {
         return Refusal{GpuRefusal::codec_unsupported, "format_replaced:" + fourcc_text(format.fmt.pix_mp.pixelformat)};
+    }
+    // The input mode, where NVIDIA documents it: after the formats, before
+    // the buffers. It lasts for the handle, restarts included.
+    InputModeResult& result = decoder->input_mode_;
+    if (mode.complete_frames) {
+        result.complete_frames_errno = decoder->set_codec_control(kNvDisableCompleteFrameInput, 0);
+        result.complete_frames =
+            result.complete_frames_errno == 0 ? ControlResult::applied : ControlResult::refused;
+    }
+    if (mode.disable_dpb) {
+        result.disable_dpb_errno = decoder->set_codec_control(kNvDisableDpb, 1);
+        result.disable_dpb = result.disable_dpb_errno == 0 ? ControlResult::applied : ControlResult::refused;
     }
     v4l2_requestbuffers request{};
     request.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;

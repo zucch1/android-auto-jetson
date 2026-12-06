@@ -47,6 +47,9 @@ receiver ──(unchanged wire: encoded AUs over SOCK_SEQPACKET)──► consum
 - Decode stays in the consumer process [M: it already runs there]. No dmabuf or fence crosses the IPC.
 - No NVIDIA header or struct layout is copied into the tree. A backend that needs an NVIDIA header compiles it in a
   single translation unit behind a switch that is OFF by default. Host CI builds without it.
+- One owner-approved exception, route A only: `StatefulDecoder.cpp` defines two NVIDIA decoder control numbers
+  (§8 "Decoder input mode"), with a comment naming NVIDIA's public decoder documentation as the source. Still no
+  NVIDIA header is included or copied.
 - A path reports separately whether its backend was `not_built`, its runtime is `runtime_missing`, or its layout is
   `layout_unqualified`.
 - The presentation library sees only the public descriptor (§3). The consumer library includes no EGL or Qt header.
@@ -301,6 +304,9 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
     `all_expected_pictures_then_idle_without_last`). The L4T R39.2.2 decoder never sets LAST [M: E14]; the longest
     silence inside any measured drain was 29 ms [M: E15].
   - `V4L2_EVENT_EOS` is recorded but never completes a drain: a picture may follow it [M: E14].
+  - With complete frames (**Decoder input mode**, below) no picture waits in the decoder, so EOS comes about 0.3 ms
+    after the flush instead of 6-20 ms [M: E15]. LAST is still never set (#300), so the idle bound still ends the
+    drain.
   - An unknown, unmatched or repeated picture refuses the drain. One still incomplete at its deadline (1 s for the
     stream drains) is `drain_incomplete`: its missing AUs are counted lost and the handle is not reused.
 - **Profile change.** A new `unit.profile` with an IDR (`docs/INTEGRATION-CONTRACT.md` §4) gives a new stream: the
@@ -531,10 +537,30 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
 - **Drain budget.** The 1 s of an end-of-stream drain runs from `end_of_stream()`, a change drain's from its
   detection, including any wait for an OUTPUT buffer to carry the flush (`EAGAIN` is retried); a drain not seen
   complete before it is `drain_incomplete`, and no handle is opened past an expired end of stream.
-- **Measured limitation: the decoder holds pictures.** It returns a picture only after one more access unit is queued
-  (two for the baseline fixture); delimiters, an end-of-sequence NAL and the public display-delay controls (refused)
-  do not change it [M: E15]. Decode latency is therefore at least one frame interval, which §16's decode targets do
-  not allow. It blocks `automatic` eligibility until solved with a public interface or accepted by the owner.
+- **Decoder input mode (it used to hold pictures).** By default the decoder reads OUTPUT buffers as a byte stream and
+  finishes a picture only when the next access unit arrives (two AUs for the POC type 0 baseline fixture). Delimiters,
+  an end-of-sequence NAL and the public display-delay controls (refused) do not change that [M: E15]. Two NVIDIA
+  controls do. `StatefulDecoder::open()` sets them with `VIDIOC_S_EXT_CTRLS` (codec class) after `S_FMT(OUTPUT)` and
+  before `REQBUFS(OUTPUT)`. `S_CTRL` is refused. They last for the handle, restarts included:
+  - **Complete frames, always.** `DISABLE_COMPLETE_FRAME_INPUT` (`0x990b03`) set to 0: every OUTPUT buffer is one
+    whole access unit, decoded as soon as it arrives. This removes the one-AU hold for every stream.
+  - **No reorder buffer, only when the SPS proves no reordering.** `DISABLE_DPB` (`0x990b04`) set to 1 removes the
+    POC type 0 hold. The rule (`never_reorders`): for H.264, `profile_idc` 66, or POC type 2, or VUI
+    `max_num_reorder_frames` 0; for H.265, `sps_max_num_reorder_pics` 0 at the highest sub-layer. Anything else,
+    including a missing, cut-short or out-of-range VUI, keeps the reorder buffer. A B-frame stream with
+    `DISABLE_DPB` comes out in decode order (wrong pictures, no error flag), so it keeps the hold instead.
+  - **One whole access unit per OUTPUT buffer.** In complete-frame mode an AU split over two buffers decodes into
+    wrong pixels with no error. Each submitted unit goes into exactly one buffer, and one that does not fit is
+    refused, never split. Parameter sets or a delimiter alone in a buffer are fine. Tests pin this.
+  - **Refused controls are not a fault.** The open goes on with the decoder's default, the hold as before. Each
+    refused control is logged as `gpu_decoder_control_refused` (`control`, `errno`, `input_mode` `held`, or
+    `partial` when complete frames were taken and only `DISABLE_DPB` was refused) and counted in the report.
+  - `gpu_open` logs `complete_frames` and `disable_dpb` (`applied`, `refused` or `not_requested`), and the SPS
+    fields the rule read: `profile_idc`, `poc_type` and `max_num_reorder` (-1 when not stated).
+  - `MAX_PERFORMANCE` is left out: it does not help latency and it changes `MIN_BUFFERS_FOR_CAPTURE`.
+  - With both controls, every non-reordering clip measured returns picture N before AU N+1 is queued, 6-22 ms after
+    `QBUF`, against 105-200 ms before. Pixels and the capture layout are unchanged [M: E15]. `automatic` stays
+    blocked by §10's gates as before. The phone streams' POC type and reorder fields still need a live run (#79).
 - **Left for PR 4b-2:** the presenter (import cache, fences, `ContextFinished`), the display decode session and
   `--video-path=gpu_zero_copy`.
 
@@ -807,7 +833,8 @@ compatible, in the existing `a{ss}` style.
 
 Facts [M]:
 - **Route A (V4L2).** Public Linux V4L2 and DRM interfaces at build time, plus libv4l2. No NVIDIA SDK headers and no
-  direct NvBufSurface calls.
+  direct NvBufSurface calls. The owner approved defining two NVIDIA decoder control numbers in our source (§8
+  "Decoder input mode"), named after NVIDIA's public decoder documentation, still with no NVIDIA header.
   - At run time on this image it relies on NVIDIA's user-space media stack: libv4l2 is NVIDIA's LGPL-2.1 build, and
     it loads NVIDIA's proprietary decoder plugin. It also relies on NVIDIA's EGL driver.
   - It also relies on conventions that were observed but not documented: the plane offset and the layout (§3,
@@ -1145,9 +1172,33 @@ provisional entries derived from E14).
 - A lone known IDR raised no `SOURCE_CHANGE` within 1.5 s. With the empty buffer behind it, `SOURCE_CHANGE` came after
   3-4 ms and the picture and EOS after 23-32 ms. With an access-unit delimiter appended, `SOURCE_CHANGE` came but the
   picture waited for the flush. `CMD_STOP` could not be issued on a lone IDR (CAPTURE is never set up).
-- Pictures of access units sent 100 ms apart: one AU behind for x264 clips (median latency 105-113 ms), two for the
-  baseline fixture. Delimiters, a delimiter in its own buffer, an end-of-sequence NAL (development run only) and
-  `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)`, which the decoder refused, did not change it.
+- Pictures of access units sent 100 ms apart, without the input-mode controls: one AU behind for x264 clips (median
+  latency 105-113 ms), two for the baseline fixture. Delimiters, a delimiter in its own buffer, an end-of-sequence
+  NAL (development run only) and `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)`, which the decoder refused, did not
+  change it.
+- **Input mode** (2026-12-05, same platform; §8 "Decoder input mode"). Clips through `StatefulDecoder`, 30 AUs
+  100 ms apart, latency from `QBUF` to `DQBUF`, p50 / max:
+
+  | Clip | SPS | Without controls | Complete frames + gate |
+  |---|---|---|---|
+  | x264 720p | POC 2, reorder 0 | hold 1, 111 / 119 ms | hold 0, 12.0 / 12.2 ms (DPB off) |
+  | x264 1080p | POC 2, reorder 0 | hold 1, 120 / 121 ms | hold 0, 22.0 / 22.5 ms (DPB off) |
+  | x265 720p | reorder 0 | hold 1, 106 / 106 ms | hold 0, 5.9 / 6.3 ms (DPB off) |
+  | x265 1080p | reorder 0 | hold 1, 112 / 115 ms | hold 0, 12.2 / 13.8 ms (DPB off) |
+  | baseline fixture 720p | profile 66, POC 0, reorder 0 | hold 2, 201 / 206 ms | hold 0, 8.9 / 9.0 ms (DPB off) |
+  | x264 720p, 4 references | POC 2, reorder 0 | hold 1, 113 / 117 ms | hold 0, 12.8 / 19.9 ms (DPB off) |
+  | x264 720p, B-frames | POC 0, reorder 2 | hold 5 | hold 4 (DPB kept, by the gate) |
+
+  - Complete frames alone (DPB kept) gave hold 0 for the generated x264/x265 clips, and hold at most 1 for the
+    baseline fixture.
+  - EOS came 0.31-0.32 ms after the flush with both controls, against 6-20 ms without. LAST was never set.
+  - All 8 known-IDR classes: `MIN_BUFFERS_FOR_CAPTURE` (5 for H.264, 7 for H.265), the granted count, pitch, plane-1
+    offset and allocation size were the same with and without the controls.
+  - A lone known IDR now raises `SOURCE_CHANGE` and decodes in 12-25 ms without a flush. EOS still needs the
+    flush, so the open sequence still queues it.
+  - The research behind this (gst `nvv4l2decoder` ioctl trace, refused alternatives, PSNR of each mode, split AUs)
+    is outside the repository. With the B-frame clip, `DISABLE_DPB` gave 15 dB, and an AU split over two buffers
+    gave 17 dB.
 - A 5 s presenter pause holding its three credits: 150 of 150 paced AUs decoded (H.264 and H.265 720p).
 - A wrong modifier (`0x0300000000606010`) was refused as `known_frame_mismatch` before anything was published.
 - One open took 1015 ms (`drain_incomplete`; device open 359 ms, capture setup 558 ms) while the test harness held

@@ -593,6 +593,9 @@ private:
             .number("coded_height", sequence.coded_height)
             .number("profile_idc", int{sequence.profile_idc})
             .number("level_idc", int{sequence.level_idc})
+            // The SPS fields the reorder gate reads (-1: not stated).
+            .number("poc_type", sequence.poc_type ? int{*sequence.poc_type} : -1)
+            .number("max_num_reorder", sequence.max_num_reorder ? static_cast<long>(*sequence.max_num_reorder) : -1L)
             .add("admission", shared_->runtime.admission == OpenAdmission::production ? "production"
                                                                                        : "qualification_harness");
         const char* phase = "open_device"; // reported with a refusal
@@ -624,14 +627,18 @@ private:
                 return;
             }
         }
+        // §8 "Decoder input mode": whole access units always; no reorder
+        // buffer only for a stream whose SPS proves it never reorders.
+        const v4l2::InputMode mode{true, never_reorders(config.caps.codec, sequence)};
         auto decoder = StatefulDecoder::open(device_, shared_->runtime.device_path, config.caps.codec,
-                                             config.output_buffers, config.output_buffer_bytes);
+                                             config.output_buffers, config.output_buffer_bytes, mode);
         if (auto* refused = std::get_if<Refusal>(&decoder)) {
             return refuse(*refused);
         }
         handle.decoder = std::move(std::get<std::unique_ptr<StatefulDecoder>>(decoder));
         StatefulDecoder& device = *handle.decoder;
         mark("device_open_at_ms");
+        record_input_mode(handle.generation, device.input_mode(), line);
         const auto device_failed = [&] {
             return Refusal{GpuRefusal::generation_faulted, "decoder_error:" + device.last_error()};
         };
@@ -896,6 +903,36 @@ private:
         watchdog_->set_limit(timing.call_limit);
         handle_.emplace(std::move(handle));
         shared_->emit(line.add("result", "armed").number("open_ms", milliseconds_since(opened_at)));
+    }
+
+    // The controls the decoder took, on gpu_open; each refused one also as
+    // gpu_decoder_control_refused. A refusal costs latency, not correctness:
+    // without complete frames the decoder keeps today's one-picture hold
+    // ("held"); with them but a refused DPB control, a POC type 0 stream
+    // keeps one more ("partial").
+    void record_input_mode(std::uint64_t generation, const v4l2::InputModeResult& mode, JsonLine& line) {
+        using v4l2::ControlResult;
+        line.add("complete_frames", v4l2::control_result_name(mode.complete_frames))
+            .add("disable_dpb", v4l2::control_result_name(mode.disable_dpb));
+        const char* fallback = mode.complete_frames == ControlResult::applied ? "partial" : "held";
+        unsigned refused = 0;
+        const auto report = [&](ControlResult result, const char* control, int error) {
+            if (result != ControlResult::refused) {
+                return;
+            }
+            ++refused;
+            shared_->emit(JsonLine{"gpu_decoder_control_refused"}
+                              .number("capture_generation", generation)
+                              .add("control", control)
+                              .number("errno", error)
+                              .add("input_mode", fallback));
+        };
+        report(mode.complete_frames, "complete_frames", mode.complete_frames_errno);
+        report(mode.disable_dpb, "disable_dpb", mode.disable_dpb_errno);
+        if (refused != 0) {
+            const std::lock_guard lock{shared_->mutex};
+            shared_->report.decoder_controls_refused += refused;
+        }
     }
 
     // Distinct allocations of an observed pool (planes may share one).

@@ -159,6 +159,9 @@ struct ZeroCopyReport final {
     DrainBasis end_drain_basis{DrainBasis::none};
     std::uint32_t min_capture_buffers{};
     std::uint32_t granted_capture_buffers{};
+    // §8 "Decoder input mode": controls the decoder refused, over all opens
+    // (each also logged as gpu_decoder_control_refused).
+    std::uint64_t decoder_controls_refused{};
     PoolCounters pool{}; // of the current or last pool
 };
 

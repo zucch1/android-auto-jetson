@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Annex-B inspection from the ITU-T H.264 and H.265 syntax tables: NAL types
-// and the SPS fields up to the VUI colour and chroma location.
+// Annex-B inspection from the ITU-T H.264 and H.265 syntax tables: NAL types,
+// the SPS fields up to the VUI colour and chroma location, and the reorder
+// depth (H.264 VUI bitstream_restriction, H.265 sps_max_num_reorder_pics).
 #include <aa/consumer/gpu/Bitstream.hpp>
 
 #include <algorithm>
@@ -143,6 +144,57 @@ bool vui_colour(Bits& bits, SignalledColour& colour) {
     return bits.good();
 }
 
+// hrd_parameters() of the H.264 VUI (E.1.2), skipped.
+bool h264_hrd(Bits& bits) {
+    const std::uint32_t count = bits.ue() + 1; // cpb_cnt_minus1 + 1
+    if (count > 32) {
+        return false;
+    }
+    bits.skip(8); // bit_rate_scale, cpb_size_scale
+    for (std::uint32_t i = 0; i < count && bits.good(); ++i) {
+        bits.ue();    // bit_rate_value_minus1
+        bits.ue();    // cpb_size_value_minus1
+        bits.skip(1); // cbr_flag
+    }
+    bits.skip(20); // four 5-bit length and delay fields
+    return bits.good();
+}
+
+// The H.264 VUI after the chroma location (E.1.1), up to and through
+// bitstream_restriction: max_num_reorder_frames, or none when the restriction
+// is absent, the VUI is cut short or the values are out of range. Works on a
+// copy: a damaged tail only leaves the depth unknown.
+std::optional<std::uint32_t> h264_vui_reorder(Bits bits) {
+    if (bits.flag()) { // timing_info_present_flag
+        bits.skip(65); // num_units_in_tick, time_scale, fixed_frame_rate_flag
+    }
+    const bool nal_hrd = bits.flag();
+    if (nal_hrd && !h264_hrd(bits)) {
+        return std::nullopt;
+    }
+    const bool vcl_hrd = bits.flag();
+    if (vcl_hrd && !h264_hrd(bits)) {
+        return std::nullopt;
+    }
+    if (nal_hrd || vcl_hrd) {
+        bits.skip(1); // low_delay_hrd_flag
+    }
+    bits.skip(1);       // pic_struct_present_flag
+    if (!bits.flag()) { // bitstream_restriction_flag
+        return std::nullopt;
+    }
+    bits.skip(1); // motion_vectors_over_pic_boundaries_flag
+    for (unsigned i = 0; i < 4; ++i) {
+        bits.ue(); // max_bytes_per_pic_denom .. log2_max_mv_length_vertical
+    }
+    const std::uint32_t reorder = bits.ue();
+    const std::uint32_t buffering = bits.ue(); // max_dec_frame_buffering
+    if (!bits.good() || buffering > 16 || reorder > buffering) {
+        return std::nullopt;
+    }
+    return reorder;
+}
+
 // Crop in luma samples from the conformance window; 4:2:0 crop units are 2.
 bool apply_crop(SequenceInfo& info, std::uint32_t left, std::uint32_t right, std::uint32_t top, std::uint32_t bottom,
                 std::uint32_t unit_x, std::uint32_t unit_y) {
@@ -211,6 +263,7 @@ std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, Seque
     } else if (order != 2) {
         return "h264_sps:poc_type";
     }
+    info.poc_type = static_cast<std::uint8_t>(order);
     bits.ue();    // max_num_ref_frames
     bits.skip(1); // gaps_in_frame_num_value_allowed_flag
     const std::uint32_t width_mbs = bits.ue() + 1;
@@ -235,8 +288,11 @@ std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, Seque
             return "h264_sps:crop";
         }
     }
-    if (bits.flag() && !vui_colour(bits, info.colour)) { // vui_parameters_present_flag
-        return "h264_sps:vui";
+    if (bits.flag()) { // vui_parameters_present_flag
+        if (!vui_colour(bits, info.colour)) {
+            return "h264_sps:vui";
+        }
+        info.max_num_reorder = h264_vui_reorder(bits);
     }
     return bits.good() ? std::nullopt : std::optional<std::string>{"h264_sps:truncated"};
 }
@@ -361,9 +417,14 @@ std::optional<std::string> h265_sps(std::span<const std::uint8_t> payload, Seque
     }
     const bool ordering_all = bits.flag();
     for (std::uint32_t i = ordering_all ? 0 : sub_layers_minus1; i <= sub_layers_minus1; ++i) {
-        bits.ue();
-        bits.ue();
-        bits.ue();
+        const std::uint32_t buffering = bits.ue(); // sps_max_dec_pic_buffering_minus1
+        const std::uint32_t reorder = bits.ue();   // sps_max_num_reorder_pics
+        bits.ue();                                 // sps_max_latency_increase_plus1
+        if (i == sub_layers_minus1) { // the highest sub-layer: what a full decode outputs
+            info.max_num_reorder = bits.good() && buffering < 16 && reorder <= buffering
+                ? std::optional<std::uint32_t>{reorder}
+                : std::nullopt;
+        }
     }
     for (unsigned i = 0; i < 6; ++i) { // block size and transform depth fields
         bits.ue();
@@ -486,6 +547,16 @@ private:
 };
 
 } // namespace
+
+bool never_reorders(protocol::VideoCodec codec, const SequenceInfo& sequence) noexcept {
+    const bool no_reorder = sequence.max_num_reorder == std::uint32_t{0};
+    switch (codec) {
+    case protocol::VideoCodec::h264:
+        return sequence.profile_idc == 66 || sequence.poc_type == std::uint8_t{2} || no_reorder;
+    case protocol::VideoCodec::h265: return no_reorder;
+    default: return false;
+    }
+}
 
 AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const std::uint8_t> data) {
     AccessUnitInfo info;
