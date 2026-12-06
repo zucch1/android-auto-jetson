@@ -69,6 +69,17 @@ TEST(StatefulDecoderInputMode, RefusedControlsAreRecordedAndTheOpenSucceeds) {
     ASSERT_NE(second, nullptr);
     EXPECT_EQ(second->input_mode().complete_frames, ControlResult::applied);
     EXPECT_EQ(second->input_mode().disable_dpb, ControlResult::refused);
+
+    // The inverse: complete frames refused, the DPB control still asked and taken.
+    auto inverse = std::make_shared<MockDecoder>(
+        test::MockKnobs{.accepts_input_mode = true, .refuses_complete_frames = true});
+    const auto third = open_on(inverse, {true, true});
+    ASSERT_NE(third, nullptr);
+    EXPECT_EQ(third->input_mode().complete_frames, ControlResult::refused);
+    EXPECT_EQ(third->input_mode().complete_frames_errno, EINVAL);
+    EXPECT_EQ(third->input_mode().disable_dpb, ControlResult::applied);
+    const std::vector<std::pair<std::uint32_t, std::int32_t>> taken{{test::kMockDisableDpbControl, 1}};
+    EXPECT_EQ(inverse->controls_set(), taken);
 }
 
 TEST(StatefulDecoderInputMode, NothingIsAskedWhenNothingIsRequested) {

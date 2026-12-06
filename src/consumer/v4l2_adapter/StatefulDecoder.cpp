@@ -22,8 +22,10 @@ constexpr std::uint32_t kMaxCaptureBuffers = 32;
 // are those of NVIDIA's public Jetson V4L2 video decoder API documentation and
 // of the system's v4l2_nv_extensions.h, V4L2_CID_MPEG_BASE + 515 and + 516.
 // No NVIDIA header is included or copied. Both are set with S_EXT_CTRLS in the
-// codec class after S_FMT(OUTPUT) and before REQBUFS(OUTPUT); the L4T R39.2.2
-// decoder refuses them through S_CTRL.
+// codec class after S_FMT(OUTPUT) and before REQBUFS(OUTPUT): measured on the
+// L4T R39.2.2 decoder, which refuses them through S_CTRL. (NVIDIA's reference
+// sets both plane formats first; here the CAPTURE format is only read after
+// SOURCE_CHANGE.)
 // V4L2_CID_MPEG_VIDEO_DISABLE_COMPLETE_FRAME_INPUT, set to 0: whole frames.
 constexpr std::uint32_t kNvDisableCompleteFrameInput = 0x990b03;
 // V4L2_CID_MPEG_VIDEO_DISABLE_DPB, set to 1.
@@ -152,8 +154,8 @@ std::variant<std::unique_ptr<StatefulDecoder>, Refusal> StatefulDecoder::open(
     if (format.fmt.pix_mp.pixelformat != *chosen) {
         return Refusal{GpuRefusal::codec_unsupported, "format_replaced:" + fourcc_text(format.fmt.pix_mp.pixelformat)};
     }
-    // The input mode, where NVIDIA documents it: after the formats, before
-    // the buffers. It lasts for the handle, restarts included.
+    // The input mode, between the OUTPUT format and its buffers (measured, see
+    // above). It lasts for the handle, restarts included.
     InputModeResult& result = decoder->input_mode_;
     if (mode.complete_frames) {
         result.complete_frames_errno = decoder->set_codec_control(kNvDisableCompleteFrameInput, 0);

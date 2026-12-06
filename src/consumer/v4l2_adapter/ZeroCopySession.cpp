@@ -40,6 +40,9 @@ std::uint64_t now_ns() {
         std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+// An SPS field for a record: -1 when the stream does not state it.
+long stated(const std::optional<std::uint32_t>& value) { return value ? static_cast<long>(*value) : -1L; }
+
 long milliseconds_since(steady_clock::time_point from) {
     return static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - from).count());
 }
@@ -593,9 +596,12 @@ private:
             .number("coded_height", sequence.coded_height)
             .number("profile_idc", int{sequence.profile_idc})
             .number("level_idc", int{sequence.level_idc})
-            // The SPS fields the reorder gate reads (-1: not stated).
-            .number("poc_type", sequence.poc_type ? int{*sequence.poc_type} : -1)
-            .number("max_num_reorder", sequence.max_num_reorder ? static_cast<long>(*sequence.max_num_reorder) : -1L)
+            // The SPS fields behind the decoded picture buffer verdict (-1: not
+            // stated), and that verdict over all the AU's parameter sets.
+            .number("poc_type", held.info.order.poc_type ? int{*held.info.order.poc_type} : -1)
+            .number("max_num_reorder", stated(held.info.order.max_num_reorder))
+            .number("max_references", stated(held.info.order.max_references))
+            .add("dpb_gate", dpb_verdict_name(held.info.dpb))
             .add("admission", shared_->runtime.admission == OpenAdmission::production ? "production"
                                                                                        : "qualification_harness");
         const char* phase = "open_device"; // reported with a refusal
@@ -627,9 +633,10 @@ private:
                 return;
             }
         }
-        // §8 "Decoder input mode": whole access units always; no reorder
-        // buffer only for a stream whose SPS proves it never reorders.
-        const v4l2::InputMode mode{true, never_reorders(config.caps.codec, sequence)};
+        // §8 "Decoder input mode": whole access units always; no decoded
+        // picture buffer only for a stream whose parameter sets prove decode
+        // order and a single reference.
+        const v4l2::InputMode mode{true, held.info.dpb == DpbVerdict::skippable};
         auto decoder = StatefulDecoder::open(device_, shared_->runtime.device_path, config.caps.codec,
                                              config.output_buffers, config.output_buffer_bytes, mode);
         if (auto* refused = std::get_if<Refusal>(&decoder)) {
@@ -656,6 +663,9 @@ private:
         }
         std::optional<PoolCheck> check;
         std::optional<v4l2::CaptureSetup> setup;
+        // The flush is already queued: its EOS may come out ahead of the
+        // SOURCE_CHANGE, and then belongs to the drain below.
+        bool early_eos = false;
         while (!check) {
             bool progressed = false;
             bool error = false;
@@ -678,6 +688,7 @@ private:
                 }
                 progressed = true;
                 if (!event.source_change) {
+                    early_eos = early_eos || event.end_of_stream;
                     continue;
                 }
                 mark("source_change_at_ms");
@@ -738,6 +749,9 @@ private:
             return refuse(*refused);
         }
         const auto drain_at = steady_clock::now();
+        if (early_eos) {
+            open.eos_event(Clock::now());
+        }
         while (!open.drain_complete(Clock::now())) {
             bool progressed = false;
             bool error = false;
@@ -905,16 +919,22 @@ private:
         shared_->emit(line.add("result", "armed").number("open_ms", milliseconds_since(opened_at)));
     }
 
-    // The controls the decoder took, on gpu_open; each refused one also as
-    // gpu_decoder_control_refused. A refusal costs latency, not correctness:
-    // without complete frames the decoder keeps today's one-picture hold
-    // ("held"); with them but a refused DPB control, a POC type 0 stream
-    // keeps one more ("partial").
+    // The effective settings, on gpu_open; each refused control also as
+    // gpu_decoder_control_refused with those settings. A refusal costs latency,
+    // not correctness. input_mode names what is left:
+    //   held          complete frames refused: the decoder's default, a
+    //                 picture waits for the next access unit;
+    //   held_dpb_off  the same, but DISABLE_DPB was asked and taken;
+    //   partial       complete frames taken, DISABLE_DPB refused: a POC type 0
+    //                 stream keeps a hold.
     void record_input_mode(std::uint64_t generation, const v4l2::InputModeResult& mode, JsonLine& line) {
         using v4l2::ControlResult;
-        line.add("complete_frames", v4l2::control_result_name(mode.complete_frames))
-            .add("disable_dpb", v4l2::control_result_name(mode.disable_dpb));
-        const char* fallback = mode.complete_frames == ControlResult::applied ? "partial" : "held";
+        const char* complete_frames = v4l2::control_result_name(mode.complete_frames);
+        const char* disable_dpb = v4l2::control_result_name(mode.disable_dpb);
+        line.add("complete_frames", complete_frames).add("disable_dpb", disable_dpb);
+        const char* left = mode.complete_frames == ControlResult::applied ? "partial"
+            : mode.disable_dpb == ControlResult::applied                  ? "held_dpb_off"
+                                                                          : "held";
         unsigned refused = 0;
         const auto report = [&](ControlResult result, const char* control, int error) {
             if (result != ControlResult::refused) {
@@ -925,7 +945,9 @@ private:
                               .number("capture_generation", generation)
                               .add("control", control)
                               .number("errno", error)
-                              .add("input_mode", fallback));
+                              .add("input_mode", left)
+                              .add("complete_frames", complete_frames)
+                              .add("disable_dpb", disable_dpb));
         };
         report(mode.complete_frames, "complete_frames", mode.complete_frames_errno);
         report(mode.disable_dpb, "disable_dpb", mode.disable_dpb_errno);
@@ -1468,6 +1490,13 @@ core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
     std::optional<Refusal> unsupported;
     if (info.error) {
         unsupported = Refusal{GpuRefusal::codec_unsupported, *info.error};
+    } else if (info.framing != PictureFraming::whole) {
+        // §8 "Decoder input mode": one decoder buffer is one whole picture. A
+        // split or doubled picture would decode wrong with no error flag, so
+        // the stream stops here; nothing of this unit reaches the decoder.
+        unsupported = Refusal{GpuRefusal::codec_unsupported,
+                              info.framing == PictureFraming::continuation ? "access_unit:split_picture"
+                                                                           : "access_unit:several_pictures"};
     } else if (info.sequence) {
         const auto& sequence = *info.sequence;
         const auto colour = resolve_colour(sequence.colour, sequence.visible.height);

@@ -585,52 +585,127 @@ TEST(Bitstream, TruncatedOrForeignInputIsAnError) {
     EXPECT_FALSE(inspect_access_unit(VideoCodec::h264, empty).has_picture);
 }
 
-// §8 "Decoder input mode": the SPS fields of the reorder gate.
-std::optional<SequenceInfo> h264_sequence(const test::H264Sps& sps) {
+// §8 "Decoder input mode": the facts and the verdict of the DPB gate.
+AccessUnitInfo h264_info(const test::H264Sps& sps) {
     const auto info = inspect_access_unit(VideoCodec::h264, test::annex_b({test::h264_sps(sps)}));
     EXPECT_FALSE(info.error) << *info.error;
-    return info.sequence;
+    return info;
 }
-std::optional<SequenceInfo> h265_sequence(const test::H265Sps& sps) {
+AccessUnitInfo h265_info(const test::H265Sps& sps) {
     const auto info = inspect_access_unit(VideoCodec::h265, test::annex_b({test::h265_sps(sps)}));
     EXPECT_FALSE(info.error) << *info.error;
-    return info.sequence;
+    return info;
 }
+AccessUnitInfo inspect_nal(VideoCodec codec, const std::vector<std::uint8_t>& nal) {
+    return inspect_access_unit(codec, test::annex_b({nal}));
+}
+// An H.264 SPS the gate accepts: no reordering stated, one reference.
+constexpr auto eligible_h264 = [] { return test::H264Sps{.max_num_reorder = 0, .max_dec_frame_buffering = 1}; };
+// And an H.265 one: no reordering, a picture buffer of two.
+test::H265Sps eligible_h265() { return {.max_dec_pic_buffering_minus1 = {1}, .max_num_reorder = {0}}; }
 
 TEST(BitstreamReorder, H264FieldsOfTheGate) {
-    const auto main = h264_sequence({});
-    ASSERT_TRUE(main);
-    EXPECT_EQ(main->coded_width, 1280U);
-    EXPECT_EQ(main->coded_height, 720U);
-    EXPECT_EQ(main->colour.matrix, ColourMatrix::bt709);
-    EXPECT_EQ(main->poc_type, std::optional<std::uint8_t>{0});
-    EXPECT_EQ(main->max_num_reorder, std::optional<std::uint32_t>{2});
-    EXPECT_FALSE(never_reorders(VideoCodec::h264, *main)); // B-frames: keep the reorder buffer
+    const auto main = h264_info({});
+    ASSERT_TRUE(main.sequence);
+    EXPECT_EQ(main.sequence->coded_width, 1280U);
+    EXPECT_EQ(main.sequence->coded_height, 720U);
+    EXPECT_EQ(main.sequence->colour.matrix, ColourMatrix::bt709);
+    EXPECT_EQ(main.order.poc_type, std::optional<std::uint8_t>{0});
+    EXPECT_EQ(main.order.max_num_reorder, std::optional<std::uint32_t>{2});
+    EXPECT_EQ(main.order.max_references, std::optional<std::uint32_t>{1});
+    EXPECT_EQ(main.dpb, DpbVerdict::may_reorder); // B-frames: keep the buffer
 
-    const auto no_reorder = h264_sequence({.max_num_reorder = 0});
-    ASSERT_TRUE(no_reorder);
-    EXPECT_EQ(no_reorder->max_num_reorder, std::optional<std::uint32_t>{0});
-    EXPECT_TRUE(never_reorders(VideoCodec::h264, *no_reorder));
+    const auto no_reorder = h264_info(eligible_h264());
+    EXPECT_EQ(no_reorder.order.max_num_reorder, std::optional<std::uint32_t>{0});
+    EXPECT_EQ(no_reorder.dpb, DpbVerdict::skippable);
 
-    const auto poc2 = h264_sequence({.poc_type = 2, .restriction = false});
-    ASSERT_TRUE(poc2);
-    EXPECT_EQ(poc2->poc_type, std::optional<std::uint8_t>{2});
-    EXPECT_FALSE(poc2->max_num_reorder);
-    EXPECT_TRUE(never_reorders(VideoCodec::h264, *poc2));
+    const auto poc2 = h264_info({.poc_type = 2, .restriction = false});
+    EXPECT_EQ(poc2.order.poc_type, std::optional<std::uint8_t>{2});
+    EXPECT_FALSE(poc2.order.max_num_reorder);
+    EXPECT_EQ(poc2.dpb, DpbVerdict::skippable);
+    EXPECT_EQ(h264_info({.poc_type = 2, .vui = false}).dpb, DpbVerdict::skippable);
 
-    const auto poc1 = h264_sequence({.poc_type = 1, .restriction = false});
-    ASSERT_TRUE(poc1);
-    EXPECT_EQ(poc1->poc_type, std::optional<std::uint8_t>{1});
-    EXPECT_FALSE(never_reorders(VideoCodec::h264, *poc1));
+    EXPECT_EQ(h264_info({.poc_type = 1, .restriction = false}).dpb, DpbVerdict::may_reorder);
+    EXPECT_EQ(h264_info({.profile_idc = 100, .vui = false}).dpb, DpbVerdict::may_reorder); // nothing stated
+}
 
-    const auto baseline = h264_sequence({.profile_idc = 66, .restriction = false});
-    ASSERT_TRUE(baseline);
-    EXPECT_TRUE(never_reorders(VideoCodec::h264, *baseline)); // baseline has no B slices
+// A baseline profile_idc bars B slices, not reordering: POC types 0 and 1 may
+// put I and P pictures out of decode order.
+TEST(BitstreamReorder, ABaselineProfileAloneProvesNothing) {
+    for (const std::uint8_t constraints : {std::uint8_t{0}, std::uint8_t{0xc0}}) { // and constrained baseline
+        for (const std::uint32_t poc : {0U, 1U}) {
+            for (const bool vui : {false, true}) {
+                const auto info = h264_info(
+                    {.profile_idc = 66, .constraints = constraints, .poc_type = poc, .vui = vui, .restriction = false});
+                EXPECT_EQ(info.dpb, DpbVerdict::may_reorder) << int{constraints} << ' ' << poc << ' ' << vui;
+            }
+        }
+    }
+}
 
-    const auto high = h264_sequence({.profile_idc = 100, .vui = false});
-    ASSERT_TRUE(high);
-    EXPECT_FALSE(high->max_num_reorder);
-    EXPECT_FALSE(never_reorders(VideoCodec::h264, *high)); // nothing stated: unproven
+// Three I pictures of a Constrained Baseline stream without a VUI, decoded in
+// POC order 0, 4, 2: they are displayed 0, 2, 4, so the buffer must stay.
+TEST(BitstreamReorder, AnAllIntraBaselineStreamThatReordersKeepsTheBuffer) {
+    const auto sps = test::h264_sps({.profile_idc = 66, .constraints = 0xc0, .width_mbs = 1, .height_mbs = 1, .vui = false});
+    const auto first = test::annex_b({sps, test::h264_pps(), test::h264_intra_picture(true, true, 0, 0, 40)});
+    const auto second = test::annex_b({test::h264_intra_picture(false, true, 1, 4, 200)});
+    const auto third = test::annex_b({test::h264_intra_picture(false, false, 2, 2, 120)});
+    const auto entry = inspect_access_unit(VideoCodec::h264, first);
+    ASSERT_TRUE(entry.self_configuring(VideoCodec::h264));
+    ASSERT_TRUE(entry.random_access);
+    EXPECT_EQ(entry.order.poc_type, std::optional<std::uint8_t>{0});
+    EXPECT_FALSE(entry.order.max_num_reorder);
+    EXPECT_EQ(entry.dpb, DpbVerdict::may_reorder);
+    for (const auto* unit : {&first, &second, &third}) {
+        const auto info = inspect_access_unit(VideoCodec::h264, *unit);
+        EXPECT_TRUE(info.has_picture);
+        EXPECT_EQ(info.framing, PictureFraming::whole);
+    }
+}
+
+// DISABLE_DPB is documented for single-reference streams: decode order alone
+// is not enough.
+TEST(BitstreamReorder, MoreThanOneReferenceKeepsTheBuffer) {
+    EXPECT_EQ(h264_info({.poc_type = 2, .max_num_ref_frames = 0, .vui = false}).dpb, DpbVerdict::skippable);
+    EXPECT_EQ(h264_info({.poc_type = 2, .max_num_ref_frames = 2, .vui = false}).dpb, DpbVerdict::several_references);
+    EXPECT_EQ(h264_info({.max_num_ref_frames = 4, .max_num_reorder = 0}).dpb, DpbVerdict::several_references);
+
+    EXPECT_EQ(h265_info(eligible_h265()).dpb, DpbVerdict::skippable);
+    EXPECT_EQ(h265_info({.max_dec_pic_buffering_minus1 = {2}, .max_num_reorder = {0}}).dpb,
+              DpbVerdict::several_references);
+    auto two_in_a_set = eligible_h265();
+    two_in_a_set.set_pictures = 2;
+    EXPECT_EQ(h265_info(two_in_a_set).dpb, DpbVerdict::several_references);
+    auto long_term = eligible_h265();
+    long_term.long_term = true;
+    EXPECT_EQ(h265_info(long_term).dpb, DpbVerdict::several_references);
+
+    // The PPS's default active reference counts, of every PPS in the unit.
+    const auto sps = test::h265_sps(eligible_h265());
+    const auto with = [&sps](const std::vector<std::uint8_t>& pps) {
+        return inspect_access_unit(VideoCodec::h265, test::annex_b({sps, pps})).dpb;
+    };
+    EXPECT_EQ(with(test::h265_pps()), DpbVerdict::skippable);
+    EXPECT_EQ(with(test::h265_pps(1, 0)), DpbVerdict::several_references);
+    EXPECT_EQ(with(test::h265_pps(0, 1)), DpbVerdict::several_references);
+    EXPECT_EQ(with(test::h265_pps(15, 0)), DpbVerdict::unproven);
+    EXPECT_EQ(with({0x44, 0x01}), DpbVerdict::unproven); // no PPS fields at all
+}
+
+// Any SPS the unit carries may be used later without a change of
+// configuration: the weakest of their verdicts counts.
+TEST(BitstreamReorder, TheWeakestParameterSetDecides) {
+    const auto good = test::h264_sps(eligible_h264());
+    auto cut = good;
+    cut.pop_back();
+    const auto both = inspect_access_unit(VideoCodec::h264, test::annex_b({cut, good}));
+    ASSERT_FALSE(both.error) << *both.error; // same geometry and colour: accepted
+    EXPECT_EQ(both.dpb, DpbVerdict::unproven);
+    // The order fields are no part of the geometry and colour comparison.
+    const auto mixed = inspect_access_unit(VideoCodec::h264, test::annex_b({test::h264_sps({}), good}));
+    ASSERT_FALSE(mixed.error) << *mixed.error;
+    EXPECT_EQ(mixed.dpb, DpbVerdict::may_reorder);
+    EXPECT_EQ(inspect_nal(VideoCodec::h264, test::h264_pps()).dpb, DpbVerdict::unproven); // no SPS
 }
 
 TEST(BitstreamReorder, H264HrdAndTimingAreSkippedToTheRestriction) {
@@ -638,119 +713,293 @@ TEST(BitstreamReorder, H264HrdAndTimingAreSkippedToTheRestriction) {
         for (const bool nal : {false, true}) {
             for (const bool vcl : {false, true}) {
                 SCOPED_TRACE(testing::Message() << timing << nal << vcl);
-                const auto zero = h264_sequence(
-                    {.timing = timing, .nal_hrd = nal, .vcl_hrd = vcl, .max_num_reorder = 0, .max_dec_frame_buffering = 1});
-                ASSERT_TRUE(zero);
-                EXPECT_EQ(zero->max_num_reorder, std::optional<std::uint32_t>{0});
-                const auto three = h264_sequence({.timing = timing, .nal_hrd = nal, .vcl_hrd = vcl, .max_num_reorder = 3});
-                ASSERT_TRUE(three);
-                EXPECT_EQ(three->max_num_reorder, std::optional<std::uint32_t>{3});
+                auto sps = eligible_h264();
+                sps.timing = timing;
+                sps.nal_hrd = nal;
+                sps.vcl_hrd = vcl;
+                const auto zero = h264_info(sps);
+                EXPECT_EQ(zero.order.max_num_reorder, std::optional<std::uint32_t>{0});
+                EXPECT_EQ(zero.dpb, DpbVerdict::skippable);
+                sps.max_num_reorder = 3;
+                sps.max_dec_frame_buffering = 4;
+                const auto three = h264_info(sps);
+                EXPECT_EQ(three.order.max_num_reorder, std::optional<std::uint32_t>{3});
+                EXPECT_EQ(three.dpb, DpbVerdict::may_reorder);
             }
         }
     }
 }
 
-TEST(BitstreamReorder, H264OutOfRangeReorderIsUnproven) {
-    // More reordering than buffering, and buffering past the DPB limit.
-    for (const auto& [reorder, buffering] : {std::pair{3U, 2U}, std::pair{0U, 17U}}) {
-        const auto sequence = h264_sequence({.max_num_reorder = reorder, .max_dec_frame_buffering = buffering});
-        ASSERT_TRUE(sequence);
-        EXPECT_FALSE(sequence->max_num_reorder);
-        EXPECT_FALSE(never_reorders(VideoCodec::h264, *sequence));
-    }
-}
-
-// A cut SPS never proves anything: either it is refused, or the restriction
-// it lost reads as unknown. The SPS is otherwise accepted as before.
-TEST(BitstreamReorder, ATruncatedH264SpsNeverDisablesTheReorderBuffer) {
-    const auto nal = test::h264_sps({.max_num_reorder = 0, .max_dec_frame_buffering = 1});
-    ASSERT_TRUE(never_reorders(VideoCodec::h264, *h264_sequence({.max_num_reorder = 0, .max_dec_frame_buffering = 1})));
-    unsigned accepted = 0;
-    for (std::size_t length = 1; length + 2 <= nal.size(); ++length) {
-        const std::vector<std::uint8_t> cut(nal.begin(), nal.begin() + static_cast<std::ptrdiff_t>(length));
-        const auto info = inspect_access_unit(VideoCodec::h264, test::annex_b({cut}));
-        SCOPED_TRACE(length);
-        if (info.sequence) {
-            ++accepted;
-            EXPECT_FALSE(info.sequence->max_num_reorder);
-            EXPECT_FALSE(never_reorders(VideoCodec::h264, *info.sequence));
-        } else {
-            EXPECT_TRUE(info.error);
+// More reordering than buffering, buffering past the DPB limit, or less
+// buffering than the reference frames: nothing is proven, even with POC type 2.
+TEST(BitstreamReorder, H264AnInconsistentRestrictionIsUnproven) {
+    struct Case {
+        std::uint32_t references, reorder, buffering;
+    };
+    for (const auto& [references, reorder, buffering] : {Case{1, 3, 2}, Case{1, 0, 17}, Case{4, 0, 1}, Case{1, 0, 0}}) {
+        for (const std::uint32_t poc : {0U, 2U}) {
+            const auto info = h264_info({.poc_type = poc, .max_num_ref_frames = references, .max_num_reorder = reorder,
+                                         .max_dec_frame_buffering = buffering});
+            SCOPED_TRACE(testing::Message() << references << ' ' << reorder << ' ' << buffering << ' ' << poc);
+            EXPECT_TRUE(info.sequence);
+            EXPECT_FALSE(info.order.max_num_reorder);
+            EXPECT_EQ(info.dpb, DpbVerdict::unproven);
         }
     }
-    EXPECT_GT(accepted, 0U); // cuts inside the VUI tail still give the geometry
 }
 
-TEST(BitstreamReorder, AMalformedH264HrdLeavesTheReorderUnproven) {
-    // cpb_cnt_minus1 past its limit of 31: the restriction behind it is not read.
-    const auto sequence = h264_sequence({.nal_hrd = true, .cpb_cnt_minus1 = 40, .max_num_reorder = 0});
-    ASSERT_TRUE(sequence); // the geometry and colour before it still count
-    EXPECT_FALSE(sequence->max_num_reorder);
-    EXPECT_FALSE(never_reorders(VideoCodec::h264, *sequence));
+// Out-of-range values leave geometry and colour as before and the verdict
+// unproven.
+TEST(BitstreamReorder, H264OutOfRangeFieldsAreUnproven) {
+    const auto unproven = [](test::H264Sps sps, const char* what) {
+        const auto info = h264_info(sps);
+        ASSERT_TRUE(info.sequence) << what;
+        EXPECT_EQ(info.sequence->coded_width, 1280U) << what;
+        EXPECT_EQ(info.dpb, DpbVerdict::unproven) << what;
+    };
+    auto sps = eligible_h264();
+    sps.profile_idc = 100;
+    sps.scaling_delta = 127;
+    EXPECT_EQ(h264_info(sps).dpb, DpbVerdict::skippable);
+    sps.scaling_delta = 128;
+    unproven(sps, "scaling delta");
+    sps.scaling_delta = -129;
+    unproven(sps, "negative scaling delta");
+    sps = eligible_h264();
+    sps.chroma_loc = 6;
+    unproven(sps, "chroma location");
+    sps = eligible_h264();
+    sps.time_scale = 0;
+    unproven(sps, "time scale");
+    sps = eligible_h264();
+    sps.max_mv_length = 17;
+    unproven(sps, "motion vector length");
+    sps = eligible_h264();
+    sps.max_num_ref_frames = 17;
+    sps.restriction = false;
+    sps.poc_type = 2;
+    unproven(sps, "reference frames");
+    sps = eligible_h264();
+    sps.log2_max_frame_num_minus4 = 13;
+    unproven(sps, "frame number length");
+    sps = eligible_h264();
+    sps.nal_hrd = true;
+    sps.cpb_cnt_minus1 = 40; // past its limit of 31: the restriction behind it is not read
+    unproven(sps, "cpb count");
+    EXPECT_FALSE(h264_info(sps).order.max_num_reorder);
 }
 
-TEST(BitstreamReorder, H265HighestSubLayerDecides) {
-    const auto two = h265_sequence({});
-    ASSERT_TRUE(two);
-    EXPECT_EQ(two->coded_width, 1280U);
-    EXPECT_FALSE(two->poc_type);
-    EXPECT_EQ(two->max_num_reorder, std::optional<std::uint32_t>{2});
-    EXPECT_FALSE(never_reorders(VideoCodec::h265, *two));
+// The RBSP must end exactly after its syntax, with sound emulation prevention.
+TEST(BitstreamReorder, DamagedEndsAndEscapesAreUnproven) {
+    for (const bool h264 : {true, false}) {
+        const VideoCodec codec = h264 ? VideoCodec::h264 : VideoCodec::h265;
+        const auto good = h264 ? test::h264_sps(eligible_h264()) : test::h265_sps(eligible_h265());
+        SCOPED_TRACE(h264);
+        ASSERT_EQ(inspect_nal(codec, good).dpb, DpbVerdict::skippable);
+        auto longer = good;
+        longer.push_back(0x80); // a byte behind the trailing bits
+        EXPECT_EQ(inspect_nal(codec, longer).dpb, DpbVerdict::unproven);
+        auto no_stop = good;
+        no_stop.back() = static_cast<std::uint8_t>(no_stop.back() & (no_stop.back() - 1U)); // the stop bit cleared
+        EXPECT_EQ(inspect_nal(codec, no_stop).dpb, DpbVerdict::unproven);
+        auto padded = good;
+        padded.back() = static_cast<std::uint8_t>(padded.back() | 1U); // a one among the alignment zeros
+        if (padded.back() != good.back()) {
+            EXPECT_EQ(inspect_nal(codec, padded).dpb, DpbVerdict::unproven);
+        }
+    }
+    // An emulation prevention byte followed by more than 03, and an unescaped
+    // 00 00 02, in the timing fields.
+    const auto good = test::h264_sps(eligible_h264());
+    const std::vector<std::uint8_t> escape{0, 0, 3};
+    const auto at = std::search(good.begin(), good.end(), escape.begin(), escape.end());
+    ASSERT_NE(at, good.end());
+    const auto offset = static_cast<std::size_t>(at - good.begin());
+    ASSERT_LE(good[offset + 3], 3U);
+    auto bad_follower = good;
+    bad_follower[offset + 3] = 4;
+    const auto follower = inspect_access_unit(VideoCodec::h264, test::annex_b({bad_follower}));
+    EXPECT_EQ(follower.dpb, DpbVerdict::unproven);
+    auto unescaped = good;
+    unescaped[offset + 2] = 2;
+    EXPECT_EQ(inspect_access_unit(VideoCodec::h264, test::annex_b({unescaped})).dpb, DpbVerdict::unproven);
+}
 
-    const auto zero = h265_sequence({.max_num_reorder = {0}});
-    ASSERT_TRUE(zero);
-    EXPECT_EQ(zero->max_num_reorder, std::optional<std::uint32_t>{0});
-    EXPECT_TRUE(never_reorders(VideoCodec::h265, *zero));
+// A cut SPS never proves anything: either it is refused, or its geometry reads
+// as before and the verdict is unproven. That includes POC type 2, whose proof
+// does not come from the VUI, and the cut of the last byte alone.
+TEST(BitstreamReorder, ATruncatedH264SpsNeverDisablesTheBuffer) {
+    for (const std::uint32_t poc : {0U, 2U}) {
+        auto sps = eligible_h264();
+        sps.poc_type = poc;
+        const auto nal = test::h264_sps(sps);
+        ASSERT_EQ(h264_info(sps).dpb, DpbVerdict::skippable);
+        unsigned accepted = 0;
+        for (std::size_t length = 1; length < nal.size(); ++length) {
+            const std::vector<std::uint8_t> cut(nal.begin(), nal.begin() + static_cast<std::ptrdiff_t>(length));
+            const auto info = inspect_nal(VideoCodec::h264, cut);
+            SCOPED_TRACE(testing::Message() << poc << ' ' << length);
+            EXPECT_EQ(info.dpb, DpbVerdict::unproven);
+            if (info.sequence) {
+                ++accepted;
+            } else {
+                EXPECT_TRUE(info.error);
+            }
+        }
+        EXPECT_GT(accepted, 0U); // cuts inside the VUI tail still give the geometry
+    }
+}
 
-    // Three sub-layers listed: the highest one's depth counts.
-    const auto layered = h265_sequence(
-        {.sub_layers_minus1 = 2, .max_dec_pic_buffering_minus1 = {1, 2, 3}, .max_num_reorder = {0, 0, 1}});
-    ASSERT_TRUE(layered);
-    EXPECT_EQ(layered->max_num_reorder, std::optional<std::uint32_t>{1});
-    EXPECT_FALSE(never_reorders(VideoCodec::h265, *layered));
-    const auto layered_zero = h265_sequence({.sub_layers_minus1 = 2, .max_num_reorder = {0}});
-    ASSERT_TRUE(layered_zero);
-    EXPECT_TRUE(never_reorders(VideoCodec::h265, *layered_zero));
+TEST(BitstreamReorder, H265EverySignalledSubLayerDecides) {
+    const auto two = h265_info({});
+    ASSERT_TRUE(two.sequence);
+    EXPECT_EQ(two.sequence->coded_width, 1280U);
+    EXPECT_FALSE(two.order.poc_type);
+    EXPECT_EQ(two.order.max_num_reorder, std::optional<std::uint32_t>{2});
+    EXPECT_EQ(two.order.max_references, std::optional<std::uint32_t>{4});
+    EXPECT_EQ(two.dpb, DpbVerdict::may_reorder);
+
+    const auto zero = h265_info(eligible_h265());
+    EXPECT_EQ(zero.order.max_num_reorder, std::optional<std::uint32_t>{0});
+    EXPECT_EQ(zero.dpb, DpbVerdict::skippable);
+
+    // A lower sub-layer that reorders, or shrinks towards the highest.
+    const auto lower = h265_info({.sub_layers_minus1 = 1, .max_dec_pic_buffering_minus1 = {1, 1}, .max_num_reorder = {1, 0}});
+    EXPECT_EQ(lower.order.max_num_reorder, std::optional<std::uint32_t>{0}); // the highest one's, as logged
+    EXPECT_NE(lower.dpb, DpbVerdict::skippable);
+    const auto higher = h265_info({.sub_layers_minus1 = 2, .max_dec_pic_buffering_minus1 = {1, 1, 1}, .max_num_reorder = {0, 0, 1}});
+    EXPECT_EQ(higher.dpb, DpbVerdict::may_reorder);
+    EXPECT_EQ(h265_info({.sub_layers_minus1 = 1, .max_dec_pic_buffering_minus1 = {2, 1}, .max_num_reorder = {0}}).dpb,
+              DpbVerdict::unproven); // the buffer shrinks
+    EXPECT_EQ(h265_info({.sub_layers_minus1 = 2, .max_dec_pic_buffering_minus1 = {1}, .max_num_reorder = {0}}).dpb,
+              DpbVerdict::skippable);
     // Only the highest sub-layer listed.
-    const auto highest = h265_sequence({.sub_layers_minus1 = 2, .ordering_all = false, .max_num_reorder = {0}});
-    ASSERT_TRUE(highest);
-    EXPECT_EQ(highest->max_num_reorder, std::optional<std::uint32_t>{0});
-
-    // An H.264-only proof does not carry over: profile and POC type are not read.
-    SequenceInfo baseline_like = *two;
-    baseline_like.profile_idc = 66;
-    baseline_like.poc_type = 2;
-    EXPECT_FALSE(never_reorders(VideoCodec::h265, baseline_like));
-    EXPECT_FALSE(never_reorders(VideoCodec::vp9, *zero));
+    const auto highest = h265_info(
+        {.sub_layers_minus1 = 2, .ordering_all = false, .max_dec_pic_buffering_minus1 = {1}, .max_num_reorder = {0}});
+    EXPECT_EQ(highest.order.max_num_reorder, std::optional<std::uint32_t>{0});
+    EXPECT_EQ(highest.dpb, DpbVerdict::skippable);
 }
 
-TEST(BitstreamReorder, H265OutOfRangeReorderIsUnproven) {
+TEST(BitstreamReorder, H265OutOfRangeFieldsAreUnproven) {
     for (const auto& [buffering, reorder] : {std::pair{1U, 2U}, std::pair{16U, 0U}}) {
-        const auto sequence = h265_sequence({.max_dec_pic_buffering_minus1 = {buffering}, .max_num_reorder = {reorder}});
-        ASSERT_TRUE(sequence);
-        EXPECT_FALSE(sequence->max_num_reorder);
-        EXPECT_FALSE(never_reorders(VideoCodec::h265, *sequence));
+        const auto info = h265_info({.max_dec_pic_buffering_minus1 = {buffering}, .max_num_reorder = {reorder}});
+        EXPECT_FALSE(info.order.max_num_reorder);
+        EXPECT_EQ(info.dpb, DpbVerdict::unproven);
+    }
+    auto sps = eligible_h265();
+    sps.scaling_matrix_id_delta = 1; // within range from matrix 1 on
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::skippable);
+    sps.scaling_matrix_id_delta = 2; // matrix 1 would predict from before matrix 0
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::unproven);
+    sps = eligible_h265();
+    sps.min_spatial_segmentation = 4096;
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::unproven);
+}
+
+TEST(BitstreamReorder, H265VuiAndExtensionFlagAreReadToTheEnd) {
+    for (const bool vui : {false, true}) {
+        for (const bool hrd : {false, true}) {
+            for (const bool restriction : {false, true}) {
+                auto sps = eligible_h265();
+                sps.sub_layers_minus1 = 1;
+                sps.vui = vui;
+                sps.hrd = hrd;
+                sps.restriction = restriction;
+                SCOPED_TRACE(testing::Message() << vui << hrd << restriction);
+                EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::skippable);
+                sps.extension = true; // no extension is followed
+                EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::unproven);
+            }
+        }
+    }
+    auto sps = eligible_h265();
+    sps.hrd = true;
+    sps.cpb_cnt_minus1 = 32;
+    EXPECT_EQ(h265_info(sps).dpb, DpbVerdict::unproven);
+}
+
+// An SPS that stops behind the colour fields, without the rest of its VUI and
+// the extension flag, still gives the geometry and colour but proves nothing.
+// Every shorter cut is refused or unproven too.
+TEST(BitstreamReorder, ATruncatedH265SpsNeverDisablesTheBuffer) {
+    for (const bool hrd : {false, true}) {
+        auto sps = eligible_h265();
+        sps.hrd = hrd;
+        const auto nal = test::h265_sps(sps);
+        unsigned accepted = 0;
+        for (std::size_t length = 2; length < nal.size(); ++length) {
+            const std::vector<std::uint8_t> cut(nal.begin(), nal.begin() + static_cast<std::ptrdiff_t>(length));
+            const auto info = inspect_nal(VideoCodec::h265, cut);
+            SCOPED_TRACE(testing::Message() << hrd << ' ' << length);
+            EXPECT_EQ(info.dpb, DpbVerdict::unproven);
+            if (info.sequence) {
+                ++accepted;
+                EXPECT_EQ(info.sequence->colour.matrix, ColourMatrix::bt709);
+            } else {
+                EXPECT_TRUE(info.error);
+            }
+        }
+        EXPECT_GT(accepted, 0U);
     }
 }
 
-TEST(BitstreamReorder, ATruncatedH265SpsIsRefused) {
-    const auto nal = test::h265_sps({.max_num_reorder = {0}});
-    for (std::size_t length = 2; length + 2 <= nal.size(); ++length) {
-        const std::vector<std::uint8_t> cut(nal.begin(), nal.begin() + static_cast<std::ptrdiff_t>(length));
-        const auto info = inspect_access_unit(VideoCodec::h265, test::annex_b({cut}));
-        SCOPED_TRACE(length);
-        EXPECT_TRUE(info.error);
-        EXPECT_FALSE(info.sequence && never_reorders(VideoCodec::h265, *info.sequence));
-    }
-}
-
-// The built-in known IDRs (x264/x265 zerolatency): no reordering stated.
-TEST(BitstreamReorder, TheKnownIdrsNeverReorder) {
+// The built-in known IDRs and the committed fixtures: whole pictures, and the
+// verdicts of real encoders' SPS. x265 zerolatency states a picture buffer of
+// three, so it is not a single-reference stream by the rule.
+TEST(BitstreamReorder, TheKnownIdrsAreWholeAndInDecodeOrder) {
     for (const KnownIdr& idr : known_idrs()) {
         const auto info = inspect_access_unit(idr.codec, idr.access_unit);
         ASSERT_TRUE(info.sequence);
         SCOPED_TRACE(testing::Message() << static_cast<int>(idr.codec) << ' ' << idr.width);
-        EXPECT_TRUE(never_reorders(idr.codec, *info.sequence));
+        EXPECT_EQ(info.framing, PictureFraming::whole);
+        EXPECT_EQ(info.dpb, idr.codec == VideoCodec::h264 ? DpbVerdict::skippable : DpbVerdict::several_references);
+    }
+}
+
+// §8 "Decoder input mode": one decoder buffer is one whole picture.
+TEST(BitstreamFraming, SplitAndDoubledPicturesAreNamed) {
+    for (const bool h264 : {true, false}) {
+        const VideoCodec codec = h264 ? VideoCodec::h264 : VideoCodec::h265;
+        SCOPED_TRACE(h264);
+        // A first slice, a later one (H.264 first_mb_in_slice 1, H.265
+        // first_slice_segment_in_pic_flag 0), a delimiter and an SEI.
+        const std::vector<std::uint8_t> first = h264 ? std::vector<std::uint8_t>{0x41, 0x9a, 0x21}
+                                                     : std::vector<std::uint8_t>{0x02, 0x01, 0xd0, 0x21};
+        const std::vector<std::uint8_t> later = h264 ? std::vector<std::uint8_t>{0x41, 0x46, 0x84}
+                                                     : std::vector<std::uint8_t>{0x02, 0x01, 0x30, 0x21};
+        const std::vector<std::uint8_t> aud = h264 ? std::vector<std::uint8_t>{0x09, 0xf0}
+                                                   : std::vector<std::uint8_t>{0x46, 0x01, 0x50};
+        const std::vector<std::uint8_t> sei = h264 ? std::vector<std::uint8_t>{0x06, 0x05, 0x01, 0x80}
+                                                   : std::vector<std::uint8_t>{0x4e, 0x01, 0x05, 0x80};
+        const auto framing = [codec](const std::vector<std::uint8_t>& unit) {
+            return inspect_access_unit(codec, unit).framing;
+        };
+        using test::annex_b;
+        EXPECT_EQ(framing(annex_b({first})), PictureFraming::whole);
+        EXPECT_EQ(framing(annex_b({aud, sei, first, later, later})), PictureFraming::whole); // slices of one picture
+        EXPECT_EQ(framing(annex_b({first, sei, aud})), PictureFraming::whole); // a delimiter behind it
+        EXPECT_EQ(framing(annex_b({aud})), PictureFraming::whole);
+        EXPECT_EQ(framing(annex_b({sei})), PictureFraming::whole);
+        EXPECT_EQ(framing({}), PictureFraming::whole);
+        auto padded = annex_b({first});
+        padded.insert(padded.begin(), 3, 0); // leading_zero_8bits
+        EXPECT_EQ(framing(padded), PictureFraming::whole);
+        // The rest of a picture, of a NAL, and of a start code.
+        EXPECT_EQ(framing(annex_b({later})), PictureFraming::continuation);
+        EXPECT_EQ(framing(annex_b({later, later})), PictureFraming::continuation);
+        EXPECT_EQ(framing({0x21, 0x40, 0x7f}), PictureFraming::continuation);
+        EXPECT_EQ(framing({0x01, 0x41, 0x9a}), PictureFraming::continuation);
+        auto tail = annex_b({first});
+        tail.insert(tail.begin(), {0x55, 0x66});
+        EXPECT_EQ(framing(tail), PictureFraming::continuation);
+        // A slice with no header left.
+        EXPECT_EQ(framing(annex_b({h264 ? std::vector<std::uint8_t>{0x41} : std::vector<std::uint8_t>{0x02, 0x01}})),
+                  PictureFraming::continuation);
+        // Two pictures, with or without a delimiter between them.
+        EXPECT_EQ(framing(annex_b({first, first})), PictureFraming::several_pictures);
+        EXPECT_EQ(framing(annex_b({first, later, first})), PictureFraming::several_pictures);
+        EXPECT_EQ(framing(annex_b({first, aud, first})), PictureFraming::several_pictures);
+        EXPECT_EQ(framing(annex_b({first, aud, later})), PictureFraming::several_pictures);
     }
 }
 

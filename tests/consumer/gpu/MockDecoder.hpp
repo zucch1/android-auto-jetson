@@ -59,6 +59,8 @@ struct MockKnobs {
     bool fail_close{false};
     bool accepts_input_mode{false}; // S_EXT_CTRLS of the two NVIDIA controls
     bool refuses_dpb{false};        // with accepts_input_mode: partial
+    bool refuses_complete_frames{false}; // with accepts_input_mode: held, DPB control taken
+    bool eos_before_source_change{false}; // the flush's EOS overtakes the open's SOURCE_CHANGE
 };
 
 // The NVIDIA control IDs StatefulDecoder sets (docs/gpu-video.md §8).
@@ -155,6 +157,7 @@ private:
         std::uint64_t timestamp{};
         bool empty{};
         bool picture{};
+        bool eos_raised{};
     };
     struct Done {
         std::uint32_t index{};
@@ -258,7 +261,9 @@ private:
             if (input.empty) {
                 ++flushes_;
                 h.flush = true;
-                h.events.push_back(V4L2_EVENT_EOS);
+                if (!input.eos_raised) {
+                    h.events.push_back(V4L2_EVENT_EOS);
+                }
                 continue;
             }
             if (input.picture) {
@@ -315,6 +320,10 @@ private:
             }
             const v4l2_ext_control& control = controls->controls[0];
             if (control.id == kMockDisableDpbControl && knobs_.refuses_dpb) {
+                ++controls_refused_;
+                return fail(EINVAL);
+            }
+            if (control.id == kMockCompleteFrameControl && knobs_.refuses_complete_frames) {
                 ++controls_refused_;
                 return fail(EINVAL);
             }
@@ -456,6 +465,10 @@ private:
             }
             if (input.empty && h.source_change_pending) {
                 h.source_change_pending = false;
+                if (knobs_.eos_before_source_change) {
+                    h.events.push_back(V4L2_EVENT_EOS);
+                    input.eos_raised = true;
+                }
                 raise_source_change(h);
             }
             h.pending.push_back(input);

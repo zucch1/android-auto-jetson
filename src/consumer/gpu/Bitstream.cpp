@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Annex-B inspection from the ITU-T H.264 and H.265 syntax tables: NAL types,
-// the SPS fields up to the VUI colour and chroma location, and the reorder
-// depth (H.264 VUI bitstream_restriction, H.265 sps_max_num_reorder_pics).
+// the SPS fields up to the VUI colour and chroma location, picture boundaries,
+// and, for the decoded picture buffer verdict, the whole SPS (H.264 VUI
+// bitstream_restriction, H.265 sub-layer ordering, reference picture sets, VUI
+// and extension flag) and the H.265 PPS reference counts.
 #include <aa/consumer/gpu/Bitstream.hpp>
 
 #include <algorithm>
@@ -23,14 +25,22 @@ public:
     explicit Bits(std::span<const std::uint8_t> ebsp) {
         rbsp_.reserve(ebsp.size());
         unsigned zeros = 0;
+        bool escaped = false;
         for (const std::uint8_t byte : ebsp) {
-            if (zeros >= 2 && byte == 3) {
+            // Behind an emulation prevention byte only 00 to 03 may follow.
+            escapes_valid_ = escapes_valid_ && !(escaped && byte > 3);
+            escaped = zeros >= 2 && byte == 3;
+            if (escaped) {
                 zeros = 0;
                 continue;
             }
+            // 00 00 00, 00 00 01 and 00 00 02 never occur inside a NAL.
+            escapes_valid_ = escapes_valid_ && !(zeros >= 2 && byte < 3);
             rbsp_.push_back(byte);
             zeros = byte == 0 ? zeros + 1 : 0;
         }
+        // A final 03 escapes nothing (only cabac_zero_words end that way).
+        escapes_valid_ = escapes_valid_ && !escaped;
     }
 
     std::uint32_t u(unsigned width) {
@@ -72,11 +82,23 @@ public:
         return code % 2 != 0 ? half + 1 : -half;
     }
     [[nodiscard]] bool good() const { return good_; }
+    // The syntax ends exactly here: every read stayed inside the payload, its
+    // emulation prevention is sound, and only rbsp_trailing_bits are left (the
+    // stop bit, then zeros to the end of that byte, which is the last one).
+    [[nodiscard]] bool complete() const {
+        const std::size_t size = rbsp_.size() * 8;
+        if (!good_ || !escapes_valid_ || position_ >= size || size - position_ > 8) {
+            return false;
+        }
+        const auto left = static_cast<unsigned>(size - position_);
+        return (rbsp_.back() & ((1U << left) - 1U)) == 1U << (left - 1U);
+    }
 
 private:
     std::vector<std::uint8_t> rbsp_;
     std::size_t position_{};
     bool good_{true};
+    bool escapes_valid_{true};
 };
 
 ColourMatrix matrix_of(std::uint32_t iso) {
@@ -118,9 +140,12 @@ ChromaSiting siting_of(std::uint32_t location) {
     }
 }
 
+// Clears `sound` unless `ok`: a doubt about the SPS for the DPB verdict only.
+void require(bool& sound, bool ok) { sound = sound && ok; }
+
 // The common start of the H.264 and H.265 VUI: aspect ratio, overscan, video
 // signal type and chroma location.
-bool vui_colour(Bits& bits, SignalledColour& colour) {
+bool vui_colour(Bits& bits, SignalledColour& colour, bool& sound) {
     if (bits.flag() && bits.u(8) == 255) { // aspect_ratio_info, Extended_SAR
         bits.skip(32);
     }
@@ -139,6 +164,7 @@ bool vui_colour(Bits& bits, SignalledColour& colour) {
     if (bits.flag()) { // chroma_loc_info_present_flag
         const std::uint32_t top = bits.ue();
         const std::uint32_t bottom = bits.ue();
+        require(sound, top <= 5 && bottom <= 5);
         colour.siting = top == bottom ? siting_of(top) : ChromaSiting::other;
     }
     return bits.good();
@@ -160,20 +186,25 @@ bool h264_hrd(Bits& bits) {
     return bits.good();
 }
 
-// The H.264 VUI after the chroma location (E.1.1), up to and through
-// bitstream_restriction: max_num_reorder_frames, or none when the restriction
-// is absent, the VUI is cut short or the values are out of range. Works on a
-// copy: a damaged tail only leaves the depth unknown.
-std::optional<std::uint32_t> h264_vui_reorder(Bits bits) {
+// The H.264 VUI after the chroma location (E.1.1) through bitstream_restriction,
+// which ends it: max_num_reorder_frames, or none when the restriction is
+// absent, the VUI is cut short or the values are out of range or contradict
+// each other or `references` (max_num_ref_frames).
+std::optional<std::uint32_t> h264_vui_tail(Bits& bits, std::uint32_t references, bool& sound) {
     if (bits.flag()) { // timing_info_present_flag
-        bits.skip(65); // num_units_in_tick, time_scale, fixed_frame_rate_flag
+        const std::uint32_t units = bits.u(32);
+        const std::uint32_t scale = bits.u(32);
+        require(sound, units != 0 && scale != 0);
+        bits.skip(1); // fixed_frame_rate_flag
     }
     const bool nal_hrd = bits.flag();
     if (nal_hrd && !h264_hrd(bits)) {
+        sound = false;
         return std::nullopt;
     }
     const bool vcl_hrd = bits.flag();
     if (vcl_hrd && !h264_hrd(bits)) {
+        sound = false;
         return std::nullopt;
     }
     if (nal_hrd || vcl_hrd) {
@@ -185,15 +216,27 @@ std::optional<std::uint32_t> h264_vui_reorder(Bits bits) {
     }
     bits.skip(1); // motion_vectors_over_pic_boundaries_flag
     for (unsigned i = 0; i < 4; ++i) {
-        bits.ue(); // max_bytes_per_pic_denom .. log2_max_mv_length_vertical
+        // max_bytes_per_pic_denom, max_bits_per_mb_denom and the two
+        // log2_max_mv_length fields: none exceeds 16.
+        require(sound, bits.ue() <= 16);
     }
     const std::uint32_t reorder = bits.ue();
     const std::uint32_t buffering = bits.ue(); // max_dec_frame_buffering
-    if (!bits.good() || buffering > 16 || reorder > buffering) {
+    if (!bits.good() || buffering > 16 || reorder > buffering || buffering < references) {
+        sound = false;
         return std::nullopt;
     }
     return reorder;
 }
+
+// What one SPS says, for each of its uses.
+struct ParsedSps {
+    SequenceInfo sequence{};
+    SpsOrder order{};
+    DpbVerdict dpb{DpbVerdict::unproven};
+    std::uint32_t id{};
+    std::uint32_t vps_id{}; // H.265
+};
 
 // Crop in luma samples from the conformance window; 4:2:0 crop units are 2.
 bool apply_crop(SequenceInfo& info, std::uint32_t left, std::uint32_t right, std::uint32_t top, std::uint32_t bottom,
@@ -208,12 +251,15 @@ bool apply_crop(SequenceInfo& info, std::uint32_t left, std::uint32_t right, std
     return true;
 }
 
-std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, SequenceInfo& info, std::uint32_t& id) {
+std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, ParsedSps& sps) {
+    SequenceInfo& info = sps.sequence;
+    bool sound = true; // for the DPB verdict only
     Bits bits(payload);
     info.profile_idc = static_cast<std::uint8_t>(bits.u(8));
     bits.skip(8); // constraint flags
     info.level_idc = static_cast<std::uint8_t>(bits.u(8));
-    id = bits.ue(); // seq_parameter_set_id
+    sps.id = bits.ue(); // seq_parameter_set_id
+    require(sound, sps.id <= 31);
     switch (info.profile_idc) {
     case 44: case 83: case 86: case 100: case 110: case 118: case 122:
     case 128: case 134: case 135: case 138: case 139: case 144: case 244: {
@@ -236,7 +282,9 @@ std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, Seque
                 std::int32_t next = 8;
                 std::int32_t last = 8;
                 for (unsigned i = 0; i < (list < 6 ? 16U : 64U) && next != 0 && bits.good(); ++i) {
-                    next = (last + bits.se() % 256 + 256) % 256;
+                    const std::int32_t delta = bits.se();
+                    require(sound, delta >= -128 && delta <= 127);
+                    next = (last + delta % 256 + 256) % 256;
                     last = next != 0 ? next : last;
                 }
             }
@@ -245,10 +293,10 @@ std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, Seque
     }
     default: break;
     }
-    bits.ue(); // log2_max_frame_num_minus4
+    require(sound, bits.ue() <= 12); // log2_max_frame_num_minus4
     const std::uint32_t order = bits.ue();
     if (order == 0) {
-        bits.ue();
+        require(sound, bits.ue() <= 12); // log2_max_pic_order_cnt_lsb_minus4
     } else if (order == 1) {
         bits.skip(1);
         bits.se();
@@ -263,8 +311,10 @@ std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, Seque
     } else if (order != 2) {
         return "h264_sps:poc_type";
     }
-    info.poc_type = static_cast<std::uint8_t>(order);
-    bits.ue();    // max_num_ref_frames
+    sps.order.poc_type = static_cast<std::uint8_t>(order);
+    const std::uint32_t references = bits.ue(); // max_num_ref_frames
+    sps.order.max_references = references;
+    require(sound, references <= 16);
     bits.skip(1); // gaps_in_frame_num_value_allowed_flag
     const std::uint32_t width_mbs = bits.ue() + 1;
     const std::uint32_t height_units = bits.ue() + 1;
@@ -288,13 +338,28 @@ std::optional<std::string> h264_sps(std::span<const std::uint8_t> payload, Seque
             return "h264_sps:crop";
         }
     }
-    if (bits.flag()) { // vui_parameters_present_flag
-        if (!vui_colour(bits, info.colour)) {
-            return "h264_sps:vui";
-        }
-        info.max_num_reorder = h264_vui_reorder(bits);
+    const bool vui = bits.flag(); // vui_parameters_present_flag
+    if (vui && !vui_colour(bits, info.colour, sound)) {
+        return "h264_sps:vui";
     }
-    return bits.good() ? std::nullopt : std::optional<std::string>{"h264_sps:truncated"};
+    if (!bits.good()) {
+        return "h264_sps:truncated";
+    }
+    // The rest is read on a copy: damage there only leaves the verdict unproven.
+    Bits tail = bits;
+    if (vui) {
+        sps.order.max_num_reorder = h264_vui_tail(tail, references, sound);
+    }
+    if (sound && tail.complete()) {
+        // POC type 2 is output in decode order by definition. A baseline
+        // profile_idc is not: it bars B slices, but POC types 0 and 1 may still
+        // put I and P pictures out of decode order.
+        const bool in_order = order == 2 || sps.order.max_num_reorder == std::uint32_t{0};
+        sps.dpb = !in_order ? DpbVerdict::may_reorder
+            : references > 1 ? DpbVerdict::several_references
+                             : DpbVerdict::skippable;
+    }
+    return std::nullopt;
 }
 
 // profile_tier_level(1, max_sub_layers_minus1).
@@ -324,25 +389,29 @@ void profile_tier_level(Bits& bits, std::uint32_t sub_layers_minus1, SequenceInf
     }
 }
 
-void scaling_list_data(Bits& bits) {
+void scaling_list_data(Bits& bits, bool& sound) {
     for (unsigned size = 0; size < 4; ++size) {
         for (unsigned matrix = 0; matrix < 6; matrix += size == 3 ? 3U : 1U) {
             if (!bits.flag()) { // scaling_list_pred_mode_flag
-                bits.ue();
+                // scaling_list_pred_matrix_id_delta: back to an earlier matrix.
+                require(sound, bits.ue() <= (size == 3 ? matrix / 3U : matrix));
                 continue;
             }
             const unsigned coefficients = std::min(64U, 1U << (4U + (size << 1U)));
             if (size > 1) {
-                bits.se();
+                const std::int32_t dc = bits.se(); // scaling_list_dc_coef_minus8
+                require(sound, dc >= -7 && dc <= 247);
             }
             for (unsigned i = 0; i < coefficients && bits.good(); ++i) {
-                bits.se();
+                const std::int32_t delta = bits.se(); // scaling_list_delta_coef
+                require(sound, delta >= -128 && delta <= 127);
             }
         }
     }
 }
 
-bool short_term_ref_pic_sets(Bits& bits, std::uint32_t count) {
+// `largest` gets the most pictures any one set holds.
+bool short_term_ref_pic_sets(Bits& bits, std::uint32_t count, std::uint32_t& largest) {
     std::vector<std::uint32_t> deltas;
     deltas.reserve(count);
     for (std::uint32_t index = 0; index < count; ++index) {
@@ -371,21 +440,101 @@ bool short_term_ref_pic_sets(Bits& bits, std::uint32_t count) {
             return false;
         }
         deltas.push_back(total);
+        largest = std::max(largest, total);
     }
     return bits.good();
 }
 
-std::optional<std::string> h265_sps(std::span<const std::uint8_t> payload, SequenceInfo& info, std::uint32_t& id,
-                                    std::uint32_t& vps_id) {
+// hrd_parameters(1, max_sub_layers_minus1) of the H.265 VUI (E.2.2), skipped.
+bool h265_hrd(Bits& bits, std::uint32_t sub_layers_minus1) {
+    const bool nal = bits.flag();
+    const bool vcl = bits.flag();
+    bool sub_picture = false;
+    if (nal || vcl) {
+        sub_picture = bits.flag();
+        if (sub_picture) {
+            bits.skip(19); // tick divisor, two lengths and their SEI flag
+        }
+        bits.skip(8); // bit_rate_scale, cpb_size_scale
+        if (sub_picture) {
+            bits.skip(4); // cpb_size_du_scale
+        }
+        bits.skip(15); // three 5-bit length fields
+    }
+    for (std::uint32_t layer = 0; layer <= sub_layers_minus1 && bits.good(); ++layer) {
+        const bool fixed = bits.flag();           // fixed_pic_rate_general_flag
+        const bool within = fixed || bits.flag(); // fixed_pic_rate_within_cvs_flag
+        bool low_delay = false;
+        if (within) {
+            if (bits.ue() > 2047) { // elemental_duration_in_tc_minus1
+                return false;
+            }
+        } else {
+            low_delay = bits.flag();
+        }
+        const std::uint32_t count = low_delay ? 1U : bits.ue() + 1; // cpb_cnt_minus1 + 1
+        if (count == 0 || count > 32) {
+            return false;
+        }
+        const std::uint32_t schedules = (nal ? count : 0U) + (vcl ? count : 0U);
+        for (std::uint32_t i = 0; i < schedules && bits.good(); ++i) {
+            bits.ue(); // bit_rate_value_minus1
+            bits.ue(); // cpb_size_value_minus1
+            if (sub_picture) {
+                bits.ue(); // cpb_size_du_value_minus1
+                bits.ue(); // bit_rate_du_value_minus1
+            }
+            bits.skip(1); // cbr_flag
+        }
+    }
+    return bits.good();
+}
+
+// The H.265 VUI after the chroma location (E.2.1), to its end.
+bool h265_vui_tail(Bits& bits, std::uint32_t sub_layers_minus1) {
+    bool sound = true;
+    bits.skip(3); // neutral_chroma_indication, field_seq, frame_field_info_present
+    if (bits.flag()) { // default_display_window_flag
+        for (unsigned i = 0; i < 4; ++i) {
+            bits.ue();
+        }
+    }
+    if (bits.flag()) { // vui_timing_info_present_flag
+        const std::uint32_t units = bits.u(32);
+        const std::uint32_t scale = bits.u(32);
+        require(sound, units != 0 && scale != 0);
+        if (bits.flag()) { // vui_poc_proportional_to_timing_flag
+            bits.ue();
+        }
+        if (bits.flag() && !h265_hrd(bits, sub_layers_minus1)) { // vui_hrd_parameters_present_flag
+            return false;
+        }
+    }
+    if (bits.flag()) { // bitstream_restriction_flag
+        bits.skip(3);  // tiles_fixed_structure, motion_vectors_over_pic_boundaries, restricted_ref_pic_lists
+        require(sound, bits.ue() <= 4095); // min_spatial_segmentation_idc
+        for (unsigned i = 0; i < 4; ++i) {
+            // max_bytes_per_pic_denom, max_bits_per_min_cu_denom and the two
+            // log2_max_mv_length fields: none exceeds 16.
+            require(sound, bits.ue() <= 16);
+        }
+    }
+    return sound && bits.good();
+}
+
+std::optional<std::string> h265_sps(std::span<const std::uint8_t> payload, ParsedSps& sps) {
+    SequenceInfo& info = sps.sequence;
+    bool sound = true; // for the DPB verdict only
     Bits bits(payload);
-    vps_id = bits.u(4); // sps_video_parameter_set_id
+    sps.vps_id = bits.u(4); // sps_video_parameter_set_id
     const std::uint32_t sub_layers_minus1 = bits.u(3);
     if (sub_layers_minus1 > 6) {
         return "h265_sps:sub_layers";
     }
     bits.skip(1); // sps_temporal_id_nesting_flag
     profile_tier_level(bits, sub_layers_minus1, info);
-    id = bits.ue(); // sps_seq_parameter_set_id
+    sps.id = bits.ue(); // sps_seq_parameter_set_id
+    require(sound, sps.id <= 15);
     if (bits.ue() != 1) {
         return "h265_sps:chroma_format";
     }
@@ -416,12 +565,21 @@ std::optional<std::string> h265_sps(std::span<const std::uint8_t> payload, Seque
         return "h265_sps:poc_bits";
     }
     const bool ordering_all = bits.flag();
+    // The largest over every signalled sub-layer, for the DPB verdict.
+    std::uint32_t most_buffered = 0;
+    std::uint32_t most_reordered = 0;
     for (std::uint32_t i = ordering_all ? 0 : sub_layers_minus1; i <= sub_layers_minus1; ++i) {
         const std::uint32_t buffering = bits.ue(); // sps_max_dec_pic_buffering_minus1
         const std::uint32_t reorder = bits.ue();   // sps_max_num_reorder_pics
         bits.ue();                                 // sps_max_latency_increase_plus1
+        // In range, and neither shrinks towards the higher sub-layers.
+        require(sound, buffering < 16 && reorder <= buffering && buffering >= most_buffered
+                           && reorder >= most_reordered);
+        most_buffered = std::max(most_buffered, buffering);
+        most_reordered = std::max(most_reordered, reorder);
         if (i == sub_layers_minus1) { // the highest sub-layer: what a full decode outputs
-            info.max_num_reorder = bits.good() && buffering < 16 && reorder <= buffering
+            sps.order.max_references = buffering;
+            sps.order.max_num_reorder = bits.good() && buffering < 16 && reorder <= buffering
                 ? std::optional<std::uint32_t>{reorder}
                 : std::nullopt;
         }
@@ -430,7 +588,7 @@ std::optional<std::string> h265_sps(std::span<const std::uint8_t> payload, Seque
         bits.ue();
     }
     if (bits.flag() && bits.flag()) { // scaling_list_enabled, sps_scaling_list_data_present
-        scaling_list_data(bits);
+        scaling_list_data(bits, sound);
     }
     bits.skip(2);      // amp_enabled, sample_adaptive_offset_enabled
     if (bits.flag()) { // pcm_enabled_flag
@@ -440,10 +598,12 @@ std::optional<std::string> h265_sps(std::span<const std::uint8_t> payload, Seque
         bits.skip(1);
     }
     const std::uint32_t sets = bits.ue();
-    if (sets > 64 || !short_term_ref_pic_sets(bits, sets)) {
+    std::uint32_t largest_set = 0;
+    if (sets > 64 || !short_term_ref_pic_sets(bits, sets, largest_set)) {
         return "h265_sps:ref_pic_sets";
     }
-    if (bits.flag()) { // long_term_ref_pics_present_flag
+    const bool long_term = bits.flag(); // long_term_ref_pics_present_flag
+    if (long_term) {
         const std::uint32_t count = bits.ue();
         if (count > 32) {
             return "h265_sps:long_term";
@@ -453,16 +613,71 @@ std::optional<std::string> h265_sps(std::span<const std::uint8_t> payload, Seque
         }
     }
     bits.skip(2); // sps_temporal_mvp_enabled, strong_intra_smoothing_enabled
-    if (bits.flag() && !vui_colour(bits, info.colour)) {
+    const bool vui = bits.flag(); // vui_parameters_present_flag
+    if (vui && !vui_colour(bits, info.colour, sound)) {
         return "h265_sps:vui";
     }
-    return bits.good() ? std::nullopt : std::optional<std::string>{"h265_sps:truncated"};
+    if (!bits.good()) {
+        return "h265_sps:truncated";
+    }
+    // The rest is read on a copy: damage there only leaves the verdict unproven.
+    Bits tail = bits;
+    if (vui) {
+        require(sound, h265_vui_tail(tail, sub_layers_minus1));
+    }
+    // sps_extension_present_flag: no extension is followed here (some, such as
+    // screen content coding's, add reference pictures).
+    require(sound, !tail.flag());
+    if (sound && tail.complete()) {
+        // One reference: at most one picture kept beside the current one at any
+        // sub-layer, no set naming two, and no long-term references.
+        sps.dpb = most_reordered != 0 ? DpbVerdict::may_reorder
+            : most_buffered > 1 || largest_set > 1 || long_term ? DpbVerdict::several_references
+                                                                : DpbVerdict::skippable;
+    }
+    return std::nullopt;
+}
+
+// The default active reference counts of an H.265 PPS: one in each list, or
+// the stream may predict from more than one reference.
+DpbVerdict h265_pps_references(std::span<const std::uint8_t> payload) {
+    Bits bits(payload.first(std::min<std::size_t>(payload.size(), 64)));
+    bits.ue();    // pps_pic_parameter_set_id
+    bits.ue();    // pps_seq_parameter_set_id
+    bits.skip(7); // dependent segments, output flag, extra header bits (3), sign hiding, cabac init
+    const std::uint32_t list0 = bits.ue(); // num_ref_idx_l0_default_active_minus1
+    const std::uint32_t list1 = bits.ue(); // num_ref_idx_l1_default_active_minus1
+    if (!bits.good() || list0 > 14 || list1 > 14) {
+        return DpbVerdict::unproven;
+    }
+    return list0 != 0 || list1 != 0 ? DpbVerdict::several_references : DpbVerdict::skippable;
+}
+
+// Whether a base-layer VCL NAL starts a picture: H.264 first_mb_in_slice 0
+// (slices and data partition A), H.265 first_slice_segment_in_pic_flag. An
+// unreadable header or a later partition does not.
+bool starts_picture(bool h264, unsigned type, std::span<const std::uint8_t> payload) {
+    Bits bits(payload.first(std::min<std::size_t>(payload.size(), 16)));
+    if (!h264) {
+        return bits.flag();
+    }
+    if (type != 1 && type != 2 && type != 5) {
+        return false;
+    }
+    const std::uint32_t first = bits.ue();
+    return bits.good() && first == 0;
 }
 
 // The parameter sets an access unit has carried so far, by ID, and whether
 // every slice found its chain among them.
 class References final {
 public:
+    struct Sps {
+        std::uint32_t vps{};
+        SequenceInfo info{};
+        SpsOrder order{};
+    };
+
     explicit References(bool h264) : h264_(h264) {}
 
     // A NAL a base-layer decoder would skip or reject: nothing is proven.
@@ -476,9 +691,9 @@ public:
         vps_.insert(id);
         return id;
     }
-    void sps(std::uint32_t id, std::uint32_t vps_id, const SequenceInfo& info) {
-        if (id <= (h264_ ? 31U : 15U)) {
-            sps_[id] = Sps{vps_id, info};
+    void sps(const ParsedSps& parsed) {
+        if (parsed.id <= (h264_ ? 31U : 15U)) {
+            sps_[parsed.id] = Sps{parsed.vps_id, parsed.sequence, parsed.order};
         }
     }
     // Counts only behind the SPS (and, H.265, that SPS's VPS) it references.
@@ -522,40 +737,36 @@ public:
         if (sps == sps_.end() || (!h264_ && vps_.count(sps->second.vps) == 0)) {
             return unresolved();
         }
-        if (active_ && *active_ != sps->second.info) {
+        if (active_ && active_->info != sps->second.info) {
             return unresolved();
         }
-        active_ = sps->second.info;
+        active_ = sps->second;
     }
     // The SPS all slices reference, when every one of them resolved.
-    [[nodiscard]] std::optional<SequenceInfo> active() const {
+    [[nodiscard]] std::optional<Sps> active() const {
         return unresolved_ ? std::nullopt : active_;
     }
 
 private:
     static constexpr std::size_t kHeaderBytes = 64; // far past the IDs read here
-    struct Sps {
-        std::uint32_t vps{};
-        SequenceInfo info{};
-    };
     const bool h264_;
     std::set<std::uint32_t> vps_;
     std::map<std::uint32_t, Sps> sps_;
     std::map<std::uint32_t, std::uint32_t> pps_; // PPS ID -> SPS ID
-    std::optional<SequenceInfo> active_;
+    std::optional<Sps> active_;
     bool unresolved_{};
 };
 
 } // namespace
 
-bool never_reorders(protocol::VideoCodec codec, const SequenceInfo& sequence) noexcept {
-    const bool no_reorder = sequence.max_num_reorder == std::uint32_t{0};
-    switch (codec) {
-    case protocol::VideoCodec::h264:
-        return sequence.profile_idc == 66 || sequence.poc_type == std::uint8_t{2} || no_reorder;
-    case protocol::VideoCodec::h265: return no_reorder;
-    default: return false;
+const char* dpb_verdict_name(DpbVerdict verdict) noexcept {
+    switch (verdict) {
+    case DpbVerdict::may_reorder: return "may_reorder";
+    case DpbVerdict::several_references: return "several_references";
+    case DpbVerdict::skippable: return "skippable";
+    case DpbVerdict::unproven: break;
     }
+    return "unproven";
 }
 
 AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const std::uint8_t> data) {
@@ -566,11 +777,25 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
         return info;
     }
     References references{h264};
+    bool has_picture_start = false; // a base-layer picture has begun
+    bool delimited = false;         // and an access unit delimiter followed it
+    bool sps_seen = false;
+    DpbVerdict dpb = DpbVerdict::skippable; // the weakest of the sets
+    const auto misframed = [&info](PictureFraming framing) {
+        if (info.framing == PictureFraming::whole) {
+            info.framing = framing; // the first problem names it
+        }
+    };
     // (type, ID) of each entry of info.parameter_sets: a later definition of
     // an ID replaces the earlier one, as in the decoder.
     std::vector<std::pair<unsigned, std::optional<std::uint32_t>>> keys;
     constexpr std::array<std::uint8_t, 3> prefix{0, 0, 1};
     auto start = std::search(data.begin(), data.end(), prefix.begin(), prefix.end());
+    // Only zero bytes may precede the first start code: anything else is the
+    // rest of a NAL that began in an earlier unit.
+    if (std::any_of(data.begin(), start, [](std::uint8_t byte) { return byte != 0; })) {
+        misframed(PictureFraming::continuation);
+    }
     while (start != data.end()) {
         const auto nal = start + 3;
         const auto next = std::search(nal, data.end(), prefix.begin(), prefix.end());
@@ -595,8 +820,22 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
                 references.unresolved();
             } else if (vcl) {
                 references.slice(type, payload);
+                const bool first = starts_picture(h264, type, payload);
+                if (!has_picture_start) {
+                    if (!first) {
+                        misframed(PictureFraming::continuation);
+                    }
+                } else if (first || delimited) {
+                    misframed(PictureFraming::several_pictures);
+                }
+                has_picture_start = true;
+            } else if (type == (h264 ? 9U : 35U)) {
+                delimited = delimited || has_picture_start;
             } else if (type == (h264 ? 8U : 34U)) {
                 id = references.pps(payload);
+                if (!h264) {
+                    dpb = std::min(dpb, h265_pps_references(payload));
+                }
             } else if (!h264 && type == 32) {
                 id = references.vps(payload);
             }
@@ -605,24 +844,25 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
             info.has_pps = info.has_pps || type == (h264 ? 8U : 34U);
             if (type == (h264 ? 7U : 33U)) {
                 info.has_sps = true;
-                SequenceInfo sequence;
-                std::uint32_t sps_id = 0;
-                std::uint32_t vps_id = 0;
+                ParsedSps parsed;
                 std::optional<std::string> error = payload.size() > kMaxSpsBytes
                     ? std::optional<std::string>{"sps_size"}
-                    : (h264 ? h264_sps(payload, sequence, sps_id) : h265_sps(payload, sequence, sps_id, vps_id));
+                    : (h264 ? h264_sps(payload, parsed) : h265_sps(payload, parsed));
+                sps_seen = true;
+                dpb = std::min(dpb, error || foreign ? DpbVerdict::unproven : parsed.dpb);
                 if (!error) {
-                    id = sps_id;
+                    id = parsed.id;
                     if (!foreign) {
-                        references.sps(sps_id, vps_id, sequence);
+                        references.sps(parsed);
                     }
                 }
                 if (error) {
                     info.error = std::move(error);
-                } else if (info.sequence && *info.sequence != sequence) {
+                } else if (info.sequence && *info.sequence != parsed.sequence) {
                     info.error = "conflicting_sps";
                 } else {
-                    info.sequence = sequence;
+                    info.sequence = parsed.sequence;
+                    info.order = parsed.order;
                 }
             }
             if (set) {
@@ -639,8 +879,10 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
     }
     if (const auto active = references.active()) {
         info.references_resolved = true;
-        info.sequence = active; // geometry and colour of the set actually used
+        info.sequence = active->info; // geometry and colour of the set actually used
+        info.order = active->order;
     }
+    info.dpb = sps_seen && !info.error ? dpb : DpbVerdict::unproven;
     return info;
 }
 

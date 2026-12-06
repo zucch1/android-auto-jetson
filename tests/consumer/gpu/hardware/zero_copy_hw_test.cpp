@@ -613,7 +613,7 @@ v4l2::InputMode input_mode(Mode mode, VideoCodec codec, std::span<const std::uin
         return {false, false};
     }
     const auto info = inspect_access_unit(codec, first_unit);
-    return {true, mode == Mode::gated && info.sequence && never_reorders(codec, *info.sequence)};
+    return {true, mode == Mode::gated && info.dpb == DpbVerdict::skippable};
 }
 
 // Whether a stream picture comes out before the next access unit is queued:
@@ -732,7 +732,10 @@ TEST(Hardware, MeasuresWhetherAPictureWaitsForTheNextAccessUnit) {
 // drain by an empty buffer. Per run: the largest hold (newest AU queued minus
 // the picture's own), the latency from QBUF to DQBUF (AU 1 left out: it waits
 // for the capture setup), and the time from the flush to the EOS event. A stream
-// whose SPS proves it never reorders must have no hold with the gated mode.
+// whose parameter sets prove decode order and one reference (DpbVerdict) must
+// have no hold with the gated mode. The complete-frame-only run (DPB kept) is
+// measured too: it shows what the stricter gate gives up for streams it keeps
+// the buffer for (several references, an x265 picture buffer of three).
 TEST(Hardware, MeasuresTheHoldOfClipFiles) {
     AA_HW_OR_SKIP();
     const char* list = std::getenv("AA_GPU_HW_HOLD_CLIPS");
@@ -758,8 +761,8 @@ TEST(Hardware, MeasuresTheHoldOfClipFiles) {
         units.resize(std::min<std::size_t>(units.size(), 30));
         const auto info = inspect_access_unit(codec, units.front());
         ASSERT_TRUE(info.sequence) << path;
-        const bool proven = never_reorders(codec, *info.sequence);
-        for (const Mode mode : {Mode::gated, Mode::legacy}) {
+        const bool proven = info.dpb == DpbVerdict::skippable;
+        for (const Mode mode : {Mode::gated, Mode::complete_frames, Mode::legacy}) {
             const auto requested = input_mode(mode, codec, units.front());
             auto opened = v4l2::StatefulDecoder::open(platform().device, kDecoderDevice, codec, 6, 4U * 1024U * 1024U,
                                                       requested);
@@ -837,9 +840,11 @@ TEST(Hardware, MeasuresTheHoldOfClipFiles) {
                 return latencies.empty() ? -1.0 : latencies[static_cast<std::size_t>(q * static_cast<double>(latencies.size() - 1))];
             };
             std::cout << "[hw] clip " << std::filesystem::path{path}.filename().string() << " poc_type "
-                      << (info.sequence->poc_type ? int{*info.sequence->poc_type} : -1) << " max_num_reorder "
-                      << (info.sequence->max_num_reorder ? static_cast<long>(*info.sequence->max_num_reorder) : -1L)
-                      << " never_reorders " << proven << " | " << mode_name(mode) << " complete_frames "
+                      << (info.order.poc_type ? int{*info.order.poc_type} : -1) << " max_num_reorder "
+                      << (info.order.max_num_reorder ? static_cast<long>(*info.order.max_num_reorder) : -1L)
+                      << " max_references "
+                      << (info.order.max_references ? static_cast<long>(*info.order.max_references) : -1L)
+                      << " dpb_gate " << dpb_verdict_name(info.dpb) << " | " << mode_name(mode) << " complete_frames "
                       << v4l2::control_result_name(decoder.input_mode().complete_frames) << " disable_dpb "
                       << v4l2::control_result_name(decoder.input_mode().disable_dpb) << ": hold " << max_hold
                       << " pictures " << before_flush << "+" << (pictures - before_flush) << "/" << units.size()
@@ -923,8 +928,9 @@ TEST(Hardware, TheInputModeKeepsTheCaptureLayout) {
 // §8 step 4: what a stream does after the known IDR and the restart: a second
 // SOURCE_CHANGE (and after which AU), and how many AUs each picture is held.
 // The controls are set on the open and must survive the restart. The baseline
-// fixture is POC type 0: with DISABLE_DPB (its SPS proves no reordering) it has
-// no hold; with the reorder buffer kept, at most one.
+// fixture is POC type 0 with max_num_reorder_frames 0 and one reference: with
+// DISABLE_DPB (its SPS proves both) it has no hold; with the buffer kept, at
+// most one.
 TEST(Hardware, MeasuresWhichStreamsKeepTheKnownPoolAndTheirHold) {
     AA_HW_OR_SKIP();
     constexpr std::size_t kUnits = 10;
@@ -942,7 +948,7 @@ TEST(Hardware, MeasuresWhichStreamsKeepTheKnownPoolAndTheirHold) {
     };
     const auto gated = [](const Clip& clip) { return input_mode(Mode::gated, VideoCodec::h264, clip.units.front()); };
     ASSERT_TRUE(gated(*encoded).disable_dpb);
-    ASSERT_TRUE(gated(*fixture).disable_dpb); // profile 66
+    ASSERT_TRUE(gated(*fixture).disable_dpb); // POC 0, reorder 0, one reference
     for (const auto& [name, stream, mode, hold] :
          {Stream{"x264 BT.709 clip, gated", encoded.get(), gated(*encoded), 0},
           Stream{"720p baseline fixture, gated", fixture.get(), gated(*fixture), 0},

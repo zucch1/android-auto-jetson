@@ -25,22 +25,42 @@ struct SequenceInfo final {
     std::uint8_t profile_idc{};
     std::uint8_t level_idc{};
     SignalledColour colour{};
-    // Output order, for the decoder input mode (docs/gpu-video.md §8 "Decoder
-    // input mode"). H.264 pic_order_cnt_type; none for H.265.
-    std::optional<std::uint8_t> poc_type{};
-    // The reorder depth the SPS states: H.264 VUI max_num_reorder_frames
-    // (only with bitstream_restriction), H.265 sps_max_num_reorder_pics of
-    // the highest sub-layer. None when absent, cut short or out of range.
-    std::optional<std::uint32_t> max_num_reorder{};
 
     [[nodiscard]] friend bool operator==(const SequenceInfo&, const SequenceInfo&) = default;
 };
 
-// True only when the SPS proves that pictures come out in decode order, so
-// the decoder may skip its reorder buffer: H.264 profile_idc 66 (baseline, no
-// B slices), POC type 2, or max_num_reorder_frames 0; H.265
-// sps_max_num_reorder_pics 0. Anything unproven is false.
-[[nodiscard]] bool never_reorders(protocol::VideoCodec codec, const SequenceInfo& sequence) noexcept;
+// What the referenced SPS states about output order and references, as read:
+// for the gpu_open record, not a verdict (that is DpbVerdict).
+struct SpsOrder final {
+    std::optional<std::uint8_t> poc_type{}; // H.264 pic_order_cnt_type; none for H.265
+    // H.264 VUI max_num_reorder_frames (only with bitstream_restriction),
+    // H.265 sps_max_num_reorder_pics of the highest sub-layer. None when
+    // absent, cut short or out of range.
+    std::optional<std::uint32_t> max_num_reorder{};
+    // H.264 max_num_ref_frames; H.265 sps_max_dec_pic_buffering_minus1 of the
+    // highest sub-layer.
+    std::optional<std::uint32_t> max_references{};
+};
+
+// Whether the decoder may skip its decoded picture buffer (docs/gpu-video.md
+// §8 "Decoder input mode"), validated apart from geometry and colour: a stream
+// those accept can still be `unproven` here. Ordered from the weakest, so the
+// verdict of several parameter sets is the smallest of theirs.
+enum class DpbVerdict : std::uint8_t {
+    unproven,           // any doubt: no SPS, or one damaged, cut short, out of range or not read whole
+    may_reorder,        // nothing proves that pictures come out in decode order
+    several_references, // decode order, but more than one reference picture
+    skippable,          // decode order and at most one reference picture
+};
+[[nodiscard]] const char* dpb_verdict_name(DpbVerdict verdict) noexcept;
+
+// How an access unit's bytes divide into pictures. In complete-frame mode only
+// `whole` may go into a decoder buffer: the others decode wrong with no error.
+enum class PictureFraming : std::uint8_t {
+    whole,            // at most one picture, from its first slice on
+    continuation,     // starts inside a picture or a NAL: part of it was in an earlier unit
+    several_pictures, // a second picture starts, or slices follow a delimiter behind a picture
+};
 
 struct AccessUnitInfo final {
     bool has_picture{};   // a VCL NAL: one output picture is expected
@@ -51,6 +71,13 @@ struct AccessUnitInfo final {
     // From the SPS the AU's slices reference; without that proof (or without
     // slices), from the last SPS in the AU.
     std::optional<SequenceInfo> sequence{};
+    SpsOrder order{}; // of the same SPS as `sequence`
+    // Over every SPS (and, H.265, PPS) in the AU, not only the referenced one:
+    // later slices may use any of them without a change of configuration.
+    DpbVerdict dpb{DpbVerdict::unproven};
+    // Whether the unit's slices are one picture; says nothing about slices
+    // missing from its end, which only the next unit shows.
+    PictureFraming framing{PictureFraming::whole};
     // The VPS, SPS and PPS NALs (header included, trailing zeros removed), the
     // latest definition of each ID only: the decoder configuration an AU leaves
     // behind (§8 "In-stream configuration change").

@@ -59,8 +59,9 @@ struct InputMode final {
     // picture when its buffer arrives instead of at the next one. A split
     // access unit then decodes to wrong pixels with no error flag.
     bool complete_frames{true};
-    // No reorder buffer: only for streams that never reorder (never_reorders),
-    // else pictures come out in decode order with no error flag.
+    // No decoded picture buffer: only for streams proven to come out in decode
+    // order with a single reference (DpbVerdict::skippable), else pictures are
+    // wrong with no error flag.
     bool disable_dpb{false};
 };
 

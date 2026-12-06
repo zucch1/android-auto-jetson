@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <vector>
 
 namespace aa::consumer::gpu::test {
@@ -33,6 +34,11 @@ public:
         }
     }
     void se(std::int32_t value) { ue(value > 0 ? static_cast<std::uint32_t>(2 * value - 1) : static_cast<std::uint32_t>(-2 * value)); }
+    void align_zero() {
+        while (count_ % 8 != 0) {
+            bit(false);
+        }
+    }
     // rbsp_trailing_bits, then the emulation-prevented payload.
     [[nodiscard]] std::vector<std::uint8_t> rbsp() const {
         BitWriter copy = *this;
@@ -69,24 +75,31 @@ private:
 
 struct H264Sps {
     std::uint8_t profile_idc{77}; // main: B slices allowed
+    std::uint8_t constraints{0}; // constraint_set flags and reserved bits
     std::uint32_t poc_type{0};
+    std::uint32_t max_num_ref_frames{1};
+    std::uint32_t log2_max_frame_num_minus4{0};
+    std::optional<std::int32_t> scaling_delta{}; // profile 100: one 4x4 list of this delta
     std::uint32_t width_mbs{80};  // 1280
     std::uint32_t height_mbs{45}; // 720
     bool vui{true};
+    std::uint32_t chroma_loc{0}; // 0: not signalled
     bool timing{true};
+    std::uint32_t time_scale{60};
     bool nal_hrd{false};
     bool vcl_hrd{false};
     std::uint32_t cpb_cnt_minus1{0};
     bool restriction{true};
     std::uint32_t max_num_reorder{2};
     std::uint32_t max_dec_frame_buffering{4};
+    std::uint32_t max_mv_length{16};
 };
 
 // seq_parameter_set_rbsp() with sps_id 0, BT.709 limited colour.
 inline std::vector<std::uint8_t> h264_sps(const H264Sps& sps) {
     BitWriter w;
     w.u(8, sps.profile_idc);
-    w.u(8, 0); // constraint flags, reserved
+    w.u(8, sps.constraints);
     w.u(8, 31);
     w.ue(0); // seq_parameter_set_id
     if (sps.profile_idc == 100) {
@@ -94,9 +107,16 @@ inline std::vector<std::uint8_t> h264_sps(const H264Sps& sps) {
         w.ue(0);       // bit_depth_luma_minus8
         w.ue(0);       // bit_depth_chroma_minus8
         w.flag(false); // qpprime_y_zero_transform_bypass_flag
-        w.flag(false); // seq_scaling_matrix_present_flag
+        w.flag(sps.scaling_delta.has_value()); // seq_scaling_matrix_present_flag
+        if (sps.scaling_delta) {
+            w.flag(true); // seq_scaling_list_present_flag[0]
+            for (unsigned i = 0; i < 16; ++i) {
+                w.se(i == 0 ? *sps.scaling_delta : 0);
+            }
+            w.u(7, 0); // the other lists
+        }
     }
-    w.ue(0); // log2_max_frame_num_minus4
+    w.ue(sps.log2_max_frame_num_minus4);
     w.ue(sps.poc_type);
     if (sps.poc_type == 0) {
         w.ue(2); // log2_max_pic_order_cnt_lsb_minus4
@@ -107,7 +127,7 @@ inline std::vector<std::uint8_t> h264_sps(const H264Sps& sps) {
         w.ue(1);
         w.se(2);
     }
-    w.ue(4);       // max_num_ref_frames
+    w.ue(sps.max_num_ref_frames);
     w.flag(false); // gaps_in_frame_num_value_allowed_flag
     w.ue(sps.width_mbs - 1);
     w.ue(sps.height_mbs - 1);
@@ -125,11 +145,15 @@ inline std::vector<std::uint8_t> h264_sps(const H264Sps& sps) {
         w.u(8, 1);
         w.u(8, 1);
         w.u(8, 1);
-        w.flag(false); // chroma_loc_info_present_flag
+        w.flag(sps.chroma_loc != 0);
+        if (sps.chroma_loc != 0) {
+            w.ue(sps.chroma_loc);
+            w.ue(sps.chroma_loc);
+        }
         w.flag(sps.timing);
         if (sps.timing) {
             w.u(32, 1);
-            w.u(32, 60);
+            w.u(32, sps.time_scale);
             w.flag(false);
         }
         const auto hrd = [&w, &sps] {
@@ -160,13 +184,86 @@ inline std::vector<std::uint8_t> h264_sps(const H264Sps& sps) {
             w.flag(true); // motion_vectors_over_pic_boundaries_flag
             w.ue(2);
             w.ue(1);
-            w.ue(16);
-            w.ue(16);
+            w.ue(sps.max_mv_length);
+            w.ue(sps.max_mv_length);
             w.ue(sps.max_num_reorder);
             w.ue(sps.max_dec_frame_buffering);
         }
     }
     std::vector<std::uint8_t> nal{0x67};
+    const auto payload = w.rbsp();
+    nal.insert(nal.end(), payload.begin(), payload.end());
+    return nal;
+}
+
+// A Baseline (CAVLC) PPS, ID 0 on SPS 0.
+inline std::vector<std::uint8_t> h264_pps() {
+    BitWriter w;
+    w.ue(0);       // pic_parameter_set_id
+    w.ue(0);       // seq_parameter_set_id
+    w.flag(false); // entropy_coding_mode_flag
+    w.flag(false); // bottom_field_pic_order_in_frame_present_flag
+    w.ue(0);       // num_slice_groups_minus1
+    w.ue(0);       // num_ref_idx_l0_default_active_minus1
+    w.ue(0);       // num_ref_idx_l1_default_active_minus1
+    w.u(3, 0);     // weighted_pred_flag, weighted_bipred_idc
+    w.se(0);       // pic_init_qp_minus26
+    w.se(0);       // pic_init_qs_minus26
+    w.se(0);       // chroma_qp_index_offset
+    w.u(3, 0);     // deblocking control, constrained intra, redundant pictures
+    std::vector<std::uint8_t> nal{0x68};
+    const auto payload = w.rbsp();
+    nal.insert(nal.end(), payload.begin(), payload.end());
+    return nal;
+}
+
+// A whole 16x16 picture as one I_PCM macroblock of flat grey `luma`, for an
+// H264Sps of 1x1 macroblocks with POC type 0.
+inline std::vector<std::uint8_t> h264_intra_picture(bool idr, bool reference, std::uint32_t frame_num,
+                                                    std::uint32_t poc_lsb, std::uint8_t luma) {
+    BitWriter w;
+    w.ue(0);            // first_mb_in_slice
+    w.ue(7);            // slice_type: I
+    w.ue(0);            // pic_parameter_set_id
+    w.u(4, frame_num);
+    if (idr) {
+        w.ue(0); // idr_pic_id
+    }
+    w.u(6, poc_lsb);
+    if (idr) {
+        w.u(2, 0); // no_output_of_prior_pics, long_term_reference
+    } else if (reference) {
+        w.flag(false); // adaptive_ref_pic_marking_mode_flag
+    }
+    w.se(0);  // slice_qp_delta
+    w.ue(25); // mb_type: I_PCM
+    w.align_zero();
+    for (unsigned i = 0; i < 384; ++i) {
+        w.u(8, i < 256 ? luma : 128U);
+    }
+    std::vector<std::uint8_t> nal{static_cast<std::uint8_t>((reference ? 0x20U : 0U) | (idr ? 5U : 1U))};
+    const auto payload = w.rbsp();
+    nal.insert(nal.end(), payload.begin(), payload.end());
+    return nal;
+}
+
+// An H.265 PPS, ID 0 on SPS 0, up to the default active reference counts and a
+// minimal rest.
+inline std::vector<std::uint8_t> h265_pps(std::uint32_t list0_minus1 = 0, std::uint32_t list1_minus1 = 0) {
+    BitWriter w;
+    w.ue(0);   // pps_pic_parameter_set_id
+    w.ue(0);   // pps_seq_parameter_set_id
+    w.u(7, 0); // dependent segments, output flag, extra header bits, sign hiding, cabac init
+    w.ue(list0_minus1);
+    w.ue(list1_minus1);
+    w.se(0);       // init_qp_minus26
+    w.u(3, 0);     // constrained intra, transform skip, cu qp delta
+    w.se(0);       // pps_cb_qp_offset
+    w.se(0);       // pps_cr_qp_offset
+    w.u(10, 0);    // the flags up to lists_modification_present_flag
+    w.ue(0);       // log2_parallel_merge_level_minus2
+    w.u(2, 0);     // slice header extension, pps extension
+    std::vector<std::uint8_t> nal{0x44, 0x01};
     const auto payload = w.rbsp();
     nal.insert(nal.end(), payload.begin(), payload.end());
     return nal;
@@ -178,6 +275,16 @@ struct H265Sps {
     // Per sub-layer (highest last); a missing entry repeats the last.
     std::vector<std::uint32_t> max_dec_pic_buffering_minus1{4};
     std::vector<std::uint32_t> max_num_reorder{2};
+    std::uint32_t set_pictures{1}; // in the one short-term reference picture set
+    bool long_term{false};
+    // scaling_list_data() with every list predicted by this matrix id delta.
+    std::optional<std::uint32_t> scaling_matrix_id_delta{};
+    bool vui{true};
+    bool hrd{false}; // with timing, NAL and VCL, sub-picture parameters
+    std::uint32_t cpb_cnt_minus1{0};
+    bool restriction{true};
+    std::uint32_t min_spatial_segmentation{0};
+    bool extension{false}; // sps_extension_present_flag
 };
 
 // seq_parameter_set_rbsp() of a 1280x720 Main stream, sps_id 0, vps_id 0.
@@ -226,30 +333,88 @@ inline std::vector<std::uint8_t> h265_sps(const H265Sps& sps) {
     w.ue(3); // log2_diff_max_min_luma_transform_block_size
     w.ue(0); // max_transform_hierarchy_depth_inter
     w.ue(0); // max_transform_hierarchy_depth_intra
-    w.flag(false); // scaling_list_enabled_flag
+    w.flag(sps.scaling_matrix_id_delta.has_value()); // scaling_list_enabled_flag
+    if (sps.scaling_matrix_id_delta) {
+        w.flag(true); // sps_scaling_list_data_present_flag
+        for (unsigned size = 0; size < 4; ++size) {
+            for (unsigned matrix = 0; matrix < 6; matrix += size == 3 ? 3U : 1U) {
+                w.flag(false); // scaling_list_pred_mode_flag
+                w.ue(matrix == 0 ? 0 : *sps.scaling_matrix_id_delta);
+            }
+        }
+    }
     w.flag(false); // amp_enabled_flag
     w.flag(true);  // sample_adaptive_offset_enabled_flag
     w.flag(false); // pcm_enabled_flag
     w.ue(1);       // num_short_term_ref_pic_sets
-    w.ue(1);       // num_negative_pics
-    w.ue(0);       // num_positive_pics
-    w.ue(0);       // delta_poc_s0_minus1
-    w.flag(true);  // used_by_curr_pic_s0_flag
-    w.flag(false); // long_term_ref_pics_present_flag
+    w.ue(sps.set_pictures); // num_negative_pics
+    w.ue(0);                // num_positive_pics
+    for (std::uint32_t i = 0; i < sps.set_pictures; ++i) {
+        w.ue(0);      // delta_poc_s0_minus1
+        w.flag(true); // used_by_curr_pic_s0_flag
+    }
+    w.flag(sps.long_term);
+    if (sps.long_term) {
+        w.ue(0); // num_long_term_ref_pics_sps
+    }
     w.flag(true);  // sps_temporal_mvp_enabled_flag
     w.flag(true);  // strong_intra_smoothing_enabled_flag
-    w.flag(true);  // vui_parameters_present_flag
-    w.flag(false); // aspect_ratio_info_present_flag
-    w.flag(false); // overscan_info_present_flag
-    w.flag(true);  // video_signal_type_present_flag
-    w.u(3, 5);
-    w.flag(false);
-    w.flag(true);
-    w.u(8, 1);
-    w.u(8, 1);
-    w.u(8, 1);
-    w.flag(false); // chroma_loc_info_present_flag
-    // The rest of the VUI is not read by the parser.
+    w.flag(sps.vui); // vui_parameters_present_flag
+    if (sps.vui) {
+        w.flag(false); // aspect_ratio_info_present_flag
+        w.flag(false); // overscan_info_present_flag
+        w.flag(true);  // video_signal_type_present_flag
+        w.u(3, 5);
+        w.flag(false);
+        w.flag(true);
+        w.u(8, 1);
+        w.u(8, 1);
+        w.u(8, 1);
+        w.flag(false); // chroma_loc_info_present_flag
+        w.u(3, 0);     // neutral_chroma_indication, field_seq, frame_field_info_present
+        w.flag(false); // default_display_window_flag
+        w.flag(sps.hrd); // vui_timing_info_present_flag
+        if (sps.hrd) {
+            w.u(32, 1);
+            w.u(32, 60);
+            w.flag(true); // vui_poc_proportional_to_timing_flag
+            w.ue(0);
+            w.flag(true); // vui_hrd_parameters_present_flag
+            w.flag(true); // nal_hrd_parameters_present_flag
+            w.flag(true); // vcl_hrd_parameters_present_flag
+            w.flag(true); // sub_pic_hrd_params_present_flag
+            w.u(19, 0x2a5a5);
+            w.u(12, 0); // bit_rate_scale, cpb_size_scale, cpb_size_du_scale
+            w.u(15, 0x5aa5);
+            for (std::uint32_t layer = 0; layer <= sps.sub_layers_minus1; ++layer) {
+                w.flag(false); // fixed_pic_rate_general_flag
+                w.flag(false); // fixed_pic_rate_within_cvs_flag
+                w.flag(false); // low_delay_hrd_flag
+                w.ue(sps.cpb_cnt_minus1);
+                for (std::uint32_t i = 0; i < 2 * (std::min<std::uint32_t>(sps.cpb_cnt_minus1, 31) + 1); ++i) {
+                    w.ue(1000);
+                    w.ue(2000);
+                    w.ue(3000);
+                    w.ue(4000);
+                    w.flag(false); // cbr_flag
+                }
+            }
+        }
+        w.flag(sps.restriction); // bitstream_restriction_flag
+        if (sps.restriction) {
+            w.u(3, 0);
+            w.ue(sps.min_spatial_segmentation);
+            w.ue(2);
+            w.ue(1);
+            w.ue(15);
+            w.ue(15);
+        }
+    }
+    w.flag(sps.extension); // sps_extension_present_flag
+    if (sps.extension) {
+        w.u(8, 0x80); // sps_range_extension_flag, the others 0
+        w.u(9, 0);    // sps_range_extension()
+    }
     std::vector<std::uint8_t> nal{0x42, 0x01};
     const auto payload = w.rbsp();
     nal.insert(nal.end(), payload.begin(), payload.end());
