@@ -1385,5 +1385,61 @@ TEST(BitstreamFraming, H264AHeaderCutInsideTheRedundantCountStillShowsTheBoundar
               PictureFraming::several_pictures);
 }
 
+// A PPS with slice groups (FMO, here map type 0 of two groups) still states
+// redundant_pic_cnt_present_flag behind them: a redundant slice on another such
+// PPS belongs to the primary picture.
+TEST(BitstreamFraming, H264ARedundantSliceUnderSliceGroupsBelongsToThePicture) {
+    const auto fmo_pps = [](std::uint32_t id) {
+        test::BitWriter w;
+        w.ue(id);      // pic_parameter_set_id
+        w.ue(0);       // seq_parameter_set_id
+        w.flag(false); // entropy_coding_mode_flag
+        w.flag(false); // bottom_field_pic_order_in_frame_present_flag
+        w.ue(1);       // num_slice_groups_minus1: two groups
+        w.ue(0);       // slice_group_map_type: interleaved
+        w.ue(39);      // run_length_minus1, group 0
+        w.ue(39);      // run_length_minus1, group 1
+        w.ue(0);       // num_ref_idx_l0_default_active_minus1
+        w.ue(0);       // num_ref_idx_l1_default_active_minus1
+        w.u(3, 0);     // weighted_pred_flag, weighted_bipred_idc
+        w.se(0);       // pic_init_qp_minus26
+        w.se(0);       // pic_init_qs_minus26
+        w.se(0);       // chroma_qp_index_offset
+        w.u(2, 0);     // deblocking control, constrained intra
+        w.flag(true);  // redundant_pic_cnt_present_flag
+        std::vector<std::uint8_t> nal{0x68};
+        const auto payload = w.rbsp();
+        nal.insert(nal.end(), payload.begin(), payload.end());
+        return nal;
+    };
+    SliceContext context;
+    const auto inspect = [&context](std::initializer_list<std::vector<std::uint8_t>> nals) {
+        const auto info = inspect_access_unit(VideoCodec::h264, test::annex_b(nals), &context);
+        EXPECT_FALSE(info.error) << *info.error;
+        return info.framing;
+    };
+    ASSERT_EQ(inspect({test::h264_sps({.vui = false}), fmo_pps(0), fmo_pps(1),
+                       test::h264_slice({.idr = true, .frame_num = 0, .poc_lsb = 0, .redundant_pic_cnt = 0})}),
+              PictureFraming::whole);
+    const auto slice = [](std::uint32_t first_mb, std::uint32_t pps_id, std::uint32_t count) {
+        return test::h264_slice({.first_mb = first_mb, .frame_num = 1, .poc_lsb = 2, .pps_id = pps_id,
+                                 .redundant_pic_cnt = count});
+    };
+    EXPECT_EQ(inspect({slice(0, 0, 0), slice(40, 1, 1)}), PictureFraming::whole);
+    // Two primary slices on different PPS are still two pictures.
+    EXPECT_EQ(inspect({slice(0, 0, 0), slice(40, 1, 0)}), PictureFraming::several_pictures);
+}
+
+// A parameter set after a picture's slices begins the next access unit.
+TEST(BitstreamFraming, AParameterSetAfterThePictureIsAnotherAccessUnit) {
+    SliceContext context;
+    const auto sps = test::h264_sps({.vui = false});
+    const auto info = inspect_access_unit(
+        VideoCodec::h264,
+        test::annex_b({sps, test::h264_pps(), test::h264_slice({.idr = true, .frame_num = 0, .poc_lsb = 0}), sps}),
+        &context);
+    EXPECT_EQ(info.framing, PictureFraming::several_pictures);
+}
+
 } // namespace
 } // namespace aa::consumer::gpu

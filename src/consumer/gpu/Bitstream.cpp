@@ -924,31 +924,58 @@ bool h264_new_picture(const SliceHead& previous, const SliceHead& head, bool pic
 }
 
 // pic_parameter_set_id, seq_parameter_set_id, the flag that adds picture order
-// fields to the slice headers and whether redundant slices may exist.
+// fields to the slice headers and whether redundant slices may exist. Slice
+// groups (FMO, H.264 §7.3.2.2) are read past to reach redundant_pic_cnt_present_flag;
+// a PPS whose slice-group syntax cannot be read is not kept.
 void remember_h264_pps(std::span<const std::uint8_t> payload, SliceContext& context) {
-    Bits bits(payload.first(std::min<std::size_t>(payload.size(), 64)));
+    constexpr std::uint32_t kMaxMapUnits = 139264; // the largest MaxFS of Table A-1
+    Bits bits(payload.first(std::min<std::size_t>(payload.size(), 32768)));
     const std::uint32_t id = bits.ue();
     const std::uint32_t sps_id = bits.ue();
     bits.skip(1); // entropy_coding_mode_flag
     const bool bottom = bits.flag();
-    // Past the slice groups (not followed: redundant slices assumed) to the flag.
-    bool redundant = bits.ue() != 0; // num_slice_groups_minus1
-    bool count_present = false;
-    if (!redundant) {
-        bits.ue();    // num_ref_idx_l0_default_active_minus1
-        bits.ue();    // num_ref_idx_l1_default_active_minus1
-        bits.skip(3); // weighted_pred_flag, weighted_bipred_idc
-        bits.se();    // pic_init_qp_minus26
-        bits.se();    // pic_init_qs_minus26
-        bits.se();    // chroma_qp_index_offset
-        bits.skip(2); // deblocking_filter_control_present_flag, constrained_intra_pred_flag
-        count_present = bits.flag(); // redundant_pic_cnt_present_flag
-        redundant = count_present;
+    const std::uint32_t groups_minus1 = bits.ue(); // num_slice_groups_minus1
+    bool readable = groups_minus1 <= 7;
+    if (readable && groups_minus1 > 0) {
+        const std::uint32_t map_type = bits.ue();
+        if (map_type == 0) {
+            for (std::uint32_t group = 0; group <= groups_minus1; ++group) {
+                bits.ue(); // run_length_minus1
+            }
+        } else if (map_type == 2) {
+            for (std::uint32_t group = 0; group < groups_minus1; ++group) {
+                bits.ue(); // top_left
+                bits.ue(); // bottom_right
+            }
+        } else if (map_type >= 3 && map_type <= 5) {
+            bits.skip(1); // slice_group_change_direction_flag
+            bits.ue();    // slice_group_change_rate_minus1
+        } else if (map_type == 6) {
+            const std::uint32_t units_minus1 = bits.ue(); // pic_size_in_map_units_minus1
+            unsigned width = 0;
+            while ((1U << width) < groups_minus1 + 1) {
+                ++width; // Ceil(Log2(num_slice_groups_minus1 + 1))
+            }
+            readable = units_minus1 < kMaxMapUnits;
+            for (std::uint32_t unit = 0; readable && unit <= units_minus1 && bits.good(); ++unit) {
+                bits.skip(width); // slice_group_id
+            }
+        } else if (map_type != 1) {
+            readable = false; // slice_group_map_type above 6
+        }
     }
+    bits.ue();    // num_ref_idx_l0_default_active_minus1
+    bits.ue();    // num_ref_idx_l1_default_active_minus1
+    bits.skip(3); // weighted_pred_flag, weighted_bipred_idc
+    bits.se();    // pic_init_qp_minus26
+    bits.se();    // pic_init_qs_minus26
+    bits.se();    // chroma_qp_index_offset
+    bits.skip(2); // deblocking_filter_control_present_flag, constrained_intra_pred_flag
+    const bool count_present = bits.flag(); // redundant_pic_cnt_present_flag
     if (id <= 255) {
         context.pps.erase(id);
-        if (bits.good() && sps_id <= 31) {
-            context.pps[id] = SliceContext::Pps{sps_id, bottom, redundant, count_present};
+        if (readable && bits.good() && sps_id <= 31) {
+            context.pps[id] = SliceContext::Pps{sps_id, bottom, count_present, count_present};
         }
     }
 }
@@ -1168,6 +1195,13 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
                 }
             }
             if (set) {
+                // A parameter set after a picture's slices begins the next access
+                // unit (H.264 §7.4.1.2.3, H.265 §7.4.2.4.4). Refused, so that a set
+                // defined again after the picture cannot hide the one the picture
+                // used from the checks made on the unit's final sets.
+                if (has_picture_start) {
+                    misframed(PictureFraming::several_pictures);
+                }
                 const std::pair<unsigned, std::optional<std::uint32_t>> key{type, id};
                 if (const auto earlier = std::find(keys.begin(), keys.end(), key); id && earlier != keys.end()) {
                     info.parameter_sets.erase(info.parameter_sets.begin() + (earlier - keys.begin()));

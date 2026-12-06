@@ -904,6 +904,34 @@ TEST(ZeroCopyInputMode, TwoPicturesOrATailAreRefusedWhateverTheSliceOrder) {
     }
 }
 
+// A parameter set behind the picture begins the next access unit. Kept, it
+// would let the unit's final sets hide the SPS the picture used: here a
+// four-reference SPS of the same ID is redefined as the safe one after the IDR,
+// and the unit must not reach the handle opened with the DPB off.
+TEST(ZeroCopyInputMode, AParameterSetAfterThePictureIsRefused) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    // The same sequence twice, apart from the number of references.
+    const test::H264Sps base{.profile_idc = 66, .poc_type = 2, .max_num_ref_frames = 1, .vui = false};
+    test::H264Sps several = base;
+    several.max_num_ref_frames = 4;
+    const auto safe = test::h264_sps(base);
+    const auto unsafe = test::h264_sps(several);
+    const auto idr = test::h264_slice({.idr = true, .frame_num = 0, .poc_lsb = 0});
+    const auto opened = annex_b_of({safe, test::h264_pps(), idr});
+    ASSERT_EQ(inspect_access_unit(VideoCodec::h264, opened).dpb, DpbVerdict::skippable);
+    ASSERT_TRUE(harness.submit(opened)) << harness.session->report().last_refusal;
+    const auto queued = harness.decoder->output_payloads().size();
+    const auto refused = harness.submit(annex_b_of({unsafe, test::h264_pps(), idr, safe}));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().code(), ErrorCode::codec_unsupported);
+    EXPECT_TRUE(contains(harness.session->report().last_refusal, "access_unit:several_pictures"))
+        << harness.session->report().last_refusal;
+    EXPECT_EQ(harness.decoder->output_payloads().size(), queued);
+}
+
 // The mode of the decoder lasts for the handle, so also for the built-in
 // picture that qualifies it: that picture's SPS must pass the same gate. The
 // built-in H.265 pictures state a buffer of three, so a single-reference H.265
