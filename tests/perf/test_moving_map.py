@@ -327,15 +327,17 @@ def test_cutoff_drag_counts_only_after_touch_up() -> None:
     os.set_blocking(write_fd, False)
     try:
         now = time.monotonic_ns()
-        # Cut off immediately after touch down: must not count as a completed drag.
+        # Cut off immediately after touch down: sends best-effort touch up so the
+        # gesture is not left pressed, and does not count as a completed drag.
         outcome = work.step(write_fd, last_audio_ns=now, since_ns=now,
                             stopped=lambda: False, sleep=lambda seconds: False, continuous=True)
         assert outcome == "stopped", outcome
         assert work.drags == 0 and work.continuous_drags == 0 and work.drag_ns == []
         sent_lines = os.read(read_fd, 65536).decode().splitlines()
-        assert sent_lines == [mm.drag_lines(0)[0]], sent_lines
+        assert sent_lines == [mm.drag_lines(0)[0], "touch up 440 260"], sent_lines
 
-        # Cut off mid-drag (after touch down + 2 moves): still not counted.
+        # Cut off mid-drag (after touch down + 2 moves): releases at last move
+        # position and still does not count.
         sleeps = [0]
 
         def cut_mid(_seconds: float) -> bool:
@@ -346,9 +348,27 @@ def test_cutoff_drag_counts_only_after_touch_up() -> None:
                             stopped=lambda: False, sleep=cut_mid, continuous=True)
         assert outcome == "stopped", outcome
         assert work.drags == 0 and work.continuous_drags == 0 and work.drag_ns == []
-        os.read(read_fd, 65536)
+        mid_lines = os.read(read_fd, 65536).decode().splitlines()
+        last_xy = mm.drag_lines(0)[2].split(" ", 2)[2]
+        assert mid_lines == [*mm.drag_lines(0)[:3], f"touch up {last_xy}"], mid_lines
 
-        # Deadline reached only on the trailing sleep AFTER touch up succeeded: counts.
+        # Cut off via stopped() flipping true mid-drag before writing the next
+        # move: still sends best-effort touch up without counting.
+        checks = [0]
+
+        def stop_after_down() -> bool:
+            checks[0] += 1
+            return checks[0] > 2  # step entry, touch down write; flip true before first move
+
+        outcome = work.step(write_fd, last_audio_ns=now, since_ns=now,
+                            stopped=stop_after_down, sleep=lambda _s: True, continuous=True)
+        assert outcome == "stopped", outcome
+        assert work.drags == 0 and work.continuous_drags == 0 and work.drag_ns == []
+        stop_lines = os.read(read_fd, 65536).decode().splitlines()
+        assert stop_lines == [mm.drag_lines(0)[0], "touch up 440 260"], stop_lines
+
+        # Deadline reached only on the trailing sleep AFTER touch up succeeded:
+        # counts once and does not emit a duplicate touch up.
         total_lines = len(mm.drag_lines(0))
         sleeps2 = [0]
 

@@ -10,6 +10,7 @@
 #include <aa/protocol/Protocol.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cerrno>
@@ -103,6 +104,63 @@ inline bool is_idr_au(std::span<const std::uint8_t> payload, protocol::VideoCode
 
 inline bool is_idr_au(const std::vector<std::uint8_t>& payload, protocol::VideoCodec codec = protocol::VideoCodec::h264, bool* av1_reduced = nullptr) {
     return is_idr_au(std::span<const std::uint8_t>{payload}, codec, av1_reduced);
+}
+
+// Whether an access unit carries a picture (VCL NAL for H.264/H.265, frame OBU
+// for AV1, non-empty payload for VP9). Timed parameter-set-only units (SPS/PPS/
+// VPS/AUD/SEI with no VCL NAL) produce no decoded picture and must not inflate
+// the video_ingress delivery denominator (#85).
+inline bool au_has_picture(std::span<const std::uint8_t> payload,
+                           protocol::VideoCodec codec = protocol::VideoCodec::h264) noexcept {
+    if (payload.empty()) { return false; }
+    if (codec == protocol::VideoCodec::vp9) { return true; }
+    if (codec == protocol::VideoCodec::av1) {
+        for (std::size_t pos = 0; pos < payload.size();) {
+            const auto header = payload[pos++];
+            if ((header & 0x81U) != 0) { return false; }
+            const auto type = (header >> 3U) & 15U;
+            if (header & 4U) { if (pos == payload.size()) { return false; } ++pos; }
+            std::size_t length = payload.size() - pos;
+            if (header & 2U) {
+                length = 0;
+                bool complete = false;
+                for (unsigned i = 0; i < 8 && pos < payload.size(); ++i) {
+                    const auto byte = payload[pos++];
+                    length |= static_cast<std::size_t>(byte & 127U) << (i * 7U);
+                    if (!(byte & 128U)) { complete = true; break; }
+                }
+                if (!complete) { return false; }
+            }
+            if (length > payload.size() - pos) { return false; }
+            if ((type == 3U || type == 6U) && length > 0) { return true; }
+            pos += length;
+        }
+        return false;
+    }
+    const bool h264 = codec == protocol::VideoCodec::h264;
+    const std::size_t header_bytes = h264 ? 1U : 2U;
+    constexpr std::array<std::uint8_t, 3> prefix{0, 0, 1};
+    auto start = std::search(payload.begin(), payload.end(), prefix.begin(), prefix.end());
+    while (start != payload.end()) {
+        const auto nal = start + 3;
+        const auto next = std::search(nal, payload.end(), prefix.begin(), prefix.end());
+        auto length = static_cast<std::size_t>(next - nal);
+        while (length > 0 && *(nal + static_cast<std::ptrdiff_t>(length - 1)) == 0) {
+            --length; // trailing zeros or the next 4-byte start code's leading 0x00
+        }
+        if (length >= header_bytes) {
+            const unsigned type = h264 ? (*nal & 0x1FU) : ((*nal >> 1U) & 0x3FU);
+            const bool vcl = h264 ? (type >= 1U && type <= 5U) : (type <= 31U);
+            if (vcl) { return true; }
+        }
+        start = next;
+    }
+    return false;
+}
+
+inline bool au_has_picture(const std::vector<std::uint8_t>& payload,
+                           protocol::VideoCodec codec = protocol::VideoCodec::h264) noexcept {
+    return au_has_picture(std::span<const std::uint8_t>{payload}, codec);
 }
 
 // Whether a keyframe also carries what a fresh decoder needs before it: the
@@ -474,8 +532,15 @@ public:
         const auto now = now_locked();
         const std::uint64_t frame_id = ++sequence_;
         if (!message.payload.empty()) {
-            ++ingress_units_;
-            defer_media("video_ingress", video_ingress_json(frame_id, steady_ns(now)));
+            saw_video_payload_ = true;
+            const auto codec = message.header.video_profile ? message.header.video_profile->codec
+                             : (profile_ ? profile_->codec : protocol::VideoCodec::h264);
+            const std::span<const std::uint8_t> payload_u8{
+                reinterpret_cast<const std::uint8_t*>(message.payload.data()), message.payload.size()};
+            if (au_has_picture(payload_u8, codec)) {
+                ++ingress_units_;
+                defer_media("video_ingress", video_ingress_json(frame_id, steady_ns(now)));
+            }
         }
         const bool holding = delay_source_ || delay_.count() > 0;
         if (!holding && delayed_.empty()) { return deliver_locked(lock, message, au_epoch, frame_id); }
@@ -1415,9 +1480,10 @@ private:
     }
 
     void emit_ingress_summary() noexcept {
-        if (ingress_units_ == 0 || final_ingress_units_ == ingress_units_) {
+        if (!saw_video_payload_ || (emitted_ingress_summary_ && final_ingress_units_ == ingress_units_)) {
             return;
         }
+        emitted_ingress_summary_ = true;
         final_ingress_units_ = ingress_units_;
         try {
             defer_media(std::string_view{},
@@ -1652,6 +1718,8 @@ private:
     bool has_drop_report_{};
     std::uint64_t exported_observations_{};
     std::uint64_t final_observations_{};
+    bool saw_video_payload_{};
+    bool emitted_ingress_summary_{};
     std::uint64_t ingress_units_{};
     std::uint64_t final_ingress_units_{};
 };

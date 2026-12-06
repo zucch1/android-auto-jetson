@@ -515,16 +515,25 @@ class MovingMap:
         lines = drag_lines(self.drags)
         outcome = "sent"
         completed = False
+        last_pressed: str | None = None
         for index, line in enumerate(lines):
             outcome = send_control(control_fd, (line + "\n").encode(), stopped)
             if outcome != "sent":
                 break
             if index == len(lines) - 1:
                 completed = True
+                last_pressed = None
+            else:
+                last_pressed = line.split(" ", 2)[2]
             if not sleep(DRAG_STEP_S):
                 if not completed:
                     outcome = "stopped"
                 break
+        if last_pressed is not None and outcome == "stopped":
+            # Best-effort release so a cutoff between touch down and touch up
+            # never leaves the gesture pressed; partial drag stays uncounted.
+            send_control(control_fd, f"touch up {last_pressed}\n".encode(),
+                         lambda: False, timeout=DRAG_STEP_S)
         if completed:
             self.drags += 1
             if continuous:

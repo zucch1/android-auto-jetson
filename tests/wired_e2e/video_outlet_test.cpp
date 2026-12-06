@@ -5231,4 +5231,151 @@ TEST(WiredReceiver, VideoOutletIngressCountsPreIpcDropsAndMatchesDeliveredFrameI
               1);
 }
 
+TEST(WiredReceiver, VideoOutletIngressCountsOnlyPictureUnitsForH264AndH265) {
+    using aa::wired_receiver::au_has_picture;
+    using namespace std::chrono_literals;
+
+    // Direct NAL-scan checks for H.264.
+    const std::vector<std::uint8_t> h264_sps_pps{
+        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1F,
+        0, 0, 0, 1, 0x68, 0xCE, 0x38, 0x80};
+    const std::vector<std::uint8_t> h264_aud_sei{
+        0, 0, 1, 0x09, 0x10, 0, 0, 1, 0x06, 0x05, 0x01};
+    const std::vector<std::uint8_t> h264_sps_pps_idr{
+        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1F,
+        0, 0, 0, 1, 0x68, 0xCE, 0x38, 0x80,
+        0, 0, 0, 1, 0x65, 0x88, 0x84};
+    const std::vector<std::uint8_t> h264_p_slice{0, 0, 1, 0x41, 0x9A};
+    const std::vector<std::uint8_t> trailing_zeros{0, 0, 1, 0x00, 0x00};
+
+    EXPECT_FALSE(au_has_picture(std::span<const std::uint8_t>{}, p::VideoCodec::h264));
+    EXPECT_FALSE(au_has_picture(h264_sps_pps, p::VideoCodec::h264));
+    EXPECT_FALSE(au_has_picture(h264_aud_sei, p::VideoCodec::h264));
+    EXPECT_FALSE(au_has_picture(trailing_zeros, p::VideoCodec::h264));
+    EXPECT_TRUE(au_has_picture(h264_sps_pps_idr, p::VideoCodec::h264));
+    EXPECT_TRUE(au_has_picture(h264_p_slice, p::VideoCodec::h264));
+
+    // Direct NAL-scan checks for H.265 (VCL types 0..31, non-VCL types 32..63).
+    const std::vector<std::uint8_t> h265_vps_sps_pps{
+        0, 0, 0, 1, 0x40, 0x01, 0x0C,
+        0, 0, 0, 1, 0x42, 0x01, 0x01,
+        0, 0, 0, 1, 0x44, 0x01, 0xC0};
+    const std::vector<std::uint8_t> h265_aud_sei{
+        0, 0, 1, 0x46, 0x01, 0x10, 0, 0, 1, 0x4E, 0x01, 0x05};
+    const std::vector<std::uint8_t> h265_trail_n{0, 0, 1, 0x00, 0x01, 0x10};
+    const std::vector<std::uint8_t> h265_trail_r{0, 0, 1, 0x02, 0x01, 0x10};
+    const std::vector<std::uint8_t> h265_vps_idr{
+        0, 0, 0, 1, 0x40, 0x01, 0x0C,
+        0, 0, 0, 1, 0x26, 0x01, 0xAF};
+
+    EXPECT_FALSE(au_has_picture(h265_vps_sps_pps, p::VideoCodec::h265));
+    EXPECT_FALSE(au_has_picture(h265_aud_sei, p::VideoCodec::h265));
+    EXPECT_FALSE(au_has_picture(trailing_zeros, p::VideoCodec::h265));
+    EXPECT_TRUE(au_has_picture(h265_trail_n, p::VideoCodec::h265));
+    EXPECT_TRUE(au_has_picture(h265_trail_r, p::VideoCodec::h265));
+    EXPECT_TRUE(au_has_picture(h265_vps_idr, p::VideoCodec::h265));
+
+    // Repro replay: 300 H.264 pictures + 20 timed SPS/PPS-only DATA units.
+    // Only the 300 pictures increment ingress_units_ / emit video_ingress and
+    // video_ingress_summary, keeping the delivery denominator exact.
+    const auto to_bytes = [](const std::vector<std::uint8_t>& src) {
+        std::vector<std::byte> out;
+        out.reserve(src.size());
+        for (const auto b : src) { out.push_back(static_cast<std::byte>(b)); }
+        return out;
+    };
+    const auto cfg_h264 = to_bytes(h264_sps_pps);
+    const auto idr_h264 = to_bytes(h264_sps_pps_idr);
+    const auto p_h264 = to_bytes(h264_p_slice);
+
+    {
+        std::vector<std::string> lifecycle;
+        std::vector<std::pair<std::string, std::string>> media;
+        VideoOutlet outlet{[&](const std::string& line) { lifecycle.push_back(line); },
+                           [&](std::string_view kind, const std::string& line) {
+                               media.emplace_back(std::string{kind}, line);
+                           }};
+        auto now = std::chrono::steady_clock::time_point{100s};
+        outlet.set_idr_recovery({{}, {}, [&] { return now; }});
+        auto pair = videotest::make_pair({});
+        ASSERT_TRUE(pair);
+        outlet.install(std::move(pair.value().producer));
+
+        p::MessageHeader hdr{p::ChannelRole::video, 1, {100}};
+        hdr.video_profile = p::VideoProfile{1280, 720, 30, p::VideoCodec::h264};
+        std::uint64_t seq = 0;
+        for (int i = 0; i < 300; ++i) {
+            if (i % 15 == 0) {
+                hdr.sequence = ++seq;
+                ASSERT_TRUE(outlet.on_message({hdr, cfg_h264}));
+                std::vector<aa::ipc::VideoAccessUnit> drained;
+                drain_available_aus(pair.value().consumer, drained);
+            }
+            hdr.sequence = ++seq;
+            ASSERT_TRUE(outlet.on_message({hdr, i == 0 ? idr_h264 : p_h264}));
+            std::vector<aa::ipc::VideoAccessUnit> drained;
+            drain_available_aus(pair.value().consumer, drained);
+            now += 33ms;
+        }
+        outlet.close();
+
+        EXPECT_EQ(outlet.ingress_units(), 300U);
+        std::size_t ingress_records = 0;
+        for (const auto& [kind, line] : media) {
+            if (kind == "video_ingress") { ++ingress_records; }
+        }
+        EXPECT_EQ(ingress_records, 300U);
+        EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(),
+                             "{\"event\":\"video_ingress_summary\",\"frames\":300}"),
+                  1);
+    }
+
+    // H.265 stream: timed VPS/SPS/PPS-only units are excluded while IRAP/TRAIL
+    // pictures are counted and summarized accurately.
+    {
+        std::vector<std::string> lifecycle;
+        std::vector<std::pair<std::string, std::string>> media;
+        VideoOutlet outlet{[&](const std::string& line) { lifecycle.push_back(line); },
+                           [&](std::string_view kind, const std::string& line) {
+                               media.emplace_back(std::string{kind}, line);
+                           }};
+        p::MessageHeader hdr{p::ChannelRole::video, 1, {100}};
+        hdr.video_profile = p::VideoProfile{1920, 1080, 60, p::VideoCodec::h265};
+        ASSERT_TRUE(outlet.on_message({hdr, to_bytes(h265_vps_sps_pps)}));
+        hdr.sequence = 2;
+        ASSERT_TRUE(outlet.on_message({hdr, to_bytes(h265_vps_idr)}));
+        hdr.sequence = 3;
+        ASSERT_TRUE(outlet.on_message({hdr, to_bytes(h265_aud_sei)}));
+        hdr.sequence = 4;
+        ASSERT_TRUE(outlet.on_message({hdr, to_bytes(h265_trail_r)}));
+        outlet.close();
+
+        EXPECT_EQ(outlet.ingress_units(), 2U);
+        std::vector<std::string> ingress_lines;
+        for (const auto& [kind, line] : media) {
+            if (kind == "video_ingress") { ingress_lines.push_back(line); }
+        }
+        ASSERT_EQ(ingress_lines.size(), 2U);
+        EXPECT_TRUE(ingress_lines[0].find("\"frame\":2,") != std::string::npos);
+        EXPECT_TRUE(ingress_lines[1].find("\"frame\":4,") != std::string::npos);
+        EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(),
+                             "{\"event\":\"video_ingress_summary\",\"frames\":2}"),
+                  1);
+    }
+
+    // Config-only stream with zero pictures still emits a consistent summary (0).
+    {
+        std::vector<std::string> lifecycle;
+        VideoOutlet outlet{[&](const std::string& line) { lifecycle.push_back(line); }};
+        p::MessageHeader hdr{p::ChannelRole::video, 1, {100}};
+        hdr.video_profile = p::VideoProfile{1280, 720, 30, p::VideoCodec::h264};
+        ASSERT_TRUE(outlet.on_message({hdr, cfg_h264}));
+        outlet.close();
+        EXPECT_EQ(outlet.ingress_units(), 0U);
+        EXPECT_EQ(std::count(lifecycle.begin(), lifecycle.end(),
+                             "{\"event\":\"video_ingress_summary\",\"frames\":0}"),
+                  1);
+    }
+}
+
 } // namespace

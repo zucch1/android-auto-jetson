@@ -123,6 +123,28 @@ ARRIVAL_FPS_MIN_RATIO = 0.25
 # 60 ms) and normal wireless/encoder jitter, matches WAITING_IDR_MAX_S, and
 # fails any >= 1 s freeze (such as a 6 s silence or the 1.2 s #134 stall).
 CONTINUOUS_MOTION_MAX_GAP_S = 1.0
+# Minimum completed drags per second of continuous motion required to confirm
+# that the map was panned throughout the phase (#85). One back-to-back drag
+# takes ~(DRAG_STEPS + 2) * DRAG_STEP_S ~= 0.48 s (~2.08 Hz); reusing
+# aa_moving_map.MIN_DRAG_RATE_HZ (0.25 Hz) leaves headroom for media relaunches
+# while blocking drives with zero or stalled continuous-motion input.
+CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ = moving_map.MIN_DRAG_RATE_HZ
+# Drain tail past the scored drive end so frames arriving near the end of the
+# final window can finish decoding and painting before teardown (#85). Paints
+# completing after limit + DRAIN_ALLOWANCE_S (e.g. during wireless teardown)
+# are never credited.
+DRAIN_ALLOWANCE_S = 0.5
+# Generous per-frame arrival-to-paint bound (#85): covers the receiver's
+# lossless video hold cap (kLosslessVideoHoldCap = 700 ms) plus 300 ms for IPC,
+# decode and present, and matches WAITING_IDR_MAX_S / CONTINUOUS_MOTION_MAX_GAP_S
+# so frames flushed after a > 1 s stall cannot rescue their arrival window.
+MAX_FRAME_PAINT_LATENCY_S = 1.0
+# Valid ranges for negotiated video_profile fields. Invalid or out-of-range
+# values (including booleans) block rather than disabling the arrival floor.
+MIN_PROFILE_FPS = 1
+MAX_PROFILE_FPS = 240
+MIN_PROFILE_DIMENSION = 1
+MAX_PROFILE_DIMENSION = 16384
 # The grace applies to the fps criterion only. The phone's encoder ramps up
 # after the stream starts. In the 2026-11-16 A26 drive smoke it paused for
 # 853 ms 0.1 s after the first frame. It sent 267 frames in the first 10 s and
@@ -179,7 +201,7 @@ PER_FRAME = ("video_ingress", "video_ipc_send", "video_ipc_receive", "video_deco
              "video_presented", "audio_write_completed", "input_forwarded", "media_timing",
              "ok", "status")
 _DAMAGED_VIDEO_MARKERS = ('"video_ingress"', '"video_ingress_summary"', '"video_ipc_send"',
-                          '"video_presented"')
+                          '"video_presented"', '"video_profile"')
 PROCESS_NAMES = (*transport.RECEIVER_COMMS, "aa-dummy-displa")  # /proc comm is 15 chars
 BUILD_NAMES = ("cmake", "ninja", "make", "c++", "g++", "gcc", "cc1plus", "ctest", "nvcc")
 
@@ -213,6 +235,10 @@ def read_jsonl(path: Path) -> list[dict]:
 
 def _criterion(name: str, passed: bool | None, **detail) -> dict:
     return {"name": name, "passed": passed, **detail}
+
+
+def _valid_int_range(value: object, lo: int, hi: int) -> bool:
+    return type(value) is int and lo <= value <= hi
 
 
 def idr_time(item: dict) -> int:
@@ -367,9 +393,20 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
         active_ns = run.get("active_ns")  # provisional only: every anchored criterion is BLOCKED
     criteria: list[dict] = []
     profile = next((e for e in receiver if e.get("event") == "video_profile"), None)
-    negotiated_fps = profile.get("fps") if profile else None
+    profile_issue: str | None = None
+    negotiated_fps: int | None = None
+    if profile is not None:
+        fps_val = profile.get("fps")
+        width_val = profile.get("width")
+        height_val = profile.get("height")
+        if (_valid_int_range(fps_val, MIN_PROFILE_FPS, MAX_PROFILE_FPS)
+                and _valid_int_range(width_val, MIN_PROFILE_DIMENSION, MAX_PROFILE_DIMENSION)
+                and _valid_int_range(height_val, MIN_PROFILE_DIMENSION, MAX_PROFILE_DIMENSION)):
+            negotiated_fps = fps_val
+        else:
+            profile_issue = "video_profile_malformed"
     paints: list[dict] = []
-    presented_frames: set[int] = set()
+    presented_at: dict[int, int] = {}
     malformed_paints = 0
     for e in display:
         if e.get("event") == "video_presented":
@@ -378,7 +415,9 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
             if (type(completed_ns) is int and completed_ns > 0
                     and type(frame_id) is int and frame_id >= 0):
                 paints.append(e)
-                presented_frames.add(frame_id)
+                prev = presented_at.get(frame_id)
+                if prev is None or completed_ns < prev:
+                    presented_at[frame_id] = completed_ns
             else:
                 malformed_paints += 1
     paints.sort(key=lambda e: e["completed_ns"])
@@ -464,21 +503,26 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     confirmed_delivery_fail = False
     cm_max_gap_s: float | None = None
     phase = run.get("continuous_motion_phase")
-    cm_confirmed = (
+    phase_valid = (
         isinstance(phase, dict)
         and type(phase.get("start_ns")) is int
         and type(phase.get("end_ns")) is int
         and phase["end_ns"] > phase["start_ns"]
         and type(phase.get("drags")) is int
-        and phase["drags"] > 0
+        and phase["drags"] >= 0
     )
-    if start_ns and negotiated_fps:
+    if start_ns and negotiated_fps is not None:
         width = WINDOW_S * 10**9
         grace = FPS_STARTUP_GRACE_S * 10**9
         limit = min(end_ns, stopped_ns or end_ns)
+        drain_deadline_ns = limit + int(DRAIN_ALLOWANCE_S * 1e9)
+        max_paint_latency_ns = int(MAX_FRAME_PAINT_LATENCY_S * 1e9)
         arrival_floor = ARRIVAL_FPS_MIN_RATIO * negotiated_fps
         expected = int((duration_s - FPS_STARTUP_GRACE_S) // WINDOW_S)
         if expected <= 0:
+            # Short diagnostic runs have no full scored window after startup grace,
+            # so continuous-motion evidence is not required here; they are already
+            # explicitly unscored (BLOCKED) by the zero-window rule.
             criteria.append(_criterion(
                 "painted_fps_per_window", None,
                 reason="no_scored_windows",
@@ -494,19 +538,42 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                 min_fps=None,
                 failing_windows=[]))
         else:
+            exp_cm_start, exp_cm_end = moving_map.continuous_motion_bounds_ns(start_ns, duration_s)
+            exp_lo = max(exp_cm_start, start_ns + grace)
+            exp_hi = min(exp_cm_end, end_ns)
+            exp_cm_scored_s = max(0.0, (exp_hi - exp_lo) / 1e9)
+            cm_required = exp_cm_scored_s > 0.0
+            cm_min_drags = (
+                max(1, int(math.ceil(exp_cm_scored_s * CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ)))
+                if cm_required else 0
+            )
+            cm_evidence_issue: str | None = None
+            cm_confirmed = False
+            cm_start = 0
+            cm_end = 0
+            if cm_required:
+                if not phase_valid:
+                    cm_evidence_issue = "continuous_motion_missing"
+                else:
+                    cm_start = max(phase["start_ns"], start_ns + grace)
+                    cm_end = min(phase["end_ns"], limit)
+                    overlap_s = max(0.0, (min(cm_end, min(exp_cm_end, limit)) - max(cm_start, exp_lo)) / 1e9)
+                    if overlap_s < 0.9 * exp_cm_scored_s:
+                        cm_evidence_issue = "continuous_motion_incomplete"
+                    elif phase["drags"] < cm_min_drags:
+                        cm_evidence_issue = "continuous_motion_insufficient_drags"
+                    else:
+                        cm_confirmed = True
             cm_over_gaps: list[tuple[int, int, float]] = []
-            if cm_confirmed:
-                cm_start = max(phase["start_ns"], start_ns + grace)
-                cm_end = min(phase["end_ns"], limit)
-                if cm_end > cm_start:
-                    cm_points = [cm_start,
-                                 *(t for t in ingress_times if cm_start < t < cm_end),
-                                 cm_end]
-                    cm_gaps = [(a, b, (b - a) / 1e9)
-                               for a, b in zip(cm_points, cm_points[1:])]
-                    cm_max_gap_s = max(g for _, _, g in cm_gaps)
-                    cm_over_gaps = [(a, b, g) for a, b, g in cm_gaps
-                                    if g > CONTINUOUS_MOTION_MAX_GAP_S]
+            if cm_confirmed and cm_end > cm_start:
+                cm_points = [cm_start,
+                             *(t for t in ingress_times if cm_start < t < cm_end),
+                             cm_end]
+                cm_gaps = [(a, b, (b - a) / 1e9)
+                           for a, b in zip(cm_points, cm_points[1:])]
+                cm_max_gap_s = max(g for _, _, g in cm_gaps)
+                cm_over_gaps = [(a, b, g) for a, b, g in cm_gaps
+                                if g > CONTINUOUS_MOTION_MAX_GAP_S]
             cm_gap_ok = len(cm_over_gaps) == 0
             failing = []
             for k in range(max(0, int((limit - start_ns - grace) // width))):
@@ -516,7 +583,13 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                 i1 = bisect.bisect_left(ingress_times, hi)
                 window_ingress = ingress_events[i0:i1]
                 arrival_count = len(window_ingress)
-                paint_count = sum(1 for _, fid in window_ingress if fid in presented_frames)
+                paint_count = 0
+                for obs_ns, fid in window_ingress:
+                    completed_ns = presented_at.get(fid)
+                    if (completed_ns is not None
+                            and obs_ns <= completed_ns <= drain_deadline_ns
+                            and (completed_ns - obs_ns) <= max_paint_latency_ns):
+                        paint_count += 1
                 painted_fps = paint_count / WINDOW_S
                 arrival_fps = arrival_count / WINDOW_S
                 ratio = round(paint_count / arrival_count, 4) if arrival_count > 0 else None
@@ -548,14 +621,27 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                         entry["max_ingress_gap_s"] = round(max(window_over_gaps), 4)
                     failing.append(entry)
             valid_ratios = [r for r in delivery_ratios if r is not None]
+            windows_failed = bool(failing) or len(windows) != expected or not cm_gap_ok
+            if windows_failed:
+                fps_passed: bool | None = False
+                fps_reason: str | None = None
+            elif cm_evidence_issue is not None:
+                fps_passed = None
+                fps_reason = cm_evidence_issue
+            else:
+                fps_passed = True
+                fps_reason = None
             criteria.append(_criterion(
                 "painted_fps_per_window",
-                not failing and len(windows) == expected and cm_gap_ok,
+                fps_passed,
+                **({"reason": fps_reason} if fps_reason is not None else {}),
                 delivery_min_ratio=PAINTED_DELIVERY_MIN_RATIO,
                 arrival_floor_fps=arrival_floor,
                 continuous_motion_max_gap_limit_s=CONTINUOUS_MOTION_MAX_GAP_S,
                 continuous_motion_max_gap_s=(round(cm_max_gap_s, 4)
                                              if cm_max_gap_s is not None else None),
+                continuous_motion_drags=(phase["drags"] if phase_valid else None),
+                continuous_motion_min_drags=cm_min_drags,
                 negotiated_fps=negotiated_fps,
                 startup_grace_s=FPS_STARTUP_GRACE_S,
                 windows=len(windows), expected_windows=expected,
@@ -563,10 +649,17 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                 min_arrival_fps=min(arrival_windows) if arrival_windows else None,
                 min_fps=min(windows) if windows else None,
                 failing_windows=failing[:20]))
+    elif profile_issue is not None:
+        criteria.append(_criterion(
+            "painted_fps_per_window", None,
+            reason=profile_issue,
+            delivery_min_ratio=PAINTED_DELIVERY_MIN_RATIO,
+            continuous_motion_max_gap_limit_s=CONTINUOUS_MOTION_MAX_GAP_S,
+            startup_grace_s=FPS_STARTUP_GRACE_S))
     else:
         criteria.append(_criterion(
             "painted_fps_per_window", False,
-            reason="no negotiated video_profile" if not negotiated_fps
+            reason="no negotiated video_profile" if profile is None
             else "no painted frame after active"))
 
     # 2. waiting_idr episodes.
@@ -659,6 +752,8 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     # worst-case media_lost_count survives as FAIL when display is complete.
     if ingress_integrity_issue is not None:
         tainted["painted_fps_per_window"] = ingress_integrity_issue
+    elif profile_issue is not None:
+        tainted["painted_fps_per_window"] = profile_issue
     elif fps["passed"] is None:
         tainted["painted_fps_per_window"] = fps.get("reason") or "no_scored_windows"
     elif fps["passed"] is True and receiver_media:
@@ -1263,6 +1358,9 @@ def _run_cli(args) -> int:
                       "painted_delivery_min_ratio": PAINTED_DELIVERY_MIN_RATIO,
                       "arrival_fps_min_ratio": ARRIVAL_FPS_MIN_RATIO,
                       "continuous_motion_max_gap_s": CONTINUOUS_MOTION_MAX_GAP_S,
+                      "continuous_motion_min_drag_rate_hz": CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ,
+                      "drain_allowance_s": DRAIN_ALLOWANCE_S,
+                      "max_frame_paint_latency_s": MAX_FRAME_PAINT_LATENCY_S,
                       "fps_startup_grace_s": FPS_STARTUP_GRACE_S,
                       "waiting_idr_max_s": WAITING_IDR_MAX_S,
                       "av_mean_window_s": AV_MEAN_WINDOW_S, "av_mean_max_abs_ms": AV_MEAN_MAX_ABS_MS,
@@ -1468,7 +1566,7 @@ def _run_cli(args) -> int:
             run["drive_from_ns"] = time.monotonic_ns()
             dx.pop("first_paint", None)  # the drive is the first paint after preparation
         _wait(lambda: "first_paint" in dx, FIRST_PAINT_WAIT_S, stop, receiver, display)
-        span = int(args.duration * 1e9) + 5 * 10**8
+        span = int(args.duration * 1e9) + int(DRAIN_ALLOWANCE_S * 1e9)
         drive_start = dx.get("first_paint", time.monotonic_ns())
         end = drive_start + span
         phase_start_ns, phase_end_ns = moving_map.continuous_motion_bounds_ns(

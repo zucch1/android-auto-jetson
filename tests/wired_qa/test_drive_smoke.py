@@ -66,6 +66,7 @@ class Run:
         self.paint_delay_ns = 0
         self.dropped_before_ipc: set[int] = set()
         self.emit_ingress_summary = True
+        self.include_continuous_motion = True
         # Media plays for the whole drive by default with a constant +12 ms skew.
         self.media_on, self.skew_ms = True, (lambda at_s: 12.0)
         self.audio_from_s, self.audio_until_s = -1.0, None
@@ -164,7 +165,19 @@ class Run:
         if self.write_sidecar:
             (directory / "idr-events.jsonl").write_text(
                 "".join(json.dumps(x) + "\n" for x in self.stamped))
-        (directory / "run.json").write_text(json.dumps(self.run))
+        run_doc = dict(self.run)
+        if self.include_continuous_motion and "continuous_motion_phase" not in run_doc and self.duration > 0:
+            drive_start = self.paints[0] + self.paint_delay_ns if self.paints else self.first
+            p_start, p_end = smoke.moving_map.continuous_motion_bounds_ns(drive_start, self.duration)
+            if p_end > p_start:
+                phase_s = (p_end - p_start) / S
+                run_doc["continuous_motion_phase"] = {
+                    "start_ns": p_start,
+                    "end_ns": p_end,
+                    "duration_s": phase_s,
+                    "drags": max(1, int(phase_s * 2)),
+                }
+        (directory / "run.json").write_text(json.dumps(run_doc))
         return directory
 
 
@@ -590,6 +603,204 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(fps["arrival_floor_fps"], 7.5)
         self.assertEqual(fps["continuous_motion_max_gap_limit_s"], smoke.CONTINUOUS_MOTION_MAX_GAP_S)
         self.assertNotIn("floor_fps", fps)
+
+    def test_r2_p2_1_missing_motion_evidence_blocks_freeze_never_passes(self) -> None:
+        # Round-2 P2-1 regression: a 720p30 fixture with a 6 s ingress freeze
+        # (still >= 7.5 fps floor, 100% delivery) FAILs with recorded drags, and
+        # MUST BLOCK (never PASS) when drags are zero, below minimum, or missing
+        # a continuous_motion_phase record.
+        healthy = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60)
+        self.assertEqual(self.analyze(healthy)["verdict"], "PASS")
+
+        frozen_with_drags = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60).stall_arrivals(32.0, 6.0)
+        res_fail = self.analyze(frozen_with_drags)
+        self.assertEqual(res_fail["verdict"], "FAIL", res_fail["criteria"])
+        self.assertEqual(criterion(res_fail, "painted_fps_per_window")["failing_windows"][0]["reason"],
+                         "continuous_motion_gap")
+
+        # Zero drags in continuous_motion_phase -> BLOCKED, never PASS.
+        p_start, p_end = smoke.moving_map.continuous_motion_bounds_ns(frozen_with_drags.first, 60)
+        for bad_drags in (0, 2):
+            with self.subTest(drags=bad_drags):
+                run = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60).stall_arrivals(32.0, 6.0)
+                run.run["continuous_motion_phase"] = {
+                    "start_ns": p_start, "end_ns": p_end, "duration_s": 30.0, "drags": bad_drags,
+                }
+                res = self.analyze(run)
+                self.assertEqual(res["verdict"], "BLOCKED", res)
+                self.assertIn("painted_fps_per_window:continuous_motion_insufficient_drags",
+                              res["blocked_on"])
+                self.assertIsNone(criterion(res, "painted_fps_per_window")["passed"])
+
+        # Missing continuous_motion_phase record -> BLOCKED, never PASS.
+        no_phase = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60).stall_arrivals(32.0, 6.0)
+        no_phase.include_continuous_motion = False
+        res_missing = self.analyze(no_phase)
+        self.assertEqual(res_missing["verdict"], "BLOCKED", res_missing)
+        self.assertIn("painted_fps_per_window:continuous_motion_missing", res_missing["blocked_on"])
+
+        # Boolean drags or truncated/shifted phase -> BLOCKED, never PASS.
+        bool_drags = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60).stall_arrivals(32.0, 6.0)
+        bool_drags.run["continuous_motion_phase"] = {
+            "start_ns": p_start, "end_ns": p_end, "duration_s": 30.0, "drags": True,
+        }
+        self.assertEqual(self.analyze(bool_drags)["verdict"], "BLOCKED")
+
+        shifted = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60).stall_arrivals(32.0, 6.0)
+        shifted.run["continuous_motion_phase"] = {
+            "start_ns": shifted.first + 10 * S, "end_ns": shifted.first + 20 * S,
+            "duration_s": 10.0, "drags": 60,
+        }
+        res_shifted = self.analyze(shifted)
+        self.assertEqual(res_shifted["verdict"], "BLOCKED", res_shifted)
+        self.assertIn("painted_fps_per_window:continuous_motion_incomplete", res_shifted["blocked_on"])
+
+        # Short 19 s diagnostic with no phase stays explicitly BLOCKED on no_scored_windows.
+        short_diag = Run(duration=19)
+        short_diag.include_continuous_motion = False
+        res_short = self.analyze(short_diag)
+        self.assertEqual(res_short["verdict"], "BLOCKED", res_short)
+        self.assertEqual(criterion(res_short, "painted_fps_per_window")["reason"], "no_scored_windows")
+
+        # Confirmed failure (delivery loss) without continuous-motion drags stays FAIL.
+        real_fail = Run(fps=30, arrival_fps=30, painted_fps=20, duration=60)
+        real_fail.include_continuous_motion = False
+        self.assertEqual(self.analyze(real_fail)["verdict"], "FAIL")
+
+    def test_r2_p2_2_teardown_and_late_paints_do_not_rescue_failed_drive(self) -> None:
+        # Round-2 P2-2 regression: moving the final 1.2 s of paints past
+        # window_end_ns (into wireless teardown) must FAIL, never PASS at 100%.
+        healthy = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60)
+        healthy.paint_delay_ns = 20_000_000
+        self.assertEqual(self.analyze(healthy)["verdict"], "PASS")
+
+        # Healthy lossless hold latency (800 ms <= MAX_FRAME_PAINT_LATENCY_S) still passes
+        # for frames completing by the drain deadline.
+        held = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-held-") as directory:
+            out = held.write(Path(directory))
+            disp_lines = (out / "display.log").read_text().splitlines()
+            shifted = []
+            lo_mid = held.first + 20 * S
+            hi_mid = held.first + 30 * S
+            for line in disp_lines:
+                if line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "video_presented" and lo_mid <= ev["completed_ns"] < hi_mid:
+                        ev["completed_ns"] += 800_000_000
+                        ev["scheduled_ns"] += 800_000_000
+                        line = json.dumps(ev, separators=(",", ":"))
+                shifted.append(line)
+            (out / "display.log").write_text("\n".join(shifted) + "\n")
+            held_res = smoke.analyze_dir(out)
+            self.assertEqual(held_res["verdict"], "PASS", held_res["criteria"])
+
+        # Move the final 1.2 s of paints past window_end_ns (wireless teardown interval).
+        teardown = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-teardown-") as directory:
+            out = teardown.write(Path(directory))
+            end_ns = teardown.first + 60 * S
+            win_end_ns = teardown.run["window_end_ns"]
+            cutoff_move = end_ns - int(1.2 * S)
+            disp_lines = (out / "display.log").read_text().splitlines()
+            moved = 0
+            updated = []
+            for line in disp_lines:
+                if line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "video_presented" and cutoff_move <= ev["completed_ns"] < end_ns:
+                        ev["completed_ns"] = win_end_ns + 100_000_000 + moved * 33_000_000
+                        ev["scheduled_ns"] = ev["completed_ns"] - 22_000_000
+                        moved += 1
+                        line = json.dumps(ev, separators=(",", ":"))
+                updated.append(line)
+            self.assertGreaterEqual(moved, 35)
+            (out / "display.log").write_text("\n".join(updated) + "\n")
+            res = smoke.analyze_dir(out)
+            fps = criterion(res, "painted_fps_per_window")
+            self.assertEqual(res["verdict"], "FAIL", res["criteria"])
+            self.assertFalse(fps["passed"])
+            self.assertEqual([w["start_offset_s"] for w in fps["failing_windows"]], [50])
+            self.assertEqual(fps["failing_windows"][0]["reason"], "delivery_below_ratio")
+            self.assertLess(fps["failing_windows"][0]["delivery_ratio"], 0.90)
+
+        # Mid-drive frames painted 1.5 s after arrival (> MAX_FRAME_PAINT_LATENCY_S)
+        # do not count as delivered on time even though they finish before teardown.
+        late_mid = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-late-mid-") as directory:
+            out = late_mid.write(Path(directory))
+            lo_late = late_mid.first + 30 * S
+            hi_late = late_mid.first + int(31.2 * S)
+            disp_lines = (out / "display.log").read_text().splitlines()
+            updated = []
+            for line in disp_lines:
+                if line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "video_presented" and lo_late <= ev["completed_ns"] < hi_late:
+                        ev["completed_ns"] += int(1.5 * S)
+                        ev["scheduled_ns"] += int(1.5 * S)
+                        line = json.dumps(ev, separators=(",", ":"))
+                updated.append(line)
+            (out / "display.log").write_text("\n".join(updated) + "\n")
+            res = smoke.analyze_dir(out)
+            fps = criterion(res, "painted_fps_per_window")
+            self.assertEqual(res["verdict"], "FAIL", res["criteria"])
+            self.assertEqual([w["start_offset_s"] for w in fps["failing_windows"]], [30])
+            self.assertEqual(fps["failing_windows"][0]["reason"], "delivery_below_ratio")
+
+    def test_r2_p2_3_timed_config_only_units_do_not_fail_healthy_run(self) -> None:
+        # Round-2 P2-3 replay scenario: 300 pictures delivered in a 10 s window plus
+        # 20 timed SPS/PPS-only units sent over IPC (no video_ingress, no paint).
+        # With picture-only ingress counting, delivery is 300/300 = 100% -> PASS.
+        run = Run(fps=30, arrival_fps=30, painted_fps=30, duration=20)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-config-only-") as directory:
+            out = run.write(Path(directory))
+            rec_lines = (out / "receiver.log").read_text().splitlines()
+            config_sends = [
+                json.dumps({
+                    "event": "video_ipc_send", "frame": 10_000 + i,
+                    "observed_ns": run.first + 10 * S + i * 100_000_000,
+                    "timestamp_ns": run.first + 10 * S + i * 100_000_000,
+                    "payload_bytes": 48,
+                }, separators=(",", ":"))
+                for i in range(20)
+            ]
+            # Insert config-only video_ipc_send lines before log_complete.
+            rec_lines = rec_lines[:-1] + config_sends + rec_lines[-1:]
+            (out / "receiver.log").write_text("\n".join(rec_lines) + "\n")
+            res = smoke.analyze_dir(out)
+            fps = criterion(res, "painted_fps_per_window")
+            self.assertEqual(res["verdict"], "PASS", res["criteria"])
+            self.assertEqual(fps["min_delivery_ratio"], 1.0)
+
+    def test_r2_p2_4_malformed_video_profile_blocks_never_passes(self) -> None:
+        # Round-2 P2-4 regression: a clean 1 fps fixture FAILs with fps=30,
+        # and MUST BLOCK (never PASS) when fps or resolution is invalid/boolean.
+        clean_1fps = Run(fps=30, arrival_fps=1, painted_fps=1, duration=60)
+        fail_res = self.analyze(clean_1fps)
+        self.assertEqual(fail_res["verdict"], "FAIL", fail_res["criteria"])
+        self.assertEqual(criterion(fail_res, "painted_fps_per_window")["failing_windows"][0]["reason"],
+                         "arrival_below_floor")
+
+        for bad_fps in (True, False, -30, 0, 241, 30.0, "30", None):
+            with self.subTest(bad_fps=bad_fps):
+                run = Run(fps=30, arrival_fps=1, painted_fps=1, duration=60)
+                run.receiver[3] = {"event": "video_profile", "width": 1280, "height": 720,
+                                   "fps": bad_fps, "codec": "h264"}
+                res = self.analyze(run)
+                self.assertEqual(res["verdict"], "BLOCKED", (bad_fps, res))
+                self.assertIn("painted_fps_per_window:video_profile_malformed", res["blocked_on"])
+                self.assertIsNone(criterion(res, "painted_fps_per_window")["passed"])
+
+        for bad_dims in ((True, 720), (1280, False), (0, 720), (1280, -720),
+                         (20000, 720), (1280, 20000), (1280.0, 720), (None, 720)):
+            with self.subTest(bad_dims=bad_dims):
+                run = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60)
+                run.receiver[3] = {"event": "video_profile", "width": bad_dims[0],
+                                   "height": bad_dims[1], "fps": 30, "codec": "h264"}
+                res = self.analyze(run)
+                self.assertEqual(res["verdict"], "BLOCKED", (bad_dims, res))
+                self.assertIn("painted_fps_per_window:video_profile_malformed", res["blocked_on"])
 
     def test_waiting_idr_longer_than_one_second_fails(self) -> None:
         for episode, passed in (((0.4, None), True), ((1.5, None), False),
