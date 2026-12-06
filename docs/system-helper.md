@@ -457,7 +457,7 @@ From this worktree, without installing dependencies or touching hardware:
 
 ```sh
 cmake --build build/host-dev --target aa-system-helper aa_system_helper_test aa_system_helper_fixture aa_system_helper_bus_test -j2
-ctest --test-dir build/host-dev -R system_helper --output-on-failure
+ctest --test-dir build/host-dev -L system_helper --output-on-failure
 ```
 
 Tests use two fresh private `dbus-daemon` instances, actual receiver/helper

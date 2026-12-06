@@ -152,6 +152,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     # StdoutLogMediaTelemetryNeverBlocksOnAStalledSink,
     # VideoOutletPerAccessUnitObserverNeverBlocksOnAFullStalledStdoutQueue,
     # StdoutLogShutdownWaitStillDeliversOnAHealthySink,
+    # StdoutLogShutdownDropFailsFinishAfterSinkRecoversAndDrains,
     # StdoutLogFinishAbandonsStalledSinkWithParkedRecords) and any newly added tests
     # stay in serial wired_receiver by default.
     set(_aa_wired_receiver_unit_cases
@@ -161,7 +162,6 @@ if(NOT CMAKE_CROSSCOMPILING)
         WiredReceiver.StdoutLogFlushHandlesPartialWritesAndEintrBeforeFinish
         WiredReceiver.StdoutLogFinishWaitsForFrontAndJoinsOnlyOnce
         WiredReceiver.StdoutLogMediaTelemetryIsRateLimitedPerKindAndCounted
-        WiredReceiver.StdoutLogShutdownDropFailsFinishAfterSinkRecoversAndDrains
         WiredReceiver.StdoutLogRequiresExplicitBinding
         WiredReceiver.StdoutLogTerminalErrorsWakeFullProducerAndFailEveryBarrier
         WiredReceiver.StdoutLogOwnsViewsAndCaptureBarriersSeparateFreshScopes

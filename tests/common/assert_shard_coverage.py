@@ -22,23 +22,34 @@ SHARDED_SUITES = [
     ("wired_recovery_qa_gates", 4, ROOT / "tests/wired_e2e", "test_recovery_qa_gates.py"),
 ]
 
+SECOND_MODULE_FIXTURES = {
+    "wired_drive_smoke": "test_drive_smoke.py",
+    "wireless_qa_transport": "test_wireless_transport.py",
+    "wired_qualification": "test_privacy.py",
+}
+
 SERIAL_WIRED_RECEIVER_TIMING_CASES = (
     "WiredReceiver.StdoutLogLosslessSubmitIsBoundedOnceRunningStopsWithAStuckSink",
     "WiredReceiver.StdoutLogFinishIsBoundedWhenTheSinkNeverReturns",
     "WiredReceiver.StdoutLogMediaTelemetryNeverBlocksOnAStalledSink",
     "WiredReceiver.VideoOutletPerAccessUnitObserverNeverBlocksOnAFullStalledStdoutQueue",
     "WiredReceiver.StdoutLogShutdownWaitStillDeliversOnAHealthySink",
+    "WiredReceiver.StdoutLogShutdownDropFailsFinishAfterSinkRecoversAndDrains",
     "WiredReceiver.StdoutLogFinishAbandonsStalledSinkWithParkedRecords",
 )
 
 SERIAL_TARGET_SAFETY_TIMING_SUITES = (
+    "target_safety_acquire_blockers",
+    "target_safety_acquire_integrity",
     "target_safety_ceiling_budget",
     "target_safety_ceiling_guard",
     "target_safety_ceiling_stdin",
+    "target_safety_ceiling_window",
     "target_safety_diag_frames",
     "target_safety_diag_heartbeat",
     "target_safety_diag_writer",
     "target_safety_sizing_collector",
+    "target_safety_sizing_rss_lifecycle",
 )
 
 _CMAKE_TOKEN_RE = re.compile(r'\[=\[(.*?)\]=\]|"((?:[^"\\]|\\.)*)"|([^\s()]+)')
@@ -116,7 +127,7 @@ def _assert_second_recovery_testcase_selected() -> None:
 
 def _assert_second_module_selected(suite_prefix: str, total: int, src: Path, pattern: str) -> None:
     """Verify a newly added second test module in a directory-wide suite is selected by a shard."""
-    extra_mod_name = "test_other_regression"
+    extra_mod_name = "testOtherRegression"
     extra_cls_name = "_ExtraModuleTestCase"
     extra_case_name = "test_second_module_is_selected"
     extra_code = (
@@ -216,14 +227,10 @@ def main(argv: list[str]) -> int:
         assert registered_shards == list(range(1, total + 1)), (prefix, registered_shards)
         assert len(union_ids) == len(set(union_ids)), f"{prefix}: duplicate test IDs across shards"
         assert sorted(union_ids) == expected_ids, f"{prefix}: shard union differs from unittest discover"
+        if prefix in SECOND_MODULE_FIXTURES:
+            _assert_second_module_selected(prefix, total, start_dir / SECOND_MODULE_FIXTURES[prefix], pattern)
 
     _assert_second_recovery_testcase_selected()
-    _assert_second_module_selected(
-        "wired_drive_smoke", 4, ROOT / "tests/wired_qa/test_drive_smoke.py", "test*.py"
-    )
-    _assert_second_module_selected(
-        "wireless_qa_transport", 4, ROOT / "tests/wireless_qa/test_wireless_transport.py", "test*.py"
-    )
 
     # Verify tight-clock cases remain serial.
     _assert_run_serial(text, "wired_perf_measurement_freeze")
@@ -233,10 +240,10 @@ def main(argv: list[str]) -> int:
 
     unit_tokens = _parse_add_test_tokens(text, "wired_receiver_unit")
     unit_filter = _extract_gtest_filter(unit_tokens, "wired_receiver_unit")
-    assert "*" not in unit_filter and "?" not in unit_filter, (
-        f"wired_receiver_unit must use explicit positive filters without wildcards: {unit_filter}"
-    )
     unit_cases = set(unit_filter.split(":"))
+    assert all(re.fullmatch(r"WiredReceiver\.[A-Za-z0-9_]+", case) for case in unit_cases), (
+        f"wired_receiver_unit must list explicit positive WiredReceiver cases: {unit_filter}"
+    )
     serial_tokens = _parse_add_test_tokens(text, "wired_receiver")
     serial_filter = _extract_gtest_filter(serial_tokens, "wired_receiver")
     assert serial_filter == f"WiredReceiver.*:ReceiverAudioDispatch.*-{unit_filter}", (

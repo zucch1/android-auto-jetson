@@ -211,7 +211,8 @@ See [system-helper.md](system-helper.md) for ownership, precedence and recovery 
 
 ```sh
 cmake --build build/host-dev -j2
-ctest --test-dir build/host-dev -R 'system_helper|trust|control_service|wired_e2e' --output-on-failure
+ctest --test-dir build/host-dev -L system_helper --output-on-failure
+ctest --test-dir build/host-dev -LE system_helper -R 'trust|control_service|wired_e2e' --output-on-failure
 build/host-dev/aa_nm_ap_test --gtest_filter='NmDaemon.HappyStartProjectionIsolationAndRollback:NmDaemon.CommittedForget703ReachesRealDaemonButPrecommitDoesNot:NmDaemon.OwnerLossCannotUseReplacementInactiveAsShutdownProof'
 ```
 
