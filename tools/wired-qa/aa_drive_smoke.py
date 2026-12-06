@@ -130,10 +130,9 @@ CONTINUOUS_MOTION_MAX_GAP_S = 1.0
 # while blocking drives with zero or stalled continuous-motion input.
 CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ = moving_map.MIN_DRAG_RATE_HZ
 # Drain tail past the scored drive end so frames arriving near the end of the
-# final window can finish decoding and painting before teardown (#85). Paints
-# completing after limit + DRAIN_ALLOWANCE_S (e.g. during wireless teardown)
-# are never credited.
-DRAIN_ALLOWANCE_S = 0.5
+# final window have at least MAX_FRAME_PAINT_LATENCY_S (1.0 s) of display
+# logging to finish decoding and painting before teardown (#85).
+DRAIN_ALLOWANCE_S = 1.1
 # Generous per-frame arrival-to-paint bound (#85): covers the receiver's
 # lossless video hold cap (kLosslessVideoHoldCap = 700 ms) plus 300 ms for IPC,
 # decode and present, and matches WAITING_IDR_MAX_S / CONTINUOUS_MOTION_MAX_GAP_S
@@ -239,6 +238,85 @@ def _criterion(name: str, passed: bool | None, **detail) -> dict:
 
 def _valid_int_range(value: object, lo: int, hi: int) -> bool:
     return type(value) is int and lo <= value <= hi
+
+
+def _receiver_event_ns(event: dict) -> int | None:
+    """Monotonic timestamp carried by a receiver record, if any."""
+    kind = event.get("event")
+    if kind in ("video_ingress", "video_ipc_send"):
+        val = event.get("observed_ns")
+        return val if type(val) is int and val > 0 else None
+    if kind == "audio_write_completed":
+        val = event.get("completed_ns")
+        return val if type(val) is int and val > 0 else None
+    stamp = integrity.emit_ns(event)
+    if stamp is not None:
+        return stamp
+    if transport.diag_kind(event) == "session_state_changed":
+        mono = event.get("mono_ns")
+        return mono if type(mono) is int and mono > 0 else None
+    return None
+
+
+def _profile_effective_ns(receiver: list[dict], idx: int,
+                          ingress_by_frame: dict[int, int],
+                          prev_ts: int | None) -> int:
+    """When ``receiver[idx]`` (a ``video_profile`` record) took effect.
+
+    VideoOutlet emits ``video_profile`` without its own timestamp right when a
+    frame of the new stream is delivered to IPC (which may trail ingress by up
+    to the lossless hold cap). Prefer an explicit timestamp on the record, then
+    the earliest of the next IPC-sent frame's ingress time and the next video
+    record's timestamp, falling back to the latest preceding timestamp.
+    """
+    ev = receiver[idx]
+    for key in ("emit_ns", "observed_ns", "mono_ns"):
+        val = ev.get(key)
+        if type(val) is int and val > 0:
+            return val
+    candidates: list[int] = []
+    found_ingress = False
+    found_ipc = False
+    for nxt in receiver[idx + 1:]:
+        kind = nxt.get("event")
+        if kind == "video_profile":
+            break
+        if not found_ingress and kind == "video_ingress":
+            obs = nxt.get("observed_ns")
+            if type(obs) is int and obs > 0:
+                candidates.append(obs)
+                found_ingress = True
+        elif not found_ipc and kind == "video_ipc_send":
+            fid = nxt.get("frame")
+            obs = nxt.get("observed_ns")
+            if type(fid) is int and fid in ingress_by_frame:
+                candidates.append(ingress_by_frame[fid])
+                found_ipc = True
+            elif type(obs) is int and obs > 0:
+                candidates.append(obs)
+                found_ipc = True
+        if found_ingress and found_ipc:
+            break
+    if candidates:
+        return min(candidates)
+    return prev_ts if prev_ts is not None else 0
+
+
+def _window_negotiated_fps(profile_timeline: list[tuple[int, int, dict]],
+                           lo: int, hi: int) -> int:
+    """Strictest negotiated fps active during ``[lo, hi)`` (higher fps wins across a change)."""
+    at_lo: dict | None = None
+    spanning: list[int] = []
+    for eff_ns, _idx, prof in profile_timeline:
+        if eff_ns <= lo:
+            at_lo = prof
+        elif eff_ns < hi:
+            spanning.append(prof["fps"])
+        else:
+            break
+    if at_lo is None:
+        at_lo = profile_timeline[0][2]
+    return max([at_lo["fps"], *spanning])
 
 
 def idr_time(item: dict) -> int:
@@ -392,19 +470,6 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
         anchor_issue = "active_unstamped" if active_record is not None else "active_missing"
         active_ns = run.get("active_ns")  # provisional only: every anchored criterion is BLOCKED
     criteria: list[dict] = []
-    profile = next((e for e in receiver if e.get("event") == "video_profile"), None)
-    profile_issue: str | None = None
-    negotiated_fps: int | None = None
-    if profile is not None:
-        fps_val = profile.get("fps")
-        width_val = profile.get("width")
-        height_val = profile.get("height")
-        if (_valid_int_range(fps_val, MIN_PROFILE_FPS, MAX_PROFILE_FPS)
-                and _valid_int_range(width_val, MIN_PROFILE_DIMENSION, MAX_PROFILE_DIMENSION)
-                and _valid_int_range(height_val, MIN_PROFILE_DIMENSION, MAX_PROFILE_DIMENSION)):
-            negotiated_fps = fps_val
-        else:
-            profile_issue = "video_profile_malformed"
     paints: list[dict] = []
     presented_at: dict[int, int] = {}
     malformed_paints = 0
@@ -423,22 +488,30 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     paints.sort(key=lambda e: e["completed_ns"])
 
     ingress_events: list[tuple[int, int]] = []
+    ingress_by_frame: dict[int, int] = {}
     seen_ingress_frames: set[int] = set()
     malformed_ingress = 0
     malformed_arrivals = 0
     ingress_summaries: list[int] = []
     malformed_ingress_summary = 0
     has_ipc_send = False
-    for e in receiver:
+    profile_entries: list[tuple[int, dict, int | None]] = []
+    prev_video_ts: int | None = None
+    prev_any_ts: int | None = None
+    for idx, e in enumerate(receiver):
         kind = e.get("event")
-        if kind == "video_ingress":
+        if kind == "video_profile":
+            profile_entries.append((idx, e, prev_video_ts if prev_video_ts is not None else prev_any_ts))
+        elif kind == "video_ingress":
             frame_id = e.get("frame")
             observed_ns = e.get("observed_ns")
             if (type(frame_id) is int and frame_id >= 0
                     and type(observed_ns) is int and observed_ns > 0
                     and frame_id not in seen_ingress_frames):
                 seen_ingress_frames.add(frame_id)
+                ingress_by_frame[frame_id] = observed_ns
                 ingress_events.append((observed_ns, frame_id))
+                prev_video_ts = observed_ns
             else:
                 malformed_ingress += 1
         elif kind == "video_ipc_send":
@@ -448,14 +521,39 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
             frame_ok = "frame" not in e or (type(frame_id) is int and frame_id >= 0)
             if not (type(observed_ns) is int and observed_ns > 0 and frame_ok):
                 malformed_arrivals += 1
+            else:
+                prev_video_ts = observed_ns
         elif kind == "video_ingress_summary":
             frames_total = e.get("frames")
             if type(frames_total) is int and frames_total >= 0:
                 ingress_summaries.append(frames_total)
             else:
                 malformed_ingress_summary += 1
+        ts = _receiver_event_ns(e)
+        if ts is not None:
+            prev_any_ts = ts
     ingress_events.sort()
     ingress_times = [t for t, _ in ingress_events]
+
+    profile_issue: str | None = None
+    profile_timeline: list[tuple[int, int, dict]] = []
+    for idx, prof, prev_ts in profile_entries:
+        fps_val = prof.get("fps")
+        width_val = prof.get("width")
+        height_val = prof.get("height")
+        if (_valid_int_range(fps_val, MIN_PROFILE_FPS, MAX_PROFILE_FPS)
+                and _valid_int_range(width_val, MIN_PROFILE_DIMENSION, MAX_PROFILE_DIMENSION)
+                and _valid_int_range(height_val, MIN_PROFILE_DIMENSION, MAX_PROFILE_DIMENSION)):
+            eff_ns = _profile_effective_ns(receiver, idx, ingress_by_frame, prev_ts)
+            profile_timeline.append((eff_ns, idx, prof))
+        else:
+            profile_issue = "video_profile_malformed"
+    profile_timeline.sort(key=lambda item: (item[0], item[1]))
+    profile = profile_entries[-1][1] if profile_entries else None
+    negotiated_fps: int | None = (
+        profile_timeline[-1][2]["fps"]
+        if profile_timeline and profile_issue is None else None
+    )
 
     # Log integrity is assessed up front so window scoring can bound worst-case
     # receiver media loss and reconcile parsed ingress records against the
@@ -515,14 +613,24 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
         width = WINDOW_S * 10**9
         grace = FPS_STARTUP_GRACE_S * 10**9
         limit = min(end_ns, stopped_ns or end_ns)
-        drain_deadline_ns = limit + int(DRAIN_ALLOWANCE_S * 1e9)
         max_paint_latency_ns = int(MAX_FRAME_PAINT_LATENCY_S * 1e9)
-        arrival_floor = ARRIVAL_FPS_MIN_RATIO * negotiated_fps
+        display_end_candidates: list[int] = []
+        if run.get("display_alive_at_end") and type(stopped_ns) is int and stopped_ns > 0:
+            display_end_candidates.append(stopped_ns)
+        if paints:
+            display_end_candidates.append(paints[-1]["completed_ns"])
+        for item in stamped:
+            if item["log"] == "display":
+                t = idr_time(item)
+                if t > 0:
+                    display_end_candidates.append(t)
+        display_log_end_ns: int | None = max(display_end_candidates) if display_end_candidates else None
         expected = int((duration_s - FPS_STARTUP_GRACE_S) // WINDOW_S)
         if expected <= 0:
             # Short diagnostic runs have no full scored window after startup grace,
             # so continuous-motion evidence is not required here; they are already
             # explicitly unscored (BLOCKED) by the zero-window rule.
+            arrival_floor = ARRIVAL_FPS_MIN_RATIO * negotiated_fps
             criteria.append(_criterion(
                 "painted_fps_per_window", None,
                 reason="no_scored_windows",
@@ -549,8 +657,6 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
             )
             cm_evidence_issue: str | None = None
             cm_confirmed = False
-            cm_start = 0
-            cm_end = 0
             if cm_required:
                 if not phase_valid:
                     cm_evidence_issue = "continuous_motion_missing"
@@ -564,11 +670,17 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                         cm_evidence_issue = "continuous_motion_insufficient_drags"
                     else:
                         cm_confirmed = True
+            # Once continuous-motion evidence is accepted, enforce the max-gap
+            # bound across the FULL expected tail (exp_lo..scored end), never
+            # only the recorded sub-span, so a freeze in an unrecorded edge
+            # cannot slip through.
+            cm_gap_lo = exp_lo
+            cm_gap_hi = min(exp_hi, limit)
             cm_over_gaps: list[tuple[int, int, float]] = []
-            if cm_confirmed and cm_end > cm_start:
-                cm_points = [cm_start,
-                             *(t for t in ingress_times if cm_start < t < cm_end),
-                             cm_end]
+            if cm_confirmed and cm_gap_hi > cm_gap_lo:
+                g0 = bisect.bisect_right(ingress_times, cm_gap_lo)
+                g1 = bisect.bisect_left(ingress_times, cm_gap_hi)
+                cm_points = [cm_gap_lo, *ingress_times[g0:g1], cm_gap_hi]
                 cm_gaps = [(a, b, (b - a) / 1e9)
                            for a, b in zip(cm_points, cm_points[1:])]
                 cm_max_gap_s = max(g for _, _, g in cm_gaps)
@@ -576,55 +688,88 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                                 if g > CONTINUOUS_MOTION_MAX_GAP_S]
             cm_gap_ok = len(cm_over_gaps) == 0
             failing = []
+            window_fps_list: list[int] = []
+            drain_incomplete = False
+            drain_unknown_total = 0
             for k in range(max(0, int((limit - start_ns - grace) // width))):
                 lo = start_ns + grace + k * width
                 hi = lo + width
+                window_fps = _window_negotiated_fps(profile_timeline, lo, hi)
+                window_fps_list.append(window_fps)
+                window_arrival_floor = ARRIVAL_FPS_MIN_RATIO * window_fps
                 i0 = bisect.bisect_left(ingress_times, lo)
                 i1 = bisect.bisect_left(ingress_times, hi)
                 window_ingress = ingress_events[i0:i1]
                 arrival_count = len(window_ingress)
                 paint_count = 0
+                drain_unknown_count = 0
                 for obs_ns, fid in window_ingress:
                     completed_ns = presented_at.get(fid)
-                    if (completed_ns is not None
-                            and obs_ns <= completed_ns <= drain_deadline_ns
-                            and (completed_ns - obs_ns) <= max_paint_latency_ns):
-                        paint_count += 1
+                    if completed_ns is not None:
+                        if 0 <= (completed_ns - obs_ns) <= max_paint_latency_ns:
+                            paint_count += 1
+                    elif display_log_end_ns is None or (obs_ns + max_paint_latency_ns) > display_log_end_ns:
+                        drain_unknown_count += 1
                 painted_fps = paint_count / WINDOW_S
                 arrival_fps = arrival_count / WINDOW_S
                 ratio = round(paint_count / arrival_count, 4) if arrival_count > 0 else None
                 windows.append(painted_fps)
                 arrival_windows.append(arrival_fps)
                 delivery_ratios.append(ratio)
-                arrival_ok = arrival_fps >= arrival_floor
+                arrival_ok = arrival_fps >= window_arrival_floor
                 delivery_ok = (arrival_count > 0
                                and (paint_count / arrival_count) >= PAINTED_DELIVERY_MIN_RATIO)
-                if arrival_count > 0 and not delivery_ok and media_lost_count is not None:
-                    best_case = (paint_count + media_lost_count) / (arrival_count + media_lost_count)
+                delivery_best_case = (
+                    (paint_count + drain_unknown_count) / arrival_count
+                    if arrival_count > 0 else 0.0
+                )
+                delivery_drain_uncertain = (
+                    arrival_count > 0
+                    and not delivery_ok
+                    and drain_unknown_count > 0
+                    and delivery_best_case >= PAINTED_DELIVERY_MIN_RATIO
+                )
+                delivery_confirmed_fail = (
+                    arrival_count > 0
+                    and not delivery_ok
+                    and not delivery_drain_uncertain
+                )
+                if delivery_drain_uncertain:
+                    drain_incomplete = True
+                    drain_unknown_total += drain_unknown_count
+                if delivery_confirmed_fail and media_lost_count is not None:
+                    best_case = ((paint_count + drain_unknown_count + media_lost_count)
+                                 / (arrival_count + media_lost_count))
                     if best_case < PAINTED_DELIVERY_MIN_RATIO:
                         confirmed_delivery_fail = True
                 window_over_gaps = [g for a, b, g in cm_over_gaps if a < hi and b > lo]
                 gap_ok = not window_over_gaps
-                if not arrival_ok or not delivery_ok or not gap_ok:
+                if not arrival_ok or delivery_confirmed_fail or not gap_ok:
                     reason = ("arrival_below_floor" if not arrival_ok
-                              else "delivery_below_ratio" if not delivery_ok
+                              else "delivery_below_ratio" if delivery_confirmed_fail
                               else "continuous_motion_gap")
                     entry: dict = {
                         "window": k,
                         "start_offset_s": FPS_STARTUP_GRACE_S + k * WINDOW_S,
                         "painted_fps": painted_fps,
                         "arrival_fps": arrival_fps,
+                        "arrival_floor_fps": window_arrival_floor,
                         "delivery_ratio": ratio,
                         "reason": reason,
                     }
                     if window_over_gaps:
                         entry["max_ingress_gap_s"] = round(max(window_over_gaps), 4)
                     failing.append(entry)
+            summary_fps = max(window_fps_list) if window_fps_list else negotiated_fps
+            arrival_floor = ARRIVAL_FPS_MIN_RATIO * summary_fps
             valid_ratios = [r for r in delivery_ratios if r is not None]
             windows_failed = bool(failing) or len(windows) != expected or not cm_gap_ok
             if windows_failed:
                 fps_passed: bool | None = False
                 fps_reason: str | None = None
+            elif drain_incomplete:
+                fps_passed = None
+                fps_reason = "display_drain_incomplete"
             elif cm_evidence_issue is not None:
                 fps_passed = None
                 fps_reason = cm_evidence_issue
@@ -635,6 +780,7 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                 "painted_fps_per_window",
                 fps_passed,
                 **({"reason": fps_reason} if fps_reason is not None else {}),
+                **({"drain_unknown_frames": drain_unknown_total} if drain_incomplete else {}),
                 delivery_min_ratio=PAINTED_DELIVERY_MIN_RATIO,
                 arrival_floor_fps=arrival_floor,
                 continuous_motion_max_gap_limit_s=CONTINUOUS_MOTION_MAX_GAP_S,
@@ -642,7 +788,7 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
                                              if cm_max_gap_s is not None else None),
                 continuous_motion_drags=(phase["drags"] if phase_valid else None),
                 continuous_motion_min_drags=cm_min_drags,
-                negotiated_fps=negotiated_fps,
+                negotiated_fps=summary_fps,
                 startup_grace_s=FPS_STARTUP_GRACE_S,
                 windows=len(windows), expected_windows=expected,
                 min_delivery_ratio=min(valid_ratios) if valid_ratios else None,
@@ -1593,8 +1739,8 @@ def _run_cli(args) -> int:
                 scored_end = phase_end_ns
             now_ns = time.monotonic_ns()
             if now_ns >= scored_end:
-                # Scored drive and continuous-motion phase are over; let the 500 ms
-                # tail drain without issuing further drags past phase_end_ns.
+                # Scored drive and continuous-motion phase are over; let the drain
+                # tail run (>= 1.0 s) without issuing further drags past phase_end_ns.
                 remaining_s = (end - now_ns) / 1e9
                 if remaining_s > 0:
                     stop.sleep(min(0.1, remaining_s))

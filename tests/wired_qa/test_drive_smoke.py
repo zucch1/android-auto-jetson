@@ -51,7 +51,7 @@ class Run:
         self.display: list = [{"event": "ready"}]
         self.stamped: list = []
         self.run = {"duration_s": duration, "active_ns": ACTIVE,
-                    "window_end_ns": self.first + duration * S + S // 2,
+                    "window_end_ns": self.first + duration * S + int(smoke.DRAIN_ALLOWANCE_S * S),
                     "receiver_alive_at_end": True, "display_alive_at_end": True,
                     "receiver_exit": 0, "display_exit": 0}
         rate = painted_fps if painted_fps is not None else fps
@@ -802,6 +802,234 @@ class AnalyzerTests(unittest.TestCase):
                 self.assertEqual(res["verdict"], "BLOCKED", (bad_dims, res))
                 self.assertIn("painted_fps_per_window:video_profile_malformed", res["blocked_on"])
 
+    def test_r3_p2_1_partial_motion_record_still_catches_tail_freeze(self) -> None:
+        # Round-3 P2-1 regression: a 120 s replay where the final 6 s [114 s, 120 s)
+        # had no ingress still has 12 fps (>= 7.5 floor) and 100% delivery in window
+        # [110 s, 120 s). It MUST FAIL both with a full 60 s motion record and with
+        # a 54 s (90% coverage) motion record covering only [60 s, 114 s) or [66 s, 120 s).
+        def make_frozen(stall_at_s: float) -> Run:
+            return Run(fps=30, arrival_fps=30, painted_fps=30, duration=120).stall_arrivals(stall_at_s, 6.0)
+
+        full = make_frozen(114.0)
+        p_start, p_end = smoke.moving_map.continuous_motion_bounds_ns(full.first, 120)
+        self.assertEqual((p_start - full.first, p_end - full.first), (60 * S, 120 * S))
+        full_res = self.analyze(full)
+        self.assertEqual(full_res["verdict"], "FAIL", full_res["criteria"])
+        self.assertEqual(criterion(full_res, "painted_fps_per_window")["failing_windows"][0]["reason"],
+                         "continuous_motion_gap")
+
+        # Recorded phase stops 6 s early (54 s / 60 s = 90% coverage -> accepted):
+        # gap check must still cover the full expected tail [60 s, 120 s).
+        early_end = make_frozen(114.0)
+        early_end.run["continuous_motion_phase"] = {
+            "start_ns": p_start, "end_ns": p_start + 54 * S, "duration_s": 54.0, "drags": 100,
+        }
+        early_res = self.analyze(early_end)
+        early_fps = criterion(early_res, "painted_fps_per_window")
+        self.assertEqual(early_res["verdict"], "FAIL", early_res["criteria"])
+        self.assertFalse(early_fps["passed"])
+        self.assertGreaterEqual(early_fps["continuous_motion_max_gap_s"], 6.0)
+        self.assertEqual([w["start_offset_s"] for w in early_fps["failing_windows"]], [110])
+        self.assertEqual(early_fps["failing_windows"][0]["reason"], "continuous_motion_gap")
+
+        # Symmetric case: recorded phase starts 6 s late ([66 s, 120 s), 90% coverage)
+        # while [60 s, 66 s) had no ingress.
+        late_start = make_frozen(60.0)
+        late_start.run["continuous_motion_phase"] = {
+            "start_ns": p_start + 6 * S, "end_ns": p_end, "duration_s": 54.0, "drags": 100,
+        }
+        late_res = self.analyze(late_start)
+        late_fps = criterion(late_res, "painted_fps_per_window")
+        self.assertEqual(late_res["verdict"], "FAIL", late_res["criteria"])
+        self.assertFalse(late_fps["passed"])
+        self.assertGreaterEqual(late_fps["continuous_motion_max_gap_s"], 6.0)
+        self.assertEqual([w["start_offset_s"] for w in late_fps["failing_windows"]], [60])
+        self.assertEqual(late_fps["failing_windows"][0]["reason"], "continuous_motion_gap")
+
+    def test_r3_p2_2_final_window_within_latency_bound_passes_and_short_drain_blocks(self) -> None:
+        # Round-3 P2-2 regression: frames arriving in the final window with 800 ms
+        # hold+decode latency (<= MAX_FRAME_PAINT_LATENCY_S = 1.0 s) finish up to
+        # scored_end + 0.8 s. Both 720p30 and 1080p60 replays with 97.3% final-window
+        # delivery within 1.0 s must PASS (previously dropped by the 0.5 s cutoff to
+        # ~94.6% -> false FAIL).
+        self.assertGreaterEqual(smoke.DRAIN_ALLOWANCE_S, smoke.MAX_FRAME_PAINT_LATENCY_S)
+        for fps, w, h in ((30, 1280, 720), (60, 1920, 1080)):
+            with self.subTest(fps=fps):
+                run = Run(fps=fps, arrival_fps=fps, painted_fps=fps, duration=60, width=w, height=h)
+                run.paint_delay_ns = 800_000_000  # 700 ms hold + 100 ms decode
+                # Drop 2.7% of final-window frames (leaving 97.3% painted within 1.0 s).
+                start_ns = run.first + run.paint_delay_ns
+                lo_last = start_ns + 50 * S
+                hi_last = start_ns + 60 * S
+                final_arr = [t for t in run.arrivals if lo_last <= t < hi_last]
+                drop_n = int(round(len(final_arr) * 0.027))
+                dropped = set(final_arr[:drop_n])
+                run.paints = [t for t in run.paints if t not in dropped]
+                # Keep audio covering the shifted paint span and window_end_ns >= scored_end + 1.1 s.
+                run.run["window_end_ns"] = hi_last + int(smoke.DRAIN_ALLOWANCE_S * S)
+                res = self.analyze(run)
+                c_fps = criterion(res, "painted_fps_per_window")
+                self.assertEqual(res["verdict"], "PASS", res["criteria"])
+                self.assertTrue(c_fps["passed"])
+                self.assertGreaterEqual(c_fps["min_delivery_ratio"], 0.97)
+
+        # If display.log ends before scored_end + 1.0 s (e.g. old 0.5 s tail) and
+        # final-second frames haven't painted by that cutoff, those frames count as
+        # unknown/BLOCKED (never lost -> false FAIL, never delivered -> false PASS).
+        short_drain = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60)
+        short_drain.paint_delay_ns = 800_000_000
+        start_ns = short_drain.first + short_drain.paint_delay_ns
+        lo_last = start_ns + 50 * S
+        hi_last = start_ns + 60 * S
+        cutoff_ns = hi_last + 500_000_000  # display stops at scored_end + 0.5 s (< +1.0 s)
+        final_arr = [t for t in short_drain.arrivals if lo_last <= t < hi_last]
+        # 2.7% confirmed lost earlier + 3% unpainted at end (arrived in [59.7, 60.0),
+        # would paint at [60.5, 60.8) after display stopped) -> 94.3% observed, 97.3% best-case.
+        early_lost = set(final_arr[:8])
+        short_drain.paints = [
+            t for t in short_drain.paints
+            if t not in early_lost and (t + short_drain.paint_delay_ns) <= cutoff_ns
+        ]
+        short_drain.run["window_end_ns"] = cutoff_ns
+        res_blocked = self.analyze(short_drain)
+        c_blocked = criterion(res_blocked, "painted_fps_per_window")
+        self.assertEqual(res_blocked["verdict"], "BLOCKED", res_blocked)
+        self.assertIsNone(c_blocked["passed"])
+        self.assertEqual(c_blocked["reason"], "display_drain_incomplete")
+        self.assertIn("painted_fps_per_window:display_drain_incomplete", res_blocked["blocked_on"])
+
+        # Confirmed failure stays FAIL even with a short display log when even
+        # crediting all unknown tail frames still leaves delivery < 95%.
+        confirmed_fail = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60)
+        confirmed_fail.paint_delay_ns = 800_000_000
+        start_cf = confirmed_fail.first + confirmed_fail.paint_delay_ns
+        lo_cf = start_cf + 50 * S
+        hi_cf = start_cf + 60 * S
+        cutoff_cf = hi_cf + 500_000_000
+        final_cf = [t for t in confirmed_fail.arrivals if lo_cf <= t < hi_cf]
+        # Drop 20 frames (6.7% confirmed lost) well before the last second -> best-case 93.3% < 95%.
+        early_lost_cf = set(final_cf[:20])
+        confirmed_fail.paints = [
+            t for t in confirmed_fail.paints
+            if t not in early_lost_cf and (t + confirmed_fail.paint_delay_ns) <= cutoff_cf
+        ]
+        confirmed_fail.run["window_end_ns"] = cutoff_cf
+        res_fail = self.analyze(confirmed_fail)
+        self.assertEqual(res_fail["verdict"], "FAIL", res_fail)
+        self.assertFalse(criterion(res_fail, "painted_fps_per_window")["passed"])
+
+    def test_r3_p2_3_all_video_profiles_validated_and_per_window_floor_enforced(self) -> None:
+        # Round-3 P2-3 regression:
+        # (a) Initial 720p30 profile, then a mid-window 1080p60 profile at t=35 s
+        #     while streaming at 10 fps (100% delivery). Windows [10,20) and [20,30)
+        #     pass against 7.5 fps; window [30,40) spans the change and uses the
+        #     higher 60 fps floor (15.0) -> FAIL; [40,50) and [50,60) also FAIL.
+        run = Run(fps=30, arrival_fps=10, painted_fps=10, duration=60)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-profile-change-") as directory:
+            out = run.write(Path(directory))
+            rec_lines = (out / "receiver.log").read_text().splitlines()
+            switch_ns = run.first + 35 * S
+            new_prof = json.dumps({"event": "video_profile", "width": 1920, "height": 1080,
+                                   "fps": 60, "codec": "h264"}, separators=(",", ":"))
+            inserted = False
+            updated = []
+            for line in rec_lines:
+                if not inserted and line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "video_ingress" and ev.get("observed_ns", 0) >= switch_ns:
+                        updated.append(new_prof)
+                        inserted = True
+                updated.append(line)
+            self.assertTrue(inserted)
+            (out / "receiver.log").write_text("\n".join(updated) + "\n")
+            res = smoke.analyze_dir(out)
+            c_fps = criterion(res, "painted_fps_per_window")
+            self.assertEqual(res["verdict"], "FAIL", res["criteria"])
+            self.assertFalse(c_fps["passed"])
+            self.assertEqual([w["start_offset_s"] for w in c_fps["failing_windows"]], [30, 40, 50])
+            for w in c_fps["failing_windows"]:
+                self.assertEqual(w["reason"], "arrival_below_floor")
+                self.assertEqual(w["arrival_floor_fps"], 15.0)
+
+        # (b) Downgrade mid-window (1080p60 -> 720p30 at t=35 s): the spanning
+        #     window [30,40) still uses the stricter 60 fps floor (15.0), while
+        #     subsequent windows [40,50) and [50,60) use 30 fps (7.5).
+        down = Run(fps=60, arrival_fps=20, painted_fps=20, duration=60, width=1920, height=1080)
+        # Keep 20 fps in [0, 40) and drop to 10 fps in [40, 60) -> should PASS
+        # (20 >= 15 in [10,40) including spanning [30,40); 10 >= 7.5 in [40,60)).
+        t40 = down.first + 40 * S
+        before_40 = [t for t in down.arrivals if t < t40]
+        after_40 = [t40 + int(i * S / 10) for i in range(int(21 * 10))]
+        down.arrivals = before_40 + after_40
+        down.paints = list(down.arrivals)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-profile-down-") as directory:
+            out = down.write(Path(directory))
+            rec_lines = (out / "receiver.log").read_text().splitlines()
+            switch_ns = down.first + 35 * S
+            prof30 = json.dumps({"event": "video_profile", "width": 1280, "height": 720,
+                                 "fps": 30, "codec": "h264"}, separators=(",", ":"))
+            inserted = False
+            updated = []
+            for line in rec_lines:
+                if not inserted and line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "video_ingress" and ev.get("observed_ns", 0) >= switch_ns:
+                        updated.append(prof30)
+                        inserted = True
+                updated.append(line)
+            self.assertTrue(inserted)
+            (out / "receiver.log").write_text("\n".join(updated) + "\n")
+            res_pass = smoke.analyze_dir(out)
+            self.assertEqual(res_pass["verdict"], "PASS", res_pass["criteria"])
+
+        # Same downgrade at t=35 s, but streaming 10 fps during [30, 40): fails spanning window [30, 40) only.
+        down_fail = Run(fps=60, arrival_fps=20, painted_fps=20, duration=60, width=1920, height=1080)
+        t30 = down_fail.first + 30 * S
+        down_fail.arrivals = ([t for t in down_fail.arrivals if t < t30]
+                              + [t30 + int(i * S / 10) for i in range(int(31 * 10))])
+        down_fail.paints = list(down_fail.arrivals)
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-profile-down-fail-") as directory:
+            out = down_fail.write(Path(directory))
+            rec_lines = (out / "receiver.log").read_text().splitlines()
+            switch_ns = down_fail.first + 35 * S
+            prof30 = json.dumps({"event": "video_profile", "width": 1280, "height": 720,
+                                 "fps": 30, "codec": "h264"}, separators=(",", ":"))
+            inserted = False
+            updated = []
+            for line in rec_lines:
+                if not inserted and line.startswith("{"):
+                    ev = json.loads(line)
+                    if ev.get("event") == "video_ingress" and ev.get("observed_ns", 0) >= switch_ns:
+                        updated.append(prof30)
+                        inserted = True
+                updated.append(line)
+            self.assertTrue(inserted)
+            (out / "receiver.log").write_text("\n".join(updated) + "\n")
+            res_df = smoke.analyze_dir(out)
+            c_df = criterion(res_df, "painted_fps_per_window")
+            self.assertEqual(res_df["verdict"], "FAIL", res_df["criteria"])
+            self.assertEqual([w["start_offset_s"] for w in c_df["failing_windows"]], [30])
+            self.assertEqual(c_df["failing_windows"][0]["arrival_floor_fps"], 15.0)
+
+        # (c) Later profile with fps=False (or other invalid field) MUST BLOCK, never PASS.
+        for bad_later in (
+            {"event": "video_profile", "width": 1920, "height": 1080, "fps": False, "codec": "h264"},
+            {"event": "video_profile", "width": 1920, "height": 1080, "fps": 0, "codec": "h264"},
+            {"event": "video_profile", "width": True, "height": 1080, "fps": 60, "codec": "h264"},
+        ):
+            with self.subTest(bad_later=bad_later):
+                bad_run = Run(fps=30, arrival_fps=30, painted_fps=30, duration=60)
+                with tempfile.TemporaryDirectory(prefix="drive-smoke-bad-later-prof-") as directory:
+                    out = bad_run.write(Path(directory))
+                    rec_lines = (out / "receiver.log").read_text().splitlines()
+                    # Insert after initial valid profile (before log_complete).
+                    rec_lines = rec_lines[:-1] + [json.dumps(bad_later, separators=(",", ":"))] + rec_lines[-1:]
+                    (out / "receiver.log").write_text("\n".join(rec_lines) + "\n")
+                    res_bad = smoke.analyze_dir(out)
+                    self.assertEqual(res_bad["verdict"], "BLOCKED", (bad_later, res_bad))
+                    self.assertIn("painted_fps_per_window:video_profile_malformed", res_bad["blocked_on"])
+                    self.assertIsNone(criterion(res_bad, "painted_fps_per_window")["passed"])
+
     def test_waiting_idr_longer_than_one_second_fails(self) -> None:
         for episode, passed in (((0.4, None), True), ((1.5, None), False),
                                 ((0.3, 1200), False), ((None, None), False)):
@@ -1491,7 +1719,7 @@ if os.environ.get("FAKE_RECEIVER_HEALTHY_STREAM"):
     next_slot = start - 1_000_000_000
     vperiod = 1_000_000_000 // 30
     next_video = start
-    overflow_at = start + int(float(os.environ.get("FAKE_RECEIVER_OVERFLOW_AT_S", "6.4")) * 1e9)
+    overflow_at = start + int(float(os.environ.get("FAKE_RECEIVER_OVERFLOW_AT_S", "7.0")) * 1e9)
     while not state["stopping"]:
         now = time.monotonic_ns()
         while next_slot < now + 200_000_000:
@@ -1917,8 +2145,8 @@ class RunnerSignalTests(unittest.TestCase):
             run_doc = json.loads((root / "out" / "run.json").read_text())
             phase = run_doc["continuous_motion_phase"]
             self.assertGreater(phase["drags"], 0, phase)
-            # Window ran through the 500 ms tail past phase_end_ns...
-            self.assertGreaterEqual(run_doc["window_end_ns"] - phase["end_ns"], 400_000_000, run_doc)
+            # Window ran through the >= 1.0 s drain tail past phase_end_ns...
+            self.assertGreaterEqual(run_doc["window_end_ns"] - phase["end_ns"], 1_000_000_000, run_doc)
             # ...yet no touch input was written after phase_end_ns (+ small pipe scheduling jitter).
             lines = (root / "control.log").read_text().splitlines()
             self.assertTrue(lines)
