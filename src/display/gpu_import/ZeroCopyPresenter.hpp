@@ -10,6 +10,7 @@
 #include <aa/consumer/gpu/FrameLease.hpp>
 #include <aa/consumer/gpu/ZeroCopyPicture.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -74,8 +75,9 @@ struct PresenterEvent final {
     std::uint64_t drawn_ns{};
     std::uint64_t observed_ns{};
     const char* reason{};
-    // The picture's publish() token. `superseded` also names the picture that
-    // replaced it, and observed_ns is when it did (§12 pacing records).
+    // The picture's publish() token (0: published with pacing off).
+    // `superseded` also names the picture that replaced it, and with pacing on
+    // observed_ns is when it did (§12 pacing records).
     std::uint64_t publication{};
     std::uint64_t by_frame{};
     std::uint64_t by_timestamp_ns{};
@@ -111,9 +113,13 @@ public:
 
     // ---- Any thread ----
     // Latest wins: a pending picture replaced here goes back unused. Hidden,
-    // or of a detached generation: not accepted. Returns the publication token
-    // its events carry, accepted or not (0: no slot, no events).
+    // or of a detached generation: not accepted. With pacing on, returns the
+    // publication token its events carry, accepted or not; 0 with pacing off,
+    // or without a slot (no events at all).
     std::uint64_t publish(const consumer::gpu::ZeroCopyPicture& picture);
+    // #290: whether publications carry pacing tokens and replacement times (a
+    // pacing log is set). Off by default.
+    void set_pacing(bool on) noexcept { pacing_.store(on, std::memory_order_relaxed); }
     // §9 step 2: no new use of this generation; what was submitted is retired
     // and its imports destroyed on the next render-thread call.
     void detach(std::uint64_t capture_generation);
@@ -193,6 +199,7 @@ private:
     mutable std::mutex mutex_;
     std::optional<Published> pending_;
     std::uint64_t publications_{};
+    std::atomic<bool> pacing_{};
     std::optional<std::chrono::steady_clock::time_point> pending_since_;
     bool visible_{true};
     bool clear_requested_{};

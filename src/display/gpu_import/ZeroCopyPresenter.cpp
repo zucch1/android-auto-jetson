@@ -69,10 +69,11 @@ std::uint64_t ZeroCopyPresenter::publish(const consumer::gpu::ZeroCopyPicture& p
     PresenterEvent::Stage refused{};
     const char* reason = nullptr;
     bool accepted = false;
+    const bool paced = pacing_.load(std::memory_order_relaxed);
     {
         const std::lock_guard lock{mutex_};
         ++counters_.published;
-        offered.publication = ++publications_;
+        offered.publication = paced ? ++publications_ : 0;
         if (!visible_) {
             refused = PresenterEvent::Stage::hidden;
         } else if (detached_locked(generation_of(picture))) {
@@ -81,7 +82,7 @@ std::uint64_t ZeroCopyPresenter::publish(const consumer::gpu::ZeroCopyPicture& p
         } else {
             displaced = std::exchange(pending_, offered);
             counters_.superseded += displaced ? 1U : 0U;
-            if (displaced) {
+            if (displaced && paced) {
                 replaced_ns = now_ns(); // §12 (#290): timed at the exchange
             }
             if (!pending_since_) {

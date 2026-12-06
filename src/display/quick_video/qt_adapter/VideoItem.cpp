@@ -358,6 +358,9 @@ std::uint64_t VideoItem::publish(const consumer::DecodedFrame& frame) {
 }
 
 void VideoItem::set_upload_pacing(bool on) {
+#ifdef AA_QUICK_VIDEO_ZERO_COPY
+    if (zero_copy_) { zero_copy_->presenter().set_pacing(on); }
+#endif
     if (upload_) { upload_->set_pacing(on); }
 }
 

@@ -172,9 +172,26 @@ TEST(ZeroCopyPresenter, ALatestPublicationWinsAndTheReplacedOneGoesBackUnused) {
     EXPECT_EQ(f.presenter->counters().superseded, 1U);
 }
 
+// #290: without a pacing log no token is handed out.
+TEST(ZeroCopyPresenter, WithPacingOffPublicationsCarryNoToken) {
+    Fixture f;
+    EXPECT_EQ(f.presenter->publish(f.picture(0, 1)), 0U);
+    EXPECT_EQ(f.presenter->publish(f.picture(1, 2)), 0U); // replaces the first
+    ASSERT_TRUE(f.pass());
+    ASSERT_EQ(f.events.size(), 2U);
+    for (const auto& event : f.events) {
+        EXPECT_EQ(event.publication, 0U);
+        EXPECT_EQ(event.by_publication, 0U);
+    }
+    // Turned on, the next publication gets the first token.
+    f.presenter->set_pacing(true);
+    EXPECT_EQ(f.presenter->publish(f.picture(2, 3)), 1U);
+}
+
 // §12: the pacing records are built from these.
 TEST(ZeroCopyPresenter, EveryPublicationHasATokenAndItsReplacementIsNamedWithTheTime) {
     Fixture f;
+    f.presenter->set_pacing(true);
     const auto publish = [&](std::uint32_t index, std::uint64_t frame) {
         auto picture = f.picture(index, frame);
         picture.timestamp_ns = frame * 1000;
