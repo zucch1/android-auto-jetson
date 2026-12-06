@@ -588,7 +588,21 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   the pool stopped being polled. A picture gets one terminal record: a failed import or draw that a later pass makes
   good is only counted, and `failed` is its disposition only if it retires without a swap. The session's `gpu_open`,
   `gpu_drain`, `gpu_fault` and pool records go with them.
-  **Not implemented:** §12 pacing records, and the HUD beyond the frame rate.
+  With a display pacing log set, every picture the presenter was given also gets its §12 record.
+  **Not implemented:** the HUD beyond the frame rate.
+- **Held decoder, live (2026-12-05, wireless 720p30) [M].** The "Measured limitation" hold also costs A/V: signed A/V was 57 ms at
+  p50 and 120 ms at p99 (19 and 34 ms on the CPU path), and submit-to-decoded 44 ms at p50 (6 ms). A fix for the hold
+  is coming as a separate decoder change. Releasing each unit early at the receiver was also tried live and is not in
+  the code: on audio pairs covering 43% of the run, -2 ms at p50 and 35 ms at p99, but 7 pairs above 90 ms (up to
+  173 ms), each where the next unit arrived late just after the phone started audio.
+- **Presenter pickup.** On the measured setup (Qt 6.4) Qt holds a window update request for 5 ms before the render
+  pass; other versions and screens differ. When two pictures leave the decoder close together, the 5 ms pump offers
+  them one tick apart and the one-picture presenter replaces the first before any pass takes it: 66 pictures in the 300
+  s run above, and 332 in the early-release trial, where pairs were common. On this path the display sets
+  `QT_QPA_UPDATE_IDLE_TIME=0` if unset (`update_idle_ms` in `gpu_zero_copy_runtime` is the configured override, `null`
+  when the variable holds no number). The presenter, its one pending picture, leases and fences are unchanged. With the
+  setting, a later run of that trial lost 2 pictures, with a minimum painted rate of 28.5 fps. It has not been run live
+  without the early release.
 - **Sampling.** Nearest when the picture is drawn 1:1 (as the known-frame check samples it), linear when scaled.
 - **Not yet covered** (§16): gate 2 (copy harness; the path makes no application copy by construction but that is
   not measured), gate 4's blocked-detach and healthy-teardown timings in the display, gate 5 in full (resizes,
@@ -741,6 +755,10 @@ with the pacing logs off (the default) no output of the receiver or the display 
   - Reports lost in a full handoff ring, and publications a full window ends unresolved, are counted into the
     display log's `dropped`, so that file is never complete without them.
   - With no log, the observer reads one flag and does nothing else.
+  For `--video-path=gpu_zero_copy` the presenter gives each publication its token and names the replacement and the
+  time of the exchange; the display builds and writes the records exactly as for `gpu_upload`. With no log it hands
+  out no token and times no exchange. A picture the decode session drops before the presenter has it (mailbox,
+  credits, retirement) has only its telemetry disposition.
 - **Replay** of the A26 Wi-Fi capture (the #256 fixture, receiver release simplified, 200 ms hold, 60 Hz passes):
   phone pacing leaves 1 of 2,159 frames superseded and a p99 of 8.4 ms between a drawn frame's spacing and the
   phone's, with paint within two refreshes of its slot at p99; arrival pacing gives 390 superseded (about 325

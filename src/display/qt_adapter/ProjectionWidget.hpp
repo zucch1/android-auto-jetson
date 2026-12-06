@@ -147,7 +147,7 @@ private:
     void expire_stale_fps();
     void sample_refresh() noexcept;
     void finish_pending_pacing() noexcept;
-    // #282: gpu_upload pacing. The observer hands each publication's terminal
+    // #282: GPU-path (upload and zero-copy) pacing. The observer hands each publication's terminal
     // report to a lock-free ring only while a pacing log is set; the GUI
     // thread drains it on publish, stream/idle changes, the 500 ms HUD timer,
     // teardown, log swap and destruction.

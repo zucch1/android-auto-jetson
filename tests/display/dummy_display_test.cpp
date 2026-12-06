@@ -30,6 +30,7 @@
 #include "qt_adapter/UploadNode.hpp"
 #include "../../tools/dummy-display/shutdown_outcome.hpp"
 #include "../../tools/dummy-display/test_control.hpp"
+#include "../../tools/dummy-display/update_pickup.hpp"
 
 #include <QApplication>
 #include <QElapsedTimer>
@@ -1826,6 +1827,38 @@ TEST(DummyDisplayContractRender, FpsReadingExpiresAfterPresentationStall) {
     const auto after = meter.reading(resumed + 31 * kPeriod);
     ASSERT_TRUE(after.has_value());
     EXPECT_NEAR(*after, 30.0, 0.5);
+}
+
+TEST(DummyDisplayContractRender, ZeroCopyWindowUpdatesAreNotHeldBackUnlessTheOperatorSaysSo) {
+    namespace pickup = aa::display::pickup;
+    const QByteArray before = qgetenv(pickup::kIdleTimeVariable);
+    const bool was_set = qEnvironmentVariableIsSet(pickup::kIdleTimeVariable);
+
+    // Unset: no override until the path sets its own.
+    qunsetenv(pickup::kIdleTimeVariable);
+    EXPECT_EQ(pickup::configured_idle_ms(), std::nullopt);
+    pickup::configure_zero_copy();
+    EXPECT_EQ(qgetenv(pickup::kIdleTimeVariable), QByteArray("0"));
+    EXPECT_EQ(pickup::configured_idle_ms(), 0);
+
+    // An operator's value stays.
+    qputenv(pickup::kIdleTimeVariable, "3");
+    pickup::configure_zero_copy();
+    EXPECT_EQ(pickup::configured_idle_ms(), 3);
+
+    // So does one without a number, which is no override: nothing to report.
+    for (const char* value : {"", "soon"}) {
+        qputenv(pickup::kIdleTimeVariable, value);
+        pickup::configure_zero_copy();
+        EXPECT_EQ(qgetenv(pickup::kIdleTimeVariable), QByteArray(value));
+        EXPECT_EQ(pickup::configured_idle_ms(), std::nullopt) << value;
+    }
+
+    if (was_set) {
+        qputenv(pickup::kIdleTimeVariable, before);
+    } else {
+        qunsetenv(pickup::kIdleTimeVariable);
+    }
 }
 
 TEST(DummyDisplayContractRender, PumpRunsAtQualifiedFiveMsPreciseCadence) {
