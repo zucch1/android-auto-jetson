@@ -970,7 +970,10 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
         # violation. Every other clause that did fail stays a FAIL.
         av_clauses = av_crit.get("clauses") or {}
         unscored = av_crit.get("worst_window_mean_ms") is None
-        if unscored and all(ok for name, ok in av_clauses.items() if name != "window_mean"):
+        # With no pair at all after the grace, p99 has nothing to score either.
+        no_scored_pairs = av_crit.get("scored_pairs") == 0
+        exempt = {"window_mean", "p99_abs"} if no_scored_pairs else {"window_mean"}
+        if unscored and all(ok for name, ok in av_clauses.items() if name not in exempt):
             tainted["av_signed_contract"] = "no_scored_windows"
     if same_applies:
         if receiver_media or display_lost:

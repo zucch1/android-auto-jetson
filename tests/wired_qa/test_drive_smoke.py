@@ -617,6 +617,11 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(av["inconclusive"], "no_scored_windows")
         self.assertIn("av_signed_contract:no_scored_windows", res["blocked_on"])
         self.assertTrue(av["clauses"]["coverage"] and av["clauses"]["hard_cap"])
+        # Drives that end inside the grace have no scored pair at all: still unscored.
+        for duration in (5, 8, 10):
+            short = self.analyze(Run(duration=duration))
+            self.assertEqual(short["verdict"], "BLOCKED", (duration, short))
+            self.assertEqual(criterion(short, "av_signed_contract")["inconclusive"], "no_scored_windows")
 
     def test_p3_3_explicit_threshold_keys_replace_repurposed_floor_fps(self) -> None:
         result = self.analyze(Run(fps=30, duration=60))
