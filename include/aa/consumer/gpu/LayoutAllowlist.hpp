@@ -16,14 +16,22 @@ namespace aa::consumer::gpu {
 
 // §3 rule 3: the platform a layout was qualified on. Any field changing
 // refuses every entry recorded on the old value. Collected at run time from
-// public sources only (/etc/nv_tegra_release, the package database, uname and
-// the EGL client the presentation library opened); see PlatformProbe.hpp.
+// public sources only (/etc/nv_tegra_release, the package database, uname,
+// the device tree, the decoder library the process loaded and the EGL client
+// the presentation library opened); see PlatformProbe.hpp.
 struct PlatformFingerprint final {
     std::string l4t_release;                                    // "R39.2.2"
     std::vector<std::pair<std::string, std::string>> packages;  // name -> version
     std::string kernel_release;                                 // uname -r
     std::string egl_vendor;
     std::string egl_version;
+    // The Jetson module: the first (most specific) /proc/device-tree/compatible
+    // entry, e.g. "nvidia,p3768-0000+p3767-0005-super". Empty when unreadable.
+    std::string module;
+    // The decoder library dlopen resolved (realpath) and its content identity
+    // ("fnv1a64:<16 hex>:<bytes>"). Empty when unknown or unreadable.
+    std::string decoder_library;
+    std::string decoder_library_digest;
 
     // Stable text form: fields in a fixed order, packages sorted by name. Two
     // fingerprints are the same platform exactly when these strings match.
@@ -114,15 +122,17 @@ struct LayoutLookup final {
 // §3 rule 2. Causes, in check order: `unknown_configuration` (no entry for
 // route/codec/depth/size), `platform_unlisted` (no entry for this L4T release
 // and multimedia version), `ambiguous_entries` (more than one entry matches;
-// never guessed), `fingerprint_changed`, `entry_not_approved` (provisional),
+// never guessed), `fingerprint_changed` (also when the module or decoder
+// library identity is missing), `entry_not_approved` (provisional),
 // `derivation_invalid` (an entry that cannot derive a layout).
 class LayoutAllowlist final {
 public:
     explicit LayoutAllowlist(std::vector<LayoutEntry> entries);
 
-    // The owner-approved entries compiled into this build. EMPTY until the
-    // owner approves entries from Jetson evidence, so every production lookup
-    // is refused `layout_unqualified` and nothing changes by default.
+    // The owner-approved entries compiled into this build: H.264 and H.265,
+    // 8 bit, at 800x480, 1280x720, 1920x1088 and 2560x1440, on one exact
+    // platform fingerprint (#85, approved 2026-12-04). Any other class or
+    // platform is refused `layout_unqualified`. Route A stays opt-in.
     [[nodiscard]] static const LayoutAllowlist& shipped();
 
     // Production lookup: provisional entries are refused (`entry_not_approved`).

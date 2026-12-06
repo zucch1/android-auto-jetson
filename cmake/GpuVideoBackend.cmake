@@ -117,10 +117,19 @@ if(NOT CMAKE_CROSSCOMPILING)
 endif()
 if(NOT CMAKE_CROSSCOMPILING)
     add_executable(aa_consumer_gpu_test ${AA_GPU_VIDEO_TEST_SOURCES})
-    target_link_libraries(aa_consumer_gpu_test PRIVATE aareceiver-consumer-gpu GTest::gtest_main)
+    target_link_libraries(aa_consumer_gpu_test PRIVATE aareceiver-consumer-gpu GTest::gtest_main ${CMAKE_DL_LIBS})
+    # Two builds of one tiny library: the decoder library replaced after load.
+    foreach(build IN ITEMS 1 2)
+        add_library(aa_gpu_digest_test_library_${build} MODULE tests/consumer/gpu/digest_test_library.cpp)
+        target_compile_definitions(aa_gpu_digest_test_library_${build} PRIVATE AA_DIGEST_TEST_BUILD=${build})
+        add_dependencies(aa_consumer_gpu_test aa_gpu_digest_test_library_${build})
+    endforeach()
     target_compile_definitions(aa_consumer_gpu_test PRIVATE
+        AA_GPU_TEST_DIGEST_LIBRARY_1="$<TARGET_FILE:aa_gpu_digest_test_library_1>"
+        AA_GPU_TEST_DIGEST_LIBRARY_2="$<TARGET_FILE:aa_gpu_digest_test_library_2>"
         AA_ENABLE_GPU_V4L2=$<IF:$<BOOL:${AA_ENABLE_GPU_V4L2}>,1,0>
-        AA_GPU_TEST_MEDIA_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/media")
+        AA_GPU_TEST_MEDIA_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/media"
+        AA_GPU_TEST_QUALIFICATION_FILE="${CMAKE_SOURCE_DIR}/tests/fixtures/gpu/route-a-qualification-allowlist.txt")
     set_target_properties(aa_consumer_gpu_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     list(APPEND AA_GPU_VIDEO_TARGETS aa_consumer_gpu_test)

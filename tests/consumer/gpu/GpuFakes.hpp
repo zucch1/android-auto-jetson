@@ -136,6 +136,29 @@ inline PlatformFingerprint test_platform() {
     platform.kernel_release = "6.8.12-test";
     platform.egl_vendor = "Test Vendor";
     platform.egl_version = "1.5 test";
+    platform.module = "test,module";
+    platform.decoder_library = "/test/libnvv4l2.so";
+    platform.decoder_library_digest = "fnv1a64:0000000000000000:1";
+    return platform;
+}
+
+// The platform the shipped, owner-approved entries name (Orin Nano, L4T R39.2.2).
+inline PlatformFingerprint shipped_platform() {
+    PlatformFingerprint platform;
+    platform.l4t_release = "R39.2.2";
+    platform.packages = {{"libegl1", "1.7.0-1build1"},
+                         {"nvidia-l4t-3d-core", "39.2.2-20261112230500"},
+                         {"nvidia-l4t-core", "39.2.2-20261112230500"},
+                         {"nvidia-l4t-gstreamer", "39.2.2-20261112230500"},
+                         {"nvidia-l4t-kernel", "6.8.12-tegra-39.2.2-20261112230500"},
+                         {"nvidia-l4t-multimedia", "39.2.2-20261112230500"},
+                         {"nvidia-l4t-multimedia-openrm", "39.2.2-20261112230500"}};
+    platform.kernel_release = "6.8.12-1029-tegra";
+    platform.egl_vendor = "NVIDIA";
+    platform.egl_version = "1.5";
+    platform.module = "nvidia,p3768-0000+p3767-0005-super";
+    platform.decoder_library = "/usr/lib/aarch64-linux-gnu/nvidia/libnvv4l2.so";
+    platform.decoder_library_digest = "fnv1a64:0c5c49c53c25f139:1092504";
     return platform;
 }
 

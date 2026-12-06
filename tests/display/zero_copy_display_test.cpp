@@ -348,12 +348,13 @@ TEST(ZeroCopyDisplay, AHealthyShutdownKeepsItsCompletionRecord) {
 TEST(ZeroCopyDisplay, AnUnlistedLayoutIsRefusedAtOpen) {
     auto decoder = std::make_shared<test::MockDecoder>();
     auto value = runtime(decoder);
-    value.allowlist = nullptr; // the shipped, empty one
+    value.allowlist = nullptr; // the shipped one, which has no portrait class
+    value.platform = test::shipped_platform();
     std::vector<std::string> events;
     SessionHooks hooks;
     hooks.on_event = [&](std::string line) { events.push_back(std::move(line)); };
     consumer::DecodeConfig config;
-    config.caps = protocol::VideoProfile{1280, 720, 30};
+    config.caps = protocol::VideoProfile{720, 1280, 30};
     const auto opened = decode_sessions(value, hooks)(config);
     ASSERT_FALSE(opened.has_value());
     EXPECT_EQ(opened.error().code(), ErrorCode::channel_unsupported_capability);
