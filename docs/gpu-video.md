@@ -549,8 +549,9 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   only read after `SOURCE_CHANGE`; NVIDIA's reference sets both plane formats first, which this code does not. The
   controls last for the handle, restarts included:
   - **Complete frames, always.** `DISABLE_COMPLETE_FRAME_INPUT` (`0x990b03`) set to 0: every OUTPUT buffer is one
-    whole access unit, decoded as soon as it arrives. This removes the one-AU hold for every stream, including POC
-    type 2 ones [M: E15].
+    whole access unit, decoded as soon as it arrives. With the decoded picture buffer kept, this removes the one-AU
+    hold for POC type 2 streams; the POC type 0 baseline fixture still waited one AU until `DISABLE_DPB` was set too
+    [M: E15].
   - **No decoded picture buffer, only when the parameter sets prove it is not needed.** `DISABLE_DPB` (`0x990b04`)
     set to 1 removes the POC type 0 hold. NVIDIA documents it for single-reference streams, so the verdict
     (`AccessUnitInfo::dpb == DpbVerdict::skippable`, taken over every SPS the held AU carries and, for H.265, every

@@ -890,10 +890,14 @@ SliceHead slice_head(bool h264, unsigned type, std::uint8_t nal_header, std::spa
             head.delta[1] = bits.se();
         }
     }
-    if (pps->second.redundant_pic_cnt_present) {
-        head.redundant_pic_cnt = bits.ue();
-    }
+    // `complete` covers the picture identity only: a header cut off inside
+    // redundant_pic_cnt still shows a picture boundary. Such a slice counts as
+    // primary, since an unread count proves nothing about it.
     head.complete = bits.good();
+    if (pps->second.redundant_pic_cnt_present) {
+        const std::uint32_t count = bits.ue();
+        head.redundant_pic_cnt = bits.good() ? count : 0;
+    }
     return head;
 }
 

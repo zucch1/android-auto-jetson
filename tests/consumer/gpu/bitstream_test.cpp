@@ -1364,5 +1364,26 @@ TEST(BitstreamFraming, H264ARedundantSliceOnAnotherPpsBelongsToThePicture) {
     EXPECT_EQ(inspect({slice(0, 0, 0), slice(40, 1, 0)}), PictureFraming::several_pictures);
 }
 
+// A slice header cut off inside redundant_pic_cnt has still shown its frame_num:
+// a new frame_num behind a whole picture is a second picture, not a redundant
+// copy of the first.
+TEST(BitstreamFraming, H264AHeaderCutInsideTheRedundantCountStillShowsTheBoundary) {
+    SliceContext context;
+    const auto inspect = [&context](std::initializer_list<std::vector<std::uint8_t>> nals) {
+        return inspect_access_unit(VideoCodec::h264, test::annex_b(nals), &context).framing;
+    };
+    ASSERT_EQ(inspect({test::h264_sps({.vui = false}), test::h264_pps(true, 0),
+                       test::h264_slice({.idr = true, .frame_num = 0, .poc_lsb = 0, .redundant_pic_cnt = 0})}),
+              PictureFraming::whole);
+    // first_mb 0 (1 bit), slice_type P (5), pps_id 0 (1), frame_num (4) and
+    // poc_lsb (6) are 17 bits; the count 1000 starts with nine zero bits, so a
+    // cut after three payload bytes ends inside them. An odd poc_lsb keeps the
+    // last byte nonzero, so it is no trailing_zero_8bits.
+    auto cut = test::h264_slice({.first_mb = 0, .frame_num = 2, .poc_lsb = 5, .redundant_pic_cnt = 1000});
+    cut.resize(1 + 3);
+    EXPECT_EQ(inspect({test::h264_slice({.frame_num = 1, .poc_lsb = 2, .redundant_pic_cnt = 0}), cut}),
+              PictureFraming::several_pictures);
+}
+
 } // namespace
 } // namespace aa::consumer::gpu
