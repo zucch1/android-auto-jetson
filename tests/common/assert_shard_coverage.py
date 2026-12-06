@@ -18,7 +18,7 @@ from run_unittest_shard import discover_sorted_cases, parse_shard, select_cases_
 SHARDED_SUITES = [
     ("wired_drive_smoke", 4, ROOT / "tests/wired_qa", "test*.py"),
     ("wireless_qa_transport", 4, ROOT / "tests/wireless_qa", "test*.py"),
-    ("wired_qualification", 6, ROOT / "tests/qualification", "test_*.py"),
+    ("wired_qualification", 6, ROOT / "tests/qualification", "test*.py"),
     ("wired_recovery_qa_gates", 4, ROOT / "tests/wired_e2e", "test_recovery_qa_gates.py"),
 ]
 

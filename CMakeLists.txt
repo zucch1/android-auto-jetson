@@ -243,7 +243,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         add_test(NAME wired_qualification_${shard} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/common/run_unittest_shard.py"
             --start-dir "${CMAKE_SOURCE_DIR}/tests/qualification"
-            --pattern "test_*.py"
+            --pattern "test*.py"
             --shard "${shard}/6")
         set_tests_properties(wired_qualification_${shard} PROPERTIES TIMEOUT 180)
     endforeach()

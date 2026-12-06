@@ -6,7 +6,7 @@ Discovers every TestCase under --start-dir matching --pattern, sorts cases
 deterministically by unittest test ID, and runs shard K/N (1-based, round-robin
 by index). Because sharding operates on the full discovered inventory rather
 than a hardcoded list of classes or files, newly added TestCase classes and
-test_*.py modules are always included.
+test*.py modules (unittest's default pattern) are always included.
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ def _flatten_suite(suite: unittest.TestSuite) -> list[unittest.TestCase]:
     return cases
 
 
-def discover_sorted_cases(start_dir: Path, pattern: str = "test_*.py") -> list[unittest.TestCase]:
+def discover_sorted_cases(start_dir: Path, pattern: str = "test*.py") -> list[unittest.TestCase]:
     resolved = str(start_dir.resolve())
     loader = unittest.TestLoader()
     suite = loader.discover(start_dir=resolved, top_level_dir=resolved, pattern=pattern)
@@ -52,7 +52,7 @@ def select_shard(cases: list[unittest.TestCase], shard_idx: int, shard_total: in
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run shard K/N of a unittest discover inventory.")
     parser.add_argument("--start-dir", required=True, type=Path)
-    parser.add_argument("--pattern", default="test_*.py")
+    parser.add_argument("--pattern", default="test*.py")
     parser.add_argument("--shard", required=True, help="1-based shard spec K/N")
     return parser.parse_args(argv)
 
