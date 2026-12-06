@@ -47,6 +47,9 @@ receiver ──(unchanged wire: encoded AUs over SOCK_SEQPACKET)──► consum
 - Decode stays in the consumer process [M: it already runs there]. No dmabuf or fence crosses the IPC.
 - No NVIDIA header or struct layout is copied into the tree. A backend that needs an NVIDIA header compiles it in a
   single translation unit behind a switch that is OFF by default. Host CI builds without it.
+- One owner-approved exception, route A only: `StatefulDecoder.cpp` defines two NVIDIA decoder control numbers
+  (§8 "Decoder input mode"), with a comment naming NVIDIA's public decoder documentation as the source. Still no
+  NVIDIA header is included or copied.
 - A path reports separately whether its backend was `not_built`, its runtime is `runtime_missing`, or its layout is
   `layout_unqualified`.
 - The presentation library sees only the public descriptor (§3). The consumer library includes no EGL or Qt header.
@@ -301,6 +304,13 @@ PR 2 moves the existing CPU path onto a worker without changing what callers see
     `all_expected_pictures_then_idle_without_last`). The L4T R39.2.2 decoder never sets LAST [M: E14]; the longest
     silence inside any measured drain was 29 ms [M: E15].
   - `V4L2_EVENT_EOS` is recorded but never completes a drain: a picture may follow it [M: E14].
+  - With complete frames (**Decoder input mode**, below) no picture waits in the decoder. In the measured setup
+    only (Jetson Orin, L4T R39.2.2, both controls, the non-reordering E15 clips) EOS came 0.31-0.32 ms after the
+    flush instead of 6-20 ms [M: E15]; other streams and modes are not measured. LAST is still never set (#300), so
+    the idle bound still ends the drain.
+  - The flush's EOS may come out ahead of the open's `SOURCE_CHANGE` (the open's first event loop reads it before
+    the drain exists). It is latched and given to the drain tracker when the drain is issued, so `drain_eos_event`
+    reports it. A test pins that order.
   - An unknown, unmatched or repeated picture refuses the drain. One still incomplete at its deadline (1 s for the
     stream drains) is `drain_incomplete`: its missing AUs are counted lost and the handle is not reused.
 - **Profile change.** A new `unit.profile` with an IDR (`docs/INTEGRATION-CONTRACT.md` §4) gives a new stream: the
@@ -531,10 +541,112 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
 - **Drain budget.** The 1 s of an end-of-stream drain runs from `end_of_stream()`, a change drain's from its
   detection, including any wait for an OUTPUT buffer to carry the flush (`EAGAIN` is retried); a drain not seen
   complete before it is `drain_incomplete`, and no handle is opened past an expired end of stream.
-- **Measured limitation: the decoder holds pictures.** It returns a picture only after one more access unit is queued
-  (two for the baseline fixture); delimiters, an end-of-sequence NAL and the public display-delay controls (refused)
-  do not change it [M: E15]. Decode latency is therefore at least one frame interval, which §16's decode targets do
-  not allow. It blocks `automatic` eligibility until solved with a public interface or accepted by the owner.
+- **Decoder input mode (it used to hold pictures).** By default the decoder reads OUTPUT buffers as a byte stream and
+  finishes a picture only when the next access unit arrives (two AUs for the POC type 0 baseline fixture). Delimiters,
+  an end-of-sequence NAL and the public display-delay controls (refused) do not change that [M: E15]. Two NVIDIA
+  controls do. `StatefulDecoder::open()` sets them with `VIDIOC_S_EXT_CTRLS` (codec class) between `S_FMT(OUTPUT)`
+  and `REQBUFS(OUTPUT)`. `S_CTRL` is refused. That order is what was measured on R39.2.2, where the CAPTURE format is
+  only read after `SOURCE_CHANGE`; NVIDIA's reference sets both plane formats first, which this code does not. The
+  controls last for the handle, restarts included:
+  - **Complete frames, always.** `DISABLE_COMPLETE_FRAME_INPUT` (`0x990b03`) set to 0: every OUTPUT buffer is one
+    whole access unit, decoded as soon as it arrives. With the decoded picture buffer kept, this removes the one-AU
+    hold for POC type 2 streams; the POC type 0 baseline fixture still waited one AU until `DISABLE_DPB` was set too
+    [M: E15].
+  - **No decoded picture buffer, only when the parameter sets prove it is not needed.** `DISABLE_DPB` (`0x990b04`)
+    set to 1 removes the POC type 0 hold. NVIDIA documents it for single-reference streams, so the verdict
+    (`AccessUnitInfo::dpb == DpbVerdict::skippable`, taken over every SPS the held AU carries and, for H.265, every
+    PPS) needs both decode order and one reference, and a SPS that is sound:
+    - *Sound* means the whole SPS is read to its `rbsp_trailing_bits` with nothing after them, its emulation
+      prevention is valid, and every range the parser meets holds: scaling-list deltas, VUI chroma location, timing
+      fields, HRD counts, restriction fields, `max_dec_frame_buffering >= max_num_ref_frames` for H.264, and for H.265
+      the sub-layer ordering values (each in range, none shrinking towards the higher sub-layers) and no SPS
+      extension. It also means nothing reserved, unknown or self-contradicting: a "shall" of the specification that
+      the SPS breaks gives `unproven`, never a verdict. H.264: `reserved_zero_2bits` behind the constraint flags 0,
+      a `profile_idc` the parser knows, a `level_idc` of Table A-1 whose MaxDpbFrames at this picture size covers
+      `max_num_ref_frames` and `max_dec_frame_buffering`, `aspect_ratio_idc` 0-16 or 255, `video_format` 0-5. H.265:
+      `general_profile_space` 0, `general_profile_idc` 1-11 with the reserved bits of profiles 1-3 clear, reserved
+      sub-layer bits 0, `sps_temporal_id_nesting_flag` 1 with one sub-layer, a known `general_level_idc` whose
+      MaxLumaPs holds the picture and whose MaxDpbSize (A-2) holds `sps_max_dec_pic_buffering_minus1 + 1`, coding
+      and transform block sizes in range with the picture a multiple of the minimum coding block, PCM fields in
+      range, and every reference picture set within the buffer (below). Geometry and colour parse as before; a
+      damaged tail, or any of these, only leaves the verdict `unproven`.
+    - *Decode order*: H.264 `pic_order_cnt_type` 2, or a VUI `max_num_reorder_frames` of 0. A baseline `profile_idc`
+      is **not** proof: it bars B slices, but POC types 0 and 1 can still put I and P pictures out of decode order
+      (an all-I Constrained Baseline stream in POC order 0, 4, 2 is displayed 0, 2, 4). H.265: `sps_max_num_reorder_pics`
+      0 at **every** signalled sub-layer.
+    - *One reference*: H.264 `max_num_ref_frames` at most 1. H.265 `sps_max_dec_pic_buffering_minus1` at most 1 at
+      every signalled sub-layer, no short-term reference picture set naming more than one picture (inter-predicted sets
+      are derived by equations 7-61 and 7-62, where an entry whose shifted POC is 0 drops out; a set longer than
+      `sps_max_dec_pic_buffering_minus1`, which could not be held beside the current picture, is malformed:
+      `unproven`), no long-term pictures, and every PPS of the AU with default active reference counts of one (`num_ref_idx_l0/l1_default_active_minus1`
+      0). Slice headers can override the counts and carry their own sets, but a conforming slice cannot name more
+      pictures than the buffer holds, which the first rule bounds. x265 zerolatency states a buffer of three, so its
+      streams keep the buffer; complete frames alone gave them no hold in the measured clips.
+    - Anything else keeps the buffer: `may_reorder`, `several_references` or `unproven` (any doubt). A B-frame
+      stream with `DISABLE_DPB` comes out in decode order (wrong pictures, no error flag).
+    - POC type 2 streams have no hold with complete frames alone, so the stricter rule costs little there; it
+      matters for POC type 0 (the baseline fixture and, if its SPS says so, a phone).
+  - **One whole picture per OUTPUT buffer, enforced at ingress.** In complete-frame mode a picture split over two
+    buffers decodes into wrong pixels with no error, and two pictures in one buffer share one timestamp and one
+    in-flight record. The receiver forwards each media body with any cached codec headers in front, and the AU
+    contract alone does not guarantee that a body is one picture. `ZeroCopySession::submit()` therefore inspects
+    every unit (`PictureFraming`): bytes that do not start at a start code (the rest of a NAL), a unit whose first
+    picture has no slice at macroblock 0 (`first_mb_in_slice` 0; H.265 `first_slice_segment_in_pic_flag`) or has an
+    unreadable first header, a second picture, or any slice behind an access unit delimiter that followed a picture.
+    A new H.264 picture is found by H.264 §7.4.1.2.4, not by `first_mb_in_slice`: a change of `frame_num`,
+    `pic_parameter_set_id`, `nal_ref_idc` being 0, `pic_order_cnt_lsb` or the delta POC fields, IDR-ness or
+    `idr_pic_id`, or (without redundant slices) a second slice at macroblock 0. So Baseline arbitrary slice order
+    (slices 40 then 0, or 1 then 0, of one picture) is one picture and is accepted. Reading `frame_num` and the POC
+    fields needs the SPS and PPS, which a P unit does not carry: the session keeps a `SliceContext` (the slice-header
+    fields of every SPS and PPS the stream defined) and gives it to every inspection. A unit whose slice headers
+    still cannot be followed falls back to macroblock 0: a second slice there starts a picture. H.265 uses
+    `first_slice_segment_in_pic_flag`, which is exact. Several slices of one picture, parameter sets alone, or a
+    delimiter alone are fine. A unit that fails is **refused
+    with a typed fault, never reassembled**: it does not reach the decoder, the path stops with
+    `codec_unsupported` (cause `access_unit:split_picture` or `access_unit:several_pictures`; the display exits,
+    as for an unsupported colour), and the report's `last_refusal` names it. Reassembly could not be bounded
+    without waiting for the next unit, which would bring the hold back; switching the session to byte-stream mode
+    would rely on decoder timestamp behaviour that has not been measured, and the old mode did not decode such
+    streams either (the continuation's record never matched a picture, so the handle faulted). The
+    first half of a split picture (slices from macroblock 0 on, the rest in the next unit) is indistinguishable from a
+    whole picture: where a slice ends is known only by decoding it. So it is decoded and may be shown, damaged or
+    concealed by the decoder, before its continuation shows the split (that unit has no slice at macroblock 0, or
+    starts a new picture); at most that one picture was shown wrong, and the stream stops. `queue_output()`
+    still copies each unit into exactly one buffer and refuses a unit that does not fit, never splitting it.
+  - **The built-in picture runs under the same mode.** The controls last for the handle, and the built-in known IDR
+    (§8 "Opening a qualified-layout handle") is decoded on it before the stream's first access unit. So
+    `DISABLE_DPB` is asked only when the stream's SPS **and** the known IDR's own SPS prove it
+    (`inspect_access_unit()` of the known access unit, `skippable`); otherwise the handle opens with the buffer kept.
+    The built-in H.264 IDRs are `skippable`; the built-in H.265 ones state a buffer of three (`several_references`),
+    so a single-reference H.265 stream keeps the buffer until H.265 pictures with a single-reference SPS are
+    built in. The alternative, a handle opened with the buffer kept for qualification and switched afterwards, does
+    not exist: the control is set before the buffers are requested and is not changed on a running decoder. The
+    qualification semantics (same decoder, same restart, no reopening) stay as they were.
+  - **Refused controls are not a fault.** The open goes on with what the decoder keeps. Each refused control is
+    logged as `gpu_decoder_control_refused` with `control`, `errno`, the settings that are in effect
+    (`complete_frames`, `disable_dpb`: `applied`, `refused` or `not_requested`) and `input_mode`, and counted in the
+    report. Three outcomes besides both applied:
+    - `held`: complete frames refused, `DISABLE_DPB` refused or not asked. The default mode, today's hold.
+    - `held_dpb_off`: complete frames refused but `DISABLE_DPB` asked and taken. The hold is still there, with the
+      buffer off: pictures arrive in decode order, which the verdict showed to be the output order. This is not the
+      default mode.
+    - `partial`: complete frames taken, `DISABLE_DPB` refused. The decoded picture buffer is kept, so pictures stay in
+      output order and safe, and a POC type 0 stream keeps the reorder hold. A stream with no reordering (POC type 2,
+      or none stated) MAY come out before the next access unit, but this is not promised: measurement E15 (a POC
+      type 0 Baseline stream with zero reorder frames) still showed up to one AU of hold with the buffer retained.
+      The refusal is logged (`gpu_decoder_control_refused`, `input_mode: partial`) and the handle stays out of
+      `automatic` as before; the code does not change the mode of a refusal.
+  - `gpu_open` logs `complete_frames` and `disable_dpb`, and the SPS facts and verdict: `profile_idc`, `poc_type`,
+    `max_num_reorder`, `max_references` (-1 when not stated) and `dpb_gate` (`skippable`, `several_references`,
+    `may_reorder` or `unproven`).
+  - `MAX_PERFORMANCE` is left out: it does not help latency and it changes `MIN_BUFFERS_FOR_CAPTURE`.
+  - A changed SPS reopens the handle (a parameter set the handle does not run with), and the new open decides its
+    own mode: a stream that starts to reorder goes from `DISABLE_DPB` applied to not requested. A test pins it.
+  - With both controls, every non-reordering clip measured returns picture N before AU N+1 is queued, 6-22 ms after
+    `QBUF`, against 105-200 ms before. Pixels and the capture layout are unchanged [M: E15]. `automatic` stays
+    blocked by §10's gates as before. The phone streams' POC type, reorder depth and reference count still need a
+    live run (#79): the new `gpu_open` fields record them, and a phone SPS that is POC type 0 without a
+    `bitstream_restriction` of 0 keeps the buffer, so keeps one picture of hold.
 - **Left for PR 4b-2:** the presenter (import cache, fences, `ContextFinished`), the display decode session and
   `--video-path=gpu_zero_copy`.
 
@@ -825,7 +937,8 @@ compatible, in the existing `a{ss}` style.
 
 Facts [M]:
 - **Route A (V4L2).** Public Linux V4L2 and DRM interfaces at build time, plus libv4l2. No NVIDIA SDK headers and no
-  direct NvBufSurface calls.
+  direct NvBufSurface calls. The owner approved defining two NVIDIA decoder control numbers in our source (§8
+  "Decoder input mode"), named after NVIDIA's public decoder documentation, still with no NVIDIA header.
   - At run time on this image it relies on NVIDIA's user-space media stack: libv4l2 is NVIDIA's LGPL-2.1 build, and
     it loads NVIDIA's proprietary decoder plugin. It also relies on NVIDIA's EGL driver.
   - It also relies on conventions that were observed but not documented: the plane offset and the layout (§3,
@@ -1163,9 +1276,41 @@ provisional entries derived from E14).
 - A lone known IDR raised no `SOURCE_CHANGE` within 1.5 s. With the empty buffer behind it, `SOURCE_CHANGE` came after
   3-4 ms and the picture and EOS after 23-32 ms. With an access-unit delimiter appended, `SOURCE_CHANGE` came but the
   picture waited for the flush. `CMD_STOP` could not be issued on a lone IDR (CAPTURE is never set up).
-- Pictures of access units sent 100 ms apart: one AU behind for x264 clips (median latency 105-113 ms), two for the
-  baseline fixture. Delimiters, a delimiter in its own buffer, an end-of-sequence NAL (development run only) and
-  `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)`, which the decoder refused, did not change it.
+- Pictures of access units sent 100 ms apart, without the input-mode controls: one AU behind for x264 clips (median
+  latency 105-113 ms), two for the baseline fixture. Delimiters, a delimiter in its own buffer, an end-of-sequence
+  NAL (development run only) and `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY(_ENABLE)`, which the decoder refused, did not
+  change it.
+- **Input mode** (2026-12-05, same platform; §8 "Decoder input mode"). Clips through `StatefulDecoder`, 30 AUs
+  100 ms apart, latency from `QBUF` to `DQBUF`, p50 / max:
+
+  | Clip | SPS | Without controls | Complete frames + gate |
+  |---|---|---|---|
+  | x264 720p | POC 2, reorder 0 | hold 1, 111 / 119 ms | hold 0, 12.0 / 12.2 ms (DPB off) |
+  | x264 1080p | POC 2, reorder 0 | hold 1, 120 / 121 ms | hold 0, 22.0 / 22.5 ms (DPB off) |
+  | x265 720p | reorder 0 | hold 1, 106 / 106 ms | hold 0, 5.9 / 6.3 ms (DPB off) |
+  | x265 1080p | reorder 0 | hold 1, 112 / 115 ms | hold 0, 12.2 / 13.8 ms (DPB off) |
+  | baseline fixture 720p | profile 66, POC 0, reorder 0, 1 reference | hold 2, 201 / 206 ms | hold 0, 8.9 / 9.0 ms (DPB off) |
+  | x264 720p, 4 references | POC 2, reorder 0 | hold 1, 113 / 117 ms | hold 0, 12.8 / 19.9 ms (DPB off) |
+  | x264 720p, B-frames | POC 0, reorder 2 | hold 5 | hold 4 (DPB kept, by the gate) |
+
+  These rows were measured when the gate also accepted `profile_idc` 66 and any H.265 stream with reorder 0 (the
+  earlier PR head). Under the current rule (§8 "Decoder input mode") the baseline fixture keeps `DISABLE_DPB`, and the
+  x264 720p and 1080p rows do if their SPS states one reference (not recorded then); the x265 rows (buffer of three)
+  and the 4-reference row keep the buffer. Complete frames
+  alone gave the generated x264 and x265 clips hold 0 and the baseline fixture at most 1; the 4-reference clip and the
+  committed x265 clips with the buffer kept are not measured yet. The new `Mode::complete_frames` run of
+  `MeasuresTheHoldOfClipFiles` measures them.
+
+  - Complete frames alone (DPB kept) gave hold 0 for the generated x264/x265 clips, and hold at most 1 for the
+    baseline fixture.
+  - EOS came 0.31-0.32 ms after the flush with both controls, against 6-20 ms without. LAST was never set.
+  - All 8 known-IDR classes: `MIN_BUFFERS_FOR_CAPTURE` (5 for H.264, 7 for H.265), the granted count, pitch, plane-1
+    offset and allocation size were the same with and without the controls.
+  - A lone known IDR now raises `SOURCE_CHANGE` and decodes in 12-25 ms without a flush. EOS still needs the
+    flush, so the open sequence still queues it.
+  - The research behind this (gst `nvv4l2decoder` ioctl trace, refused alternatives, PSNR of each mode, split AUs)
+    is outside the repository. With the B-frame clip, `DISABLE_DPB` gave 15 dB, and an AU split over two buffers
+    gave 17 dB.
 - A 5 s presenter pause holding its three credits: 150 of 150 paced AUs decoded (H.264 and H.265 720p).
 - A wrong modifier (`0x0300000000606010`) was refused as `known_frame_mismatch` before anything was published.
 - One open took 1015 ms (`drain_incomplete`; device open 359 ms, capture setup 558 ms) while the test harness held

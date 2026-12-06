@@ -57,7 +57,8 @@ set(AA_GPU_V4L2_SOURCES
     src/consumer/v4l2_adapter/GpuPathState.cpp
     src/consumer/v4l2_adapter/ZeroCopySession.cpp)
 set(AA_GPU_V4L2_TEST_SOURCES
-    tests/consumer/gpu/zero_copy_session_test.cpp)
+    tests/consumer/gpu/zero_copy_session_test.cpp
+    tests/consumer/gpu/stateful_decoder_test.cpp)
 foreach(source IN LISTS AA_GPU_VIDEO_SOURCES AA_GPU_VIDEO_TEST_SOURCES AA_GPU_V4L2_SOURCES AA_GPU_V4L2_TEST_SOURCES)
     if(NOT EXISTS "${CMAKE_SOURCE_DIR}/${source}")
         message(FATAL_ERROR "AA_GPU_VIDEO_SOURCE_MISSING: ${source} (GPU video source inventory)")
@@ -118,13 +119,15 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_executable(aa_consumer_gpu_test ${AA_GPU_VIDEO_TEST_SOURCES})
     target_link_libraries(aa_consumer_gpu_test PRIVATE aareceiver-consumer-gpu GTest::gtest_main)
     target_compile_definitions(aa_consumer_gpu_test PRIVATE
-        AA_ENABLE_GPU_V4L2=$<IF:$<BOOL:${AA_ENABLE_GPU_V4L2}>,1,0>)
+        AA_ENABLE_GPU_V4L2=$<IF:$<BOOL:${AA_ENABLE_GPU_V4L2}>,1,0>
+        AA_GPU_TEST_MEDIA_DIR="${CMAKE_SOURCE_DIR}/tests/fixtures/media")
     set_target_properties(aa_consumer_gpu_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     list(APPEND AA_GPU_VIDEO_TARGETS aa_consumer_gpu_test)
     if(TARGET aareceiver-consumer-gpu-v4l2)
         add_executable(aa_consumer_gpu_v4l2_test ${AA_GPU_V4L2_TEST_SOURCES})
         target_link_libraries(aa_consumer_gpu_v4l2_test PRIVATE aareceiver-consumer-gpu-v4l2 GTest::gtest_main)
+        target_include_directories(aa_consumer_gpu_v4l2_test PRIVATE src/consumer/v4l2_adapter)
         target_compile_definitions(aa_consumer_gpu_v4l2_test PRIVATE
             AA_GPU_TEST_FIXTURE_720P="${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264")
         set_target_properties(aa_consumer_gpu_v4l2_test PROPERTIES

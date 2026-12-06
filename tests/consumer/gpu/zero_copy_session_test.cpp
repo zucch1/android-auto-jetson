@@ -4,6 +4,7 @@
 // leases and credits, faults and reopens, and bounded hung calls (#297 F2).
 #include "GpuFakes.hpp"
 #include "MockDecoder.hpp"
+#include "SpsWriter.hpp"
 
 #include <aa/consumer/gpu/ZeroCopySession.hpp>
 #include <aa/consumer/gpu/Bitstream.hpp>
@@ -110,6 +111,7 @@ struct Harness {
     std::vector<std::uint64_t> detached; // generations the session retired
     std::vector<std::string> events;
     std::uint64_t next_frame{1};
+    VideoCodec codec{VideoCodec::h264};
     std::unique_ptr<ZeroCopySession> session;
 
     explicit Harness(test::MockKnobs knobs = {}) : decoder(std::make_shared<MockDecoder>(knobs)) {}
@@ -130,14 +132,16 @@ struct Harness {
         runtime.checker = checker;
         runtime.fences = fences;
         runtime.platform = test::test_platform();
-        runtime.allowlist = std::make_shared<LayoutAllowlist>(std::vector<LayoutEntry>{mock_entry(status)});
+        LayoutEntry entry = mock_entry(status);
+        entry.codec = codec;
+        runtime.allowlist = std::make_shared<LayoutAllowlist>(std::vector<LayoutEntry>{entry});
         runtime.state = state;
         runtime.prewarm = prewarm;
         return runtime;
     }
     ZeroCopyConfig config() {
         ZeroCopyConfig config;
-        config.caps = protocol::VideoProfile{1280, 720, 30};
+        config.caps = protocol::VideoProfile{1280, 720, 30, codec};
         config.on_picture = [this](const ZeroCopyPicture& picture) {
             const std::lock_guard lock{mutex};
             seen.push_back(picture.frame);
@@ -546,6 +550,450 @@ TEST(ZeroCopySession, OpensThroughTheQualifiedSequenceDrainsWithoutLastAndNeverP
     harness.session->close();
     EXPECT_EQ(harness.decoder->closes(), harness.decoder->opens());
     EXPECT_FALSE(harness.state->restart_required());
+}
+
+// §8 "Decoder input mode" -------------------------------------------------
+
+// Annex-B of NALs given without start codes.
+std::vector<std::uint8_t> annex_b_of(const std::vector<std::vector<std::uint8_t>>& nals) {
+    std::vector<std::uint8_t> au;
+    for (const auto& nal : nals) {
+        au.insert(au.end(), {0, 0, 0, 1});
+        au.insert(au.end(), nal.begin(), nal.end());
+    }
+    return au;
+}
+
+// The known 720p IDR with its SPS replaced by `sps` (header included).
+std::vector<std::uint8_t> idr_with_sps(const std::vector<std::uint8_t>& sps) {
+    const auto au = idr_au();
+    const auto info = inspect_access_unit(VideoCodec::h264, au);
+    std::vector<std::vector<std::uint8_t>> nals;
+    for (const auto& set : info.parameter_sets) {
+        nals.push_back((set.front() & 0x1fU) == 7 ? sps : set);
+    }
+    // The slices: everything from the first IDR slice NAL on.
+    for (std::size_t at = 0; at + 3 < au.size(); ++at) {
+        if (au[at] == 0 && au[at + 1] == 0 && au[at + 2] == 1 && (au[at + 3] & 0x1fU) == 5) {
+            auto result = annex_b_of(nals);
+            result.insert(result.end(), {0, 0, 1});
+            result.insert(result.end(), au.begin() + static_cast<std::ptrdiff_t>(at + 3), au.end());
+            return result;
+        }
+    }
+    return {};
+}
+
+// A P slice of the known 720p IDR's stream (header, then filler): the slice
+// header fields come from that IDR's own parameter sets.
+std::vector<std::uint8_t> p_slice(std::uint32_t first_mb, std::uint32_t frame_num = 1, std::uint8_t data = 0xa5) {
+    SliceContext context;
+    static_cast<void>(inspect_access_unit(VideoCodec::h264, idr_au(), &context));
+    const auto& sps = context.sps.begin()->second;
+    EXPECT_LE(sps.poc_type, 2);
+    return test::h264_slice({.first_mb = first_mb,
+                             .frame_num = frame_num,
+                             .poc_lsb = 2 * frame_num,
+                             .pps_id = context.pps.begin()->first,
+                             .frame_num_bits = sps.frame_num_bits,
+                             .poc_lsb_bits = sps.poc_type == 0 ? sps.poc_lsb_bits : 0U,
+                             .data = data});
+}
+
+std::string event_line(Harness& harness, const std::string& name) {
+    const std::lock_guard lock{harness.mutex};
+    for (auto it = harness.events.rbegin(); it != harness.events.rend(); ++it) {
+        if (it->find("\"event\":\"" + name + "\"") != std::string::npos) {
+            return *it;
+        }
+    }
+    return {};
+}
+
+bool contains(const std::string& line, const std::string& text) { return line.find(text) != std::string::npos; }
+
+TEST(ZeroCopyInputMode, WholeFramesAndNoReorderBufferBringOutEachPictureWithoutTheNextAu) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    // Nothing else is queued: the IDR's own picture comes out (no hold).
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty(); }));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.frames().back() == 2; }));
+    const std::vector<std::pair<std::uint32_t, std::int32_t>> controls{{test::kMockCompleteFrameControl, 0},
+                                                                       {test::kMockDisableDpbControl, 1}};
+    EXPECT_EQ(harness.decoder->controls_set(), controls);
+    const auto open = event_line(harness, "gpu_open");
+    EXPECT_TRUE(contains(open, "\"complete_frames\":\"applied\"")) << open;
+    EXPECT_TRUE(contains(open, "\"disable_dpb\":\"applied\"")) << open;
+    EXPECT_TRUE(contains(open, "\"profile_idc\":66")) << open;
+    EXPECT_TRUE(contains(open, "\"poc_type\":")) << open;
+    EXPECT_TRUE(contains(open, "\"max_num_reorder\":")) << open;
+    EXPECT_FALSE(harness.saw_event("gpu_decoder_control_refused"));
+    const auto report = harness.session->report();
+    EXPECT_EQ(report.decoder_controls_refused, 0U);
+    EXPECT_FALSE(report.worker_fault);
+}
+
+TEST(ZeroCopyInputMode, ARefusedInputModeKeepsTheHoldAndIsNoFault) {
+    Harness harness; // the mock refuses both controls
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().opens == 1; }));
+    // Today's behaviour: the IDR's picture waits for the next access unit.
+    EXPECT_FALSE(harness.pump_until([&] { return !harness.frames().empty(); }, 150ms));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty(); }));
+    EXPECT_EQ(harness.frames().front(), 1U);
+    const auto report = harness.session->report();
+    EXPECT_FALSE(report.worker_fault) << report.last_refusal;
+    EXPECT_EQ(report.faults, 0U);
+    EXPECT_EQ(report.opens, 1U);
+    EXPECT_EQ(report.decoder_controls_refused, 2U);
+    const auto open = event_line(harness, "gpu_open");
+    EXPECT_TRUE(contains(open, "\"complete_frames\":\"refused\"")) << open;
+    EXPECT_TRUE(contains(open, "\"disable_dpb\":\"refused\"")) << open;
+    const auto refused = event_line(harness, "gpu_decoder_control_refused");
+    EXPECT_TRUE(contains(refused, "\"capture_generation\":")) << refused;
+    EXPECT_TRUE(harness.saw_event("\"control\":\"complete_frames\",\"errno\":22,\"input_mode\":\"held\""));
+    EXPECT_TRUE(harness.saw_event("\"control\":\"disable_dpb\",\"errno\":22,\"input_mode\":\"held\""));
+}
+
+TEST(ZeroCopyInputMode, ARefusedReorderControlAloneIsPartial) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true, .refuses_dpb = true}};
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty(); }));
+    const auto report = harness.session->report();
+    EXPECT_FALSE(report.worker_fault);
+    EXPECT_EQ(report.decoder_controls_refused, 1U);
+    EXPECT_TRUE(harness.saw_event("\"control\":\"disable_dpb\",\"errno\":22,\"input_mode\":\"partial\""));
+    EXPECT_FALSE(harness.saw_event("\"control\":\"complete_frames\""));
+    const auto open = event_line(harness, "gpu_open");
+    EXPECT_TRUE(contains(open, "\"complete_frames\":\"applied\"")) << open;
+    EXPECT_TRUE(contains(open, "\"disable_dpb\":\"refused\"")) << open;
+}
+
+TEST(ZeroCopyInputMode, AStreamThatMayReorderKeepsTheReorderBuffer) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.open();
+    // Main profile, POC type 0, two pictures of reordering stated.
+    const auto au = idr_with_sps(test::h264_sps({}));
+    const auto info = inspect_access_unit(VideoCodec::h264, au);
+    ASSERT_TRUE(info.self_configuring(VideoCodec::h264));
+    ASSERT_EQ(info.dpb, DpbVerdict::may_reorder);
+    ASSERT_TRUE(harness.submit(au));
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty(); })) << harness.session->report().last_refusal;
+    const std::vector<std::pair<std::uint32_t, std::int32_t>> controls{{test::kMockCompleteFrameControl, 0}};
+    EXPECT_EQ(harness.decoder->controls_set(), controls);
+    const auto open = event_line(harness, "gpu_open");
+    EXPECT_TRUE(contains(open, "\"poc_type\":0,\"max_num_reorder\":2")) << open;
+    EXPECT_TRUE(contains(open, "\"complete_frames\":\"applied\"")) << open;
+    EXPECT_TRUE(contains(open, "\"disable_dpb\":\"not_requested\"")) << open;
+    EXPECT_TRUE(contains(open, "\"max_references\":1,\"dpb_gate\":\"may_reorder\"")) << open;
+    EXPECT_EQ(harness.session->report().decoder_controls_refused, 0U);
+}
+
+TEST(ZeroCopyInputMode, AStreamWithSeveralReferencesKeepsTheBuffer) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_with_sps(test::h264_sps({.poc_type = 2, .max_num_ref_frames = 4, .vui = false}))));
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty(); })) << harness.session->report().last_refusal;
+    const std::vector<std::pair<std::uint32_t, std::int32_t>> controls{{test::kMockCompleteFrameControl, 0}};
+    EXPECT_EQ(harness.decoder->controls_set(), controls);
+    const auto open = event_line(harness, "gpu_open");
+    EXPECT_TRUE(contains(open, "\"max_references\":4,\"dpb_gate\":\"several_references\"")) << open;
+}
+
+// A new SPS reopens the handle, and the new one asks for its own mode: a
+// stream that starts to reorder gets the decoded picture buffer back.
+TEST(ZeroCopyInputMode, AChangedSpsReopensWithTheReorderBufferBackOn) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty(); }));
+    EXPECT_TRUE(contains(event_line(harness, "gpu_open"), "\"disable_dpb\":\"applied\""));
+    ASSERT_TRUE(harness.submit(idr_with_sps(test::h264_sps({}))));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().opens == 2 && harness.frames().back() == 2; }))
+        << harness.session->report().last_refusal;
+    const std::vector<std::pair<std::uint32_t, std::int32_t>> controls{{test::kMockCompleteFrameControl, 0},
+                                                                       {test::kMockDisableDpbControl, 1},
+                                                                       {test::kMockCompleteFrameControl, 0}};
+    EXPECT_EQ(harness.decoder->controls_set(), controls);
+    EXPECT_TRUE(contains(event_line(harness, "gpu_open"), "\"disable_dpb\":\"not_requested\""));
+    EXPECT_FALSE(harness.session->report().worker_fault);
+}
+
+TEST(ZeroCopyInputMode, ARefusedCompleteFrameControlAloneKeepsTheHoldWithTheBufferOff) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true, .refuses_complete_frames = true}};
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().opens == 1; }));
+    EXPECT_FALSE(harness.pump_until([&] { return !harness.frames().empty(); }, 150ms)); // held
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty(); }));
+    const auto report = harness.session->report();
+    EXPECT_FALSE(report.worker_fault);
+    EXPECT_EQ(report.decoder_controls_refused, 1U);
+    EXPECT_TRUE(harness.saw_event("\"control\":\"complete_frames\",\"errno\":22,\"input_mode\":\"held_dpb_off\","
+                                  "\"complete_frames\":\"refused\",\"disable_dpb\":\"applied\""));
+    EXPECT_FALSE(harness.saw_event("\"control\":\"disable_dpb\""));
+    const auto open = event_line(harness, "gpu_open");
+    EXPECT_TRUE(contains(open, "\"complete_frames\":\"refused\",\"disable_dpb\":\"applied\"")) << open;
+}
+
+// §8: the open's flush may bring EOS out ahead of the SOURCE_CHANGE. The event
+// still counts for that drain.
+TEST(ZeroCopySession, AnEosAheadOfTheSourceChangeIsKeptForTheOpenDrain) {
+    for (const bool early : {false, true}) {
+        SCOPED_TRACE(early);
+        Harness harness{test::MockKnobs{.accepts_input_mode = true, .eos_before_source_change = early}};
+        harness.open();
+        ASSERT_TRUE(harness.submit(idr_au()));
+        ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty(); })) << harness.session->report().last_refusal;
+        const auto open = event_line(harness, "gpu_open");
+        EXPECT_TRUE(contains(open, "\"drain_eos_event\":1")) << open;
+    }
+}
+
+// §8 "Decoder input mode": one OUTPUT buffer is one whole picture. A unit that
+// is only part of one, or holds two, would decode wrong with no error flag: it
+// never reaches the decoder, and the stream stops with a typed fault.
+TEST(ZeroCopyInputMode, ASplitOrDoubledPictureStopsTheStreamBeforeTheDecoder) {
+    const std::vector<std::uint8_t> later_slice{0, 0, 0, 1, 0x41, 0x46, 0x84, 0x40}; // first_mb_in_slice 1
+    const std::vector<std::uint8_t> rest_of_a_nal{0x21, 0x40, 0x7f, 0x80};
+    const std::vector<std::uint8_t> delimiter{0, 0, 0, 1, 0x09, 0xf0};
+    auto two = p_au();
+    two.insert(two.end(), two.begin(), two.end()); // a copy of itself
+    auto delimited = p_au();
+    delimited.insert(delimited.end(), delimiter.begin(), delimiter.end());
+    const auto second = p_au();
+    delimited.insert(delimited.end(), second.begin(), second.end());
+    auto doubled_idr = idr_au();
+    const auto picture = p_au();
+    doubled_idr.insert(doubled_idr.end(), picture.begin(), picture.end());
+    struct Case {
+        const char* name;
+        std::vector<std::uint8_t> unit;
+        const char* cause;
+        bool entry; // sent first, ahead of any open
+    };
+    for (const Case& each : {Case{"second part of a picture", later_slice, "access_unit:split_picture", false},
+                             Case{"second part of a NAL", rest_of_a_nal, "access_unit:split_picture", false},
+                             Case{"two pictures", two, "access_unit:several_pictures", false},
+                             Case{"delimiter between", delimited, "access_unit:several_pictures", false},
+                             Case{"two pictures at entry", doubled_idr, "access_unit:several_pictures", true}}) {
+        SCOPED_TRACE(each.name);
+        Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+        harness.release_delivered = true;
+        harness.open();
+        std::size_t buffers = 0;
+        if (!each.entry) {
+            ASSERT_TRUE(harness.submit(idr_au()));
+            ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty(); }));
+            buffers = harness.decoder->output_payloads().size();
+        }
+        const auto refused = harness.submit(each.unit);
+        ASSERT_FALSE(refused.has_value());
+        EXPECT_EQ(refused.error().code(), ErrorCode::codec_unsupported);
+        const auto report = harness.session->report();
+        EXPECT_EQ(report.worker_fault, ErrorCode::codec_unsupported);
+        EXPECT_TRUE(contains(report.last_refusal, each.cause)) << report.last_refusal;
+        EXPECT_FALSE(harness.submit(idr_au()).has_value()); // terminal
+        harness.session->close();
+        EXPECT_EQ(harness.decoder->output_payloads().size(), buffers);
+    }
+}
+
+// Several slices of one picture in one unit are one picture.
+TEST(ZeroCopyInputMode, APictureOfSeveralSlicesIsOneBuffer) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    const auto sliced = annex_b_of({p_slice(0), p_slice(1)});
+    ASSERT_TRUE(harness.submit(sliced));
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty() && harness.frames().back() == 2; }));
+    EXPECT_EQ(harness.decoder->output_payloads().back(), sliced);
+}
+
+// Baseline arbitrary slice order: a complete picture whose slices come as
+// first_mb_in_slice 40, then 0 (or 1, 0), is one picture, not a split one.
+// What starts a picture is the first-slice rule of H.264 §7.4.1.2.4.
+TEST(ZeroCopyInputMode, ASliceOrderThatDoesNotStartAtMacroblockZeroIsOnePicture) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    const std::vector<std::vector<std::uint8_t>> units{annex_b_of({p_slice(40, 1), p_slice(0, 1)}),
+                                                       annex_b_of({p_slice(1, 2), p_slice(0, 2)}),
+                                                       annex_b_of({p_slice(0, 3), p_slice(40, 3)})};
+    for (const auto& unit : units) {
+        ASSERT_TRUE(harness.submit(unit)) << harness.session->report().last_refusal;
+    }
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty() && harness.frames().back() == 4; }));
+    EXPECT_FALSE(harness.session->report().worker_fault);
+    const auto payloads = harness.decoder->output_payloads();
+    ASSERT_EQ(payloads.size(), units.size() + 2); // the known IDR, the IDR, the units
+    EXPECT_EQ(std::vector<std::vector<std::uint8_t>>(payloads.end() - 3, payloads.end()), units);
+}
+
+// A unit the session refuses never reaches the decoder, so what it carries must
+// not reach the slice context either: a PPS in a unit refused for its timestamp
+// (it is not newer than the last) may not change how the next slices are read.
+// POC type 0, whose slice headers carry delta_pic_order_cnt_bottom when the PPS
+// says so.
+TEST(ZeroCopyInputMode, ARefusedUnitsParameterSetsDoNotChangeHowLaterSlicesAreRead) {
+    const auto entry = idr_with_sps(test::h264_sps({}));
+    SliceContext known;
+    static_cast<void>(inspect_access_unit(VideoCodec::h264, entry, &known));
+    ASSERT_EQ(known.pps.size(), 1U);
+    const std::uint32_t pps_id = known.pps.begin()->first;
+    ASSERT_EQ(known.pps.begin()->second.sps_id, 0U); // the writer's PPS names SPS 0
+    ASSERT_FALSE(known.pps.begin()->second.bottom_poc_present);
+    ASSERT_EQ(known.sps.at(0).poc_type, 0U);
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(entry));
+    // The same PPS ID with bottom_field_pic_order_in_frame_present_flag set,
+    // under a timestamp that is not newer: refused as it is.
+    ipc::VideoAccessUnit stale;
+    stale.frame = 99;
+    stale.sequence = 990;
+    stale.timestamp_ns = 1;
+    stale.payload = annex_b_of({test::h264_pps(false, pps_id, true)});
+    const auto refused = harness.session->submit(stale);
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().code(), ErrorCode::invalid_argument);
+    // A two-slice picture whose slices differ only in their data: read with the
+    // refused flag, the first bits of the data would be a delta_bottom that differs.
+    const auto slice = [pps_id](std::uint32_t first_mb, std::uint8_t data) {
+        return test::h264_slice({.first_mb = first_mb, .frame_num = 1, .poc_lsb = 2, .pps_id = pps_id, .data = data});
+    };
+    const auto sliced = annex_b_of({slice(0, 0xa5), slice(1, 0x5a)});
+    ASSERT_TRUE(harness.submit(sliced)) << harness.session->report().last_refusal;
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty() && harness.frames().back() == 2; }));
+    EXPECT_FALSE(harness.session->report().worker_fault);
+    EXPECT_EQ(harness.decoder->output_payloads().back(), sliced);
+}
+
+// A real second picture in the unit is refused whichever order its slices
+// are in, and so is the tail of a picture.
+TEST(ZeroCopyInputMode, TwoPicturesOrATailAreRefusedWhateverTheSliceOrder) {
+    struct Case {
+        const char* name;
+        std::vector<std::uint8_t> unit;
+        const char* cause;
+    };
+    for (const Case& each : {Case{"two pictures", annex_b_of({p_slice(0, 1), p_slice(0, 2)}), "access_unit:several_pictures"},
+                             Case{"two pictures, the second out of order",
+                                  annex_b_of({p_slice(0, 1), p_slice(40, 2), p_slice(0, 2)}),
+                                  "access_unit:several_pictures"},
+                             Case{"a tail", annex_b_of({p_slice(40), p_slice(41)}), "access_unit:split_picture"}}) {
+        SCOPED_TRACE(each.name);
+        Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+        harness.release_delivered = true;
+        harness.open();
+        ASSERT_TRUE(harness.submit(idr_au()));
+        const auto refused = harness.submit(each.unit);
+        ASSERT_FALSE(refused.has_value());
+        EXPECT_EQ(refused.error().code(), ErrorCode::codec_unsupported);
+        EXPECT_TRUE(contains(harness.session->report().last_refusal, each.cause)) << harness.session->report().last_refusal;
+    }
+}
+
+// A parameter set behind the picture begins the next access unit. Kept, it
+// would let the unit's final sets hide the SPS the picture used: here a
+// four-reference SPS of the same ID is redefined as the safe one after the IDR,
+// and the unit must not reach the handle opened with the DPB off.
+TEST(ZeroCopyInputMode, AParameterSetAfterThePictureIsRefused) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    // The same sequence twice, apart from the number of references.
+    const test::H264Sps base{.profile_idc = 66, .poc_type = 2, .max_num_ref_frames = 1, .vui = false};
+    test::H264Sps several = base;
+    several.max_num_ref_frames = 4;
+    const auto safe = test::h264_sps(base);
+    const auto unsafe = test::h264_sps(several);
+    const auto idr = test::h264_slice({.idr = true, .frame_num = 0, .poc_lsb = 0});
+    const auto opened = annex_b_of({safe, test::h264_pps(), idr});
+    ASSERT_EQ(inspect_access_unit(VideoCodec::h264, opened).dpb, DpbVerdict::skippable);
+    ASSERT_TRUE(harness.submit(opened)) << harness.session->report().last_refusal;
+    const auto queued = harness.decoder->output_payloads().size();
+    const auto refused = harness.submit(annex_b_of({unsafe, test::h264_pps(), idr, safe}));
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().code(), ErrorCode::codec_unsupported);
+    EXPECT_TRUE(contains(harness.session->report().last_refusal, "access_unit:several_pictures"))
+        << harness.session->report().last_refusal;
+    EXPECT_EQ(harness.decoder->output_payloads().size(), queued);
+}
+
+// The mode of the decoder lasts for the handle, so also for the built-in
+// picture that qualifies it: that picture's SPS must pass the same gate. The
+// built-in H.265 pictures state a buffer of three, so a single-reference H.265
+// stream still opens with the buffer kept; the H.264 ones pass.
+TEST(ZeroCopyInputMode, ABuiltInPictureThatFailsTheGateKeepsTheBufferForTheHandle) {
+    const KnownIdr* known = find_known_idr(VideoCodec::h265, 8, 1280, 720);
+    ASSERT_NE(known, nullptr);
+    ASSERT_NE(inspect_access_unit(VideoCodec::h265, known->access_unit).dpb, DpbVerdict::skippable);
+    const auto info = inspect_access_unit(VideoCodec::h265, known->access_unit);
+    std::vector<std::vector<std::uint8_t>> nals;
+    for (const auto& set : info.parameter_sets) {
+        const unsigned type = (set.front() >> 1U) & 0x3fU;
+        nals.push_back(type == 33 ? test::h265_sps({.max_dec_pic_buffering_minus1 = {1}, .max_num_reorder = {0}})
+                                  : type == 34 ? test::h265_pps() : set);
+    }
+    auto au = annex_b_of(nals);
+    for (std::size_t at = 0; at + 4 < known->access_unit.size(); ++at) {
+        const auto* bytes = known->access_unit.data() + at;
+        if (bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 1 && ((bytes[3] >> 1U) & 0x3fU) <= 31) {
+            au.insert(au.end(), known->access_unit.begin() + static_cast<std::ptrdiff_t>(at), known->access_unit.end());
+            break;
+        }
+    }
+    const auto stream = inspect_access_unit(VideoCodec::h265, au);
+    ASSERT_TRUE(stream.self_configuring(VideoCodec::h265));
+    ASSERT_EQ(stream.dpb, DpbVerdict::skippable); // the stream alone would ask for no buffer
+    Harness harness{test::MockKnobs{.codec = VideoCodec::h265, .accepts_input_mode = true}};
+    harness.codec = VideoCodec::h265;
+    harness.open();
+    ASSERT_TRUE(harness.submit(au));
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty(); })) << harness.session->report().last_refusal;
+    const std::vector<std::pair<std::uint32_t, std::int32_t>> controls{{test::kMockCompleteFrameControl, 0}};
+    EXPECT_EQ(harness.decoder->controls_set(), controls);
+    const auto open = event_line(harness, "gpu_open");
+    EXPECT_TRUE(contains(open, "\"disable_dpb\":\"not_requested\"")) << open;
+    EXPECT_TRUE(contains(open, "\"dpb_gate\":\"skippable\"")) << open;
+    EXPECT_FALSE(harness.session->report().worker_fault);
+}
+
+// Complete-frame mode needs one whole access unit per OUTPUT buffer (§8):
+// every submitted unit, parameter sets alone and a delimiter alone included,
+// reaches the decoder as exactly one buffer of exactly its bytes, in order.
+TEST(ZeroCopyInputMode, EverySubmittedUnitIsExactlyOneOutputBuffer) {
+    Harness harness{test::MockKnobs{.accepts_input_mode = true}};
+    harness.release_delivered = true;
+    harness.open();
+    const auto idr = idr_au();
+    const auto sets = annex_b_of(inspect_access_unit(VideoCodec::h264, idr).parameter_sets);
+    const std::vector<std::uint8_t> delimiter{0, 0, 0, 1, 0x09, 0xf0};
+    const std::vector<std::vector<std::uint8_t>> units{idr, sets, delimiter, p_au(), sets, p_au()};
+    for (const auto& unit : units) {
+        ASSERT_TRUE(harness.submit(unit));
+    }
+    ASSERT_TRUE(harness.pump_until([&] { return !harness.frames().empty() && harness.frames().back() == 6; }))
+        << harness.session->report().last_refusal;
+    const auto payloads = harness.decoder->output_payloads();
+    ASSERT_EQ(payloads.size(), units.size() + 1); // the known IDR first
+    const KnownIdr* known = find_known_idr(VideoCodec::h264, 8, 1280, 720);
+    EXPECT_TRUE(std::equal(payloads.front().begin(), payloads.front().end(), known->access_unit.begin(),
+                           known->access_unit.end()));
+    EXPECT_EQ(std::vector<std::vector<std::uint8_t>>(payloads.begin() + 1, payloads.end()), units);
+    EXPECT_EQ(harness.session->report().opens, 1U);
 }
 
 TEST(ZeroCopySession, AReportedLastFlagIsThePreferredDrainBasis) {

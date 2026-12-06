@@ -13,6 +13,7 @@
 #include "EglKnownFrameChecker.hpp"
 #include "StatefulDecoder.hpp"
 
+#include <aa/consumer/gpu/Bitstream.hpp>
 #include <aa/consumer/gpu/PlatformProbe.hpp>
 #include <aa/consumer/gpu/QualificationAllowlist.hpp>
 #include <aa/consumer/gpu/ZeroCopySession.hpp>
@@ -35,6 +36,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <thread>
 
 namespace aa::consumer::gpu {
@@ -284,8 +287,9 @@ struct Presenter {
         }
         return frames;
     }
-    // Feeds AU after AU, letting each pass bring out a picture before the next:
-    // the decoder holds one or two pictures, depending on the stream, until
+    // Feeds AU after AU, letting each pass bring out a picture before the next.
+    // With complete frames (§8 "Decoder input mode") each AU's own picture
+    // comes out; a decoder that refused the controls holds one or two until
     // later AUs or the drain.
     bool decode_all(const std::vector<std::vector<std::uint8_t>>& units,
                     const std::vector<std::vector<std::uint8_t>>& references, std::uint64_t first = 1) {
@@ -478,15 +482,21 @@ TEST(Hardware, MeasuresTheDrainGapsBehindTheIdleBound) {
 }
 
 // What makes the decoder raise SOURCE_CHANGE and output a single access unit
-// (§8 steps 1-2). Asserts the behaviour the open sequence relies on (E15).
+// (§8 steps 1-2), without the input-mode controls and with complete frames.
+// Asserts the behaviour the open sequence relies on (E15): the known IDR with
+// the flush buffer behind it raises SOURCE_CHANGE, decodes and ends with EOS.
+// With complete frames a lone IDR (or one with a delimiter) also raises
+// SOURCE_CHANGE and decodes before any flush; EOS still needs the flush.
 TEST(Hardware, MeasuresWhatBringsOutASingleKnownIdr) {
     AA_HW_OR_SKIP();
     enum class Then { nothing, flush, same_again, delimiter };
     for (const auto codec : {VideoCodec::h264, VideoCodec::h265}) {
         const KnownIdr* idr = find_known_idr(codec, 8, 1280, 720);
         ASSERT_NE(idr, nullptr);
+        for (const bool complete : {false, true})
         for (const auto then : {Then::nothing, Then::flush, Then::same_again, Then::delimiter}) {
-            auto opened = v4l2::StatefulDecoder::open(platform().device, kDecoderDevice, codec, 4, 4U * 1024U * 1024U);
+            auto opened = v4l2::StatefulDecoder::open(platform().device, kDecoderDevice, codec, 4, 4U * 1024U * 1024U,
+                                                      v4l2::InputMode{complete, complete});
             ASSERT_TRUE(std::holds_alternative<std::unique_ptr<v4l2::StatefulDecoder>>(opened));
             auto& decoder = *std::get<std::unique_ptr<v4l2::StatefulDecoder>>(opened);
             std::vector<std::uint8_t> unit{idr->access_unit.begin(), idr->access_unit.end()};
@@ -553,11 +563,25 @@ TEST(Hardware, MeasuresWhatBringsOutASingleKnownIdr) {
             }
             const char* name = then == Then::nothing ? "alone" : then == Then::flush ? "then flush"
                 : then == Then::same_again ? "twice" : "with delimiter";
-            std::cout << "[hw] known " << (codec == VideoCodec::h264 ? "H.264" : "H.265") << " IDR " << name
+            std::cout << "[hw] known " << (codec == VideoCodec::h264 ? "H.264" : "H.265")
+                      << (complete ? " complete_frames" : " legacy") << " IDR " << name
                       << ": source_change_ms " << source_at << " first_picture_ms " << picture_at << " pictures "
                       << pictures << " eos_ms " << eos_at << " later_flush_ms " << flush_at << " outputs_back "
                       << returned << " queued " << decoder.outputs_queued() << std::endl;
             SCOPED_TRACE(name);
+            SCOPED_TRACE(complete ? "complete frames" : "legacy");
+            if (complete) {
+                EXPECT_GE(source_at, 0);
+                EXPECT_EQ(pictures, then == Then::same_again ? 2U : 1U);
+                ASSERT_GE(picture_at, 0);
+                if (then == Then::flush) {
+                    EXPECT_GE(eos_at, 0);
+                } else { // no flush needed for the picture
+                    ASSERT_GE(flush_at, 0);
+                    EXPECT_LT(picture_at, flush_at);
+                }
+                continue;
+            }
             if (then == Then::nothing) {
                 EXPECT_EQ(source_at, -1);
                 EXPECT_EQ(pictures, 0U);
@@ -577,21 +601,57 @@ TEST(Hardware, MeasuresWhatBringsOutASingleKnownIdr) {
     }
 }
 
+// The input modes of the hold measurements (§8 "Decoder input mode").
+enum class Mode { legacy, complete_frames, gated };
+const char* mode_name(Mode mode) {
+    return mode == Mode::legacy ? "legacy" : mode == Mode::complete_frames ? "complete_frames" : "complete_frames+gate";
+}
+// legacy: no control (today's fallback); complete_frames: no DPB control;
+// gated: what the session asks, DISABLE_DPB only for a non-reordering,
+// single-reference SPS whose built-in qualification picture passes the gate too
+// (the built-in H.265 IDRs do not: those streams keep the buffer).
+v4l2::InputMode input_mode(Mode mode, VideoCodec codec, std::span<const std::uint8_t> first_unit) {
+    if (mode == Mode::legacy) {
+        return {false, false};
+    }
+    const auto info = inspect_access_unit(codec, first_unit);
+    const KnownIdr* known = info.sequence ? find_known_idr(codec, info.sequence->bit_depth,
+                                                            info.sequence->visible.width, info.sequence->visible.height)
+                                          : nullptr;
+    const bool built_in_passes =
+        known != nullptr && inspect_access_unit(codec, known->access_unit).dpb == DpbVerdict::skippable;
+    return {true, mode == Mode::gated && info.dpb == DpbVerdict::skippable && built_in_passes};
+}
+
 // Whether a stream picture comes out before the next access unit is queued:
-// AUs 100 ms apart, plain, with the public display-delay controls set to 0, and
-// with an access-unit delimiter in its own buffer after each AU. Asserts the
-// measured hold (E15): a change here reopens §8's latency limitation.
+// AUs 100 ms apart. With complete frames (and the reorder gate) every picture
+// comes out on its own AU, plain or with an access-unit delimiter in its own
+// buffer after each AU. Without the controls (the fallback when a decoder
+// refuses them) the measured hold of E15 stays: one AU, and the public
+// display-delay controls are refused.
 TEST(Hardware, MeasuresWhetherAPictureWaitsForTheNextAccessUnit) {
     AA_HW_OR_SKIP();
     for (const auto codec : {VideoCodec::h264, VideoCodec::h265}) {
         for (const char* profile : {"main", "high"}) {
             const auto fixture = clip(codec, 1280, 720, 12, std::string_view{profile} == "main" ? 'a' : 'b');
             ASSERT_NE(fixture, nullptr);
-            for (const int variant : {0, 2, 3}) {
-                auto opened =
-                    v4l2::StatefulDecoder::open(platform().device, kDecoderDevice, codec, 6, 4U * 1024U * 1024U);
+            struct Run {
+                Mode mode;
+                int variant; // 0 plain, 2 public display-delay controls, 3 delimiter buffer
+            };
+            for (const auto& [mode, variant] : {Run{Mode::gated, 0}, Run{Mode::gated, 3}, Run{Mode::complete_frames, 0},
+                                                Run{Mode::legacy, 0}, Run{Mode::legacy, 2}}) {
+                const auto requested = input_mode(mode, codec, fixture->units.front());
+                auto opened = v4l2::StatefulDecoder::open(platform().device, kDecoderDevice, codec, 6,
+                                                          4U * 1024U * 1024U, requested);
                 ASSERT_TRUE(std::holds_alternative<std::unique_ptr<v4l2::StatefulDecoder>>(opened));
                 auto& decoder = *std::get<std::unique_ptr<v4l2::StatefulDecoder>>(opened);
+                if (requested.complete_frames) {
+                    ASSERT_EQ(decoder.input_mode().complete_frames, v4l2::ControlResult::applied);
+                }
+                if (requested.disable_dpb) {
+                    ASSERT_EQ(decoder.input_mode().disable_dpb, v4l2::ControlResult::applied);
+                }
                 std::string controls = "none";
                 if (variant == 2) {
                     const bool enabled = decoder.set_control(V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE, 1)
@@ -600,7 +660,7 @@ TEST(Hardware, MeasuresWhetherAPictureWaitsForTheNextAccessUnit) {
                     controls = std::string{"display_delay enable="} + (enabled ? "ok" : decoder.last_error())
                         + " zero=" + (zero ? "ok" : decoder.last_error());
                 }
-                std::vector<long> latencies;
+                std::vector<double> latencies;
                 unsigned before_next = 0;
                 unsigned pictures = 0;
                 std::map<std::uint64_t, std::chrono::steady_clock::time_point> sent;
@@ -621,14 +681,16 @@ TEST(Hardware, MeasuresWhetherAPictureWaitsForTheNextAccessUnit) {
                             if (buffer.bytesused != 0) {
                                 ++pictures;
                                 before_next += buffer.timestamp == current ? 1U : 0U;
-                                latencies.push_back(static_cast<long>(
-                                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now() - sent[buffer.timestamp])
-                                        .count()));
+                                // AU 1 also waits for the capture setup: not counted.
+                                if (buffer.timestamp != 1) {
+                                    latencies.push_back(std::chrono::duration<double, std::milli>(
+                                                            std::chrono::steady_clock::now() - sent[buffer.timestamp])
+                                                            .count());
+                                }
                             }
                             ASSERT_EQ(decoder.queue_capture(buffer.index), v4l2::Io::ok);
                         }
-                        std::this_thread::sleep_for(500us);
+                        std::this_thread::sleep_for(250us);
                     }
                 };
                 for (std::size_t i = 0; i < fixture->units.size(); ++i) {
@@ -645,15 +707,23 @@ TEST(Hardware, MeasuresWhetherAPictureWaitsForTheNextAccessUnit) {
                     service(100ms, i + 1);
                 }
                 std::sort(latencies.begin(), latencies.end());
-                std::cout << "[hw] hold " << (codec == VideoCodec::h264 ? "H.264 " : "H.265 ") << profile
-                          << (variant == 0 ? " plain" : variant == 3 ? " delimiter buffer" : " ") << " " << controls
-                          << ": pictures " << pictures << "/" << fixture->units.size() << " out_before_next_au "
-                          << before_next << " latency_ms median "
-                          << (latencies.empty() ? -1 : latencies[latencies.size() / 2]) << std::endl;
-                EXPECT_EQ(pictures, fixture->units.size() - 1); // the last one is still held
-                EXPECT_EQ(before_next, 0U);
                 ASSERT_FALSE(latencies.empty());
-                EXPECT_GE(latencies[latencies.size() / 2], 100);
+                const double median = latencies[latencies.size() / 2];
+                std::cout << "[hw] hold " << (codec == VideoCodec::h264 ? "H.264 " : "H.265 ") << profile << ' '
+                          << mode_name(mode) << (requested.disable_dpb ? " (dpb off)" : "")
+                          << (variant == 3 ? " delimiter buffer" : "") << " controls " << controls << ": pictures "
+                          << pictures << "/" << fixture->units.size() << " out_before_next_au " << before_next
+                          << " latency_ms median " << median << " max " << latencies.back() << std::endl;
+                if (mode == Mode::legacy) {
+                    EXPECT_EQ(pictures, fixture->units.size() - 1); // the last one is still held
+                    EXPECT_EQ(before_next, 0U);
+                    EXPECT_GE(median, 100.0);
+                } else {
+                    // These clips never reorder: no hold, with or without DISABLE_DPB.
+                    EXPECT_EQ(pictures, fixture->units.size());
+                    EXPECT_EQ(before_next, fixture->units.size());
+                    EXPECT_LT(latencies.back(), 50.0);
+                }
                 if (variant == 2) {
                     EXPECT_NE(controls.find("enable=S_CTRL:"), std::string::npos) << controls; // refused
                     EXPECT_NE(controls.find("zero=S_CTRL:"), std::string::npos) << controls;
@@ -663,8 +733,211 @@ TEST(Hardware, MeasuresWhetherAPictureWaitsForTheNextAccessUnit) {
     }
 }
 
+// The hold matrix through StatefulDecoder for clip files named in
+// AA_GPU_HW_HOLD_CLIPS (colon-separated; .h265/.hevc is H.265): 30 AUs 100 ms
+// apart, with the session's gated input mode and with no controls, then the
+// drain by an empty buffer. Per run: the largest hold (newest AU queued minus
+// the picture's own), the latency from QBUF to DQBUF (AU 1 left out: it waits
+// for the capture setup), and the time from the flush to the EOS event. A stream
+// whose parameter sets prove decode order and one reference (DpbVerdict) must
+// have no hold with the gated mode. The complete-frame-only run (DPB kept) is
+// measured too: it shows what the stricter gate gives up for streams it keeps
+// the buffer for (several references, an x265 picture buffer of three).
+TEST(Hardware, MeasuresTheHoldOfClipFiles) {
+    AA_HW_OR_SKIP();
+    const char* list = std::getenv("AA_GPU_HW_HOLD_CLIPS");
+    if (list == nullptr) {
+        GTEST_SKIP() << "AA_GPU_HW_HOLD_CLIPS not set";
+    }
+    std::vector<std::string> paths;
+    for (std::string rest = list; !rest.empty();) {
+        const auto colon = rest.find(':');
+        paths.push_back(rest.substr(0, colon));
+        rest = colon == std::string::npos ? std::string{} : rest.substr(colon + 1);
+    }
+    for (const auto& path : paths) {
+        const bool hevc = path.ends_with(".h265") || path.ends_with(".hevc");
+        const VideoCodec codec = hevc ? VideoCodec::h265 : VideoCodec::h264;
+        const auto bytes = hardware::read(path);
+        std::vector<std::vector<std::uint8_t>> units;
+        for (const auto& unit : gpu_probe::split_access_units(bytes, hevc ? gpu_probe::Codec::h265 : gpu_probe::Codec::h264)) {
+            units.emplace_back(bytes.begin() + static_cast<std::ptrdiff_t>(unit.begin),
+                               bytes.begin() + static_cast<std::ptrdiff_t>(unit.end));
+        }
+        ASSERT_FALSE(units.empty()) << path;
+        units.resize(std::min<std::size_t>(units.size(), 30));
+        const auto info = inspect_access_unit(codec, units.front());
+        ASSERT_TRUE(info.sequence) << path;
+        const bool proven = info.dpb == DpbVerdict::skippable;
+        for (const Mode mode : {Mode::gated, Mode::complete_frames, Mode::legacy}) {
+            const auto requested = input_mode(mode, codec, units.front());
+            auto opened = v4l2::StatefulDecoder::open(platform().device, kDecoderDevice, codec, 6, 4U * 1024U * 1024U,
+                                                      requested);
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<v4l2::StatefulDecoder>>(opened));
+            auto& decoder = *std::get<std::unique_ptr<v4l2::StatefulDecoder>>(opened);
+            std::map<std::uint64_t, std::chrono::steady_clock::time_point> sent;
+            std::vector<double> latencies;
+            std::uint64_t newest = 0;
+            long max_hold = 0;
+            unsigned pictures = 0;
+            unsigned last = 0;
+            double eos_after_flush_ms = -1;
+            std::optional<std::chrono::steady_clock::time_point> flushed;
+            const auto service = [&](std::chrono::milliseconds window) {
+                const auto until = std::chrono::steady_clock::now() + window;
+                while (std::chrono::steady_clock::now() < until) {
+                    bool flag = false;
+                    while (decoder.dequeue_output(flag) == v4l2::Io::ok) {
+                    }
+                    v4l2::Event event;
+                    while (decoder.dequeue_event(event) == v4l2::Io::ok) {
+                        if (event.source_change && !decoder.capture_streaming()) {
+                            ASSERT_TRUE(std::holds_alternative<v4l2::CaptureSetup>(decoder.setup_capture(4)));
+                        }
+                        if (event.end_of_stream && flushed && eos_after_flush_ms < 0) {
+                            eos_after_flush_ms = std::chrono::duration<double, std::milli>(
+                                                     std::chrono::steady_clock::now() - *flushed)
+                                                     .count();
+                        }
+                    }
+                    v4l2::Dequeued buffer;
+                    while (decoder.dequeue_capture(buffer) == v4l2::Io::ok) {
+                        last += buffer.last ? 1U : 0U;
+                        if (buffer.bytesused != 0) {
+                            ++pictures;
+                            if (!flushed) {
+                                max_hold = std::max(max_hold, static_cast<long>(newest - buffer.timestamp));
+                            }
+                            if (buffer.timestamp != 1 && !flushed) {
+                                latencies.push_back(std::chrono::duration<double, std::milli>(
+                                                        std::chrono::steady_clock::now() - sent[buffer.timestamp])
+                                                        .count());
+                            }
+                        }
+                        if (!buffer.last) {
+                            ASSERT_EQ(decoder.queue_capture(buffer.index), v4l2::Io::ok);
+                        }
+                    }
+                    std::this_thread::sleep_for(250us);
+                }
+            };
+            for (std::size_t i = 0; i < units.size(); ++i) {
+                newest = i + 1;
+                sent[newest] = std::chrono::steady_clock::now();
+                // A reordering stream keeps OUTPUT buffers longer: wait for one.
+                v4l2::Io queued = decoder.queue_output(units[i], newest);
+                for (int tries = 0; queued == v4l2::Io::again && tries < 2000; ++tries) {
+                    service(1ms);
+                    queued = decoder.queue_output(units[i], newest);
+                }
+                ASSERT_EQ(queued, v4l2::Io::ok) << decoder.last_error();
+                service(100ms);
+            }
+            const unsigned before_flush = pictures;
+            flushed = std::chrono::steady_clock::now();
+            v4l2::Io flush = decoder.queue_output({}, 999);
+            for (int tries = 0; flush == v4l2::Io::again && tries < 2000; ++tries) {
+                service(1ms);
+                flush = decoder.queue_output({}, 999);
+            }
+            ASSERT_EQ(flush, v4l2::Io::ok) << decoder.last_error();
+            service(300ms);
+            std::sort(latencies.begin(), latencies.end());
+            const auto at = [&](double q) {
+                return latencies.empty() ? -1.0 : latencies[static_cast<std::size_t>(q * static_cast<double>(latencies.size() - 1))];
+            };
+            std::cout << "[hw] clip " << std::filesystem::path{path}.filename().string() << " poc_type "
+                      << (info.order.poc_type ? int{*info.order.poc_type} : -1) << " max_num_reorder "
+                      << (info.order.max_num_reorder ? static_cast<long>(*info.order.max_num_reorder) : -1L)
+                      << " max_references "
+                      << (info.order.max_references ? static_cast<long>(*info.order.max_references) : -1L)
+                      << " dpb_gate " << dpb_verdict_name(info.dpb) << " | " << mode_name(mode) << " complete_frames "
+                      << v4l2::control_result_name(decoder.input_mode().complete_frames) << " disable_dpb "
+                      << v4l2::control_result_name(decoder.input_mode().disable_dpb) << ": hold " << max_hold
+                      << " pictures " << before_flush << "+" << (pictures - before_flush) << "/" << units.size()
+                      << " latency_ms p50 " << at(0.5) << " max " << at(1.0) << " eos_after_flush_ms "
+                      << eos_after_flush_ms << " last " << last << std::endl;
+            EXPECT_EQ(pictures, units.size()) << path; // the drain brings out the rest
+            if (mode == Mode::gated && proven) {
+                EXPECT_EQ(max_hold, 0) << path;
+                EXPECT_EQ(before_flush, units.size()) << path;
+            }
+        }
+    }
+}
+
+// §8 "Decoder input mode": the controls change no layout fact the allowlist
+// and the pool budget rely on. Every known IDR class opens without controls and
+// with both, and MIN_BUFFERS, the granted count, the pitch, the plane offsets
+// and the allocation sizes are the same.
+TEST(Hardware, TheInputModeKeepsTheCaptureLayout) {
+    AA_HW_OR_SKIP();
+    for (const KnownIdr& idr : known_idrs()) {
+        std::vector<v4l2::CaptureSetup> setups;
+        for (const v4l2::InputMode mode : {v4l2::InputMode{false, false}, v4l2::InputMode{true, true}}) {
+            auto opened = v4l2::StatefulDecoder::open(platform().device, kDecoderDevice, idr.codec, 4,
+                                                      4U * 1024U * 1024U, mode);
+            ASSERT_TRUE(std::holds_alternative<std::unique_ptr<v4l2::StatefulDecoder>>(opened));
+            auto& decoder = *std::get<std::unique_ptr<v4l2::StatefulDecoder>>(opened);
+            if (mode.complete_frames) {
+                ASSERT_EQ(decoder.input_mode().complete_frames, v4l2::ControlResult::applied);
+                ASSERT_EQ(decoder.input_mode().disable_dpb, v4l2::ControlResult::applied);
+            }
+            ASSERT_EQ(decoder.queue_output(idr.access_unit, 1), v4l2::Io::ok);
+            ASSERT_EQ(decoder.queue_output({}, 2), v4l2::Io::ok);
+            const auto until = std::chrono::steady_clock::now() + 1s;
+            std::optional<v4l2::CaptureSetup> setup;
+            while (!setup && std::chrono::steady_clock::now() < until) {
+                bool flag = false;
+                while (decoder.dequeue_output(flag) == v4l2::Io::ok) {
+                }
+                v4l2::Event event;
+                while (decoder.dequeue_event(event) == v4l2::Io::ok) {
+                    if (event.source_change && !setup) {
+                        auto captured = decoder.setup_capture(4);
+                        ASSERT_TRUE(std::holds_alternative<v4l2::CaptureSetup>(captured));
+                        setup = std::get<v4l2::CaptureSetup>(std::move(captured));
+                    }
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            ASSERT_TRUE(setup) << idr.width << 'x' << idr.height;
+            setups.push_back(std::move(*setup));
+        }
+        const auto& legacy = setups[0].pool;
+        const auto& controlled = setups[1].pool;
+        SCOPED_TRACE(testing::Message() << (idr.codec == VideoCodec::h264 ? "H.264 " : "H.265 ") << idr.width << 'x'
+                                        << idr.height);
+        EXPECT_EQ(setups[0].min_buffers, setups[1].min_buffers);
+        EXPECT_EQ(setups[0].granted, setups[1].granted);
+        EXPECT_EQ(setups[0].pixelformat, setups[1].pixelformat);
+        EXPECT_EQ(legacy.coded_width, controlled.coded_width);
+        EXPECT_EQ(legacy.coded_height, controlled.coded_height);
+        EXPECT_EQ(legacy.visible, controlled.visible);
+        ASSERT_EQ(legacy.buffers.size(), controlled.buffers.size());
+        for (std::size_t i = 0; i < legacy.buffers.size(); ++i) {
+            ASSERT_EQ(legacy.buffers[i].planes.size(), controlled.buffers[i].planes.size());
+            for (std::size_t plane = 0; plane < legacy.buffers[i].planes.size(); ++plane) {
+                EXPECT_EQ(legacy.buffers[i].planes[plane].reported_offset, controlled.buffers[i].planes[plane].reported_offset);
+                EXPECT_EQ(legacy.buffers[i].planes[plane].reported_pitch, controlled.buffers[i].planes[plane].reported_pitch);
+                EXPECT_EQ(legacy.buffers[i].planes[plane].allocation_size,
+                          controlled.buffers[i].planes[plane].allocation_size);
+            }
+        }
+        const auto& plane1 = controlled.buffers.front().planes.back();
+        std::cout << "[hw] layout " << (idr.codec == VideoCodec::h264 ? "H.264 " : "H.265 ") << idr.width << 'x'
+                  << idr.height << ": min " << setups[1].min_buffers << " pitch " << plane1.reported_pitch << " plane1_offset "
+                  << plane1.reported_offset << " allocation " << plane1.allocation_size << " same with and without controls"
+                  << std::endl;
+    }
+}
+
 // §8 step 4: what a stream does after the known IDR and the restart: a second
 // SOURCE_CHANGE (and after which AU), and how many AUs each picture is held.
+// The controls are set on the open and must survive the restart. The baseline
+// fixture is POC type 0 with max_num_reorder_frames 0 and one reference: with
+// DISABLE_DPB (its SPS proves both) it has no hold; with the buffer kept, at
+// most one.
 TEST(Hardware, MeasuresWhichStreamsKeepTheKnownPoolAndTheirHold) {
     AA_HW_OR_SKIP();
     constexpr std::size_t kUnits = 10;
@@ -677,12 +950,20 @@ TEST(Hardware, MeasuresWhichStreamsKeepTheKnownPoolAndTheirHold) {
     struct Stream {
         const char* name;
         const Clip* clip;
+        v4l2::InputMode mode;
         unsigned hold; // AUs a picture waits for
     };
-    for (const auto& [name, stream, hold] : {Stream{"x264 BT.709 clip", encoded.get(), 1},
-                                             Stream{"720p baseline fixture", fixture.get(), 2}}) {
+    const auto gated = [](const Clip& clip) { return input_mode(Mode::gated, VideoCodec::h264, clip.units.front()); };
+    ASSERT_TRUE(gated(*encoded).disable_dpb);
+    ASSERT_TRUE(gated(*fixture).disable_dpb); // POC 0, reorder 0, one reference
+    for (const auto& [name, stream, mode, hold] :
+         {Stream{"x264 BT.709 clip, gated", encoded.get(), gated(*encoded), 0},
+          Stream{"720p baseline fixture, gated", fixture.get(), gated(*fixture), 0},
+          Stream{"720p baseline fixture, complete frames, DPB kept", fixture.get(), v4l2::InputMode{true, false}, 1},
+          Stream{"x264 BT.709 clip, no controls", encoded.get(), v4l2::InputMode{false, false}, 1},
+          Stream{"720p baseline fixture, no controls", fixture.get(), v4l2::InputMode{false, false}, 2}}) {
         auto opened = v4l2::StatefulDecoder::open(platform().device, kDecoderDevice, VideoCodec::h264, 6,
-                                                  4U * 1024U * 1024U);
+                                                  4U * 1024U * 1024U, mode);
         ASSERT_TRUE(std::holds_alternative<std::unique_ptr<v4l2::StatefulDecoder>>(opened));
         auto& decoder = *std::get<std::unique_ptr<v4l2::StatefulDecoder>>(opened);
         ASSERT_EQ(decoder.queue_output(known->access_unit, 1), v4l2::Io::ok);
@@ -732,7 +1013,12 @@ TEST(Hardware, MeasuresWhichStreamsKeepTheKnownPoolAndTheirHold) {
             sent = i + 1;
             service(100ms, true);
             out_after += std::to_string(pictures) + ' ';
-            EXPECT_EQ(pictures, sent > hold ? sent - hold : 0U) << name << " after AU " << sent;
+            if (mode.complete_frames) { // at most `hold`
+                EXPECT_GE(pictures + hold, sent) << name << " after AU " << sent;
+                EXPECT_LE(pictures, sent) << name << " after AU " << sent;
+            } else { // the E15 measurement, exactly
+                EXPECT_EQ(pictures, sent > hold ? sent - hold : 0U) << name << " after AU " << sent;
+            }
         }
         ASSERT_EQ(decoder.queue_output({}, 2), v4l2::Io::ok);
         service(500ms, true);

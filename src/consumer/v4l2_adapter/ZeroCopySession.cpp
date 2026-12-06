@@ -40,6 +40,9 @@ std::uint64_t now_ns() {
         std::chrono::duration_cast<std::chrono::nanoseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+// An SPS field for a record: -1 when the stream does not state it.
+long stated(const std::optional<std::uint32_t>& value) { return value ? static_cast<long>(*value) : -1L; }
+
 long milliseconds_since(steady_clock::time_point from) {
     return static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(steady_clock::now() - from).count());
 }
@@ -174,6 +177,9 @@ struct ZeroCopySession::Shared {
     std::deque<Unit> intake;
     std::size_t intake_bytes{};
     std::optional<std::uint64_t> last_timestamp;
+    // The H.264 slice-header fields of the parameter sets the stream has defined,
+    // for picture boundaries inside a unit that carries none of its own.
+    SliceContext slice_context;
     bool need_entry{true};
     // A unit was refused for want of an entry since the last accepted one: the
     // intake does not continue past what it holds.
@@ -593,6 +599,12 @@ private:
             .number("coded_height", sequence.coded_height)
             .number("profile_idc", int{sequence.profile_idc})
             .number("level_idc", int{sequence.level_idc})
+            // The SPS fields behind the decoded picture buffer verdict (-1: not
+            // stated), and that verdict over all the AU's parameter sets.
+            .number("poc_type", held.info.order.poc_type ? int{*held.info.order.poc_type} : -1)
+            .number("max_num_reorder", stated(held.info.order.max_num_reorder))
+            .number("max_references", stated(held.info.order.max_references))
+            .add("dpb_gate", dpb_verdict_name(held.info.dpb))
             .add("admission", shared_->runtime.admission == OpenAdmission::production ? "production"
                                                                                        : "qualification_harness");
         const char* phase = "open_device"; // reported with a refusal
@@ -624,14 +636,24 @@ private:
                 return;
             }
         }
+        // §8 "Decoder input mode": whole access units always; no decoded
+        // picture buffer only for a stream whose parameter sets prove decode
+        // order and a single reference. The mode lasts for the handle, so it
+        // is also the mode of the built-in picture below, which must pass the
+        // same gate by its own SPS; one that does not (the built-in H.265
+        // pictures state a buffer of three) opens the handle with the buffer kept.
+        const bool dpb_off = held.info.dpb == DpbVerdict::skippable
+            && inspect_access_unit(config.caps.codec, known->access_unit).dpb == DpbVerdict::skippable;
+        const v4l2::InputMode mode{true, dpb_off};
         auto decoder = StatefulDecoder::open(device_, shared_->runtime.device_path, config.caps.codec,
-                                             config.output_buffers, config.output_buffer_bytes);
+                                             config.output_buffers, config.output_buffer_bytes, mode);
         if (auto* refused = std::get_if<Refusal>(&decoder)) {
             return refuse(*refused);
         }
         handle.decoder = std::move(std::get<std::unique_ptr<StatefulDecoder>>(decoder));
         StatefulDecoder& device = *handle.decoder;
         mark("device_open_at_ms");
+        record_input_mode(handle.generation, device.input_mode(), line);
         const auto device_failed = [&] {
             return Refusal{GpuRefusal::generation_faulted, "decoder_error:" + device.last_error()};
         };
@@ -649,6 +671,9 @@ private:
         }
         std::optional<PoolCheck> check;
         std::optional<v4l2::CaptureSetup> setup;
+        // The flush is already queued: its EOS may come out ahead of the
+        // SOURCE_CHANGE, and then belongs to the drain below.
+        bool early_eos = false;
         while (!check) {
             bool progressed = false;
             bool error = false;
@@ -671,6 +696,7 @@ private:
                 }
                 progressed = true;
                 if (!event.source_change) {
+                    early_eos = early_eos || event.end_of_stream;
                     continue;
                 }
                 mark("source_change_at_ms");
@@ -731,6 +757,9 @@ private:
             return refuse(*refused);
         }
         const auto drain_at = steady_clock::now();
+        if (early_eos) {
+            open.eos_event(Clock::now());
+        }
         while (!open.drain_complete(Clock::now())) {
             bool progressed = false;
             bool error = false;
@@ -896,6 +925,44 @@ private:
         watchdog_->set_limit(timing.call_limit);
         handle_.emplace(std::move(handle));
         shared_->emit(line.add("result", "armed").number("open_ms", milliseconds_since(opened_at)));
+    }
+
+    // The effective settings, on gpu_open; each refused control also as
+    // gpu_decoder_control_refused with those settings. A refusal costs latency,
+    // not correctness. input_mode names what is left:
+    //   held          complete frames refused: the decoder's default, a
+    //                 picture waits for the next access unit;
+    //   held_dpb_off  the same, but DISABLE_DPB was asked and taken;
+    //   partial       complete frames taken, DISABLE_DPB refused: a POC type 0
+    //                 stream keeps a hold.
+    void record_input_mode(std::uint64_t generation, const v4l2::InputModeResult& mode, JsonLine& line) {
+        using v4l2::ControlResult;
+        const char* complete_frames = v4l2::control_result_name(mode.complete_frames);
+        const char* disable_dpb = v4l2::control_result_name(mode.disable_dpb);
+        line.add("complete_frames", complete_frames).add("disable_dpb", disable_dpb);
+        const char* left = mode.complete_frames == ControlResult::applied ? "partial"
+            : mode.disable_dpb == ControlResult::applied                  ? "held_dpb_off"
+                                                                          : "held";
+        unsigned refused = 0;
+        const auto report = [&](ControlResult result, const char* control, int error) {
+            if (result != ControlResult::refused) {
+                return;
+            }
+            ++refused;
+            shared_->emit(JsonLine{"gpu_decoder_control_refused"}
+                              .number("capture_generation", generation)
+                              .add("control", control)
+                              .number("errno", error)
+                              .add("input_mode", left)
+                              .add("complete_frames", complete_frames)
+                              .add("disable_dpb", disable_dpb));
+        };
+        report(mode.complete_frames, "complete_frames", mode.complete_frames_errno);
+        report(mode.disable_dpb, "disable_dpb", mode.disable_dpb_errno);
+        if (refused != 0) {
+            const std::lock_guard lock{shared_->mutex};
+            shared_->report.decoder_controls_refused += refused;
+        }
     }
 
     // Distinct allocations of an observed pool (planes may share one).
@@ -1417,8 +1484,11 @@ ZeroCopySession::~ZeroCopySession() { close(); }
 
 core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
     const auto codec = shared_->config.caps.codec;
-    AccessUnitInfo info = inspect_access_unit(codec, unit.payload);
     const std::lock_guard lock{shared_->mutex};
+    // Read on a copy: the unit's parameter sets reach the session's context only
+    // if the unit is accepted, below. A refused one is never seen by the decoder.
+    SliceContext staged = shared_->slice_context;
+    AccessUnitInfo info = inspect_access_unit(codec, unit.payload, &staged);
     if (shared_->closed || shared_->eos_requested) {
         return Error{ErrorCode::invalid_argument};
     }
@@ -1431,6 +1501,15 @@ core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
     std::optional<Refusal> unsupported;
     if (info.error) {
         unsupported = Refusal{GpuRefusal::codec_unsupported, *info.error};
+    } else if (info.framing != PictureFraming::whole) {
+        // §8 "Decoder input mode": one decoder buffer is one whole picture. A
+        // split or doubled picture would decode wrong with no error flag, so
+        // the stream stops here; nothing of this unit reaches the decoder.
+        // (Slices in any order are fine: only a unit with no slice at
+        // macroblock 0, or with a second picture, gets here.)
+        unsupported = Refusal{GpuRefusal::codec_unsupported,
+                              info.framing == PictureFraming::continuation ? "access_unit:split_picture"
+                                                                           : "access_unit:several_pictures"};
     } else if (info.sequence) {
         const auto& sequence = *info.sequence;
         const auto colour = resolve_colour(sequence.colour, sequence.visible.height);
@@ -1469,6 +1548,7 @@ core::Result<void> ZeroCopySession::submit(const ipc::VideoAccessUnit& unit) {
     accepted.data = unit.payload;
     shared_->intake_bytes += accepted.data.size();
     shared_->intake.push_back(std::move(accepted));
+    shared_->slice_context = std::move(staged);
     shared_->last_timestamp = unit.timestamp_ns;
     if (entry) {
         shared_->intake_gap = false;

@@ -4,7 +4,8 @@
 // the #85 layout probe measured on the Jetson: coded format from ENUM_FMT,
 // OUTPUT buffers reached by EXPBUF + mmap, capture set up on SOURCE_CHANGE with
 // MMAP buffers exported per plane, drain by an empty OUTPUT buffer, restart by
-// STREAMOFF/STREAMON without REQBUFS.
+// STREAMOFF/STREAMON without REQBUFS. Two NVIDIA decoder controls, defined by
+// number only, set the input mode (docs/gpu-video.md §8 "Decoder input mode").
 #pragma once
 
 #include <aa/consumer/gpu/LayoutAllowlist.hpp>
@@ -52,15 +53,39 @@ struct CaptureSetup final {
     std::uint32_t quantization{};
 };
 
+// What open() asks of the decoder before its buffers exist.
+struct InputMode final {
+    // Every OUTPUT buffer is one whole access unit: the decoder finishes a
+    // picture when its buffer arrives instead of at the next one. A split
+    // access unit then decodes to wrong pixels with no error flag.
+    bool complete_frames{true};
+    // No decoded picture buffer: only for streams proven to come out in decode
+    // order with a single reference (DpbVerdict::skippable), else pictures are
+    // wrong with no error flag.
+    bool disable_dpb{false};
+};
+
+enum class ControlResult : std::uint8_t { not_requested, applied, refused };
+[[nodiscard]] const char* control_result_name(ControlResult result) noexcept;
+
+struct InputModeResult final {
+    ControlResult complete_frames{ControlResult::not_requested};
+    ControlResult disable_dpb{ControlResult::not_requested};
+    int complete_frames_errno{}; // when refused
+    int disable_dpb_errno{};
+};
+
 class StatefulDecoder final {
 public:
     // Opens `path` non-blocking, picks the coded format the decoder offers for
     // `codec`, sets OUTPUT buffers of at least `output_bytes` (a smaller grant
     // is refused, §13 "Decoder input size"), subscribes SOURCE_CHANGE and EOS,
-    // and streams OUTPUT on.
+    // and streams OUTPUT on. `mode` is asked between S_FMT(OUTPUT) and
+    // REQBUFS(OUTPUT); a refused control is recorded in input_mode(), never a
+    // refusal of the open (the decoder then keeps its default, the hold).
     [[nodiscard]] static std::variant<std::unique_ptr<StatefulDecoder>, Refusal> open(
         std::shared_ptr<V4l2Device> device, const std::string& path, protocol::VideoCodec codec,
-        std::uint32_t output_buffers, std::size_t output_bytes);
+        std::uint32_t output_buffers, std::size_t output_bytes, InputMode mode = {});
     ~StatefulDecoder(); // close()
     StatefulDecoder(const StatefulDecoder&) = delete;
     StatefulDecoder& operator=(const StatefulDecoder&) = delete;
@@ -68,8 +93,12 @@ public:
     [[nodiscard]] bool output_free() const noexcept;
     [[nodiscard]] std::uint32_t outputs_queued() const noexcept;
     [[nodiscard]] std::size_t output_capacity() const noexcept { return output_capacity_; }
+    [[nodiscard]] const InputModeResult& input_mode() const noexcept { return input_mode_; }
     // Copies `data` into a free OUTPUT buffer and queues it with `id` as its
-    // timestamp. Empty `data` is the flush buffer (#300).
+    // timestamp. Empty `data` is the flush buffer (#300). One call is one
+    // buffer: `data` is never split, and a unit larger than a buffer fails.
+    // With complete frames, `data` must be one whole access unit (parameter
+    // sets or a delimiter alone are fine).
     [[nodiscard]] Io queue_output(std::span<const std::uint8_t> data, std::uint64_t id);
     [[nodiscard]] Io dequeue_output(bool& error_flag);
     // V4L2_DEC_CMD_STOP, for the #300 measurement only: the L4T R39.2.2
@@ -131,12 +160,14 @@ private:
     int xioctl(unsigned long request, void* argument);
     bool call(unsigned long request, void* argument, const char* name);
     Io failed(const char* name);
+    int set_codec_control(std::uint32_t id, std::int32_t value);
     void stream_off() noexcept;
 
     const std::shared_ptr<V4l2Device> device_;
     int fd_{-1};
     std::vector<Output> outputs_;
     std::size_t output_capacity_{};
+    InputModeResult input_mode_{};
     std::vector<std::vector<Plane>> captures_; // by buffer index
     std::uint32_t capture_planes_{};
     bool capture_streaming_{};
