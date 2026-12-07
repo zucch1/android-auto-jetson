@@ -19,7 +19,7 @@ from typing import Final
 
 INTERFACE: Final[str] = "org.custom.AndroidAutoReceiver1"
 OBJECT_PATH: Final[str] = "/org/custom/AndroidAutoReceiver"
-SEMVER: Final[str] = "1.3.0"
+SEMVER: Final[str] = "1.4.0"
 SEMVER_ANNOTATION: Final[str] = "org.custom.AndroidAutoReceiver1.ContractSemVer"
 INTERFACE_PREFIX: Final[str] = "org.custom.AndroidAutoReceiver"
 
@@ -45,6 +45,11 @@ METHODS: Final[dict[str, tuple[str, str]]] = {
     "GetPairingOutcome": ("t", "s"),
     "SetProjectionMode": ("s", ""),
     "SetTransportEnabled": ("sb", ""),
+    "ListVideoOptions": ("", "aa{ss}"),
+    "GetVideoSettings": ("", "a{ss}"),
+    "SetVideoPath": ("s", ""),
+    "SetVideoProfile": ("s", ""),
+    "ReportVideoPath": ("tssb", ""),
 }
 # name -> full signal argument signature
 SIGNALS: Final[dict[str, str]] = {

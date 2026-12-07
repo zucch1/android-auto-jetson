@@ -186,6 +186,8 @@ struct ControlServiceConfig final {
 
 enum class ProjectionTransport { wired, wireless };
 
+class VideoSettings;
+
 struct ProjectionPolicy final {
     bool ready{};
     bool wired{true};
@@ -198,6 +200,7 @@ struct ProjectionPolicy final {
     // result aborts StartProjection before entering projecting.
     std::function<core::Result<void>()> before_start_projection{};
     std::optional<ProjectionTransport> active_transport{};
+    VideoSettings* video{};
 };
 
 struct ControlServiceDeps final {
@@ -273,6 +276,11 @@ public:
     [[nodiscard]] core::Result<void> stop_projection(const BusName& caller);
     [[nodiscard]] core::Result<void> request_idr_recovery(const BusName& caller);
     [[nodiscard]] core::Result<void> set_projection_mode(const BusName& caller, std::string_view mode);
+    [[nodiscard]] core::Result<void> set_video_choice(const BusName& caller, bool path, std::string_view value);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> video_settings(const BusName& caller);
+    [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> video_options(const BusName& caller);
+    [[nodiscard]] core::Result<void> report_video_path(const BusName& caller, std::uint64_t projection,
+        std::string_view effective, std::string_view cause, bool operator_override);
     [[nodiscard]] core::Result<void> set_transport_enabled(const BusName& caller,
                                                            std::string_view transport, bool enabled);
     [[nodiscard]] bool consume_idr_recovery_request() noexcept {
@@ -307,6 +315,9 @@ public:
     [[nodiscard]] core::Result<void> set_display_viewport(const BusName& caller, Viewport viewport);
     // Cached projection viewport: the value set by the consumer-owned
     // SetDisplayViewport call; cleared when the consumer registration ends.
+    [[nodiscard]] VideoSettings* video_policy() const {
+        return projection_policy_ ? projection_policy_->video : nullptr;
+    }
     [[nodiscard]] std::optional<Viewport> viewport() const { return viewport_; }
 
     // Pairing-window observability (the todo-27 machinery hooks this). Cached:

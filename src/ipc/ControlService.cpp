@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/ipc/ControlService.hpp>
+#include <aa/ipc/VideoSettings.hpp>
 
 #include <aa/ipc/Contract.hpp>
 
@@ -31,6 +32,7 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
         // Unregister and owner loss end a started projection the same way
         // StopProjection does, standalone wired included (#240 review P3-4).
         if (stop_legacy_projection_) (void)stop_legacy_projection_();
+        if (auto* video = video_policy()) video->end_projection();
         projection_ = ProjectionState::stopped;
         events_.emit(StateChanged{ProjectionState::stopped, consumer});
     }
@@ -206,6 +208,7 @@ core::Result<void> ControlService::start_projection(const BusName& caller) {
             return prepared.error();
         }
     }
+    if (auto* video = video_policy()) video->begin_projection();
     projection_ = ProjectionState::projecting;
     events_.emit(StateChanged{ProjectionState::projecting, active.value().consumer});
     events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "projection_started",
@@ -231,6 +234,7 @@ core::Result<void> ControlService::stop_projection(const BusName& caller) {
 }
 
 void ControlService::publish_projection_stop(core::ConsumerId consumer) {
+    if (auto* video = video_policy()) video->end_projection();
     projection_ = ProjectionState::stopped;
     idr_recovery_requested_.store(false);
     events_.emit(StateChanged{ProjectionState::stopped, consumer});
@@ -254,6 +258,43 @@ core::Result<void> ControlService::set_projection_mode(const BusName& caller, st
         publish_projection_stop(active.value().consumer);
     }
     return {};
+}
+
+core::Result<void> ControlService::set_video_choice(const BusName& caller, bool path, std::string_view value) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    auto* video = video_policy();
+    if (!video) return Error{ErrorCode::session_illegal_transition};
+    return path ? video->set_path(value) : video->set_profile(value);
+}
+
+core::Result<std::map<std::string, std::string>> ControlService::video_settings(const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    const auto* video = video_policy();
+    if (!video) return Error{ErrorCode::session_illegal_transition};
+    return video->status(viewport_, projection_ == ProjectionState::projecting);
+}
+
+core::Result<std::vector<std::map<std::string, std::string>>> ControlService::video_options(const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    const auto* video = video_policy();
+    if (!video) return Error{ErrorCode::session_illegal_transition};
+    return video->options(viewport_);
+}
+
+core::Result<void> ControlService::report_video_path(const BusName& caller, std::uint64_t projection,
+        std::string_view effective, std::string_view cause, bool operator_override) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    auto* video = video_policy();
+    if (!video || projection_ != ProjectionState::projecting) return Error{ErrorCode::session_illegal_transition};
+    return video->report_path(projection, effective, cause, operator_override);
 }
 
 core::Result<void> ControlService::set_transport_enabled(const BusName& caller,
@@ -325,6 +366,7 @@ std::map<std::string, std::string> ControlService::capabilities() const {
         result.emplace("transport.wired.enabled", projection_policy_->wired ? "true" : "false");
         result.emplace("transport.wireless.enabled", projection_policy_->wireless ? "true" : "false");
     }
+    if (video_policy()) result.emplace("video.settings", "true");
     return result;
 }
 

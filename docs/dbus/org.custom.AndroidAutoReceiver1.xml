@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.3.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.4.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -154,6 +154,27 @@
     <method name="SetTransportEnabled">
       <arg name="transport" type="s" direction="in"/>
       <arg name="enabled" type="b" direction="in"/>
+    </method>
+    <!-- 1.4.0. Active consumer only. Detect video.settings in GetCapabilities.
+         Setters persist choices for the next session. Reports describe the
+         display route and carry no media data. -->
+    <method name="ListVideoOptions">
+      <arg name="options" type="aa{ss}" direction="out"/>
+    </method>
+    <method name="GetVideoSettings">
+      <arg name="settings" type="a{ss}" direction="out"/>
+    </method>
+    <method name="SetVideoPath">
+      <arg name="path" type="s" direction="in"/>
+    </method>
+    <method name="SetVideoProfile">
+      <arg name="profile" type="s" direction="in"/>
+    </method>
+    <method name="ReportVideoPath">
+      <arg name="projection" type="t" direction="in"/>
+      <arg name="effective" type="s" direction="in"/>
+      <arg name="cause" type="s" direction="in"/>
+      <arg name="operator_override" type="b" direction="in"/>
     </method>
 
     <!-- One-time pairing request id awaiting ConfirmPhonePairing. -->

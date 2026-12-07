@@ -933,36 +933,9 @@ with the pacing logs off (the default) no output of the receiver or the display 
   real input allocation.
 - PR 3 can start now against the existing socket baseline.
 
-## 14. User choice: control-API fields for #221 [P]
+## 14. Video preferences (#221)
 
-This is not implemented here. The fields extend the consumer-authorised #221 contract and stay backwards
-compatible, in the existing `a{ss}` style.
-
-| Item | Proposal |
-|---|---|
-| `GetCapabilities` keys | `video.settings` = `true` |
-| `ListVideoOptions()` → `aa{ss}` | the **path × wire-profile matrix**. One entry per (path, profile): `path`, `profile` (`WxH@FPS:CODEC`), `bitstreams` (e.g. `h265-main,h265-main10`), `available`, `cause`, `qualified`, `recommended`, `reason` |
-| `GetVideoSettings()` → `a{ss}` | kept distinct: `requested.path`, `requested.profile` (persisted), `pending.*`, `effective.path`, `effective.profile`, `observed.bitstream`, `fallback.cause`, `report.age_ms` |
-| `SetVideoPath(s)`, `SetVideoProfile(s)` | each sets **one** axis. `automatic` or an explicit value, persisted in the receiver's state directory across restarts. Refused with `Error.VideoOptionUnavailable` and a code (`not_built`, `runtime_missing`, `layout_unqualified`, `codec_unsupported`, `phone_rejected`, `colour_unsupported`, `restart_required`). A refusal leaves the old settings intact |
-| `ReportConsumerVideo(a{ss})` | the consumer reports the paths it can run, with causes, plus painted against received frames. Its age is shown in `report.age_ms` |
-
-- **The two axes are independent.** An automatic path never changes an explicit profile, and an automatic profile
-  never changes an explicit path.
-- **Automatic ranking** is explicit and deterministic: qualified paths only, in the order
-  `gpu_zero_copy`, `gpu_blit`, `gpu_upload`, `nvdec_cpu`, `software`.
-  The profile is the highest qualified one the phone accepts, with 1080p60 as the 1080p panel's target. 1440p60
-  stays selectable where it is locally supported, downscaled on a 1080p panel.
-- **Explicit values never fall back.** An explicit profile is enforced through offer and index validation; a phone
-  that refuses it gives `phone_rejected`. An explicit path that cannot run stops video with its reason and the
-  recommended option. Only an automatic axis falls back, and it reports every cause.
-- **Recommendations** never change a choice, and each carries a reason the UI can show.
-- **When a change takes effect.**
-  - A profile change takes effect at the next session.
-  - A path change also takes effect at the next session, until a keyframe handoff between paths is validated.
-    Measured reallocation and open times do not validate one.
-- **Precedence.** Command-line flags override persisted settings for operators and the reference display; the
-  override is reported.
-- No change signal: consumers re-read, as with `SetProjectionMode`.
+Contract 1.4.0 implements the phase 3 controls. See [Video preferences](INTEGRATION-CONTRACT.md#video-preferences) for the wire fields, timing and command-line precedence. The automatic baseline starts with the existing software path and H.264 profiles. New paths and higher profiles still need the qualification work below. The display reports its path and refusal over D-Bus. Encoded pictures stay on the video socket. A path-by-profile qualification matrix, bitstream details and rates from real-scene measurements can extend the recommendations as evidence lands.
 
 ## 15. Dependency and licensing boundary (the owner decides)
 

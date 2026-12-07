@@ -423,6 +423,12 @@ def generate(text: str, root: ET.Element) -> str:
     method_out = [METHODS[name][1] for name in method_names]
     signal_names = list(SIGNALS)
     property_names = list(PROPERTIES)
+    indexed = ("SetProjectionMode", "SetTransportEnabled", "ListVideoOptions",
+               "GetVideoSettings", "SetVideoPath", "SetVideoProfile", "ReportVideoPath")
+    method_indexes = "\n".join(
+        f"inline constexpr std::size_t k{name}Index = {method_names.index(name)};"
+        for name in indexed
+    )
     literal = "\n".join(f'    "{chunk}"' for chunk in xml_octal_chunks(text))
     byte_length = len(text.encode("utf-8"))
 
@@ -449,8 +455,7 @@ inline constexpr std::string_view kContractSemVer = "{SEMVER}";
 inline constexpr std::array<std::string_view, {len(method_names)}> kMethodNames{{{{ {quoted(method_names)} }}}};
 inline constexpr std::array<std::string_view, {len(method_in)}> kMethodInSignatures{{{{ {quoted(method_in)} }}}};
 inline constexpr std::array<std::string_view, {len(method_out)}> kMethodOutSignatures{{{{ {quoted(method_out)} }}}};
-inline constexpr std::size_t kSetProjectionModeIndex = {method_names.index("SetProjectionMode")};
-inline constexpr std::size_t kSetTransportEnabledIndex = {method_names.index("SetTransportEnabled")};
+{method_indexes}
 inline constexpr std::array<std::string_view, {len(signal_names)}> kSignalNames{{{{ {quoted(signal_names)} }}}};
 inline constexpr std::array<std::string_view, {len(property_names)}> kPropertyNames{{{{ {quoted(property_names)} }}}};
 

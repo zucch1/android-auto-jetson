@@ -2,7 +2,7 @@
 # Android Auto Infotainment Integration Contract
 
 - **Contract version:** `1.0.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.3.0`)
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.4.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.6.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
@@ -45,7 +45,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.3.0` |
+| Contract SemVer | `1.4.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -62,7 +62,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 ### Versioning Rules
 
 - The **major** version is encoded in the interface name (`org.custom.AndroidAutoReceiver1`, `kContractMajor = 1` in `include/aa/ipc/Contract.hpp`). Any unsupported major (e.g., `org.custom.AndroidAutoReceiver2`) fails closed with `org.custom.AndroidAutoReceiver1.Error.UnsupportedContractMajor`.
-- The **minor** version grows for backwards-compatible additions (methods, signals, typed errors, capability keys). `1.1.0` added `GetPairingCandidate`, `Error.NotWiredCandidate`, and `Error.NotDurable`. `1.2.0` added `ListPhones`, `GetPairingOutcome`, `PairingCompleted`, and capability keys `phones.list` / `pairing.outcomes`. Consumers can use the `ContractSemVer` property or `GetCapabilities` to detect those additions. `1.3.0` adds `SetProjectionMode` and `SetTransportEnabled`. Use their respective keys in `GetCapabilities` because standalone receivers may implement only the original projection controls. Release note for `1.3.0`: on the packaged supervisor, which starts in `pairing_only`, a `1.2.0` consumer's `StartProjection` now returns `Error.IllegalTransition` until `SetProjectionMode("projection_ready")`. It used to succeed without starting media, because pairing-only never projected.
+- The **minor** version grows for backwards-compatible additions (methods, signals, typed errors, capability keys). `1.1.0` added `GetPairingCandidate`, `Error.NotWiredCandidate`, and `Error.NotDurable`. `1.2.0` added `ListPhones`, `GetPairingOutcome`, `PairingCompleted`, and capability keys `phones.list` / `pairing.outcomes`. Consumers can use the `ContractSemVer` property or `GetCapabilities` to detect those additions. `1.3.0` adds `SetProjectionMode` and `SetTransportEnabled`. Use their respective keys in `GetCapabilities` because standalone receivers may implement only the original projection controls. Release note for `1.3.0`: on the packaged supervisor, which starts in `pairing_only`, a `1.2.0` consumer's `StartProjection` now returns `Error.IllegalTransition` until `SetProjectionMode("projection_ready")`. It used to succeed without starting media, because pairing-only never projected. `1.4.0` adds video preferences and status on the packaged supervisor. Look for `video.settings`.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -89,6 +89,11 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | `GetPairingOutcome` | `t` | `s` | Consumer-only outcome query for `request_id` (`1.2.0`, `pairing.outcomes`), reporting whether the approval/retraction was durable. Outcome records are in-memory, scoped to the issuing registration, and live only for the receiver's lifetime (bounded to 64 entries; lost on restart). Returns `"pending"`, `"approved"`, `"approved_commit_failed"`, `"not_durable"`, `"retracted"`, `"retraction_failed"`, `"rejected"`, `"cancelled"`, `"expired"`, or `"failed"`. Fails `Error.MalformedRequest` on zero/unknown `request_id` and `Error.PeerUnauthorized` on a `request_id` issued to a different registration. |
 | `SetProjectionMode` | `s` | `` | Sets `pairing_only` or `projection_ready`. Entering pairing-only stops projection. Projection-ready validates the provisioned HU credential and opens the media listeners. |
 | `SetTransportEnabled` | `sb` | `` | Sets `wired` or `wireless` independently. Disabling the current transport, or disabling both while waiting, stops projection. |
+| `ListVideoOptions` | `` | `aa{ss}` | Lists path and profile options with recommendations. |
+| `GetVideoSettings` | `` | `a{ss}` | Reads saved choices, the session plan and observed results. |
+| `SetVideoPath` | `s` | `` | Saves a path for the next projection start. |
+| `SetVideoProfile` | `s` | `` | Saves a profile for the next phone session. |
+| `ReportVideoPath` | `tssb` | `` | Reports the running path or a refusal. The Boolean marks a display command-line override. |
 
 ### Runtime Capability Keys
 
@@ -99,6 +104,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | `transport.control` | `true` when `SetTransportEnabled` is supported. |
 | `transport.wired.enabled` | `true` or `false`. |
 | `transport.wireless.enabled` | `true` or `false`. |
+| `video.settings` | `true` when the video preference and status methods are available. |
 
 - The packaged supervisor starts in `pairing_only` with both transports enabled. Settings last until the process restarts. The transport flags apply to projection. Each setter is idempotent. An unsupported setting or unready `StartProjection` returns `Error.IllegalTransition`. Unknown mode and transport strings return `org.freedesktop.DBus.Error.InvalidArgs`.
 - Projection-ready permits `StartProjection`. While projection is requested, the supervisor arbitrates between the enabled transports:
@@ -112,6 +118,31 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 - One transport owns media at a time. Enabling a second transport leaves the active session in place. A successful setter records the policy. `SetProjectionMode` and `SetTransportEnabled` emit no signal of their own: re-read `GetCapabilities` after a change. Observe `StateChanged` to release display resources when projection stops.
 - The user unit owns one registered consumer and one pair of video/input socket paths. It runs wireless projection in-process and supervises a wired worker (`tools/wireless-receiver/WiredWorker.hpp`, `tools/wireless-receiver/ManagedVideo.hpp`). The supervisor is the sole acceptor and owner of the negotiated consumer video connection on `video.sock` for the lifetime of an active projection request (`StartProjection` through stop or registration change). Both the managed wired child (via `SCM_RIGHTS` handoff over its inherited control socket) and the in-process wireless projection borrow that connection without `SHUT_WR` ownership and share monotonic access-unit `frame` IDs and fragment `sequence` numbers across wired retries and wired↔wireless transport handoffs, so the consumer stays on its original video connection and receives a fresh IDR without `transport_malformed_frame`. The supervisor monitors the held connection for peer disconnect and accepts replacement connections under the same active projection request; in-request replacement closes only the previous negotiated socket (retiring its borrowed connection cleanly without failing the active phone session) and does not drain the listener backlog. Before acknowledging a new `StartProjection` — and at projection stop or registration teardown (`StopProjection`, `UnregisterConsumer`, owner loss, `SetProjectionMode("pairing_only")`, disabling the active/both transports, or when a different consumer registration starts projecting) — the supervisor closes any prior consumer connection with `shutdown(SHUT_WR)` (clean EOF), cancels any pending handshake, and performs a bounded nonblocking drain of connections already queued in the listener's kernel accept queue without sending `AAL1`. Displays must connect to `video.sock` **after** receiving a successful `StartProjection` reply so they are not closed by that pre-start drain. If the pre-start drain cannot confirm an empty queue (for example under descriptor exhaustion or time-budget expiry), `StartProjection` fails with `org.freedesktop.DBus.Error.Failed`, emits `DiagnosticEvent("error", "projection_start_failed", consumer_id)`, and leaves projection `stopped`. On the managed supervisor, sealed shared counter state is prepared before the server sends its `AAL1` record; if consumer handshake or shared-state setup fails, the new socket is closed before `AAL1` completion, any existing installed producer is preserved, and the receiver reports `DiagnosticEvent("error", "video_consumer_setup_failed", consumer_id)`. The wired worker inherits the input listener and exits on stop, owner loss, or revocation of its selected phone. A wireless media failure (for example an audio sink fault) ends only that wireless run: the supervisor keeps its bus name, the registration, the mode, the transport settings, and the consumer's video connection while projection remains requested. Projection restarts require a current registration.
 - The standalone `--phone-id` wireless receiver and standalone wired receiver keep their existing startup configuration and omit the new capability keys. Older consumers can keep using their existing method signatures. The reference display offers runtime controls on F7 (mode), F8 (wired), and F9 (wireless) where advertised.
+
+### Video preferences
+
+The active registered consumer can list, read, set and report video settings. The packaged supervisor saves the path and profile in a separate file in its state directory. Both start at `automatic`. Successful setters persist across receiver restarts and leave the current session running. A write failure before replacement keeps the old choice. If replacement succeeds and directory sync fails, the new choice is visible and the reply is `Error.NotDurable`. Re-read to see the saved value. There is no change signal.
+
+- **Path.** `automatic`, `gpu_zero_copy` (hardware direct), `nvdec_cpu` (hardware decode with a copy to system memory), or `software` (CPU). The plan is fixed at the next successful `StartProjection`. The reference display applies it before opening a decoder. The current automatic baseline is software. The hardware routes can be requested explicitly and need display support. A selected route that cannot run reports a cause. The UI can offer the recommendation and let the user change the saved choice.
+- **Profile.** `automatic` or one configured `WxH@FPS:CODEC` token. The receiver takes the choice when it prepares the next phone session. A wired link recovery inside the same worker keeps that session's offer. Explicit selection offers exactly one index. Automatic offers the existing 720p30 and 480p30 H.264 baseline, highest fitting the reported viewport first. If neither fits it offers the smallest baseline. Without a viewport it offers 720p30 first. AAP lets the phone select an advertised index. It supplies no full phone profile list. A selection proves acceptance for that phone session. Other options remain unknown, and a timeout records the absence of a selection. This contract has no panel refresh rate. It adds no qualification for 1080p60, 1440p60 or other higher profiles.
+- **Flags.** The supervisor's `--video-profiles` and `--exact-video-profiles` define the selectable list and preserve operator offer order in automatic mode. An explicit API profile must be in that list and narrows the offer. A saved profile removed by a later flag change stays saved and is reported as unavailable when a session is attempted. Standalone receivers keep their CLI behavior. The display's explicit `--video-path`, `--decoder-backend`, `--decoder` and `--presentation` override its API path for that process. Its own `--video-profiles` describes local pipeline setup and legacy initial caps. It does not choose what the receiver offers.
+
+`ListVideoOptions` entries have `kind` (`path` or `profile`), `value`, `takes_effect` (`next_session`), `recommended` and a displayable `reason`. Concrete options include `qualified` for the current baseline. Profiles include `phone` (`accepted` or `unknown`). Hardware availability depends on the display, codec and runtime. Recommendations use the viewport size, the observed phone selection and the baseline limits. They never write a setting.
+
+`GetVideoSettings` returns these strings:
+
+| Keys | Meaning |
+| --- | --- |
+| `requested.path`, `requested.profile` | Saved values. |
+| `projection`, `projection.path`, `planned.path` | Decimal projection token (`0` when stopped), the path choice used at start, and the resolved route. When stopped the planned route previews the next start. |
+| `effective.path`, `path.cause`, `path.override` | Path reported by the display, last failure or fallback cause, and whether the display CLI took precedence. An empty effective path means no running path has been reported. |
+| `session.profile`, `offered.profile`, `effective.profile` | Choice for the phone session, first offered index and observed phone selection. Empty values mean there is no observation for that field. |
+| `profile.status`, `profile.cause` | `idle`, `profile_unavailable`, `awaiting_phone`, `selection_timeout` or `selected`. The cause is `phone_selected_alternate` when the phone selects a later index. |
+| `recommended.path`, `preferred.profile`, `profile.operator_list` | Baseline path, first profile in baseline panel order and whether receiver profile flags set the automatic list. Use option rows for recommendations informed by the current phone selection. |
+
+`ReportVideoPath` takes the active projection token, the effective route (empty for failure), a cause token and the override flag. Cause tokens are empty on success, or `not_built`, `runtime_missing`, `layout_unqualified`, `codec_unsupported`, `colour_unsupported`, `crop_unsupported`, `decode_failed`, `restart_required`, `import_failed` or `hardware_unavailable`. The receiver rejects stale tokens and route mismatches without an operator override. A display may fall back only when its own path choice is automatic. Today the API's automatic baseline has one route. The legacy automatic CLI backend can select software when hardware is unavailable and reports that cause.
+
+Invalid option tokens and out-of-list profiles return `org.freedesktop.DBus.Error.InvalidArgs`. The reference display reads the plan when it opens a decoder and offers F10 for path and F12 for profile.
 
 ### Enrolment Sequences and `ForgetPhone` Semantics
 
@@ -191,7 +222,7 @@ Custom contract errors defined in `src/ipc/dbus_adapter/DispatchReply.hpp`:
 | `org.custom.AndroidAutoReceiver1.Error.QueueFull` | Pending pairing table full (`8`), tracked revocation queue full (`256`), or gate-lifetime request budget spent (`64`; restart required). |
 | `org.custom.AndroidAutoReceiver1.Error.IllegalTransition` | Invalid state transition (e.g., `StartProjection` while projecting, `RequestIdrRecovery` while stopped or with no active session). |
 | `org.custom.AndroidAutoReceiver1.Error.NotWiredCandidate` | `GetPairingCandidate` called on a request with no wired candidate (e.g., wireless request). Request stays pending. |
-| `org.custom.AndroidAutoReceiver1.Error.NotDurable` | Wired `ConfirmPhonePairing` wrote the record, but directory `fsync` failed after bounded retry. Request is spent; do not report approved. |
+| `org.custom.AndroidAutoReceiver1.Error.NotDurable` | A record was written and directory `fsync` failed. For wired `ConfirmPhonePairing`, the request is spent and approval is unconfirmed. For a video setter, re-read the choice. |
 
 ### Wire Dispatch Errors
 
@@ -486,6 +517,8 @@ Exact amendments required in `zucch1/infotainment` when integrating Android Auto
 - [ ] Feature-detect receiver contract `1.1.0` (`GetPairingCandidate`, `Error.NotDurable`) and `1.2.0` (`phones.list` / `ListPhones`, `pairing.outcomes` / `GetPairingOutcome` / `PairingCompleted`) via `ContractSemVer` / `GetCapabilities`, and handle `Error.NotDurable` by never reporting an unconfirmed wired approval as succeeded.
 
 - [ ] Feature-detect `projection.mode` and `transport.control` in `GetCapabilities`. Offer pairing-only / projection-ready and separate wired and wireless switches, initialize them from the runtime capability values, and re-read the values after changes or receiver restart. Keep the controls available to the active registered consumer.
+
+- [ ] Feature-detect `video.settings`. Read `ListVideoOptions` and `GetVideoSettings`. Show the saved choice, the effective value, the timing and the recommendation reason. Send choices only on user action. The registered display applies the planned path at the next start and reports its actual path or failure. Keep video on the Unix socket.
 
 ### App-Host
 

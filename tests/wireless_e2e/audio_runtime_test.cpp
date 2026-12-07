@@ -435,6 +435,8 @@ struct RuntimeFixture final {
     aa::trust::SteadyClock trust_clock;
     std::unique_ptr<aa::trust::PairingPolicy> phones;
     ipc::RandomPairingIdSource ids;
+    std::optional<ipc::VideoSettings> video_settings;
+    ipc::ProjectionPolicy video_policy{.ready = true};
     std::unique_ptr<wr::Media> media;
     std::unique_ptr<app::WirelessReceiver> receiver;
     std::optional<ipc::ControlBusService> bus;
@@ -523,12 +525,17 @@ struct RuntimeFixture final {
         };
 
         auto link_cfg = media->config();
+        if (video_settings) {
+            video_policy.video = &*video_settings;
+            link_cfg.video_offer = [this] { return video_settings->begin_phone(bus->service().viewport()); };
+        }
         receiver = std::make_unique<app::WirelessReceiver>(
             app::WiredSessionDeps{store, clock, *diagnostics}, *helper_client,
             std::move(link_cfg));
 
         auto bus_res = ipc::ControlBusService::start(
-            {ipc::current_uid()}, {ids, *phones, &receiver->confirmation()});
+            {ipc::current_uid()}, {ids, *phones, &receiver->confirmation(), {},
+                                   video_settings ? &video_policy : nullptr});
         ASSERT_TRUE(bus_res);
         bus = std::move(bus_res).value();
 
@@ -562,7 +569,8 @@ struct RuntimeFixture final {
             *receiver, *helper_client, *bus, *video_server, *input_server,
             *media, identity, deadline, std::nullopt, std::deque<ipc::InputEvent>{},
             std::nullopt);
-        runtime->offered_video_profiles = 1;
+        static constexpr std::size_t offered_profiles = 1;
+        runtime->offered_video_profiles = &offered_profiles;
         runtime->on_turn_for_test = [this](bool live) {
             auto* s = live ? receiver->session() : nullptr;
             const bool active = s && s->state() == aa::session::State::active && s->authenticated();
@@ -677,6 +685,52 @@ TEST(WirelessAudioRuntime, QuietTcpLinkDefersAudioCompletionAtFiveMsCadence) {
     EXPECT_NE(output.find("\"event\":\"audio_write_completed\""), std::string::npos) << output;
     EXPECT_NE(output.find("\"event\":\"media_timing\""), std::string::npos) << output;
     EXPECT_EQ(output.find("\"event\":\"err\""), std::string::npos) << output;
+}
+
+TEST(WirelessAudioRuntime, VideoSelectionClearsBetweenWirelessSessions) {
+    RuntimeFixture f;
+    f.video_settings.emplace(f.dir.path / "video-settings", aa::config::default_video_profiles(), false);
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+
+    auto first = PhonePeer::connect(f.port);
+    ASSERT_TRUE(first);
+    ASSERT_NO_FATAL_FAILURE(first.value()->handshake_and_open_av());
+    const auto selected = f.consumer_client->get_video_settings();
+    ASSERT_TRUE(selected);
+    ASSERT_EQ(selected.value().at("profile.status"), "selected");
+    ASSERT_EQ(selected.value().at("effective.profile"), "1280x720@30:h264");
+    const auto accepted = f.consumer_client->list_video_options();
+    ASSERT_TRUE(accepted);
+    EXPECT_TRUE(std::ranges::any_of(accepted.value(), [](const auto& row) {
+        const auto phone = row.find("phone");
+        return phone != row.end() && phone->second == "accepted";
+    }));
+
+    first.value()->close();
+    ASSERT_TRUE(f.backend->wait_authorized(2));
+    const auto retrying = f.consumer_client->get_video_settings();
+    ASSERT_TRUE(retrying);
+    EXPECT_EQ(retrying.value().at("profile.status"), "idle");
+    EXPECT_TRUE(retrying.value().at("effective.profile").empty());
+    const auto options = f.consumer_client->list_video_options();
+    ASSERT_TRUE(options);
+    for (const auto& row : options.value()) {
+        if (const auto phone = row.find("phone"); phone != row.end()) {
+            EXPECT_EQ(phone->second, "unknown");
+        }
+    }
+
+    auto second = PhonePeer::connect(f.port);
+    ASSERT_TRUE(second);
+    ASSERT_NO_FATAL_FAILURE(second.value()->handshake_and_open_av(-7, false));
+    const auto waiting = f.consumer_client->get_video_settings();
+    ASSERT_TRUE(waiting);
+    EXPECT_EQ(waiting.value().at("profile.status"), "awaiting_phone");
+    EXPECT_TRUE(waiting.value().at("effective.profile").empty());
+    EXPECT_TRUE(f.consumer_client->stop_projection());
+    second.value()->close();
+    EXPECT_EQ(f.stop_and_join(), 0);
 }
 
 TEST(WirelessAudioRuntime, ReconnectWithInFlightSessionOneSinkWriteIsolatesEpochTwo) {

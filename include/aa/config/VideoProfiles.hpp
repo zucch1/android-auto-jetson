@@ -3,6 +3,7 @@
 #include <aa/protocol/Messages.hpp>
 #include <algorithm>
 #include <charconv>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -44,6 +45,11 @@ inline core::Result<std::vector<protocol::VideoProfile>> parse_video_profiles(st
     if (profiles.empty()) { return Error{ErrorCode::config_invalid}; }
     return profiles;
 }
+inline std::string video_profile_name(const protocol::VideoProfile& profile) {
+    return std::to_string(profile.width) + "x" + std::to_string(profile.height) + "@"
+        + std::to_string(profile.fps) + ":" + std::string{protocol::codec_name(profile.codec)};
+}
+
 inline constexpr protocol::VideoProfile kFallbackVideoProfile{
     1280, 720, 30, protocol::VideoCodec::h264};
 

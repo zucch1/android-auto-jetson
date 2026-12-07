@@ -63,7 +63,7 @@ constexpr int kPollCapMs = 2000;
 }
 
 [[nodiscard]] core::Result<std::map<std::string, std::string>> parse_string_map(
-    Cursor& cursor, std::size_t end) {
+    Cursor& cursor, std::size_t end, std::size_t max_entries = 16) {
     if (!cursor.align(8)) {
         return Error{ErrorCode::ipc_malformed_request};
     }
@@ -74,12 +74,69 @@ constexpr int kPollCapMs = 2000;
         }
         auto key = cursor.read_string();
         auto value = cursor.read_string();
-        if (!key.has_value() || !value.has_value() || entries.size() >= 16) {
+        if (!key.has_value() || !value.has_value() || entries.size() >= max_entries) {
             return Error{ErrorCode::ipc_malformed_request};
         }
         entries.insert_or_assign(std::move(key.value()), std::move(value.value()));
     }
     if (cursor.position() != end) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    return entries;
+}
+
+core::Result<std::map<std::string, std::string>> parse_map_reply(
+    std::span<const std::uint8_t> body, std::size_t max_entries = 16) {
+    Cursor cursor(body);
+    const auto length = cursor.read_u32();
+    if (!length.has_value() || length.value() > 4096 || !cursor.align(8)) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    const std::size_t end = cursor.position() + length.value();
+    if (end > body.size()) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    auto entries = parse_string_map(cursor, end, max_entries);
+    if (!entries.has_value() || !cursor.done()) {
+        return entries.has_value() ? core::Result<std::map<std::string, std::string>>{
+                                         Error{ErrorCode::ipc_malformed_request}}
+                                   : entries;
+    }
+    return entries;
+}
+
+core::Result<std::vector<std::map<std::string, std::string>>> parse_map_array_reply(
+    std::span<const std::uint8_t> body) {
+    Cursor cursor(body);
+    const auto outer_length = cursor.read_u32();
+    if (!outer_length.has_value() || outer_length.value() > dbus_adapter::kMaxMessageBytes ||
+        !cursor.align(4)) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    const std::size_t outer_end = cursor.position() + outer_length.value();
+    if (outer_end > body.size()) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    std::vector<std::map<std::string, std::string>> entries;
+    while (cursor.position() < outer_end) {
+        if (entries.size() >= 256) {
+            return Error{ErrorCode::ipc_malformed_request};
+        }
+        const auto inner_length = cursor.read_u32();
+        if (!inner_length.has_value() || inner_length.value() > 4096 || !cursor.align(8)) {
+            return Error{ErrorCode::ipc_malformed_request};
+        }
+        const std::size_t inner_end = cursor.position() + inner_length.value();
+        if (inner_end > outer_end) {
+            return Error{ErrorCode::ipc_malformed_request};
+        }
+        auto entry = parse_string_map(cursor, inner_end);
+        if (!entry.has_value()) {
+            return entry.error();
+        }
+        entries.push_back(std::move(entry.value()));
+    }
+    if (cursor.position() != outer_end || !cursor.done()) {
         return Error{ErrorCode::ipc_malformed_request};
     }
     return entries;
@@ -362,6 +419,46 @@ core::Result<void> ControlBusClient::stop_projection() {
     return impl_->exchange_void("StopProjection", "", body);
 }
 
+core::Result<void> ControlBusClient::set_video_path(std::string_view path) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_string(path);
+    return impl_->exchange_void("SetVideoPath", "s", body);
+}
+
+core::Result<void> ControlBusClient::set_video_profile(std::string_view profile) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_string(profile);
+    return impl_->exchange_void("SetVideoProfile", "s", body);
+}
+
+core::Result<std::map<std::string, std::string>> ControlBusClient::get_video_settings() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("GetVideoSettings", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) return Error{error_code_for(reply.value().error_name)};
+    return parse_map_reply(reply.value().body, 32);
+}
+
+core::Result<std::vector<std::map<std::string, std::string>>> ControlBusClient::list_video_options() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("ListVideoOptions", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) return Error{error_code_for(reply.value().error_name)};
+    return parse_map_array_reply(reply.value().body);
+}
+
+core::Result<void> ControlBusClient::report_video_path(std::uint64_t projection, std::string_view effective,
+                                                       std::string_view cause, bool operator_override) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(projection).put_string(effective).put_string(cause).put_u32(operator_override ? 1U : 0U);
+    return impl_->exchange_void("ReportVideoPath", "tssb", body);
+}
+
 core::Result<void> ControlBusClient::set_projection_mode(std::string_view mode) {
     if (!impl_) return Error{ErrorCode::transport_closed};
     MessageWriter body;
@@ -430,22 +527,7 @@ core::Result<std::map<std::string, std::string>> ControlBusClient::get_capabilit
     if (reply.value().type == MessageType::error_reply) {
         return Error{error_code_for(reply.value().error_name)};
     }
-    Cursor cursor(reply.value().body);
-    const auto length = cursor.read_u32();
-    if (!length.has_value() || length.value() > 4096 || !cursor.align(8)) {
-        return Error{ErrorCode::ipc_malformed_request};
-    }
-    const std::size_t end = cursor.position() + length.value();
-    if (end > reply.value().body.size()) {
-        return Error{ErrorCode::ipc_malformed_request};
-    }
-    auto entries = parse_string_map(cursor, end);
-    if (!entries.has_value() || !cursor.done()) {
-        return entries.has_value() ? core::Result<std::map<std::string, std::string>>{
-                                         Error{ErrorCode::ipc_malformed_request}}
-                                   : entries;
-    }
-    return entries;
+    return parse_map_reply(reply.value().body);
 }
 
 core::Result<std::uint64_t> ControlBusClient::ping() {
@@ -502,23 +584,7 @@ core::Result<std::map<std::string, std::string>> ControlBusClient::pairing_candi
     if (reply.value().type == MessageType::error_reply) {
         return Error{error_code_for(reply.value().error_name)};
     }
-    // a{ss}: u32 byte length, pad to 8, then 8-aligned (s, s) dict entries.
-    Cursor cursor(reply.value().body);
-    const auto length = cursor.read_u32();
-    if (!length.has_value() || length.value() > 4096 || !cursor.align(8)) {
-        return Error{ErrorCode::ipc_malformed_request};
-    }
-    const std::size_t end = cursor.position() + length.value();
-    if (end > reply.value().body.size()) {
-        return Error{ErrorCode::ipc_malformed_request};
-    }
-    auto entries = parse_string_map(cursor, end);
-    if (!entries.has_value() || !cursor.done()) {
-        return entries.has_value() ? core::Result<std::map<std::string, std::string>>{
-                                         Error{ErrorCode::ipc_malformed_request}}
-                                   : entries;
-    }
-    return entries;
+    return parse_map_reply(reply.value().body);
 }
 
 core::Result<std::vector<std::map<std::string, std::string>>> ControlBusClient::list_phones() {
@@ -533,39 +599,7 @@ core::Result<std::vector<std::map<std::string, std::string>>> ControlBusClient::
     if (reply.value().type == MessageType::error_reply) {
         return Error{error_code_for(reply.value().error_name)};
     }
-    Cursor cursor(reply.value().body);
-    const auto outer_length = cursor.read_u32();
-    if (!outer_length.has_value() || outer_length.value() > dbus_adapter::kMaxMessageBytes ||
-        !cursor.align(4)) {
-        return Error{ErrorCode::ipc_malformed_request};
-    }
-    const std::size_t outer_end = cursor.position() + outer_length.value();
-    if (outer_end > reply.value().body.size()) {
-        return Error{ErrorCode::ipc_malformed_request};
-    }
-    std::vector<std::map<std::string, std::string>> phones;
-    while (cursor.position() < outer_end) {
-        if (phones.size() >= 256) {
-            return Error{ErrorCode::ipc_malformed_request};
-        }
-        const auto inner_length = cursor.read_u32();
-        if (!inner_length.has_value() || inner_length.value() > 4096 || !cursor.align(8)) {
-            return Error{ErrorCode::ipc_malformed_request};
-        }
-        const std::size_t inner_end = cursor.position() + inner_length.value();
-        if (inner_end > outer_end) {
-            return Error{ErrorCode::ipc_malformed_request};
-        }
-        auto entry = parse_string_map(cursor, inner_end);
-        if (!entry.has_value()) {
-            return entry.error();
-        }
-        phones.push_back(std::move(entry.value()));
-    }
-    if (cursor.position() != outer_end || !cursor.done()) {
-        return Error{ErrorCode::ipc_malformed_request};
-    }
-    return phones;
+    return parse_map_array_reply(reply.value().body);
 }
 
 core::Result<std::string> ControlBusClient::pairing_outcome(core::PairingRequestId request) {

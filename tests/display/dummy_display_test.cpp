@@ -31,6 +31,7 @@
 #include "../../tools/dummy-display/shutdown_outcome.hpp"
 #include "../../tools/dummy-display/test_control.hpp"
 #include "../../tools/dummy-display/update_pickup.hpp"
+#include "../../tools/dummy-display/video_path_report.hpp"
 
 #include <QApplication>
 #include <QElapsedTimer>
@@ -1666,6 +1667,128 @@ TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
     EXPECT_EQ(render.width(), 1280);
     EXPECT_EQ(render.height(), 720);
     EXPECT_GE(widget.frames_painted(), 1U);
+}
+
+TEST(DummyDisplayContractRender, PathAndRefusalReportsRetryWithoutAnotherDecoderOpen) {
+    struct Scenario {
+        std::string_view path;
+        std::string_view cause;
+        ErrorCode failure;
+    };
+    for (const auto& scenario : {Scenario{"software", "", ErrorCode::timeout},
+                                 Scenario{"", "layout_unqualified", ErrorCode::transport_io}}) {
+        SCOPED_TRACE(scenario.path.empty() ? scenario.cause : scenario.path);
+        VideoPathReportQueue reports;
+        constexpr std::uint64_t projection = 42;
+        VideoPathReportQueue::Clock::time_point now{};
+        const auto clock = [&] { return now; };
+        int attempts = 0;
+        const auto send = [&](std::uint64_t token, std::string_view path, std::string_view cause)
+            -> aa::core::Result<void> {
+            EXPECT_EQ(token, projection);
+            EXPECT_EQ(path, scenario.path);
+            EXPECT_EQ(cause, scenario.cause);
+            if (++attempts == 1) {
+                now += std::chrono::seconds{1};
+                return aa::Error{scenario.failure};
+            }
+            return {};
+        };
+        ASSERT_TRUE(reports.update(projection, scenario.path, scenario.cause));
+        ASSERT_FALSE(reports.flush(projection, clock, send));
+        EXPECT_TRUE(reports.flush(projection, clock, send));
+        EXPECT_EQ(attempts, 1);
+        now += VideoPathReportQueue::kRetryInterval;
+        EXPECT_TRUE(reports.flush(projection, clock, send));
+        EXPECT_EQ(attempts, 2);
+        EXPECT_FALSE(reports.update(projection, scenario.path, scenario.cause));
+        now += VideoPathReportQueue::kRetryInterval;
+        EXPECT_TRUE(reports.flush(projection, clock, send));
+        EXPECT_EQ(attempts, 2);
+    }
+}
+
+TEST(DummyDisplayContractRender, PathReportQueueReplacesPendingReportsAndDiscardsRetiredProjections) {
+    VideoPathReportQueue reports;
+    constexpr std::uint64_t projection = 42;
+    VideoPathReportQueue::Clock::time_point now{};
+    const auto clock = [&] { return now; };
+    const auto fail = [](std::uint64_t, std::string_view, std::string_view) -> aa::core::Result<void> {
+        return aa::Error{ErrorCode::timeout};
+    };
+    int delivered = 0;
+    const auto send = [&](std::uint64_t token, std::string_view path, std::string_view cause)
+        -> aa::core::Result<void> {
+        EXPECT_EQ(token, projection);
+        EXPECT_TRUE(path.empty());
+        EXPECT_EQ(cause, "runtime_missing");
+        ++delivered;
+        return {};
+    };
+
+    ASSERT_TRUE(reports.update(projection, "software", ""));
+    ASSERT_FALSE(reports.flush(projection, clock, fail));
+    ASSERT_TRUE(reports.update(projection, "", "runtime_missing"));
+    EXPECT_TRUE(reports.flush(projection, clock, send));
+    EXPECT_EQ(delivered, 0);
+    now += VideoPathReportQueue::kRetryInterval;
+    ASSERT_TRUE(reports.flush(projection, clock, send));
+    EXPECT_EQ(delivered, 1);
+
+    ASSERT_TRUE(reports.update(projection, "software", ""));
+    ASSERT_FALSE(reports.flush(projection, clock, fail));
+    now += VideoPathReportQueue::kRetryInterval;
+    EXPECT_TRUE(reports.flush(projection + 1, clock, send));
+    EXPECT_TRUE(reports.flush(projection, clock, send));
+    EXPECT_EQ(delivered, 1);
+
+    ASSERT_TRUE(reports.update(projection + 1, "software", ""));
+    ASSERT_FALSE(reports.flush(projection + 1, clock, fail));
+    reports.reset();
+    now += VideoPathReportQueue::kRetryInterval;
+    EXPECT_TRUE(reports.flush(projection + 1, clock, send));
+    EXPECT_EQ(delivered, 1);
+}
+
+TEST(DummyDisplayContractRender, ManagedDecodeStartsWithTheWireProfile) {
+    auto service = ServiceHarness::start();
+    ASSERT_NE(service, nullptr);
+    auto client = ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    RecordingFrameTarget frames{};
+    std::vector<aa::protocol::VideoProfile> opened;
+    auto controller = DisplayController::attach(
+        DisplayController::Deps{client.value(), [&](const aa::consumer::DecodeConfig& config) {
+                                     opened.push_back(config.caps);
+                                     return rejecting_factory()(config);
+                                 }, frames},
+        test_config("ManagedVideo"));
+    ASSERT_TRUE(controller);
+    controller.value().defer_decode_until_video();
+    const auto runtime = private_runtime_dir();
+    ASSERT_FALSE(runtime.empty());
+    const auto socket = aa::ipc::video_socket_path_in(runtime);
+    auto server = aa::ipc::VideoServer::listen(socket, {{}, aa::ipc::current_uid()});
+    ASSERT_TRUE(server);
+    const aa::protocol::VideoProfile wire_profile{800, 480, 30};
+    const auto units = fixture_units();
+    ASSERT_FALSE(units.empty());
+    std::atomic<bool> sent{false};
+    std::thread feeder([&] {
+        auto producer = server.value().accept_consumer(Milliseconds{1000});
+        if (!producer) return;
+        sent.store(producer.value().send_access_unit(aa::ipc::VideoSendRequest{
+            0, kTimestampBaseNs, true, units.front().data, wire_profile}).has_value());
+    });
+    ThreadGuard guard(feeder);
+    ASSERT_TRUE(controller.value().start_projection(socket));
+    EXPECT_TRUE(opened.empty());
+    EXPECT_FALSE(controller.value().helper_started());
+    const auto pumped = controller.value().pump(Milliseconds{1000});
+    EXPECT_FALSE(pumped);
+    EXPECT_TRUE(sent.load());
+    EXPECT_EQ(opened, std::vector<aa::protocol::VideoProfile>{wire_profile});
+    EXPECT_TRUE(controller.value().stop_projection());
 }
 
 TEST(DummyDisplayContractInput, KeyboardAndMouseNormalizeToSeamEvents) {
@@ -3511,6 +3634,79 @@ TEST(DummyDisplayStartupReadiness, ConnectFailureClosesHelperExactlyOnceAndRolls
     EXPECT_EQ(opens, 1);
     EXPECT_EQ(closes, 1);
     EXPECT_FALSE(controller.value().helper_started());
+}
+
+TEST(DummyDisplayContractRender, ManagedPlanLookupRetriesAtIdrAndPreservesTheDecoder) {
+    OwnedRuntime runtime;
+    ASSERT_FALSE(runtime.path().empty());
+    auto service = ServiceHarness::start();
+    ASSERT_NE(service, nullptr);
+    auto client = ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    int opens = 0, closes = 0, submits = 0, eofs = 0;
+    auto factory = [&](const aa::consumer::DecodeConfig&)
+        -> aa::core::Result<std::unique_ptr<DecodeSession>> {
+        ++opens;
+        return std::unique_ptr<DecodeSession>(
+            std::make_unique<RecordingSession>(&opens, &closes, &submits, &eofs));
+    };
+    RecordingFrameTarget frames;
+    auto controller = DisplayController::attach(
+        DisplayController::Deps{client.value(), factory, frames}, test_config("PlanRetry"));
+    ASSERT_TRUE(controller);
+    int lookups = 0;
+    controller.value().defer_decode_until_video([&]() -> aa::core::Result<void> {
+        switch (++lookups) {
+        case 1: return aa::Error{ErrorCode::timeout};
+        case 3: return aa::Error{ErrorCode::transport_io};
+        default: return {};
+        }
+    });
+    const auto socket = aa::ipc::video_socket_path_in(runtime.path());
+    auto server = aa::ipc::VideoServer::listen(socket, {{}, aa::ipc::current_uid()});
+    ASSERT_TRUE(server);
+    std::optional<aa::ipc::VideoProducer> producer;
+    std::thread accept([&] {
+        auto accepted = server.value().accept_consumer(Milliseconds{1000});
+        if (accepted) producer.emplace(std::move(accepted.value()));
+    });
+    ThreadGuard guard(accept);
+    ASSERT_TRUE(controller.value().start_projection(socket));
+    accept.join();
+    ASSERT_TRUE(producer);
+    const auto units = fixture_units();
+    ASSERT_FALSE(units.empty());
+    const auto send_idr = [&](std::uint64_t frame, aa::protocol::VideoProfile profile) {
+        return producer->send_access_unit({frame, kTimestampBaseNs + frame * kFramePeriodNs, true,
+                                           units.front().data, profile});
+    };
+
+    ASSERT_TRUE(send_idr(0, kCaps));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(lookups, 1);
+    EXPECT_EQ(opens, 0);
+
+    ASSERT_TRUE(send_idr(1, kCaps));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(opens, 1);
+    EXPECT_EQ(submits, 1);
+
+    const aa::protocol::VideoProfile changed{800, 480, 30};
+    ASSERT_TRUE(send_idr(2, changed));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(lookups, 3);
+    EXPECT_EQ(opens, 1);
+    EXPECT_EQ(closes, 0);
+    EXPECT_EQ(submits, 1);
+
+    ASSERT_TRUE(send_idr(3, changed));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(lookups, 4);
+    EXPECT_EQ(opens, 2);
+    EXPECT_EQ(closes, 1);
+    EXPECT_EQ(submits, 2);
+    EXPECT_EQ(controller.value().state(), DisplayState::projecting);
+    EXPECT_TRUE(controller.value().stop_projection());
 }
 
 TEST(DummyDisplayStartupReadiness, ConnectFailurePreservesOriginalErrorWhenRollbackRejected) {

@@ -11,6 +11,8 @@
 #include <aa/ipc/ControlBusService.hpp>
 #include <aa/ipc/ControlDispatcher.hpp>
 #include <aa/ipc/ControlService.hpp>
+#include <aa/ipc/VideoSettings.hpp>
+#include <aa/config/VideoProfiles.hpp>
 
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
 #include "../../src/ipc/dbus_adapter/BusIo.hpp"
@@ -20,6 +22,8 @@
 #include <array>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
+#include <filesystem>
 #include <span>
 #include <thread>
 #include <pthread.h>
@@ -471,7 +475,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x33, 0x2e, 0x30, 0x00};
+                                             0x31, 0x2e, 0x34, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -479,7 +483,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.3.0");
+    EXPECT_EQ(value.value(), "1.4.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -503,7 +507,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     const std::vector<std::uint8_t> expected{
         0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
-        0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x33,
+        0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x34,
         0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
@@ -521,7 +525,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.3.0");
+    EXPECT_EQ(value.value(), "1.4.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -544,7 +548,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.3.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.4.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -724,7 +728,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.3.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.4.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1204,6 +1208,89 @@ TEST_F(SocketBoundary, StalledPartialFrameClosesANonBlockingConnection) {
     ASSERT_FALSE(stalled.has_value());
     EXPECT_EQ(stalled.error().code(), ErrorCode::transport_io);
     EXPECT_EQ(receiver->native_handle(), -1);
+}
+
+TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjection) {
+    auto directory = (std::filesystem::temp_directory_path() / "aa-video-settings-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    const auto file = std::filesystem::path(directory) / "video-settings";
+
+    aa::ipc::VideoSettings settings(file, aa::config::default_video_profiles(), false);
+    ASSERT_TRUE(settings.load());
+    aa::ipc::ProjectionPolicy policy{.ready = true, .video = &settings};
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones, nullptr, {}, &policy});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    auto outsider = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client && outsider);
+    const auto caps = client.value().get_capabilities();
+    ASSERT_TRUE(caps);
+    EXPECT_EQ(caps.value().at("video.settings"), "true");
+    EXPECT_EQ(client.value().get_video_settings().error().code(), ErrorCode::ipc_consumer_rejected);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    EXPECT_EQ(outsider.value().list_video_options().error().code(), ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(outsider.value().set_video_profile("800x480@30:h264").error().code(), ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(outsider.value().report_video_path(1, "software", "", false).error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+
+    const auto options = client.value().list_video_options();
+    ASSERT_TRUE(options);
+    ASSERT_EQ(options.value().size(), 7U);
+    EXPECT_EQ(options.value().front().at("takes_effect"), "next_session");
+    const auto initial = client.value().get_video_settings();
+    ASSERT_TRUE(initial);
+    EXPECT_EQ(initial.value().at("requested.path"), "automatic");
+    EXPECT_EQ(initial.value().at("planned.path"), "software");
+
+    ASSERT_TRUE(client.value().set_video_path("gpu_zero_copy"));
+    ASSERT_TRUE(client.value().set_video_profile("800x480@30:h264"));
+    EXPECT_FALSE(client.value().set_video_profile("2560x1440@60:h265"));
+    ASSERT_TRUE(client.value().start_projection());
+    const auto active = client.value().get_video_settings();
+    ASSERT_TRUE(active);
+    EXPECT_EQ(active.value().at("planned.path"), "gpu_zero_copy");
+    const auto projection = std::stoull(active.value().at("projection"));
+    EXPECT_FALSE(client.value().report_video_path(projection, "software", "", false));
+    EXPECT_FALSE(client.value().report_video_path(projection, "", "untrusted text", false));
+    ASSERT_TRUE(client.value().report_video_path(projection, "", "not_built", false));
+    ASSERT_TRUE(client.value().set_video_path("nvdec_cpu"));
+    const auto pending = client.value().get_video_settings();
+    ASSERT_TRUE(pending);
+    EXPECT_EQ(pending.value().at("requested.path"), "nvdec_cpu");
+    EXPECT_EQ(pending.value().at("planned.path"), "gpu_zero_copy");
+    EXPECT_EQ(pending.value().at("effective.path"), "");
+    EXPECT_EQ(pending.value().at("path.cause"), "not_built");
+    EXPECT_EQ(pending.value().at("recommended.path"), "software");
+    ASSERT_TRUE(client.value().stop_projection());
+    EXPECT_FALSE(client.value().report_video_path(projection, "gpu_zero_copy", "", false));
+    ASSERT_TRUE(client.value().start_projection());
+    EXPECT_FALSE(client.value().report_video_path(projection, "gpu_zero_copy", "", false));
+
+    aa::ipc::VideoSettings reopened(file, aa::config::default_video_profiles(), false);
+    ASSERT_TRUE(reopened.load());
+    const auto persisted = reopened.status({}, false);
+    EXPECT_EQ(persisted.at("requested.path"), "nvdec_cpu");
+    EXPECT_EQ(persisted.at("requested.profile"), "800x480@30:h264");
+    const auto baseline = aa::config::default_video_profiles();
+    EXPECT_EQ(reopened.begin_phone({}), std::vector<aa::protocol::VideoProfile>{baseline.back()});
+    ASSERT_TRUE(reopened.set_profile("1280x720@30:h264"));
+    EXPECT_EQ(reopened.status({}, false).at("session.profile"), "800x480@30:h264");
+    EXPECT_EQ(reopened.begin_phone({}), std::vector<aa::protocol::VideoProfile>{baseline.front()});
+    aa::ipc::VideoSettings removed(file, {baseline.back()}, true);
+    ASSERT_TRUE(removed.load());
+    EXPECT_TRUE(removed.begin_phone({}).empty());
+    removed.retire_phone();
+    EXPECT_EQ(removed.status({}, true).at("profile.status"), "profile_unavailable");
 }
 
 } // namespace

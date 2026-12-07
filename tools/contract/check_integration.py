@@ -507,10 +507,10 @@ def check_contract(root: Path) -> list[Violation]:
 
         control_service = root / CONTROL_SERVICE_REL
         if control_service.is_file():
-            # Any dotted projection./transport. string literal in the service is
+            # Any dotted projection./transport./video. string literal in the service is
             # a runtime capability key, however capabilities() builds its map.
             runtime_caps = set(re.findall(
-                r'"((?:projection|transport)\.[a-z_]+(?:\.[a-z_]+)*)"',
+                r'"((?:projection|transport|video)\.[a-z_]+(?:\.[a-z_]+)*)"',
                 control_service.read_text(encoding="utf-8"),
             ))
             documented_caps = {
@@ -518,7 +518,7 @@ def check_contract(root: Path) -> list[Violation]:
             }
             if not runtime_caps:
                 fail("INTEGRATION_CONTRACT_RUNTIME_CAPABILITIES",
-                     f"no projection.*/transport.* key literals found in {CONTROL_SERVICE_REL}")
+                     f"no projection.*/transport.*/video.* key literals found in {CONTROL_SERVICE_REL}")
             elif runtime_caps != documented_caps:
                 fail("INTEGRATION_CONTRACT_RUNTIME_CAPABILITIES",
                      f"doc={sorted(documented_caps)!r} code={sorted(runtime_caps)!r}")

@@ -49,7 +49,12 @@ using aa::ipc::ControlMethod;
                                        ControlMethod::list_phones,
                                        ControlMethod::get_pairing_outcome,
                                        ControlMethod::set_projection_mode,
-                                       ControlMethod::set_transport_enabled}) {
+                                       ControlMethod::set_transport_enabled,
+                                       ControlMethod::list_video_options,
+                                       ControlMethod::get_video_settings,
+                                       ControlMethod::set_video_path,
+                                       ControlMethod::set_video_profile,
+                                       ControlMethod::report_video_path}) {
         names.insert(aa::ipc::wire_name(method));
     }
     return names;
@@ -89,7 +94,7 @@ TEST(Introspection, InterfaceConstantsMatchGeneratedContract) {
     EXPECT_EQ(aa::ipc::kContractInterface, aa::ipc::dbus_contract::kInterfaceName);
     EXPECT_EQ(aa::ipc::kContractObjectPath, aa::ipc::dbus_contract::kObjectPath);
     EXPECT_EQ(aa::ipc::contract_semver(), aa::ipc::dbus_contract::kContractSemVer);
-    EXPECT_EQ(aa::ipc::contract_semver(), "1.3.0");
+    EXPECT_EQ(aa::ipc::contract_semver(), "1.4.0");
     EXPECT_EQ(aa::ipc::kContractMajor, 1U);
     const auto major = aa::ipc::contract_major(aa::ipc::kContractInterface);
     ASSERT_TRUE(major.has_value());
@@ -169,7 +174,6 @@ TEST(Introspection, SurfaceCarriesNoHighRatePayloadTypes) {
     EXPECT_EQ(xml.find("type=\"h\""), std::string_view::npos);
     EXPECT_EQ(xml.find("type=\"v\""), std::string_view::npos);
     for (const auto name : aa::ipc::dbus_contract::kMethodNames) {
-        EXPECT_EQ(name.find("Video"), std::string_view::npos) << name;
         EXPECT_EQ(name.find("Audio"), std::string_view::npos) << name;
         EXPECT_EQ(name.find("Frame"), std::string_view::npos) << name;
         EXPECT_EQ(name.find("Stream"), std::string_view::npos) << name;
@@ -183,7 +187,7 @@ TEST(Introspection, SemVerMetadataIsPresentOnTheInterface) {
     // When/Then: both SemVer carriers (annotation and property) are present
     // and name the same contract version.
     const std::string_view annotation =
-        "org.custom.AndroidAutoReceiver1.ContractSemVer\" value=\"1.3.0\"";
+        "org.custom.AndroidAutoReceiver1.ContractSemVer\" value=\"1.4.0\"";
     const std::string_view property = "name=\"ContractSemVer\" type=\"s\" access=\"read\"";
     EXPECT_NE(xml.find(annotation), std::string_view::npos);
     EXPECT_NE(xml.find(property), std::string_view::npos);

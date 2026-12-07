@@ -36,9 +36,8 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
                                             result.error().message());
 }
 
-// ConfirmPhonePairing only: a wired approval whose directory sync failed
-// (#133, contract 1.1.0). Other methods keep their generic error names.
-[[nodiscard]] OutboundReply from_confirm(const core::Result<void>& result) {
+// Used for writes that can commit before directory sync fails.
+[[nodiscard]] OutboundReply from_durable_write(const core::Result<void>& result) {
     if (!result.has_value() && result.error().code() == ErrorCode::trust_store_not_durable) {
         return error_reply(kNotDurableError, result.error().message());
     }
@@ -111,7 +110,7 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         if (!id.has_value() || !body_consumed(cursor)) {
             return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
         }
-        return from_confirm(
+        return from_durable_write(
             service.confirm_phone_pairing(sender, core::PairingRequestId{id.value()}));
     }
     case 6: {
@@ -222,6 +221,42 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
             return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
         }
         return from_void(service.set_transport_enabled(sender, transport.value(), enabled.value() != 0));
+    }
+    case dbus_contract::kListVideoOptionsIndex: {
+        if (!body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto options = service.video_options(sender);
+        return options ? ok(options.value())
+                       : error_reply(error_name_for(options.error().code()), options.error().message());
+    }
+    case dbus_contract::kGetVideoSettingsIndex: {
+        if (!body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto settings = service.video_settings(sender);
+        return settings ? ok(settings.value())
+                        : error_reply(error_name_for(settings.error().code()), settings.error().message());
+    }
+    case dbus_contract::kSetVideoPathIndex:
+    case dbus_contract::kSetVideoProfileIndex: {
+        const auto value = cursor.read_string();
+        if (!value || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_durable_write(service.set_video_choice(sender, index == dbus_contract::kSetVideoPathIndex,
+                                                     value.value()));
+    }
+    case dbus_contract::kReportVideoPathIndex: {
+        const auto projection = cursor.read_u64();
+        const auto effective = cursor.read_string();
+        const auto cause = cursor.read_string();
+        const auto override = cursor.read_u32();
+        if (!projection || !effective || !cause || !override || override.value() > 1 || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_void(service.report_video_path(sender, projection.value(), effective.value(),
+                                                   cause.value(), override.value() != 0));
     }
     default: return error_reply("org.freedesktop.DBus.Error.UnknownMethod", "unknown member");
     }
