@@ -108,10 +108,13 @@ live in one validated `PipelineOptions` structure:
 
 On this laptop without NVIDIA, hardware, GPU and zero-copy return a clear
 “not available on this host” error naming `nvv4l2decoder`. On a host with the
-NVIDIA decoder, `--presentation gpu` or `zerocopy` without the matching
-`--video-path` is still refused as “not yet implemented”; zero-copy additionally
-requires an explicit hardware decoder. Select those routes with `--video-path`
-([GPU video](gpu-video.md)). Worker pulling is “not yet implemented”.
+NVIDIA decoder, the legacy `--presentation gpu` or `zerocopy` without the matching
+`--video-path` is still refused as “not yet implemented”, and the legacy zerocopy
+flags also need an explicit hardware decoder. The supported routes are chosen with
+`--video-path` ([GPU video](gpu-video.md)). `--video-path=gpu_zero_copy` sets its
+own decoder and presentation and does not use the GStreamer `nvv4l2decoder`
+element; the zero-copy setup admits it instead, with its own build, runtime
+and layout checks that refuse with a typed cause. Worker pulling is “not yet implemented”.
 Unsupported selections never silently downgrade.
 The pre-existing NVIDIA-to-system-memory adapter is reused, with no new
 hardware implementation or Jetson qualification claimed here.

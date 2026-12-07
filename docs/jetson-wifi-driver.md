@@ -56,8 +56,10 @@ Copy `tools/jetson/rtl8822ce-trial.sh` to the target and run through
 All paths must be absolute. The script loads from the build path without
 installing, stops the shim/watchdog for the OS-managed candidate, keeps US and
 existing power-management options, and excludes DFS channels 52–144.
-Success requires the station uplink on `wlP1p1s0` and a ping bound to that interface within
-60 seconds. Failure restores the original and its shim/watchdog, restarting
+Success requires the script's reference NetworkManager station profile to be active on `wlP1p1s0` and a
+ping bound to that interface within 60 seconds. The script hardcodes that profile's name in its health
+check and recovery steps; change it to the local station profile before running, or both the candidate
+and rollback checks fail and the script reboots. Failure restores the original and its shim/watchdog, restarting
 supplicant and NetworkManager; a second failure reboots. A transient 170-second
 deadman timer also reboots if the script stalls. The installed module must
 therefore already be known good. Inspect the script log over Ethernet.
