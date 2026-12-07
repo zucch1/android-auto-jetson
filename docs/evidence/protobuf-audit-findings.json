@@ -54,7 +54,7 @@
       }
      ],
      "result": "unverifiable",
-     "text": "0x8009/0x800A are the two directions of one request and 'no reply is implied'; the real reply is 0x8012 (OAA, 'gold' handler evidence)."
+     "text": "OAA documents a shared runtime config payload in both directions. The 0x800A timing and any acknowledgement semantics need phone evidence."
     }
    ],
    "confidence": "medium",
@@ -67,28 +67,31 @@
    "current_behavior": {
     "citations": [
      {
-      "absent_pattern": "UpdateUiConfig|0x8009|0x800A|0x8011|0x8012",
-      "in": [
-       "src",
-       "include"
-      ]
+      "contains": "return aasdk_adapter::framed_id(kVideoUiConfigRequest, request);",
+      "lines": "41",
+      "path": "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
+     },
+     {
+      "contains": "case protocol::kVideoUiConfigPeerUpdate:",
+      "lines": "350",
+      "path": "src/channels/AvSink.cpp"
      }
     ],
-    "text": "No UI-config message (0x8009/0x800A/0x8011/0x8012) is referenced anywhere in src/ or include/."
+    "text": "The opt-in wired spike sends 0x8009 on the video channel and logs decoded or malformed 0x800A updates."
    },
-   "disposition": "confirmed-gap",
+   "disposition": "unverified",
    "domain": "av_media_video",
    "evidence_tier": "oaa-claim-unverified",
    "id": "D1-800A-NAME",
    "legacy": true,
    "owner": "child-3-display-ui-theming",
-   "rationale": "Mechanical difference confirmed; the 'reply vs request' reading of 0x800A rests on OAA handler comments that are not independently verified here.",
-   "receiver_impact": "The receiver neither consumes 0x8009 nor emits 0x800A; the phone-side semantics of 0x800A are an OAA claim.",
+   "rationale": "The pinned schemas agree on the common payload. Phone behavior and any link between the two directions await the #335 live test.",
+   "receiver_impact": "The wired spike uses the shared fields 1–4. A peer update carries a config payload, with no defined status field.",
    "related": [
     "D2-8012-MISSING"
    ],
    "severity": "high",
-   "status": "confirmed",
+   "status": "proposed",
    "version_gates": "AA 17.x (UI-config exchange)"
   },
   {
@@ -238,8 +241,8 @@
    "id": "D3-UICFG-PAYLOAD",
    "legacy": true,
    "owner": "child-3-display-ui-theming",
-   "rationale": "Deferred until the UI-config exchange (D1/D2) is implemented; extension tolerance policy decision belongs with it.",
-   "receiver_impact": "AdditionalVideoConfig fields 5-8 are unrepresentable in the pinned schema; no UI-config consumer exists, so nothing reads them today.",
+   "rationale": "The #335 spike emits common fields 1–4 and tolerates extension tags in the peer's nested configuration. Runtime support for fields 5–8 remains deferred.",
+   "receiver_impact": "Fields 5–8 are unrepresentable in the pinned AASDK schema and the spike does not use their values.",
    "related": [
     "D1-800A-NAME",
     "D39-UNKNOWN-FIELDS-POLICY"
@@ -521,12 +524,12 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "523",
+      "lines": "526",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "if (auto sent = announce_services(); !sent) {",
-      "lines": "530",
+      "lines": "533",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -993,7 +996,7 @@
      "evidence": [
       {
        "contains": "if (auto sent = announce_services(); !sent) {",
-       "lines": "530",
+       "lines": "533",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1012,7 +1015,7 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "523",
+      "lines": "526",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1037,7 +1040,7 @@
      "evidence": [
       {
        "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-       "lines": "416",
+       "lines": "419",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1058,12 +1061,12 @@
     "citations": [
      {
       "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-      "lines": "416",
+      "lines": "419",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "request = protocol::decode_in_band_channel_open_request(message.payload);",
-      "lines": "418",
+      "lines": "421",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1641,7 +1644,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "802",
+       "lines": "830",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1671,7 +1674,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "802",
+      "lines": "830",
       "path": "src/app/WiredSession.cpp"
      },
      {

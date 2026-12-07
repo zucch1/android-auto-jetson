@@ -13,6 +13,13 @@ It is not OpenAuto. No OAA code generation, compilation, include path or overlay
 is enabled. Its upstream README includes general compilation examples; these
 are not instructions for this receiver's reference-only tree.
 
+For #335, OAA's `oaa/video/UpdateUiConfigRequestMessage.proto` documents
+video-channel direction for `0x8009` and `0x800A`. Its
+`AdditionalVideoConfigData.proto` describes the shared margins, insets and
+theme fields. The project adapter serializes the matching fields using the
+existing pinned AASDK bindings. The audit entries D1 and D3 record the schema
+comparison and the outstanding phone evidence about `0x800A`.
+
 ## Authority and audit data
 
 `third_party/provenance/{aasdk,oaa}.ls-tree` contains the complete original

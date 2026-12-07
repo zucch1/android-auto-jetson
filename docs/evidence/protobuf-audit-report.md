@@ -63,11 +63,11 @@ Every difference across all classes (including `non-wire`) is individually triag
 
 - **Total differences**: **1015** (triaged: **1015**, untriaged: **0**)
 - **Wire-affecting**: **238** (`class == wire-affecting`)
-- **Used by receiver**: **192** (direct field/enum usage, strict-policy unknown-tag/enum rejection, or active entity)
-- **Wire-affecting AND used by receiver**: **60**
+- **Used by receiver**: **197** (direct field/enum usage, strict-policy unknown-tag/enum rejection, or active entity)
+- **Wire-affecting AND used by receiver**: **62**
 - **Dispositions**: `follow-up-issue-needed` 203, `needs-phone-evidence` 56, `no-action` 756
 - **Statuses**: `resolved` 756, `confirmed` 10, `deferred` 193, `proposed` 56
-- **Severities**: `high` 26, `medium-high` 34, `medium` 198, `low-medium` 186, `low` 571
+- **Severities**: `high` 28, `medium-high` 34, `medium` 196, `low-medium` 188, `low` 569
 - **Owners**: `child-1-control-sdp` 23, `child-2-av-media-focus` 31, `child-3-display-ui-theming` 26, `child-4-input-nav-sensors` 69, `child-5-wireless-bt-radio` 110, `triage:phase0-closed` 756
 
 > **Severity derivation rule**: Derived deterministically from wire_affecting x used_by_receiver x classification: (1) wire_affecting=True & used_by_receiver=True -> 'high' for field-number-or-type-conflict / field-added-one-side / enum-value-difference, 'medium-high' for enum-value-conflict or others; (2) wire_affecting=True & used_by_receiver=False -> 'medium'; (3) wire_affecting=False & used_by_receiver=True -> 'medium' for field-number-or-type-conflict / optionality-difference / undecided-match, 'low-medium' for field-name-difference / message-missing-one-side / enum-missing-one-side, 'low' for naming-only / metadata-or-syntax; (4) wire_affecting=False & used_by_receiver=False -> 'low-medium' for field-number-or-type-conflict / optionality-difference / undecided-match, 'low' otherwise.
@@ -76,13 +76,13 @@ Every difference across all classes (including `non-wire`) is individually triag
 |---|---:|---:|---:|---:|
 | `enum-missing-one-side` | 65 | 0 | 1 | 0 |
 | `enum-value-conflict` | 112 | 112 | 34 | 34 |
-| `enum-value-difference` | 80 | 80 | 10 | 10 |
+| `enum-value-difference` | 80 | 80 | 11 | 11 |
 | `field-added-one-side` | 34 | 34 | 12 | 12 |
-| `field-name-difference` | 170 | 0 | 71 | 0 |
-| `field-number-or-type-conflict` | 36 | 12 | 11 | 4 |
-| `message-missing-one-side` | 184 | 0 | 4 | 0 |
+| `field-name-difference` | 170 | 0 | 72 | 0 |
+| `field-number-or-type-conflict` | 36 | 12 | 12 | 5 |
+| `message-missing-one-side` | 184 | 0 | 5 | 0 |
 | `metadata-or-syntax` | 18 | 0 | 1 | 0 |
-| `naming-only` | 210 | 0 | 35 | 0 |
+| `naming-only` | 210 | 0 | 36 | 0 |
 | `optionality-difference` | 87 | 0 | 13 | 0 |
 | `undecided-match` | 19 | 0 | 0 | 0 |
 
@@ -113,11 +113,11 @@ Derived mechanically from `.proto` paths/packages, receiver C++ sources (`src/pr
 
 | Channel | Diffs | naming | fld-name | fld-add | fld-num/type | opt | enum-val | enum-conf | msg-miss | enum-miss | meta/syn | undec | Wire-aff | Used | Wire&Used | no-action | follow-up | phone-ev | OAA-ret |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `control` | 257 | 57 | 41 | 12 | 10 | 18 | 25 | 8 | 58 | 12 | 16 | 0 | 52 | 52 | 11 | 231 | 17 | 9 | 50 |
+| `control` | 257 | 57 | 41 | 12 | 10 | 18 | 25 | 8 | 58 | 12 | 16 | 0 | 52 | 55 | 12 | 231 | 17 | 9 | 50 |
 | `av-video` | 47 | 4 | 10 | 2 | 2 | 0 | 5 | 2 | 16 | 6 | 0 | 0 | 10 | 23 | 8 | 33 | 11 | 3 | 3 |
 | `av-audio` | 12 | 1 | 3 | 0 | 0 | 0 | 1 | 3 | 2 | 2 | 0 | 0 | 4 | 8 | 4 | 8 | 0 | 4 | 0 |
 | `av-mic` | 9 | 0 | 6 | 1 | 0 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 9 | 1 | 7 | 0 | 2 | 0 |
-| `av-shared` | 48 | 5 | 7 | 4 | 1 | 1 | 12 | 13 | 4 | 1 | 0 | 0 | 29 | 26 | 16 | 21 | 14 | 13 | 0 |
+| `av-shared` | 48 | 5 | 7 | 4 | 1 | 1 | 12 | 13 | 4 | 1 | 0 | 0 | 29 | 28 | 17 | 21 | 14 | 13 | 0 |
 | `input` | 36 | 4 | 17 | 2 | 1 | 0 | 1 | 7 | 0 | 3 | 0 | 1 | 10 | 14 | 4 | 32 | 0 | 4 | 0 |
 | `sensor` | 176 | 61 | 42 | 5 | 1 | 1 | 13 | 41 | 11 | 1 | 0 | 0 | 60 | 20 | 11 | 163 | 13 | 0 | 1 |
 | `bluetooth` | 17 | 6 | 1 | 2 | 0 | 2 | 3 | 2 | 0 | 0 | 1 | 0 | 7 | 1 | 0 | 10 | 4 | 3 | 0 |
@@ -140,11 +140,11 @@ Channel-level metadata below is aggregated strictly from per-entity `annotations
 
 | Channel | AASDK / OAA entities | Wire msg IDs (from .proto) | Directions | Version gates | OAA confidence | Active C++ files |
 |---|---:|---|---|---|---|---|
-| `control` | 62 / 127 | 0x0009, 0x001A, 0x8000, 0x8001, 0x800B, 11 … | Bidirectional, HU->Phone, Phone->HU | AA 16.1, AA 16.2, AA 17.3 | bronze, gold, retracted, silver, unverified | `ControlAdapter.cpp`, `FocusAdapter.cpp`, `MediaConfiguration.cpp`, `ServiceAdapter.cpp` |
+| `control` | 62 / 127 | 0x0009, 0x001A, 0x8000, 0x8001, 0x800B, 11 … | Bidirectional, HU->Phone, Phone->HU | AA 16.1, AA 16.2, AA 17.3 | bronze, gold, retracted, silver, unverified | `ControlAdapter.cpp`, `FocusAdapter.cpp`, `MediaConfiguration.cpp`, `ServiceAdapter.cpp` (+1) |
 | `av-video` | 7 / 44 | 0x8007, 0x8008, 0x8009, 0x800A, 0x800D, 0x800E … | Bidirectional, HU->Phone, Phone->HU | AA 16.1, AA 16.2, AA 17.1, AA 17.3 | bronze, gold, silver, unverified | `AvSinkAdapter.cpp`, `MediaConfiguration.cpp` |
 | `av-audio` | 3 / 7 | - | HU->Phone | AA 16.2, AA 17.3 | bronze, silver, unverified | `MediaConfiguration.cpp`, `ServiceAdapter.cpp` |
 | `av-mic` | 4 / 1 | 0x8006, 0x8007 | HU->Phone | AA 16.2 | bronze | `AvSinkAdapter.cpp`, `MediaConfiguration.cpp`, `MicrophoneAdapter.cpp` |
-| `av-shared` | 12 / 24 | 0x8000, 0x8001, 0x8002, 0x8003, 0x8004, 0x8010 … | Bidirectional, HU->Phone, Phone->HU | AA 16.1, AA 16.2, AA 17.3, PDK 5.0 | bronze, gold, silver, unverified | `AvSinkAdapter.cpp`, `MediaConfiguration.cpp`, `MicrophoneAdapter.cpp` |
+| `av-shared` | 12 / 24 | 0x8000, 0x8001, 0x8002, 0x8003, 0x8004, 0x8010 … | Bidirectional, HU->Phone, Phone->HU | AA 16.1, AA 16.2, AA 17.3, PDK 5.0 | bronze, gold, silver, unverified | `AvSinkAdapter.cpp`, `MediaConfiguration.cpp`, `MicrophoneAdapter.cpp`, `VideoUiConfigAdapter.cpp` |
 | `input` | 20 / 25 | 0x8001, 0x8002, 0x8003, 0x8004 | HU->Phone, Phone->HU | AA 16.1, AA 16.2, AA 17.3 | bronze, gold, silver, unverified | `InputAdapter.cpp`, `MediaConfiguration.cpp` |
 | `sensor` | 39 / 57 | 0x8001, 0x8002, 0x8003, 0x8004 | HU->Phone, Phone->HU | AA 16.1, AA 16.2, AA 17.3 | bronze, retracted, silver, unverified | `MediaConfiguration.cpp`, `SensorAdapter.cpp` |
 | `bluetooth` | 7 / 9 | 0x8001, 0x8002, 0x8003, 0x8004 | HU->Phone, Phone->HU | AA 16.1, AA 16.2 | gold, silver, unverified | `ServiceAdapter.cpp` |
@@ -163,7 +163,7 @@ Channel-level metadata below is aggregated strictly from per-entity `annotations
 
 ## Wire-affecting differences used by receiver
 
-All **60** differences where `wire_affecting == true` AND `used_by_receiver == true` (including strict `kStrictExtensionPolicy` unknown-tag/enum rejections and compile-time/runtime usages):
+All **62** differences where `wire_affecting == true` AND `used_by_receiver == true` (including strict `kStrictExtensionPolicy` unknown-tag/enum rejections and compile-time/runtime usages):
 
 | ID | Channel | Severity | Classification | Usage mode | AASDK ↔ OAA | Key | Receiver citations | Disposition | Status | Owner | Phone evidence |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -172,6 +172,7 @@ All **60** differences where `wire_affecting == true` AND `used_by_receiver == t
 | `W-5b23cd51a997` | `control` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.control.message.ControlMessageType` ↔ `ids.ControlMessage.Enum` | `value 16` | `FocusAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-63b957d0f5e0` | `control` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.control.message.ControlMessageType` ↔ `ids.ControlMessage.Enum` | `value 15` | `FocusAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-6e4533794fd1` | `control` | `high` | `field-number-or-type-conflict` | `direct-field` | `service.Service` ↔ `data.ChannelDescriptor` | `field 7` | `ServiceAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | out-of-scope |
+| `W-8ab3d3d7262c` | `control` | `high` | `field-number-or-type-conflict` | `direct-field` | `service.control.message.UpdateUiConfigRequest` ↔ `messages.UpdateUiConfigRequest` | `field 1` | `VideoUiConfigAdapter.cpp` | `follow-up-issue-needed` | `confirmed` | `child-3-display-ui-theming` | unknown, needs phone evidence |
 | `W-b9149e93b966` | `control` | `high` | `field-added-one-side` | `strict-unknown-tag-reject` | `service.Service` ↔ `data.ChannelDescriptor` | `field 17` | `MediaConfiguration.cpp` | `follow-up-issue-needed` | `deferred` | `child-1-control-sdp` | unknown, needs phone evidence |
 | `W-ba590d71ba39` | `control` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.control.message.ControlMessageType` ↔ `ids.ControlMessage.Enum` | `value 13` | `FocusAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-d266b4cbdfbd` | `control` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.control.message.ControlMessageType` ↔ `ids.ControlMessage.Enum` | `value 19` | `FocusAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
@@ -194,6 +195,7 @@ All **60** differences where `wire_affecting == true` AND `used_by_receiver == t
 | `W-069ad73b3646` | `av-shared` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.media.sink.MediaMessageId` ↔ `ids.AVChannelMessage.Enum` | `value 32773` | `MicrophoneAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-0e0eaa591708` | `av-shared` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.media.sink.MediaMessageId` ↔ `ids.AVChannelMessage.Enum` | `value 1` | `AvSinkAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-4465515a3b87` | `av-shared` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.media.sink.MediaMessageId` ↔ `ids.AVChannelMessage.Enum` | `value 32770` | `AvSinkAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
+| `W-465783333a6b` | `av-shared` | `high` | `enum-value-difference` | `direct-enum-value` | `service.media.sink.MediaMessageId` ↔ `ids.AVChannelMessage.Enum` | `value 32778` | `VideoUiConfigAdapter.cpp` | `follow-up-issue-needed` | `confirmed` | `child-3-display-ui-theming` | unknown, needs phone evidence |
 | `W-4a9c2f18cd28` | `av-shared` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.media.sink.MediaMessageId` ↔ `ids.AVChannelMessage.Enum` | `value 32768` | `AvSinkAdapter.cpp`, `MicrophoneAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-5599673ab73a` | `av-shared` | `medium-high` | `enum-value-conflict` | `direct-enum-value` | `service.media.sink.MediaMessageId` ↔ `ids.AVChannelMessage.Enum` | `value 32774` | `MicrophoneAdapter.cpp` | `no-action` | `resolved` | `triage:phase0-closed` | not-needed |
 | `W-66621ab322c1` | `av-shared` | `high` | `field-added-one-side` | `strict-unknown-tag-reject` | `service.media.shared.message.Start` ↔ `messages.AVChannelStartIndication` | `field 3` | `AvSinkAdapter.cpp` | `follow-up-issue-needed` | `confirmed` | `child-2-av-media-focus` | unknown, needs phone evidence |
@@ -305,11 +307,11 @@ OAA explicitly marks **60** schema entities `confidence: retracted` in its `.pro
 
 ## Findings
 
-39 findings (24 legacy `D1`–`D24` preserved verbatim in `legacy_record`; review fields added separately). Dispositions: confirmed-gap 3, deferred 10, equivalent 6, fixed 3, incorrect-reference 3, intentionally-unsupported 1, not-applicable 1, unverified 12.
+39 findings (24 legacy `D1`–`D24` preserved verbatim in `legacy_record`; review fields added separately). Dispositions: confirmed-gap 2, deferred 10, equivalent 6, fixed 3, incorrect-reference 3, intentionally-unsupported 1, not-applicable 1, unverified 13.
 
 | ID | Legacy | Severity | Status | Disposition | Tier | Covers | Owner |
 |---|---|---|---|---|---|---:|---|
-| `D1-800A-NAME` | yes | high | confirmed | confirmed-gap | oaa-claim-unverified | 4 | child-3-display-ui-theming |
+| `D1-800A-NAME` | yes | high | proposed | unverified | oaa-claim-unverified | 4 | child-3-display-ui-theming |
 | `D2-8012-MISSING` | yes | high | confirmed | confirmed-gap | oaa-claim-unverified | 2 | child-3-display-ui-theming |
 | `D3-UICFG-PAYLOAD` | yes | medium | deferred | deferred | oaa-claim-unverified | 3 | child-3-display-ui-theming |
 | `D4-SETUP-STATUS` | yes | high | proposed | unverified | code-verified | 5 | child-2-av-media-focus |

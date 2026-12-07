@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <aa/config/Screen.hpp>
 #include <aa/core/Result.hpp>
 
 #include <cstddef>
@@ -28,6 +29,16 @@ struct VideoFocusNotification final {
     std::optional<VideoFocusMode> focus{};
     std::optional<bool> unsolicited{};
 };
+
+inline constexpr std::uint16_t kVideoUiConfigRequest = 0x8009;
+inline constexpr std::uint16_t kVideoUiConfigPeerUpdate = 0x800A;
+struct VideoUiConfig final {
+    std::optional<config::ScreenInsets> margins, content_insets, stable_content_insets;
+    std::optional<std::uint32_t> theme;
+    friend bool operator==(const VideoUiConfig&, const VideoUiConfig&) = default;
+};
+[[nodiscard]] core::Result<std::vector<std::byte>> encode(const VideoUiConfig&);
+[[nodiscard]] core::Result<VideoUiConfig> decode_video_ui_config_peer_update(std::span<const std::byte>);
 
 // Borrowed body: the caller must retain the input payload. The unsigned peer
 // timestamp is unscaled and unrelated to the local raw-message header clock.

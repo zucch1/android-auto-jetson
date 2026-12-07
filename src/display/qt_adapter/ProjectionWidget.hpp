@@ -6,9 +6,11 @@
 #include <aa/display/PresentationPacing.hpp>
 #include <aa/display/TelemetryWriter.hpp>
 #include <aa/display/UploadPacing.hpp>
+#include <aa/ipc/TestVideoUiConfig.hpp>
 
 #include <QImage>
 #include <QRect>
+#include <QSet>
 #include <QString>
 #include <QWidget>
 
@@ -66,6 +68,9 @@ public:
     void enable_gpu_upload(TelemetryWriter& writer,
                            std::function<void(std::string_view code, std::string_view cause)> report_fault);
     void clear_video_frame();
+    [[nodiscard]] bool test_pane_ready() const noexcept;
+    void set_test_pane_divisor(int divisor);
+    void enable_test_ui_config(std::function<bool(ipc::TestVideoUiCommand)> send);
     // --video-path=gpu_zero_copy (docs/gpu-video.md §5): the same video window,
     // sampling the decoder's leased allocations. Without route A's node in this
     // build it reports a fault.
@@ -130,6 +135,7 @@ protected:
     void hideEvent(QHideEvent* event) override;
 
 private:
+    [[nodiscard]] QRect video_source_rect() const;
     void deliver_key(QKeyEvent* event, bool pressed);
     void deliver_touch(QMouseEvent* event, TouchAction action);
     // Ends an in-flight gesture with an "up" at its last position so a lost
@@ -137,6 +143,7 @@ private:
     void cancel_touch();
     bool handle_control_key(QKeyEvent* event);
     bool handle_view_key(QKeyEvent* event);
+    bool handle_test_ui_config_key(QKeyEvent* event);
     void paint_placeholder(QPainter& painter) const;
     void paint_hud(QPainter& painter);
     [[nodiscard]] QString hud_text();
@@ -182,6 +189,9 @@ private:
     bool presentation_pending_{};
     bool hud_visible_{true};
     bool touch_active_{false};
+    int test_pane_divisor_{1};
+    std::function<bool(ipc::TestVideoUiCommand)> send_test_ui_config_;
+    QSet<int> held_test_ui_keys_;
     std::uint32_t touch_x_{};
     std::uint32_t touch_y_{};
     FpsMeter fps_meter_{};

@@ -16,6 +16,7 @@
 #include <aa/display/Display.hpp>
 #include <aa/display/TelemetryWriter.hpp>
 #include <aa/ipc/InputChannel.hpp>
+#include <aa/ipc/TestVideoUiConfig.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 
 #include "ProjectionWidget.hpp"
@@ -234,11 +235,13 @@ constexpr const char* kUsage =
                "                        [--decoder-backend software|nvidia|automatic (legacy flag)]\n"
                "                        [--video-profiles WxH@FPS:CODEC,...]\n"
                "                        [--test-only-autostart] [--test-only-control-stdin]\n"
+               "                        [--test-only-live-ui-config]\n"
                "\n"
                "TEST-ONLY Android Auto projection consumer.\n"
                "  F5 start projection   F6 stop projection\n"
                "  F7 toggle projection mode   F8 toggle wired   F9 toggle wireless (1.3+)\n"
                "  F1 toggle HUD         F11 toggle full screen\n"
+               "  Alt+1/2/3 full/half/third, Alt+D/N day/night, Alt+0 inspect full frame (live UI test)\n"
                "  arrows/enter/letters  forwarded as keys; left mouse button = touch\n";
 
 void print_usage(std::FILE* stream) { std::fputs(kUsage, stream); }
@@ -252,6 +255,7 @@ int display_main(int argc, char** argv) {
 
     bool test_autostart = false;
     bool test_control_stdin = false;
+    bool test_live_ui_config = false;
     std::string video_socket =
         aa::ipc::production_video_socket_path().value;
     std::string input_socket =
@@ -265,6 +269,8 @@ int display_main(int argc, char** argv) {
             test_autostart = true;
         } else if (std::strcmp(argv[index], "--test-only-control-stdin") == 0) {
             test_control_stdin = true;
+        } else if (std::strcmp(argv[index], "--test-only-live-ui-config") == 0) {
+            test_live_ui_config = true;
         } else if (std::strcmp(argv[index], "--video-socket") == 0 && index + 1 < argc) {
             video_socket = argv[++index];
         } else if (std::strcmp(argv[index], "--input-socket") == 0 && index + 1 < argc) {
@@ -314,6 +320,10 @@ int display_main(int argc, char** argv) {
     using aa::display::video_path_name;
     if (const auto refusal = aa::display::resolve_video_path(pipeline)) {
         std::fprintf(stderr, "%s: %s\n", aa::to_string(refusal->code).data(), refusal->message.c_str());
+        return 2;
+    }
+    if (test_live_ui_config && pipeline.video_path != VideoPath::software) {
+        std::fputs("--test-only-live-ui-config requires --video-path software\n", stderr);
         return 2;
     }
     const bool operator_path = pipeline.video_path || pipeline.legacy_request || pipeline.decoder_request ||
@@ -474,6 +484,11 @@ int display_main(int argc, char** argv) {
     widget.set_input_viewport(static_cast<std::uint16_t>(config.viewport.width),static_cast<std::uint16_t>(config.viewport.height));
     widget.set_telemetry_writer(&telemetry);
     widget.set_status(DisplayState::unavailable);
+    if (test_live_ui_config) {
+        widget.enable_test_ui_config([&sender](aa::ipc::TestVideoUiCommand command) {
+            return sender.send(aa::ipc::KeyEvent{static_cast<std::int32_t>(command), true}).has_value();
+        });
+    }
     if (gpu_upload) {
         widget.enable_gpu_upload(telemetry, [&app, &telemetry](std::string_view code, std::string_view cause) {
             aa::display::exit_on_render_fault(telemetry, code, cause, [&app] {

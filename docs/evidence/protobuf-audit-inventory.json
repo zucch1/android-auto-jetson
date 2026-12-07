@@ -13080,9 +13080,11 @@
     "D1-800A-NAME"
    ],
    "detail": "message has no counterpart by explicit mapping, name or structure",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "U-d0501e019b1e",
    "key": "",
    "kind": "message-only-aasdk",
@@ -13092,8 +13094,10 @@
    },
    "oaa": "",
    "oaa_value": null,
-   "receiver_citations": [],
-   "severity": "low",
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
+   ],
+   "severity": "low-medium",
    "source": {
     "aasdk_file": "service/control/message/UpdateUiConfigReply.proto",
     "aasdk_line": 7,
@@ -13105,16 +13109,16 @@
     "confidence": "medium",
     "disposition": "follow-up-issue-needed",
     "evidence_tier": "oaa-claim-unverified",
-    "impact": "Confirmed receiver gap (high): The receiver neither consumes 0x8009 nor emits 0x800A; the phone-side semantics of 0x800A are an OAA claim.",
+    "impact": "The wired spike sends the common 0x8009 config and logs 0x800A config or parse failure. Phone relayout and acknowledgement semantics await #335 live validation.",
     "owner": "child-3-display-ui-theming",
     "phone_evidence_status": "unknown, needs phone evidence",
     "rationale": "Covered by D1-800A-NAME (child-3-display-ui-theming): Mechanical difference confirmed; the 'reply vs request' reading of 0x800A rests on OAA handler comments that are not independently verified here.",
-    "severity": "low",
+    "severity": "low-medium",
     "status": "confirmed",
     "version_applicability": "AA 17.x (UI-config exchange)"
    },
-   "usage_mode": "unused",
-   "used_by_receiver": false,
+   "usage_mode": "entity-used",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -17658,7 +17662,8 @@
    "detail": "value 32773 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -19021,7 +19026,8 @@
    "detail": "value 1 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -21444,7 +21450,8 @@
    "detail": "enum value 32789 exists only in OAA",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -26578,7 +26585,8 @@
    "detail": "enum value 32786 exists only in OAA",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -27830,7 +27838,8 @@
    "detail": "value 32779 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -28499,7 +28508,8 @@
    "detail": "value 32770 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -28971,7 +28981,8 @@
    "detail": "enum value 32778 exists only in AASDK",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -28984,8 +28995,10 @@
    },
    "oaa": "oaa.proto.ids.AVChannelMessage.Enum",
    "oaa_value": null,
-   "receiver_citations": [],
-   "severity": "medium",
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
+   ],
+   "severity": "high",
    "source": {
     "aasdk_file": "service/media/sink/MediaMessageId.proto",
     "aasdk_line": 19,
@@ -28997,16 +29010,16 @@
     "confidence": "medium",
     "disposition": "follow-up-issue-needed",
     "evidence_tier": "oaa-claim-unverified",
-    "impact": "Confirmed receiver gap (high): The receiver neither consumes 0x8009 nor emits 0x800A; the phone-side semantics of 0x800A are an OAA claim.",
+    "impact": "The wired spike sends the common 0x8009 config and logs 0x800A config or parse failure. Phone relayout and acknowledgement semantics await #335 live validation.",
     "owner": "child-3-display-ui-theming",
     "phone_evidence_status": "unknown, needs phone evidence",
     "rationale": "Covered by D1-800A-NAME (child-3-display-ui-theming): Mechanical difference confirmed; the 'reply vs request' reading of 0x800A rests on OAA handler comments that are not independently verified here.",
-    "severity": "medium",
+    "severity": "high",
     "status": "confirmed",
     "version_applicability": "AA 17.x (UI-config exchange)"
    },
-   "usage_mode": "entity-active-value-unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-enum-value",
+   "used_by_receiver": true,
    "wire_affecting": true
   },
   {
@@ -29104,7 +29117,8 @@
    "detail": "enum value 32785 exists only in OAA",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -29437,7 +29451,8 @@
    "detail": "enum value 32787 exists only in OAA",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -30224,7 +30239,8 @@
    "detail": "value 32768 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -32013,7 +32029,8 @@
    "detail": "value 32774 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -38214,7 +38231,8 @@
    "detail": "enum value 32788 exists only in OAA",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -40430,7 +40448,8 @@
    "detail": "value 0 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -41044,7 +41063,8 @@
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -41059,7 +41079,9 @@
    "oaa_value": [
     "UPDATE_UI_CONFIG_REQUEST"
    ],
-   "receiver_citations": [],
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
+   ],
    "severity": "low",
    "source": {
     "aasdk_file": "service/media/sink/MediaMessageId.proto",
@@ -41080,8 +41102,8 @@
     "status": "resolved",
     "version_applicability": "OAA unpinned version / modern AA phones"
    },
-   "usage_mode": "entity-active-value-unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-enum-value",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -41465,9 +41487,11 @@
     "D1-800A-NAME"
    ],
    "detail": "embedded message types are not a matched pair",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-8ab3d3d7262c",
    "key": "field 1",
    "kind": "field-embedded-type",
@@ -41477,8 +41501,10 @@
    },
    "oaa": "oaa.proto.messages.UpdateUiConfigRequest",
    "oaa_value": "oaa.proto.data.AdditionalVideoConfig",
-   "receiver_citations": [],
-   "severity": "medium",
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
+   ],
+   "severity": "high",
    "source": {
     "aasdk_file": "service/control/message/UpdateUiConfigRequest.proto",
     "aasdk_line": 8,
@@ -41490,16 +41516,16 @@
     "confidence": "medium",
     "disposition": "follow-up-issue-needed",
     "evidence_tier": "oaa-claim-unverified",
-    "impact": "Confirmed receiver gap (high): The receiver neither consumes 0x8009 nor emits 0x800A; the phone-side semantics of 0x800A are an OAA claim.",
+    "impact": "The wired spike sends the common 0x8009 config and logs 0x800A config or parse failure. Phone relayout and acknowledgement semantics await #335 live validation.",
     "owner": "child-3-display-ui-theming",
     "phone_evidence_status": "unknown, needs phone evidence",
     "rationale": "Covered by D1-800A-NAME (child-3-display-ui-theming): Mechanical difference confirmed; the 'reply vs request' reading of 0x800A rests on OAA handler comments that are not independently verified here.",
-    "severity": "medium",
+    "severity": "high",
     "status": "confirmed",
     "version_applicability": "AA 17.x (UI-config exchange)"
    },
-   "usage_mode": "unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-field",
+   "used_by_receiver": true,
    "wire_affecting": true
   },
   {
@@ -45224,7 +45250,8 @@
    "detail": "value 32771 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -45431,7 +45458,8 @@
    "detail": "enum value 32783 exists only in OAA",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -46411,7 +46439,8 @@
    "detail": "enum value 32780 exists only in OAA",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -49660,7 +49689,8 @@
    "detail": "value 32772 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -50060,7 +50090,8 @@
    "detail": "value 32769 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -55405,7 +55436,8 @@
    "detail": "enum value 32782 exists only in OAA",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -57274,7 +57306,8 @@
    "detail": "enum value 32781 exists only in OAA",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -57542,7 +57575,8 @@
    "detail": "names equal after case/underscore/prefix normalisation",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -64498,9 +64532,11 @@
     "D1-800A-NAME"
    ],
    "detail": "field name differs and is not a normalised rename: same number and wire type, meaning not mechanically comparable (rename or semantic change)",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-f6804ae77ce2",
    "key": "field 1",
    "kind": "field-rename",
@@ -64510,8 +64546,10 @@
    },
    "oaa": "oaa.proto.messages.UpdateUiConfigRequest",
    "oaa_value": "config",
-   "receiver_citations": [],
-   "severity": "low",
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
+   ],
+   "severity": "low-medium",
    "source": {
     "aasdk_file": "service/control/message/UpdateUiConfigRequest.proto",
     "aasdk_line": 8,
@@ -64523,16 +64561,16 @@
     "confidence": "medium",
     "disposition": "follow-up-issue-needed",
     "evidence_tier": "oaa-claim-unverified",
-    "impact": "Confirmed receiver gap (high): The receiver neither consumes 0x8009 nor emits 0x800A; the phone-side semantics of 0x800A are an OAA claim.",
+    "impact": "The wired spike sends the common 0x8009 config and logs 0x800A config or parse failure. Phone relayout and acknowledgement semantics await #335 live validation.",
     "owner": "child-3-display-ui-theming",
     "phone_evidence_status": "unknown, needs phone evidence",
     "rationale": "Covered by D1-800A-NAME (child-3-display-ui-theming): Mechanical difference confirmed; the 'reply vs request' reading of 0x800A rests on OAA handler comments that are not independently verified here.",
-    "severity": "low",
+    "severity": "low-medium",
     "status": "confirmed",
     "version_applicability": "AA 17.x (UI-config exchange)"
    },
-   "usage_mode": "unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-field",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -64695,7 +64733,8 @@
    "detail": "value 32776 is named differently; may be a rename or a semantic conflict - not mechanically decidable",
    "entity_citations": [
     "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
-    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+    "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+    "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
    ],
    "entity_kind": "enum",
    "entity_used_by_receiver": true,
@@ -65812,7 +65851,7 @@
       }
      ],
      "result": "unverifiable",
-     "text": "0x8009/0x800A are the two directions of one request and 'no reply is implied'; the real reply is 0x8012 (OAA, 'gold' handler evidence)."
+     "text": "OAA documents a shared runtime config payload in both directions. The 0x800A timing and any acknowledgement semantics need phone evidence."
     }
    ],
    "confidence": "medium",
@@ -65825,16 +65864,19 @@
    "current_behavior": {
     "citations": [
      {
-      "absent_pattern": "UpdateUiConfig|0x8009|0x800A|0x8011|0x8012",
-      "in": [
-       "src",
-       "include"
-      ]
+      "contains": "return aasdk_adapter::framed_id(kVideoUiConfigRequest, request);",
+      "lines": "41",
+      "path": "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
+     },
+     {
+      "contains": "case protocol::kVideoUiConfigPeerUpdate:",
+      "lines": "350",
+      "path": "src/channels/AvSink.cpp"
      }
     ],
-    "text": "No UI-config message (0x8009/0x800A/0x8011/0x8012) is referenced anywhere in src/ or include/."
+    "text": "The opt-in wired spike sends 0x8009 on the video channel and logs decoded or malformed 0x800A updates."
    },
-   "disposition": "confirmed-gap",
+   "disposition": "unverified",
    "domain": "av_media_video",
    "evidence_tier": "oaa-claim-unverified",
    "id": "D1-800A-NAME",
@@ -65857,13 +65899,13 @@
     "summary": "0x800A is named MEDIA_MESSAGE_UPDATE_UI_CONFIG_REPLY with a separate UpdateUiConfigReply message in the pinned AASDK schema (implying a reply), but OAA wire truth (gold handler evidence) is that 0x8009/0x800A are the two directions of ONE UpdateUiConfigRequest and 'No reply is implied'; the real HU->Phone reply is 0x8012."
    },
    "owner": "child-3-display-ui-theming",
-   "rationale": "Mechanical difference confirmed; the 'reply vs request' reading of 0x800A rests on OAA handler comments that are not independently verified here.",
-   "receiver_impact": "The receiver neither consumes 0x8009 nor emits 0x800A; the phone-side semantics of 0x800A are an OAA claim.",
+   "rationale": "The pinned schemas agree on the common payload. Phone behavior and any link between the two directions await the #335 live test.",
+   "receiver_impact": "The wired spike uses the shared fields 1\u20134. A peer update carries a config payload, with no defined status field.",
    "related": [
     "D2-8012-MISSING"
    ],
    "severity": "high",
-   "status": "confirmed",
+   "status": "proposed",
    "version_gates": "AA 17.x (UI-config exchange)"
   },
   {
@@ -66042,8 +66084,8 @@
     "summary": "UI-config payload at the same tag: AASDK UiConfig{1-3 Insets, 4 UiTheme} vs OAA AdditionalVideoConfig{1-3 VideoInsets, 4 UITheme, 5-8 GAL 4.3+ hidden_ui_elements/resize_actions/margin_configs/blended_ui_config}. Tags 1-4 wire-compatible; 5-8 are extensions the pinned schema cannot represent."
    },
    "owner": "child-3-display-ui-theming",
-   "rationale": "Deferred until the UI-config exchange (D1/D2) is implemented; extension tolerance policy decision belongs with it.",
-   "receiver_impact": "AdditionalVideoConfig fields 5-8 are unrepresentable in the pinned schema; no UI-config consumer exists, so nothing reads them today.",
+   "rationale": "The #335 spike emits common fields 1\u20134 and tolerates extension tags in the peer's nested configuration. Runtime support for fields 5\u20138 remains deferred.",
+   "receiver_impact": "Fields 5\u20138 are unrepresentable in the pinned AASDK schema and the spike does not use their values.",
    "related": [
     "D1-800A-NAME",
     "D39-UNKNOWN-FIELDS-POLICY"
@@ -66378,12 +66420,12 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "523",
+      "lines": "526",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "if (auto sent = announce_services(); !sent) {",
-      "lines": "530",
+      "lines": "533",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -66961,7 +67003,7 @@
      "evidence": [
       {
        "contains": "if (auto sent = announce_services(); !sent) {",
-       "lines": "530",
+       "lines": "533",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -66980,7 +67022,7 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "523",
+      "lines": "526",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -67019,7 +67061,7 @@
      "evidence": [
       {
        "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-       "lines": "416",
+       "lines": "419",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67040,12 +67082,12 @@
     "citations": [
      {
       "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-      "lines": "416",
+      "lines": "419",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "request = protocol::decode_in_band_channel_open_request(message.payload);",
-      "lines": "418",
+      "lines": "421",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -67739,7 +67781,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "802",
+       "lines": "830",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67769,7 +67811,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "802",
+      "lines": "830",
       "path": "src/app/WiredSession.cpp"
      },
      {
@@ -160207,10 +160249,10 @@
    "triage:phase0-closed": 756
   },
   "by_severity": {
-   "high": 26,
-   "low": 571,
-   "low-medium": 186,
-   "medium": 198,
+   "high": 28,
+   "low": 569,
+   "low-medium": 188,
+   "medium": 196,
    "medium-high": 34
   },
   "by_status": {
@@ -160384,10 +160426,10 @@
      "findings": [
       {
        "diff_count": 4,
-       "disposition": "confirmed-gap",
+       "disposition": "unverified",
        "id": "D1-800A-NAME",
        "severity": "high",
-       "status": "confirmed"
+       "status": "proposed"
       },
       {
        "diff_count": 2,
@@ -161038,17 +161080,18 @@
      "src/protocol/aasdk_adapter/ControlAdapter.cpp",
      "src/protocol/aasdk_adapter/FocusAdapter.cpp",
      "src/protocol/aasdk_adapter/MediaConfiguration.cpp",
-     "src/protocol/aasdk_adapter/ServiceAdapter.cpp"
+     "src/protocol/aasdk_adapter/ServiceAdapter.cpp",
+     "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
     ],
     "total": 257,
-    "used_by_receiver": 52,
+    "used_by_receiver": 55,
     "version_gates": [
      "AA 16.1",
      "AA 16.2",
      "AA 17.3"
     ],
     "wire_affecting": 52,
-    "wire_and_used": 11,
+    "wire_and_used": 12,
     "wire_msg_ids": [
      "0x0009",
      "0x001A",
@@ -161241,10 +161284,11 @@
     "receiver_files": [
      "src/protocol/aasdk_adapter/AvSinkAdapter.cpp",
      "src/protocol/aasdk_adapter/MediaConfiguration.cpp",
-     "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp"
+     "src/protocol/aasdk_adapter/MicrophoneAdapter.cpp",
+     "src/protocol/aasdk_adapter/VideoUiConfigAdapter.cpp"
     ],
     "total": 48,
-    "used_by_receiver": 26,
+    "used_by_receiver": 28,
     "version_gates": [
      "AA 16.1",
      "AA 16.2",
@@ -161252,7 +161296,7 @@
      "PDK 5.0"
     ],
     "wire_affecting": 29,
-    "wire_and_used": 16,
+    "wire_and_used": 17,
     "wire_msg_ids": [
      "0x8000",
      "0x8001",
@@ -161919,9 +161963,9 @@
   "total_differences": 1015,
   "triaged": 1015,
   "untriaged": 0,
-  "used_by_receiver": 192,
+  "used_by_receiver": 197,
   "wire_affecting": 238,
-  "wire_and_used": 60,
+  "wire_and_used": 62,
   "wireless_modes": {
    "aasdk_bootstrap_message_count": 7,
    "aasdk_security_mode_values": [

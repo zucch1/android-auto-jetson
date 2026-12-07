@@ -2,6 +2,7 @@
 #include "harness.hpp"
 #include "../session/Fakes.hpp"
 #include "../../src/transport/tls_adapter/TlsRecordCodec.hpp"
+#include <aa/ipc/TestVideoUiConfig.hpp>
 #include <aa/transport/UsbByteTransport.hpp>
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -50,17 +51,37 @@ public:
 
 class WiredIdrIo : public ::testing::Test {
 protected:
+    using UiEvent = aa::channels::AvSink::UiConfigEvent;
+    using Command = aa::ipc::TestVideoUiCommand;
+    std::vector<std::pair<UiEvent, p::VideoUiConfig>> updates;
     aa::session::test::MapTrustStore trust;
     aa::session::SteadyClock clock;
     wiredtest::CaptureSink capture;
     aa::diagnostics::Diagnostics diagnostics{capture};
     std::unique_ptr<tr::UsbByteTransport> transport;
     CheckpointEndpoint* endpoint{};
-    aa::app::WiredSession session{{trust, clock, diagnostics}};
+    aa::app::WiredSession session;
     wiredtest::RecordingSink sink;
     Codec phone{aa::tls::Policy{[] { return true; }, aa::tls::Mode::encryption_only_compatibility}, Codec::Role::server};
     tr::FrameStreamParser parser;
     tr::MessageReassembler messages{&phone, tr::PlaintextAfterHandshake::allow};
+
+    explicit WiredIdrIo(bool enable_ui_config = false)
+        : session({trust, clock, diagnostics}, session_config(enable_ui_config)) {}
+
+    aa::app::WiredSessionConfig session_config(bool enable_ui_config) {
+        aa::app::WiredSessionConfig config;
+        if (enable_ui_config) {
+            config.on_video_ui_config = [this](UiEvent event, const p::VideoUiConfig& update) {
+                updates.emplace_back(event, update);
+            };
+        }
+        return config;
+    }
+
+    aa::core::Result<void> command(Command value, bool pressed = true) {
+        return session.submit_input(aa::ipc::KeyEvent{static_cast<std::int32_t>(value), pressed});
+    }
 
     std::vector<tr::Message> drain() {
         std::vector<tr::Message> result;
@@ -125,6 +146,56 @@ protected:
         ASSERT_TRUE(session.video_projecting());
     }
 };
+
+class WiredUiConfigIo : public WiredIdrIo {
+protected:
+    WiredUiConfigIo() : WiredIdrIo(true) {}
+};
+
+TEST_F(WiredIdrIo, RuntimeUiConfigCommandIsOptIn) {
+    EXPECT_FALSE(command(Command::half));
+    EXPECT_TRUE(drain().empty());
+}
+
+TEST_F(WiredUiConfigIo, CommandsSendOverLiveVideoChannelAndObservePeerUpdate) {
+    EXPECT_FALSE(command(Command::half, false));
+    EXPECT_TRUE(drain().empty());
+    const auto profile = session.selected_video_profile();
+    const auto send = [&](Command key, unsigned left, std::optional<std::uint32_t> theme) {
+        ASSERT_TRUE(command(key));
+        auto messages_out = drain();
+        ASSERT_EQ(messages_out.size(), 1U);
+        EXPECT_EQ(messages_out[0].channel, 99U);
+        auto& payload = messages_out[0].payload;
+        ASSERT_GE(payload.size(), 2U);
+        EXPECT_EQ(payload[1], std::byte{0x09});
+        payload[1] = std::byte{0x0a};
+        const p::VideoUiConfig expected{aa::config::ScreenInsets{0, 0, left, 0}, {}, {}, theme};
+        ASSERT_EQ(updates.back(), std::make_pair(UiEvent::sent, expected));
+        receive(99, std::move(payload));
+        EXPECT_EQ(updates.back(), std::make_pair(UiEvent::peer_update, expected));
+        EXPECT_EQ(session.selected_video_profile(), profile);
+    };
+    send(Command::full, 0, {});
+    send(Command::half, 640, {});
+    send(Command::third, 854, {});
+    send(Command::full, 0, {});
+    send(Command::night, 0, 2);
+    send(Command::day, 0, 1);
+    send(Command::half, 640, 1);
+    receive(99, {std::byte{0x80}, std::byte{0x0a}});
+    EXPECT_EQ(updates.back().first, UiEvent::malformed_peer_update);
+    EXPECT_TRUE(session.video_projecting());
+
+    receive(99, p::encode(p::AvSinkStop{}).value());
+    EXPECT_EQ(updates.back().first, UiEvent::peer_stopped_video);
+    EXPECT_FALSE(command(Command::third));
+    EXPECT_TRUE(drain().empty());
+    receive(99, p::encode(p::AvSinkStart{8, 0}).value());
+    send(Command::full, 0, {});
+    receive(0, {std::byte{0}, std::byte{15}, std::byte{8}, std::byte{3}});
+    EXPECT_EQ(updates.back().first, UiEvent::peer_session_unsupported);
+}
 
 TEST_F(WiredIdrIo, RecoveryDuringResponseWritePreservesTlsAndPartialFrameOrder) {
     for (const auto chunk : {std::size_t{65536}, std::size_t{3}}) {
