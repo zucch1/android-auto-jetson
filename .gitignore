@@ -21,3 +21,6 @@ CMakeUserPresets.json
 # Python tooling caches (not source artifacts)
 __pycache__/
 *.pyc
+
+# CTest run logs written when ctest runs from the source root
+/Testing/
