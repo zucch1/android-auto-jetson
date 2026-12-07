@@ -1286,6 +1286,11 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     ASSERT_TRUE(reopened.set_profile("1280x720@30:h264"));
     EXPECT_EQ(reopened.status({}, false).at("session.profile"), "800x480@30:h264");
     EXPECT_EQ(reopened.begin_phone({}), std::vector<aa::protocol::VideoProfile>{baseline.front()});
+    aa::ipc::VideoSettings removed(file, {baseline.back()}, true);
+    ASSERT_TRUE(removed.load());
+    EXPECT_TRUE(removed.begin_phone({}).empty());
+    removed.retire_phone();
+    EXPECT_EQ(removed.status({}, true).at("profile.status"), "profile_unavailable");
 }
 
 } // namespace

@@ -528,6 +528,27 @@ int display_main(int argc, char** argv) {
             }
         }
     };
+    std::string planned_path;
+    const auto acquire_decode_plan = [&]() -> aa::core::Result<void> {
+        auto fetched = client->get_video_settings();
+        if (!fetched) {
+            errors->report("video_plan", fetched.error().code());
+            return fetched.error();
+        }
+        auto& settings = fetched.value();
+        std::uint64_t projection{};
+        const auto& path = settings["planned.path"];
+        if (!aa::tools::parse_uint64_strict(settings["projection"], projection) || projection == 0 ||
+            (!operator_path && path != aa::ipc::kCopyVideo && path != aa::ipc::kSoftwareVideo &&
+             path != aa::ipc::kZeroCopyVideo)) {
+            errors->report("video_plan", aa::ErrorCode::ipc_malformed_request);
+            return aa::Error{aa::ErrorCode::ipc_malformed_request};
+        }
+        video_projection = projection;
+        planned_path = path;
+        recommended_path = settings["recommended.path"];
+        return {};
+    };
     bool contract_phones_list = false;
     bool contract_pairing_outcomes = false;
     bool contract_projection_mode = false;
@@ -539,24 +560,11 @@ int display_main(int argc, char** argv) {
         path_running = false;
         auto effective_config = decode_config;
         effective_config.backend = decoder_backend;
-        std::string_view planned;
-        std::map<std::string, std::string> settings;
-        if (client && contract_video_settings) {
-            auto fetched = client->get_video_settings();
-            if (!fetched) return fetched.error();
-            settings = std::move(fetched.value());
-            if (!aa::tools::parse_uint64_strict(settings["projection"], video_projection) || video_projection == 0) {
-                return aa::Error{aa::ErrorCode::ipc_malformed_request};
-            }
-            planned = settings["planned.path"];
-            recommended_path = settings["recommended.path"];
-            if (!operator_path) {
-                if (planned == aa::ipc::kCopyVideo) effective_config.backend = aa::consumer::DecodeBackend::nvidia;
-                else if (planned == aa::ipc::kSoftwareVideo) effective_config.backend = aa::consumer::DecodeBackend::software;
-                else if (planned != aa::ipc::kZeroCopyVideo) return aa::Error{aa::ErrorCode::ipc_malformed_request};
-            }
+        if (!operator_path && !planned_path.empty()) {
+            effective_config.backend = planned_path == aa::ipc::kCopyVideo
+                ? aa::consumer::DecodeBackend::nvidia : aa::consumer::DecodeBackend::software;
         }
-        const bool dynamic_zero_copy = !operator_path && planned == aa::ipc::kZeroCopyVideo;
+        const bool dynamic_zero_copy = !operator_path && planned_path == aa::ipc::kZeroCopyVideo;
         effective_config.gpu_upload = gpu_upload;
         if (decode_worker || gpu_upload) {
             effective_config.execution = aa::consumer::DecodeExecution::worker;
@@ -657,6 +665,7 @@ int display_main(int argc, char** argv) {
         client.reset();
         contract_video_settings = false;
         video_projection = 0;
+        planned_path.clear();
         last_path_report.reset();
         widget.set_status(DisplayState::unavailable);
         widget.set_error({});
@@ -724,7 +733,9 @@ int display_main(int argc, char** argv) {
             contract_pairing_outcomes = has_cap("pairing.outcomes");
             contract_projection_mode = has_cap("projection.mode");
             contract_video_settings = has_cap("video.settings");
-            if (contract_video_settings && !test_autostart) controller->defer_decode_until_video();
+            if (contract_video_settings && !test_autostart) {
+                controller->defer_decode_until_video(acquire_decode_plan);
+            }
             if (contract_phones_list) {
                 if (const auto phones = client->list_phones(); phones.has_value()) {
                     // Keep phone_id out of telemetry/evidence exports; emit only the count.

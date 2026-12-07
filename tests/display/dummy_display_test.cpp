@@ -3554,6 +3554,79 @@ TEST(DummyDisplayStartupReadiness, ConnectFailureClosesHelperExactlyOnceAndRolls
     EXPECT_FALSE(controller.value().helper_started());
 }
 
+TEST(DummyDisplayContractRender, ManagedPlanLookupRetriesAtIdrAndPreservesTheDecoder) {
+    OwnedRuntime runtime;
+    ASSERT_FALSE(runtime.path().empty());
+    auto service = ServiceHarness::start();
+    ASSERT_NE(service, nullptr);
+    auto client = ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    int opens = 0, closes = 0, submits = 0, eofs = 0;
+    auto factory = [&](const aa::consumer::DecodeConfig&)
+        -> aa::core::Result<std::unique_ptr<DecodeSession>> {
+        ++opens;
+        return std::unique_ptr<DecodeSession>(
+            std::make_unique<RecordingSession>(&opens, &closes, &submits, &eofs));
+    };
+    RecordingFrameTarget frames;
+    auto controller = DisplayController::attach(
+        DisplayController::Deps{client.value(), factory, frames}, test_config("PlanRetry"));
+    ASSERT_TRUE(controller);
+    int lookups = 0;
+    controller.value().defer_decode_until_video([&]() -> aa::core::Result<void> {
+        switch (++lookups) {
+        case 1: return aa::Error{ErrorCode::timeout};
+        case 3: return aa::Error{ErrorCode::transport_io};
+        default: return {};
+        }
+    });
+    const auto socket = aa::ipc::video_socket_path_in(runtime.path());
+    auto server = aa::ipc::VideoServer::listen(socket, {{}, aa::ipc::current_uid()});
+    ASSERT_TRUE(server);
+    std::optional<aa::ipc::VideoProducer> producer;
+    std::thread accept([&] {
+        auto accepted = server.value().accept_consumer(Milliseconds{1000});
+        if (accepted) producer.emplace(std::move(accepted.value()));
+    });
+    ThreadGuard guard(accept);
+    ASSERT_TRUE(controller.value().start_projection(socket));
+    accept.join();
+    ASSERT_TRUE(producer);
+    const auto units = fixture_units();
+    ASSERT_FALSE(units.empty());
+    const auto send_idr = [&](std::uint64_t frame, aa::protocol::VideoProfile profile) {
+        return producer->send_access_unit({frame, kTimestampBaseNs + frame * kFramePeriodNs, true,
+                                           units.front().data, profile});
+    };
+
+    ASSERT_TRUE(send_idr(0, kCaps));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(lookups, 1);
+    EXPECT_EQ(opens, 0);
+
+    ASSERT_TRUE(send_idr(1, kCaps));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(opens, 1);
+    EXPECT_EQ(submits, 1);
+
+    const aa::protocol::VideoProfile changed{800, 480, 30};
+    ASSERT_TRUE(send_idr(2, changed));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(lookups, 3);
+    EXPECT_EQ(opens, 1);
+    EXPECT_EQ(closes, 0);
+    EXPECT_EQ(submits, 1);
+
+    ASSERT_TRUE(send_idr(3, changed));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(lookups, 4);
+    EXPECT_EQ(opens, 2);
+    EXPECT_EQ(closes, 1);
+    EXPECT_EQ(submits, 2);
+    EXPECT_EQ(controller.value().state(), DisplayState::projecting);
+    EXPECT_TRUE(controller.value().stop_projection());
+}
+
 TEST(DummyDisplayStartupReadiness, ConnectFailurePreservesOriginalErrorWhenRollbackRejected) {
     // Given: a different typed rollback failure and an owned, unbound video path.
     OwnedRuntime runtime;

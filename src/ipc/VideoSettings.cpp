@@ -162,8 +162,10 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
     const auto ranked = ranked_profiles(viewport);
     // A phone only proves acceptance by selecting an index. Its alternate
     // profiles are unknown, even when they have the same codec.
-    const auto recommended = selected_ && baseline_profile(*selected_) && fits(*selected_, viewport)
-        ? selected_ : ranked.empty() ? std::nullopt : std::optional{ranked.front()};
+    const protocol::VideoProfile* recommended = ranked.empty() ? nullptr : &ranked.front();
+    if (selected_ && baseline_profile(*selected_) && fits(*selected_, viewport)) {
+        recommended = &*selected_;
+    }
     result.push_back({{"kind", "profile"}, {"value", std::string{kAutomaticVideo}},
                       {"takes_effect", "next_session"}, {"recommended", "false"},
                       {"reason", "Offer the baseline profiles in panel preference order."}});
@@ -176,7 +178,7 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
                        : "Baseline profile. Viewport and phone acceptance are unknown.";
         result.push_back({{"kind", "profile"}, {"value", config::video_profile_name(candidate)},
                           {"takes_effect", "next_session"}, {"qualified", baseline_profile(candidate) ? "true" : "false"},
-                          {"recommended", recommended == candidate ? "true" : "false"},
+                          {"recommended", recommended && *recommended == candidate ? "true" : "false"},
                           {"phone", accepted ? "accepted" : "unknown"}, {"reason", reason}});
     }
     return result;
@@ -264,6 +266,12 @@ void VideoSettings::reset_phone_selection() {
 
 void VideoSettings::phone_selection_timeout() {
     if (!selected_) selection_timeout_ = true;
+}
+
+void VideoSettings::retire_phone() {
+    // An empty offer from begin_phone() is an actual unavailable choice.
+    // Keep that result until the next offer or the end of projection.
+    if (phone_started_ && !offered_.empty()) end_phone();
 }
 
 void VideoSettings::end_phone() {

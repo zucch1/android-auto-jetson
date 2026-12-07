@@ -85,6 +85,7 @@ struct DisplayController::Impl final {
     std::optional<ipc::VideoAccessUnit> pending_unit{};
     bool saw_video_unit{false};
     bool defer_decode{false};
+    std::function<core::Result<void>()> acquire_decode_plan{};
     bool decode_refused{false};
     bool profile_reopen_pending{false};
     std::optional<std::chrono::steady_clock::time_point> projection_started_at{};
@@ -296,8 +297,11 @@ const consumer::DecodeReport& DisplayController::decode_report() const noexcept 
     return impl_ && impl_->session ? impl_->session->report() : empty;
 }
 
-void DisplayController::defer_decode_until_video() noexcept {
-    if (impl_) impl_->defer_decode = true;
+void DisplayController::defer_decode_until_video(std::function<core::Result<void>()> acquire_plan) noexcept {
+    if (impl_) {
+        impl_->defer_decode = true;
+        impl_->acquire_decode_plan = std::move(acquire_plan);
+    }
 }
 
 core::Result<void> DisplayController::start_projection(const ipc::VideoSocketPath& video_socket) {
@@ -434,13 +438,19 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
         }
         impl_->saw_video_unit = true;
         const auto& unit = impl_->video->access_unit();
-        if (unit.profile && *unit.profile == impl_->active_caps) {
+        if (impl_->session && unit.profile && *unit.profile == impl_->active_caps) {
             impl_->profile_reopen_pending = false;
         }
         if (!impl_->session || (unit.profile && *unit.profile != impl_->active_caps)) {
             if (!unit.idr) {
                 if (impl_->profile_reopen_pending) { impl_->observe_idr_recovery(); }
                 return Error{ErrorCode::channel_caps_unsupported};
+            }
+            if (impl_->acquire_decode_plan && !impl_->acquire_decode_plan()) {
+                // Wait for a fresh IDR before retrying. The current decoder
+                // can still pump samples it accepted before the profile change.
+                impl_->profile_reopen_pending = true;
+                break;
             }
             const auto profile = unit.profile.value_or(impl_->config.caps);
             auto opened = impl_->open_decode(profile);

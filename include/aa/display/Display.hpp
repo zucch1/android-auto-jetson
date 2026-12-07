@@ -173,7 +173,8 @@ public:
     // from requesting a new remote StartProjection until a stop is confirmed.
     // With the managed video settings, wait for the first stream profile before
     // opening the decoder. Legacy sockets still use DisplayConfig::caps.
-    void defer_decode_until_video() noexcept;
+    // A failed plan lookup requests a fresh keyframe without replacing the decoder.
+    void defer_decode_until_video(std::function<core::Result<void>()> acquire_plan = {}) noexcept;
     [[nodiscard]] core::Result<void> start_projection(const ipc::VideoSocketPath& video_socket);
     // StopProjection through the contract and release the video/decode path.
     // Accepted from projecting and stop_failed (the recovery retry). Success

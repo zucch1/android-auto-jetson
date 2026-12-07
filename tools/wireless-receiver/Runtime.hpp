@@ -246,6 +246,8 @@ struct Runtime final {
     }
     void defer() {
         pending_ack_error_.reset();
+        if (auto* settings = bus.service().video_policy()) settings->retire_phone();
+        selection_watchdog.reset();
         receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset(); queued_input.clear();
         if (!identity) admitted.reset();
         retry = Clock::now() + backoff;

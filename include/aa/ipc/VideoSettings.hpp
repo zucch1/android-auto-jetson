@@ -39,6 +39,7 @@ public:
     void observe_phone(protocol::VideoProfile profile);
     void reset_phone_selection();
     void phone_selection_timeout();
+    void retire_phone();
     void end_phone();
 
 private:
