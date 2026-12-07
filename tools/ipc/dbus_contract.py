@@ -7,9 +7,8 @@
 # Run: python3 -B tools/ipc/dbus_contract.py check --xml docs/dbus/org.custom.AndroidAutoReceiver1.xml
 """D-Bus control contract schema validation and codegen (task 21).
 
-The checked schema below is the machine-readable contract model for
-org.custom.AndroidAutoReceiver1: exactly the twelve control/status methods,
-five events and the SemVer metadata from the plan todo 21. The introspection
+The checked schema defines the methods, signals, properties and SemVer
+metadata for org.custom.AndroidAutoReceiver1. The introspection
 XML (docs/dbus/org.custom.AndroidAutoReceiver1.xml) is the contract authority;
 this tool validates it against the checked schema and, in ``generate`` mode,
 embeds it into a generated C++ header that the runtime serves as its
