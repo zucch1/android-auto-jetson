@@ -485,32 +485,9 @@ int display_main(int argc, char** argv) {
     widget.set_telemetry_writer(&telemetry);
     widget.set_status(DisplayState::unavailable);
     if (test_live_ui_config) {
-        using Command = aa::ipc::TestVideoUiCommand;
-        const auto add = [&](const char* keys, Command command, int divisor = 1) {
-            auto* shortcut = new QShortcut{QKeySequence{QString::fromLatin1(keys)}, &widget};
-            shortcut->setAutoRepeat(false);
-            QObject::connect(shortcut, &QShortcut::activated, [&widget, &sender, command, divisor] {
-                if (!widget.test_pane_ready()) {
-                    widget.set_error("Live UI config requires a projecting 1280x720 stream");
-                    return;
-                }
-                if (!sender.send(aa::ipc::KeyEvent{static_cast<std::int32_t>(command), true})) {
-                    widget.set_error("Could not send live UI config command");
-                    return;
-                }
-                if (command == Command::full || command == Command::half || command == Command::third) {
-                    widget.set_test_pane_divisor(divisor);
-                }
-                widget.set_error({});
-            });
-        };
-        add("Alt+1", Command::full);
-        add("Alt+2", Command::half, 2);
-        add("Alt+3", Command::third, 3);
-        add("Alt+D", Command::day);
-        add("Alt+N", Command::night);
-        auto* inspect = new QShortcut{QKeySequence{QStringLiteral("Alt+0")}, &widget};
-        QObject::connect(inspect, &QShortcut::activated, [&widget] { widget.set_test_pane_divisor(1); });
+        widget.enable_test_ui_config([&sender](aa::ipc::TestVideoUiCommand command) {
+            return sender.send(aa::ipc::KeyEvent{static_cast<std::int32_t>(command), true}).has_value();
+        });
     }
     if (gpu_upload) {
         widget.enable_gpu_upload(telemetry, [&app, &telemetry](std::string_view code, std::string_view cause) {

@@ -1878,6 +1878,51 @@ TEST(DummyDisplayContractInput, LetterboxedTouchMapsIntoVideoPixels) {
     EXPECT_EQ(std::get<TouchEvent>(sink.events[2]), (TouchEvent{1279, 719, TouchAction::up}));
 }
 
+TEST(DummyDisplayContractInput, LiveUiShortcutsConsumeBothKeyEventsInEitherReleaseOrder) {
+    qt_app();
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
+    widget.set_status(DisplayState::projecting);
+    using Command = aa::ipc::TestVideoUiCommand;
+    std::vector<Command> commands;
+    widget.enable_test_ui_config([&](Command command) {
+        commands.push_back(command);
+        return true;
+    });
+    const auto deliver = [&](QEvent::Type type, Qt::Key key, Qt::KeyboardModifiers modifiers,
+                             bool repeat = false) {
+        QKeyEvent event(type, key, modifiers, {}, repeat);
+        QApplication::sendEvent(&widget, &event);
+    };
+
+    for (const bool release_alt_first : {false, true}) {
+        commands.clear();
+        for (const auto key : {Qt::Key_1, Qt::Key_2, Qt::Key_3, Qt::Key_D, Qt::Key_N, Qt::Key_0}) {
+            SCOPED_TRACE(key);
+            deliver(QEvent::KeyPress, Qt::Key_Alt, Qt::AltModifier);
+            deliver(QEvent::KeyPress, key, Qt::AltModifier);
+            if (release_alt_first) {
+                deliver(QEvent::KeyRelease, Qt::Key_Alt, Qt::NoModifier);
+            }
+            const auto modifiers = release_alt_first ? Qt::NoModifier : Qt::AltModifier;
+            deliver(QEvent::KeyRelease, key, modifiers, true);
+            deliver(QEvent::KeyPress, key, modifiers, true);
+            deliver(QEvent::KeyRelease, key, modifiers);
+            if (!release_alt_first) {
+                deliver(QEvent::KeyRelease, Qt::Key_Alt, Qt::NoModifier);
+            }
+            EXPECT_TRUE(sink.events.empty());
+        }
+        EXPECT_EQ(commands, (std::vector{Command::full, Command::half, Command::third,
+                                         Command::day, Command::night}));
+        EXPECT_EQ(widget.video_rect(), QRect(0, 0, 1280, 720));
+    }
+
+    deliver(QEvent::KeyPress, Qt::Key_D, Qt::NoModifier);
+    deliver(QEvent::KeyRelease, Qt::Key_D, Qt::NoModifier);
+    EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{KeyEvent{32, true}, KeyEvent{32, false}}));
+}
+
 TEST(DummyDisplayContractInput, CroppedPaneMapsTouchToStreamAndRestoresFullWidth) {
     qt_app();
     CountingInputSink sink;

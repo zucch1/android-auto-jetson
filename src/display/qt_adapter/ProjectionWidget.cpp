@@ -963,8 +963,49 @@ bool ProjectionWidget::handle_control_key(QKeyEvent* event) {
     return false;
 }
 
+void ProjectionWidget::enable_test_ui_config(std::function<bool(ipc::TestVideoUiCommand)> send) {
+    send_test_ui_config_ = std::move(send);
+}
+
+bool ProjectionWidget::handle_test_ui_config_key(QKeyEvent* event) {
+    if (!send_test_ui_config_) { return false; }
+    const int key = event->key();
+    if (event->isAutoRepeat()) { return held_test_ui_keys_.contains(key); }
+    if (event->type() == QEvent::KeyRelease) { return held_test_ui_keys_.remove(key); }
+
+    // A fresh press supersedes any release lost while the widget lacked focus.
+    held_test_ui_keys_.remove(key);
+    if (event->modifiers() != Qt::AltModifier) { return false; }
+
+    using Command = ipc::TestVideoUiCommand;
+    std::optional<Command> command;
+    int divisor = 0;
+    switch (key) {
+    case Qt::Key_0: divisor = 1; break;
+    case Qt::Key_1: command = Command::full; divisor = 1; break;
+    case Qt::Key_2: command = Command::half; divisor = 2; break;
+    case Qt::Key_3: command = Command::third; divisor = 3; break;
+    case Qt::Key_D: command = Command::day; break;
+    case Qt::Key_N: command = Command::night; break;
+    default: return false;
+    }
+    // Match the release by key even if Alt has already been released.
+    held_test_ui_keys_.insert(key);
+    if (!command) {
+        set_test_pane_divisor(divisor);
+    } else if (!test_pane_ready()) {
+        set_error("Live UI config requires a projecting 1280x720 stream");
+    } else if (!send_test_ui_config_(*command)) {
+        set_error("Could not send live UI config command");
+    } else {
+        if (divisor != 0) { set_test_pane_divisor(divisor); }
+        set_error({});
+    }
+    return true;
+}
+
 void ProjectionWidget::keyPressEvent(QKeyEvent* event) {
-    if (handle_control_key(event) || handle_view_key(event)) {
+    if (handle_control_key(event) || handle_view_key(event) || handle_test_ui_config_key(event)) {
         event->accept();
         return;
     }
@@ -973,7 +1014,7 @@ void ProjectionWidget::keyPressEvent(QKeyEvent* event) {
 }
 
 void ProjectionWidget::keyReleaseEvent(QKeyEvent* event) {
-    if (handle_control_key(event) || handle_view_key(event)) {
+    if (handle_control_key(event) || handle_view_key(event) || handle_test_ui_config_key(event)) {
         event->accept();
         return;
     }
