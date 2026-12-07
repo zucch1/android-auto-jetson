@@ -31,6 +31,7 @@
 #include "../../tools/dummy-display/shutdown_outcome.hpp"
 #include "../../tools/dummy-display/test_control.hpp"
 #include "../../tools/dummy-display/update_pickup.hpp"
+#include "../../tools/dummy-display/video_path_report.hpp"
 
 #include <QApplication>
 #include <QElapsedTimer>
@@ -1666,6 +1667,87 @@ TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
     EXPECT_EQ(render.width(), 1280);
     EXPECT_EQ(render.height(), 720);
     EXPECT_GE(widget.frames_painted(), 1U);
+}
+
+TEST(DummyDisplayContractRender, PathAndRefusalReportsRetryWithoutAnotherDecoderOpen) {
+    struct Scenario {
+        std::string_view path;
+        std::string_view cause;
+        ErrorCode failure;
+    };
+    for (const auto& scenario : {Scenario{"software", "", ErrorCode::timeout},
+                                 Scenario{"", "layout_unqualified", ErrorCode::transport_io}}) {
+        SCOPED_TRACE(scenario.path.empty() ? scenario.cause : scenario.path);
+        VideoPathReportQueue reports;
+        constexpr std::uint64_t projection = 42;
+        VideoPathReportQueue::Clock::time_point now{};
+        const auto clock = [&] { return now; };
+        int attempts = 0;
+        const auto send = [&](std::uint64_t token, std::string_view path, std::string_view cause)
+            -> aa::core::Result<void> {
+            EXPECT_EQ(token, projection);
+            EXPECT_EQ(path, scenario.path);
+            EXPECT_EQ(cause, scenario.cause);
+            if (++attempts == 1) {
+                now += std::chrono::seconds{1};
+                return aa::Error{scenario.failure};
+            }
+            return {};
+        };
+        ASSERT_TRUE(reports.update(projection, scenario.path, scenario.cause));
+        ASSERT_FALSE(reports.flush(projection, clock, send));
+        EXPECT_TRUE(reports.flush(projection, clock, send));
+        EXPECT_EQ(attempts, 1);
+        now += VideoPathReportQueue::kRetryInterval;
+        EXPECT_TRUE(reports.flush(projection, clock, send));
+        EXPECT_EQ(attempts, 2);
+        EXPECT_FALSE(reports.update(projection, scenario.path, scenario.cause));
+        now += VideoPathReportQueue::kRetryInterval;
+        EXPECT_TRUE(reports.flush(projection, clock, send));
+        EXPECT_EQ(attempts, 2);
+    }
+}
+
+TEST(DummyDisplayContractRender, PathReportQueueReplacesPendingReportsAndDiscardsRetiredProjections) {
+    VideoPathReportQueue reports;
+    constexpr std::uint64_t projection = 42;
+    VideoPathReportQueue::Clock::time_point now{};
+    const auto clock = [&] { return now; };
+    const auto fail = [](std::uint64_t, std::string_view, std::string_view) -> aa::core::Result<void> {
+        return aa::Error{ErrorCode::timeout};
+    };
+    int delivered = 0;
+    const auto send = [&](std::uint64_t token, std::string_view path, std::string_view cause)
+        -> aa::core::Result<void> {
+        EXPECT_EQ(token, projection);
+        EXPECT_TRUE(path.empty());
+        EXPECT_EQ(cause, "runtime_missing");
+        ++delivered;
+        return {};
+    };
+
+    ASSERT_TRUE(reports.update(projection, "software", ""));
+    ASSERT_FALSE(reports.flush(projection, clock, fail));
+    ASSERT_TRUE(reports.update(projection, "", "runtime_missing"));
+    EXPECT_TRUE(reports.flush(projection, clock, send));
+    EXPECT_EQ(delivered, 0);
+    now += VideoPathReportQueue::kRetryInterval;
+    ASSERT_TRUE(reports.flush(projection, clock, send));
+    EXPECT_EQ(delivered, 1);
+
+    ASSERT_TRUE(reports.update(projection, "software", ""));
+    ASSERT_FALSE(reports.flush(projection, clock, fail));
+    now += VideoPathReportQueue::kRetryInterval;
+    EXPECT_TRUE(reports.flush(projection + 1, clock, send));
+    EXPECT_TRUE(reports.flush(projection, clock, send));
+    EXPECT_EQ(delivered, 1);
+
+    ASSERT_TRUE(reports.update(projection + 1, "software", ""));
+    ASSERT_FALSE(reports.flush(projection + 1, clock, fail));
+    reports.reset();
+    now += VideoPathReportQueue::kRetryInterval;
+    EXPECT_TRUE(reports.flush(projection + 1, clock, send));
+    EXPECT_EQ(delivered, 1);
 }
 
 TEST(DummyDisplayContractRender, ManagedDecodeStartsWithTheWireProfile) {

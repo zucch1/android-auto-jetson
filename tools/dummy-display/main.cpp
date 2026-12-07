@@ -26,6 +26,7 @@
 #include "signal_quit.hpp"
 #include "test_control.hpp"
 #include "update_pickup.hpp"
+#include "video_path_report.hpp"
 
 #include <QApplication>
 #include <QJsonArray>
@@ -45,11 +46,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
 
 namespace {
@@ -134,17 +135,24 @@ class ControlWiring final : public aa::display::ProjectionControl {
 public:
     ControlWiring(std::optional<aa::display::DisplayController>& controller,
                   aa::ipc::VideoSocketPath video, aa::display::qt_adapter::ProjectionWidget& widget,
-                  ErrorReporter& errors, aa::display::TelemetryWriter& diagnostics)
+                  ErrorReporter& errors, aa::display::TelemetryWriter& diagnostics,
+                  std::function<void()> reset_video_projection)
         : controller_(controller), video_(std::move(video)), widget_(widget), errors_(errors),
-          diagnostics_(diagnostics) {}
+          diagnostics_(diagnostics), reset_video_projection_(std::move(reset_video_projection)) {}
 
     void on_start_projection() override {
+        if (controller_ && controller_->state() == DisplayState::idle) reset_video_projection_();
         report("StartProjection", controller_ ? controller_->start_projection(video_)
                                                : unavailable());
     }
 
     void on_stop_projection() override {
-        report("StopProjection", controller_ ? controller_->stop_projection() : unavailable());
+        const auto stopped = controller_ ? controller_->stop_projection() : unavailable();
+        if (controller_ && (controller_->state() == DisplayState::idle ||
+                            controller_->state() == DisplayState::unavailable)) {
+            reset_video_projection_();
+        }
+        report("StopProjection", stopped);
     }
 
 private:
@@ -181,6 +189,7 @@ private:
     aa::display::qt_adapter::ProjectionWidget& widget_;
     ErrorReporter& errors_;
     aa::display::TelemetryWriter& diagnostics_;
+    std::function<void()> reset_video_projection_;
 };
 
 aa::display::testcontrol::Status probe_status(
@@ -510,25 +519,25 @@ int display_main(int argc, char** argv) {
     std::uint64_t video_projection = 0;
     bool path_running = false;
     std::string recommended_path;
-    std::optional<std::tuple<std::uint64_t, std::string, std::string>> last_path_report;
+    aa::display::VideoPathReportQueue path_reports;
     const auto report_path = [&](std::string_view actual, std::string_view cause) {
-        if (client && contract_video_settings && video_projection != 0) {
-            const auto report = std::tuple{video_projection, std::string{actual}, std::string{cause}};
-            if (last_path_report == report) return;
-            const auto result = client->report_video_path(video_projection, actual, cause, operator_path);
-            if (result) last_path_report = report;
-            else errors->report("report_video_path", result.error().code());
-            if (actual.empty()) {
-                std::string message = "Video path unavailable (";
-                message.append(cause).append(").");
-                if (!recommended_path.empty()) {
-                    message.append(" Recommended path: ").append(recommended_path).append(".");
-                }
-                widget.set_error(message);
+        if (path_reports.update(video_projection, actual, cause) && actual.empty()) {
+            std::string message = "Video path unavailable (";
+            message.append(cause).append(").");
+            if (!recommended_path.empty()) {
+                message.append(" Recommended path: ").append(recommended_path).append(".");
             }
+            widget.set_error(message);
         }
     };
     std::string planned_path;
+    const auto reset_video_projection = [&] {
+        path_reports.reset();
+        video_projection = 0;
+        planned_path.clear();
+        recommended_path.clear();
+        path_running = false;
+    };
     const auto acquire_decode_plan = [&]() -> aa::core::Result<void> {
         auto fetched = client->get_video_settings();
         if (!fetched) {
@@ -544,6 +553,7 @@ int display_main(int argc, char** argv) {
             errors->report("video_plan", aa::ErrorCode::ipc_malformed_request);
             return aa::Error{aa::ErrorCode::ipc_malformed_request};
         }
+        if (video_projection != projection) path_reports.reset();
         video_projection = projection;
         planned_path = path;
         recommended_path = settings["recommended.path"];
@@ -664,9 +674,7 @@ int display_main(int argc, char** argv) {
         controller.reset();
         client.reset();
         contract_video_settings = false;
-        video_projection = 0;
-        planned_path.clear();
-        last_path_report.reset();
+        reset_video_projection();
         widget.set_status(DisplayState::unavailable);
         widget.set_error({});
     };
@@ -759,7 +767,7 @@ int display_main(int argc, char** argv) {
         poll_receiver();
         receiver_timer.start();
     });
-    ControlWiring controls{controller, video_path, widget, *errors, diagnostics};
+    ControlWiring controls{controller, video_path, widget, *errors, diagnostics, reset_video_projection};
     widget.set_projection_control(&controls);
 
     const auto toggle_receiver_option = [&](std::string_view transport) {
@@ -873,6 +881,7 @@ int display_main(int argc, char** argv) {
                         // A queued registration/stop signal may predate a newer StartProjection.
                         if (const auto snapshot = client->get_state(); snapshot) {
                             controller->observe_projection_state(snapshot.value());
+                            if (controller->state() == DisplayState::idle) reset_video_projection();
                             widget.set_status(controller->state());
                         }
                     } else if (contract_pairing_outcomes && sig.value().member == "PairingCompleted") {
@@ -918,7 +927,18 @@ int display_main(int argc, char** argv) {
                     }
                 }
             }
-            if (controller->state() != previous_state) { widget.set_status(controller->state()); }
+            const auto state = controller->state();
+            if (state != previous_state) widget.set_status(state);
+            if (video_projection != 0 && (state == DisplayState::idle || state == DisplayState::unavailable)) {
+                reset_video_projection();
+            } else if (client && video_projection != 0) {
+                const auto sent = path_reports.flush(
+                    video_projection, aa::display::VideoPathReportQueue::Clock::now,
+                    [&](std::uint64_t projection, std::string_view path, std::string_view cause) {
+                        return client->report_video_path(projection, path, cause, operator_path);
+                    });
+                if (!sent) errors->report("report_video_path", sent.error().code());
+            }
             for (auto& line : decode_loss.observe(controller->decode_report(),
                                                   std::chrono::steady_clock::now())) {
                 static_cast<void>(telemetry.enqueue(std::move(line)));
