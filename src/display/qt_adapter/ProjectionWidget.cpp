@@ -528,6 +528,7 @@ void ProjectionWidget::set_status(DisplayState state) {
         cancel_touch();
     }
     if (state == DisplayState::idle || state == DisplayState::unavailable) {
+        test_pane_divisor_ = 1;
         if (upload_item_) {
             upload_item_->clear_upload();
             upload_container_->hide();
@@ -580,12 +581,30 @@ std::uint64_t ProjectionWidget::frames_painted() const noexcept {
 
 bool ProjectionWidget::hud_visible() const noexcept { return hud_visible_; }
 
+bool ProjectionWidget::test_pane_ready() const noexcept {
+    return state_ == DisplayState::projecting && !upload_item_ && width_ != 0 && height_ != 0
+        && width_ == input_width_ && height_ == input_height_;
+}
+
+void ProjectionWidget::set_test_pane_divisor(int divisor) {
+    cancel_touch();
+    test_pane_divisor_ = divisor;
+    update();
+}
+
+QRect ProjectionWidget::video_source_rect() const {
+    const int drawable = test_pane_ready() ? width_ / test_pane_divisor_ : width_;
+    return {width_ - drawable, 0, drawable, height_};
+}
+
 QRect ProjectionWidget::video_rect() const {
     if (width_ == 0 || height_ == 0) {
         return rect();
     }
     const QSize fitted = QSize(width_, height_).scaled(size(), Qt::KeepAspectRatio);
-    return {QPoint((width() - fitted.width()) / 2, (height() - fitted.height()) / 2), fitted};
+    QRect area{QPoint((width() - fitted.width()) / 2, (height() - fitted.height()) / 2), fitted};
+    area.setLeft(area.left() + video_source_rect().left() * fitted.width() / width_);
+    return area;
 }
 
 void ProjectionWidget::paintEvent(QPaintEvent*) {
@@ -604,7 +623,7 @@ void ProjectionWidget::paintEvent(QPaintEvent*) {
         if (area != rect()) {
             painter.fillRect(rect(), Qt::black);
         }
-        painter.drawImage(area, frame_);
+        painter.drawImage(area, frame_, video_source_rect());
         ++frames_painted_;
         if (hud_visible_) {
             paint_hud(painter);
@@ -1018,11 +1037,13 @@ void ProjectionWidget::deliver_touch(QMouseEvent* event, TouchAction action) {
         return;
     }
     const QPointF local = event->position() - QPointF(area.topLeft());
-    const QPointF position(local.x() * static_cast<double>(input_width_) / static_cast<double>(area.width()),
+    const int left = video_source_rect().left();
+    const auto drawable = input_width_ - left;
+    const QPointF position(local.x() * static_cast<double>(drawable) / static_cast<double>(area.width()),
                            local.y() * static_cast<double>(input_height_) /
                                static_cast<double>(area.height()));
     const auto x = static_cast<std::uint32_t>(
-        std::clamp(static_cast<int>(position.x()), 0, static_cast<int>(input_width_) - 1));
+        left + std::clamp(static_cast<int>(position.x()), 0, drawable - 1));
     const auto y = static_cast<std::uint32_t>(
         std::clamp(static_cast<int>(position.y()), 0, static_cast<int>(input_height_) - 1));
     touch_x_ = x;

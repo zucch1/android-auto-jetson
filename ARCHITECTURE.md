@@ -189,8 +189,8 @@ profile over the bound in the other, for example `margins-left 1275` with
 discovery response must carry the primary entry's screen scaled into each other
 entry, otherwise it is malformed.
 
-**Experimental gate.** Cropping the stream to its margins and mapping touch
-through them do not exist yet: `TouchViewport{1280, 720}`
+**Session-start geometry gate.** The reference display does not crop
+session-start margins. `TouchViewport{1280, 720}`
 (`src/input/Capability.cpp`) is unchanged and `video_rect()` letterboxes the full
 stream. A nonzero `width-margin`, `height-margin`, `margins-*` edge, or a
 `pixel-aspect-ratio-e4` other than 10000 (the display does not stretch for it)
@@ -203,6 +203,17 @@ phone keeps its own interactive content out of; the display still draws the whol
 stream and touch maps over the whole stream, so a wrong value only wastes screen
 and is not gated. `density`, `real-density`, `decoder-additional-depth` and
 `theme` change only the phone's layout/buffering and are not gated either.
+
+**Live UI configuration spike (#335).** Enable `--test-only-live-ui-config`
+on the wired receiver and on the reference display with `--video-path software`.
+Alt+1, Alt+2 and Alt+3 request a full, half or one-third right-aligned pane.
+Alt+D and Alt+N request light and dark themes. The spike starts from full-width,
+square-pixel geometry and requires the stream to match the 1280×720 touch
+viewport. The display crops locally as soon as it queues a width command and
+adds the left offset to touch coordinates. Alt+0 reveals the whole stream for
+inspection. The encoded stream size stays fixed.
+Receiver `live_ui_config` records show sends and peer updates. Visible relayout
+and theme behavior await a wired phone test.
 
 Setting any edge creates its inset rectangle; the other edges of that rectangle
 are sent as **explicit zeros** (the proto2 default) and a decoder treats absent

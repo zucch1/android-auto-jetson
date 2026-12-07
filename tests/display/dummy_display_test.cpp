@@ -1878,6 +1878,31 @@ TEST(DummyDisplayContractInput, LetterboxedTouchMapsIntoVideoPixels) {
     EXPECT_EQ(std::get<TouchEvent>(sink.events[2]), (TouchEvent{1279, 719, TouchAction::up}));
 }
 
+TEST(DummyDisplayContractInput, CroppedPaneMapsTouchToStreamAndRestoresFullWidth) {
+    qt_app();
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
+    widget.resize(1280, 720);
+    widget.set_status(DisplayState::projecting);
+    ASSERT_TRUE(widget.test_pane_ready());
+    widget.set_test_pane_divisor(3);
+    ASSERT_EQ(widget.video_rect(), QRect(854, 0, 426, 720));
+    const auto mouse = [&widget](QEvent::Type type, QPointF at) {
+        QMouseEvent event(type, at, at, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&widget, &event);
+    };
+    mouse(QEvent::MouseButtonPress, QPointF{853, 20});
+    EXPECT_TRUE(sink.events.empty());
+    mouse(QEvent::MouseButtonPress, QPointF{854, 30});
+    mouse(QEvent::MouseMove, QPointF{1280, 720});
+    widget.set_test_pane_divisor(1);
+    ASSERT_EQ(sink.events.size(), 3U);
+    EXPECT_EQ(std::get<TouchEvent>(sink.events[0]), (TouchEvent{854, 30, TouchAction::down}));
+    EXPECT_EQ(std::get<TouchEvent>(sink.events[1]), (TouchEvent{1279, 719, TouchAction::move}));
+    EXPECT_EQ(std::get<TouchEvent>(sink.events[2]), (TouchEvent{1279, 719, TouchAction::up}));
+    EXPECT_EQ(widget.video_rect(), QRect(0, 0, 1280, 720));
+}
+
 TEST(DummyDisplayContractInput, LostReleaseIsCancelledAndNeverPoisonsLaterGestures) {
     // Given: a projecting surface.
     qt_app();

@@ -82,6 +82,7 @@ struct WiredSessionConfig final {
     core::SessionId session{core::SessionId{1}};
     // Owner-thread callback once a new video stream can accept a focus nudge.
     std::function<core::Result<void>()> on_video_start{};
+    channels::AvSink::UiConfigObserver on_video_ui_config{};
 };
 
 class WiredSession final {

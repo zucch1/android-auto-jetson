@@ -26,6 +26,40 @@ template <typename Wire> void read_reply(Wire& wire, const Bytes& payload, unsig
     ASSERT_TRUE(wire.ParseFromArray(payload.data() + 2, static_cast<int>(payload.size() - 2)));
 }
 
+TEST(AvSink, RuntimeUiConfigWireBytesAndPeerConfig) {
+    const p::VideoUiConfig config{aa::config::ScreenInsets{0, 0, 640, 0},
+        aa::config::ScreenInsets{1, 2, 3, 4}, aa::config::ScreenInsets{4, 3, 2, 1}, 2};
+    const auto request = p::encode(config);
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request.value(), bytes({0x80, 0x09, 0x0a, 33,
+        0x0a, 9, 8, 0, 16, 0, 24, 0x80, 5, 32, 0,
+        0x12, 8, 8, 1, 16, 2, 24, 3, 32, 4,
+        0x1a, 8, 8, 4, 16, 3, 24, 2, 32, 1, 0x20, 2}));
+    EXPECT_FALSE(p::decode_video_ui_config_peer_update(request.value()));
+
+    auto peer = request.value();
+    peer[1] = std::byte{0x0a};
+    const auto decoded = p::decode_video_ui_config_peer_update(peer);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded.value(), config);
+    EXPECT_FALSE(p::encode(p::VideoUiConfig{{}, {}, {}, 3}));
+}
+
+TEST(AvSink, RuntimeUiConfigReplyRequiresEnvelopeAndValidKnownFields) {
+    const auto empty = p::decode_video_ui_config_peer_update(bytes({0x80, 0x0a, 0x0a, 0}));
+    ASSERT_TRUE(empty);
+    EXPECT_EQ(empty.value(), p::VideoUiConfig{});
+    const auto extension = p::decode_video_ui_config_peer_update(
+        bytes({0x80, 0x0a, 0x0a, 4, 0x20, 0, 0x28, 1}));
+    ASSERT_TRUE(extension);
+    EXPECT_EQ(extension.value().theme, 0U);
+    for (const auto& bad : {bytes({0x80, 0x0a}), bytes({0x80, 0x0a, 8, 0}),
+         bytes({0x80, 0x0a, 0x0a, 3, 0x20, 1}), bytes({0x80, 0x0a, 0x0a, 2, 0x20, 3}),
+         bytes({0x80, 0x0a, 0x0a, 4, 0x0a, 2, 0x0a, 0})}) {
+        EXPECT_FALSE(p::decode_video_ui_config_peer_update(bad));
+    }
+}
+
 TEST(AvSink, SetupStartStopRoundTripAndSignedSessions) {
     for (auto codec : {p::AvSinkCodec::pcm, p::AvSinkCodec::h264}) {
         auto encoded = p::encode(p::AvSinkSetup{codec});

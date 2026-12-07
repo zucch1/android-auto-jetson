@@ -191,7 +191,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         $<TARGET_FILE:aa_wired_e2e_test> --gtest_filter=WiredReceiverEnrolment.*)
     set_tests_properties(wired_receiver_enrolment PROPERTIES TIMEOUT 90)
     add_test(NAME wired_e2e_idr_io COMMAND "${CMAKE_COMMAND}" -E env
-        "GTEST_FILTER=WiredIdrIo.*:WiredIdrContext.*" "${Python3_EXECUTABLE}" -B
+        "GTEST_FILTER=WiredIdrIo.*:WiredIdrContext.*:WiredUiConfigIo.*" "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/transport/tls_run.py" "${CMAKE_SOURCE_DIR}"
         "$<TARGET_FILE:aa_wired_e2e_test>")
     set_tests_properties(wired_e2e_idr_io PROPERTIES TIMEOUT 30)

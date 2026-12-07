@@ -32,6 +32,10 @@ struct DeferredAvDelivery final {
 class AvSink final : public protocol::MessageSink {
 public:
     using Send = std::function<core::Result<void>(std::vector<std::byte>)>;
+    enum class UiConfigEvent {
+        sent, peer_update, malformed_peer_update, peer_stopped_video, peer_session_unsupported
+    };
+    using UiConfigObserver = std::function<void(UiConfigEvent, const protocol::VideoUiConfig&)>;
 
     AvSink(protocol::ServiceDescriptor service, protocol::MessageSink& raw, Send send,
            std::uint32_t max_unacked = 1)
@@ -59,6 +63,9 @@ public:
     void set_on_video_start(std::function<core::Result<void>()> callback) {
         on_video_start_ = std::move(callback);
     }
+    void set_ui_config_observer(UiConfigObserver observer) { ui_config_observer_ = std::move(observer); }
+    [[nodiscard]] core::Result<void> request_ui_config(std::optional<unsigned> pane_divisor,
+                                                       std::optional<std::uint32_t> theme);
     void observe_receive(bool entering) const;
     [[nodiscard]] bool input_focus_allowed() const noexcept;
     [[nodiscard]] bool video_projecting() const noexcept;
@@ -92,6 +99,8 @@ private:
     std::optional<DeferredAvDelivery> deferred_;
     Send send_;
     std::function<core::Result<void>()> on_video_start_;
+    UiConfigObserver ui_config_observer_;
+    std::optional<protocol::VideoUiConfig> last_ui_config_;
     std::uint64_t generation_{};
     std::uint64_t* generation_counter_{};
     std::uint64_t delivery_sequence_{};

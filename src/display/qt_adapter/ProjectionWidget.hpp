@@ -66,6 +66,8 @@ public:
     void enable_gpu_upload(TelemetryWriter& writer,
                            std::function<void(std::string_view code, std::string_view cause)> report_fault);
     void clear_video_frame();
+    [[nodiscard]] bool test_pane_ready() const noexcept;
+    void set_test_pane_divisor(int divisor);
     // --video-path=gpu_zero_copy (docs/gpu-video.md §5): the same video window,
     // sampling the decoder's leased allocations. Without route A's node in this
     // build it reports a fault.
@@ -130,6 +132,7 @@ protected:
     void hideEvent(QHideEvent* event) override;
 
 private:
+    [[nodiscard]] QRect video_source_rect() const;
     void deliver_key(QKeyEvent* event, bool pressed);
     void deliver_touch(QMouseEvent* event, TouchAction action);
     // Ends an in-flight gesture with an "up" at its last position so a lost
@@ -182,6 +185,7 @@ private:
     bool presentation_pending_{};
     bool hud_visible_{true};
     bool touch_active_{false};
+    int test_pane_divisor_{1};
     std::uint32_t touch_x_{};
     std::uint32_t touch_y_{};
     FpsMeter fps_meter_{};

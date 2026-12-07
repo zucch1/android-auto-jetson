@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/app/WiredSession.hpp>
 #include <aa/core/Deadline.hpp>
+#include <aa/ipc/TestVideoUiConfig.hpp>
 
 #include <aa/protocol/InputReport.hpp>
 
@@ -237,6 +238,7 @@ core::Result<void> WiredSession::register_av_sink(protocol::ChannelRole role,
         }, max_unacked);
     if (role == protocol::ChannelRole::video) {
         wrapper->set_on_video_start(config_.on_video_start);
+        wrapper->set_ui_config_observer(config_.on_video_ui_config);
     }
     if (auto registered = registry_.register_sink(role, *wrapper); !registered) {
         return registered.error();
@@ -266,6 +268,7 @@ core::Result<void> WiredSession::register_deferred_av_sink(protocol::ChannelRole
         }, av_generation_);
     if (role == protocol::ChannelRole::video) {
         wrapper->set_on_video_start(config_.on_video_start);
+        wrapper->set_ui_config_observer(config_.on_video_ui_config);
     }
     if (auto registered = registry_.register_sink(role, *wrapper); !registered) {
         return registered.error();
@@ -589,6 +592,11 @@ core::Result<void> WiredSession::handle_control(std::span<const std::byte> paylo
         }
         const auto request = protocol::decode_byebye_request(payload);
         if (!request) { return request.error(); }
+        const auto reason = request.value().reason;
+        if (config_.on_video_ui_config && (reason == protocol::ByeByeReason::not_supported
+                                           || reason == protocol::ByeByeReason::not_currently_supported)) {
+            config_.on_video_ui_config(channels::AvSink::UiConfigEvent::peer_session_unsupported, {});
+        }
         auto encoded = protocol::encode(protocol::ByeByeResponse{});
         if (!encoded) { return encoded.error(); }
         if (auto sent = send_frames(std::move(encoded).value(), true); !sent) {
@@ -767,6 +775,26 @@ core::Result<void> WiredSession::send_channel_payload(protocol::ChannelRole role
 
 core::Result<void> WiredSession::submit_input(const ipc::InputEvent &event) {
     const auto video = av_sinks_.find(protocol::ChannelRole::video);
+    const auto command = config_.on_video_ui_config ? ipc::test_video_ui_command(event) : std::nullopt;
+    if (command) {
+        if (video == av_sinks_.end() || outbound_in_progress()) {
+            return Error{ErrorCode::session_illegal_transition};
+        }
+        auto& sink = *video->second;
+        const auto profile = sink.selected_profile();
+        if (!profile) { return Error{ErrorCode::session_illegal_transition}; }
+        const auto viewport = config_.input.touch_viewport();
+        if (profile->width != viewport.width || profile->height != viewport.height) {
+            return Error{ErrorCode::channel_unsupported_capability};
+        }
+        switch (*command) {
+        case ipc::TestVideoUiCommand::full: return sink.request_ui_config(1, {});
+        case ipc::TestVideoUiCommand::half: return sink.request_ui_config(2, {});
+        case ipc::TestVideoUiCommand::third: return sink.request_ui_config(3, {});
+        case ipc::TestVideoUiCommand::day: return sink.request_ui_config({}, 1);
+        case ipc::TestVideoUiCommand::night: return sink.request_ui_config({}, 2);
+        }
+    }
     if (video != av_sinks_.end() && !video->second->input_focus_allowed()) {
         return Error{ErrorCode::channel_unsupported_capability};
     }

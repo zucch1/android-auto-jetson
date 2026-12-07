@@ -45,6 +45,7 @@
 #include <aa/ipc/InputChannel.hpp>
 #include <aa/ipc/InputSocket.hpp>
 #include <aa/ipc/PairingGate.hpp>
+#include <aa/ipc/TestVideoUiConfig.hpp>
 #include <aa/ipc/VideoChannel.hpp>
 #include <aa/ipc/VideoSocket.hpp>
 #include <aa/protocol/Messages.hpp>
@@ -547,6 +548,7 @@ const char *const kUsage =
     "                         [--duration-ms N] [--reconnect-ms N] [--no-bus]\n"
     "                         [--require-video-consumer] [--wired-enrolment]\n"
     "                         [--screen-<field> N]... [--screen-experimental-geometry]\n"
+    "                         [--test-only-live-ui-config]\n"
     "                         [--audio-sink pulse|pipewire|automatic]\n"
     "                         [--audio-playout-ms N] [--video-delay-ms N|match]\n"
     "                         [--video-pacing on|off]\n"
@@ -605,6 +607,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     auto idr_strategy = aa::ipc::IdrRecoveryStrategy::auto_escalate;
     aa::config::Screen screen;
     bool experimental_geometry = false;
+    bool test_live_ui_config = false;
     std::string port;
     std::string store_path;
     std::string video_socket = aa::ipc::production_video_socket_path().value;
@@ -625,6 +628,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             port = argv[++index];
         } else if (std::strcmp(argv[index], "--screen-experimental-geometry") == 0) {
             experimental_geometry = true;
+        } else if (std::strcmp(argv[index], "--test-only-live-ui-config") == 0) {
+            test_live_ui_config = true;
         } else if (std::string_view{argv[index]}.starts_with("--screen-")) {
             const auto field = std::string_view{argv[index]}.substr(9);
             if (index + 1 >= argc || !aa::config::parse_screen_option(screen, field, argv[++index])) {
@@ -752,6 +757,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     // Settings whose behaviour behind them does not exist yet are never
     // reachable by accident.
     const auto experimental = aa::config::experimental_screen_field(screen);
+    if (test_live_ui_config && !experimental.empty()) {
+        std::fputs("live UI config test requires full-width square-pixel startup geometry\n", stderr);
+        return 2;
+    }
     if (!experimental.empty() && !experimental_geometry) {
         std::fprintf(stderr,
                      "screen field needs --screen-experimental-geometry: %.*s (the display does not "
@@ -878,6 +887,26 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     session_config.lifecycle.wired_reconnect = Milliseconds{reconnect_ms};
     session_config.input_enabled = true;
     session_config.input = input;
+    if (test_live_ui_config) {
+        session_config.on_video_ui_config = [](aa::channels::AvSink::UiConfigEvent event,
+                                              const aa::protocol::VideoUiConfig& config) {
+            using Event = aa::channels::AvSink::UiConfigEvent;
+            std::string_view outcome;
+            switch (event) {
+            case Event::sent: outcome = "sent"; break;
+            case Event::peer_update: outcome = "peer_update"; break;
+            case Event::malformed_peer_update: outcome = "malformed_peer_update"; break;
+            case Event::peer_stopped_video: outcome = "peer_stopped_video"; break;
+            case Event::peer_session_unsupported: outcome = "peer_session_unsupported"; break;
+            }
+            auto line = std::string{"{\"event\":\"live_ui_config\",\"outcome\":\""};
+            line.append(outcome);
+            line += "\",\"left_margin\":" +
+                (config.margins ? std::to_string(config.margins->left) : "null") +
+                ",\"theme\":" + (config.theme ? std::to_string(*config.theme) : "null") + "}";
+            log_line_nonblocking(line);
+        };
+    }
     aa::app::WiredSession session{{store, clock, diagnostics}, session_config};
     aa::app::WiredPhoneControl control{store, session};
     StorePhones phones{control};
@@ -1404,9 +1433,18 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 }
                 while (auto event = input_queue.pop()) {
                     const auto outcome = session.submit_input(*event);
+                    const bool ui_command = test_live_ui_config && aa::ipc::test_video_ui_command(*event);
+                    if (ui_command) {
+                        if (!outcome) {
+                            log_line_nonblocking(
+                                std::string{"{\"event\":\"live_ui_config\",\"outcome\":\"send_failed\",\"code\":\""}
+                                + std::string{aa::to_string(outcome.error().code())} + "\"}");
+                        }
+                    }
                     if (service_control()) {
                         break;
                     }
+                    if (ui_command) { continue; }
                     log_runtime(std::string{"{\"event\":\"input_forwarded\",\"ok\":\""} +
                                 (outcome.has_value() ? "true" : "false") + "\"}");
                 }

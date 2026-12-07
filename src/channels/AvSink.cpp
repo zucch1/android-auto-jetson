@@ -67,6 +67,7 @@ core::Result<void> AvSink::complete_av_delivery(AvDeliveryId id, core::Result<vo
 void AvSink::reset() noexcept {
     ready_ = false;
     announced_.clear();
+    last_ui_config_.reset();
     selected_profile_.reset();
     session_.reset();
     peer_timestamp_.reset();
@@ -85,6 +86,39 @@ bool AvSink::video_projecting() const noexcept {
     return service_.role == protocol::ChannelRole::video && ready_ && session_.has_value()
         && (focus_ == protocol::VideoFocusMode::projected
             || focus_ == protocol::VideoFocusMode::projected_no_input_focus);
+}
+
+core::Result<void> AvSink::request_ui_config(std::optional<unsigned> pane_divisor,
+                                            std::optional<std::uint32_t> theme) {
+    if (!ui_config_observer_ || !video_projecting() || !selected_profile_) {
+        return Error{ErrorCode::session_illegal_transition};
+    }
+    const auto& video = std::get<protocol::VideoConfiguration>(service_.configuration);
+    const config::ScreenExtent extent{selected_profile_->width, selected_profile_->height};
+    const auto initial = config::scale_screen(video.screen,
+        {video.profiles.front().width, video.profiles.front().height}, extent);
+    protocol::VideoUiConfig update = last_ui_config_.value_or(protocol::VideoUiConfig{
+        initial.margins, initial.content_insets, initial.stable_content_insets, initial.theme});
+    if (pane_divisor) {
+        if (*pane_divisor == 0 || *pane_divisor > extent.width) {
+            return Error{ErrorCode::invalid_argument};
+        }
+        auto margins = update.margins.value_or(config::ScreenInsets{});
+        margins.left = extent.width - extent.width / *pane_divisor;
+        update.margins = margins;
+    }
+    if (theme) { update.theme = theme; }
+
+    auto screen = initial;
+    screen.margins = update.margins;
+    screen.theme = update.theme;
+    if (!config::invalid_screen_field(screen, extent.width, extent.height).empty()) {
+        return Error{ErrorCode::invalid_argument};
+    }
+    if (auto sent = send(protocol::encode(update)); !sent) { return sent.error(); }
+    last_ui_config_ = update;
+    ui_config_observer_(UiConfigEvent::sent, update);
+    return {};
 }
 
 core::Result<void> AvSink::request_video_idr(bool focus_transition) {
@@ -167,6 +201,7 @@ core::Result<void> AvSink::start(std::span<const std::byte> payload) {
         selected_profile_ = profile;
     }
     if (session_ == request.value().session_id) { return {}; }
+    last_ui_config_.reset();
     if (session_) {
         codec_cache_.clear();
         staged_credit_ = false;
@@ -298,7 +333,11 @@ core::Result<void> AvSink::on_message(const protocol::MessageView& message) {
     case 0x8001: return start(payload);
     case 0x8002: {
         if (auto stop = protocol::decode_av_sink_stop(payload); !stop) { return stop.error(); }
+        if (last_ui_config_ && ui_config_observer_) {
+            ui_config_observer_(UiConfigEvent::peer_stopped_video, *last_ui_config_);
+        }
         session_.reset();
+        last_ui_config_.reset();
         peer_timestamp_.reset();
         codec_cache_.clear();
         staged_credit_ = false;
@@ -308,6 +347,13 @@ core::Result<void> AvSink::on_message(const protocol::MessageView& message) {
     case 0x0000: return data(message);
     case 0x0001: return codec_config(payload);
     case 0x8007: return focus(payload);
+    case protocol::kVideoUiConfigPeerUpdate: {
+        if (service_.role != protocol::ChannelRole::video || !ui_config_observer_) { return malformed(); }
+        const auto update = protocol::decode_video_ui_config_peer_update(payload);
+        if (update) { ui_config_observer_(UiConfigEvent::peer_update, update.value()); }
+        else { ui_config_observer_(UiConfigEvent::malformed_peer_update, {}); }
+        return {};
+    }
     default: return malformed();
     }}();
     observe(result ? AvCreditEvent::accepted : AvCreditEvent::rejected,
