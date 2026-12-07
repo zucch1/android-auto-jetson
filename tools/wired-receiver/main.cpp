@@ -475,6 +475,16 @@ aa::core::Result<bool> receive_with_audio(aa::app::WiredSession &session,
 }
 
 // Numeric installer settings contain no phone identifiers or credentials.
+void append_screen_insets(std::string& line, std::string_view name,
+                          const std::optional<aa::config::ScreenInsets>& value) {
+    line.append(",\"").append(name).append("\":");
+    if (!value) { line += "null"; return; }
+    line += "{\"top\":" + std::to_string(value->top)
+        + ",\"bottom\":" + std::to_string(value->bottom)
+        + ",\"left\":" + std::to_string(value->left)
+        + ",\"right\":" + std::to_string(value->right) + "}";
+}
+
 std::string screen_description_event(const aa::config::Screen &screen) {
     std::string screen_event = "{\"event\":\"screen_description\",\"density\":" + std::to_string(screen.density);
     const auto add_screen_field = [&](const char* name, const std::optional<std::uint32_t>& value) {
@@ -486,18 +496,30 @@ std::string screen_description_event(const aa::config::Screen &screen) {
     add_screen_field("width_margin", screen.width_margin);
     add_screen_field("height_margin", screen.height_margin);
     add_screen_field("theme", screen.theme);
-    const auto add_screen_insets = [&](const char* name, const std::optional<aa::config::ScreenInsets>& value) {
-        screen_event += ",\"" + std::string{name} + "\":";
-        if (!value) { screen_event += "null"; return; }
-        screen_event += "{\"top\":" + std::to_string(value->top)
-            + ",\"bottom\":" + std::to_string(value->bottom)
-            + ",\"left\":" + std::to_string(value->left)
-            + ",\"right\":" + std::to_string(value->right) + "}";
-    };
-    add_screen_insets("margins", screen.margins);
-    add_screen_insets("content_insets", screen.content_insets);
-    add_screen_insets("stable_content_insets", screen.stable_content_insets);
+    append_screen_insets(screen_event, "margins", screen.margins);
+    append_screen_insets(screen_event, "content_insets", screen.content_insets);
+    append_screen_insets(screen_event, "stable_content_insets", screen.stable_content_insets);
     return screen_event + "}";
+}
+
+std::string live_ui_config_event(aa::channels::AvSink::UiConfigEvent event,
+                                 const aa::protocol::VideoUiConfig& config) {
+    using Event = aa::channels::AvSink::UiConfigEvent;
+    std::string_view outcome;
+    switch (event) {
+    case Event::sent: outcome = "sent"; break;
+    case Event::peer_update: outcome = "peer_update"; break;
+    case Event::malformed_peer_update: outcome = "malformed_peer_update"; break;
+    case Event::peer_stopped_video: outcome = "peer_stopped_video"; break;
+    case Event::peer_session_unsupported: outcome = "peer_session_unsupported"; break;
+    }
+    auto line = std::string{"{\"event\":\"live_ui_config\",\"outcome\":\""};
+    line.append(outcome).append("\"");
+    append_screen_insets(line, "margins", config.margins);
+    append_screen_insets(line, "content_insets", config.content_insets);
+    append_screen_insets(line, "stable_content_insets", config.stable_content_insets);
+    line += ",\"theme\":" + (config.theme ? std::to_string(*config.theme) : "null") + "}";
+    return line;
 }
 
 // #133: serve the control contract on this (store-owner) thread while the
@@ -890,21 +912,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     if (test_live_ui_config) {
         session_config.on_video_ui_config = [](aa::channels::AvSink::UiConfigEvent event,
                                               const aa::protocol::VideoUiConfig& config) {
-            using Event = aa::channels::AvSink::UiConfigEvent;
-            std::string_view outcome;
-            switch (event) {
-            case Event::sent: outcome = "sent"; break;
-            case Event::peer_update: outcome = "peer_update"; break;
-            case Event::malformed_peer_update: outcome = "malformed_peer_update"; break;
-            case Event::peer_stopped_video: outcome = "peer_stopped_video"; break;
-            case Event::peer_session_unsupported: outcome = "peer_session_unsupported"; break;
-            }
-            auto line = std::string{"{\"event\":\"live_ui_config\",\"outcome\":\""};
-            line.append(outcome);
-            line += "\",\"left_margin\":" +
-                (config.margins ? std::to_string(config.margins->left) : "null") +
-                ",\"theme\":" + (config.theme ? std::to_string(*config.theme) : "null") + "}";
-            log_line_nonblocking(line);
+            log_line_nonblocking(live_ui_config_event(event, config));
         };
     }
     aa::app::WiredSession session{{store, clock, diagnostics}, session_config};

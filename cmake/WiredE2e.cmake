@@ -162,6 +162,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         WiredReceiver.StdoutLogFlushHandlesPartialWritesAndEintrBeforeFinish
         WiredReceiver.StdoutLogFinishWaitsForFrontAndJoinsOnlyOnce
         WiredReceiver.StdoutLogMediaTelemetryIsRateLimitedPerKindAndCounted
+        WiredReceiver.LiveUiConfigPeerRecordPreservesAllInsetsAndPresence
         WiredReceiver.StdoutLogRequiresExplicitBinding
         WiredReceiver.StdoutLogTerminalErrorsWakeFullProducerAndFailEveryBarrier
         WiredReceiver.StdoutLogOwnsViewsAndCaptureBarriersSeparateFreshScopes

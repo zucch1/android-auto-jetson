@@ -844,6 +844,28 @@ TEST(WiredReceiver, ReceiverLogMediaPathIsRateLimitedAndAccountedThroughTheRealC
     EXPECT_TRUE(g_running.load());
 }
 
+TEST(WiredReceiver, LiveUiConfigPeerRecordPreservesAllInsetsAndPresence) {
+    using Event = aa::channels::AvSink::UiConfigEvent;
+    using Insets = aa::config::ScreenInsets;
+    const aa::protocol::VideoUiConfig config{Insets{0, 0, 640, 0}, {}, Insets{1, 2, 3, 4}, 0};
+    const auto original = live_ui_config_event(Event::peer_update, config);
+    EXPECT_EQ(original, R"({"event":"live_ui_config","outcome":"peer_update",)"
+                        R"("margins":{"top":0,"bottom":0,"left":640,"right":0},)"
+                        R"("content_insets":null,"stable_content_insets":{"top":1,"bottom":2,"left":3,"right":4},"theme":0})");
+
+    auto different_margin = config;
+    different_margin.margins->right = 100;
+    EXPECT_NE(live_ui_config_event(Event::peer_update, different_margin), original);
+    auto explicit_zero = config;
+    explicit_zero.content_insets = Insets{};
+    const auto zero_record = live_ui_config_event(Event::peer_update, explicit_zero);
+    EXPECT_NE(zero_record, original);
+    EXPECT_NE(zero_record.find(R"("content_insets":{"top":0,"bottom":0,"left":0,"right":0})"),
+              std::string::npos);
+    EXPECT_EQ(live_ui_config_event(Event::peer_update, {}),
+              R"({"event":"live_ui_config","outcome":"peer_update","margins":null,"content_insets":null,"stable_content_insets":null,"theme":null})");
+}
+
 TEST(WiredReceiver, StdoutLogRequiresExplicitBinding) {
     // Given: a fresh process without an active writer binding.
     const auto previous = testing::FLAGS_gtest_death_test_style;
