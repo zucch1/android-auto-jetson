@@ -8,7 +8,7 @@ Public Android Auto receiver targeting NVIDIA Jetson.
 
 To prevent confusion between host tests, cross-compilation, and device qualification:
 
-- **Implemented**: Unprivileged wired receiver (`aa-wired-receiver`), privileged helper daemon (`aa-system-helper`), dummy test display (`aa-dummy-display`), H.264 hardware/software consumer decode pipeline, audio pipeline (defaulting to `pulsesink` via `pipewire-pulse`), versioned D-Bus control service (`org.custom.AndroidAutoReceiver1`), approve-once phone trust store (`aa_trust`), and pseudonymizing diagnostics.
+- **Implemented**: Unprivileged wired and wireless receivers (`aa-wired-receiver`, `aa-wireless-receiver`), privileged helper daemon (`aa-system-helper`), dummy test display (`aa-dummy-display`), H.264 hardware/software consumer decode pipeline, audio pipeline (defaulting to `pulsesink` via `pipewire-pulse`), versioned D-Bus control service (`org.custom.AndroidAutoReceiver1`), approve-once phone trust store (`aa_trust`), and pseudonymizing diagnostics.
 - **Host-tested**: Native unit, integration, and recovery test suites pass under host simulation and synthetic fixtures (`ctest --preset host-dev`).
 - **Cross-built against fixture**: Public CI cross-compiles for AArch64 against a synthetic fixture sysroot (the fixture cross-build job in `.github/workflows/ci.yml`, `AA_SYSROOT_REQUIRE_OBSERVED=OFF`). This is explicitly **fixture-not-target**, not target qualification. Observed-sysroot cross-compilation acceptance is relayed via `tools/ci/arm64-cross-relay.sh` for exact head commits.
 - **Live target demonstration** — Wireless projection ran on a Galaxy A26 over Wi-Fi on Jetson L4T R39.2.2. The [November 30, 2026 run](https://github.com/zucch1/android-auto-jetson/issues/186#issuecomment-7276853530) completed 30 minutes and failed only the audio latency criterion (271.7 ms against a 200 ms limit). The two-hour soak was not run in that session. The video load was light (188 kbit/s at 1280x720 30 fps, [#274](https://github.com/zucch1/android-auto-jetson/issues/274)), so the run does not show performance at a realistic bit rate.
@@ -18,11 +18,12 @@ To prevent confusion between host tests, cross-compilation, and device qualifica
 
 ## Implemented architecture
 
-- **`aa-wired-receiver`**: Unprivileged receiver daemon running in user session. Owns USB/AOA and TCP transports, AASDK protocol translation, session state machine, media routing, and the user-session D-Bus control service (`org.custom.AndroidAutoReceiver`).
+- **`aa-wired-receiver`**: Unprivileged receiver daemon running in user session. Owns the USB/AOA transport, AASDK protocol translation, session state machine, media routing, and the user-session D-Bus control service (`org.custom.AndroidAutoReceiver`).
+- **`aa-wireless-receiver`**: Unprivileged wireless receiver in the user session. Owns the TCP link on the receiver's AP, which carries AAP framing with TLS encapsulated inside it (not a TLS socket), asks `aa-system-helper` for the AP and Bluetooth handoff, and serves the same D-Bus control service.
 - **`aa-system-helper`**: Privileged daemon managing NetworkManager AP, BlueZ Android Auto RFCOMM profile bootstrap, one-use grants, and caller UID/PID verification.
 - **`aa-dummy-display`**: Qt6 test display consuming encoded H.264 access units over a bounded `AF_UNIX` `SOCK_SEQPACKET` socket, with GStreamer hardware decode and a 5 ms precise timer pump (`tools/dummy-display/pump_timer.hpp`) for A/V synchronization.
 - **Audio pipeline**: Multi-role audio sink (`aareceiver-audio`) supporting `pulsesink` (default and only supported real-time route, via `pipewire-pulse`; `pipewiresink` is refused at startup on PipeWire 1.0.5 / Ubuntu noble), with A/V sync gating.
-- **D-Bus control contract**: Versioned interface `org.custom.AndroidAutoReceiver1` (12 methods, 5 signals) with peer credential verification and pairing gates.
+- **D-Bus control contract**: Versioned interface `org.custom.AndroidAutoReceiver1` (25 methods, 6 signals, contract `1.4.0`) with peer credential verification and pairing gates.
 - **Trust store**: Persistent identity allowlist (`aa_trust`) with atomic file persistence and fail-closed admission; wired identifiers represent physical-access trust rather than cryptographic proof and are spoofable (`include/aa/trust/Store.hpp:5-23`).
 - **Diagnostics**: Structured JSON event telemetry with salted identifier pseudonymization (`id-<hex>`).
 
@@ -31,9 +32,9 @@ To prevent confusion between host tests, cross-compilation, and device qualifica
 ### Prerequisites
 
 - CMake >= 3.20, Ninja, Python >= 3.12, C++20 compiler (GCC or Clang).
-- System development packages: `libprotobuf-dev`, `protobuf-compiler`, `libboost-system-dev`, `libboost-log-dev`, `libssl-dev`, `libusb-1.0-0-dev`, `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-tools`, `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-pipewire`, `pipewire-bin`, `wireplumber`, `pipewire-pulse`, `pulseaudio-utils`, `dbus-daemon`, `qt6-base-dev`, `qt6-declarative-dev`, `libegl-dev`, `xvfb`, `xauth`, `valgrind`, `pkg-config`, `binutils` (matching `.github/workflows/ci.yml`).
+- System development packages: `libprotobuf-dev`, `protobuf-compiler`, `libboost-system-dev`, `libboost-log-dev`, `libssl-dev`, `libusb-1.0-0-dev`, `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev`, `gstreamer1.0-tools`, `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-pipewire`, `pipewire-bin`, `wireplumber`, `pipewire-pulse`, `pulseaudio-utils`, `dbus-daemon`, `qt6-base-dev`, `qt6-declarative-dev`, `libegl-dev`, `xvfb`, `xauth`, `valgrind`, `pkg-config`, `binutils` (matching the host shard action, `.github/actions/host-build-test-shard/action.yml`).
 - Pre-staged locked GoogleTest v1.15.2 archive (configure never downloads dependencies).
-- Audio runtime: Audio pipeline route tests require an active user-session PipeWire audio runtime with default sink resolution and PulseAudio compatibility (see the audio runtime step in `.github/workflows/ci.yml`).
+- Audio runtime: Audio pipeline route tests require an active user-session PipeWire audio runtime with default sink resolution and PulseAudio compatibility (see the audio runtime step in `.github/actions/host-build-test-shard/action.yml`).
 
 ### Host build
 
@@ -64,17 +65,19 @@ error. `gpu_blit` is reserved and refused.
 `gpu_zero_copy` ([docs/gpu-video.md](docs/gpu-video.md)) samples the Jetson decoder's own
 buffers through V4L2 and EGL dma-buf import. It is never chosen automatically. It exists
 only in builds configured with `-DAA_ENABLE_GPU_V4L2=ON`, needs EGL on X11, and refuses
-any platform or layout without an owner-approved allowlist entry (none yet). For hardware
-testing only, `--gpu-qualification-allowlist=FILE` uses an operator's provisional entries.
+any platform or layout without an owner-approved allowlist entry. The shipped allowlist
+holds 8 approved entries for one exact Orin Nano L4T R39.2.2 platform
+([docs/gpu-video.md](docs/gpu-video.md), section 3). For hardware testing only, `--gpu-qualification-allowlist=FILE` uses an operator's provisional entries.
 
 ### Reproducing public CI checks locally
 
 The public CI workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml), which is the authority for active CI job names and steps) executes independent checks, including the following:
 
-1. **`ci/host-build-test`**: `cmake --build --preset host-dev && ctest --preset host-dev --output-on-failure` (PR runs defer `ipc-bench-happy-600` when benchmark sources and build commands are unchanged vs base).
-2. **`ci/provenance-lint`**: `tools/provenance/check.sh` and `for case in baseline overlay content header extra generated license gpl inventory listing symlink missing mode; do python3 -B tests/provenance/scenarios.py "$PWD" "$case"; done`.
-3. **`ci/decode-overlay-cross`**: Probe, AArch64 ELF and bound overlay provenance, followed by full root cross provenance with an external overlay (commands below).
-4. **ARM64 fixture cross-build**: A generated synthetic fixture sysroot with `AA_SYSROOT_REQUIRE_OBSERVED=OFF`; explicitly **fixture-not-target**. The workflow file names the job. For exact-head target cross-acceptance, the maintainer runs the observed-sysroot smoke (`AA_SYSROOT_REQUIRE_OBSERVED=ON`) with `tools/ci/arm64-cross-relay.sh`, which posts the `ci/arm64-cross-build` commit status for that exact SHA.
+1. **`ci/host-build-test`**: a gate that requires four `ci/host-build-test-shard (N/4)` jobs and `ci/ipc-bench-600`. Each shard runs `cmake --build --preset host-dev` and one quarter of `ctest --preset host-dev` (`-I N,,4`, from `.github/actions/host-build-test-shard`). `ci/ipc-bench-600` runs `ipc-bench-happy-600`; PR runs skip it when benchmark sources and build commands are unchanged vs base.
+2. **`ci/host-release-build`**: builds the host release product targets.
+3. **`ci/provenance-lint`**: `tools/provenance/check.sh` and `for case in baseline overlay content header extra generated license gpl inventory listing symlink missing mode; do python3 -B tests/provenance/scenarios.py "$PWD" "$case"; done`.
+4. **`ci/decode-overlay-cross`**: Probe, AArch64 ELF and bound overlay provenance, followed by full root cross provenance with an external overlay (commands below).
+5. **ARM64 fixture cross-build** (`ci/arm64-cross-fixture`): A generated synthetic fixture sysroot with `AA_SYSROOT_REQUIRE_OBSERVED=OFF`; explicitly **fixture-not-target**. For exact-head target cross-acceptance, the maintainer runs the observed-sysroot smoke (`AA_SYSROOT_REQUIRE_OBSERVED=ON`) with `tools/ci/arm64-cross-relay.sh`, which posts the `ci/arm64-cross-build` commit status for that exact SHA.
 
 Run the following setup from the repository root in Bash. The cross checks require
 `ninja-build`, `cmake`, `g++-aarch64-linux-gnu`, `pkg-config`, and `binutils`;
@@ -166,11 +169,14 @@ python3 -B tests/dbus/assert_dbus_coverage.py --cross build/jetson-aarch64
 - [docs/SYSROOT.md](docs/SYSROOT.md) - Jetson sysroot manifest format, offline materialization CLI, and provenance rules.
 - [SECURITY.md](SECURITY.md) - Security policy, vulnerability reporting, and secrets management.
 - [docs/dbus/README.md](docs/dbus/README.md) - Session D-Bus interface contract (`org.custom.AndroidAutoReceiver1`).
+- [docs/INTEGRATION-CONTRACT.md](docs/INTEGRATION-CONTRACT.md) - Versioned contract for the infotainment consumer (D-Bus methods, sockets, audio, packaging).
 - [docs/system-helper.md](docs/system-helper.md) - Composed privileged helper architecture (NetworkManager AP and BlueZ).
 - [docs/networkmanager-ap.md](docs/networkmanager-ap.md) - Dedicated NetworkManager AP configuration and regulatory policy.
 - [docs/task36-bluez.md](docs/task36-bluez.md) - BlueZ RFCOMM pairing and service record configuration.
 - [docs/wireless-handoff.md](docs/wireless-handoff.md) - Wireless bootstrap, TCP handoff, and admission limits.
 - [docs/tls-credentials.md](docs/tls-credentials.md) - TLS posture, head-unit credentials, and approved-phone validation.
+- [docs/video-pipeline.md](docs/video-pipeline.md) and [docs/gpu-video.md](docs/gpu-video.md) - Video socket, decode, presentation paths and GPU zero copy.
+- [docs/debian-package.md](docs/debian-package.md) and [docs/deploy.md](docs/deploy.md) - Debian package build and SSH install, upgrade and rollback.
 - [docs/capability-gate.md](docs/capability-gate.md) - Capability gate report and qualification status ledger.
 - [docs/qualification/](docs/qualification/) - Target live QA runbooks (wired live QA, recovery QA, perf/soak runbook).
 

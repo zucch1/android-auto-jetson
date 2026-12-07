@@ -95,9 +95,9 @@ the build record is never silent.
 
 ## V2 active-window completeness
 
-The reporter requires `aa-projection-perf-capture/2` and emits
-`aa-projection-perf/2`; missing versions and historical v1 captures are not
-promoted. Historical results can still be checked explicitly with
+The reporter accepts `aa-projection-perf-capture/2` (emits `aa-projection-perf/2`)
+and the current `aa-projection-perf-capture/3` (emits `aa-projection-perf/3`);
+missing versions and historical v1 captures are not promoted. Historical results can still be checked explicitly with
 `aa_perf_schema.py validate tools/perf/aa-projection-perf.schema.json old.json`.
 That is historical validation, not current qualification.
 
@@ -193,7 +193,9 @@ runbook's **Drive smoke before any soak**. The soak chain is the 1800 s and
 7200 s stages; the 60 s stage is retired.
 
 `--duration` is strict: `<int>[smh]?` (no unit = seconds). Anything else is a
-usage error (exit 2). `--mode` must be `wired`. `--host` (default
+usage error (exit 2). `--mode` is `wired` or `wireless`. `wireless` is for live
+stages only and needs `--phone-id N`, `--store DIR/approved-phones.json` and
+`--ap-interface IFACE` ([runbook](../../docs/qualification/wired-perf-runbook.md#wireless-sessions---transport-wireless)). `--host` (default
 `jetson.local`) and `--port` (default `1-2.1`) select the target; `--receiver`
 and `--display` name the installed binaries. Every ssh is wrapped in `timeout`.
 

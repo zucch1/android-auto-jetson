@@ -3,8 +3,9 @@
 This phase is host implementation only. No Jetson or phone has been contacted.
 Run host fixtures with `python3 -B tests/wireless/test_probe.py`,
 `python3 -B tests/wireless/test_regulatory.py`, and
-`python3 -B tests/wireless/test_psk.py`. CTest registers six original scenario groups
-and ten individually named correction regressions; CI requires all sixteen names.
+`python3 -B tests/wireless/test_psk.py`. CTest registers six original scenario groups,
+12 regulatory and 6 PSK regressions, `wireless_watchdog` and `wireless_hfp_link_tool`.
+`tests/wireless/assert_coverage.py` requires the first 25 of these names.
 Reports use `aa-wireless-probe/1`.
 Discovery does not imply AP operation or BlueZ registration. Failed capabilities
 are blockers, never pairing, trust, projection, phone-hosted AP, or P2P claims.

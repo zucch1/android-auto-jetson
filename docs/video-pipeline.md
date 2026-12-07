@@ -102,15 +102,20 @@ live in one validated `PipelineOptions` structure:
 | Axis | Values | Status |
 | --- | --- | --- |
 | `--decoder` | software, hardware, auto | Runtime element/caps admission; existing decoder adapter |
-| `--presentation` | cpu, gpu, zerocopy | CPU implemented; GPU/zero-copy follow in later PRs |
+| `--presentation` | cpu, gpu, zerocopy | CPU implemented. GPU and zero copy run only through `--video-path=gpu_upload` and `--video-path=gpu_zero_copy` |
 | `--media-thread` | gui, worker | GUI implemented; worker follows in a later PR |
 | `--decode-worker` | flag | Opt into a dedicated backend owner for CPU presentation |
 
 On this laptop without NVIDIA, hardware, GPU and zero-copy return a clear
 “not available on this host” error naming `nvv4l2decoder`. On a host with the
-NVIDIA decoder, GPU and zero-copy remain “not yet implemented” in this PR;
-zero-copy additionally requires an explicit hardware decoder. Worker pulling
-is “not yet implemented”. Unsupported selections never silently downgrade.
+NVIDIA decoder, the legacy `--presentation gpu` or `zerocopy` without the matching
+`--video-path` is still refused as “not yet implemented”, and the legacy zerocopy
+flags also need an explicit hardware decoder. The supported routes are chosen with
+`--video-path` ([GPU video](gpu-video.md)). `--video-path=gpu_zero_copy` sets its
+own decoder and presentation and does not use the GStreamer `nvv4l2decoder`
+element; the zero-copy setup admits it instead, with its own build, runtime
+and layout checks that refuse with a typed cause. Worker pulling is “not yet implemented”.
+Unsupported selections never silently downgrade.
 The pre-existing NVIDIA-to-system-memory adapter is reused, with no new
 hardware implementation or Jetson qualification claimed here.
 
@@ -352,8 +357,9 @@ unchanged.
 
 1. Implement/optimize and qualify the Jetson hardware decode path.
 2. Implement media pulling on a worker with explicit lifetime and GUI delivery.
-3. Implement GPU YUV textures and shader presentation.
-4. Implement NVMM/DMABUF to EGLImage to GL_TEXTURE_EXTERNAL_OES zero-copy.
+3. GPU YUV texture presentation: landed as `--video-path=gpu_upload` (#279).
+4. Zero copy: route A landed as `--video-path=gpu_zero_copy` (#295, #302, #303)
+   with 8 owner-approved layout entries (#319). See [GPU video](gpu-video.md).
 5. Benchmark every available combination at every configured profile through
    the existing 1800 s and 7200 s stages (the 60 s stage is retired; a
    same-phone drive smoke gates them): A/V skew <=50 ms, audio latency

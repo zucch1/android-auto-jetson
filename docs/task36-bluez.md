@@ -108,7 +108,8 @@ human-mediated during explicit enrollment only, never automatically approved.
    any handshake failure logs one secret-free `wireless_handshake_failed` line
    and closes through the deny path; see
    [wireless-handoff.md](wireless-handoff.md). Production TCP endpoint binding
-   and real-phone qualification remain **BLOCKED**.
+   has since landed ([TCP endpoint binding](wireless-handoff.md#tcp-endpoint-binding));
+   real-phone wireless qualification is still open (#186).
 7. **Aborted bootstraps free the phone (#161).** bluetoothd keeps its own reference
    to every Profile1 `NewConnection` socket (BlueZ 5.72 `create_conn`, `conn->io`),
    so the helper's `close()` alone sends no RFCOMM DISC: the phone's AA channel would
@@ -188,6 +189,11 @@ managed-peer knowledge. Persistent BlueZ bonds of a forgotten phone may then sur
 `ForgetPhone`. Operator recovery/crash reconciliation must be defined before
 production qualification; rejection of an unknown managed identity does not remove
 its persistent bond.
+
+**Update (#104, #143):** the helper now keeps its managed set in durable, root-owned state
+files (`managed-bonds`, `pending-removals`, `revoked-bonds`; see
+[enrolment-ordering.md](enrolment-ordering.md)), so a helper restart no longer loses it. The
+list below is the original task 36 record.
 
 - Real phone stimulation must supply an unambiguous already observed candidate
   while the helper remains non-discoverable/non-pairable by default. The host

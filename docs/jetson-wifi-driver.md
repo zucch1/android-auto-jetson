@@ -56,8 +56,10 @@ Copy `tools/jetson/rtl8822ce-trial.sh` to the target and run through
 All paths must be absolute. The script loads from the build path without
 installing, stops the shim/watchdog for the OS-managed candidate, keeps US and
 existing power-management options, and excludes DFS channels 52–144.
-Success requires Renzo on `wlP1p1s0` and a ping bound to that interface within
-60 seconds. Failure restores the original and its shim/watchdog, restarting
+Success requires the script's reference NetworkManager station profile to be active on `wlP1p1s0` and a
+ping bound to that interface within 60 seconds. The script hardcodes that profile's name in its health
+check and recovery steps; change it to the local station profile before running, or both the candidate
+and rollback checks fail and the script reboots. Failure restores the original and its shim/watchdog, restarting
 supplicant and NetworkManager; a second failure reboots. A transient 170-second
 deadman timer also reboots if the script stalls. The installed module must
 therefore already be known good. Inspect the script log over Ethernet.
@@ -92,7 +94,7 @@ module for that kernel), then run `sudo depmod -a $K`. Remove only
 both shim/watchdog units, but only once a shim built for `$K` exists under `/lib/modules/$K/extra/`
 (see [R39.2.2 rebuild](#r3922-rebuild-2026-11-21)). Then run the detached trial script with the
 backup as both candidate and original, mode `vendor`.
-Check Renzo and interface-bound ping. Returning to the new driver uses mode `os`
+Check the station uplink and interface-bound ping. Returning to the new driver uses mode `os`
 and reinstalls the verified candidate and its DFS exclusions.
 
 ## Verification record
@@ -102,24 +104,24 @@ and reinstalls the verified candidate and its DFS exclusions.
 - Native build passed; candidate SHA-256
   `6fef3ad89fa854b87806db665f93594d61f5857a40638e6101545aaedee4cee0`.
   Vermagic exactly matches `6.8.12-1021-tegra SMP preempt mod_unload modversions aarch64`.
-- Detached trial passed in six seconds; Renzo and interface-bound internet ping
+- Detached trial passed in six seconds; the station uplink and interface-bound internet ping
   recovered. Driver reports `regd_src:OS(1)`, `alpha2:US`, `chplan:NA`.
   `NA` is expected for OS mode and replaces the Realtek `0x7F` plan.
 - Channels 36–48 have no NO_IR. DFS 52–144 are excluded from vendor chset;
   cfg80211 still marks them radar-required. No DFS AP was started.
 - Temporary NetworkManager AP held 36/5180 MHz for more than five minutes,
   checked every five seconds, including three `aa-system-helper` restarts.
-  Renzo was disconnected throughout the hold. Cached scan entries contained
+  The station uplink was disconnected throughout the hold. Cached scan entries contained
   neighbours on 44/48/157/161, none on 36. The temporary AP profile was deleted
-  and Renzo/internet restored afterwards.
+  and uplink/internet restored afterwards.
 - Full rollback passed: restored original installed file and checksum, ran
   depmod, restored original shim/watchdog state and reloaded the original driver.
-  World-plan behavior returned and Renzo/internet recovered in 12 seconds.
+  World-plan behavior returned and uplink/internet recovered in 12 seconds.
   Returned to the verified new module and restored its persistent configuration.
 - One reboot passed: installed candidate, OS/US domain, channel eligibility,
-  DFS exclusions, Renzo/internet, and helper service all recovered.
+  DFS exclusions, uplink/internet, and helper service all recovered.
   A second five-minute channel-36 AP hold and three further helper restarts
-  also passed after reboot. Cleanup removed the test profile; Renzo internet
+  also passed after reboot. Cleanup removed the test profile; uplink internet
   ping passed again. No test AP or recovery timer remains.
 
 This AP test follows the existing target `~/aa-build/task38_chtest.sh` NM
@@ -128,7 +130,8 @@ profile path, extended with a five-minute hold and helper restarts. It does
 production `ap.conf` remains channel 44 and was not modified; a receiver test
 must use matching field 6 and `--ap-channel 36`. Trust stores, Bluetooth bonds,
 and `/usr/libexec/aa-system-helper` were not modified. RF-isolated verification
-was not performed. Keep issue #73 open for the remaining qualification.
+was not performed. Issue #73 stayed open for the remaining qualification. The
+receiver-owned channel-36 check later passed (2026-11-21), and #73 is closed.
 
 The full operator log and raw trial, build, and AP logs are retained privately.
 
@@ -138,7 +141,7 @@ The full operator log and raw trial, build, and AP logs are retained privately.
 `/lib/modules/<kver>/updates/drivers/net/wireless/realtek/rtl8822ce/rtl8822ce.ko`.
 An upgrade installs NVIDIA's stock driver for the new kernel. On the next boot the radio is self-managed with the
 world plan again (`iw reg get` shows `phy#0 (self-managed)` / `country 00`), and
-channels 36–48 are NO_IR for AP use. Station mode, including the Renzo uplink, keeps working on the
+channels 36–48 are NO_IR for AP use. Station mode, including the uplink, keeps working on the
 stock driver. Before any `apt full-upgrade` that touches `nvidia-l4t-*`, plan this rebuild.
 
 What changed in R39.2.2:
@@ -205,7 +208,7 @@ Verification record:
   (`897448534f1e9a40e51c3238e1843cc4c9b2bfd90a6b0c19f19409b52af92b8d`) was copied to
   `~/rtl8822ce-backup/` and then kept as `rtl8822ce.ko.orig` beside the installed one.
 - The detached trial ran after rebooting into 1029, in mode `os`, with the stock module as the fallback.
-  It passed in 5 s; the script checks the Renzo uplink and an interface-bound ping, and its deadman was cancelled.
+  It passed in 5 s; the script checks the station uplink and an interface-bound ping, and its deadman was cancelled.
   Manual checks afterwards: US/OS regulatory (no self-managed phy), 36–48 without NO_IR, 52+ radar
   detection.
 - Installed with `depmod -a 6.8.12-1029-tegra`. After a second reboot, the candidate loaded at boot with
@@ -213,6 +216,6 @@ Verification record:
 - Temporary NetworkManager AP on channel 36/5180 MHz: held 5 minutes (65/65 checks), then three
   `aa-system-helper` restarts. The profile was removed and the uplink restored afterwards.
 - Live receiver window (A26, production `ap.conf` channel 44, 480 s): projection painted after 13 s and the
-  A/V contract passed (p99 +42.0 ms, max +54.7 ms). The receiver-owned AP on channel 36 is still the open item in #73.
+  A/V contract passed (p99 +42.0 ms, max +54.7 ms). The receiver-owned AP on channel 36 was then still open in #73. It passed on 2026-11-21, and #73 is closed.
 - Power mode stayed MAXN_SUPER and `net.core.wmem_max` stayed 8 MiB. The shim/watchdog units
   stayed disabled; the shim was rebuilt for 1029 for rollback only. `wifi-regdom.service` stayed enabled.

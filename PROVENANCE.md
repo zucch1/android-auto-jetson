@@ -123,6 +123,6 @@ outside the AASDK upstream root, documented missing AASDK root LICENSE,
 explicit public reference credential notice and owner-signoff fallback rule.
 This is a provenance/notice gate, not an independent legal opinion.
 
-Only CMake/CTest provenance isolation is configured. No AASDK ABI compilation
-has been performed; missing Boost/generated-header clangd diagnostics remain
-unresolved upstream build inputs for task 7. There is no TLS hardening claim.
+AASDK is now compiled and its ABI tested in the host build (`cmake/AasdkAbi.cmake`,
+`aasdk_abi_*` tests; see [docs/aasdk-abi.md](docs/aasdk-abi.md)). This file makes
+no TLS hardening claim.
