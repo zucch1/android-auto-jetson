@@ -51,11 +51,9 @@ serial-backed wired identities match on any port, and a port-only
 `GROUP="plugdev", MODE="0660", TAG+="uaccess"` on the `/dev/bus/usb/BBB/DDD`
 node for the three identities above:
 
-- `plugdev` + `MODE="0660"` is this project's established Android-accessory
-  device-node convention (the same triple exists in the host-side ops rule
-  `52-aa-probe.rules` and in the AASDK ops docs, which use `MODE="0666"` -
-  **not** copied here: 0660 keeps "other" out). Group access is deterministic
-  for any receiver process of a `plugdev` member, including SSH-started ones.
+- The shipped `70-android-auto-receiver.rules` grants read and write access
+  to members of `plugdev` through `MODE="0660"`, including for receiver
+  processes started over SSH.
 - `TAG+="uaccess"` additionally grants the **active seat session** user a
   POSIX ACL (logind revokes it when the session ends). Verified on target:
   the seat user of this device is the SSH/seat account, active on `seat0`.

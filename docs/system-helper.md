@@ -423,13 +423,14 @@ different receiver while bound return `helper_rejected` (1001). Denial logs
 use fixed reasons without identifiers. The receiver retries only 1000 within
 its startup budget and stops if its bus connection closes.
 
-The GIO adapter services callbacks and monotonic deadlines on a helper-local
-context every cycle (poll capped at 20ms); receiver identity checks remain on
-the independent one-second cadence. BlueZ calls have a 150ms deadline, owner
-lookup 100ms, no auto-start and a captured unique destination. BlueZ daemon
-owner changes invalidate observations and close FDs. Adapter BlueZ timeouts are
-also set to 60s. Cleanup retries failed quiet-property writes. Crash/restart
-reconciliation limits are explicit in the task36 document, not target-qualified.
+The helper polls its export bus for up to 20 ms at a time and checks receiver
+identity once a second. The GIO adapter processes callbacks and deadlines on
+its own context. The BlueZ owner lookup (`GetNameOwner` for `org.bluez`) has a
+100 ms timeout. Calls to the resolved unique owner have a 150 ms timeout.
+Both disable auto-start. BlueZ daemon owner changes invalidate observations
+and close FDs. Adapter BlueZ timeouts are also set to 60 s. Cleanup retries
+failed quiet-property writes. See the task36 document for crash and restart
+reconciliation limits.
 
 The `NameHasOwner` check for the previous receiver runs on the credential connection with a 200 ms deadline; an error or timeout keeps the old binding and answers `helper_unavailable`.
 

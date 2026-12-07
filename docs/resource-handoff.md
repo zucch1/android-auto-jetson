@@ -265,7 +265,8 @@ The infotainment repository already runs two processes [V]: `infotainmentd` (per
   - check association, address, route and DNS separately from AA's release.
 - **Measured** on the A26 (#73 retest, window 18) [M]: the helper raised the AP on channel 36 13 s after the uplink
   dropped. After AP teardown the Jetson re-associated at once, but DHCP failed 8 times and the uplink took about
-  3.5 min to return. The cause is open and stays a separate #73 follow-up.
+  3.5 min to return. [#338](https://github.com/zucch1/android-auto-jetson/issues/338)
+  tracks the recovery delay.
 - **One radio.** AP and station together are unsupported by this deployment and unproven on this module (the helper
   rejects any second `iw` interface [V]). See §8 Q3.
 
@@ -488,7 +489,8 @@ after the uplink dropped, and the uplink once took about 3.5 min to come back (#
 - (b) Add a second Wi-Fi adapter for the internet connection. The helper would need a check limited to the AP's radio.
 - (c) Investigate running both on the onboard radio.
 
-Recommendation: (a) for v1. The slow uplink return stays a separate #73 follow-up.
+Use (a) for v1. [#338](https://github.com/zucch1/android-auto-jetson/issues/338)
+tracks the slow uplink return.
 
 **Q4. Should Android Auto voice (the microphone) be in v1?**
 - (a) No, keep the microphone off.
