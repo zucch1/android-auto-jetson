@@ -443,7 +443,7 @@ TEST(CallBoundary, PropertiesGetReturnsStringVariant) {
     ASSERT_TRUE(reply.has_value());
     ASSERT_FALSE(reply->is_error);
     ASSERT_TRUE(std::holds_alternative<aa::ipc::StringPropertyValue>(reply->body));
-    EXPECT_EQ(std::get<aa::ipc::StringPropertyValue>(reply->body).value, "1.3.0");
+    EXPECT_EQ(std::get<aa::ipc::StringPropertyValue>(reply->body).value, "1.4.0");
     EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
 }
 
@@ -470,7 +470,7 @@ TEST(CallBoundary, PropertiesGetAllReturnsContractMetadata) {
         ASSERT_TRUE(std::holds_alternative<aa::ipc::PropertyDictionary>((*reply)->body));
         const auto& dictionary = std::get<aa::ipc::PropertyDictionary>((*reply)->body);
         ASSERT_EQ(dictionary.entries.size(), 1U);
-        EXPECT_EQ(dictionary.entries.at("ContractSemVer"), "1.3.0");
+        EXPECT_EQ(dictionary.entries.at("ContractSemVer"), "1.4.0");
     }
 }
 
@@ -492,7 +492,7 @@ TEST(CallBoundary, PropertiesSetRejectsReadOnlyProperty) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_TRUE(reply->is_error);
     EXPECT_EQ(reply->error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(aa::ipc::contract_semver(), "1.3.0");
+    EXPECT_EQ(aa::ipc::contract_semver(), "1.4.0");
 }
 
 TEST(CallBoundary, PropertiesRejectInvalidArguments) {
@@ -645,6 +645,24 @@ TEST(CallBoundary, RejectsMalformedRuntimeProjectionArguments) {
         call_from(":1.70", "SetProjectionMode", "s", {}));
     ASSERT_TRUE(mode);
     EXPECT_EQ(mode->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
+}
+
+TEST(CallBoundary, RejectsMalformedVideoControlArguments) {
+    BoundaryFixture fixture;
+    auto bad_report = marshal_u64(1);
+    append_string(bad_report, "software");
+    append_string(bad_report, "");
+    pad_to(bad_report, 4);
+    append_u32(bad_report, 2);
+    for (const auto& call : {
+             call_from(":1.70", "SetVideoPath", "s", {}),
+             call_from(":1.70", "SetVideoProfile", "s", {1, 0, 0, 0}),
+             call_from(":1.70", "ListVideoOptions", "", {0}),
+             call_from(":1.70", "ReportVideoPath", "tssb", bad_report)}) {
+        const auto reply = fixture.dispatcher.handle(call);
+        ASSERT_TRUE(reply);
+        EXPECT_EQ(reply->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
+    }
 }
 
 TEST(CallBoundary, DispatchesListPhonesAndGetPairingOutcomeWithAuthorization) {

@@ -87,6 +87,7 @@ struct Options final {
     std::int64_t duration_ms{};
     std::uint32_t ap_channel{36};
     bool exact_video_profiles{};
+    bool operator_video_profiles{};
     bool diagnostics{};
     bool pairing_only{};
 };
@@ -108,6 +109,7 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
         }
         if (arg == "--exact-video-profiles") {
             options.exact_video_profiles = true;
+            options.operator_video_profiles = true;
             continue;
         }
         if (arg == "--helper-bus-address" || arg.starts_with("--helper-bus-address=")) {
@@ -139,6 +141,7 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
         else if (arg == "--input-socket")
             options.input_socket = value;
         else if (arg == "--video-profiles") {
+            options.operator_video_profiles = true;
             if (!aa::config::parse_video_profiles_option(value, options.video_profiles))
                 return std::nullopt;
         } else if (arg == "--idr-recovery") {

@@ -3,6 +3,7 @@
 #include "AdmissionEvents.hpp"
 #include "ManagedVideo.hpp"
 #include "Media.hpp"
+#include <aa/ipc/VideoSettings.hpp>
 #include <aa/app/WirelessReceiver.hpp>
 #include <aa/ipc/ControlBusService.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
@@ -41,7 +42,7 @@ struct Runtime final {
     bool in_poll_{};
     std::optional<Error> pending_ack_error_{};
     app::WiredSession* configured{};
-    std::size_t offered_video_profiles{};
+    const std::size_t* offered_video_profiles{};
     ipc::VideoSelectionWatchdog selection_watchdog{};
     std::function<void(bool session_live)> on_turn_for_test{};
     std::function<void(app::WiredSession&, bool in_poll)> on_before_audio_completions_for_test{};
@@ -210,12 +211,15 @@ struct Runtime final {
         auto* live_session = receiver.session();
         const bool session_ready = live_session &&
             live_session->state() == session::State::active && live_session->authenticated();
-        const bool has_selection =
-            live_session && live_session->selected_video_profile().has_value();
+        const auto selected = live_session ? live_session->selected_video_profile() : std::nullopt;
+        const bool has_selection = selected.has_value();
+        auto* settings = bus.service().video_policy();
+        if (settings && selected) settings->observe_phone(*selected);
         if (selection_watchdog.check(session_ready, has_selection, Clock::now())) {
+            if (settings) settings->phone_selection_timeout();
             log_media("video_selection_timeout",
                       ipc::video_selection_timeout_json(
-                          ipc::kVideoSelectionWarningTimeout, offered_video_profiles));
+                          ipc::kVideoSelectionWarningTimeout, offered_video_profiles ? *offered_video_profiles : 0));
         }
         // Owner loss is handled by WirelessConfirmation's confirmed-ACTIVE grace.
         // An explicit StopProjection by the still-live owner is immediate.

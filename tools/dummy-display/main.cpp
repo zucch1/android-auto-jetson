@@ -2,6 +2,7 @@
 #include "pipeline_options.hpp"
 #include "producer_endpoint.hpp"
 #include "../json_stdout.hpp"
+#include "../media_playout_options.hpp"
 #include "../video_capabilities.hpp"
 #include <aa/config/VideoProfiles.hpp>
 // Dummy display application (task 24): a Qt 6 test consumer for the REAL
@@ -15,6 +16,7 @@
 #include <aa/display/Display.hpp>
 #include <aa/display/TelemetryWriter.hpp>
 #include <aa/ipc/InputChannel.hpp>
+#include <aa/ipc/VideoSettings.hpp>
 
 #include "ProjectionWidget.hpp"
 #include "decode_loss.hpp"
@@ -28,6 +30,7 @@
 #include <QApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QInputDialog>
 #include <QShortcut>
 #include <QQuickWindow>
 #include <QTimer>
@@ -37,6 +40,7 @@
 #include <QSurfaceFormat>
 #endif
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -45,6 +49,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace {
@@ -59,6 +64,17 @@ void annotate_video_path(std::string& line, aa::display::VideoPath path) {
         line.find("\"video_path\":") == std::string::npos) {
         line.insert(end, path == aa::display::VideoPath::automatic ? ",\"video_path\":null"
             : ",\"video_path\":\"" + std::string(aa::display::video_path_name(path)) + "\"");
+    }
+}
+
+std::string_view path_failure(aa::ErrorCode code) {
+    switch (code) {
+    case aa::ErrorCode::codec_unsupported: return "codec_unsupported";
+    case aa::ErrorCode::colour_unsupported: return "colour_unsupported";
+    case aa::ErrorCode::crop_unsupported: return "crop_unsupported";
+    case aa::ErrorCode::restart_required: return "restart_required";
+    case aa::ErrorCode::channel_decode_unavailable: return "runtime_missing";
+    default: return "decode_failed";
     }
 }
 
@@ -291,6 +307,8 @@ int display_main(int argc, char** argv) {
         std::fprintf(stderr, "%s: %s\n", aa::to_string(refusal->code).data(), refusal->message.c_str());
         return 2;
     }
+    const bool operator_path = pipeline.video_path || pipeline.legacy_request || pipeline.decoder_request ||
+                               pipeline.presentation_explicit;
     const bool gpu_upload = pipeline.video_path == VideoPath::gpu_upload;
     const bool zero_copy = pipeline.video_path == VideoPath::gpu_zero_copy;
     if (gpu_upload || zero_copy) {
@@ -304,7 +322,9 @@ int display_main(int argc, char** argv) {
         QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
     }
 #ifdef AA_DISPLAY_ZERO_COPY
-    if (zero_copy) {
+    const bool egl_conflict = !qgetenv("QT_XCB_GL_INTEGRATION").isEmpty() &&
+                              qgetenv("QT_XCB_GL_INTEGRATION") != "xcb_egl";
+    if (zero_copy || (!operator_path && !check_only && !egl_conflict)) {
         // §10: the import needs EGL on X11 (it failed under GLX, E11) and an
         // OpenGL ES context for samplerExternalOES.
         const auto integration = qgetenv("QT_XCB_GL_INTEGRATION");
@@ -314,6 +334,7 @@ int display_main(int argc, char** argv) {
             return 2;
         }
         qputenv("QT_XCB_GL_INTEGRATION", "xcb_egl");
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
         aa::display::pickup::configure_zero_copy();
         QSurfaceFormat format = QSurfaceFormat::defaultFormat();
         format.setRenderableType(QSurfaceFormat::OpenGLES);
@@ -455,6 +476,15 @@ int display_main(int argc, char** argv) {
 
     aa::display::DecodeSessionFactory decode_sessions = aa::display::helper_decode_sessions();
 #ifdef AA_DISPLAY_ZERO_COPY
+    aa::display::DecodeSessionFactory managed_zero_copy;
+    const auto zero_copy_setup_failure = [&errors](const aa::display::zero_copy::SetupFailure& failure) {
+        // Only send closed cause tokens to the receiver.
+        errors->report("video_path_setup", failure.code);
+        return failure.message.find("layout_unqualified") != std::string::npos
+            ? "layout_unqualified" : path_failure(failure.code);
+    };
+#endif
+#ifdef AA_DISPLAY_ZERO_COPY
     if (zero_copy) {
         widget.enable_zero_copy([producers](std::string line) { producers->enqueue(std::move(line)); },
                                 aa::display::zero_copy_render_fault(producers, [&app] {
@@ -474,23 +504,111 @@ int display_main(int argc, char** argv) {
     }
 #endif
 
+    using aa::ipc::ControlBusClient;
+    std::unique_ptr<ControlBusClient> client;
+    bool contract_video_settings = false;
+    std::uint64_t video_projection = 0;
+    bool path_running = false;
+    std::string recommended_path;
+    std::optional<std::tuple<std::uint64_t, std::string, std::string>> last_path_report;
+    const auto report_path = [&](std::string_view actual, std::string_view cause) {
+        if (client && contract_video_settings && video_projection != 0) {
+            const auto report = std::tuple{video_projection, std::string{actual}, std::string{cause}};
+            if (last_path_report == report) return;
+            const auto result = client->report_video_path(video_projection, actual, cause, operator_path);
+            if (result) last_path_report = report;
+            else errors->report("report_video_path", result.error().code());
+            if (actual.empty()) {
+                std::string message = "Video path unavailable (";
+                message.append(cause).append(").");
+                if (!recommended_path.empty()) {
+                    message.append(" Recommended path: ").append(recommended_path).append(".");
+                }
+                widget.set_error(message);
+            }
+        }
+    };
     bool contract_phones_list = false;
     bool contract_pairing_outcomes = false;
     bool contract_projection_mode = false;
     aa::display::DecodeLossTelemetry decode_loss;
-    auto factory = [errors, decoder_backend, decode_worker, gpu_upload, zero_copy, &effective_path, &decode_loss,
-                    &telemetry, &app, &widget, inner = std::move(decode_sessions)](
+    auto factory = [&, inner = std::move(decode_sessions)](
                        const aa::consumer::DecodeConfig& decode_config)
         -> aa::core::Result<std::unique_ptr<aa::display::DecodeSession>> {
         errors->begin_attempt();
+        path_running = false;
         auto effective_config = decode_config;
         effective_config.backend = decoder_backend;
+        std::string_view planned;
+        std::map<std::string, std::string> settings;
+        if (client && contract_video_settings) {
+            auto fetched = client->get_video_settings();
+            if (!fetched) return fetched.error();
+            settings = std::move(fetched.value());
+            if (!aa::tools::parse_uint64_strict(settings["projection"], video_projection) || video_projection == 0) {
+                return aa::Error{aa::ErrorCode::ipc_malformed_request};
+            }
+            planned = settings["planned.path"];
+            recommended_path = settings["recommended.path"];
+            if (!operator_path) {
+                if (planned == aa::ipc::kCopyVideo) effective_config.backend = aa::consumer::DecodeBackend::nvidia;
+                else if (planned == aa::ipc::kSoftwareVideo) effective_config.backend = aa::consumer::DecodeBackend::software;
+                else if (planned != aa::ipc::kZeroCopyVideo) return aa::Error{aa::ErrorCode::ipc_malformed_request};
+            }
+        }
+        const bool dynamic_zero_copy = !operator_path && planned == aa::ipc::kZeroCopyVideo;
         effective_config.gpu_upload = gpu_upload;
         if (decode_worker || gpu_upload) {
             effective_config.execution = aa::consumer::DecodeExecution::worker;
         }
-        auto opened = inner(effective_config);
+        bool setup_refusal = false;
+        auto open = [&]() -> aa::core::Result<std::unique_ptr<aa::display::DecodeSession>> {
+            if (!dynamic_zero_copy) {
+#ifdef AA_DISPLAY_ZERO_COPY
+                if (managed_zero_copy) {
+                    widget.stop_gpu_upload();
+                    managed_zero_copy = {};
+                }
+#endif
+                return inner(effective_config);
+            }
+#ifdef AA_DISPLAY_ZERO_COPY
+            if (egl_conflict || QQuickWindow::graphicsApi() != QSGRendererInterface::OpenGL) {
+                setup_refusal = true;
+                report_path({}, "runtime_missing");
+                return aa::Error{aa::ErrorCode::channel_decode_unavailable};
+            }
+            if (!managed_zero_copy) {
+                const std::array profiles{decode_config.caps};
+                auto prepared = aa::display::zero_copy::prepare({}, profiles, true);
+                if (const auto* failure = std::get_if<aa::display::zero_copy::SetupFailure>(&prepared)) {
+                    setup_refusal = true;
+                    report_path({}, zero_copy_setup_failure(*failure));
+                    return aa::Error{failure->code};
+                }
+                auto setup = std::get<aa::display::zero_copy::Setup>(std::move(prepared));
+                setup.runtime.prewarm->set_log([producers](std::string line) { producers->enqueue(std::move(line)); });
+                setup.runtime.prewarm->start(aa::consumer::gpu::DecoderPrewarm::Trigger::startup);
+                widget.enable_zero_copy([producers](std::string line) { producers->enqueue(std::move(line)); },
+                                        aa::display::zero_copy_render_fault(producers, [&app] {
+                    QMetaObject::invokeMethod(&app, [&app] { app.exit(aa::display::kRestartRequiredExit); },
+                                              Qt::QueuedConnection);
+                }));
+                aa::display::zero_copy::SessionHooks hooks;
+                hooks.on_event = [producers](std::string line) { producers->enqueue(std::move(line)); };
+                hooks.on_detach = widget.zero_copy_detach();
+                managed_zero_copy = aa::display::zero_copy::decode_sessions(std::move(setup.runtime), std::move(hooks));
+            }
+            return managed_zero_copy(effective_config);
+#else
+            setup_refusal = true;
+            report_path({}, "not_built");
+            return aa::Error{aa::ErrorCode::channel_unsupported_capability};
+#endif
+        };
+        auto opened = open();
         if (!opened.has_value()) {
+            if (!setup_refusal) report_path({}, path_failure(opened.error().code()));
             if (opened.error().code() == aa::ErrorCode::restart_required) {
                 QTimer::singleShot(0, &app, [&app] { app.exit(aa::display::kRestartRequiredExit); });
             }
@@ -499,13 +617,20 @@ int display_main(int argc, char** argv) {
         for (auto& line : decode_loss.begin_session()) {
             static_cast<void>(telemetry.enqueue(std::move(line)));
         }
-        const auto selected = zero_copy ? VideoPath::gpu_zero_copy
+        const auto selected = zero_copy || dynamic_zero_copy ? VideoPath::gpu_zero_copy
             : gpu_upload ? VideoPath::gpu_upload
             : opened.value()->report().nvidia_enabled ? VideoPath::nvdec_cpu : VideoPath::software;
         if (gpu_upload || zero_copy || selected != effective_path.load()) {
             widget.clear_video_frame();
         }
         effective_path.store(selected);
+        path_running = true;
+        const bool legacy_fallback = effective_config.backend == aa::consumer::DecodeBackend::automatic &&
+                                     selected == VideoPath::software;
+        report_path(video_path_name(selected), legacy_fallback ? "hardware_unavailable" : "");
+        if (legacy_fallback) {
+            static_cast<void>(telemetry.enqueue("{\"event\":\"video_path_fallback\",\"cause\":\"hardware_unavailable\"}"));
+        }
         telemetry.set_completion_record("{\"event\":\"telemetry_complete\"}");
         static_cast<void>(telemetry.enqueue("{\"event\":\"video_path_selected\"}"));
         return std::unique_ptr<aa::display::DecodeSession>(
@@ -519,9 +644,7 @@ int display_main(int argc, char** argv) {
 
     const aa::ipc::VideoSocketPath video_path{video_socket};
     const aa::display::TestOnlyAutostart gate{aa::display::TestOnlyAutostart::kMarker, video_path};
-    using aa::ipc::ControlBusClient;
     std::optional<ControlBusClient> watcher;
-    std::unique_ptr<ControlBusClient> client;
     std::optional<aa::display::DisplayController> controller;
     QTimer pump_timer;
     aa::display::pump::configure(pump_timer);
@@ -532,6 +655,9 @@ int display_main(int argc, char** argv) {
         controller->receiver_lost();
         controller.reset();
         client.reset();
+        contract_video_settings = false;
+        video_projection = 0;
+        last_path_report.reset();
         widget.set_status(DisplayState::unavailable);
         widget.set_error({});
     };
@@ -597,6 +723,8 @@ int display_main(int argc, char** argv) {
             contract_phones_list = has_cap("phones.list");
             contract_pairing_outcomes = has_cap("pairing.outcomes");
             contract_projection_mode = has_cap("projection.mode");
+            contract_video_settings = has_cap("video.settings");
+            if (contract_video_settings && !test_autostart) controller->defer_decode_until_video();
             if (contract_phones_list) {
                 if (const auto phones = client->list_phones(); phones.has_value()) {
                     // Keep phone_id out of telemetry/evidence exports; emit only the count.
@@ -658,10 +786,62 @@ int display_main(int argc, char** argv) {
     QShortcut wireless_shortcut{QKeySequence{Qt::Key_F9}, &widget};
     QObject::connect(&wireless_shortcut, &QShortcut::activated, [&] { toggle_receiver_option("wireless"); });
 
+    const auto choose_video = [&](bool path) {
+        if (!client || !contract_video_settings) {
+            widget.set_error("Receiver does not support video settings");
+            return;
+        }
+        const auto options = client->list_video_options();
+        const auto settings = client->get_video_settings();
+        if (!options || !settings) {
+            widget.set_error("Could not read video settings");
+            return;
+        }
+        const auto& current = settings.value();
+        const auto field = [&](std::string_view key) -> std::string {
+            const auto entry = current.find(std::string{key});
+            return entry == current.end() ? std::string{} : entry->second;
+        };
+        std::vector<std::string> values;
+        QStringList labels;
+        int selected = 0;
+        const auto kind = path ? "path" : "profile";
+        for (const auto& option : options.value()) {
+            if (!option.contains("kind") || !option.contains("value") || !option.contains("reason") ||
+                !option.contains("recommended") || option.at("kind") != kind) continue;
+            const auto& value = option.at("value");
+            if (value == field(path ? "requested.path" : "requested.profile")) selected = static_cast<int>(labels.size());
+            values.push_back(value);
+            labels.append(QString::fromStdString(value +
+                (option.at("recommended") == "true" ? " (recommended)  " : "  ") + option.at("reason")));
+        }
+        if (labels.empty()) return;
+        auto prompt = path ? QString{"Applies on the next projection start"}
+                           : QString{"Applies in the next phone session"};
+        if (path && operator_path) prompt += "\nThe command line sets the display path in this process.";
+        if (path && !field("path.cause").empty()) {
+            prompt += "\nLast path result: " + QString::fromStdString(field("path.cause"));
+        }
+        if (!path && field("profile.status") != "idle") {
+            prompt += "\nPhone status: " + QString::fromStdString(field("profile.status"));
+        }
+        auto* const registered = client.get();
+        bool accepted = false;
+        const auto label = QInputDialog::getItem(&widget, path ? "Video path" : "Picture profile",
+                                                 prompt, labels, selected, false, &accepted);
+        const auto row = labels.indexOf(label);
+        if (!accepted || row < 0 || !client || client.get() != registered || !contract_video_settings) return;
+        const auto& value = values[static_cast<std::size_t>(row)];
+        const auto result = path ? client->set_video_path(value) : client->set_video_profile(value);
+        widget.set_error(result ? "Saved for the next session" : "Could not save video settings");
+    };
+    QShortcut path_shortcut{QKeySequence{Qt::Key_F10}, &widget};
+    QObject::connect(&path_shortcut, &QShortcut::activated, [&] { choose_video(true); });
+    QShortcut profile_shortcut{QKeySequence{Qt::Key_F12}, &widget};
+    QObject::connect(&profile_shortcut, &QShortcut::activated, [&] { choose_video(false); });
+
     QObject::connect(&pump_timer, &QTimer::timeout,
-                     [errors, zero_copy, &telemetry, &widget, &decode_loss, &controller, &client,
-                      &contract_pairing_outcomes, &contract_projection_mode,
-                      telemetry_reported = false]() mutable {
+                     [&, telemetry_reported = false]() mutable {
         // A full queue or failed write loses measurement events: show it once.
         // Only on screen: a stream write here could block on the same stdout
         // that failed the writer, freezing the GUI thread it protects.
@@ -707,16 +887,22 @@ int display_main(int argc, char** argv) {
                 if (code != aa::ErrorCode::timeout &&
                     code != aa::ErrorCode::transport_queue_full &&
                     code != aa::ErrorCode::session_illegal_transition) {
+                    if (path_running && code != aa::ErrorCode::ipc_consumer_rejected &&
+                        code != aa::ErrorCode::channel_caps_unsupported) {
+                        report_path({}, path_failure(code));
+                        path_running = false;
+                    }
                     const auto& detail = controller->decode_report().upload_error_detail;
                     errors->report("pump", code, detail ? std::string_view{*detail} : std::string_view{});
-                    if (code == aa::ErrorCode::codec_unsupported || code == aa::ErrorCode::colour_unsupported ||
+                    if (!contract_video_settings && (code == aa::ErrorCode::codec_unsupported || code == aa::ErrorCode::colour_unsupported ||
                         code == aa::ErrorCode::crop_unsupported ||
                         // §14: an explicit path that cannot run stops with its reason.
-                        (zero_copy && (code == aa::ErrorCode::channel_unsupported_capability ||
-                                       code == aa::ErrorCode::channel_decode_unavailable))) {
+                        (effective_path.load() == VideoPath::gpu_zero_copy &&
+                                      (code == aa::ErrorCode::channel_unsupported_capability ||
+                                       code == aa::ErrorCode::channel_decode_unavailable)))) {
                         QCoreApplication::exit(1);
                     }
-                    if (zero_copy && code == aa::ErrorCode::restart_required) {
+                    if (effective_path.load() == VideoPath::gpu_zero_copy && code == aa::ErrorCode::restart_required) {
                         QCoreApplication::exit(aa::display::kRestartRequiredExit);
                     }
                 }
@@ -761,7 +947,7 @@ int display_main(int argc, char** argv) {
     // Decode owners still tearing down after close() (bounded by §9). One
     // still running, or a restart the renderer or decoder owes, is not a clean
     // shutdown.
-    if (zero_copy) {
+    if (zero_copy || managed_zero_copy) {
         outcome = aa::display::zero_copy_verdict(outcome, *aa::consumer::gpu::GpuPathState::process(), *producers,
                                                  telemetry, std::chrono::milliseconds{1500});
     }

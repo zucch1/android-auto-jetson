@@ -13,6 +13,7 @@ public:
         std::map<protocol::ChannelRole, protocol::MessageSink*> sinks;
         protocol::ServiceKey wifi_service{73};
         std::uint32_t ap_channel{36};
+        std::function<std::vector<protocol::VideoProfile>()> video_offer{};
     };
     WirelessLink(WiredSessionDeps, Config);
     ~WirelessLink() override;

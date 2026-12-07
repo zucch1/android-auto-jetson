@@ -562,7 +562,8 @@ struct RuntimeFixture final {
             *receiver, *helper_client, *bus, *video_server, *input_server,
             *media, identity, deadline, std::nullopt, std::deque<ipc::InputEvent>{},
             std::nullopt);
-        runtime->offered_video_profiles = 1;
+        static constexpr std::size_t offered_profiles = 1;
+        runtime->offered_video_profiles = &offered_profiles;
         runtime->on_turn_for_test = [this](bool live) {
             auto* s = live ? receiver->session() : nullptr;
             const bool active = s && s->state() == aa::session::State::active && s->authenticated();

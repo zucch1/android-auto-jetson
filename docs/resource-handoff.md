@@ -35,6 +35,8 @@ What AA does today with each resource, and what happens when the registered cons
 | Microphone | Endpoint advertised, capture a disabled seam (`include/aa/audio/Microphone.hpp:46`) [V]. | — |
 | Power | No sleep handling or inhibitor in AA [V]. | — |
 
+The 1.4.0 video settings let the active consumer choose a decoder route and picture profile. Follow the [video handoff checklist](INTEGRATION-CONTRACT.md#10-infotainment-handoff-checklist) for how to apply the route and report its result. Display description and resource-grant changes are later work.
+
 The registration is the root of everything. The receiver checks its owner about once a second and tears down when the
 name is gone (`src/ipc/ControlService.cpp:108`, `src/ipc/dbus_adapter/ControlBusService.cpp:151`); the helper's
 cleanup then runs asynchronously [V]. A completed wireless eligibility path has a 10 s grace

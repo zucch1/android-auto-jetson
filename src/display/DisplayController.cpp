@@ -84,6 +84,8 @@ struct DisplayController::Impl final {
     // queueing later units, and this AU's metadata remains untouched.
     std::optional<ipc::VideoAccessUnit> pending_unit{};
     bool saw_video_unit{false};
+    bool defer_decode{false};
+    bool decode_refused{false};
     bool profile_reopen_pending{false};
     std::optional<std::chrono::steady_clock::time_point> projection_started_at{};
     ipc::IdrRecoveryCoordinator idr_recovery{};
@@ -156,10 +158,20 @@ struct DisplayController::Impl final {
         frames.on_frame(frame);
     }
 
+    [[nodiscard]] core::Result<std::unique_ptr<DecodeSession>> open_decode(protocol::VideoProfile caps) {
+        consumer::DecodeConfig decode{};
+        decode.caps = caps;
+        decode.on_completion = config.on_decode_completion;
+        decode.backend = consumer::DecodeBackend::automatic;
+        decode.on_frame = [this](const consumer::DecodedFrame& frame) { on_decoded(frame); };
+        return decode_sessions(decode);
+    }
+
     void release_media() noexcept {
         pending_unit.reset();
         saw_video_unit = false;
         profile_reopen_pending = false;
+        decode_refused = false;
         projection_started_at.reset();
         idr_recovery.reset();
         if (session) {
@@ -284,6 +296,10 @@ const consumer::DecodeReport& DisplayController::decode_report() const noexcept 
     return impl_ && impl_->session ? impl_->session->report() : empty;
 }
 
+void DisplayController::defer_decode_until_video() noexcept {
+    if (impl_) impl_->defer_decode = true;
+}
+
 core::Result<void> DisplayController::start_projection(const ipc::VideoSocketPath& video_socket) {
     if (!impl_) {
         return Error{ErrorCode::transport_closed};
@@ -295,24 +311,20 @@ core::Result<void> DisplayController::start_projection(const ipc::VideoSocketPat
     if (!started.has_value()) {
         return started.error();
     }
-    consumer::DecodeConfig decode_config{};
-    decode_config.on_completion = impl_->config.on_decode_completion;
-    decode_config.caps = impl_->config.caps;
-    impl_->active_caps = decode_config.caps;
-    decode_config.backend = consumer::DecodeBackend::automatic;
-    Impl* impl = impl_.get();
-    decode_config.on_frame = [impl](const consumer::DecodedFrame& frame) {
-        impl->on_decoded(frame);
-    };
-    auto session = impl_->decode_sessions(decode_config);
-    if (!session.has_value()) {
-        impl_->rollback_projection_start();
-        return session.error();
+    impl_->active_caps = impl_->config.caps;
+    std::unique_ptr<DecodeSession> session;
+    if (!impl_->defer_decode) {
+        auto opened = impl_->open_decode(impl_->active_caps);
+        if (!opened) {
+            impl_->rollback_projection_start();
+            return opened.error();
+        }
+        session = std::move(opened.value());
     }
     auto connected = ipc::connect_video_consumer(
         video_socket, ipc::VideoClientOptions{{}, ipc::current_uid(), Milliseconds{5000}});
     if (!connected.has_value()) {
-        session.value()->close();
+        if (session) session->close();
         impl_->rollback_projection_start();
         return connected.error();
     }
@@ -323,9 +335,9 @@ core::Result<void> DisplayController::start_projection(const ipc::VideoSocketPat
     impl_->idr_recovery.reset();
     impl_->idr_recovery.set_strategy(ipc::IdrRecoveryStrategy::nudge);
     impl_->video.emplace(std::move(connected.value()));
-    impl_->session = std::move(session.value());
-    impl_->begin_stream();
-    impl_->helper_started = true;
+    impl_->session = std::move(session);
+    if (impl_->session) impl_->begin_stream();
+    impl_->helper_started = static_cast<bool>(impl_->session);
     impl_->eof = false;
     impl_->state = DisplayState::projecting;
     return {};
@@ -367,11 +379,11 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
     }
     const bool pumpable =
         impl_->state == DisplayState::projecting || impl_->state == DisplayState::stop_failed;
-    if (!pumpable || !impl_->video.has_value() || !impl_->session) {
+    if (!pumpable || !impl_->video.has_value()) {
         return Error{ErrorCode::session_illegal_transition};
     }
     const auto handle_worker_fault = [&] {
-        if (impl_->session->report().worker_fault) {
+        if (impl_->session && impl_->session->report().worker_fault) {
             // A later Start must open a new owner and go through quarantine
             // admission. Release the faulted media even if the remote stop fails.
             impl_->release_media();
@@ -404,7 +416,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                 break;
             }
             if (code == ErrorCode::transport_closed) {
-                if (!impl_->eof) {
+                if (!impl_->eof && impl_->session) {
                     impl_->eof = true;
                     const auto ended = impl_->session->end_of_stream();
                     if (!ended.has_value()) {
@@ -417,7 +429,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
             impl_->observe_idr_recovery();
             return status.error();
         }
-        if (status.value() != ipc::ReceiveStatus::complete) {
+        if (status.value() != ipc::ReceiveStatus::complete || impl_->decode_refused) {
             continue;
         }
         impl_->saw_video_unit = true;
@@ -425,30 +437,37 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
         if (unit.profile && *unit.profile == impl_->active_caps) {
             impl_->profile_reopen_pending = false;
         }
-        if (unit.profile && *unit.profile != impl_->active_caps) {
+        if (!impl_->session || (unit.profile && *unit.profile != impl_->active_caps)) {
             if (!unit.idr) {
                 if (impl_->profile_reopen_pending) { impl_->observe_idr_recovery(); }
                 return Error{ErrorCode::channel_caps_unsupported};
             }
-            consumer::DecodeConfig config{};
-            config.caps = *unit.profile;
-            config.on_completion = impl_->config.on_decode_completion;
-            config.on_frame = [impl = impl_.get()](const consumer::DecodedFrame& frame) { impl->on_decoded(frame); };
-            auto opened = impl_->decode_sessions(config);
+            const auto profile = unit.profile.value_or(impl_->config.caps);
+            auto opened = impl_->open_decode(profile);
             if (!opened) {
                 const auto code = opened.error().code();
                 if (code == ErrorCode::channel_decode_timeout ||
                     code == ErrorCode::channel_decode_quarantined) {
                     impl_->profile_reopen_pending = true;
                     impl_->observe_idr_recovery();
+                } else if (impl_->defer_decode) {
+                    // Keep audio and the phone session while the display shows
+                    // the refusal. A different path needs a new user start.
+                    impl_->decode_refused = true;
+                    if (impl_->session) {
+                        impl_->session->close();
+                        impl_->session.reset();
+                        impl_->frames.on_video_stream(0);
+                    }
                 }
                 return opened.error();
             }
             impl_->profile_reopen_pending = false;
-            impl_->session->close();
+            if (impl_->session) impl_->session->close();
             impl_->session = std::move(opened.value());
+            impl_->helper_started = true;
             impl_->begin_stream();
-            impl_->active_caps = *unit.profile;
+            impl_->active_caps = profile;
             impl_->configure_receive_buffer(*impl_->video, impl_->active_caps);
         }
         const auto submitted = impl_->session->submit(unit);
@@ -463,6 +482,10 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
             impl_->pending_unit = impl_->video->access_unit();
             break;
         }
+    }
+    if (!impl_->session) {
+        if (!impl_->decode_refused) impl_->observe_idr_recovery();
+        return std::size_t{0};
     }
     auto frames = impl_->session->pump(wait);
     impl_->observe_idr_recovery();

@@ -4,6 +4,8 @@
 // (different UID, same-UID unregistered client, unowned consumer name).
 #include <aa/ipc/Contract.hpp>
 #include <aa/ipc/ControlService.hpp>
+#include <aa/ipc/VideoSettings.hpp>
+#include <aa/config/VideoProfiles.hpp>
 
 #include "fakes.hpp"
 
@@ -79,7 +81,7 @@ TEST(ControlService, StateCapabilitiesAndPingStayOpenToAnyCaller) {
     EXPECT_EQ(snapshot.projection, ProjectionState::stopped);
     EXPECT_EQ(snapshot.consumer, aa::core::ConsumerId{});
     EXPECT_EQ(caps.at("contract.interface"), aa::ipc::kContractInterface);
-    EXPECT_EQ(caps.at("contract.semver"), "1.3.0");
+    EXPECT_EQ(caps.at("contract.semver"), "1.4.0");
     EXPECT_EQ(caps.at("phones.list"), "true");
     EXPECT_EQ(caps.at("pairing.outcomes"), "true");
     EXPECT_GT(stamp, 0U);
@@ -834,6 +836,40 @@ TEST(ControlService, GetPairingOutcomeTracksLifecycleAuthorizationAndTerminalSti
         }
     }
     EXPECT_EQ(completed_count, 3U);
+}
+
+TEST(ControlService, VideoOfferRanksTheBaselineAndRecordsThePhoneSelection) {
+    const auto baseline = aa::config::default_video_profiles();
+    aa::ipc::VideoSettings video({}, baseline, false);
+    EXPECT_EQ(video.begin_phone(Viewport{1920, 1080, 160}), baseline);
+    EXPECT_EQ(video.status({}, false).at("profile.status"), "awaiting_phone");
+    video.phone_selection_timeout();
+    EXPECT_EQ(video.status({}, false).at("profile.status"), "selection_timeout");
+    video.observe_phone(baseline.back());
+    EXPECT_EQ(video.status({}, false).at("profile.cause"), "phone_selected_alternate");
+    for (const auto& option : video.options(Viewport{1920, 1080, 160})) {
+        if (option.at("kind") == "profile" && option.at("recommended") == "true") {
+            EXPECT_EQ(option.at("value"), "800x480@30:h264");
+            EXPECT_EQ(option.at("phone"), "accepted");
+        }
+    }
+    EXPECT_EQ(video.begin_phone(Viewport{800, 480, 160}),
+              std::vector<aa::protocol::VideoProfile>{baseline.back()});
+    video.observe_phone(baseline.front());
+    EXPECT_TRUE(video.status({}, false).at("effective.profile").empty());
+
+    const aa::protocol::VideoProfile experimental{2560, 1440, 60, aa::protocol::VideoCodec::h265};
+    aa::ipc::VideoSettings overridden({}, {experimental, baseline.front()}, true);
+    const auto operator_offer = overridden.begin_phone(Viewport{800, 480, 160});
+    EXPECT_EQ(operator_offer, (std::vector<aa::protocol::VideoProfile>{experimental, baseline.front()}));
+    for (const auto& option : overridden.options({})) {
+        if (option.at("value") == "2560x1440@60:h265") {
+            EXPECT_EQ(option.at("qualified"), "false");
+            EXPECT_EQ(option.at("recommended"), "false");
+        }
+    }
+    EXPECT_FALSE(overridden.set_profile("2560x1440@60:h265"));
+    EXPECT_EQ(overridden.status({}, false).at("requested.profile"), "automatic");
 }
 
 } // namespace

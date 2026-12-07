@@ -140,7 +140,7 @@ class IntegrationContractTests(unittest.TestCase):
             doc = root / "docs/INTEGRATION-CONTRACT.md"
             doc.write_text(
                 doc.read_text(encoding="utf-8").replace(
-                    "| `transport.control` |", "| `transport.controls` |"
+                    "| `video.settings` |", "| `video.setting` |"
                 ),
                 encoding="utf-8",
             )

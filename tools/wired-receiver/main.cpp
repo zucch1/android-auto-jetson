@@ -3,6 +3,7 @@
 #include "../media_playout_options.hpp"
 #include "../video_capabilities.hpp"
 #include "../video_handoff.hpp"
+#include "../video_profile_status.hpp"
 //
 // Wired end-to-end receiver entry point (task 30 phase-B harness driver): the
 // composed receiver for the real approved phone over USB/AOA. It wires the
@@ -739,8 +740,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     // The description is given in the primary profile's pixels and must stay
     // valid once scaled into every offered profile.
     std::vector<aa::config::ScreenExtent> extents;
-    const auto refusal = aa::tools::unavailable_profiles(video_profiles,video_decoder);
-    if (!refusal.empty()) { std::fprintf(stderr,"%s\n",refusal.c_str()); return 2; }
+    if (!supervisor_pid) {
+        const auto refusal = aa::tools::unavailable_profiles(video_profiles, video_decoder);
+        if (!refusal.empty()) { std::fprintf(stderr, "%s\n", refusal.c_str()); return 2; }
+    }
     for (const auto &profile : video_profiles) { extents.push_back({profile.width,profile.height}); }
     if (const auto field = aa::config::invalid_screen_field(screen, extents); !field.empty()) {
         std::fprintf(stderr, "invalid screen field: %.*s\n", static_cast<int>(field.size()), field.data());
@@ -1150,6 +1153,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     aa::ipc::VideoSelectionWatchdog selection_watchdog{};
     bool in_video_recovery = false;
     bool in_receive_poll = false;
+    std::optional<aa::protocol::VideoProfile> reported_profile;
+    std::string pending_profile_status;
     auto service_video_recovery = [&]() -> bool {
         if (in_video_recovery) {
             return true;
@@ -1215,11 +1220,22 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         }
         const bool session_ready =
             session.state() == aa::session::State::active && session.authenticated();
-        const bool has_selection = session.selected_video_profile().has_value();
+        const auto selected = session.selected_video_profile();
+        const bool has_selection = selected.has_value();
+        if (video_handoff_fd >= 0 && selected != reported_profile) {
+            reported_profile = selected;
+            pending_profile_status = selected ? aa::config::video_profile_name(*selected)
+                : std::string{aa::tools::kVideoSelectionResetToken};
+        }
         if (selection_watchdog.check(session_ready, has_selection,
                                      std::chrono::steady_clock::now())) {
+            if (video_handoff_fd >= 0) pending_profile_status = aa::tools::kVideoSelectionTimeoutToken;
             log_line_nonblocking(aa::ipc::video_selection_timeout_json(
                 aa::ipc::kVideoSelectionWarningTimeout, video_profiles.size()));
+        }
+        if (!pending_profile_status.empty() &&
+            aa::tools::send_video_profile_status(video_handoff_fd, pending_profile_status)) {
+            pending_profile_status.clear();
         }
         return true;
     };

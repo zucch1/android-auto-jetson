@@ -42,6 +42,11 @@ enum class ControlMethod {
     get_pairing_outcome,
     set_projection_mode,
     set_transport_enabled,
+    list_video_options,
+    get_video_settings,
+    set_video_path,
+    set_video_profile,
+    report_video_path,
 };
 
 // Stable wire names (the D-Bus introspection contract).
@@ -67,6 +72,11 @@ enum class ControlMethod {
     case ControlMethod::get_pairing_outcome: return "GetPairingOutcome";
     case ControlMethod::set_projection_mode: return "SetProjectionMode";
     case ControlMethod::set_transport_enabled: return "SetTransportEnabled";
+    case ControlMethod::list_video_options: return "ListVideoOptions";
+    case ControlMethod::get_video_settings: return "GetVideoSettings";
+    case ControlMethod::set_video_path: return "SetVideoPath";
+    case ControlMethod::set_video_profile: return "SetVideoProfile";
+    case ControlMethod::report_video_path: return "ReportVideoPath";
     }
     return {};
 }

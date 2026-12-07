@@ -58,6 +58,16 @@ core::Result<void> WirelessLink::attach(std::unique_ptr<transport::TcpTransport>
     config.lifecycle.phases.negotiate = core::Milliseconds{10'000};
     session_ = std::make_unique<WiredSession>(deps_, config);
     auto services = config_.services;
+    if (config_.video_offer) {
+        auto profiles = config_.video_offer();
+        if (profiles.empty()) return Error{ErrorCode::channel_caps_unsupported};
+        for (auto& descriptor : services) {
+            if (auto* video = std::get_if<protocol::VideoConfiguration>(&descriptor.configuration)) {
+                video->profiles = std::move(profiles);
+                break;
+            }
+        }
+    }
     for (const auto& descriptor : services)
         if (descriptor.role == protocol::ChannelRole::wifi_projection) return Error{ErrorCode::invalid_argument};
     services.push_back({config_.wifi_service, protocol::ChannelRole::wifi_projection,

@@ -1668,6 +1668,47 @@ TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
     EXPECT_GE(widget.frames_painted(), 1U);
 }
 
+TEST(DummyDisplayContractRender, ManagedDecodeStartsWithTheWireProfile) {
+    auto service = ServiceHarness::start();
+    ASSERT_NE(service, nullptr);
+    auto client = ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    RecordingFrameTarget frames{};
+    std::vector<aa::protocol::VideoProfile> opened;
+    auto controller = DisplayController::attach(
+        DisplayController::Deps{client.value(), [&](const aa::consumer::DecodeConfig& config) {
+                                     opened.push_back(config.caps);
+                                     return rejecting_factory()(config);
+                                 }, frames},
+        test_config("ManagedVideo"));
+    ASSERT_TRUE(controller);
+    controller.value().defer_decode_until_video();
+    const auto runtime = private_runtime_dir();
+    ASSERT_FALSE(runtime.empty());
+    const auto socket = aa::ipc::video_socket_path_in(runtime);
+    auto server = aa::ipc::VideoServer::listen(socket, {{}, aa::ipc::current_uid()});
+    ASSERT_TRUE(server);
+    const aa::protocol::VideoProfile wire_profile{800, 480, 30};
+    const auto units = fixture_units();
+    ASSERT_FALSE(units.empty());
+    std::atomic<bool> sent{false};
+    std::thread feeder([&] {
+        auto producer = server.value().accept_consumer(Milliseconds{1000});
+        if (!producer) return;
+        sent.store(producer.value().send_access_unit(aa::ipc::VideoSendRequest{
+            0, kTimestampBaseNs, true, units.front().data, wire_profile}).has_value());
+    });
+    ThreadGuard guard(feeder);
+    ASSERT_TRUE(controller.value().start_projection(socket));
+    EXPECT_TRUE(opened.empty());
+    EXPECT_FALSE(controller.value().helper_started());
+    const auto pumped = controller.value().pump(Milliseconds{1000});
+    EXPECT_FALSE(pumped);
+    EXPECT_TRUE(sent.load());
+    EXPECT_EQ(opened, std::vector<aa::protocol::VideoProfile>{wire_profile});
+    EXPECT_TRUE(controller.value().stop_projection());
+}
+
 TEST(DummyDisplayContractInput, KeyboardAndMouseNormalizeToSeamEvents) {
     // Given: a registered display consumer with its Qt surface active.
     auto service = ServiceHarness::start();

@@ -71,6 +71,12 @@ public:
     [[nodiscard]] core::Result<void> unregister_consumer();
     [[nodiscard]] core::Result<void> start_projection();
     [[nodiscard]] core::Result<void> stop_projection();
+    [[nodiscard]] core::Result<void> set_video_path(std::string_view path);
+    [[nodiscard]] core::Result<void> set_video_profile(std::string_view profile);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_video_settings();
+    [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> list_video_options();
+    [[nodiscard]] core::Result<void> report_video_path(std::uint64_t projection, std::string_view effective,
+                                                       std::string_view cause, bool operator_override);
     [[nodiscard]] core::Result<void> set_projection_mode(std::string_view mode);
     [[nodiscard]] core::Result<void> set_transport_enabled(std::string_view transport, bool enabled);
     [[nodiscard]] core::Result<void> request_idr_recovery();

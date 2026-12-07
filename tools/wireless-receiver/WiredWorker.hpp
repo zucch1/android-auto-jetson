@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../video_handoff.hpp"
+#include "../video_profile_status.hpp"
 
 #include <aa/ipc/VideoSocket.hpp>
 #include <aa/trust/Store.hpp>
@@ -118,7 +119,8 @@ public:
     [[nodiscard]] bool start(const std::filesystem::path& executable,
                              const WiredCandidate& candidate,
                              const std::filesystem::path& store,
-                             int input) {
+                             int input,
+                             const std::vector<protocol::VideoProfile>& profiles = config::default_video_profiles()) {
         if (pid_ > 0) return false;
         int handoff[2]{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) {
@@ -128,6 +130,12 @@ public:
             executable.string(), "--no-bus", "--managed-by", std::to_string(::getpid()),
             "--port", candidate.port, "--managed-phone-id", std::to_string(candidate.phone.value),
             "--store", store.string(), "--require-video-consumer"};
+        std::string offer;
+        for (const auto& profile : profiles) {
+            if (!offer.empty()) offer += ',';
+            offer += config::video_profile_name(profile);
+        }
+        arguments.insert(arguments.end(), {"--video-profiles", std::move(offer), "--exact-video-profiles"});
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);
@@ -173,6 +181,10 @@ public:
                                          const ipc::NegotiatedLimits& limits) const noexcept {
         if (pid_ <= 0 || video_handoff_fd_ < 0) return false;
         return tools::send_video_handoff_install(video_handoff_fd_, client_fd, state_fd, limits);
+    }
+
+    [[nodiscard]] std::string receive_profile_status() const {
+        return tools::receive_video_profile_status(video_handoff_fd_);
     }
 
     [[nodiscard]] bool clear_video_client() const noexcept {

@@ -30,7 +30,8 @@ set(AA_IPC_CONTROL_SOURCES
     src/ipc/Contract.cpp
     src/ipc/PairingGate.cpp
     src/ipc/ControlPairing.cpp src/ipc/ControlRevocation.cpp src/ipc/ControlComparison.cpp
-    src/ipc/ControlService.cpp)
+    src/ipc/ControlService.cpp
+    src/ipc/VideoSettings.cpp)
 set(AA_IPC_DBUS_SOURCES
     src/ipc/dbus_adapter/BusWire.cpp
     src/ipc/dbus_adapter/BusParse.cpp

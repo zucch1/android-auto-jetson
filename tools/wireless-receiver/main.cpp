@@ -97,12 +97,28 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     // Receiver precedes ControlService so its confirmation observer is valid
     // throughout bus dispatch and the bus's final owner teardown.
     auto link_config = media.config(options.video_profiles);
+    std::size_t offered_profiles = options.video_profiles.size();
+    auto* settings = bus.service().video_policy();
+    if (settings) {
+        link_config.video_offer = [&] {
+            if (bus.service().state().projection != ipc::ProjectionState::projecting) {
+                return std::vector<protocol::VideoProfile>{};
+            }
+            auto profiles = settings->begin_phone(bus.service().viewport());
+            offered_profiles = profiles.size();
+            return profiles;
+        };
+    }
     link_config.ap_channel = options.ap_channel;
     receiver.configure(std::move(link_config));
     struct ClearLinkConfig {
         app::WirelessReceiver& receiver;
-        ~ClearLinkConfig() { receiver.configure({}); }
-    } clear_link_config{receiver};
+        ipc::VideoSettings* settings;
+        ~ClearLinkConfig() {
+            receiver.configure({});
+            if (settings) settings->end_phone();
+        }
+    } clear_link_config{receiver, settings};
     media.send = [&receiver](aa::protocol::ChannelRole role, std::vector<std::byte> payload) {
         auto *session = receiver.session();
         return session ? session->send_channel_payload(role, std::move(payload))
@@ -130,7 +146,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
                     media, identity, deadline, std::nullopt, {}, std::nullopt};
     runtime.keep_running = std::move(keep_running);
     runtime.managed_video = managed_video;
-    runtime.offered_video_profiles = options.video_profiles.size();
+    runtime.offered_video_profiles = &offered_profiles;
     log_line("{\"event\":\"ready\",\"state\":\"waiting_for_consumer\"}");
     return runtime.run();
 }
@@ -168,7 +184,13 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     WirelessAudioLifecycle wireless_audio;
     std::optional<ProjectionSockets> sockets;
     ipc::ControlBusService* bus_ptr = nullptr;
+    ipc::VideoSettings video_settings{options.store_dir / "video-settings",
+                                     options.video_profiles, options.operator_video_profiles};
+    if (auto loaded = video_settings.load(); !loaded) {
+        report("video settings load", loaded.error().code());
+    }
     ipc::ProjectionPolicy policy{};
+    policy.video = &video_settings;
     policy.check_ready = [&]() -> core::Result<void> {
         if (auto credentials = check_projection_credentials(); !credentials) return credentials.error();
         // A quick pairing_only -> projection_ready toggle can arrive before the
@@ -251,8 +273,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         },
         [&](const WiredCandidate& candidate) {
             if (!sockets) return false;
-            if (!wired.start(wired_executable, candidate, store_path,
-                             sockets->input.native_handle())) {
+            const auto profiles = video_settings.begin_phone(bus.value().service().viewport());
+            if (profiles.empty()) return false;
+            if (!wired.start(wired_executable, candidate, store_path, sockets->input.native_handle(), profiles)) {
+                video_settings.end_phone();
                 return false;
             }
             sockets->wired_video_generation = 0;
@@ -265,8 +289,12 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             }
             return true;
         },
-        [&] { return wired.running(); },
-        [&] { wired.stop(); },
+        [&] {
+            if (wired.running()) return true;
+            video_settings.end_phone();
+            return false;
+        },
+        [&] { wired.stop(); video_settings.end_phone(); },
         [&] { wired.request_idr(); },
         [&](const WirelessKeep& keep) {
             if (!sockets) return 3;
@@ -283,6 +311,19 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (!sockets) return;
             (void)sockets->video_broker.poll(sockets->video);
             sync_wired_video();
+            if (!wired.running()) return;
+            for (unsigned i = 0; i < 8; ++i) {
+                const auto status = wired.receive_profile_status();
+                if (status.empty()) break;
+                if (status == tools::kVideoSelectionTimeoutToken) {
+                    video_settings.phone_selection_timeout();
+                } else if (status == tools::kVideoSelectionResetToken) {
+                    video_settings.reset_phone_selection();
+                } else if (const auto parsed = config::parse_video_profiles(status);
+                           parsed && parsed.value().size() == 1) {
+                    video_settings.observe_phone(parsed.value().front());
+                }
+            }
         },
         [&] {
             if (!sockets) return;
