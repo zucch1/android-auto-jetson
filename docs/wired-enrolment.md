@@ -80,8 +80,8 @@ and the bus refuses `RequestAddPhone`.
 
 `aa-wired-enrol [--consumer-name NAME] [--answer-budget-ms N]` is for tests
 and owner bring-up. It registers, requests, shows the candidate and asks
-`Approve this phone? [y/N]` on the terminal. Only `y` or `yes` followed by a
-newline approves. An empty line, any other text, EOF, a partial line with no
+`Approve this phone? [y/N]` on the terminal. Only `y` or `yes` (any case,
+surrounding spaces ignored) followed by a newline approves. An empty line, any other text, EOF, a partial line with no
 newline, more than 64 bytes, or no complete line within the budget (default
 50 s, `--answer-budget-ms` 1..50000) declines and cancels the request. The
 answer is read incrementally against one deadline, so a writer that sends a

@@ -4,7 +4,8 @@
 
 ## Processes
 
-- `aa-wired-receiver` (unprivileged user session; no systemd unit for it is packaged yet): Android Auto protocol and session state, media handling, session D-Bus control/status service (`org.custom.AndroidAutoReceiver`), bounded video socket, and input socket.
+- `aa-wired-receiver` (unprivileged user session; standalone wired receiver, no packaged unit runs it): Android Auto protocol and session state, media handling, session D-Bus control/status service (`org.custom.AndroidAutoReceiver`), bounded video socket, and input socket.
+- `aa-wireless-receiver` (unprivileged user session): wireless projection over TLS/TCP on the helper's access point, with the same D-Bus service, video socket and input socket. The packaged `aa-receiver.service` user unit runs it as the supervisor: it starts in `pairing_only` and arbitrates wired and wireless projection.
 - `aa-system-helper` (`aa-system-helper.service`, privileged, narrowly scoped): NetworkManager access point management, USB policy status, BlueZ profile registration and RFCOMM bootstrap mediation. The receiver reaches it only through `aa::helper::HelperClient`; no privileged tool is called directly.
 - `aa-dummy-display` (consumer-side decode helper and test display): GStreamer hardware/software H.264 decode pipeline, Qt6 presentation, and a 5 ms precise timer pump (`tools/dummy-display/pump_timer.hpp`) for A/V synchronization.
 - Bounded `AF_UNIX` `SOCK_SEQPACKET` channels: Video channel carrying encoded H.264 access units (timestamps, sequence numbers, IDR flags, drop-to-IDR recovery, 16 KiB fragment payload, 4 MiB frame limit, 56-byte header) and input channel for touch and key input reports.
@@ -28,7 +29,7 @@
 | consumer | `include/aa/consumer/*` | consumer-side GStreamer H.264 hardware/software decode pipeline | implemented (`src/consumer/*`) |
 | input | `include/aa/input/*` | input event injection, capability advertisement, vehicle sensors service | implemented (`src/input/*`) |
 | replay | `include/aa/replay/*` | deterministic session recording, verification, and fixture playback | implemented (`src/replay/*`) |
-| app | `include/aa/app/*` | wired receiver session (`WiredSession`, `WiredLink`), wireless handoff eligibility/link | implemented (`src/app/*`, `tools/wired-receiver/`) |
+| app | `include/aa/app/*` | wired receiver session (`WiredSession`, `WiredLink`), wireless handoff eligibility/link | implemented (`src/app/*`, `tools/wired-receiver/`, `tools/wireless-receiver/`) |
 
 ## Error model
 
@@ -120,7 +121,7 @@ reference consumer. See [wired-enrolment.md](docs/wired-enrolment.md).
 
 The host-tested receiver listener and helper-owned RFCOMM bootstrap are implemented. The helper alone handles AAW framing and credentials; the receiver uses authenticated bootstrap RPCs and a fenced NetworkManager AP snapshot. A negotiated AAP WifiCredentials service is metadata-only and distinct from that bootstrap. Each accepted TCP link reuses a fresh `WiredSession` with AAP encapsulated TLS, not an outer TLS transport. See [wireless-handoff.md](docs/wireless-handoff.md) for authorization, lifetimes, and revocation.
 
-**Active Blocker:** A shared PSK cannot cryptographically bind the incoming TCP connection to the authenticated Bluetooth peer, so production rejects unbound connections with `transport_unauthorized_peer` (`src/app/WirelessLink.cpp`); wireless admission is not delivered in production. Host attestation is test-only; real-phone and Jetson qualification remain **TARGET BLOCKED**.
+**TCP admission:** The receiver admits an accepted TCP connection only while the coordinator is admitting a trusted phone and the listener's AP activation generation still matches. Otherwise it rejects the connection with `transport_unauthorized_peer` (`src/app/WirelessLink.cpp`). The binding proves possession of that activation's PSK; it cannot tell the phone from a device the phone shares the network with (see [TCP endpoint binding](docs/wireless-handoff.md#tcp-endpoint-binding)). Wireless projection has run live on a test phone; wireless qualification ([#186](https://github.com/zucch1/android-auto-jetson/issues/186), [#187](https://github.com/zucch1/android-auto-jetson/issues/187)) remains open.
 
 ## Contract budgets referenced by interfaces
 

@@ -151,7 +151,7 @@ Nothing about grants is persisted. Cached desired settings may drive a fresh req
 
 ### 2.6 D-Bus sketch
 
-These are consumer-only additions to `org.custom.AndroidAutoReceiver1` (at `1.3.0` today), feature-detected through
+These are consumer-only additions to `org.custom.AndroidAutoReceiver1` (at `1.4.0` today), feature-detected through
 `GetCapabilities`. Names may change; the rules above may not.
 
 | Member | In → Out |
@@ -402,8 +402,9 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
   - a lower requested profile applies at the next negotiation;
   - a `screen` revoke removes use at once;
   - an explicit decoder choice never silently falls back (`docs/gpu-video.md` §14).
-  - Available today from #221: `ListPhones`, `GetPairingOutcome`, `SetProjectionMode`, `SetTransportEnabled`.
-    Stream format, display description and runtime settings remain separate #221 work.
+  - Available today from #221: `ListPhones`, `GetPairingOutcome`, `SetProjectionMode`, `SetTransportEnabled`, and
+    the 1.4.0 video settings (`ListVideoOptions`, `GetVideoSettings`, `SetVideoPath`, `SetVideoProfile`,
+    `ReportVideoPath`). The display description remains separate #221 work.
 - Live assumptions [A]:
   - the phone's video rate in native focus;
   - any audio reaction to native focus;
@@ -449,7 +450,7 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
 **Managed mode cannot be switched on in production** until rows 2-9 have landed. Before that, the helper accepts
 `managed` only together with a test flag, and every live check uses the test grantor (row 3). Each row that adds
 receiver methods takes the next receiver minor when it lands. Rows marked "helper" also take the next helper minor
-(after `1.6.0`, which #244 took). #85's settings (`docs/gpu-video.md` §14) may take a receiver minor first.
+(after `1.6.0`, which #244 took). #85's settings (`docs/gpu-video.md` §14) took receiver minor `1.4.0` first (#334).
 
 | # | PR | Minor | Live A26 check |
 |---|---|---|---|

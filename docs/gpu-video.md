@@ -1094,6 +1094,10 @@ operator flags stay.
 | 9 | Synthetic qualification (§16), including the matrix's synthetic rows, against an explicit provisional offer manifest | 3, 4, 5, 7, 8 |
 | 10 | Phone runs, including the matrix's live rows. The qualified path becomes `automatic`'s choice, from final capability and qualification results | 6, 9 |
 
+Status on main: 1 to 4 and 7 have landed. 5 has landed in the reference display (prototype, `gpu_upload`, then
+route A presentation). 6's control API landed as receiver contract 1.4.0 (§14). 8 has the decoder open pre-warm
+(#309). 9 and 10 remain.
+
 After this PR, 2, 3, 7, 5's prototype and 6's contract can proceed in parallel, and `gpu_upload` follows 2.
 4 waits for the owner. 8 can run
 alongside 5's integration.

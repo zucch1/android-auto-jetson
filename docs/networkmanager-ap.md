@@ -231,3 +231,6 @@ behavior and filesystem policy, not a physical DHCP lease or kernel firewall.
 RTL8822CE configured-channel operation, real five-second startup, phone join/revocation, effective
 kernel firewall isolation, Jetson RSS and installed-service/sandbox behavior
 remain **TARGET BLOCKED**. Task35 is not fully closed or target-accepted.
+Since then, live runs have shown the receiver-owned AP on channel 36 with the
+rebuilt driver and a phone joining it (#73, [jetson-wifi-driver.md](jetson-wifi-driver.md)).
+Installed-system qualification is still open (#191).

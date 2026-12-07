@@ -3,9 +3,12 @@
 Decision: **`aasdk-cpp20`** (native qualification, not target qualification).
 
 Pinned OpenCarDev AASDK `9bf6adf933665dee26532201719fac14a047ccf1`
-is built from the existing immutable effective stage. Its 566 original vendor
-files remain unchanged; only the previously locked GoogleTest patch is applied
-by `tools/deps/stage.py`. No new vendor patch or source pin is needed.
+is built from the existing immutable effective stage. Of its 566 original vendor
+files, two credential copies were later deleted and two files sanitized (see
+[PROVENANCE.md](../PROVENANCE.md)); the vendored tree now holds 564 files.
+`tools/deps/stage.py` applies the locked GoogleTest patch and the TLS credential
+patch (`deps/patches/aasdk-tls-credentials.patch`). No other vendor patch or
+source pin is needed.
 
 ## Build boundary
 

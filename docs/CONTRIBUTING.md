@@ -28,6 +28,7 @@ The public CI workflow (`.github/workflows/ci.yml`) executes independent, nonmat
 |---|---|
 | `ci/host-build-test` | Aggregator over 4 explicit parallel Ubuntu 24.04 host build/test shard jobs (`ci/host-build-test-shard (1..4/4)`), requiring positive completion outputs from all 4 shards under `if: always()`, covering AASDK ABI, IPC, protocol, transport, audio, display, wired E2E, recovery, target-safety, binary hardening, and `input_sensors_memory` memcheck (public required job) |
 | `ci/ipc-bench-600` | Dedicated 600 s `ipc-bench-happy-600` throughput gate. Runs in parallel with the host shards and reports to `ci/host-build-test` |
+| `ci/host-release-build` | Ubuntu 24.04 GCC 13 `host-release` build of the product targets (`aa-wireless-receiver`, `aa-wired-receiver`, `aa-dummy-display`, `aa-system-helper`, `aareceiver-consumer`); builds only, runs no tests (public job) |
 | `ci/decode-overlay-cross` | Synthetic cross fixture dependencies, AArch64 ELF verification, and external overlay provenance check (public job) |
 | `ci/base-validators` | Runs `tools/deps/check_manifest.py`, `tools/provenance/check.py`, and `tools/tls/scan.py` from `main` against the PR tree in a separate fresh-runner scrubbed environment; gates `ci/provenance-lint` (public job; optionally required in the ruleset) |
 | `ci/provenance-lint` | Requires `ci/base-validators` to have succeeded, then runs in-tree dependency lock checks (`check_manifest.py`), source/notice verification (`tools/provenance/check.sh`), scratch mutation tests, and protobuf audit verification (`protobuf_audit.py --check`, `audit_scenarios.py`) (public required job) |
@@ -257,10 +258,13 @@ suite before opening or merging a PR. On 8 GB Jetson hosts, pass `--parallel 2`
 (or use `cmake --build --preset host-release-low-mem`) to avoid running out of
 memory.
 
-CTest runs the host target-safety suites as `target_safety_*`. Tests create
-private scratch directories using the system temporary directory (`TMPDIR` on
-Unix). Acquisition tests use `/tmp` when they need to exercise the target scratch
-allowlist. Use a short checkout and `TMPDIR` for tests that use Unix sockets.
+CTest runs the host target-safety suites as `target_safety_*`. Each suite gets its
+own `TMPDIR` under the build directory (`build/<preset>/tmp/target_safety_<suite>`),
+so they can run in parallel. `sizing_admission`, `sizing_bundle` and
+`sizing_sqlite_stdin` keep the shallow system `TMPDIR` and run serially, because
+deep paths exceed their ancestor-watch ceiling. Acquisition tests use `/tmp` when
+they need to exercise the target scratch allowlist. Use a short checkout and
+`TMPDIR` for tests that use Unix sockets.
 See `tests/target_safety/assert_coverage.py` for suites excluded from CTest.
 
 Reproduce the independent provenance job (`ci/base-validators` + `ci/provenance-lint`)

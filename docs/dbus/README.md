@@ -25,8 +25,14 @@ current drop); the transport also retains a per-connection lifetime counter.
 
 ## Task 21 Acceptance Limits
 
-Task 21 delivers the checked contract and its in-process components, not a running
-service. (Note: The persistent D-Bus service export owning bus name `org.custom.AndroidAutoReceiver` and object path `/org/custom/AndroidAutoReceiver` was delivered subsequently in `aa::ipc::ControlBusService` and `aa-wired-receiver`). The following limits are explicit acceptance conditions for this task.
+This section is a historical record. Task 21 delivered the checked contract and
+its in-process components, not a running service. Later work delivered the
+service export (bus name `org.custom.AndroidAutoReceiver`, object path
+`/org/custom/AndroidAutoReceiver`) in `aa::ipc::ControlBusService`, used by
+`aa-wired-receiver` and `aa-wireless-receiver`. It emits all six signals of the
+current contract, and its bus loop refreshes the consumer owner at least once per
+second. The pairing-id budget below still applies. The following limits were the
+acceptance conditions for task 21.
 
 - Task 21 delivers the checked contract, the generated introspection, the
   in-process dispatch (`aa::ipc::ControlService`), the authorization semantics,
@@ -34,10 +40,10 @@ service. (Note: The persistent D-Bus service export owning bus name `org.custom.
   It does not deliver a persistent production-exported D-Bus service that owns the
   declared bus name `org.custom.AndroidAutoReceiver` and object path
   `/org/custom/AndroidAutoReceiver`.
-- The contract's five signals each have a typed event representation (the
+- The task 21 contract's five signals each had a typed event representation (the
   `ControlEvent` variant members `StateChanged`, `PairingRequested`,
   `PairingOpened`, `PairingClosed`, `DiagnosticEmitted`), but no production D-Bus
-  emitter is delivered in this task.
+  emitter was delivered in that task. `PairingCompleted` was added in `1.2.0`.
 - Owner-loss reconciliation is lookup-on-use:
   `ControlService::refresh_consumer_owner()` re-resolves the registered consumer's
   owned name through the credential lookup and revokes authority when ownership is
@@ -76,21 +82,25 @@ Typed errors added with the method:
 
 ## Contract versioning
 
-`ContractSemVer` is `1.2.0`. The major version is carried in the interface
+`ContractSemVer` is `1.4.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
-`GetPairingCandidate` and the two errors above; `1.2.0` adds `ListPhones`,
+`GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
 `GetPairingOutcome`, `PairingCompleted`, and capability keys `phones.list` and
-`pairing.outcomes`. Consumers feature-detect by reading `ContractSemVer` (or
-`contract.semver` and feature keys in `GetCapabilities`) and calling `1.1.0+` /
-`1.2.0+` methods only when advertised. An older receiver answers unknown methods
-with `org.freedesktop.DBus.Error.UnknownMethod`.
+`pairing.outcomes`; `1.3.0` added `SetProjectionMode` and `SetTransportEnabled`
+(keys `projection.mode` and `transport.control`); `1.4.0` added
+`ListVideoOptions`, `GetVideoSettings`, `SetVideoPath`, `SetVideoProfile` and
+`ReportVideoPath` (key `video.settings`). Consumers feature-detect by reading
+`ContractSemVer` (or `contract.semver` and feature keys in `GetCapabilities`)
+and calling newer methods only when advertised. An older receiver answers
+unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
+[INTEGRATION-CONTRACT.md](../INTEGRATION-CONTRACT.md) for the full method list.
 
 ## Validation
 
 - `tools/ipc/dbus_contract.py` runs in `check` (validate the checked XML) and
   `generate` (validate, then emit the introspection header) modes.
-- Validation is a structural allowlist: exactly 18 methods, 6 signals and
+- Validation is a structural allowlist: exactly 25 methods, 6 signals and
   one read-only property, with argument types restricted to scalars, the string
   map (`a{ss}`), and the bounded string-map array (`aa{ss}`) so bulk or
   high-rate payload shapes are rejected.

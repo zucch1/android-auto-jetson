@@ -4,7 +4,7 @@ Requires CMake >= 3.20, Ninja, Python >= 3.12, and a C/C++ compiler with C++20 s
 
 ## Dependencies
 
-The native host build and tests require system development packages (matching the package-install step of `.github/workflows/ci.yml`):
+The native host build and tests require system development packages (matching the package-install step of the host shard action, `.github/actions/host-build-test-shard/action.yml`):
 
 - **Build tools**: `cmake`, `ninja-build`, `pkg-config`, `binutils`, `g++` (or `clang`).
 - **Protobuf**: `libprotobuf-dev`, `protobuf-compiler` (versions must match; tested with 3.21.12).
@@ -17,7 +17,7 @@ The native host build and tests require system development packages (matching th
 
 ### Audio runtime setup for tests
 
-The audio pipeline route tests open the default output of the user session (`pipewiresink` auto-linked by the session manager and `pulsesink` driving against a Pulse server). Tests require an active user-session audio runtime with PipeWire, WirePlumber, and PipeWire-Pulse daemons, and a resolvable default sink (`@DEFAULT_AUDIO_SINK@`). In headless or container environments without an existing session, start the runtime daemons following the “Start user-session audio runtime for the audio pipeline tests” step in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
+The audio pipeline route tests open the default output of the user session (`pipewiresink` auto-linked by the session manager and `pulsesink` driving against a Pulse server). Tests require an active user-session audio runtime with PipeWire, WirePlumber, and PipeWire-Pulse daemons, and a resolvable default sink (`@DEFAULT_AUDIO_SINK@`). In headless or container environments without an existing session, start the runtime daemons following the “Start user-session audio runtime for the audio pipeline tests” step in [`.github/actions/host-build-test-shard/action.yml`](../.github/actions/host-build-test-shard/action.yml).
 
 ### Dependency staging
 
@@ -81,8 +81,8 @@ Each preset has a separate ignored `build/<preset>/` directory and exports `comp
 - D-Bus control contract and bus adapter (`aa_ipc_control`, `aa_ipc_dbus`)
 - Approved-phone trust store (`aa_trust`)
 - Privileged system helper (`aa_system_helper`, `aa-system-helper`)
-- Wired projection receiver (`aa_wired`, `aa-wired-receiver`)
-- Wireless handoff and link orchestration (`aa_wireless`)
+- Wired projection receiver and enrolment tool (`aa_wired`, `aa-wired-receiver`, `aa-wired-enrol`)
+- Wireless handoff, link orchestration and receiver (`aa_wireless`, `aa-wireless-receiver`)
 - Structured diagnostics and privacy logging (`aa_diagnostics`)
 - Deterministic session replay (`aa_replay`)
 - Performance and probe tools (`aa-ipc-bench`, `aa-decode-probe`, `aa-usb-aoa-probe`)

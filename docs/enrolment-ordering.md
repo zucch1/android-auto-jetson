@@ -250,5 +250,5 @@ The helper RPC is a versioned extension: an older installed helper fails closed 
 refuses `ReconcileBondsV1`, so the receiver keeps retrying and a newer helper with an older
 receiver admits nothing).
 The host suite does not qualify phone pairing, controller key persistence, HFP
-interoperability, AP association or live wireless projection. Issue #72 remains
-open: its persisted-key/controller reconnect failure needs separate live evidence.
+interoperability, AP association or live wireless projection. Issue #72 is closed:
+a live run on 2026-11-21 showed the phone reconnecting with the persisted link key.

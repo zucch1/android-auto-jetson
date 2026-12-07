@@ -61,7 +61,8 @@ private raw paths are not exported. Never invent missing historical bytes.
   this does not claim a live malformed-input injection. Blocked/reduced-scope
   matrices are not accepted by version 1; owner-signoff support is not inferred.
 - Task32 requires the exact task `32. Measure wired performance and two-hour soak`,
-  requires `aa-projection-perf/2`, validates against the v2 perf schema, then independently
+  requires `aa-projection-perf/2` or `aa-projection-perf/3` (wireless needs `/3`),
+  validates against that version's perf schema, then independently
   checks live/COMPLETE_LIVE, PASS, empty gaps/violations/invalid telemetry, zero
   crashes, complete observed **and active** windows >=1800 / >=7200 seconds,
   positive media counters, connected/surviving display, orderly collector stop,
@@ -132,8 +133,9 @@ not the factual completeness of its prose.
 
 ## CTest integration
 
-The host-only `wired_qualification` test runs this offline suite from CTest with
-a 120-second timeout. No target access, network, C++ rebuild or live evidence is
+The host-only `wired_qualification_1` to `wired_qualification_6` tests run this
+offline suite from CTest in six shards, each with a 180-second timeout
+(`ctest -R wired_qualification`). No target access, network, C++ rebuild or live evidence is
 needed for this test. It does not certify a real qualification package.
 `synthetic_capture.py` constructs complete live-shaped v2 samples and endpoint
 blocks for both windows; `fixture.py` passes those inputs through the real
