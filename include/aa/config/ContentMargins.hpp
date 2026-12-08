@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -30,14 +32,18 @@ public:
         ScreenInsets margins;
         friend bool operator==(const Geometry&, const Geometry&) = default;
     };
+    // Which offers may lead a session. The standalone wired receiver always
+    // offers its streams in one fixed order; the packaged service reorders
+    // them per phone, so any stream may lead.
+    enum class Primary { first, any };
     enum class Outcome { idle, next_session, pending, applied_live, not_acknowledged, restart_required };
     struct Status {
         Outcome outcome;
         std::optional<Geometry> effective;
     };
 
-    ContentMargins(Screen baseline, std::vector<ScreenExtent> supported)
-        : baseline_(std::move(baseline)), supported_(std::move(supported)) {}
+    ContentMargins(Screen baseline, std::vector<ScreenExtent> supported, Primary primary = Primary::any)
+        : baseline_(std::move(baseline)), supported_(std::move(supported)), primary_order_(primary) {}
     [[nodiscard]] core::Result<Outcome> set(Geometry, Clock::time_point);
     [[nodiscard]] Status status(Clock::time_point);
 
@@ -57,6 +63,7 @@ private:
 
     const Screen baseline_;
     const std::vector<ScreenExtent> supported_;
+    const Primary primary_order_;
     std::mutex mutex_;
     std::optional<Geometry> requested_;
     std::optional<Geometry> effective_;
@@ -71,5 +78,15 @@ private:
 };
 
 [[nodiscard]] std::string_view content_margins_outcome(ContentMargins::Outcome);
+
+// Field name reported when a screen leaves less than the pane floor above.
+inline constexpr std::string_view kSmallPaneField = "pane";
+
+// Checks a screen as it is offered: given in `profiles[0]` pixels, scaled to
+// every profile the phone may pick. Besides invalid_screen_field, the drawable
+// area (stream minus width/height margin and margins) must keep the
+// ContentMargins pane floor; otherwise returns kSmallPaneField. Empty means
+// valid. Live SetContentMargins requests and startup options share this rule.
+[[nodiscard]] std::string_view invalid_offered_screen(const Screen&, std::span<const ScreenExtent> profiles);
 
 } // namespace aa::config

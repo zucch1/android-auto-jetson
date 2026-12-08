@@ -78,6 +78,23 @@ public:
     Channel(const Channel&) = delete;
     Channel& operator=(const Channel&) = delete;
 
+    // Reply to the `margins` command: err without a sent request, err with a
+    // reason when the receiver refused it, dropped while an earlier request
+    // is still pending, otherwise ok with the receiver's outcome token.
+    static std::string margins_reply_line(
+        const std::optional<qt_adapter::ProjectionWidget::MarginReply>& reply) {
+        using Status = qt_adapter::ProjectionWidget::MarginReply::Status;
+        if (!reply) return "{\"event\":\"err\",\"cmd\":\"margins\"}";
+        switch (reply->status) {
+        case Status::refused: return "{\"event\":\"err\",\"cmd\":\"margins\",\"reason\":\"invalid_args\"}";
+        case Status::failed: return "{\"event\":\"err\",\"cmd\":\"margins\",\"reason\":\"failed\"}";
+        case Status::dropped: return "{\"event\":\"dropped\",\"cmd\":\"margins\",\"reason\":\"pending\"}";
+        case Status::accepted: break;
+        }
+        // Receiver outcome tokens are fixed lowercase words; no escaping needed.
+        return "{\"event\":\"ok\",\"cmd\":\"margins\",\"outcome\":\"" + reply->outcome + "\"}";
+    }
+
 private:
     static constexpr std::size_t kMaxLine = 512;
 
@@ -243,9 +260,8 @@ private:
                 const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), edge[i]);
                 parsed = parsed && error == std::errc{} && end == text.data() + text.size();
             }
-            const bool sent = parsed && widget_.request_content_margins({edge[0], edge[1], edge[2], edge[3]});
-            write_line(sent ? "{\"event\":\"ok\",\"cmd\":\"margins\"}"
-                            : "{\"event\":\"err\",\"cmd\":\"margins\"}");
+            write_line(margins_reply_line(parsed ? widget_.request_content_margins({edge[0], edge[1], edge[2], edge[3]})
+                                                 : std::nullopt));
             return;
         }
         if (tok[0] == "quit" && tok.size() == 1) {

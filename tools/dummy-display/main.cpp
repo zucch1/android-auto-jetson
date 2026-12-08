@@ -795,17 +795,24 @@ int display_main(int argc, char** argv) {
             contract_video_settings = has_cap("video.settings");
             if (has_cap("display.live_margins") && !test_live_ui_config) {
                 widget.set_margin_shortcuts([&](aa::config::ContentMargins::Geometry geometry) {
-                    if (margins_pending) return;
+                    using Reply = aa::display::qt_adapter::ProjectionWidget::MarginReply;
+                    if (margins_pending) return Reply{Reply::Status::dropped, {}};
                     const auto outcome = client->set_content_margins(geometry);
                     if (!outcome) {
                         widget.set_error("Could not change content margins");
-                    } else if (outcome.value() == "pending") {
+                        return Reply{outcome.error().code() == aa::ErrorCode::invalid_argument
+                                         ? Reply::Status::refused
+                                         : Reply::Status::failed,
+                                     {}};
+                    }
+                    if (outcome.value() == "pending") {
                         margins_pending = true;
                         margins_timer.setInterval(50);
                         widget.set_error("Waiting for phone to confirm margins");
                     } else {
                         widget.set_error("Margins saved. Restart projection to apply.");
                     }
+                    return Reply{Reply::Status::accepted, outcome.value()};
                 });
                 margins_timer.start();
             }

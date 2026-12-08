@@ -7,10 +7,9 @@ namespace aa::config {
 namespace {
 // Callers have already checked that the margins fit inside the extent.
 bool pane_too_small(const Screen& screen, ScreenExtent extent) {
-    if (!screen.margins) return false;
-    const auto& m = *screen.margins;
-    const std::uint64_t width = extent.width - m.left - m.right;
-    const std::uint64_t height = extent.height - m.top - m.bottom;
+    const auto m = screen.margins.value_or(ScreenInsets{});
+    const std::uint64_t width = std::uint64_t{extent.width} - screen.width_margin.value_or(0) - m.left - m.right;
+    const std::uint64_t height = std::uint64_t{extent.height} - screen.height_margin.value_or(0) - m.top - m.bottom;
     return width * ContentMargins::kMinPaneWidthDivisor < extent.width ||
            height * ContentMargins::kMinPaneHeightDivisor < extent.height;
 }
@@ -37,15 +36,20 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
                               value.extent.width, value.extent.height).empty()) {
         return Error{ErrorCode::invalid_argument};
     }
-    for (const auto extent : supported_) {
-        const auto baseline = scale_screen(baseline_, supported_.front(), extent);
-        const auto offered = with_margins(baseline, value, extent);
-        for (const auto candidate : supported_) {
-            const auto scaled = scale_screen(offered, extent, candidate);
-            if (!invalid_screen_field(scaled, candidate.width, candidate.height).empty() ||
-                pane_too_small(scaled, candidate)) {
-                return Error{ErrorCode::invalid_argument};
-            }
+    // A request may lead any later session, so check it as offered under
+    // every primary this receiver can use, including the rounding of the
+    // phone's later stream choice.
+    const auto primaries = primary_order_ == Primary::first
+                               ? std::span{supported_}.first(std::min<std::size_t>(1, supported_.size()))
+                               : std::span{supported_};
+    for (const auto primary : primaries) {
+        const auto baseline = scale_screen(baseline_, supported_.front(), primary);
+        std::vector<ScreenExtent> order{primary};
+        for (const auto extent : supported_) {
+            if (extent != primary) order.push_back(extent);
+        }
+        if (!invalid_offered_screen(with_margins(baseline, value, primary), order).empty()) {
+            return Error{ErrorCode::invalid_argument};
         }
     }
     requested_ = value;
@@ -136,6 +140,14 @@ void ContentMargins::fail_pending() {
     // Replies have no request ID. After a timeout on this link, a late
     // echo must never confirm a later request with the same pixel values.
     unacknowledged_ = sent_;
+}
+
+std::string_view invalid_offered_screen(const Screen& screen, std::span<const ScreenExtent> profiles) {
+    if (const auto field = invalid_screen_field(screen, profiles); !field.empty()) return field;
+    for (const auto profile : profiles) {
+        if (pane_too_small(scale_screen(screen, profiles.front(), profile), profile)) return kSmallPaneField;
+    }
+    return {};
 }
 
 std::string_view content_margins_outcome(ContentMargins::Outcome outcome) {

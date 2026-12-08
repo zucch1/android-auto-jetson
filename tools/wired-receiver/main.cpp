@@ -773,8 +773,16 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         if (!refusal.empty()) { std::fprintf(stderr, "%s\n", refusal.c_str()); return 2; }
     }
     for (const auto &profile : video_profiles) { extents.push_back({profile.width,profile.height}); }
-    if (const auto field = aa::config::invalid_screen_field(screen, extents); !field.empty()) {
-        std::fprintf(stderr, "invalid screen field: %.*s\n", static_cast<int>(field.size()), field.data());
+    if (const auto field = aa::config::invalid_offered_screen(screen, extents); !field.empty()) {
+        if (field == aa::config::kSmallPaneField) {
+            std::fprintf(stderr,
+                         "screen margins leave too small a pane: keep at least 1/%u of the width and 1/%u "
+                         "of the height of every offered stream (#335)\n",
+                         aa::config::ContentMargins::kMinPaneWidthDivisor,
+                         aa::config::ContentMargins::kMinPaneHeightDivisor);
+        } else {
+            std::fprintf(stderr, "invalid screen field: %.*s\n", static_cast<int>(field.size()), field.data());
+        }
         return 2;
     }
     // Settings whose behaviour behind them does not exist yet are never
@@ -908,7 +916,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     if (!no_bus && !test_live_ui_config && !resumable.margins &&
         !screen.width_margin.value_or(0) && !screen.height_margin.value_or(0) &&
         screen.pixel_aspect_ratio_e4.value_or(10000) == 10000) {
-        resumable.margins.emplace(screen, extents);
+        resumable.margins.emplace(screen, extents, aa::config::ContentMargins::Primary::first);
     }
     aa::app::WiredSessionConfig session_config{};
     if (resumable.margins) session_config.content_margins = &*resumable.margins;
