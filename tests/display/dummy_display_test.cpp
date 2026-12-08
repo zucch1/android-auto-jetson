@@ -1417,11 +1417,11 @@ struct ServiceHarness final {
     std::thread dispatch{};
     std::atomic<bool> running{true};
 
-    static std::unique_ptr<ServiceHarness> start() {
+    static std::unique_ptr<ServiceHarness> start(aa::config::ContentMargins* margins = nullptr) {
         auto harness = std::make_unique<ServiceHarness>();
         auto started = aa::ipc::ControlBusService::start(
             aa::ipc::ControlBusService::Config{aa::ipc::current_uid()},
-            aa::ipc::ControlBusService::Deps{harness->ids, harness->phones});
+            aa::ipc::ControlBusService::Deps{harness->ids, harness->phones, nullptr, {}, {}, {}, margins});
         if (!started.has_value()) {
             return nullptr;
         }
@@ -1447,6 +1447,67 @@ struct ServiceHarness final {
         }
     }
 };
+
+TEST(DummyDisplayContractRender, DelayedMarginStatusLetsVideoPumpKeepTicking) {
+    static_cast<void>(qt_app());
+    constexpr aa::config::ScreenExtent extent{1280, 720};
+    aa::config::ContentMargins margins{{}, {extent}};
+    static_cast<void>(margins.begin(extent));
+    margins.select(extent);
+    auto receiver = ServiceHarness::start(&margins);
+    ASSERT_TRUE(receiver);
+    auto connected = ControlBusClient::connect();
+    ASSERT_TRUE(connected);
+    auto& client = connected.value();
+    ASSERT_TRUE(client.register_consumer(BusName{"org.custom.DummyDisplayTestMarginStatus"}));
+    receiver->running.store(false);
+    receiver->dispatch.join();
+
+    // The receiver is still connected, with dispatch paused until after the
+    // GUI loop. A blocking status exchange would prevent repeated pump ticks.
+    QEventLoop loop;
+    QTimer pump;
+    aa::display::pump::configure(pump);
+    int ticks = 0;
+    QObject::connect(&pump, &QTimer::timeout, [&] {
+        static_cast<void>(client.wait_signal(Milliseconds{0}));
+        ++ticks;
+    });
+    const auto before = std::chrono::steady_clock::now();
+    const auto first = client.poll_content_margins_status();
+    ASSERT_TRUE(first);
+    ASSERT_FALSE(first.value());
+    QTimer status_timer;
+    int status_ticks = 0;
+    QObject::connect(&status_timer, &QTimer::timeout, [&] {
+        const auto status = client.poll_content_margins_status();
+        EXPECT_TRUE(status && !status.value());
+        ++status_ticks;
+    });
+    pump.start();
+    status_timer.start(20);
+    QTimer::singleShot(120, &loop, &QEventLoop::quit);
+    loop.exec();
+    status_timer.stop();
+    pump.stop();
+    EXPECT_GE(ticks, 5);
+    EXPECT_GE(status_ticks, 2);
+    EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::milliseconds{1000});
+
+    // Dispatch resumes and the same registered connection receives geometry.
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        ASSERT_TRUE(receiver->service->cycle(Milliseconds{10}));
+        static_cast<void>(client.wait_signal(Milliseconds{0}));
+        const auto status = client.poll_content_margins_status();
+        ASSERT_TRUE(status);
+        if (status.value()) {
+            EXPECT_EQ(status.value()->at("width"), "1280");
+            EXPECT_EQ(status.value()->at("outcome"), "idle");
+            return;
+        }
+    }
+    ADD_FAILURE() << "The delayed status reply was never delivered";
+}
 
 DecodeSessionFactory counting_factory(int* opens, DecodeSessionFactory inner) {
     return [opens, inner = std::move(inner)](const aa::consumer::DecodeConfig& config) {

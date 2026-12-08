@@ -702,11 +702,12 @@ int display_main(int argc, char** argv) {
     bool margins_pending = false;
     QObject::connect(&margins_timer, &QTimer::timeout, [&] {
         if (!margins_pending && controller->state() != DisplayState::projecting) return;
-        const auto status = client->get_content_margins_status();
-        if (!status) return;
-        widget.set_content_margins(effective_margins(status.value()));
-        const auto outcome = status.value().find("outcome");
-        if (!margins_pending || outcome == status.value().end() || outcome->second == "pending") return;
+        const auto status = client->poll_content_margins_status();
+        if (!status || !status.value()) return;
+        const auto& fields = *status.value();
+        widget.set_content_margins(effective_margins(fields));
+        const auto outcome = fields.find("outcome");
+        if (!margins_pending || outcome == fields.end() || outcome->second == "pending") return;
         margins_pending = false;
         margins_timer.setInterval(250);
         widget.set_error(outcome->second == "applied_live" ? "" : "Margins saved. Restart projection to apply.");

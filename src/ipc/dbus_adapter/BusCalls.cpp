@@ -37,6 +37,22 @@ core::Result<std::uint32_t> BusConnection::send_message(MessageType type,
     return serial;
 }
 
+core::Result<std::uint32_t> BusConnection::try_send_message(MessageType type,
+                                                            const MessageWriter& message) {
+    if (fd_ < 0) return Error{ErrorCode::transport_closed};
+    const auto serial = next_serial_++;
+    const auto bytes = message.build(type, serial);
+    const auto count = ::send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return Error{ErrorCode::timeout};
+    }
+    if (count < 0 || static_cast<std::size_t>(count) != bytes.size()) {
+        close_connection();
+        return Error{ErrorCode::transport_closed};
+    }
+    return serial;
+}
+
 core::Result<ParsedMessage> BusConnection::await_reply(std::uint32_t serial,
                                                        const BusName& expected_sender, bool sensitive) {
     sensitive_receive_ = sensitive_receive_ || sensitive;
