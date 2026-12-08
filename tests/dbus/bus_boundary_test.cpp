@@ -475,7 +475,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x35, 0x2e, 0x31, 0x00};
+                                             0x31, 0x2e, 0x36, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -483,7 +483,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.5.1");
+    EXPECT_EQ(value.value(), "1.6.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -507,8 +507,8 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     const std::vector<std::uint8_t> expected{
         0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
-        0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x35,
-        0x2e, 0x31, 0x00};
+        0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x36,
+        0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto array_length = cursor.read_u32();
@@ -525,7 +525,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.5.1");
+    EXPECT_EQ(value.value(), "1.6.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -548,7 +548,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.5.1");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.6.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -728,7 +728,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.5.1");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.6.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1311,7 +1311,11 @@ TEST(BusBoundary, VideoSettingsDeclareEveryOfferBeginPhoneCanReturn) {
     std::vector<std::optional<aa::ipc::Viewport>> viewports{std::nullopt};
     for (const auto width : std::array<std::uint16_t, 8>{0, 640, 800, 1024, 1280, 1600, 1920, 4000}) {
         for (const auto height : std::array<std::uint16_t, 8>{0, 400, 480, 600, 720, 900, 1080, 3000}) {
-            viewports.push_back(aa::ipc::Viewport{width, height, 160});
+            // DPI and path are varied too, so a later begin_phone() branch
+            // keyed on either cannot return an undeclared offer unnoticed.
+            for (const auto dpi : std::array<std::uint32_t, 4>{0, 120, 160, 640}) {
+                viewports.push_back(aa::ipc::Viewport{width, height, dpi});
+            }
         }
     }
     for (const auto& [profiles, operator_profiles] : std::vector<std::pair<std::vector<aa::protocol::VideoProfile>, bool>>{
@@ -1320,14 +1324,19 @@ TEST(BusBoundary, VideoSettingsDeclareEveryOfferBeginPhoneCanReturn) {
         const auto offers = settings.margin_offers();
         std::vector<std::string> settings_names{std::string{aa::ipc::kAutomaticVideo}};
         for (const auto& profile : profiles) settings_names.push_back(aa::config::video_profile_name(profile));
-        for (const auto& name : settings_names) {
-            ASSERT_TRUE(settings.set_profile(name)) << name;
-            for (const auto& viewport : viewports) {
-                const auto offer = aa::config::offer_extents(settings.begin_phone(viewport));
-                settings.end_phone();
-                if (offer.empty()) continue;
-                EXPECT_NE(std::ranges::find(offers, offer), offers.end())
-                    << name << ' ' << (viewport ? viewport->width : 0) << 'x' << (viewport ? viewport->height : 0);
+        for (const auto path : {aa::ipc::kAutomaticVideo, aa::ipc::kSoftwareVideo, aa::ipc::kCopyVideo,
+                                aa::ipc::kZeroCopyVideo}) {
+            ASSERT_TRUE(settings.set_path(path)) << path;
+            for (const auto& name : settings_names) {
+                ASSERT_TRUE(settings.set_profile(name)) << name;
+                for (const auto& viewport : viewports) {
+                    const auto offer = aa::config::offer_extents(settings.begin_phone(viewport));
+                    settings.end_phone();
+                    if (offer.empty()) continue;
+                    EXPECT_NE(std::ranges::find(offers, offer), offers.end())
+                        << path << ' ' << name << ' ' << (viewport ? viewport->width : 0) << 'x'
+                        << (viewport ? viewport->height : 0) << '@' << (viewport ? viewport->dpi : 0);
+                }
             }
         }
     }
@@ -1384,4 +1393,36 @@ TEST(BusBoundary, ContentMarginsAreConsumerOnlyAndReportTheActiveGeometry) {
     ASSERT_TRUE(status);
     EXPECT_EQ(status.value().at("outcome"), "applied_live");
     EXPECT_EQ(status.value().at("left"), "854");
+    EXPECT_FALSE(status.value().contains("reason"));
+}
+
+TEST(BusBoundary, ContentMarginsStatusReportsARequestSkippedAtSessionStart) {
+    using Margins = aa::config::ContentMargins;
+    constexpr aa::config::ScreenExtent primary{1280, 720};
+    constexpr aa::config::ScreenExtent fallback{800, 480};
+    Margins margins{{}, {{primary, fallback}}};
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones, nullptr, {}, {}, {}, &margins});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    EXPECT_EQ(client.value().set_content_margins({primary, {1, 479, 0, 0}}).value(), "next_session");
+    EXPECT_FALSE(client.value().get_content_margins_status().value().contains("reason"));
+    // The session starts on an offer the receiver did not declare.
+    EXPECT_EQ(margins.begin(std::array{fallback, primary}).margins, std::nullopt);
+    margins.select(fallback);
+    const auto skipped = client.value().get_content_margins_status();
+    ASSERT_TRUE(skipped);
+    EXPECT_EQ(skipped.value().at("outcome"), "next_session");
+    EXPECT_EQ(skipped.value().at("reason"), "offer_unchecked");
+    EXPECT_EQ(skipped.value().at("left"), "0");
+    margins.end();
+    EXPECT_EQ(margins.begin(std::array{primary, fallback}).margins, (aa::config::ScreenInsets{1, 479, 0, 0}));
+    EXPECT_FALSE(client.value().get_content_margins_status().value().contains("reason"));
 }

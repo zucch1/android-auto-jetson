@@ -43,6 +43,11 @@ public:
     struct Status {
         Outcome outcome;
         std::optional<Geometry> effective;
+        // The last session start fell back to the baseline because its offer
+        // was not declared or the stored request did not keep the floor in
+        // it. Cleared by the next accepted request or a session start that
+        // advertises it.
+        bool skipped{};
     };
 
     // `baseline` is given in the first offer's primary pixels. Empty offers
@@ -55,7 +60,8 @@ public:
     // its primary's pixels. The requested margins are advertised only when
     // that offer is one of the constructor's offers and the snapshot keeps the
     // pane floor for every stream in it; otherwise the baseline alone is
-    // advertised, so an unchecked offer can never carry a small pane. A
+    // advertised, so an unchecked offer can never carry a small pane, and
+    // status() reports the request as skipped. A
     // managed wired worker can use the snapshot at launch but cannot take a
     // live request.
     [[nodiscard]] Screen begin(std::span<const ScreenExtent> offer, bool live = true);
@@ -80,12 +86,16 @@ private:
     std::optional<Geometry> effective_;
     std::optional<Geometry> confirmed_;
     std::optional<ScreenExtent> primary_;
+    // The offer begin() took for this link: every stream select() can carry
+    // an echoed geometry to.
+    std::vector<ScreenExtent> active_;
     Screen advertised_;
     Outcome outcome_{Outcome::idle};
     Clock::time_point deadline_{};
     bool live_{};
     bool sent_{};
     bool unacknowledged_{};
+    bool skipped_{};
 };
 
 [[nodiscard]] std::string_view content_margins_outcome(ContentMargins::Outcome);

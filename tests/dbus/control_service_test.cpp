@@ -11,7 +11,9 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -84,7 +86,7 @@ TEST(ControlService, StateCapabilitiesAndPingStayOpenToAnyCaller) {
     EXPECT_EQ(snapshot.projection, ProjectionState::stopped);
     EXPECT_EQ(snapshot.consumer, aa::core::ConsumerId{});
     EXPECT_EQ(caps.at("contract.interface"), aa::ipc::kContractInterface);
-    EXPECT_EQ(caps.at("contract.semver"), "1.5.1");
+    EXPECT_EQ(caps.at("contract.semver"), "1.6.0");
     EXPECT_EQ(caps.at("phones.list"), "true");
     EXPECT_EQ(caps.at("pairing.outcomes"), "true");
     EXPECT_GT(stamp, 0U);
@@ -972,6 +974,96 @@ TEST(ControlService, ContentMarginsLiveUpdateKeepsTheFloorInTheExactSentEdges) {
     // 2 / 958 leaves exactly 320 px and is sent as given.
     ASSERT_EQ(margins.set({selected, {0, 0, 2, 958}}, now).value(), Margins::Outcome::pending);
     EXPECT_EQ(margins.take(now), (aa::config::ScreenInsets{0, 0, 2, 958}));
+}
+
+TEST(ControlService, ContentMarginsLiveUpdateKeepsTheFloorAcrossSameLinkReselection) {
+    using Margins = aa::config::ContentMargins;
+    using Outcome = Margins::Outcome;
+    constexpr aa::config::ScreenExtent small{800, 480};
+    constexpr aa::config::ScreenExtent hd{1280, 720};
+    constexpr aa::config::ScreenExtent full{1920, 1080};
+    constexpr auto now = Margins::Clock::time_point{};
+    const std::array offer{small, hd, full};
+    // Standalone order 800x480, 720p, 1080p; the phone selects 720p.
+    const auto selected_hd = [&] {
+        auto margins = std::make_unique<Margins>(aa::config::Screen{}, std::vector<Margins::Offer>{{small, hd, full}});
+        static_cast<void>(margins->begin(offer));
+        margins->select(hd);
+        return margins;
+    };
+    // Left 1 / right 959 is exactly 320 px at 720p and passes the startup
+    // check through 800x480 (1 / 599 -> 200 px, then 2 / 1438 -> 480 px). But
+    // a reselection of 1080p on this link carries the echo straight to
+    // 2 / 1439: 479 px. Refused before anything is sent (#335).
+    {
+        auto margins = selected_hd();
+        EXPECT_EQ(margins->set({hd, {0, 0, 1, 959}}, now).error().code(), ErrorCode::invalid_argument);
+        EXPECT_FALSE(margins->take(now));
+    }
+    // Stored for a later session it is fine: a fresh discovery starts from
+    // the 800x480 primary and gives 480 px at 1080p.
+    {
+        Margins margins{{}, {{small, hd, full}}};
+        EXPECT_EQ(margins.set({hd, {0, 0, 1, 959}}, now).value(), Outcome::next_session);
+        static_cast<void>(margins.begin(offer));
+        margins.select(full);
+        EXPECT_EQ(margins.status(now).effective, (Margins::Geometry{full, {0, 0, 2, 1438}}));
+    }
+    // 2 / 958 and 0 / 960 keep the floor in every carry; reselection gives
+    // the consumer the same scaled edges the display crops.
+    for (const auto& [edges, at_small, at_full] :
+         std::vector<std::tuple<aa::config::ScreenInsets, aa::config::ScreenInsets, aa::config::ScreenInsets>>{
+             {{0, 0, 2, 958}, {0, 0, 1, 599}, {0, 0, 3, 1437}},
+             {{0, 0, 0, 960}, {0, 0, 0, 600}, {0, 0, 0, 1440}}}) {
+        auto margins = selected_hd();
+        ASSERT_EQ(margins->set({hd, edges}, now).value(), Outcome::pending);
+        ASSERT_EQ(margins->take(now), edges);
+        margins->acknowledge(edges, now);
+        ASSERT_EQ(margins->status(now).outcome, Outcome::applied_live);
+        margins->select(std::nullopt);
+        margins->select(full);
+        const auto carried = margins->status(now).effective;
+        ASSERT_TRUE(carried);
+        EXPECT_EQ(*carried, (Margins::Geometry{full, at_full}));
+        EXPECT_GE((full.width - carried->margins.left - carried->margins.right) * Margins::kMinPaneWidthDivisor,
+                  full.width);
+        margins->select(std::nullopt);
+        margins->select(small);
+        EXPECT_EQ(margins->status(now).effective, (Margins::Geometry{small, at_small}));
+    }
+}
+
+TEST(ControlService, ContentMarginsReportARequestSkippedAtSessionStart) {
+    using Margins = aa::config::ContentMargins;
+    using Outcome = Margins::Outcome;
+    constexpr aa::config::ScreenExtent primary{1280, 720};
+    constexpr aa::config::ScreenExtent fallback{800, 480};
+    constexpr auto now = Margins::Clock::time_point{};
+    const Margins::Geometry tall{primary, {1, 479, 0, 0}};
+    Margins margins{{}, {{primary, fallback}}};
+    EXPECT_FALSE(margins.status(now).skipped);
+    ASSERT_EQ(margins.set(tall, now).value(), Outcome::next_session);
+    EXPECT_FALSE(margins.status(now).skipped);
+    // Undeclared offer: projection runs on the baseline and the stored
+    // request is reported as skipped, not as still waiting.
+    EXPECT_EQ(margins.begin(std::array{fallback, primary}).margins, std::nullopt);
+    EXPECT_EQ(margins.status(now).outcome, Outcome::next_session);
+    EXPECT_TRUE(margins.status(now).skipped);
+    margins.end();
+    EXPECT_TRUE(margins.status(now).skipped);
+    // A declared offer advertises it and clears the report.
+    EXPECT_EQ(margins.begin(std::array{primary, fallback}).margins, tall.margins);
+    EXPECT_FALSE(margins.status(now).skipped);
+    margins.end();
+    // A newly accepted request clears it too.
+    static_cast<void>(margins.begin(std::array{fallback, primary}));
+    ASSERT_TRUE(margins.status(now).skipped);
+    ASSERT_TRUE(margins.set({primary, {0, 0, 640, 0}}, now));
+    EXPECT_FALSE(margins.status(now).skipped);
+    // Without a stored request there is nothing to skip.
+    Margins fresh{{}, {{primary, fallback}}};
+    static_cast<void>(fresh.begin(std::array{fallback, primary}));
+    EXPECT_FALSE(fresh.status(now).skipped);
 }
 
 TEST(ControlService, ContentMarginsAdvertiseOnlyForAnOfferTheyChecked) {

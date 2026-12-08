@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.5.1"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.6.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -226,6 +226,7 @@
       <arg name="right" type="u" direction="in"/>
       <arg name="outcome" type="s" direction="out"/>
     </method>
+    <!-- 1.6.0 adds the optional "reason" key (offer_unchecked). -->
     <method name="GetContentMarginsStatus">
       <arg name="status" type="a{ss}" direction="out"/>
     </method>

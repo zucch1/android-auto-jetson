@@ -21,6 +21,15 @@ Screen with_margins(Screen screen, ContentMargins::Geometry value, ScreenExtent 
     return screen;
 }
 
+// The screen select() carries an echoed geometry to when the phone selects
+// `to` on the same link without a new discovery. set() checks it for every
+// stream in the active offer, so a reselection cannot shrink the pane.
+Screen carried(ContentMargins::Geometry echoed, ScreenExtent to) { return with_margins({}, echoed, to); }
+
+bool keeps_floor(const Screen& screen, ScreenExtent extent) {
+    return invalid_screen_field(screen, extent.width, extent.height).empty() && !pane_too_small(screen, extent);
+}
+
 std::vector<ContentMargins::Offer> non_empty(std::vector<ContentMargins::Offer> offers) {
     std::erase_if(offers, [](const auto& offer) { return offer.empty(); });
     return offers;
@@ -51,9 +60,12 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
     }
     // A live update sends these exact edges for the stream in use: reject
     // oversized input before scaling it and keep the floor without rounding.
-    const auto live = with_margins({}, value, value.extent);
-    if (!invalid_screen_field(live, value.extent.width, value.extent.height).empty() ||
-        pane_too_small(live, value.extent)) {
+    if (!keeps_floor(carried(value, value.extent), value.extent)) return Error{ErrorCode::invalid_argument};
+    // Once echoed, these edges stay on the link: a stop and start that selects
+    // another stream of the active offer gets them carried by select(). Check
+    // that carry for every stream the phone can still select on this link.
+    const bool goes_live = effective_ && live_ && !unacknowledged_;
+    if (goes_live && !std::ranges::all_of(active_, [&](ScreenExtent to) { return keeps_floor(carried(value, to), to); })) {
         return Error{ErrorCode::invalid_argument};
     }
     // A request may also lead any later session: check the startup screen
@@ -65,9 +77,10 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
         if (!invalid_offered_screen(startup, offer).empty()) return Error{ErrorCode::invalid_argument};
     }
     requested_ = value;
+    skipped_ = false;
     if (!effective_) {
         outcome_ = primary_ && !live_ ? Outcome::restart_required : Outcome::next_session;
-    } else if (!live_ || unacknowledged_) {
+    } else if (!goes_live) {
         outcome_ = Outcome::restart_required;
     } else {
         outcome_ = Outcome::pending;
@@ -80,7 +93,7 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
 ContentMargins::Status ContentMargins::status(Clock::time_point now) {
     const std::lock_guard lock(mutex_);
     expire(now);
-    return {outcome_, effective_};
+    return {outcome_, effective_, skipped_};
 }
 
 Screen ContentMargins::begin(std::span<const ScreenExtent> offer, bool live) {
@@ -90,6 +103,8 @@ Screen ContentMargins::begin(std::span<const ScreenExtent> offer, bool live) {
     sent_ = false;
     effective_.reset();
     confirmed_.reset();
+    active_.assign(offer.begin(), offer.end());
+    skipped_ = false;
     if (offer.empty() || supported_.empty()) {
         primary_.reset();
         advertised_ = baseline_;
@@ -100,9 +115,14 @@ Screen ContentMargins::begin(std::span<const ScreenExtent> offer, bool live) {
     const bool checked = std::ranges::any_of(offers_, [&](const Offer& known) {
         return std::ranges::equal(known, offer);
     });
-    if (requested_ && checked) {
-        auto startup = with_margins(advertised_, *requested_, offer.front());
-        if (invalid_offered_screen(startup, offer).empty()) advertised_ = std::move(startup);
+    if (!requested_) return advertised_;
+    auto startup = with_margins(advertised_, *requested_, offer.front());
+    if (checked && invalid_offered_screen(startup, offer).empty()) {
+        advertised_ = std::move(startup);
+    } else {
+        // Keep projecting on the baseline, but let the consumer tell this
+        // request apart from one still waiting for its session.
+        skipped_ = true;
     }
     return advertised_;
 }
@@ -113,7 +133,7 @@ void ContentMargins::select(std::optional<ScreenExtent> extent) {
     fail_pending();
     effective_.reset();
     if (extent && primary_) {
-        const auto screen = confirmed_ ? with_margins({}, *confirmed_, *extent)
+        const auto screen = confirmed_ ? carried(*confirmed_, *extent)
                                        : scale_screen(advertised_, *primary_, *extent);
         effective_ = Geometry{*extent, screen.margins.value_or(ScreenInsets{})};
     }
@@ -125,6 +145,7 @@ void ContentMargins::end() {
     effective_.reset();
     confirmed_.reset();
     primary_.reset();
+    active_.clear();
     unacknowledged_ = false;
 }
 
