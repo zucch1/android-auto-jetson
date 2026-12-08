@@ -578,7 +578,8 @@ def _alive(pid: int) -> bool:
     """A live (not zombie) process."""
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except (FileNotFoundError, IndexError):
+    except (FileNotFoundError, ProcessLookupError, IndexError):
+        # The process can exit between open() and read(); /proc then reports ESRCH.
         return False
     return state != "Z"
 
