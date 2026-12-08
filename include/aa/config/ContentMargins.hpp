@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -32,24 +33,32 @@ public:
         ScreenInsets margins;
         friend bool operator==(const Geometry&, const Geometry&) = default;
     };
-    // Which offers may lead a session. The standalone wired receiver always
-    // offers its streams in one fixed order; the packaged service reorders
-    // them per phone, so any stream may lead.
-    enum class Primary { first, any };
+    // One stream list exactly as a receiver offers it to the phone: the first
+    // stream is the primary the startup screen is given in, and the phone may
+    // select any of them. Each receiver passes every offer its own offer
+    // builder can produce (#335), so a request is checked against what is
+    // really sent rather than against guessed stream orders.
+    using Offer = std::vector<ScreenExtent>;
     enum class Outcome { idle, next_session, pending, applied_live, not_acknowledged, restart_required };
     struct Status {
         Outcome outcome;
         std::optional<Geometry> effective;
     };
 
-    ContentMargins(Screen baseline, std::vector<ScreenExtent> supported, Primary primary = Primary::any)
-        : baseline_(std::move(baseline)), supported_(std::move(supported)), primary_order_(primary) {}
+    // `baseline` is given in the first offer's primary pixels. Empty offers
+    // are ignored; with none, every request is refused.
+    ContentMargins(Screen baseline, std::vector<Offer> offers);
     [[nodiscard]] core::Result<Outcome> set(Geometry, Clock::time_point);
     [[nodiscard]] Status status(Clock::time_point);
 
-    // Take the startup snapshot in the primary offer's pixels. A managed wired
-    // worker can use the snapshot at launch but cannot take a live request.
-    [[nodiscard]] Screen begin(ScreenExtent primary, bool live = true);
+    // Take the startup snapshot for the offer this session really sends, in
+    // its primary's pixels. The requested margins are advertised only when
+    // that offer is one of the constructor's offers and the snapshot keeps the
+    // pane floor for every stream in it; otherwise the baseline alone is
+    // advertised, so an unchecked offer can never carry a small pane. A
+    // managed wired worker can use the snapshot at launch but cannot take a
+    // live request.
+    [[nodiscard]] Screen begin(std::span<const ScreenExtent> offer, bool live = true);
     void select(std::optional<ScreenExtent>);
     void end();
 
@@ -62,8 +71,10 @@ private:
     void fail_pending();
 
     const Screen baseline_;
+    const std::vector<Offer> offers_;
+    // Every stream in any offer, first-seen order; supported_.front() is the
+    // baseline's reference extent.
     const std::vector<ScreenExtent> supported_;
-    const Primary primary_order_;
     std::mutex mutex_;
     std::optional<Geometry> requested_;
     std::optional<Geometry> effective_;

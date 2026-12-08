@@ -916,7 +916,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     if (!no_bus && !test_live_ui_config && !resumable.margins &&
         !screen.width_margin.value_or(0) && !screen.height_margin.value_or(0) &&
         screen.pixel_aspect_ratio_e4.value_or(10000) == 10000) {
-        resumable.margins.emplace(screen, extents, aa::config::ContentMargins::Primary::first);
+        // The session offers video_profiles in this one fixed order (see
+        // service_descriptors below), so that is the only offer to check.
+        resumable.margins.emplace(screen, std::vector<aa::config::ContentMargins::Offer>{extents});
     }
     aa::app::WiredSessionConfig session_config{};
     if (resumable.margins) session_config.content_margins = &*resumable.margins;

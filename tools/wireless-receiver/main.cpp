@@ -179,14 +179,6 @@ struct ProjectionSockets final {
     }
 };
 
-std::vector<config::ScreenExtent> stream_extents(const Options& options) {
-    std::vector<config::ScreenExtent> extents;
-    for (const auto& profile : options.video_profiles) {
-        extents.push_back({profile.width, profile.height});
-    }
-    return extents;
-}
-
 int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper::BusClient& helper,
                 app::WirelessReceiver& receiver, ipc::PairingIdSource& ids, ipc::PhoneDirectory& phones,
                 Runtime::Clock::time_point deadline) {
@@ -234,7 +226,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         }
         return {};
     };
-    config::ContentMargins margins{{}, stream_extents(options)};
+    config::ContentMargins margins{{}, video_settings.margin_offers()};
     WiredWorker wired;
     auto bus = ipc::ControlBusService::start({ipc::current_uid()},
         {ids, phones, &receiver.confirmation(),
@@ -285,8 +277,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (!sockets) return false;
             const auto profiles = video_settings.begin_phone(bus.value().service().viewport());
             if (profiles.empty()) return false;
-            const auto& primary = profiles.front();
-            const auto screen = margins.begin({primary.width, primary.height}, false);
+            const auto screen = margins.begin(config::offer_extents(profiles), false);
             if (!wired.start(wired_executable, candidate, store_path, sockets->input.native_handle(),
                              profiles, screen.margins)) {
                 margins.end();
@@ -460,7 +451,7 @@ int receiver_main(int argc, char **argv) {
         return 3;
     }
     if (!check_projection_credentials()) return 3;
-    config::ContentMargins margins{{}, stream_extents(*options)};
+    config::ContentMargins margins{{}, standalone_margin_offers(*options)};
     auto bus = aa::ipc::ControlBusService::start({aa::ipc::current_uid()},
                                                  {ids, phones, &receiver.confirmation(),
                                                   [&receiver] { return receiver.active(); }, {}, {}, &margins});

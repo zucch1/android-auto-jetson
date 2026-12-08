@@ -2,6 +2,7 @@
 #include "harness.hpp"
 #include "../session/Fakes.hpp"
 #include "../../src/transport/tls_adapter/TlsRecordCodec.hpp"
+#include <aa/config/VideoProfiles.hpp>
 #include <aa/ipc/TestVideoUiConfig.hpp>
 #include <aa/transport/UsbByteTransport.hpp>
 #include <gtest/gtest.h>
@@ -61,7 +62,8 @@ protected:
     std::unique_ptr<tr::UsbByteTransport> transport;
     CheckpointEndpoint* endpoint{};
     std::optional<aa::config::ScreenInsets> startup_margins;
-    aa::config::ContentMargins margins{{}, {{1280, 720}}};
+    // The session offers the default profiles; declare exactly that offer.
+    aa::config::ContentMargins margins{{}, {aa::config::offer_extents(aa::config::default_video_profiles())}};
     aa::app::WiredSession session;
     wiredtest::RecordingSink sink;
     Codec phone{aa::tls::Policy{[] { return true; }, aa::tls::Mode::encryption_only_compatibility}, Codec::Role::server};

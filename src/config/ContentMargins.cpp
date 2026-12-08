@@ -20,7 +20,26 @@ Screen with_margins(Screen screen, ContentMargins::Geometry value, ScreenExtent 
     screen.margins = scale_screen(geometry, value.extent, to).margins;
     return screen;
 }
+
+std::vector<ContentMargins::Offer> non_empty(std::vector<ContentMargins::Offer> offers) {
+    std::erase_if(offers, [](const auto& offer) { return offer.empty(); });
+    return offers;
 }
+
+std::vector<ScreenExtent> union_of(const std::vector<ContentMargins::Offer>& offers) {
+    std::vector<ScreenExtent> extents;
+    for (const auto& offer : offers) {
+        for (const auto extent : offer) {
+            if (std::ranges::find(extents, extent) == extents.end()) extents.push_back(extent);
+        }
+    }
+    return extents;
+}
+
+} // namespace
+
+ContentMargins::ContentMargins(Screen baseline, std::vector<Offer> offers)
+    : baseline_(std::move(baseline)), offers_(non_empty(std::move(offers))), supported_(union_of(offers_)) {}
 
 core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock::time_point now) {
     const std::lock_guard lock(mutex_);
@@ -30,27 +49,20 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
         (effective_ && value.extent != effective_->extent)) {
         return Error{ErrorCode::invalid_argument};
     }
-    // Reject oversized input before scaling it and check every possible
-    // startup offer for rounding and for the operator's stream margins.
-    if (!invalid_screen_field(with_margins({}, value, value.extent),
-                              value.extent.width, value.extent.height).empty()) {
+    // A live update sends these exact edges for the stream in use: reject
+    // oversized input before scaling it and keep the floor without rounding.
+    const auto live = with_margins({}, value, value.extent);
+    if (!invalid_screen_field(live, value.extent.width, value.extent.height).empty() ||
+        pane_too_small(live, value.extent)) {
         return Error{ErrorCode::invalid_argument};
     }
-    // A request may lead any later session, so check it as offered under
-    // every primary this receiver can use, including the rounding of the
-    // phone's later stream choice.
-    const auto primaries = primary_order_ == Primary::first
-                               ? std::span{supported_}.first(std::min<std::size_t>(1, supported_.size()))
-                               : std::span{supported_};
-    for (const auto primary : primaries) {
-        const auto baseline = scale_screen(baseline_, supported_.front(), primary);
-        std::vector<ScreenExtent> order{primary};
-        for (const auto extent : supported_) {
-            if (extent != primary) order.push_back(extent);
-        }
-        if (!invalid_offered_screen(with_margins(baseline, value, primary), order).empty()) {
-            return Error{ErrorCode::invalid_argument};
-        }
+    // A request may also lead any later session: check the startup screen
+    // begin() would advertise for every offer this receiver can send, scaled
+    // to each stream the phone may select from it.
+    for (const auto& offer : offers_) {
+        const auto primary = offer.front();
+        const auto startup = with_margins(scale_screen(baseline_, supported_.front(), primary), value, primary);
+        if (!invalid_offered_screen(startup, offer).empty()) return Error{ErrorCode::invalid_argument};
     }
     requested_ = value;
     if (!effective_) {
@@ -71,16 +83,27 @@ ContentMargins::Status ContentMargins::status(Clock::time_point now) {
     return {outcome_, effective_};
 }
 
-Screen ContentMargins::begin(ScreenExtent primary, bool live) {
+Screen ContentMargins::begin(std::span<const ScreenExtent> offer, bool live) {
     const std::lock_guard lock(mutex_);
     fail_pending();
-    primary_ = primary;
     live_ = live;
     sent_ = false;
     effective_.reset();
     confirmed_.reset();
-    advertised_ = scale_screen(baseline_, supported_.front(), primary);
-    if (requested_) advertised_ = with_margins(advertised_, *requested_, primary);
+    if (offer.empty() || supported_.empty()) {
+        primary_.reset();
+        advertised_ = baseline_;
+        return advertised_;
+    }
+    primary_ = offer.front();
+    advertised_ = scale_screen(baseline_, supported_.front(), offer.front());
+    const bool checked = std::ranges::any_of(offers_, [&](const Offer& known) {
+        return std::ranges::equal(known, offer);
+    });
+    if (requested_ && checked) {
+        auto startup = with_margins(advertised_, *requested_, offer.front());
+        if (invalid_offered_screen(startup, offer).empty()) advertised_ = std::move(startup);
+    }
     return advertised_;
 }
 

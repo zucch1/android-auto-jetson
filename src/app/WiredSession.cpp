@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/app/WiredSession.hpp>
+#include <aa/config/VideoProfiles.hpp>
 #include <aa/core/Deadline.hpp>
 #include <aa/ipc/TestVideoUiConfig.hpp>
 
@@ -330,8 +331,7 @@ core::Result<std::size_t> WiredSession::announce_services() {
     if (config_.content_margins) {
         for (auto& service : discovery.services) {
             if (auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) {
-                const auto& primary = video->profiles.front();
-                video->screen = config_.content_margins->begin({primary.width, primary.height});
+                video->screen = config_.content_margins->begin(config::offer_extents(video->profiles));
                 break;
             }
         }

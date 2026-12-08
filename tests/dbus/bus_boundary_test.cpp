@@ -1295,10 +1295,61 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
 
 } // namespace
 
+// #335: the packaged receiver checks content margins against exactly the
+// offers begin_phone() can return. Each one must be declared, under every
+// viewport and every profile setting.
+TEST(BusBoundary, VideoSettingsDeclareEveryOfferBeginPhoneCanReturn) {
+    using Margins = aa::config::ContentMargins;
+    auto directory = (std::filesystem::temp_directory_path() / "aa-margin-offers-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    const auto file = std::filesystem::path(directory) / "video-settings";
+    const std::vector<aa::protocol::VideoProfile> custom{{800, 480, 30}, {1920, 1080, 30}, {1280, 720, 30}};
+    std::vector<std::optional<aa::ipc::Viewport>> viewports{std::nullopt};
+    for (const auto width : std::array<std::uint16_t, 8>{0, 640, 800, 1024, 1280, 1600, 1920, 4000}) {
+        for (const auto height : std::array<std::uint16_t, 8>{0, 400, 480, 600, 720, 900, 1080, 3000}) {
+            viewports.push_back(aa::ipc::Viewport{width, height, 160});
+        }
+    }
+    for (const auto& [profiles, operator_profiles] : std::vector<std::pair<std::vector<aa::protocol::VideoProfile>, bool>>{
+             {aa::config::default_video_profiles(), false}, {custom, false}, {custom, true}}) {
+        aa::ipc::VideoSettings settings(file, profiles, operator_profiles);
+        const auto offers = settings.margin_offers();
+        std::vector<std::string> settings_names{std::string{aa::ipc::kAutomaticVideo}};
+        for (const auto& profile : profiles) settings_names.push_back(aa::config::video_profile_name(profile));
+        for (const auto& name : settings_names) {
+            ASSERT_TRUE(settings.set_profile(name)) << name;
+            for (const auto& viewport : viewports) {
+                const auto offer = aa::config::offer_extents(settings.begin_phone(viewport));
+                settings.end_phone();
+                if (offer.empty()) continue;
+                EXPECT_NE(std::ranges::find(offers, offer), offers.end())
+                    << name << ' ' << (viewport ? viewport->width : 0) << 'x' << (viewport ? viewport->height : 0);
+            }
+        }
+    }
+
+    // The default policy offers 720p then 800x480, either one alone, but
+    // never 800x480 ahead of 720p, so top 1 / bottom 479 at 720p is valid.
+    aa::ipc::VideoSettings defaults(file, aa::config::default_video_profiles(), false);
+    EXPECT_EQ(defaults.margin_offers(),
+              (std::vector<Margins::Offer>{{{1280, 720}, {800, 480}}, {{800, 480}}, {{1280, 720}}}));
+    Margins margins{{}, defaults.margin_offers()};
+    const Margins::Geometry tall{{1280, 720}, {1, 479, 0, 0}};
+    EXPECT_EQ(margins.set(tall, Margins::Clock::time_point{}).value(), Margins::Outcome::next_session);
+    // An operator order that leads with 800x480 does refuse it.
+    aa::ipc::VideoSettings reordered(file, {{800, 480, 30}, {1280, 720, 30}}, true);
+    Margins operator_margins{{}, reordered.margin_offers()};
+    EXPECT_EQ(operator_margins.set(tall, Margins::Clock::time_point{}).error().code(), ErrorCode::invalid_argument);
+}
+
 TEST(BusBoundary, ContentMarginsAreConsumerOnlyAndReportTheActiveGeometry) {
     using Margins = aa::config::ContentMargins;
     constexpr aa::config::ScreenExtent extent{1280, 720};
-    Margins margins{{}, {extent}};
+    Margins margins{{}, {{extent}}};
     aa::ipc::test::SequencePairingIds ids;
     aa::ipc::test::RecordingPhoneDirectory phones;
     auto service = aa::ipc::ControlBusService::start(
@@ -1316,9 +1367,13 @@ TEST(BusBoundary, ContentMarginsAreConsumerOnlyAndReportTheActiveGeometry) {
     ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
     EXPECT_EQ(outsider.value().get_content_margins_status().error().code(), ErrorCode::ipc_peer_unauthorized);
     EXPECT_EQ(outsider.value().set_content_margins(half).error().code(), ErrorCode::ipc_peer_unauthorized);
+    // A refused geometry crosses the bus as InvalidArgs and reaches the
+    // caller as invalid_argument, not as a malformed request (#335).
+    EXPECT_EQ(client.value().set_content_margins({extent, {0, 0, 961, 0}}).error().code(),
+              ErrorCode::invalid_argument);
 
     EXPECT_EQ(client.value().set_content_margins(half).value(), "next_session");
-    EXPECT_EQ(margins.begin(extent).margins, half.margins);
+    EXPECT_EQ(margins.begin(std::array{extent}).margins, half.margins);
     margins.select(extent);
     const Margins::Geometry third{extent, {0, 0, 854, 0}};
     EXPECT_EQ(client.value().set_content_margins(third).value(), "pending");

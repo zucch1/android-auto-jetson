@@ -2,7 +2,9 @@
 #include <aa/ipc/VideoSettings.hpp>
 #include <aa/config/VideoProfiles.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cerrno>
 #include <cstdio>
 #include <ranges>
@@ -146,6 +148,34 @@ std::vector<protocol::VideoProfile> VideoSettings::ranked_profiles(std::optional
         std::erase_if(ranked, [&](const auto& profile) { return !fits(profile, viewport); });
     }
     return ranked;
+}
+
+std::vector<config::ContentMargins::Offer> VideoSettings::margin_offers() const {
+    std::vector<config::ContentMargins::Offer> offers;
+    const auto add = [&](const std::vector<protocol::VideoProfile>& profiles) {
+        auto offer = config::offer_extents(profiles);
+        if (!offer.empty() && std::ranges::find(offers, offer) == offers.end()) offers.push_back(std::move(offer));
+    };
+    // The automatic profile, exactly as begin_phone() builds it.
+    if (operator_profiles_) {
+        add(profiles_);
+    } else {
+        add(ranked_profiles(std::nullopt));
+        // A ranking depends only on which profiles fit the viewport. Each fit
+        // set is reached by a viewport whose sides are profile sides or 0.
+        std::vector<std::uint16_t> widths{0};
+        std::vector<std::uint16_t> heights{0};
+        for (const auto& profile : profiles_) {
+            widths.push_back(profile.width);
+            heights.push_back(profile.height);
+        }
+        for (const auto width : widths) {
+            for (const auto height : heights) add(ranked_profiles(Viewport{width, height, 0}));
+        }
+    }
+    // A fixed profile: set_profile() accepts any configured one.
+    for (const auto& profile : profiles_) add({profile});
+    return offers;
 }
 
 std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport) const {

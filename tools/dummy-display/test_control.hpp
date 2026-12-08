@@ -78,6 +78,15 @@ public:
     Channel(const Channel&) = delete;
     Channel& operator=(const Channel&) = delete;
 
+    // The margin hook's answer to a SetContentMargins result. A refusal comes
+    // back from ControlBusClient as invalid_argument.
+    static qt_adapter::ProjectionWidget::MarginReply margin_reply_for(const aa::core::Result<std::string>& outcome) {
+        using Reply = qt_adapter::ProjectionWidget::MarginReply;
+        if (outcome) return Reply{Reply::Status::accepted, outcome.value()};
+        const bool refused = outcome.error().code() == aa::ErrorCode::invalid_argument;
+        return Reply{refused ? Reply::Status::refused : Reply::Status::failed, {}};
+    }
+
     // Reply to the `margins` command: err without a sent request, err with a
     // reason when the receiver refused it, dropped while an earlier request
     // is still pending, otherwise ok with the receiver's outcome token.

@@ -649,6 +649,12 @@ core::Result<std::string> ControlBusClient::set_content_margins(config::ContentM
         return reply.error();
     }
     if (reply.value().type == MessageType::error_reply) {
+        // This client always sends a well-formed body, so InvalidArgs here is
+        // the receiver refusing the geometry (unknown stream, too small a
+        // pane), not a malformed request (#335).
+        if (reply.value().error_name == "org.freedesktop.DBus.Error.InvalidArgs") {
+            return Error{ErrorCode::invalid_argument};
+        }
         return Error{error_code_for(reply.value().error_name)};
     }
     Cursor cursor(reply.value().body);

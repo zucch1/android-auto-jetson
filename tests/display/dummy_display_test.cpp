@@ -45,6 +45,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1448,11 +1449,33 @@ struct ServiceHarness final {
     }
 };
 
+TEST(DummyDisplayContractRender, MarginsCommandReportsARealBusRefusalAsInvalidArgs) {
+    // #335: the receiver refuses a too-small pane with D-Bus InvalidArgs. Through
+    // the real client conversion the stdin margins command must say invalid_args.
+    constexpr aa::config::ScreenExtent extent{1280, 720};
+    aa::config::ContentMargins margins{{}, {{extent}}};
+    static_cast<void>(margins.begin(std::array{extent}));
+    margins.select(extent);
+    auto receiver = ServiceHarness::start(&margins);
+    ASSERT_TRUE(receiver);
+    auto connected = ControlBusClient::connect();
+    ASSERT_TRUE(connected);
+    auto& client = connected.value();
+    ASSERT_TRUE(client.register_consumer(BusName{"org.custom.DummyDisplayTestMarginRefusal"}));
+    using Channel = aa::display::testcontrol::Channel;
+    const auto refused = client.set_content_margins({extent, {0, 0, 961, 0}});
+    EXPECT_EQ(Channel::margins_reply_line(Channel::margin_reply_for(refused)),
+              R"({"event":"err","cmd":"margins","reason":"invalid_args"})");
+    const auto accepted = client.set_content_margins({extent, {0, 0, 640, 0}});
+    EXPECT_EQ(Channel::margins_reply_line(Channel::margin_reply_for(accepted)),
+              R"({"event":"ok","cmd":"margins","outcome":"pending"})");
+}
+
 TEST(DummyDisplayContractRender, DelayedMarginStatusLetsVideoPumpKeepTicking) {
     static_cast<void>(qt_app());
     constexpr aa::config::ScreenExtent extent{1280, 720};
-    aa::config::ContentMargins margins{{}, {extent}};
-    static_cast<void>(margins.begin(extent));
+    aa::config::ContentMargins margins{{}, {{extent}}};
+    static_cast<void>(margins.begin(std::array{extent}));
     margins.select(extent);
     auto receiver = ServiceHarness::start(&margins);
     ASSERT_TRUE(receiver);

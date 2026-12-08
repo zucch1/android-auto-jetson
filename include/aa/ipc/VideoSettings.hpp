@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <aa/config/ContentMargins.hpp>
 #include <aa/ipc/Control.hpp>
 #include <aa/protocol/Messages.hpp>
 
@@ -36,6 +37,9 @@ public:
     void begin_projection();
     void end_projection();
     [[nodiscard]] std::vector<protocol::VideoProfile> begin_phone(std::optional<Viewport> viewport);
+    // Every stream list begin_phone() can return under any viewport and any
+    // profile setting, for the receiver's ContentMargins (#335).
+    [[nodiscard]] std::vector<config::ContentMargins::Offer> margin_offers() const;
     void observe_phone(protocol::VideoProfile profile);
     void reset_phone_selection();
     void phone_selection_timeout();

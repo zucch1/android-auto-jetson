@@ -798,12 +798,10 @@ int display_main(int argc, char** argv) {
                     using Reply = aa::display::qt_adapter::ProjectionWidget::MarginReply;
                     if (margins_pending) return Reply{Reply::Status::dropped, {}};
                     const auto outcome = client->set_content_margins(geometry);
+                    const auto reply = aa::display::testcontrol::Channel::margin_reply_for(outcome);
                     if (!outcome) {
                         widget.set_error("Could not change content margins");
-                        return Reply{outcome.error().code() == aa::ErrorCode::invalid_argument
-                                         ? Reply::Status::refused
-                                         : Reply::Status::failed,
-                                     {}};
+                        return reply;
                     }
                     if (outcome.value() == "pending") {
                         margins_pending = true;
@@ -812,7 +810,7 @@ int display_main(int argc, char** argv) {
                     } else {
                         widget.set_error("Margins saved. Restart projection to apply.");
                     }
-                    return Reply{Reply::Status::accepted, outcome.value()};
+                    return reply;
                 });
                 margins_timer.start();
             }
