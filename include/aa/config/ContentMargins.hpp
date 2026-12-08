@@ -5,6 +5,7 @@
 #include <aa/core/Result.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -17,6 +18,13 @@ class ContentMargins final {
 public:
     using Clock = std::chrono::steady_clock;
     static constexpr auto kReplyTimeout = std::chrono::milliseconds{750};
+    // Smallest pane a request may leave, as a fraction of each offered stream
+    // size. A26 bench 2026-12-08 (#335): 10 px wide aborted the phone's
+    // surfaceflinger and restarted its system server, 1 px wide or tall
+    // crashed Maps and the projection process. A quarter width and a third
+    // height still laid out with every control reachable.
+    static constexpr std::uint32_t kMinPaneWidthDivisor = 4;
+    static constexpr std::uint32_t kMinPaneHeightDivisor = 3;
     struct Geometry {
         ScreenExtent extent;
         ScreenInsets margins;

@@ -5,6 +5,16 @@
 
 namespace aa::config {
 namespace {
+// Callers have already checked that the margins fit inside the extent.
+bool pane_too_small(const Screen& screen, ScreenExtent extent) {
+    if (!screen.margins) return false;
+    const auto& m = *screen.margins;
+    const std::uint64_t width = extent.width - m.left - m.right;
+    const std::uint64_t height = extent.height - m.top - m.bottom;
+    return width * ContentMargins::kMinPaneWidthDivisor < extent.width ||
+           height * ContentMargins::kMinPaneHeightDivisor < extent.height;
+}
+
 Screen with_margins(Screen screen, ContentMargins::Geometry value, ScreenExtent to) {
     Screen geometry;
     geometry.margins = value.margins;
@@ -32,7 +42,8 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
         const auto offered = with_margins(baseline, value, extent);
         for (const auto candidate : supported_) {
             const auto scaled = scale_screen(offered, extent, candidate);
-            if (!invalid_screen_field(scaled, candidate.width, candidate.height).empty()) {
+            if (!invalid_screen_field(scaled, candidate.width, candidate.height).empty() ||
+                pane_too_small(scaled, candidate)) {
                 return Error{ErrorCode::invalid_argument};
             }
         }

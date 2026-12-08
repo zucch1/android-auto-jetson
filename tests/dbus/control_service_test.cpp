@@ -888,7 +888,16 @@ TEST(ControlService, ContentMarginsRejectEmptyAndOverflowingPanesAcrossProfiles)
         EXPECT_EQ(margins.set(bad, now).error().code(), ErrorCode::invalid_argument);
     }
     Margins single_profile{{}, {primary}};
-    EXPECT_TRUE(single_profile.set({primary, {719, 0, 1279, 0}}, now));
+    // A26 bench (#335): tiny panes crash phone apps and even surfaceflinger.
+    for (const auto tiny : {Margins::Geometry{primary, {719, 0, 1279, 0}},
+                            Margins::Geometry{primary, {0, 0, 1270, 0}},
+                            Margins::Geometry{primary, {0, 0, 481, 480}},
+                            Margins::Geometry{primary, {481, 0, 0, 0}},
+                            Margins::Geometry{primary, {200, 281, 0, 0}}}) {
+        EXPECT_EQ(single_profile.set(tiny, now).error().code(), ErrorCode::invalid_argument);
+    }
+    EXPECT_TRUE(single_profile.set({primary, {480, 0, 960, 0}}, now));
+    EXPECT_EQ(margins.set({primary, {0, 0, 961, 0}}, now).error().code(), ErrorCode::invalid_argument);
     ASSERT_TRUE(margins.set({primary, {30, 0, 640, 0}}, now));
     EXPECT_EQ(margins.begin(secondary).margins, (aa::config::ScreenInsets{20, 0, 400, 0}));
     margins.select(secondary);
