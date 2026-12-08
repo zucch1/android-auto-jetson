@@ -73,6 +73,9 @@ public:
     void set_test_pane_divisor(int divisor);
     void set_content_margins(std::optional<config::ContentMargins::Geometry>);
     void set_margin_shortcuts(std::function<void(config::ContentMargins::Geometry)> send);
+    // Sends `margins` for the current stream through the margin hook, as the
+    // Alt+1/2/3 shortcuts do. False without a hook or an active projection.
+    bool request_content_margins(config::ScreenInsets margins);
     void enable_test_ui_config(std::function<bool(ipc::TestVideoUiCommand)> send);
     // --video-path=gpu_zero_copy (docs/gpu-video.md §5): the same video window,
     // sampling the decoder's leased allocations. Without route A's node in this

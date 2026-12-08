@@ -23,6 +23,7 @@
 #include <QWidget>
 
 #include <array>
+#include <charconv>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -230,6 +231,21 @@ private:
             }
             write_line(fired ? "{\"event\":\"ok\",\"cmd\":\"shortcut\"}"
                              : "{\"event\":\"err\",\"cmd\":\"shortcut\"}");
+            return;
+        }
+        if (tok[0] == "margins" && tok.size() == 5) {
+            // Test-only: request arbitrary top, bottom, left, right stream
+            // margins through the same hook as Alt+1/2/3 (#335).
+            std::array<std::uint32_t, 4> edge{};
+            bool parsed = true;
+            for (std::size_t i = 0; i < edge.size(); ++i) {
+                const auto& text = tok[i + 1];
+                const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), edge[i]);
+                parsed = parsed && error == std::errc{} && end == text.data() + text.size();
+            }
+            const bool sent = parsed && widget_.request_content_margins({edge[0], edge[1], edge[2], edge[3]});
+            write_line(sent ? "{\"event\":\"ok\",\"cmd\":\"margins\"}"
+                            : "{\"event\":\"err\",\"cmd\":\"margins\"}");
             return;
         }
         if (tok[0] == "quit" && tok.size() == 1) {

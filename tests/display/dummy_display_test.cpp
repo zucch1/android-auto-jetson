@@ -2041,6 +2041,26 @@ TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesRelativeToPaneInInput
         TouchEvent{0, 0, TouchAction::down}, TouchEvent{182, 329, TouchAction::up}}));
 }
 
+TEST(DummyDisplayContractInput, RequestedMarginsGoThroughTheMarginHookOnlyWhileProjecting) {
+    qt_app();
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
+    widget.resize(1280, 720);
+    using Geometry = aa::config::ContentMargins::Geometry;
+    EXPECT_FALSE(widget.request_content_margins({360, 0, 0, 0}));
+
+    std::vector<Geometry> requested;
+    widget.set_margin_shortcuts([&](Geometry value) { requested.push_back(value); });
+    EXPECT_FALSE(widget.request_content_margins({360, 0, 0, 0}));
+    EXPECT_TRUE(requested.empty());
+
+    widget.set_status(DisplayState::projecting);
+    EXPECT_TRUE(widget.request_content_margins({360, 0, 0, 0}));
+    EXPECT_TRUE(widget.request_content_margins({0, 240, 640, 0}));
+    EXPECT_EQ(requested, (std::vector<Geometry>{Geometry{{1280, 720}, {360, 0, 0, 0}},
+                                                Geometry{{1280, 720}, {0, 240, 640, 0}}}));
+}
+
 TEST(DummyDisplayContractInput, LostReleaseIsCancelledAndNeverPoisonsLaterGestures) {
     // Given: a projecting surface.
     qt_app();

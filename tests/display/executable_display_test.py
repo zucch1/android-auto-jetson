@@ -208,6 +208,15 @@ def case_replay(args):
         assert result.returncode == 0, (backend, result)
         events = [json.loads(line) for line in result.stdout.splitlines()]
         assert any(event.get("event") == "ready" for event in events), (backend, events)
+    # The test-only margins command answers err without a projecting
+    # receiver and for malformed edges, and the loop keeps running (#335).
+    result = subprocess.run([args.display, "--test-only-control-stdin"],
+                            input="margins 0 0 640 0\nmargins 0 0 x 0\nmargins 0 0\nquit\n",
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result
+    replies = [event for event in map(json.loads, result.stdout.splitlines()) if "cmd" in event]
+    assert replies == [{"event": "err", "cmd": "margins"}, {"event": "err", "cmd": "margins"},
+                       {"event": "err", "cmd": "unknown"}, {"event": "ok", "cmd": "quit"}], replies
     # The new options admit capabilities at startup; the legacy flag above
     # intentionally defers decoder admission until projection starts.
     capabilities = subprocess.run([args.display, "--list-video-capabilities"], capture_output=True,
