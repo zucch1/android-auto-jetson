@@ -1135,7 +1135,10 @@ void ProjectionWidget::deliver_touch(QMouseEvent* event, TouchAction action) {
         if (stream == 0) {
             return static_cast<std::uint32_t>(std::clamp(static_cast<int>(position * input / pane), 0, input - 1));
         }
-        const auto pixel = start + std::clamp(position * drawable / pane, 0.0, drawable - 1.0);
+        // The phone reads touch relative to its content area, not the full
+        // frame: live A26 run 2026-12-07 ignored margin-offset taps.
+        static_cast<void>(start);
+        const auto pixel = std::clamp(position * drawable / pane, 0.0, drawable - 1.0);
         return static_cast<std::uint32_t>(pixel * input / stream);
     };
     const auto x = map_axis(local.x(), area.width(), source.left(), source.width(), width_, input_width_);
