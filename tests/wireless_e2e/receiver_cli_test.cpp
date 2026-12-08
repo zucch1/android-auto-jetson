@@ -196,3 +196,21 @@ TEST(WirelessReceiverCli, ProductionBuildRejectsHelperBusAddressFlag) {
 }
 
 #endif
+
+// #335: standalone wireless sends options.video_profiles in one fixed order,
+// so content margins are checked against that offer alone. The default offer
+// (720p, then 800x480) never leads with 800x480, so top 1 / bottom 479 at
+// 720p (240 px, then 1 / 319 -> 160 px at 800x480) is a valid pane.
+TEST(WirelessReceiverCli, StandaloneMarginsCheckTheOneOfferItSends) {
+    using Margins = aa::config::ContentMargins;
+    const std::array argv{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1"};
+    const auto options = wr::parse_options(static_cast<int>(argv.size()), argv.data());
+    ASSERT_TRUE(options.has_value());
+    const auto offers = wr::standalone_margin_offers(*options);
+    ASSERT_EQ(offers, (std::vector<Margins::Offer>{aa::config::offer_extents(options->video_profiles)}));
+    EXPECT_EQ(offers.front(), (Margins::Offer{{1280, 720}, {800, 480}}));
+    Margins margins{{}, offers};
+    const Margins::Geometry tall{{1280, 720}, {1, 479, 0, 0}};
+    EXPECT_EQ(margins.set(tall, Margins::Clock::time_point{}).value(), Margins::Outcome::next_session);
+    EXPECT_EQ(margins.begin(offers.front()).margins, tall.margins);
+}

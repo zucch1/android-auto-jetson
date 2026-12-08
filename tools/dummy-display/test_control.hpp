@@ -23,6 +23,7 @@
 #include <QWidget>
 
 #include <array>
+#include <charconv>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -76,6 +77,32 @@ public:
 
     Channel(const Channel&) = delete;
     Channel& operator=(const Channel&) = delete;
+
+    // The margin hook's answer to a SetContentMargins result. A refusal comes
+    // back from ControlBusClient as invalid_argument.
+    static qt_adapter::ProjectionWidget::MarginReply margin_reply_for(const aa::core::Result<std::string>& outcome) {
+        using Reply = qt_adapter::ProjectionWidget::MarginReply;
+        if (outcome) return Reply{Reply::Status::accepted, outcome.value()};
+        const bool refused = outcome.error().code() == aa::ErrorCode::invalid_argument;
+        return Reply{refused ? Reply::Status::refused : Reply::Status::failed, {}};
+    }
+
+    // Reply to the `margins` command: err without a sent request, err with a
+    // reason when the receiver refused it, dropped while an earlier request
+    // is still pending, otherwise ok with the receiver's outcome token.
+    static std::string margins_reply_line(
+        const std::optional<qt_adapter::ProjectionWidget::MarginReply>& reply) {
+        using Status = qt_adapter::ProjectionWidget::MarginReply::Status;
+        if (!reply) return "{\"event\":\"err\",\"cmd\":\"margins\"}";
+        switch (reply->status) {
+        case Status::refused: return "{\"event\":\"err\",\"cmd\":\"margins\",\"reason\":\"invalid_args\"}";
+        case Status::failed: return "{\"event\":\"err\",\"cmd\":\"margins\",\"reason\":\"failed\"}";
+        case Status::dropped: return "{\"event\":\"dropped\",\"cmd\":\"margins\",\"reason\":\"pending\"}";
+        case Status::accepted: break;
+        }
+        // Receiver outcome tokens are fixed lowercase words; no escaping needed.
+        return "{\"event\":\"ok\",\"cmd\":\"margins\",\"outcome\":\"" + reply->outcome + "\"}";
+    }
 
 private:
     static constexpr std::size_t kMaxLine = 512;
@@ -230,6 +257,20 @@ private:
             }
             write_line(fired ? "{\"event\":\"ok\",\"cmd\":\"shortcut\"}"
                              : "{\"event\":\"err\",\"cmd\":\"shortcut\"}");
+            return;
+        }
+        if (tok[0] == "margins" && tok.size() == 5) {
+            // Test-only: request arbitrary top, bottom, left, right stream
+            // margins through the same hook as Alt+1/2/3 (#335).
+            std::array<std::uint32_t, 4> edge{};
+            bool parsed = true;
+            for (std::size_t i = 0; i < edge.size(); ++i) {
+                const auto& text = tok[i + 1];
+                const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), edge[i]);
+                parsed = parsed && error == std::errc{} && end == text.data() + text.size();
+            }
+            write_line(margins_reply_line(parsed ? widget_.request_content_margins({edge[0], edge[1], edge[2], edge[3]})
+                                                 : std::nullopt));
             return;
         }
         if (tok[0] == "quit" && tok.size() == 1) {

@@ -5,13 +5,50 @@
 
 namespace aa::config {
 namespace {
+// Callers have already checked that the margins fit inside the extent.
+bool pane_too_small(const Screen& screen, ScreenExtent extent) {
+    const auto m = screen.margins.value_or(ScreenInsets{});
+    const std::uint64_t width = std::uint64_t{extent.width} - screen.width_margin.value_or(0) - m.left - m.right;
+    const std::uint64_t height = std::uint64_t{extent.height} - screen.height_margin.value_or(0) - m.top - m.bottom;
+    return width * ContentMargins::kMinPaneWidthDivisor < extent.width ||
+           height * ContentMargins::kMinPaneHeightDivisor < extent.height;
+}
+
 Screen with_margins(Screen screen, ContentMargins::Geometry value, ScreenExtent to) {
     Screen geometry;
     geometry.margins = value.margins;
     screen.margins = scale_screen(geometry, value.extent, to).margins;
     return screen;
 }
+
+// The screen select() carries an echoed geometry to when the phone selects
+// `to` on the same link without a new discovery. set() checks it for every
+// stream in the active offer, so a reselection cannot shrink the pane.
+Screen carried(ContentMargins::Geometry echoed, ScreenExtent to) { return with_margins({}, echoed, to); }
+
+bool keeps_floor(const Screen& screen, ScreenExtent extent) {
+    return invalid_screen_field(screen, extent.width, extent.height).empty() && !pane_too_small(screen, extent);
 }
+
+std::vector<ContentMargins::Offer> non_empty(std::vector<ContentMargins::Offer> offers) {
+    std::erase_if(offers, [](const auto& offer) { return offer.empty(); });
+    return offers;
+}
+
+std::vector<ScreenExtent> union_of(const std::vector<ContentMargins::Offer>& offers) {
+    std::vector<ScreenExtent> extents;
+    for (const auto& offer : offers) {
+        for (const auto extent : offer) {
+            if (std::ranges::find(extents, extent) == extents.end()) extents.push_back(extent);
+        }
+    }
+    return extents;
+}
+
+} // namespace
+
+ContentMargins::ContentMargins(Screen baseline, std::vector<Offer> offers)
+    : baseline_(std::move(baseline)), offers_(non_empty(std::move(offers))), supported_(union_of(offers_)) {}
 
 core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock::time_point now) {
     const std::lock_guard lock(mutex_);
@@ -21,26 +58,29 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
         (effective_ && value.extent != effective_->extent)) {
         return Error{ErrorCode::invalid_argument};
     }
-    // Reject oversized input before scaling it and check every possible
-    // startup offer for rounding and for the operator's stream margins.
-    if (!invalid_screen_field(with_margins({}, value, value.extent),
-                              value.extent.width, value.extent.height).empty()) {
+    // A live update sends these exact edges for the stream in use: reject
+    // oversized input before scaling it and keep the floor without rounding.
+    if (!keeps_floor(carried(value, value.extent), value.extent)) return Error{ErrorCode::invalid_argument};
+    // Once echoed, these edges stay on the link: a stop and start that selects
+    // another stream of the active offer gets them carried by select(). Check
+    // that carry for every stream the phone can still select on this link.
+    const bool goes_live = effective_ && live_ && !unacknowledged_;
+    if (goes_live && !std::ranges::all_of(active_, [&](ScreenExtent to) { return keeps_floor(carried(value, to), to); })) {
         return Error{ErrorCode::invalid_argument};
     }
-    for (const auto extent : supported_) {
-        const auto baseline = scale_screen(baseline_, supported_.front(), extent);
-        const auto offered = with_margins(baseline, value, extent);
-        for (const auto candidate : supported_) {
-            const auto scaled = scale_screen(offered, extent, candidate);
-            if (!invalid_screen_field(scaled, candidate.width, candidate.height).empty()) {
-                return Error{ErrorCode::invalid_argument};
-            }
-        }
+    // A request may also lead any later session: check the startup screen
+    // begin() would advertise for every offer this receiver can send, scaled
+    // to each stream the phone may select from it.
+    for (const auto& offer : offers_) {
+        const auto primary = offer.front();
+        const auto startup = with_margins(scale_screen(baseline_, supported_.front(), primary), value, primary);
+        if (!invalid_offered_screen(startup, offer).empty()) return Error{ErrorCode::invalid_argument};
     }
     requested_ = value;
+    skipped_ = false;
     if (!effective_) {
         outcome_ = primary_ && !live_ ? Outcome::restart_required : Outcome::next_session;
-    } else if (!live_ || unacknowledged_) {
+    } else if (!goes_live) {
         outcome_ = Outcome::restart_required;
     } else {
         outcome_ = Outcome::pending;
@@ -53,19 +93,37 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
 ContentMargins::Status ContentMargins::status(Clock::time_point now) {
     const std::lock_guard lock(mutex_);
     expire(now);
-    return {outcome_, effective_};
+    return {outcome_, effective_, skipped_};
 }
 
-Screen ContentMargins::begin(ScreenExtent primary, bool live) {
+Screen ContentMargins::begin(std::span<const ScreenExtent> offer, bool live) {
     const std::lock_guard lock(mutex_);
     fail_pending();
-    primary_ = primary;
     live_ = live;
     sent_ = false;
     effective_.reset();
     confirmed_.reset();
-    advertised_ = scale_screen(baseline_, supported_.front(), primary);
-    if (requested_) advertised_ = with_margins(advertised_, *requested_, primary);
+    active_.assign(offer.begin(), offer.end());
+    skipped_ = false;
+    if (offer.empty() || supported_.empty()) {
+        primary_.reset();
+        advertised_ = baseline_;
+        return advertised_;
+    }
+    primary_ = offer.front();
+    advertised_ = scale_screen(baseline_, supported_.front(), offer.front());
+    const bool checked = std::ranges::any_of(offers_, [&](const Offer& known) {
+        return std::ranges::equal(known, offer);
+    });
+    if (!requested_) return advertised_;
+    auto startup = with_margins(advertised_, *requested_, offer.front());
+    if (checked && invalid_offered_screen(startup, offer).empty()) {
+        advertised_ = std::move(startup);
+    } else {
+        // Keep projecting on the baseline, but let the consumer tell this
+        // request apart from one still waiting for its session.
+        skipped_ = true;
+    }
     return advertised_;
 }
 
@@ -75,7 +133,7 @@ void ContentMargins::select(std::optional<ScreenExtent> extent) {
     fail_pending();
     effective_.reset();
     if (extent && primary_) {
-        const auto screen = confirmed_ ? with_margins({}, *confirmed_, *extent)
+        const auto screen = confirmed_ ? carried(*confirmed_, *extent)
                                        : scale_screen(advertised_, *primary_, *extent);
         effective_ = Geometry{*extent, screen.margins.value_or(ScreenInsets{})};
     }
@@ -87,6 +145,7 @@ void ContentMargins::end() {
     effective_.reset();
     confirmed_.reset();
     primary_.reset();
+    active_.clear();
     unacknowledged_ = false;
 }
 
@@ -125,6 +184,14 @@ void ContentMargins::fail_pending() {
     // Replies have no request ID. After a timeout on this link, a late
     // echo must never confirm a later request with the same pixel values.
     unacknowledged_ = sent_;
+}
+
+std::string_view invalid_offered_screen(const Screen& screen, std::span<const ScreenExtent> profiles) {
+    if (const auto field = invalid_screen_field(screen, profiles); !field.empty()) return field;
+    for (const auto profile : profiles) {
+        if (pane_too_small(scale_screen(screen, profiles.front(), profile), profile)) return kSmallPaneField;
+    }
+    return {};
 }
 
 std::string_view content_margins_outcome(ContentMargins::Outcome outcome) {

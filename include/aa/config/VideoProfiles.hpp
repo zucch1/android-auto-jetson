@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <aa/config/Screen.hpp>
 #include <aa/protocol/Messages.hpp>
 #include <algorithm>
 #include <charconv>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace aa::config {
+// The stream sizes of an offer, in offer order: the shape ContentMargins
+// checks and begins sessions with.
+inline std::vector<ScreenExtent> offer_extents(std::span<const protocol::VideoProfile> profiles) {
+    std::vector<ScreenExtent> extents;
+    for (const auto& profile : profiles) extents.push_back({profile.width, profile.height});
+    return extents;
+}
 inline std::vector<protocol::VideoProfile> default_video_profiles() {
     return {{1280, 720, 30}, {800, 480, 30}};
 }

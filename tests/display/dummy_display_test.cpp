@@ -45,6 +45,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1448,11 +1449,33 @@ struct ServiceHarness final {
     }
 };
 
+TEST(DummyDisplayContractRender, MarginsCommandReportsARealBusRefusalAsInvalidArgs) {
+    // #335: the receiver refuses a too-small pane with D-Bus InvalidArgs. Through
+    // the real client conversion the stdin margins command must say invalid_args.
+    constexpr aa::config::ScreenExtent extent{1280, 720};
+    aa::config::ContentMargins margins{{}, {{extent}}};
+    static_cast<void>(margins.begin(std::array{extent}));
+    margins.select(extent);
+    auto receiver = ServiceHarness::start(&margins);
+    ASSERT_TRUE(receiver);
+    auto connected = ControlBusClient::connect();
+    ASSERT_TRUE(connected);
+    auto& client = connected.value();
+    ASSERT_TRUE(client.register_consumer(BusName{"org.custom.DummyDisplayTestMarginRefusal"}));
+    using Channel = aa::display::testcontrol::Channel;
+    const auto refused = client.set_content_margins({extent, {0, 0, 961, 0}});
+    EXPECT_EQ(Channel::margins_reply_line(Channel::margin_reply_for(refused)),
+              R"({"event":"err","cmd":"margins","reason":"invalid_args"})");
+    const auto accepted = client.set_content_margins({extent, {0, 0, 640, 0}});
+    EXPECT_EQ(Channel::margins_reply_line(Channel::margin_reply_for(accepted)),
+              R"({"event":"ok","cmd":"margins","outcome":"pending"})");
+}
+
 TEST(DummyDisplayContractRender, DelayedMarginStatusLetsVideoPumpKeepTicking) {
     static_cast<void>(qt_app());
     constexpr aa::config::ScreenExtent extent{1280, 720};
-    aa::config::ContentMargins margins{{}, {extent}};
-    static_cast<void>(margins.begin(extent));
+    aa::config::ContentMargins margins{{}, {{extent}}};
+    static_cast<void>(margins.begin(std::array{extent}));
     margins.select(extent);
     auto receiver = ServiceHarness::start(&margins);
     ASSERT_TRUE(receiver);
@@ -2019,7 +2042,10 @@ TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesRelativeToPaneInInput
 
     using Geometry = aa::config::ContentMargins::Geometry;
     std::optional<Geometry> requested;
-    widget.set_margin_shortcuts([&](Geometry value) { requested = value; });
+    widget.set_margin_shortcuts([&](Geometry value) {
+        requested = value;
+        return aa::display::qt_adapter::ProjectionWidget::MarginReply{};
+    });
     QKeyEvent press(QEvent::KeyPress, Qt::Key_3, Qt::AltModifier);
     QApplication::sendEvent(&widget, &press);
     ASSERT_TRUE(requested);
@@ -2039,6 +2065,51 @@ TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesRelativeToPaneInInput
     mouse(QEvent::MouseButtonRelease, QPointF{1280, 720});
     EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{
         TouchEvent{0, 0, TouchAction::down}, TouchEvent{182, 329, TouchAction::up}}));
+}
+
+TEST(DummyDisplayContractInput, RequestedMarginsGoThroughTheMarginHookOnlyWhileProjecting) {
+    qt_app();
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
+    widget.resize(1280, 720);
+    using Geometry = aa::config::ContentMargins::Geometry;
+    EXPECT_FALSE(widget.request_content_margins({360, 0, 0, 0}));
+
+    using Reply = aa::display::qt_adapter::ProjectionWidget::MarginReply;
+    std::vector<Geometry> requested;
+    widget.set_margin_shortcuts([&](Geometry value) {
+        requested.push_back(value);
+        // The hook's answer reaches the caller unchanged.
+        return value.margins.top ? Reply{Reply::Status::accepted, "pending"}
+                                 : Reply{Reply::Status::refused, {}};
+    });
+    EXPECT_FALSE(widget.request_content_margins({360, 0, 0, 0}));
+    EXPECT_TRUE(requested.empty());
+
+    widget.set_status(DisplayState::projecting);
+    const auto accepted = widget.request_content_margins({360, 0, 0, 0});
+    ASSERT_TRUE(accepted);
+    EXPECT_EQ(accepted->status, Reply::Status::accepted);
+    EXPECT_EQ(accepted->outcome, "pending");
+    const auto refused = widget.request_content_margins({0, 240, 640, 0});
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused->status, Reply::Status::refused);
+    EXPECT_EQ(requested, (std::vector<Geometry>{Geometry{{1280, 720}, {360, 0, 0, 0}},
+                                                Geometry{{1280, 720}, {0, 240, 640, 0}}}));
+}
+
+TEST(DummyDisplayContractInput, MarginsCommandReportsRefusedAndDroppedRequests) {
+    using Channel = aa::display::testcontrol::Channel;
+    using Reply = aa::display::qt_adapter::ProjectionWidget::MarginReply;
+    EXPECT_EQ(Channel::margins_reply_line(std::nullopt), R"({"event":"err","cmd":"margins"})");
+    EXPECT_EQ(Channel::margins_reply_line(Reply{Reply::Status::refused, {}}),
+              R"({"event":"err","cmd":"margins","reason":"invalid_args"})");
+    EXPECT_EQ(Channel::margins_reply_line(Reply{Reply::Status::failed, {}}),
+              R"({"event":"err","cmd":"margins","reason":"failed"})");
+    EXPECT_EQ(Channel::margins_reply_line(Reply{Reply::Status::dropped, {}}),
+              R"({"event":"dropped","cmd":"margins","reason":"pending"})");
+    EXPECT_EQ(Channel::margins_reply_line(Reply{Reply::Status::accepted, "applied_live"}),
+              R"({"event":"ok","cmd":"margins","outcome":"applied_live"})");
 }
 
 TEST(DummyDisplayContractInput, LostReleaseIsCancelledAndNeverPoisonsLaterGestures) {

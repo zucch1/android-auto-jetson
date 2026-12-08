@@ -999,8 +999,18 @@ void ProjectionWidget::enable_test_ui_config(std::function<bool(ipc::TestVideoUi
     send_test_ui_config_ = std::move(send);
 }
 
-void ProjectionWidget::set_margin_shortcuts(std::function<void(config::ContentMargins::Geometry)> send) {
+void ProjectionWidget::set_margin_shortcuts(std::function<MarginReply(config::ContentMargins::Geometry)> send) {
     send_content_margins_ = std::move(send);
+}
+
+std::optional<ProjectionWidget::MarginReply> ProjectionWidget::request_content_margins(config::ScreenInsets margins) {
+    if (!send_content_margins_) return std::nullopt;
+    if (state_ != DisplayState::projecting || width_ == 0 || height_ == 0) {
+        set_error("Start projection before changing margins");
+        return std::nullopt;
+    }
+    cancel_touch();
+    return send_content_margins_({{width_, height_}, margins});
 }
 
 bool ProjectionWidget::handle_margin_shortcut(QKeyEvent* event) {
@@ -1016,14 +1026,8 @@ bool ProjectionWidget::handle_margin_shortcut(QKeyEvent* event) {
     if (send_content_margins_) {
         if (key < Qt::Key_1 || key > Qt::Key_3) return false;
         held_margin_keys_.insert(key);
-        if (state_ != DisplayState::projecting || width_ == 0 || height_ == 0) {
-            set_error("Start projection before changing margins");
-        } else {
-            const int divisor = key - Qt::Key_1 + 1;
-            cancel_touch();
-            send_content_margins_({{width_, height_},
-                                   {0, 0, static_cast<std::uint32_t>(width_ - width_ / divisor), 0}});
-        }
+        const int divisor = key - Qt::Key_1 + 1;
+        static_cast<void>(request_content_margins({0, 0, static_cast<std::uint32_t>(width_ - width_ / divisor), 0}));
         return true;
     }
     if (!send_test_ui_config_) return false;

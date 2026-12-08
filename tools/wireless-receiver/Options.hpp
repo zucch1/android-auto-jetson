@@ -3,6 +3,7 @@
 #include "../media_playout_options.hpp"
 #include <aa/audio/AudioRenderWorker.hpp>
 #include <aa/audio/AudioRouter.hpp>
+#include <aa/config/ContentMargins.hpp>
 #include <aa/config/VideoProfiles.hpp>
 #include <aa/helper/SystemHelper.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
@@ -220,6 +221,13 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
         return std::nullopt;
     aa::config::ensure_fallback_video_profile(options.video_profiles, options.exact_video_profiles);
     return options;
+}
+
+// Standalone wireless projection has no video policy: WirelessLink sends
+// media.config(options.video_profiles) unchanged, so that one fixed order is
+// the only offer its ContentMargins may check (#335).
+inline std::vector<aa::config::ContentMargins::Offer> standalone_margin_offers(const Options& options) {
+    return {aa::config::offer_extents(options.video_profiles)};
 }
 
 } // namespace aa::wireless_receiver

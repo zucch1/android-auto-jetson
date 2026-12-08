@@ -161,12 +161,12 @@ name the field on stderr, and fail before opening USB, sockets or the store.
 | `real-density` | 40–1000 DPI, explicitly measured by installer | absent | – |
 | `pixel-aspect-ratio-e4` | 5000–20000 (10000 = square pixels) | absent | experimental unless 10000 |
 | `decoder-additional-depth` | 0–8 extra buffered frames | absent | – |
-| `width-margin` | pixels of the primary profile, below its width | absent | experimental if nonzero |
-| `height-margin` | pixels of the primary profile, below its height | absent | experimental if nonzero |
+| `width-margin` | pixels of the primary profile; with the left and right margins it must leave the pane floor below | absent | experimental if nonzero |
+| `height-margin` | pixels of the primary profile; with the top and bottom margins it must leave the pane floor below | absent | experimental if nonzero |
 | `theme` | 0 automatic, 1 light, 2 dark | absent | – |
-| `margins-{top,bottom,left,right}` | primary-profile pixels, each edge and opposing sum smaller than the active extent | absent | experimental if any edge nonzero |
-| `content-insets-{top,bottom,left,right}` | same bounds | absent | – |
-| `stable-content-insets-{top,bottom,left,right}` | same bounds | absent | – |
+| `margins-{top,bottom,left,right}` | primary-profile pixels; the drawable pane must keep at least 1/4 of the width and 1/3 of the height of every offered stream | absent | experimental if any edge nonzero |
+| `content-insets-{top,bottom,left,right}` | primary-profile pixels; opposite edges must leave at least 1 px of the stream minus `width-margin`/`height-margin`. No pane floor: insets do not shrink the stream | absent | – |
+| `stable-content-insets-{top,bottom,left,right}` | as for `content-insets` | absent | – |
 
 The bounds are conservative receiver policy, not claimed protocol limits.
 
@@ -186,7 +186,12 @@ they cannot be one number shared by two stream sizes. Panel properties
 minus the total stream margin, and the screen is validated against **every**
 offered profile after scaling (rounding can push a value that fits the primary
 profile over the bound in the other, for example `margins-left 1275` with
-`margins-right 4`); an invalid field exits 2 and names the field. A decoded
+`margins-right 4`); an invalid field exits 2 and names the field. The drawable
+pane (the stream minus `width-margin`/`height-margin` and the per-edge margins)
+must also keep at least a quarter of the width and a third of the height of
+every offered stream after scaling, the same floor as live content margins
+(#335); otherwise the receiver exits 2 with `screen margins leave too small a
+pane`. A decoded
 discovery response must carry the primary entry's screen scaled into each other
 entry, otherwise it is malformed.
 
@@ -202,8 +207,17 @@ stream and touch maps over the whole stream, so a wrong value only wastes screen
 and is not gated. `density`, `real-density`, `decoder-additional-depth` and
 `theme` change only the phone's layout/buffering and are not gated either.
 
-**Consumer content margins (#335).** Contract 1.5.0 stores the consumer's
-per-edge margins in the receiver process. The session advertises them at service
+**Consumer content margins (#335).** Contract 1.6.0 stores the consumer's
+per-edge margins in the receiver process and refuses any request that would
+leave a pane smaller than a quarter of the width or a third of the height. The
+check covers the exact edges a live update sends for the stream in use, and the
+startup screen for every offer the receiver can send (its own offer builder
+lists them), scaled to each stream the phone may select. A live update must
+also keep the floor after the carry-forward scaling `select()` applies when the
+phone reselects another stream of the active offer on the same link, because no
+new margin packet is sent then. A session whose offer was not declared starts on
+the baseline and `GetContentMarginsStatus` reports `reason=offer_unchecked`
+for the stored request. The session advertises them at service
 discovery and can send a margin-only `0x8009` update while video runs. The video
 pump handles the `0x800A` reply while D-Bus reports status separately. The
 supervisor passes stored margins to its wired worker when launching it.

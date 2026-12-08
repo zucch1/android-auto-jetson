@@ -9775,6 +9775,22 @@ TEST(WiredReceiver, ScreenMustFitEveryOfferedProfileAfterScaling) {
     EXPECT_NE(error.find("invalid screen field: margins"), std::string::npos) << error;
 }
 
+TEST(WiredReceiver, StartupMarginsMustKeepThePaneFloor) {
+    // #335: tiny panes crash the phone. Startup margins, aggregate ones
+    // included, meet the same floor as SetContentMargins.
+    for (const auto &options : std::vector<std::vector<std::string>>{
+             {"--screen-margins-left", "1270"},
+             {"--screen-width-margin", "961"},
+             {"--screen-height-margin", "200", "--screen-margins-top", "281"},
+             {"--screen-margins-left", "484", "--screen-margins-right", "476"}}) {
+        auto arguments = options;
+        arguments.push_back("--screen-experimental-geometry");
+        const auto [code, error] = receiver_stderr(arguments);
+        EXPECT_EQ(code, 2) << options[0];
+        EXPECT_NE(error.find("screen margins leave too small a pane"), std::string::npos) << error;
+    }
+}
+
 TEST(WiredReceiver, UsageListsScreenOptions) {
     const auto [code, error] = receiver_stderr({"--bogus"});
     EXPECT_EQ(code, 2);
