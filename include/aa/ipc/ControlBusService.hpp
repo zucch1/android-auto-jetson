@@ -49,6 +49,8 @@ public:
         std::function<bool()> session_active{};
         ProjectionPolicy* projection_policy{};
         std::function<bool()> stop_legacy_projection{};
+        config::ContentMargins* content_margins{};
+        bool wired_margins_next_session{};
     };
 
     // Connects to the session bus (DBUS_SESSION_BUS_ADDRESS), owns the

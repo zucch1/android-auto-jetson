@@ -602,6 +602,38 @@ core::Result<std::vector<std::map<std::string, std::string>>> ControlBusClient::
     return parse_map_array_reply(reply.value().body);
 }
 
+core::Result<std::string> ControlBusClient::set_content_margins(config::ContentMargins::Geometry geometry) {
+    if (!impl_) {
+        return Error{ErrorCode::transport_closed};
+    }
+    MessageWriter body;
+    const auto [extent, margins] = geometry;
+    body.put_u32(extent.width).put_u32(extent.height).put_u32(margins.top)
+        .put_u32(margins.bottom).put_u32(margins.left).put_u32(margins.right);
+    auto reply = impl_->exchange("SetContentMargins", "uuuuuu", body);
+    if (!reply.has_value()) {
+        return reply.error();
+    }
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    Cursor cursor(reply.value().body);
+    auto outcome = cursor.read_string();
+    if (!outcome.has_value() || !cursor.done()) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    return outcome.value();
+}
+
+core::Result<std::map<std::string, std::string>> ControlBusClient::get_content_margins_status() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("GetContentMarginsStatus", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) return Error{error_code_for(reply.value().error_name)};
+    return parse_map_reply(reply.value().body, 32);
+}
+
 core::Result<std::string> ControlBusClient::pairing_outcome(core::PairingRequestId request) {
     if (!impl_) {
         return Error{ErrorCode::transport_closed};

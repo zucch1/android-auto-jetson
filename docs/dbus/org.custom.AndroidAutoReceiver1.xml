@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.4.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.5.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -155,7 +155,7 @@
       <arg name="transport" type="s" direction="in"/>
       <arg name="enabled" type="b" direction="in"/>
     </method>
-    <!-- 1.4.0. Active consumer only. Detect video.settings in GetCapabilities.
+    <!-- 1.5.0. Active consumer only. Detect video.settings in GetCapabilities.
          Setters persist choices for the next session. Reports describe the
          display route and carry no media data. -->
     <method name="ListVideoOptions">
@@ -215,6 +215,20 @@
       <arg name="event" type="s"/>
       <arg name="subject_id" type="t"/>
     </signal>
+
+    <!-- 1.5.0. Active consumer only. Detect display.live_margins. -->
+    <method name="SetContentMargins">
+      <arg name="width" type="u" direction="in"/>
+      <arg name="height" type="u" direction="in"/>
+      <arg name="top" type="u" direction="in"/>
+      <arg name="bottom" type="u" direction="in"/>
+      <arg name="left" type="u" direction="in"/>
+      <arg name="right" type="u" direction="in"/>
+      <arg name="outcome" type="s" direction="out"/>
+    </method>
+    <method name="GetContentMarginsStatus">
+      <arg name="status" type="a{ss}" direction="out"/>
+    </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->
     <property name="ContractSemVer" type="s" access="read"/>

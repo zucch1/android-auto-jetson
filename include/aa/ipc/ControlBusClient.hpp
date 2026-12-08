@@ -71,6 +71,8 @@ public:
     [[nodiscard]] core::Result<void> unregister_consumer();
     [[nodiscard]] core::Result<void> start_projection();
     [[nodiscard]] core::Result<void> stop_projection();
+    [[nodiscard]] core::Result<std::string> set_content_margins(config::ContentMargins::Geometry);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_content_margins_status();
     [[nodiscard]] core::Result<void> set_video_path(std::string_view path);
     [[nodiscard]] core::Result<void> set_video_profile(std::string_view profile);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_video_settings();

@@ -81,7 +81,7 @@ TEST(ControlService, StateCapabilitiesAndPingStayOpenToAnyCaller) {
     EXPECT_EQ(snapshot.projection, ProjectionState::stopped);
     EXPECT_EQ(snapshot.consumer, aa::core::ConsumerId{});
     EXPECT_EQ(caps.at("contract.interface"), aa::ipc::kContractInterface);
-    EXPECT_EQ(caps.at("contract.semver"), "1.4.0");
+    EXPECT_EQ(caps.at("contract.semver"), "1.5.0");
     EXPECT_EQ(caps.at("phones.list"), "true");
     EXPECT_EQ(caps.at("pairing.outcomes"), "true");
     EXPECT_GT(stamp, 0U);
@@ -873,3 +873,69 @@ TEST(ControlService, VideoOfferRanksTheBaselineAndRecordsThePhoneSelection) {
 }
 
 } // namespace
+
+TEST(ControlService, ContentMarginsRejectEmptyAndOverflowingPanesAcrossProfiles) {
+    using Margins = aa::config::ContentMargins;
+    constexpr aa::config::ScreenExtent primary{1280, 720};
+    constexpr aa::config::ScreenExtent secondary{800, 480};
+    constexpr auto now = Margins::Clock::time_point{};
+    Margins margins{{}, {primary, secondary}};
+    for (const auto bad : {Margins::Geometry{primary, {0, 0, 1280, 0}},
+                           Margins::Geometry{primary, {0, 0, 640, 640}},
+                           Margins::Geometry{primary, {360, 360, 0, 0}},
+                           Margins::Geometry{primary, {0, 0, UINT32_MAX, UINT32_MAX}},
+                           Margins::Geometry{{1, 1}, {}}}) {
+        EXPECT_EQ(margins.set(bad, now).error().code(), ErrorCode::invalid_argument);
+    }
+    Margins single_profile{{}, {primary}};
+    EXPECT_TRUE(single_profile.set({primary, {719, 0, 1279, 0}}, now));
+    ASSERT_TRUE(margins.set({primary, {30, 0, 640, 0}}, now));
+    EXPECT_EQ(margins.begin(secondary).margins, (aa::config::ScreenInsets{20, 0, 400, 0}));
+    margins.select(secondary);
+    EXPECT_EQ(margins.set({primary, {}}, now).error().code(), ErrorCode::invalid_argument);
+}
+
+TEST(ControlService, ContentMarginsKeepPreferenceAfterTimeoutAndIgnoreLateOrWrongAck) {
+    using Margins = aa::config::ContentMargins;
+    using Outcome = Margins::Outcome;
+    constexpr aa::config::ScreenExtent extent{1280, 720};
+    constexpr auto now = Margins::Clock::time_point{};
+    constexpr auto timeout = now + Margins::kReplyTimeout;
+    const Margins::Geometry third{extent, {0, 0, 854, 0}};
+    Margins margins{{}, {extent}};
+    EXPECT_EQ(margins.begin(extent).margins, std::nullopt);
+    margins.select(extent);
+    EXPECT_EQ(margins.set(third, now).value(), Outcome::pending);
+    EXPECT_EQ(margins.set({extent, {}}, now).error().code(), ErrorCode::session_illegal_transition);
+    margins.acknowledge(third.margins, now);
+    EXPECT_EQ(margins.status(now).outcome, Outcome::pending);
+    EXPECT_EQ(margins.take(now), third.margins);
+    EXPECT_FALSE(margins.take(now));
+    margins.acknowledge({}, now);
+    EXPECT_EQ(margins.status(now).outcome, Outcome::pending);
+    margins.acknowledge(third.margins, timeout);
+    EXPECT_EQ(margins.status(timeout).outcome, Outcome::not_acknowledged);
+    EXPECT_EQ(margins.status(timeout).effective->margins.left, 0U);
+    EXPECT_EQ(margins.set(third, timeout).value(), Outcome::restart_required);
+    EXPECT_FALSE(margins.take(timeout));
+    margins.end();
+    EXPECT_EQ(margins.begin(extent).margins, third.margins);
+    margins.select(extent);
+    EXPECT_EQ(margins.status(timeout).effective, third);
+    EXPECT_EQ(margins.set({extent, {}}, timeout).value(), Outcome::pending);
+}
+
+TEST(ControlService, ManagedWiredMarginsReportManualRestartAndUseStoredValueAtLaunch) {
+    using Margins = aa::config::ContentMargins;
+    constexpr aa::config::ScreenExtent extent{1280, 720};
+    constexpr auto now = Margins::Clock::time_point{};
+    Margins margins{{}, {extent}};
+    const Margins::Geometry half{extent, {0, 0, 640, 0}};
+    EXPECT_EQ(margins.begin(extent, false).margins, std::nullopt);
+    margins.select(extent);
+    EXPECT_EQ(margins.set(half, now).value(), Margins::Outcome::restart_required);
+    EXPECT_FALSE(margins.take(now));
+    EXPECT_EQ(margins.status(now).effective->margins.left, 0U);
+    margins.end();
+    EXPECT_EQ(margins.begin(extent, false).margins, half.margins);
+}

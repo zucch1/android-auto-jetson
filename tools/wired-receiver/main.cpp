@@ -369,6 +369,7 @@ class SwitchablePhones final : public aa::ipc::PhoneDirectory {
 struct ResumableControl final {
     aa::ipc::RandomPairingIdSource ids{};
     SwitchablePhones phones{};
+    std::optional<aa::config::ContentMargins> margins{};
     std::optional<aa::ipc::ControlBusService> bus{};
     std::atomic<bool> link_live{false};
     bool consumer_stopped{false};
@@ -904,7 +905,13 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         return 3;
     }
 
+    if (!no_bus && !test_live_ui_config && !resumable.margins &&
+        !screen.width_margin.value_or(0) && !screen.height_margin.value_or(0) &&
+        screen.pixel_aspect_ratio_e4.value_or(10000) == 10000) {
+        resumable.margins.emplace(screen, extents);
+    }
     aa::app::WiredSessionConfig session_config{};
+    if (resumable.margins) session_config.content_margins = &*resumable.margins;
     session_config.lifecycle.phases.negotiate = Milliseconds{15'000};
     session_config.lifecycle.wired_reconnect = Milliseconds{reconnect_ms};
     session_config.input_enabled = true;
@@ -950,7 +957,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 aa::ipc::ControlBusService::Deps{resumable.ids, resumable.phones, nullptr, {},
                                                 nullptr, [&resumable] {
                                                     return resumable.stop_session();
-                                                }});
+                                                }, session_config.content_margins});
             if (!started_bus.has_value()) {
                 log_line("{\"event\":\"err\",\"detail\":\"dbus\"}");
                 return 3;
@@ -960,7 +967,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         bus = &resumable.bus.value();
     }
     log_line(screen_description_event(screen));
-    if (!experimental.empty()) {
+    if (!experimental.empty() && !(experimental == "margins" && (supervisor_pid || session_config.content_margins))) {
         log_line("{\"event\":\"screen_experimental\",\"warning\":\"" + std::string{experimental}
                  + " is advertised but the display does not crop to it and touch is not mapped through it; "
                    "expect a wrong touch mapping and a cropped or offset picture\"}");
@@ -1226,6 +1233,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 return false;
             }
         }
+        session.service_content_margins();
         if (auto pending = session.service_pending_video_idr(); !pending) {
             if (session.failure()) {
                 session_failed.store(true);

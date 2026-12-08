@@ -47,6 +47,8 @@ enum class ControlMethod {
     set_video_path,
     set_video_profile,
     report_video_path,
+    set_content_margins,
+    get_content_margins_status,
 };
 
 // Stable wire names (the D-Bus introspection contract).
@@ -77,6 +79,8 @@ enum class ControlMethod {
     case ControlMethod::set_video_path: return "SetVideoPath";
     case ControlMethod::set_video_profile: return "SetVideoProfile";
     case ControlMethod::report_video_path: return "ReportVideoPath";
+    case ControlMethod::set_content_margins: return "SetContentMargins";
+    case ControlMethod::get_content_margins_status: return "GetContentMarginsStatus";
     }
     return {};
 }

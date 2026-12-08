@@ -48,6 +48,8 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -67,6 +69,21 @@ void annotate_video_path(std::string& line, aa::display::VideoPath path) {
         line.insert(end, path == aa::display::VideoPath::automatic ? ",\"video_path\":null"
             : ",\"video_path\":\"" + std::string(aa::display::video_path_name(path)) + "\"");
     }
+}
+
+std::optional<aa::config::ContentMargins::Geometry> effective_margins(
+    const std::map<std::string, std::string>& status) {
+    std::array<std::uint32_t, 6> values{};
+    const std::array keys{"width", "height", "top", "bottom", "left", "right"};
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const auto entry = status.find(keys[i]);
+        std::uint64_t number{};
+        if (entry == status.end() || !aa::tools::parse_uint64_strict(entry->second, number) ||
+            number > std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
+        values[i] = static_cast<std::uint32_t>(number);
+    }
+    return aa::config::ContentMargins::Geometry{{values[0], values[1]},
+                                               {values[2], values[3], values[4], values[5]}};
 }
 
 std::string_view path_failure(aa::ErrorCode code) {
@@ -680,10 +697,29 @@ int display_main(int argc, char** argv) {
     std::optional<ControlBusClient> watcher;
     std::optional<aa::display::DisplayController> controller;
     QTimer pump_timer;
+    QTimer margins_timer;
+    margins_timer.setInterval(250);
+    bool margins_pending = false;
+    QObject::connect(&margins_timer, &QTimer::timeout, [&] {
+        if (!margins_pending && controller->state() != DisplayState::projecting) return;
+        const auto status = client->get_content_margins_status();
+        if (!status) return;
+        widget.set_content_margins(effective_margins(status.value()));
+        const auto outcome = status.value().find("outcome");
+        if (!margins_pending || outcome == status.value().end() || outcome->second == "pending") return;
+        margins_pending = false;
+        margins_timer.setInterval(250);
+        widget.set_error(outcome->second == "applied_live" ? "" : "Margins saved. Restart projection to apply.");
+    });
     aa::display::pump::configure(pump_timer);
     std::uint64_t previous_frames = 0;
     const auto detach = [&] {
         pump_timer.stop();
+        margins_timer.stop();
+        margins_timer.setInterval(250);
+        margins_pending = false;
+        widget.set_margin_shortcuts({});
+        widget.set_content_margins(std::nullopt);
         previous_frames += controller->frames_presented();
         controller->receiver_lost();
         controller.reset();
@@ -756,6 +792,22 @@ int display_main(int argc, char** argv) {
             contract_pairing_outcomes = has_cap("pairing.outcomes");
             contract_projection_mode = has_cap("projection.mode");
             contract_video_settings = has_cap("video.settings");
+            if (has_cap("display.live_margins") && !test_live_ui_config) {
+                widget.set_margin_shortcuts([&](aa::config::ContentMargins::Geometry geometry) {
+                    if (margins_pending) return;
+                    const auto outcome = client->set_content_margins(geometry);
+                    if (!outcome) {
+                        widget.set_error("Could not change content margins");
+                    } else if (outcome.value() == "pending") {
+                        margins_pending = true;
+                        margins_timer.setInterval(50);
+                        widget.set_error("Waiting for phone to confirm margins");
+                    } else {
+                        widget.set_error("Margins saved. Restart projection to apply.");
+                    }
+                });
+                margins_timer.start();
+            }
             if (contract_video_settings && !test_autostart) {
                 controller->defer_decode_until_video(acquire_decode_plan);
             }

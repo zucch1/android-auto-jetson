@@ -64,11 +64,13 @@ public:
         on_video_start_ = std::move(callback);
     }
     void set_ui_config_observer(UiConfigObserver observer) { ui_config_observer_ = std::move(observer); }
+    [[nodiscard]] core::Result<void> request_content_margins(config::ScreenInsets);
     [[nodiscard]] core::Result<void> request_ui_config(std::optional<unsigned> pane_divisor,
                                                        std::optional<std::uint32_t> theme);
     void observe_receive(bool entering) const;
     [[nodiscard]] bool input_focus_allowed() const noexcept;
     [[nodiscard]] bool video_projecting() const noexcept;
+    [[nodiscard]] bool media_started() const noexcept { return session_.has_value(); }
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_profile() const noexcept {
         return selected_profile_;
     }

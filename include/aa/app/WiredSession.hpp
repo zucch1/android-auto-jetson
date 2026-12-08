@@ -34,6 +34,7 @@
 #include <aa/channels/AvSink.hpp>
 #include <aa/channels/Negotiator.hpp>
 #include <aa/channels/Services.hpp>
+#include <aa/config/ContentMargins.hpp>
 #include <aa/core/Cancellation.hpp>
 #include <aa/core/Error.hpp>
 #include <aa/core/Ids.hpp>
@@ -83,6 +84,7 @@ struct WiredSessionConfig final {
     // Owner-thread callback once a new video stream can accept a focus nudge.
     std::function<core::Result<void>()> on_video_start{};
     channels::AvSink::UiConfigObserver on_video_ui_config{};
+    config::ContentMargins* content_margins{};
 };
 
 class WiredSession final {
@@ -194,6 +196,7 @@ class WiredSession final {
     [[nodiscard]] core::Result<void>
     send_channel_payload(protocol::ChannelRole role, std::vector<std::byte> payload);
 
+    void service_content_margins();
     [[nodiscard]] bool video_projecting() const noexcept;
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_video_profile() const noexcept;
     // During an outbound message, success admits a coalesced pending request;
@@ -285,6 +288,7 @@ class WiredSession final {
     [[nodiscard]] core::Result<void> handle_control(std::span<const std::byte> payload);
     [[nodiscard]] core::Result<void> drive_ssl_handshake();
     void reset_link() noexcept;
+    void observe_ui_config(channels::AvSink&);
     void reset_owned_av() noexcept;
     [[nodiscard]] core::Result<std::size_t>
     send_payload(const protocol::ServiceDiscoveryResponse &response);

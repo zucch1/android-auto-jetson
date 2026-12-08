@@ -529,6 +529,7 @@ void ProjectionWidget::set_status(DisplayState state) {
     }
     if (state == DisplayState::idle || state == DisplayState::unavailable) {
         test_pane_divisor_ = 1;
+        content_margins_.reset();
         if (upload_item_) {
             upload_item_->clear_upload();
             upload_container_->hide();
@@ -592,19 +593,50 @@ void ProjectionWidget::set_test_pane_divisor(int divisor) {
     update();
 }
 
+void ProjectionWidget::set_content_margins(std::optional<config::ContentMargins::Geometry> geometry) {
+    if (geometry) {
+        config::Screen screen;
+        screen.margins = geometry->margins;
+        if (!config::invalid_screen_field(screen, geometry->extent.width, geometry->extent.height).empty()) {
+            return;
+        }
+    }
+    if (content_margins_ == geometry) return;
+    cancel_touch();
+    content_margins_ = geometry;
+    update();
+}
+
 QRect ProjectionWidget::video_source_rect() const {
+    if (content_margins_ && content_margins_->extent == config::ScreenExtent{width_, height_}) {
+        const auto [top, bottom, left, right] = content_margins_->margins;
+        return QRect(0, 0, width_, height_).adjusted(static_cast<int>(left), static_cast<int>(top),
+                                                    -static_cast<int>(right), -static_cast<int>(bottom));
+    }
     const int drawable = test_pane_ready() ? width_ / test_pane_divisor_ : width_;
     return {width_ - drawable, 0, drawable, height_};
 }
 
-QRect ProjectionWidget::video_rect() const {
-    if (width_ == 0 || height_ == 0) {
-        return rect();
-    }
+QRect ProjectionWidget::fitted_frame_rect() const {
+    if (width_ == 0 || height_ == 0) return rect();
     const QSize fitted = QSize(width_, height_).scaled(size(), Qt::KeepAspectRatio);
-    QRect area{QPoint((width() - fitted.width()) / 2, (height() - fitted.height()) / 2), fitted};
-    area.setLeft(area.left() + video_source_rect().left() * fitted.width() / width_);
-    return area;
+    return {QPoint((width() - fitted.width()) / 2, (height() - fitted.height()) / 2), fitted};
+}
+
+QRect ProjectionWidget::pane_rect() const {
+    const auto area = fitted_frame_rect();
+    if (width_ == 0 || height_ == 0) return area;
+    const auto source = video_source_rect();
+    const int left = source.left() * area.width() / width_;
+    const int top = source.top() * area.height() / height_;
+    const int right = (source.right() + 1) * area.width() / width_;
+    const int bottom = (source.bottom() + 1) * area.height() / height_;
+    return {area.left() + left, area.top() + top, right - left, bottom - top};
+}
+
+QRect ProjectionWidget::video_rect() const {
+    // The GPU presents the full frame. The phone paints its margin pixels black.
+    return upload_item_ ? fitted_frame_rect() : pane_rect();
 }
 
 void ProjectionWidget::paintEvent(QPaintEvent*) {
@@ -967,16 +999,34 @@ void ProjectionWidget::enable_test_ui_config(std::function<bool(ipc::TestVideoUi
     send_test_ui_config_ = std::move(send);
 }
 
-bool ProjectionWidget::handle_test_ui_config_key(QKeyEvent* event) {
-    if (!send_test_ui_config_) { return false; }
+void ProjectionWidget::set_margin_shortcuts(std::function<void(config::ContentMargins::Geometry)> send) {
+    send_content_margins_ = std::move(send);
+}
+
+bool ProjectionWidget::handle_margin_shortcut(QKeyEvent* event) {
+    if (!send_test_ui_config_ && !send_content_margins_ && held_margin_keys_.isEmpty()) return false;
     const int key = event->key();
-    if (event->isAutoRepeat()) { return held_test_ui_keys_.contains(key); }
-    if (event->type() == QEvent::KeyRelease) { return held_test_ui_keys_.remove(key); }
+    if (event->isAutoRepeat()) { return held_margin_keys_.contains(key); }
+    if (event->type() == QEvent::KeyRelease) { return held_margin_keys_.remove(key); }
 
     // A fresh press supersedes any release lost while the widget lacked focus.
-    held_test_ui_keys_.remove(key);
+    held_margin_keys_.remove(key);
     if (event->modifiers() != Qt::AltModifier) { return false; }
 
+    if (send_content_margins_) {
+        if (key < Qt::Key_1 || key > Qt::Key_3) return false;
+        held_margin_keys_.insert(key);
+        if (state_ != DisplayState::projecting || width_ == 0 || height_ == 0) {
+            set_error("Start projection before changing margins");
+        } else {
+            const int divisor = key - Qt::Key_1 + 1;
+            cancel_touch();
+            send_content_margins_({{width_, height_},
+                                   {0, 0, static_cast<std::uint32_t>(width_ - width_ / divisor), 0}});
+        }
+        return true;
+    }
+    if (!send_test_ui_config_) return false;
     using Command = ipc::TestVideoUiCommand;
     std::optional<Command> command;
     int divisor = 0;
@@ -990,7 +1040,7 @@ bool ProjectionWidget::handle_test_ui_config_key(QKeyEvent* event) {
     default: return false;
     }
     // Match the release by key even if Alt has already been released.
-    held_test_ui_keys_.insert(key);
+    held_margin_keys_.insert(key);
     if (!command) {
         set_test_pane_divisor(divisor);
     } else if (!test_pane_ready()) {
@@ -1005,7 +1055,7 @@ bool ProjectionWidget::handle_test_ui_config_key(QKeyEvent* event) {
 }
 
 void ProjectionWidget::keyPressEvent(QKeyEvent* event) {
-    if (handle_control_key(event) || handle_view_key(event) || handle_test_ui_config_key(event)) {
+    if (handle_control_key(event) || handle_view_key(event) || handle_margin_shortcut(event)) {
         event->accept();
         return;
     }
@@ -1014,7 +1064,7 @@ void ProjectionWidget::keyPressEvent(QKeyEvent* event) {
 }
 
 void ProjectionWidget::keyReleaseEvent(QKeyEvent* event) {
-    if (handle_control_key(event) || handle_view_key(event) || handle_test_ui_config_key(event)) {
+    if (handle_control_key(event) || handle_view_key(event) || handle_margin_shortcut(event)) {
         event->accept();
         return;
     }
@@ -1023,7 +1073,11 @@ void ProjectionWidget::keyReleaseEvent(QKeyEvent* event) {
 }
 
 void ProjectionWidget::mousePressEvent(QMouseEvent* event) {
-    if (event->button() == Qt::LeftButton && QRectF(video_rect()).contains(event->position())) {
+    const auto pane = pane_rect();
+    const auto point = event->position();
+    if (event->button() == Qt::LeftButton && !pane.isEmpty() &&
+        point.x() >= pane.x() && point.x() < pane.x() + pane.width() &&
+        point.y() >= pane.y() && point.y() < pane.y() + pane.height()) {
         cancel_touch();
         touch_active_ = true;
         deliver_touch(event, TouchAction::down);
@@ -1073,20 +1127,19 @@ void ProjectionWidget::deliver_key(QKeyEvent* event, bool pressed) {
 }
 
 void ProjectionWidget::deliver_touch(QMouseEvent* event, TouchAction action) {
-    const QRect area = video_rect();
-    if (area.isEmpty() || input_width_ == 0 || input_height_ == 0) {
-        return;
-    }
+    const QRect area = pane_rect();
+    if (area.isEmpty() || input_width_ == 0 || input_height_ == 0) return;
     const QPointF local = event->position() - QPointF(area.topLeft());
-    const int left = video_source_rect().left();
-    const auto drawable = input_width_ - left;
-    const QPointF position(local.x() * static_cast<double>(drawable) / static_cast<double>(area.width()),
-                           local.y() * static_cast<double>(input_height_) /
-                               static_cast<double>(area.height()));
-    const auto x = static_cast<std::uint32_t>(
-        left + std::clamp(static_cast<int>(position.x()), 0, drawable - 1));
-    const auto y = static_cast<std::uint32_t>(
-        std::clamp(static_cast<int>(position.y()), 0, static_cast<int>(input_height_) - 1));
+    const auto source = video_source_rect();
+    const auto map_axis = [](double position, int pane, int start, int drawable, int stream, int input) {
+        if (stream == 0) {
+            return static_cast<std::uint32_t>(std::clamp(static_cast<int>(position * input / pane), 0, input - 1));
+        }
+        const auto pixel = start + std::clamp(position * drawable / pane, 0.0, drawable - 1.0);
+        return static_cast<std::uint32_t>(pixel * input / stream);
+    };
+    const auto x = map_axis(local.x(), area.width(), source.left(), source.width(), width_, input_width_);
+    const auto y = map_axis(local.y(), area.height(), source.top(), source.height(), height_, input_height_);
     touch_x_ = x;
     touch_y_ = y;
     input_.on_input(TouchEvent{x, y, action});

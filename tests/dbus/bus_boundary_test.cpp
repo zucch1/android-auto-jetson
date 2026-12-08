@@ -475,7 +475,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x34, 0x2e, 0x30, 0x00};
+                                             0x31, 0x2e, 0x35, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -483,7 +483,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.4.0");
+    EXPECT_EQ(value.value(), "1.5.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -507,7 +507,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     const std::vector<std::uint8_t> expected{
         0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
-        0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x34,
+        0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x35,
         0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
@@ -525,7 +525,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.4.0");
+    EXPECT_EQ(value.value(), "1.5.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -548,7 +548,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.4.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.5.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -728,7 +728,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.4.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.5.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1294,3 +1294,39 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
 }
 
 } // namespace
+
+TEST(BusBoundary, ContentMarginsAreConsumerOnlyAndReportTheActiveGeometry) {
+    using Margins = aa::config::ContentMargins;
+    constexpr aa::config::ScreenExtent extent{1280, 720};
+    Margins margins{{}, {extent}};
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones, nullptr, {}, {}, {}, &margins});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    auto outsider = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client && outsider);
+    EXPECT_EQ(client.value().get_capabilities().value().at("display.live_margins"), "true");
+    const Margins::Geometry half{extent, {0, 0, 640, 0}};
+    EXPECT_EQ(client.value().set_content_margins(half).error().code(), ErrorCode::ipc_consumer_rejected);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    EXPECT_EQ(outsider.value().get_content_margins_status().error().code(), ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(outsider.value().set_content_margins(half).error().code(), ErrorCode::ipc_peer_unauthorized);
+
+    EXPECT_EQ(client.value().set_content_margins(half).value(), "next_session");
+    EXPECT_EQ(margins.begin(extent).margins, half.margins);
+    margins.select(extent);
+    const Margins::Geometry third{extent, {0, 0, 854, 0}};
+    EXPECT_EQ(client.value().set_content_margins(third).value(), "pending");
+    EXPECT_EQ(client.value().get_content_margins_status().value().at("left"), "640");
+    EXPECT_EQ(margins.take(Margins::Clock::now()), third.margins);
+    margins.acknowledge(third.margins, Margins::Clock::now());
+    const auto status = client.value().get_content_margins_status();
+    ASSERT_TRUE(status);
+    EXPECT_EQ(status.value().at("outcome"), "applied_live");
+    EXPECT_EQ(status.value().at("left"), "854");
+}

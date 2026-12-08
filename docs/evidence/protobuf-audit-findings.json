@@ -73,11 +73,11 @@
      },
      {
       "contains": "case protocol::kVideoUiConfigPeerUpdate:",
-      "lines": "350",
+      "lines": "358",
       "path": "src/channels/AvSink.cpp"
      }
     ],
-    "text": "The opt-in wired spike sends 0x8009 on the video channel and logs decoded or malformed 0x800A updates."
+    "text": "The receiver sends live margins in 0x8009 on the video channel and uses a matching 0x800A reply to confirm the update. The opt-in wired spike logs decoded or malformed replies."
    },
    "disposition": "unverified",
    "domain": "av_media_video",
@@ -524,12 +524,12 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "526",
+      "lines": "568",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "if (auto sent = announce_services(); !sent) {",
-      "lines": "533",
+      "lines": "575",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -996,7 +996,7 @@
      "evidence": [
       {
        "contains": "if (auto sent = announce_services(); !sent) {",
-       "lines": "533",
+       "lines": "575",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1015,7 +1015,7 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "526",
+      "lines": "568",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1040,7 +1040,7 @@
      "evidence": [
       {
        "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-       "lines": "419",
+       "lines": "461",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1061,12 +1061,12 @@
     "citations": [
      {
       "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-      "lines": "419",
+      "lines": "461",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "request = protocol::decode_in_band_channel_open_request(message.payload);",
-      "lines": "421",
+      "lines": "463",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1644,7 +1644,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "830",
+       "lines": "872",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1674,7 +1674,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "830",
+      "lines": "872",
       "path": "src/app/WiredSession.cpp"
      },
      {

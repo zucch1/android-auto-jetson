@@ -11,6 +11,7 @@ set(AA_CORE_SOURCES
     src/protocol/ServiceValidation.cpp
     src/config/Validate.cpp
     src/config/Screen.cpp
+    src/config/ContentMargins.cpp
     src/diagnostics/Redaction.cpp)
 set(AA_CORE_TEST_SOURCES
     tests/architecture/contract_core_test.cpp

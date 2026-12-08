@@ -1948,6 +1948,38 @@ TEST(DummyDisplayContractInput, CroppedPaneMapsTouchToStreamAndRestoresFullWidth
     EXPECT_EQ(widget.video_rect(), QRect(0, 0, 1280, 720));
 }
 
+TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesThroughStreamToInputViewport) {
+    qt_app();
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
+    widget.resize(1280, 720);
+    widget.set_status(DisplayState::projecting);
+    widget.set_input_viewport(640, 360);
+
+    using Geometry = aa::config::ContentMargins::Geometry;
+    std::optional<Geometry> requested;
+    widget.set_margin_shortcuts([&](Geometry value) { requested = value; });
+    QKeyEvent press(QEvent::KeyPress, Qt::Key_3, Qt::AltModifier);
+    QApplication::sendEvent(&widget, &press);
+    ASSERT_TRUE(requested);
+    EXPECT_EQ(requested->margins.left, 854U);
+    EXPECT_EQ(widget.video_rect(), QRect(0, 0, 1280, 720));
+
+    widget.set_content_margins(Geometry{{1280, 720}, {20, 40, 854, 60}});
+    ASSERT_EQ(widget.video_rect(), QRect(854, 20, 366, 660));
+    const auto mouse = [&widget](QEvent::Type type, QPointF at) {
+        QMouseEvent event(type, at, at, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&widget, &event);
+    };
+    mouse(QEvent::MouseButtonPress, QPointF{854, 19});
+    mouse(QEvent::MouseButtonPress, QPointF{1220, 20});
+    EXPECT_TRUE(sink.events.empty());
+    mouse(QEvent::MouseButtonPress, QPointF{854, 20});
+    mouse(QEvent::MouseButtonRelease, QPointF{1280, 720});
+    EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{
+        TouchEvent{427, 10, TouchAction::down}, TouchEvent{609, 339, TouchAction::up}}));
+}
+
 TEST(DummyDisplayContractInput, LostReleaseIsCancelledAndNeverPoisonsLaterGestures) {
     // Given: a projecting surface.
     qt_app();

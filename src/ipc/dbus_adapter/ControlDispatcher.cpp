@@ -258,6 +258,29 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         return from_void(service.report_video_path(sender, projection.value(), effective.value(),
                                                    cause.value(), override.value() != 0));
     }
+    case dbus_contract::kSetContentMarginsIndex: {
+        const auto width = cursor.read_u32();
+        const auto height = cursor.read_u32();
+        const auto top = cursor.read_u32();
+        const auto bottom = cursor.read_u32();
+        const auto left = cursor.read_u32();
+        const auto right = cursor.read_u32();
+        if (!width || !height || !top || !bottom || !left || !right || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto outcome = service.set_content_margins(sender,
+            {{width.value(), height.value()}, {top.value(), bottom.value(), left.value(), right.value()}});
+        return outcome ? ok(outcome.value())
+                       : error_reply(error_name_for(outcome.error().code()), outcome.error().message());
+    }
+    case dbus_contract::kGetContentMarginsStatusIndex: {
+        if (!body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto status = service.content_margins_status(sender);
+        return status ? ok(status.value())
+                      : error_reply(error_name_for(status.error().code()), status.error().message());
+    }
     default: return error_reply("org.freedesktop.DBus.Error.UnknownMethod", "unknown member");
     }
 }

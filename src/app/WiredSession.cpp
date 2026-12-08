@@ -45,7 +45,10 @@ WiredSession::WiredSession(WiredSessionDeps deps, WiredSessionConfig config)
     }
 }
 
-WiredSession::~WiredSession() { reset_owned_av(); }
+WiredSession::~WiredSession() {
+    if (config_.content_margins) config_.content_margins->end();
+    reset_owned_av();
+}
 
 // ---------------------------------------------------------------------------
 // Session / trust delegation. No approval happens here: the store decides.
@@ -149,6 +152,7 @@ void WiredSession::attach_transport(transport::Transport *transport) noexcept {
 // impossible until attach_cipher() binds a fresh cipher and its handshake
 // completes (channels::Negotiator::reset() contract).
 void WiredSession::reset_link() noexcept {
+    if (config_.content_margins) config_.content_margins->end();
     pending_video_idr_.reset();
     pending_send_error_for_test_.reset();
     reset_owned_av();
@@ -238,7 +242,7 @@ core::Result<void> WiredSession::register_av_sink(protocol::ChannelRole role,
         }, max_unacked);
     if (role == protocol::ChannelRole::video) {
         wrapper->set_on_video_start(config_.on_video_start);
-        wrapper->set_ui_config_observer(config_.on_video_ui_config);
+        observe_ui_config(*wrapper);
     }
     if (auto registered = registry_.register_sink(role, *wrapper); !registered) {
         return registered.error();
@@ -268,7 +272,7 @@ core::Result<void> WiredSession::register_deferred_av_sink(protocol::ChannelRole
         }, av_generation_);
     if (role == protocol::ChannelRole::video) {
         wrapper->set_on_video_start(config_.on_video_start);
-        wrapper->set_ui_config_observer(config_.on_video_ui_config);
+        observe_ui_config(*wrapper);
     }
     if (auto registered = registry_.register_sink(role, *wrapper); !registered) {
         return registered.error();
@@ -285,6 +289,34 @@ core::Result<void> WiredSession::complete_av_delivery(channels::AvDeliveryId id,
     return sink->second->complete_av_delivery(id, result);
 }
 
+void WiredSession::observe_ui_config(channels::AvSink& sink) {
+    if (auto* margins = config_.content_margins) {
+        using Event = channels::AvSink::UiConfigEvent;
+        sink.set_ui_config_observer([margins](Event event, const protocol::VideoUiConfig& update) {
+            if (event == Event::peer_update && update.margins) {
+                margins->acknowledge(*update.margins, config::ContentMargins::Clock::now());
+            } else if (event == Event::peer_stopped_video) {
+                margins->select(std::nullopt);
+            }
+        });
+    } else {
+        sink.set_ui_config_observer(config_.on_video_ui_config);
+    }
+}
+
+void WiredSession::service_content_margins() {
+    auto* margins = config_.content_margins;
+    if (!margins || outbound_in_progress()) return;
+    const auto video = av_sinks_.find(protocol::ChannelRole::video);
+    if (video == av_sinks_.end()) return;
+    const auto profile = video->second->media_started() ? video->second->selected_profile() : std::nullopt;
+    margins->select(profile ? std::optional{config::ScreenExtent{profile->width, profile->height}}
+                            : std::nullopt);
+    if (const auto update = margins->take(config::ContentMargins::Clock::now())) {
+        if (!video->second->request_content_margins(*update)) margins->sent_failed();
+    }
+}
+
 void WiredSession::reset_owned_av() noexcept {
     for (auto &[role, sink] : av_sinks_) { sink->reset(); }
 }
@@ -294,7 +326,17 @@ core::Result<std::size_t> WiredSession::announce_services() {
         return not_configured();
     }
     reset_owned_av();
-    return send_payload(negotiator_->start());
+    auto discovery = negotiator_->start();
+    if (config_.content_margins) {
+        for (auto& service : discovery.services) {
+            if (auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) {
+                const auto& primary = video->profiles.front();
+                video->screen = config_.content_margins->begin({primary.width, primary.height});
+                break;
+            }
+        }
+    }
+    return send_payload(discovery);
 }
 
 core::Result<std::size_t> WiredSession::send_version_request(std::uint16_t major,
@@ -888,7 +930,10 @@ void WiredSession::note_state(std::string_view identity_key) {
     case session::State::reconnecting:
     case session::State::failed:
     case session::State::stopping:
-    case session::State::disconnected: reset_owned_av(); break;
+    case session::State::disconnected:
+        if (config_.content_margins) config_.content_margins->end();
+        reset_owned_av();
+        break;
     default: break;
     }
     emit(identity_key);
