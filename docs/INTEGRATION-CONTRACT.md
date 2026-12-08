@@ -370,7 +370,7 @@ On the packaged supervisor, a single consumer video connection remains open acro
 - **Touch limits and coordinate mapping:**
   - Both shipped receiver entry points advertise only `ButtonConfiguration` on the AAP input channel (`tools/wired-receiver/main.cpp`, `tools/wireless-receiver/ServiceDescription.hpp`), not a touchscreen descriptor.
   - `aa::input::InputService` (`src/input/InputService.cpp`) clamps incoming `TouchEvent` coordinates against a separate `aa::input::CapabilityDescriptor::touch_viewport()` defaulting to `1280x720` (`src/input/Capability.cpp`) — not `SetDisplayViewport` and not automatically the negotiated video stream dimensions.
-  - Map a pointer inside the displayed pane to pane pixels, then add `(left, top)` to get stream coordinates. For example, the first pixel of the right third of a 1280×720 stream maps to `(854, 0)` in the stream. Translate stream coordinates to the input viewport before sending a `TouchEvent` by multiplying each axis by `input_extent / stream_extent` and rounding down. The reference display ignores new presses in the margins and clamps a drag at the pane edges.
+  - Map a pointer inside the displayed pane to pane pixels. Do not add `(left, top)`: the phone reads touch relative to its content area, not the full frame. For example, the first pixel of the right third of a 1280×720 stream is touch `(0, 0)`. A live A26 test on 2026-12-07 ignored taps that included the margin offset. Translate pane pixels to the input viewport before sending a `TouchEvent` by multiplying each axis by `input_extent / stream_extent` and rounding down. The reference display ignores new presses in the margins and clamps a drag at the pane edges.
 
 ---
 

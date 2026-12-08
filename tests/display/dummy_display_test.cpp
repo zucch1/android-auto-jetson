@@ -1984,7 +1984,7 @@ TEST(DummyDisplayContractInput, LiveUiShortcutsConsumeBothKeyEventsInEitherRelea
     EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{KeyEvent{32, true}, KeyEvent{32, false}}));
 }
 
-TEST(DummyDisplayContractInput, CroppedPaneMapsTouchToStreamAndRestoresFullWidth) {
+TEST(DummyDisplayContractInput, CroppedPaneMapsTouchRelativeToPaneAndRestoresFullWidth) {
     qt_app();
     CountingInputSink sink;
     aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
@@ -2003,13 +2003,13 @@ TEST(DummyDisplayContractInput, CroppedPaneMapsTouchToStreamAndRestoresFullWidth
     mouse(QEvent::MouseMove, QPointF{1280, 720});
     widget.set_test_pane_divisor(1);
     ASSERT_EQ(sink.events.size(), 3U);
-    EXPECT_EQ(std::get<TouchEvent>(sink.events[0]), (TouchEvent{854, 30, TouchAction::down}));
-    EXPECT_EQ(std::get<TouchEvent>(sink.events[1]), (TouchEvent{1279, 719, TouchAction::move}));
-    EXPECT_EQ(std::get<TouchEvent>(sink.events[2]), (TouchEvent{1279, 719, TouchAction::up}));
+    EXPECT_EQ(std::get<TouchEvent>(sink.events[0]), (TouchEvent{0, 30, TouchAction::down}));
+    EXPECT_EQ(std::get<TouchEvent>(sink.events[1]), (TouchEvent{425, 719, TouchAction::move}));
+    EXPECT_EQ(std::get<TouchEvent>(sink.events[2]), (TouchEvent{425, 719, TouchAction::up}));
     EXPECT_EQ(widget.video_rect(), QRect(0, 0, 1280, 720));
 }
 
-TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesThroughStreamToInputViewport) {
+TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesRelativeToPaneInInputViewport) {
     qt_app();
     CountingInputSink sink;
     aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
@@ -2038,7 +2038,7 @@ TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesThroughStreamToInputV
     mouse(QEvent::MouseButtonPress, QPointF{854, 20});
     mouse(QEvent::MouseButtonRelease, QPointF{1280, 720});
     EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{
-        TouchEvent{427, 10, TouchAction::down}, TouchEvent{609, 339, TouchAction::up}}));
+        TouchEvent{0, 0, TouchAction::down}, TouchEvent{182, 329, TouchAction::up}}));
 }
 
 TEST(DummyDisplayContractInput, LostReleaseIsCancelledAndNeverPoisonsLaterGestures) {
