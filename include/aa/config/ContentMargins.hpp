@@ -52,6 +52,7 @@ private:
     std::mutex mutex_;
     std::optional<Geometry> requested_;
     std::optional<Geometry> effective_;
+    std::optional<Geometry> confirmed_;
     std::optional<ScreenExtent> primary_;
     Screen advertised_;
     Outcome outcome_{Outcome::idle};

@@ -192,6 +192,14 @@ TEST_F(WiredContentMarginsIo, SendsOnlyMarginsAndAcceptsEncryptedPhoneEcho) {
     EXPECT_EQ(status.outcome, Margins::Outcome::applied_live);
     EXPECT_EQ(status.effective, half);
     EXPECT_EQ(session.selected_video_profile(), profile);
+
+    receive(99, p::encode(p::AvSinkStop{}).value());
+    EXPECT_EQ(margins.status(Margins::Clock::now()).effective, std::nullopt);
+    receive(99, p::encode(p::AvSinkStart{8, 0}).value());
+    session.service_content_margins();
+    const auto restarted = margins.status(Margins::Clock::now());
+    EXPECT_EQ(restarted.outcome, Margins::Outcome::applied_live);
+    EXPECT_EQ(restarted.effective, half);
 }
 
 TEST_F(WiredIdrIo, RuntimeUiConfigCommandIsOptIn) {

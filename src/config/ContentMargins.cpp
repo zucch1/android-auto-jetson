@@ -63,6 +63,7 @@ Screen ContentMargins::begin(ScreenExtent primary, bool live) {
     live_ = live;
     sent_ = false;
     effective_.reset();
+    confirmed_.reset();
     advertised_ = scale_screen(baseline_, supported_.front(), primary);
     if (requested_) advertised_ = with_margins(advertised_, *requested_, primary);
     return advertised_;
@@ -74,7 +75,8 @@ void ContentMargins::select(std::optional<ScreenExtent> extent) {
     fail_pending();
     effective_.reset();
     if (extent && primary_) {
-        const auto screen = scale_screen(advertised_, *primary_, *extent);
+        const auto screen = confirmed_ ? with_margins({}, *confirmed_, *extent)
+                                       : scale_screen(advertised_, *primary_, *extent);
         effective_ = Geometry{*extent, screen.margins.value_or(ScreenInsets{})};
     }
 }
@@ -83,6 +85,7 @@ void ContentMargins::end() {
     const std::lock_guard lock(mutex_);
     fail_pending();
     effective_.reset();
+    confirmed_.reset();
     primary_.reset();
     unacknowledged_ = false;
 }
@@ -106,6 +109,9 @@ void ContentMargins::acknowledge(const ScreenInsets& reply, Clock::time_point no
     if (outcome_ == Outcome::pending && sent_ && reply == requested_->margins) {
         outcome_ = Outcome::applied_live;
         effective_ = requested_;
+        // Video stop deselects the stream without renegotiating the phone link.
+        // Keep the echoed pixels at their original extent for the next start.
+        confirmed_ = requested_;
     }
 }
 

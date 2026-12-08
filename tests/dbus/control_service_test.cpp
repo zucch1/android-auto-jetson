@@ -925,6 +925,26 @@ TEST(ControlService, ContentMarginsKeepPreferenceAfterTimeoutAndIgnoreLateOrWron
     EXPECT_EQ(margins.set({extent, {}}, timeout).value(), Outcome::pending);
 }
 
+TEST(ControlService, ContentMarginsRescaleFromTheLastEchoAcrossReselection) {
+    using Margins = aa::config::ContentMargins;
+    constexpr aa::config::ScreenExtent primary{1280, 720};
+    constexpr aa::config::ScreenExtent secondary{800, 480};
+    constexpr auto now = Margins::Clock::time_point{};
+    Margins margins{{}, {primary, secondary}};
+    const Margins::Geometry narrow{primary, {30, 0, 641, 0}};
+    EXPECT_EQ(margins.begin(primary).margins, std::nullopt);
+    margins.select(primary);
+    ASSERT_EQ(margins.set(narrow, now).value(), Margins::Outcome::pending);
+    ASSERT_EQ(margins.take(now), narrow.margins);
+    margins.acknowledge(narrow.margins, now);
+    margins.select(std::nullopt);
+    margins.select(secondary);
+    EXPECT_EQ(margins.status(now).effective, (Margins::Geometry{secondary, {20, 0, 401, 0}}));
+    margins.select(std::nullopt);
+    margins.select(primary);
+    EXPECT_EQ(margins.status(now).effective, narrow);
+}
+
 TEST(ControlService, ManagedWiredMarginsReportManualRestartAndUseStoredValueAtLaunch) {
     using Margins = aa::config::ContentMargins;
     constexpr aa::config::ScreenExtent extent{1280, 720};
