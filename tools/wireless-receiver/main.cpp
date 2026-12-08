@@ -97,6 +97,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     // Receiver precedes ControlService so its confirmation observer is valid
     // throughout bus dispatch and the bus's final owner teardown.
     auto link_config = media.config(options.video_profiles);
+    link_config.session.content_margins = bus.service().content_margins();
     std::size_t offered_profiles = options.video_profiles.size();
     auto* settings = bus.service().video_policy();
     if (settings) {
@@ -178,6 +179,14 @@ struct ProjectionSockets final {
     }
 };
 
+std::vector<config::ScreenExtent> stream_extents(const Options& options) {
+    std::vector<config::ScreenExtent> extents;
+    for (const auto& profile : options.video_profiles) {
+        extents.push_back({profile.width, profile.height});
+    }
+    return extents;
+}
+
 int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper::BusClient& helper,
                 app::WirelessReceiver& receiver, ipc::PairingIdSource& ids, ipc::PhoneDirectory& phones,
                 Runtime::Clock::time_point deadline) {
@@ -225,10 +234,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         }
         return {};
     };
+    config::ContentMargins margins{{}, stream_extents(options)};
     WiredWorker wired;
     auto bus = ipc::ControlBusService::start({ipc::current_uid()},
         {ids, phones, &receiver.confirmation(),
-         [&] { return receiver.active() || wired.running(); }, &policy});
+         [&] { return receiver.active() || wired.running(); }, &policy, {}, &margins, true});
     if (!bus) {
         report("session control bus", bus.error().code());
         return 3;
@@ -275,7 +285,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (!sockets) return false;
             const auto profiles = video_settings.begin_phone(bus.value().service().viewport());
             if (profiles.empty()) return false;
-            if (!wired.start(wired_executable, candidate, store_path, sockets->input.native_handle(), profiles)) {
+            const auto& primary = profiles.front();
+            const auto screen = margins.begin({primary.width, primary.height}, false);
+            if (!wired.start(wired_executable, candidate, store_path, sockets->input.native_handle(),
+                             profiles, screen.margins)) {
+                margins.end();
                 video_settings.end_phone();
                 return false;
             }
@@ -291,10 +305,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         },
         [&] {
             if (wired.running()) return true;
+            margins.end();
             video_settings.end_phone();
             return false;
         },
-        [&] { wired.stop(); video_settings.end_phone(); },
+        [&] { wired.stop(); margins.end(); video_settings.end_phone(); },
         [&] { wired.request_idr(); },
         [&](const WirelessKeep& keep) {
             if (!sockets) return 3;
@@ -318,10 +333,13 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 if (status == tools::kVideoSelectionTimeoutToken) {
                     video_settings.phone_selection_timeout();
                 } else if (status == tools::kVideoSelectionResetToken) {
+                    margins.select(std::nullopt);
                     video_settings.reset_phone_selection();
                 } else if (const auto parsed = config::parse_video_profiles(status);
                            parsed && parsed.value().size() == 1) {
-                    video_settings.observe_phone(parsed.value().front());
+                    const auto& profile = parsed.value().front();
+                    margins.select(config::ScreenExtent{profile.width, profile.height});
+                    video_settings.observe_phone(profile);
                 }
             }
         },
@@ -442,9 +460,10 @@ int receiver_main(int argc, char **argv) {
         return 3;
     }
     if (!check_projection_credentials()) return 3;
+    config::ContentMargins margins{{}, stream_extents(*options)};
     auto bus = aa::ipc::ControlBusService::start({aa::ipc::current_uid()},
                                                  {ids, phones, &receiver.confirmation(),
-                                                  [&receiver] { return receiver.active(); }});
+                                                  [&receiver] { return receiver.active(); }, {}, {}, &margins});
     if (!bus) {
         report("session control bus", bus.error().code());
         return 3;

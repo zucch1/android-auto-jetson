@@ -94,6 +94,10 @@ public:
     // connection's counter and returned so replies can be matched.
     [[nodiscard]] core::Result<std::uint32_t> send_message(MessageType type,
                                                            const MessageWriter& message, bool sensitive = false);
+    // One nonblocking write for small calls. A partial write closes the
+    // connection to avoid leaving a truncated frame ahead of future calls.
+    [[nodiscard]] core::Result<std::uint32_t> try_send_message(MessageType type,
+                                                               const MessageWriter& message);
 
     // Waits for the method return/error answering `serial`, accepting ONLY
     // messages whose daemon-stamped sender equals `expected_sender` and whose

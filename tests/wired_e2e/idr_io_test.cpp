@@ -60,17 +60,20 @@ protected:
     aa::diagnostics::Diagnostics diagnostics{capture};
     std::unique_ptr<tr::UsbByteTransport> transport;
     CheckpointEndpoint* endpoint{};
+    std::optional<aa::config::ScreenInsets> startup_margins;
+    aa::config::ContentMargins margins{{}, {{1280, 720}}};
     aa::app::WiredSession session;
     wiredtest::RecordingSink sink;
     Codec phone{aa::tls::Policy{[] { return true; }, aa::tls::Mode::encryption_only_compatibility}, Codec::Role::server};
     tr::FrameStreamParser parser;
     tr::MessageReassembler messages{&phone, tr::PlaintextAfterHandshake::allow};
 
-    explicit WiredIdrIo(bool enable_ui_config = false)
-        : session({trust, clock, diagnostics}, session_config(enable_ui_config)) {}
+    explicit WiredIdrIo(bool enable_ui_config = false, bool live_margins = false)
+        : session({trust, clock, diagnostics}, session_config(enable_ui_config, live_margins)) {}
 
-    aa::app::WiredSessionConfig session_config(bool enable_ui_config) {
+    aa::app::WiredSessionConfig session_config(bool enable_ui_config, bool live_margins) {
         aa::app::WiredSessionConfig config;
+        if (live_margins) config.content_margins = &margins;
         if (enable_ui_config) {
             config.on_video_ui_config = [this](UiEvent event, const p::VideoUiConfig& update) {
                 updates.emplace_back(event, update);
@@ -137,7 +140,15 @@ protected:
         ASSERT_TRUE(phone.is_active());
         (void)drain();
         ASSERT_TRUE(session.announce_services());
-        (void)drain();
+        auto discovery_messages = drain();
+        ASSERT_EQ(discovery_messages.size(), 1U);
+        const auto discovery = p::decode_service_discovery_response(discovery_messages.front().payload);
+        ASSERT_TRUE(discovery);
+        for (const auto& descriptor : discovery.value().services) {
+            if (const auto* video = std::get_if<p::VideoConfiguration>(&descriptor.configuration)) {
+                startup_margins = video->screen.margins;
+            }
+        }
         receive(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value());
         (void)drain();
         receive(99, p::encode(p::AvSinkStart{7, 0}).value());
@@ -151,6 +162,45 @@ class WiredUiConfigIo : public WiredIdrIo {
 protected:
     WiredUiConfigIo() : WiredIdrIo(true) {}
 };
+
+class WiredContentMarginsIo : public WiredIdrIo {
+protected:
+    WiredContentMarginsIo() : WiredIdrIo(false, true) {
+        const auto outcome = margins.set({{1280, 720}, {0, 0, 854, 0}},
+                                         aa::config::ContentMargins::Clock::now());
+        EXPECT_EQ(outcome.value(), aa::config::ContentMargins::Outcome::next_session);
+    }
+};
+
+TEST_F(WiredContentMarginsIo, SendsOnlyMarginsAndAcceptsEncryptedPhoneEcho) {
+    using Margins = aa::config::ContentMargins;
+    const auto profile = session.selected_video_profile();
+    EXPECT_EQ(startup_margins, (aa::config::ScreenInsets{0, 0, 854, 0}));
+    session.service_content_margins();
+    EXPECT_EQ(margins.status(Margins::Clock::now()).effective->margins.left, 854U);
+    const Margins::Geometry half{{1280, 720}, {10, 20, 640, 0}};
+    EXPECT_EQ(margins.set(half, Margins::Clock::now()).value(), Margins::Outcome::pending);
+    session.service_content_margins();
+    session.service_content_margins();
+    auto outbound = drain();
+    ASSERT_EQ(outbound.size(), 1U);
+    EXPECT_EQ(outbound[0].channel, 99U);
+    EXPECT_EQ(outbound[0].payload, p::encode(p::VideoUiConfig{half.margins, {}, {}, {}}).value());
+    outbound[0].payload[1] = std::byte{0x0a};
+    receive(99, std::move(outbound[0].payload));
+    const auto status = margins.status(Margins::Clock::now());
+    EXPECT_EQ(status.outcome, Margins::Outcome::applied_live);
+    EXPECT_EQ(status.effective, half);
+    EXPECT_EQ(session.selected_video_profile(), profile);
+
+    receive(99, p::encode(p::AvSinkStop{}).value());
+    EXPECT_EQ(margins.status(Margins::Clock::now()).effective, std::nullopt);
+    receive(99, p::encode(p::AvSinkStart{8, 0}).value());
+    session.service_content_margins();
+    const auto restarted = margins.status(Margins::Clock::now());
+    EXPECT_EQ(restarted.outcome, Margins::Outcome::applied_live);
+    EXPECT_EQ(restarted.effective, half);
+}
 
 TEST_F(WiredIdrIo, RuntimeUiConfigCommandIsOptIn) {
     EXPECT_FALSE(command(Command::half));

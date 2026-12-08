@@ -82,7 +82,7 @@ Typed errors added with the method:
 
 ## Contract versioning
 
-`ContractSemVer` is `1.4.0`. The major version is carried in the interface
+`ContractSemVer` is `1.5.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
@@ -90,7 +90,8 @@ signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `pairing.outcomes`; `1.3.0` added `SetProjectionMode` and `SetTransportEnabled`
 (keys `projection.mode` and `transport.control`); `1.4.0` added
 `ListVideoOptions`, `GetVideoSettings`, `SetVideoPath`, `SetVideoProfile` and
-`ReportVideoPath` (key `video.settings`). Consumers feature-detect by reading
+`ReportVideoPath` (key `video.settings`). `1.5.0` added `SetContentMargins` and
+`GetContentMarginsStatus` (key `display.live_margins`). Consumers feature-detect by reading
 `ContractSemVer` (or `contract.semver` and feature keys in `GetCapabilities`)
 and calling newer methods only when advertised. An older receiver answers
 unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
@@ -100,7 +101,7 @@ unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
 
 - `tools/ipc/dbus_contract.py` runs in `check` (validate the checked XML) and
   `generate` (validate, then emit the introspection header) modes.
-- Validation is a structural allowlist: exactly 25 methods, 6 signals and
+- Validation is a structural allowlist: exactly 27 methods, 6 signals and
   one read-only property, with argument types restricted to scalars, the string
   map (`a{ss}`), and the bounded string-map array (`aa{ss}`) so bulk or
   high-rate payload shapes are rejected.

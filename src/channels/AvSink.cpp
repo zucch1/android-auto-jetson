@@ -88,6 +88,14 @@ bool AvSink::video_projecting() const noexcept {
             || focus_ == protocol::VideoFocusMode::projected_no_input_focus);
 }
 
+core::Result<void> AvSink::request_content_margins(config::ScreenInsets margins) {
+    if (!video_projecting()) return Error{ErrorCode::session_illegal_transition};
+    const protocol::VideoUiConfig update{margins, {}, {}, {}};
+    if (auto sent = send(protocol::encode(update)); !sent) return sent.error();
+    last_ui_config_ = update;
+    return {};
+}
+
 core::Result<void> AvSink::request_ui_config(std::optional<unsigned> pane_divisor,
                                             std::optional<std::uint32_t> theme) {
     if (!ui_config_observer_ || !video_projecting() || !selected_profile_) {

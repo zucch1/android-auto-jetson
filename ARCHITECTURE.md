@@ -190,20 +190,24 @@ profile over the bound in the other, for example `margins-left 1275` with
 discovery response must carry the primary entry's screen scaled into each other
 entry, otherwise it is malformed.
 
-**Session-start geometry gate.** The reference display does not crop
-session-start margins. `TouchViewport{1280, 720}`
-(`src/input/Capability.cpp`) is unchanged and `video_rect()` letterboxes the full
-stream. A nonzero `width-margin`, `height-margin`, `margins-*` edge, or a
-`pixel-aspect-ratio-e4` other than 10000 (the display does not stretch for it)
-would therefore give a wrong touch mapping and a cropped or offset picture, so
-they are refused with exit 2 (`screen field needs --screen-experimental-geometry:
-<field>`) unless `--screen-experimental-geometry` is also given; then the
-receiver logs a `screen_experimental` warning naming the field and the
-consequence. `content-insets-*` and `stable-content-insets-*` describe areas the
+**Session-start geometry gate.** Use `--screen-experimental-geometry` with
+nonzero CLI stream margins, per-edge margins, or a pixel aspect ratio other
+than 10000. Without the flag, the receiver exits with code 2. Total stream
+margins and non-square pixels can still produce a wrong crop or touch mapping.
+The reference display reads per-edge margins through the consumer API when
+available. The input socket still uses `TouchViewport{1280, 720}` by default
+(`src/input/Capability.cpp`). `content-insets-*` and `stable-content-insets-*` describe areas the
 phone keeps its own interactive content out of; the display still draws the whole
 stream and touch maps over the whole stream, so a wrong value only wastes screen
 and is not gated. `density`, `real-density`, `decoder-additional-depth` and
 `theme` change only the phone's layout/buffering and are not gated either.
+
+**Consumer content margins (#335).** Contract 1.5.0 stores the consumer's
+per-edge margins in the receiver process. The session advertises them at service
+discovery and can send a margin-only `0x8009` update while video runs. The video
+pump handles the `0x800A` reply while D-Bus reports status separately. The
+supervisor passes stored margins to its wired worker when launching it.
+See the [content margins contract](docs/INTEGRATION-CONTRACT.md#content-margins).
 
 **Live UI configuration spike (#335).** Enable `--test-only-live-ui-config`
 on the wired receiver and on the reference display with `--video-path software`.
@@ -243,14 +247,9 @@ phone buffering hint, **not** vsync or a frame-rate negotiation control (#79,
 #85). `theme` sets `ui_config.ui_theme`; automatic scheduling, sensor-driven
 night mode and ambient-light sources are not implemented by this option.
 
-Remaining issue #86 work: attached-panel/EDID detection, physical dimensions
-and automatic density selection, viewport/sub-area presentation, cropping
-stream margins and matching touchscreen mapping/type, and real-phone
-verification. In particular, advertising margins does not make the current
-display consumer crop them; nonzero margins stay behind
-`--screen-experimental-geometry` until those paths are completed. No multi-display support, obsolete viewing distance,
-new wire extensions, codec negotiation or hardware decode is added here.
-Phone screenshots at 120/160/240, non-16:9 coverage, accurate edge touch, and
+Remaining issue #86 work includes attached-panel/EDID detection, physical
+dimensions and automatic density selection, aggregate stream margin mapping,
+touchscreen description and real-phone verification. Phone screenshots at 120/160/240, non-16:9 coverage, accurate edge touch, and
 1800/7200-second qualification remain required before issue #86 can close.
 
 Replay video services may carry an optional `screen` object whose numeric keys

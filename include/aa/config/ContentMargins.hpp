@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <aa/config/Screen.hpp>
+#include <aa/core/Result.hpp>
+
+#include <chrono>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+namespace aa::config {
+
+// One owner for the receiver's preference and the phone's current geometry.
+// The wired D-Bus dispatcher and the media pump may run on separate threads.
+class ContentMargins final {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kReplyTimeout = std::chrono::milliseconds{750};
+    struct Geometry {
+        ScreenExtent extent;
+        ScreenInsets margins;
+        friend bool operator==(const Geometry&, const Geometry&) = default;
+    };
+    enum class Outcome { idle, next_session, pending, applied_live, not_acknowledged, restart_required };
+    struct Status {
+        Outcome outcome;
+        std::optional<Geometry> effective;
+    };
+
+    ContentMargins(Screen baseline, std::vector<ScreenExtent> supported)
+        : baseline_(std::move(baseline)), supported_(std::move(supported)) {}
+    [[nodiscard]] core::Result<Outcome> set(Geometry, Clock::time_point);
+    [[nodiscard]] Status status(Clock::time_point);
+
+    // Take the startup snapshot in the primary offer's pixels. A managed wired
+    // worker can use the snapshot at launch but cannot take a live request.
+    [[nodiscard]] Screen begin(ScreenExtent primary, bool live = true);
+    void select(std::optional<ScreenExtent>);
+    void end();
+
+    [[nodiscard]] std::optional<ScreenInsets> take(Clock::time_point);
+    void sent_failed();
+    void acknowledge(const ScreenInsets&, Clock::time_point);
+
+private:
+    void expire(Clock::time_point);
+    void fail_pending();
+
+    const Screen baseline_;
+    const std::vector<ScreenExtent> supported_;
+    std::mutex mutex_;
+    std::optional<Geometry> requested_;
+    std::optional<Geometry> effective_;
+    std::optional<Geometry> confirmed_;
+    std::optional<ScreenExtent> primary_;
+    Screen advertised_;
+    Outcome outcome_{Outcome::idle};
+    Clock::time_point deadline_{};
+    bool live_{};
+    bool sent_{};
+    bool unacknowledged_{};
+};
+
+[[nodiscard]] std::string_view content_margins_outcome(ContentMargins::Outcome);
+
+} // namespace aa::config

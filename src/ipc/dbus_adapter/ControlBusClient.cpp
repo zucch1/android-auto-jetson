@@ -4,6 +4,7 @@
 #include <aa/ipc/Contract.hpp>
 
 #include "BusConnection.hpp"
+#include "BusIo.hpp"
 #include "BusWire.hpp"
 
 #include <cerrno>
@@ -27,6 +28,7 @@ using dbus_adapter::ParsedMessage;
 constexpr int kMaxSkippedMessages = 32;
 constexpr int kMaxFramesPerNonBlockingWait = 16;
 constexpr int kPollCapMs = 2000;
+constexpr std::string_view kMarginsStatus = "GetContentMarginsStatus";
 
 [[nodiscard]] ErrorCode error_code_for(std::string_view error_name) {
     if (error_name == "org.custom.AndroidAutoReceiver1.Error.PeerUnauthorized") {
@@ -142,6 +144,21 @@ core::Result<std::vector<std::map<std::string, std::string>>> parse_map_array_re
     return entries;
 }
 
+MessageWriter method_call(const BusName& owner, std::string_view member,
+                          std::string_view signature, MessageWriter writer = {}) {
+    writer.destination(owner.value)
+        .path(kContractObjectPath)
+        .interface_name(kContractInterface)
+        .member(member)
+        .body_signature(signature);
+    return writer;
+}
+
+core::Result<std::map<std::string, std::string>> margins_status_reply(const ParsedMessage& reply) {
+    if (reply.type == MessageType::error_reply) return Error{error_code_for(reply.error_name)};
+    return parse_map_reply(reply.body, 32);
+}
+
 } // namespace
 
 struct ControlBusClient::Impl final {
@@ -149,6 +166,13 @@ struct ControlBusClient::Impl final {
     std::deque<ContractSignal> pending{};
     std::optional<BusName> owner_cache{};
     std::optional<BusName> consumer_name{};
+    struct MarginsQuery {
+        std::uint32_t serial;
+        BusName owner;
+        dbus_adapter::bus_io::Deadline deadline;
+        std::optional<ParsedMessage> reply;
+    };
+    std::optional<MarginsQuery> margins_query;
 
     [[nodiscard]] core::Result<BusName> resolve_owner() {
         auto owner = connection->get_name_owner(BusName{std::string{kContractBusName}});
@@ -219,6 +243,18 @@ struct ControlBusClient::Impl final {
         pending.push_back(std::move(signal));
     }
 
+    bool collect_margins_reply(ParsedMessage& message) {
+        if (!margins_query || margins_query->reply ||
+            (message.type != MessageType::method_return && message.type != MessageType::error_reply) ||
+            message.reply_serial != margins_query->serial || message.sender != margins_query->owner.value ||
+            message.destination != connection->unique_name().value ||
+            std::chrono::steady_clock::now() >= margins_query->deadline) {
+            return false;
+        }
+        margins_query->reply.emplace(std::move(message));
+        return true;
+    }
+
     [[nodiscard]] core::Result<ParsedMessage> exchange(std::string_view member,
                                                        std::string_view signature,
                                                        const MessageWriter& body) {
@@ -228,13 +264,8 @@ struct ControlBusClient::Impl final {
         if (!owner.has_value()) {
             return owner.error();
         }
-        MessageWriter writer = body;
-        writer.destination(owner.value().value)
-            .path(kContractObjectPath)
-            .interface_name(kContractInterface)
-            .member(member)
-            .body_signature(signature);
-        const auto serial = connection->send_message(MessageType::method_call, writer);
+        const auto serial = connection->send_message(
+            MessageType::method_call, method_call(owner.value(), member, signature, body));
         if (!serial.has_value()) {
             return serial.error();
         }
@@ -253,6 +284,7 @@ struct ControlBusClient::Impl final {
                 park_signal(message.value());
                 continue;
             }
+            if (collect_margins_reply(message.value())) continue;
             const bool is_reply = message.value().type == MessageType::method_return ||
                                   message.value().type == MessageType::error_reply;
             if (!is_reply || message.value().reply_serial != serial.value()) {
@@ -602,6 +634,65 @@ core::Result<std::vector<std::map<std::string, std::string>>> ControlBusClient::
     return parse_map_array_reply(reply.value().body);
 }
 
+core::Result<std::string> ControlBusClient::set_content_margins(config::ContentMargins::Geometry geometry) {
+    if (!impl_) {
+        return Error{ErrorCode::transport_closed};
+    }
+    // A status snapshot requested before the setter cannot report its outcome.
+    impl_->margins_query.reset();
+    MessageWriter body;
+    const auto [extent, margins] = geometry;
+    body.put_u32(extent.width).put_u32(extent.height).put_u32(margins.top)
+        .put_u32(margins.bottom).put_u32(margins.left).put_u32(margins.right);
+    auto reply = impl_->exchange("SetContentMargins", "uuuuuu", body);
+    if (!reply.has_value()) {
+        return reply.error();
+    }
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    Cursor cursor(reply.value().body);
+    auto outcome = cursor.read_string();
+    if (!outcome.has_value() || !cursor.done()) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    return outcome.value();
+}
+
+core::Result<std::map<std::string, std::string>> ControlBusClient::get_content_margins_status() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange(kMarginsStatus, "", body);
+    if (!reply) return reply.error();
+    return margins_status_reply(reply.value());
+}
+
+core::Result<std::optional<std::map<std::string, std::string>>> ControlBusClient::poll_content_margins_status() {
+    if (!impl_ || impl_->connection->native_handle() < 0) return Error{ErrorCode::transport_closed};
+    if (impl_->margins_query) {
+        auto& query = *impl_->margins_query;
+        if (query.reply) {
+            auto result = margins_status_reply(*query.reply);
+            impl_->margins_query.reset();
+            if (!result) return result.error();
+            return std::optional{std::move(result.value())};
+        }
+        if (std::chrono::steady_clock::now() >= query.deadline) {
+            impl_->margins_query.reset();
+            return Error{ErrorCode::timeout};
+        }
+    } else {
+        // Registration pins the receiver owner. Resolving it here would block.
+        if (!impl_->owner_cache) return Error{ErrorCode::ipc_consumer_rejected};
+        const auto serial = impl_->connection->try_send_message(
+            MessageType::method_call, method_call(*impl_->owner_cache, kMarginsStatus, ""));
+        if (!serial) return serial.error();
+        impl_->margins_query.emplace(
+            Impl::MarginsQuery{serial.value(), *impl_->owner_cache, dbus_adapter::bus_io::deadline(), {}});
+    }
+    return std::optional<std::map<std::string, std::string>>{};
+}
+
 core::Result<std::string> ControlBusClient::pairing_outcome(core::PairingRequestId request) {
     if (!impl_) {
         return Error{ErrorCode::transport_closed};
@@ -708,6 +799,8 @@ core::Result<ControlBusClient::ContractSignal> ControlBusClient::wait_signal(
         }
         if (message.value()->type == MessageType::signal) {
             impl_->park_signal(*message.value());
+        } else {
+            impl_->collect_margins_reply(*message.value());
         }
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <aa/config/ContentMargins.hpp>
 #include <aa/diagnostics/PacingLog.hpp>
 #include <aa/display/Display.hpp>
 #include <aa/display/PresentationPacing.hpp>
@@ -70,6 +71,8 @@ public:
     void clear_video_frame();
     [[nodiscard]] bool test_pane_ready() const noexcept;
     void set_test_pane_divisor(int divisor);
+    void set_content_margins(std::optional<config::ContentMargins::Geometry>);
+    void set_margin_shortcuts(std::function<void(config::ContentMargins::Geometry)> send);
     void enable_test_ui_config(std::function<bool(ipc::TestVideoUiCommand)> send);
     // --video-path=gpu_zero_copy (docs/gpu-video.md §5): the same video window,
     // sampling the decoder's leased allocations. Without route A's node in this
@@ -136,6 +139,8 @@ protected:
 
 private:
     [[nodiscard]] QRect video_source_rect() const;
+    [[nodiscard]] QRect fitted_frame_rect() const;
+    [[nodiscard]] QRect pane_rect() const;
     void deliver_key(QKeyEvent* event, bool pressed);
     void deliver_touch(QMouseEvent* event, TouchAction action);
     // Ends an in-flight gesture with an "up" at its last position so a lost
@@ -143,7 +148,7 @@ private:
     void cancel_touch();
     bool handle_control_key(QKeyEvent* event);
     bool handle_view_key(QKeyEvent* event);
-    bool handle_test_ui_config_key(QKeyEvent* event);
+    bool handle_margin_shortcut(QKeyEvent* event);
     void paint_placeholder(QPainter& painter) const;
     void paint_hud(QPainter& painter);
     [[nodiscard]] QString hud_text();
@@ -191,7 +196,9 @@ private:
     bool touch_active_{false};
     int test_pane_divisor_{1};
     std::function<bool(ipc::TestVideoUiCommand)> send_test_ui_config_;
-    QSet<int> held_test_ui_keys_;
+    QSet<int> held_margin_keys_;
+    std::optional<config::ContentMargins::Geometry> content_margins_;
+    std::function<void(config::ContentMargins::Geometry)> send_content_margins_;
     std::uint32_t touch_x_{};
     std::uint32_t touch_y_{};
     FpsMeter fps_meter_{};

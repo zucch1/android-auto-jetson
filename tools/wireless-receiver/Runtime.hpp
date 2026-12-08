@@ -177,6 +177,7 @@ struct Runtime final {
         }
         auto* recovery_session = receiver.session();
         if (recovery_session && !recovery_session->outbound_in_progress()) {
+            recovery_session->service_content_margins();
             if (auto pending = recovery_session->service_pending_video_idr(); !pending) {
                 report("idr recovery", pending.error().code());
             }

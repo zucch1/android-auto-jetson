@@ -1417,11 +1417,11 @@ struct ServiceHarness final {
     std::thread dispatch{};
     std::atomic<bool> running{true};
 
-    static std::unique_ptr<ServiceHarness> start() {
+    static std::unique_ptr<ServiceHarness> start(aa::config::ContentMargins* margins = nullptr) {
         auto harness = std::make_unique<ServiceHarness>();
         auto started = aa::ipc::ControlBusService::start(
             aa::ipc::ControlBusService::Config{aa::ipc::current_uid()},
-            aa::ipc::ControlBusService::Deps{harness->ids, harness->phones});
+            aa::ipc::ControlBusService::Deps{harness->ids, harness->phones, nullptr, {}, {}, {}, margins});
         if (!started.has_value()) {
             return nullptr;
         }
@@ -1447,6 +1447,67 @@ struct ServiceHarness final {
         }
     }
 };
+
+TEST(DummyDisplayContractRender, DelayedMarginStatusLetsVideoPumpKeepTicking) {
+    static_cast<void>(qt_app());
+    constexpr aa::config::ScreenExtent extent{1280, 720};
+    aa::config::ContentMargins margins{{}, {extent}};
+    static_cast<void>(margins.begin(extent));
+    margins.select(extent);
+    auto receiver = ServiceHarness::start(&margins);
+    ASSERT_TRUE(receiver);
+    auto connected = ControlBusClient::connect();
+    ASSERT_TRUE(connected);
+    auto& client = connected.value();
+    ASSERT_TRUE(client.register_consumer(BusName{"org.custom.DummyDisplayTestMarginStatus"}));
+    receiver->running.store(false);
+    receiver->dispatch.join();
+
+    // The receiver is still connected, with dispatch paused until after the
+    // GUI loop. A blocking status exchange would prevent repeated pump ticks.
+    QEventLoop loop;
+    QTimer pump;
+    aa::display::pump::configure(pump);
+    int ticks = 0;
+    QObject::connect(&pump, &QTimer::timeout, [&] {
+        static_cast<void>(client.wait_signal(Milliseconds{0}));
+        ++ticks;
+    });
+    const auto before = std::chrono::steady_clock::now();
+    const auto first = client.poll_content_margins_status();
+    ASSERT_TRUE(first);
+    ASSERT_FALSE(first.value());
+    QTimer status_timer;
+    int status_ticks = 0;
+    QObject::connect(&status_timer, &QTimer::timeout, [&] {
+        const auto status = client.poll_content_margins_status();
+        EXPECT_TRUE(status && !status.value());
+        ++status_ticks;
+    });
+    pump.start();
+    status_timer.start(20);
+    QTimer::singleShot(120, &loop, &QEventLoop::quit);
+    loop.exec();
+    status_timer.stop();
+    pump.stop();
+    EXPECT_GE(ticks, 5);
+    EXPECT_GE(status_ticks, 2);
+    EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::milliseconds{1000});
+
+    // Dispatch resumes and the same registered connection receives geometry.
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        ASSERT_TRUE(receiver->service->cycle(Milliseconds{10}));
+        static_cast<void>(client.wait_signal(Milliseconds{0}));
+        const auto status = client.poll_content_margins_status();
+        ASSERT_TRUE(status);
+        if (status.value()) {
+            EXPECT_EQ(status.value()->at("width"), "1280");
+            EXPECT_EQ(status.value()->at("outcome"), "idle");
+            return;
+        }
+    }
+    ADD_FAILURE() << "The delayed status reply was never delivered";
+}
 
 DecodeSessionFactory counting_factory(int* opens, DecodeSessionFactory inner) {
     return [opens, inner = std::move(inner)](const aa::consumer::DecodeConfig& config) {
@@ -1946,6 +2007,38 @@ TEST(DummyDisplayContractInput, CroppedPaneMapsTouchToStreamAndRestoresFullWidth
     EXPECT_EQ(std::get<TouchEvent>(sink.events[1]), (TouchEvent{1279, 719, TouchAction::move}));
     EXPECT_EQ(std::get<TouchEvent>(sink.events[2]), (TouchEvent{1279, 719, TouchAction::up}));
     EXPECT_EQ(widget.video_rect(), QRect(0, 0, 1280, 720));
+}
+
+TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesThroughStreamToInputViewport) {
+    qt_app();
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
+    widget.resize(1280, 720);
+    widget.set_status(DisplayState::projecting);
+    widget.set_input_viewport(640, 360);
+
+    using Geometry = aa::config::ContentMargins::Geometry;
+    std::optional<Geometry> requested;
+    widget.set_margin_shortcuts([&](Geometry value) { requested = value; });
+    QKeyEvent press(QEvent::KeyPress, Qt::Key_3, Qt::AltModifier);
+    QApplication::sendEvent(&widget, &press);
+    ASSERT_TRUE(requested);
+    EXPECT_EQ(requested->margins.left, 854U);
+    EXPECT_EQ(widget.video_rect(), QRect(0, 0, 1280, 720));
+
+    widget.set_content_margins(Geometry{{1280, 720}, {20, 40, 854, 60}});
+    ASSERT_EQ(widget.video_rect(), QRect(854, 20, 366, 660));
+    const auto mouse = [&widget](QEvent::Type type, QPointF at) {
+        QMouseEvent event(type, at, at, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&widget, &event);
+    };
+    mouse(QEvent::MouseButtonPress, QPointF{854, 19});
+    mouse(QEvent::MouseButtonPress, QPointF{1220, 20});
+    EXPECT_TRUE(sink.events.empty());
+    mouse(QEvent::MouseButtonPress, QPointF{854, 20});
+    mouse(QEvent::MouseButtonRelease, QPointF{1280, 720});
+    EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{
+        TouchEvent{427, 10, TouchAction::down}, TouchEvent{609, 339, TouchAction::up}}));
 }
 
 TEST(DummyDisplayContractInput, LostReleaseIsCancelledAndNeverPoisonsLaterGestures) {

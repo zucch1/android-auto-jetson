@@ -3,6 +3,7 @@
 
 #include "../video_handoff.hpp"
 #include "../video_profile_status.hpp"
+#include <aa/config/Screen.hpp>
 
 #include <aa/ipc/VideoSocket.hpp>
 #include <aa/trust/Store.hpp>
@@ -120,7 +121,8 @@ public:
                              const WiredCandidate& candidate,
                              const std::filesystem::path& store,
                              int input,
-                             const std::vector<protocol::VideoProfile>& profiles = config::default_video_profiles()) {
+                             const std::vector<protocol::VideoProfile>& profiles = config::default_video_profiles(),
+                             std::optional<config::ScreenInsets> margins = {}) {
         if (pid_ > 0) return false;
         int handoff[2]{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) {
@@ -136,6 +138,13 @@ public:
             offer += config::video_profile_name(profile);
         }
         arguments.insert(arguments.end(), {"--video-profiles", std::move(offer), "--exact-video-profiles"});
+        if (margins) {
+            arguments.insert(arguments.end(), {"--screen-experimental-geometry",
+                "--screen-margins-top", std::to_string(margins->top),
+                "--screen-margins-bottom", std::to_string(margins->bottom),
+                "--screen-margins-left", std::to_string(margins->left),
+                "--screen-margins-right", std::to_string(margins->right)});
+        }
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);

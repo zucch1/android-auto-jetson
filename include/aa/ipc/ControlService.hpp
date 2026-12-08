@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <aa/config/ContentMargins.hpp>
+
 #include <aa/core/Ids.hpp>
 #include <aa/helper/Confirmation.hpp>
 #include <aa/core/Result.hpp>
@@ -215,6 +217,8 @@ struct ControlServiceDeps final {
     // Standalone wired can project before a consumer registers. Called on
     // StopProjection, and when unregister or owner loss ends a started projection.
     std::function<bool()> stop_legacy_projection{};
+    config::ContentMargins* content_margins{};
+    bool wired_margins_next_session{};
 };
 
 // Session D-Bus control dispatcher (task 21) for
@@ -241,7 +245,8 @@ public:
           phones_(deps.phones), gate_(deps.pairing_ids), confirmation_(deps.confirmation),
           clock_(std::move(deps.clock)), session_active_(std::move(deps.session_active)),
           projection_policy_(deps.projection_policy),
-          stop_legacy_projection_(std::move(deps.stop_legacy_projection)) {}
+          stop_legacy_projection_(std::move(deps.stop_legacy_projection)),
+          content_margins_(deps.content_margins), wired_margins_next_session_(deps.wired_margins_next_session) {}
 
     // RegisterConsumer / UnregisterConsumer.
     [[nodiscard]] core::Result<core::ConsumerId> register_consumer(const BusName& caller,
@@ -283,6 +288,9 @@ public:
         std::string_view effective, std::string_view cause, bool operator_override);
     [[nodiscard]] core::Result<void> set_transport_enabled(const BusName& caller,
                                                            std::string_view transport, bool enabled);
+    [[nodiscard]] core::Result<std::string> set_content_margins(const BusName&, config::ContentMargins::Geometry);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> content_margins_status(const BusName&);
+    [[nodiscard]] config::ContentMargins* content_margins() const { return content_margins_; }
     [[nodiscard]] bool consume_idr_recovery_request() noexcept {
         return idr_recovery_requested_.exchange(false);
     }
@@ -394,6 +402,8 @@ private:
     std::function<bool()> session_active_{};
     ProjectionPolicy* projection_policy_{};
     std::function<bool()> stop_legacy_projection_{};
+    config::ContentMargins* content_margins_;
+    bool wired_margins_next_session_;
     void publish_projection_stop(core::ConsumerId consumer);
     std::vector<PendingRevocation> revocations_;
     std::size_t source_retry_cursor_{0};

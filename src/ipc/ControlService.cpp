@@ -260,6 +260,36 @@ core::Result<void> ControlService::set_projection_mode(const BusName& caller, st
     return {};
 }
 
+core::Result<std::string> ControlService::set_content_margins(const BusName& caller,
+                                                               config::ContentMargins::Geometry geometry) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!content_margins_) return Error{ErrorCode::session_illegal_transition};
+    const auto result = content_margins_->set(geometry, now());
+    if (!result) return result.error();
+    return std::string{config::content_margins_outcome(result.value())};
+}
+
+core::Result<std::map<std::string, std::string>> ControlService::content_margins_status(const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!content_margins_) return Error{ErrorCode::session_illegal_transition};
+    const auto [outcome, effective] = content_margins_->status(now());
+    std::map<std::string, std::string> result{{"outcome", std::string{config::content_margins_outcome(outcome)}}};
+    if (effective) {
+        const auto [extent, margins] = *effective;
+        result.emplace("width", std::to_string(extent.width));
+        result.emplace("height", std::to_string(extent.height));
+        result.emplace("top", std::to_string(margins.top));
+        result.emplace("bottom", std::to_string(margins.bottom));
+        result.emplace("left", std::to_string(margins.left));
+        result.emplace("right", std::to_string(margins.right));
+    }
+    return result;
+}
+
 core::Result<void> ControlService::set_video_choice(const BusName& caller, bool path, std::string_view value) {
     const auto active = require_consumer();
     if (!active) return active.error();
@@ -367,6 +397,10 @@ std::map<std::string, std::string> ControlService::capabilities() const {
         result.emplace("transport.wireless.enabled", projection_policy_->wireless ? "true" : "false");
     }
     if (video_policy()) result.emplace("video.settings", "true");
+    if (content_margins_) {
+        result.emplace("display.live_margins", "true");
+        if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");
+    }
     return result;
 }
 
