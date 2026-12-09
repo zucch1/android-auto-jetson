@@ -86,7 +86,7 @@ TEST(ControlService, StateCapabilitiesAndPingStayOpenToAnyCaller) {
     EXPECT_EQ(snapshot.projection, ProjectionState::stopped);
     EXPECT_EQ(snapshot.consumer, aa::core::ConsumerId{});
     EXPECT_EQ(caps.at("contract.interface"), aa::ipc::kContractInterface);
-    EXPECT_EQ(caps.at("contract.semver"), "1.7.0");
+    EXPECT_EQ(caps.at("contract.semver"), "1.8.0");
     EXPECT_EQ(caps.at("phones.list"), "true");
     EXPECT_EQ(caps.at("pairing.outcomes"), "true");
     EXPECT_GT(stamp, 0U);

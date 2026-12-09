@@ -280,7 +280,7 @@ core::Result<std::map<std::string, std::string>> ControlService::content_margins
     if (!content_margins_) return Error{ErrorCode::session_illegal_transition};
     const auto [outcome, effective, skipped, width_margin, height_margin, refused] = content_margins_->status(now());
     std::map<std::string, std::string> result{{"outcome", std::string{config::content_margins_outcome(outcome)}}};
-    // 1.7.0: the last session start was refused, because even its fallback
+    // 1.8.0: the last session start was refused, because even its fallback
     // screen left a pane below the floor. 1.6.0: the stored request was left
     // out of the last session start.
     if (refused) {
@@ -296,7 +296,7 @@ core::Result<std::map<std::string, std::string>> ControlService::content_margins
         result.emplace("bottom", std::to_string(margins.bottom));
         result.emplace("left", std::to_string(margins.left));
         result.emplace("right", std::to_string(margins.right));
-        // 1.7.0: stream margins of the session's display description, at
+        // 1.8.0: stream margins of the session's display description, at
         // this stream size. The phone leaves them outside its content.
         if (width_margin != 0) result.emplace("width_margin", std::to_string(width_margin));
         if (height_margin != 0) result.emplace("height_margin", std::to_string(height_margin));

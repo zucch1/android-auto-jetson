@@ -293,7 +293,7 @@ public:
     [[nodiscard]] core::Result<std::string> set_content_margins(const BusName&, config::ContentMargins::Geometry);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> content_margins_status(const BusName&);
     [[nodiscard]] config::ContentMargins* content_margins() const { return content_margins_; }
-    // GetDisplayDescription / SetDisplayDescription (1.7.0, display.description).
+    // GetDisplayDescription / SetDisplayDescription (1.8.0, display.description).
     [[nodiscard]] core::Result<std::map<std::string, std::string>> display_description(const BusName&);
     [[nodiscard]] core::Result<void> set_display_description(const BusName&,
                                                              const std::map<std::string, std::string>&);
@@ -322,10 +322,10 @@ public:
     // reconciles the incumbent owner before snapshotting and can emit the
     // teardown events, so it is not const or noexcept.
     [[nodiscard]] StateSnapshot state();
-    // capabilities() is the complete map (GetExtendedCapabilities, 1.7.0).
+    // capabilities() is the complete map (GetExtendedCapabilities, 1.8.0).
     // GetCapabilities replies with legacy_capabilities(): only the keys that
     // existed in 1.6.0, at most 16 entries, because 1.4-1.6 clients refuse a
-    // longer reply. Keys added from 1.7.0 on appear only in the full map.
+    // longer reply. Keys added from 1.8.0 on appear only in the full map.
     [[nodiscard]] std::map<std::string, std::string> capabilities() const;
     [[nodiscard]] std::map<std::string, std::string> legacy_capabilities() const;
     [[nodiscard]] std::uint64_t ping() const noexcept;

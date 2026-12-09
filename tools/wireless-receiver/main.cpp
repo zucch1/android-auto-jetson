@@ -386,6 +386,24 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             sockets->wired_video_generation = sockets->video_broker.generation();
         },
         [&] { wireless_audio.reap(); },
+        [&] {
+            using Gate = ipc::VideoSettings::PhoneGate;
+            const auto gate = video_settings.gate_phone();
+            if (gate == Gate::newly_refused) {
+                // Once per projection: the cause is the saved profile, not the transport.
+                const auto& profile = video_settings.requested_profile();
+                std::fprintf(stderr,
+                             "aa-wireless-receiver: video profile %s: profile_unavailable "
+                             "(not in --video-profiles); no phone session starts until another "
+                             "profile is chosen\n",
+                             profile.c_str());
+                log_line("{\"event\":\"video_profile_unavailable\",\"profile\":\"" + profile + "\"}");
+                auto& service = bus.value().service();
+                service.emit_diagnostic(ipc::DiagnosticSeverity::error, "video_profile_unavailable",
+                                        service.registered_consumer().value);
+            }
+            return gate != Gate::open;
+        },
     }};
     log_line("{\"event\":\"ready\",\"state\":\"pairing_only\"}");
     while (running.load() && Runtime::Clock::now() < deadline) {

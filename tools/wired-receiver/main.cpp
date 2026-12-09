@@ -954,7 +954,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     }
     log_line(screen_description_event(screen));
     // A consumer API crops what it can read: ui margins from any content
-    // margin owner, stream margins only from the supervisor's (1.7.0 status
+    // margin owner, stream margins only from the supervisor's (1.8.0 status
     // keys). Non-square pixels are never corrected.
     const bool square_pixels = screen.pixel_aspect_ratio_e4.value_or(10000) == 10000;
     const bool stream_margins = screen.width_margin.value_or(0) != 0 || screen.height_margin.value_or(0) != 0;

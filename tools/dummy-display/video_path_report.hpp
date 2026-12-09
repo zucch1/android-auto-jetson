@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "pipeline_options.hpp"
+
 #include <aa/core/Result.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace aa::display {
 
@@ -62,6 +67,165 @@ private:
     };
     std::optional<Report> latest_;
     std::optional<Clock::time_point> next_attempt_;
+};
+
+// Adds the effective path to a video_* telemetry record (gpu-video.md §10).
+// VideoPath::automatic means no path runs and is written as null.
+inline void annotate_video_path(std::string& line, VideoPath path) {
+    // Control replies, errors and the terminal completion record have existing schemas.
+    if (!line.starts_with("{\"event\":\"video_")) { return; }
+    const auto end = line.find_last_not_of("\r\n");
+    if (end != std::string::npos && line.front() == '{' && line[end] == '}' &&
+        line.find("\"video_path\":") == std::string::npos) {
+        line.insert(end, path == VideoPath::automatic ? ",\"video_path\":null"
+            : ",\"video_path\":\"" + std::string(video_path_name(path)) + "\"");
+    }
+}
+
+// The path telemetry records name. It is the path a decoder runs, kept apart
+// from the requested route so a refused open reads as no path (#348) while the
+// exit rules still see the route that was asked for. An API-planned display has
+// no path before its first open.
+class TelemetryPath final {
+public:
+    explicit TelemetryPath(VideoPath initial) noexcept : initial_(initial), path_(initial) {}
+    void opened(VideoPath path) noexcept { path_.store(path); }
+    void refused() noexcept { path_.store(VideoPath::automatic); }
+    // The decoder closed with its projection: the next one starts unlabelled.
+    void reset() noexcept { path_.store(initial_); }
+    [[nodiscard]] VideoPath current() const noexcept { return path_.load(); }
+    void annotate(std::string& line) const { annotate_video_path(line, current()); }
+
+private:
+    VideoPath initial_;
+    std::atomic<VideoPath> path_;
+};
+
+// The notice a display shows while projection waits on a saved profile the
+// receiver no longer offers (#347). Empty when the settings show no such cause.
+inline std::string profile_unavailable_notice(const std::map<std::string, std::string>& settings,
+                                              const std::vector<std::map<std::string, std::string>>& options) {
+    const auto field = [&](const char* key) {
+        const auto found = settings.find(key);
+        return found == settings.end() ? std::string{} : found->second;
+    };
+    if (field("profile.status") != "profile_unavailable") return {};
+    auto profile = field("session.profile");
+    if (profile.empty()) profile = field("requested.profile");
+    std::string recommended;
+    for (const auto& option : options) {
+        const auto value = option.find("value");
+        const auto kind = option.find("kind");
+        const auto flag = option.find("recommended");
+        if (value != option.end() && kind != option.end() && kind->second == "profile" &&
+            flag != option.end() && flag->second == "true") {
+            recommended = value->second;
+            break;
+        }
+    }
+    if (recommended.empty()) recommended = field("preferred.profile");
+    // Cause and remedy first: on a small pane the tail is what gets elided.
+    std::string notice = "Video profile " + profile + " is unavailable. Press F12 to choose another.";
+    if (!recommended.empty()) notice += " Recommended: " + recommended + ".";
+    notice += " No phone session starts until then.";
+    return notice;
+}
+
+// Keeps the profile notice up to date while projection waits on it (#347),
+// driven by a display timer without blocking the GUI thread. Settings are read
+// every kRefresh through a nonblocking poll. The option list is read only when
+// the refused profile first appears or changes. The notice has its own display
+// line, so save feedback never replaces it.
+class ProfileNoticeMonitor final {
+public:
+    using Clock = std::chrono::steady_clock;
+    using Settings = std::map<std::string, std::string>;
+    using Options = std::vector<std::map<std::string, std::string>>;
+    static constexpr auto kRefresh = std::chrono::seconds{2};
+
+    // waiting: projecting with no decoder and video settings supported.
+    // poll_settings/poll_options: Result<optional<...>>, empty while pending.
+    // show(text): sets the display's notice line (empty clears it).
+    void tick(bool waiting, Clock::time_point now, const auto& poll_settings, const auto& poll_options,
+              const auto& show) {
+        if (options_pending_) {
+            const auto options = poll_options();
+            if (!options) {
+                options_pending_ = false;
+            } else if (options.value()) {
+                options_pending_ = false;
+                options_ = std::move(*options.value());
+                options_key_ = pending_key_;
+                // Name the recommendation the list gives once it arrives.
+                if (waiting && !notice_.empty() && options_key_ == settings_key_) {
+                    set_notice(profile_unavailable_notice(settings_, options_), show);
+                }
+            }
+        }
+        if (!settings_pending_ && waiting && now >= next_settings_) {
+            settings_pending_ = true;
+            next_settings_ = now + kRefresh;
+        }
+        if (settings_pending_) {
+            const auto settings = poll_settings();
+            if (!settings) {
+                settings_pending_ = false;
+            } else if (settings.value()) {
+                settings_pending_ = false;
+                // A reply for a wait that has since ended is discarded.
+                if (waiting) observe(*settings.value(), poll_options, show);
+            }
+        }
+        if (!waiting) {
+            set_notice({}, show);
+            next_settings_ = {};
+        }
+    }
+
+    [[nodiscard]] const std::string& notice() const noexcept { return notice_; }
+
+private:
+    void observe(const Settings& settings, const auto& poll_options, const auto& show) {
+        const auto status = settings.find("profile.status");
+        if (status == settings.end() || status->second != "profile_unavailable") {
+            set_notice({}, show);
+            return;
+        }
+        const auto session = settings.find("session.profile");
+        const auto key = session == settings.end() ? std::string{} : session->second;
+        settings_ = settings;
+        settings_key_ = key;
+        if (key != options_key_ && !options_pending_) {
+            pending_key_ = key;
+            options_pending_ = true;
+            const auto options = poll_options();
+            if (!options) {
+                options_pending_ = false;
+            } else if (options.value()) {
+                options_pending_ = false;
+                options_ = std::move(*options.value());
+                options_key_ = key;
+            }
+        }
+        set_notice(profile_unavailable_notice(settings, key == options_key_ ? options_ : Options{}), show);
+    }
+
+    void set_notice(std::string notice, const auto& show) {
+        if (notice == notice_) return;
+        if (notice.empty()) options_key_.clear();
+        notice_ = std::move(notice);
+        show(notice_);
+    }
+
+    std::string notice_;
+    bool settings_pending_{};
+    bool options_pending_{};
+    Clock::time_point next_settings_{};
+    Settings settings_;
+    std::string settings_key_;
+    Options options_;
+    std::string options_key_;
+    std::string pending_key_;
 };
 
 } // namespace aa::display

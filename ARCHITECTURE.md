@@ -223,7 +223,7 @@ pump handles the `0x800A` reply while D-Bus reports status separately. The
 supervisor passes stored margins to its wired worker when launching it.
 See the [content margins contract](docs/INTEGRATION-CONTRACT.md#content-margins).
 
-**Consumer display description (#221 phase 4).** Contract 1.7.0 lets the
+**Consumer display description (#221 phase 4).** Contract 1.8.0 lets the
 active consumer of the packaged supervisor replace the operator's screen
 fields one by one (`density` or `automatic`, `real-density`,
 `pixel-aspect-ratio-e4`, stream margins, content and stable insets).

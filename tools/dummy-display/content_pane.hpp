@@ -37,7 +37,7 @@ namespace aa::display {
             number > std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
         values[i] = static_cast<std::uint32_t>(number);
     }
-    // 1.7.0: stream margins of the session's display description. The phone
+    // 1.8.0: stream margins of the session's display description. The phone
     // centres its content between them (lower half on the left and top), so
     // crop them like content margins and send touch relative to what is left
     // (#342). Unverified on a phone: stream margins stay operator opt-in.

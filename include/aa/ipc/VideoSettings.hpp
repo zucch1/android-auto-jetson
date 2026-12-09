@@ -36,6 +36,16 @@ public:
                                                 std::string_view cause, bool operator_override);
     void begin_projection();
     void end_projection();
+    // Whether a phone session may start with the saved profile (#347). A saved
+    // explicit profile that the receiver's flags no longer configure is
+    // refused, never replaced: only `automatic` falls back. The first refusal
+    // in a projection returns newly_refused so the caller logs and signals
+    // once. The refusal shows as profile_unavailable until the profile is
+    // offerable again or projection ends.
+    enum class PhoneGate { open, refused, newly_refused };
+    [[nodiscard]] PhoneGate gate_phone();
+    [[nodiscard]] bool profile_offerable() const;
+    [[nodiscard]] const std::string& requested_profile() const noexcept { return profile_; }
     [[nodiscard]] std::vector<protocol::VideoProfile> begin_phone(std::optional<Viewport> viewport);
     // Every stream list begin_phone() can return under any viewport and any
     // profile setting, for the receiver's ContentMargins (#335).
@@ -65,6 +75,7 @@ private:
     std::optional<protocol::VideoProfile> selected_;
     bool selection_timeout_{};
     bool phone_started_{};
+    bool profile_refused_{};
 };
 
 } // namespace aa::ipc
