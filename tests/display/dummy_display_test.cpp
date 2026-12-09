@@ -32,11 +32,14 @@
 #include "../../tools/dummy-display/test_control.hpp"
 #include "../../tools/dummy-display/update_pickup.hpp"
 #include "../../tools/dummy-display/video_path_report.hpp"
+#include "../../tools/dummy-display/choice_dialog.hpp"
 
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QKeyEvent>
+#include <QListView>
+#include <QPushButton>
 #include <QMouseEvent>
 #include <QProcess>
 #include <QQuickWindow>
@@ -1875,6 +1878,56 @@ TEST(DummyDisplayContractRender, ProfileUnavailableNoticeOffersTheRecommendedPro
     EXPECT_EQ(profile_unavailable_notice(settings, {}),
               "Video profile unavailable (1920x1080@60:h264). No phone session starts. "
               "Recommended profile: 1280x720@30:h264. Press F12 to choose another profile.");
+}
+
+// #348 item 3: Return and keypad Enter confirm the highlighted F10/F12 choice
+// from whichever child has focus. Escape cancels.
+TEST(DummyDisplayContractControl, ChoiceDialogConfirmsWithReturnOrEnterFromAnyChild) {
+    qt_app();
+    const QStringList labels{"automatic  first", "1280x720@30:h264 (recommended)  second",
+                             "800x480@30:h264  third"};
+    struct Key {
+        int key;
+        Qt::KeyboardModifiers modifiers;
+    };
+    enum class Target { list, dialog, ok_button };
+    for (const auto key : {Key{Qt::Key_Return, Qt::NoModifier}, Key{Qt::Key_Enter, Qt::KeypadModifier}}) {
+        for (const auto target : {Target::list, Target::dialog, Target::ok_button}) {
+            SCOPED_TRACE(std::to_string(key.key) + "/" + std::to_string(static_cast<int>(target)));
+            const auto dialog = aa::display::make_choice_dialog(nullptr, "Picture profile", "prompt", labels, 1);
+            dialog->show();
+            QApplication::processEvents();
+            auto* const list = dialog->findChild<QListView*>();
+            ASSERT_NE(list, nullptr);
+            EXPECT_EQ(dialog->textValue(), labels[1]);
+            QKeyEvent down{QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier};
+            QCoreApplication::sendEvent(list, &down);
+            EXPECT_EQ(dialog->textValue(), labels[2]);
+            QObject* receiver = list;
+            if (target == Target::dialog) receiver = dialog.get();
+            if (target == Target::ok_button) {
+                for (auto* const button : dialog->findChildren<QPushButton*>()) {
+                    if (button->isDefault() || button->autoDefault()) receiver = button;
+                }
+            }
+            QKeyEvent press{QEvent::KeyPress, key.key, key.modifiers};
+            QCoreApplication::sendEvent(receiver, &press);
+            QApplication::processEvents();
+            EXPECT_EQ(dialog->result(), QDialog::Accepted);
+            EXPECT_FALSE(dialog->isVisible());
+            EXPECT_EQ(dialog->textValue(), labels[2]);
+        }
+    }
+    const auto dialog = aa::display::make_choice_dialog(nullptr, "Video path", "prompt", labels, 0);
+    dialog->show();
+    QApplication::processEvents();
+    auto* const list = dialog->findChild<QListView*>();
+    ASSERT_NE(list, nullptr);
+    QKeyEvent escape{QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier};
+    QCoreApplication::sendEvent(list, &escape);
+    QApplication::processEvents();
+    EXPECT_EQ(dialog->result(), QDialog::Rejected);
+    EXPECT_FALSE(dialog->isVisible());
 }
 
 TEST(DummyDisplayContractRender, ManagedDecodeStartsWithTheWireProfile) {

@@ -28,6 +28,7 @@
 #include "test_control.hpp"
 #include "update_pickup.hpp"
 #include "video_path_report.hpp"
+#include "choice_dialog.hpp"
 
 #include <QApplication>
 #include <QJsonArray>
@@ -912,10 +913,10 @@ int display_main(int argc, char** argv) {
             prompt += "\nPhone status: " + QString::fromStdString(field("profile.status"));
         }
         auto* const registered = client.get();
-        bool accepted = false;
-        const auto label = QInputDialog::getItem(&widget, path ? "Video path" : "Picture profile",
-                                                 prompt, labels, selected, false, &accepted);
-        const auto row = labels.indexOf(label);
+        const auto dialog = aa::display::make_choice_dialog(&widget, path ? "Video path" : "Picture profile",
+                                                            prompt, labels, selected);
+        const bool accepted = dialog->exec() == QDialog::Accepted;
+        const auto row = labels.indexOf(dialog->textValue());
         if (!accepted || row < 0 || !client || client.get() != registered || !contract_video_settings) return;
         const auto& value = values[static_cast<std::size_t>(row)];
         const auto result = path ? client->set_video_path(value) : client->set_video_profile(value);
