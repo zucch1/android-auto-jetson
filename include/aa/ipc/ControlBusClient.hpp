@@ -73,6 +73,10 @@ public:
     [[nodiscard]] core::Result<void> stop_projection();
     [[nodiscard]] core::Result<std::string> set_content_margins(config::ContentMargins::Geometry);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_content_margins_status();
+    // 1.8.0 display.description. A refused description is invalid_argument;
+    // trust_store_not_durable means it was saved without a directory sync.
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_display_description();
+    [[nodiscard]] core::Result<void> set_display_description(const std::map<std::string, std::string>&);
     // Starts or collects one status call on the registered connection.
     // Empty means a reply is outstanding. Drive reads with wait_signal(0).
     [[nodiscard]] core::Result<std::optional<std::map<std::string, std::string>>> poll_content_margins_status();
@@ -91,7 +95,11 @@ public:
     [[nodiscard]] core::Result<void> request_idr_recovery();
     [[nodiscard]] core::Result<void> set_display_viewport(Viewport viewport);
     [[nodiscard]] core::Result<StateSnapshot> get_state();
+    // GetCapabilities: the frozen 1.6.0 key set, at most 16 entries.
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_capabilities();
+    // GetExtendedCapabilities (1.8.0): every key, at most 64 entries. Callers
+    // check contract.semver >= 1.8.0 first; older receivers return UnknownMethod.
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_extended_capabilities();
     [[nodiscard]] core::Result<std::uint64_t> ping();
 
     // Enrolment / approved-phone management (contract 1.1.0+ / 1.2.0+).

@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.7.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.8.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -74,7 +74,9 @@
       <arg name="consumer_id" type="t" direction="out"/>
     </method>
 
-    <!-- Capability map with runtime mode and transport status when supported. -->
+    <!-- Capability map with runtime mode and transport status when supported.
+         Frozen at the 1.6.0 keys (at most 16 entries); keys added from 1.8.0
+         on are only in GetExtendedCapabilities. -->
     <method name="GetCapabilities">
       <arg name="capabilities" type="a{ss}" direction="out"/>
     </method>
@@ -228,9 +230,33 @@
       <arg name="right" type="u" direction="in"/>
       <arg name="outcome" type="s" direction="out"/>
     </method>
-    <!-- 1.6.0 adds the optional "reason" key (offer_unchecked). -->
+    <!-- 1.6.0 adds the optional "reason" key (offer_unchecked). 1.8.0 adds
+         "width_margin" and "height_margin" when the session advertised
+         stream margins, and reason "offer_refused" when a session start was
+         refused for leaving too small a pane. -->
     <method name="GetContentMarginsStatus">
       <arg name="status" type="a{ss}" direction="out"/>
+    </method>
+
+    <!-- 1.8.0. Active consumer only. Detect display.description (in
+         GetExtendedCapabilities). The screen
+         description the receiver advertises to the phone: consumer fields
+         replace the operator's, and apply at the next phone session.
+         Decimal string values only; no identifiers. GetDisplayDescription
+         also returns reason "offer_refused" when the last session start was
+         refused for leaving too small a pane (as GetContentMarginsStatus). -->
+    <method name="GetDisplayDescription">
+      <arg name="description" type="a{ss}" direction="out"/>
+    </method>
+    <method name="SetDisplayDescription">
+      <arg name="fields" type="a{ss}" direction="in"/>
+    </method>
+
+    <!-- 1.8.0. Open to every caller. The complete capability map (at most 64
+         entries): the GetCapabilities keys plus every key added from 1.8.0
+         on, such as display.description. -->
+    <method name="GetExtendedCapabilities">
+      <arg name="capabilities" type="a{ss}" direction="out"/>
     </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->

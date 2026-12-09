@@ -189,6 +189,7 @@ struct ControlServiceConfig final {
 enum class ProjectionTransport { wired, wireless };
 
 class VideoSettings;
+class DisplaySettings;
 
 struct ProjectionPolicy final {
     bool ready{};
@@ -203,6 +204,7 @@ struct ProjectionPolicy final {
     std::function<core::Result<void>()> before_start_projection{};
     std::optional<ProjectionTransport> active_transport{};
     VideoSettings* video{};
+    DisplaySettings* display{};
 };
 
 struct ControlServiceDeps final {
@@ -291,6 +293,10 @@ public:
     [[nodiscard]] core::Result<std::string> set_content_margins(const BusName&, config::ContentMargins::Geometry);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> content_margins_status(const BusName&);
     [[nodiscard]] config::ContentMargins* content_margins() const { return content_margins_; }
+    // GetDisplayDescription / SetDisplayDescription (1.8.0, display.description).
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> display_description(const BusName&);
+    [[nodiscard]] core::Result<void> set_display_description(const BusName&,
+                                                             const std::map<std::string, std::string>&);
     [[nodiscard]] bool consume_idr_recovery_request() noexcept {
         return idr_recovery_requested_.exchange(false);
     }
@@ -316,7 +322,12 @@ public:
     // reconciles the incumbent owner before snapshotting and can emit the
     // teardown events, so it is not const or noexcept.
     [[nodiscard]] StateSnapshot state();
+    // capabilities() is the complete map (GetExtendedCapabilities, 1.8.0).
+    // GetCapabilities replies with legacy_capabilities(): only the keys that
+    // existed in 1.6.0, at most 16 entries, because 1.4-1.6 clients refuse a
+    // longer reply. Keys added from 1.8.0 on appear only in the full map.
     [[nodiscard]] std::map<std::string, std::string> capabilities() const;
+    [[nodiscard]] std::map<std::string, std::string> legacy_capabilities() const;
     [[nodiscard]] std::uint64_t ping() const noexcept;
 
     // SetDisplayViewport (consumer-only).
@@ -325,6 +336,9 @@ public:
     // SetDisplayViewport call; cleared when the consumer registration ends.
     [[nodiscard]] VideoSettings* video_policy() const {
         return projection_policy_ ? projection_policy_->video : nullptr;
+    }
+    [[nodiscard]] DisplaySettings* display_policy() const {
+        return projection_policy_ ? projection_policy_->display : nullptr;
     }
     [[nodiscard]] std::optional<Viewport> viewport() const { return viewport_; }
 

@@ -4,6 +4,8 @@
 #include "Supervisor.hpp"
 #include "WiredWorker.hpp"
 #include "WirelessStartup.hpp"
+#include "../screen_description.hpp"
+#include <aa/ipc/DisplaySettings.hpp>
 #include <aa/tls/Credentials.hpp>
 #include <aa/trust/PairingPolicy.hpp>
 #include <algorithm>
@@ -98,14 +100,20 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     // throughout bus dispatch and the bus's final owner teardown.
     auto link_config = media.config(options.video_profiles);
     link_config.session.content_margins = bus.service().content_margins();
+    // The receiver logs the description it advertised (numbers only, #221).
+    link_config.session.on_screen_advertised = [](const config::Screen& screen) {
+        log_line_nonblocking(tools::screen_description_event(screen));
+    };
     std::size_t offered_profiles = options.video_profiles.size();
     auto* settings = bus.service().video_policy();
+    auto* display = bus.service().display_policy();
     if (settings) {
-        link_config.video_offer = [&] {
+        link_config.video_offer = [&, display] {
             if (bus.service().state().projection != ipc::ProjectionState::projecting) {
                 return std::vector<protocol::VideoProfile>{};
             }
             auto profiles = settings->begin_phone(bus.service().viewport());
+            if (display) display->begin_phone(bus.service().viewport());
             offered_profiles = profiles.size();
             return profiles;
         };
@@ -151,6 +159,24 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     log_line("{\"event\":\"ready\",\"state\":\"waiting_for_consumer\"}");
     return runtime.run();
 }
+
+// Review of #351: a session start whose screen would leave a pane below the
+// floor is refused. Log it (numbers only) and tell the consumer, which also
+// reads reason=offer_refused from GetContentMarginsStatus. Cleared before the
+// bus goes away.
+struct RefusalReporter final {
+    config::ContentMargins& margins;
+    RefusalReporter(config::ContentMargins& watched, ipc::ControlBusService& bus) : margins(watched) {
+        margins.set_refusal_observer([&bus] {
+            log_line_nonblocking("{\"event\":\"screen_offer_refused\",\"reason\":\"pane\"}");
+            bus.service().emit_diagnostic(ipc::DiagnosticSeverity::warning, "screen_offer_refused",
+                                          bus.service().registered_consumer().value);
+        });
+    }
+    RefusalReporter(const RefusalReporter&) = delete;
+    RefusalReporter& operator=(const RefusalReporter&) = delete;
+    ~RefusalReporter() { margins.set_refusal_observer({}); }
+};
 
 core::Result<void> check_projection_credentials() {
     try {
@@ -226,7 +252,20 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         }
         return {};
     };
-    config::ContentMargins margins{{}, video_settings.margin_offers()};
+    const auto offers = video_settings.margin_offers();
+    if (const auto refusal = invalid_operator_screen(options, offers); !refusal.empty()) {
+        std::fputs(refusal.c_str(), stderr);
+        return 2;
+    }
+    config::ContentMargins margins{options.screen, offers};
+    // The consumer's display description (#221 phase 4) replaces operator
+    // fields one by one; the operator flags stay the defaults.
+    ipc::DisplaySettings display{options.store_dir / "display-description", options.screen,
+                                 options.screen_experimental_geometry, margins};
+    if (auto loaded = display.load(); !loaded) {
+        report("display description load", loaded.error().code());
+    }
+    policy.display = &display;
     WiredWorker wired;
     auto bus = ipc::ControlBusService::start({ipc::current_uid()},
         {ids, phones, &receiver.confirmation(),
@@ -236,6 +275,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         return 3;
     }
     bus_ptr = &bus.value();
+    const RefusalReporter refusals{margins, bus.value()};
 
     std::error_code path_error;
     const auto wired_executable = std::filesystem::read_symlink("/proc/self/exe", path_error)
@@ -277,9 +317,12 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (!sockets) return false;
             const auto profiles = video_settings.begin_phone(bus.value().service().viewport());
             if (profiles.empty()) return false;
+            display.begin_phone(bus.value().service().viewport());
             const auto screen = margins.begin(config::offer_extents(profiles), false);
-            if (!wired.start(wired_executable, candidate, store_path, sockets->input.native_handle(),
-                             profiles, screen.margins)) {
+            // The worker logs the screen_description it advertises. A screen
+            // that misses the pane floor in this offer is never launched.
+            if (!screen || !wired.start(wired_executable, candidate, store_path,
+                                        sockets->input.native_handle(), profiles, *screen)) {
                 margins.end();
                 video_settings.end_phone();
                 return false;
@@ -469,7 +512,12 @@ int receiver_main(int argc, char **argv) {
         return 3;
     }
     if (!check_projection_credentials()) return 3;
-    config::ContentMargins margins{{}, standalone_margin_offers(*options)};
+    const auto offers = standalone_margin_offers(*options);
+    if (const auto refusal = invalid_operator_screen(*options, offers); !refusal.empty()) {
+        std::fputs(refusal.c_str(), stderr);
+        return 2;
+    }
+    config::ContentMargins margins{options->screen, offers};
     auto bus = aa::ipc::ControlBusService::start({aa::ipc::current_uid()},
                                                  {ids, phones, &receiver.confirmation(),
                                                   [&receiver] { return receiver.active(); }, {}, {}, &margins});
@@ -477,6 +525,7 @@ int receiver_main(int argc, char **argv) {
         report("session control bus", bus.error().code());
         return 3;
     }
+    const RefusalReporter refusals{margins, bus.value()};
     auto sockets = ProjectionSockets::listen(*options);
     if (!sockets) {
         report("projection sockets", sockets.error().code());

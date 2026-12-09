@@ -21,11 +21,6 @@ Screen with_margins(Screen screen, ContentMargins::Geometry value, ScreenExtent 
     return screen;
 }
 
-// The screen select() carries an echoed geometry to when the phone selects
-// `to` on the same link without a new discovery. set() checks it for every
-// stream in the active offer, so a reselection cannot shrink the pane.
-Screen carried(ContentMargins::Geometry echoed, ScreenExtent to) { return with_margins({}, echoed, to); }
-
 bool keeps_floor(const Screen& screen, ScreenExtent extent) {
     return invalid_screen_field(screen, extent.width, extent.height).empty() && !pane_too_small(screen, extent);
 }
@@ -50,6 +45,65 @@ std::vector<ScreenExtent> union_of(const std::vector<ContentMargins::Offer>& off
 ContentMargins::ContentMargins(Screen baseline, std::vector<Offer> offers)
     : baseline_(std::move(baseline)), offers_(non_empty(std::move(offers))), supported_(union_of(offers_)) {}
 
+Screen ContentMargins::stream_margins(ScreenExtent to) const {
+    Screen source;
+    if (primary_) {
+        source = scale_screen(advertised_, *primary_, to);
+    } else if (!supported_.empty()) {
+        source = scale_screen(link_baseline_.value_or(baseline_), supported_.front(), to);
+    }
+    Screen out;
+    out.width_margin = source.width_margin;
+    out.height_margin = source.height_margin;
+    return out;
+}
+
+// The screen select() carries an echoed geometry to when the phone selects
+// `to` on the same link without a new discovery. set() checks it for every
+// stream in the active offer, so a reselection cannot shrink the pane. The
+// session's stream margins stay in place, so they count against the floor.
+Screen ContentMargins::carried(Geometry echoed, ScreenExtent to) const {
+    return with_margins(stream_margins(to), echoed, to);
+}
+
+bool ContentMargins::startup_valid(const Screen& baseline, const std::optional<Geometry>& request) const {
+    if (offers_.empty()) return false;
+    for (const auto& offer : offers_) {
+        const auto primary = offer.front();
+        auto startup = scale_screen(baseline, supported_.front(), primary);
+        if (request) startup = with_margins(std::move(startup), *request, primary);
+        if (!invalid_offered_screen(startup, offer).empty()) return false;
+    }
+    return true;
+}
+
+core::Result<void> ContentMargins::check_baseline(const Screen& baseline) {
+    const std::lock_guard lock(mutex_);
+    if (!startup_valid(baseline, requested_)) return Error{ErrorCode::invalid_argument};
+    return {};
+}
+
+core::Result<void> ContentMargins::set_baseline(Screen baseline) {
+    const std::lock_guard lock(mutex_);
+    if (!startup_valid(baseline, requested_)) return Error{ErrorCode::invalid_argument};
+    baseline_ = std::move(baseline);
+    refused_ = false;
+    return {};
+}
+
+core::Result<void> ContentMargins::refresh_baseline(Screen baseline) {
+    const std::lock_guard lock(mutex_);
+    if (!startup_valid(baseline, requested_)) return Error{ErrorCode::invalid_argument};
+    baseline_ = std::move(baseline);
+    return {};
+}
+
+std::optional<ContentMargins::Advertised> ContentMargins::advertised() {
+    const std::lock_guard lock(mutex_);
+    if (!primary_) return std::nullopt;
+    return Advertised{*primary_, advertised_};
+}
+
 core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock::time_point now) {
     const std::lock_guard lock(mutex_);
     expire(now);
@@ -58,26 +112,32 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
         (effective_ && value.extent != effective_->extent)) {
         return Error{ErrorCode::invalid_argument};
     }
-    // A live update sends these exact edges for the stream in use: reject
-    // oversized input before scaling it and keep the floor without rounding.
-    if (!keeps_floor(carried(value, value.extent), value.extent)) return Error{ErrorCode::invalid_argument};
-    // Once echoed, these edges stay on the link: a stop and start that selects
-    // another stream of the active offer gets them carried by select(). Check
-    // that carry for every stream the phone can still select on this link.
+    // Reject oversized input in its own stream before any scaling.
+    Screen edges;
+    edges.margins = value.margins;
+    if (!invalid_screen_field(edges, value.extent.width, value.extent.height).empty()) {
+        return Error{ErrorCode::invalid_argument};
+    }
+    // A live update sends these exact edges for the stream in use, inside the
+    // running session's stream margins: keep the floor there without
+    // rounding. Once echoed, these edges stay on the link: a stop and start
+    // that selects another stream of the active offer gets them carried by
+    // select(). Check that carry for every stream the phone can still select
+    // on this link. A request that does not go live (managed wired, no
+    // selected stream, or after an unacknowledged update) only leads a later
+    // session, so the running screen does not constrain it (review of #351).
     const bool goes_live = effective_ && live_ && !unacknowledged_;
-    if (goes_live && !std::ranges::all_of(active_, [&](ScreenExtent to) { return keeps_floor(carried(value, to), to); })) {
+    if (goes_live && (!keeps_floor(carried(value, value.extent), value.extent) ||
+                      !std::ranges::all_of(active_, [&](ScreenExtent to) { return keeps_floor(carried(value, to), to); }))) {
         return Error{ErrorCode::invalid_argument};
     }
     // A request may also lead any later session: check the startup screen
     // begin() would advertise for every offer this receiver can send, scaled
     // to each stream the phone may select from it.
-    for (const auto& offer : offers_) {
-        const auto primary = offer.front();
-        const auto startup = with_margins(scale_screen(baseline_, supported_.front(), primary), value, primary);
-        if (!invalid_offered_screen(startup, offer).empty()) return Error{ErrorCode::invalid_argument};
-    }
+    if (!startup_valid(baseline_, value)) return Error{ErrorCode::invalid_argument};
     requested_ = value;
     skipped_ = false;
+    refused_ = false;
     if (!effective_) {
         outcome_ = primary_ && !live_ ? Outcome::restart_required : Outcome::next_session;
     } else if (!goes_live) {
@@ -93,11 +153,40 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
 ContentMargins::Status ContentMargins::status(Clock::time_point now) {
     const std::lock_guard lock(mutex_);
     expire(now);
-    return {outcome_, effective_, skipped_};
+    Status result{outcome_, effective_, skipped_};
+    result.refused = refused_;
+    if (effective_ && primary_) {
+        const auto stream = scale_screen(advertised_, *primary_, effective_->extent);
+        result.width_margin = stream.width_margin.value_or(0);
+        result.height_margin = stream.height_margin.value_or(0);
+    }
+    return result;
 }
 
-Screen ContentMargins::begin(std::span<const ScreenExtent> offer, bool live) {
+std::optional<Screen> ContentMargins::begin(std::span<const ScreenExtent> offer, bool live) {
+    std::function<void()> observer;
+    std::optional<Screen> result;
+    {
+        const std::lock_guard lock(mutex_);
+        result = begin_locked(offer, live);
+        if (!result) observer = on_refused_;
+    }
+    // Outside the lock: the observer may read status().
+    if (observer) observer();
+    return result;
+}
+
+bool ContentMargins::refused() {
     const std::lock_guard lock(mutex_);
+    return refused_;
+}
+
+void ContentMargins::set_refusal_observer(std::function<void()> observer) {
+    const std::lock_guard lock(mutex_);
+    on_refused_ = std::move(observer);
+}
+
+std::optional<Screen> ContentMargins::begin_locked(std::span<const ScreenExtent> offer, bool live) {
     fail_pending();
     live_ = live;
     sent_ = false;
@@ -105,25 +194,62 @@ Screen ContentMargins::begin(std::span<const ScreenExtent> offer, bool live) {
     confirmed_.reset();
     active_.assign(offer.begin(), offer.end());
     skipped_ = false;
+    // A second discovery on the same link (same offer) advertises exactly
+    // what the first one did, description and margins together: neither a
+    // description nor margins queued for the next session can change it, so
+    // it can never be refused (review of #351). A newer margin request it
+    // does not carry waits for the next link.
+    if (link_ && std::ranges::equal(link_->offer, offer)) {
+        primary_ = offer.front();
+        advertised_ = link_->screen;
+        skipped_ = link_->skipped;
+        refused_ = false;
+        if (requested_ && requested_ != link_->request && outcome_ != Outcome::idle) {
+            outcome_ = Outcome::restart_required;
+        }
+        return advertised_;
+    }
+    // Any other discovery before end() keeps the baseline of the link's first.
+    if (!link_baseline_) link_baseline_ = baseline_;
+    const Screen& baseline = *link_baseline_;
     if (offer.empty() || supported_.empty()) {
         primary_.reset();
-        advertised_ = baseline_;
+        advertised_ = baseline;
         return advertised_;
     }
     primary_ = offer.front();
-    advertised_ = scale_screen(baseline_, supported_.front(), offer.front());
+    advertised_ = scale_screen(baseline, supported_.front(), offer.front());
     const bool checked = std::ranges::any_of(offers_, [&](const Offer& known) {
         return std::ranges::equal(known, offer);
     });
-    if (!requested_) return advertised_;
-    auto startup = with_margins(advertised_, *requested_, offer.front());
-    if (checked && invalid_offered_screen(startup, offer).empty()) {
-        advertised_ = std::move(startup);
-    } else {
-        // Keep projecting on the baseline, but let the consumer tell this
-        // request apart from one still waiting for its session.
-        skipped_ = true;
+    if (requested_) {
+        auto startup = with_margins(advertised_, *requested_, offer.front());
+        if (checked && invalid_offered_screen(startup, offer).empty()) {
+            advertised_ = std::move(startup);
+        } else {
+            // Keep projecting on the baseline, but let the consumer tell this
+            // request apart from one still waiting for its session.
+            skipped_ = true;
+        }
     }
+    // Whatever is advertised must keep the floor in this exact offer. The
+    // baseline was only checked together with the stored request, and an
+    // offer the receiver did not declare was never checked at all (review of
+    // #351): refuse the offer rather than send a small pane.
+    if (!invalid_offered_screen(advertised_, offer).empty()) {
+        primary_.reset();
+        active_.clear();
+        skipped_ = false;
+        refused_ = true;
+        return std::nullopt;
+    }
+    refused_ = false;
+    // This start advertises the stored request: a restart it was waiting for
+    // has happened (review of #351). It reads as stored, with no running
+    // selection to update yet, until the phone selects a stream.
+    if (requested_ && !skipped_ && outcome_ == Outcome::restart_required) outcome_ = Outcome::next_session;
+    link_ = Link{{offer.begin(), offer.end()}, advertised_, skipped_,
+                 skipped_ ? std::nullopt : requested_};
     return advertised_;
 }
 
@@ -147,6 +273,8 @@ void ContentMargins::end() {
     primary_.reset();
     active_.clear();
     unacknowledged_ = false;
+    link_baseline_.reset();
+    link_.reset();
 }
 
 std::optional<ScreenInsets> ContentMargins::take(Clock::time_point now) {

@@ -26,6 +26,7 @@
 #include "ProjectionWidget.hpp"
 
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
+#include "../../tools/dummy-display/content_pane.hpp"
 #include "../../tools/dummy-display/decode_loss.hpp"
 #include "../../tools/dummy-display/pump_timer.hpp"
 #include "../../tools/dummy-display/render_fault_exit.hpp"
@@ -2329,6 +2330,124 @@ TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesRelativeToPaneInInput
         TouchEvent{0, 0, TouchAction::down}, TouchEvent{182, 329, TouchAction::up}}));
 }
 
+// Review of #351: odd stream margins from GetContentMarginsStatus. The pane
+// that is drawn and the pane that touch maps to must be the same pixels, and
+// margin pixels must not show on either path. The raster path is rendered
+// here. The GPU window cannot be created in this harness, so its crop is
+// checked as geometry: the upload window covers video_rect() and draws the
+// same normalized source rectangle the raster path draws there.
+TEST(DummyDisplayContractInput, OddStreamMarginsRenderAndMapTouchToTheSamePane) {
+    // 8x6 stream, width margin 3 and height margin 1: the phone centres its
+    // content, so 1 px left, 2 px right, 0 px top and 1 px bottom.
+    const auto geometry = aa::display::effective_margins({{"width", "8"}, {"height", "6"}, {"top", "0"},
+                                                          {"bottom", "0"}, {"left", "0"}, {"right", "0"},
+                                                          {"width_margin", "3"}, {"height_margin", "1"}});
+    ASSERT_TRUE(geometry);
+    EXPECT_EQ(geometry->margins, (aa::config::ScreenInsets{0, 1, 1, 2}));
+    EXPECT_FALSE(aa::display::effective_margins({{"width", "8"}, {"height", "6"}, {"top", "0"},
+                                                 {"bottom", "0"}, {"left", "0"}, {"right", "0"},
+                                                 {"width_margin", "8"}}));
+
+    static_cast<void>(qt_app());
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, VideoProfile{8, 6, 30});
+    widget.resize(80, 60);
+    widget.set_input_viewport(8, 6);
+    widget.set_content_margins(*geometry);
+    // Stream columns 1..5 and rows 0..4, at 10 widget pixels per stream pixel.
+    ASSERT_EQ(widget.video_rect(), QRect(10, 0, 50, 50));
+    // GPU: stream columns 1..5 and rows 0..4, scaled onto the 50x50 window.
+    EXPECT_EQ(widget.upload_crop(), QRectF(1.0 / 8, 0, 5.0 / 8, 5.0 / 6));
+
+    // Content is mid grey, the margin pixels white, so a missing crop shows.
+    std::vector<std::uint8_t> i420(8 * 6 + 2 * 4 * 3, 128);
+    for (int y = 0; y < 6; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            if (x < 1 || x > 5 || y > 4) i420[static_cast<std::size_t>(y * 8 + x)] = 235;
+        }
+    }
+    testing::internal::CaptureStdout();
+    widget.on_frame(aa::consumer::DecodedFrame{1, 1, 1, 8, 6, i420});
+    const auto image = widget.grab().toImage();
+    static_cast<void>(testing::internal::GetCapturedStdout());
+    for (const auto& outside : {QPoint{4, 25}, QPoint{65, 25}, QPoint{75, 25}, QPoint{35, 55}}) {
+        EXPECT_EQ(image.pixelColor(outside), QColor(Qt::black)) << outside.x() << "," << outside.y();
+    }
+    for (const auto& inside : {QPoint{15, 5}, QPoint{35, 25}, QPoint{55, 45}}) {
+        const auto colour = image.pixelColor(inside);
+        EXPECT_GT(colour.red(), 60) << inside.x() << "," << inside.y();
+        EXPECT_LT(colour.red(), 200) << inside.x() << "," << inside.y();
+    }
+
+    const auto mouse = [&widget](QEvent::Type type, QPointF at) {
+        QMouseEvent event(type, at, at, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&widget, &event);
+    };
+    mouse(QEvent::MouseButtonPress, QPointF{9, 10});   // left stream margin
+    mouse(QEvent::MouseButtonPress, QPointF{30, 55});  // bottom stream margin
+    EXPECT_TRUE(sink.events.empty());
+    mouse(QEvent::MouseButtonPress, QPointF{10, 0});
+    mouse(QEvent::MouseButtonRelease, QPointF{59.9, 49.9});
+    // Relative to the 5x5 content area, in the 8x6 input viewport.
+    EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{
+        TouchEvent{0, 0, TouchAction::down}, TouchEvent{4, 4, TouchAction::up}}));
+}
+
+// Review of #351: a 1920x1080 stream with a 360 px height margin leaves a
+// 1920x720 pane. Neither path may show the 180 rows above and below it.
+TEST(DummyDisplayContractInput, GpuClipKeepsOnlyThePaneOfATallStream) {
+    const auto geometry = aa::display::effective_margins({{"width", "1920"}, {"height", "1080"}, {"top", "0"},
+                                                          {"bottom", "0"}, {"left", "0"}, {"right", "0"},
+                                                          {"height_margin", "360"}});
+    ASSERT_TRUE(geometry);
+    EXPECT_EQ(geometry->margins, (aa::config::ScreenInsets{180, 180, 0, 0}));
+    static_cast<void>(qt_app());
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, VideoProfile{1920, 1080, 30});
+    widget.resize(960, 540);
+    widget.set_content_margins(*geometry);
+    EXPECT_EQ(widget.video_rect(), QRect(0, 90, 960, 360));
+    EXPECT_EQ(widget.upload_crop(), QRectF(0, 180.0 / 1080, 1, 720.0 / 1080));
+    widget.set_content_margins(std::nullopt);
+    EXPECT_EQ(widget.video_rect(), QRect(0, 0, 960, 540));
+    EXPECT_EQ(widget.upload_crop(), QRectF(0, 0, 1, 1));
+}
+
+// Review of #351 round 3: a 1280x720 stream fitted to 960x540 with a 3 px
+// width margin. The pane starts at widget column 0 although the crop starts
+// at stream column 1, so the GPU must scale the crop (not the frame) onto the
+// pane, and clamp its samples to the crop: the first pane pixel samples
+// column 1, as the raster path does, never margin column 0.
+TEST(DummyDisplayContractInput, GpuCropStartsAtTheFirstContentColumnWhenScaledDown) {
+    const auto geometry = aa::display::effective_margins({{"width", "1280"}, {"height", "720"}, {"top", "0"},
+                                                          {"bottom", "0"}, {"left", "0"}, {"right", "0"},
+                                                          {"width_margin", "3"}});
+    ASSERT_TRUE(geometry);
+    EXPECT_EQ(geometry->margins, (aa::config::ScreenInsets{0, 0, 1, 2}));
+    static_cast<void>(qt_app());
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, VideoProfile{1280, 720, 30});
+    widget.resize(960, 540);
+    widget.set_content_margins(*geometry);
+    EXPECT_EQ(widget.video_rect(), QRect(0, 0, 958, 540));
+    const auto crop = widget.upload_crop();
+    EXPECT_EQ(crop, QRectF(1.0 / 1280, 0, 1277.0 / 1280, 1));
+    // Luma samples: centres of columns 1 and 1277, the first and last content.
+    using aa::display::quick_video::crop_clamp;
+    const auto luma = crop_clamp(crop.x(), crop.width(), 1280);
+    EXPECT_FLOAT_EQ(luma.min, 1.5F / 1280);
+    EXPECT_FLOAT_EQ(luma.max, 1277.5F / 1280);
+    // The left edge of the pane maps to the crop's left edge, inside column 1.
+    EXPECT_GE(crop.x() * 1280, 1.0);
+    // Chroma (640 texels): never the texel centre of margin column 0's pair.
+    const auto chroma = crop_clamp(crop.x(), crop.width(), 640);
+    EXPECT_GT(chroma.min, 0.5F / 640);
+    EXPECT_LT(chroma.max, 639.5F / 640);
+    // A crop under one texel collapses to its middle.
+    const auto narrow = crop_clamp(0.5, 0.0001, 100);
+    EXPECT_FLOAT_EQ(narrow.min, narrow.max);
+}
+
 TEST(DummyDisplayContractInput, RequestedMarginsGoThroughTheMarginHookOnlyWhileProjecting) {
     qt_app();
     CountingInputSink sink;
@@ -2372,6 +2491,26 @@ TEST(DummyDisplayContractInput, MarginsCommandReportsRefusedAndDroppedRequests) 
               R"({"event":"dropped","cmd":"margins","reason":"pending"})");
     EXPECT_EQ(Channel::margins_reply_line(Reply{Reply::Status::accepted, "applied_live"}),
               R"({"event":"ok","cmd":"margins","outcome":"applied_live"})");
+}
+
+TEST(DummyDisplayContractInput, DescriptionCommandParsesFieldsAndReportsTheReceiverAnswer) {
+    using Channel = aa::display::testcontrol::Channel;
+    const auto fields = Channel::description_fields({"description", "density=240", "real_density=210"});
+    ASSERT_TRUE(fields);
+    EXPECT_EQ(*fields, (std::map<std::string, std::string>{{"density", "240"}, {"real_density", "210"}}));
+    EXPECT_TRUE(Channel::description_fields({"description"}).value().empty());
+    EXPECT_FALSE(Channel::description_fields({"description", "density"}));
+    EXPECT_FALSE(Channel::description_fields({"description", "=1"}));
+    EXPECT_FALSE(Channel::description_fields({"description", "density=1", "density=2"}));
+    EXPECT_EQ(Channel::description_reply_line(std::nullopt), R"({"event":"err","cmd":"description"})");
+    EXPECT_EQ(Channel::description_reply_line(aa::core::Result<void>{}), R"({"event":"ok","cmd":"description"})");
+    EXPECT_EQ(Channel::description_reply_line(aa::core::Result<void>{aa::Error{aa::ErrorCode::invalid_argument}}),
+              R"({"event":"err","cmd":"description","reason":"invalid_args"})");
+    EXPECT_EQ(Channel::description_reply_line(
+                  aa::core::Result<void>{aa::Error{aa::ErrorCode::trust_store_not_durable}}),
+              R"({"event":"ok","cmd":"description","reason":"not_durable"})");
+    EXPECT_EQ(Channel::description_reply_line(aa::core::Result<void>{aa::Error{aa::ErrorCode::transport_io}}),
+              R"({"event":"err","cmd":"description","reason":"failed"})");
 }
 
 TEST(DummyDisplayContractInput, LostReleaseIsCancelledAndNeverPoisonsLaterGestures) {

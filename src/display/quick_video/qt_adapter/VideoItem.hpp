@@ -38,6 +38,10 @@ public:
     [[nodiscard]] std::unique_ptr<ZeroCopyScene::Teardown> begin_zero_copy_teardown();
 #endif
     void set_upload_host_visible(bool visible);
+    // The part of each frame to draw, normalized to the frame (default: all
+    // of it). It is scaled onto the item's whole rectangle, and samples never
+    // reach outside it (review of #351: stream margins are cropped).
+    void set_source_crop(QRectF crop);
     // Returns the publication token its UploadEvents carry (0: none).
     std::uint64_t publish(const consumer::DecodedFrame& frame);
     void clear_upload();
@@ -83,6 +87,7 @@ private:
     QMetaObject::Connection visibility_;
     QMetaObject::Connection invalidation_;
     std::uint64_t superseded_{};
+    QRectF crop_{0, 0, 1, 1};
     bool upload_host_visible_{true};
 };
 

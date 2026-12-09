@@ -217,6 +217,15 @@ def case_replay(args):
     replies = [event for event in map(json.loads, result.stdout.splitlines()) if "cmd" in event]
     assert replies == [{"event": "err", "cmd": "margins"}, {"event": "err", "cmd": "margins"},
                        {"event": "err", "cmd": "unknown"}, {"event": "ok", "cmd": "quit"}], replies
+    # The test-only description command (#221 phase 4) answers err without
+    # a receiver that advertises display.description.
+    result = subprocess.run([args.display, "--test-only-control-stdin"],
+                            input="description density=240\ndescription density\nquit\n",
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result
+    replies = [event for event in map(json.loads, result.stdout.splitlines()) if "cmd" in event]
+    assert replies == [{"event": "err", "cmd": "description"}, {"event": "err", "cmd": "description"},
+                       {"event": "ok", "cmd": "quit"}], replies
     # The new options admit capabilities at startup; the legacy flag above
     # intentionally defers decoder admission until projection starts.
     capabilities = subprocess.run([args.display, "--list-video-capabilities"], capture_output=True,
@@ -362,7 +371,7 @@ def case_owner_swap(args):
             calls = [e["member"] for e in replacement.events if e.get("event") == "call"]
         # Read-only 1.2.0 feature detection after attach (GetCapabilities, and
         # ListPhones when advertised) is allowed; the control sequence is exact.
-        queries = {"GetCapabilities", "ListPhones"}
+        queries = {"GetCapabilities", "GetExtendedCapabilities", "ListPhones"}
         assert [c for c in calls if c not in queries] == ["RegisterConsumer", "SetDisplayViewport"], calls
         assert calls.count("GetCapabilities") <= 1, calls
 

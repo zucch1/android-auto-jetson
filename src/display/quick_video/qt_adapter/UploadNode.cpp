@@ -408,9 +408,11 @@ in vec2 corner;
 uniform mat4 transform;
 uniform vec2 origin;
 uniform vec2 size;
+uniform vec2 uv_origin;
+uniform vec2 uv_size;
 out vec2 uv;
 void main() {
-    uv = corner;
+    uv = uv_origin + corner * uv_size;
     gl_Position = transform * vec4(origin + corner * size, 0.0, 1.0);
 }
 )";
@@ -422,14 +424,19 @@ uniform sampler2D y_plane;
 uniform sampler2D u_plane;
 uniform sampler2D v_plane;
 uniform vec2 chroma_shift;
+uniform vec2 luma_min;
+uniform vec2 luma_max;
+uniform vec2 chroma_min;
+uniform vec2 chroma_max;
 uniform vec3 offset;
 uniform vec3 red;
 uniform vec3 green;
 uniform vec3 blue;
 uniform float opacity;
 void main() {
-    vec2 chroma_uv = uv + chroma_shift;
-    vec3 yuv = vec3(texture(y_plane, uv).r, texture(u_plane, chroma_uv).r,
+    vec2 luma_uv = clamp(uv, luma_min, luma_max);
+    vec2 chroma_uv = clamp(uv + chroma_shift, chroma_min, chroma_max);
+    vec3 yuv = vec3(texture(y_plane, luma_uv).r, texture(u_plane, chroma_uv).r,
                     texture(v_plane, chroma_uv).r) - offset;
     vec3 rgb = clamp(vec3(dot(red, yuv), dot(green, yuv), dot(blue, yuv)), 0.0, 1.0);
     frag = vec4(rgb * opacity, opacity);
@@ -695,6 +702,17 @@ public:
         program_->setUniformValue("origin", QVector2D(static_cast<float>(rect.x()), static_cast<float>(rect.y())));
         program_->setUniformValue("size", QVector2D(static_cast<float>(rect.width()), static_cast<float>(rect.height())));
         program_->setUniformValue("opacity", static_cast<float>(node.inheritedOpacity()));
+        const auto crop = node.crop();
+        program_->setUniformValue("uv_origin", QVector2D(static_cast<float>(crop.x()), static_cast<float>(crop.y())));
+        program_->setUniformValue("uv_size", QVector2D(static_cast<float>(crop.width()), static_cast<float>(crop.height())));
+        const auto luma_x = crop_clamp(crop.x(), crop.width(), frame.width);
+        const auto luma_y = crop_clamp(crop.y(), crop.height(), frame.height);
+        const auto chroma_x = crop_clamp(crop.x(), crop.width(), (frame.width + 1) / 2);
+        const auto chroma_y = crop_clamp(crop.y(), crop.height(), (frame.height + 1) / 2);
+        program_->setUniformValue("luma_min", QVector2D(luma_x.min, luma_y.min));
+        program_->setUniformValue("luma_max", QVector2D(luma_x.max, luma_y.max));
+        program_->setUniformValue("chroma_min", QVector2D(chroma_x.min, chroma_y.min));
+        program_->setUniformValue("chroma_max", QVector2D(chroma_x.max, chroma_y.max));
         program_->setUniformValue("chroma_shift", QVector2D(
             pixels.chroma_cosited_x ? 0.5F / frame.width : 0.0F,
             pixels.chroma_cosited_y ? 0.5F / frame.height : 0.0F));
@@ -1010,8 +1028,9 @@ UploadNode::~UploadNode() {
     releaseResources();
 }
 
-void UploadNode::sync(QRectF rect) {
+void UploadNode::sync(QRectF rect, QRectF crop) {
     rect_ = rect;
+    crop_ = crop;
     renderer_->sync();
     markDirty(DirtyGeometry | DirtyMaterial);
 }

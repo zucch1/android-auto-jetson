@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/config/Screen.hpp>
 #include <charconv>
+#include <limits>
 
 namespace aa::config {
 std::string_view invalid_screen_field(const Screen& s, std::uint32_t width, std::uint32_t height) {
@@ -27,8 +28,12 @@ std::string_view invalid_screen_field(const Screen& s, std::uint32_t width, std:
 }
 namespace {
 std::uint32_t scale_pixels(std::uint32_t value, std::uint32_t from, std::uint32_t to) {
-    return static_cast<std::uint32_t>(
-        (static_cast<std::uint64_t>(value) * to + from / 2) / from);
+    // Saturate instead of wrapping, so an out-of-range value stays out of
+    // range and fails validation rather than turning into a small one.
+    const auto scaled = (static_cast<std::uint64_t>(value) * to + from / 2) / from;
+    return scaled > std::numeric_limits<std::uint32_t>::max()
+               ? std::numeric_limits<std::uint32_t>::max()
+               : static_cast<std::uint32_t>(scaled);
 }
 } // namespace
 

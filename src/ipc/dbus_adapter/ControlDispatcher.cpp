@@ -9,6 +9,8 @@
 #include "PropertiesDispatch.hpp"
 
 #include <cstddef>
+#include <map>
+#include <string>
 
 namespace aa::ipc {
 
@@ -42,6 +44,27 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         return error_reply(kNotDurableError, result.error().message());
     }
     return from_void(result);
+}
+
+// Strict a{ss} argument: bounded length and entry count, no duplicate keys.
+[[nodiscard]] core::Result<std::map<std::string, std::string>> read_string_map(dbus_adapter::Cursor& cursor) {
+    constexpr std::size_t kMaxBytes = 4096;
+    constexpr std::size_t kMaxEntries = 32;
+    const auto length = cursor.read_u32();
+    if (!length || length.value() > kMaxBytes || !cursor.align(8)) return Error{ErrorCode::ipc_malformed_request};
+    const std::size_t end = cursor.position() + length.value();
+    std::map<std::string, std::string> entries;
+    while (cursor.position() < end) {
+        if (entries.size() >= kMaxEntries || !cursor.align(8)) return Error{ErrorCode::ipc_malformed_request};
+        auto key = cursor.read_string();
+        auto value = cursor.read_string();
+        if (!key || !value || cursor.position() > end ||
+            !entries.emplace(std::move(key.value()), std::move(value.value())).second) {
+            return Error{ErrorCode::ipc_malformed_request};
+        }
+    }
+    if (cursor.position() != end) return Error{ErrorCode::ipc_malformed_request};
+    return entries;
 }
 
 [[nodiscard]] bool is_unique_name(std::string_view name) {
@@ -137,7 +160,7 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         if (!body_consumed(cursor)) {
             return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
         }
-        return ok(service.capabilities());
+        return ok(service.legacy_capabilities());
     }
     case 10: {
         auto width = cursor.read_u32();
@@ -280,6 +303,27 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         const auto status = service.content_margins_status(sender);
         return status ? ok(status.value())
                       : error_reply(error_name_for(status.error().code()), status.error().message());
+    }
+    case dbus_contract::kGetDisplayDescriptionIndex: {
+        if (!body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto description = service.display_description(sender);
+        return description ? ok(description.value())
+                           : error_reply(error_name_for(description.error().code()), description.error().message());
+    }
+    case dbus_contract::kSetDisplayDescriptionIndex: {
+        const auto fields = read_string_map(cursor);
+        if (!fields || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_durable_write(service.set_display_description(sender, fields.value()));
+    }
+    case dbus_contract::kGetExtendedCapabilitiesIndex: {
+        if (!body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return ok(service.capabilities());
     }
     default: return error_reply("org.freedesktop.DBus.Error.UnknownMethod", "unknown member");
     }

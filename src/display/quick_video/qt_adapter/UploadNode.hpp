@@ -131,13 +131,15 @@ class UploadNode final : public QSGRenderNode {
 public:
     UploadNode(QQuickWindow* window, std::shared_ptr<UploadScene> scene);
     ~UploadNode() override;
-    void sync(QRectF rect);
+    // `crop`: the normalized part of the frame drawn onto `rect`.
+    void sync(QRectF rect, QRectF crop = QRectF(0, 0, 1, 1));
     void prepare() override;
     void render(const RenderState* state) override;
     void releaseResources() override;
     StateFlags changedStates() const override;
     RenderingFlags flags() const override;
     QRectF rect() const override;
+    [[nodiscard]] QRectF crop() const { return crop_; }
 
 private:
     class Renderer;
@@ -148,7 +150,24 @@ private:
     QMetaObject::Connection swapped_;
     QMetaObject::Connection invalidated_;
     QRectF rect_;
+    QRectF crop_{0, 0, 1, 1};
     QMatrix4x4 model_;
 };
+
+// Review of #351: sample coordinates stay inside the crop. For a texture of
+// `texels` along one axis, the centres of the first and last texel the crop
+// covers (crop edges inset by half a texel, collapsed to the middle when the
+// crop is under one texel wide).
+struct CropClamp final {
+    float min;
+    float max;
+};
+[[nodiscard]] inline CropClamp crop_clamp(double start, double length, double texels) {
+    const double half = texels > 0 ? 0.5 / texels : 0.0;
+    double low = start + half;
+    double high = start + length - half;
+    if (low > high) low = high = start + length / 2.0;
+    return {static_cast<float>(low), static_cast<float>(high)};
+}
 
 } // namespace aa::display::quick_video

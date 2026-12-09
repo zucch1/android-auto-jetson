@@ -31,7 +31,9 @@ set(AA_IPC_CONTROL_SOURCES
     src/ipc/PairingGate.cpp
     src/ipc/ControlPairing.cpp src/ipc/ControlRevocation.cpp src/ipc/ControlComparison.cpp
     src/ipc/ControlService.cpp
-    src/ipc/VideoSettings.cpp)
+    src/ipc/VideoSettings.cpp
+    src/ipc/StateFile.cpp
+    src/ipc/DisplaySettings.cpp)
 set(AA_IPC_DBUS_SOURCES
     src/ipc/dbus_adapter/BusWire.cpp
     src/ipc/dbus_adapter/BusParse.cpp
@@ -45,6 +47,7 @@ set(AA_IPC_DBUS_SOURCES
     src/ipc/dbus_adapter/ControlBusClient.cpp)
 set(AA_DBUS_TEST_SOURCES
     tests/dbus/control_service_test.cpp
+    tests/dbus/display_settings_test.cpp
     tests/dbus/pairing_gate_test.cpp
     tests/dbus/introspection_test.cpp
     tests/dbus/dispatch_test.cpp
@@ -128,6 +131,7 @@ endif()
 
 if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME dbus_contract_control COMMAND aa_dbus_contract_test --gtest_filter=ControlService.*)
+    add_test(NAME dbus_contract_display COMMAND aa_dbus_contract_test --gtest_filter=DisplaySettings.*)
     add_test(NAME dbus_contract_access COMMAND aa_dbus_contract_test --gtest_filter=AccessControl.*)
     add_test(NAME dbus_contract_pairing COMMAND aa_dbus_contract_test
         --gtest_filter=PairingGate.*:PairingFlow.*)
@@ -139,7 +143,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         "$<TARGET_FILE:aa_dbus_contract_test>" --gtest_filter=BusBoundary.*:SignalWait.*:SocketBoundary.*)
     add_test(NAME dbus_contract_spoof COMMAND "${AA_DBUS_RUN_SESSION}" --
         "$<TARGET_FILE:aa_dbus_contract_test>" --gtest_filter=BusSpoof.*:BusSocketAuth.*)
-    set_tests_properties(dbus_contract_control dbus_contract_access dbus_contract_pairing
+    set_tests_properties(dbus_contract_control dbus_contract_display dbus_contract_access dbus_contract_pairing
         dbus_contract_introspection dbus_contract_dispatch dbus_contract_bus dbus_contract_boundary
         dbus_contract_spoof PROPERTIES TIMEOUT 60)
 endif()

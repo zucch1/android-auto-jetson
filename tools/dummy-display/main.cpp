@@ -20,6 +20,7 @@
 #include <aa/ipc/VideoSettings.hpp>
 
 #include "ProjectionWidget.hpp"
+#include "content_pane.hpp"
 #include "decode_loss.hpp"
 #include "pump_timer.hpp"
 #include "render_fault_exit.hpp"
@@ -61,19 +62,18 @@ namespace {
 
 using aa::display::DisplayState;
 
-std::optional<aa::config::ContentMargins::Geometry> effective_margins(
-    const std::map<std::string, std::string>& status) {
-    std::array<std::uint32_t, 6> values{};
-    const std::array keys{"width", "height", "top", "bottom", "left", "right"};
-    for (std::size_t i = 0; i < keys.size(); ++i) {
-        const auto entry = status.find(keys[i]);
-        std::uint64_t number{};
-        if (entry == status.end() || !aa::tools::parse_uint64_strict(entry->second, number) ||
-            number > std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
-        values[i] = static_cast<std::uint32_t>(number);
+// contract.semver "M.m.p" with major M, at least minor m. Malformed is false.
+bool semver_at_least(std::string_view semver, std::uint64_t major, std::uint64_t minor) {
+    const auto first = semver.find('.');
+    const auto second = first == std::string_view::npos ? first : semver.find('.', first + 1);
+    if (second == std::string_view::npos) return false;
+    std::uint64_t have_major{};
+    std::uint64_t have_minor{};
+    if (!aa::tools::parse_uint64_strict(semver.substr(0, first), have_major) ||
+        !aa::tools::parse_uint64_strict(semver.substr(first + 1, second - first - 1), have_minor)) {
+        return false;
     }
-    return aa::config::ContentMargins::Geometry{{values[0], values[1]},
-                                               {values[2], values[3], values[4], values[5]}};
+    return have_major == major && have_minor >= minor;
 }
 
 std::string_view path_failure(aa::ErrorCode code) {
@@ -539,6 +539,7 @@ int display_main(int argc, char** argv) {
     using aa::ipc::ControlBusClient;
     std::unique_ptr<ControlBusClient> client;
     bool contract_video_settings = false;
+    bool contract_display_description = false;
     std::uint64_t video_projection = 0;
     bool path_running = false;
     std::string recommended_path;
@@ -699,7 +700,7 @@ int display_main(int argc, char** argv) {
         const auto status = client->poll_content_margins_status();
         if (!status || !status.value()) return;
         const auto& fields = *status.value();
-        widget.set_content_margins(effective_margins(fields));
+        widget.set_content_margins(aa::display::effective_margins(fields));
         const auto outcome = fields.find("outcome");
         if (!margins_pending || outcome == fields.end() || outcome->second == "pending") return;
         margins_pending = false;
@@ -720,6 +721,7 @@ int display_main(int argc, char** argv) {
         controller.reset();
         client.reset();
         contract_video_settings = false;
+        contract_display_description = false;
         reset_video_projection();
         widget.set_status(DisplayState::unavailable);
         widget.set_error({});
@@ -787,6 +789,16 @@ int display_main(int argc, char** argv) {
             contract_pairing_outcomes = has_cap("pairing.outcomes");
             contract_projection_mode = has_cap("projection.mode");
             contract_video_settings = has_cap("video.settings");
+            // 1.8.0+: keys added since 1.7.0 are only in GetExtendedCapabilities
+            // (GetCapabilities is frozen at 16 entries for older clients).
+            const auto semver = caps.value().find("contract.semver");
+            if (semver != caps.value().end() && semver_at_least(semver->second, 1, 8)) {
+                if (const auto extended = client->get_extended_capabilities(); extended.has_value()) {
+                    const auto entry = extended.value().find("display.description");
+                    contract_display_description =
+                        entry != extended.value().end() && entry->second == "true";
+                }
+            }
             if (has_cap("display.live_margins") && !test_live_ui_config) {
                 widget.set_margin_shortcuts([&](aa::config::ContentMargins::Geometry geometry) {
                     using Reply = aa::display::qt_adapter::ProjectionWidget::MarginReply;
@@ -1051,6 +1063,11 @@ int display_main(int argc, char** argv) {
         control = std::make_unique<aa::display::testcontrol::Channel>(
             widget, [&] { return probe_status(controller, widget, sender, previous_frames); },
             &telemetry);
+        control->set_description_hook([&](const std::map<std::string, std::string>& fields)
+                                          -> std::optional<aa::core::Result<void>> {
+            if (!client || !contract_display_description) return std::nullopt;
+            return client->set_display_description(fields);
+        });
     }
 
     widget.show();

@@ -212,5 +212,43 @@ TEST(WirelessReceiverCli, StandaloneMarginsCheckTheOneOfferItSends) {
     Margins margins{{}, offers};
     const Margins::Geometry tall{{1280, 720}, {1, 479, 0, 0}};
     EXPECT_EQ(margins.set(tall, Margins::Clock::time_point{}).value(), Margins::Outcome::next_session);
-    EXPECT_EQ(margins.begin(offers.front()).margins, tall.margins);
+    EXPECT_EQ(margins.begin(offers.front())->margins, tall.margins);
+}
+
+// #221 phase 4: the supervisor takes the wired receiver's --screen-* flags as
+// the operator defaults of the display description, checks them against every
+// offer it can send, and hands the worker exactly the screen it advertises.
+TEST(WirelessReceiverCli, ScreenFlagsAreTheOperatorDefaultsAndFailClosed) {
+    std::string error;
+    const std::array argv{"aa-wireless-receiver", "--store-dir", "/tmp", "--pairing-only",
+                          "--screen-density", "240", "--screen-real-density", "210",
+                          "--screen-content-insets-left", "12", "--screen-content-insets-right", "0",
+                          "--screen-content-insets-top", "0", "--screen-content-insets-bottom", "0"};
+    const auto options = wr::parse_options(static_cast<int>(argv.size()), argv.data(), &error);
+    ASSERT_TRUE(options.has_value()) << error;
+    EXPECT_EQ(options->screen.density, 240U);
+    EXPECT_EQ(options->screen.real_density, 210U);
+    EXPECT_FALSE(options->screen_experimental_geometry);
+    const auto offers = wr::standalone_margin_offers(*options);
+    EXPECT_EQ(wr::invalid_operator_screen(*options, offers), "");
+
+    const std::array bad_field{"aa-wireless-receiver", "--store-dir", "/tmp", "--pairing-only",
+                               "--screen-bogus", "1"};
+    EXPECT_FALSE(wr::parse_options(static_cast<int>(bad_field.size()), bad_field.data(), &error));
+    EXPECT_NE(error.find("invalid screen field"), std::string::npos);
+
+    // Stream margins need the experimental opt-in, and must keep the pane floor.
+    const std::array margin{"aa-wireless-receiver", "--store-dir", "/tmp", "--pairing-only",
+                            "--screen-height-margin", "240"};
+    auto margined = wr::parse_options(static_cast<int>(margin.size()), margin.data(), &error);
+    ASSERT_TRUE(margined.has_value());
+    EXPECT_NE(wr::invalid_operator_screen(*margined, offers).find("--screen-experimental-geometry"),
+              std::string::npos);
+    margined->screen_experimental_geometry = true;
+    EXPECT_EQ(wr::invalid_operator_screen(*margined, offers), "");
+    margined->screen.height_margin = 481;
+    EXPECT_NE(wr::invalid_operator_screen(*margined, offers).find("too small a pane"), std::string::npos);
+    margined->screen.density = 200;
+    EXPECT_NE(wr::invalid_operator_screen(*margined, offers).find("invalid screen field: density"),
+              std::string::npos);
 }

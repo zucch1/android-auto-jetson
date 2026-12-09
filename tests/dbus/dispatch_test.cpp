@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -443,7 +444,7 @@ TEST(CallBoundary, PropertiesGetReturnsStringVariant) {
     ASSERT_TRUE(reply.has_value());
     ASSERT_FALSE(reply->is_error);
     ASSERT_TRUE(std::holds_alternative<aa::ipc::StringPropertyValue>(reply->body));
-    EXPECT_EQ(std::get<aa::ipc::StringPropertyValue>(reply->body).value, "1.7.0");
+    EXPECT_EQ(std::get<aa::ipc::StringPropertyValue>(reply->body).value, "1.8.0");
     EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
 }
 
@@ -470,7 +471,7 @@ TEST(CallBoundary, PropertiesGetAllReturnsContractMetadata) {
         ASSERT_TRUE(std::holds_alternative<aa::ipc::PropertyDictionary>((*reply)->body));
         const auto& dictionary = std::get<aa::ipc::PropertyDictionary>((*reply)->body);
         ASSERT_EQ(dictionary.entries.size(), 1U);
-        EXPECT_EQ(dictionary.entries.at("ContractSemVer"), "1.7.0");
+        EXPECT_EQ(dictionary.entries.at("ContractSemVer"), "1.8.0");
     }
 }
 
@@ -492,7 +493,7 @@ TEST(CallBoundary, PropertiesSetRejectsReadOnlyProperty) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_TRUE(reply->is_error);
     EXPECT_EQ(reply->error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(aa::ipc::contract_semver(), "1.7.0");
+    EXPECT_EQ(aa::ipc::contract_semver(), "1.8.0");
 }
 
 TEST(CallBoundary, PropertiesRejectInvalidArguments) {
@@ -663,6 +664,60 @@ TEST(CallBoundary, RejectsMalformedVideoControlArguments) {
         ASSERT_TRUE(reply);
         EXPECT_EQ(reply->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
     }
+}
+
+// a{ss}: array length (excluding the pad before the first entry), then
+// 8-aligned entries of two strings.
+[[nodiscard]] std::vector<std::uint8_t> marshal_string_map(
+    const std::vector<std::pair<std::string, std::string>>& entries) {
+    std::vector<std::uint8_t> body;
+    append_u32(body, 0);
+    pad_to(body, 8);
+    const auto start = body.size();
+    for (const auto& [key, value] : entries) {
+        pad_to(body, 8);
+        append_string(body, key);
+        append_string(body, value);
+    }
+    const auto length = static_cast<std::uint32_t>(body.size() - start);
+    for (int byte = 0; byte < 4; ++byte) body[static_cast<std::size_t>(byte)] = static_cast<std::uint8_t>(length >> (8 * byte));
+    return body;
+}
+
+TEST(CallBoundary, DecodesDisplayDescriptionMapsStrictly) {
+    BoundaryFixture fixture;
+    // A well-formed map reaches the service, which needs a registered consumer.
+    const auto valid = fixture.dispatcher.handle(call_from(
+        ":1.70", "SetDisplayDescription", "a{ss}", marshal_string_map({{"density", "240"}, {"real_density", "210"}})));
+    ASSERT_TRUE(valid);
+    EXPECT_EQ(valid->error_name, "org.custom.AndroidAutoReceiver1.Error.ConsumerRejected");
+    const auto empty = fixture.dispatcher.handle(
+        call_from(":1.70", "SetDisplayDescription", "a{ss}", marshal_string_map({})));
+    ASSERT_TRUE(empty);
+    EXPECT_EQ(empty->error_name, "org.custom.AndroidAutoReceiver1.Error.ConsumerRejected");
+
+    auto trailing = marshal_string_map({{"density", "240"}});
+    trailing.push_back(0);
+    auto overlong = marshal_string_map({{"density", "240"}});
+    overlong[0] = 0xFF;
+    overlong[1] = 0xFF;
+    auto short_length = marshal_string_map({{"density", "240"}});
+    short_length[0] = 4;
+    std::vector<std::pair<std::string, std::string>> many;
+    for (int index = 0; index < 33; ++index) many.emplace_back("k" + std::to_string(index), "1");
+    for (const auto& body : {marshal_string_map({{"density", "240"}, {"density", "160"}}), trailing, overlong,
+                             short_length, marshal_string_map(many), std::vector<std::uint8_t>{}}) {
+        const auto reply = fixture.dispatcher.handle(call_from(":1.70", "SetDisplayDescription", "a{ss}", body));
+        ASSERT_TRUE(reply);
+        EXPECT_EQ(reply->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
+    }
+    const auto wrong_signature = fixture.dispatcher.handle(
+        call_from(":1.70", "SetDisplayDescription", "s", marshal_string("density")));
+    ASSERT_TRUE(wrong_signature);
+    EXPECT_EQ(wrong_signature->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
+    const auto get_with_body = fixture.dispatcher.handle(call_from(":1.70", "GetDisplayDescription", "", {0}));
+    ASSERT_TRUE(get_with_body);
+    EXPECT_EQ(get_with_body->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
 }
 
 TEST(CallBoundary, DispatchesListPhonesAndGetPairingOutcomeWithAuthorization) {

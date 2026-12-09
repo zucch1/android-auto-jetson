@@ -29,6 +29,8 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <functional>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -102,6 +104,40 @@ public:
         }
         // Receiver outcome tokens are fixed lowercase words; no escaping needed.
         return "{\"event\":\"ok\",\"cmd\":\"margins\",\"outcome\":\"" + reply->outcome + "\"}";
+    }
+
+    // Test-only `description key=value ...` command (#221 phase 4): sends
+    // SetDisplayDescription with exactly these fields (none clears the
+    // request). nullopt from the hook: no receiver advertises the method.
+    using DescriptionHook =
+        std::function<std::optional<aa::core::Result<void>>(const std::map<std::string, std::string>&)>;
+    void set_description_hook(DescriptionHook hook) { description_ = std::move(hook); }
+
+    static std::string description_reply_line(const std::optional<aa::core::Result<void>>& result) {
+        if (!result) return "{\"event\":\"err\",\"cmd\":\"description\"}";
+        if (result.value()) return "{\"event\":\"ok\",\"cmd\":\"description\"}";
+        switch (result.value().error().code()) {
+        case aa::ErrorCode::invalid_argument:
+            return "{\"event\":\"err\",\"cmd\":\"description\",\"reason\":\"invalid_args\"}";
+        case aa::ErrorCode::trust_store_not_durable:
+            return "{\"event\":\"ok\",\"cmd\":\"description\",\"reason\":\"not_durable\"}";
+        default: return "{\"event\":\"err\",\"cmd\":\"description\",\"reason\":\"failed\"}";
+        }
+    }
+
+    // `key=value` tokens after the command word; nullopt on a malformed or
+    // repeated key.
+    static std::optional<std::map<std::string, std::string>> description_fields(
+        const std::vector<std::string>& tok) {
+        std::map<std::string, std::string> fields;
+        for (std::size_t i = 1; i < tok.size(); ++i) {
+            const auto equals = tok[i].find('=');
+            if (equals == std::string::npos || equals == 0 ||
+                !fields.emplace(tok[i].substr(0, equals), tok[i].substr(equals + 1)).second) {
+                return std::nullopt;
+            }
+        }
+        return fields;
     }
 
 private:
@@ -273,6 +309,12 @@ private:
                                                  : std::nullopt));
             return;
         }
+        if (tok[0] == "description") {
+            const auto fields = description_fields(tok);
+            write_line(description_reply_line(fields && description_ ? description_(*fields)
+                                                                     : std::optional<aa::core::Result<void>>{}));
+            return;
+        }
         if (tok[0] == "quit" && tok.size() == 1) {
             write_line("{\"event\":\"ok\",\"cmd\":\"quit\"}");
             QApplication::quit();
@@ -349,6 +391,7 @@ private:
     qt_adapter::ProjectionWidget& widget_;
     StatusProbe probe_{};
     TelemetryWriter* writer_{nullptr};
+    DescriptionHook description_{};
     QTimer poll_{};
     std::string buffer_{};
 };

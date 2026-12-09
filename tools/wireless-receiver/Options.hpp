@@ -60,6 +60,12 @@ inline constexpr const char *usage =
     "  --diagnostics        emit redacted diagnostic JSON to stdout\n"
     "  --duration-ms N      bounded run (1..86400000 ms; omitted: until signal)\n"
     "  --ap-channel N       AP channel; must equal ap.conf (36, 40, 44 or 48; default 36)\n"
+    "  --screen-<field> N   operator screen description advertised to the phone (same\n"
+    "                       fields and rules as aa-wired-receiver, in the first offered\n"
+    "                       profile's pixels). With --pairing-only these are the defaults\n"
+    "                       the consumer's SetDisplayDescription fields replace.\n"
+    "  --screen-experimental-geometry  allow stream margins, ui margins and non-square\n"
+    "                       pixels (flags and consumer); touch through them is unverified\n"
     "  --help               show this help, exit 0\n"
     "  Env: DBUS_SESSION_BUS_ADDRESS selects the session control bus.\n"
     "       HU_KEY_PATH must name an owner-only certificate/private-key PEM bundle.\n"
@@ -91,6 +97,8 @@ struct Options final {
     bool operator_video_profiles{};
     bool diagnostics{};
     bool pairing_only{};
+    aa::config::Screen screen{};
+    bool screen_experimental_geometry{};
 };
 
 inline std::optional<Options> parse_options(int argc, const char *const *argv,
@@ -106,6 +114,10 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
         }
         if (arg == "--pairing-only") {
             options.pairing_only = true;
+            continue;
+        }
+        if (arg == "--screen-experimental-geometry") {
+            options.screen_experimental_geometry = true;
             continue;
         }
         if (arg == "--exact-video-profiles") {
@@ -190,6 +202,11 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
                 !helper::ap_channel_allowed(number))
                 return std::nullopt;
             options.ap_channel = number;
+        } else if (arg.starts_with("--screen-")) {
+            if (!aa::config::parse_screen_option(options.screen, arg.substr(9), value)) {
+                if (error_out) *error_out = "aa-wireless-receiver: invalid screen field: " + std::string{arg} + "\n";
+                return std::nullopt;
+            }
         } else if (arg == "--phone-id" || arg == "--duration-ms") {
             std::uint64_t number{};
             const auto [end, error] =
@@ -221,6 +238,31 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
         return std::nullopt;
     aa::config::ensure_fallback_video_profile(options.video_profiles, options.exact_video_profiles);
     return options;
+}
+
+// Empty when the operator screen is valid for every offer this receiver can
+// send; otherwise a startup error line. Same rules as aa-wired-receiver.
+inline std::string invalid_operator_screen(const Options& options,
+                                           const std::vector<aa::config::ContentMargins::Offer>& offers) {
+    for (const auto& offer : offers) {
+        if (offer.empty()) continue;
+        const auto screen = aa::config::scale_screen(options.screen, offers.front().front(), offer.front());
+        if (const auto field = aa::config::invalid_offered_screen(screen, offer); !field.empty()) {
+            if (field == aa::config::kSmallPaneField) {
+                return "aa-wireless-receiver: screen margins leave too small a pane: keep at least 1/" +
+                       std::to_string(aa::config::ContentMargins::kMinPaneWidthDivisor) + " of the width and 1/" +
+                       std::to_string(aa::config::ContentMargins::kMinPaneHeightDivisor) +
+                       " of the height of every offered stream\n";
+            }
+            return "aa-wireless-receiver: invalid screen field: " + std::string{field} + "\n";
+        }
+    }
+    const auto experimental = aa::config::experimental_screen_field(options.screen);
+    if (!experimental.empty() && !options.screen_experimental_geometry) {
+        return "aa-wireless-receiver: screen field needs --screen-experimental-geometry: " +
+               std::string{experimental} + "\n";
+    }
+    return {};
 }
 
 // Standalone wireless projection has no video policy: WirelessLink sends
