@@ -155,7 +155,7 @@
       <arg name="transport" type="s" direction="in"/>
       <arg name="enabled" type="b" direction="in"/>
     </method>
-    <!-- 1.5.0. Active consumer only. Detect video.settings in GetCapabilities.
+    <!-- 1.4.0 (#334). Active consumer only. Detect video.settings in GetCapabilities.
          Setters persist choices for the next session. Reports describe the
          display route and carry no media data. -->
     <!-- 1.7.0 adds the "available" key to profile rows and a saved profile row

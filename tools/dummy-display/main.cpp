@@ -555,6 +555,7 @@ int display_main(int argc, char** argv) {
     };
     std::string planned_path;
     const auto reset_video_projection = [&] {
+        telemetry_path.reset();
         path_reports.reset();
         video_projection = 0;
         planned_path.clear();
@@ -871,6 +872,7 @@ int display_main(int argc, char** argv) {
     QShortcut wireless_shortcut{QKeySequence{Qt::Key_F9}, &widget};
     QObject::connect(&wireless_shortcut, &QShortcut::activated, [&] { toggle_receiver_option("wireless"); });
 
+    aa::display::ProfileNoticeMonitor profile_notice;
     const auto choose_video = [&](bool path) {
         if (!client || !contract_video_settings) {
             widget.set_error("Receiver does not support video settings");
@@ -920,39 +922,31 @@ int display_main(int argc, char** argv) {
         if (!accepted || row < 0 || !client || client.get() != registered || !contract_video_settings) return;
         const auto& value = values[static_cast<std::size_t>(row)];
         const auto result = path ? client->set_video_path(value) : client->set_video_profile(value);
-        widget.set_error(result ? "Saved for the next session" : "Could not save video settings");
+        widget.set_error(profile_notice.with_feedback(result ? "Saved for the next session"
+                                                             : "Could not save video settings"));
     };
     // A projection with no decoder yet may be waiting on a saved profile the
-    // receiver no longer offers. GetVideoSettings shows it while the receiver
-    // refuses to start a phone session (#347), so read it at a low rate.
-    std::string profile_notice;
-    const auto show_profile_notice = [&](std::string notice) {
-        if (notice == profile_notice) return;
-        if (notice.empty() && widget.error_text().toStdString() != profile_notice) {
-            profile_notice.clear();
-            return;
-        }
-        profile_notice = std::move(notice);
-        widget.set_error(profile_notice);
-    };
+    // receiver no longer offers (#347). The monitor reads GetVideoSettings with
+    // nonblocking polls, so a stalled receiver cannot freeze the GUI.
     QTimer profile_timer;
-    profile_timer.setInterval(std::chrono::seconds{2});
+    profile_timer.setInterval(std::chrono::milliseconds{250});
     QObject::connect(&profile_timer, &QTimer::timeout, [&] {
-        if (!client || !controller || !contract_video_settings || path_running ||
-            controller->state() != DisplayState::projecting) {
-            show_profile_notice({});
-            return;
-        }
-        const auto settings = client->get_video_settings();
-        if (!settings) return;
-        const auto status = settings.value().find("profile.status");
-        if (status == settings.value().end() || status->second != "profile_unavailable") {
-            show_profile_notice({});
-            return;
-        }
-        const auto options = client->list_video_options();
-        show_profile_notice(aa::display::profile_unavailable_notice(
-            settings.value(), options ? options.value() : std::vector<aa::ipc::VideoOption>{}));
+        const bool waiting = client && controller && contract_video_settings && !path_running &&
+                             controller->state() == DisplayState::projecting;
+        using Settings = aa::display::ProfileNoticeMonitor::Settings;
+        using Options = aa::display::ProfileNoticeMonitor::Options;
+        profile_notice.tick(
+            waiting, aa::display::ProfileNoticeMonitor::Clock::now(),
+            [&]() -> aa::core::Result<std::optional<Settings>> {
+                if (!client) return aa::Error{aa::ErrorCode::transport_closed};
+                return client->poll_video_settings();
+            },
+            [&]() -> aa::core::Result<std::optional<Options>> {
+                if (!client) return aa::Error{aa::ErrorCode::transport_closed};
+                return client->poll_video_options();
+            },
+            [&] { return widget.error_text().toStdString(); },
+            [&](const std::string& text) { widget.set_error(text); });
     });
     profile_timer.start();
     QShortcut path_shortcut{QKeySequence{Qt::Key_F10}, &widget};
@@ -1031,6 +1025,10 @@ int display_main(int argc, char** argv) {
             }
             const auto state = controller->state();
             if (state != previous_state) widget.set_status(state);
+            if (state != previous_state && (state == DisplayState::idle || state == DisplayState::unavailable)) {
+                // The decoder closed with its projection (also without a video plan).
+                telemetry_path.reset();
+            }
             if (video_projection != 0 && (state == DisplayState::idle || state == DisplayState::unavailable)) {
                 reset_video_projection();
             } else if (client && video_projection != 0) {

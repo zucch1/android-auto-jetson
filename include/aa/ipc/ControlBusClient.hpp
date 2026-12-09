@@ -79,6 +79,10 @@ public:
     [[nodiscard]] core::Result<void> set_video_path(std::string_view path);
     [[nodiscard]] core::Result<void> set_video_profile(std::string_view profile);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_video_settings();
+    // Nonblocking forms, as poll_content_margins_status(): each starts or
+    // collects one call. Empty means a reply is outstanding.
+    [[nodiscard]] core::Result<std::optional<std::map<std::string, std::string>>> poll_video_settings();
+    [[nodiscard]] core::Result<std::optional<std::vector<std::map<std::string, std::string>>>> poll_video_options();
     [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> list_video_options();
     [[nodiscard]] core::Result<void> report_video_path(std::uint64_t projection, std::string_view effective,
                                                        std::string_view cause, bool operator_override);
