@@ -11,9 +11,11 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <string>
 #include <system_error>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -129,8 +131,8 @@ TEST(DisplaySettings, ConsumerFieldsReplaceOperatorFieldsOneByOne) {
 
     // The next session advertises it, scaled to that session's primary.
     const auto advertised = margins.begin(std::array{k480});
-    EXPECT_EQ(advertised.content_insets, (ScreenInsets{0, 0, 0, 50}));
-    EXPECT_EQ(advertised.density, 240U);
+    EXPECT_EQ(advertised->content_insets, (ScreenInsets{0, 0, 0, 50}));
+    EXPECT_EQ(advertised->density, 240U);
     const auto status = settings.status({});
     EXPECT_EQ(status.at("request.status"), "active");
     EXPECT_EQ(status.at("takes_effect"), "next_session");
@@ -160,7 +162,7 @@ TEST(DisplaySettings, AutomaticDensityFollowsRealDensityThenTheViewport) {
     EXPECT_EQ(settings.planned({}).density, 160U);
     EXPECT_EQ(settings.planned(aa::ipc::Viewport{1280, 720, 330}).density, 320U);
     settings.begin_phone(aa::ipc::Viewport{1280, 720, 330});
-    EXPECT_EQ(margins.begin(std::array{k720, k480}).density, 320U);
+    EXPECT_EQ(margins.begin(std::array{k720, k480})->density, 320U);
     margins.end();
     ASSERT_TRUE(settings.set({{"density", "automatic"}, {"real_density", "220"}}, {}));
     EXPECT_EQ(settings.planned(aa::ipc::Viewport{1280, 720, 330}).density, 240U);
@@ -182,7 +184,7 @@ TEST(DisplaySettings, StreamMarginsAndNonSquarePixelsNeedTheOperatorOptIn) {
     DisplaySettings opted{dir.path / "opted", {}, true, open_margins};
     ASSERT_TRUE(opted.set(stream, {}));
     EXPECT_EQ(opted.planned({}).height_margin, 240U);
-    EXPECT_EQ(open_margins.begin(std::array{k480}).height_margin, 160U);
+    EXPECT_EQ(open_margins.begin(std::array{k480})->height_margin, 160U);
 }
 
 TEST(DisplaySettings, RefusesDescriptionsBelowThePaneFloorOrForUnofferedStreams) {
@@ -229,7 +231,7 @@ TEST(DisplaySettings, PersistsAcrossRestartsAndKeepsAnInapplicableRequestVisible
         DisplaySettings reopened{dir.file(), {}, true, margins};
         ASSERT_TRUE(reopened.load());
         EXPECT_EQ(reopened.planned({}).density, 120U);
-        EXPECT_EQ(margins.begin(std::array{k720}).width_margin, 160U);
+        EXPECT_EQ(margins.begin(std::array{k720})->width_margin, 160U);
     }
     {
         // The operator dropped --screen-experimental-geometry: the request is
@@ -286,6 +288,119 @@ TEST(DisplaySettings, ContentMarginsStatusReportsTheSessionStreamMargins) {
     constexpr auto now = ContentMargins::Clock::time_point{};
     EXPECT_EQ(margins.set({k480, {0, 0, 0, 401}}, now).error().code(), ErrorCode::invalid_argument);
     EXPECT_EQ(margins.set({k480, {0, 0, 0, 400}}, now).value(), ContentMargins::Outcome::pending);
+}
+
+// Review of #351, P1: a pixel value is bounded in the stream it is given in,
+// before scaling. 2684354565 * 1280 / 800 wraps to 8 in 32 bits.
+TEST(DisplaySettings, RefusesPixelValuesThatDoNotFitTheirOwnStreamBeforeScaling) {
+    TempDir dir;
+    auto margins = default_margins();
+    DisplaySettings settings{dir.file(), {}, false, margins};
+    const DisplayFields huge{{"content_insets.top", "0"}, {"content_insets.bottom", "0"},
+                             {"content_insets.left", "2684354565"}, {"content_insets.right", "0"},
+                             {"width", "800"}, {"height", "480"}};
+    EXPECT_EQ(DisplaySettings::parse(huge).error().code(), ErrorCode::invalid_argument);
+    EXPECT_EQ(settings.set(huge, {}).error().code(), ErrorCode::invalid_argument);
+    EXPECT_FALSE(std::filesystem::exists(dir.file()));
+    for (const auto& [key, value] : std::initializer_list<std::pair<const char*, const char*>>{
+             {"width_margin", "800"}, {"height_margin", "480"}, {"width_margin", "4294967295"}}) {
+        EXPECT_EQ(DisplaySettings::parse({{key, value}, {"width", "800"}, {"height", "480"}}).error().code(),
+                  ErrorCode::invalid_argument) << key << "=" << value;
+    }
+    // An inset group inside the stream margin, in the request's own pixels.
+    EXPECT_EQ(DisplaySettings::parse({{"width_margin", "400"}, {"content_insets.top", "0"},
+                                      {"content_insets.bottom", "0"}, {"content_insets.left", "200"},
+                                      {"content_insets.right", "200"}, {"width", "800"}, {"height", "480"}})
+                  .error().code(),
+              ErrorCode::invalid_argument);
+
+    // The same value in the state file is malformed: ignored, never active.
+    std::ofstream(dir.file(), std::ios::trunc)
+        << "content_insets.bottom=0\ncontent_insets.left=2684354565\ncontent_insets.right=0\n"
+           "content_insets.top=0\nheight=480\nwidth=800\n";
+    auto reopened_margins = default_margins();
+    DisplaySettings reopened{dir.file(), {}, false, reopened_margins};
+    EXPECT_EQ(reopened.load().error().code(), ErrorCode::config_invalid);
+    EXPECT_EQ(reopened.status({}).at("request.status"), "none");
+    EXPECT_EQ(reopened.planned({}), Screen{});
+    EXPECT_EQ(reopened_margins.begin(std::array{k720, k480}), Screen{});
+}
+
+// Review of #351, P2: whatever begin() would advertise must keep the pane
+// floor in the offer it is for. A stored zero-margin request hides a 950 px
+// operator margin when the description adds a 100 px stream margin; an offer
+// the receiver never declared drops the request and would leave 143 of 800 px.
+TEST(DisplaySettings, AnOfferWhoseFallbackScreenMissesTheFloorIsRefused) {
+    Screen operator_screen;
+    operator_screen.margins = ScreenInsets{0, 0, 950, 0};
+    ContentMargins margins{operator_screen, {{k720, k480}}};
+    constexpr auto now = ContentMargins::Clock::time_point{};
+    ASSERT_TRUE(margins.set({k720, {0, 0, 0, 0}}, now));
+    auto described = operator_screen;
+    described.width_margin = 100;
+    ASSERT_TRUE(margins.set_baseline(described));
+    // The declared offer advertises the request and keeps the floor.
+    const auto declared = margins.begin(std::array{k720, k480});
+    ASSERT_TRUE(declared);
+    EXPECT_EQ(declared->margins, (ScreenInsets{0, 0, 0, 0}));
+    margins.end();
+    // The undeclared one would fall back to 950 px plus 100 px: refused.
+    EXPECT_EQ(margins.begin(std::array{k480, k720}), std::nullopt);
+    EXPECT_FALSE(margins.advertised());
+}
+
+// Review of #351, P2: a margin request that does not go live only leads the
+// next session, so the running session's stream margins do not constrain it.
+TEST(DisplaySettings, ARequestForTheNextSessionIsCheckedAgainstTheNextScreenOnly) {
+    Screen running;
+    running.width_margin = 600;
+    constexpr auto now = ContentMargins::Clock::time_point{};
+    for (const bool live : {false, true}) {
+        SCOPED_TRACE(live);
+        ContentMargins margins{running, {{k720}}};
+        ASSERT_TRUE(margins.begin(std::array{k720}, live));
+        margins.select(k720);
+        // The consumer clears the description for the next session.
+        ASSERT_TRUE(margins.set_baseline(Screen{}));
+        // 1280 - 500 = 780 next session; 1280 - 600 - 500 = 180 now.
+        const auto outcome = margins.set({k720, {0, 0, 500, 0}}, now);
+        if (live) {
+            // A live update would go to the running screen: refused.
+            EXPECT_EQ(outcome.error().code(), ErrorCode::invalid_argument);
+            continue;
+        }
+        ASSERT_TRUE(outcome);
+        EXPECT_EQ(outcome.value(), ContentMargins::Outcome::restart_required);
+        margins.end();
+        const auto next = margins.begin(std::array{k720}, false);
+        ASSERT_TRUE(next);
+        EXPECT_EQ(next->margins, (ScreenInsets{0, 0, 500, 0}));
+        EXPECT_EQ(next->width_margin, std::nullopt);
+    }
+    // Still refused when it would miss the floor in the next session.
+    ContentMargins margins{running, {{k720}}};
+    ASSERT_TRUE(margins.begin(std::array{k720}, false));
+    EXPECT_EQ(margins.set({k720, {0, 0, 400, 0}}, now).error().code(), ErrorCode::invalid_argument);
+    EXPECT_EQ(margins.set({k720, {0, 0, 4294967295U, 0}}, now).error().code(), ErrorCode::invalid_argument);
+}
+
+// Review of #351, P2: a second service discovery on the same link must not
+// apply a description queued for the next session.
+TEST(DisplaySettings, RediscoveryOnTheSameLinkKeepsTheLinksDescription) {
+    TempDir dir;
+    auto margins = default_margins();
+    DisplaySettings settings{dir.file(), {}, false, margins};
+    ASSERT_TRUE(settings.set({{"density", "240"}}, {}));
+    settings.begin_phone({});
+    ASSERT_EQ(margins.begin(std::array{k720, k480})->density, 240U);
+    ASSERT_TRUE(settings.set({{"density", "320"}}, {}));
+    settings.begin_phone({});
+    EXPECT_EQ(margins.begin(std::array{k720, k480})->density, 240U);
+    EXPECT_EQ(settings.status({}).at("advertised.density"), "240");
+    EXPECT_EQ(settings.status({}).at("planned.density"), "320");
+    margins.end();
+    settings.begin_phone({});
+    EXPECT_EQ(margins.begin(std::array{k720, k480})->density, 320U);
 }
 
 struct ServiceFixture final {

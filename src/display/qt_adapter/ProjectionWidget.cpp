@@ -636,6 +636,10 @@ QRect ProjectionWidget::pane_rect() const {
 
 QRect ProjectionWidget::video_rect() const {
     // The GPU presents the full frame. The phone paints its margin pixels black.
+    // Content and stream margins alike: pane_rect() is the pane's place inside
+    // fitted_frame_rect(), so the drawn pane and the touch pane are the same
+    // widget pixels on both paths; only the margins differ (black fill on
+    // raster, the phone's own pixels on the GPU).
     return upload_item_ ? fitted_frame_rect() : pane_rect();
 }
 

@@ -58,7 +58,8 @@ using aa::ipc::ControlMethod;
                                        ControlMethod::set_content_margins,
                                        ControlMethod::get_content_margins_status,
                                        ControlMethod::get_display_description,
-                                       ControlMethod::set_display_description}) {
+                                       ControlMethod::set_display_description,
+                                       ControlMethod::get_extended_capabilities}) {
         names.insert(aa::ipc::wire_name(method));
     }
     return names;

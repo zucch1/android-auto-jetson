@@ -5,6 +5,7 @@
 
 #include <aa/ipc/Contract.hpp>
 
+#include <array>
 #include <chrono>
 
 namespace aa::ipc {
@@ -431,6 +432,27 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");
+    }
+    return result;
+}
+
+std::map<std::string, std::string> ControlService::legacy_capabilities() const {
+    // Frozen at the 1.6.0 key set (16 keys). Never add to this list: new keys
+    // belong only in capabilities(), read with GetExtendedCapabilities.
+    static constexpr std::array<std::string_view, 16> kLegacyKeys{
+        "contract.interface", "contract.semver", "consumer.exclusive",
+        "pairing.one_time_request_ids", "pairing.outcomes", "phones.list",
+        "display.viewport", "diagnostics.events", "projection.mode",
+        "projection.mode.current", "transport.control", "transport.wired.enabled",
+        "transport.wireless.enabled", "video.settings", "display.live_margins",
+        "display.live_margins.wired",
+    };
+    auto all = capabilities();
+    std::map<std::string, std::string> result;
+    for (const auto key : kLegacyKeys) {
+        if (auto entry = all.find(std::string{key}); entry != all.end()) {
+            result.insert(all.extract(entry));
+        }
     }
     return result;
 }

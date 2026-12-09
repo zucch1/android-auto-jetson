@@ -371,7 +371,7 @@ def case_owner_swap(args):
             calls = [e["member"] for e in replacement.events if e.get("event") == "call"]
         # Read-only 1.2.0 feature detection after attach (GetCapabilities, and
         # ListPhones when advertised) is allowed; the control sequence is exact.
-        queries = {"GetCapabilities", "ListPhones"}
+        queries = {"GetCapabilities", "GetExtendedCapabilities", "ListPhones"}
         assert [c for c in calls if c not in queries] == ["RegisterConsumer", "SetDisplayViewport"], calls
         assert calls.count("GetCapabilities") <= 1, calls
 

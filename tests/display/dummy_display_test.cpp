@@ -24,6 +24,7 @@
 #include "ProjectionWidget.hpp"
 
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
+#include "../../tools/dummy-display/content_pane.hpp"
 #include "../../tools/dummy-display/decode_loss.hpp"
 #include "../../tools/dummy-display/pump_timer.hpp"
 #include "../../tools/dummy-display/render_fault_exit.hpp"
@@ -2065,6 +2066,67 @@ TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesRelativeToPaneInInput
     mouse(QEvent::MouseButtonRelease, QPointF{1280, 720});
     EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{
         TouchEvent{0, 0, TouchAction::down}, TouchEvent{182, 329, TouchAction::up}}));
+}
+
+// Review of #351: odd stream margins from GetContentMarginsStatus. The pane
+// that is drawn and the pane that touch maps to must be the same pixels. The
+// raster path crops to the pane. The GPU path presents the whole frame in the
+// same fitted rectangle, so the pane lands on exactly these widget pixels there
+// too (pane_rect() is derived from that rectangle on both paths), and the
+// stream margins show what the phone drew outside its content.
+TEST(DummyDisplayContractInput, OddStreamMarginsRenderAndMapTouchToTheSamePane) {
+    // 8x6 stream, width margin 3 and height margin 1: the phone centres its
+    // content, so 1 px left, 2 px right, 0 px top and 1 px bottom.
+    const auto geometry = aa::display::effective_margins({{"width", "8"}, {"height", "6"}, {"top", "0"},
+                                                          {"bottom", "0"}, {"left", "0"}, {"right", "0"},
+                                                          {"width_margin", "3"}, {"height_margin", "1"}});
+    ASSERT_TRUE(geometry);
+    EXPECT_EQ(geometry->margins, (aa::config::ScreenInsets{0, 1, 1, 2}));
+    EXPECT_FALSE(aa::display::effective_margins({{"width", "8"}, {"height", "6"}, {"top", "0"},
+                                                 {"bottom", "0"}, {"left", "0"}, {"right", "0"},
+                                                 {"width_margin", "8"}}));
+
+    static_cast<void>(qt_app());
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, VideoProfile{8, 6, 30});
+    widget.resize(80, 60);
+    widget.set_input_viewport(8, 6);
+    widget.set_content_margins(*geometry);
+    // Stream columns 1..5 and rows 0..4, at 10 widget pixels per stream pixel.
+    ASSERT_EQ(widget.video_rect(), QRect(10, 0, 50, 50));
+
+    // Content is mid grey, the margin pixels white, so a missing crop shows.
+    std::vector<std::uint8_t> i420(8 * 6 + 2 * 4 * 3, 128);
+    for (int y = 0; y < 6; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            if (x < 1 || x > 5 || y > 4) i420[static_cast<std::size_t>(y * 8 + x)] = 235;
+        }
+    }
+    testing::internal::CaptureStdout();
+    widget.on_frame(aa::consumer::DecodedFrame{1, 1, 1, 8, 6, i420});
+    const auto image = widget.grab().toImage();
+    static_cast<void>(testing::internal::GetCapturedStdout());
+    for (const auto& outside : {QPoint{4, 25}, QPoint{65, 25}, QPoint{75, 25}, QPoint{35, 55}}) {
+        EXPECT_EQ(image.pixelColor(outside), QColor(Qt::black)) << outside.x() << "," << outside.y();
+    }
+    for (const auto& inside : {QPoint{15, 5}, QPoint{35, 25}, QPoint{55, 45}}) {
+        const auto colour = image.pixelColor(inside);
+        EXPECT_GT(colour.red(), 60) << inside.x() << "," << inside.y();
+        EXPECT_LT(colour.red(), 200) << inside.x() << "," << inside.y();
+    }
+
+    const auto mouse = [&widget](QEvent::Type type, QPointF at) {
+        QMouseEvent event(type, at, at, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(&widget, &event);
+    };
+    mouse(QEvent::MouseButtonPress, QPointF{9, 10});   // left stream margin
+    mouse(QEvent::MouseButtonPress, QPointF{30, 55});  // bottom stream margin
+    EXPECT_TRUE(sink.events.empty());
+    mouse(QEvent::MouseButtonPress, QPointF{10, 0});
+    mouse(QEvent::MouseButtonRelease, QPointF{59.9, 49.9});
+    // Relative to the 5x5 content area, in the 8x6 input viewport.
+    EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{
+        TouchEvent{0, 0, TouchAction::down}, TouchEvent{4, 4, TouchAction::up}}));
 }
 
 TEST(DummyDisplayContractInput, RequestedMarginsGoThroughTheMarginHookOnlyWhileProjecting) {

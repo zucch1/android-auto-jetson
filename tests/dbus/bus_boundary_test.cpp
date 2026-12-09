@@ -1320,10 +1320,11 @@ TEST(BusBoundary, DisplayDescriptionRoundTripsOverTheBusAndPersists) {
     auto client = aa::ipc::ControlBusClient::connect();
     auto outsider = aa::ipc::ControlBusClient::connect();
     ASSERT_TRUE(client && outsider);
-    const auto caps = client.value().get_capabilities();
+    const auto caps = client.value().get_extended_capabilities();
     ASSERT_TRUE(caps);
     EXPECT_EQ(caps.value().at("display.description"), "true");
     EXPECT_EQ(caps.value().at("display.description.experimental_geometry"), "false");
+    EXPECT_FALSE(client.value().get_capabilities().value().contains("display.description"));
     EXPECT_EQ(client.value().get_display_description().error().code(), ErrorCode::ipc_consumer_rejected);
     ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
     EXPECT_EQ(outsider.value().get_display_description().error().code(), ErrorCode::ipc_peer_unauthorized);
@@ -1363,8 +1364,58 @@ TEST(BusBoundary, DisplayDescriptionRoundTripsOverTheBusAndPersists) {
     aa::ipc::DisplaySettings reopened(file, operator_screen, false, reopened_margins);
     ASSERT_TRUE(reopened.load());
     const auto advertised = reopened_margins.begin(std::array<aa::config::ScreenExtent, 2>{{{1280, 720}, {800, 480}}});
-    EXPECT_EQ(advertised.content_insets, (aa::config::ScreenInsets{8, 8, 16, 16}));
-    EXPECT_EQ(advertised.real_density, 200U);
+    EXPECT_EQ(advertised->content_insets, (aa::config::ScreenInsets{8, 8, 16, 16}));
+    EXPECT_EQ(advertised->real_density, 200U);
+}
+
+// Review of #351: GetCapabilities must stay readable by unchanged 1.4-1.6
+// clients, which refuse a reply over 16 entries. get_capabilities() is the
+// 1.6 client code path, byte for byte (16 entries, 4096 bytes). Run it against
+// everything the packaged supervisor turns on.
+TEST(BusBoundary, LegacyCapabilitiesFitA16ClientUnderTheFullPackagedPolicy) {
+    auto directory = (std::filesystem::temp_directory_path() / "aa-full-policy-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    aa::ipc::VideoSettings video(std::filesystem::path(directory) / "video-settings",
+                                 aa::config::default_video_profiles(), false);
+    ASSERT_TRUE(video.load());
+    aa::config::Screen operator_screen;
+    aa::config::ContentMargins margins{operator_screen, {{{1280, 720}, {800, 480}}}};
+    aa::ipc::DisplaySettings display(std::filesystem::path(directory) / "display-description",
+                                     operator_screen, true, margins);
+    ASSERT_TRUE(display.load());
+    aa::ipc::ProjectionPolicy policy{.ready = false, .video = &video, .display = &display};
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())},
+        {ids, phones, nullptr, {}, &policy, {}, &margins, true});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client);
+
+    const auto legacy = client.value().get_capabilities();
+    ASSERT_TRUE(legacy) << static_cast<int>(legacy.error().code());
+    EXPECT_LE(legacy.value().size(), 16U);
+    EXPECT_EQ(legacy.value().at("contract.semver"), "1.7.0");
+    EXPECT_EQ(legacy.value().at("projection.mode.current"), "pairing_only");
+    EXPECT_EQ(legacy.value().at("video.settings"), "true");
+    EXPECT_EQ(legacy.value().at("display.live_margins"), "true");
+    EXPECT_EQ(legacy.value().at("display.live_margins.wired"), "next_session");
+    EXPECT_FALSE(legacy.value().contains("display.description"));
+
+    const auto extended = client.value().get_extended_capabilities();
+    ASSERT_TRUE(extended);
+    EXPECT_GT(extended.value().size(), 16U);
+    for (const auto& [key, value] : legacy.value()) EXPECT_EQ(extended.value().at(key), value) << key;
+    EXPECT_EQ(extended.value().at("display.description"), "true");
+    EXPECT_EQ(extended.value().at("display.description.experimental_geometry"), "true");
 }
 
 } // namespace
@@ -1456,7 +1507,7 @@ TEST(BusBoundary, ContentMarginsAreConsumerOnlyAndReportTheActiveGeometry) {
               ErrorCode::invalid_argument);
 
     EXPECT_EQ(client.value().set_content_margins(half).value(), "next_session");
-    EXPECT_EQ(margins.begin(std::array{extent}).margins, half.margins);
+    EXPECT_EQ(margins.begin(std::array{extent})->margins, half.margins);
     margins.select(extent);
     const Margins::Geometry third{extent, {0, 0, 854, 0}};
     EXPECT_EQ(client.value().set_content_margins(third).value(), "pending");
@@ -1489,7 +1540,7 @@ TEST(BusBoundary, ContentMarginsStatusReportsARequestSkippedAtSessionStart) {
     EXPECT_EQ(client.value().set_content_margins({primary, {1, 479, 0, 0}}).value(), "next_session");
     EXPECT_FALSE(client.value().get_content_margins_status().value().contains("reason"));
     // The session starts on an offer the receiver did not declare.
-    EXPECT_EQ(margins.begin(std::array{fallback, primary}).margins, std::nullopt);
+    EXPECT_EQ(margins.begin(std::array{fallback, primary})->margins, std::nullopt);
     margins.select(fallback);
     const auto skipped = client.value().get_content_margins_status();
     ASSERT_TRUE(skipped);
@@ -1497,6 +1548,6 @@ TEST(BusBoundary, ContentMarginsStatusReportsARequestSkippedAtSessionStart) {
     EXPECT_EQ(skipped.value().at("reason"), "offer_unchecked");
     EXPECT_EQ(skipped.value().at("left"), "0");
     margins.end();
-    EXPECT_EQ(margins.begin(std::array{primary, fallback}).margins, (aa::config::ScreenInsets{1, 479, 0, 0}));
+    EXPECT_EQ(margins.begin(std::array{primary, fallback})->margins, (aa::config::ScreenInsets{1, 479, 0, 0}));
     EXPECT_FALSE(client.value().get_content_margins_status().value().contains("reason"));
 }

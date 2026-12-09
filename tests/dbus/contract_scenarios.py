@@ -40,7 +40,7 @@ METHOD_NAMES: Final[tuple[str, ...]] = (
     "SetProjectionMode", "SetTransportEnabled",
     "ListVideoOptions", "GetVideoSettings", "SetVideoPath", "SetVideoProfile", "ReportVideoPath",
     "SetContentMargins", "GetContentMarginsStatus",
-    "GetDisplayDescription", "SetDisplayDescription",
+    "GetDisplayDescription", "SetDisplayDescription", "GetExtendedCapabilities",
 )
 PROBE_SOURCE: Final[str] = """#include <aa/ipc/dbus_contract.generated.hpp>
 #include <cstdio>

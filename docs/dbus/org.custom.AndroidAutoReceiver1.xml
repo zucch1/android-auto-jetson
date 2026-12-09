@@ -74,7 +74,9 @@
       <arg name="consumer_id" type="t" direction="out"/>
     </method>
 
-    <!-- Capability map with runtime mode and transport status when supported. -->
+    <!-- Capability map with runtime mode and transport status when supported.
+         Frozen at the 1.6.0 keys (at most 16 entries); keys added from 1.7.0
+         on are only in GetExtendedCapabilities. -->
     <method name="GetCapabilities">
       <arg name="capabilities" type="a{ss}" direction="out"/>
     </method>
@@ -242,6 +244,13 @@
     </method>
     <method name="SetDisplayDescription">
       <arg name="fields" type="a{ss}" direction="in"/>
+    </method>
+
+    <!-- 1.7.0. Open to every caller. The complete capability map (at most 64
+         entries): the GetCapabilities keys plus every key added from 1.7.0
+         on, such as display.description. -->
+    <method name="GetExtendedCapabilities">
+      <arg name="capabilities" type="a{ss}" direction="out"/>
     </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->

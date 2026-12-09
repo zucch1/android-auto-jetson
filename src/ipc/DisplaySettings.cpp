@@ -126,6 +126,17 @@ core::Result<DisplaySettings::Request> DisplaySettings::parse(const DisplayField
     if (pixels) {
         if (!width || !height || *width == 0 || *height == 0) return Error{ErrorCode::invalid_argument};
         request.extent = config::ScreenExtent{*width, *height};
+        // Bound every pixel value in the stream it is given in, before any
+        // scaling: a margin or inset group that does not fit there is refused
+        // here, so scaling can never wrap a huge value into a small one.
+        config::Screen pixel_fields;
+        pixel_fields.width_margin = request.width_margin;
+        pixel_fields.height_margin = request.height_margin;
+        pixel_fields.content_insets = request.content_insets;
+        pixel_fields.stable_content_insets = request.stable_content_insets;
+        if (!config::invalid_screen_field(pixel_fields, *width, *height).empty()) {
+            return Error{ErrorCode::invalid_argument};
+        }
     }
     return request;
 }

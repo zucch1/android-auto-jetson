@@ -905,7 +905,7 @@ TEST(ControlService, ContentMarginsRejectEmptyAndOverflowingPanesAcrossProfiles)
     EXPECT_TRUE(single_profile.set({primary, {480, 0, 960, 0}}, now));
     EXPECT_EQ(margins.set({primary, {0, 0, 961, 0}}, now).error().code(), ErrorCode::invalid_argument);
     ASSERT_TRUE(margins.set({primary, {30, 0, 640, 0}}, now));
-    EXPECT_EQ(margins.begin(std::array{secondary, primary}).margins, (aa::config::ScreenInsets{20, 0, 400, 0}));
+    EXPECT_EQ(margins.begin(std::array{secondary, primary})->margins, (aa::config::ScreenInsets{20, 0, 400, 0}));
     margins.select(secondary);
     EXPECT_EQ(margins.set({primary, {}}, now).error().code(), ErrorCode::invalid_argument);
 }
@@ -950,7 +950,7 @@ TEST(ControlService, ContentMarginsCheckOnlyTheOffersTheReceiverCanSend) {
     const Margins::Geometry tall{primary, {1, 479, 0, 0}};
     Margins fixed{{}, {{primary, fallback}}};
     EXPECT_EQ(fixed.set(tall, now).value(), Margins::Outcome::next_session);
-    EXPECT_EQ(fixed.begin(std::array{primary, fallback}).margins, tall.margins);
+    EXPECT_EQ(fixed.begin(std::array{primary, fallback})->margins, tall.margins);
     fixed.select(fallback);
     EXPECT_EQ(fixed.status(now).effective, (Margins::Geometry{fallback, {1, 319, 0, 0}}));
     Margins fallback_first{{}, {{primary, fallback}, {fallback, primary}}};
@@ -1046,13 +1046,13 @@ TEST(ControlService, ContentMarginsReportARequestSkippedAtSessionStart) {
     EXPECT_FALSE(margins.status(now).skipped);
     // Undeclared offer: projection runs on the baseline and the stored
     // request is reported as skipped, not as still waiting.
-    EXPECT_EQ(margins.begin(std::array{fallback, primary}).margins, std::nullopt);
+    EXPECT_EQ(margins.begin(std::array{fallback, primary})->margins, std::nullopt);
     EXPECT_EQ(margins.status(now).outcome, Outcome::next_session);
     EXPECT_TRUE(margins.status(now).skipped);
     margins.end();
     EXPECT_TRUE(margins.status(now).skipped);
     // A declared offer advertises it and clears the report.
-    EXPECT_EQ(margins.begin(std::array{primary, fallback}).margins, tall.margins);
+    EXPECT_EQ(margins.begin(std::array{primary, fallback})->margins, tall.margins);
     EXPECT_FALSE(margins.status(now).skipped);
     margins.end();
     // A newly accepted request clears it too.
@@ -1076,9 +1076,9 @@ TEST(ControlService, ContentMarginsAdvertiseOnlyForAnOfferTheyChecked) {
     ASSERT_TRUE(margins.set(tall, now));
     // An offer the receiver did not declare would give 239 px at 720p once
     // re-scaled: the session starts without the request instead.
-    EXPECT_EQ(margins.begin(std::array{fallback, primary}).margins, std::nullopt);
+    EXPECT_EQ(margins.begin(std::array{fallback, primary})->margins, std::nullopt);
     margins.end();
-    EXPECT_EQ(margins.begin(std::array{primary, fallback}).margins, tall.margins);
+    EXPECT_EQ(margins.begin(std::array{primary, fallback})->margins, tall.margins);
 }
 
 TEST(ControlService, StartupScreenMustKeepThePaneFloorInEveryOffer) {
@@ -1114,7 +1114,7 @@ TEST(ControlService, ContentMarginsKeepPreferenceAfterTimeoutAndIgnoreLateOrWron
     constexpr auto timeout = now + Margins::kReplyTimeout;
     const Margins::Geometry third{extent, {0, 0, 854, 0}};
     Margins margins{{}, {{extent}}};
-    EXPECT_EQ(margins.begin(std::array{extent}).margins, std::nullopt);
+    EXPECT_EQ(margins.begin(std::array{extent})->margins, std::nullopt);
     margins.select(extent);
     EXPECT_EQ(margins.set(third, now).value(), Outcome::pending);
     EXPECT_EQ(margins.set({extent, {}}, now).error().code(), ErrorCode::session_illegal_transition);
@@ -1130,7 +1130,7 @@ TEST(ControlService, ContentMarginsKeepPreferenceAfterTimeoutAndIgnoreLateOrWron
     EXPECT_EQ(margins.set(third, timeout).value(), Outcome::restart_required);
     EXPECT_FALSE(margins.take(timeout));
     margins.end();
-    EXPECT_EQ(margins.begin(std::array{extent}).margins, third.margins);
+    EXPECT_EQ(margins.begin(std::array{extent})->margins, third.margins);
     margins.select(extent);
     EXPECT_EQ(margins.status(timeout).effective, third);
     EXPECT_EQ(margins.set({extent, {}}, timeout).value(), Outcome::pending);
@@ -1143,7 +1143,7 @@ TEST(ControlService, ContentMarginsRescaleFromTheLastEchoAcrossReselection) {
     constexpr auto now = Margins::Clock::time_point{};
     Margins margins{{}, {{primary, secondary}}};
     const Margins::Geometry narrow{primary, {30, 0, 641, 0}};
-    EXPECT_EQ(margins.begin(std::array{primary, secondary}).margins, std::nullopt);
+    EXPECT_EQ(margins.begin(std::array{primary, secondary})->margins, std::nullopt);
     margins.select(primary);
     ASSERT_EQ(margins.set(narrow, now).value(), Margins::Outcome::pending);
     ASSERT_EQ(margins.take(now), narrow.margins);
@@ -1162,11 +1162,11 @@ TEST(ControlService, ManagedWiredMarginsReportManualRestartAndUseStoredValueAtLa
     constexpr auto now = Margins::Clock::time_point{};
     Margins margins{{}, {{extent}}};
     const Margins::Geometry half{extent, {0, 0, 640, 0}};
-    EXPECT_EQ(margins.begin(std::array{extent}, false).margins, std::nullopt);
+    EXPECT_EQ(margins.begin(std::array{extent}, false)->margins, std::nullopt);
     margins.select(extent);
     EXPECT_EQ(margins.set(half, now).value(), Margins::Outcome::restart_required);
     EXPECT_FALSE(margins.take(now));
     EXPECT_EQ(margins.status(now).effective->margins.left, 0U);
     margins.end();
-    EXPECT_EQ(margins.begin(std::array{extent}, false).margins, half.margins);
+    EXPECT_EQ(margins.begin(std::array{extent}, false)->margins, half.margins);
 }

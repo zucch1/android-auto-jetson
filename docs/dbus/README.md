@@ -94,9 +94,13 @@ signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetContentMarginsStatus` (key `display.live_margins`). `1.6.0` refuses content margins that leave a pane below a quarter of
 the stream width or a third of its height, and adds the optional `reason` key
 (`offer_unchecked`) to `GetContentMarginsStatus`. `1.7.0` added
-`GetDisplayDescription` and `SetDisplayDescription` (key `display.description`)
-and the optional `width_margin` and `height_margin` status keys. Consumers feature-detect by reading
-`ContractSemVer` (or `contract.semver` and feature keys in `GetCapabilities`)
+`GetDisplayDescription` and `SetDisplayDescription` (key `display.description`),
+`GetExtendedCapabilities` and the optional `width_margin` and `height_margin`
+status keys. `GetCapabilities` stays frozen at its `1.6.0` keys (at most 16
+entries, the limit `1.4.0`-`1.6.0` clients enforce); keys added from `1.7.0` on,
+such as `display.description`, are only in `GetExtendedCapabilities`.
+Consumers feature-detect by reading `ContractSemVer` (or `contract.semver` and
+feature keys in `GetCapabilities`, then `GetExtendedCapabilities` from `1.7.0`)
 and calling newer methods only when advertised. An older receiver answers
 unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
 [INTEGRATION-CONTRACT.md](../INTEGRATION-CONTRACT.md) for the full method list.

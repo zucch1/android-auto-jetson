@@ -91,7 +91,11 @@ public:
     [[nodiscard]] core::Result<void> request_idr_recovery();
     [[nodiscard]] core::Result<void> set_display_viewport(Viewport viewport);
     [[nodiscard]] core::Result<StateSnapshot> get_state();
+    // GetCapabilities: the frozen 1.6.0 key set, at most 16 entries.
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_capabilities();
+    // GetExtendedCapabilities (1.7.0): every key, at most 64 entries. Callers
+    // check contract.semver >= 1.7.0 first; older receivers return UnknownMethod.
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_extended_capabilities();
     [[nodiscard]] core::Result<std::uint64_t> ping();
 
     // Enrolment / approved-phone management (contract 1.1.0+ / 1.2.0+).

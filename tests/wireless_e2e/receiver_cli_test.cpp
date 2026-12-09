@@ -212,7 +212,7 @@ TEST(WirelessReceiverCli, StandaloneMarginsCheckTheOneOfferItSends) {
     Margins margins{{}, offers};
     const Margins::Geometry tall{{1280, 720}, {1, 479, 0, 0}};
     EXPECT_EQ(margins.set(tall, Margins::Clock::time_point{}).value(), Margins::Outcome::next_session);
-    EXPECT_EQ(margins.begin(offers.front()).margins, tall.margins);
+    EXPECT_EQ(margins.begin(offers.front())->margins, tall.margins);
 }
 
 // #221 phase 4: the supervisor takes the wired receiver's --screen-* flags as

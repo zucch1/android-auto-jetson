@@ -331,8 +331,8 @@ core::Result<std::size_t> WiredSession::announce_services() {
     if (config_.content_margins) {
         for (auto& service : discovery.services) {
             if (auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) {
-                video->screen = config_.content_margins->begin(config::offer_extents(video->profiles));
-                if (config_.on_screen_advertised) { config_.on_screen_advertised(video->screen); } break;
+                const auto screen = config_.content_margins->begin(config::offer_extents(video->profiles)); if (!screen) { return Error{ErrorCode::channel_caps_unsupported}; } // fail closed: small pane
+                video->screen = *screen; if (config_.on_screen_advertised) { config_.on_screen_advertised(video->screen); } break;
             }
         }
     }

@@ -322,7 +322,12 @@ public:
     // reconciles the incumbent owner before snapshotting and can emit the
     // teardown events, so it is not const or noexcept.
     [[nodiscard]] StateSnapshot state();
+    // capabilities() is the complete map (GetExtendedCapabilities, 1.7.0).
+    // GetCapabilities replies with legacy_capabilities(): only the keys that
+    // existed in 1.6.0, at most 16 entries, because 1.4-1.6 clients refuse a
+    // longer reply. Keys added from 1.7.0 on appear only in the full map.
     [[nodiscard]] std::map<std::string, std::string> capabilities() const;
+    [[nodiscard]] std::map<std::string, std::string> legacy_capabilities() const;
     [[nodiscard]] std::uint64_t ping() const noexcept;
 
     // SetDisplayViewport (consumer-only).

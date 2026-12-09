@@ -54,6 +54,7 @@ METHODS: Final[dict[str, tuple[str, str]]] = {
     "GetContentMarginsStatus": ("", "a{ss}"),
     "GetDisplayDescription": ("", "a{ss}"),
     "SetDisplayDescription": ("a{ss}", ""),
+    "GetExtendedCapabilities": ("", "a{ss}"),
 }
 # name -> full signal argument signature
 SIGNALS: Final[dict[str, str]] = {

@@ -84,10 +84,14 @@ public:
     // that offer is one of the constructor's offers and the snapshot keeps the
     // pane floor for every stream in it; otherwise the baseline alone is
     // advertised, so an unchecked offer can never carry a small pane, and
-    // status() reports the request as skipped. A
+    // status() reports the request as skipped. Returns nullopt, and the
+    // caller must not send the offer, when even the screen it would advertise
+    // misses the floor for a stream in the offer (fail closed). The first
+    // begin() after end() fixes the baseline for the whole link, so a second
+    // discovery on the same link advertises the same description. A
     // managed wired worker can use the snapshot at launch but cannot take a
     // live request.
-    [[nodiscard]] Screen begin(std::span<const ScreenExtent> offer, bool live = true);
+    [[nodiscard]] std::optional<Screen> begin(std::span<const ScreenExtent> offer, bool live = true);
     void select(std::optional<ScreenExtent>);
     void end();
 
@@ -119,6 +123,8 @@ private:
     // an echoed geometry to.
     std::vector<ScreenExtent> active_;
     Screen advertised_;
+    // The baseline the link's first begin() used; cleared by end().
+    std::optional<Screen> link_baseline_;
     Outcome outcome_{Outcome::idle};
     Clock::time_point deadline_{};
     bool live_{};

@@ -300,9 +300,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (profiles.empty()) return false;
             display.begin_phone(bus.value().service().viewport());
             const auto screen = margins.begin(config::offer_extents(profiles), false);
-            // The worker logs the screen_description it advertises.
-            if (!wired.start(wired_executable, candidate, store_path, sockets->input.native_handle(),
-                             profiles, screen)) {
+            // The worker logs the screen_description it advertises. A screen
+            // that misses the pane floor in this offer is never launched.
+            if (!screen || !wired.start(wired_executable, candidate, store_path,
+                                        sockets->input.native_handle(), profiles, *screen)) {
                 margins.end();
                 video_settings.end_phone();
                 return false;

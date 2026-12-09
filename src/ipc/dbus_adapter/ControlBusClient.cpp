@@ -562,6 +562,21 @@ core::Result<std::map<std::string, std::string>> ControlBusClient::get_capabilit
     return parse_map_reply(reply.value().body);
 }
 
+core::Result<std::map<std::string, std::string>> ControlBusClient::get_extended_capabilities() {
+    if (!impl_) {
+        return Error{ErrorCode::transport_closed};
+    }
+    MessageWriter body;
+    auto reply = impl_->exchange("GetExtendedCapabilities", "", body);
+    if (!reply.has_value()) {
+        return reply.error();
+    }
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    return parse_map_reply(reply.value().body, 64, 16384);
+}
+
 core::Result<std::uint64_t> ControlBusClient::ping() {
     if (!impl_) {
         return Error{ErrorCode::transport_closed};

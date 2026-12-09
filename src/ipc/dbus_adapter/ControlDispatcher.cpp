@@ -160,7 +160,7 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         if (!body_consumed(cursor)) {
             return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
         }
-        return ok(service.capabilities());
+        return ok(service.legacy_capabilities());
     }
     case 10: {
         auto width = cursor.read_u32();
@@ -318,6 +318,12 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
             return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
         }
         return from_durable_write(service.set_display_description(sender, fields.value()));
+    }
+    case dbus_contract::kGetExtendedCapabilitiesIndex: {
+        if (!body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return ok(service.capabilities());
     }
     default: return error_reply("org.freedesktop.DBus.Error.UnknownMethod", "unknown member");
     }
