@@ -61,6 +61,23 @@ TEST(DayNightSettings, DefaultsToDayAndReportsLive) {
                                      {"mode", "day"}, {"takes_effect", "live"}, {"source", "default"}}));
 }
 
+TEST(DayNightSettings, OperatorDefaultIsReportedUntilAConsumerChooses) {
+    // Review P2-2: the standalone wired receiver's --night-mode night is what
+    // GetDayNight reports (source default) and what the phone gets.
+    DayNightSettings settings;
+    const auto seen_before = settings.generation();
+    settings.set_default(DayNightSettings::Mode::night);
+    EXPECT_TRUE(settings.night());
+    EXPECT_EQ(settings.status().at("mode"), "night");
+    EXPECT_EQ(settings.status().at("source"), "default");
+    EXPECT_EQ(settings.generation(), seen_before);
+    ASSERT_TRUE(settings.set("day"));
+    EXPECT_EQ(settings.status().at("source"), "consumer");
+    settings.set_default(DayNightSettings::Mode::night);
+    EXPECT_FALSE(settings.night());
+    EXPECT_EQ(settings.status().at("mode"), "day");
+}
+
 TEST(DayNightSettings, AcceptsOnlyDayAndNight) {
     DayNightSettings settings;
     for (const auto* bad : {"", "auto", "Night", "night ", "dark", "1"}) {

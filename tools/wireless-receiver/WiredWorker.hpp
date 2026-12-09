@@ -174,8 +174,9 @@ public:
         arguments.insert(arguments.end(), {"--video-profiles", std::move(offer), "--exact-video-profiles"});
         append_screen_arguments(arguments, screen);
         // The consumer's day/night choice (#221): the worker's first
-        // night-mode report. Later changes go over the handoff channel.
-        arguments.insert(arguments.end(), {"--night-mode", night ? "night" : "day"});
+        // night-mode report (the worker defaults to day). Later changes go
+        // over the handoff channel.
+        if (night) arguments.insert(arguments.end(), {"--night-mode", "night"});
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);

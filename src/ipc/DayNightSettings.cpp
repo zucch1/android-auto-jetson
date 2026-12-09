@@ -21,6 +21,11 @@ std::string_view DayNightSettings::to_string(Mode mode) noexcept {
     return mode == Mode::night ? "night" : "day";
 }
 
+void DayNightSettings::set_default(Mode mode) {
+    std::lock_guard lock{mutex_};
+    if (!chosen_) mode_ = mode;
+}
+
 core::Result<void> DayNightSettings::load() {
     if (!file_) return {};
     const auto read = read_state_file(*file_, kMaxFileBytes);

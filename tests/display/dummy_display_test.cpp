@@ -2315,6 +2315,31 @@ TEST(DummyDisplayContractInput, DayNightShortcutsUseSetDayNightAndNeverAThemeCom
               "{\"event\":\"err\",\"cmd\":\"daynight\",\"reason\":\"failed\"}");
 }
 
+TEST(DummyDisplayContractInput, DayNightShortcutsWithoutAnyHookShowTheNoticeAndSendNoPhoneKey) {
+    // Review P2-4: on a 1.0-1.8 receiver (no display.day_night, no other
+    // shortcut hook) Alt+D / Alt+N stay the display's own and never reach the
+    // phone as KEYCODE_D / KEYCODE_N; plain D / N still do.
+    qt_app();
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
+    widget.set_status(DisplayState::projecting);
+    for (const auto key : {Qt::Key_D, Qt::Key_N}) {
+        QKeyEvent press(QEvent::KeyPress, key, Qt::AltModifier);
+        QApplication::sendEvent(&widget, &press);
+        QKeyEvent repeat(QEvent::KeyPress, key, Qt::AltModifier, {}, true);
+        QApplication::sendEvent(&widget, &repeat);
+        QKeyEvent release(QEvent::KeyRelease, key, Qt::AltModifier);
+        QApplication::sendEvent(&widget, &release);
+        EXPECT_TRUE(sink.events.empty()) << key;
+        EXPECT_EQ(widget.error_text(), "Day/night needs a receiver with display.day_night");
+    }
+    QKeyEvent plain(QEvent::KeyPress, Qt::Key_D, Qt::NoModifier);
+    QApplication::sendEvent(&widget, &plain);
+    QKeyEvent plain_release(QEvent::KeyRelease, Qt::Key_D, Qt::NoModifier);
+    QApplication::sendEvent(&widget, &plain_release);
+    EXPECT_EQ(sink.events.size(), 2U);
+}
+
 TEST(DummyDisplayContractInput, CroppedPaneMapsTouchRelativeToPaneAndRestoresFullWidth) {
     qt_app();
     CountingInputSink sink;

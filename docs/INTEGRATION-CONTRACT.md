@@ -225,6 +225,20 @@ The supervisor saves the request in `display-description` in its state directory
 
 The `*` fields are `density`, `real_density`, `pixel_aspect_ratio_e4`, `width_margin`, `height_margin` and the eight inset keys. A field the description does not send is absent. The receiver logs a `screen_description` event with the numbers it advertised at each session start, and no identifiers. The reference display has a test-only `description key=value ...` command on `--test-only-control-stdin`. The standalone wired receiver omits the capability when using the test-only spike, aggregate stream margins or non-square pixels.
 
+### Day/night
+
+Since `1.9.0` the active registered consumer chooses the phone's day or night theme with `SetDayNight(mode)`, where `mode` is `day` or `night` (#221). The receiver reports it to the phone with the Android Auto night-mode sensor (sensor type 10, `NightModeData`):
+
+- **While projecting** it sends one night-mode report at once, as soon as the phone has asked for the night-mode sensor in this session. The phone switches its theme without a new session and without picture loss. On the Samsung A26 bench (2026-12-09) video kept 30 fps and Maps switched within about 4 s. The phone sends no reply, so the receiver cannot confirm it.
+- **At session start** the stored mode is the first night-mode report, answering the phone's sensor request. A choice made while nothing projects, or before the phone has opened the sensor channel and asked for night mode, is stored and answers that request. The receiver never sends a sensor report on a channel the phone has not opened.
+- Every accepted call is sent again once the phone has asked, even with the current mode. Anything other than `day` or `night` returns `org.freedesktop.DBus.Error.InvalidArgs` and changes nothing. A receiver without the capability returns `Error.IllegalTransition`.
+
+There is no `auto` mode: the receiver has no light sensor, clock policy or vehicle signal. The infotainment host owns those (#86 phase 5, #269) and calls `SetDayNight` when its own policy changes. `GetDayNight` returns `mode`, `takes_effect` (always `live`) and `source` (`default` until a consumer sets it, then `consumer`).
+
+The packaged supervisor saves the mode in `day-night` in its state directory, with the same write and `Error.NotDurable` rules as video preferences (`Error.NotDurable`: the mode is applied, but saving it may not survive a power loss). A malformed file is ignored and the mode is day. Its wired worker receives the mode at launch and each later change over its handoff channel. The standalone wired receiver with the bus keeps the mode for the process only; its `--night-mode` flag sets the default that `GetDayNight` reports (`source` `default`) until a consumer chooses. There is no change signal.
+
+The receiver never sends `ui_theme` in a live `UpdateUiConfig` (0x8009): on the A26 it stopped video (#343). The reference display's Alt+D and Alt+N call `SetDayNight` when `display.day_night` is advertised, and `--test-only-control-stdin` accepts `daynight day|night`. The receiver logs a `day_night` event (with `mode` and `mono_ns`) for each session start and change: `session_start`, `forwarded` (supervisor to its wired worker), `sent` (a report went to the phone) or `stored` (not requested yet, or the send failed, then with `error`). Wired and wireless sessions log the same events.
+
 ### Enrolment Sequences and `ForgetPhone` Semantics
 
 Both enrolment flows keep all user-facing prompts in infotainment. Neither flow auto-approves a phone.
@@ -585,20 +599,6 @@ The following data must **never** be logged, exported in diagnostics/evidence, b
 Permitted telemetry: opaque per-process pseudonyms (`label` from `GetPairingCandidate` and `ListPhones`, `aa::diagnostics::redact_identifier` values), numeric `request_id`/`subject_id`, and consumer-only (never broadcast) responses to `GetPairingComparison`, `GetPairingCandidate`, `ListPhones`, and `GetPairingOutcome`. Qualification exports must strip or redact `phone_id` (for example `"[REDACTED]"` or an `id-<16 hex>` pseudonym) rather than copying raw decimal `phone_id` values from `ListPhones`; `tools/qualification/check_privacy.py` conservatively rejects unredacted `phone_id` values with `PRIVACY_SENSITIVE_VALUE`.
 
 ---
-
-### Day/night
-
-Since `1.9.0` the active registered consumer chooses the phone's day or night theme with `SetDayNight(mode)`, where `mode` is `day` or `night` (#221). The receiver reports it to the phone with the Android Auto night-mode sensor (sensor type 10, `NightModeData`):
-
-- **While projecting** it sends one night-mode report at once. The phone switches its theme without a new session and without picture loss. On the Samsung A26 bench (2026-12-09) video kept 30 fps and Maps switched within about 4 s. The phone sends no reply, so the receiver cannot confirm it.
-- **At session start** the stored mode is the first night-mode report, answering the phone's sensor request. A choice made while nothing projects waits for this.
-- Every accepted call is sent again, even with the current mode. Anything other than `day` or `night` returns `org.freedesktop.DBus.Error.InvalidArgs` and changes nothing. A receiver without the capability returns `Error.IllegalTransition`.
-
-There is no `auto` mode: the receiver has no light sensor, clock policy or vehicle signal. The infotainment host owns those (#86 phase 5, #269) and calls `SetDayNight` when its own policy changes. `GetDayNight` returns `mode`, `takes_effect` (always `live`) and `source` (`default` until a consumer sets it, then `consumer`).
-
-The packaged supervisor saves the mode in `day-night` in its state directory, with the same write and `Error.NotDurable` rules as video preferences (`Error.NotDurable`: the mode is applied, but saving it may not survive a power loss). A malformed file is ignored and the mode is day. Its wired worker receives the mode at launch and each later change over its handoff channel. The standalone wired receiver with the bus keeps the mode for the process only. There is no change signal.
-
-The receiver never sends `ui_theme` in a live `UpdateUiConfig` (0x8009): on the A26 it stopped video (#343). The reference display's Alt+D and Alt+N call `SetDayNight` when `display.day_night` is advertised, and `--test-only-control-stdin` accepts `daynight day|night`. The receiver logs a `day_night` event for each report (`session_start`, `forwarded` on the supervisor, `sent` or `stored` on the session).
 
 ## 10. Infotainment Handoff Checklist
 

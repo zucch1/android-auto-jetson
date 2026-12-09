@@ -33,8 +33,12 @@ public:
 
     explicit DayNightSettings(std::optional<std::filesystem::path> file = std::nullopt);
 
+    // The operator's mode (the standalone wired receiver's --night-mode),
+    // reported while no consumer has chosen: source stays `default`. Call it
+    // before the bus starts; it does not move the generation.
+    void set_default(Mode mode);
     // Reads the saved choice. A malformed file is refused (config_invalid)
-    // and ignored: the mode stays day.
+    // and ignored: the mode stays the default.
     [[nodiscard]] core::Result<void> load();
     // `day` or `night`; anything else is invalid_argument and changes
     // nothing. transport_io: the file could not be written, nothing changed.

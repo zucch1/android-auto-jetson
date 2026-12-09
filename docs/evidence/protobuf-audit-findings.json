@@ -1644,7 +1644,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "874",
+       "lines": "879",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1674,7 +1674,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "874",
+      "lines": "879",
       "path": "src/app/WiredSession.cpp"
      },
      {

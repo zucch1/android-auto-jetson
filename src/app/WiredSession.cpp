@@ -810,6 +810,11 @@ core::Result<void> WiredSession::send_channel_payload(protocol::ChannelRole role
     if (!authenticated()) { return Error{ErrorCode::transport_unauthorized_peer}; }
     for (const auto& service : descriptors_) {
         if (service.role != role) { continue; }
+        // Only on a channel the phone has opened on this link: discovery and
+        // ChannelOpenRequest come after auth, and reset_link() closes them all.
+        if (!negotiator_ || !negotiator_->is_open(service.id)) {
+            return Error{ErrorCode::channel_not_registered};
+        }
         return send_service_payload(static_cast<std::uint8_t>(service.id.value), std::move(payload));
     }
     return Error{ErrorCode::channel_not_registered};

@@ -175,7 +175,11 @@ TEST(ManagedWiredWorker, LaunchCarriesTheStoredNightMode) {
         ASSERT_TRUE(worker.wait_exit());
         std::ifstream args{scratch.path / "args"};
         const std::string text{std::istreambuf_iterator<char>{args}, std::istreambuf_iterator<char>{}};
-        EXPECT_NE(text.find(night ? "--night-mode\nnight\n" : "--night-mode\nday\n"), std::string::npos) << text;
+        if (night) {
+            EXPECT_NE(text.find("--night-mode\nnight\n"), std::string::npos) << text;
+        } else {
+            EXPECT_EQ(text.find("--night-mode"), std::string::npos) << text;
+        }
     }
 }
 

@@ -1118,10 +1118,12 @@ std::optional<ProjectionWidget::MarginReply> ProjectionWidget::request_content_m
 }
 
 bool ProjectionWidget::handle_margin_shortcut(QKeyEvent* event) {
-    if (!send_test_ui_config_ && !send_content_margins_ && !send_day_night_ && held_margin_keys_.isEmpty()) {
+    const int key = event->key();
+    // Alt+D / Alt+N are always the display's own shortcuts, never phone keys.
+    const bool day_night_key = key == Qt::Key_D || key == Qt::Key_N;
+    if (!day_night_key && !send_test_ui_config_ && !send_content_margins_ && held_margin_keys_.isEmpty()) {
         return false;
     }
-    const int key = event->key();
     if (event->isAutoRepeat()) { return held_margin_keys_.contains(key); }
     if (event->type() == QEvent::KeyRelease) { return held_margin_keys_.remove(key); }
 
@@ -1130,9 +1132,8 @@ bool ProjectionWidget::handle_margin_shortcut(QKeyEvent* event) {
     if (event->modifiers() != Qt::AltModifier) { return false; }
 
     // Day/night goes through SetDayNight, never the retired ui_theme (#343).
-    if (key == Qt::Key_D || key == Qt::Key_N) {
+    if (day_night_key) {
         if (!send_day_night_) {
-            if (!send_test_ui_config_) return false;
             set_error("Day/night needs a receiver with display.day_night");
         } else {
             static_cast<void>(request_day_night(key == Qt::Key_N));
