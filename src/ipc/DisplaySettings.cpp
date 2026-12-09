@@ -262,6 +262,8 @@ DisplayFields DisplaySettings::status(std::optional<Viewport> viewport) {
     out.emplace("takes_effect", "next_session");
     out.emplace("experimental_geometry", experimental_geometry_ ? "true" : "false");
     out.emplace("request.status", !saved_ ? "none" : active_ ? "active" : "not_applicable");
+    // The last session start was refused: its screen missed the pane floor.
+    if (margins_.refused()) out.emplace("reason", "offer_refused");
     if (saved_) {
         for (const auto& [key, value] : canonical(request_)) out.emplace("requested." + key, value);
     }

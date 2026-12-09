@@ -347,6 +347,65 @@ TEST(DisplaySettings, AnOfferWhoseFallbackScreenMissesTheFloorIsRefused) {
     // The undeclared one would fall back to 950 px plus 100 px: refused.
     EXPECT_EQ(margins.begin(std::array{k480, k720}), std::nullopt);
     EXPECT_FALSE(margins.advertised());
+    EXPECT_TRUE(margins.status(now).refused);
+}
+
+// Review of #351 round 2: before video selection, the consumer clears a
+// 100 px stream margin and queues a 950 px content margin, both for the next
+// session. A rediscovery on the same link must advertise what the link first
+// did (1180 px pane), not the 100 px + 950 px mix (230 px, below 320).
+TEST(DisplaySettings, RediscoveryReusesTheLinksWholeAdvertisedGeometry) {
+    TempDir dir;
+    auto margins = default_margins();
+    DisplaySettings settings{dir.file(), {}, true, margins};
+    constexpr auto now = ContentMargins::Clock::time_point{};
+    ASSERT_TRUE(settings.set({{"width_margin", "100"}, {"width", "1280"}, {"height", "720"}}, {}));
+    ASSERT_EQ(margins.set({k720, {0, 0, 0, 0}}, now).value(), ContentMargins::Outcome::next_session);
+    const std::array offer{k720, k480};
+    const auto first = margins.begin(offer);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->width_margin, 100U);
+    EXPECT_EQ(first->margins, (ScreenInsets{0, 0, 0, 0}));
+
+    ASSERT_TRUE(settings.set({}, {}));
+    ASSERT_EQ(margins.set({k720, {0, 0, 950, 0}}, now).value(), ContentMargins::Outcome::next_session);
+    int refusals = 0;
+    margins.set_refusal_observer([&] { ++refusals; });
+    const auto again = margins.begin(offer);
+    ASSERT_TRUE(again);
+    EXPECT_EQ(*again, *first);
+    EXPECT_EQ(refusals, 0);
+    // The queued request waits for the next link.
+    const auto status = margins.status(now);
+    EXPECT_EQ(status.outcome, ContentMargins::Outcome::restart_required);
+    EXPECT_FALSE(status.refused);
+    EXPECT_FALSE(settings.status({}).contains("reason"));
+    margins.select(k720);
+    EXPECT_EQ(margins.status(now).width_margin, 100U);
+
+    margins.end();
+    const auto next = margins.begin(offer);
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next->width_margin, std::nullopt);
+    EXPECT_EQ(next->margins, (ScreenInsets{0, 0, 950, 0}));
+}
+
+// A refused start is also visible in GetDisplayDescription.
+TEST(DisplaySettings, DescriptionStatusReportsARefusedSessionStart) {
+    TempDir dir;
+    Screen operator_screen;
+    operator_screen.margins = ScreenInsets{0, 0, 950, 0};
+    ContentMargins margins{operator_screen, {{k720, k480}}};
+    DisplaySettings settings{dir.file(), operator_screen, true, margins};
+    constexpr auto now = ContentMargins::Clock::time_point{};
+    ASSERT_TRUE(margins.set({k720, {0, 0, 0, 0}}, now));
+    ASSERT_TRUE(settings.set({{"width_margin", "100"}, {"width", "1280"}, {"height", "720"}}, {}));
+    EXPECT_FALSE(settings.status({}).contains("reason"));
+    EXPECT_EQ(margins.begin(std::array{k480, k720}), std::nullopt);
+    EXPECT_EQ(settings.status({}).at("reason"), "offer_refused");
+    // A new accepted description clears it.
+    ASSERT_TRUE(settings.set({{"density", "240"}}, {}));
+    EXPECT_FALSE(settings.status({}).contains("reason"));
 }
 
 // Review of #351, P2: a margin request that does not go live only leads the

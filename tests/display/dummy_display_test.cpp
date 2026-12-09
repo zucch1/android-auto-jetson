@@ -2069,11 +2069,11 @@ TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesRelativeToPaneInInput
 }
 
 // Review of #351: odd stream margins from GetContentMarginsStatus. The pane
-// that is drawn and the pane that touch maps to must be the same pixels. The
-// raster path crops to the pane. The GPU path presents the whole frame in the
-// same fitted rectangle, so the pane lands on exactly these widget pixels there
-// too (pane_rect() is derived from that rectangle on both paths), and the
-// stream margins show what the phone drew outside its content.
+// that is drawn and the pane that touch maps to must be the same pixels, and
+// margin pixels must not show on either path. The raster path is rendered
+// here. The GPU window cannot be created in this harness, so its clip is
+// checked as geometry: the upload window covers video_rect() and the frame is
+// placed in it so that only the pane's pixels fall inside.
 TEST(DummyDisplayContractInput, OddStreamMarginsRenderAndMapTouchToTheSamePane) {
     // 8x6 stream, width margin 3 and height margin 1: the phone centres its
     // content, so 1 px left, 2 px right, 0 px top and 1 px bottom.
@@ -2094,6 +2094,9 @@ TEST(DummyDisplayContractInput, OddStreamMarginsRenderAndMapTouchToTheSamePane) 
     widget.set_content_margins(*geometry);
     // Stream columns 1..5 and rows 0..4, at 10 widget pixels per stream pixel.
     ASSERT_EQ(widget.video_rect(), QRect(10, 0, 50, 50));
+    // GPU: the 80x60 frame sits 10 px left of the 50x50 window, so stream
+    // column 0 and columns 6..7 and row 5 fall outside it and are clipped.
+    EXPECT_EQ(widget.upload_frame_rect(), QRect(-10, 0, 80, 60));
 
     // Content is mid grey, the margin pixels white, so a missing crop shows.
     std::vector<std::uint8_t> i420(8 * 6 + 2 * 4 * 3, 128);
@@ -2127,6 +2130,26 @@ TEST(DummyDisplayContractInput, OddStreamMarginsRenderAndMapTouchToTheSamePane) 
     // Relative to the 5x5 content area, in the 8x6 input viewport.
     EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{
         TouchEvent{0, 0, TouchAction::down}, TouchEvent{4, 4, TouchAction::up}}));
+}
+
+// Review of #351: a 1920x1080 stream with a 360 px height margin leaves a
+// 1920x720 pane. Neither path may show the 180 rows above and below it.
+TEST(DummyDisplayContractInput, GpuClipKeepsOnlyThePaneOfATallStream) {
+    const auto geometry = aa::display::effective_margins({{"width", "1920"}, {"height", "1080"}, {"top", "0"},
+                                                          {"bottom", "0"}, {"left", "0"}, {"right", "0"},
+                                                          {"height_margin", "360"}});
+    ASSERT_TRUE(geometry);
+    EXPECT_EQ(geometry->margins, (aa::config::ScreenInsets{180, 180, 0, 0}));
+    static_cast<void>(qt_app());
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, VideoProfile{1920, 1080, 30});
+    widget.resize(960, 540);
+    widget.set_content_margins(*geometry);
+    EXPECT_EQ(widget.video_rect(), QRect(0, 90, 960, 360));
+    EXPECT_EQ(widget.upload_frame_rect(), QRect(0, -90, 960, 540));
+    widget.set_content_margins(std::nullopt);
+    EXPECT_EQ(widget.video_rect(), QRect(0, 0, 960, 540));
+    EXPECT_EQ(widget.upload_frame_rect(), QRect(0, 0, 960, 540));
 }
 
 TEST(DummyDisplayContractInput, RequestedMarginsGoThroughTheMarginHookOnlyWhileProjecting) {

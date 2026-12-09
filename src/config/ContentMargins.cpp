@@ -87,6 +87,7 @@ core::Result<void> ContentMargins::set_baseline(Screen baseline) {
     const std::lock_guard lock(mutex_);
     if (!startup_valid(baseline, requested_)) return Error{ErrorCode::invalid_argument};
     baseline_ = std::move(baseline);
+    refused_ = false;
     return {};
 }
 
@@ -129,6 +130,7 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
     if (!startup_valid(baseline_, value)) return Error{ErrorCode::invalid_argument};
     requested_ = value;
     skipped_ = false;
+    refused_ = false;
     if (!effective_) {
         outcome_ = primary_ && !live_ ? Outcome::restart_required : Outcome::next_session;
     } else if (!goes_live) {
@@ -145,6 +147,7 @@ ContentMargins::Status ContentMargins::status(Clock::time_point now) {
     const std::lock_guard lock(mutex_);
     expire(now);
     Status result{outcome_, effective_, skipped_};
+    result.refused = refused_;
     if (effective_ && primary_) {
         const auto stream = scale_screen(advertised_, *primary_, effective_->extent);
         result.width_margin = stream.width_margin.value_or(0);
@@ -154,7 +157,29 @@ ContentMargins::Status ContentMargins::status(Clock::time_point now) {
 }
 
 std::optional<Screen> ContentMargins::begin(std::span<const ScreenExtent> offer, bool live) {
+    std::function<void()> observer;
+    std::optional<Screen> result;
+    {
+        const std::lock_guard lock(mutex_);
+        result = begin_locked(offer, live);
+        if (!result) observer = on_refused_;
+    }
+    // Outside the lock: the observer may read status().
+    if (observer) observer();
+    return result;
+}
+
+bool ContentMargins::refused() {
     const std::lock_guard lock(mutex_);
+    return refused_;
+}
+
+void ContentMargins::set_refusal_observer(std::function<void()> observer) {
+    const std::lock_guard lock(mutex_);
+    on_refused_ = std::move(observer);
+}
+
+std::optional<Screen> ContentMargins::begin_locked(std::span<const ScreenExtent> offer, bool live) {
     fail_pending();
     live_ = live;
     sent_ = false;
@@ -162,8 +187,22 @@ std::optional<Screen> ContentMargins::begin(std::span<const ScreenExtent> offer,
     confirmed_.reset();
     active_.assign(offer.begin(), offer.end());
     skipped_ = false;
-    // A second discovery on the same link must not pick up a description
-    // queued for the next session: keep the baseline of the link's first one.
+    // A second discovery on the same link (same offer) advertises exactly
+    // what the first one did, description and margins together: neither a
+    // description nor margins queued for the next session can change it, so
+    // it can never be refused (review of #351). A newer margin request it
+    // does not carry waits for the next link.
+    if (link_ && std::ranges::equal(link_->offer, offer)) {
+        primary_ = offer.front();
+        advertised_ = link_->screen;
+        skipped_ = link_->skipped;
+        refused_ = false;
+        if (requested_ && requested_ != link_->request && outcome_ != Outcome::idle) {
+            outcome_ = Outcome::restart_required;
+        }
+        return advertised_;
+    }
+    // Any other discovery before end() keeps the baseline of the link's first.
     if (!link_baseline_) link_baseline_ = baseline_;
     const Screen& baseline = *link_baseline_;
     if (offer.empty() || supported_.empty()) {
@@ -194,8 +233,12 @@ std::optional<Screen> ContentMargins::begin(std::span<const ScreenExtent> offer,
         primary_.reset();
         active_.clear();
         skipped_ = false;
+        refused_ = true;
         return std::nullopt;
     }
+    refused_ = false;
+    link_ = Link{{offer.begin(), offer.end()}, advertised_, skipped_,
+                 skipped_ ? std::nullopt : requested_};
     return advertised_;
 }
 
@@ -220,6 +263,7 @@ void ContentMargins::end() {
     active_.clear();
     unacknowledged_ = false;
     link_baseline_.reset();
+    link_.reset();
 }
 
 std::optional<ScreenInsets> ContentMargins::take(Clock::time_point now) {

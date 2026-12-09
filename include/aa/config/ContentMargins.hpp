@@ -5,6 +5,7 @@
 #include <aa/core/Result.hpp>
 
 #include <chrono>
+#include <functional>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -52,6 +53,11 @@ public:
         // scaled to `effective->extent`. Zero without a selected stream (#221).
         std::uint32_t width_margin{};
         std::uint32_t height_margin{};
+        // The last session start was refused: even the screen it would have
+        // advertised missed the pane floor in its offer (review of #351).
+        // Cleared by the next session start that is not refused, an accepted
+        // request or a new baseline.
+        bool refused{};
     };
 
     // `baseline` is given in the first offer's primary pixels. Empty offers
@@ -86,12 +92,17 @@ public:
     // advertised, so an unchecked offer can never carry a small pane, and
     // status() reports the request as skipped. Returns nullopt, and the
     // caller must not send the offer, when even the screen it would advertise
-    // misses the floor for a stream in the offer (fail closed). The first
-    // begin() after end() fixes the baseline for the whole link, so a second
-    // discovery on the same link advertises the same description. A
+    // misses the floor for a stream in the offer (fail closed). A second
+    // begin() with the same offer before end() is a rediscovery on the same
+    // link: it advertises exactly the screen the first one did, margins
+    // included. A
     // managed wired worker can use the snapshot at launch but cannot take a
     // live request.
     [[nodiscard]] std::optional<Screen> begin(std::span<const ScreenExtent> offer, bool live = true);
+    // Called, outside the lock, each time begin() refuses an offer.
+    void set_refusal_observer(std::function<void()>);
+    // Status::refused without the rest of the status.
+    [[nodiscard]] bool refused();
     void select(std::optional<ScreenExtent>);
     void end();
 
@@ -102,6 +113,7 @@ public:
 private:
     void expire(Clock::time_point);
     void fail_pending();
+    [[nodiscard]] std::optional<Screen> begin_locked(std::span<const ScreenExtent> offer, bool live);
     [[nodiscard]] bool startup_valid(const Screen& baseline, const std::optional<Geometry>& request) const;
     // Only the stream margins of the screen at `to`: the session's when one
     // has started, otherwise the baseline's.
@@ -125,6 +137,17 @@ private:
     Screen advertised_;
     // The baseline the link's first begin() used; cleared by end().
     std::optional<Screen> link_baseline_;
+    // What the link's first accepted begin() advertised, for a second
+    // discovery with the same offer; cleared by end().
+    struct Link {
+        std::vector<ScreenExtent> offer;
+        Screen screen;
+        bool skipped{};
+        std::optional<Geometry> request;
+    };
+    std::optional<Link> link_;
+    std::function<void()> on_refused_;
+    bool refused_{};
     Outcome outcome_{Outcome::idle};
     Clock::time_point deadline_{};
     bool live_{};

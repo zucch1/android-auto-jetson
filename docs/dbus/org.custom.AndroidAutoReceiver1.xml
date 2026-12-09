@@ -230,7 +230,8 @@
     </method>
     <!-- 1.6.0 adds the optional "reason" key (offer_unchecked). 1.7.0 adds
          "width_margin" and "height_margin" when the session advertised
-         stream margins. -->
+         stream margins, and reason "offer_refused" when a session start was
+         refused for leaving too small a pane. -->
     <method name="GetContentMarginsStatus">
       <arg name="status" type="a{ss}" direction="out"/>
     </method>

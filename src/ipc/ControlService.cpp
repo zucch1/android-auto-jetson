@@ -278,10 +278,16 @@ core::Result<std::map<std::string, std::string>> ControlService::content_margins
     if (!active) return active.error();
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!content_margins_) return Error{ErrorCode::session_illegal_transition};
-    const auto [outcome, effective, skipped, width_margin, height_margin] = content_margins_->status(now());
+    const auto [outcome, effective, skipped, width_margin, height_margin, refused] = content_margins_->status(now());
     std::map<std::string, std::string> result{{"outcome", std::string{config::content_margins_outcome(outcome)}}};
-    // 1.6.0: the stored request was left out of the last session start.
-    if (skipped) result.emplace("reason", "offer_unchecked");
+    // 1.7.0: the last session start was refused, because even its fallback
+    // screen left a pane below the floor. 1.6.0: the stored request was left
+    // out of the last session start.
+    if (refused) {
+        result.emplace("reason", "offer_refused");
+    } else if (skipped) {
+        result.emplace("reason", "offer_unchecked");
+    }
     if (effective) {
         const auto [extent, margins] = *effective;
         result.emplace("width", std::to_string(extent.width));

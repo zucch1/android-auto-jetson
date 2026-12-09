@@ -160,6 +160,24 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     return runtime.run();
 }
 
+// Review of #351: a session start whose screen would leave a pane below the
+// floor is refused. Log it (numbers only) and tell the consumer, which also
+// reads reason=offer_refused from GetContentMarginsStatus. Cleared before the
+// bus goes away.
+struct RefusalReporter final {
+    config::ContentMargins& margins;
+    RefusalReporter(config::ContentMargins& watched, ipc::ControlBusService& bus) : margins(watched) {
+        margins.set_refusal_observer([&bus] {
+            log_line_nonblocking("{\"event\":\"screen_offer_refused\",\"reason\":\"pane\"}");
+            bus.service().emit_diagnostic(ipc::DiagnosticSeverity::warning, "screen_offer_refused",
+                                          bus.service().registered_consumer().value);
+        });
+    }
+    RefusalReporter(const RefusalReporter&) = delete;
+    RefusalReporter& operator=(const RefusalReporter&) = delete;
+    ~RefusalReporter() { margins.set_refusal_observer({}); }
+};
+
 core::Result<void> check_projection_credentials() {
     try {
         (void)tls::load_credentials();
@@ -257,6 +275,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         return 3;
     }
     bus_ptr = &bus.value();
+    const RefusalReporter refusals{margins, bus.value()};
 
     std::error_code path_error;
     const auto wired_executable = std::filesystem::read_symlink("/proc/self/exe", path_error)
@@ -488,6 +507,7 @@ int receiver_main(int argc, char **argv) {
         report("session control bus", bus.error().code());
         return 3;
     }
+    const RefusalReporter refusals{margins, bus.value()};
     auto sockets = ProjectionSockets::listen(*options);
     if (!sockets) {
         report("projection sockets", sockets.error().code());

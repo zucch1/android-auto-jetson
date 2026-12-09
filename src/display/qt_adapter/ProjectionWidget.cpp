@@ -215,7 +215,7 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
     height_ = frame.height;
     fps_cap_ = frame.fps;
     if (upload_item_) {
-        upload_container_->setGeometry(video_rect());
+        place_upload();
         upload_container_->show();
         if (!pacing_log_ || (!frame.upload && !frame.gpu)) {
             upload_item_->publish(frame);
@@ -253,17 +253,13 @@ void ProjectionWidget::create_video_window() {
     upload_item_->setSize(QSizeF(upload_window_->size()));
     upload_hud_ = new UploadHud(upload_window_->contentItem());
     upload_hud_->setZ(1);
-    QObject::connect(upload_window_, &QWindow::widthChanged, upload_item_,
-        [item = upload_item_](int width) { item->setWidth(width); });
-    QObject::connect(upload_window_, &QWindow::heightChanged, upload_item_,
-        [item = upload_item_](int height) { item->setHeight(height); });
 }
 
 void ProjectionWidget::finish_video_window() {
     upload_container_ = QWidget::createWindowContainer(upload_window_, this);
     upload_item_->set_upload_host_visible(isVisible() && !isMinimized());
     upload_container_->setFocusPolicy(Qt::StrongFocus);
-    upload_container_->setGeometry(video_rect());
+    place_upload();
     QObject::connect(upload_window_, &QWindow::screenChanged, this,
         [this](QScreen* screen) { track_upload_screen(screen); });
     track_upload_screen(upload_window_->screen());
@@ -514,7 +510,7 @@ bool ProjectionWidget::eventFilter(QObject* watched, QEvent* event) {
 
 void ProjectionWidget::resizeEvent(QResizeEvent* event) {
     if (upload_container_) {
-        upload_container_->setGeometry(video_rect());
+        place_upload();
         update_upload_hud();
     }
     QWidget::resizeEvent(event);
@@ -590,6 +586,7 @@ bool ProjectionWidget::test_pane_ready() const noexcept {
 void ProjectionWidget::set_test_pane_divisor(int divisor) {
     cancel_touch();
     test_pane_divisor_ = divisor;
+    place_upload();
     update();
 }
 
@@ -604,6 +601,7 @@ void ProjectionWidget::set_content_margins(std::optional<config::ContentMargins:
     if (content_margins_ == geometry) return;
     cancel_touch();
     content_margins_ = geometry;
+    place_upload();
     update();
 }
 
@@ -635,12 +633,26 @@ QRect ProjectionWidget::pane_rect() const {
 }
 
 QRect ProjectionWidget::video_rect() const {
-    // The GPU presents the full frame. The phone paints its margin pixels black.
-    // Content and stream margins alike: pane_rect() is the pane's place inside
-    // fitted_frame_rect(), so the drawn pane and the touch pane are the same
-    // widget pixels on both paths; only the margins differ (black fill on
-    // raster, the phone's own pixels on the GPU).
-    return upload_item_ ? fitted_frame_rect() : pane_rect();
+    // Both paths show only the pane, the same widget pixels touch maps to
+    // (content and stream margins alike, review of #351). The raster path
+    // draws the pane's source rectangle there; the GPU path clips its
+    // window to it (upload_frame_rect()).
+    return pane_rect();
+}
+
+QRect ProjectionWidget::upload_frame_rect() const {
+    // The whole frame, placed in the upload window (which covers only the
+    // pane) so that the pane's pixels land on the window and the margins
+    // fall outside it, where the window clips them.
+    return fitted_frame_rect().translated(-pane_rect().topLeft());
+}
+
+void ProjectionWidget::place_upload() {
+    if (!upload_container_ || !upload_item_) return;
+    upload_container_->setGeometry(pane_rect());
+    const auto frame = upload_frame_rect();
+    upload_item_->setPosition(QPointF(frame.topLeft()));
+    upload_item_->setSize(QSizeF(frame.size()));
 }
 
 void ProjectionWidget::paintEvent(QPaintEvent*) {

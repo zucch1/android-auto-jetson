@@ -1521,6 +1521,46 @@ TEST(BusBoundary, ContentMarginsAreConsumerOnlyAndReportTheActiveGeometry) {
     EXPECT_FALSE(status.value().contains("reason"));
 }
 
+// Review of #351: a refused session start reaches the consumer as
+// reason=offer_refused, ahead of offer_unchecked.
+TEST(BusBoundary, ContentMarginsStatusReportsARefusedSessionStart) {
+    using Margins = aa::config::ContentMargins;
+    constexpr aa::config::ScreenExtent primary{1280, 720};
+    constexpr aa::config::ScreenExtent fallback{800, 480};
+    aa::config::Screen operator_screen;
+    operator_screen.margins = aa::config::ScreenInsets{0, 0, 950, 0};
+    Margins margins{operator_screen, {{primary, fallback}}};
+    int refusals = 0;
+    margins.set_refusal_observer([&] { ++refusals; });
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones, nullptr, {}, {}, {}, &margins});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    EXPECT_EQ(client.value().set_content_margins({primary, {0, 0, 0, 0}}).value(), "next_session");
+    auto described = operator_screen;
+    described.width_margin = 100;
+    ASSERT_TRUE(margins.set_baseline(described));
+    EXPECT_EQ(margins.begin(std::array{fallback, primary}), std::nullopt);
+    EXPECT_EQ(refusals, 1);
+    const auto refused = client.value().get_content_margins_status();
+    ASSERT_TRUE(refused);
+    EXPECT_EQ(refused.value().at("reason"), "offer_refused");
+    EXPECT_FALSE(refused.value().contains("width"));
+    margins.end();
+    // Still reported after the failed link ends, until a start succeeds.
+    EXPECT_EQ(client.value().get_content_margins_status().value().at("reason"), "offer_refused");
+    ASSERT_TRUE(margins.begin(std::array{primary, fallback}));
+    EXPECT_FALSE(client.value().get_content_margins_status().value().contains("reason"));
+    EXPECT_EQ(refusals, 1);
+}
+
 TEST(BusBoundary, ContentMarginsStatusReportsARequestSkippedAtSessionStart) {
     using Margins = aa::config::ContentMargins;
     constexpr aa::config::ScreenExtent primary{1280, 720};
