@@ -1,6 +1,6 @@
 # Live reconfiguration spike (#221)
 
-Status: DRAFT. Run A (insets, night mode, re-advertisement) is done. Run B (restarts, path switch) is in progress.
+Status: complete (2026-12-09). Runs A, A2 and B2 on the wired A26. All restore checks passed (§5).
 
 Owner goal (2026-12-09): "as much as possible changeable on the fly without waiting for a restart."
 This spike finds which consumer settings the Samsung A26 accepts live within a wired session, and what a
@@ -17,9 +17,9 @@ Base: `origin/main` 73e35d0e. Phone: Samsung A26 over USB. Wired only (the Jetso
 | Stable content insets | **yes** (acked; no visible change on A26 surfaces) | 0x8009 `stable_content_insets` | 0 ms | §3.1, runA |
 | Day/night theme | **yes** | sensor channel `NightModeData` | 0 ms: 30 fps held; switch visible within 4 s | §3.5, runA2 |
 | `ui_theme` | no (stalls video) | 0x8009 `ui_theme` | video stall | #343 |
-| Density, real density, pixel aspect | **via reconnect** (SDU ignored) | new phone session | TBD | §3.2, §3.3 |
-| Stream width/height margins, resolution, frame rate, codec | TBD (expected: via reconnect) | VideoConfiguration / profile selection | TBD | Run B |
-| Video path (software / nvdec_cpu / gpu_zero_copy) | TBD | display-local decoder reopen at next IDR | TBD | Run B |
+| Density, real density, pixel aspect | **via reconnect** (SDU ignored) | controlled session restart | 3.9–4.3 s blackout (1 of 7: 10.8 s); density 240 applied | §3.2, §3.3, runB2 |
+| Stream width/height margins, resolution, frame rate, codec | **via reconnect** | controlled session restart (profile offer is fixed per wired worker) | same: ~4 s; 800×480 selected after restart | §3.3, runB2 |
+| Video path (software / nvdec_cpu / gpu_zero_copy) | **yes, display-local** (needs a forced IDR) | decoder reopen at the next IDR, IDR forced by a focus transition | 0.7–1.6 s paint gap; one failure: `nvdec_cpu` after zero copy → `decode_failed` | §3.4, runB2 |
 
 ## 1. Protocol research (question 2)
 
@@ -84,7 +84,7 @@ test-only hook (§2).
 
 Runs (private, mode 700, screenshots show map locations and are not uploaded): `~/aa-build/live221spike/`
 `runA-20261209T025911` (insets), `runA2-20261209T060114` (margins + insets, night mode, focus, SDU),
-`runB-20261209T064515` and `runB2-…` (supervisor: path switch, restarts). Paint gaps come from
+`runB-20261209T064515` (cut short) and `runB2-20261209T080116` (supervisor: path switch, restarts). Paint gaps come from
 `video_presented.completed_ns` (CLOCK_MONOTONIC) around each command's `mono_ns`, measured by
 `~/aa-build/live221spike/gaps.py`. Baseline painting is 30 fps, with a run-wide p50 gap of 34.7 ms and p99 of 49.7 ms.
 
@@ -123,17 +123,61 @@ aspect, stream width/height margins, resolution, frame rate and codec therefore 
 
 ### 3.3 Controlled session restart (question 3)
 
-TBD (Run B).
+Path measured: the packaged supervisor (`aa-wireless-receiver --pairing-only`, under `digest_wrap.sh`, wireless
+transport disabled and verified), driven by the registered reference display: `StopProjection`, then
+`StartProjection` 0.3 s later. Each restart ends the wired worker's phone session, and the supervisor spawns a **new**
+`aa-wired-receiver` with the current profile offer and screen arguments. That is why profile and density take effect
+here, while a session's offer never changes.
 
-### 3.4 Video path switch live (question 4)
+| Restart | disconnected | discovering (phone back in AOA) | session active | first video | **blackout (last old paint → first new paint)** | Applied |
+|---|---|---|---|---|---|---|
+| same profile 720p | +18 ms | +2.7 s | +3.4 s | +3.86 s | **3.93 s** | — |
+| same profile (repeat) | +26 ms | +10.0 s | +10.2 s | +10.7 s | **10.77 s** (outlier: phone took 10 s to re-enumerate) | — |
+| same profile (repeat) | +63 ms | +2.9 s | +3.5 s | +3.84 s | **3.89 s** | — |
+| same profile (repeat) | +60 ms | +2.5 s | +3.4 s | +3.95 s | **4.01 s** | — |
+| profile → 800×480 | +22 ms | +2.6 s | +3.4 s | +3.87 s | **3.93 s** | phone selected 800×480 |
+| density 160 → 240 | +14 ms | +3.3 s | +3.7 s | +4.21 s | **4.26 s** | UI re-laid out at 240 dpi |
+| density 240 → 160 | +52 ms | +2.9 s | +3.5 s | +3.88 s | **3.94 s** | back to 160 |
 
-The display can reopen its decoder on another path at the next IDR within one projection: no phone session,
-no StartProjection. A software→`gpu_zero_copy` switch reopened at the IDR about 770 ms after the request and
-painted 30 fps on zero copy right after. **The limit is getting that IDR.** The A26 ignores the receiver's
-first, plain IDR nudge (a repeated projected-focus notification). Only the escalated native→projected focus
-transition makes it send one. See the receiver's `idr_escalated step=focus_transition` records:
-`software→nvdec_cpu` waited 29 s and `gpu_zero_copy→software` 10 s, until a later request escalated. Measured
-gap with the escalation forced: TBD (Run B2).
+(All times from the restart request. "Repeat" rows were also meant as profile changes, but the dialog had not
+saved the setting; they are valid same-profile restarts.)
+
+- **Cost:** about 4 s of no picture (6 of 7 between 3.89 and 4.26 s), dominated by the phone's USB re-enumeration into
+  accessory mode (2.5–3.3 s). The new profile and the new density cost the same as an unchanged one.
+- **Trust:** no re-approval and no pairing prompt in 8 sessions. Trust store and HU credential hashes were unchanged
+  at the end of the run.
+- **Audio and focus:** every new session set up audio again (8 sessions, 8 `audio_playout_anchor`, audio writes
+  continuing). Video focus came back as projected each time, and touch worked after the restarts.
+- **Phone meanwhile:** not captured. adb disappears while the phone switches its USB into accessory mode, so a phone
+  screenshot during the restart came back empty every time. The receiver side shows the link down
+  (`disconnected`) for the whole ~2.5–3.3 s window, so the phone is not projecting during it.
+- **Display:** the display stays registered and shows its own idle state until the new stream's first frame.
+
+### 3.4 Video path switch live (question 4) — **yes, display-local, if the IDR is forced**
+
+The display closes its decoder at the next IDR and opens one on the new path, inside the same projection and the
+same phone session (test-only `path P` command). There is no StopProjection and no receiver change.
+
+The catch is the IDR. The A26 **ignores the receiver's first, plain IDR nudge** (a repeated projected-focus
+notification). It sends an IDR only after the escalated native→projected focus transition. The receiver escalates
+on a later request in the same episode, and only when that request is not too close to the first: 0.4 s apart did
+not escalate, 1.5 s apart did. While no IDR arrives, the old decoder keeps painting, so the request just waits;
+first-try waits of 10–29 s were seen.
+
+Forced escalation (second request 1.5 s after the first), runB2:
+
+| Switch | Paint gap at the reopen |
+|---|---|
+| software → gpu_zero_copy | 0.71 s |
+| software → nvdec_cpu | 1.57 s |
+| nvdec_cpu → gpu_zero_copy | 1.08 s |
+| gpu_zero_copy → software | 0.73 s, 0.76 s |
+| gpu_zero_copy → software → **nvdec_cpu** | **failed**: `decode_failed`, nothing painted for 9.4 s until the next switch |
+
+The 0.7 s floor is the focus-transition blackout itself (Run A2 measured 725 ms for a bare focus cycle). Each IDR
+arrived about 0.75 s after the focus transition. The `nvdec_cpu` failure after a zero-copy session in the same
+display process needs a follow-up before a live switch ships. Until then, a live switch into `nvdec_cpu` after
+zero copy has run should fall back to the next projection start.
 
 ### 3.5 Night mode (question 5) — **yes**
 
@@ -144,4 +188,50 @@ runtime setter (§4); today only the session-start value is sent.
 
 ## 4. Recommended "apply now" design
 
-TBD (after measurements).
+1. **Every option reports when it takes effect.** Extend the existing `takes_effect` field (today always
+   `next_session` in `ListVideoOptions`) to every settable option, with one of:
+   - `live`: applied in the current session with no picture loss: content margins, content insets, stable
+     insets, day/night.
+   - `live_gap`: applied in the current session with a short picture gap: video path (about 0.7–1.6 s).
+   - `reconnect`: needs a new phone session: density, real density, pixel aspect, stream width/height margins,
+     profile (resolution, frame rate, codec), and the margins/insets *as advertised at session start*.
+2. **Setters take an apply mode:** `apply = "next_session" | "now"` (default `next_session`, which is today's
+   behaviour and backwards compatible).
+   - `live` options always apply now.
+     - Insets go in a 0x8009 UpdateUiConfig carrying only the changed fields, since the phone merges. The
+       receiver confirms from the 0x800A echo, as content margins do (#340).
+     - Day/night is a new runtime setter that drives the night-mode sensor. Retire `ui_theme`, which stalls video
+       (#343); a dark/light preference maps to the sensor.
+   - `live_gap` (video path) with `now`: the display reopens its decoder at the next IDR. The request must use the
+     **focus-transition** IDR straight away (the A26 ignores the plain nudge), so the gap is about 0.7–1 s rather
+     than seconds. Fall back to the next projection start for the `nvdec_cpu`-after-zero-copy case until it is fixed.
+   - `reconnect` options with `now`: the receiver performs a **controlled session restart**. It ends the wired
+     worker's phone session and starts a new worker with the new description, without asking the consumer to
+     Stop/Start. Cost: about 4 s blackout (outlier 11 s), no re-approval, audio and focus recover.
+3. **Batch reconnect-class changes into one restart.** A display-description setter (#351) should accept every
+   reconnect-class field in one call. A consumer that changes density, margins and profile together then pays one
+   ~4 s restart, not three.
+4. **Report the outcome:** each `now` returns an outcome token (`applied`, `restarting`, `refused:<reason>`), and
+   a signal reports when the new session is projecting with the new values (`SettingsApplied`, or reuse
+   `StateChanged` with the projection/session id).
+5. **Keep the guards:** the pane floor (#344/#349) applies to live margins and insets, and the receiver
+   rate-limits `now` restarts, for example one in flight at a time. A changed value on the way to the phone is never
+   sent twice.
+
+## 5. Restore checks
+
+- **runA (part 1):** the harness was killed mid-cleanup by a tool time limit. It was restored by hand and verified:
+  trust store byte-identical to its backup, HU credential untouched (mtime 2026-10-16), null sink gone, phone mtp
+  with stay-awake, flag and backup removed.
+- **runA2:** cleaned up by itself: trust store and HU credential unchanged, null sink removed, phone mtp, flag
+  removed.
+- **runB:** was signalled when the agent session was cut off; its own cleanup completed: digest restored
+  (same as backup), `aa-system-helper` active, trust store and HU credential unchanged, video-settings removed, null
+  sink removed, phone mtp.
+- **runB2:** clean close: the same checks all passed, and phone stay-awake was confirmed
+  (`mStayOnWhilePluggedInSetting=2`).
+- **Runs launched after runA** used `setsid nohup` with hard slot and hold deadlines, so cleanup survives the agent
+  dying.
+- **Throughout:** wired only. Wireless transport was disabled and verified before every supervisor projection.
+  No hostapd/wpa/nmcli/iw/rfkill or Bluetooth actions. Audio went only to the private null sink. Screenshots stay
+  in mode-700 directories and are not uploaded.
