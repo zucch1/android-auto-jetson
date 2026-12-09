@@ -60,17 +60,6 @@ namespace {
 
 using aa::display::DisplayState;
 
-void annotate_video_path(std::string& line, aa::display::VideoPath path) {
-    // Control replies, errors and the terminal completion record have existing schemas.
-    if (!line.starts_with("{\"event\":\"video_")) { return; }
-    const auto end = line.find_last_not_of("\r\n");
-    if (end != std::string::npos && line.front() == '{' && line[end] == '}' &&
-        line.find("\"video_path\":") == std::string::npos) {
-        line.insert(end, path == aa::display::VideoPath::automatic ? ",\"video_path\":null"
-            : ",\"video_path\":\"" + std::string(aa::display::video_path_name(path)) + "\"");
-    }
-}
-
 std::optional<aa::config::ContentMargins::Geometry> effective_margins(
     const std::map<std::string, std::string>& status) {
     std::array<std::uint32_t, 6> values{};
@@ -438,9 +427,10 @@ int display_main(int argc, char** argv) {
         : decoder_backend == aa::consumer::DecodeBackend::nvidia ? VideoPath::nvdec_cpu
         : decoder_backend == aa::consumer::DecodeBackend::software ? VideoPath::software
         : VideoPath::automatic};
-    const auto annotate = [&effective_path](std::string& line) {
-        annotate_video_path(line, effective_path.load());
-    };
+    // Records name only a path that runs: none before an API-planned display
+    // opens a decoder, and none after a refused open (#348).
+    aa::display::TelemetryPath telemetry_path{operator_path ? effective_path.load() : VideoPath::automatic};
+    const auto annotate = [&telemetry_path](std::string& line) { telemetry_path.annotate(line); };
     QApplication app(argc, argv);
     // SIGTERM/SIGINT quit the event loop, so the telemetry log is drained and
     // proven complete on a normal runner stop (#90 review 4).
@@ -658,6 +648,7 @@ int display_main(int argc, char** argv) {
         };
         auto opened = open();
         if (!opened.has_value()) {
+            telemetry_path.refused();
             if (!setup_refusal) report_path({}, path_failure(opened.error().code()));
             if (opened.error().code() == aa::ErrorCode::restart_required) {
                 QTimer::singleShot(0, &app, [&app] { app.exit(aa::display::kRestartRequiredExit); });
@@ -674,6 +665,7 @@ int display_main(int argc, char** argv) {
             widget.clear_video_frame();
         }
         effective_path.store(selected);
+        telemetry_path.opened(selected);
         path_running = true;
         const bool legacy_fallback = effective_config.backend == aa::consumer::DecodeBackend::automatic &&
                                      selected == VideoPath::software;
@@ -687,7 +679,7 @@ int display_main(int argc, char** argv) {
             std::make_unique<aa::display::LossReportingDecodeSession>(
                 std::move(opened.value()), decode_loss,
                 [&telemetry, selected](std::string line) {
-                    annotate_video_path(line, selected);
+                    aa::display::annotate_video_path(line, selected);
                     static_cast<void>(telemetry.enqueue(std::move(line)));
                 }, gpu_upload));
     };
@@ -904,8 +896,10 @@ int display_main(int argc, char** argv) {
             const auto& value = option.at("value");
             if (value == field(path ? "requested.path" : "requested.profile")) selected = static_cast<int>(labels.size());
             values.push_back(value);
+            const bool unavailable = option.contains("available") && option.at("available") == "false";
             labels.append(QString::fromStdString(value +
-                (option.at("recommended") == "true" ? " (recommended)  " : "  ") + option.at("reason")));
+                (unavailable ? " (unavailable)  " : option.at("recommended") == "true" ? " (recommended)  " : "  ") +
+                option.at("reason")));
         }
         if (labels.empty()) return;
         auto prompt = path ? QString{"Applies on the next projection start"}
@@ -927,6 +921,39 @@ int display_main(int argc, char** argv) {
         const auto result = path ? client->set_video_path(value) : client->set_video_profile(value);
         widget.set_error(result ? "Saved for the next session" : "Could not save video settings");
     };
+    // A projection with no decoder yet may be waiting on a saved profile the
+    // receiver no longer offers. GetVideoSettings shows it while the receiver
+    // refuses to start a phone session (#347), so read it at a low rate.
+    std::string profile_notice;
+    const auto show_profile_notice = [&](std::string notice) {
+        if (notice == profile_notice) return;
+        if (notice.empty() && widget.error_text().toStdString() != profile_notice) {
+            profile_notice.clear();
+            return;
+        }
+        profile_notice = std::move(notice);
+        widget.set_error(profile_notice);
+    };
+    QTimer profile_timer;
+    profile_timer.setInterval(std::chrono::seconds{2});
+    QObject::connect(&profile_timer, &QTimer::timeout, [&] {
+        if (!client || !controller || !contract_video_settings || path_running ||
+            controller->state() != DisplayState::projecting) {
+            show_profile_notice({});
+            return;
+        }
+        const auto settings = client->get_video_settings();
+        if (!settings) return;
+        const auto status = settings.value().find("profile.status");
+        if (status == settings.value().end() || status->second != "profile_unavailable") {
+            show_profile_notice({});
+            return;
+        }
+        const auto options = client->list_video_options();
+        show_profile_notice(aa::display::profile_unavailable_notice(
+            settings.value(), options ? options.value() : std::vector<aa::ipc::VideoOption>{}));
+    });
+    profile_timer.start();
     QShortcut path_shortcut{QKeySequence{Qt::Key_F10}, &widget};
     QObject::connect(&path_shortcut, &QShortcut::activated, [&] { choose_video(true); });
     QShortcut profile_shortcut{QKeySequence{Qt::Key_F12}, &widget};
@@ -984,6 +1011,7 @@ int display_main(int argc, char** argv) {
                         code != aa::ErrorCode::channel_caps_unsupported) {
                         report_path({}, path_failure(code));
                         path_running = false;
+                        telemetry_path.refused();
                     }
                     const auto& detail = controller->decode_report().upload_error_detail;
                     errors->report("pump", code, detail ? std::string_view{*detail} : std::string_view{});
@@ -1031,6 +1059,7 @@ int display_main(int argc, char** argv) {
     widget.show();
     int outcome = app.exec();
     receiver_timer.stop();
+    profile_timer.stop();
     pump_timer.stop();
     // Retire upload frames and keep the watchdog active through native detach
     // before the (up to ~1 s) controller shutdown.

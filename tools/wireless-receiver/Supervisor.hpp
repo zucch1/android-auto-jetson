@@ -182,6 +182,10 @@ struct SupervisorPorts final {
     std::function<void()> service_video{};
     std::function<void()> release_video{};
     std::function<void()> reap_wireless_audio{};
+    // True while no phone session can start with the saved video settings
+    // (#347). The supervisor then neither scans USB nor runs wireless, so an
+    // impossible session is not retried and reported as a transport fault.
+    std::function<bool()> video_blocked{};
 };
 
 class Supervisor final {
@@ -237,6 +241,7 @@ public:
             return std::nullopt;
         }
 
+        if (ports_.video_blocked && ports_.video_blocked()) return std::nullopt;
         if (start_wired_if_allowed(approved)) return std::nullopt;
 
         if (policy.wireless && arbiter_.wireless_allowed(now()) && has_wireless(approved)) {

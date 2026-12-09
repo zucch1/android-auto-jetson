@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.6.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.7.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -158,6 +158,8 @@
     <!-- 1.5.0. Active consumer only. Detect video.settings in GetCapabilities.
          Setters persist choices for the next session. Reports describe the
          display route and carry no media data. -->
+    <!-- 1.7.0 adds the "available" key to profile rows and a saved profile row
+         with available=false when the receiver's flags no longer offer it. -->
     <method name="ListVideoOptions">
       <arg name="options" type="aa{ss}" direction="out"/>
     </method>

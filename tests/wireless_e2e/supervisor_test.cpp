@@ -80,6 +80,8 @@ struct Harness final {
     unsigned video_releases{};
     bool process_running{true};
     bool wireless_idle{true};
+    bool video_blocked{};
+    unsigned video_gate_checks{};
     std::vector<std::string> reports{};
     wr::Supervisor::Clock::time_point fake_now{100s};
     bool use_fake_clock{false};
@@ -119,6 +121,11 @@ struct Harness final {
               [this] { return use_fake_clock ? fake_now : wr::Supervisor::Clock::now(); },
               [this] { ++video_accepts; },
               [this] { ++video_releases; },
+              {},
+              [this] {
+                  ++video_gate_checks;
+                  return video_blocked;
+              },
           }, arbitration) {
         credentials.add_connection(owner, kUid);
         credentials.set_owner(name, owner);
@@ -364,6 +371,29 @@ TEST(ManagedSupervisor, SpawnFailureBacksOffAndReportsRarely) {
     // 10 ms doubling to a 40 ms cap within 200 ms: a handful, not one per turn.
     EXPECT_GE(h.reports.size(), 2U);
     EXPECT_LE(h.reports.size(), 9U);
+}
+
+// #347: a saved video profile the receiver no longer offers blocks every
+// transport. The supervisor neither spawns a worker nor runs wireless, and it
+// reports no transport fault, until the profile is offerable again.
+TEST(ManagedSupervisor, UnavailableVideoProfileStartsNoSessionAndReportsNoTransportFault) {
+    Harness h;
+    h.approve_wired();
+    h.attach();
+    h.approve_wireless(8, kWirelessA);
+    h.video_blocked = true;
+    h.start();
+    h.step(50);
+    EXPECT_GE(h.video_gate_checks, 50U);
+    EXPECT_EQ(h.worker_starts, 0U);
+    EXPECT_EQ(h.wireless_runs, 0U);
+    EXPECT_TRUE(h.reports.empty());
+    EXPECT_EQ(h.service.state().projection, ipc::ProjectionState::projecting);
+
+    h.video_blocked = false;
+    h.step();
+    EXPECT_EQ(h.worker_starts, 1U);
+    EXPECT_TRUE(h.worker_running);
 }
 
 TEST(ManagedSupervisor, BackoffArbiterParksAndResetsOnANewRequest) {

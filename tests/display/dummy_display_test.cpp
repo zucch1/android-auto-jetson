@@ -1834,6 +1834,49 @@ TEST(DummyDisplayContractRender, PathReportQueueReplacesPendingReportsAndDiscard
     EXPECT_EQ(delivered, 1);
 }
 
+// #348: a refused open runs no path, so its records carry a null path, not
+// the route a previous session ran or the default decoder's name.
+TEST(DummyDisplayContractRender, TelemetryPathIsNullWhenNoDecoderRuns) {
+    using aa::display::TelemetryPath;
+    using aa::display::VideoPath;
+    const auto record = [](const TelemetryPath& path) {
+        std::string line = "{\"event\":\"video_ipc_receive\",\"frame\":1}";
+        path.annotate(line);
+        return line;
+    };
+    TelemetryPath path{VideoPath::automatic};
+    EXPECT_EQ(record(path), "{\"event\":\"video_ipc_receive\",\"frame\":1,\"video_path\":null}");
+    path.opened(VideoPath::software);
+    EXPECT_EQ(record(path), "{\"event\":\"video_ipc_receive\",\"frame\":1,\"video_path\":\"software\"}");
+    path.refused();
+    EXPECT_EQ(record(path), "{\"event\":\"video_ipc_receive\",\"frame\":1,\"video_path\":null}");
+    std::string reply = "{\"reply\":\"ok\"}";
+    path.annotate(reply);
+    EXPECT_EQ(reply, "{\"reply\":\"ok\"}");
+}
+
+// #347: the display names the saved profile and the recommended replacement.
+TEST(DummyDisplayContractRender, ProfileUnavailableNoticeOffersTheRecommendedProfile) {
+    using aa::display::profile_unavailable_notice;
+    std::map<std::string, std::string> settings{{"profile.status", "awaiting_phone"},
+                                                {"requested.profile", "1920x1080@60:h264"},
+                                                {"preferred.profile", "1280x720@30:h264"}};
+    const std::vector<std::map<std::string, std::string>> options{
+        {{"kind", "path"}, {"value", "software"}, {"recommended", "true"}},
+        {{"kind", "profile"}, {"value", "automatic"}, {"recommended", "false"}},
+        {{"kind", "profile"}, {"value", "800x480@30:h264"}, {"recommended", "true"}},
+        {{"kind", "profile"}, {"value", "1920x1080@60:h264"}, {"recommended", "false"}, {"available", "false"}}};
+    EXPECT_EQ(profile_unavailable_notice(settings, options), "");
+    settings["profile.status"] = "profile_unavailable";
+    settings["session.profile"] = "1920x1080@60:h264";
+    EXPECT_EQ(profile_unavailable_notice(settings, options),
+              "Video profile unavailable (1920x1080@60:h264). No phone session starts. "
+              "Recommended profile: 800x480@30:h264. Press F12 to choose another profile.");
+    EXPECT_EQ(profile_unavailable_notice(settings, {}),
+              "Video profile unavailable (1920x1080@60:h264). No phone session starts. "
+              "Recommended profile: 1280x720@30:h264. Press F12 to choose another profile.");
+}
+
 TEST(DummyDisplayContractRender, ManagedDecodeStartsWithTheWireProfile) {
     auto service = ServiceHarness::start();
     ASSERT_NE(service, nullptr);
