@@ -989,8 +989,17 @@ int display_main(int argc, char** argv) {
         if (field("outcome") == "applying") return;
         apply_timer.stop();
         static_cast<void>(telemetry.enqueue(apply_status_json(status.value())));
-        widget.set_error(field("outcome") == "applied" ? std::string{}
-                         : "Settings not fully applied (" + field("reason") + ")");
+        // partial: the live parts ran, the rest waits for the next projection.
+        const auto outcome = field("outcome");
+        if (outcome == "applied") {
+            widget.set_error("");
+        } else if (outcome == "partial" || outcome == "next_session") {
+            widget.set_error((outcome == "partial" ? "Some settings apply at the next session ("
+                                                   : "Settings apply at the next session (") +
+                             field("reason") + ")");
+        } else {
+            widget.set_error("Settings not fully applied (" + field("reason") + ")");
+        }
     });
     const auto apply_now = [&]() -> aa::core::Result<std::string> {
         if (!client || !contract_apply_now) {

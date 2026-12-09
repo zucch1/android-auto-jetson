@@ -288,14 +288,14 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (started) log_line_nonblocking("{\"event\":\"settings_restart\"}");
             return started;
         },
-        [&bus_ptr](bool ok) {
+        [&bus_ptr](std::string_view outcome) {
             log_line_nonblocking(std::string{"{\"event\":\"settings_apply\",\"outcome\":\""} +
-                                 (ok ? "applied" : "failed") + "\"}");
+                                 std::string{outcome} + "\"}");
             if (bus_ptr != nullptr) {
                 auto& service = bus_ptr->service();
-                service.emit_diagnostic(ok ? ipc::DiagnosticSeverity::info : ipc::DiagnosticSeverity::warning,
-                                        ok ? "settings_applied" : "settings_apply_failed",
-                                        service.registered_consumer().value);
+                const auto event = ipc::LiveApply::diagnostic_for(outcome);
+                service.emit_diagnostic(event.warning ? ipc::DiagnosticSeverity::warning : ipc::DiagnosticSeverity::info,
+                                        event.name, service.registered_consumer().value);
             }
         }}};
     policy.apply = &live_apply;

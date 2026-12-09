@@ -68,7 +68,9 @@ enum class ApplyClass { live, live_gap, reconnect };
 //   new session started is coalesced into at most one follow-up restart.
 //
 // The outcome is a token from apply(), the status() keys and one finished()
-// call per batch (DiagnosticEvent settings_applied / settings_apply_failed).
+// call per batch that ran something (DiagnosticEvent settings_applied,
+// settings_apply_partial or settings_apply_failed). A batch that only
+// deferred settles as next_session without a finished() call.
 // Nothing here carries an identifier.
 class LiveApply final {
 public:
@@ -79,6 +81,9 @@ public:
     static constexpr auto kRestartTimeout = std::chrono::milliseconds{30'000};
     // The display reports its reopened path at the forced keyframe.
     static constexpr auto kPathTimeout = std::chrono::milliseconds{20'000};
+    // Insets planned while the session runs no stream yet wait this long for
+    // the phone to start one (a spike restart projected within 4.3 s).
+    static constexpr auto kStreamWaitTimeout = std::chrono::milliseconds{30'000};
 
     struct Ports final {
         // Queues one live UpdateUiConfig with these insets on the running
@@ -88,8 +93,11 @@ public:
         // Ends the running phone session so a new one starts with the saved
         // settings, keeping projection requested. False: not possible now.
         std::function<bool()> restart{};
-        // A batch finished: true when every part applied.
-        std::function<void(bool)> finished{};
+        // A batch that started live work settled: "applied", "partial"
+        // (some parts applied live, the rest waits for the next projection),
+        // "failed" or "cancelled". Never called for a batch whose only work
+        // waits for the next projection (outcome next_session).
+        std::function<void(std::string_view)> finished{};
     };
 
     enum class Reply { next_session, nothing_to_apply, applying };
@@ -114,16 +122,26 @@ public:
     [[nodiscard]] bool path_switch_waiting() const noexcept { return path_ == State::in_progress; }
     // The projection stopped (StopProjection, mode or transport change,
     // unregister): whatever is in flight is cancelled and the batch settles
-    // as cancelled (finished(false) once). Saved values stay.
+    // as cancelled (finished("cancelled") once). Saved values stay.
     void end_projection();
     // The consumer unregistered: also forget the last outcome.
     void forget();
 
     [[nodiscard]] static std::string_view to_string(Reply) noexcept;
+    // The DiagnosticEvent for a finished() outcome: settings_applied (info),
+    // settings_apply_partial (info: some parts applied live, the rest waits
+    // for the next projection) or settings_apply_failed (warning: failed or
+    // cancelled).
+    struct Diagnostic final {
+        bool warning;
+        std::string_view name;
+    };
+    [[nodiscard]] static Diagnostic diagnostic_for(std::string_view outcome) noexcept;
 
 private:
     enum class State { none, in_progress, applied, failed, deferred, cancelled };
-    enum class Outcome { none, applied, failed, cancelled };
+    enum class Outcome { none, applied, partial, next_session, failed, cancelled };
+    [[nodiscard]] static std::string_view outcome_name(Outcome) noexcept;
     [[nodiscard]] static std::string_view state_name(State, bool restart) noexcept;
     [[nodiscard]] bool needs_restart(std::optional<Viewport>) const;
     // Target insets for the selected stream when they differ from the running
@@ -132,12 +150,24 @@ private:
         config::ScreenInsets content{}, stable{};
         friend bool operator==(const Insets&, const Insets&) = default;
     };
+    struct InFlight final {
+        std::uint32_t id{};
+        Insets target{};
+        config::ScreenExtent stream{};
+    };
+    [[nodiscard]] std::optional<config::ScreenExtent> selected_stream() const;
     [[nodiscard]] std::optional<Insets> running_insets() const;
-    [[nodiscard]] std::optional<Insets> planned_insets(std::optional<Viewport>) const;
+    // The planned insets in the reference stream's pixels (the first
+    // supported extent), and scaled to `to`.
+    [[nodiscard]] std::optional<Insets> reference_insets(std::optional<Viewport>) const;
+    [[nodiscard]] Insets scaled(const Insets& reference, config::ScreenExtent to) const;
     void begin_batch();
     void start_restart(Clock::time_point now);
     void send_insets(std::optional<Viewport>, Clock::time_point now);
-    void send_target(const Insets& target, Clock::time_point now);
+    void send_target(const Insets& target, config::ScreenExtent stream, Clock::time_point now);
+    // Sends the waiting target for the stream now selected; `settled` is the
+    // request just confirmed, if any.
+    void dispatch_wanted(Clock::time_point now, const std::optional<InFlight>& settled);
     void fail_insets(std::string_view reason);
     void finish_if_done();
 
@@ -151,18 +181,13 @@ private:
     State restart_{State::none};
     std::string reason_{};
     bool batch_{};
-    bool batch_failed_{};
     bool batch_cancelled_{};
     Outcome last_{Outcome::none};
     Clock::time_point insets_deadline_{}, path_deadline_{}, restart_deadline_{};
     // One live insets request in flight at a time (review of #356): its id,
-    // target and stream. A newer target waits in insets_wanted_ and goes out
-    // once the one in flight settles, if it still differs.
-    struct InFlight final {
-        std::uint32_t id{};
-        Insets target{};
-        config::ScreenExtent stream{};
-    };
+    // target and stream. A newer target waits in insets_wanted_, in
+    // reference pixels, and is scaled to the stream selected when it goes out
+    // (after the one in flight settles, or once a stream is selected).
     std::optional<InFlight> insets_in_flight_{};
     std::optional<Insets> insets_wanted_{};
     std::uint32_t next_insets_id_{1};
@@ -172,6 +197,9 @@ private:
     std::uint64_t confirmed_generation_{};
     config::ScreenExtent confirmed_stream_{};
     std::uint64_t path_attempt_{};
+    // The last path attempt in this projection got no report in time: the
+    // next apply tries it again.
+    bool path_timed_out_{};
     std::uint64_t restart_generation_{};
     bool restart_again_{};
 };

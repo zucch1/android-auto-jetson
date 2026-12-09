@@ -448,12 +448,15 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
         }
         impl_->saw_video_unit = true;
         const auto& unit = impl_->video->access_unit();
-        if (impl_->session && unit.profile && *unit.profile == impl_->active_caps) {
+        if (impl_->session && unit.profile && *unit.profile == impl_->active_caps &&
+            !impl_->reopen_requested) {
             impl_->profile_reopen_pending = false;
         }
         const bool reopen_now = impl_->reopen_requested && unit.idr;
         if (!impl_->session || reopen_now || (unit.profile && *unit.profile != impl_->active_caps)) {
-            impl_->reopen_requested = false;
+            // A requested reopen (live path switch) stays owed until a
+            // decoder opens or the path is refused, so a missing plan or a
+            // decoder timeout retries it on the next IDR.
             if (!unit.idr) {
                 if (impl_->profile_reopen_pending) { impl_->observe_idr_recovery(); }
                 return Error{ErrorCode::channel_caps_unsupported};
@@ -476,6 +479,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                     // Keep audio and the phone session while the display shows
                     // the refusal. A different path needs a new user start.
                     impl_->decode_refused = true;
+                    impl_->reopen_requested = false;
                     if (impl_->session) {
                         impl_->session->close();
                         impl_->session.reset();
@@ -485,6 +489,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                 return opened.error();
             }
             impl_->profile_reopen_pending = false;
+            impl_->reopen_requested = false;
             if (impl_->session) impl_->session->close();
             impl_->session = std::move(opened.value());
             impl_->helper_started = true;

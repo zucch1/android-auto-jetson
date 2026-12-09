@@ -265,9 +265,10 @@
          once, the video path at a forced keyframe, and every reconnect-class
          change in one controlled session restart. Setters are unchanged and
          still apply at the next session without this call. Returns
-         next_session, nothing_to_apply or applying; GetApplyStatus and the
-         DiagnosticEvent settings_applied / settings_apply_failed report the
-         outcome. No identifiers. -->
+         next_session, nothing_to_apply or applying; GetApplyStatus (outcome
+         applied, partial, next_session, failed or cancelled) and the
+         DiagnosticEvent settings_applied / settings_apply_partial /
+         settings_apply_failed report the outcome. No identifiers. -->
     <method name="ApplySettingsNow">
       <arg name="outcome" type="s" direction="out"/>
     </method>
