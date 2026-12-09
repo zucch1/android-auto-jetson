@@ -1344,7 +1344,6 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         video_outlet.reset();
         // The new link's phone must ask for night mode again before a live report.
         sensor_sink.link_reset();
-        log_line_nonblocking(aa::tools::day_night_session_start_json(sensor_sink.night_mode()));
         const auto session_budget = session.io_deadline();
         aa::core::CancellationSource open_stop;
         const std::stop_callback cancel_on_session_stop{session_budget.cancellation,
@@ -1392,6 +1391,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 }
                 const auto sent = session.send_version_request(1, 6);
                 if (sent) {
+                    // The new link's first night-mode report (#221).
+                    log_line_nonblocking(aa::tools::day_night_session_start_json(sensor_sink.night_mode()));
                     return {};
                 }
                 return sent.error();

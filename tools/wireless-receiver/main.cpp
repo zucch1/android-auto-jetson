@@ -4,6 +4,7 @@
 #include "Supervisor.hpp"
 #include "WiredWorker.hpp"
 #include "WirelessStartup.hpp"
+#include "../day_night_event.hpp"
 #include "../screen_description.hpp"
 #include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
@@ -378,8 +379,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 const bool night = day_night.night();
                 if (wired.send_night_mode(night)) {
                     wired_day_night = generation;
-                    log_line_nonblocking(std::string{"{\"event\":\"day_night\",\"mode\":\""} +
-                                         (night ? "night" : "day") + "\",\"outcome\":\"forwarded\"}");
+                    log_line_nonblocking(tools::day_night_forwarded_json(night));
                 }
             }
             for (unsigned i = 0; i < 8; ++i) {
