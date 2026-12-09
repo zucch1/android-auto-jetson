@@ -77,6 +77,10 @@ public:
     // trust_store_not_durable means it was saved without a directory sync.
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_display_description();
     [[nodiscard]] core::Result<void> set_display_description(const std::map<std::string, std::string>&);
+    // 1.9.0 (display.day_night). invalid_argument: the receiver refused the
+    // mode. trust_store_not_durable: applied, directory sync failed.
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_day_night();
+    [[nodiscard]] core::Result<void> set_day_night(std::string_view mode);
     // Starts or collects one status call on the registered connection.
     // Empty means a reply is outstanding. Drive reads with wait_signal(0).
     [[nodiscard]] core::Result<std::optional<std::map<std::string, std::string>>> poll_content_margins_status();

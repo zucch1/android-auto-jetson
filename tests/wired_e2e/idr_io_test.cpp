@@ -70,8 +70,12 @@ protected:
     tr::FrameStreamParser parser;
     tr::MessageReassembler messages{&phone, tr::PlaintextAfterHandshake::allow};
 
-    explicit WiredIdrIo(bool enable_ui_config = false, bool live_margins = false)
-        : session({trust, clock, diagnostics}, session_config(enable_ui_config, live_margins)) {}
+    explicit WiredIdrIo(bool enable_ui_config = false, bool live_margins = false,
+                        std::optional<std::uint32_t> theme = std::nullopt)
+        : session({trust, clock, diagnostics}, session_config(enable_ui_config, live_margins)),
+          screen_theme(theme) {}
+    // An operator --screen-theme advertised at session start (#343).
+    std::optional<std::uint32_t> screen_theme;
 
     aa::app::WiredSessionConfig session_config(bool enable_ui_config, bool live_margins) {
         aa::app::WiredSessionConfig config;
@@ -120,7 +124,9 @@ protected:
         transport = std::move(made).value();
         const aa::trust::PhoneIdentity identity{"idr-io-synthetic"};
         trust.set(identity, aa::trust::Decision::approved);
-        ASSERT_TRUE(session.configure(wiredtest::golden_services()));
+        auto services = wiredtest::golden_services();
+        std::get<p::VideoConfiguration>(services.front().configuration).screen.theme = screen_theme;
+        ASSERT_TRUE(session.configure(services));
         ASSERT_TRUE(session.register_av_sink(p::ChannelRole::video, sink));
         session.attach_transport(transport.get());
         session.attach_cipher(std::make_unique<Codec>(
@@ -165,6 +171,11 @@ protected:
     WiredUiConfigIo() : WiredIdrIo(true) {}
 };
 
+class WiredUiConfigThemedIo : public WiredIdrIo {
+protected:
+    WiredUiConfigThemedIo() : WiredIdrIo(true, false, 2) {}
+};
+
 class WiredContentMarginsIo : public WiredIdrIo {
 protected:
     WiredContentMarginsIo() : WiredIdrIo(false, true) {
@@ -173,6 +184,20 @@ protected:
         EXPECT_EQ(outcome.value(), aa::config::ContentMargins::Outcome::next_session);
     }
 };
+
+TEST_F(WiredUiConfigThemedIo, LiveUiConfigNeverCarriesTheAdvertisedTheme) {
+    // #343: a session that advertised ui_theme at start still sends live
+    // UpdateUiConfig messages without it.
+    ASSERT_TRUE(command(Command::half));
+    const auto outbound = drain();
+    ASSERT_EQ(outbound.size(), 1U);
+    EXPECT_EQ(outbound[0].payload,
+              p::encode(p::VideoUiConfig{aa::config::ScreenInsets{0, 0, 640, 0}, {}, {}, {}}).value());
+    const auto refused = command(Command::night);
+    ASSERT_FALSE(refused);
+    EXPECT_EQ(refused.error().code(), aa::ErrorCode::channel_unsupported_capability);
+    EXPECT_TRUE(drain().empty());
+}
 
 TEST_F(WiredContentMarginsIo, SendsOnlyMarginsAndAcceptsEncryptedPhoneEcho) {
     using Margins = aa::config::ContentMargins;
@@ -213,7 +238,8 @@ TEST_F(WiredUiConfigIo, CommandsSendOverLiveVideoChannelAndObservePeerUpdate) {
     EXPECT_FALSE(command(Command::half, false));
     EXPECT_TRUE(drain().empty());
     const auto profile = session.selected_video_profile();
-    const auto send = [&](Command key, unsigned left, std::optional<std::uint32_t> theme) {
+    // ui_theme is never sent (#343): every update carries margins only.
+    const auto send = [&](Command key, unsigned left) {
         ASSERT_TRUE(command(key));
         auto messages_out = drain();
         ASSERT_EQ(messages_out.size(), 1U);
@@ -222,19 +248,24 @@ TEST_F(WiredUiConfigIo, CommandsSendOverLiveVideoChannelAndObservePeerUpdate) {
         ASSERT_GE(payload.size(), 2U);
         EXPECT_EQ(payload[1], std::byte{0x09});
         payload[1] = std::byte{0x0a};
-        const p::VideoUiConfig expected{aa::config::ScreenInsets{0, 0, left, 0}, {}, {}, theme};
+        const p::VideoUiConfig expected{aa::config::ScreenInsets{0, 0, left, 0}, {}, {}, {}};
         ASSERT_EQ(updates.back(), std::make_pair(UiEvent::sent, expected));
         receive(99, std::move(payload));
         EXPECT_EQ(updates.back(), std::make_pair(UiEvent::peer_update, expected));
         EXPECT_EQ(session.selected_video_profile(), profile);
     };
-    send(Command::full, 0, {});
-    send(Command::half, 640, {});
-    send(Command::third, 854, {});
-    send(Command::full, 0, {});
-    send(Command::night, 0, 2);
-    send(Command::day, 0, 1);
-    send(Command::half, 640, 1);
+    send(Command::full, 0);
+    send(Command::half, 640);
+    send(Command::third, 854);
+    send(Command::full, 0);
+    // The retired theme keys are refused and send nothing (#343).
+    for (const auto retired : {Command::night, Command::day}) {
+        const auto refused = command(retired);
+        ASSERT_FALSE(refused);
+        EXPECT_EQ(refused.error().code(), aa::ErrorCode::channel_unsupported_capability);
+        EXPECT_TRUE(drain().empty());
+    }
+    send(Command::half, 640);
     receive(99, {std::byte{0x80}, std::byte{0x0a}});
     EXPECT_EQ(updates.back().first, UiEvent::malformed_peer_update);
     EXPECT_TRUE(session.video_projecting());
@@ -244,7 +275,7 @@ TEST_F(WiredUiConfigIo, CommandsSendOverLiveVideoChannelAndObservePeerUpdate) {
     EXPECT_FALSE(command(Command::third));
     EXPECT_TRUE(drain().empty());
     receive(99, p::encode(p::AvSinkStart{8, 0}).value());
-    send(Command::full, 0, {});
+    send(Command::full, 0);
     receive(0, {std::byte{0}, std::byte{15}, std::byte{8}, std::byte{3}});
     EXPECT_EQ(updates.back().first, UiEvent::peer_session_unsupported);
 }

@@ -1092,6 +1092,17 @@ void ProjectionWidget::enable_test_ui_config(std::function<bool(ipc::TestVideoUi
     send_test_ui_config_ = std::move(send);
 }
 
+void ProjectionWidget::set_day_night_shortcuts(std::function<bool(bool)> send) {
+    send_day_night_ = std::move(send);
+}
+
+std::optional<bool> ProjectionWidget::request_day_night(bool night) {
+    if (!send_day_night_) return std::nullopt;
+    const bool sent = send_day_night_(night);
+    set_error(sent ? "" : "Could not change day/night");
+    return sent;
+}
+
 void ProjectionWidget::set_margin_shortcuts(std::function<MarginReply(config::ContentMargins::Geometry)> send) {
     send_content_margins_ = std::move(send);
 }
@@ -1107,7 +1118,9 @@ std::optional<ProjectionWidget::MarginReply> ProjectionWidget::request_content_m
 }
 
 bool ProjectionWidget::handle_margin_shortcut(QKeyEvent* event) {
-    if (!send_test_ui_config_ && !send_content_margins_ && held_margin_keys_.isEmpty()) return false;
+    if (!send_test_ui_config_ && !send_content_margins_ && !send_day_night_ && held_margin_keys_.isEmpty()) {
+        return false;
+    }
     const int key = event->key();
     if (event->isAutoRepeat()) { return held_margin_keys_.contains(key); }
     if (event->type() == QEvent::KeyRelease) { return held_margin_keys_.remove(key); }
@@ -1115,6 +1128,18 @@ bool ProjectionWidget::handle_margin_shortcut(QKeyEvent* event) {
     // A fresh press supersedes any release lost while the widget lacked focus.
     held_margin_keys_.remove(key);
     if (event->modifiers() != Qt::AltModifier) { return false; }
+
+    // Day/night goes through SetDayNight, never the retired ui_theme (#343).
+    if (key == Qt::Key_D || key == Qt::Key_N) {
+        if (!send_day_night_) {
+            if (!send_test_ui_config_) return false;
+            set_error("Day/night needs a receiver with display.day_night");
+        } else {
+            static_cast<void>(request_day_night(key == Qt::Key_N));
+        }
+        held_margin_keys_.insert(key);
+        return true;
+    }
 
     if (send_content_margins_) {
         if (key < Qt::Key_1 || key > Qt::Key_3) return false;
@@ -1132,8 +1157,6 @@ bool ProjectionWidget::handle_margin_shortcut(QKeyEvent* event) {
     case Qt::Key_1: command = Command::full; divisor = 1; break;
     case Qt::Key_2: command = Command::half; divisor = 2; break;
     case Qt::Key_3: command = Command::third; divisor = 3; break;
-    case Qt::Key_D: command = Command::day; break;
-    case Qt::Key_N: command = Command::night; break;
     default: return false;
     }
     // Match the release by key even if Alt has already been released.

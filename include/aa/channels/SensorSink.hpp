@@ -19,7 +19,13 @@ public:
         : send_(std::move(send)), service_(std::move(descriptor), *this) {}
 
     [[nodiscard]] core::Result<void> on_message(const protocol::MessageView& message) override;
+    // Sends one night-mode batch now (live day/night, #221) and keeps the
+    // value for later requests. An error leaves the value stored.
     [[nodiscard]] core::Result<void> set_night_mode(bool night);
+    // Stores the value without sending: the first batch after the phone's
+    // next night-mode request carries it (session start).
+    void preset_night_mode(bool night) noexcept { service_.preset_night_mode(night); }
+    [[nodiscard]] bool night_mode() const noexcept { return service_.night_mode(); }
     [[nodiscard]] std::uint64_t unhandled() const noexcept { return unhandled_; }
 
 private:

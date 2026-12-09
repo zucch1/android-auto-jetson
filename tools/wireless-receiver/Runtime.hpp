@@ -3,6 +3,7 @@
 #include "AdmissionEvents.hpp"
 #include "ManagedVideo.hpp"
 #include "Media.hpp"
+#include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 #include <aa/app/WirelessReceiver.hpp>
 #include <aa/ipc/ControlBusService.hpp>
@@ -42,6 +43,8 @@ struct Runtime final {
     bool in_poll_{};
     std::optional<Error> pending_ack_error_{};
     app::WiredSession* configured{};
+    // The DayNightSettings generation the sensor sink holds.
+    std::uint64_t day_night_seen{};
     const std::size_t* offered_video_profiles{};
     ipc::VideoSelectionWatchdog selection_watchdog{};
     std::function<void(bool session_live)> on_turn_for_test{};
@@ -176,6 +179,18 @@ struct Runtime final {
             return;
         }
         auto* recovery_session = receiver.session();
+        // Day/night (#221): a newer choice goes to the running session at
+        // once; without one it is stored as the next session's first report.
+        if (const auto* day_night = bus.service().day_night();
+            day_night && (!recovery_session || !recovery_session->outbound_in_progress())) {
+            if (const auto night = day_night->take(day_night_seen)) {
+                if (!recovery_session) {
+                    media.sensors.preset_night_mode(*night);
+                } else if (auto sent = media.sensors.set_night_mode(*night); !sent) {
+                    report("day/night", sent.error().code());
+                }
+            }
+        }
         if (recovery_session && !recovery_session->outbound_in_progress()) {
             recovery_session->service_content_margins();
             if (auto pending = recovery_session->service_pending_video_idr(); !pending) {

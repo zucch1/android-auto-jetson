@@ -2260,14 +2260,59 @@ TEST(DummyDisplayContractInput, LiveUiShortcutsConsumeBothKeyEventsInEitherRelea
             }
             EXPECT_TRUE(sink.events.empty());
         }
-        EXPECT_EQ(commands, (std::vector{Command::full, Command::half, Command::third,
-                                         Command::day, Command::night}));
+        // Alt+D / Alt+N never send the retired theme commands (#343); they
+        // are still consumed so the phone never sees them as letters.
+        EXPECT_EQ(commands, (std::vector{Command::full, Command::half, Command::third}));
         EXPECT_EQ(widget.video_rect(), QRect(0, 0, 1280, 720));
     }
 
     deliver(QEvent::KeyPress, Qt::Key_D, Qt::NoModifier);
     deliver(QEvent::KeyRelease, Qt::Key_D, Qt::NoModifier);
     EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{KeyEvent{32, true}, KeyEvent{32, false}}));
+}
+
+TEST(DummyDisplayContractInput, DayNightShortcutsUseSetDayNightAndNeverAThemeCommand) {
+    // #221: Alt+D / Alt+N go to the receiver's SetDayNight hook (night-mode
+    // sensor), with or without the test-only live UI hook, once per press.
+    qt_app();
+    for (const bool test_ui : {false, true}) {
+        CountingInputSink sink;
+        aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
+        widget.set_status(DisplayState::projecting);
+        std::vector<aa::ipc::TestVideoUiCommand> commands;
+        if (test_ui) {
+            widget.enable_test_ui_config([&](aa::ipc::TestVideoUiCommand command) {
+                commands.push_back(command);
+                return true;
+            });
+        }
+        std::vector<bool> requested;
+        widget.set_day_night_shortcuts([&](bool night) {
+            requested.push_back(night);
+            return true;
+        });
+        for (const auto key : {Qt::Key_N, Qt::Key_D, Qt::Key_N}) {
+            QKeyEvent press(QEvent::KeyPress, key, Qt::AltModifier);
+            QApplication::sendEvent(&widget, &press);
+            QKeyEvent repeat(QEvent::KeyPress, key, Qt::AltModifier, {}, true);
+            QApplication::sendEvent(&widget, &repeat);
+            QKeyEvent release(QEvent::KeyRelease, key, Qt::AltModifier);
+            QApplication::sendEvent(&widget, &release);
+        }
+        EXPECT_EQ(requested, (std::vector<bool>{true, false, true}));
+        EXPECT_TRUE(commands.empty());
+        EXPECT_TRUE(sink.events.empty());
+        EXPECT_EQ(widget.request_day_night(false), std::optional<bool>{true});
+    }
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, kCaps);
+    EXPECT_EQ(widget.request_day_night(true), std::nullopt);
+    EXPECT_EQ(aa::display::testcontrol::Channel::day_night_reply_line(std::nullopt),
+              "{\"event\":\"err\",\"cmd\":\"daynight\"}");
+    EXPECT_EQ(aa::display::testcontrol::Channel::day_night_reply_line(true),
+              "{\"event\":\"ok\",\"cmd\":\"daynight\"}");
+    EXPECT_EQ(aa::display::testcontrol::Channel::day_night_reply_line(false),
+              "{\"event\":\"err\",\"cmd\":\"daynight\",\"reason\":\"failed\"}");
 }
 
 TEST(DummyDisplayContractInput, CroppedPaneMapsTouchRelativeToPaneAndRestoresFullWidth) {

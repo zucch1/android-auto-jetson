@@ -8,6 +8,8 @@
 namespace aa::ipc {
 // Private bench commands carried by the existing same-UID input socket.
 // These codes are outside the Android keycode range and never advertised.
+// `day` and `night` are retired (#343): the receiver refuses them and sends
+// nothing; the reference display uses SetDayNight instead.
 enum class TestVideoUiCommand : std::int32_t {
     full = 0x41550001, half, third, day, night
 };

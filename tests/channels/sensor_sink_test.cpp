@@ -106,6 +106,48 @@ TEST_F(SensorWire, ManualToggleEmitsOneBatchAndLaterRequestUsesCurrentState) {
     expect_batch(0, false);
 }
 
+TEST_F(SensorWire, PresetSendsNothingAndIsTheFirstReportAfterTheRequest) {
+    // Session start (#221): the stored day/night choice answers the phone's
+    // night-mode request without any unsolicited batch before it.
+    sink.preset_night_mode(true);
+    EXPECT_TRUE(sent.empty());
+    EXPECT_TRUE(sink.night_mode());
+    ASSERT_TRUE(submit(request(sensor::SENSOR_NIGHT_MODE, 1000)));
+    ASSERT_EQ(sent.size(), 2u);
+    expect_response(true);
+    expect_batch(1, true);
+}
+
+TEST_F(SensorWire, LiveToggleSendsOneNightModeBatchPerChange) {
+    // Live day/night (#221, A26 spike): one batch per change, each carrying
+    // only NightModeData (field 10), alternating as the consumer asks.
+    ASSERT_TRUE(submit(request(sensor::SENSOR_NIGHT_MODE)));
+    sent.clear();
+    const bool sequence[] = {true, false, true, true, false};
+    for (const bool night : sequence) { ASSERT_TRUE(sink.set_night_mode(night)); }
+    ASSERT_EQ(sent.size(), std::size(sequence));
+    for (std::size_t i = 0; i < std::size(sequence); ++i) { expect_batch(i, sequence[i]); }
+}
+
+TEST_F(SensorWire, FailedLiveSendKeepsTheValueForTheNextRequest) {
+    std::vector<std::vector<std::byte>> delivered;
+    bool link_up = false;
+    aa::channels::SensorSink sink{aa::input::CapabilityDescriptor::bench_defaults(),
+        [&](std::vector<std::byte> payload) -> aa::core::Result<void> {
+            if (!link_up) return aa::Error{aa::ErrorCode::transport_unauthorized_peer};
+            delivered.push_back(std::move(payload));
+            return {};
+        }};
+    EXPECT_FALSE(sink.set_night_mode(true));
+    EXPECT_TRUE(sink.night_mode());
+    link_up = true;
+    const auto payload = request(sensor::SENSOR_NIGHT_MODE);
+    ASSERT_TRUE(sink.on_message({{proto::ChannelRole::sensors, 1, {}}, payload}));
+    ASSERT_EQ(delivered.size(), 2u);
+    sent = delivered;
+    expect_batch(1, true);
+}
+
 TEST_F(SensorWire, MalformedRequestsAndWrongRoleEmitNothing) {
     const std::vector<std::vector<std::byte>> malformed{
         {}, {std::byte{0x80}},

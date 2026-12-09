@@ -155,7 +155,8 @@ public:
                              const std::filesystem::path& store,
                              int input,
                              const std::vector<protocol::VideoProfile>& profiles = config::default_video_profiles(),
-                             const config::Screen& screen = {}) {
+                             const config::Screen& screen = {},
+                             bool night = false) {
         if (pid_ > 0) return false;
         int handoff[2]{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) {
@@ -172,6 +173,9 @@ public:
         }
         arguments.insert(arguments.end(), {"--video-profiles", std::move(offer), "--exact-video-profiles"});
         append_screen_arguments(arguments, screen);
+        // The consumer's day/night choice (#221): the worker's first
+        // night-mode report. Later changes go over the handoff channel.
+        arguments.insert(arguments.end(), {"--night-mode", night ? "night" : "day"});
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);
@@ -217,6 +221,12 @@ public:
                                          const ipc::NegotiatedLimits& limits) const noexcept {
         if (pid_ <= 0 || video_handoff_fd_ < 0) return false;
         return tools::send_video_handoff_install(video_handoff_fd_, client_fd, state_fd, limits);
+    }
+
+    // Live day/night for the running worker's phone session (#221).
+    [[nodiscard]] bool send_night_mode(bool night) const noexcept {
+        if (pid_ <= 0 || video_handoff_fd_ < 0) return false;
+        return tools::send_video_handoff_night_mode(video_handoff_fd_, night);
     }
 
     [[nodiscard]] std::string receive_profile_status() const {

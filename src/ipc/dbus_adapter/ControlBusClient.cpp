@@ -745,6 +745,31 @@ core::Result<void> ControlBusClient::set_display_description(const std::map<std:
     return {};
 }
 
+core::Result<std::map<std::string, std::string>> ControlBusClient::get_day_night() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("GetDayNight", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) return Error{error_code_for(reply.value().error_name)};
+    return parse_map_reply(reply.value().body, 16, 1024);
+}
+
+core::Result<void> ControlBusClient::set_day_night(std::string_view mode) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_string(mode);
+    const auto reply = impl_->exchange("SetDayNight", "s", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        if (reply.value().error_name == "org.freedesktop.DBus.Error.InvalidArgs") {
+            return Error{ErrorCode::invalid_argument};
+        }
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    if (!reply.value().body.empty()) return Error{ErrorCode::ipc_malformed_request};
+    return {};
+}
+
 core::Result<std::map<std::string, std::string>> ControlBusClient::get_content_margins_status() {
     if (!impl_) return Error{ErrorCode::transport_closed};
     MessageWriter body;
