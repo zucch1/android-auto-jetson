@@ -634,25 +634,26 @@ QRect ProjectionWidget::pane_rect() const {
 
 QRect ProjectionWidget::video_rect() const {
     // Both paths show only the pane, the same widget pixels touch maps to
-    // (content and stream margins alike, review of #351). The raster path
-    // draws the pane's source rectangle there; the GPU path clips its
-    // window to it (upload_frame_rect()).
+    // (content and stream margins alike, review of #351). Both scale the
+    // pane's source rectangle onto it: drawImage on the raster path, the
+    // upload crop on the GPU path.
     return pane_rect();
 }
 
-QRect ProjectionWidget::upload_frame_rect() const {
-    // The whole frame, placed in the upload window (which covers only the
-    // pane) so that the pane's pixels land on the window and the margins
-    // fall outside it, where the window clips them.
-    return fitted_frame_rect().translated(-pane_rect().topLeft());
+QRectF ProjectionWidget::upload_crop() const {
+    if (width_ == 0 || height_ == 0) return {0, 0, 1, 1};
+    const auto source = video_source_rect();
+    return {static_cast<double>(source.x()) / width_, static_cast<double>(source.y()) / height_,
+            static_cast<double>(source.width()) / width_, static_cast<double>(source.height()) / height_};
 }
 
 void ProjectionWidget::place_upload() {
     if (!upload_container_ || !upload_item_) return;
-    upload_container_->setGeometry(pane_rect());
-    const auto frame = upload_frame_rect();
-    upload_item_->setPosition(QPointF(frame.topLeft()));
-    upload_item_->setSize(QSizeF(frame.size()));
+    const auto pane = pane_rect();
+    upload_container_->setGeometry(pane);
+    upload_item_->setPosition(QPointF(0, 0));
+    upload_item_->setSize(QSizeF(pane.size()));
+    upload_item_->set_source_crop(upload_crop());
 }
 
 void ProjectionWidget::paintEvent(QPaintEvent*) {

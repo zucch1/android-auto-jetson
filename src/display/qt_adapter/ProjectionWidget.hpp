@@ -137,9 +137,10 @@ public:
     // native size; touch positions are mapped from this area into
     // absolute video pixels.
     [[nodiscard]] QRect video_rect() const;
-    // GPU path: where the full frame sits inside the upload window, which
-    // covers only video_rect(); everything outside the window is clipped.
-    [[nodiscard]] QRect upload_frame_rect() const;
+    // GPU path: the part of the frame, normalized, that the upload window
+    // (which covers video_rect()) draws, as the raster path draws
+    // video_source_rect() there.
+    [[nodiscard]] QRectF upload_crop() const;
 
 protected:
     bool event(QEvent* event) override;

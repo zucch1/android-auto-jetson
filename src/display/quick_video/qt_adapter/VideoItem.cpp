@@ -480,17 +480,25 @@ std::uint64_t VideoItem::superseded() const {
     return superseded_;
 }
 
+void VideoItem::set_source_crop(QRectF crop) {
+    crop = crop.intersected(QRectF(0, 0, 1, 1));
+    if (crop.isEmpty()) crop = QRectF(0, 0, 1, 1);
+    if (crop == crop_) return;
+    crop_ = crop;
+    update();
+}
+
 QSGNode* VideoItem::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
     if (zero_copy_) {
         auto* node = old ? static_cast<ZeroCopyNode*>(old) : new ZeroCopyNode(window(), zero_copy_);
-        node->sync(boundingRect());
+        node->sync(boundingRect(), crop_);
         return node;
     }
 #endif
     if (upload_) {
         auto* node = old ? static_cast<UploadNode*>(old) : new UploadNode(window(), upload_);
-        node->sync(boundingRect());
+        node->sync(boundingRect(), crop_);
         return node;
     }
     if (!scene_) {

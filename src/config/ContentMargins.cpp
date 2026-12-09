@@ -91,6 +91,13 @@ core::Result<void> ContentMargins::set_baseline(Screen baseline) {
     return {};
 }
 
+core::Result<void> ContentMargins::refresh_baseline(Screen baseline) {
+    const std::lock_guard lock(mutex_);
+    if (!startup_valid(baseline, requested_)) return Error{ErrorCode::invalid_argument};
+    baseline_ = std::move(baseline);
+    return {};
+}
+
 std::optional<ContentMargins::Advertised> ContentMargins::advertised() {
     const std::lock_guard lock(mutex_);
     if (!primary_) return std::nullopt;
@@ -237,6 +244,10 @@ std::optional<Screen> ContentMargins::begin_locked(std::span<const ScreenExtent>
         return std::nullopt;
     }
     refused_ = false;
+    // This start advertises the stored request: a restart it was waiting for
+    // has happened (review of #351). It reads as stored, with no running
+    // selection to update yet, until the phone selects a stream.
+    if (requested_ && !skipped_ && outcome_ == Outcome::restart_required) outcome_ = Outcome::next_session;
     link_ = Link{{offer.begin(), offer.end()}, advertised_, skipped_,
                  skipped_ ? std::nullopt : requested_};
     return advertised_;

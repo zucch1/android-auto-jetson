@@ -75,6 +75,10 @@ public:
     // the screen it advertised.
     [[nodiscard]] core::Result<void> set_baseline(Screen);
     [[nodiscard]] core::Result<void> check_baseline(const Screen&);
+    // As set_baseline() for the same description re-resolved at session
+    // start (automatic density follows the viewport). Unlike a new
+    // description, it leaves Status::refused as it is.
+    [[nodiscard]] core::Result<void> refresh_baseline(Screen);
     // Every stream in any offer, first-seen order; front() is the reference
     // extent the baseline is given in. Empty when there are no offers.
     [[nodiscard]] const std::vector<ScreenExtent>& supported() const noexcept { return supported_; }

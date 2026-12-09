@@ -388,6 +388,15 @@ TEST(DisplaySettings, RediscoveryReusesTheLinksWholeAdvertisedGeometry) {
     ASSERT_TRUE(next);
     EXPECT_EQ(next->width_margin, std::nullopt);
     EXPECT_EQ(next->margins, (ScreenInsets{0, 0, 950, 0}));
+    // The restart happened: the new link advertises the request, so
+    // restart_required clears, and stays clear through video selection.
+    EXPECT_EQ(margins.status(now).outcome, ContentMargins::Outcome::next_session);
+    margins.select(k720);
+    const auto selected = margins.status(now);
+    EXPECT_EQ(selected.outcome, ContentMargins::Outcome::next_session);
+    ASSERT_TRUE(selected.effective);
+    EXPECT_EQ(selected.effective->margins, (ScreenInsets{0, 0, 950, 0}));
+    EXPECT_EQ(selected.width_margin, 0U);
 }
 
 // A refused start is also visible in GetDisplayDescription.
@@ -403,6 +412,13 @@ TEST(DisplaySettings, DescriptionStatusReportsARefusedSessionStart) {
     EXPECT_FALSE(settings.status({}).contains("reason"));
     EXPECT_EQ(margins.begin(std::array{k480, k720}), std::nullopt);
     EXPECT_EQ(settings.status({}).at("reason"), "offer_refused");
+    EXPECT_TRUE(margins.status(now).refused);
+    // The next attach refreshes the baseline before any discovery. Nothing
+    // has changed and no start has succeeded, so the reason stays (the
+    // attach may still fail before discovery).
+    settings.begin_phone(aa::ipc::Viewport{1280, 720, 160});
+    EXPECT_EQ(settings.status({}).at("reason"), "offer_refused");
+    EXPECT_TRUE(margins.status(now).refused);
     // A new accepted description clears it.
     ASSERT_TRUE(settings.set({{"density", "240"}}, {}));
     EXPECT_FALSE(settings.status({}).contains("reason"));

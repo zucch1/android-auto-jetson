@@ -249,7 +249,9 @@ core::Result<void> DisplaySettings::set(const DisplayFields& fields, std::option
 void DisplaySettings::begin_phone(std::optional<Viewport> viewport) {
     // Only density can differ from the checked baseline (automatic follows
     // the viewport), so the geometry check here repeats the one set() made.
-    if (active_) static_cast<void>(margins_.set_baseline(compose(request_, viewport)));
+    // A refresh, not a new description: a refused start stays reported until
+    // a start succeeds or the consumer changes something (review of #351).
+    if (active_) static_cast<void>(margins_.refresh_baseline(compose(request_, viewport)));
 }
 
 DisplayFields DisplaySettings::status(std::optional<Viewport> viewport) {

@@ -239,7 +239,9 @@
     <!-- 1.7.0. Active consumer only. Detect display.description. The screen
          description the receiver advertises to the phone: consumer fields
          replace the operator's, and apply at the next phone session.
-         Decimal string values only; no identifiers. -->
+         Decimal string values only; no identifiers. GetDisplayDescription
+         also returns reason "offer_refused" when the last session start was
+         refused for leaving too small a pane (as GetContentMarginsStatus). -->
     <method name="GetDisplayDescription">
       <arg name="description" type="a{ss}" direction="out"/>
     </method>

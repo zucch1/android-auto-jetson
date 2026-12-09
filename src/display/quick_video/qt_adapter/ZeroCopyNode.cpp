@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ZeroCopyNode.hpp"
+#include "UploadNode.hpp"
 
 #include "DmabufImport.hpp"
 
@@ -23,6 +24,23 @@
 #include <vector>
 
 namespace aa::display::quick_video {
+
+namespace {
+// gpu_import::kExternalFragmentShader with the sample clamped to the crop.
+constexpr const char* kCroppedExternalFragmentShader =
+    "#extension GL_OES_EGL_image_external : require\n"
+    "#ifdef GL_FRAGMENT_PRECISION_HIGH\n"
+    "precision highp float;\n"
+    "#else\n"
+    "precision mediump float;\n"
+    "#endif\n"
+    "uniform samplerExternalOES picture;\n"
+    "uniform float opacity;\n"
+    "uniform vec2 uv_min;\n"
+    "uniform vec2 uv_max;\n"
+    "varying vec2 uv;\n"
+    "void main() { gl_FragColor = vec4(texture2D(picture, clamp(uv, uv_min, uv_max)).rgb * opacity, opacity); }\n";
+} // namespace
 
 namespace {
 
@@ -203,7 +221,7 @@ public:
         if (!program_) {
             auto program = std::make_unique<QOpenGLShaderProgram>();
             if (!program->addShaderFromSourceCode(QOpenGLShader::Vertex, gpu_import::kExternalVertexShader)
-                || !program->addShaderFromSourceCode(QOpenGLShader::Fragment, gpu_import::kExternalFragmentShader)) {
+                || !program->addShaderFromSourceCode(QOpenGLShader::Fragment, kCroppedExternalFragmentShader)) {
                 return nullptr;
             }
             program->bindAttributeLocation("position", 0);
@@ -363,7 +381,7 @@ void ZeroCopyScene::process_pending() {
 }
 
 void ZeroCopyScene::render(const QSGRenderNode::RenderState& state, const QSGRenderNode& node, const QMatrix4x4& model,
-                           QSize viewport) {
+                           QSize viewport, QRectF crop) {
     // §9: the frame this node is part of is watched until Qt has submitted
     // and swapped it, past the last call made here.
     frame_started();
@@ -418,7 +436,19 @@ void ZeroCopyScene::render(const QSGRenderNode::RenderState& state, const QSGRen
     const auto bottom = static_cast<GLfloat>(rect.bottom());
     // t = 0 is allocation row 0 (E5): it goes to the item's top edge.
     const GLfloat positions[] = {left, top, right, top, left, bottom, right, bottom};
-    const GLfloat coordinates[] = {0, 0, 1, 0, 0, 1, 1, 1};
+    // The crop (review of #351) is scaled onto the whole rect, and samples are
+    // clamped to the centres of its edge texels so filtering never reads the
+    // stream margins around it.
+    const auto crop_left = static_cast<GLfloat>(crop.left());
+    const auto crop_right = static_cast<GLfloat>(crop.left() + crop.width());
+    const auto crop_top = static_cast<GLfloat>(crop.top());
+    const auto crop_bottom = static_cast<GLfloat>(crop.top() + crop.height());
+    const GLfloat coordinates[] = {crop_left, crop_top, crop_right, crop_top,
+                                   crop_left, crop_bottom, crop_right, crop_bottom};
+    const auto clamp_x = crop_clamp(crop.left(), crop.width(), draw->frame.visible.width);
+    const auto clamp_y = crop_clamp(crop.top(), crop.height(), draw->frame.visible.height);
+    program->setUniformValue("uv_min", QVector2D(clamp_x.min, clamp_y.min));
+    program->setUniformValue("uv_max", QVector2D(clamp_x.max, clamp_y.max));
     program->setUniformValue("transform", *state.projectionMatrix() * model);
     program->setUniformValue("opacity", static_cast<float>(node.inheritedOpacity()));
     program->setUniformValue("picture", 0);
@@ -432,8 +462,8 @@ void ZeroCopyScene::render(const QSGRenderNode::RenderState& state, const QSGRen
     const QPointF last = to_clip.map(rect.bottomRight());
     const double drawn_width = std::abs(last.x() - first.x()) * viewport.width() / 2.0;
     const double drawn_height = std::abs(last.y() - first.y()) * viewport.height() / 2.0;
-    const bool one_to_one = std::abs(drawn_width - draw->frame.visible.width) < 0.5
-        && std::abs(drawn_height - draw->frame.visible.height) < 0.5;
+    const bool one_to_one = std::abs(drawn_width - crop.width() * draw->frame.visible.width) < 0.5
+        && std::abs(drawn_height - crop.height() * draw->frame.visible.height) < 0.5;
     const GLint filter = one_to_one ? GL_NEAREST : GL_LINEAR;
     f.glTexParameteri(kTextureExternal, GL_TEXTURE_MIN_FILTER, filter);
     f.glTexParameteri(kTextureExternal, GL_TEXTURE_MAG_FILTER, filter);
@@ -503,8 +533,9 @@ ZeroCopyNode::~ZeroCopyNode() {
     scene_->node_destroyed(window_); // its window's cleanup is done
 }
 
-void ZeroCopyNode::sync(QRectF rect) {
+void ZeroCopyNode::sync(QRectF rect, QRectF crop) {
     rect_ = rect;
+    crop_ = crop;
     markDirty(DirtyGeometry | DirtyMaterial);
 }
 
@@ -514,7 +545,7 @@ void ZeroCopyNode::prepare() {
 }
 
 void ZeroCopyNode::render(const RenderState* state) {
-    scene_->render(*state, *this, model_, window_->size() * window_->effectiveDevicePixelRatio());
+    scene_->render(*state, *this, model_, window_->size() * window_->effectiveDevicePixelRatio(), crop_);
 }
 
 void ZeroCopyNode::releaseResources() { scene_->invalidate(); }

@@ -76,8 +76,9 @@ public:
     // has left that window since or another window still has a node.
     void process_pending_in(const QQuickWindow* window);
     [[nodiscard]] std::uint64_t pending_passes() const noexcept { return pending_passes_.load(); } // for tests
+    // `crop`: the normalized part of the picture drawn onto node.rect().
     void render(const QSGRenderNode::RenderState& state, const QSGRenderNode& node, const QMatrix4x4& model,
-                QSize viewport);
+                QSize viewport, QRectF crop = QRectF(0, 0, 1, 1));
     void after_rendering();
     void frame_completed(); // Qt submitted the frame the node rendered in
     void swapped();
@@ -114,7 +115,8 @@ class ZeroCopyNode final : public QSGRenderNode {
 public:
     ZeroCopyNode(QQuickWindow* window, std::shared_ptr<ZeroCopyScene> scene);
     ~ZeroCopyNode() override;
-    void sync(QRectF rect);
+    void sync(QRectF rect, QRectF crop = QRectF(0, 0, 1, 1));
+    [[nodiscard]] QRectF crop() const { return crop_; }
     void prepare() override;
     void render(const RenderState* state) override;
     void releaseResources() override;
@@ -130,6 +132,7 @@ private:
     QMetaObject::Connection frame_end_;
     QMetaObject::Connection invalidated_;
     QRectF rect_;
+    QRectF crop_{0, 0, 1, 1};
     QMatrix4x4 model_;
 };
 
