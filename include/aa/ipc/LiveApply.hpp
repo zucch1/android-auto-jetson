@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <aa/config/ContentMargins.hpp>
+#include <aa/config/Screen.hpp>
+#include <aa/core/Result.hpp>
+#include <aa/ipc/Control.hpp>
+
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace aa::ipc {
+
+class VideoSettings;
+class DisplaySettings;
+
+// How a saved setting reaches the running phone session when the consumer
+// calls ApplySettingsNow (#221, contract 1.9.0). Without that call every
+// setter still waits for the next phone session (or, for the video path, the
+// next StartProjection). Measured on the A26 (live-reconfiguration spike):
+//   live      : sent in the session, no picture loss (content and stable
+//               content insets, UpdateUiConfig 0x8009).
+//   live_gap  : changed in the session with a short picture gap (the video
+//               path: the display reopens its decoder at a keyframe the
+//               receiver forces with a focus transition, ~0.7-1.6 s).
+//   reconnect : needs a new phone session (density, real density, pixel
+//               aspect, stream margins, the video profile). ApplySettingsNow
+//               batches them into one controlled session restart (~4 s).
+enum class TakesEffect { live, live_gap, reconnect };
+
+[[nodiscard]] constexpr std::string_view to_string(TakesEffect value) noexcept {
+    switch (value) {
+    case TakesEffect::live: return "live";
+    case TakesEffect::live_gap: return "live_gap";
+    case TakesEffect::reconnect: return "reconnect";
+    }
+    return "reconnect";
+}
+
+// The class of one SetDisplayDescription key or field name (content_insets,
+// stable_content_insets and their .top/.bottom/.left/.right keys are live;
+// every other field is reconnect).
+[[nodiscard]] TakesEffect display_field_takes_effect(std::string_view field) noexcept;
+
+// Applies the saved video and display settings to the running projection on
+// request (ApplySettingsNow). Owned by the packaged supervisor's control loop,
+// on the same thread as ControlService.
+//
+// - Live insets go out at once in one UpdateUiConfig carrying only the
+//   content and stable content insets. They are checked against the running
+//   session's stream with its current content margins, so the #344 pane floor
+//   and the screen rules hold on the phone. The phone's echo confirms them.
+// - A changed video path switches inside the projection: the plan the display
+//   reads changes now, and the next RequestIdrRecovery from the display
+//   forces a focus-transition keyframe (the A26 ignores a plain IDR request).
+//   A switch to nvdec_cpu after the display reported gpu_zero_copy is not
+//   done live (#354: decode_failed): it waits for the next StartProjection
+//   and reports reason path_switch_unsupported. The saved path never changes.
+// - Every reconnect-class change (description fields, the profile, a content
+//   margin request that is restart_required) shares ONE controlled session
+//   restart. At most one restart is in flight. A request during a restart that
+//   the new session already includes is absorbed; one that arrives after the
+//   new session started is coalesced into at most one follow-up restart.
+//
+// The outcome is a token from apply(), the status() keys and one finished()
+// call per batch (DiagnosticEvent settings_applied / settings_apply_failed).
+// Nothing here carries an identifier.
+class LiveApply final {
+public:
+    using Clock = std::chrono::steady_clock;
+    // The phone echoes insets in 14-65 ms; the worker gives up after 750 ms.
+    static constexpr auto kInsetsTimeout = std::chrono::milliseconds{3'000};
+    // 6 of 7 spike restarts projected again within 4.3 s, one after 10.8 s.
+    static constexpr auto kRestartTimeout = std::chrono::milliseconds{30'000};
+    // The display reports its reopened path at the forced keyframe.
+    static constexpr auto kPathTimeout = std::chrono::milliseconds{20'000};
+
+    struct Ports final {
+        // Queues one live UpdateUiConfig with these insets on the running
+        // session. The result arrives through insets_result().
+        std::function<core::Result<void>(config::ScreenInsets content, config::ScreenInsets stable)> send_insets{};
+        // Ends the running phone session so a new one starts with the saved
+        // settings, keeping projection requested. False: not possible now.
+        std::function<bool()> restart{};
+        // A batch finished: true when every part applied.
+        std::function<void(bool)> finished{};
+    };
+
+    enum class Reply { next_session, nothing_to_apply, applying };
+
+    LiveApply(VideoSettings& video, DisplaySettings& display, config::ContentMargins& margins, Ports ports);
+
+    // ApplySettingsNow. `projecting`: the consumer's projection is requested.
+    [[nodiscard]] Reply apply(std::optional<Viewport> viewport, bool projecting, Clock::time_point now);
+    // GetApplyStatus.
+    [[nodiscard]] std::map<std::string, std::string> status() const;
+    // Drives completion and timeouts; call from every control-loop turn.
+    void tick(std::optional<Viewport> viewport, Clock::time_point now);
+    // The running session's answer to the last send_insets().
+    void insets_result(bool applied);
+    // A path switch waits for its keyframe: RequestIdrRecovery forces one.
+    [[nodiscard]] bool path_switch_waiting() const noexcept { return path_ == State::in_progress; }
+    // The projection stopped (StopProjection, mode or transport change,
+    // unregister): whatever is in flight is cancelled. Saved values stay.
+    void end_projection();
+
+    [[nodiscard]] static std::string_view to_string(Reply) noexcept;
+
+private:
+    enum class State { none, in_progress, applied, failed, deferred, cancelled };
+    [[nodiscard]] static std::string_view state_name(State, bool restart) noexcept;
+    [[nodiscard]] bool needs_restart(std::optional<Viewport>) const;
+    // Target insets for the selected stream when they differ from the running
+    // session's (nullopt: nothing to send).
+    struct Insets final {
+        config::ScreenInsets content{}, stable{};
+        friend bool operator==(const Insets&, const Insets&) = default;
+    };
+    [[nodiscard]] std::optional<Insets> running_insets() const;
+    [[nodiscard]] std::optional<Insets> planned_insets(std::optional<Viewport>) const;
+    void begin_batch();
+    void start_restart(Clock::time_point now);
+    void send_insets(std::optional<Viewport>, Clock::time_point now);
+    void finish_if_done();
+
+    VideoSettings& video_;
+    DisplaySettings& display_;
+    config::ContentMargins& margins_;
+    Ports ports_;
+
+    State insets_{State::none};
+    State path_{State::none};
+    State restart_{State::none};
+    std::string reason_{};
+    bool batch_{};
+    bool batch_failed_{};
+    bool ran_{};
+    bool last_ok_{};
+    Clock::time_point insets_deadline_{}, path_deadline_{}, restart_deadline_{};
+    std::optional<Insets> insets_target_{};
+    // The insets the phone confirmed live, for the session they were sent in.
+    std::optional<Insets> confirmed_insets_{};
+    std::uint64_t confirmed_generation_{};
+    std::uint64_t restart_generation_{};
+    bool restart_again_{};
+};
+
+} // namespace aa::ipc

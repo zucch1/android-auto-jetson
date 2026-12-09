@@ -52,6 +52,8 @@ enum class ControlMethod {
     get_display_description,
     set_display_description,
     get_extended_capabilities,
+    apply_settings_now,
+    get_apply_status,
 };
 
 // Stable wire names (the D-Bus introspection contract).
@@ -87,6 +89,8 @@ enum class ControlMethod {
     case ControlMethod::get_display_description: return "GetDisplayDescription";
     case ControlMethod::set_display_description: return "SetDisplayDescription";
     case ControlMethod::get_extended_capabilities: return "GetExtendedCapabilities";
+    case ControlMethod::apply_settings_now: return "ApplySettingsNow";
+    case ControlMethod::get_apply_status: return "GetApplyStatus";
     }
     return {};
 }

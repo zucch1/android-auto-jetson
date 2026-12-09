@@ -486,7 +486,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.8.0");
+    EXPECT_EQ(value.value(), "1.9.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -528,7 +528,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.8.0");
+    EXPECT_EQ(value.value(), "1.9.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -551,7 +551,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.8.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.9.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -731,7 +731,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.8.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.9.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1249,7 +1249,9 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     const auto options = client.value().list_video_options();
     ASSERT_TRUE(options);
     ASSERT_EQ(options.value().size(), 7U);
-    EXPECT_EQ(options.value().front().at("takes_effect"), "next_session");
+    // 1.9.0: how ApplySettingsNow applies each row.
+    EXPECT_EQ(options.value().front().at("takes_effect"), "live_gap");
+    EXPECT_EQ(options.value().back().at("takes_effect"), "reconnect");
     const auto initial = client.value().get_video_settings();
     ASSERT_TRUE(initial);
     EXPECT_EQ(initial.value().at("requested.path"), "automatic");
@@ -1337,7 +1339,9 @@ TEST(BusBoundary, DisplayDescriptionRoundTripsOverTheBusAndPersists) {
     EXPECT_EQ(initial.value().at("request.status"), "none");
     EXPECT_EQ(initial.value().at("default.density"), "160");
     EXPECT_EQ(initial.value().at("default.real_density"), "200");
-    EXPECT_EQ(initial.value().at("takes_effect"), "next_session");
+    EXPECT_EQ(initial.value().at("takes_effect"), "reconnect");
+    EXPECT_EQ(initial.value().at("takes_effect.density"), "reconnect");
+    EXPECT_EQ(initial.value().at("takes_effect.content_insets"), "live");
 
     const std::map<std::string, std::string> request{
         {"density", "automatic"},
@@ -1404,7 +1408,7 @@ TEST(BusBoundary, LegacyCapabilitiesFitA16ClientUnderTheFullPackagedPolicy) {
     const auto legacy = client.value().get_capabilities();
     ASSERT_TRUE(legacy) << static_cast<int>(legacy.error().code());
     EXPECT_LE(legacy.value().size(), 16U);
-    EXPECT_EQ(legacy.value().at("contract.semver"), "1.8.0");
+    EXPECT_EQ(legacy.value().at("contract.semver"), "1.9.0");
     EXPECT_EQ(legacy.value().at("projection.mode.current"), "pairing_only");
     EXPECT_EQ(legacy.value().at("video.settings"), "true");
     EXPECT_EQ(legacy.value().at("display.live_margins"), "true");

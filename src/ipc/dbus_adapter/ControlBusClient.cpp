@@ -745,6 +745,27 @@ core::Result<void> ControlBusClient::set_display_description(const std::map<std:
     return {};
 }
 
+core::Result<std::string> ControlBusClient::apply_settings_now() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("ApplySettingsNow", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) return Error{error_code_for(reply.value().error_name)};
+    Cursor cursor(reply.value().body);
+    auto outcome = cursor.read_string();
+    if (!outcome.has_value() || !cursor.done()) return Error{ErrorCode::ipc_malformed_request};
+    return outcome.value();
+}
+
+core::Result<std::map<std::string, std::string>> ControlBusClient::get_apply_status() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("GetApplyStatus", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) return Error{error_code_for(reply.value().error_name)};
+    return parse_map_reply(reply.value().body, 32);
+}
+
 core::Result<std::map<std::string, std::string>> ControlBusClient::get_content_margins_status() {
     if (!impl_) return Error{ErrorCode::transport_closed};
     MessageWriter body;

@@ -77,6 +77,9 @@ public:
     // trust_store_not_durable means it was saved without a directory sync.
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_display_description();
     [[nodiscard]] core::Result<void> set_display_description(const std::map<std::string, std::string>&);
+    // 1.9.0 settings.apply_now: next_session, nothing_to_apply or applying.
+    [[nodiscard]] core::Result<std::string> apply_settings_now();
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_apply_status();
     // Starts or collects one status call on the registered connection.
     // Empty means a reply is outstanding. Drive reads with wait_signal(0).
     [[nodiscard]] core::Result<std::optional<std::map<std::string, std::string>>> poll_content_margins_status();

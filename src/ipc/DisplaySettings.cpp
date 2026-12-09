@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/ipc/DisplaySettings.hpp>
+#include <aa/ipc/LiveApply.hpp>
 #include <aa/ipc/StateFile.hpp>
 
 #include <algorithm>
@@ -261,7 +262,13 @@ DisplayFields DisplaySettings::status(std::optional<Viewport> viewport) {
         out.emplace("reference.width", std::to_string(supported.front().width));
         out.emplace("reference.height", std::to_string(supported.front().height));
     }
-    out.emplace("takes_effect", "next_session");
+    // 1.9.0: how ApplySettingsNow applies the description (a new phone
+    // session) and each field; the insets go out live.
+    out.emplace("takes_effect", std::string{to_string(TakesEffect::reconnect)});
+    for (const auto* field : {"density", "real_density", "pixel_aspect_ratio_e4", "width_margin", "height_margin",
+                              "content_insets", "stable_content_insets"}) {
+        out.emplace(std::string{"takes_effect."} + field, std::string{to_string(display_field_takes_effect(field))});
+    }
     out.emplace("experimental_geometry", experimental_geometry_ ? "true" : "false");
     out.emplace("request.status", !saved_ ? "none" : active_ ? "active" : "not_applicable");
     // The last session start was refused: its screen missed the pane floor.

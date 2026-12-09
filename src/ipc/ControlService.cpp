@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
+#include <aa/ipc/LiveApply.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 
 #include <aa/ipc/Contract.hpp>
@@ -35,6 +36,7 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
         // StopProjection does, standalone wired included (#240 review P3-4).
         if (stop_legacy_projection_) (void)stop_legacy_projection_();
         if (auto* video = video_policy()) video->end_projection();
+        if (auto* apply = live_apply()) apply->end_projection();
         projection_ = ProjectionState::stopped;
         events_.emit(StateChanged{ProjectionState::stopped, consumer});
     }
@@ -47,6 +49,9 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
     open_pairing_.reset();
     viewport_.reset();
     idr_recovery_requested_.store(false);
+    forced_keyframe_requested_.store(false);
+    // The next consumer is another display process (#354 is per process).
+    if (auto* video = video_policy()) video->end_consumer();
     events_.emit(StateChanged{ProjectionState::stopped, core::ConsumerId{}});
     events_.emit(DiagnosticEmitted{severity, reason, consumer.value});
 }
@@ -237,8 +242,10 @@ core::Result<void> ControlService::stop_projection(const BusName& caller) {
 
 void ControlService::publish_projection_stop(core::ConsumerId consumer) {
     if (auto* video = video_policy()) video->end_projection();
+    if (auto* apply = live_apply()) apply->end_projection();
     projection_ = ProjectionState::stopped;
     idr_recovery_requested_.store(false);
+    forced_keyframe_requested_.store(false);
     events_.emit(StateChanged{ProjectionState::stopped, consumer});
     events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "projection_stopped", consumer.value});
 }
@@ -323,6 +330,25 @@ core::Result<void> ControlService::set_display_description(const BusName& caller
     return display->set(fields, viewport_);
 }
 
+core::Result<std::string> ControlService::apply_settings_now(const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    auto* apply = live_apply();
+    if (!apply) return Error{ErrorCode::session_illegal_transition};
+    const auto reply = apply->apply(viewport_, projection_ == ProjectionState::projecting, now());
+    return std::string{LiveApply::to_string(reply)};
+}
+
+core::Result<std::map<std::string, std::string>> ControlService::apply_status(const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    const auto* apply = live_apply();
+    if (!apply) return Error{ErrorCode::session_illegal_transition};
+    return apply->status();
+}
+
 core::Result<void> ControlService::set_video_choice(const BusName& caller, bool path, std::string_view value) {
     const auto active = require_consumer();
     if (!active) return active.error();
@@ -399,7 +425,11 @@ core::Result<void> ControlService::request_idr_recovery(const BusName& caller) {
     if (session_active_ && !session_active_()) {
         return Error{ErrorCode::session_illegal_transition};
     }
-    idr_recovery_requested_.store(true);
+    if (auto* apply = live_apply(); apply && apply->path_switch_waiting()) {
+        forced_keyframe_requested_.store(true);
+    } else {
+        idr_recovery_requested_.store(true);
+    }
     events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "idr_recovery_requested",
                                    active.value().consumer.value});
     return {};
@@ -435,6 +465,7 @@ std::map<std::string, std::string> ControlService::capabilities() const {
         result.emplace("display.description.experimental_geometry",
                        display->experimental_geometry() ? "true" : "false");
     }
+    if (live_apply()) result.emplace("settings.apply_now", "true");
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");
