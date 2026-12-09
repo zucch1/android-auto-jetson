@@ -82,7 +82,7 @@ Typed errors added with the method:
 
 ## Contract versioning
 
-`ContractSemVer` is `1.8.0`. The major version is carried in the interface
+`ContractSemVer` is `1.9.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
@@ -104,6 +104,11 @@ status keys, the `offer_refused` reason (in `GetContentMarginsStatus` and
 and the `screen_offer_refused` `DiagnosticEvent`. `GetCapabilities` stays frozen at its `1.6.0` keys (at most 16
 entries, the limit `1.4.0`-`1.7.0` clients enforce); keys added from `1.8.0` on,
 such as `display.description`, are only in `GetExtendedCapabilities`.
+`1.9.0` (#221) added `ApplySettingsNow` and `GetApplyStatus` (key
+`settings.apply_now`, extended only), the `takes_effect` values `live`,
+`live_gap` and `reconnect` in `ListVideoOptions`, `GetVideoSettings` and
+`GetDisplayDescription`, and the `settings_applied` and
+`settings_apply_failed` `DiagnosticEvent`s.
 Consumers feature-detect by reading `ContractSemVer` (or `contract.semver` and
 feature keys in `GetCapabilities`, then `GetExtendedCapabilities` from `1.8.0`)
 and calling newer methods only when advertised. An older receiver answers
@@ -114,7 +119,7 @@ unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
 
 - `tools/ipc/dbus_contract.py` runs in `check` (validate the checked XML) and
   `generate` (validate, then emit the introspection header) modes.
-- Validation is a structural allowlist: exactly 30 methods, 6 signals and
+- Validation is a structural allowlist: exactly 32 methods, 6 signals and
   one read-only property, with argument types restricted to scalars, the string
   map (`a{ss}`), and the bounded string-map array (`aa{ss}`) so bulk or
   high-rate payload shapes are rejected.

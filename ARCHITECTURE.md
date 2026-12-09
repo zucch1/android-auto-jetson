@@ -237,6 +237,20 @@ arguments at launch. Stream margins and non-square pixels keep the
 experimental gate. See the
 [display description contract](docs/INTEGRATION-CONTRACT.md#display-description).
 
+**Apply now (#221, contract 1.9.0).** `ipc::LiveApply` (owned by the packaged
+supervisor next to `VideoSettings` and `DisplaySettings`) applies saved
+settings to the running projection when the consumer calls
+`ApplySettingsNow`. Content and stable insets go out live in one
+UpdateUiConfig (the wired worker gets them over its handoff socket, kind
+`insets`; the wireless session queues them in-process) and the phone's echo
+confirms them. A changed video path switches the display's plan inside the
+projection; the display's next `RequestIdrRecovery` becomes a forced focus
+transition (`IdrRecoveryCoordinator::force_transition`, handoff kind
+`keyframe` for the worker). Reconnect-class changes share one controlled
+restart: `Supervisor::request_restart` ends the wired worker (not counted as
+a failed attempt) or the wireless run, and the next turn starts a new session
+with the saved description and profile.
+
 **Live UI configuration spike (#335).** Enable `--test-only-live-ui-config`
 on the wired receiver and on the reference display with `--video-path software`.
 Alt+1, Alt+2 and Alt+3 request a full, half or one-third right-aligned pane.

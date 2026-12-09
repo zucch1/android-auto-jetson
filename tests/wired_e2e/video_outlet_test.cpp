@@ -1171,6 +1171,35 @@ TEST(WiredReceiver, IdrRecoveryStrategyParserAndModes) {
               IdrRecoveryStep::focus_transition);
 }
 
+TEST(WiredReceiver, IdrRecoveryForcedTransitionForALivePathSwitch) {
+    using aa::ipc::IdrRecoveryCoordinator;
+    using aa::ipc::IdrRecoveryStep;
+    using aa::ipc::IdrRecoveryStrategy;
+    const auto t0 = std::chrono::steady_clock::time_point{std::chrono::seconds{1}};
+    // Apply now (#221): even the nudge-only strategy sends one transition.
+    IdrRecoveryCoordinator coord{IdrRecoveryCoordinator::Config{
+        aa::ipc::kIdrRequestMinInterval, aa::ipc::kIdrEscalationDelay,
+        aa::ipc::kIdrEscalationMaxNudges, aa::ipc::kIdrTransitionCooldown,
+        IdrRecoveryStrategy::nudge}};
+    coord.begin_wait(t0);
+    coord.force_transition();
+    EXPECT_EQ(coord.try_request_step(t0, true), IdrRecoveryStep::focus_transition);
+    EXPECT_FALSE(coord.transition_forced());
+    // Inside the cooldown a forced request waits as a nudge, then transitions.
+    coord.force_transition();
+    EXPECT_EQ(coord.try_request_step(t0 + std::chrono::seconds{1}, true), IdrRecoveryStep::nudge);
+    EXPECT_TRUE(coord.transition_forced());
+    EXPECT_EQ(coord.try_request_step(t0 + aa::ipc::kIdrTransitionCooldown, true),
+              IdrRecoveryStep::focus_transition);
+    // A delivered keyframe or a reset drops it.
+    coord.force_transition();
+    static_cast<void>(coord.on_idr_delivered(t0 + std::chrono::seconds{6}));
+    EXPECT_FALSE(coord.transition_forced());
+    coord.force_transition();
+    coord.reset();
+    EXPECT_FALSE(coord.transition_forced());
+}
+
 TEST(WiredReceiver, IdrRecoveryCoordinatorHoldsCooldownThroughIdrDeliveredAndReset) {
     using aa::ipc::IdrRecoveryCoordinator;
     using aa::ipc::IdrRecoveryStep;

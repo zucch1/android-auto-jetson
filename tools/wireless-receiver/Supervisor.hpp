@@ -9,6 +9,7 @@
 
 #include <aa/core/Time.hpp>
 #include <aa/ipc/ControlService.hpp>
+#include <aa/ipc/LiveApply.hpp>
 #include <aa/trust/Store.hpp>
 
 #include <algorithm>
@@ -93,6 +94,15 @@ public:
         state.started = now;
         state.absent_since.reset();
         running_ = candidate.phone.value;
+    }
+
+    // A controlled restart (apply now, #221) ended the worker on purpose: not
+    // a failed attempt, and the phone may start again at once.
+    void wired_restarted(Clock::time_point now) {
+        if (!running_) return;
+        auto& state = wired_[*running_];
+        running_.reset();
+        state.retry = now;
     }
 
     // The worker could not be spawned: a failed attempt without a run.
@@ -186,6 +196,8 @@ struct SupervisorPorts final {
     // (#347). The supervisor then neither scans USB nor runs wireless, so an
     // impossible session is not retried and reported as a transport fault.
     std::function<bool()> video_blocked{};
+    // A forced focus-transition keyframe on the wired worker (#221).
+    std::function<void()> wired_keyframe{};
 };
 
 class Supervisor final {
@@ -204,9 +216,11 @@ public:
         }
         auto& policy = ports_.policy;
         const auto state = ports_.service().state();
+        if (auto* apply = ports_.service().live_apply()) apply->tick(ports_.service().viewport(), now());
         const bool wants = state.consumer.value && policy.ready &&
                            state.projection == ipc::ProjectionState::projecting;
         if (!wants) {
+            restart_requested_ = false;
             ports_.stop_wired();
             if (ports_.release_video) ports_.release_video();
             wired_.reset();
@@ -227,8 +241,22 @@ public:
         const auto& approved = ports_.approved();
         if (wired_) {
             if (!approved_phone(approved, wired_->phone)) ports_.stop_wired();
+            if (restart_requested_) {
+                // Controlled restart (#221): end this phone session; the next
+                // turn starts a new worker with the saved settings.
+                restart_requested_ = false;
+                ports_.stop_wired();
+                arbiter_.wired_restarted(now());
+                wired_.reset();
+                policy.active_transport.reset();
+                next_scan_ = {};
+                return std::nullopt;
+            }
             if (ports_.wired_running()) {
                 if (ports_.service().consume_idr_recovery_request()) ports_.wired_idr();
+                if (ports_.service().consume_forced_keyframe_request() && ports_.wired_keyframe) {
+                    ports_.wired_keyframe();
+                }
                 return std::nullopt;
             }
             // The worker ended on its own (or for revocation). Projection stays
@@ -265,6 +293,15 @@ public:
             if (result != 0 && !ports_.process_running()) return result;
         }
         return std::nullopt;
+    }
+
+    // Apply now (#221): end the running phone session so a new one starts
+    // with the saved settings, keeping the projection requested. False when
+    // no transport is running.
+    [[nodiscard]] bool request_restart() {
+        if (!ports_.policy.active_transport) return false;
+        restart_requested_ = true;
+        return true;
     }
 
     [[nodiscard]] const TransportArbiter& arbiter() const noexcept { return arbiter_; }
@@ -329,6 +366,10 @@ private:
                        const std::optional<trust::TransportIdentity>& admitted) {
         const auto& policy = ports_.policy;
         const auto& approved = ports_.approved();
+        if (restart_requested_) {
+            restart_requested_ = false;
+            return false;
+        }
         if (!policy.ready || !policy.wireless || current.consumer != consumer ||
             current.projection != ipc::ProjectionState::projecting || !has_wireless(approved) ||
             (admitted && !approves(approved, *admitted))) {
@@ -348,6 +389,7 @@ private:
     std::optional<WiredCandidate> wired_{};
     std::optional<WiredCandidate> last_wired_{};
     Clock::time_point next_scan_{};
+    bool restart_requested_{};
 };
 
 } // namespace aa::wireless_receiver

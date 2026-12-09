@@ -413,6 +413,23 @@ public:
         return dispatch_idr_request_locked(lock, now, reason);
     }
 
+    // Apply now (#221): as request_idr_external(), but the request is a focus
+    // transition (once the transition cooldown allows) because the display
+    // reopens its decoder on another path at this keyframe and the A26
+    // ignores a plain IDR request.
+    [[nodiscard]] core::Result<bool> request_idr_forced(std::string_view reason) {
+        std::unique_lock lock(mutex_);
+        const DeferredMedia logs{*this, lock};
+        if (idr_dispatching_.load(std::memory_order_acquire) ||
+            !has_idr_request_hook_locked() || !projecting_locked()) {
+            return false;
+        }
+        const auto now = now_locked();
+        begin_idr_wait_locked(now, reason);
+        idr_coordinator_.force_transition();
+        return dispatch_idr_request_locked(lock, now, reason);
+    }
+
     // Releases held frames that are due without any session I/O (it may run
     // while the session is mid-send): an IDR request a release would make is
     // deferred to the next service_pending(). Window 12 (349.5 s): during a

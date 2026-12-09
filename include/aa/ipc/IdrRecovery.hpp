@@ -158,7 +158,11 @@ public:
             (now - *last_transition_at_) >= config_.transition_cooldown;
 
         IdrRecoveryStep chosen = IdrRecoveryStep::none;
-        switch (config_.strategy) {
+        if (forced_ && transition_ready) {
+            // Apply now (#221): a live path switch needs this keyframe now.
+            forced_ = false;
+            chosen = IdrRecoveryStep::focus_transition;
+        } else switch (config_.strategy) {
         case IdrRecoveryStrategy::nudge:
             chosen = IdrRecoveryStep::nudge;
             break;
@@ -202,6 +206,13 @@ public:
         }
         return chosen;
     }
+
+    // The next request in this wait is a focus transition, whatever the
+    // strategy, once the transition cooldown allows one (a live video path
+    // switch, #221: the A26 ignores a plain IDR request). Until then requests
+    // follow the strategy. Cleared by a delivered IDR or reset().
+    void force_transition() noexcept { forced_ = true; }
+    [[nodiscard]] bool transition_forced() const noexcept { return forced_; }
 
     [[nodiscard]] bool try_request(Clock::time_point now, bool projecting) noexcept {
         return try_request_step(now, projecting) != IdrRecoveryStep::none;
@@ -250,6 +261,7 @@ public:
 
     [[nodiscard]] RecoveryResult on_idr_delivered(Clock::time_point now) noexcept {
         pending_attempt_.reset();
+        forced_ = false;
         consecutive_failures_ = 0;
         retry_after_.reset();
         escalation_deferred_until_.reset();
@@ -274,6 +286,7 @@ public:
 
     void reset() noexcept {
         waiting_ = false;
+        forced_ = false;
         wait_started_at_ = {};
         first_nudge_at_.reset();
         episode_requests_ = 0;
@@ -317,6 +330,7 @@ private:
     std::optional<Clock::time_point> last_transition_at_{};
     std::optional<Clock::time_point> retry_after_{};
     std::optional<Clock::time_point> escalation_deferred_until_{};
+    bool forced_{false};
     std::optional<PendingAttempt> pending_attempt_{};
     std::uint64_t episode_requests_{0};
     std::uint64_t episode_nudges_{0};

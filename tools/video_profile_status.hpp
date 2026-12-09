@@ -13,6 +13,9 @@ namespace aa::tools {
 // only a bounded profile token when selection changes or times out.
 inline constexpr std::string_view kVideoSelectionTimeoutToken = "selection_timeout";
 inline constexpr std::string_view kVideoSelectionResetToken = "selection_reset";
+// Apply now (#221): the phone echoed, or did not echo, the live insets.
+inline constexpr std::string_view kLiveInsetsAppliedToken = "insets_applied";
+inline constexpr std::string_view kLiveInsetsFailedToken = "insets_not_acknowledged";
 
 inline bool send_video_profile_status(int fd, std::string_view status) {
     ssize_t sent;

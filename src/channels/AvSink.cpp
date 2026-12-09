@@ -96,6 +96,17 @@ core::Result<void> AvSink::request_content_margins(config::ScreenInsets margins)
     return {};
 }
 
+core::Result<void> AvSink::request_live_insets(config::ScreenInsets content, config::ScreenInsets stable) {
+    if (!video_projecting()) return Error{ErrorCode::session_illegal_transition};
+    const protocol::VideoUiConfig update{std::nullopt, content, stable, std::nullopt};
+    if (auto sent = send(protocol::encode(update)); !sent) return sent.error();
+    if (last_ui_config_) {
+        last_ui_config_->content_insets = content;
+        last_ui_config_->stable_content_insets = stable;
+    }
+    return {};
+}
+
 core::Result<void> AvSink::request_ui_config(std::optional<unsigned> pane_divisor,
                                             std::optional<std::uint32_t> theme) {
     if (!ui_config_observer_ || !video_projecting() || !selected_profile_) {

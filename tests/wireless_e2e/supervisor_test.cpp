@@ -73,6 +73,7 @@ struct Harness final {
     unsigned worker_starts{};
     unsigned worker_stops{};
     unsigned idr_requests{};
+    unsigned keyframes{};
     bool spawn_fails{};
     unsigned wireless_runs{};
     unsigned releases{};
@@ -126,6 +127,7 @@ struct Harness final {
                   ++video_gate_checks;
                   return video_blocked;
               },
+              [this] { ++keyframes; },
           }, arbitration) {
         credentials.add_connection(owner, kUid);
         credentials.set_owner(name, owner);
@@ -197,6 +199,60 @@ TEST(ManagedSupervisor, ModeAndTransportChangesStartAndReapTheWiredWorker) {
     EXPECT_FALSE(h.worker_running);
     EXPECT_EQ(h.worker_stops, 2U);
     EXPECT_EQ(h.service.state().consumer, consumer);
+}
+
+TEST(ManagedSupervisor, ControlledRestartStartsANewWiredWorkerAtOnceWithoutCountingAFailure) {
+    Harness h{fast_policy(), true};
+    h.approve_wired();
+    h.attach();
+    EXPECT_FALSE(h.supervisor.request_restart());  // nothing runs
+    h.start();
+    h.step();
+    ASSERT_EQ(h.worker_starts, 1U);
+    // Apply now (#221): more restarts in a row than wired_attempts, all at the
+    // same instant, never park or back off the phone.
+    for (unsigned restart = 1; restart <= 5; ++restart) {
+        ASSERT_TRUE(h.supervisor.request_restart());
+        h.step();
+        EXPECT_FALSE(h.worker_running);
+        EXPECT_EQ(h.worker_stops, restart);
+        EXPECT_FALSE(h.policy.active_transport);
+        EXPECT_EQ(h.service.state().projection, ipc::ProjectionState::projecting);
+        h.step();
+        EXPECT_EQ(h.worker_starts, restart + 1);
+        EXPECT_EQ(h.supervisor.arbiter().wired_failures({7}), 0U);
+    }
+    // A restart request does not outlive the projection.
+    ASSERT_TRUE(h.supervisor.request_restart());
+    ASSERT_TRUE(h.service.stop_projection(h.owner));
+    h.step();
+    ASSERT_TRUE(h.service.start_projection(h.owner));
+    h.step();
+    h.step();
+    EXPECT_TRUE(h.worker_running);
+    EXPECT_EQ(h.worker_starts, 7U);
+}
+
+TEST(ManagedSupervisor, ControlledRestartEndsTheWirelessRunAndRunsItAgain) {
+    Harness h;
+    h.approve_wireless(9, kWirelessA);
+    bool restarted = false;
+    h.wireless = [&](const wr::WirelessKeep& keep) {
+        const auto state = h.service.state();
+        EXPECT_TRUE(keep(state, std::nullopt));
+        if (!restarted) {
+            restarted = true;
+            EXPECT_TRUE(h.supervisor.request_restart());
+            EXPECT_FALSE(keep(state, std::nullopt));
+        }
+        return 0;
+    };
+    h.start();
+    ASSERT_TRUE(h.service.set_transport_enabled(h.owner, "wired", false));
+    h.step();
+    EXPECT_EQ(h.wireless_runs, 1U);
+    h.step();
+    EXPECT_EQ(h.wireless_runs, 2U);  // no backoff after a controlled restart
 }
 
 TEST(ManagedSupervisor, StopProjectionAndOwnerLossReapTheWiredWorker) {

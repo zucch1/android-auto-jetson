@@ -65,6 +65,9 @@ public:
     }
     void set_ui_config_observer(UiConfigObserver observer) { ui_config_observer_ = std::move(observer); }
     [[nodiscard]] core::Result<void> request_content_margins(config::ScreenInsets);
+    // Apply now (#221): one UpdateUiConfig with only the content and stable
+    // content insets (no margins, never a theme). The phone merges fields.
+    [[nodiscard]] core::Result<void> request_live_insets(config::ScreenInsets content, config::ScreenInsets stable);
     [[nodiscard]] core::Result<void> request_ui_config(std::optional<unsigned> pane_divisor,
                                                        std::optional<std::uint32_t> theme);
     void observe_receive(bool entering) const;

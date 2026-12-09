@@ -6,6 +6,7 @@
 #include "WirelessStartup.hpp"
 #include "../screen_description.hpp"
 #include <aa/ipc/DisplaySettings.hpp>
+#include <aa/ipc/LiveApply.hpp>
 #include <aa/tls/Credentials.hpp>
 #include <aa/trust/PairingPolicy.hpp>
 #include <algorithm>
@@ -267,6 +268,40 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     }
     policy.display = &display;
     WiredWorker wired;
+    Supervisor* supervisor_ptr = nullptr;
+    // Apply now (#221): live insets through the running transport, one
+    // controlled restart for reconnect-class settings, outcome as a signal.
+    ipc::LiveApply live_apply{video_settings, display, margins, {
+        [&](config::ScreenInsets content, config::ScreenInsets stable) -> core::Result<void> {
+            if (policy.active_transport == ipc::ProjectionTransport::wired) {
+                if (wired.send_insets({content.top, content.bottom, content.left, content.right,
+                                       stable.top, stable.bottom, stable.left, stable.right})) {
+                    return {};
+                }
+            } else if (policy.active_transport == ipc::ProjectionTransport::wireless) {
+                if (auto* session = receiver.session()) {
+                    session->queue_live_insets(content, stable);
+                    return {};
+                }
+            }
+            return Error{ErrorCode::transport_closed};
+        },
+        [&] {
+            const bool started = supervisor_ptr != nullptr && supervisor_ptr->request_restart();
+            if (started) log_line_nonblocking("{\"event\":\"settings_restart\"}");
+            return started;
+        },
+        [&bus_ptr](bool ok) {
+            log_line_nonblocking(std::string{"{\"event\":\"settings_apply\",\"outcome\":\""} +
+                                 (ok ? "applied" : "failed") + "\"}");
+            if (bus_ptr != nullptr) {
+                auto& service = bus_ptr->service();
+                service.emit_diagnostic(ok ? ipc::DiagnosticSeverity::info : ipc::DiagnosticSeverity::warning,
+                                        ok ? "settings_applied" : "settings_apply_failed",
+                                        service.registered_consumer().value);
+            }
+        }}};
+    policy.apply = &live_apply;
     auto bus = ipc::ControlBusService::start({ipc::current_uid()},
         {ids, phones, &receiver.confirmation(),
          [&] { return receiver.active() || wired.running(); }, &policy, {}, &margins, true});
@@ -364,7 +399,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             for (unsigned i = 0; i < 8; ++i) {
                 const auto status = wired.receive_profile_status();
                 if (status.empty()) break;
-                if (status == tools::kVideoSelectionTimeoutToken) {
+                if (status == tools::kLiveInsetsAppliedToken || status == tools::kLiveInsetsFailedToken) {
+                    live_apply.insets_result(status == tools::kLiveInsetsAppliedToken);
+                } else if (status == tools::kVideoSelectionTimeoutToken) {
                     video_settings.phone_selection_timeout();
                 } else if (status == tools::kVideoSelectionResetToken) {
                     margins.select(std::nullopt);
@@ -404,7 +441,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             }
             return gate != Gate::open;
         },
+        [&] {
+            if (!wired.force_keyframe()) report("wired keyframe request", ErrorCode::transport_closed);
+        },
     }};
+    supervisor_ptr = &supervisor;
     log_line("{\"event\":\"ready\",\"state\":\"pairing_only\"}");
     while (running.load() && Runtime::Clock::now() < deadline) {
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(

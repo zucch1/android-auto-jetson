@@ -104,6 +104,33 @@ std::vector<std::byte> make_fragmented_idr(std::size_t total_bytes, std::uint8_t
     return out;
 }
 
+TEST(ManagedWiredWorker, HandoffCarriesLiveInsetsAndForcedKeyframes) {
+    // Apply now (#221): supervisor -> worker messages beside install/clear.
+    int pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
+    const std::array<std::uint32_t, 8> values{1, 2, 3, 4, 5, 6, 7, 8};
+    ASSERT_TRUE(aa::tools::send_video_handoff_insets(pair[0], values));
+    ASSERT_TRUE(aa::tools::send_video_handoff_keyframe(pair[0]));
+    ASSERT_TRUE(aa::tools::send_video_handoff_clear(pair[0]));
+    auto insets = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000});
+    ASSERT_TRUE(insets);
+    EXPECT_EQ(insets.value().kind, aa::tools::VideoHandoffKind::insets);
+    EXPECT_EQ(insets.value().insets, values);
+    EXPECT_FALSE(insets.value().producer);
+    auto keyframe = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000});
+    ASSERT_TRUE(keyframe);
+    EXPECT_EQ(keyframe.value().kind, aa::tools::VideoHandoffKind::keyframe);
+    auto clear = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000});
+    ASSERT_TRUE(clear);
+    EXPECT_EQ(clear.value().kind, aa::tools::VideoHandoffKind::clear);
+    // A packet of the insets size with another kind is refused.
+    aa::tools::VideoHandoffInsetsPacket bogus{static_cast<std::uint32_t>(aa::tools::VideoHandoffKind::install), {}};
+    ASSERT_TRUE(aa::tools::send_video_handoff_bytes(pair[0], &bogus, sizeof(bogus)));
+    EXPECT_FALSE(aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000}));
+    ::close(pair[0]);
+    ::close(pair[1]);
+}
+
 TEST(ManagedWiredWorker, ScreenArgumentsCarryTheAdvertisedDescription) {
     std::vector<std::string> defaults;
     wr::append_screen_arguments(defaults, {});

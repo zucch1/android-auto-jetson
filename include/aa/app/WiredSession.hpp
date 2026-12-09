@@ -54,6 +54,7 @@
 #include <aa/transport/Transport.hpp>
 #include <aa/trust/Trust.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -200,6 +201,14 @@ class WiredSession final {
     send_channel_payload(protocol::ChannelRole role, std::vector<std::byte> payload);
 
     void service_content_margins();
+    // Apply now (#221): queue one live insets update for the video channel.
+    // service_content_margins() sends it outside an outbound message; the
+    // phone's 0x800A echo confirms it within kLiveInsetsTimeout. A newer
+    // queue replaces an unsent one and drops the wait for a sent one.
+    static constexpr auto kLiveInsetsTimeout = std::chrono::milliseconds{750};
+    void queue_live_insets(config::ScreenInsets content, config::ScreenInsets stable);
+    // The result of the last queued insets, once: true when echoed.
+    [[nodiscard]] std::optional<bool> take_live_insets_result(std::chrono::steady_clock::time_point now);
     [[nodiscard]] bool video_projecting() const noexcept;
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_video_profile() const noexcept;
     // During an outbound message, success admits a coalesced pending request;
@@ -292,6 +301,15 @@ class WiredSession final {
     [[nodiscard]] core::Result<void> drive_ssl_handshake();
     void reset_link() noexcept;
     void observe_ui_config(channels::AvSink&);
+    void note_ui_echo(const protocol::VideoUiConfig&);
+    void service_live_insets(channels::AvSink&);
+    struct LiveInsets final {
+        config::ScreenInsets content{}, stable{};
+    };
+    std::optional<LiveInsets> live_insets_queued_{};
+    std::optional<LiveInsets> live_insets_sent_{};
+    std::chrono::steady_clock::time_point live_insets_deadline_{};
+    std::optional<bool> live_insets_result_{};
     void reset_owned_av() noexcept;
     [[nodiscard]] core::Result<std::size_t>
     send_payload(const protocol::ServiceDiscoveryResponse &response);

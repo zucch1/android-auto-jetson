@@ -72,6 +72,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -95,6 +96,11 @@ std::atomic<bool> g_running{true};
 // A process-level stop (signal): never resume a session after it.
 std::atomic<bool> g_shutdown{false};
 std::atomic<bool> g_managed_idr{false};
+// Apply now (#221), from the supervisor's handoff channel (main thread) to
+// the session thread.
+std::atomic<bool> g_forced_keyframe{false};
+std::mutex g_live_insets_mutex;
+std::optional<std::array<std::uint32_t, 8>> g_live_insets;
 
 void log_line(const std::string &json) {
     auto *writer = aa::wired_receiver::active_stdout_log.load();
@@ -1136,6 +1142,15 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 }
                 break;
             }
+            if (event.value().kind == aa::tools::VideoHandoffKind::keyframe) {
+                g_forced_keyframe.store(true);
+                continue;
+            }
+            if (event.value().kind == aa::tools::VideoHandoffKind::insets) {
+                const std::lock_guard lock(g_live_insets_mutex);
+                g_live_insets = event.value().insets;
+                continue;
+            }
             latest.emplace(std::move(event.value()));
         }
         if (!latest.has_value() || !g_running.load() ||
@@ -1192,6 +1207,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     bool in_receive_poll = false;
     std::optional<aa::protocol::VideoProfile> reported_profile;
     std::string pending_profile_status;
+    std::string pending_insets_status;
     auto service_video_recovery = [&]() -> bool {
         if (in_video_recovery) {
             return true;
@@ -1226,7 +1242,36 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 return false;
             }
         }
+        if (std::optional<std::array<std::uint32_t, 8>> insets; [&] {
+                const std::lock_guard lock(g_live_insets_mutex);
+                insets = std::exchange(g_live_insets, std::nullopt);
+                return insets.has_value();
+            }()) {
+            const auto& v = *insets;
+            session.queue_live_insets({v[0], v[1], v[2], v[3]}, {v[4], v[5], v[6], v[7]});
+        }
         session.service_content_margins();
+        if (const auto applied = session.take_live_insets_result(std::chrono::steady_clock::now())) {
+            pending_insets_status = *applied ? aa::tools::kLiveInsetsAppliedToken : aa::tools::kLiveInsetsFailedToken;
+            log_line_nonblocking(std::string{"{\"event\":\"live_insets\",\"outcome\":\""} +
+                                 (*applied ? "applied" : "not_acknowledged") + "\"}");
+        }
+        if (!pending_insets_status.empty() && video_handoff_fd >= 0 &&
+            aa::tools::send_video_profile_status(video_handoff_fd, pending_insets_status)) {
+            pending_insets_status.clear();
+        }
+        if (!video_outlet.idr_dispatching() && g_forced_keyframe.exchange(false)) {
+            const auto idr = video_outlet.request_idr_forced("settings_apply");
+            if (!idr) {
+                log_line_nonblocking(poll_error_json(idr.error().code(), session, audio_sink));
+                if (idr.error().code() == aa::ErrorCode::channel_focus_restore_failed) {
+                    session_failed.store(true);
+                    g_running.store(false);
+                    if (!session.failure()) (void)session.fail(idr.error());
+                    return false;
+                }
+            }
+        }
         if (auto pending = session.service_pending_video_idr(); !pending) {
             if (session.failure()) {
                 session_failed.store(true);

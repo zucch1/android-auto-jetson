@@ -30,6 +30,16 @@ namespace aa::tools {
 enum class VideoHandoffKind : std::uint32_t {
     install = 1,
     clear = 2,
+    // Apply now (#221): live insets for the running session, and a forced
+    // focus-transition keyframe for a live video path switch.
+    insets = 3,
+    keyframe = 4,
+};
+
+// kind = insets: content then stable content insets (top, bottom, left, right).
+struct VideoHandoffInsetsPacket final {
+    std::uint32_t kind{};
+    std::array<std::uint32_t, 8> values{};
 };
 
 struct VideoHandoffPacket final {
@@ -42,7 +52,31 @@ struct VideoHandoffPacket final {
 struct VideoHandoffEvent final {
     VideoHandoffKind kind{VideoHandoffKind::clear};
     std::optional<ipc::VideoProducer> producer{};
+    std::array<std::uint32_t, 8> insets{};
 };
+
+[[nodiscard]] inline bool send_video_handoff_bytes(int channel_fd, const void* data, std::size_t size) noexcept {
+    if (channel_fd < 0) return false;
+    iovec iov{const_cast<void*>(data), size};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    ssize_t sent;
+    do {
+        sent = ::sendmsg(channel_fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (sent < 0 && errno == EINTR);
+    return sent == static_cast<ssize_t>(size);
+}
+
+[[nodiscard]] inline bool send_video_handoff_insets(int channel_fd, const std::array<std::uint32_t, 8>& values) noexcept {
+    const VideoHandoffInsetsPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::insets), values};
+    return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));
+}
+
+[[nodiscard]] inline bool send_video_handoff_keyframe(int channel_fd) noexcept {
+    const VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::keyframe), 0, 0, 0};
+    return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));
+}
 
 [[nodiscard]] inline bool validate_video_handoff_fd(int fd) noexcept {
     int accepting{}, type{};
@@ -145,8 +179,13 @@ struct VideoHandoffEvent final {
         }
     }
 
-    VideoHandoffPacket packet{};
-    iovec iov{&packet, sizeof(packet)};
+    static_assert(sizeof(VideoHandoffInsetsPacket) > sizeof(VideoHandoffPacket));
+    union {
+        VideoHandoffPacket packet;
+        VideoHandoffInsetsPacket insets;
+    } buffer{};
+    auto& packet = buffer.packet;
+    iovec iov{&buffer, sizeof(buffer)};
     alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * 4)> control{};
     msghdr msg{};
     msg.msg_iov = &iov;
@@ -192,10 +231,20 @@ struct VideoHandoffEvent final {
         close_all();
         return Error{ErrorCode::transport_closed};
     }
-    if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0 ||
-        received != static_cast<ssize_t>(sizeof(packet))) {
+    if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
         close_all();
         return Error{ErrorCode::transport_io};
+    }
+    if (received == static_cast<ssize_t>(sizeof(VideoHandoffInsetsPacket)) &&
+        buffer.insets.kind == static_cast<std::uint32_t>(VideoHandoffKind::insets) && fd_count == 0) {
+        return VideoHandoffEvent{VideoHandoffKind::insets, std::nullopt, buffer.insets.values};
+    }
+    if (received != static_cast<ssize_t>(sizeof(packet))) {
+        close_all();
+        return Error{ErrorCode::transport_io};
+    }
+    if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::keyframe) && fd_count == 0) {
+        return VideoHandoffEvent{VideoHandoffKind::keyframe, std::nullopt, {}};
     }
     if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::clear)) {
         close_all();

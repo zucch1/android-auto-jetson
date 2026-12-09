@@ -113,6 +113,12 @@ public:
         std::function<std::optional<aa::core::Result<void>>(const std::map<std::string, std::string>&)>;
     void set_description_hook(DescriptionHook hook) { description_ = std::move(hook); }
 
+    // Test-only settings commands (#221 apply now): `apply`, `apply_status`
+    // and `video path|profile VALUE`. The hook returns the reply line, or
+    // nullopt for a command it does not handle.
+    using SettingsHook = std::function<std::optional<std::string>(const std::vector<std::string>&)>;
+    void set_settings_hook(SettingsHook hook) { settings_ = std::move(hook); }
+
     static std::string description_reply_line(const std::optional<aa::core::Result<void>>& result) {
         if (!result) return "{\"event\":\"err\",\"cmd\":\"description\"}";
         if (result.value()) return "{\"event\":\"ok\",\"cmd\":\"description\"}";
@@ -315,6 +321,12 @@ private:
                                                                      : std::optional<aa::core::Result<void>>{}));
             return;
         }
+        if (settings_) {
+            if (auto reply = settings_(tok)) {
+                write_line(*reply);
+                return;
+            }
+        }
         if (tok[0] == "quit" && tok.size() == 1) {
             write_line("{\"event\":\"ok\",\"cmd\":\"quit\"}");
             QApplication::quit();
@@ -392,6 +404,7 @@ private:
     StatusProbe probe_{};
     TelemetryWriter* writer_{nullptr};
     DescriptionHook description_{};
+    SettingsHook settings_{};
     QTimer poll_{};
     std::string buffer_{};
 };

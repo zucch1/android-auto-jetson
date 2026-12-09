@@ -154,6 +154,9 @@ void WiredSession::attach_transport(transport::Transport *transport) noexcept {
 // completes (channels::Negotiator::reset() contract).
 void WiredSession::reset_link() noexcept {
     if (config_.content_margins) config_.content_margins->end();
+    if (live_insets_queued_ || live_insets_sent_) live_insets_result_ = false;
+    live_insets_queued_.reset();
+    live_insets_sent_.reset();
     pending_video_idr_.reset();
     pending_send_error_for_test_.reset();
     reset_owned_av();
@@ -291,9 +294,10 @@ core::Result<void> WiredSession::complete_av_delivery(channels::AvDeliveryId id,
 }
 
 void WiredSession::observe_ui_config(channels::AvSink& sink) {
+    using Event = channels::AvSink::UiConfigEvent;
     if (auto* margins = config_.content_margins) {
-        using Event = channels::AvSink::UiConfigEvent;
-        sink.set_ui_config_observer([margins](Event event, const protocol::VideoUiConfig& update) {
+        sink.set_ui_config_observer([this, margins](Event event, const protocol::VideoUiConfig& update) {
+            if (event == Event::peer_update) note_ui_echo(update);
             if (event == Event::peer_update && update.margins) {
                 margins->acknowledge(*update.margins, config::ContentMargins::Clock::now());
             } else if (event == Event::peer_stopped_video) {
@@ -301,15 +305,56 @@ void WiredSession::observe_ui_config(channels::AvSink& sink) {
             }
         });
     } else {
-        sink.set_ui_config_observer(config_.on_video_ui_config);
+        sink.set_ui_config_observer([this, external = config_.on_video_ui_config](
+                                        Event event, const protocol::VideoUiConfig& update) {
+            if (event == Event::peer_update) note_ui_echo(update);
+            if (external) external(event, update);
+        });
     }
 }
 
+void WiredSession::queue_live_insets(config::ScreenInsets content, config::ScreenInsets stable) {
+    live_insets_queued_ = LiveInsets{content, stable};
+    live_insets_sent_.reset();
+    live_insets_result_.reset();
+}
+
+std::optional<bool> WiredSession::take_live_insets_result(std::chrono::steady_clock::time_point now) {
+    if (live_insets_sent_ && now >= live_insets_deadline_) {
+        live_insets_sent_.reset();
+        live_insets_result_ = false;
+    }
+    return std::exchange(live_insets_result_, std::nullopt);
+}
+
+void WiredSession::note_ui_echo(const protocol::VideoUiConfig& echo) {
+    // The echo is the phone's whole current UiConfig; absent insets are zero.
+    if (!live_insets_sent_) return;
+    if (echo.content_insets.value_or(config::ScreenInsets{}) == live_insets_sent_->content &&
+        echo.stable_content_insets.value_or(config::ScreenInsets{}) == live_insets_sent_->stable) {
+        live_insets_sent_.reset();
+        live_insets_result_ = true;
+    }
+}
+
+void WiredSession::service_live_insets(channels::AvSink& sink) {
+    if (!live_insets_queued_) return;
+    const auto insets = *std::exchange(live_insets_queued_, std::nullopt);
+    if (!sink.request_live_insets(insets.content, insets.stable)) {
+        live_insets_result_ = false;
+        return;
+    }
+    live_insets_sent_ = insets;
+    live_insets_deadline_ = std::chrono::steady_clock::now() + kLiveInsetsTimeout;
+}
+
 void WiredSession::service_content_margins() {
-    auto* margins = config_.content_margins;
-    if (!margins || outbound_in_progress()) return;
+    if (outbound_in_progress()) return;
     const auto video = av_sinks_.find(protocol::ChannelRole::video);
     if (video == av_sinks_.end()) return;
+    service_live_insets(*video->second);
+    auto* margins = config_.content_margins;
+    if (!margins) return;
     const auto profile = video->second->media_started() ? video->second->selected_profile() : std::nullopt;
     margins->select(profile ? std::optional{config::ScreenExtent{profile->width, profile->height}}
                             : std::nullopt);
