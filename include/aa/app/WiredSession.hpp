@@ -85,6 +85,8 @@ struct WiredSessionConfig final {
     std::function<core::Result<void>()> on_video_start{};
     channels::AvSink::UiConfigObserver on_video_ui_config{};
     config::ContentMargins* content_margins{};
+    // #221 SPIKE: also told every UiConfig event (peer acks) when set.
+    channels::AvSink::UiConfigObserver test_only_ui_tap{};
 };
 
 class WiredSession final {
@@ -197,6 +199,13 @@ class WiredSession final {
     send_channel_payload(protocol::ChannelRole role, std::vector<std::byte> payload);
 
     void service_content_margins();
+    // #221 live-reconfiguration SPIKE, test-only hooks (aa-wired-receiver
+    // --test-only-spike-fifo). Pane-floor checks live in the caller.
+    [[nodiscard]] core::Result<void> test_only_send_ui_config(const protocol::VideoUiConfig&);
+    [[nodiscard]] core::Result<void> test_only_send_focus(protocol::VideoFocusMode, bool unsolicited);
+    // Re-sends the video descriptor with `screen` replaced in a ServiceDiscoveryUpdate.
+    [[nodiscard]] core::Result<void> test_only_service_discovery_update(const config::Screen&);
+    [[nodiscard]] std::optional<config::Screen> test_only_video_screen() const;
     [[nodiscard]] bool video_projecting() const noexcept;
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_video_profile() const noexcept;
     // During an outbound message, success admits a coalesced pending request;

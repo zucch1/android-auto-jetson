@@ -289,6 +289,10 @@ decode_encapsulated_ssl(std::span<const std::byte> payload);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const ChannelOpenRequest &message);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const ChannelOpenResponse &message);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const ServiceDiscoveryResponse &message);
+// #221 SPIKE, test-only: control message 0x001A ServiceDiscoveryUpdate carrying
+// one already-advertised service descriptor.
+[[nodiscard]] core::Result<std::vector<std::byte>> encode_test_only_service_discovery_update(
+    const ServiceDescriptor &descriptor);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const VersionResponse &message);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const EncapsulatedSsl &message);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const AuthComplete &message);

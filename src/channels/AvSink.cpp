@@ -96,6 +96,22 @@ core::Result<void> AvSink::request_content_margins(config::ScreenInsets margins)
     return {};
 }
 
+core::Result<void> AvSink::test_only_send_ui_config(const protocol::VideoUiConfig& update) {
+    if (!video_projecting() || update.theme) return Error{ErrorCode::session_illegal_transition};
+    if (auto sent = send(protocol::encode(update)); !sent) return sent.error();
+    if (update.margins) last_ui_config_ = update;
+    return {};
+}
+
+core::Result<void> AvSink::test_only_send_focus(protocol::VideoFocusMode mode, bool unsolicited) {
+    if (service_.role != protocol::ChannelRole::video || !ready_) return Error{ErrorCode::session_illegal_transition};
+    if (auto sent = send(protocol::encode(protocol::VideoFocusNotification{mode, unsolicited})); !sent) {
+        return sent.error();
+    }
+    focus_ = mode;
+    return {};
+}
+
 core::Result<void> AvSink::request_ui_config(std::optional<unsigned> pane_divisor,
                                             std::optional<std::uint32_t> theme) {
     if (!ui_config_observer_ || !video_projecting() || !selected_profile_) {

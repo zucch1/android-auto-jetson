@@ -563,6 +563,7 @@ int display_main(int argc, char** argv) {
         }
     };
     std::string planned_path;
+    std::string spike_path;  // #221 SPIKE: test-only path override for the next reopen
     const auto reset_video_projection = [&] {
         path_reports.reset();
         video_projection = 0;
@@ -602,11 +603,13 @@ int display_main(int argc, char** argv) {
         path_running = false;
         auto effective_config = decode_config;
         effective_config.backend = decoder_backend;
-        if (!operator_path && !planned_path.empty()) {
-            effective_config.backend = planned_path == aa::ipc::kCopyVideo
+        const auto& plan = spike_path.empty() ? planned_path : spike_path;
+        const bool use_plan = !spike_path.empty() || (!operator_path && !planned_path.empty());
+        if (use_plan) {
+            effective_config.backend = plan == aa::ipc::kCopyVideo
                 ? aa::consumer::DecodeBackend::nvidia : aa::consumer::DecodeBackend::software;
         }
-        const bool dynamic_zero_copy = !operator_path && planned_path == aa::ipc::kZeroCopyVideo;
+        const bool dynamic_zero_copy = use_plan && plan == aa::ipc::kZeroCopyVideo;
         effective_config.gpu_upload = gpu_upload;
         if (decode_worker || gpu_upload) {
             effective_config.execution = aa::consumer::DecodeExecution::worker;
@@ -1026,6 +1029,15 @@ int display_main(int argc, char** argv) {
         control = std::make_unique<aa::display::testcontrol::Channel>(
             widget, [&] { return probe_status(controller, widget, sender, previous_frames); },
             &telemetry);
+        control->set_spike_path([&](const std::string& path) {
+            if (path != aa::ipc::kSoftwareVideo && path != aa::ipc::kCopyVideo && path != aa::ipc::kZeroCopyVideo) return false;
+            if (!controller.has_value()) return false;
+            spike_path = path;
+            const auto requested = controller->test_only_force_reopen();
+            static_cast<void>(telemetry.enqueue(std::string{"{\"event\":\"spike_path\",\"path\":\""} + path +
+                "\",\"idr_requested\":" + (requested ? "true" : "false") + "}"));
+            return true;
+        });
     }
 
     widget.show();

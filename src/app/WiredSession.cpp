@@ -293,7 +293,8 @@ core::Result<void> WiredSession::complete_av_delivery(channels::AvDeliveryId id,
 void WiredSession::observe_ui_config(channels::AvSink& sink) {
     if (auto* margins = config_.content_margins) {
         using Event = channels::AvSink::UiConfigEvent;
-        sink.set_ui_config_observer([margins](Event event, const protocol::VideoUiConfig& update) {
+        sink.set_ui_config_observer([margins, tap = config_.test_only_ui_tap](Event event, const protocol::VideoUiConfig& update) {
+            if (tap) tap(event, update);
             if (event == Event::peer_update && update.margins) {
                 margins->acknowledge(*update.margins, config::ContentMargins::Clock::now());
             } else if (event == Event::peer_stopped_video) {
@@ -316,6 +317,38 @@ void WiredSession::service_content_margins() {
     if (const auto update = margins->take(config::ContentMargins::Clock::now())) {
         if (!video->second->request_content_margins(*update)) margins->sent_failed();
     }
+}
+
+core::Result<void> WiredSession::test_only_send_ui_config(const protocol::VideoUiConfig& update) {
+    const auto video = av_sinks_.find(protocol::ChannelRole::video);
+    if (video == av_sinks_.end() || outbound_in_progress()) return Error{ErrorCode::session_illegal_transition};
+    return video->second->test_only_send_ui_config(update);
+}
+
+core::Result<void> WiredSession::test_only_send_focus(protocol::VideoFocusMode mode, bool unsolicited) {
+    const auto video = av_sinks_.find(protocol::ChannelRole::video);
+    if (video == av_sinks_.end() || outbound_in_progress()) return Error{ErrorCode::session_illegal_transition};
+    return video->second->test_only_send_focus(mode, unsolicited);
+}
+
+std::optional<config::Screen> WiredSession::test_only_video_screen() const {
+    for (const auto& service : descriptors_) {
+        if (const auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) return video->screen;
+    }
+    return std::nullopt;
+}
+
+core::Result<void> WiredSession::test_only_service_discovery_update(const config::Screen& screen) {
+    if (outbound_in_progress()) return Error{ErrorCode::session_illegal_transition};
+    for (auto service : descriptors_) {
+        auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration);
+        if (!video) continue;
+        video->screen = screen;
+        auto payload = protocol::encode_test_only_service_discovery_update(service);
+        if (!payload) return payload.error();
+        return send_service_payload(0, std::move(payload).value());
+    }
+    return Error{ErrorCode::channel_not_registered};
 }
 
 void WiredSession::reset_owned_av() noexcept {

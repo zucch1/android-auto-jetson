@@ -65,6 +65,11 @@ public:
     }
     void set_ui_config_observer(UiConfigObserver observer) { ui_config_observer_ = std::move(observer); }
     [[nodiscard]] core::Result<void> request_content_margins(config::ScreenInsets);
+    // #221 live-reconfiguration SPIKE, test-only: send an arbitrary UiConfig
+    // (any subset of margins/content insets/stable insets, never a theme) or a
+    // raw video focus notification. Callers enforce the pane floor.
+    [[nodiscard]] core::Result<void> test_only_send_ui_config(const protocol::VideoUiConfig&);
+    [[nodiscard]] core::Result<void> test_only_send_focus(protocol::VideoFocusMode, bool unsolicited);
     [[nodiscard]] core::Result<void> request_ui_config(std::optional<unsigned> pane_divisor,
                                                        std::optional<std::uint32_t> theme);
     void observe_receive(bool entering) const;

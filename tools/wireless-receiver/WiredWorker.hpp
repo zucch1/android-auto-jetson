@@ -11,7 +11,9 @@
 #include <algorithm>
 
 #include <cerrno>
+#include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <csignal>
 #include <filesystem>
 #include <fcntl.h>
@@ -144,6 +146,16 @@ public:
                 "--screen-margins-bottom", std::to_string(margins->bottom),
                 "--screen-margins-left", std::to_string(margins->left),
                 "--screen-margins-right", std::to_string(margins->right)});
+        }
+        // #221 live-reconfiguration SPIKE, test-only: extra screen arguments for the
+        // NEXT wired session (e.g. "--screen-density 240"), read at every start.
+        if (const char* spike = std::getenv("AA_TEST_ONLY_SPIKE_SCREEN_ARGS_FILE")) {
+            std::ifstream extra{spike};
+            for (std::string word; extra >> word;) {
+                if (word.rfind("--screen-", 0) == 0 || std::all_of(word.begin(), word.end(), ::isdigit)) {
+                    arguments.push_back(word);
+                }
+            }
         }
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());

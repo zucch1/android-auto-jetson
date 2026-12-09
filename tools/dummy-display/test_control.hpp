@@ -75,6 +75,8 @@ public:
         write_line("{\"event\":\"ready\"}");
     }
 
+    void set_spike_path(std::function<bool(const std::string&)> hook) { spike_path_ = std::move(hook); }
+
     Channel(const Channel&) = delete;
     Channel& operator=(const Channel&) = delete;
 
@@ -273,6 +275,12 @@ private:
                                                  : std::nullopt));
             return;
         }
+        if (tok[0] == "path" && tok.size() == 2 && spike_path_) {
+            // #221 SPIKE, test-only: switch the decoder path at the next IDR.
+            write_line(spike_path_(tok[1]) ? "{\"event\":\"ok\",\"cmd\":\"path\"}"
+                                           : "{\"event\":\"err\",\"cmd\":\"path\"}");
+            return;
+        }
         if (tok[0] == "quit" && tok.size() == 1) {
             write_line("{\"event\":\"ok\",\"cmd\":\"quit\"}");
             QApplication::quit();
@@ -351,6 +359,7 @@ private:
     TelemetryWriter* writer_{nullptr};
     QTimer poll_{};
     std::string buffer_{};
+    std::function<bool(const std::string&)> spike_path_{};
 };
 
 } // namespace aa::display::testcontrol

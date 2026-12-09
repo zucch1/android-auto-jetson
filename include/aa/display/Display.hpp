@@ -163,6 +163,10 @@ public:
     // Zero report when no decode session is active. The reference is valid
     // until the next media-path release and is refreshed by decode pumping.
     [[nodiscard]] const consumer::DecodeReport& decode_report() const noexcept;
+    // #221 live-reconfiguration SPIKE, test-only: close the decoder at the next
+    // IDR and open a new one through the factory, within the same projection,
+    // and ask the receiver for that IDR now.
+    [[nodiscard]] core::Result<void> test_only_force_reopen();
 
     // StartProjection through the contract, then connect the todo-22 video
     // channel and open the todo-23 decode session. On any failure the

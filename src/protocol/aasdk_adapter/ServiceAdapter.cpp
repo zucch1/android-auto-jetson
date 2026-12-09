@@ -8,6 +8,7 @@
 
 #include <aap_protobuf/service/Service.pb.h>
 #include <aap_protobuf/service/control/message/ServiceDiscoveryResponse.pb.h>
+#include <aap_protobuf/service/control/message/ServiceDiscoveryUpdate.pb.h>
 #include <aap_protobuf/service/media/shared/message/MediaCodecType.pb.h>
 #include <aap_protobuf/service/media/sink/message/AudioStreamType.pb.h>
 
@@ -164,6 +165,18 @@ core::Result<std::vector<std::byte>> encode(const ServiceDiscoveryResponse& mess
         }
     }
     return aasdk_adapter::framed(ControlMessageId::service_discovery_response, wire);
+}
+
+core::Result<std::vector<std::byte>> encode_test_only_service_discovery_update(
+    const ServiceDescriptor& descriptor) {
+    if (!descriptor.id) { return aasdk_adapter::malformed(); }
+    ctl::ServiceDiscoveryUpdate wire;
+    WireService* entry = wire.mutable_service();
+    entry->set_id(descriptor.id.value);
+    if (const auto placed = aasdk_adapter::put_configuration(*entry, descriptor); !placed) {
+        return placed.error();
+    }
+    return aasdk_adapter::framed_id(0x001A, wire);
 }
 
 } // namespace aa::protocol

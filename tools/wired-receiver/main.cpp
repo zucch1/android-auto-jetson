@@ -80,6 +80,9 @@
 #include <vector>
 
 #include <signal.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sstream>
 #include <sys/prctl.h>
 #include "VideoOutlet.hpp"
 #include "StdoutLog.hpp"
@@ -631,6 +634,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     aa::config::Screen screen;
     bool experimental_geometry = false;
     bool test_live_ui_config = false;
+    std::string spike_fifo;  // #221 live-reconfiguration SPIKE (test-only)
     std::string port;
     std::string store_path;
     std::string video_socket = aa::ipc::production_video_socket_path().value;
@@ -653,6 +657,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             experimental_geometry = true;
         } else if (std::strcmp(argv[index], "--test-only-live-ui-config") == 0) {
             test_live_ui_config = true;
+        } else if (std::strcmp(argv[index], "--test-only-spike-fifo") == 0 && index + 1 < argc) {
+            spike_fifo = argv[++index];
         } else if (std::string_view{argv[index]}.starts_with("--screen-")) {
             const auto field = std::string_view{argv[index]}.substr(9);
             if (index + 1 >= argc || !aa::config::parse_screen_option(screen, field, argv[++index])) {
@@ -932,6 +938,15 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             log_line_nonblocking(live_ui_config_event(event, config));
         };
     }
+    if (!spike_fifo.empty()) {
+        session_config.test_only_ui_tap = [](aa::channels::AvSink::UiConfigEvent event,
+                                             const aa::protocol::VideoUiConfig& config) {
+            auto line = live_ui_config_event(event, config);
+            line.insert(line.size() - 1, ",\"spike\":true,\"mono_ns\":" + std::to_string(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()));
+            log_line_nonblocking(line);
+        };
+    }
     aa::app::WiredSession session{{store, clock, diagnostics}, session_config};
     aa::app::WiredPhoneControl control{store, session};
     StorePhones phones{control};
@@ -1204,6 +1219,129 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         return false;
     };
 
+    // #221 live-reconfiguration SPIKE (test-only, --test-only-spike-fifo PATH).
+    // One command per line; every command logs {"event":"spike",...}. The pane
+    // floor (#344/#349: pane >= 1/4 width x 1/3 height) and an inset ceiling
+    // (insets leave >= 1/2 of the pane per axis) are enforced here.
+    int spike_fd = spike_fifo.empty() ? -1 : ::open(spike_fifo.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    std::string spike_buffer;
+    auto spike_log = [](std::string_view cmd, const aa::core::Result<void>& result, std::string extra = {}) {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::string line = "{\"event\":\"spike\",\"cmd\":\"" + std::string{cmd} + "\",\"ok\":" +
+            (result ? "true" : "false");
+        if (!result) line += ",\"err\":\"" + std::string{aa::to_string(result.error().code())} + "\"";
+        line += extra + ",\"mono_ns\":" + std::to_string(ns) + "}";
+        log_line_nonblocking(line);
+    };
+    auto parse_insets = [](const std::string& text) -> std::optional<aa::config::ScreenInsets> {
+        aa::config::ScreenInsets out{};
+        std::uint32_t* fields[]{&out.top, &out.bottom, &out.left, &out.right};
+        std::size_t start = 0;
+        for (int i = 0; i < 4; ++i) {
+            const auto end = i == 3 ? text.size() : text.find(',', start);
+            if (end == std::string::npos) return std::nullopt;
+            const auto* first = text.data() + start;
+            const auto* last = text.data() + end;
+            if (std::from_chars(first, last, *fields[i]).ptr != last || first == last) return std::nullopt;
+            start = end + 1;
+        }
+        return out;
+    };
+    auto spike_command = [&](const std::string& line) {
+        std::istringstream in{line};
+        std::string verb;
+        in >> verb;
+        const aa::core::Result<void> refused = aa::Error{aa::ErrorCode::invalid_argument};
+        if (verb == "ui") {
+            const auto profile = session.selected_video_profile();
+            if (!profile) { spike_log(line, aa::Error{aa::ErrorCode::session_illegal_transition}); return; }
+            const std::uint32_t w = profile->width, h = profile->height;
+            aa::protocol::VideoUiConfig update{};
+            std::string token;
+            bool bad = false;
+            while (in >> token) {
+                if (token.size() < 3 || token[1] != '=') { bad = true; break; }
+                auto insets = parse_insets(token.substr(2));
+                if (!insets) { bad = true; break; }
+                if (token[0] == 'M') update.margins = insets;
+                else if (token[0] == 'C') update.content_insets = insets;
+                else if (token[0] == 'S') update.stable_content_insets = insets;
+                else { bad = true; break; }
+            }
+            if (bad || (!update.margins && !update.content_insets && !update.stable_content_insets)) {
+                spike_log(line, refused, ",\"why\":\"syntax\""); return;
+            }
+            const auto m = update.margins.value_or(aa::config::ScreenInsets{});
+            if (m.left + m.right > w || m.top + m.bottom > h ||
+                w - m.left - m.right < (w + 3) / 4 || h - m.top - m.bottom < (h + 2) / 3) {
+                spike_log(line, refused, ",\"why\":\"pane_floor\""); return;
+            }
+            const std::uint32_t pw = w - m.left - m.right, ph = h - m.top - m.bottom;
+            for (const auto& insets : {update.content_insets, update.stable_content_insets}) {
+                if (insets && (insets->left + insets->right > pw / 2 || insets->top + insets->bottom > ph / 2)) {
+                    spike_log(line, refused, ",\"why\":\"inset_ceiling\""); return;
+                }
+            }
+            spike_log(line, session.test_only_send_ui_config(update),
+                      ",\"extent\":\"" + std::to_string(w) + "x" + std::to_string(h) + "\"");
+        } else if (verb == "night") {
+            int value = -1;
+            in >> value;
+            if (value != 0 && value != 1) { spike_log(line, refused); return; }
+            spike_log(line, sensor_sink.set_night_mode(value == 1));
+        } else if (verb == "focus") {
+            std::string mode;
+            int unsolicited = 1;
+            in >> mode >> unsolicited;
+            using Mode = aa::protocol::VideoFocusMode;
+            if (mode == "cycle") { spike_log(line, session.request_video_idr(true)); return; }
+            const auto m = mode == "native" ? std::optional{Mode::native}
+                : mode == "projected" ? std::optional{Mode::projected}
+                : mode == "transient" ? std::optional{Mode::native_transient} : std::nullopt;
+            if (!m) { spike_log(line, refused); return; }
+            spike_log(line, session.test_only_send_focus(*m, unsolicited != 0));
+        } else if (verb == "idr") {
+            spike_log(line, session.request_video_idr(false));
+        } else if (verb == "sdu") {
+            auto screen = session.test_only_video_screen();
+            if (!screen) { spike_log(line, aa::Error{aa::ErrorCode::channel_not_registered}); return; }
+            std::string field;
+            std::uint32_t value = 0;
+            while (in >> field >> value) {
+                if (field == "density") screen->density = value;
+                else if (field == "real") screen->real_density = value;
+                else if (field == "par") screen->pixel_aspect_ratio_e4 = value;
+                else if (field == "wm") screen->width_margin = value;
+                else if (field == "hm") screen->height_margin = value;
+                else { spike_log(line, refused); return; }
+            }
+            spike_log(line, session.test_only_service_discovery_update(*screen));
+        } else if (!verb.empty()) {
+            spike_log(line, refused, ",\"why\":\"unknown\"");
+        }
+    };
+    auto service_spike = [&] {
+        if (spike_fd < 0 || session.outbound_in_progress()) return;
+        char chunk[512];
+        for (;;) {
+            const auto n = ::read(spike_fd, chunk, sizeof chunk);
+            if (n <= 0) break;
+            spike_buffer.append(chunk, static_cast<std::size_t>(n));
+        }
+        std::size_t newline;
+        while ((newline = spike_buffer.find('\n')) != std::string::npos) {
+            auto line = spike_buffer.substr(0, newline);
+            spike_buffer.erase(0, newline + 1);
+            if (spike_buffer.size() > 4096) spike_buffer.clear();
+            spike_command(line);
+        }
+    };
+    if (!spike_fifo.empty()) {
+        log_line(std::string{"{\"event\":\"spike\",\"cmd\":\"fifo_open\",\"ok\":"} +
+                 (spike_fd >= 0 ? "true" : "false") + "}");
+    }
+
     aa::ipc::VideoSelectionWatchdog selection_watchdog{};
     bool in_video_recovery = false;
     bool in_receive_poll = false;
@@ -1244,6 +1382,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             }
         }
         session.service_content_margins();
+        service_spike();
         if (auto pending = session.service_pending_video_idr(); !pending) {
             if (session.failure()) {
                 session_failed.store(true);

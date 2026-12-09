@@ -88,6 +88,7 @@ struct DisplayController::Impl final {
     std::function<core::Result<void>()> acquire_decode_plan{};
     bool decode_refused{false};
     bool profile_reopen_pending{false};
+    bool spike_reopen{false};
     std::optional<std::chrono::steady_clock::time_point> projection_started_at{};
     ipc::IdrRecoveryCoordinator idr_recovery{};
 
@@ -377,6 +378,13 @@ void DisplayController::observe_projection_state(ipc::StateSnapshot snapshot) no
     impl_->state = DisplayState::idle;
 }
 
+core::Result<void> DisplayController::test_only_force_reopen() {
+    if (!impl_ || impl_->state != DisplayState::projecting) return Error{ErrorCode::session_illegal_transition};
+    impl_->spike_reopen = true;
+    impl_->emit_diagnostic("{\"event\":\"spike_reopen_requested\"}");
+    return impl_->control.request_idr_recovery();
+}
+
 core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
     if (!impl_) {
         return Error{ErrorCode::transport_closed};
@@ -441,7 +449,12 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
         if (impl_->session && unit.profile && *unit.profile == impl_->active_caps) {
             impl_->profile_reopen_pending = false;
         }
-        if (!impl_->session || (unit.profile && *unit.profile != impl_->active_caps)) {
+        if (!impl_->session || (unit.profile && *unit.profile != impl_->active_caps) ||
+            (impl_->spike_reopen && unit.idr)) {
+            if (impl_->spike_reopen) {
+                impl_->spike_reopen = false;
+                impl_->emit_diagnostic("{\"event\":\"spike_reopen_at_idr\"}");
+            }
             if (!unit.idr) {
                 if (impl_->profile_reopen_pending) { impl_->observe_idr_recovery(); }
                 return Error{ErrorCode::channel_caps_unsupported};
