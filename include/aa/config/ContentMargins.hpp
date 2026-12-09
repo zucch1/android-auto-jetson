@@ -48,6 +48,10 @@ public:
         // it. Cleared by the next accepted request or a session start that
         // advertises it.
         bool skipped{};
+        // Stream (width/height) margins of the session's screen description,
+        // scaled to `effective->extent`. Zero without a selected stream (#221).
+        std::uint32_t width_margin{};
+        std::uint32_t height_margin{};
     };
 
     // `baseline` is given in the first offer's primary pixels. Empty offers
@@ -55,6 +59,25 @@ public:
     ContentMargins(Screen baseline, std::vector<Offer> offers);
     [[nodiscard]] core::Result<Outcome> set(Geometry, Clock::time_point);
     [[nodiscard]] Status status(Clock::time_point);
+
+    // Replaces the baseline screen the next begin() starts from (#221 phase
+    // 4: the consumer's display description), given like the constructor's
+    // in the first offer's primary pixels. Refused with invalid_argument,
+    // leaving the baseline unchanged, unless the screen, with the stored
+    // margin request if any, keeps the pane floor for every offer this
+    // receiver can send (invalid_offered_screen). A running session keeps
+    // the screen it advertised.
+    [[nodiscard]] core::Result<void> set_baseline(Screen);
+    [[nodiscard]] core::Result<void> check_baseline(const Screen&);
+    // Every stream in any offer, first-seen order; front() is the reference
+    // extent the baseline is given in. Empty when there are no offers.
+    [[nodiscard]] const std::vector<ScreenExtent>& supported() const noexcept { return supported_; }
+    struct Advertised {
+        ScreenExtent primary;
+        Screen screen;
+    };
+    // The screen the current session start advertised, in its primary's pixels.
+    [[nodiscard]] std::optional<Advertised> advertised();
 
     // Take the startup snapshot for the offer this session really sends, in
     // its primary's pixels. The requested margins are advertised only when
@@ -75,8 +98,14 @@ public:
 private:
     void expire(Clock::time_point);
     void fail_pending();
+    [[nodiscard]] bool startup_valid(const Screen& baseline, const std::optional<Geometry>& request) const;
+    // Only the stream margins of the screen at `to`: the session's when one
+    // has started, otherwise the baseline's.
+    [[nodiscard]] Screen stream_margins(ScreenExtent to) const;
+    // The screen select() carries an echoed geometry to.
+    [[nodiscard]] Screen carried(Geometry echoed, ScreenExtent to) const;
 
-    const Screen baseline_;
+    Screen baseline_;
     const std::vector<Offer> offers_;
     // Every stream in any offer, first-seen order; supported_.front() is the
     // baseline's reference extent.

@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.2.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.6.0`)
+- **Contract version:** `1.3.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.7.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.6.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.2.0` records the receiver D-Bus additions through `1.5.0`, including live content margins, and the `1.6.0` content-margin floor and status reason.
+Document version `1.3.0` records the receiver D-Bus additions through `1.5.0`, including live content margins, the `1.6.0` content-margin floor and status reason, and the `1.7.0` consumer display description.
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.6.0` |
+| Contract SemVer | `1.7.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -64,7 +64,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 ### Versioning Rules
 
 - The **major** version is encoded in the interface name (`org.custom.AndroidAutoReceiver1`, `kContractMajor = 1` in `include/aa/ipc/Contract.hpp`). Any unsupported major (e.g., `org.custom.AndroidAutoReceiver2`) fails closed with `org.custom.AndroidAutoReceiver1.Error.UnsupportedContractMajor`.
-- The **minor** version grows for backwards-compatible additions (methods, signals, typed errors, capability keys). `1.1.0` added `GetPairingCandidate`, `Error.NotWiredCandidate`, and `Error.NotDurable`. `1.2.0` added `ListPhones`, `GetPairingOutcome`, `PairingCompleted`, and capability keys `phones.list` / `pairing.outcomes`. Consumers can use the `ContractSemVer` property or `GetCapabilities` to detect those additions. `1.3.0` adds `SetProjectionMode` and `SetTransportEnabled`. Use their respective keys in `GetCapabilities` because standalone receivers may implement only the original projection controls. Release note for `1.3.0`: on the packaged supervisor, which starts in `pairing_only`, a `1.2.0` consumer's `StartProjection` now returns `Error.IllegalTransition` until `SetProjectionMode("projection_ready")`. It used to succeed without starting media, because pairing-only never projected. `1.4.0` adds video preferences and status on the packaged supervisor. Look for `video.settings`. `1.5.0` adds content margins. Look for `display.live_margins`. `1.6.0` (#335) adds the optional `reason` key to `GetContentMarginsStatus` (`offer_unchecked`, see [Content margins](#content-margins)). Release note for `1.6.0`: `SetContentMargins` returns `org.freedesktop.DBus.Error.InvalidArgs` for panes below a quarter of the stream width or a third of its height. `1.5.0` accepted any pane with one drawable pixel. Method, signature and error type are unchanged.
+- The **minor** version grows for backwards-compatible additions (methods, signals, typed errors, capability keys). `1.1.0` added `GetPairingCandidate`, `Error.NotWiredCandidate`, and `Error.NotDurable`. `1.2.0` added `ListPhones`, `GetPairingOutcome`, `PairingCompleted`, and capability keys `phones.list` / `pairing.outcomes`. Consumers can use the `ContractSemVer` property or `GetCapabilities` to detect those additions. `1.3.0` adds `SetProjectionMode` and `SetTransportEnabled`. Use their respective keys in `GetCapabilities` because standalone receivers may implement only the original projection controls. Release note for `1.3.0`: on the packaged supervisor, which starts in `pairing_only`, a `1.2.0` consumer's `StartProjection` now returns `Error.IllegalTransition` until `SetProjectionMode("projection_ready")`. It used to succeed without starting media, because pairing-only never projected. `1.4.0` adds video preferences and status on the packaged supervisor. Look for `video.settings`. `1.5.0` adds content margins. Look for `display.live_margins`. `1.6.0` (#335) adds the optional `reason` key to `GetContentMarginsStatus` (`offer_unchecked`, see [Content margins](#content-margins)). Release note for `1.6.0`: `SetContentMargins` returns `org.freedesktop.DBus.Error.InvalidArgs` for panes below a quarter of the stream width or a third of its height. `1.5.0` accepted any pane with one drawable pixel. Method, signature and error type are unchanged. `1.7.0` (#221, #86) adds `GetDisplayDescription` and `SetDisplayDescription` on the packaged supervisor. Look for `display.description`. It also adds the optional `width_margin` and `height_margin` keys to `GetContentMarginsStatus`. Release note for `1.7.0`: a consumer that never calls `SetDisplayDescription` sees the same advertised screen as before. The supervisor accepts the same `--screen-*` operator flags as the wired receiver; without them it advertises the old default (`density` 160 and nothing else). `SetContentMargins` now also counts stream margins against the pane floor, which only matters when an operator or consumer has set them.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -98,6 +98,8 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | `ReportVideoPath` | `tssb` | `` | Reports the running path or a refusal. The Boolean marks a display command-line override. |
 | `SetContentMargins` | `uuuuuu` | `s` | Stores margins given as stream width, height, top, bottom, left and right. Returns the initial outcome. |
 | `GetContentMarginsStatus` | `` | `a{ss}` | Reads the last outcome and the current stream geometry. |
+| `GetDisplayDescription` | `` | `a{ss}` | Reads the saved request, the operator defaults, the plan for the next session and what the current session advertised. |
+| `SetDisplayDescription` | `a{ss}` | `` | Replaces the consumer's screen description fields. Applies at the next phone session. |
 
 ### Runtime Capability Keys
 
@@ -111,6 +113,8 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | `video.settings` | `true` when the video preference and status methods are available. |
 | `display.live_margins` | `true` when the content margin methods are available. |
 | `display.live_margins.wired` | `next_session` on the packaged supervisor. Its wired worker applies margins at launch. |
+| `display.description` | `true` when the display description methods are available. |
+| `display.description.experimental_geometry` | `true` when the operator allows stream margins and non-square pixels (`--screen-experimental-geometry`), otherwise `false`. |
 
 - The packaged supervisor starts in `pairing_only` with both transports enabled. Settings last until the process restarts. The transport flags apply to projection. Each setter is idempotent. An unsupported setting or unready `StartProjection` returns `Error.IllegalTransition`. Unknown mode and transport strings return `org.freedesktop.DBus.Error.InvalidArgs`.
 - Projection-ready permits `StartProjection`. While projection is requested, the supervisor arbitrates between the enabled transports:
@@ -165,9 +169,54 @@ Both methods require the active registered consumer. An accepted request stores 
 | `applied_live` | The phone echoed the requested margins in its reply within 750 ms. |
 | `not_acknowledged` | A matching reply was unavailable within 750 ms, the send failed, or the session ended. The preference is still stored. After an unacknowledged send, that link accepts further settings for the next session only. A late reply cannot confirm a newer request. |
 
-`GetContentMarginsStatus` returns `outcome` for the latest accepted request. When a stream is selected it also returns decimal `width`, `height`, `top`, `bottom`, `left` and `right` for its last confirmed or session-start geometry. Use those fields to crop and map touch. Since `1.6.0`, `reason` is present with value `offer_unchecked` when the last session start offered a stream list the receiver had not declared, so it ran on its baseline geometry without the stored request. The request stays stored and `outcome` is unchanged. The key clears when a later session start advertises the request or a new request is accepted. Ignore unknown `reason` values. A video stop and start within the same phone link performs no new discovery, so the receiver carries forward the last echoed margins and scales them if the selected size changes. After `not_acknowledged`, the phone's actual layout is unknown. The consumer can explicitly stop and start projection to apply the stored margins at session start. The receiver does not reconnect on behalf of the setter.
+`GetContentMarginsStatus` returns `outcome` for the latest accepted request. When a stream is selected it also returns decimal `width`, `height`, `top`, `bottom`, `left` and `right` for its last confirmed or session-start geometry. Use those fields to crop and map touch. Since `1.6.0`, `reason` is present with value `offer_unchecked` when the last session start offered a stream list the receiver had not declared, so it ran on its baseline geometry without the stored request. The request stays stored and `outcome` is unchanged. The key clears when a later session start advertises the request or a new request is accepted. Ignore unknown `reason` values. Since `1.7.0`, `width_margin` and `height_margin` are present when the session's display description has stream margins, in pixels of the selected stream. The phone centres its content between them. Crop half of each margin from each side (the smaller half on the left and top) in addition to `top`, `bottom`, `left` and `right`, and map touch relative to what is left. A video stop and start within the same phone link performs no new discovery, so the receiver carries forward the last echoed margins and scales them if the selected size changes. After `not_acknowledged`, the phone's actual layout is unknown. The consumer can explicitly stop and start projection to apply the stored margins at session start. The receiver does not reconnect on behalf of the setter.
 
-The reference display uses Alt+1, Alt+2 and Alt+3 for full, half and third width. The standalone wired receiver omits the capability when using the test-only spike, aggregate stream margins or non-square pixels.
+The reference display uses Alt+1, Alt+2 and Alt+3 for full, half and third width.
+
+### Display description
+
+The active registered consumer can set the screen description the packaged supervisor advertises to the phone at each phone session (#86). Call `SetDisplayDescription(fields)` with string keys and canonical decimal values (no sign, no leading zero):
+
+| Key | Values |
+| --- | --- |
+| `density` | Android density bucket `120`, `160`, `240`, `320`, `480` or `640`, or `automatic`. Automatic picks the nearest bucket (ties go to the lower one) to the effective `real_density`, or else to the `dpi` from `SetDisplayViewport` at the session start. Without either it keeps the operator density. |
+| `real_density` | Physical panel density in dpi, `40..1000`. |
+| `pixel_aspect_ratio_e4` | Pixel aspect ratio times 10000, `5000..20000`. `10000` means square pixels. |
+| `width_margin`, `height_margin` | Stream margins the phone leaves outside its content. |
+| `content_insets.top`, `.bottom`, `.left`, `.right` | Content insets. Give all four or none. |
+| `stable_content_insets.top`, `.bottom`, `.left`, `.right` | Stable content insets. Give all four or none. |
+| `width`, `height` | The stream size the pixel keys are given in: one of the configured profiles. Required with a pixel key and refused without one. |
+
+How consumer values and operator flags combine:
+
+- The supervisor's `--screen-*` flags (same fields and rules as `aa-wired-receiver`, in the first offered profile's pixels) define the default. Without flags the default is `density` 160 and nothing else.
+- Each key the consumer sends replaces that one operator field. A key the consumer leaves out keeps the operator value. Each call replaces the whole consumer request, so an empty map returns every field to the operator value.
+- Pixel values are scaled from the given stream size to the first offered profile, then to each offered profile, rounding half up per axis.
+- `ui_theme`, `decoder_additional_depth` and ui margins are not part of this method. Theme stays on the night-mode sensor (#343). Margins stay with `SetContentMargins`, and they are applied on top of the description.
+
+Validation fails closed with `org.freedesktop.DBus.Error.InvalidArgs`, leaving the saved request unchanged:
+
+- unknown keys, malformed values or out-of-range values, partial inset groups, and stream sizes the receiver does not offer;
+- the operator rules (`invalid_screen_field`) for every offered profile;
+- the content-margin pane floor (a quarter of the width and a third of the height) for every offer the receiver can send, together with any stored `SetContentMargins` request. A stored margin request is also checked against a new description, and the reverse;
+- nonzero `width_margin` or `height_margin` and `pixel_aspect_ratio_e4` other than `10000`, unless `display.description.experimental_geometry` is `true`. The reference display crops stream margins as described under [Content margins](#content-margins), but neither that cropping nor the touch mapping through stream margins has been verified on a phone, and non-square pixels are not corrected.
+
+The supervisor saves the request in `display-description` in its state directory, with the same write and `Error.NotDurable` rules as video preferences. It keeps the request across restarts. A saved request that the current flags no longer allow (for example after an operator removes a profile or the experimental flag) is kept and reported as `not_applicable`, and the operator default is advertised. A malformed file is ignored. Every field takes effect at the next phone session. A running session keeps the description it advertised. The wired worker gets it at launch, as `--screen-*` arguments. Live margin updates are unchanged. There is no change signal.
+
+`GetDisplayDescription` returns these string keys:
+
+| Keys | Meaning |
+| --- | --- |
+| `reference.width`, `reference.height` | The first offered profile. `default.*` and `planned.*` pixel values are in its pixels. |
+| `takes_effect` | `next_session`. |
+| `experimental_geometry` | Same as the capability key. |
+| `request.status` | `none`, `active` or `not_applicable`. |
+| `requested.*` | The saved request exactly as accepted (present only when one is saved). |
+| `default.*` | The operator description. |
+| `planned.*` | The description the next session starts from, with `density` resolved for the current viewport. |
+| `advertised.width`, `advertised.height`, `advertised.*` | What the current session advertised, in its first offered profile's pixels. Absent between sessions. |
+
+The `*` fields are `density`, `real_density`, `pixel_aspect_ratio_e4`, `width_margin`, `height_margin` and the eight inset keys. A field the description does not send is absent. The receiver logs a `screen_description` event with the numbers it advertised at each session start, and no identifiers. The reference display has a test-only `description key=value ...` command on `--test-only-control-stdin`. The standalone wired receiver omits the capability when using the test-only spike, aggregate stream margins or non-square pixels.
 
 ### Enrolment Sequences and `ForgetPhone` Semantics
 
@@ -232,7 +281,7 @@ the wired lifecycle reports `failed` and the receiver exits.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.6.0` |
+| `ContractSemVer` | `s` | `read` | `1.7.0` |
 
 ### Receiver Errors
 
@@ -364,7 +413,7 @@ On the packaged supervisor, a single consumer video connection remains open acro
 
 ### Display Geometry and Input Mapping
 
-- **No geometry negotiation via `SetDisplayViewport`:** `SetDisplayViewport(width, height, dpi)` only validates (`width`, `height` in `1..8192`; `dpi` in `1..2000`) and stores the consumer-supplied viewport (`src/ipc/ControlService.cpp`). The receiver does **not** renegotiate video profiles or update input clamping from it.
+- **No geometry negotiation via `SetDisplayViewport`:** `SetDisplayViewport(width, height, dpi)` only validates (`width`, `height` in `1..8192`; `dpi` in `1..2000`) and stores the consumer-supplied viewport (`src/ipc/ControlService.cpp`). The receiver does **not** renegotiate video profiles or update input clamping from it. The packaged supervisor uses the size to order automatic video profiles and, since `1.7.0`, the `dpi` for `density=automatic` in the display description (Section 2). The advertised screen is otherwise set with `SetDisplayDescription`.
 - **Stream profiles:** The receiver offers an ordered list of `VideoProfile` entries (`include/aa/config/VideoProfiles.hpp`, `docs/video-pipeline.md`), defaulting to `1280x720@30:h264, 800x480@30:h264` with `1280x720@30:h264` as the universal fallback unless `--exact-video-profiles` is requested. Supported wire resolutions (`include/aa/protocol/Protocol.hpp`): five landscape sizes (`800x480`, `1280x720`, `1920x1080`, `2560x1440`, `3840x2160`) and four portrait sizes (`720x1280`, `1080x1920`, `1440x2560`, `2160x3840`); `480x800` is excluded.
 - **Screen insets and scaling:** `aa::config::Screen` (`include/aa/config/Screen.hpp`, default `density = 160`) defines pixel margins and content insets in primary-profile pixels and scales them per axis (`scale_screen`) to every offered profile.
 - **Touch limits and coordinate mapping:**
@@ -493,7 +542,7 @@ Normative replacement rules live in `docs/system-helper.md` (Section "System bus
   - **Internal mixer capabilities (`include/aa/audio/Audio.hpp`, `include/aa/audio/AudioMix.hpp`, `include/aa/audio/AudioRouter.hpp`):** The audio router can decode four AAP roles (`media`, `guidance`, `system`, `speech`; PCM or AAC-LC ADTS), duck and mix them internally (`media` `1.0` / `0.25` (-12 dB) ducked by `guidance`/`speech` within a `200 ms` window; `guidance` `1.0`; `system` `0.5` (-6 dB); `speech` `1.0`), and emit one mixed `48000 Hz`, 2-channel, 16-bit PCM stream.
 - **Audio backend:** AA routes through GStreamer `pulsesink` (`pipewire-pulse`) to the current default PipeWire output. Native `pipewiresink` is refused on PipeWire 1.0.5 / Ubuntu noble (`#80`).
 - **Playout buffer and added latency (`#182`, `#228`):** Both receivers use the playout clock by default (`--audio-playout-ms`, default `60` ms on `aa-wired-receiver` and `120` ms on `aa-wireless-receiver`, max `180` ms) with video held to match (`--video-delay-ms match`, following the audio playout offset, at most `700` ms on either). On wireless, both audio (`--audio-max-unacked`, default `4`) and video (`--video-max-unacked`, default `4`) advertise a 4-frame credit window; wired stays stop-and-wait (`1`) on both. This adds the playout offset (starting at `60` ms on wired and `120` ms on wireless) to audio, video, touch-to-photon, and IDR recovery latency while keeping A/V lip-sync unchanged. Neither receiver drops audio to correct the offset (wired `#228`, wireless `#230`): a burst after a stall deepens the buffer (on wired to about `360` ms for the phone's `341` ms capture buffer; on wireless to at most about `590` ms, the `4`-chunk credit window plus that buffer arriving at once after a Wi-Fi drought) and it drains by playing at most `0.5`% fast (`1`% while more than `100` ms over), back within `15` ms of the depth in about `45` s on wired and about a minute after the deepest wireless burst; a sink stall moves everything after it later by the stall (one `audio_playout_retime`; a sink that stood still keeps playing contiguously from where it stopped) and drains the same way; a stopped stream plays out what was accepted. Known limits (`#232`): a sink stall that recovers can still lose up to ~`50` ms inside the sink (the write in progress, which no counter shows), and A/V stays within its gates only for stalls up to the `700` ms hold cap less the normal depth (~`640` ms on wired, ~`580` ms on wireless); beyond that video leads audio by the rest until the buffer drains back under the cap. Audio that would play more than `2` s after its content time is cut (`audio_playout_overflow`), however it got there, a shutdown plays out for at most `2` s including the sink's end of stream (the rest is reported, `audio_stop_discarded`), and a sink that fails its write (`2` s) drops and reopens (`audio_stall_bypass`, `#60`). Wireless no longer uses the bounded drift trim, pad and shed of `#182` (`#230`). Passing `--audio-playout-ms 0` restores the legacy arrival-time model (where `--audio-catch-up-watermark-ms` is available).
-- **Focus requests:** Inside the AAP protocol (`include/aa/protocol/Messages.hpp`), the phone sends `AudioFocusRequest` (`ControlMessageId::audio_focus_request = 18`: `gain`, `gain_transient`, `gain_transient_may_duck`, `release`) and AA replies with `AudioFocusNotification` (`ControlMessageId::audio_focus_notification = 19`). Currently `src/app/WiredSession.cpp` answers focus requests locally (`release -> loss`, otherwise `gain`), and `AudioRouter::set_muted()` provides global mute. No external focus forwarding RPC exists in receiver contract `1.6.0`.
+- **Focus requests:** Inside the AAP protocol (`include/aa/protocol/Messages.hpp`), the phone sends `AudioFocusRequest` (`ControlMessageId::audio_focus_request = 18`: `gain`, `gain_transient`, `gain_transient_may_duck`, `release`) and AA replies with `AudioFocusNotification` (`ControlMessageId::audio_focus_notification = 19`). Currently `src/app/WiredSession.cpp` answers focus requests locally (`release -> loss`, otherwise `gain`), and `AudioRouter::set_muted()` provides global mute. No external focus forwarding RPC exists in receiver contract `1.7.0`.
 - **Infotainment arbitration and `StopProjection`:**
   - Infotainment owns system-wide audio focus, volume, and output routing, and arbitrates AA audio at the PipeWire/WirePlumber layer (mute, duck, cork, or route AA's `pulsesink` stream).
   - Contract `1.3.0` stops the projection session on either transport, including standalone wired projection with the control bus enabled. The control reply accepts the stop request. Session teardown closes media asynchronously. Standalone wired with the control bus ends the session but keeps running: the bus name and the registration stay, `ListPhones` and `ForgetPhone` keep working, and the next `StartProjection` opens a new session with the attached phone. `UnregisterConsumer` or loss of the consumer's name after a `StartProjection` ends the session the same way; a consumer that never called `StartProjection` keeps the pre-`1.3.0` behaviour of projecting while the phone is attached. The packaged supervisor also stays available for another start. Use infotainment's PipeWire mute or routing policy for immediate focus changes.
@@ -544,6 +593,7 @@ Exact amendments required in `zucch1/infotainment` when integrating Android Auto
 - [ ] Feature-detect `display.live_margins`, send the final pane size on resize release, and read the outcome and geometry before updating touch mapping. Offer an explicit restart for the saved setting if the phone does not acknowledge it.
 - [ ] Feature-detect `projection.mode` and `transport.control` in `GetCapabilities`. Offer pairing-only / projection-ready and separate wired and wireless switches, initialize them from the runtime capability values, and re-read the values after changes or receiver restart. Keep the controls available to the active registered consumer.
 
+- [ ] Feature-detect `display.description`. Read `GetDisplayDescription` to show the operator default, the saved value and the plan for each field, and send `SetDisplayDescription` only on user action. Send the panel's real density, the density bucket or `automatic`, and content or stable insets for bezels or overlaid controls. Offer stream margins and non-square pixels only when `display.description.experimental_geometry` is `true`, and crop them as in the content margins item. Tell the user that changes apply at the next phone session.
 - [ ] Feature-detect `video.settings`. Read `ListVideoOptions` and `GetVideoSettings`. Show the saved choice, the effective value, the timing and the recommendation reason. Send choices only on user action. The registered display applies the planned path at the next start and reports its actual path or failure. Keep video on the Unix socket.
 
 ### App-Host

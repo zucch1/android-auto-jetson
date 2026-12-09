@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/ipc/ControlService.hpp>
+#include <aa/ipc/DisplaySettings.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 
 #include <aa/ipc/Contract.hpp>
@@ -276,7 +277,7 @@ core::Result<std::map<std::string, std::string>> ControlService::content_margins
     if (!active) return active.error();
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!content_margins_) return Error{ErrorCode::session_illegal_transition};
-    const auto [outcome, effective, skipped] = content_margins_->status(now());
+    const auto [outcome, effective, skipped, width_margin, height_margin] = content_margins_->status(now());
     std::map<std::string, std::string> result{{"outcome", std::string{config::content_margins_outcome(outcome)}}};
     // 1.6.0: the stored request was left out of the last session start.
     if (skipped) result.emplace("reason", "offer_unchecked");
@@ -288,8 +289,31 @@ core::Result<std::map<std::string, std::string>> ControlService::content_margins
         result.emplace("bottom", std::to_string(margins.bottom));
         result.emplace("left", std::to_string(margins.left));
         result.emplace("right", std::to_string(margins.right));
+        // 1.7.0: stream margins of the session's display description, at
+        // this stream size. The phone leaves them outside its content.
+        if (width_margin != 0) result.emplace("width_margin", std::to_string(width_margin));
+        if (height_margin != 0) result.emplace("height_margin", std::to_string(height_margin));
     }
     return result;
+}
+
+core::Result<std::map<std::string, std::string>> ControlService::display_description(const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    auto* display = display_policy();
+    if (!display) return Error{ErrorCode::session_illegal_transition};
+    return display->status(viewport_);
+}
+
+core::Result<void> ControlService::set_display_description(const BusName& caller,
+                                                           const std::map<std::string, std::string>& fields) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    auto* display = display_policy();
+    if (!display) return Error{ErrorCode::session_illegal_transition};
+    return display->set(fields, viewport_);
 }
 
 core::Result<void> ControlService::set_video_choice(const BusName& caller, bool path, std::string_view value) {
@@ -399,6 +423,11 @@ std::map<std::string, std::string> ControlService::capabilities() const {
         result.emplace("transport.wireless.enabled", projection_policy_->wireless ? "true" : "false");
     }
     if (video_policy()) result.emplace("video.settings", "true");
+    if (const auto* display = display_policy()) {
+        result.emplace("display.description", "true");
+        result.emplace("display.description.experimental_geometry",
+                       display->experimental_geometry() ? "true" : "false");
+    }
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");

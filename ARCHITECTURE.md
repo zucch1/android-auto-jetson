@@ -223,6 +223,20 @@ pump handles the `0x800A` reply while D-Bus reports status separately. The
 supervisor passes stored margins to its wired worker when launching it.
 See the [content margins contract](docs/INTEGRATION-CONTRACT.md#content-margins).
 
+**Consumer display description (#221 phase 4).** Contract 1.7.0 lets the
+active consumer of the packaged supervisor replace the operator's screen
+fields one by one (`density` or `automatic`, `real-density`,
+`pixel-aspect-ratio-e4`, stream margins, content and stable insets).
+`aa-wireless-receiver` takes the same `--screen-*` flags as the wired receiver
+as the defaults. `ipc::DisplaySettings` parses and persists the request and
+hands the combined screen to `config::ContentMargins` as its baseline, which
+checks it with the stored margin request against every offer the receiver can
+send. The next session start advertises it: the in-process wireless session
+through `ContentMargins::begin()`, and the wired worker through `--screen-*`
+arguments at launch. Stream margins and non-square pixels keep the
+experimental gate. See the
+[display description contract](docs/INTEGRATION-CONTRACT.md#display-description).
+
 **Live UI configuration spike (#335).** Enable `--test-only-live-ui-config`
 on the wired receiver and on the reference display with `--video-path software`.
 Alt+1, Alt+2 and Alt+3 request a full, half or one-third right-aligned pane.

@@ -332,7 +332,7 @@ core::Result<std::size_t> WiredSession::announce_services() {
         for (auto& service : discovery.services) {
             if (auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) {
                 video->screen = config_.content_margins->begin(config::offer_extents(video->profiles));
-                break;
+                if (config_.on_screen_advertised) { config_.on_screen_advertised(video->screen); } break;
             }
         }
     }

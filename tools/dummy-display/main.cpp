@@ -82,8 +82,26 @@ std::optional<aa::config::ContentMargins::Geometry> effective_margins(
             number > std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
         values[i] = static_cast<std::uint32_t>(number);
     }
+    // 1.7.0: stream margins of the session's display description. The phone
+    // centres its content between them (lower half on the left and top), so
+    // crop them like content margins and send touch relative to what is left
+    // (#342). Unverified on a phone: stream margins stay operator opt-in.
+    std::array<std::uint32_t, 2> stream{};
+    const std::array stream_keys{"width_margin", "height_margin"};
+    for (std::size_t i = 0; i < stream_keys.size(); ++i) {
+        const auto entry = status.find(stream_keys[i]);
+        if (entry == status.end()) continue;
+        std::uint64_t number{};
+        if (!aa::tools::parse_uint64_strict(entry->second, number) || number >= values[i]) return std::nullopt;
+        stream[i] = static_cast<std::uint32_t>(number);
+    }
+    const auto width_margin = stream[0];
+    const auto height_margin = stream[1];
     return aa::config::ContentMargins::Geometry{{values[0], values[1]},
-                                               {values[2], values[3], values[4], values[5]}};
+                                               {values[2] + height_margin / 2,
+                                                values[3] + (height_margin - height_margin / 2),
+                                                values[4] + width_margin / 2,
+                                                values[5] + (width_margin - width_margin / 2)}};
 }
 
 std::string_view path_failure(aa::ErrorCode code) {
@@ -548,6 +566,7 @@ int display_main(int argc, char** argv) {
     using aa::ipc::ControlBusClient;
     std::unique_ptr<ControlBusClient> client;
     bool contract_video_settings = false;
+    bool contract_display_description = false;
     std::uint64_t video_projection = 0;
     bool path_running = false;
     std::string recommended_path;
@@ -726,6 +745,7 @@ int display_main(int argc, char** argv) {
         controller.reset();
         client.reset();
         contract_video_settings = false;
+        contract_display_description = false;
         reset_video_projection();
         widget.set_status(DisplayState::unavailable);
         widget.set_error({});
@@ -793,6 +813,7 @@ int display_main(int argc, char** argv) {
             contract_pairing_outcomes = has_cap("pairing.outcomes");
             contract_projection_mode = has_cap("projection.mode");
             contract_video_settings = has_cap("video.settings");
+            contract_display_description = has_cap("display.description");
             if (has_cap("display.live_margins") && !test_live_ui_config) {
                 widget.set_margin_shortcuts([&](aa::config::ContentMargins::Geometry geometry) {
                     using Reply = aa::display::qt_adapter::ProjectionWidget::MarginReply;
@@ -1026,6 +1047,11 @@ int display_main(int argc, char** argv) {
         control = std::make_unique<aa::display::testcontrol::Channel>(
             widget, [&] { return probe_status(controller, widget, sender, previous_frames); },
             &telemetry);
+        control->set_description_hook([&](const std::map<std::string, std::string>& fields)
+                                          -> std::optional<aa::core::Result<void>> {
+            if (!client || !contract_display_description) return std::nullopt;
+            return client->set_display_description(fields);
+        });
     }
 
     widget.show();

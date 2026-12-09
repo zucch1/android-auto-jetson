@@ -2112,6 +2112,26 @@ TEST(DummyDisplayContractInput, MarginsCommandReportsRefusedAndDroppedRequests) 
               R"({"event":"ok","cmd":"margins","outcome":"applied_live"})");
 }
 
+TEST(DummyDisplayContractInput, DescriptionCommandParsesFieldsAndReportsTheReceiverAnswer) {
+    using Channel = aa::display::testcontrol::Channel;
+    const auto fields = Channel::description_fields({"description", "density=240", "real_density=210"});
+    ASSERT_TRUE(fields);
+    EXPECT_EQ(*fields, (std::map<std::string, std::string>{{"density", "240"}, {"real_density", "210"}}));
+    EXPECT_TRUE(Channel::description_fields({"description"}).value().empty());
+    EXPECT_FALSE(Channel::description_fields({"description", "density"}));
+    EXPECT_FALSE(Channel::description_fields({"description", "=1"}));
+    EXPECT_FALSE(Channel::description_fields({"description", "density=1", "density=2"}));
+    EXPECT_EQ(Channel::description_reply_line(std::nullopt), R"({"event":"err","cmd":"description"})");
+    EXPECT_EQ(Channel::description_reply_line(aa::core::Result<void>{}), R"({"event":"ok","cmd":"description"})");
+    EXPECT_EQ(Channel::description_reply_line(aa::core::Result<void>{aa::Error{aa::ErrorCode::invalid_argument}}),
+              R"({"event":"err","cmd":"description","reason":"invalid_args"})");
+    EXPECT_EQ(Channel::description_reply_line(
+                  aa::core::Result<void>{aa::Error{aa::ErrorCode::trust_store_not_durable}}),
+              R"({"event":"ok","cmd":"description","reason":"not_durable"})");
+    EXPECT_EQ(Channel::description_reply_line(aa::core::Result<void>{aa::Error{aa::ErrorCode::transport_io}}),
+              R"({"event":"err","cmd":"description","reason":"failed"})");
+}
+
 TEST(DummyDisplayContractInput, LostReleaseIsCancelledAndNeverPoisonsLaterGestures) {
     // Given: a projecting surface.
     qt_app();

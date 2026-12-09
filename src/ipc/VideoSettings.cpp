@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/ipc/VideoSettings.hpp>
 #include <aa/config/VideoProfiles.hpp>
+#include <aa/ipc/StateFile.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
-#include <cerrno>
-#include <cstdio>
 #include <ranges>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 namespace aa::ipc {
 namespace {
@@ -52,31 +48,11 @@ VideoSettings::VideoSettings(std::filesystem::path file, std::vector<protocol::V
     : file_(std::move(file)), profiles_(std::move(profiles)), operator_profiles_(operator_profiles) {}
 
 core::Result<void> VideoSettings::load() {
-    const int fd = ::open(file_.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) {
-        if (errno == ENOENT) return {};
-        return Error{ErrorCode::transport_io};
-    }
-    std::array<char, 128> data{};
-    struct stat info{};
-    if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode)) {
-        ::close(fd);
-        return Error{ErrorCode::transport_io};
-    }
-    std::size_t length = 0;
-    while (length < data.size()) {
-        const auto count = ::read(fd, data.data() + length, data.size() - length);
-        if (count < 0 && errno == EINTR) continue;
-        if (count < 0) {
-            ::close(fd);
-            return Error{ErrorCode::transport_io};
-        }
-        if (count == 0) break;
-        length += static_cast<std::size_t>(count);
-    }
-    ::close(fd);
-    if (length < 2 || length == data.size()) return Error{ErrorCode::config_invalid};
-    const std::string_view state{data.data(), length};
+    const auto read = read_state_file(file_, 128);
+    if (!read) return read.error();
+    if (!read.value()) return {};
+    const std::string_view state{*read.value()};
+    if (state.size() < 2) return Error{ErrorCode::config_invalid};
     const auto split = state.find('\n');
     if (split >= state.size() - 1 || state.back() != '\n') return Error{ErrorCode::config_invalid};
     const auto path = state.substr(0, split);
@@ -88,35 +64,11 @@ core::Result<void> VideoSettings::load() {
 }
 
 core::Result<void> VideoSettings::save(std::string_view path, std::string_view profile) {
-    auto temp = file_.string() + ".XXXXXX";
-    const auto data = std::string{path} + "\n" + std::string{profile} + "\n";
-    const int dir = ::open(file_.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir < 0) return Error{ErrorCode::transport_io};
-    const int fd = ::mkostemp(temp.data(), O_CLOEXEC);
-    if (fd < 0) {
-        ::close(dir);
-        return Error{ErrorCode::transport_io};
-    }
-    std::string_view pending{data};
-    while (!pending.empty()) {
-        const auto written = ::write(fd, pending.data(), pending.size());
-        if (written < 0 && errno == EINTR) continue;
-        if (written <= 0) break;
-        pending.remove_prefix(static_cast<std::size_t>(written));
-    }
-    const bool synced = pending.empty() && ::fsync(fd) == 0;
-    const bool closed = ::close(fd) == 0;
-    if (!synced || !closed || ::rename(temp.c_str(), file_.c_str()) != 0) {
-        ::unlink(temp.c_str());
-        ::close(dir);
-        return Error{ErrorCode::transport_io};
-    }
+    const auto written = write_state_file(file_, std::string{path} + "\n" + std::string{profile} + "\n");
+    if (!written && written.error().code() != ErrorCode::trust_store_not_durable) return written;
     path_ = path;
     profile_ = profile;
-    const bool durable = ::fsync(dir) == 0;
-    ::close(dir);
-    if (!durable) return Error{ErrorCode::trust_store_not_durable};
-    return {};
+    return written;
 }
 
 core::Result<void> VideoSettings::set_path(std::string_view path) {

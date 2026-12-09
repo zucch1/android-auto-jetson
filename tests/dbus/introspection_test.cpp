@@ -56,7 +56,9 @@ using aa::ipc::ControlMethod;
                                        ControlMethod::set_video_profile,
                                        ControlMethod::report_video_path,
                                        ControlMethod::set_content_margins,
-                                       ControlMethod::get_content_margins_status}) {
+                                       ControlMethod::get_content_margins_status,
+                                       ControlMethod::get_display_description,
+                                       ControlMethod::set_display_description}) {
         names.insert(aa::ipc::wire_name(method));
     }
     return names;
@@ -96,7 +98,7 @@ TEST(Introspection, InterfaceConstantsMatchGeneratedContract) {
     EXPECT_EQ(aa::ipc::kContractInterface, aa::ipc::dbus_contract::kInterfaceName);
     EXPECT_EQ(aa::ipc::kContractObjectPath, aa::ipc::dbus_contract::kObjectPath);
     EXPECT_EQ(aa::ipc::contract_semver(), aa::ipc::dbus_contract::kContractSemVer);
-    EXPECT_EQ(aa::ipc::contract_semver(), "1.6.0");
+    EXPECT_EQ(aa::ipc::contract_semver(), "1.7.0");
     EXPECT_EQ(aa::ipc::kContractMajor, 1U);
     const auto major = aa::ipc::contract_major(aa::ipc::kContractInterface);
     ASSERT_TRUE(major.has_value());
@@ -189,7 +191,7 @@ TEST(Introspection, SemVerMetadataIsPresentOnTheInterface) {
     // When/Then: both SemVer carriers (annotation and property) are present
     // and name the same contract version.
     const std::string_view annotation =
-        "org.custom.AndroidAutoReceiver1.ContractSemVer\" value=\"1.6.0\"";
+        "org.custom.AndroidAutoReceiver1.ContractSemVer\" value=\"1.7.0\"";
     const std::string_view property = "name=\"ContractSemVer\" type=\"s\" access=\"read\"";
     EXPECT_NE(xml.find(annotation), std::string_view::npos);
     EXPECT_NE(xml.find(property), std::string_view::npos);

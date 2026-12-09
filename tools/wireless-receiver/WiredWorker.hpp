@@ -105,6 +105,39 @@ inline std::optional<WiredCandidate> find_wired_candidate(
     return found.front();
 }
 
+// The worker advertises exactly this screen: the supervisor's operator flags
+// combined with the consumer's display description and content margins, in
+// the first profile's pixels. The worker re-validates it against its offer.
+inline void append_screen_arguments(std::vector<std::string>& arguments, const config::Screen& screen) {
+    const auto add = [&](std::string_view field, std::uint32_t value) {
+        arguments.push_back("--screen-" + std::string{field});
+        arguments.push_back(std::to_string(value));
+    };
+    const auto add_optional = [&](std::string_view field, const std::optional<std::uint32_t>& value) {
+        if (value) add(field, *value);
+    };
+    const auto add_insets = [&](std::string_view prefix, const std::optional<config::ScreenInsets>& insets) {
+        if (!insets) return;
+        add(std::string{prefix} + "-top", insets->top);
+        add(std::string{prefix} + "-bottom", insets->bottom);
+        add(std::string{prefix} + "-left", insets->left);
+        add(std::string{prefix} + "-right", insets->right);
+    };
+    if (!config::experimental_screen_field(screen).empty()) {
+        arguments.emplace_back("--screen-experimental-geometry");
+    }
+    if (screen.density != config::Screen{}.density) add("density", screen.density);
+    add_optional("real-density", screen.real_density);
+    add_optional("pixel-aspect-ratio-e4", screen.pixel_aspect_ratio_e4);
+    add_optional("decoder-additional-depth", screen.decoder_additional_depth);
+    add_optional("width-margin", screen.width_margin);
+    add_optional("height-margin", screen.height_margin);
+    add_optional("theme", screen.theme);
+    add_insets("margins", screen.margins);
+    add_insets("content-insets", screen.content_insets);
+    add_insets("stable-content-insets", screen.stable_content_insets);
+}
+
 class WiredWorker final {
 public:
     WiredWorker() = default;
@@ -122,7 +155,7 @@ public:
                              const std::filesystem::path& store,
                              int input,
                              const std::vector<protocol::VideoProfile>& profiles = config::default_video_profiles(),
-                             std::optional<config::ScreenInsets> margins = {}) {
+                             const config::Screen& screen = {}) {
         if (pid_ > 0) return false;
         int handoff[2]{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) {
@@ -138,13 +171,7 @@ public:
             offer += config::video_profile_name(profile);
         }
         arguments.insert(arguments.end(), {"--video-profiles", std::move(offer), "--exact-video-profiles"});
-        if (margins) {
-            arguments.insert(arguments.end(), {"--screen-experimental-geometry",
-                "--screen-margins-top", std::to_string(margins->top),
-                "--screen-margins-bottom", std::to_string(margins->bottom),
-                "--screen-margins-left", std::to_string(margins->left),
-                "--screen-margins-right", std::to_string(margins->right)});
-        }
+        append_screen_arguments(arguments, screen);
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);

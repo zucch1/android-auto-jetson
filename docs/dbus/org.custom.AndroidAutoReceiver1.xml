@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.6.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.7.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -226,9 +226,22 @@
       <arg name="right" type="u" direction="in"/>
       <arg name="outcome" type="s" direction="out"/>
     </method>
-    <!-- 1.6.0 adds the optional "reason" key (offer_unchecked). -->
+    <!-- 1.6.0 adds the optional "reason" key (offer_unchecked). 1.7.0 adds
+         "width_margin" and "height_margin" when the session advertised
+         stream margins. -->
     <method name="GetContentMarginsStatus">
       <arg name="status" type="a{ss}" direction="out"/>
+    </method>
+
+    <!-- 1.7.0. Active consumer only. Detect display.description. The screen
+         description the receiver advertises to the phone: consumer fields
+         replace the operator's, and apply at the next phone session.
+         Decimal string values only; no identifiers. -->
+    <method name="GetDisplayDescription">
+      <arg name="description" type="a{ss}" direction="out"/>
+    </method>
+    <method name="SetDisplayDescription">
+      <arg name="fields" type="a{ss}" direction="in"/>
     </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->

@@ -4,6 +4,7 @@
 #include "../video_capabilities.hpp"
 #include "../video_handoff.hpp"
 #include "../video_profile_status.hpp"
+#include "../screen_description.hpp"
 //
 // Wired end-to-end receiver entry point (task 30 phase-B harness driver): the
 // composed receiver for the real approved phone over USB/AOA. It wires the
@@ -475,33 +476,8 @@ aa::core::Result<bool> receive_with_audio(aa::app::WiredSession &session,
     return received;
 }
 
-// Numeric installer settings contain no phone identifiers or credentials.
-void append_screen_insets(std::string& line, std::string_view name,
-                          const std::optional<aa::config::ScreenInsets>& value) {
-    line.append(",\"").append(name).append("\":");
-    if (!value) { line += "null"; return; }
-    line += "{\"top\":" + std::to_string(value->top)
-        + ",\"bottom\":" + std::to_string(value->bottom)
-        + ",\"left\":" + std::to_string(value->left)
-        + ",\"right\":" + std::to_string(value->right) + "}";
-}
-
-std::string screen_description_event(const aa::config::Screen &screen) {
-    std::string screen_event = "{\"event\":\"screen_description\",\"density\":" + std::to_string(screen.density);
-    const auto add_screen_field = [&](const char* name, const std::optional<std::uint32_t>& value) {
-        screen_event += ",\"" + std::string{name} + "\":" + (value ? std::to_string(*value) : "null");
-    };
-    add_screen_field("real_density", screen.real_density);
-    add_screen_field("pixel_aspect_ratio_e4", screen.pixel_aspect_ratio_e4);
-    add_screen_field("decoder_additional_depth", screen.decoder_additional_depth);
-    add_screen_field("width_margin", screen.width_margin);
-    add_screen_field("height_margin", screen.height_margin);
-    add_screen_field("theme", screen.theme);
-    append_screen_insets(screen_event, "margins", screen.margins);
-    append_screen_insets(screen_event, "content_insets", screen.content_insets);
-    append_screen_insets(screen_event, "stable_content_insets", screen.stable_content_insets);
-    return screen_event + "}";
-}
+using aa::tools::append_screen_insets;
+using aa::tools::screen_description_event;
 
 std::string live_ui_config_event(aa::channels::AvSink::UiConfigEvent event,
                                  const aa::protocol::VideoUiConfig& config) {
@@ -977,7 +953,14 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         bus = &resumable.bus.value();
     }
     log_line(screen_description_event(screen));
-    if (!experimental.empty() && !(experimental == "margins" && (supervisor_pid || session_config.content_margins))) {
+    // A consumer API crops what it can read: ui margins from any content
+    // margin owner, stream margins only from the supervisor's (1.7.0 status
+    // keys). Non-square pixels are never corrected.
+    const bool square_pixels = screen.pixel_aspect_ratio_e4.value_or(10000) == 10000;
+    const bool stream_margins = screen.width_margin.value_or(0) != 0 || screen.height_margin.value_or(0) != 0;
+    const bool consumer_crops = square_pixels &&
+        (stream_margins ? supervisor_pid != 0 : (supervisor_pid != 0 || session_config.content_margins != nullptr));
+    if (!experimental.empty() && !consumer_crops) {
         log_line("{\"event\":\"screen_experimental\",\"warning\":\"" + std::string{experimental}
                  + " is advertised but the display does not crop to it and touch is not mapped through it; "
                    "expect a wrong touch mapping and a cropped or offset picture\"}");

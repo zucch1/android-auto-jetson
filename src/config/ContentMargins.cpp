@@ -21,11 +21,6 @@ Screen with_margins(Screen screen, ContentMargins::Geometry value, ScreenExtent 
     return screen;
 }
 
-// The screen select() carries an echoed geometry to when the phone selects
-// `to` on the same link without a new discovery. set() checks it for every
-// stream in the active offer, so a reselection cannot shrink the pane.
-Screen carried(ContentMargins::Geometry echoed, ScreenExtent to) { return with_margins({}, echoed, to); }
-
 bool keeps_floor(const Screen& screen, ScreenExtent extent) {
     return invalid_screen_field(screen, extent.width, extent.height).empty() && !pane_too_small(screen, extent);
 }
@@ -50,6 +45,57 @@ std::vector<ScreenExtent> union_of(const std::vector<ContentMargins::Offer>& off
 ContentMargins::ContentMargins(Screen baseline, std::vector<Offer> offers)
     : baseline_(std::move(baseline)), offers_(non_empty(std::move(offers))), supported_(union_of(offers_)) {}
 
+Screen ContentMargins::stream_margins(ScreenExtent to) const {
+    Screen source;
+    if (primary_) {
+        source = scale_screen(advertised_, *primary_, to);
+    } else if (!supported_.empty()) {
+        source = scale_screen(baseline_, supported_.front(), to);
+    }
+    Screen out;
+    out.width_margin = source.width_margin;
+    out.height_margin = source.height_margin;
+    return out;
+}
+
+// The screen select() carries an echoed geometry to when the phone selects
+// `to` on the same link without a new discovery. set() checks it for every
+// stream in the active offer, so a reselection cannot shrink the pane. The
+// session's stream margins stay in place, so they count against the floor.
+Screen ContentMargins::carried(Geometry echoed, ScreenExtent to) const {
+    return with_margins(stream_margins(to), echoed, to);
+}
+
+bool ContentMargins::startup_valid(const Screen& baseline, const std::optional<Geometry>& request) const {
+    if (offers_.empty()) return false;
+    for (const auto& offer : offers_) {
+        const auto primary = offer.front();
+        auto startup = scale_screen(baseline, supported_.front(), primary);
+        if (request) startup = with_margins(std::move(startup), *request, primary);
+        if (!invalid_offered_screen(startup, offer).empty()) return false;
+    }
+    return true;
+}
+
+core::Result<void> ContentMargins::check_baseline(const Screen& baseline) {
+    const std::lock_guard lock(mutex_);
+    if (!startup_valid(baseline, requested_)) return Error{ErrorCode::invalid_argument};
+    return {};
+}
+
+core::Result<void> ContentMargins::set_baseline(Screen baseline) {
+    const std::lock_guard lock(mutex_);
+    if (!startup_valid(baseline, requested_)) return Error{ErrorCode::invalid_argument};
+    baseline_ = std::move(baseline);
+    return {};
+}
+
+std::optional<ContentMargins::Advertised> ContentMargins::advertised() {
+    const std::lock_guard lock(mutex_);
+    if (!primary_) return std::nullopt;
+    return Advertised{*primary_, advertised_};
+}
+
 core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock::time_point now) {
     const std::lock_guard lock(mutex_);
     expire(now);
@@ -71,11 +117,7 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
     // A request may also lead any later session: check the startup screen
     // begin() would advertise for every offer this receiver can send, scaled
     // to each stream the phone may select from it.
-    for (const auto& offer : offers_) {
-        const auto primary = offer.front();
-        const auto startup = with_margins(scale_screen(baseline_, supported_.front(), primary), value, primary);
-        if (!invalid_offered_screen(startup, offer).empty()) return Error{ErrorCode::invalid_argument};
-    }
+    if (!startup_valid(baseline_, value)) return Error{ErrorCode::invalid_argument};
     requested_ = value;
     skipped_ = false;
     if (!effective_) {
@@ -93,7 +135,13 @@ core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock:
 ContentMargins::Status ContentMargins::status(Clock::time_point now) {
     const std::lock_guard lock(mutex_);
     expire(now);
-    return {outcome_, effective_, skipped_};
+    Status result{outcome_, effective_, skipped_};
+    if (effective_ && primary_) {
+        const auto stream = scale_screen(advertised_, *primary_, effective_->extent);
+        result.width_margin = stream.width_margin.value_or(0);
+        result.height_margin = stream.height_margin.value_or(0);
+    }
+    return result;
 }
 
 Screen ContentMargins::begin(std::span<const ScreenExtent> offer, bool live) {

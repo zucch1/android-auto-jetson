@@ -104,6 +104,34 @@ std::vector<std::byte> make_fragmented_idr(std::size_t total_bytes, std::uint8_t
     return out;
 }
 
+TEST(ManagedWiredWorker, ScreenArgumentsCarryTheAdvertisedDescription) {
+    std::vector<std::string> defaults;
+    wr::append_screen_arguments(defaults, {});
+    EXPECT_TRUE(defaults.empty());
+
+    aa::config::Screen screen;
+    screen.density = 240;
+    screen.real_density = 210;
+    screen.content_insets = aa::config::ScreenInsets{1, 2, 3, 4};
+    std::vector<std::string> described;
+    wr::append_screen_arguments(described, screen);
+    EXPECT_EQ(described, (std::vector<std::string>{
+        "--screen-density", "240", "--screen-real-density", "210",
+        "--screen-content-insets-top", "1", "--screen-content-insets-bottom", "2",
+        "--screen-content-insets-left", "3", "--screen-content-insets-right", "4"}));
+
+    // Margins and stream margins carry the worker's experimental opt-in.
+    aa::config::Screen margined;
+    margined.width_margin = 160;
+    margined.margins = aa::config::ScreenInsets{0, 0, 640, 0};
+    std::vector<std::string> gated;
+    wr::append_screen_arguments(gated, margined);
+    EXPECT_EQ(gated, (std::vector<std::string>{
+        "--screen-experimental-geometry", "--screen-width-margin", "160",
+        "--screen-margins-top", "0", "--screen-margins-bottom", "0",
+        "--screen-margins-left", "640", "--screen-margins-right", "0"}));
+}
+
 TEST(ManagedWiredWorker, FindsApprovedSerialOnAnotherPortAndRemembersAccessoryLocation) {
     Scratch scratch;
     ASSERT_FALSE(scratch.path.empty());

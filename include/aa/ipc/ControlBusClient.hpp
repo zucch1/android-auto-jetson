@@ -73,6 +73,10 @@ public:
     [[nodiscard]] core::Result<void> stop_projection();
     [[nodiscard]] core::Result<std::string> set_content_margins(config::ContentMargins::Geometry);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_content_margins_status();
+    // 1.7.0 display.description. A refused description is invalid_argument;
+    // trust_store_not_durable means it was saved without a directory sync.
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_display_description();
+    [[nodiscard]] core::Result<void> set_display_description(const std::map<std::string, std::string>&);
     // Starts or collects one status call on the registered connection.
     // Empty means a reply is outstanding. Drive reads with wait_signal(0).
     [[nodiscard]] core::Result<std::optional<std::map<std::string, std::string>>> poll_content_margins_status();

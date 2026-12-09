@@ -12,6 +12,7 @@
 #include <aa/ipc/ControlDispatcher.hpp>
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/VideoSettings.hpp>
+#include <aa/ipc/DisplaySettings.hpp>
 #include <aa/config/VideoProfiles.hpp>
 
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
@@ -32,6 +33,7 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -475,7 +477,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x36, 0x2e, 0x30, 0x00};
+                                             0x31, 0x2e, 0x37, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -483,7 +485,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.6.0");
+    EXPECT_EQ(value.value(), "1.7.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -507,7 +509,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     const std::vector<std::uint8_t> expected{
         0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
-        0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x36,
+        0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x37,
         0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
@@ -525,7 +527,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.6.0");
+    EXPECT_EQ(value.value(), "1.7.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -548,7 +550,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.6.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.7.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -728,7 +730,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.6.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.7.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1291,6 +1293,78 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     EXPECT_TRUE(removed.begin_phone({}).empty());
     removed.retire_phone();
     EXPECT_EQ(removed.status({}, true).at("profile.status"), "profile_unavailable");
+}
+
+TEST(BusBoundary, DisplayDescriptionRoundTripsOverTheBusAndPersists) {
+    auto directory = (std::filesystem::temp_directory_path() / "aa-display-description-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    const auto file = std::filesystem::path(directory) / "display-description";
+    aa::config::Screen operator_screen;
+    operator_screen.real_density = 200;
+    aa::config::ContentMargins margins{operator_screen, {{{1280, 720}, {800, 480}}}};
+    aa::ipc::DisplaySettings settings(file, operator_screen, false, margins);
+    ASSERT_TRUE(settings.load());
+    aa::ipc::ProjectionPolicy policy{.ready = true, .display = &settings};
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones, nullptr, {}, &policy, {}, &margins});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    auto outsider = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client && outsider);
+    const auto caps = client.value().get_capabilities();
+    ASSERT_TRUE(caps);
+    EXPECT_EQ(caps.value().at("display.description"), "true");
+    EXPECT_EQ(caps.value().at("display.description.experimental_geometry"), "false");
+    EXPECT_EQ(client.value().get_display_description().error().code(), ErrorCode::ipc_consumer_rejected);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    EXPECT_EQ(outsider.value().get_display_description().error().code(), ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(outsider.value().set_display_description({{"density", "240"}}).error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+
+    const auto initial = client.value().get_display_description();
+    ASSERT_TRUE(initial);
+    EXPECT_EQ(initial.value().at("request.status"), "none");
+    EXPECT_EQ(initial.value().at("default.density"), "160");
+    EXPECT_EQ(initial.value().at("default.real_density"), "200");
+    EXPECT_EQ(initial.value().at("takes_effect"), "next_session");
+
+    const std::map<std::string, std::string> request{
+        {"density", "automatic"},
+        {"content_insets.top", "8"}, {"content_insets.bottom", "8"},
+        {"content_insets.left", "16"}, {"content_insets.right", "16"},
+        {"stable_content_insets.top", "8"}, {"stable_content_insets.bottom", "8"},
+        {"stable_content_insets.left", "16"}, {"stable_content_insets.right", "16"},
+        {"width", "1280"}, {"height", "720"}};
+    ASSERT_TRUE(client.value().set_display_description(request));
+    EXPECT_EQ(client.value().set_display_description({{"width_margin", "100"}, {"width", "1280"},
+                                                      {"height", "720"}}).error().code(),
+              ErrorCode::invalid_argument);
+    EXPECT_EQ(client.value().set_display_description({{"ui_theme", "1"}}).error().code(),
+              ErrorCode::invalid_argument);
+    const auto saved = client.value().get_display_description();
+    ASSERT_TRUE(saved);
+    EXPECT_EQ(saved.value().at("request.status"), "active");
+    EXPECT_EQ(saved.value().at("requested.density"), "automatic");
+    // Automatic density from the operator's real density 200: bucket 160.
+    EXPECT_EQ(saved.value().at("planned.density"), "160");
+    EXPECT_EQ(saved.value().at("planned.real_density"), "200");
+    EXPECT_EQ(saved.value().at("planned.stable_content_insets.left"), "16");
+
+    aa::config::ContentMargins reopened_margins{operator_screen, {{{1280, 720}, {800, 480}}}};
+    aa::ipc::DisplaySettings reopened(file, operator_screen, false, reopened_margins);
+    ASSERT_TRUE(reopened.load());
+    const auto advertised = reopened_margins.begin(std::array<aa::config::ScreenExtent, 2>{{{1280, 720}, {800, 480}}});
+    EXPECT_EQ(advertised.content_insets, (aa::config::ScreenInsets{8, 8, 16, 16}));
+    EXPECT_EQ(advertised.real_density, 200U);
 }
 
 } // namespace

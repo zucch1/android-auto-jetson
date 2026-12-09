@@ -510,7 +510,7 @@ def check_contract(root: Path) -> list[Violation]:
             # Check runtime capability literals, excluding base capabilities
             # such as display.viewport that belong to the GetCapabilities row.
             runtime_caps = set(re.findall(
-                r'"((?:(?:projection|transport|video)\.[a-z_]+(?:\.[a-z_]+)*|display\.live_margins(?:\.[a-z_]+)*))"',
+                r'"((?:(?:projection|transport|video)\.[a-z_]+(?:\.[a-z_]+)*|display\.(?:live_margins|description)(?:\.[a-z_]+)*))"',
                 control_service.read_text(encoding="utf-8"),
             ))
             documented_caps = {

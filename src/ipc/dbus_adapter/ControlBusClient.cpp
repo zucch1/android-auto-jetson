@@ -88,10 +88,10 @@ constexpr std::string_view kMarginsStatus = "GetContentMarginsStatus";
 }
 
 core::Result<std::map<std::string, std::string>> parse_map_reply(
-    std::span<const std::uint8_t> body, std::size_t max_entries = 16) {
+    std::span<const std::uint8_t> body, std::size_t max_entries = 16, std::size_t max_bytes = 4096) {
     Cursor cursor(body);
     const auto length = cursor.read_u32();
-    if (!length.has_value() || length.value() > 4096 || !cursor.align(8)) {
+    if (!length.has_value() || length.value() > max_bytes || !cursor.align(8)) {
         return Error{ErrorCode::ipc_malformed_request};
     }
     const std::size_t end = cursor.position() + length.value();
@@ -663,6 +663,32 @@ core::Result<std::string> ControlBusClient::set_content_margins(config::ContentM
         return Error{ErrorCode::ipc_malformed_request};
     }
     return outcome.value();
+}
+
+core::Result<std::map<std::string, std::string>> ControlBusClient::get_display_description() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("GetDisplayDescription", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) return Error{error_code_for(reply.value().error_name)};
+    return parse_map_reply(reply.value().body, 96, 16384);
+}
+
+core::Result<void> ControlBusClient::set_display_description(const std::map<std::string, std::string>& fields) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_string_map(fields);
+    const auto reply = impl_->exchange("SetDisplayDescription", "a{ss}", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        // A well-formed body: InvalidArgs is the receiver refusing the values.
+        if (reply.value().error_name == "org.freedesktop.DBus.Error.InvalidArgs") {
+            return Error{ErrorCode::invalid_argument};
+        }
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    if (!reply.value().body.empty()) return Error{ErrorCode::ipc_malformed_request};
+    return {};
 }
 
 core::Result<std::map<std::string, std::string>> ControlBusClient::get_content_margins_status() {
