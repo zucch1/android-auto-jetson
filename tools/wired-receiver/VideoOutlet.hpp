@@ -501,6 +501,15 @@ public:
         if (!pending_queue_.empty()) {
             if (const auto drained = drain_pending_locked(lock); !drained) { return drained.error(); }
         }
+        if (idr_coordinator_.forced_transition_owed() && projecting_locked()) {
+            // Apply now (#221): a live path switch waits for a forced focus
+            // transition. Asked during the transition cooldown, or after a
+            // send that failed, it is still owed: keep driving it here, since
+            // a phone that ignores nudges (the A26) sends no keyframe and no
+            // other path asks again while deltas flow.
+            if (auto idr = maybe_request_idr_locked(lock, "settings_apply"); !idr) { return idr.error(); }
+            if (idr_dispatching_.load(std::memory_order_acquire)) { return {}; }
+        }
         if (startup_idr_wait_ && producer_.has_value() && projecting_locked()) {
             // The phone can be silent while starting its encoder. Keep the
             // coordinator running even without a delta frame or consumer IPC.

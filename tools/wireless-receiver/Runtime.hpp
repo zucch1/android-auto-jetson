@@ -182,9 +182,8 @@ struct Runtime final {
         if (recovery_session && !recovery_session->outbound_in_progress()) {
             recovery_session->service_content_margins();
             // Apply now (#221): the phone's answer to live insets.
-            if (const auto applied = recovery_session->take_live_insets_result(std::chrono::steady_clock::now());
-                applied && live_apply) {
-                live_apply->insets_result(*applied);
+            while (const auto result = recovery_session->take_live_insets_result(std::chrono::steady_clock::now())) {
+                if (live_apply) live_apply->insets_result(result->id, result->applied, Clock::now());
             }
             if (auto pending = recovery_session->service_pending_video_idr(); !pending) {
                 report("idr recovery", pending.error().code());

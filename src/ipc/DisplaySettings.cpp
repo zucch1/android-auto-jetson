@@ -262,12 +262,14 @@ DisplayFields DisplaySettings::status(std::optional<Viewport> viewport) {
         out.emplace("reference.width", std::to_string(supported.front().width));
         out.emplace("reference.height", std::to_string(supported.front().height));
     }
-    // 1.9.0: how ApplySettingsNow applies the description (a new phone
-    // session) and each field; the insets go out live.
-    out.emplace("takes_effect", std::string{to_string(TakesEffect::reconnect)});
+    // `takes_effect` keeps its 1.8.0 value: without ApplySettingsNow every
+    // field waits for the next phone session. 1.9.0 adds `apply_class`: how
+    // ApplySettingsNow applies the description and each field.
+    out.emplace("takes_effect", "next_session");
+    out.emplace("apply_class", std::string{to_string(ApplyClass::reconnect)});
     for (const auto* field : {"density", "real_density", "pixel_aspect_ratio_e4", "width_margin", "height_margin",
                               "content_insets", "stable_content_insets"}) {
-        out.emplace(std::string{"takes_effect."} + field, std::string{to_string(display_field_takes_effect(field))});
+        out.emplace(std::string{"apply_class."} + field, std::string{to_string(display_field_apply_class(field))});
     }
     out.emplace("experimental_geometry", experimental_geometry_ ? "true" : "false");
     out.emplace("request.status", !saved_ ? "none" : active_ ? "active" : "not_applicable");

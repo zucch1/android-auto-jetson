@@ -100,7 +100,7 @@ std::atomic<bool> g_managed_idr{false};
 // the session thread.
 std::atomic<bool> g_forced_keyframe{false};
 std::mutex g_live_insets_mutex;
-std::optional<std::array<std::uint32_t, 8>> g_live_insets;
+std::optional<aa::tools::VideoHandoffInsets> g_live_insets;
 
 void log_line(const std::string &json) {
     auto *writer = aa::wired_receiver::active_stdout_log.load();
@@ -1207,7 +1207,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     bool in_receive_poll = false;
     std::optional<aa::protocol::VideoProfile> reported_profile;
     std::string pending_profile_status;
-    std::string pending_insets_status;
+    // Apply now (#221) tokens for the supervisor: insets answers and link resets.
+    std::deque<std::string> pending_status;
+    std::uint64_t reported_link_epoch = 0;
     auto service_video_recovery = [&]() -> bool {
         if (in_video_recovery) {
             return true;
@@ -1242,24 +1244,30 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 return false;
             }
         }
-        if (std::optional<std::array<std::uint32_t, 8>> insets; [&] {
+        if (std::optional<aa::tools::VideoHandoffInsets> insets; [&] {
                 const std::lock_guard lock(g_live_insets_mutex);
                 insets = std::exchange(g_live_insets, std::nullopt);
                 return insets.has_value();
             }()) {
-            const auto& v = *insets;
-            session.queue_live_insets({v[0], v[1], v[2], v[3]}, {v[4], v[5], v[6], v[7]});
+            session.queue_live_insets(aa::tools::from_video_handoff_insets(*insets));
         }
         session.service_content_margins();
-        if (const auto applied = session.take_live_insets_result(std::chrono::steady_clock::now())) {
-            pending_insets_status = *applied ? aa::tools::kLiveInsetsAppliedToken : aa::tools::kLiveInsetsFailedToken;
+        // A new link inside this worker re-advertised the launch screen: the
+        // supervisor forgets insets it confirmed on the old one (#356 P2-1).
+        if (session.link_epoch() != reported_link_epoch) {
+            if (reported_link_epoch != 0) pending_status.push_back(std::string{aa::tools::kLinkResetToken});
+            reported_link_epoch = session.link_epoch();
+        }
+        while (const auto result = session.take_live_insets_result(std::chrono::steady_clock::now())) {
+            pending_status.push_back(aa::tools::live_insets_status(result->id, result->applied));
             log_line_nonblocking(std::string{"{\"event\":\"live_insets\",\"outcome\":\""} +
-                                 (*applied ? "applied" : "not_acknowledged") + "\"}");
+                                 (result->applied ? "applied" : "not_acknowledged") + "\"}");
         }
-        if (!pending_insets_status.empty() && video_handoff_fd >= 0 &&
-            aa::tools::send_video_profile_status(video_handoff_fd, pending_insets_status)) {
-            pending_insets_status.clear();
+        while (!pending_status.empty() && video_handoff_fd >= 0 &&
+               aa::tools::send_video_profile_status(video_handoff_fd, pending_status.front())) {
+            pending_status.pop_front();
         }
+        if (video_handoff_fd < 0) pending_status.clear();
         if (!video_outlet.idr_dispatching() && g_forced_keyframe.exchange(false)) {
             const auto idr = video_outlet.request_idr_forced("settings_apply");
             if (!idr) {

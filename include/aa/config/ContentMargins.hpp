@@ -16,6 +16,15 @@
 
 namespace aa::config {
 
+// Apply now (#221): one live content/stable insets update, for the stream it
+// was checked against. `id` correlates the session's answer with the request.
+struct LiveInsetsRequest final {
+    std::uint32_t id{};
+    ScreenExtent stream{};
+    ScreenInsets content{};
+    ScreenInsets stable{};
+};
+
 // One owner for the receiver's preference and the phone's current geometry.
 // The wired D-Bus dispatcher and the media pump may run on separate threads.
 class ContentMargins final {
@@ -109,6 +118,15 @@ public:
     [[nodiscard]] bool refused();
     void select(std::optional<ScreenExtent>);
     void end();
+
+    // Apply now (#221): why live content/stable insets for `stream` would
+    // break the screen rules or the pane floor on the phone, laid out as it
+    // lays them out (the session's advertised screen scaled to `stream`, with
+    // the content margins in effect there). Empty: they are fine. The
+    // supervisor checks before it asks; the session checks again right before
+    // it sends, against the stream really running.
+    [[nodiscard]] std::string_view live_insets_problem(ScreenExtent stream, ScreenInsets content,
+                                                       ScreenInsets stable);
 
     [[nodiscard]] std::optional<ScreenInsets> take(Clock::time_point);
     void sent_failed();

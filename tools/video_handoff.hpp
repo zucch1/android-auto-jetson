@@ -8,6 +8,7 @@
 // negotiated limits so the child borrows the socket without SHUT_WR ownership
 // and preserves monotonic frame/sequence counters across worker restarts.
 
+#include <aa/config/ContentMargins.hpp>
 #include <aa/core/Result.hpp>
 #include <aa/core/Time.hpp>
 #include <aa/ipc/VideoChannel.hpp>
@@ -36,10 +37,22 @@ enum class VideoHandoffKind : std::uint32_t {
     keyframe = 4,
 };
 
-// kind = insets: content then stable content insets (top, bottom, left, right).
+// kind = insets: the request id, the stream width and height it was checked
+// for, then content and stable content insets (top, bottom, left, right).
+using VideoHandoffInsets = std::array<std::uint32_t, 11>;
+
+[[nodiscard]] inline VideoHandoffInsets to_video_handoff_insets(const config::LiveInsetsRequest& r) noexcept {
+    return {r.id, r.stream.width, r.stream.height,
+            r.content.top, r.content.bottom, r.content.left, r.content.right,
+            r.stable.top, r.stable.bottom, r.stable.left, r.stable.right};
+}
+
+[[nodiscard]] inline config::LiveInsetsRequest from_video_handoff_insets(const VideoHandoffInsets& v) noexcept {
+    return {v[0], {v[1], v[2]}, {v[3], v[4], v[5], v[6]}, {v[7], v[8], v[9], v[10]}};
+}
 struct VideoHandoffInsetsPacket final {
     std::uint32_t kind{};
-    std::array<std::uint32_t, 8> values{};
+    VideoHandoffInsets values{};
 };
 
 struct VideoHandoffPacket final {
@@ -52,7 +65,7 @@ struct VideoHandoffPacket final {
 struct VideoHandoffEvent final {
     VideoHandoffKind kind{VideoHandoffKind::clear};
     std::optional<ipc::VideoProducer> producer{};
-    std::array<std::uint32_t, 8> insets{};
+    VideoHandoffInsets insets{};
 };
 
 [[nodiscard]] inline bool send_video_handoff_bytes(int channel_fd, const void* data, std::size_t size) noexcept {
@@ -68,7 +81,7 @@ struct VideoHandoffEvent final {
     return sent == static_cast<ssize_t>(size);
 }
 
-[[nodiscard]] inline bool send_video_handoff_insets(int channel_fd, const std::array<std::uint32_t, 8>& values) noexcept {
+[[nodiscard]] inline bool send_video_handoff_insets(int channel_fd, const VideoHandoffInsets& values) noexcept {
     const VideoHandoffInsetsPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::insets), values};
     return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));
 }

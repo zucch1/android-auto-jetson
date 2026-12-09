@@ -202,13 +202,23 @@ class WiredSession final {
 
     void service_content_margins();
     // Apply now (#221): queue one live insets update for the video channel.
-    // service_content_margins() sends it outside an outbound message; the
-    // phone's 0x800A echo confirms it within kLiveInsetsTimeout. A newer
-    // queue replaces an unsent one and drops the wait for a sent one.
+    // service_content_margins() sends it outside an outbound message, but
+    // only when the running stream is still `request.stream` and the insets
+    // still keep the screen rules and pane floor there (else it fails
+    // unsent). The phone's 0x800A echo confirms it within kLiveInsetsTimeout.
+    // A newer queue replaces an unsent or unconfirmed one, which then fails.
     static constexpr auto kLiveInsetsTimeout = std::chrono::milliseconds{750};
-    void queue_live_insets(config::ScreenInsets content, config::ScreenInsets stable);
-    // The result of the last queued insets, once: true when echoed.
-    [[nodiscard]] std::optional<bool> take_live_insets_result(std::chrono::steady_clock::time_point now);
+    void queue_live_insets(const config::LiveInsetsRequest& request);
+    struct LiveInsetsResult final {
+        std::uint32_t id{};
+        bool applied{};
+        friend bool operator==(const LiveInsetsResult&, const LiveInsetsResult&) = default;
+    };
+    // One settled request (oldest first), once each.
+    [[nodiscard]] std::optional<LiveInsetsResult> take_live_insets_result(std::chrono::steady_clock::time_point now);
+    // Counts links (attach_transport): a new link re-advertises the launch
+    // screen, so insets confirmed on an earlier link are gone.
+    [[nodiscard]] std::uint64_t link_epoch() const noexcept { return link_epoch_; }
     [[nodiscard]] bool video_projecting() const noexcept;
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_video_profile() const noexcept;
     // During an outbound message, success admits a coalesced pending request;
@@ -303,13 +313,12 @@ class WiredSession final {
     void observe_ui_config(channels::AvSink&);
     void note_ui_echo(const protocol::VideoUiConfig&);
     void service_live_insets(channels::AvSink&);
-    struct LiveInsets final {
-        config::ScreenInsets content{}, stable{};
-    };
-    std::optional<LiveInsets> live_insets_queued_{};
-    std::optional<LiveInsets> live_insets_sent_{};
+    void settle_live_insets(std::uint32_t id, bool applied);
+    std::optional<config::LiveInsetsRequest> live_insets_queued_{};
+    std::optional<config::LiveInsetsRequest> live_insets_sent_{};
     std::chrono::steady_clock::time_point live_insets_deadline_{};
-    std::optional<bool> live_insets_result_{};
+    std::vector<LiveInsetsResult> live_insets_results_{};
+    std::uint64_t link_epoch_{};
     void reset_owned_av() noexcept;
     [[nodiscard]] core::Result<std::size_t>
     send_payload(const protocol::ServiceDiscoveryResponse &response);

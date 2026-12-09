@@ -272,15 +272,12 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     // Apply now (#221): live insets through the running transport, one
     // controlled restart for reconnect-class settings, outcome as a signal.
     ipc::LiveApply live_apply{video_settings, display, margins, {
-        [&](config::ScreenInsets content, config::ScreenInsets stable) -> core::Result<void> {
+        [&](const config::LiveInsetsRequest& request) -> core::Result<void> {
             if (policy.active_transport == ipc::ProjectionTransport::wired) {
-                if (wired.send_insets({content.top, content.bottom, content.left, content.right,
-                                       stable.top, stable.bottom, stable.left, stable.right})) {
-                    return {};
-                }
+                if (wired.send_insets(request)) return {};
             } else if (policy.active_transport == ipc::ProjectionTransport::wireless) {
                 if (auto* session = receiver.session()) {
-                    session->queue_live_insets(content, stable);
+                    session->queue_live_insets(request);
                     return {};
                 }
             }
@@ -399,8 +396,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             for (unsigned i = 0; i < 8; ++i) {
                 const auto status = wired.receive_profile_status();
                 if (status.empty()) break;
-                if (status == tools::kLiveInsetsAppliedToken || status == tools::kLiveInsetsFailedToken) {
-                    live_apply.insets_result(status == tools::kLiveInsetsAppliedToken);
+                if (const auto insets = tools::parse_live_insets_status(status)) {
+                    live_apply.insets_result(insets->id, insets->applied, Supervisor::Clock::now());
+                } else if (status == tools::kLinkResetToken) {
+                    live_apply.link_reset();
                 } else if (status == tools::kVideoSelectionTimeoutToken) {
                     video_settings.phone_selection_timeout();
                 } else if (status == tools::kVideoSelectionResetToken) {

@@ -162,7 +162,7 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
             : path == kAutomaticVideo ? "Use the highest qualified path available to the display."
             : "Requires display support. This hardware path is outside the automatic baseline.";
         result.push_back({{"kind", "path"}, {"value", std::string{path}},
-                          {"takes_effect", std::string{to_string(TakesEffect::live_gap)}},
+                          {"takes_effect", "next_session"}, {"apply_class", std::string{to_string(ApplyClass::live_gap)}},
                           {"qualified", cpu ? "true" : "false"}, {"recommended", cpu ? "true" : "false"},
                           {"reason", reason}});
     }
@@ -174,7 +174,7 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
         recommended = &*selected_;
     }
     result.push_back({{"kind", "profile"}, {"value", std::string{kAutomaticVideo}},
-                      {"takes_effect", std::string{to_string(TakesEffect::reconnect)}}, {"recommended", "false"}, {"available", "true"},
+                      {"takes_effect", "next_session"}, {"apply_class", std::string{to_string(ApplyClass::reconnect)}}, {"recommended", "false"}, {"available", "true"},
                       {"reason", operator_profiles_
                            ? "Offer the receiver's --video-profiles list in the operator's order."
                            : "Offer the baseline profiles in panel preference order."}});
@@ -186,14 +186,14 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
             : viewport ? "Fits the reported viewport. Phone acceptance is unknown."
                        : "Baseline profile. Viewport and phone acceptance are unknown.";
         result.push_back({{"kind", "profile"}, {"value", config::video_profile_name(candidate)},
-                          {"takes_effect", std::string{to_string(TakesEffect::reconnect)}}, {"qualified", baseline_profile(candidate) ? "true" : "false"},
+                          {"takes_effect", "next_session"}, {"apply_class", std::string{to_string(ApplyClass::reconnect)}}, {"qualified", baseline_profile(candidate) ? "true" : "false"},
                           {"recommended", recommended && *recommended == candidate ? "true" : "false"},
                           {"phone", accepted ? "accepted" : "unknown"}, {"available", "true"},
                           {"reason", reason}});
     }
     if (!profile_offerable()) {
         // The saved choice stays visible so a UI can show and replace it (#347).
-        result.push_back({{"kind", "profile"}, {"value", profile_}, {"takes_effect", std::string{to_string(TakesEffect::reconnect)}},
+        result.push_back({{"kind", "profile"}, {"value", profile_}, {"takes_effect", "next_session"}, {"apply_class", std::string{to_string(ApplyClass::reconnect)}},
                           {"qualified", "false"}, {"recommended", "false"}, {"phone", "unknown"},
                           {"available", "false"},
                           {"reason", "Saved choice, but the receiver's --video-profiles list no longer includes it. "
@@ -223,8 +223,8 @@ VideoOption VideoSettings::status(std::optional<Viewport> viewport, bool project
         {"profile.cause", selected_ && *selected_ != offered_.front() ? "phone_selected_alternate" : ""},
         {"projection", projecting ? std::to_string(projection_) : "0"},
         // 1.9.0: how ApplySettingsNow applies each choice.
-        {"takes_effect.path", std::string{to_string(TakesEffect::live_gap)}},
-        {"takes_effect.profile", std::string{to_string(TakesEffect::reconnect)}},
+        {"apply_class.path", std::string{to_string(ApplyClass::live_gap)}},
+        {"apply_class.profile", std::string{to_string(ApplyClass::reconnect)}},
     };
 }
 
@@ -248,9 +248,11 @@ core::Result<void> VideoSettings::report_path(std::uint64_t projection, std::str
     return {};
 }
 
-void VideoSettings::switch_path_now() {
-    if (projection_path_.empty() || projection_path_ == path_) return;
+void VideoSettings::switch_path_now(bool keep_effective) {
+    if (projection_path_.empty()) return;
     projection_path_ = path_;
+    ++path_attempt_;
+    if (keep_effective) return;
     effective_path_.clear();
     path_cause_.clear();
     path_override_ = false;

@@ -242,11 +242,16 @@ supervisor next to `VideoSettings` and `DisplaySettings`) applies saved
 settings to the running projection when the consumer calls
 `ApplySettingsNow`. Content and stable insets go out live in one
 UpdateUiConfig (the wired worker gets them over its handoff socket, kind
-`insets`; the wireless session queues them in-process) and the phone's echo
-confirms them. A changed video path switches the display's plan inside the
+`insets`, with a request id and the stream they were checked for; the
+wireless session queues them in-process). One request is in flight at a time,
+the session re-checks it against the running stream before sending, and the
+phone's echo confirms only that request (worker token `insets_applied <id>`;
+`link_reset` drops confirmations after an in-worker USB reconnect). A changed
+video path switches the display's plan inside the
 projection; the display's next `RequestIdrRecovery` becomes a forced focus
 transition (`IdrRecoveryCoordinator::force_transition`, handoff kind
-`keyframe` for the worker). Reconnect-class changes share one controlled
+`keyframe` for the worker), which the video outlet keeps driving through the
+transition cooldown and failed sends until it goes out. Reconnect-class changes share one controlled
 restart: `Supervisor::request_restart` ends the wired worker (not counted as
 a failed attempt) or the wireless run, and the next turn starts a new session
 with the saved description and profile.

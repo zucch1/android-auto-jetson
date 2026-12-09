@@ -58,8 +58,12 @@ public:
 
     // Apply now (#221, 1.9.0). The path the display plans for this projection
     // follows the saved one (projecting only). Clears the reported result so
-    // the display reports the new route.
-    void switch_path_now();
+    // the display reports the new route. Also a retry of the same path after
+    // a reported failure. keep_effective: the running route already is the
+    // new path's route (automatic and software), so nothing reopens.
+    void switch_path_now(bool keep_effective = false);
+    // Counts switch_path_now() calls: one per live path attempt.
+    [[nodiscard]] std::uint64_t path_attempt() const noexcept { return path_attempt_; }
     [[nodiscard]] const std::string& projection_path() const noexcept { return projection_path_; }
     [[nodiscard]] const std::string& effective_path() const noexcept { return effective_path_; }
     [[nodiscard]] const std::string& path_cause() const noexcept { return path_cause_; }
@@ -99,6 +103,7 @@ private:
     bool phone_started_{};
     bool profile_refused_{};
     std::uint64_t phone_generation_{};
+    std::uint64_t path_attempt_{};
     bool zero_copy_reported_{};
 };
 

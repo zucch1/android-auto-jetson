@@ -258,8 +258,8 @@ public:
 
     // Apply now (#221): live insets for the running session (content, then
     // stable: top, bottom, left, right) and a forced focus-transition keyframe.
-    [[nodiscard]] bool send_insets(const std::array<std::uint32_t, 8>& values) const noexcept {
-        return pid_ > 0 && tools::send_video_handoff_insets(video_handoff_fd_, values);
+    [[nodiscard]] bool send_insets(const config::LiveInsetsRequest& request) const noexcept {
+        return pid_ > 0 && tools::send_video_handoff_insets(video_handoff_fd_, tools::to_video_handoff_insets(request));
     }
     [[nodiscard]] bool force_keyframe() const noexcept {
         return pid_ > 0 && tools::send_video_handoff_keyframe(video_handoff_fd_);

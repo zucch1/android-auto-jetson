@@ -265,6 +265,19 @@ void ContentMargins::select(std::optional<ScreenExtent> extent) {
     }
 }
 
+std::string_view ContentMargins::live_insets_problem(ScreenExtent stream, ScreenInsets content,
+                                                    ScreenInsets stable) {
+    const std::lock_guard lock(mutex_);
+    if (!primary_) return "screen";
+    auto screen = scale_screen(advertised_, *primary_, stream);
+    if (effective_ && effective_->extent == stream) screen.margins = effective_->margins;
+    screen.content_insets = content;
+    screen.stable_content_insets = stable;
+    if (const auto field = invalid_screen_field(screen, stream.width, stream.height); !field.empty()) return field;
+    if (pane_too_small(screen, stream)) return kSmallPaneField;
+    return {};
+}
+
 void ContentMargins::end() {
     const std::lock_guard lock(mutex_);
     fail_pending();

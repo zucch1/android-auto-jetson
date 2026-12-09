@@ -105,10 +105,10 @@ and the `screen_offer_refused` `DiagnosticEvent`. `GetCapabilities` stays frozen
 entries, the limit `1.4.0`-`1.7.0` clients enforce); keys added from `1.8.0` on,
 such as `display.description`, are only in `GetExtendedCapabilities`.
 `1.9.0` (#221) added `ApplySettingsNow` and `GetApplyStatus` (key
-`settings.apply_now`, extended only), the `takes_effect` values `live`,
-`live_gap` and `reconnect` in `ListVideoOptions`, `GetVideoSettings` and
-`GetDisplayDescription`, and the `settings_applied` and
-`settings_apply_failed` `DiagnosticEvent`s.
+`settings.apply_now`, extended only), the `apply_class` keys (values `live`,
+`live_gap` and `reconnect`) in `ListVideoOptions`, `GetVideoSettings` and
+`GetDisplayDescription` (`takes_effect` keeps `next_session`), and the
+`settings_applied` and `settings_apply_failed` `DiagnosticEvent`s.
 Consumers feature-detect by reading `ContractSemVer` (or `contract.semver` and
 feature keys in `GetCapabilities`, then `GetExtendedCapabilities` from `1.8.0`)
 and calling newer methods only when advertised. An older receiver answers

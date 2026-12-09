@@ -31,13 +31,13 @@ class DisplaySettings;
 //   reconnect : needs a new phone session (density, real density, pixel
 //               aspect, stream margins, the video profile). ApplySettingsNow
 //               batches them into one controlled session restart (~4 s).
-enum class TakesEffect { live, live_gap, reconnect };
+enum class ApplyClass { live, live_gap, reconnect };
 
-[[nodiscard]] constexpr std::string_view to_string(TakesEffect value) noexcept {
+[[nodiscard]] constexpr std::string_view to_string(ApplyClass value) noexcept {
     switch (value) {
-    case TakesEffect::live: return "live";
-    case TakesEffect::live_gap: return "live_gap";
-    case TakesEffect::reconnect: return "reconnect";
+    case ApplyClass::live: return "live";
+    case ApplyClass::live_gap: return "live_gap";
+    case ApplyClass::reconnect: return "reconnect";
     }
     return "reconnect";
 }
@@ -45,7 +45,7 @@ enum class TakesEffect { live, live_gap, reconnect };
 // The class of one SetDisplayDescription key or field name (content_insets,
 // stable_content_insets and their .top/.bottom/.left/.right keys are live;
 // every other field is reconnect).
-[[nodiscard]] TakesEffect display_field_takes_effect(std::string_view field) noexcept;
+[[nodiscard]] ApplyClass display_field_apply_class(std::string_view field) noexcept;
 
 // Applies the saved video and display settings to the running projection on
 // request (ApplySettingsNow). Owned by the packaged supervisor's control loop,
@@ -82,8 +82,9 @@ public:
 
     struct Ports final {
         // Queues one live UpdateUiConfig with these insets on the running
-        // session. The result arrives through insets_result().
-        std::function<core::Result<void>(config::ScreenInsets content, config::ScreenInsets stable)> send_insets{};
+        // session, for the stream they were checked against. The answer
+        // arrives through insets_result() with the request's id.
+        std::function<core::Result<void>(const config::LiveInsetsRequest&)> send_insets{};
         // Ends the running phone session so a new one starts with the saved
         // settings, keeping projection requested. False: not possible now.
         std::function<bool()> restart{};
@@ -101,18 +102,28 @@ public:
     [[nodiscard]] std::map<std::string, std::string> status() const;
     // Drives completion and timeouts; call from every control-loop turn.
     void tick(std::optional<Viewport> viewport, Clock::time_point now);
-    // The running session's answer to the last send_insets().
-    void insets_result(bool applied);
+    // The running session's answer to the send_insets() request `id`. Only
+    // the request in flight counts; a late or foreign answer is ignored.
+    void insets_result(std::uint32_t id, bool applied, Clock::time_point now);
+    // The phone link under the running session was replaced inside the
+    // session (a wired worker's USB reconnect): it advertised the launch
+    // screen again, so live insets confirmed before are gone and a request
+    // in flight cannot be confirmed.
+    void link_reset();
     // A path switch waits for its keyframe: RequestIdrRecovery forces one.
     [[nodiscard]] bool path_switch_waiting() const noexcept { return path_ == State::in_progress; }
     // The projection stopped (StopProjection, mode or transport change,
-    // unregister): whatever is in flight is cancelled. Saved values stay.
+    // unregister): whatever is in flight is cancelled and the batch settles
+    // as cancelled (finished(false) once). Saved values stay.
     void end_projection();
+    // The consumer unregistered: also forget the last outcome.
+    void forget();
 
     [[nodiscard]] static std::string_view to_string(Reply) noexcept;
 
 private:
     enum class State { none, in_progress, applied, failed, deferred, cancelled };
+    enum class Outcome { none, applied, failed, cancelled };
     [[nodiscard]] static std::string_view state_name(State, bool restart) noexcept;
     [[nodiscard]] bool needs_restart(std::optional<Viewport>) const;
     // Target insets for the selected stream when they differ from the running
@@ -126,6 +137,8 @@ private:
     void begin_batch();
     void start_restart(Clock::time_point now);
     void send_insets(std::optional<Viewport>, Clock::time_point now);
+    void send_target(const Insets& target, Clock::time_point now);
+    void fail_insets(std::string_view reason);
     void finish_if_done();
 
     VideoSettings& video_;
@@ -139,13 +152,26 @@ private:
     std::string reason_{};
     bool batch_{};
     bool batch_failed_{};
-    bool ran_{};
-    bool last_ok_{};
+    bool batch_cancelled_{};
+    Outcome last_{Outcome::none};
     Clock::time_point insets_deadline_{}, path_deadline_{}, restart_deadline_{};
-    std::optional<Insets> insets_target_{};
-    // The insets the phone confirmed live, for the session they were sent in.
+    // One live insets request in flight at a time (review of #356): its id,
+    // target and stream. A newer target waits in insets_wanted_ and goes out
+    // once the one in flight settles, if it still differs.
+    struct InFlight final {
+        std::uint32_t id{};
+        Insets target{};
+        config::ScreenExtent stream{};
+    };
+    std::optional<InFlight> insets_in_flight_{};
+    std::optional<Insets> insets_wanted_{};
+    std::uint32_t next_insets_id_{1};
+    // The insets the phone confirmed live: for that phone session, link and
+    // stream only.
     std::optional<Insets> confirmed_insets_{};
     std::uint64_t confirmed_generation_{};
+    config::ScreenExtent confirmed_stream_{};
+    std::uint64_t path_attempt_{};
     std::uint64_t restart_generation_{};
     bool restart_again_{};
 };

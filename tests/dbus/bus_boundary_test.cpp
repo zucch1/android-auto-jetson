@@ -1250,8 +1250,10 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     ASSERT_TRUE(options);
     ASSERT_EQ(options.value().size(), 7U);
     // 1.9.0: how ApplySettingsNow applies each row.
-    EXPECT_EQ(options.value().front().at("takes_effect"), "live_gap");
-    EXPECT_EQ(options.value().back().at("takes_effect"), "reconnect");
+    EXPECT_EQ(options.value().front().at("takes_effect"), "next_session");
+    EXPECT_EQ(options.value().back().at("takes_effect"), "next_session");
+    EXPECT_EQ(options.value().front().at("apply_class"), "live_gap");
+    EXPECT_EQ(options.value().back().at("apply_class"), "reconnect");
     const auto initial = client.value().get_video_settings();
     ASSERT_TRUE(initial);
     EXPECT_EQ(initial.value().at("requested.path"), "automatic");
@@ -1339,9 +1341,10 @@ TEST(BusBoundary, DisplayDescriptionRoundTripsOverTheBusAndPersists) {
     EXPECT_EQ(initial.value().at("request.status"), "none");
     EXPECT_EQ(initial.value().at("default.density"), "160");
     EXPECT_EQ(initial.value().at("default.real_density"), "200");
-    EXPECT_EQ(initial.value().at("takes_effect"), "reconnect");
-    EXPECT_EQ(initial.value().at("takes_effect.density"), "reconnect");
-    EXPECT_EQ(initial.value().at("takes_effect.content_insets"), "live");
+    EXPECT_EQ(initial.value().at("takes_effect"), "next_session");
+    EXPECT_EQ(initial.value().at("apply_class"), "reconnect");
+    EXPECT_EQ(initial.value().at("apply_class.density"), "reconnect");
+    EXPECT_EQ(initial.value().at("apply_class.content_insets"), "live");
 
     const std::map<std::string, std::string> request{
         {"density", "automatic"},

@@ -154,7 +154,9 @@ void WiredSession::attach_transport(transport::Transport *transport) noexcept {
 // completes (channels::Negotiator::reset() contract).
 void WiredSession::reset_link() noexcept {
     if (config_.content_margins) config_.content_margins->end();
-    if (live_insets_queued_ || live_insets_sent_) live_insets_result_ = false;
+    ++link_epoch_;
+    if (live_insets_queued_) settle_live_insets(live_insets_queued_->id, false);
+    if (live_insets_sent_) settle_live_insets(live_insets_sent_->id, false);
     live_insets_queued_.reset();
     live_insets_sent_.reset();
     pending_video_idr_.reset();
@@ -313,18 +315,29 @@ void WiredSession::observe_ui_config(channels::AvSink& sink) {
     }
 }
 
-void WiredSession::queue_live_insets(config::ScreenInsets content, config::ScreenInsets stable) {
-    live_insets_queued_ = LiveInsets{content, stable};
-    live_insets_sent_.reset();
-    live_insets_result_.reset();
+void WiredSession::settle_live_insets(std::uint32_t id, bool applied) {
+    // Bounded: the supervisor keeps one request in flight.
+    if (live_insets_results_.size() >= 8) live_insets_results_.erase(live_insets_results_.begin());
+    live_insets_results_.push_back({id, applied});
 }
 
-std::optional<bool> WiredSession::take_live_insets_result(std::chrono::steady_clock::time_point now) {
+void WiredSession::queue_live_insets(const config::LiveInsetsRequest& request) {
+    if (live_insets_queued_) settle_live_insets(live_insets_queued_->id, false);
+    if (live_insets_sent_) settle_live_insets(live_insets_sent_->id, false);
+    live_insets_sent_.reset();
+    live_insets_queued_ = request;
+}
+
+std::optional<WiredSession::LiveInsetsResult> WiredSession::take_live_insets_result(
+    std::chrono::steady_clock::time_point now) {
     if (live_insets_sent_ && now >= live_insets_deadline_) {
+        settle_live_insets(live_insets_sent_->id, false);
         live_insets_sent_.reset();
-        live_insets_result_ = false;
     }
-    return std::exchange(live_insets_result_, std::nullopt);
+    if (live_insets_results_.empty()) return std::nullopt;
+    const auto front = live_insets_results_.front();
+    live_insets_results_.erase(live_insets_results_.begin());
+    return front;
 }
 
 void WiredSession::note_ui_echo(const protocol::VideoUiConfig& echo) {
@@ -332,19 +345,32 @@ void WiredSession::note_ui_echo(const protocol::VideoUiConfig& echo) {
     if (!live_insets_sent_) return;
     if (echo.content_insets.value_or(config::ScreenInsets{}) == live_insets_sent_->content &&
         echo.stable_content_insets.value_or(config::ScreenInsets{}) == live_insets_sent_->stable) {
+        settle_live_insets(live_insets_sent_->id, true);
         live_insets_sent_.reset();
-        live_insets_result_ = true;
     }
 }
 
 void WiredSession::service_live_insets(channels::AvSink& sink) {
     if (!live_insets_queued_) return;
-    const auto insets = *std::exchange(live_insets_queued_, std::nullopt);
-    if (!sink.request_live_insets(insets.content, insets.stable)) {
-        live_insets_result_ = false;
+    // Move the request straight into the member (no local copy whose address
+    // GCC 13 -O3 then flags as dangling-pointer at the assignment).
+    live_insets_sent_ = std::exchange(live_insets_queued_, std::nullopt);
+    // Re-check right before sending (review of #356): the phone may have
+    // switched streams since the supervisor checked these insets.
+    const auto selected = sink.selected_profile();
+    bool valid = selected && sink.media_started() &&
+                 config::ScreenExtent{selected->width, selected->height} == live_insets_sent_->stream;
+    if (valid && config_.content_margins) {
+        valid = config_.content_margins
+                    ->live_insets_problem(live_insets_sent_->stream, live_insets_sent_->content,
+                                          live_insets_sent_->stable)
+                    .empty();
+    }
+    if (!valid || !sink.request_live_insets(live_insets_sent_->content, live_insets_sent_->stable)) {
+        settle_live_insets(live_insets_sent_->id, false);
+        live_insets_sent_.reset();
         return;
     }
-    live_insets_sent_ = insets;
     live_insets_deadline_ = std::chrono::steady_clock::now() + kLiveInsetsTimeout;
 }
 

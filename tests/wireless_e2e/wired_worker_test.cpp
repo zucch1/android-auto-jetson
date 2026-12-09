@@ -108,7 +108,11 @@ TEST(ManagedWiredWorker, HandoffCarriesLiveInsetsAndForcedKeyframes) {
     // Apply now (#221): supervisor -> worker messages beside install/clear.
     int pair[2]{-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
-    const std::array<std::uint32_t, 8> values{1, 2, 3, 4, 5, 6, 7, 8};
+    const aa::config::LiveInsetsRequest request{7, {1280, 720}, {1, 2, 3, 4}, {5, 6, 7, 8}};
+    const auto values = aa::tools::to_video_handoff_insets(request);
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).stream, request.stream);
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).id, 7U);
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).stable, request.stable);
     ASSERT_TRUE(aa::tools::send_video_handoff_insets(pair[0], values));
     ASSERT_TRUE(aa::tools::send_video_handoff_keyframe(pair[0]));
     ASSERT_TRUE(aa::tools::send_video_handoff_clear(pair[0]));
@@ -129,6 +133,24 @@ TEST(ManagedWiredWorker, HandoffCarriesLiveInsetsAndForcedKeyframes) {
     EXPECT_FALSE(aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000}));
     ::close(pair[0]);
     ::close(pair[1]);
+}
+
+TEST(ManagedWiredWorker, LiveInsetsAnswersCarryTheRequestId) {
+    // Review of #356 P1-1: the supervisor settles only the request in flight.
+    using aa::tools::parse_live_insets_status;
+    const auto applied = parse_live_insets_status(aa::tools::live_insets_status(42, true));
+    ASSERT_TRUE(applied);
+    EXPECT_EQ(applied->id, 42U);
+    EXPECT_TRUE(applied->applied);
+    const auto failed = parse_live_insets_status(aa::tools::live_insets_status(4294967295U, false));
+    ASSERT_TRUE(failed);
+    EXPECT_EQ(failed->id, 4294967295U);
+    EXPECT_FALSE(failed->applied);
+    EXPECT_LE(aa::tools::live_insets_status(4294967295U, false).size(), 32U);
+    for (const char* bad : {"insets_applied", "insets_applied ", "insets_applied 1x", "insets_applied 4294967296",
+                            "insets_failed  1", "link_reset", "800x480@30:h264"}) {
+        EXPECT_FALSE(parse_live_insets_status(bad)) << bad;
+    }
 }
 
 TEST(ManagedWiredWorker, ScreenArgumentsCarryTheAdvertisedDescription) {

@@ -1009,6 +1009,9 @@ int display_main(int argc, char** argv) {
             const auto status = client->get_apply_status();
             if (status && status.value().contains("path") && status.value().at("path") == "switching" &&
                 controller) {
+                // Each path attempt reports afresh, even the same route or
+                // cause as before (review of #356 P2-2).
+                path_reports.reset();
                 if (const auto reopened = controller->reopen_at_next_idr(); !reopened) {
                     errors->report("reopen_at_next_idr", reopened.error().code());
                 }

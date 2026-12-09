@@ -40,6 +40,8 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
         projection_ = ProjectionState::stopped;
         events_.emit(StateChanged{ProjectionState::stopped, consumer});
     }
+    // The next consumer starts with no apply outcome (review of #356).
+    if (auto* apply = live_apply()) apply->forget();
     for (const auto request : gate_.close_all()) {
         phones_.pairing_cancelled(request);
         events_.emit(PairingClosed{request});

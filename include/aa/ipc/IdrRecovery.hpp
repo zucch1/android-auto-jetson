@@ -158,7 +158,15 @@ public:
             (now - *last_transition_at_) >= config_.transition_cooldown;
 
         IdrRecoveryStep chosen = IdrRecoveryStep::none;
+        forced_was_set_ = false;
+        // A forced transition (apply now, #221) inside the cooldown waits for
+        // it rather than spending the episode on nudges: the owner keeps
+        // asking (forced_transition_owed) and it goes out once allowed.
+        if (forced_ && !transition_ready) {
+            return IdrRecoveryStep::none;
+        }
         if (forced_ && transition_ready) {
+            forced_was_set_ = true;
             // Apply now (#221): a live path switch needs this keyframe now.
             forced_ = false;
             chosen = IdrRecoveryStep::focus_transition;
@@ -189,7 +197,11 @@ public:
         }
         }
 
-        pending_attempt_ = PendingAttempt{snapshot(), consecutive_failures_};
+        // A forced transition that this request carried is owed again if the
+        // send fails (note_request_failed restores it).
+        pending_attempt_ = PendingAttempt{snapshot(), consecutive_failures_,
+                                          chosen == IdrRecoveryStep::focus_transition && forced_was_set_};
+        forced_was_set_ = false;
         consecutive_failures_ = 0;
         retry_after_.reset();
         last_request_at_ = now;
@@ -212,6 +224,10 @@ public:
     // switch, #221: the A26 ignores a plain IDR request). Until then requests
     // follow the strategy. Cleared by a delivered IDR or reset().
     void force_transition() noexcept { forced_ = true; }
+    // A forced transition is owed and the episode is open: the owner keeps
+    // calling try_request_step() (through the cooldown and after a failed
+    // send) until the transition goes out or a keyframe arrives.
+    [[nodiscard]] bool forced_transition_owed() const noexcept { return forced_ && waiting_; }
     [[nodiscard]] bool transition_forced() const noexcept { return forced_; }
 
     [[nodiscard]] bool try_request(Clock::time_point now, bool projecting) noexcept {
@@ -239,6 +255,7 @@ public:
             const auto attempt = *pending_attempt_;
             restore_snapshot(attempt.snapshot);
             consecutive_failures_ = attempt.prior_failures;
+            if (attempt.forced) forced_ = true;
         } else if (!waiting_) {
             return;
         }
@@ -320,7 +337,9 @@ private:
     struct PendingAttempt final {
         RequestSnapshot snapshot{};
         std::uint32_t prior_failures{0};
+        bool forced{false};
     };
+    bool forced_was_set_{false};
 
     Config config_{};
     bool waiting_{false};
