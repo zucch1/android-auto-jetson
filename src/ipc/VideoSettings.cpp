@@ -37,6 +37,12 @@ bool fits(const protocol::VideoProfile& profile, std::optional<Viewport> viewpor
     return !viewport || (profile.width <= viewport->width && profile.height <= viewport->height);
 }
 
+bool configured(const std::vector<protocol::VideoProfile>& profiles, std::string_view profile) {
+    return std::ranges::any_of(profiles, [&](const auto& candidate) {
+        return config::video_profile_name(candidate) == profile;
+    });
+}
+
 bool valid_cause(std::string_view cause) {
     constexpr std::array<std::string_view, 11> causes{
         "", "not_built", "runtime_missing", "layout_unqualified", "codec_unsupported",
@@ -126,10 +132,27 @@ core::Result<void> VideoSettings::set_path(std::string_view path) {
 
 core::Result<void> VideoSettings::set_profile(std::string_view profile) {
     if (!valid_profile_name(profile)) return Error{ErrorCode::invalid_argument};
-    if (profile != kAutomaticVideo && !std::ranges::any_of(profiles_, [&](const auto& candidate) {
-            return config::video_profile_name(candidate) == profile;
-        })) return Error{ErrorCode::invalid_argument};
+    if (profile != kAutomaticVideo && !configured(profiles_, profile)) return Error{ErrorCode::invalid_argument};
     return save(path_, profile);
+}
+
+bool VideoSettings::profile_offerable() const {
+    return profile_ == kAutomaticVideo || configured(profiles_, profile_);
+}
+
+VideoSettings::PhoneGate VideoSettings::gate_phone() {
+    if (profile_offerable()) {
+        if (profile_refused_) end_phone();
+        return PhoneGate::open;
+    }
+    if (profile_refused_) return PhoneGate::refused;
+    // Record the attempt as begin_phone() would with an empty offer.
+    reset_phone_selection();
+    offered_.clear();
+    phone_started_ = true;
+    phone_profile_ = profile_;
+    profile_refused_ = true;
+    return PhoneGate::newly_refused;
 }
 
 std::vector<protocol::VideoProfile> VideoSettings::ranked_profiles(std::optional<Viewport> viewport) const {
@@ -197,8 +220,10 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
         recommended = &*selected_;
     }
     result.push_back({{"kind", "profile"}, {"value", std::string{kAutomaticVideo}},
-                      {"takes_effect", "next_session"}, {"recommended", "false"},
-                      {"reason", "Offer the baseline profiles in panel preference order."}});
+                      {"takes_effect", "next_session"}, {"recommended", "false"}, {"available", "true"},
+                      {"reason", operator_profiles_
+                           ? "Offer the receiver's --video-profiles list in the operator's order."
+                           : "Offer the baseline profiles in panel preference order."}});
     for (const auto& candidate : profiles_) {
         const bool accepted = selected_ == candidate;
         const char* reason = !baseline_profile(candidate) ? "Outside the current automatic profile baseline."
@@ -209,7 +234,16 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
         result.push_back({{"kind", "profile"}, {"value", config::video_profile_name(candidate)},
                           {"takes_effect", "next_session"}, {"qualified", baseline_profile(candidate) ? "true" : "false"},
                           {"recommended", recommended && *recommended == candidate ? "true" : "false"},
-                          {"phone", accepted ? "accepted" : "unknown"}, {"reason", reason}});
+                          {"phone", accepted ? "accepted" : "unknown"}, {"available", "true"},
+                          {"reason", reason}});
+    }
+    if (!profile_offerable()) {
+        // The saved choice stays visible so a UI can show and replace it (#347).
+        result.push_back({{"kind", "profile"}, {"value", profile_}, {"takes_effect", "next_session"},
+                          {"qualified", "false"}, {"recommended", "false"}, {"phone", "unknown"},
+                          {"available", "false"},
+                          {"reason", "Saved choice, but the receiver's --video-profiles list no longer includes it. "
+                                     "No phone session starts. Choose another profile."}});
     }
     return result;
 }
@@ -273,6 +307,7 @@ std::vector<protocol::VideoProfile> VideoSettings::begin_phone(std::optional<Vie
     reset_phone_selection();
     phone_started_ = true;
     phone_profile_ = profile_;
+    profile_refused_ = false;
     offered_.clear();
     if (profile_ == kAutomaticVideo) {
         offered_ = operator_profiles_ ? profiles_ : ranked_profiles(viewport);
@@ -281,6 +316,7 @@ std::vector<protocol::VideoProfile> VideoSettings::begin_phone(std::optional<Vie
             return config::video_profile_name(candidate) == profile_;
         });
         if (found != profiles_.end()) offered_.push_back(*found);
+        profile_refused_ = offered_.empty();
     }
     return offered_;
 }
@@ -308,6 +344,7 @@ void VideoSettings::end_phone() {
     offered_.clear();
     reset_phone_selection();
     phone_started_ = false;
+    profile_refused_ = false;
 }
 
 } // namespace aa::ipc

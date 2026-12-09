@@ -19,6 +19,8 @@
 #include <aa/ipc/IdrRecovery.hpp>
 #include <aa/ipc/InputChannel.hpp>
 #include <aa/ipc/InputSocket.hpp>
+#include <aa/config/VideoProfiles.hpp>
+#include <aa/ipc/VideoSettings.hpp>
 #include <aa/ipc/VideoTelemetry.hpp>
 
 #include "ProjectionWidget.hpp"
@@ -32,11 +34,14 @@
 #include "../../tools/dummy-display/test_control.hpp"
 #include "../../tools/dummy-display/update_pickup.hpp"
 #include "../../tools/dummy-display/video_path_report.hpp"
+#include "../../tools/dummy-display/choice_dialog.hpp"
 
 #include <QApplication>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QKeyEvent>
+#include <QListView>
+#include <QPushButton>
 #include <QMouseEvent>
 #include <QProcess>
 #include <QQuickWindow>
@@ -1418,11 +1423,12 @@ struct ServiceHarness final {
     std::thread dispatch{};
     std::atomic<bool> running{true};
 
-    static std::unique_ptr<ServiceHarness> start(aa::config::ContentMargins* margins = nullptr) {
+    static std::unique_ptr<ServiceHarness> start(aa::config::ContentMargins* margins = nullptr,
+                                                 aa::ipc::ProjectionPolicy* policy = nullptr) {
         auto harness = std::make_unique<ServiceHarness>();
         auto started = aa::ipc::ControlBusService::start(
             aa::ipc::ControlBusService::Config{aa::ipc::current_uid()},
-            aa::ipc::ControlBusService::Deps{harness->ids, harness->phones, nullptr, {}, {}, {}, margins});
+            aa::ipc::ControlBusService::Deps{harness->ids, harness->phones, nullptr, {}, policy, {}, margins});
         if (!started.has_value()) {
             return nullptr;
         }
@@ -1832,6 +1838,262 @@ TEST(DummyDisplayContractRender, PathReportQueueReplacesPendingReportsAndDiscard
     now += VideoPathReportQueue::kRetryInterval;
     EXPECT_TRUE(reports.flush(projection + 1, clock, send));
     EXPECT_EQ(delivered, 1);
+}
+
+// #348: a refused open runs no path, so its records carry a null path, not
+// the route a previous session ran or the default decoder's name.
+TEST(DummyDisplayContractRender, TelemetryPathIsNullWhenNoDecoderRuns) {
+    using aa::display::TelemetryPath;
+    using aa::display::VideoPath;
+    const auto record = [](const TelemetryPath& path) {
+        std::string line = "{\"event\":\"video_ipc_receive\",\"frame\":1}";
+        path.annotate(line);
+        return line;
+    };
+    TelemetryPath path{VideoPath::automatic};
+    EXPECT_EQ(record(path), "{\"event\":\"video_ipc_receive\",\"frame\":1,\"video_path\":null}");
+    path.opened(VideoPath::software);
+    EXPECT_EQ(record(path), "{\"event\":\"video_ipc_receive\",\"frame\":1,\"video_path\":\"software\"}");
+    path.refused();
+    EXPECT_EQ(record(path), "{\"event\":\"video_ipc_receive\",\"frame\":1,\"video_path\":null}");
+    // Stop and start: the next projection's first records precede its decoder.
+    path.opened(VideoPath::software);
+    path.reset();
+    EXPECT_EQ(record(path), "{\"event\":\"video_ipc_receive\",\"frame\":1,\"video_path\":null}");
+    TelemetryPath operator_path{VideoPath::nvdec_cpu};
+    operator_path.refused();
+    operator_path.reset();
+    EXPECT_EQ(record(operator_path), "{\"event\":\"video_ipc_receive\",\"frame\":1,\"video_path\":\"nvdec_cpu\"}");
+    std::string reply = "{\"reply\":\"ok\"}";
+    path.annotate(reply);
+    EXPECT_EQ(reply, "{\"reply\":\"ok\"}");
+}
+
+// #347: the display names the saved profile and the recommended replacement.
+TEST(DummyDisplayContractRender, ProfileUnavailableNoticeOffersTheRecommendedProfile) {
+    using aa::display::profile_unavailable_notice;
+    std::map<std::string, std::string> settings{{"profile.status", "awaiting_phone"},
+                                                {"requested.profile", "1920x1080@60:h264"},
+                                                {"preferred.profile", "1280x720@30:h264"}};
+    const std::vector<std::map<std::string, std::string>> options{
+        {{"kind", "path"}, {"value", "software"}, {"recommended", "true"}},
+        {{"kind", "profile"}, {"value", "automatic"}, {"recommended", "false"}},
+        {{"kind", "profile"}, {"value", "800x480@30:h264"}, {"recommended", "true"}},
+        {{"kind", "profile"}, {"value", "1920x1080@60:h264"}, {"recommended", "false"}, {"available", "false"}}};
+    EXPECT_EQ(profile_unavailable_notice(settings, options), "");
+    settings["profile.status"] = "profile_unavailable";
+    settings["session.profile"] = "1920x1080@60:h264";
+    EXPECT_EQ(profile_unavailable_notice(settings, options),
+              "Video profile 1920x1080@60:h264 is unavailable. Press F12 to choose another. "
+              "Recommended: 800x480@30:h264. No phone session starts until then.");
+    EXPECT_EQ(profile_unavailable_notice(settings, {}),
+              "Video profile 1920x1080@60:h264 is unavailable. Press F12 to choose another. "
+              "Recommended: 1280x720@30:h264. No phone session starts until then.");
+}
+
+// #348 item 3: Return and keypad Enter confirm the highlighted F10/F12 choice
+// from whichever child has focus. Escape cancels.
+TEST(DummyDisplayContractControl, ChoiceDialogConfirmsWithReturnOrEnterFromAnyChild) {
+    qt_app();
+    const QStringList labels{"automatic  first", "1280x720@30:h264 (recommended)  second",
+                             "800x480@30:h264  third"};
+    struct Key {
+        int key;
+        Qt::KeyboardModifiers modifiers;
+    };
+    enum class Target { list, dialog, ok_button };
+    for (const auto key : {Key{Qt::Key_Return, Qt::NoModifier}, Key{Qt::Key_Enter, Qt::KeypadModifier}}) {
+        for (const auto target : {Target::list, Target::dialog, Target::ok_button}) {
+            SCOPED_TRACE(std::to_string(key.key) + "/" + std::to_string(static_cast<int>(target)));
+            const auto dialog = aa::display::make_choice_dialog(nullptr, "Picture profile", "prompt", labels, 1);
+            dialog->show();
+            QApplication::processEvents();
+            auto* const list = dialog->findChild<QListView*>();
+            ASSERT_NE(list, nullptr);
+            EXPECT_EQ(dialog->textValue(), labels[1]);
+            QKeyEvent down{QEvent::KeyPress, Qt::Key_Down, Qt::NoModifier};
+            QCoreApplication::sendEvent(list, &down);
+            EXPECT_EQ(dialog->textValue(), labels[2]);
+            QObject* receiver = list;
+            if (target == Target::dialog) receiver = dialog.get();
+            if (target == Target::ok_button) {
+                for (auto* const button : dialog->findChildren<QPushButton*>()) {
+                    if (button->isDefault() || button->autoDefault()) receiver = button;
+                }
+            }
+            QKeyEvent press{QEvent::KeyPress, key.key, key.modifiers};
+            QCoreApplication::sendEvent(receiver, &press);
+            QApplication::processEvents();
+            EXPECT_EQ(dialog->result(), QDialog::Accepted);
+            EXPECT_FALSE(dialog->isVisible());
+            EXPECT_EQ(dialog->textValue(), labels[2]);
+        }
+    }
+    const auto dialog = aa::display::make_choice_dialog(nullptr, "Video path", "prompt", labels, 0);
+    dialog->show();
+    QApplication::processEvents();
+    auto* const list = dialog->findChild<QListView*>();
+    ASSERT_NE(list, nullptr);
+    QKeyEvent escape{QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier};
+    QCoreApplication::sendEvent(list, &escape);
+    QApplication::processEvents();
+    EXPECT_EQ(dialog->result(), QDialog::Rejected);
+    EXPECT_FALSE(dialog->isVisible());
+}
+
+// #347 review: the monitor polls without waiting for replies, reads the option
+// list once per refused profile, and owns only the notice line.
+TEST(DummyDisplayContractRender, ProfileNoticeMonitorPollsWithoutBlocking) {
+    using Monitor = aa::display::ProfileNoticeMonitor;
+    using Settings = Monitor::Settings;
+    using Options = Monitor::Options;
+    const Settings refused{{"profile.status", "profile_unavailable"},
+                           {"session.profile", "1920x1080@60:h264"},
+                           {"preferred.profile", "1280x720@30:h264"}};
+    const Options options{{{"kind", "profile"}, {"value", "800x480@30:h264"}, {"recommended", "true"}}};
+    std::optional<Settings> settings_reply;
+    std::optional<Options> options_reply;
+    int settings_polls = 0;
+    int options_polls = 0;
+    const auto poll_settings = [&]() -> aa::core::Result<std::optional<Settings>> {
+        ++settings_polls;
+        auto reply = std::move(settings_reply);
+        settings_reply.reset();
+        return reply;
+    };
+    const auto poll_options = [&]() -> aa::core::Result<std::optional<Options>> {
+        ++options_polls;
+        auto reply = std::move(options_reply);
+        options_reply.reset();
+        return reply;
+    };
+    std::string notice_line;
+    int shows = 0;
+    const auto show = [&](const std::string& text) {
+        notice_line = text;
+        ++shows;
+    };
+    Monitor monitor;
+    Monitor::Clock::time_point now{std::chrono::seconds{10}};
+
+    // A stalled receiver: the poll is outstanding and nothing waits for it.
+    monitor.tick(true, now, poll_settings, poll_options, show);
+    EXPECT_EQ(notice_line, "");
+    settings_reply = refused;
+    now += std::chrono::milliseconds{250};
+    monitor.tick(true, now, poll_settings, poll_options, show);
+    EXPECT_NE(notice_line.find("Recommended: 1280x720@30:h264"), std::string::npos);
+    EXPECT_EQ(options_polls, 1);
+    options_reply = options;
+    now += std::chrono::milliseconds{250};
+    monitor.tick(true, now, poll_settings, poll_options, show);
+    const std::string notice = "Video profile 1920x1080@60:h264 is unavailable. Press F12 to choose another. "
+                               "Recommended: 800x480@30:h264. No phone session starts until then.";
+    EXPECT_EQ(notice_line, notice);
+
+    // Later refreshes with the same refusal: no new list read, no repaint.
+    const auto options_before = options_polls;
+    const auto shows_before = shows;
+    for (int tick = 0; tick < 16; ++tick) {
+        settings_reply = refused;
+        now += std::chrono::milliseconds{250};
+        monitor.tick(true, now, poll_settings, poll_options, show);
+    }
+    EXPECT_EQ(notice_line, notice);
+    EXPECT_EQ(options_polls, options_before);
+    EXPECT_EQ(shows, shows_before);
+
+    // A saved offered profile ends the refusal and clears the notice.
+    now += Monitor::kRefresh;
+    settings_reply = Settings{{"profile.status", "awaiting_phone"}};
+    monitor.tick(true, now, poll_settings, poll_options, show);
+    EXPECT_EQ(notice_line, "");
+    // Not waiting: no polls start.
+    const auto settings_before = settings_polls;
+    now += Monitor::kRefresh;
+    monitor.tick(false, now, poll_settings, poll_options, show);
+    EXPECT_EQ(settings_polls, settings_before);
+}
+
+// #350 review: the blocker has its own wrapped line. A failed F12 save shows
+// in the error bar and cannot hide the cause or the F12 hint, down to the
+// widget's 200x120 minimum.
+TEST(DummyDisplayContractRender, ProfileNoticeStaysReadableBesideSaveFeedbackAtSmallSizes) {
+    static_cast<void>(qt_app());
+    CountingInputSink input;
+    aa::display::qt_adapter::ProjectionWidget widget(input, VideoProfile{800, 480, 30});
+    const std::map<std::string, std::string> settings{{"profile.status", "profile_unavailable"},
+                                                      {"session.profile", "1920x1080@60:h264"},
+                                                      {"preferred.profile", "1280x720@30:h264"}};
+    const auto notice = aa::display::profile_unavailable_notice(settings, {});
+    widget.set_notice(notice);
+    widget.set_error("Could not save video settings");
+    for (const auto size : {QSize{800, 480}, QSize{400, 240}, widget.minimumSize()}) {
+        SCOPED_TRACE(std::to_string(size.width()) + "x" + std::to_string(size.height()));
+        widget.resize(size);
+        EXPECT_EQ(widget.size(), size);
+        static_cast<void>(widget.grab());
+        EXPECT_EQ(widget.error_text(), "Could not save video settings");
+        EXPECT_EQ(widget.notice_text().toStdString(), notice);
+        const auto lines = widget.notice_lines();
+        ASSERT_FALSE(lines.isEmpty());
+        const auto shown = lines.join(' ').toStdString();
+        EXPECT_NE(shown.find("1920x1080@60:h264 is unavailable."), std::string::npos) << shown;
+        EXPECT_NE(shown.find("Press F12"), std::string::npos) << shown;
+    }
+    EXPECT_EQ(widget.minimumSize(), (QSize{200, 120}));
+    widget.set_notice({});
+    EXPECT_TRUE(widget.notice_lines().isEmpty());
+}
+
+TEST(DummyDisplayContractRender, VideoSettingsPollsDoNotWaitForAStalledReceiver) {
+    static_cast<void>(qt_app());
+    aa::ipc::VideoSettings settings({}, aa::config::default_video_profiles(), false);
+    aa::ipc::ProjectionPolicy policy{.ready = true, .video = &settings};
+    auto receiver = ServiceHarness::start(nullptr, &policy);
+    ASSERT_TRUE(receiver);
+    auto connected = ControlBusClient::connect();
+    ASSERT_TRUE(connected);
+    auto& client = connected.value();
+    ASSERT_TRUE(client.register_consumer(BusName{"org.custom.DummyDisplayTestVideoPoll"}));
+    receiver->running.store(false);
+    receiver->dispatch.join();
+
+    const auto before = std::chrono::steady_clock::now();
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const auto settings_poll = client.poll_video_settings();
+        ASSERT_TRUE(settings_poll);
+        EXPECT_FALSE(settings_poll.value());
+        const auto options_poll = client.poll_video_options();
+        ASSERT_TRUE(options_poll);
+        EXPECT_FALSE(options_poll.value());
+    }
+    EXPECT_LT(std::chrono::steady_clock::now() - before, std::chrono::milliseconds{500});
+
+    bool got_settings = false;
+    bool got_options = false;
+    for (int attempt = 0; attempt < 20 && !(got_settings && got_options); ++attempt) {
+        ASSERT_TRUE(receiver->service->cycle(Milliseconds{10}));
+        static_cast<void>(client.wait_signal(Milliseconds{0}));
+        if (!got_settings) {
+            const auto polled = client.poll_video_settings();
+            ASSERT_TRUE(polled);
+            if (polled.value()) {
+                got_settings = true;
+                EXPECT_EQ(polled.value()->at("requested.profile"), "automatic");
+            }
+        }
+        if (!got_options) {
+            const auto polled = client.poll_video_options();
+            ASSERT_TRUE(polled);
+            if (polled.value()) {
+                got_options = true;
+                EXPECT_FALSE(polled.value()->empty());
+            }
+        }
+    }
+    EXPECT_TRUE(got_settings);
+    EXPECT_TRUE(got_options);
 }
 
 TEST(DummyDisplayContractRender, ManagedDecodeStartsWithTheWireProfile) {

@@ -15,6 +15,7 @@
 #include <QRect>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QWidget>
 
 #include <QTimer>
@@ -117,6 +118,14 @@ public:
     // untouched - set_status() keeps owning it.
     void set_error(std::string_view message);
     [[nodiscard]] QString error_text() const;
+    // A condition that blocks projection, such as an unavailable saved video
+    // profile (#347). It has its own wrapped box above the error bar, so
+    // transient feedback in set_error() cannot hide it.
+    void set_notice(std::string_view message);
+    [[nodiscard]] QString notice_text() const;
+    // The notice as painted at the current size: wrapped to the width, with
+    // the last line elided only when the pane is too short for all of it.
+    [[nodiscard]] QStringList notice_lines() const;
 
     // Test-display controls (task 24 F2): F5 requests projection start and F6
     // requests projection stop through this seam. Null leaves the shortcuts
@@ -170,6 +179,8 @@ private:
     void paint_hud_box(QPainter& painter, const QString& text, const QRect& box) const;
     void update_upload_hud();
     void paint_error(QPainter& painter) const;
+    void paint_notice(QPainter& painter) const;
+    [[nodiscard]] int error_bar_height() const;
     void expire_stale_fps();
     void sample_refresh() noexcept;
     void finish_pending_pacing() noexcept;
@@ -201,6 +212,7 @@ private:
     DisplayState state_{DisplayState::unavailable};
     QString status_{QStringLiteral("unavailable")};
     QString error_{};
+    QString notice_{};
     std::uint64_t frames_painted_{0};
     std::uint64_t presentations_{};
     std::uint64_t pending_frame_{};

@@ -786,7 +786,7 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
   - The existing `--decoder-backend` keeps its meaning when `--video-path` is absent: `software` is A, `nvidia` is B,
     and `automatic` is today's rule.
   - Giving both with conflicting values is a usage error.
-  - Every log, report and telemetry record carries the effective path, so a comparison never mixes rows.
+  - Every log, report and telemetry record carries the effective path, so a comparison never mixes rows. When no path runs (before an API-planned display opens a decoder, or after a refused open) the reference display's records carry `"video_path":null` (#348).
 - **Environment.** All three GPU paths need the OpenGL RHI; `gpu_zero_copy` and `gpu_blit` also need EGL on
   X11 [M: the import failed under GLX in the tested configuration, E11].
 - **Qt builds.** 6.4.2 for the reference display; 6.8.3 or 6.11.3 for infotainment. The spike ran standalone builds

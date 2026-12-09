@@ -20,6 +20,7 @@
 #include "../../src/ipc/dbus_adapter/DropDiagnostic.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -475,7 +476,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x36, 0x2e, 0x30, 0x00};
+                                             0x31, 0x2e, 0x37, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -483,7 +484,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.6.0");
+    EXPECT_EQ(value.value(), "1.7.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -507,7 +508,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     const std::vector<std::uint8_t> expected{
         0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
-        0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x36,
+        0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x37,
         0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
@@ -525,7 +526,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.6.0");
+    EXPECT_EQ(value.value(), "1.7.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -548,7 +549,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.6.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.7.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -728,7 +729,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.6.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.7.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1294,6 +1295,153 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
 }
 
 } // namespace
+
+namespace {
+
+const aa::ipc::VideoOption* find_option(const std::vector<aa::ipc::VideoOption>& options,
+                                        std::string_view kind, std::string_view value) {
+    for (const auto& option : options) {
+        if (option.at("kind") == kind && option.at("value") == value) return &option;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+// #350 review: a poll reply requested under one registration must not be
+// returned after the client unregisters and registers again.
+TEST(BusBoundary, PollRepliesDoNotSurviveReRegistration) {
+    aa::ipc::VideoSettings settings({}, aa::config::default_video_profiles(), false);
+    aa::ipc::ProjectionPolicy policy{.ready = true, .video = &settings};
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones, nullptr, {}, &policy});
+    ASSERT_TRUE(service);
+    std::atomic<bool> paused{false};
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (paused.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                continue;
+            }
+            if (!service.value().cycle(aa::core::Milliseconds{10})) break;
+        }
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    ASSERT_TRUE(client.value().start_projection());
+
+    // Queue a settings poll while projecting and let its reply arrive unread.
+    paused.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    const auto queued = client.value().poll_video_settings();
+    ASSERT_TRUE(queued);
+    EXPECT_FALSE(queued.value());
+    paused.store(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+
+    // Unregistering reads that reply off the socket while it waits for its own.
+    ASSERT_TRUE(client.value().unregister_consumer());
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    const auto fresh = client.value().get_video_settings();
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh.value().at("projection"), "0");
+    std::optional<std::map<std::string, std::string>> polled;
+    for (int attempt = 0; attempt < 100 && !polled; ++attempt) {
+        auto result = client.value().poll_video_settings();
+        ASSERT_TRUE(result);
+        if (result.value()) polled = std::move(result.value());
+        static_cast<void>(client.value().wait_signal(aa::core::Milliseconds{10}));
+    }
+    ASSERT_TRUE(polled);
+    EXPECT_EQ(polled->at("projection"), "0");
+}
+
+// #347: a saved profile that a later flag change removes is refused, never
+// replaced. The refusal is visible at once, signalled once per projection, and
+// the option list keeps the saved row so a UI can show and replace it.
+TEST(BusBoundary, UnavailableSavedProfileIsRefusedOnceAndListedForReplacement) {
+    auto directory = (std::filesystem::temp_directory_path() / "aa-video-unavailable-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    const auto file = std::filesystem::path(directory) / "video-settings";
+    const std::vector<aa::protocol::VideoProfile> wide{
+        {1920, 1080, 60}, {1920, 1080, 30}, {1280, 720, 30}, {800, 480, 30}};
+    {
+        aa::ipc::VideoSettings saved(file, wide, true);
+        ASSERT_TRUE(saved.load());
+        ASSERT_TRUE(saved.set_profile("1920x1080@60:h264"));
+        EXPECT_TRUE(saved.profile_offerable());
+        EXPECT_EQ(saved.gate_phone(), aa::ipc::VideoSettings::PhoneGate::open);
+    }
+    const auto baseline = aa::config::default_video_profiles();
+    aa::ipc::VideoSettings settings(file, baseline, false);
+    ASSERT_TRUE(settings.load());
+    EXPECT_EQ(settings.requested_profile(), "1920x1080@60:h264");
+    EXPECT_FALSE(settings.profile_offerable());
+
+    const auto options = settings.options({});
+    const auto* saved_row = find_option(options, "profile", "1920x1080@60:h264");
+    ASSERT_NE(saved_row, nullptr);
+    EXPECT_EQ(saved_row->at("available"), "false");
+    EXPECT_EQ(saved_row->at("recommended"), "false");
+    EXPECT_EQ(saved_row->at("qualified"), "false");
+    EXPECT_NE(saved_row->at("reason").find("no longer includes it"), std::string::npos);
+    for (const auto& option : options) {
+        if (option.at("kind") == "profile" && &option != saved_row) {
+            EXPECT_EQ(option.at("available"), "true");
+        }
+    }
+    EXPECT_FALSE(settings.set_profile("1920x1080@60:h264"));
+
+    settings.begin_projection();
+    EXPECT_EQ(settings.status({}, true).at("profile.status"), "idle");
+    using Gate = aa::ipc::VideoSettings::PhoneGate;
+    EXPECT_EQ(settings.gate_phone(), Gate::newly_refused);
+    for (int attempt = 0; attempt < 5; ++attempt) EXPECT_EQ(settings.gate_phone(), Gate::refused);
+    auto status = settings.status({}, true);
+    EXPECT_EQ(status.at("profile.status"), "profile_unavailable");
+    EXPECT_EQ(status.at("session.profile"), "1920x1080@60:h264");
+    EXPECT_EQ(status.at("offered.profile"), "");
+    EXPECT_EQ(status.at("preferred.profile"), "1280x720@30:h264");
+    settings.retire_phone();
+    EXPECT_EQ(settings.status({}, true).at("profile.status"), "profile_unavailable");
+
+    // A new projection request signals again.
+    settings.end_projection();
+    EXPECT_EQ(settings.status({}, false).at("profile.status"), "idle");
+    settings.begin_projection();
+    EXPECT_EQ(settings.gate_phone(), Gate::newly_refused);
+
+    // Choosing an offered profile reopens the gate and clears the refusal.
+    ASSERT_TRUE(settings.set_profile("1280x720@30:h264"));
+    EXPECT_EQ(settings.gate_phone(), Gate::open);
+    EXPECT_EQ(settings.status({}, true).at("profile.status"), "idle");
+    EXPECT_EQ(find_option(settings.options({}), "profile", "1920x1080@60:h264"), nullptr);
+    EXPECT_EQ(settings.begin_phone({}), std::vector<aa::protocol::VideoProfile>{baseline.front()});
+}
+
+// #348: the automatic row's reason names the operator's list when it sets the order.
+TEST(BusBoundary, AutomaticProfileReasonNamesTheOperatorOrder) {
+    const auto baseline = aa::config::default_video_profiles();
+    const aa::ipc::VideoSettings panel({}, baseline, false);
+    const auto panel_options = panel.options({});
+    const auto* automatic = find_option(panel_options, "profile", "automatic");
+    ASSERT_NE(automatic, nullptr);
+    EXPECT_EQ(automatic->at("reason"), "Offer the baseline profiles in panel preference order.");
+    EXPECT_EQ(automatic->at("available"), "true");
+
+    const aa::ipc::VideoSettings operator_list({}, {{1920, 1080, 60}, {1280, 720, 30}}, true);
+    const auto operator_options = operator_list.options({});
+    automatic = find_option(operator_options, "profile", "automatic");
+    ASSERT_NE(automatic, nullptr);
+    EXPECT_EQ(automatic->at("reason"), "Offer the receiver's --video-profiles list in the operator's order.");
+}
 
 // #335: the packaged receiver checks content margins against exactly the
 // offers begin_phone() can return. Each one must be declared, under every

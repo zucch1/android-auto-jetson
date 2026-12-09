@@ -82,7 +82,7 @@ Typed errors added with the method:
 
 ## Contract versioning
 
-`ContractSemVer` is `1.6.0`. The major version is carried in the interface
+`ContractSemVer` is `1.7.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
@@ -93,7 +93,10 @@ signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `ReportVideoPath` (key `video.settings`). `1.5.0` added `SetContentMargins` and
 `GetContentMarginsStatus` (key `display.live_margins`). `1.6.0` refuses content margins that leave a pane below a quarter of
 the stream width or a third of its height, and adds the optional `reason` key
-(`offer_unchecked`) to `GetContentMarginsStatus`. Consumers feature-detect by reading
+(`offer_unchecked`) to `GetContentMarginsStatus`. `1.7.0` (#347) adds the
+`available` key to `ListVideoOptions` profile rows, lists a saved profile the
+receiver no longer offers as `available=false`, and reports it with
+`DiagnosticEvent` `video_profile_unavailable`. Consumers feature-detect by reading
 `ContractSemVer` (or `contract.semver` and feature keys in `GetCapabilities`)
 and calling newer methods only when advertised. An older receiver answers
 unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
