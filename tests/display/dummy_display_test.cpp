@@ -1884,11 +1884,11 @@ TEST(DummyDisplayContractRender, ProfileUnavailableNoticeOffersTheRecommendedPro
     settings["profile.status"] = "profile_unavailable";
     settings["session.profile"] = "1920x1080@60:h264";
     EXPECT_EQ(profile_unavailable_notice(settings, options),
-              "Video profile unavailable (1920x1080@60:h264). No phone session starts. "
-              "Recommended profile: 800x480@30:h264. Press F12 to choose another profile.");
+              "Video profile 1920x1080@60:h264 is unavailable. Press F12 to choose another. "
+              "Recommended: 800x480@30:h264. No phone session starts until then.");
     EXPECT_EQ(profile_unavailable_notice(settings, {}),
-              "Video profile unavailable (1920x1080@60:h264). No phone session starts. "
-              "Recommended profile: 1280x720@30:h264. Press F12 to choose another profile.");
+              "Video profile 1920x1080@60:h264 is unavailable. Press F12 to choose another. "
+              "Recommended: 1280x720@30:h264. No phone session starts until then.");
 }
 
 // #348 item 3: Return and keypad Enter confirm the highlighted F10/F12 choice
@@ -1941,10 +1941,9 @@ TEST(DummyDisplayContractControl, ChoiceDialogConfirmsWithReturnOrEnterFromAnyCh
     EXPECT_FALSE(dialog->isVisible());
 }
 
-// #347 review: the notice stays visible while projection is blocked, even
-// after F12 save feedback replaces it. Polls never wait for a reply, and the
-// option list is read once per refused profile.
-TEST(DummyDisplayContractRender, ProfileNoticeSurvivesSaveFeedbackAndPollsWithoutBlocking) {
+// #347 review: the monitor polls without waiting for replies, reads the option
+// list once per refused profile, and owns only the notice line.
+TEST(DummyDisplayContractRender, ProfileNoticeMonitorPollsWithoutBlocking) {
     using Monitor = aa::display::ProfileNoticeMonitor;
     using Settings = Monitor::Settings;
     using Options = Monitor::Options;
@@ -1968,56 +1967,83 @@ TEST(DummyDisplayContractRender, ProfileNoticeSurvivesSaveFeedbackAndPollsWithou
         options_reply.reset();
         return reply;
     };
-    std::string shown;
-    const auto get = [&] { return shown; };
-    const auto set = [&](const std::string& text) { shown = text; };
+    std::string notice_line;
+    int shows = 0;
+    const auto show = [&](const std::string& text) {
+        notice_line = text;
+        ++shows;
+    };
     Monitor monitor;
     Monitor::Clock::time_point now{std::chrono::seconds{10}};
 
     // A stalled receiver: the poll is outstanding and nothing waits for it.
-    monitor.tick(true, now, poll_settings, poll_options, get, set);
-    EXPECT_EQ(shown, "");
-    // The refusal arrives; the option list is still outstanding.
+    monitor.tick(true, now, poll_settings, poll_options, show);
+    EXPECT_EQ(notice_line, "");
     settings_reply = refused;
     now += std::chrono::milliseconds{250};
-    monitor.tick(true, now, poll_settings, poll_options, get, set);
-    EXPECT_EQ(shown, "Video profile unavailable (1920x1080@60:h264). No phone session starts. "
-                     "Recommended profile: 1280x720@30:h264. Press F12 to choose another profile.");
+    monitor.tick(true, now, poll_settings, poll_options, show);
+    EXPECT_NE(notice_line.find("Recommended: 1280x720@30:h264"), std::string::npos);
     EXPECT_EQ(options_polls, 1);
     options_reply = options;
     now += std::chrono::milliseconds{250};
-    monitor.tick(true, now, poll_settings, poll_options, get, set);
-    const std::string notice = "Video profile unavailable (1920x1080@60:h264). No phone session starts. "
-                               "Recommended profile: 800x480@30:h264. Press F12 to choose another profile.";
-    EXPECT_EQ(shown, notice);
+    monitor.tick(true, now, poll_settings, poll_options, show);
+    const std::string notice = "Video profile 1920x1080@60:h264 is unavailable. Press F12 to choose another. "
+                               "Recommended: 800x480@30:h264. No phone session starts until then.";
+    EXPECT_EQ(notice_line, notice);
 
-    // F12: Return on the unavailable row. The receiver refuses the save.
-    EXPECT_EQ(monitor.with_feedback("Could not save video settings"), "Could not save video settings " + notice);
-    // Other feedback that drops the notice is replaced at the next refresh.
-    shown = "Could not save video settings";
-    now += std::chrono::milliseconds{250};
-    monitor.tick(true, now, poll_settings, poll_options, get, set);
-    EXPECT_EQ(shown, "Could not save video settings");
+    // Later refreshes with the same refusal: no new list read, no repaint.
     const auto options_before = options_polls;
-    for (int tick = 0; tick < 8 && shown != notice; ++tick) {
+    const auto shows_before = shows;
+    for (int tick = 0; tick < 16; ++tick) {
         settings_reply = refused;
         now += std::chrono::milliseconds{250};
-        monitor.tick(true, now, poll_settings, poll_options, get, set);
+        monitor.tick(true, now, poll_settings, poll_options, show);
     }
-    EXPECT_EQ(shown, notice);
-    EXPECT_EQ(options_polls, options_before);  // same refused profile: no new list read
+    EXPECT_EQ(notice_line, notice);
+    EXPECT_EQ(options_polls, options_before);
+    EXPECT_EQ(shows, shows_before);
 
     // A saved offered profile ends the refusal and clears the notice.
     now += Monitor::kRefresh;
     settings_reply = Settings{{"profile.status", "awaiting_phone"}};
-    monitor.tick(true, now, poll_settings, poll_options, get, set);
-    EXPECT_EQ(shown, "");
-    EXPECT_EQ(monitor.notice(), "");
+    monitor.tick(true, now, poll_settings, poll_options, show);
+    EXPECT_EQ(notice_line, "");
     // Not waiting: no polls start.
     const auto settings_before = settings_polls;
     now += Monitor::kRefresh;
-    monitor.tick(false, now, poll_settings, poll_options, get, set);
+    monitor.tick(false, now, poll_settings, poll_options, show);
     EXPECT_EQ(settings_polls, settings_before);
+}
+
+// #350 review: the blocker has its own wrapped line. A failed F12 save shows
+// in the error bar and cannot hide the cause or the F12 hint, down to the
+// widget's 200x120 minimum.
+TEST(DummyDisplayContractRender, ProfileNoticeStaysReadableBesideSaveFeedbackAtSmallSizes) {
+    static_cast<void>(qt_app());
+    CountingInputSink input;
+    aa::display::qt_adapter::ProjectionWidget widget(input, VideoProfile{800, 480, 30});
+    const std::map<std::string, std::string> settings{{"profile.status", "profile_unavailable"},
+                                                      {"session.profile", "1920x1080@60:h264"},
+                                                      {"preferred.profile", "1280x720@30:h264"}};
+    const auto notice = aa::display::profile_unavailable_notice(settings, {});
+    widget.set_notice(notice);
+    widget.set_error("Could not save video settings");
+    for (const auto size : {QSize{800, 480}, QSize{400, 240}, widget.minimumSize()}) {
+        SCOPED_TRACE(std::to_string(size.width()) + "x" + std::to_string(size.height()));
+        widget.resize(size);
+        EXPECT_EQ(widget.size(), size);
+        static_cast<void>(widget.grab());
+        EXPECT_EQ(widget.error_text(), "Could not save video settings");
+        EXPECT_EQ(widget.notice_text().toStdString(), notice);
+        const auto lines = widget.notice_lines();
+        ASSERT_FALSE(lines.isEmpty());
+        const auto shown = lines.join(' ').toStdString();
+        EXPECT_NE(shown.find("1920x1080@60:h264 is unavailable."), std::string::npos) << shown;
+        EXPECT_NE(shown.find("Press F12"), std::string::npos) << shown;
+    }
+    EXPECT_EQ(widget.minimumSize(), (QSize{200, 120}));
+    widget.set_notice({});
+    EXPECT_TRUE(widget.notice_lines().isEmpty());
 }
 
 TEST(DummyDisplayContractRender, VideoSettingsPollsDoNotWaitForAStalledReceiver) {

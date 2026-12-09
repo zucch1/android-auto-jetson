@@ -419,6 +419,8 @@ core::Result<core::ConsumerId> ControlBusClient::register_consumer(const BusName
         // existing name stays owned and tracked.
         return Error{ErrorCode::session_illegal_transition};
     }
+    // Replies requested under an earlier registration describe its state.
+    impl_->queries.clear();
     const auto owned = impl_->connection->request_name(consumer_name);
     if (!owned.has_value()) {
         return owned.error();
@@ -462,7 +464,9 @@ core::Result<void> ControlBusClient::unregister_consumer() {
         return unregistered.error();
     }
     // Success releases the well-known name and resets the tracking so a
-    // fresh registration is allowed.
+    // fresh registration is allowed. Polls started under it are dropped, and
+    // a late reply then matches no query.
+    impl_->queries.clear();
     if (impl_->consumer_name.has_value()) {
         static_cast<void>(impl_->connection->release_name(*impl_->consumer_name));
         impl_->consumer_name.reset();

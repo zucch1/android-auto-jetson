@@ -91,6 +91,30 @@ namespace {
 
 [[nodiscard]] int ui_unit(int widget_height) noexcept { return std::max(11, widget_height / 45); }
 
+// Greedy word wrap. A word wider than a line is elided on its own line. When
+// the text needs more than max_lines, the last kept line is elided.
+[[nodiscard]] QStringList wrap_text(const QString& text, const QFontMetrics& metrics, int width, int max_lines) {
+    QStringList lines;
+    QString current;
+    const auto words = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    for (const auto& word : words) {
+        const QString candidate = current.isEmpty() ? word : current + QLatin1Char(' ') + word;
+        if (metrics.horizontalAdvance(candidate) <= width) {
+            current = candidate;
+            continue;
+        }
+        if (!current.isEmpty()) lines.append(current);
+        current = metrics.horizontalAdvance(word) <= width ? word : metrics.elidedText(word, Qt::ElideRight, width);
+    }
+    if (!current.isEmpty()) lines.append(current);
+    if (lines.size() > max_lines) {
+        QString rest = lines.mid(max_lines - 1).join(QLatin1Char(' '));
+        lines = lines.mid(0, max_lines - 1);
+        lines.append(metrics.elidedText(rest, Qt::ElideRight, width));
+    }
+    return lines;
+}
+
 [[nodiscard]] QColor state_color(DisplayState state) noexcept {
     switch (state) {
     case DisplayState::unavailable: return {158, 158, 158};
@@ -562,6 +586,33 @@ void ProjectionWidget::set_error(std::string_view message) {
 
 QString ProjectionWidget::error_text() const { return error_; }
 
+void ProjectionWidget::set_notice(std::string_view message) {
+    notice_ = QString::fromUtf8(message.data(), static_cast<qsizetype>(message.size()));
+    update();
+}
+
+QString ProjectionWidget::notice_text() const { return notice_; }
+
+int ProjectionWidget::error_bar_height() const {
+    if (error_.isEmpty()) return 0;
+    const int unit = ui_unit(height());
+    QFont error_font = font();
+    error_font.setPixelSize(unit);
+    return QFontMetrics(error_font).height() + unit;
+}
+
+QStringList ProjectionWidget::notice_lines() const {
+    if (notice_.isEmpty()) return {};
+    const int unit = ui_unit(height());
+    QFont notice_font = font();
+    notice_font.setPixelSize(unit);
+    const QFontMetrics metrics(notice_font);
+    const int text_width = std::max(1, width() - 2 * unit);
+    const int available = height() - error_bar_height() - unit;
+    const int max_lines = std::max(1, available / std::max(1, metrics.height()));
+    return wrap_text(notice_, metrics, text_width, max_lines);
+}
+
 void ProjectionWidget::set_telemetry_writer(TelemetryWriter* writer) noexcept {
     telemetry_writer_ = writer;
 }
@@ -660,6 +711,9 @@ void ProjectionWidget::paintEvent(QPaintEvent*) {
         if (hud_visible_) {
             paint_hud(painter);
         }
+    }
+    if (!notice_.isEmpty()) {
+        paint_notice(painter);
     }
     if (!error_.isEmpty()) {
         paint_error(painter);
@@ -939,6 +993,28 @@ void ProjectionWidget::paint_hud_box(QPainter& painter, const QString& text, con
     painter.setPen(Qt::white);
     painter.drawText(box.adjusted(pad * 2 + dot, 0, -pad, 0), Qt::AlignLeft | Qt::AlignVCenter,
                      text);
+    painter.restore();
+}
+
+void ProjectionWidget::paint_notice(QPainter& painter) const {
+    const auto lines = notice_lines();
+    if (lines.isEmpty()) return;
+    painter.save();
+    const int unit = ui_unit(height());
+    QFont notice_font = font();
+    notice_font.setPixelSize(unit);
+    const QFontMetrics metrics(notice_font);
+    const int box_height = static_cast<int>(lines.size()) * metrics.height() + unit;
+    const QRect box(0, height() - error_bar_height() - box_height, width(), box_height);
+    painter.fillRect(box, QColor(230, 81, 0, 235));
+    painter.setFont(notice_font);
+    painter.setPen(Qt::white);
+    int y = box.top() + unit / 2;
+    for (const auto& line : lines) {
+        painter.drawText(QRect(unit, y, box.width() - 2 * unit, metrics.height()),
+                         Qt::AlignLeft | Qt::AlignVCenter, line);
+        y += metrics.height();
+    }
     painter.restore();
 }
 

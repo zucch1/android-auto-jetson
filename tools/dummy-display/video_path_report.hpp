@@ -124,17 +124,18 @@ inline std::string profile_unavailable_notice(const std::map<std::string, std::s
         }
     }
     if (recommended.empty()) recommended = field("preferred.profile");
-    std::string notice = "Video profile unavailable (" + profile + "). No phone session starts.";
-    if (!recommended.empty()) notice += " Recommended profile: " + recommended + ".";
-    notice += " Press F12 to choose another profile.";
+    // Cause and remedy first: on a small pane the tail is what gets elided.
+    std::string notice = "Video profile " + profile + " is unavailable. Press F12 to choose another.";
+    if (!recommended.empty()) notice += " Recommended: " + recommended + ".";
+    notice += " No phone session starts until then.";
     return notice;
 }
 
-// Keeps the profile notice on screen while projection waits on it (#347),
+// Keeps the profile notice up to date while projection waits on it (#347),
 // driven by a display timer without blocking the GUI thread. Settings are read
 // every kRefresh through a nonblocking poll. The option list is read only when
-// the refused profile first appears or changes. Each settings result shows the
-// notice again if other feedback replaced it, so the blocker stays visible.
+// the refused profile first appears or changes. The notice has its own display
+// line, so save feedback never replaces it.
 class ProfileNoticeMonitor final {
 public:
     using Clock = std::chrono::steady_clock;
@@ -144,9 +145,9 @@ public:
 
     // waiting: projecting with no decoder and video settings supported.
     // poll_settings/poll_options: Result<optional<...>>, empty while pending.
-    // shown()/show(text): the display's status line.
+    // show(text): sets the display's notice line (empty clears it).
     void tick(bool waiting, Clock::time_point now, const auto& poll_settings, const auto& poll_options,
-              const auto& shown, const auto& show) {
+              const auto& show) {
         if (options_pending_) {
             const auto options = poll_options();
             if (!options) {
@@ -157,8 +158,7 @@ public:
                 options_key_ = pending_key_;
                 // Name the recommendation the list gives once it arrives.
                 if (waiting && !notice_.empty() && options_key_ == settings_key_) {
-                    set_notice(profile_unavailable_notice(settings_, options_), shown, show);
-                    assert_notice(shown, show);
+                    set_notice(profile_unavailable_notice(settings_, options_), show);
                 }
             }
         }
@@ -173,29 +173,22 @@ public:
             } else if (settings.value()) {
                 settings_pending_ = false;
                 // A reply for a wait that has since ended is discarded.
-                if (waiting) observe(*settings.value(), poll_options, shown, show);
+                if (waiting) observe(*settings.value(), poll_options, show);
             }
         }
         if (!waiting) {
-            set_notice({}, shown, show);
+            set_notice({}, show);
             next_settings_ = {};
         }
-    }
-
-    // Save feedback from the F12 dialog, with the notice kept beside it.
-    [[nodiscard]] std::string with_feedback(std::string_view feedback) const {
-        std::string text{feedback};
-        if (!notice_.empty()) text.append(" ").append(notice_);
-        return text;
     }
 
     [[nodiscard]] const std::string& notice() const noexcept { return notice_; }
 
 private:
-    void observe(const Settings& settings, const auto& poll_options, const auto& shown, const auto& show) {
+    void observe(const Settings& settings, const auto& poll_options, const auto& show) {
         const auto status = settings.find("profile.status");
         if (status == settings.end() || status->second != "profile_unavailable") {
-            set_notice({}, shown, show);
+            set_notice({}, show);
             return;
         }
         const auto session = settings.find("session.profile");
@@ -214,24 +207,14 @@ private:
                 options_key_ = key;
             }
         }
-        const auto& options = key == options_key_ ? options_ : Options{};
-        set_notice(profile_unavailable_notice(settings, options), shown, show);
-        assert_notice(shown, show);
+        set_notice(profile_unavailable_notice(settings, key == options_key_ ? options_ : Options{}), show);
     }
 
-    void set_notice(std::string notice, const auto& shown, const auto& show) {
+    void set_notice(std::string notice, const auto& show) {
         if (notice == notice_) return;
-        if (notice.empty()) {
-            if (!notice_.empty() && std::string{shown()}.find(notice_) != std::string::npos) show(std::string{});
-            notice_.clear();
-            options_key_.clear();
-            return;
-        }
+        if (notice.empty()) options_key_.clear();
         notice_ = std::move(notice);
-    }
-
-    void assert_notice(const auto& shown, const auto& show) {
-        if (!notice_.empty() && std::string{shown()}.find(notice_) == std::string::npos) show(notice_);
+        show(notice_);
     }
 
     std::string notice_;

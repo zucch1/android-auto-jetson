@@ -20,6 +20,7 @@
 #include "../../src/ipc/dbus_adapter/DropDiagnostic.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
@@ -1306,6 +1307,57 @@ const aa::ipc::VideoOption* find_option(const std::vector<aa::ipc::VideoOption>&
 }
 
 } // namespace
+
+// #350 review: a poll reply requested under one registration must not be
+// returned after the client unregisters and registers again.
+TEST(BusBoundary, PollRepliesDoNotSurviveReRegistration) {
+    aa::ipc::VideoSettings settings({}, aa::config::default_video_profiles(), false);
+    aa::ipc::ProjectionPolicy policy{.ready = true, .video = &settings};
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones, nullptr, {}, &policy});
+    ASSERT_TRUE(service);
+    std::atomic<bool> paused{false};
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (paused.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                continue;
+            }
+            if (!service.value().cycle(aa::core::Milliseconds{10})) break;
+        }
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    ASSERT_TRUE(client.value().start_projection());
+
+    // Queue a settings poll while projecting and let its reply arrive unread.
+    paused.store(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    const auto queued = client.value().poll_video_settings();
+    ASSERT_TRUE(queued);
+    EXPECT_FALSE(queued.value());
+    paused.store(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+
+    // Unregistering reads that reply off the socket while it waits for its own.
+    ASSERT_TRUE(client.value().unregister_consumer());
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    const auto fresh = client.value().get_video_settings();
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh.value().at("projection"), "0");
+    std::optional<std::map<std::string, std::string>> polled;
+    for (int attempt = 0; attempt < 100 && !polled; ++attempt) {
+        auto result = client.value().poll_video_settings();
+        ASSERT_TRUE(result);
+        if (result.value()) polled = std::move(result.value());
+        static_cast<void>(client.value().wait_signal(aa::core::Milliseconds{10}));
+    }
+    ASSERT_TRUE(polled);
+    EXPECT_EQ(polled->at("projection"), "0");
+}
 
 // #347: a saved profile that a later flag change removes is refused, never
 // replaced. The refusal is visible at once, signalled once per projection, and

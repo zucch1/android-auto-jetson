@@ -922,8 +922,7 @@ int display_main(int argc, char** argv) {
         if (!accepted || row < 0 || !client || client.get() != registered || !contract_video_settings) return;
         const auto& value = values[static_cast<std::size_t>(row)];
         const auto result = path ? client->set_video_path(value) : client->set_video_profile(value);
-        widget.set_error(profile_notice.with_feedback(result ? "Saved for the next session"
-                                                             : "Could not save video settings"));
+        widget.set_error(result ? "Saved for the next session" : "Could not save video settings");
     };
     // A projection with no decoder yet may be waiting on a saved profile the
     // receiver no longer offers (#347). The monitor reads GetVideoSettings with
@@ -945,8 +944,7 @@ int display_main(int argc, char** argv) {
                 if (!client) return aa::Error{aa::ErrorCode::transport_closed};
                 return client->poll_video_options();
             },
-            [&] { return widget.error_text().toStdString(); },
-            [&](const std::string& text) { widget.set_error(text); });
+            [&](const std::string& text) { widget.set_notice(text); });
     });
     profile_timer.start();
     QShortcut path_shortcut{QKeySequence{Qt::Key_F10}, &widget};
