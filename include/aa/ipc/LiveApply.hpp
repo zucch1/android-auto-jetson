@@ -228,6 +228,12 @@ private:
     // The last path attempt in this projection got no report in time: the
     // next apply tries it again.
     bool path_timed_out_{};
+    // A #354 request arrived while a path attempt was in flight: the attempt
+    // finishes first (the display is already reopening), then the path reads
+    // next_projection (review of #356 round 4).
+    bool path_deferral_pending_{};
+    // Some part of this batch ran live even if its axis now reads otherwise.
+    bool live_done_{};
     std::uint64_t restart_generation_{};
     bool restart_again_{};
 };

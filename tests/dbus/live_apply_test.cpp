@@ -786,4 +786,98 @@ TEST(LiveApply, ACallThatStartsNothingKeepsTheLastStatus) {
     EXPECT_EQ(rig.status("reason"), "insets_not_acknowledged");
 }
 
+TEST(LiveApply, A354RequestDuringASwitchLetsTheSwitchFinishFirst) {
+    // Review of #356 round 4, P2-1.
+    const auto switching = [](Rig& rig) {
+        ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+        rig.project();
+        ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+        ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
+        EXPECT_EQ(rig.call(), Reply::applying);
+        ASSERT_TRUE(rig.apply.path_switch_waiting());
+        ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+        EXPECT_EQ(rig.call(), Reply::applying);
+        // The display is still reopening for software: keyframes stay forced.
+        EXPECT_TRUE(rig.apply.path_switch_waiting());
+        EXPECT_EQ(rig.status("path"), "switching");
+        EXPECT_TRUE(rig.finished.empty());
+    };
+    Rig rig;
+    switching(rig);
+    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("path"), "next_projection");
+    EXPECT_EQ(rig.status("reason"), "path_switch_unsupported");
+    EXPECT_EQ(rig.status("outcome"), "partial");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"partial"});
+
+    // A real failure of the attempt still settles failed.
+    Rig failing;
+    switching(failing);
+    ASSERT_TRUE(failing.video.report_path(1, "", "decode_failed", false));
+    failing.apply.tick(std::nullopt, failing.now);
+    EXPECT_EQ(failing.status("path"), "failed");
+    EXPECT_EQ(failing.status("reason"), "decode_failed");
+    EXPECT_EQ(failing.finished, std::vector<std::string>{"failed"});
+}
+
+TEST(LiveApply, ARestartReplacesInsetsThatFailedOrWereInFlight) {
+    // Review of #356 round 4, P2-2: the restart carries the planned insets.
+    // (a) Insets failed while the path still switched.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    rig.send_ok = false;
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("insets"), "");
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.end_session();
+    rig.session();
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.status("reason"), "");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+
+    // (b) Insets in flight when a restart starts are not shown as cancelled.
+    Rig flight;
+    flight.project();
+    flight.insets(200);
+    EXPECT_EQ(flight.call(), Reply::applying);
+    ASSERT_TRUE(flight.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(flight.call(), Reply::applying);
+    EXPECT_EQ(flight.status("insets"), "");
+    flight.end_session();
+    flight.session();
+    flight.apply.tick(std::nullopt, flight.now);
+    EXPECT_EQ(flight.status("outcome"), "applied");
+    EXPECT_EQ(flight.status("insets"), "");
+    EXPECT_EQ(flight.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, RevertingADeferralToAFailedPathRetriesIt) {
+    // Review of #356 round 4, P3-1.
+    Rig rig;
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    ASSERT_EQ(rig.status("path"), "failed");
+    // A restart keeps the next batch open while the path is deferred.
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "next_projection");
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));  // the failed path
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "switching");
+}
+
 } // namespace

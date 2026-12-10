@@ -95,6 +95,8 @@ void LiveApply::begin_batch() {
     if (batch_) return;
     batch_ = true;
     batch_cancelled_ = false;
+    path_deferral_pending_ = false;
+    live_done_ = false;
     for (auto* axis : {&insets_, &path_, &restart_}) {
         if (axis->state != State::in_progress) *axis = Axis{};
     }
@@ -113,10 +115,12 @@ void LiveApply::start_restart(Clock::time_point now) {
     }
     restart_ = {State::in_progress, {}};
     restart_deadline_ = now + kRestartTimeout;
-    // The new session advertises the planned insets.
+    // The new session advertises the planned insets, so a request that was
+    // waiting, in flight or failed is replaced by the restart, not cancelled
+    // (cancelled means a projection stop; review of #356 round 4).
     insets_in_flight_.reset();
     insets_wanted_.reset();
-    if (insets_.state == State::in_progress) insets_.state = State::cancelled;
+    if (insets_.state == State::in_progress || insets_.state == State::failed) insets_ = Axis{};
 }
 
 void LiveApply::fail_insets(std::string_view reason) {
@@ -245,8 +249,14 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
         path_deadline_ = now + kPathTimeout;
     };
     const auto& requested = video_.requested_path();
-    if (requested != video_.projection_path()) {
-        if (requested == kCopyVideo && video_.zero_copy_reported()) {
+    const bool deferral = requested == kCopyVideo && video_.zero_copy_reported();
+    if (!deferral) path_deferral_pending_ = false;
+    if (requested != video_.projection_path() && deferral && path_.state == State::in_progress) {
+        // #354 while the display reopens for another path: let that attempt
+        // finish (it still needs its forced keyframe), then defer.
+        path_deferral_pending_ = true;
+    } else if (requested != video_.projection_path()) {
+        if (deferral) {
             // #354: nvdec_cpu after gpu_zero_copy in one display process gave
             // decode_failed. Never switched live; the saved path waits.
             path_ = {State::deferred, "path_switch_unsupported"};
@@ -258,14 +268,15 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
         } else {
             start_path_attempt();
         }
-    } else if (path_.state == State::deferred) {
+    } else {
         // The saved path is the running one again: nothing waits any more.
-        path_ = Axis{};
-    } else if (path_.state != State::in_progress && video_.effective_path().empty() &&
-               (!video_.path_cause().empty() || path_timed_out_)) {
-        // The saved path failed in this projection (the display reported why,
-        // or never reported): try it again as a new attempt.
-        start_path_attempt();
+        if (path_.state == State::deferred) path_ = Axis{};
+        if (path_.state != State::in_progress && video_.effective_path().empty() &&
+            (!video_.path_cause().empty() || path_timed_out_)) {
+            // The saved path failed in this projection (the display reported
+            // why, or never reported): try it again as a new attempt.
+            start_path_attempt();
+        }
     }
     bool waits_for_session = false;
     if (restart_.state == State::in_progress) {
@@ -349,12 +360,19 @@ void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now) {
             // The projection ended, or another attempt replaced this one.
             path_.state = State::cancelled;
             batch_cancelled_ = true;
+            path_deferral_pending_ = false;
         } else if (!video_.effective_path().empty() && video_.effective_path() == route) {
             path_ = {State::applied, {}};
+            if (std::exchange(path_deferral_pending_, false)) {
+                live_done_ = true;
+                path_ = {State::deferred, "path_switch_unsupported"};
+            }
         } else if (video_.effective_path().empty() && !video_.path_cause().empty()) {
             path_ = {State::failed, video_.path_cause()};
+            path_deferral_pending_ = false;
         } else if (now >= path_deadline_) {
             path_ = {State::failed, "path_not_reported"};
+            path_deferral_pending_ = false;
             path_timed_out_ = true;
         }
     }
@@ -388,6 +406,7 @@ void LiveApply::end_projection() {
     }
     restart_again_ = false;
     path_timed_out_ = false;
+    path_deferral_pending_ = false;
     confirmed_insets_.reset();
     insets_in_flight_.reset();
     insets_wanted_.reset();
@@ -431,7 +450,7 @@ void LiveApply::finish_if_done() {
     last_ = batch_cancelled_          ? Outcome::cancelled
             : any(State::failed)      ? Outcome::failed
             : !any(State::deferred)   ? Outcome::applied
-            : any(State::applied)     ? Outcome::partial
+            : any(State::applied) || live_done_ ? Outcome::partial
                                       : Outcome::next_session;
     // Nothing ran live when the only change waits for the next projection.
     if (last_ != Outcome::next_session && ports_.finished) ports_.finished(outcome_name(last_));

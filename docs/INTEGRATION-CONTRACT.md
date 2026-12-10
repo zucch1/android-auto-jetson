@@ -267,7 +267,7 @@ When the work started by a call ends, the receiver emits `DiagnosticEvent("info"
 | Key | Values |
 | --- | --- |
 | `outcome` | `idle` (nothing applied yet for this registration), `applying`, `applied`, `partial` (some parts applied live, the rest waits for the next projection), `next_session` (nothing ran live, everything waits for the next projection), `failed` (a part really failed) or `cancelled` (a projection stop cut the batch short). Ignore unknown values. |
-| `insets` | `pending`, `applied`, `failed` or `cancelled`. Absent when the last call sent none. |
+| `insets` | `pending`, `applied`, `failed` or `cancelled`. Absent when the last call sent none, or when a session restart in the same batch carried the insets instead. |
 | `path` | `switching`, `applied`, `failed`, `next_projection` or `cancelled`. |
 | `restart` | `restarting`, `applied`, `failed` or `cancelled`. |
 | `restart.follow_up` | `true` while a follow-up restart is queued. |
@@ -275,7 +275,7 @@ When the work started by a call ends, the receiver emits `DiagnosticEvent("info"
 
 Values carry no identifiers. Rules:
 
-- Explicit video choices never fall back silently. A path the display cannot open fails with the display's cause and the saved path stays. A switch to `nvdec_cpu` after the registered display reported `gpu_zero_copy` is not made live, because it failed with `decode_failed` on the A26 (#354): `path` reads `next_projection` with reason `path_switch_unsupported`, and the saved path applies at the next `StartProjection`. This is a deferral, not a failure: alone it replies `next_session` with outcome `next_session` and no signal; with insets applied live the outcome is `partial`.
+- Explicit video choices never fall back silently. A path the display cannot open fails with the display's cause and the saved path stays. A switch to `nvdec_cpu` after the registered display reported `gpu_zero_copy` is not made live, because it failed with `decode_failed` on the A26 (#354): `path` reads `next_projection` with reason `path_switch_unsupported`, and the saved path applies at the next `StartProjection`. This is a deferral, not a failure: alone it replies `next_session` with outcome `next_session` and no signal; with insets applied live the outcome is `partial`. When a switch to another path is still running, it finishes first (the receiver keeps forcing its keyframe), then `path` reads `next_projection` and the outcome is `partial`; if that switch fails, the batch fails with the display's cause.
 - A projection stop (`StopProjection`, `pairing_only`, disabling the active transport, unregistering) cancels what is in flight and settles the batch as `cancelled`. Saved values stay saved. Unregistering also clears the status, so the next consumer starts at `idle`.
 - A path that failed in this projection (the display reported a cause, or reported nothing within 20 s) is tried again by the next `ApplySettingsNow`, as a new attempt. Switching between `automatic` and `software` while the display already runs software settles at once without reopening.
 - On wired, a reconnect of the phone link inside the session re-advertises the session-start screen, so live insets confirmed before it are sent again by the next call.
