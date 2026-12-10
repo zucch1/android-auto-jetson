@@ -978,4 +978,45 @@ TEST(LiveApply, RevertingInsetsThatNeverWentOutIsNoLiveWork) {
     EXPECT_TRUE(rig.sent.empty());
 }
 
+TEST(LiveApply, InsetsConfirmedBeforeALinkResetAreConfirmedAgainBeforeTheBatchSettles) {
+    // Review of #356 round 6: one batch applies insets and switches the path;
+    // the phone echoes the insets, then USB reconnects while the path still
+    // switches and the new link starts from its launch screen.
+    const auto confirmed_then_reset = [](Rig& rig) {
+        rig.project();
+        ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+        rig.insets(200);
+        EXPECT_EQ(rig.call(), Reply::applying);
+        rig.answer(true);
+        EXPECT_EQ(rig.status("insets"), "applied");
+        EXPECT_EQ(rig.status("path"), "switching");
+        rig.apply.link_reset(rig.now);
+        EXPECT_EQ(rig.status("insets"), "pending");
+        ASSERT_EQ(rig.sent.size(), 2U);
+        EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 200, 0}));
+        EXPECT_EQ(rig.sent.back().link, 1U);  // on the new link
+        ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    };
+    Rig rig;
+    confirmed_then_reset(rig);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applying");  // waits for the new link's echo
+    EXPECT_TRUE(rig.finished.empty());
+    rig.answer(true);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+
+    // The new link refuses them: the status says so, with one failure event.
+    Rig refused;
+    confirmed_then_reset(refused);
+    refused.answer(false);
+    refused.apply.tick(std::nullopt, refused.now);
+    EXPECT_EQ(refused.status("insets"), "failed");
+    EXPECT_EQ(refused.status("reason"), "insets_not_acknowledged");
+    EXPECT_EQ(refused.status("outcome"), "failed");
+    EXPECT_EQ(refused.finished, std::vector<std::string>{"failed"});
+}
+
 } // namespace

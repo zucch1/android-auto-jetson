@@ -20,7 +20,7 @@ class VideoSettings;
 class DisplaySettings;
 
 // How a saved setting reaches the running phone session when the consumer
-// calls ApplySettingsNow (#221, contract 1.9.0). Without that call every
+// calls ApplySettingsNow (#221, contract 1.10.0). Without that call every
 // setter still waits for the next phone session (or, for the video path, the
 // next StartProjection). Measured on the A26 (live-reconfiguration spike):
 //   live      : sent in the session, no picture loss (content and stable
@@ -175,6 +175,14 @@ private:
         SessionKey session{};
         std::uint64_t seq{};  // the Desired it carries
         Clock::time_point deadline{};
+        Insets reference{};
+    };
+    // The insets this batch got the phone to lay out, and where. While the
+    // batch is open they are confirmed again if that session or link is
+    // replaced (review of #356 round 6).
+    struct AppliedInsets final {
+        Insets reference{};
+        SessionKey session{};
     };
     // What the phone lays out for one session and link, as far as answers
     // tell: confirmed insets on a stream, or unknown after a request without
@@ -237,6 +245,7 @@ private:
     std::uint32_t link_count_{};
     // Insets the phone confirmed in this batch.
     bool insets_confirmed_{};
+    std::optional<AppliedInsets> insets_applied_{};
     std::uint64_t path_attempt_{};
     // The last path attempt in this projection got no report in time: the
     // next apply tries it again.

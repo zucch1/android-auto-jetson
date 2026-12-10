@@ -105,6 +105,7 @@ void LiveApply::begin_batch() {
     path_deferral_pending_ = false;
     live_done_ = false;
     insets_confirmed_ = false;
+    insets_applied_.reset();
     for (auto* axis : {&insets_, &path_, &restart_}) {
         if (axis->state != State::in_progress) *axis = Axis{};
     }
@@ -165,6 +166,15 @@ void LiveApply::reconcile_insets(Clock::time_point now, bool dispatch) {
             insets_in_flight_.reset();
         }
     }
+    if (batch_ && insets_.state == State::applied && insets_applied_ && insets_applied_->session != key &&
+        video_.phone_active() && margins_.advertised()) {
+        // A wired reconnect (or a new session) replaced the link under insets
+        // this open batch confirmed: the new link starts from its launch
+        // screen, so they are confirmed again there before the batch settles.
+        insets_desired_ = Desired{insets_applied_->reference, key, next_desired_seq_++, now + kStreamWaitTimeout};
+        insets_applied_.reset();
+        insets_ = {State::in_progress, {}};
+    }
     if (!insets_desired_) return;
     if (!video_.phone_active() || !margins_.advertised() || insets_desired_->session != key) {
         fail_insets("insets_send_failed");  // planned for a session or link that is gone
@@ -175,8 +185,13 @@ void LiveApply::reconcile_insets(Clock::time_point now, bool dispatch) {
     if (phone_matches(insets_desired_->reference, stream)) {
         // Nothing to send. Applied only when this batch's sends got the phone
         // there; a target that never went out leaves no trace (round 5 P2-4).
+        if (insets_confirmed_) {
+            insets_applied_ = AppliedInsets{insets_desired_->reference, key};
+            insets_ = {State::applied, {}};
+        } else {
+            insets_ = Axis{};
+        }
         insets_desired_.reset();
-        insets_ = insets_confirmed_ ? Axis{State::applied, {}} : Axis{};
         return;
     }
     if (!stream) {
@@ -202,7 +217,8 @@ void LiveApply::send_desired(config::ScreenExtent stream, Clock::time_point now)
         fail_insets("insets_send_failed");
         return;
     }
-    insets_in_flight_ = InFlight{request.id, target, stream, key, insets_desired_->seq, now + kInsetsTimeout};
+    insets_in_flight_ =
+        InFlight{request.id, target, stream, key, insets_desired_->seq, now + kInsetsTimeout, insets_desired_->reference};
 }
 
 LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool projecting, Clock::time_point now) {
@@ -299,6 +315,7 @@ void LiveApply::insets_result(std::uint32_t id, bool applied, Clock::time_point 
         if (applied) insets_confirmed_ = true;
         if (insets_desired_ && insets_desired_->seq == answered.seq) {
             // The answer for the latest target settles the part.
+            if (applied) insets_applied_ = AppliedInsets{answered.reference, answered.session};
             insets_desired_.reset();
             insets_ = applied ? Axis{State::applied, {}} : Axis{State::failed, "insets_not_acknowledged"};
         }
@@ -378,6 +395,7 @@ void LiveApply::end_projection() {
     phone_insets_.reset();
     insets_in_flight_.reset();
     insets_desired_.reset();
+    insets_applied_.reset();
     if (batch_ && cancelled) batch_cancelled_ = true;
     // A batch still open settles now, as cancelled when it was cut short.
     finish_if_done();
