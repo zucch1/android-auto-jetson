@@ -119,7 +119,7 @@ public:
     // in flight cannot be confirmed.
     void link_reset();
     // A path switch waits for its keyframe: RequestIdrRecovery forces one.
-    [[nodiscard]] bool path_switch_waiting() const noexcept { return path_ == State::in_progress; }
+    [[nodiscard]] bool path_switch_waiting() const noexcept { return path_.state == State::in_progress; }
     // The projection stopped (StopProjection, mode or transport change,
     // unregister): whatever is in flight is cancelled and the batch settles
     // as cancelled (finished("cancelled") once). Saved values stay.
@@ -150,11 +150,33 @@ private:
         config::ScreenInsets content{}, stable{};
         friend bool operator==(const Insets&, const Insets&) = default;
     };
+    // The phone session (VideoSettings::phone_generation) and the phone link
+    // under it (link_reset() starts a new one). Every insets request, waiting
+    // target and confirmation belongs to one; work for another is stale.
+    struct SessionKey final {
+        std::uint64_t generation{};
+        std::uint64_t link{};
+        friend bool operator==(const SessionKey&, const SessionKey&) = default;
+    };
     struct InFlight final {
         std::uint32_t id{};
         Insets target{};
         config::ScreenExtent stream{};
+        SessionKey session{};
     };
+    // A target waiting to go out, in reference pixels, for one phone session
+    // (it survives a link reset inside the session: the session re-advertises
+    // its launch screen and the target still differs from it).
+    struct Wanted final {
+        Insets reference{};
+        std::uint64_t generation{};
+    };
+    // One part of a batch and why it failed or was deferred.
+    struct Axis final {
+        State state{State::none};
+        std::string reason{};
+    };
+    [[nodiscard]] SessionKey session_key() const;
     [[nodiscard]] std::optional<config::ScreenExtent> selected_stream() const;
     [[nodiscard]] std::optional<Insets> running_insets() const;
     // The planned insets in the reference stream's pixels (the first
@@ -169,6 +191,12 @@ private:
     // request just confirmed, if any.
     void dispatch_wanted(Clock::time_point now, const std::optional<InFlight>& settled);
     void fail_insets(std::string_view reason);
+    // Fails the insets request in flight or the waiting target when its phone
+    // session or link is gone (review of #356 round 3).
+    void expire_stale_insets();
+    // The reason GetApplyStatus shows: the first failed part's, otherwise the
+    // deferral's. Parts that applied or were cancelled carry none.
+    [[nodiscard]] std::string reason() const;
     void finish_if_done();
 
     VideoSettings& video_;
@@ -176,10 +204,9 @@ private:
     config::ContentMargins& margins_;
     Ports ports_;
 
-    State insets_{State::none};
-    State path_{State::none};
-    State restart_{State::none};
-    std::string reason_{};
+    Axis insets_{};
+    Axis path_{};
+    Axis restart_{};
     bool batch_{};
     bool batch_cancelled_{};
     Outcome last_{Outcome::none};
@@ -189,12 +216,13 @@ private:
     // reference pixels, and is scaled to the stream selected when it goes out
     // (after the one in flight settles, or once a stream is selected).
     std::optional<InFlight> insets_in_flight_{};
-    std::optional<Insets> insets_wanted_{};
+    std::optional<Wanted> insets_wanted_{};
     std::uint32_t next_insets_id_{1};
     // The insets the phone confirmed live: for that phone session, link and
     // stream only.
     std::optional<Insets> confirmed_insets_{};
-    std::uint64_t confirmed_generation_{};
+    SessionKey confirmed_session_{};
+    std::uint64_t link_epoch_{};
     config::ScreenExtent confirmed_stream_{};
     std::uint64_t path_attempt_{};
     // The last path attempt in this projection got no report in time: the

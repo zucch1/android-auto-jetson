@@ -242,8 +242,8 @@ When live and reconnect changes are both pending, the restart carries the insets
 | Reply | Meaning |
 | --- | --- |
 | `next_session` | Nothing runs that could take the change now (no projection, or no phone session has advertised its screen yet), or the only change waits for the next projection (the `#354` case below). Everything saved applies at the next start. No signal follows. |
-| `nothing_to_apply` | The running session already uses every saved value. No signal follows. |
-| `applying` | The call was processed: work started, finished at once (a route the display already runs), or failed at once. `GetApplyStatus` is authoritative, including for an immediate failure or a cancellation. Insets saved while the session has advertised its screen but not yet selected a stream count as work: they go out once a stream runs, or fail with `insets_send_failed` when none starts within 30 s. |
+| `nothing_to_apply` | The running session already uses every saved value. No signal follows, and `GetApplyStatus` keeps showing the previous batch. |
+| `applying` | The call was processed: work started, finished at once (a route the display already runs), or failed at once. `GetApplyStatus` is authoritative, including for an immediate failure or a cancellation. Insets saved while the session has advertised its screen but not yet selected a stream count as work: they go out once a stream runs, or fail with `insets_send_failed` when none starts within 30 s or the phone session ends first. Insets in flight when the phone session or its link ends fail with `insets_not_acknowledged`; they never reach a later session. |
 
 When the work started by a call ends, the receiver emits `DiagnosticEvent("info", "settings_applied", consumer_id)` if every part applied, `DiagnosticEvent("info", "settings_apply_partial", consumer_id)` if some parts applied and the rest waits for the next projection, and `DiagnosticEvent("warning", "settings_apply_failed", consumer_id)` if a part failed, also for a batch a projection stop cancelled. A call that only deferred (reply `next_session`) emits nothing. Subscribe to `DiagnosticEvent` before calling `ApplySettingsNow`: the event can be emitted before the reply arrives. `GetApplyStatus` returns:
 
@@ -254,7 +254,7 @@ When the work started by a call ends, the receiver emits `DiagnosticEvent("info"
 | `path` | `switching`, `applied`, `failed`, `next_projection` or `cancelled`. |
 | `restart` | `restarting`, `applied`, `failed` or `cancelled`. |
 | `restart.follow_up` | `true` while a follow-up restart is queued. |
-| `reason` | The last failure or deferral: `insets_not_acknowledged`, `insets_send_failed`, `insets_invalid`, `path_switch_unsupported`, `path_not_reported` (no report within 20 s), a `ReportVideoPath` cause such as `decode_failed`, `restart_unavailable`, `restart_timeout` (no new session selected a stream within 30 s) or `profile_unavailable`. Ignore unknown values. |
+| `reason` | Why a part failed or waits: the first failed part's reason, otherwise the deferral's; absent when every part applied. Values: `insets_not_acknowledged`, `insets_send_failed`, `insets_invalid`, `path_switch_unsupported`, `path_not_reported` (no report within 20 s), a `ReportVideoPath` cause such as `decode_failed`, `restart_unavailable`, `restart_timeout` (no new session selected a stream within 30 s) or `profile_unavailable`. Ignore unknown values. |
 
 Values carry no identifiers. Rules:
 
