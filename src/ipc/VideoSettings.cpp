@@ -222,7 +222,7 @@ VideoOption VideoSettings::status(std::optional<Viewport> viewport, bool project
             : selected_ ? "selected" : selection_timeout_ ? "selection_timeout" : "awaiting_phone"},
         {"profile.cause", selected_ && *selected_ != offered_.front() ? "phone_selected_alternate" : ""},
         {"projection", projecting ? std::to_string(projection_) : "0"},
-        // 1.9.0: how ApplySettingsNow applies each choice.
+        // 1.10.0: how ApplySettingsNow applies each choice.
         {"apply_class.path", std::string{to_string(ApplyClass::live_gap)}},
         {"apply_class.profile", std::string{to_string(ApplyClass::reconnect)}},
     };

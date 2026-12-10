@@ -52,6 +52,8 @@ enum class ControlMethod {
     get_display_description,
     set_display_description,
     get_extended_capabilities,
+    set_day_night,
+    get_day_night,
     apply_settings_now,
     get_apply_status,
 };
@@ -89,6 +91,8 @@ enum class ControlMethod {
     case ControlMethod::get_display_description: return "GetDisplayDescription";
     case ControlMethod::set_display_description: return "SetDisplayDescription";
     case ControlMethod::get_extended_capabilities: return "GetExtendedCapabilities";
+    case ControlMethod::set_day_night: return "SetDayNight";
+    case ControlMethod::get_day_night: return "GetDayNight";
     case ControlMethod::apply_settings_now: return "ApplySettingsNow";
     case ControlMethod::get_apply_status: return "GetApplyStatus";
     }

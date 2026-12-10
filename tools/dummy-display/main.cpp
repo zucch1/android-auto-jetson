@@ -247,8 +247,9 @@ constexpr const char* kUsage =
                "TEST-ONLY Android Auto projection consumer.\n"
                "  F5 start projection   F6 stop projection\n"
                "  F7 toggle projection mode   F8 toggle wired   F9 toggle wireless (1.3+)\n"
-               "  F1 toggle HUD         F11 toggle full screen   F4 apply saved settings now (1.9+)\n"
-               "  Alt+1/2/3 full/half/third, Alt+D/N day/night, Alt+0 inspect full frame (live UI test)\n"
+               "  F1 toggle HUD         F11 toggle full screen   F4 apply saved settings now (1.10+)\n"
+               "  Alt+D/N day/night (receiver 1.9+: night-mode sensor, applied live)\n"
+               "  Alt+1/2/3 full/half/third pane, Alt+0 inspect full frame (live UI test)\n"
                "  arrows/enter/letters  forwarded as keys; left mouse button = touch\n";
 
 void print_usage(std::FILE* stream) { std::fputs(kUsage, stream); }
@@ -716,6 +717,7 @@ int display_main(int argc, char** argv) {
         margins_timer.setInterval(250);
         margins_pending = false;
         widget.set_margin_shortcuts({});
+        widget.set_day_night_shortcuts({});
         widget.set_content_margins(std::nullopt);
         previous_frames += controller->frames_presented();
         controller->receiver_lost();
@@ -796,12 +798,22 @@ int display_main(int argc, char** argv) {
             const auto semver = caps.value().find("contract.semver");
             if (semver != caps.value().end() && semver_at_least(semver->second, 1, 8)) {
                 if (const auto extended = client->get_extended_capabilities(); extended.has_value()) {
-                    const auto entry = extended.value().find("display.description");
-                    contract_display_description =
-                        entry != extended.value().end() && entry->second == "true";
-                    // 1.9.0: ApplySettingsNow (F4).
-                    const auto apply = extended.value().find("settings.apply_now");
-                    contract_apply_now = apply != extended.value().end() && apply->second == "true";
+                    const auto extended_cap = [&extended](const char* key) {
+                        const auto entry = extended.value().find(key);
+                        return entry != extended.value().end() && entry->second == "true";
+                    };
+                    contract_display_description = extended_cap("display.description");
+                    // 1.9.0: Alt+D / Alt+N drive the night-mode sensor (#221).
+                    if (extended_cap("display.day_night")) {
+                        widget.set_day_night_shortcuts([&](bool night) {
+                            const auto set = client->set_day_night(night ? "night" : "day");
+                            // not_durable: applied, only the save is uncertain.
+                            return set.has_value() ||
+                                   set.error().code() == aa::ErrorCode::trust_store_not_durable;
+                        });
+                    }
+                    // 1.10.0: ApplySettingsNow (F4).
+                    contract_apply_now = extended_cap("settings.apply_now");
                 }
             }
             if (has_cap("display.live_margins") && !test_live_ui_config) {
@@ -964,7 +976,7 @@ int display_main(int argc, char** argv) {
             [&](const std::string& text) { widget.set_notice(text); });
     });
     profile_timer.start();
-    // Apply now (#221, 1.9.0): F4 applies the saved settings to the running
+    // Apply now (#221, 1.10.0): F4 applies the saved settings to the running
     // projection. A live path switch reopens the decoder at the keyframe the
     // receiver forces; the outcome is polled until it settles.
     QTimer apply_timer;

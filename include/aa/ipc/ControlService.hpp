@@ -190,6 +190,7 @@ enum class ProjectionTransport { wired, wireless };
 
 class VideoSettings;
 class DisplaySettings;
+class DayNightSettings;
 class LiveApply;
 
 struct ProjectionPolicy final {
@@ -224,6 +225,9 @@ struct ControlServiceDeps final {
     std::function<bool()> stop_legacy_projection{};
     config::ContentMargins* content_margins{};
     bool wired_margins_next_session{};
+    // SetDayNight / GetDayNight (1.9.0, display.day_night). Owned by the
+    // receiver; the session applies it through the night-mode sensor.
+    DayNightSettings* day_night{};
 };
 
 // Session D-Bus control dispatcher (task 21) for
@@ -251,7 +255,8 @@ public:
           clock_(std::move(deps.clock)), session_active_(std::move(deps.session_active)),
           projection_policy_(deps.projection_policy),
           stop_legacy_projection_(std::move(deps.stop_legacy_projection)),
-          content_margins_(deps.content_margins), wired_margins_next_session_(deps.wired_margins_next_session) {}
+          content_margins_(deps.content_margins), wired_margins_next_session_(deps.wired_margins_next_session),
+          day_night_(deps.day_night) {}
 
     // RegisterConsumer / UnregisterConsumer.
     [[nodiscard]] core::Result<core::ConsumerId> register_consumer(const BusName& caller,
@@ -300,6 +305,11 @@ public:
     [[nodiscard]] core::Result<std::map<std::string, std::string>> display_description(const BusName&);
     [[nodiscard]] core::Result<void> set_display_description(const BusName&,
                                                              const std::map<std::string, std::string>&);
+    // SetDayNight / GetDayNight (1.9.0, display.day_night): the night-mode
+    // sensor value, sent live to a running session and at every session start.
+    [[nodiscard]] core::Result<void> set_day_night(const BusName&, std::string_view mode);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> day_night_status(const BusName&);
+    [[nodiscard]] DayNightSettings* day_night() const noexcept { return day_night_; }
     [[nodiscard]] bool consume_idr_recovery_request() noexcept {
         return idr_recovery_requested_.exchange(false);
     }
@@ -434,6 +444,7 @@ private:
     std::function<bool()> stop_legacy_projection_{};
     config::ContentMargins* content_margins_;
     bool wired_margins_next_session_;
+    DayNightSettings* day_night_{};
     void publish_projection_stop(core::ConsumerId consumer);
     std::vector<PendingRevocation> revocations_;
     std::size_t source_retry_cursor_{0};

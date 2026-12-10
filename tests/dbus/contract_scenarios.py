@@ -41,6 +41,7 @@ METHOD_NAMES: Final[tuple[str, ...]] = (
     "ListVideoOptions", "GetVideoSettings", "SetVideoPath", "SetVideoProfile", "ReportVideoPath",
     "SetContentMargins", "GetContentMarginsStatus",
     "GetDisplayDescription", "SetDisplayDescription", "GetExtendedCapabilities",
+    "SetDayNight", "GetDayNight",
     "ApplySettingsNow", "GetApplyStatus",
 )
 PROBE_SOURCE: Final[str] = """#include <aa/ipc/dbus_contract.generated.hpp>
@@ -183,7 +184,7 @@ def case_real_generate(root: Path) -> int:
     if 'kInterfaceName = "org.custom.AndroidAutoReceiver1"' not in generated:
         print("real-generate: missing interface metadata")
         return 1
-    if 'kContractSemVer = "1.9.0"' not in generated:
+    if 'kContractSemVer = "1.10.0"' not in generated:
         print("real-generate: missing SemVer metadata")
         return 1
     if "kMethodInSignatures" not in generated or "kMethodOutSignatures" not in generated:
@@ -263,7 +264,7 @@ def case_neg_semver_mismatch(root: Path) -> int:
     return reject(
         root,
         lambda text: text.replace(
-            'name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.9.0"',
+            'name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.10.0"',
             'name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="2.0.0"'),
         "neg-semver-mismatch", ("DBUS_CONTRACT_SEMVER_MISMATCH",))
 
@@ -359,7 +360,7 @@ def case_embedding_crlf(root: Path) -> int:
 
 # --- structural-allowlist regressions (round 3 review) ------------------------
 
-ANNOTATION_TAG = '<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.9.0"/>'
+ANNOTATION_TAG = '<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.10.0"/>'
 PROPERTY_TAG = '<property name="ContractSemVer" type="s" access="read"/>'
 NODE_OPEN = '<node name="/org/custom/AndroidAutoReceiver">'
 INTERFACE_OPEN = '<interface name="org.custom.AndroidAutoReceiver1">'
@@ -437,7 +438,7 @@ def case_neg_unexpected_nested_element(root: Path) -> int:
          ("DBUS_CONTRACT_UNEXPECTED_ELEMENT",)),
         (ANNOTATION_TAG,
          '<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer"'
-         ' value="1.9.0"><bogus/></annotation>',
+         ' value="1.10.0"><bogus/></annotation>',
          ("DBUS_CONTRACT_UNEXPECTED_ELEMENT",)),
     )
     for label, (original, replaced, markers) in zip(

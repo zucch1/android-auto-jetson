@@ -76,6 +76,16 @@ TEST_F(WiredControl, ChannelZeroOpenResponseRemainsEncryptedSpecific) {
 TEST_F(WiredControl, OrdinaryServicePayloadRemainsEncryptedSpecific) {
     const std::vector<std::byte> payload{std::byte{0x80}, std::byte{0x03}, std::byte{0x08},
                                          std::byte{0x01}};
+    wiredtest::RecordingSink sink;
+    ASSERT_TRUE(session.register_sink(proto::ChannelRole::video, sink));
+    ASSERT_TRUE(session.announce_services());
+    // Nothing goes out on a service channel the phone has not opened (#221 P2-1).
+    const auto unopened = session.send_channel_payload(proto::ChannelRole::video, payload);
+    ASSERT_FALSE(unopened);
+    EXPECT_EQ(unopened.error().code(), aa::ErrorCode::channel_not_registered);
+    auto open = proto::encode(proto::ChannelOpenRequest{1, proto::ServiceKey{99}});
+    ASSERT_TRUE(open);
+    ASSERT_TRUE(receive(std::move(open).value()));
     const auto before = transport.sent_count();
     ASSERT_TRUE(session.send_channel_payload(proto::ChannelRole::video, payload));
     ASSERT_EQ(transport.sent_count(), before + 1);

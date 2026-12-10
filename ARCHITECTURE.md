@@ -163,7 +163,7 @@ name the field on stderr, and fail before opening USB, sockets or the store.
 | `decoder-additional-depth` | 0–8 extra buffered frames | absent | – |
 | `width-margin` | pixels of the primary profile; with the left and right margins it must leave the pane floor below | absent | experimental if nonzero |
 | `height-margin` | pixels of the primary profile; with the top and bottom margins it must leave the pane floor below | absent | experimental if nonzero |
-| `theme` | 0 automatic, 1 light, 2 dark | absent | – |
+| `theme` | 0 automatic, 1 light, 2 dark. Deprecated: use `SetDayNight` (night-mode sensor, #343) | absent | – |
 | `margins-{top,bottom,left,right}` | primary-profile pixels; the drawable pane must keep at least 1/4 of the width and 1/3 of the height of every offered stream | absent | experimental if any edge nonzero |
 | `content-insets-{top,bottom,left,right}` | primary-profile pixels; opposite edges must leave at least 1 px of the stream minus `width-margin`/`height-margin`. No pane floor: insets do not shrink the stream | absent | – |
 | `stable-content-insets-{top,bottom,left,right}` | as for `content-insets` | absent | – |
@@ -259,13 +259,15 @@ with the saved description and profile.
 **Live UI configuration spike (#335).** Enable `--test-only-live-ui-config`
 on the wired receiver and on the reference display with `--video-path software`.
 Alt+1, Alt+2 and Alt+3 request a full, half or one-third right-aligned pane.
-Alt+D and Alt+N request light and dark themes. The spike starts from full-width,
+Alt+D and Alt+N no longer send a theme here: `ui_theme` in a live update stalls
+the phone's video (#343), so the receiver refuses those test keys. The display
+sends them as `SetDayNight` instead (contract 1.9.0, night-mode sensor), with or
+without this flag. The spike starts from full-width,
 square-pixel geometry and requires the stream to match the 1280×720 touch
 viewport. The display crops locally as soon as it queues a width command and
 adds the left offset to touch coordinates. Alt+0 reveals the whole stream for
 inspection. The encoded stream size stays fixed.
-Receiver `live_ui_config` records show sends and peer updates. Visible relayout
-and theme behavior await a wired phone test.
+Receiver `live_ui_config` records show sends and peer updates.
 
 Setting any edge creates its inset rectangle; the other edges of that rectangle
 are sent as **explicit zeros** (the proto2 default) and a decoder treats absent
@@ -291,8 +293,10 @@ These options describe capabilities during service discovery; video setup
 continues to use the existing fixed stream profiles. The pinned schema has no
 separate panel refresh-rate or presentation-pacing field. Decoder depth is a
 phone buffering hint, **not** vsync or a frame-rate negotiation control (#79,
-#85). `theme` sets `ui_config.ui_theme`; automatic scheduling, sensor-driven
-night mode and ambient-light sources are not implemented by this option.
+#85). `theme` sets `ui_config.ui_theme` in service discovery only and is
+deprecated: day and night come from the consumer's `SetDayNight` through the
+night-mode sensor, live and at session start (#221). Automatic scheduling and
+ambient-light sources belong to the infotainment host (#86 phase 5, #269).
 
 Remaining issue #86 work includes attached-panel/EDID detection, physical
 dimensions and automatic density selection, aggregate stream margin mapping,

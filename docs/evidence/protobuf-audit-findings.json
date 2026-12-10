@@ -73,7 +73,7 @@
      },
      {
       "contains": "case protocol::kVideoUiConfigPeerUpdate:",
-      "lines": "369",
+      "lines": "367",
       "path": "src/channels/AvSink.cpp"
      }
     ],
@@ -1644,7 +1644,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "943",
+       "lines": "950",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1674,7 +1674,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "943",
+      "lines": "950",
       "path": "src/app/WiredSession.cpp"
      },
      {

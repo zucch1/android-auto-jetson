@@ -27,6 +27,7 @@ from pathlib import Path
 EXPECTED = frozenset({
     'dbus_contract_control',
     'dbus_contract_display',
+    'dbus_contract_day_night',
     'dbus_contract_apply',
     'dbus_contract_access',
     'dbus_contract_pairing',

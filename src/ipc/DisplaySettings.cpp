@@ -263,7 +263,7 @@ DisplayFields DisplaySettings::status(std::optional<Viewport> viewport) {
         out.emplace("reference.height", std::to_string(supported.front().height));
     }
     // `takes_effect` keeps its 1.8.0 value: without ApplySettingsNow every
-    // field waits for the next phone session. 1.9.0 adds `apply_class`: how
+    // field waits for the next phone session. 1.10.0 adds `apply_class`: how
     // ApplySettingsNow applies the description and each field.
     out.emplace("takes_effect", "next_session");
     out.emplace("apply_class", std::string{to_string(ApplyClass::reconnect)});

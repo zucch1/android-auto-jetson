@@ -163,7 +163,7 @@ public:
     // Zero report when no decode session is active. The reference is valid
     // until the next media-path release and is refreshed by decode pumping.
     [[nodiscard]] const consumer::DecodeReport& decode_report() const noexcept;
-    // Apply now (#221, contract 1.9.0): close the decoder at the next IDR and
+    // Apply now (#221, contract 1.10.0): close the decoder at the next IDR and
     // open one through the factory with a fresh decode plan, inside the same
     // projection, and ask the receiver for that IDR now (a receiver with a
     // live path switch pending forces it with a focus transition). Projecting

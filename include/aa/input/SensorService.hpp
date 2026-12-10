@@ -83,6 +83,12 @@ public:
     SensorService(CapabilityDescriptor descriptor, SensorChannelTarget& channel)
         : descriptor_(std::move(descriptor)), channel_(channel) {}
 
+    // Sets the manual night-mode state without emitting an indication: the
+    // value a later night-mode request is answered with (the consumer's
+    // stored day/night choice at session start, #221). Live changes go
+    // through set_night_mode().
+    void preset_night_mode(bool night) noexcept { night_ = night; }
+
     // Request path (the AASDK SensorRequest -> SensorResponse seam). Accepted
     // ONLY for the manual night-mode channel under the manual policy - night
     // mode is a manual toggle, not a provider. Every other channel answers

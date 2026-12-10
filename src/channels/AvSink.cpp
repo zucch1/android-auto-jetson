@@ -107,8 +107,7 @@ core::Result<void> AvSink::request_live_insets(config::ScreenInsets content, con
     return {};
 }
 
-core::Result<void> AvSink::request_ui_config(std::optional<unsigned> pane_divisor,
-                                            std::optional<std::uint32_t> theme) {
+core::Result<void> AvSink::request_ui_config(unsigned pane_divisor) {
     if (!ui_config_observer_ || !video_projecting() || !selected_profile_) {
         return Error{ErrorCode::session_illegal_transition};
     }
@@ -116,21 +115,20 @@ core::Result<void> AvSink::request_ui_config(std::optional<unsigned> pane_diviso
     const config::ScreenExtent extent{selected_profile_->width, selected_profile_->height};
     const auto initial = config::scale_screen(video.screen,
         {video.profiles.front().width, video.profiles.front().height}, extent);
+    // Never ui_theme: a live theme stalls the phone's video (#343). Day/night
+    // goes through the night-mode sensor (SensorSink::set_night_mode).
     protocol::VideoUiConfig update = last_ui_config_.value_or(protocol::VideoUiConfig{
-        initial.margins, initial.content_insets, initial.stable_content_insets, initial.theme});
-    if (pane_divisor) {
-        if (*pane_divisor == 0 || *pane_divisor > extent.width) {
-            return Error{ErrorCode::invalid_argument};
-        }
-        auto margins = update.margins.value_or(config::ScreenInsets{});
-        margins.left = extent.width - extent.width / *pane_divisor;
-        update.margins = margins;
+        initial.margins, initial.content_insets, initial.stable_content_insets, std::nullopt});
+    update.theme.reset();
+    if (pane_divisor == 0 || pane_divisor > extent.width) {
+        return Error{ErrorCode::invalid_argument};
     }
-    if (theme) { update.theme = theme; }
+    auto margins = update.margins.value_or(config::ScreenInsets{});
+    margins.left = extent.width - extent.width / pane_divisor;
+    update.margins = margins;
 
     auto screen = initial;
     screen.margins = update.margins;
-    screen.theme = update.theme;
     if (!config::invalid_screen_field(screen, extent.width, extent.height).empty()) {
         return Error{ErrorCode::invalid_argument};
     }

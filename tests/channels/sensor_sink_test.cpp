@@ -91,19 +91,98 @@ TEST_F(SensorWire, UnknownSensorAnswersInvalidSensorWithoutBatch) {
     expect_response(false);
 }
 
-TEST_F(SensorWire, ManualToggleEmitsOneBatchAndLaterRequestUsesCurrentState) {
-    ASSERT_TRUE(sink.set_night_mode(true));
-    ASSERT_EQ(sent.size(), 1u);
-    expect_batch(0, true);
-    sent.clear();
+TEST_F(SensorWire, ToggleBeforeTheRequestIsStoredAndTheRequestUsesIt) {
+    // #221 review P2-1: nothing leaves before the phone asked for night mode.
+    const auto stored = sink.set_night_mode(true);
+    ASSERT_TRUE(stored);
+    EXPECT_FALSE(stored.value());
+    EXPECT_TRUE(sent.empty());
+    EXPECT_FALSE(sink.night_mode_requested());
     ASSERT_TRUE(submit(request(sensor::SENSOR_NIGHT_MODE)));
     ASSERT_EQ(sent.size(), 2u);
     expect_response(true);
     expect_batch(1, true);
+    EXPECT_TRUE(sink.night_mode_requested());
     sent.clear();
-    ASSERT_TRUE(sink.set_night_mode(false));
+    const auto live = sink.set_night_mode(false);
+    ASSERT_TRUE(live);
+    EXPECT_TRUE(live.value());
     ASSERT_EQ(sent.size(), 1u);
     expect_batch(0, false);
+}
+
+TEST_F(SensorWire, LinkResetHoldsLiveSendsUntilTheNextRequest) {
+    ASSERT_TRUE(submit(request(sensor::SENSOR_NIGHT_MODE)));
+    sent.clear();
+    sink.link_reset();
+    EXPECT_FALSE(sink.night_mode_requested());
+    const auto stored = sink.set_night_mode(true);
+    ASSERT_TRUE(stored);
+    EXPECT_FALSE(stored.value());
+    EXPECT_TRUE(sent.empty());
+    ASSERT_TRUE(submit(request(sensor::SENSOR_NIGHT_MODE)));
+    ASSERT_EQ(sent.size(), 2u);
+    expect_batch(1, true);
+}
+
+TEST_F(SensorWire, RejectedOtherSensorRequestDoesNotEnableLiveSends) {
+    ASSERT_TRUE(submit(request(sensor::SENSOR_LOCATION)));
+    sent.clear();
+    const auto stored = sink.set_night_mode(true);
+    ASSERT_TRUE(stored);
+    EXPECT_FALSE(stored.value());
+    EXPECT_TRUE(sent.empty());
+}
+
+TEST_F(SensorWire, PresetSendsNothingAndIsTheFirstReportAfterTheRequest) {
+    // Session start (#221): the stored day/night choice answers the phone's
+    // night-mode request without any unsolicited batch before it.
+    sink.preset_night_mode(true);
+    EXPECT_TRUE(sent.empty());
+    EXPECT_TRUE(sink.night_mode());
+    ASSERT_TRUE(submit(request(sensor::SENSOR_NIGHT_MODE, 1000)));
+    ASSERT_EQ(sent.size(), 2u);
+    expect_response(true);
+    expect_batch(1, true);
+}
+
+TEST_F(SensorWire, LiveToggleSendsOneNightModeBatchPerChange) {
+    // Live day/night (#221, A26 spike): one batch per change, each carrying
+    // only NightModeData (field 10), alternating as the consumer asks.
+    ASSERT_TRUE(submit(request(sensor::SENSOR_NIGHT_MODE)));
+    sent.clear();
+    const bool sequence[] = {true, false, true, true, false};
+    for (const bool night : sequence) {
+        const auto toggled = sink.set_night_mode(night);
+        ASSERT_TRUE(toggled);
+        EXPECT_TRUE(toggled.value());
+    }
+    ASSERT_EQ(sent.size(), std::size(sequence));
+    for (std::size_t i = 0; i < std::size(sequence); ++i) { expect_batch(i, sequence[i]); }
+}
+
+TEST_F(SensorWire, FailedLiveSendKeepsTheValueForTheNextRequest) {
+    std::vector<std::vector<std::byte>> delivered;
+    bool link_up = true;
+    aa::channels::SensorSink sink{aa::input::CapabilityDescriptor::bench_defaults(),
+        [&](std::vector<std::byte> payload) -> aa::core::Result<void> {
+            if (!link_up) return aa::Error{aa::ErrorCode::transport_io};
+            delivered.push_back(std::move(payload));
+            return {};
+        }};
+    const auto payload = request(sensor::SENSOR_NIGHT_MODE);
+    ASSERT_TRUE(sink.on_message({{proto::ChannelRole::sensors, 1, {}}, payload}));
+    delivered.clear();
+    link_up = false;
+    const auto failed = sink.set_night_mode(true);
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error().code(), aa::ErrorCode::transport_io);
+    EXPECT_TRUE(sink.night_mode());
+    link_up = true;
+    ASSERT_TRUE(sink.on_message({{proto::ChannelRole::sensors, 1, {}}, payload}));
+    ASSERT_EQ(delivered.size(), 2u);
+    sent = delivered;
+    expect_batch(1, true);
 }
 
 TEST_F(SensorWire, MalformedRequestsAndWrongRoleEmitNothing) {
@@ -140,10 +219,11 @@ TEST_F(SensorWire, SendFailuresPropagateWithoutSendingBatchAfterFailedResponse) 
     ASSERT_FALSE(received);
     EXPECT_EQ(received.error().code(), aa::ErrorCode::transport_io);
     EXPECT_EQ(attempts, 1u);
+    // The failed request never reached the phone: a toggle is only stored.
     const auto toggle = sink.set_night_mode(true);
-    ASSERT_FALSE(toggle);
-    EXPECT_EQ(toggle.error().code(), aa::ErrorCode::transport_io);
-    EXPECT_EQ(attempts, 2u);
+    ASSERT_TRUE(toggle);
+    EXPECT_FALSE(toggle.value());
+    EXPECT_EQ(attempts, 1u);
 }
 
 TEST_F(SensorWire, NegotiatedDynamicSensorIdRoutesOnlyAfterOpenAndIsReset) {

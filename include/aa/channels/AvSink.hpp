@@ -68,8 +68,9 @@ public:
     // Apply now (#221): one UpdateUiConfig with only the content and stable
     // content insets (no margins, never a theme). The phone merges fields.
     [[nodiscard]] core::Result<void> request_live_insets(config::ScreenInsets content, config::ScreenInsets stable);
-    [[nodiscard]] core::Result<void> request_ui_config(std::optional<unsigned> pane_divisor,
-                                                       std::optional<std::uint32_t> theme);
+    // Test-only live pane (#335): a right-aligned pane of 1/pane_divisor of
+    // the width. Never carries ui_theme (#343).
+    [[nodiscard]] core::Result<void> request_ui_config(unsigned pane_divisor);
     void observe_receive(bool entering) const;
     [[nodiscard]] bool input_focus_allowed() const noexcept;
     [[nodiscard]] bool video_projecting() const noexcept;

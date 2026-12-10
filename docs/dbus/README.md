@@ -104,7 +104,12 @@ status keys, the `offer_refused` reason (in `GetContentMarginsStatus` and
 and the `screen_offer_refused` `DiagnosticEvent`. `GetCapabilities` stays frozen at its `1.6.0` keys (at most 16
 entries, the limit `1.4.0`-`1.7.0` clients enforce); keys added from `1.8.0` on,
 such as `display.description`, are only in `GetExtendedCapabilities`.
-`1.9.0` (#221) added `ApplySettingsNow` and `GetApplyStatus` (key
+`1.9.0` (#221, #343) added `SetDayNight` and `GetDayNight` (extended key
+`display.day_night`): day or night through the night-mode sensor, applied live
+and at every session start. Pending calls coalesce: only the latest accepted
+mode is reported, and a same-mode call re-arms delivery. The receiver no longer sends `ui_theme` in a live
+`UpdateUiConfig`, which stalls the phone's video.
+`1.10.0` (#221) added `ApplySettingsNow` and `GetApplyStatus` (key
 `settings.apply_now`, extended only), the `apply_class` keys (values `live`,
 `live_gap` and `reconnect`) in `ListVideoOptions`, `GetVideoSettings` and
 `GetDisplayDescription` (`takes_effect` keeps `next_session`), and the
@@ -121,7 +126,7 @@ unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
 
 - `tools/ipc/dbus_contract.py` runs in `check` (validate the checked XML) and
   `generate` (validate, then emit the introspection header) modes.
-- Validation is a structural allowlist: exactly 32 methods, 6 signals and
+- Validation is a structural allowlist: exactly 34 methods, 6 signals and
   one read-only property, with argument types restricted to scalars, the string
   map (`a{ss}`), and the bounded string-map array (`aa{ss}`) so bulk or
   high-rate payload shapes are rejected.

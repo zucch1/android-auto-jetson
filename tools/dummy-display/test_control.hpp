@@ -113,6 +113,13 @@ public:
         std::function<std::optional<aa::core::Result<void>>(const std::map<std::string, std::string>&)>;
     void set_description_hook(DescriptionHook hook) { description_ = std::move(hook); }
 
+    // Reply to the `daynight` command: err without a receiver that
+    // advertises display.day_night or when the call failed.
+    static std::string day_night_reply_line(const std::optional<bool>& sent) {
+        if (!sent) return "{\"event\":\"err\",\"cmd\":\"daynight\"}";
+        return *sent ? "{\"event\":\"ok\",\"cmd\":\"daynight\"}"
+                     : "{\"event\":\"err\",\"cmd\":\"daynight\",\"reason\":\"failed\"}";
+    }
     // Test-only settings commands (#221 apply now): `apply`, `apply_status`
     // and `video path|profile VALUE`. The hook returns the reply line, or
     // nullopt for a command it does not handle.
@@ -319,6 +326,11 @@ private:
             const auto fields = description_fields(tok);
             write_line(description_reply_line(fields && description_ ? description_(*fields)
                                                                      : std::optional<aa::core::Result<void>>{}));
+            return;
+        }
+        if (tok[0] == "daynight" && tok.size() == 2 && (tok[1] == "day" || tok[1] == "night")) {
+            // Test-only: SetDayNight through the same hook as Alt+D/Alt+N (#221).
+            write_line(day_night_reply_line(widget_.request_day_night(tok[1] == "night")));
             return;
         }
         if (settings_) {

@@ -319,6 +319,21 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         }
         return from_durable_write(service.set_display_description(sender, fields.value()));
     }
+    case dbus_contract::kGetDayNightIndex: {
+        if (!body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto status = service.day_night_status(sender);
+        return status ? ok(status.value())
+                      : error_reply(error_name_for(status.error().code()), status.error().message());
+    }
+    case dbus_contract::kSetDayNightIndex: {
+        const auto mode = cursor.read_string();
+        if (!mode || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_durable_write(service.set_day_night(sender, mode.value()));
+    }
     case dbus_contract::kGetExtendedCapabilitiesIndex: {
         if (!body_consumed(cursor)) {
             return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");

@@ -511,7 +511,7 @@ def check_contract(root: Path) -> list[Violation]:
             # Check runtime capability literals, excluding base capabilities
             # such as display.viewport that belong to the GetCapabilities row.
             runtime_caps = set(re.findall(
-                r'"((?:(?:projection|transport|video)\.[a-z_]+(?:\.[a-z_]+)*|display\.(?:live_margins|description)(?:\.[a-z_]+)*|settings\.apply_now))"',
+                r'"((?:(?:projection|transport|video)\.[a-z_]+(?:\.[a-z_]+)*|display\.(?:live_margins|description|day_night)(?:\.[a-z_]+)*|settings\.apply_now))"',
                 control_service.read_text(encoding="utf-8"),
             ))
             documented_caps = {
@@ -527,7 +527,7 @@ def check_contract(root: Path) -> list[Violation]:
             fail("INTEGRATION_CONTRACT_MISSING_SOURCE", CONTROL_SERVICE_REL)
 
         # GetApplyStatus outcome tokens and the DiagnosticEvent names a batch
-        # ends with (#221, 1.9.0) must all be documented.
+        # ends with (#221, 1.10.0) must all be documented.
         live_apply = root / LIVE_APPLY_REL
         if live_apply.is_file():
             source = live_apply.read_text(encoding="utf-8")

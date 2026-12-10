@@ -4,7 +4,9 @@
 #include "Supervisor.hpp"
 #include "WiredWorker.hpp"
 #include "WirelessStartup.hpp"
+#include "../day_night_event.hpp"
 #include "../screen_description.hpp"
+#include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
 #include <aa/ipc/LiveApply.hpp>
 #include <aa/tls/Credentials.hpp>
@@ -267,6 +269,14 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         report("display description load", loaded.error().code());
     }
     policy.display = &display;
+    // The consumer's day/night choice (#221, 1.9.0): the night-mode sensor
+    // value, live in the running session and saved for the next start.
+    ipc::DayNightSettings day_night{options.store_dir / "day-night"};
+    if (auto loaded = day_night.load(); !loaded) {
+        report("day/night load", loaded.error().code());
+    }
+    // The generation the running wired worker last received.
+    std::uint64_t wired_day_night{};
     WiredWorker wired;
     Supervisor* supervisor_ptr = nullptr;
     // Apply now (#221): live insets through the running transport, one
@@ -301,7 +311,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     policy.apply = &live_apply;
     auto bus = ipc::ControlBusService::start({ipc::current_uid()},
         {ids, phones, &receiver.confirmation(),
-         [&] { return receiver.active() || wired.running(); }, &policy, {}, &margins, true});
+         [&] { return receiver.active() || wired.running(); }, &policy, {}, &margins, true, &day_night});
     if (!bus) {
         report("session control bus", bus.error().code());
         return 3;
@@ -351,10 +361,12 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (profiles.empty()) return false;
             display.begin_phone(bus.value().service().viewport());
             const auto screen = margins.begin(config::offer_extents(profiles), false);
+            wired_day_night = day_night.generation();
             // The worker logs the screen_description it advertises. A screen
             // that misses the pane floor in this offer is never launched.
             if (!screen || !wired.start(wired_executable, candidate, store_path,
-                                        sockets->input.native_handle(), profiles, *screen)) {
+                                        sockets->input.native_handle(), profiles, *screen,
+                                        day_night.night())) {
                 margins.end();
                 video_settings.end_phone();
                 return false;
@@ -393,6 +405,15 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             (void)sockets->video_broker.poll(sockets->video);
             sync_wired_video();
             if (!wired.running()) return;
+            // Live day/night (#221): forward a newer choice to the worker,
+            // which sends it to the phone. A full channel retries next step.
+            if (const auto generation = day_night.generation(); generation != wired_day_night) {
+                const bool night = day_night.night();
+                if (wired.send_night_mode(night)) {
+                    wired_day_night = generation;
+                    log_line_nonblocking(tools::day_night_forwarded_json(night));
+                }
+            }
             for (unsigned i = 0; i < 8; ++i) {
                 const auto status = wired.receive_profile_status();
                 if (status.empty()) break;

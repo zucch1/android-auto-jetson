@@ -28,7 +28,9 @@ core::Result<void> SensorSink::on_message(const protocol::MessageView& message) 
     if (!accepted) { return {}; }
     auto batch = protocol::encode_night_mode_batch(service_.night_mode());
     if (!batch) { return batch.error(); }
-    return send_(std::move(batch).value());
+    if (auto sent = send_(std::move(batch).value()); !sent) { return sent.error(); }
+    night_mode_requested_ = true;
+    return {};
 }
 
 void SensorSink::on_sensor_event(const input::SensorEvent& event) {
@@ -42,11 +44,15 @@ void SensorSink::on_sensor_event(const input::SensorEvent& event) {
     if (auto sent = send_(std::move(payload).value()); !sent) { event_error_ = sent.error(); }
 }
 
-core::Result<void> SensorSink::set_night_mode(bool night) {
+core::Result<bool> SensorSink::set_night_mode(bool night) {
+    if (!night_mode_requested_) {
+        service_.preset_night_mode(night);
+        return false;
+    }
     event_error_.reset();
     service_.set_night_mode(night);
     if (event_error_) { return *event_error_; }
-    return {};
+    return true;
 }
 
 } // namespace aa::channels

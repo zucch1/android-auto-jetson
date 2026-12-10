@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// #221 apply now (contract 1.9.0): takes_effect classes, ApplySettingsNow for
+// #221 apply now (contract 1.10.0): takes_effect classes, ApplySettingsNow for
 // each class, restart batching and coalescing, the #354 path fallback, and the
 // consumer-only control surface.
 #include <aa/config/VideoProfiles.hpp>
