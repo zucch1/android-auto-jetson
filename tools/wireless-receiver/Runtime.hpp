@@ -3,6 +3,8 @@
 #include "AdmissionEvents.hpp"
 #include "ManagedVideo.hpp"
 #include "Media.hpp"
+#include "../day_night_event.hpp"
+#include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 #include <aa/app/WirelessReceiver.hpp>
 #include <aa/ipc/ControlBusService.hpp>
@@ -42,6 +44,8 @@ struct Runtime final {
     bool in_poll_{};
     std::optional<Error> pending_ack_error_{};
     app::WiredSession* configured{};
+    // The DayNightSettings generation the sensor sink holds.
+    std::uint64_t day_night_seen{};
     const std::size_t* offered_video_profiles{};
     ipc::VideoSelectionWatchdog selection_watchdog{};
     std::function<void(bool session_live)> on_turn_for_test{};
@@ -155,6 +159,13 @@ struct Runtime final {
             if (auto bound = media.bind(*session); !bound) {
                 report("session media sinks", bound.error().code()); failed = true; stop_runtime();
             }
+            // Day/night (#221): the newest choice is this session's first
+            // night-mode report; nothing is sent before the phone asks for it.
+            if (const auto* day_night = bus.service().day_night()) {
+                if (const auto night = day_night->take(day_night_seen)) media.sensors.preset_night_mode(*night);
+            }
+            media.sensors.link_reset();
+            log_line_nonblocking(tools::day_night_session_start_json(media.sensors.night_mode()));
         }
         service_audio_completions_if_ready();
         if (!running.load() || Clock::now() >= deadline) stop_runtime();
@@ -176,6 +187,20 @@ struct Runtime final {
             return;
         }
         auto* recovery_session = receiver.session();
+        // Day/night (#221): a newer choice goes to the running session once
+        // the phone has requested night mode; before that, and without a
+        // session, it is stored as the next night-mode report.
+        if (const auto* day_night = bus.service().day_night();
+            day_night && (!recovery_session || !recovery_session->outbound_in_progress())) {
+            if (const auto night = day_night->take(day_night_seen)) {
+                if (!recovery_session) {
+                    media.sensors.preset_night_mode(*night);
+                    log_line_nonblocking(tools::day_night_event_json(*night, false));
+                } else {
+                    log_line_nonblocking(tools::day_night_event_json(*night, media.sensors.set_night_mode(*night)));
+                }
+            }
+        }
         if (recovery_session && !recovery_session->outbound_in_progress()) {
             recovery_session->service_content_margins();
             if (auto pending = recovery_session->service_pending_video_idr(); !pending) {

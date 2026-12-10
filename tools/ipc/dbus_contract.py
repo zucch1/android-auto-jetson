@@ -426,7 +426,7 @@ def generate(text: str, root: ET.Element) -> str:
                "GetVideoSettings", "SetVideoPath", "SetVideoProfile", "ReportVideoPath",
                "SetContentMargins", "GetContentMarginsStatus",
                "GetDisplayDescription", "SetDisplayDescription",
-               "GetExtendedCapabilities")
+               "GetExtendedCapabilities", "SetDayNight", "GetDayNight")
     method_indexes = "\n".join(
         f"inline constexpr std::size_t k{name}Index = {method_names.index(name)};"
         for name in indexed

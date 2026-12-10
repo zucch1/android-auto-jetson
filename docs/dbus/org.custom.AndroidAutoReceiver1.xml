@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.8.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.9.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -257,6 +257,23 @@
          on, such as display.description. -->
     <method name="GetExtendedCapabilities">
       <arg name="capabilities" type="a{ss}" direction="out"/>
+    </method>
+
+    <!-- 1.9.0. Active consumer only. Detect display.day_night (in
+         GetExtendedCapabilities). The day/night mode the receiver reports to
+         the phone through the night-mode sensor: "day" or "night". The
+         latest accepted mode is sent to a running phone session once the
+         phone has asked for night mode (pending calls coalesce; a same-mode
+         call re-arms delivery) and is the report at every session start,
+         and persists across receiver restarts on the packaged supervisor.
+         GetDayNight returns "mode", "takes_effect" ("live") and "source"
+         ("default" or "consumer"). Replaces the ui_theme field, which is no
+         longer sent in UpdateUiConfig (#343). -->
+    <method name="SetDayNight">
+      <arg name="mode" type="s" direction="in"/>
+    </method>
+    <method name="GetDayNight">
+      <arg name="status" type="a{ss}" direction="out"/>
     </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->

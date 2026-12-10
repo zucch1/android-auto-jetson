@@ -444,7 +444,7 @@ TEST(CallBoundary, PropertiesGetReturnsStringVariant) {
     ASSERT_TRUE(reply.has_value());
     ASSERT_FALSE(reply->is_error);
     ASSERT_TRUE(std::holds_alternative<aa::ipc::StringPropertyValue>(reply->body));
-    EXPECT_EQ(std::get<aa::ipc::StringPropertyValue>(reply->body).value, "1.8.0");
+    EXPECT_EQ(std::get<aa::ipc::StringPropertyValue>(reply->body).value, "1.9.0");
     EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
 }
 
@@ -471,7 +471,7 @@ TEST(CallBoundary, PropertiesGetAllReturnsContractMetadata) {
         ASSERT_TRUE(std::holds_alternative<aa::ipc::PropertyDictionary>((*reply)->body));
         const auto& dictionary = std::get<aa::ipc::PropertyDictionary>((*reply)->body);
         ASSERT_EQ(dictionary.entries.size(), 1U);
-        EXPECT_EQ(dictionary.entries.at("ContractSemVer"), "1.8.0");
+        EXPECT_EQ(dictionary.entries.at("ContractSemVer"), "1.9.0");
     }
 }
 
@@ -493,7 +493,7 @@ TEST(CallBoundary, PropertiesSetRejectsReadOnlyProperty) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_TRUE(reply->is_error);
     EXPECT_EQ(reply->error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(aa::ipc::contract_semver(), "1.8.0");
+    EXPECT_EQ(aa::ipc::contract_semver(), "1.9.0");
 }
 
 TEST(CallBoundary, PropertiesRejectInvalidArguments) {
@@ -716,6 +716,27 @@ TEST(CallBoundary, DecodesDisplayDescriptionMapsStrictly) {
     ASSERT_TRUE(wrong_signature);
     EXPECT_EQ(wrong_signature->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
     const auto get_with_body = fixture.dispatcher.handle(call_from(":1.70", "GetDisplayDescription", "", {0}));
+    ASSERT_TRUE(get_with_body);
+    EXPECT_EQ(get_with_body->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
+}
+
+TEST(CallBoundary, DecodesDayNightStrictly) {
+    BoundaryFixture fixture;
+    // A well-formed mode reaches the service, which needs a registered consumer.
+    const auto valid = fixture.dispatcher.handle(call_from(":1.70", "SetDayNight", "s", marshal_string("night")));
+    ASSERT_TRUE(valid);
+    EXPECT_EQ(valid->error_name, "org.custom.AndroidAutoReceiver1.Error.ConsumerRejected");
+    auto trailing = marshal_string("day");
+    trailing.push_back(0);
+    for (const auto& body : {trailing, std::vector<std::uint8_t>{}}) {
+        const auto reply = fixture.dispatcher.handle(call_from(":1.70", "SetDayNight", "s", body));
+        ASSERT_TRUE(reply);
+        EXPECT_EQ(reply->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
+    }
+    const auto wrong_signature = fixture.dispatcher.handle(call_from(":1.70", "SetDayNight", "u", {1, 0, 0, 0}));
+    ASSERT_TRUE(wrong_signature);
+    EXPECT_EQ(wrong_signature->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
+    const auto get_with_body = fixture.dispatcher.handle(call_from(":1.70", "GetDayNight", "", {0}));
     ASSERT_TRUE(get_with_body);
     EXPECT_EQ(get_with_body->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
 }

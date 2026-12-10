@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../day_night_event.hpp"
 #include "../json_stdout.hpp"
 #include "../media_playout_options.hpp"
 #include "../video_capabilities.hpp"
@@ -42,6 +43,7 @@
 #include <aa/diagnostics/Diagnostics.hpp>
 #include <aa/ipc/ControlBusService.hpp>
 #include <aa/ipc/ControlService.hpp>
+#include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
 #include <aa/ipc/InputChannel.hpp>
 #include <aa/ipc/InputSocket.hpp>
@@ -371,6 +373,8 @@ struct ResumableControl final {
     aa::ipc::RandomPairingIdSource ids{};
     SwitchablePhones phones{};
     std::optional<aa::config::ContentMargins> margins{};
+    // SetDayNight for this process (#221): kept across sessions, not saved.
+    aa::ipc::DayNightSettings day_night{};
     std::optional<aa::ipc::ControlBusService> bus{};
     std::atomic<bool> link_live{false};
     bool consumer_stopped{false};
@@ -547,7 +551,7 @@ const char *const kUsage =
     "                         [--duration-ms N] [--reconnect-ms N] [--no-bus]\n"
     "                         [--require-video-consumer] [--wired-enrolment]\n"
     "                         [--screen-<field> N]... [--screen-experimental-geometry]\n"
-    "                         [--test-only-live-ui-config]\n"
+    "                         [--test-only-live-ui-config] [--night-mode day|night]\n"
     "                         [--audio-sink pulse|pipewire|automatic]\n"
     "                         [--audio-playout-ms N] [--video-delay-ms N|match]\n"
     "                         [--video-pacing on|off]\n"
@@ -583,6 +587,8 @@ const char *const kUsage =
     "  instead of its arrival times (default off).\n"
     "  --audio-catch-up-watermark-ms N: post-stall catch-up watermark in ms\n"
     "  (0 disables catch-up, default 0; else 20..200; needs --audio-playout-ms 0).\n"
+    "  --night-mode day|night: the night-mode sensor value reported when the\n"
+    "  phone asks (default day). With the bus, SetDayNight changes it live.\n"
     "  --screen-<field> N describes the panel in service discovery. Fields:\n"
     "  density (120|160|240|320|480|640), real-density, pixel-aspect-ratio-e4,\n"
     "  decoder-additional-depth, theme (0|1|2), width-margin, height-margin,\n"
@@ -607,6 +613,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     aa::config::Screen screen;
     bool experimental_geometry = false;
     bool test_live_ui_config = false;
+    std::optional<bool> night_mode_option;
     std::string port;
     std::string store_path;
     std::string video_socket = aa::ipc::production_video_socket_path().value;
@@ -629,6 +636,13 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             experimental_geometry = true;
         } else if (std::strcmp(argv[index], "--test-only-live-ui-config") == 0) {
             test_live_ui_config = true;
+        } else if (std::strcmp(argv[index], "--night-mode") == 0 && index + 1 < argc) {
+            const auto mode = aa::ipc::DayNightSettings::parse(argv[++index]);
+            if (!mode) {
+                std::fputs("invalid --night-mode\n", stderr);
+                return 2;
+            }
+            night_mode_option = *mode == aa::ipc::DayNightSettings::Mode::night;
         } else if (std::string_view{argv[index]}.starts_with("--screen-")) {
             const auto field = std::string_view{argv[index]}.substr(9);
             if (index + 1 >= argc || !aa::config::parse_screen_option(screen, field, argv[++index])) {
@@ -935,6 +949,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     } else {
         resumable.phones.attach(phones);
     }
+    // --night-mode is the reported default until a consumer chooses (#221).
+    if (night_mode_option) {
+        resumable.day_night.set_default(*night_mode_option ? aa::ipc::DayNightSettings::Mode::night
+                                                            : aa::ipc::DayNightSettings::Mode::day);
+    }
     aa::ipc::ControlBusService *bus = nullptr;
     if (!no_bus) {
         if (!resumable.bus) {
@@ -943,7 +962,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 aa::ipc::ControlBusService::Deps{resumable.ids, resumable.phones, nullptr, {},
                                                 nullptr, [&resumable] {
                                                     return resumable.stop_session();
-                                                }, session_config.content_margins});
+                                                }, session_config.content_margins, false,
+                                                &resumable.day_night});
             if (!started_bus.has_value()) {
                 log_line("{\"event\":\"err\",\"detail\":\"dbus\"}");
                 return 3;
@@ -996,6 +1016,18 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     aa::channels::SensorSink sensor_sink{input, [&session](std::vector<std::byte> payload) {
         return session.send_channel_payload(aa::protocol::ChannelRole::sensors, std::move(payload));
     }};
+    // Day/night (#221): the first night-mode report is the consumer's choice
+    // (standalone bus), else --night-mode (the supervisor's choice for its
+    // worker), else day. Later changes go from the session thread
+    // (service_video_recovery), live once the phone has requested night mode.
+    std::uint64_t day_night_seen = resumable.day_night.generation();
+    std::atomic<int> managed_night{-1};
+    {
+        // The consumer's choice, else --night-mode, else day.
+        const bool night = resumable.day_night.night();
+        sensor_sink.preset_night_mode(night);
+        log_line(aa::tools::day_night_session_start_json(night));
+    }
     aa::channels::MicrophoneSink microphone_sink{[&session](std::vector<std::byte> payload) {
         return session.send_channel_payload(aa::protocol::ChannelRole::microphone, std::move(payload));
     }};
@@ -1136,6 +1168,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 }
                 break;
             }
+            if (event.value().kind == aa::tools::VideoHandoffKind::night_mode) {
+                managed_night.store(event.value().night ? 1 : 0);
+                continue;
+            }
             latest.emplace(std::move(event.value()));
         }
         if (!latest.has_value() || !g_running.load() ||
@@ -1227,6 +1263,18 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             }
         }
         session.service_content_margins();
+        {
+            std::optional<bool> night;
+            if (const int managed = managed_night.exchange(-1); managed >= 0) night = managed == 1;
+            if (bus) {
+                if (const auto chosen = resumable.day_night.take(day_night_seen)) night = chosen;
+            }
+            if (night) {
+                // Sent only once the phone has requested night mode on this
+                // link; before that it is stored and answers the request.
+                log_line_nonblocking(aa::tools::day_night_event_json(*night, sensor_sink.set_night_mode(*night)));
+            }
+        }
         if (auto pending = session.service_pending_video_idr(); !pending) {
             if (session.failure()) {
                 session_failed.store(true);
@@ -1294,6 +1342,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             return lost.error();
         }
         video_outlet.reset();
+        // The new link's phone must ask for night mode again before a live report.
+        sensor_sink.link_reset();
         const auto session_budget = session.io_deadline();
         aa::core::CancellationSource open_stop;
         const std::stop_callback cancel_on_session_stop{session_budget.cancellation,
@@ -1341,6 +1391,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 }
                 const auto sent = session.send_version_request(1, 6);
                 if (sent) {
+                    // The new link's first night-mode report (#221).
+                    log_line_nonblocking(aa::tools::day_night_session_start_json(sensor_sink.night_mode()));
                     return {};
                 }
                 return sent.error();

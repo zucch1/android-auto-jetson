@@ -810,6 +810,11 @@ core::Result<void> WiredSession::send_channel_payload(protocol::ChannelRole role
     if (!authenticated()) { return Error{ErrorCode::transport_unauthorized_peer}; }
     for (const auto& service : descriptors_) {
         if (service.role != role) { continue; }
+        // Only on a channel the phone has opened on this link: discovery and
+        // ChannelOpenRequest come after auth, and reset_link() closes them all.
+        if (!negotiator_ || !negotiator_->is_open(service.id)) {
+            return Error{ErrorCode::channel_not_registered};
+        }
         return send_service_payload(static_cast<std::uint8_t>(service.id.value), std::move(payload));
     }
     return Error{ErrorCode::channel_not_registered};
@@ -830,11 +835,13 @@ core::Result<void> WiredSession::submit_input(const ipc::InputEvent &event) {
             return Error{ErrorCode::channel_unsupported_capability};
         }
         switch (*command) {
-        case ipc::TestVideoUiCommand::full: return sink.request_ui_config(1, {});
-        case ipc::TestVideoUiCommand::half: return sink.request_ui_config(2, {});
-        case ipc::TestVideoUiCommand::third: return sink.request_ui_config(3, {});
-        case ipc::TestVideoUiCommand::day: return sink.request_ui_config({}, 1);
-        case ipc::TestVideoUiCommand::night: return sink.request_ui_config({}, 2);
+        case ipc::TestVideoUiCommand::full: return sink.request_ui_config(1);
+        case ipc::TestVideoUiCommand::half: return sink.request_ui_config(2);
+        case ipc::TestVideoUiCommand::third: return sink.request_ui_config(3);
+        // Retired (#343): ui_theme in 0x8009 stalls video. Day/night is
+        // SetDayNight, sent through the night-mode sensor.
+        case ipc::TestVideoUiCommand::day:
+        case ipc::TestVideoUiCommand::night: return Error{ErrorCode::channel_unsupported_capability};
         }
     }
     if (video != av_sinks_.end() && !video->second->input_focus_allowed()) {

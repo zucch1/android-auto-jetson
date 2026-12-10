@@ -7,6 +7,8 @@
 #include <aa/ipc/VideoChannel.hpp>
 
 #include <array>
+#include <fstream>
+#include <iterator>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -130,6 +132,55 @@ TEST(ManagedWiredWorker, ScreenArgumentsCarryTheAdvertisedDescription) {
         "--screen-experimental-geometry", "--screen-width-margin", "160",
         "--screen-margins-top", "0", "--screen-margins-bottom", "0",
         "--screen-margins-left", "640", "--screen-margins-right", "0"}));
+}
+
+TEST(ManagedWiredWorker, NightModeHandoffCarriesOnlyTheDayNightValue) {
+    // Live day/night (#221): supervisor -> worker packets, no descriptors.
+    int handoff[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff), 0);
+    for (const bool night : {true, false}) {
+        ASSERT_TRUE(aa::tools::send_video_handoff_night_mode(handoff[0], night));
+        const auto event = aa::tools::receive_video_handoff(handoff[1], aa::core::Milliseconds{1000});
+        ASSERT_TRUE(event);
+        EXPECT_EQ(event.value().kind, aa::tools::VideoHandoffKind::night_mode);
+        EXPECT_FALSE(event.value().producer.has_value());
+        EXPECT_EQ(event.value().night, night);
+    }
+    // A value other than 0|1 or stray fields are refused.
+    for (const auto packet : {aa::tools::VideoHandoffPacket{3, 2, 0, 0}, aa::tools::VideoHandoffPacket{3, 1, 7, 0}}) {
+        ASSERT_EQ(::send(handoff[0], &packet, sizeof(packet), 0), static_cast<ssize_t>(sizeof(packet)));
+        const auto event = aa::tools::receive_video_handoff(handoff[1], aa::core::Milliseconds{1000});
+        ASSERT_FALSE(event);
+        EXPECT_EQ(event.error().code(), aa::ErrorCode::transport_io);
+    }
+    ::close(handoff[0]);
+    ::close(handoff[1]);
+}
+
+TEST(ManagedWiredWorker, LaunchCarriesTheStoredNightMode) {
+    Scratch scratch;
+    ASSERT_FALSE(scratch.path.empty());
+    auto input = aa::ipc::InputServer::listen({(scratch.path / "input.sock").string()}, {aa::ipc::current_uid()});
+    ASSERT_TRUE(input);
+    const auto worker_script = scratch.path / "fake-receiver";
+    {
+        std::ofstream fixture{worker_script};
+        fixture << "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"${0%/*}/args\"\n";
+    }
+    ASSERT_EQ(::chmod(worker_script.c_str(), 0700), 0);
+    for (const bool night : {true, false}) {
+        wr::WiredWorker worker;
+        ASSERT_TRUE(worker.start(worker_script, {{17}, "1-2.3"}, scratch.path / "store",
+                                 input.value().native_handle(), aa::config::default_video_profiles(), {}, night));
+        ASSERT_TRUE(worker.wait_exit());
+        std::ifstream args{scratch.path / "args"};
+        const std::string text{std::istreambuf_iterator<char>{args}, std::istreambuf_iterator<char>{}};
+        if (night) {
+            EXPECT_NE(text.find("--night-mode\nnight\n"), std::string::npos) << text;
+        } else {
+            EXPECT_EQ(text.find("--night-mode"), std::string::npos) << text;
+        }
+    }
 }
 
 TEST(ManagedWiredWorker, FindsApprovedSerialOnAnotherPortAndRemembersAccessoryLocation) {

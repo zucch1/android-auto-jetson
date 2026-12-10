@@ -51,6 +51,7 @@ public:
         std::function<bool()> stop_legacy_projection{};
         config::ContentMargins* content_margins{};
         bool wired_margins_next_session{};
+        DayNightSettings* day_night{};
     };
 
     // Connects to the session bus (DBUS_SESSION_BUS_ADDRESS), owns the

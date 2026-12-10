@@ -17,9 +17,11 @@
 #include <aa/helper/BusService.hpp>
 #include <aa/ipc/ControlBusClient.hpp>
 #include <aa/ipc/ControlBusService.hpp>
+#include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/InputSocket.hpp>
 #include <aa/ipc/VideoSocket.hpp>
 #include <aa/protocol/Messages.hpp>
+#include <aa/protocol/Sensors.hpp>
 #include <aa/protocol/WifiProjection.hpp>
 #include <aa/session/Clock.hpp>
 #include <aa/transport/Framing.hpp>
@@ -437,6 +439,8 @@ struct RuntimeFixture final {
     ipc::RandomPairingIdSource ids;
     std::optional<ipc::VideoSettings> video_settings;
     ipc::ProjectionPolicy video_policy{.ready = true};
+    // SetDayNight / GetDayNight (#221) when a test sets it before start().
+    std::optional<ipc::DayNightSettings> day_night;
     std::unique_ptr<wr::Media> media;
     std::unique_ptr<app::WirelessReceiver> receiver;
     std::optional<ipc::ControlBusService> bus;
@@ -535,7 +539,8 @@ struct RuntimeFixture final {
 
         auto bus_res = ipc::ControlBusService::start(
             {ipc::current_uid()}, {ids, *phones, &receiver->confirmation(), {},
-                                   video_settings ? &video_policy : nullptr});
+                                   video_settings ? &video_policy : nullptr, {}, nullptr, false,
+                                   day_night ? &*day_night : nullptr});
         ASSERT_TRUE(bus_res);
         bus = std::move(bus_res).value();
 
@@ -730,6 +735,71 @@ TEST(WirelessAudioRuntime, VideoSelectionClearsBetweenWirelessSessions) {
     EXPECT_TRUE(waiting.value().at("effective.profile").empty());
     EXPECT_TRUE(f.consumer_client->stop_projection());
     second.value()->close();
+    EXPECT_EQ(f.stop_and_join(), 0);
+}
+
+// #221 review P2-1 / P2-3: the stored mode answers the phone's night-mode
+// request; a SetDayNight before the sensor channel is open and requested puts
+// nothing on channel 105, and one after it sends exactly one batch.
+TEST(WirelessAudioRuntime, DayNightAnswersTheRequestAndGoesLiveOnlyAfterIt) {
+    constexpr std::uint8_t kSensors = 105;
+    RuntimeFixture f;
+    f.day_night.emplace();
+    ASSERT_TRUE(f.day_night->set("night"));
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    // What the receiver sends on the sensor channel within `settle` plus one
+    // ping round trip (a receive timeout would close the test transport).
+    std::int64_t ping_id = 100;
+    const auto sensor_messages = [&](std::chrono::milliseconds settle) {
+        std::vector<std::vector<std::byte>> out;
+        std::this_thread::sleep_for(settle);
+        const auto id = ++ping_id;
+        EXPECT_TRUE(phone.value()->send_msg(0, proto::encode(proto::PingRequest{id, false, {}}).value()));
+        for (int i = 0; i < 64; ++i) {
+            auto message = phone.value()->recv_msg(3s);
+            if (!message) { ADD_FAILURE() << "no ping reply"; break; }
+            if (message.value().channel == kSensors) out.push_back(message.value().payload);
+            if (message.value().channel != 0) continue;
+            if (const auto pong = proto::decode_ping_response(message.value().payload);
+                pong && pong.value().timestamp == id) break;
+        }
+        return out;
+    };
+
+    // Session up, sensor channel neither open nor requested: stored, not sent.
+    ASSERT_TRUE(f.consumer_client->set_day_night("day"));
+    ASSERT_TRUE(f.consumer_client->set_day_night("night"));
+    EXPECT_TRUE(sensor_messages(300ms).empty());
+
+    ASSERT_TRUE(phone.value()->send_msg(0,
+        proto::encode(proto::ChannelOpenRequest{0, proto::ServiceKey{kSensors}}).value()));
+    ASSERT_TRUE(f.consumer_client->set_day_night("day"));
+    EXPECT_TRUE(sensor_messages(300ms).empty()) << "opened but not requested";
+
+    const std::vector<std::byte> request{std::byte{0x80}, std::byte{0x01}, std::byte{0x08},
+        std::byte{0x0a}, std::byte{0x10}, std::byte{0x00}};
+    ASSERT_TRUE(phone.value()->send_msg(kSensors, request));
+    auto answered = sensor_messages(300ms);
+    ASSERT_EQ(answered.size(), 2U);
+    EXPECT_EQ(answered[0], proto::encode_sensor_response(true).value());
+    EXPECT_EQ(answered[1], proto::encode_night_mode_batch(false).value());
+
+    for (const bool night : {true, false}) {
+        ASSERT_TRUE(f.consumer_client->set_day_night(night ? "night" : "day"));
+        const auto live = sensor_messages(300ms);
+        ASSERT_EQ(live.size(), 1U) << night;
+        EXPECT_EQ(live[0], proto::encode_night_mode_batch(night).value());
+    }
+    const auto status = f.consumer_client->get_day_night();
+    ASSERT_TRUE(status);
+    EXPECT_EQ(status.value().at("mode"), "day");
+    EXPECT_EQ(status.value().at("source"), "consumer");
+    EXPECT_TRUE(f.consumer_client->stop_projection());
+    phone.value()->close();
     EXPECT_EQ(f.stop_and_join(), 0);
 }
 

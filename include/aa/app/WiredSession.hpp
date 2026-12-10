@@ -196,6 +196,9 @@ class WiredSession final {
     // onto the input service channel over the transport.
     [[nodiscard]] core::Result<void> submit_input(const ipc::InputEvent &event);
 
+    // One encrypted SPECIFIC payload on the role's service channel. Refused
+    // (transport_unauthorized_peer) before auth and (channel_not_registered)
+    // while the phone has not opened that channel on this link.
     [[nodiscard]] core::Result<void>
     send_channel_payload(protocol::ChannelRole role, std::vector<std::byte> payload);
 

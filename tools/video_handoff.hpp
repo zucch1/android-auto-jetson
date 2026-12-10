@@ -30,6 +30,10 @@ namespace aa::tools {
 enum class VideoHandoffKind : std::uint32_t {
     install = 1,
     clear = 2,
+    // The consumer's day/night choice for the running session (#221): the
+    // worker sends it to the phone through the night-mode sensor. Carried in
+    // the packet's first value field (0 day, 1 night), no descriptors.
+    night_mode = 3,
 };
 
 struct VideoHandoffPacket final {
@@ -42,6 +46,7 @@ struct VideoHandoffPacket final {
 struct VideoHandoffEvent final {
     VideoHandoffKind kind{VideoHandoffKind::clear};
     std::optional<ipc::VideoProducer> producer{};
+    bool night{};  // night_mode only
 };
 
 [[nodiscard]] inline bool validate_video_handoff_fd(int fd) noexcept {
@@ -98,6 +103,22 @@ struct VideoHandoffEvent final {
         return false;
     }
     VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::clear), 0, 0, 0};
+    iovec iov{&packet, sizeof(packet)};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    ssize_t sent;
+    do {
+        sent = ::sendmsg(channel_fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (sent < 0 && errno == EINTR);
+    return sent == static_cast<ssize_t>(sizeof(packet));
+}
+
+[[nodiscard]] inline bool send_video_handoff_night_mode(int channel_fd, bool night) noexcept {
+    if (channel_fd < 0) {
+        return false;
+    }
+    VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::night_mode), night ? 1U : 0U, 0, 0};
     iovec iov{&packet, sizeof(packet)};
     msghdr msg{};
     msg.msg_iov = &iov;
@@ -200,6 +221,13 @@ struct VideoHandoffEvent final {
     if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::clear)) {
         close_all();
         return VideoHandoffEvent{VideoHandoffKind::clear, std::nullopt};
+    }
+    if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::night_mode)) {
+        const bool valid = fd_count == 0 && packet.max_datagram_payload <= 1 &&
+                           packet.max_access_unit_bytes == 0 && packet.socket_budget_bytes == 0;
+        close_all();
+        if (!valid) return Error{ErrorCode::transport_io};
+        return VideoHandoffEvent{VideoHandoffKind::night_mode, std::nullopt, packet.max_datagram_payload == 1};
     }
     if (packet.kind != static_cast<std::uint32_t>(VideoHandoffKind::install) || fd_count != 2) {
         close_all();

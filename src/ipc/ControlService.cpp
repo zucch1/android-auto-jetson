@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <aa/ipc/ControlService.hpp>
+#include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 
@@ -323,6 +324,22 @@ core::Result<void> ControlService::set_display_description(const BusName& caller
     return display->set(fields, viewport_);
 }
 
+core::Result<void> ControlService::set_day_night(const BusName& caller, std::string_view mode) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!day_night_) return Error{ErrorCode::session_illegal_transition};
+    return day_night_->set(mode);
+}
+
+core::Result<std::map<std::string, std::string>> ControlService::day_night_status(const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!day_night_) return Error{ErrorCode::session_illegal_transition};
+    return day_night_->status();
+}
+
 core::Result<void> ControlService::set_video_choice(const BusName& caller, bool path, std::string_view value) {
     const auto active = require_consumer();
     if (!active) return active.error();
@@ -435,6 +452,8 @@ std::map<std::string, std::string> ControlService::capabilities() const {
         result.emplace("display.description.experimental_geometry",
                        display->experimental_geometry() ? "true" : "false");
     }
+    // 1.9.0: extended only (GetCapabilities stays at its 1.6.0 keys).
+    if (day_night_) result.emplace("display.day_night", "true");
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");

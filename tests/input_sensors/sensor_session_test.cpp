@@ -100,7 +100,10 @@ TEST(InputSensorsWireSession, RequestAndToggleUseEncryptedNegotiatedServiceAndFa
     ASSERT_TRUE(session.configure(service_descriptors(aa::input::CapabilityDescriptor::bench_defaults())));
     ASSERT_TRUE(session.register_sink(proto::ChannelRole::sensors, sink));
     session.attach_transport(&transport);
-    EXPECT_FALSE(sink.set_night_mode(false));
+    // Before the phone's night-mode request the value is only stored.
+    const auto early = sink.set_night_mode(false);
+    ASSERT_TRUE(early);
+    EXPECT_FALSE(early.value());
     EXPECT_EQ(transport.sent_count(), 0u);
     auto cipher = std::make_unique<wiredtest::FakeHandshakeCipher>();
     auto* peer_cipher = cipher.get();
@@ -145,7 +148,9 @@ TEST(InputSensorsWireSession, RequestAndToggleUseEncryptedNegotiatedServiceAndFa
     ASSERT_EQ(batch.night_mode_data_size(), 1);
     EXPECT_FALSE(batch.night_mode_data(0).night_mode());
 
-    ASSERT_TRUE(sink.set_night_mode(true));
+    const auto live = sink.set_night_mode(true);
+    ASSERT_TRUE(live);
+    EXPECT_TRUE(live.value());
     ASSERT_EQ(transport.sent_count(), before + 3);
     message = decode_last();
     ASSERT_TRUE(message);
@@ -156,9 +161,86 @@ TEST(InputSensorsWireSession, RequestAndToggleUseEncryptedNegotiatedServiceAndFa
     ASSERT_TRUE(batch.ParseFromArray(toggle.data() + 2, static_cast<int>(toggle.size() - 2)));
     ASSERT_EQ(batch.night_mode_data_size(), 1);
     EXPECT_TRUE(batch.night_mode_data(0).night_mode());
+    // A sink still marked requested cannot send on an unauthenticated link.
     session.attach_transport(&transport);
     EXPECT_FALSE(sink.set_night_mode(false));
     EXPECT_EQ(transport.sent_count(), before + 3);
+    // The owner resets the sink with the link: the value is stored, nothing sent.
+    sink.link_reset();
+    const auto after_reset = sink.set_night_mode(true);
+    ASSERT_TRUE(after_reset);
+    EXPECT_FALSE(after_reset.value());
+    EXPECT_EQ(transport.sent_count(), before + 3);
+}
+
+TEST(InputSensorsWireSession, ToggleAfterAuthBeforeTheSensorOpenSendsNothingAndTheRequestGetsIt) {
+    // #221 review P2-1: a day/night change after TLS auth but before service
+    // discovery and ChannelOpen(105) must not put a frame on channel 105; the
+    // phone's later night-mode request is answered with the new value.
+    SensorTrust trust;
+    aa::session::SteadyClock clock;
+    wiredtest::CaptureSink capture;
+    aa::diagnostics::Diagnostics diagnostics{capture};
+    wiredtest::ScriptedTransport transport;
+    aa::app::WiredSession session{{trust, clock, diagnostics}};
+    aa::channels::SensorSink sink{aa::input::CapabilityDescriptor::bench_defaults(),
+        [&session](std::vector<std::byte> payload) {
+            return session.send_channel_payload(proto::ChannelRole::sensors, std::move(payload));
+        }};
+    ASSERT_TRUE(session.configure(service_descriptors(aa::input::CapabilityDescriptor::bench_defaults())));
+    ASSERT_TRUE(session.register_sink(proto::ChannelRole::sensors, sink));
+    session.attach_transport(&transport);
+    auto cipher = std::make_unique<wiredtest::FakeHandshakeCipher>();
+    auto* peer_cipher = cipher.get();
+    session.attach_cipher(std::move(cipher));
+    wiredtest::walk_auth(session, transport);
+    ASSERT_TRUE(session.authenticated());
+    const auto authed = transport.sent_count();
+
+    // The session itself refuses a payload for a channel the phone has not opened.
+    const auto direct = session.send_channel_payload(proto::ChannelRole::sensors,
+        {std::byte{0x80}, std::byte{0x03}});
+    ASSERT_FALSE(direct);
+    EXPECT_EQ(direct.error().code(), aa::ErrorCode::channel_not_registered);
+
+    for (const bool night : {true, false, true}) {
+        const auto toggled = sink.set_night_mode(night);
+        ASSERT_TRUE(toggled);
+        EXPECT_FALSE(toggled.value());
+    }
+    EXPECT_EQ(transport.sent_count(), authed);
+    transport.push_inbound(wiredtest::discovery_request_frame());
+    ASSERT_TRUE(session.poll_transport());
+    transport.push_inbound(wiredtest::open_request_frame(105));
+    ASSERT_TRUE(session.poll_transport());
+    // Opening the channel alone sends no sensor batch either.
+    const auto toggled = sink.set_night_mode(true);
+    ASSERT_TRUE(toggled);
+    EXPECT_FALSE(toggled.value());
+    const auto opened = transport.sent_count();
+
+    const std::vector<std::byte> request{std::byte{0x80}, std::byte{0x01}, std::byte{0x08},
+        std::byte{0x0a}, std::byte{0x10}, std::byte{0x00}};
+    transport.push_inbound(wiredtest::service_frame(105, request));
+    ASSERT_TRUE(session.poll_transport());
+    ASSERT_EQ(transport.sent_count(), opened + 2);
+    aa::transport::FrameStreamParser parser;
+    aa::transport::MessageReassembler reassembler{peer_cipher};
+    const auto frames = parser.feed(transport.last_sent());
+    ASSERT_TRUE(frames);
+    ASSERT_EQ(frames.value().size(), 1u);
+    auto message = reassembler.push(frames.value().front());
+    ASSERT_TRUE(message);
+    ASSERT_TRUE(message.value());
+    ASSERT_EQ(message.value()->channel, 105);
+    const auto& payload = message.value()->payload;
+    ASSERT_GE(payload.size(), 2u);
+    EXPECT_EQ(payload[1], std::byte{0x03});
+    sensor::SensorBatch batch;
+    ASSERT_TRUE(batch.ParseFromArray(payload.data() + 2, static_cast<int>(payload.size() - 2)));
+    ASSERT_EQ(batch.night_mode_data_size(), 1);
+    EXPECT_TRUE(batch.night_mode_data(0).night_mode());
+    EXPECT_TRUE(sink.night_mode_requested());
 }
 class InBandSession : public ::testing::Test {
 protected:

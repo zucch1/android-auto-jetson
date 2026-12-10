@@ -80,6 +80,15 @@ inline void walk_phone(tr::TcpTransport& tcp, const std::function<bool()>& recei
     EXPECT_EQ(credentials.value().payload,
         proto::encode(proto::WifiCredentialsResponse{proto::WifiSecurityMode::wpa2_personal,
             {36}, proto::WifiAccessPointType::dynamic}).value());
+    // Like a real phone, open the input channel before the receiver sends on
+    // it: send_channel_payload refuses unopened channels (#221).
+    ASSERT_TRUE(send(tcp, 0, proto::encode(proto::ChannelOpenRequest{0, proto::ServiceKey{104}}).value(), &cipher));
+    auto opened = receive(tcp, &cipher);
+    ASSERT_TRUE(opened);
+    EXPECT_EQ(opened.value().channel, 0);
+    const auto reply = proto::decode_channel_open_response(opened.value().payload);
+    ASSERT_TRUE(reply);
+    EXPECT_EQ(reply.value().status, proto::ChannelOpenStatus::success);
     if (receiver_active) {
         for (int round = 0; round < 100 && !receiver_active(); ++round) {
             ASSERT_TRUE(send(tcp, 0, proto::encode(proto::PingRequest{round, false, {}}).value(), &cipher));

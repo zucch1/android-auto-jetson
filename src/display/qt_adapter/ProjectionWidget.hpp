@@ -89,6 +89,11 @@ public:
     // Alt+1/2/3 shortcuts do. Empty without a hook or an active projection.
     std::optional<MarginReply> request_content_margins(config::ScreenInsets margins);
     void enable_test_ui_config(std::function<bool(ipc::TestVideoUiCommand)> send);
+    // Alt+D / Alt+N (#221): day or night through the receiver's SetDayNight
+    // (night-mode sensor). `send(night)` returns false when the call failed.
+    void set_day_night_shortcuts(std::function<bool(bool)> send);
+    // As Alt+D / Alt+N. nullopt without a hook (receiver lacks the method).
+    std::optional<bool> request_day_night(bool night);
     // --video-path=gpu_zero_copy (docs/gpu-video.md §5): the same video window,
     // sampling the decoder's leased allocations. Without route A's node in this
     // build it reports a fault.
@@ -227,6 +232,7 @@ private:
     bool touch_active_{false};
     int test_pane_divisor_{1};
     std::function<bool(ipc::TestVideoUiCommand)> send_test_ui_config_;
+    std::function<bool(bool)> send_day_night_;
     QSet<int> held_margin_keys_;
     std::optional<config::ContentMargins::Geometry> content_margins_;
     std::function<MarginReply(config::ContentMargins::Geometry)> send_content_margins_;
