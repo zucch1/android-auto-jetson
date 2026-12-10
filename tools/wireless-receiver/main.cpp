@@ -420,7 +420,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 if (const auto insets = tools::parse_live_insets_status(status)) {
                     live_apply.insets_result(insets->id, insets->applied, Supervisor::Clock::now());
                 } else if (status == tools::kLinkResetToken) {
-                    live_apply.link_reset();
+                    live_apply.link_reset(Supervisor::Clock::now());
                 } else if (status == tools::kVideoSelectionTimeoutToken) {
                     video_settings.phone_selection_timeout();
                 } else if (status == tools::kVideoSelectionResetToken) {

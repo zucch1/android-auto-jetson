@@ -55,7 +55,10 @@ bool LiveApply::needs_restart(std::optional<Viewport> viewport) const {
            planned.height_margin.value_or(0) != running.height_margin.value_or(0);
 }
 
-LiveApply::SessionKey LiveApply::session_key() const { return {video_.phone_generation(), link_epoch_}; }
+LiveApply::SessionKey LiveApply::session_key() const {
+    const auto generation = video_.phone_generation();
+    return {generation, link_generation_ == generation ? link_count_ : 0U};
+}
 
 std::optional<config::ScreenExtent> LiveApply::selected_stream() const {
     const auto& selected = video_.selected_profile();
@@ -63,16 +66,20 @@ std::optional<config::ScreenExtent> LiveApply::selected_stream() const {
     return config::ScreenExtent{selected->width, selected->height};
 }
 
-std::optional<LiveApply::Insets> LiveApply::running_insets() const {
-    const auto stream = selected_stream();
+bool LiveApply::phone_matches(const Insets& reference, std::optional<config::ScreenExtent> stream) const {
     const auto advertised = margins_.advertised();
-    if (!stream || !advertised) return std::nullopt;
-    if (confirmed_insets_ && confirmed_session_ == session_key() && confirmed_stream_ == *stream) {
-        return confirmed_insets_;
+    if (!advertised) return false;
+    if (phone_insets_ && phone_insets_->session == session_key()) {
+        // Unknown (a request without an answer), or confirmed on another
+        // stream: only a send makes it known again.
+        if (!phone_insets_->confirmed || (stream && *stream != phone_insets_->stream)) return false;
+        return scaled(reference, phone_insets_->stream) == *phone_insets_->confirmed;
     }
-    const auto screen = config::scale_screen(advertised->screen, advertised->primary, *stream);
-    return Insets{screen.content_insets.value_or(config::ScreenInsets{}),
-                  screen.stable_content_insets.value_or(config::ScreenInsets{})};
+    const config::ScreenInsets none{};
+    const auto at = stream.value_or(advertised->primary);
+    const auto screen = config::scale_screen(advertised->screen, advertised->primary, at);
+    return scaled(reference, at) ==
+           Insets{screen.content_insets.value_or(none), screen.stable_content_insets.value_or(none)};
 }
 
 std::optional<LiveApply::Insets> LiveApply::reference_insets(std::optional<Viewport> viewport) const {
@@ -97,6 +104,7 @@ void LiveApply::begin_batch() {
     batch_cancelled_ = false;
     path_deferral_pending_ = false;
     live_done_ = false;
+    insets_confirmed_ = false;
     for (auto* axis : {&insets_, &path_, &restart_}) {
         if (axis->state != State::in_progress) *axis = Axis{};
     }
@@ -119,17 +127,67 @@ void LiveApply::start_restart(Clock::time_point now) {
     // waiting, in flight or failed is replaced by the restart, not cancelled
     // (cancelled means a projection stop; review of #356 round 4).
     insets_in_flight_.reset();
-    insets_wanted_.reset();
+    insets_desired_.reset();
     if (insets_.state == State::in_progress || insets_.state == State::failed) insets_ = Axis{};
 }
 
 void LiveApply::fail_insets(std::string_view reason) {
     insets_ = {State::failed, std::string{reason}};
     insets_in_flight_.reset();
-    insets_wanted_.reset();
+    insets_desired_.reset();
 }
 
-void LiveApply::send_target(const Insets& target, config::ScreenExtent stream, Clock::time_point now) {
+void LiveApply::plan_insets(std::optional<Viewport> viewport, Clock::time_point now) {
+    const auto reference = reference_insets(viewport);
+    if (!reference) return;
+    if (!insets_in_flight_ && !insets_desired_ && phone_matches(*reference, selected_stream())) return;
+    // The latest call's target, even when it equals what the phone had
+    // before (a revert behind a request in flight).
+    insets_desired_ = Desired{*reference, session_key(), next_desired_seq_++, now + kStreamWaitTimeout};
+    insets_ = {State::in_progress, {}};
+    reconcile_insets(now);
+}
+
+void LiveApply::reconcile_insets(Clock::time_point now, bool dispatch) {
+    const auto key = session_key();
+    const auto carries_desired = [&] {
+        return insets_desired_ && insets_in_flight_ && insets_desired_->seq == insets_in_flight_->seq;
+    };
+    if (insets_in_flight_) {
+        if (!video_.phone_active() || insets_in_flight_->session != key) {
+            // Its session or link is gone, so its answer can never come.
+            if (carries_desired()) fail_insets("insets_not_acknowledged");
+            insets_in_flight_.reset();
+        } else if (now >= insets_in_flight_->deadline) {
+            // No answer: the phone may or may not lay them out now.
+            phone_insets_ = PhoneInsets{insets_in_flight_->session, std::nullopt, {}};
+            if (carries_desired()) fail_insets("insets_not_acknowledged");
+            insets_in_flight_.reset();
+        }
+    }
+    if (!insets_desired_) return;
+    if (!video_.phone_active() || !margins_.advertised() || insets_desired_->session != key) {
+        fail_insets("insets_send_failed");  // planned for a session or link that is gone
+        return;
+    }
+    if (insets_in_flight_ || !dispatch) return;  // its answer comes first
+    const auto stream = selected_stream();
+    if (phone_matches(insets_desired_->reference, stream)) {
+        // Nothing to send. Applied only when this batch's sends got the phone
+        // there; a target that never went out leaves no trace (round 5 P2-4).
+        insets_desired_.reset();
+        insets_ = insets_confirmed_ ? Axis{State::applied, {}} : Axis{};
+        return;
+    }
+    if (!stream) {
+        if (now >= insets_desired_->stream_deadline) fail_insets("insets_send_failed");  // no stream in time
+        return;
+    }
+    send_desired(*stream, now);
+}
+
+void LiveApply::send_desired(config::ScreenExtent stream, Clock::time_point now) {
+    const auto target = scaled(insets_desired_->reference, stream);
     // Checked on the running stream as the phone will lay them out: inside its
     // stream margins and the content margins it currently has. The session
     // checks again right before it sends (the stream may change meanwhile).
@@ -137,101 +195,21 @@ void LiveApply::send_target(const Insets& target, config::ScreenExtent stream, C
         fail_insets("insets_invalid");
         return;
     }
-    const config::LiveInsetsRequest request{next_insets_id_++, stream, target.content, target.stable};
-    if (!ports_.send_insets || !ports_.send_insets(request)) {
-        fail_insets("insets_send_failed");
-        return;
-    }
-    insets_ = {State::in_progress, {}};
-    insets_in_flight_ = InFlight{request.id, target, stream, session_key()};
-    // A newer target supersedes anything still waiting (review of #356
-    // round 3): it must not go out after this one.
-    insets_wanted_.reset();
-    insets_deadline_ = now + kInsetsTimeout;
-}
-
-void LiveApply::dispatch_wanted(Clock::time_point now, const std::optional<InFlight>& settled) {
-    const auto stream = selected_stream();
-    if (!insets_wanted_ || !stream) return;
-    const auto target = scaled(std::exchange(insets_wanted_, std::nullopt)->reference, *stream);
-    // Right after a confirmation: send again whenever the stream changed or
-    // the target differs from what was confirmed (review of #356 P2-1).
-    const bool same = settled ? settled->stream == *stream && settled->target == target
-                              : running_insets() == std::optional{target};
-    if (same) {
-        insets_.state = State::applied;
-        return;
-    }
-    send_target(target, *stream, now);
-}
-
-void LiveApply::send_insets(std::optional<Viewport> viewport, Clock::time_point now) {
-    const auto reference = reference_insets(viewport);
-    if (!reference) return;
-    const auto generation = video_.phone_generation();
-    if (insets_in_flight_) {
-        // One request in flight: the latest target follows once it settles,
-        // even when it equals what the phone had before (a revert).
-        insets_wanted_ = Wanted{*reference, generation};
-        insets_.state = State::in_progress;
-        return;
-    }
-    // The phone already lays out the planned insets. A target that was still
-    // waiting is superseded by them, so it settles instead of going out.
-    const auto already_running = [&] {
-        if (insets_wanted_) {
-            insets_wanted_.reset();
-            insets_ = {State::applied, {}};
-        }
-    };
-    const auto stream = selected_stream();
-    if (!stream) {
-        // The session advertised its screen but no stream runs yet (before
-        // the phone starts video, or after it stopped it): send once one is
-        // selected, if the planned insets differ from what the phone has, the
-        // insets it confirmed on this link or else the advertised ones.
-        const auto advertised = margins_.advertised();
-        if (!advertised) return;
-        bool same = false;
-        if (confirmed_insets_ && confirmed_session_ == session_key()) {
-            same = scaled(*reference, confirmed_stream_) == *confirmed_insets_;
-        } else {
-            const config::ScreenInsets none{};
-            same = scaled(*reference, advertised->primary) ==
-                   Insets{advertised->screen.content_insets.value_or(none),
-                          advertised->screen.stable_content_insets.value_or(none)};
-        }
-        if (same) {
-            already_running();
-            return;
-        }
-        insets_wanted_ = Wanted{*reference, generation};
-        insets_.state = State::in_progress;
-        insets_deadline_ = now + kStreamWaitTimeout;
-        return;
-    }
-    const auto target = scaled(*reference, *stream);
-    if (running_insets() == std::optional{target}) {
-        already_running();
-        return;
-    }
-    send_target(target, *stream, now);
-}
-
-void LiveApply::expire_stale_insets() {
     const auto key = session_key();
-    if (insets_in_flight_) {
-        if (!video_.phone_active() || insets_in_flight_->session != key) fail_insets("insets_not_acknowledged");
-    } else if (insets_wanted_ &&
-               (!video_.phone_active() || insets_wanted_->generation != key.generation || !margins_.advertised())) {
+    const config::LiveInsetsRequest request{next_insets_id_++, stream, target.content, target.stable, key.link};
+    if (!ports_.send_insets || !ports_.send_insets(request)) {
+        // Never left the supervisor: the phone's layout is unchanged.
         fail_insets("insets_send_failed");
+        return;
     }
+    insets_in_flight_ = InFlight{request.id, target, stream, key, insets_desired_->seq, now + kInsetsTimeout};
 }
 
 LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool projecting, Clock::time_point now) {
     // Nothing runs: every saved value is read at the next start.
-    // Work left by an ended session settles first, as its own batch.
-    expire_stale_insets();
+    // Work left by an ended session settles first, as its own batch. A
+    // waiting target is not sent here: this call plans the newer one.
+    reconcile_insets(now, /*dispatch=*/false);
     finish_if_done();
     if (!projecting || video_.projection_path().empty()) return Reply::next_session;
     // A call that starts nothing leaves the last batch's status as it was.
@@ -292,67 +270,58 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
         // reads the saved description.
         waits_for_session = true;
     } else {
-        send_insets(viewport, now);
+        plan_insets(viewport, now);
     }
     const auto any = [&](State state) { return insets_.state == state || path_.state == state || restart_.state == state; };
     const bool live = any(State::in_progress) || any(State::failed) || any(State::applied);
     if (!live && !any(State::deferred)) {
-        // Nothing was started: no batch, no signal.
-        batch_ = false;
-        if (before) std::tie(insets_, path_, restart_) = std::tuple{(*before)[0], (*before)[1], (*before)[2]};
-        return waits_for_session ? Reply::next_session : Reply::nothing_to_apply;
+        if (before) {
+            // Nothing was started: no batch, no signal.
+            batch_ = false;
+            std::tie(insets_, path_, restart_) = std::tuple{(*before)[0], (*before)[1], (*before)[2]};
+            return waits_for_session ? Reply::next_session : Reply::nothing_to_apply;
+        }
+        // This call settled the batch an earlier call opened (its pending
+        // work is no longer needed): it ends now, with its signal.
+        finish_if_done();
+        return Reply::applying;
     }
     finish_if_done();
     return live ? Reply::applying : Reply::next_session;
 }
 
 void LiveApply::insets_result(std::uint32_t id, bool applied, Clock::time_point now) {
-    expire_stale_insets();
-    if (!insets_in_flight_ || insets_in_flight_->id != id) {
-        finish_if_done();
-        return;
+    if (insets_in_flight_ && insets_in_flight_->id == id && insets_in_flight_->session == session_key()) {
+        const auto answered = *std::exchange(insets_in_flight_, std::nullopt);
+        // A refusal or a lost echo leaves the phone's layout unknown.
+        phone_insets_ = PhoneInsets{answered.session,
+                                    applied ? std::optional{answered.target} : std::nullopt, answered.stream};
+        if (applied) insets_confirmed_ = true;
+        if (insets_desired_ && insets_desired_->seq == answered.seq) {
+            // The answer for the latest target settles the part.
+            insets_desired_.reset();
+            insets_ = applied ? Axis{State::applied, {}} : Axis{State::failed, "insets_not_acknowledged"};
+        }
     }
-    const auto settled = *insets_in_flight_;
-    insets_in_flight_.reset();
-    if (!applied) {
-        fail_insets("insets_not_acknowledged");
-        finish_if_done();
-        return;
-    }
-    confirmed_insets_ = settled.target;
-    confirmed_session_ = settled.session;
-    confirmed_stream_ = settled.stream;
-    if (!insets_wanted_) {
-        insets_ = {State::applied, {}};
-    } else if (selected_stream()) {
-        dispatch_wanted(now, settled);
-    } else {
-        // No stream right now: the waiting target goes out once one runs.
-        insets_deadline_ = now + kStreamWaitTimeout;
-    }
+    // A newer target goes out now, whatever the older answer was.
+    reconcile_insets(now);
     finish_if_done();
 }
 
-void LiveApply::link_reset() {
-    ++link_epoch_;
-    confirmed_insets_.reset();
-    expire_stale_insets();
+void LiveApply::link_reset(Clock::time_point now) {
+    const auto generation = video_.phone_generation();
+    if (link_generation_ != generation) {
+        link_generation_ = generation;
+        link_count_ = 0;
+    }
+    ++link_count_;
+    reconcile_insets(now);
     finish_if_done();
 }
 
 void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now) {
     if (!batch_) return;
-    expire_stale_insets();
-    if (insets_.state == State::in_progress && insets_in_flight_ && now >= insets_deadline_) {
-        fail_insets("insets_not_acknowledged");
-    }
-    if (insets_.state == State::in_progress && !insets_in_flight_ && insets_wanted_) {
-        if (selected_stream()) {
-            dispatch_wanted(now, std::nullopt);
-        } else if (now >= insets_deadline_) {
-            fail_insets("insets_send_failed");  // no stream started in time
-        }
-    }
+    reconcile_insets(now);
     if (path_.state == State::in_progress) {
         const auto& planned = video_.projection_path();
         const std::string_view route = planned == kAutomaticVideo ? kSoftwareVideo : std::string_view{planned};
@@ -379,13 +348,12 @@ void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now) {
     if (restart_.state == State::in_progress) {
         if (video_.phone_generation() != restart_generation_ && video_.selected_profile()) {
             restart_.state = State::applied;
-            confirmed_insets_.reset();
             if (restart_again_) {
                 restart_again_ = false;
                 if (needs_restart(viewport)) {
                     start_restart(now);
                 } else {
-                    send_insets(viewport, now);
+                    plan_insets(viewport, now);
                 }
             }
         } else if (now >= restart_deadline_) {
@@ -407,9 +375,9 @@ void LiveApply::end_projection() {
     restart_again_ = false;
     path_timed_out_ = false;
     path_deferral_pending_ = false;
-    confirmed_insets_.reset();
+    phone_insets_.reset();
     insets_in_flight_.reset();
-    insets_wanted_.reset();
+    insets_desired_.reset();
     if (batch_ && cancelled) batch_cancelled_ = true;
     // A batch still open settles now, as cancelled when it was cut short.
     finish_if_done();

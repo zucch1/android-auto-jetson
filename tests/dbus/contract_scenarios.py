@@ -518,7 +518,12 @@ def case_neg_unexpected_text(root: Path) -> int:
 
 
 def case_neg_duplicate_annotation(root: Path) -> int:
-    conflicting = ANNOTATION_TAG.replace('value="1.9.0"', 'value="2.0.0"')
+    conflicting = ANNOTATION_TAG.replace('value="1.10.0"', 'value="2.0.0"')
+    if conflicting == ANNOTATION_TAG:
+        # A stale version literal would make "conflicting" a second copy of
+        # the identical case (review of #356 round 5).
+        print("FAIL neg-duplicate-annotation: conflicting fixture equals the base annotation")
+        return 1
     for label, replacements in (
             ("identical", ANNOTATION_TAG + "\n    " + ANNOTATION_TAG),
             ("conflicting", ANNOTATION_TAG + "\n    " + conflicting),

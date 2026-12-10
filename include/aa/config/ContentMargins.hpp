@@ -23,6 +23,9 @@ struct LiveInsetsRequest final {
     ScreenExtent stream{};
     ScreenInsets content{};
     ScreenInsets stable{};
+    // The link it was planned for: link resets seen in this phone session
+    // (#356 round 5). The wired worker refuses it on any other link.
+    std::uint32_t link{};
 };
 
 // One owner for the receiver's preference and the phone's current geometry.

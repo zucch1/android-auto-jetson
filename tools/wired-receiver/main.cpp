@@ -1246,6 +1246,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     // Apply now (#221) tokens for the supervisor: insets answers and link resets.
     std::deque<std::string> pending_status;
     std::uint64_t reported_link_epoch = 0;
+    std::uint32_t link_resets = 0;  // link_reset tokens sent this session
     auto service_video_recovery = [&]() -> bool {
         if (in_video_recovery) {
             return true;
@@ -1280,12 +1281,29 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 return false;
             }
         }
+        // A new link inside this worker re-advertised the launch screen: the
+        // supervisor forgets insets it confirmed on the old one (#356 P2-1).
+        // Checked before taking a request, so one planned for the old link is
+        // refused here instead of reaching the new one (round 5 P2-3).
+        if (session.link_epoch() != reported_link_epoch) {
+            if (reported_link_epoch != 0) {
+                pending_status.push_back(std::string{aa::tools::kLinkResetToken});
+                ++link_resets;
+            }
+            reported_link_epoch = session.link_epoch();
+        }
         if (std::optional<aa::tools::VideoHandoffInsets> insets; [&] {
                 const std::lock_guard lock(g_live_insets_mutex);
                 insets = std::exchange(g_live_insets, std::nullopt);
                 return insets.has_value();
             }()) {
-            session.queue_live_insets(aa::tools::from_video_handoff_insets(*insets));
+            const auto request = aa::tools::from_video_handoff_insets(*insets);
+            if (aa::tools::live_insets_for_link(request, link_resets)) {
+                session.queue_live_insets(request);
+            } else {
+                pending_status.push_back(aa::tools::live_insets_status(request.id, false));
+                log_line_nonblocking("{\"event\":\"live_insets\",\"outcome\":\"stale_link\"}");
+            }
         }
         session.service_content_margins();
         {
@@ -1299,12 +1317,6 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 // link; before that it is stored and answers the request.
                 log_line_nonblocking(aa::tools::day_night_event_json(*night, sensor_sink.set_night_mode(*night)));
             }
-        }
-        // A new link inside this worker re-advertised the launch screen: the
-        // supervisor forgets insets it confirmed on the old one (#356 P2-1).
-        if (session.link_epoch() != reported_link_epoch) {
-            if (reported_link_epoch != 0) pending_status.push_back(std::string{aa::tools::kLinkResetToken});
-            reported_link_epoch = session.link_epoch();
         }
         while (const auto result = session.take_live_insets_result(std::chrono::steady_clock::now())) {
             pending_status.push_back(aa::tools::live_insets_status(result->id, result->applied));

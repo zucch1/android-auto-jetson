@@ -42,17 +42,27 @@ enum class VideoHandoffKind : std::uint32_t {
 };
 
 // kind = insets: the request id, the stream width and height it was checked
-// for, then content and stable content insets (top, bottom, left, right).
-using VideoHandoffInsets = std::array<std::uint32_t, 11>;
+// for, content and stable content insets (top, bottom, left, right), then the
+// link it was planned for (link resets the supervisor saw in this session).
+using VideoHandoffInsets = std::array<std::uint32_t, 12>;
 
 [[nodiscard]] inline VideoHandoffInsets to_video_handoff_insets(const config::LiveInsetsRequest& r) noexcept {
     return {r.id, r.stream.width, r.stream.height,
             r.content.top, r.content.bottom, r.content.left, r.content.right,
-            r.stable.top, r.stable.bottom, r.stable.left, r.stable.right};
+            r.stable.top, r.stable.bottom, r.stable.left, r.stable.right, r.link};
 }
 
 [[nodiscard]] inline config::LiveInsetsRequest from_video_handoff_insets(const VideoHandoffInsets& v) noexcept {
-    return {v[0], {v[1], v[2]}, {v[3], v[4], v[5], v[6]}, {v[7], v[8], v[9], v[10]}};
+    return {v[0], {v[1], v[2]}, {v[3], v[4], v[5], v[6]}, {v[7], v[8], v[9], v[10]}, v[11]};
+}
+
+// The wired worker sends a request only on the link it was planned for:
+// `link_resets` counts the link_reset tokens the worker has sent in this
+// session, the same count the supervisor stamped on the request. A request
+// that crossed a reset is answered as failed without reaching the phone.
+[[nodiscard]] inline bool live_insets_for_link(const config::LiveInsetsRequest& request,
+                                               std::uint32_t link_resets) noexcept {
+    return request.link == link_resets;
 }
 struct VideoHandoffInsetsPacket final {
     std::uint32_t kind{};

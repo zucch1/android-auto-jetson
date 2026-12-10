@@ -386,10 +386,10 @@ TEST(LiveApply, ALinkResetForgetsConfirmedInsetsAndFailsTheOneInFlight) {
     EXPECT_EQ(rig.call(), Reply::applying);
     rig.answer(true);
     EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
-    rig.apply.link_reset();
+    rig.apply.link_reset(rig.now);
     EXPECT_EQ(rig.call(), Reply::applying);  // the new link lost them
     ASSERT_EQ(rig.sent.size(), 2U);
-    rig.apply.link_reset();
+    rig.apply.link_reset(rig.now);
     EXPECT_EQ(rig.status("insets"), "failed");
     EXPECT_EQ(rig.status("reason"), "insets_not_acknowledged");
     // Confirmations are bound to the stream they were confirmed on.
@@ -687,7 +687,8 @@ TEST(LiveApply, ANewerCallSupersedesAWaitingTarget) {
     waiting(revert);
     revert.insets(0);
     EXPECT_EQ(revert.call(), Reply::applying);
-    EXPECT_EQ(revert.status("insets"), "applied");
+    // Nothing went out, so nothing applied live (round 5 P2-4).
+    EXPECT_EQ(revert.status("insets"), "");
     EXPECT_EQ(revert.status("outcome"), "applied");
     revert.video.observe_phone(profiles().front());
     revert.margins.select(ScreenExtent{1280, 720});
@@ -773,17 +774,18 @@ TEST(LiveApply, ARevertWithoutAStreamComparesWithTheConfirmedInsets) {
 
 TEST(LiveApply, ACallThatStartsNothingKeepsTheLastStatus) {
     // Review of #356 round 3, P3-2.
+    // The request never left the supervisor, so the phone's layout is known.
     Rig rig;
     rig.project();
     rig.insets(200);
+    rig.send_ok = false;
     EXPECT_EQ(rig.call(), Reply::applying);
-    rig.answer(false);
     EXPECT_EQ(rig.status("outcome"), "failed");
     rig.insets(0);  // back to what the phone has
     EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
     EXPECT_EQ(rig.status("outcome"), "failed");
     EXPECT_EQ(rig.status("insets"), "failed");
-    EXPECT_EQ(rig.status("reason"), "insets_not_acknowledged");
+    EXPECT_EQ(rig.status("reason"), "insets_send_failed");
 }
 
 TEST(LiveApply, A354RequestDuringASwitchLetsTheSwitchFinishFirst) {
@@ -878,6 +880,102 @@ TEST(LiveApply, RevertingADeferralToAFailedPathRetriesIt) {
     ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));  // the failed path
     EXPECT_EQ(rig.call(), Reply::applying);
     EXPECT_EQ(rig.status("path"), "switching");
+}
+
+// Review of #356 round 5: live insets are reconciled against what the phone is
+// known to lay out.
+namespace round5 {
+// Projecting with an advertised screen but no stream (video stopped).
+void advertised_without_stream(Rig& rig) {
+    rig.video.begin_projection();
+    const auto offer = rig.video.begin_phone(std::nullopt);
+    rig.display.begin_phone(std::nullopt);
+    ASSERT_TRUE(rig.margins.begin(aa::config::offer_extents(offer)));
+}
+void start_stream(Rig& rig) {
+    rig.video.observe_phone(profiles().front());
+    rig.margins.select(ScreenExtent{1280, 720});
+}
+} // namespace round5
+
+TEST(LiveApply, ALostEchoLeavesThePhoneUnknownSoARevertIsSent) {
+    // P2-1: the phone applied 200 but its echo was lost.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kInsetsTimeout);
+    EXPECT_EQ(rig.status("reason"), "insets_not_acknowledged");
+    rig.insets(0);  // what the session advertised
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 0, 0}));
+    rig.answer(true);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    // Known again: the same call is now a no-op.
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+}
+
+TEST(LiveApply, AFailedRequestStillLetsTheNewerTargetGoOut) {
+    // P2-2: 200 is refused while 100 waits behind it.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    const auto first = rig.sent.back().id;
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.insets_result(first, false, rig.now);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 100, 0}));
+    EXPECT_EQ(rig.status("insets"), "pending");
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, InsetsPlannedForOneLinkNeverGoOutOnTheNext) {
+    // P2-3: video stopped, insets wait, the wired link resets in the worker.
+    Rig rig;
+    round5::advertised_without_stream(rig);
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.link_reset(rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "insets_send_failed");
+    round5::start_stream(rig);
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_TRUE(rig.sent.empty());
+    // A request planned on the new link carries it for the worker's check.
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 1U);
+    EXPECT_EQ(rig.sent.back().link, 1U);
+    // A new phone session starts counting links again.
+    rig.end_session();
+    rig.session();
+    rig.insets(50);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.sent.back().link, 0U);
+}
+
+TEST(LiveApply, RevertingInsetsThatNeverWentOutIsNoLiveWork) {
+    // P2-4: insets wait for a stream, then the consumer reverts them and
+    // applies a deferred nvdec_cpu.
+    Rig rig;
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    round5::advertised_without_stream(rig);
+    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.insets(0);
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::next_session);
+    EXPECT_EQ(rig.status("insets"), "");
+    EXPECT_EQ(rig.status("path"), "next_projection");
+    EXPECT_EQ(rig.status("outcome"), "next_session");
+    EXPECT_TRUE(rig.finished.empty());  // no settings_apply_partial
+    EXPECT_TRUE(rig.sent.empty());
 }
 
 } // namespace

@@ -110,8 +110,14 @@ TEST(ManagedWiredWorker, HandoffCarriesLiveInsetsAndForcedKeyframes) {
     // Apply now (#221): supervisor -> worker messages beside install/clear.
     int pair[2]{-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
-    const aa::config::LiveInsetsRequest request{7, {1280, 720}, {1, 2, 3, 4}, {5, 6, 7, 8}};
+    const aa::config::LiveInsetsRequest request{7, {1280, 720}, {1, 2, 3, 4}, {5, 6, 7, 8}, 2};
     const auto values = aa::tools::to_video_handoff_insets(request);
+    // The planned link survives the handoff, and the worker sends a request
+    // only on that link (review of #356 round 5).
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).link, 2U);
+    EXPECT_TRUE(aa::tools::live_insets_for_link(request, 2));
+    EXPECT_FALSE(aa::tools::live_insets_for_link(request, 1));
+    EXPECT_FALSE(aa::tools::live_insets_for_link(request, 3));
     EXPECT_EQ(aa::tools::from_video_handoff_insets(values).stream, request.stream);
     EXPECT_EQ(aa::tools::from_video_handoff_insets(values).id, 7U);
     EXPECT_EQ(aa::tools::from_video_handoff_insets(values).stable, request.stable);

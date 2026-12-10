@@ -117,7 +117,7 @@ public:
     // session (a wired worker's USB reconnect): it advertised the launch
     // screen again, so live insets confirmed before are gone and a request
     // in flight cannot be confirmed.
-    void link_reset();
+    void link_reset(Clock::time_point now);
     // A path switch waits for its keyframe: RequestIdrRecovery forces one.
     [[nodiscard]] bool path_switch_waiting() const noexcept { return path_.state == State::in_progress; }
     // The projection stopped (StopProjection, mode or transport change,
@@ -150,26 +150,40 @@ private:
         config::ScreenInsets content{}, stable{};
         friend bool operator==(const Insets&, const Insets&) = default;
     };
-    // The phone session (VideoSettings::phone_generation) and the phone link
-    // under it (link_reset() starts a new one). Every insets request, waiting
-    // target and confirmation belongs to one; work for another is stale.
+    // The phone session (VideoSettings::phone_generation) and the link under
+    // it (the number of link_reset() calls in that session; the wired worker
+    // counts its link resets the same way and refuses a request for another
+    // link). Every insets request and target belongs to one.
     struct SessionKey final {
         std::uint64_t generation{};
-        std::uint64_t link{};
+        std::uint32_t link{};
         friend bool operator==(const SessionKey&, const SessionKey&) = default;
+    };
+    // Live insets are reconciled (review of #356 round 5): the latest planned
+    // target (`desired`) goes out whenever nothing is in flight, a stream is
+    // selected and it differs from what the phone is known to lay out.
+    struct Desired final {
+        Insets reference{};
+        SessionKey session{};
+        std::uint64_t seq{};
+        Clock::time_point stream_deadline{};
     };
     struct InFlight final {
         std::uint32_t id{};
         Insets target{};
         config::ScreenExtent stream{};
         SessionKey session{};
+        std::uint64_t seq{};  // the Desired it carries
+        Clock::time_point deadline{};
     };
-    // A target waiting to go out, in reference pixels, for one phone session
-    // (it survives a link reset inside the session: the session re-advertises
-    // its launch screen and the target still differs from it).
-    struct Wanted final {
-        Insets reference{};
-        std::uint64_t generation{};
+    // What the phone lays out for one session and link, as far as answers
+    // tell: confirmed insets on a stream, or unknown after a request without
+    // an answer. For any other key the phone has the screen its session
+    // advertised.
+    struct PhoneInsets final {
+        SessionKey session{};
+        std::optional<Insets> confirmed{};
+        config::ScreenExtent stream{};
     };
     // One part of a batch and why it failed or was deferred.
     struct Axis final {
@@ -178,22 +192,25 @@ private:
     };
     [[nodiscard]] SessionKey session_key() const;
     [[nodiscard]] std::optional<config::ScreenExtent> selected_stream() const;
-    [[nodiscard]] std::optional<Insets> running_insets() const;
+    // The phone already lays out `reference` (scaled) on `stream`, or on
+    // what it last confirmed when no stream is selected.
+    [[nodiscard]] bool phone_matches(const Insets& reference, std::optional<config::ScreenExtent> stream) const;
     // The planned insets in the reference stream's pixels (the first
     // supported extent), and scaled to `to`.
     [[nodiscard]] std::optional<Insets> reference_insets(std::optional<Viewport>) const;
     [[nodiscard]] Insets scaled(const Insets& reference, config::ScreenExtent to) const;
     void begin_batch();
     void start_restart(Clock::time_point now);
-    void send_insets(std::optional<Viewport>, Clock::time_point now);
-    void send_target(const Insets& target, config::ScreenExtent stream, Clock::time_point now);
-    // Sends the waiting target for the stream now selected; `settled` is the
-    // request just confirmed, if any.
-    void dispatch_wanted(Clock::time_point now, const std::optional<InFlight>& settled);
+    // Records the planned insets as the desired target, if they differ from
+    // what the phone has or anything is pending.
+    void plan_insets(std::optional<Viewport>, Clock::time_point now);
+    // The one place live insets move: expires work for a gone session or
+    // link, times out the request in flight, and sends or settles `desired`.
+    // `dispatch` false: only expire and time out (ApplySettingsNow plans its
+    // own target before anything goes out).
+    void reconcile_insets(Clock::time_point now, bool dispatch = true);
+    void send_desired(config::ScreenExtent stream, Clock::time_point now);
     void fail_insets(std::string_view reason);
-    // Fails the insets request in flight or the waiting target when its phone
-    // session or link is gone (review of #356 round 3).
-    void expire_stale_insets();
     // The reason GetApplyStatus shows: the first failed part's, otherwise the
     // deferral's. Parts that applied or were cancelled carry none.
     [[nodiscard]] std::string reason() const;
@@ -210,20 +227,16 @@ private:
     bool batch_{};
     bool batch_cancelled_{};
     Outcome last_{Outcome::none};
-    Clock::time_point insets_deadline_{}, path_deadline_{}, restart_deadline_{};
-    // One live insets request in flight at a time (review of #356): its id,
-    // target and stream. A newer target waits in insets_wanted_, in
-    // reference pixels, and is scaled to the stream selected when it goes out
-    // (after the one in flight settles, or once a stream is selected).
+    Clock::time_point path_deadline_{}, restart_deadline_{};
+    std::optional<Desired> insets_desired_{};
     std::optional<InFlight> insets_in_flight_{};
-    std::optional<Wanted> insets_wanted_{};
+    std::optional<PhoneInsets> phone_insets_{};
     std::uint32_t next_insets_id_{1};
-    // The insets the phone confirmed live: for that phone session, link and
-    // stream only.
-    std::optional<Insets> confirmed_insets_{};
-    SessionKey confirmed_session_{};
-    std::uint64_t link_epoch_{};
-    config::ScreenExtent confirmed_stream_{};
+    std::uint64_t next_desired_seq_{1};
+    std::uint64_t link_generation_{};
+    std::uint32_t link_count_{};
+    // Insets the phone confirmed in this batch.
+    bool insets_confirmed_{};
     std::uint64_t path_attempt_{};
     // The last path attempt in this projection got no report in time: the
     // next apply tries it again.
@@ -232,7 +245,7 @@ private:
     // finishes first (the display is already reopening), then the path reads
     // next_projection (review of #356 round 4).
     bool path_deferral_pending_{};
-    // Some part of this batch ran live even if its axis now reads otherwise.
+    // A path switch in this batch applied live before it was deferred.
     bool live_done_{};
     std::uint64_t restart_generation_{};
     bool restart_again_{};
