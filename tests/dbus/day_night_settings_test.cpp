@@ -93,7 +93,8 @@ TEST(DayNightSettings, AcceptsOnlyDayAndNight) {
     EXPECT_FALSE(settings.night());
 }
 
-TEST(DayNightSettings, EveryAcceptedSetIsHandedOverOnceToEachReader) {
+TEST(DayNightSettings, LatestAcceptedSetWinsForEachReader) {
+    // Latest-value-wins (PR #358 review): pending calls coalesce per reader.
     DayNightSettings settings;
     std::uint64_t session = settings.generation();
     std::uint64_t worker = settings.generation();
@@ -101,10 +102,16 @@ TEST(DayNightSettings, EveryAcceptedSetIsHandedOverOnceToEachReader) {
     ASSERT_TRUE(settings.set("night"));
     EXPECT_EQ(settings.take(session), std::optional<bool>{true});
     EXPECT_EQ(settings.take(session), std::nullopt);
-    // The same mode again is sent again (the phone has no reply to rely on).
+    // A same-mode call re-arms delivery (the phone has no reply to rely on).
+    ASSERT_TRUE(settings.set("night"));
+    EXPECT_EQ(settings.take(session), std::optional<bool>{true});
+    EXPECT_EQ(settings.take(session), std::nullopt);
+    // Calls not yet taken coalesce: only the latest is handed over, once.
     ASSERT_TRUE(settings.set("night"));
     ASSERT_TRUE(settings.set("day"));
     EXPECT_EQ(settings.take(session), std::optional<bool>{false});
+    EXPECT_EQ(settings.take(session), std::nullopt);
+    // Each reader coalesces on its own: the worker skipped every earlier call.
     EXPECT_EQ(settings.take(worker), std::optional<bool>{false});
     EXPECT_EQ(settings.take(worker), std::nullopt);
 }

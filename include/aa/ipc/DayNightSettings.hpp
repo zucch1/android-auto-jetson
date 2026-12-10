@@ -43,8 +43,8 @@ public:
     // `day` or `night`; anything else is invalid_argument and changes
     // nothing. transport_io: the file could not be written, nothing changed.
     // trust_store_not_durable: saved and applied, but the directory sync
-    // failed. Every accepted call, even with the current mode, is sent again
-    // to a running session.
+    // failed. Readers see only the latest accepted value (take() coalesces
+    // pending calls); a call with the current mode re-arms delivery.
     [[nodiscard]] core::Result<void> set(std::string_view mode);
     // mode (day|night), takes_effect (live), source (default|consumer).
     [[nodiscard]] std::map<std::string, std::string> status() const;

@@ -261,8 +261,10 @@
 
     <!-- 1.9.0. Active consumer only. Detect display.day_night (in
          GetExtendedCapabilities). The day/night mode the receiver reports to
-         the phone through the night-mode sensor: "day" or "night". It is
-         sent to a running phone session at once and at every session start,
+         the phone through the night-mode sensor: "day" or "night". The
+         latest accepted mode is sent to a running phone session once the
+         phone has asked for night mode (pending calls coalesce; a same-mode
+         call re-arms delivery) and is the report at every session start,
          and persists across receiver restarts on the packaged supervisor.
          GetDayNight returns "mode", "takes_effect" ("live") and "source"
          ("default" or "consumer"). Replaces the ui_theme field, which is no

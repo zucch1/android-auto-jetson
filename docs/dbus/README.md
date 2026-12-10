@@ -106,7 +106,8 @@ entries, the limit `1.4.0`-`1.7.0` clients enforce); keys added from `1.8.0` on,
 such as `display.description`, are only in `GetExtendedCapabilities`.
 `1.9.0` (#221, #343) added `SetDayNight` and `GetDayNight` (extended key
 `display.day_night`): day or night through the night-mode sensor, applied live
-and at every session start. The receiver no longer sends `ui_theme` in a live
+and at every session start. Pending calls coalesce: only the latest accepted
+mode is reported, and a same-mode call re-arms delivery. The receiver no longer sends `ui_theme` in a live
 `UpdateUiConfig`, which stalls the phone's video.
 Consumers feature-detect by reading `ContractSemVer` (or `contract.semver` and
 feature keys in `GetCapabilities`, then `GetExtendedCapabilities` from `1.8.0`)
