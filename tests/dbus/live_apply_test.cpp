@@ -1473,6 +1473,36 @@ TEST(LiveApply, ARelinkWaitEndsWithItsPhoneSession) {
     }
 }
 
+TEST(LiveApply, AnIdenticalApplyJoinsTheRelinkWait) {
+    // #367 round 4 (bot P2): the same target during the relink wait joins
+    // it; it neither replays live nor moves the deadline.
+    for (const bool advertises : {true, false}) {
+        Rig rig;
+        rig.project();
+        ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));  // keeps the batch open
+        rig.insets(200);
+        EXPECT_EQ(rig.call(), Reply::applying);
+        rig.answer(true);
+        const auto first = rig.now;
+        rig.apply.link_reset(first);
+        EXPECT_EQ(rig.apply.apply(std::nullopt, true, first + 10s), Reply::applying);
+        rig.apply.tick(std::nullopt, first + 10s);
+        EXPECT_EQ(rig.sent.size(), 1U) << advertises;  // nothing replayed
+        EXPECT_EQ(rig.status("insets"), "pending") << advertises;
+        if (advertises) {
+            rig.advertise(0, first + 15s);  // the launch screen: a mismatch
+            rig.apply.tick(std::nullopt, first + 15s);
+        } else {
+            rig.apply.tick(std::nullopt, first + LiveApply::kStreamWaitTimeout - 1ms);
+            EXPECT_EQ(rig.status("insets"), "pending");
+            rig.apply.tick(std::nullopt, first + LiveApply::kStreamWaitTimeout);  // the original deadline
+        }
+        EXPECT_EQ(rig.status("insets"), "failed") << advertises;
+        EXPECT_EQ(rig.status("reason"), "link_reset") << advertises;
+        EXPECT_EQ(rig.sent.size(), 1U) << advertises;
+    }
+}
+
 TEST(LiveApply, AFailedDiscoveryOnlySendIsRetriedAtTheNextTick) {
     // Bot round 2 P3: the worker must still get the latest plan.
     const auto [base, twin] = round2::rounding_twins();

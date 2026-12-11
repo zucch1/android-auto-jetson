@@ -154,6 +154,11 @@ void LiveApply::fail_insets(std::string_view reason) {
 void LiveApply::plan_insets(std::optional<Viewport> viewport, Clock::time_point now) {
     const auto reference = reference_insets(viewport);
     if (!reference) return;
+    // The same target as the relink wait joins it: no deadline or state
+    // changes (#367 round 4). Only a different target supersedes it. (Behind
+    // a request in flight, the same target still queues one re-check after
+    // the answer, which catches a stream change: review of #356.)
+    if (link_wait_ && insets_.state == State::in_progress && insets_target_ == *reference) return;
     insets_target_ = *reference;  // the open batch settles against the latest plan
     if (!insets_in_flight_ && !insets_desired_ && phone_matches(*reference, selected_stream())) {
         update_discovery(*reference);  // a later link still advertises the plan (#367)
