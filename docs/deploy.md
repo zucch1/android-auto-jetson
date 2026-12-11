@@ -92,7 +92,8 @@ Any host-wide `service.d` drop-in is rejected too, even an unrelated one,
 because it applies to every service. Review and resolve those overrides before
 retrying. Per-user receiver projection drop-ins are operator-owned.
 Successful verification records a dpkg inventory under `runs/<id>-adopt/`
-even when `current.env` already matches. Adoption requires a root-owned
+even when `current.env` already matches, and keeps only the newest ten adoption
+inventories. Adoption requires a root-owned
 mode-0700 state directory and cache.
 If `previous.env` exists, review the recorded target before rolling back.
 If it is absent, rollback is unavailable until a later deploy records a previous
@@ -120,6 +121,11 @@ sudo flock --close --timeout 120 /run/aa-deploy.lock \
   actual=$(sha256sum -- "$temp")
   if [ "${actual%% *}" != "$4" ]; then
     echo "recovery: source package SHA-256 mismatch" >&2
+    exit 1
+  fi
+  field() { dpkg-deb --field -- "$temp" "$1"; }
+  if [ "$2" != "$1/packages/$(field Package)_$(field Version)_$(field Architecture).deb" ]; then
+    echo "recovery: source package does not belong at $2" >&2
     exit 1
   fi
   mv -fT -- "$temp" "$2"

@@ -32,10 +32,16 @@ if(NOT CMAKE_CROSSCOMPILING)
     set_tests_properties(deb_package_layout deb_package_lintian PROPERTIES
         TIMEOUT 90 SKIP_RETURN_CODE 77)
     if(AA_ENABLE_DEB_PACKAGE)
+        # Skips (77) until the receiver-deb-binaries target is built, unless
+        # AA_REQUIRE_STAGED_DEB=1 asks for a failure instead (CI sets it).
+        set(deb_built_files)
+        foreach(deb_target IN ITEMS ${deb_apps} aa-system-helper aasdk aap_protobuf aareceiver-consumer)
+            list(APPEND deb_built_files --built "$<TARGET_FILE:${deb_target}>")
+        endforeach()
         add_test(NAME deb_package_staged
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/packaging/test_deb.py"
                     "${CMAKE_C_COMPILER}" "${CMAKE_AR}"
-                    --cmake "${CMAKE_COMMAND}" --build-dir "${CMAKE_BINARY_DIR}")
+                    --cmake "${CMAKE_COMMAND}" --build-dir "${CMAKE_BINARY_DIR}" ${deb_built_files})
         set_tests_properties(deb_package_staged PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
     endif()
     add_test(NAME deploy_ssh_harness

@@ -3,6 +3,7 @@
 
 import argparse
 from configparser import ConfigParser
+import importlib.util
 import io
 import os
 from pathlib import Path
@@ -178,9 +179,34 @@ def inspect_udev_trigger(postinst, extracted, owner):
     assert not result.stderr, result.stderr
     assert log.read_text().splitlines() == ["control --reload", *(
         f"trigger --action=change --parent-match={usb / f'{vendor}-{product}'} "
-        "--subsystem-match=usb --subsystem-match=tty"
+        "--subsystem-match=usb --subsystem-match=tty --subsystem-match=net "
+        "--subsystem-match=usbmisc"
         for vendor, product in sorted(approved)
     )]
+
+
+def check_assembler_helpers():
+    spec = importlib.util.spec_from_file_location("build_deb", ROOT / "tools/packaging/build-deb.py")
+    build_deb = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_deb)
+
+    reordered = "Section: utils\nPackage: android-auto-receiver\nDescription: x\n more\n"
+    assert build_deb.control_file(reordered, "1.0", "arm64", 7).splitlines() == [
+        "Package: android-auto-receiver", "Version: 1.0", "Architecture: arm64",
+        "Installed-Size: 7", "Section: utils", "Description: x", " more"]
+    for template in ("Section: utils\n", "Package: a\nVersion: 1\n", "Package: a\nPackage: b\n"):
+        try:
+            build_deb.control_file(template, "1.0", "arm64", 7)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted control template {template!r}")
+
+    private = (b"/home/", b"/root/")
+    example = b"TMPDIR=/tmp/x ctest\n"
+    assert not build_deb.has_private_path(f"{DOC}/HOST_BUILD.md", example, private)
+    assert build_deb.has_private_path("usr/bin/aa-decode-probe", example, private)
+    assert build_deb.has_private_path(UDEV_RULE, example, private)
+    assert build_deb.has_private_path(f"{DOC}/HOST_BUILD.md", b"/home/someone/checkout", private)
 
 
 def main():
@@ -191,7 +217,18 @@ def main():
     parser.add_argument("--lintian", action="store_true")
     parser.add_argument("--build-dir", type=Path, help="install the real receiver-deb component")
     parser.add_argument("--cmake", default="cmake")
+    parser.add_argument("--built", type=Path, action="append", default=[],
+                        help="a receiver-deb build output that must exist before staging")
     args = parser.parse_args()
+    check_assembler_helpers()
+    unbuilt = [path.name for path in args.built if not path.is_file()]
+    if unbuilt:
+        message = f"receiver-deb-binaries not built: {', '.join(unbuilt)}"
+        if os.environ.get("AA_REQUIRE_STAGED_DEB") == "1":
+            print(f"FAIL: {message}")
+            return 1
+        print(f"SKIP: {message}")
+        return 77
     required_tools = ["dpkg", "dpkg-deb", "readelf"]
     if args.lintian:
         required_tools.append("lintian")

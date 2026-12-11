@@ -156,6 +156,29 @@ def stage_binaries(stage, payload, architecture):
     copy_file(source, payload / archive)
 
 
+def control_file(template, version, architecture, installed_size):
+    """Put Package: first and the generated fields after it, whatever the template order."""
+    lines = template.rstrip("\n").split("\n")
+    package = [index for index, line in enumerate(lines) if line.startswith("Package:")]
+    if len(package) != 1:
+        raise ValueError("packaging/debian/control needs exactly one Package: field")
+    generated = ("Version", "Architecture", "Installed-Size")
+    if any(line.startswith(f"{field}:") for line in lines for field in generated):
+        raise ValueError("packaging/debian/control must not set generated fields")
+    package_field = lines.pop(package[0])
+    return "\n".join([package_field, f"Version: {version}", f"Architecture: {architecture}",
+                      f"Installed-Size: {installed_size}", *lines]) + "\n"
+
+
+def has_private_path(relative, data, private_paths):
+    """Home, root and checkout paths are rejected everywhere. Build scratch paths
+    such as /tmp/ are rejected in binaries and configuration, but shipped docs may
+    show them in examples."""
+    if any(private_path in data for private_path in private_paths):
+        return True
+    return not relative.startswith(f"{DOC}/") and bool(PRIVATE_BUILD_PATH.search(data))
+
+
 def build(stage, output, architecture):
     version = package_version()
     subprocess.run(["dpkg", "--validate-version", version], check=True)
@@ -185,17 +208,14 @@ def build(stage, output, architecture):
 
         files = sorted(path for path in (payload / "usr").rglob("*") if path.is_file())
         installed_size = sum((path.stat().st_size + 1023) // 1024 for path in files)
-        package_field, control_fields = regular_file(
-            ROOT / "packaging/debian/control", ROOT).read_text().split("\n", 1)
-        write_metadata(control / "control", (
-            f"{package_field}\nVersion: {version}\nArchitecture: {architecture}\n"
-            f"Installed-Size: {installed_size}\n{control_fields}"
-        ).encode())
+        template = regular_file(ROOT / "packaging/debian/control", ROOT).read_text()
+        write_metadata(control / "control",
+                       control_file(template, version, architecture, installed_size).encode())
         private_paths = (b"/home/", b"/root/", os.fsencode(ROOT), os.fsencode(stage))
         checksums = []
         for path in files:
             data = path.read_bytes()
-            if any(private_path in data for private_path in private_paths) or PRIVATE_BUILD_PATH.search(data):
+            if has_private_path(path.relative_to(payload).as_posix(), data, private_paths):
                 raise ValueError(f"private path in package input: {path.relative_to(payload)}")
             digest = hashlib.md5(data, usedforsecurity=False).hexdigest()
             checksums.append(f"{digest}  {path.relative_to(payload)}\n")
