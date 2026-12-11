@@ -556,7 +556,8 @@ public:
         // Fence stream identity at ingress BEFORE releasing any due older AU (#259).
         const StreamKey ingress_key{
             message.header.video_profile, message.header.video_session, message.header.video_generation};
-        if (ingress_stream_.has_value() && *ingress_stream_ != ingress_key) {
+        const bool stream_changed = ingress_stream_ != ingress_key;
+        if (ingress_stream_.has_value() && stream_changed) {
             ++stream_epoch_;
             resync_after_pending_epoch_.reset();
         }
@@ -565,6 +566,13 @@ public:
 
         const auto now = now_locked();
         const std::uint64_t frame_id = ++sequence_;
+        if (const auto& profile = ingress_key.profile; stream_changed && profile) {
+            defer_media({}, "{\"event\":\"video_profile\",\"width\":" + std::to_string(profile->width)
+                + ",\"height\":" + std::to_string(profile->height) + ",\"fps\":" + std::to_string(profile->fps)
+                + ",\"codec\":\"" + protocol::codec_name(profile->codec)
+                + "\",\"ingress_ns\":" + std::to_string(steady_ns(now))
+                + ",\"stream_epoch\":" + std::to_string(au_epoch) + "}");
+        }
         if (!message.payload.empty()) {
             saw_video_payload_ = true;
             const auto codec = message.header.video_profile ? message.header.video_profile->codec
@@ -637,9 +645,6 @@ private:
             session_ = message.header.video_session;
             generation_ = message.header.video_generation;
             if (profile_) {
-                defer_media({}, "{\"event\":\"video_profile\",\"width\":" + std::to_string(profile_->width)
-                    + ",\"height\":" + std::to_string(profile_->height) + ",\"fps\":" + std::to_string(profile_->fps)
-                    + ",\"codec\":\"" + protocol::codec_name(profile_->codec) + "\"}");
                 configure_buffer_locked(*profile_);
             }
         }

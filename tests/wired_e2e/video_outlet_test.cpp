@@ -507,10 +507,10 @@ TEST(WiredReceiver, SessionNegotiatingEachCodecLogsWithoutRedactionOrRejection) 
         EXPECT_EQ(log_capture.message, "capability_negotiated");
         ASSERT_EQ(log_capture.fields.size(), 1u);
         EXPECT_EQ(log_capture.fields[0].value, codec_str);
-        EXPECT_NE(std::find(outlet_logs.begin(), outlet_logs.end(),
-                            "{\"event\":\"video_profile\",\"width\":1280,\"height\":720,\"fps\":30,\"codec\":\""
-                                + codec_str + "\"}"),
-                  outlet_logs.end());
+        EXPECT_NE(std::find_if(outlet_logs.begin(), outlet_logs.end(), [&](const std::string& line) {
+            return line.starts_with("{\"event\":\"video_profile\",\"width\":1280,\"height\":720,\"fps\":30,\"codec\":\""
+                                    + codec_str + "\",");
+        }), outlet_logs.end());
     }
 }
 
@@ -2828,6 +2828,51 @@ TEST(WiredReceiver, ReleaseHeldKeyframeInTheBatchCancelsTheDeferredIdrRequest) {
         return line.find("\"event\":\"idr_wait_started\"") != std::string::npos;
     });
     EXPECT_EQ(waits_after, waits_before);
+}
+
+TEST(WiredReceiver, VideoProfileIsStampedAtIngressDespiteLateRelease) {
+    using namespace std::chrono_literals;
+    auto now = std::chrono::steady_clock::time_point{10s};
+    std::vector<std::string> profiles;
+    VideoOutlet outlet{[&](const std::string& line) {
+        if (line.starts_with("{\"event\":\"video_profile\",")) { profiles.push_back(line); }
+    }};
+    VideoOutlet::IdrRecoveryHooks hooks;
+    hooks.clock = [&] { return now; };
+    outlet.set_idr_recovery(std::move(hooks));
+    auto pair = videotest::make_pair({});
+    ASSERT_TRUE(pair);
+    outlet.install(std::move(pair.value().producer));
+
+    p::MessageHeader header{p::ChannelRole::video, 1, aa::core::Nanoseconds{1}};
+    header.video_profile = p::VideoProfile{1280, 720, 30};
+    header.video_session = 1;
+    header.video_generation = 1;
+    ASSERT_TRUE(outlet.on_message({header, wiredtest::kVideoIdr}));
+    ASSERT_TRUE(pair.value().consumer.receive(Milliseconds{500}));
+    ASSERT_EQ(profiles.size(), 1u);
+
+    outlet.set_max_presentation_delay(700ms);
+    outlet.set_presentation_delay(700ms);
+    now += 1s;
+    header.video_profile = p::VideoProfile{1280, 720, 60};
+    ASSERT_TRUE(outlet.on_message({header, wiredtest::kVideoIdr}));
+    EXPECT_EQ(profiles.size(), 2u);
+
+    // Skip checkpoints until well past the nominal hold plus log margin.
+    now += 1500ms;
+    ASSERT_TRUE(outlet.release_held());
+    EXPECT_EQ(outlet.late_releases(), 1u);
+    ASSERT_TRUE(pair.value().consumer.receive(Milliseconds{500}));
+    ASSERT_EQ(profiles.size(), 2u);
+    EXPECT_NE(profiles.back().find("\"fps\":60"), std::string::npos);
+    EXPECT_NE(profiles.back().find("\"ingress_ns\":11000000000"), std::string::npos);
+
+    ASSERT_TRUE(outlet.on_message({header, wiredtest::kVideoIdr}));
+    EXPECT_EQ(profiles.size(), 2u);
+    header.video_generation = 2;
+    ASSERT_TRUE(outlet.on_message({header, wiredtest::kVideoIdr}));
+    EXPECT_EQ(profiles.size(), 3u);
 }
 
 // Window 13: a frame that leaves more than 20 ms after its due is counted and

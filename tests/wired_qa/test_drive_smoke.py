@@ -1135,6 +1135,31 @@ class AnalyzerTests(unittest.TestCase):
             self.assertEqual([w["start_offset_s"] for w in c_down["failing_windows"]], [40])
             self.assertEqual(c_down["failing_windows"][0]["arrival_floor_fps"], 15.0)
 
+    def test_stamped_profile_change_uses_ingress_across_late_release(self) -> None:
+        for change_s, failing_windows in ((39.8, [30, 40, 50]), (40.2, [40, 50])):
+            with self.subTest(change_s=change_s):
+                run = Run(fps=30, arrival_fps=10, painted_fps=10, duration=60)
+                run.receiver.append({
+                    "event": "video_profile", "width": 1920, "height": 1080,
+                    "fps": 60, "codec": "h264",
+                    "ingress_ns": run.first + round(change_s * S),
+                    "emit_ns": run.first + round(41.5 * S),
+                })
+                c_fps = criterion(self.analyze(run), "painted_fps_per_window")
+                self.assertFalse(c_fps["passed"])
+                self.assertEqual([w["start_offset_s"] for w in c_fps["failing_windows"]],
+                                 failing_windows)
+                self.assertTrue(all(w["arrival_floor_fps"] == 15.0
+                                    for w in c_fps["failing_windows"]))
+
+    def test_malformed_profile_ingress_stamp_blocks(self) -> None:
+        run = Run(duration=60)
+        run.receiver[3].update(ingress_ns=None, emit_ns=ACTIVE)
+        result = self.analyze(run)
+        self.assertEqual(result["verdict"], "BLOCKED")
+        self.assertIn("painted_fps_per_window:video_profile_malformed",
+                      result["blocked_on"])
+
     def test_r4_p2_2_continuous_motion_drag_continuity_blocks_edge_clustered(self) -> None:
         # Round-4 P2-2 regression: 15+ drags concentrated at one edge of a 60 s tail
         # pass the aggregate count check but MUST be BLOCKED on drag continuity,
