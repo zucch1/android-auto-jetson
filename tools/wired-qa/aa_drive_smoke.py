@@ -136,10 +136,8 @@ CONTINUOUS_MOTION_MIN_DRAG_RATE_HZ = moving_map.MIN_DRAG_RATE_HZ
 # calls, ~2-6 s) inside MovingMap.step(), while still catching stalled or
 # edge-concentrated stimulus (continuous mode completes ~2 drags/s, ~0.5 s gap).
 CONTINUOUS_MOTION_MAX_DRAG_GAP_S = moving_map.MAX_DRAG_GAP_S
-# Receiver lossless video hold cap (tools/media_playout_options.hpp:
-# kLosslessVideoHoldCap = 700 ms) plus margin. VideoOutlet emits video_profile
-# in deliver_locked after this hold, so a profile change at time t may have
-# taken effect at ingress anywhere in [t - HOLD_CAP_S - margin, t].
+# Legacy video_profile records carry a delivery-time stamp. Allow for the
+# receiver lossless video hold cap (tools/media_playout_options.hpp) plus margin.
 HOLD_CAP_S = 0.7
 PROFILE_CHANGE_MARGIN_S = 0.3
 # Drain tail past the scored drive end so frames arriving near the end of the
@@ -273,12 +271,10 @@ def _receiver_event_ns(event: dict) -> int | None:
 def _profile_effective_ns(receiver: list[dict], idx: int,
                           ingress_by_frame: dict[int, int],
                           prev_ts: int | None) -> int:
-    """When ``receiver[idx]`` (a ``video_profile`` record) took effect.
+    """Estimate when a legacy ``video_profile`` record took effect.
 
-    VideoOutlet emits ``video_profile`` without its own timestamp right when a
-    frame of the new stream is delivered to IPC (which may trail ingress by up
-    to the lossless hold cap). Prefer an explicit timestamp on the record, then
-    the earliest of the next IPC-sent frame's ingress time and the next video
+    Older receivers logged at delivery. Prefer an explicit timestamp, then the
+    earliest of the next IPC-sent frame's ingress time and the next video
     record's timestamp, falling back to the latest preceding timestamp.
     """
     ev = receiver[idx]
@@ -316,18 +312,12 @@ def _profile_effective_ns(receiver: list[dict], idx: int,
 
 def _window_negotiated_fps(profile_timeline: list[tuple[int, int, dict]],
                            lo: int, hi: int) -> int:
-    """Strictest negotiated fps possibly active during ``[lo, hi)``.
-
-    VideoOutlet emits ``video_profile`` in ``deliver_locked`` after the
-    lossless hold (``kLosslessVideoHoldCap``, ``HOLD_CAP_S``), so a profile
-    change recorded at ``t`` may have taken effect at ingress anywhere in
-    ``[t - HOLD_CAP_S - PROFILE_CHANGE_MARGIN_S, t]``. Every window overlapping
-    that uncertainty interval uses the stricter of the old and new floors.
-    """
-    uncertainty_ns = int(round((HOLD_CAP_S + PROFILE_CHANGE_MARGIN_S) * 1e9))
+    """Strictest negotiated fps active during ``[lo, hi)``, allowing for legacy hold."""
+    legacy_uncertainty_ns = int(round((HOLD_CAP_S + PROFILE_CHANGE_MARGIN_S) * 1e9))
     active_fps: list[int] = []
     last_idx = len(profile_timeline) - 1
     for i, (eff_ns, _idx, prof) in enumerate(profile_timeline):
+        uncertainty_ns = 0 if "ingress_ns" in prof else legacy_uncertainty_ns
         earliest_start = None if i == 0 else eff_ns - uncertainty_ns
         latest_end = None if i == last_idx else profile_timeline[i + 1][0]
         if ((earliest_start is None or earliest_start < hi)
@@ -558,10 +548,13 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
         fps_val = prof.get("fps")
         width_val = prof.get("width")
         height_val = prof.get("height")
+        ingress_ns = prof.get("ingress_ns")
         if (_valid_int_range(fps_val, MIN_PROFILE_FPS, MAX_PROFILE_FPS)
                 and _valid_int_range(width_val, MIN_PROFILE_DIMENSION, MAX_PROFILE_DIMENSION)
-                and _valid_int_range(height_val, MIN_PROFILE_DIMENSION, MAX_PROFILE_DIMENSION)):
-            eff_ns = _profile_effective_ns(receiver, idx, ingress_by_frame, prev_ts)
+                and _valid_int_range(height_val, MIN_PROFILE_DIMENSION, MAX_PROFILE_DIMENSION)
+                and ("ingress_ns" not in prof or (type(ingress_ns) is int and ingress_ns > 0))):
+            eff_ns = (ingress_ns if ingress_ns is not None
+                      else _profile_effective_ns(receiver, idx, ingress_by_frame, prev_ts))
             profile_timeline.append((eff_ns, idx, prof))
         else:
             profile_issue = "video_profile_malformed"
