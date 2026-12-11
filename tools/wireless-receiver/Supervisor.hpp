@@ -200,8 +200,8 @@ struct SupervisorPorts final {
     std::function<void()> wired_keyframe{};
     // Reads what the wired worker reported (insets answers, link resets,
     // phone selections). Runs at the start of every turn and again before
-    // apply now ticks; returns false while statuses stay queued, and the
-    // turn then settles no batch (review of #356 rounds 7 to 9).
+    // apply now ticks (review of #356 rounds 7 to 9); returns false while
+    // statuses stay queued.
     std::function<bool()> worker_status{};
 };
 
@@ -219,18 +219,14 @@ public:
         // calls (an ApplySettingsNow at a deadline must not expire an
         // acknowledged request; review of #356 round 9).
         if (ports_.worker_status) (void)ports_.worker_status();
-        // Worker-backed results stay provisional through the bus calls (a
-        // status can queue meanwhile): only the tick after the second drain
-        // settles a batch (PR bot P2-a, Sol round 9 verify).
-        if (auto* apply = ports_.service().live_apply()) apply->hold_settlement(true);
         if (auto cycled = ports_.cycle(wait); !cycled) {
             ports_.report("session bus dispatch", cycled.error().code());
             return 1;
         }
         auto& policy = ports_.policy;
-        const bool drained = !ports_.worker_status || ports_.worker_status();
+        if (ports_.worker_status) (void)ports_.worker_status();
         const auto state = ports_.service().state();
-        if (auto* apply = ports_.service().live_apply()) apply->tick(ports_.service().viewport(), now(), drained);
+        if (auto* apply = ports_.service().live_apply()) apply->tick(ports_.service().viewport(), now());
         const bool wants = state.consumer.value && policy.ready &&
                            state.projection == ipc::ProjectionState::projecting;
         if (!wants) {

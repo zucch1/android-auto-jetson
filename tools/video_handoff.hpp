@@ -47,18 +47,23 @@ enum class VideoHandoffKind : std::uint32_t {
 };
 
 // kind = insets: the request id, the stream width and height it was checked
-// for, content and stable content insets (top, bottom, left, right), then the
-// link it was planned for (link resets the supervisor saw in this session).
-using VideoHandoffInsets = std::array<std::uint32_t, 12>;
+// for, content and stable content insets (top, bottom, left, right), the
+// link it was planned for (link resets the supervisor saw in this session),
+// then the same content and stable insets in the advertised primary's pixels
+// for the worker's next link (#361).
+using VideoHandoffInsets = std::array<std::uint32_t, 20>;
 
 [[nodiscard]] inline VideoHandoffInsets to_video_handoff_insets(const config::LiveInsetsRequest& r) noexcept {
     return {r.id, r.stream.width, r.stream.height,
             r.content.top, r.content.bottom, r.content.left, r.content.right,
-            r.stable.top, r.stable.bottom, r.stable.left, r.stable.right, r.link};
+            r.stable.top, r.stable.bottom, r.stable.left, r.stable.right, r.link,
+            r.discovery_content.top, r.discovery_content.bottom, r.discovery_content.left, r.discovery_content.right,
+            r.discovery_stable.top, r.discovery_stable.bottom, r.discovery_stable.left, r.discovery_stable.right};
 }
 
 [[nodiscard]] inline config::LiveInsetsRequest from_video_handoff_insets(const VideoHandoffInsets& v) noexcept {
-    return {v[0], {v[1], v[2]}, {v[3], v[4], v[5], v[6]}, {v[7], v[8], v[9], v[10]}, v[11]};
+    return {v[0], {v[1], v[2]}, {v[3], v[4], v[5], v[6]}, {v[7], v[8], v[9], v[10]}, v[11],
+            {v[12], v[13], v[14], v[15]}, {v[16], v[17], v[18], v[19]}};
 }
 
 // The wired worker sends a request only on the link it was planned for:

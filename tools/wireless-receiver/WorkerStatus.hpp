@@ -22,10 +22,9 @@ struct WorkerStatusSinks final {
 };
 
 // Reads what the wired worker reported (insets answers, link resets, phone
-// selections) and records it. Nothing here settles an apply-now batch: that
-// happens in LiveApply::tick. Returns true when the queue was read empty, and
-// false while a backlog remains, so the turn does not settle a batch ahead
-// of a status still queued (review of #356 round 8).
+// selections) and records it, at most `limit` per turn. Nothing here settles
+// an apply-now batch: that happens in LiveApply::tick. Returns true when the
+// queue was read empty.
 inline bool drain_worker_status(const std::function<std::string()>& receive, WorkerStatusSinks sinks,
                                 ipc::LiveApply::Clock::time_point now, unsigned limit = kWorkerStatusLimit) {
     for (unsigned i = 0; i < limit; ++i) {
@@ -33,8 +32,8 @@ inline bool drain_worker_status(const std::function<std::string()>& receive, Wor
         if (status.empty()) return true;
         if (const auto insets = tools::parse_live_insets_status(status)) {
             sinks.apply.insets_result(insets->id, insets->applied, now);
-        } else if (status == tools::kLinkResetToken) {
-            sinks.apply.link_reset(now);
+        } else if (const auto advertised = tools::parse_link_reset_status(status)) {
+            sinks.apply.link_reset(*advertised, now);
         } else if (status == tools::kVideoSelectionTimeoutToken) {
             sinks.video.phone_selection_timeout();
         } else if (status == tools::kVideoSelectionResetToken) {

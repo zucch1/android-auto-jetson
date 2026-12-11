@@ -66,9 +66,15 @@ protected:
     aa::config::ContentMargins margins{{}, {aa::config::offer_extents(aa::config::default_video_profiles())}};
     aa::app::WiredSession session;
     wiredtest::RecordingSink sink;
-    Codec phone{aa::tls::Policy{[] { return true; }, aa::tls::Mode::encryption_only_compatibility}, Codec::Role::server};
+    // The phone's end of the current link; connect() starts a fresh one.
+    std::unique_ptr<Codec> phone = new_phone();
     tr::FrameStreamParser parser;
-    tr::MessageReassembler messages{&phone, tr::PlaintextAfterHandshake::allow};
+    tr::MessageReassembler messages{phone.get(), tr::PlaintextAfterHandshake::allow};
+    std::optional<aa::config::Screen> advertised;  // by the link's discovery
+    static std::unique_ptr<Codec> new_phone() {
+        return std::make_unique<Codec>(
+            aa::tls::Policy{[] { return true; }, aa::tls::Mode::encryption_only_compatibility}, Codec::Role::server);
+    }
 
     explicit WiredIdrIo(bool enable_ui_config = false, bool live_margins = false,
                         std::optional<std::uint32_t> theme = std::nullopt)
@@ -107,7 +113,7 @@ protected:
     }
     void enqueue(std::uint8_t channel, Bytes payload, bool encrypted = true) {
         auto frames = tr::encode_message({channel, tr::MessageKind::specific, std::move(payload)},
-            encrypted ? tr::Encryption::encrypted : tr::Encryption::plain, encrypted ? &phone : nullptr);
+            encrypted ? tr::Encryption::encrypted : tr::Encryption::plain, encrypted ? phone.get() : nullptr);
         ASSERT_TRUE(frames);
         for (const auto& frame : frames.value())
             endpoint->inbound.insert(endpoint->inbound.end(), frame.begin(), frame.end());
@@ -116,36 +122,58 @@ protected:
         enqueue(channel, std::move(payload), encrypted);
         ASSERT_TRUE(session.poll_transport());
     }
-    void SetUp() override {
+    // Links the session no longer uses; the lifecycle never reuses one.
+    std::vector<std::unique_ptr<tr::UsbByteTransport>> retired;
+    void new_transport() {
         auto owned = std::make_unique<CheckpointEndpoint>();
         endpoint = owned.get();
         auto made = tr::UsbByteTransport::over_endpoint(std::move(owned));
         ASSERT_TRUE(made);
+        if (transport) retired.push_back(std::move(transport));
         transport = std::move(made).value();
+    }
+    void SetUp() override {
+        new_transport();
         const aa::trust::PhoneIdentity identity{"idr-io-synthetic"};
         trust.set(identity, aa::trust::Decision::approved);
         auto services = wiredtest::golden_services();
         std::get<p::VideoConfiguration>(services.front().configuration).screen.theme = screen_theme;
         ASSERT_TRUE(session.configure(services));
         ASSERT_TRUE(session.register_av_sink(p::ChannelRole::video, sink));
+        connect(identity);
+    }
+    // Attaches the transport as a new link and brings it up to projecting.
+    void connect(const aa::trust::PhoneIdentity& identity) {
+        if (session.authenticated()) {
+            // A second link (an in-session USB reconnect): a fresh phone end.
+            ASSERT_TRUE(session.apply(aa::session::Event::link_lost));
+            new_transport();
+            phone = new_phone();
+            parser = tr::FrameStreamParser{};
+            messages = tr::MessageReassembler{phone.get(), tr::PlaintextAfterHandshake::allow};
+        }
         session.attach_transport(transport.get());
         session.attach_cipher(std::make_unique<Codec>(
             aa::tls::Policy{[] { return true; }, aa::tls::Mode::encryption_only_compatibility}, Codec::Role::client));
-        ASSERT_TRUE(session.apply(aa::session::Event::start_discovery));
-        ASSERT_TRUE(session.phone_discovered(identity));
+        if (session.state() == aa::session::State::reconnecting) {
+            ASSERT_TRUE(session.apply(aa::session::Event::reconnect));
+        } else {
+            ASSERT_TRUE(session.apply(aa::session::Event::start_discovery));
+            ASSERT_TRUE(session.phone_discovered(identity));
+        }
         ASSERT_TRUE(session.apply(aa::session::Event::transport_ready));
         receive(0, p::encode(p::VersionResponse{1, 6, 0}).value(), false);
         for (unsigned round = 0; round < 16 && !session.authenticated(); ++round) {
             for (const auto& message : drain()) {
                 auto ssl = p::decode_encapsulated_ssl(message.payload);
-                if (ssl) phone.give_handshake(ssl.value().bytes);
+                if (ssl) phone->give_handshake(ssl.value().bytes);
             }
-            ASSERT_TRUE(phone.step_handshake());
-            auto output = phone.take_handshake();
+            ASSERT_TRUE(phone->step_handshake());
+            auto output = phone->take_handshake();
             if (!output.empty()) receive(0, p::encode(p::EncapsulatedSsl{std::move(output)}).value(), false);
         }
         ASSERT_TRUE(session.authenticated());
-        ASSERT_TRUE(phone.is_active());
+        ASSERT_TRUE(phone->is_active());
         (void)drain();
         ASSERT_TRUE(session.announce_services());
         auto discovery_messages = drain();
@@ -155,6 +183,7 @@ protected:
         for (const auto& descriptor : discovery.value().services) {
             if (const auto* video = std::get_if<p::VideoConfiguration>(&descriptor.configuration)) {
                 startup_margins = video->screen.margins;
+                advertised = video->screen;
             }
         }
         receive(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value());
@@ -291,6 +320,34 @@ TEST_F(WiredContentMarginsIo, LiveInsetsGoOutAloneAndTheEchoConfirmsThem) {
     session.service_content_margins();
     EXPECT_TRUE(drain().empty());
     EXPECT_EQ(session.take_live_insets_result(std::chrono::steady_clock::now()), (Result{7, false}));
+}
+
+TEST_F(WiredIdrIo, ANewLinkAdvertisesTheLatestDiscoveryInsets) {
+    // #361: an in-session relink advertises the latest live insets the
+    // supervisor gave, fixed when the link is attached.
+    ASSERT_TRUE(advertised);
+    const auto launch = *advertised;
+    EXPECT_EQ(session.link_discovery_insets(), 0U);
+    const aa::config::ScreenInsets content{0, 0, 200, 0};
+    const aa::config::ScreenInsets stable{10, 0, 0, 0};
+    // Wider than the screen: refused, and nothing changes.
+    EXPECT_FALSE(session.set_discovery_insets(4, {0, 0, 5000, 0}, {}));
+    EXPECT_TRUE(session.set_discovery_insets(5, content, stable));
+    EXPECT_EQ(session.link_discovery_insets(), 0U);  // this link keeps its screen
+    connect(aa::trust::PhoneIdentity{"idr-io-synthetic"});
+    EXPECT_EQ(session.link_discovery_insets(), 5U);
+    ASSERT_TRUE(advertised);
+    auto expected = launch;
+    expected.content_insets = content;
+    expected.stable_content_insets = stable;
+    EXPECT_EQ(*advertised, expected);  // only the insets differ
+    // A later request is for the link after this one.
+    EXPECT_TRUE(session.set_discovery_insets(6, {}, {}));
+    EXPECT_EQ(session.link_discovery_insets(), 5U);
+}
+
+TEST_F(WiredContentMarginsIo, ContentMarginsOwnTheDiscoveryScreen) {
+    EXPECT_FALSE(session.set_discovery_insets(1, {}, {}));
 }
 
 TEST_F(WiredIdrIo, RuntimeUiConfigCommandIsOptIn) {

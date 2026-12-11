@@ -26,6 +26,11 @@ struct LiveInsetsRequest final {
     // The link it was planned for: link resets seen in this phone session
     // (#356 round 5). The wired worker refuses it on any other link.
     std::uint32_t link{};
+    // The same insets in the pixels of the primary stream the session
+    // advertised (#361): a wired worker advertises the latest of these on
+    // every new link inside the session.
+    ScreenInsets discovery_content{};
+    ScreenInsets discovery_stable{};
 };
 
 // One owner for the receiver's preference and the phone's current geometry.

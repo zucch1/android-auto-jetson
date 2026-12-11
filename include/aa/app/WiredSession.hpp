@@ -219,9 +219,20 @@ class WiredSession final {
     };
     // One settled request (oldest first), once each.
     [[nodiscard]] std::optional<LiveInsetsResult> take_live_insets_result(std::chrono::steady_clock::time_point now);
-    // Counts links (attach_transport): a new link re-advertises the launch
-    // screen, so insets confirmed on an earlier link are gone.
+    // Counts links (attach_transport). Insets confirmed on an earlier link
+    // are gone with it; the new link advertises link_discovery_insets().
     [[nodiscard]] std::uint64_t link_epoch() const noexcept { return link_epoch_; }
+    // #361: the content and stable insets every later link advertises at
+    // service discovery, from the live insets request `id`, given in the
+    // pixels of the configured screen (the first offered stream). Kept only
+    // when the configured screen with them still keeps the screen rules and
+    // pane floor on every offered stream; false leaves the previous ones.
+    // Not for a session with content margins (they own its screen).
+    [[nodiscard]] bool set_discovery_insets(std::uint32_t id, const config::ScreenInsets& content,
+                                            const config::ScreenInsets& stable);
+    // The request whose discovery insets this link advertises: the latest
+    // accepted when the link was attached. 0: the configured screen.
+    [[nodiscard]] std::uint32_t link_discovery_insets() const noexcept { return link_discovery_ ? link_discovery_->id : 0; }
     [[nodiscard]] bool video_projecting() const noexcept;
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_video_profile() const noexcept;
     // During an outbound message, success admits a coalesced pending request;
@@ -322,6 +333,12 @@ class WiredSession final {
     std::chrono::steady_clock::time_point live_insets_deadline_{};
     std::vector<LiveInsetsResult> live_insets_results_{};
     std::uint64_t link_epoch_{};
+    struct DiscoveryInsets final {
+        std::uint32_t id{};
+        config::ScreenInsets content{}, stable{};
+    };
+    std::optional<DiscoveryInsets> discovery_insets_{};  // the latest accepted
+    std::optional<DiscoveryInsets> link_discovery_{};    // this link's
     void reset_owned_av() noexcept;
     [[nodiscard]] core::Result<std::size_t>
     send_payload(const protocol::ServiceDiscoveryResponse &response);

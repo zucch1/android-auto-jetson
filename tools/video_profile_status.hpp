@@ -19,7 +19,8 @@ inline constexpr std::string_view kVideoSelectionTimeoutToken = "selection_timeo
 inline constexpr std::string_view kVideoSelectionResetToken = "selection_reset";
 // Apply now (#221): the phone echoed, or did not echo, the live insets
 // request `<id>` ("insets_applied <id>"), and the worker's phone link was
-// replaced inside the session (the new link advertised the launch screen).
+// replaced inside the session ("link_reset <id>": the new link advertised the
+// discovery insets of request `<id>`, or the launch screen for 0; #361).
 inline constexpr std::string_view kLiveInsetsAppliedToken = "insets_applied";
 inline constexpr std::string_view kLiveInsetsFailedToken = "insets_failed";
 inline constexpr std::string_view kLinkResetToken = "link_reset";
@@ -28,23 +29,19 @@ inline std::string live_insets_status(std::uint32_t id, bool applied) {
     return std::string{applied ? kLiveInsetsAppliedToken : kLiveInsetsFailedToken} + " " + std::to_string(id);
 }
 
+inline std::string link_reset_status(std::uint32_t advertised) {
+    return std::string{kLinkResetToken} + " " + std::to_string(advertised);
+}
+
 struct LiveInsetsStatus final {
     std::uint32_t id{};
     bool applied{};
 };
 
-// Parses a live_insets_status() token; nullopt for anything else.
-inline std::optional<LiveInsetsStatus> parse_live_insets_status(std::string_view token) {
-    bool applied;
-    if (token.starts_with(kLiveInsetsAppliedToken)) {
-        applied = true;
-        token.remove_prefix(kLiveInsetsAppliedToken.size());
-    } else if (token.starts_with(kLiveInsetsFailedToken)) {
-        applied = false;
-        token.remove_prefix(kLiveInsetsFailedToken.size());
-    } else {
-        return std::nullopt;
-    }
+// " <decimal uint32>" after a token's prefix; nullopt for anything else.
+inline std::optional<std::uint32_t> parse_status_id(std::string_view token, std::string_view prefix) {
+    if (!token.starts_with(prefix)) return std::nullopt;
+    token.remove_prefix(prefix.size());
     if (token.size() < 2 || token.front() != ' ' || token.size() > 11) return std::nullopt;
     token.remove_prefix(1);
     std::uint64_t id = 0;
@@ -53,7 +50,20 @@ inline std::optional<LiveInsetsStatus> parse_live_insets_status(std::string_view
         id = id * 10 + static_cast<std::uint64_t>(c - '0');
     }
     if (id > 0xffffffffULL) return std::nullopt;
-    return LiveInsetsStatus{static_cast<std::uint32_t>(id), applied};
+    return static_cast<std::uint32_t>(id);
+}
+
+// Parses a live_insets_status() token; nullopt for anything else.
+inline std::optional<LiveInsetsStatus> parse_live_insets_status(std::string_view token) {
+    if (const auto id = parse_status_id(token, kLiveInsetsAppliedToken)) return LiveInsetsStatus{*id, true};
+    if (const auto id = parse_status_id(token, kLiveInsetsFailedToken)) return LiveInsetsStatus{*id, false};
+    return std::nullopt;
+}
+
+// Parses a link_reset_status() token: the request whose discovery insets the
+// new link advertised (0: the launch screen). nullopt for anything else.
+inline std::optional<std::uint32_t> parse_link_reset_status(std::string_view token) {
+    return parse_status_id(token, kLinkResetToken);
 }
 
 inline bool send_video_profile_status(int fd, std::string_view status) {

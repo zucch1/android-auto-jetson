@@ -155,6 +155,7 @@ void WiredSession::attach_transport(transport::Transport *transport) noexcept {
 void WiredSession::reset_link() noexcept {
     if (config_.content_margins) config_.content_margins->end();
     ++link_epoch_;
+    link_discovery_ = discovery_insets_;
     if (live_insets_queued_) settle_live_insets(live_insets_queued_->id, false);
     if (live_insets_sent_) settle_live_insets(live_insets_sent_->id, false);
     live_insets_queued_.reset();
@@ -321,6 +322,22 @@ void WiredSession::settle_live_insets(std::uint32_t id, bool applied) {
     live_insets_results_.push_back({id, applied});
 }
 
+bool WiredSession::set_discovery_insets(std::uint32_t id, const config::ScreenInsets& content,
+                                        const config::ScreenInsets& stable) {
+    if (config_.content_margins) return false;
+    for (const auto& service : descriptors_) {
+        const auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration);
+        if (video == nullptr) continue;
+        auto screen = video->screen;
+        screen.content_insets = content;
+        screen.stable_content_insets = stable;
+        if (!config::invalid_offered_screen(screen, config::offer_extents(video->profiles)).empty()) return false;
+        discovery_insets_ = DiscoveryInsets{id, content, stable};
+        return true;
+    }
+    return false;
+}
+
 void WiredSession::queue_live_insets(const config::LiveInsetsRequest& request) {
     if (live_insets_queued_) settle_live_insets(live_insets_queued_->id, false);
     if (live_insets_sent_) settle_live_insets(live_insets_sent_->id, false);
@@ -378,12 +395,16 @@ void WiredSession::service_content_margins() {
     if (outbound_in_progress()) return;
     const auto video = av_sinks_.find(protocol::ChannelRole::video);
     if (video == av_sinks_.end()) return;
-    service_live_insets(*video->second);
     auto* margins = config_.content_margins;
+    if (margins) {
+        // The running stream first, so live insets are checked against the
+        // margins in effect on it (#359).
+        const auto profile = video->second->media_started() ? video->second->selected_profile() : std::nullopt;
+        margins->select(profile ? std::optional{config::ScreenExtent{profile->width, profile->height}}
+                                : std::nullopt);
+    }
+    service_live_insets(*video->second);
     if (!margins) return;
-    const auto profile = video->second->media_started() ? video->second->selected_profile() : std::nullopt;
-    margins->select(profile ? std::optional{config::ScreenExtent{profile->width, profile->height}}
-                            : std::nullopt);
     if (const auto update = margins->take(config::ContentMargins::Clock::now())) {
         if (!video->second->request_content_margins(*update)) margins->sent_failed();
     }
@@ -404,6 +425,15 @@ core::Result<std::size_t> WiredSession::announce_services() {
             if (auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) {
                 const auto screen = config_.content_margins->begin(config::offer_extents(video->profiles)); if (!screen) { return Error{ErrorCode::channel_caps_unsupported}; } // fail closed: small pane
                 video->screen = *screen; if (config_.on_screen_advertised) { config_.on_screen_advertised(video->screen); } break;
+            }
+        }
+    } else if (link_discovery_) {
+        // #361: this link advertises the latest live insets it was given.
+        for (auto& service : discovery.services) {
+            if (auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) {
+                video->screen.content_insets = link_discovery_->content;
+                video->screen.stable_content_insets = link_discovery_->stable;
+                break;
             }
         }
     }

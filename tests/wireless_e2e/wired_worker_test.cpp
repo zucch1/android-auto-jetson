@@ -112,7 +112,8 @@ TEST(ManagedWiredWorker, HandoffCarriesLiveInsetsAndForcedKeyframes) {
     // Apply now (#221): supervisor -> worker messages beside install/clear.
     int pair[2]{-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
-    const aa::config::LiveInsetsRequest request{7, {1280, 720}, {1, 2, 3, 4}, {5, 6, 7, 8}, 2};
+    const aa::config::LiveInsetsRequest request{7, {1280, 720}, {1, 2, 3, 4}, {5, 6, 7, 8}, 2,
+                                                {9, 10, 11, 12}, {13, 14, 15, 16}};
     const auto values = aa::tools::to_video_handoff_insets(request);
     // The planned link survives the handoff, and the worker sends a request
     // only on that link (review of #356 round 5).
@@ -123,6 +124,9 @@ TEST(ManagedWiredWorker, HandoffCarriesLiveInsetsAndForcedKeyframes) {
     EXPECT_EQ(aa::tools::from_video_handoff_insets(values).stream, request.stream);
     EXPECT_EQ(aa::tools::from_video_handoff_insets(values).id, 7U);
     EXPECT_EQ(aa::tools::from_video_handoff_insets(values).stable, request.stable);
+    // #361: the insets a later link advertises.
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).discovery_content, request.discovery_content);
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).discovery_stable, request.discovery_stable);
     ASSERT_TRUE(aa::tools::send_video_handoff_insets(pair[0], values));
     ASSERT_TRUE(aa::tools::send_video_handoff_keyframe(pair[0]));
     ASSERT_TRUE(aa::tools::send_video_handoff_clear(pair[0]));
@@ -158,8 +162,20 @@ TEST(ManagedWiredWorker, LiveInsetsAnswersCarryTheRequestId) {
     EXPECT_FALSE(failed->applied);
     EXPECT_LE(aa::tools::live_insets_status(4294967295U, false).size(), 32U);
     for (const char* bad : {"insets_applied", "insets_applied ", "insets_applied 1x", "insets_applied 4294967296",
-                            "insets_failed  1", "link_reset", "800x480@30:h264"}) {
+                            "insets_failed  1", "link_reset", "link_reset 3", "800x480@30:h264"}) {
         EXPECT_FALSE(parse_live_insets_status(bad)) << bad;
+    }
+}
+
+TEST(ManagedWiredWorker, LinkResetsNameTheRequestTheNewLinkAdvertised) {
+    // #361: 0 is the launch screen.
+    using aa::tools::parse_link_reset_status;
+    EXPECT_EQ(parse_link_reset_status(aa::tools::link_reset_status(0)), 0U);
+    EXPECT_EQ(parse_link_reset_status(aa::tools::link_reset_status(4294967295U)), 4294967295U);
+    EXPECT_LE(aa::tools::link_reset_status(4294967295U).size(), 32U);
+    for (const char* bad : {"link_reset", "link_reset ", "link_reset 1x", "link_reset 4294967296",
+                            "insets_applied 1", "selection_reset"}) {
+        EXPECT_FALSE(parse_link_reset_status(bad)) << bad;
     }
 }
 

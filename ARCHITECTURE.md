@@ -245,8 +245,12 @@ UpdateUiConfig (the wired worker gets them over its handoff socket, kind
 `insets`, with a request id and the stream they were checked for; the
 wireless session queues them in-process). One request is in flight at a time,
 the session re-checks it against the running stream before sending, and the
-phone's echo confirms only that request (worker token `insets_applied <id>`;
-`link_reset` drops confirmations after an in-worker USB reconnect). A changed
+phone's echo confirms only that request (worker token `insets_applied <id>`).
+Each request also carries the insets in the advertised primary's pixels: the
+worker advertises the latest of them on every new link after an in-worker USB
+reconnect and reports `link_reset <id>` naming the request it advertised, so
+the supervisor settles the insets against the new link without sending again
+(#361). A changed
 video path switches the display's plan inside the
 projection; the display's next `RequestIdrRecovery` becomes a forced focus
 transition (`IdrRecoveryCoordinator::force_transition`, handoff kind

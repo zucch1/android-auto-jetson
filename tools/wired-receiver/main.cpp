@@ -1288,13 +1288,14 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 return false;
             }
         }
-        // A new link inside this worker re-advertised the launch screen: the
-        // supervisor forgets insets it confirmed on the old one (#356 P2-1).
-        // Checked before taking a request, so one planned for the old link is
-        // refused here instead of reaching the new one (round 5 P2-3).
+        // A new link inside this worker: insets confirmed on the old one are
+        // gone, and the new one advertises the discovery insets of the
+        // request named in the token (#356 P2-1, #361). Checked before taking
+        // a request, so one planned for the old link is refused here instead
+        // of reaching the new one (round 5 P2-3).
         if (session.link_epoch() != reported_link_epoch) {
             if (reported_link_epoch != 0) {
-                pending_status.push_back(std::string{aa::tools::kLinkResetToken});
+                pending_status.push_back(aa::tools::link_reset_status(session.link_discovery_insets()));
                 ++link_resets;
             }
             reported_link_epoch = session.link_epoch();
@@ -1305,6 +1306,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 return insets.has_value();
             }()) {
             const auto request = aa::tools::from_video_handoff_insets(*insets);
+            // The latest target is what a later link advertises (#361), also
+            // when this one is refused as stale.
+            if (!session.set_discovery_insets(request.id, request.discovery_content, request.discovery_stable)) {
+                log_line_nonblocking("{\"event\":\"live_insets\",\"outcome\":\"discovery_refused\"}");
+            }
             if (aa::tools::live_insets_for_link(request, link_resets)) {
                 session.queue_live_insets(request);
             } else {
