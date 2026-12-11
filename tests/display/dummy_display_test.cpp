@@ -2179,6 +2179,10 @@ TEST(DummyDisplayContractRender, MarginsReasonLineShowsAndClearsTheFallbackReaso
     EXPECT_EQ(line.observe(unchecked, ""), "Margins not applied (offer_unchecked)");
     EXPECT_EQ(line.observe(clean, "Margins not applied (offer_unchecked)"), "");
     EXPECT_EQ(line.observe(clean, ""), std::nullopt);
+    // #373 review: after an accepted request (reset), the same reason is shown again.
+    EXPECT_EQ(line.observe(unchecked, ""), "Margins not applied (offer_unchecked)");
+    line.reset();
+    EXPECT_EQ(line.observe(unchecked, "Waiting for phone to confirm margins"), "Margins not applied (offer_unchecked)");
 }
 
 // #353: a reply to a query sent before a stop, a profile save or a decoder
@@ -2238,6 +2242,18 @@ TEST(DummyDisplayContractRender, ProfileNoticeMonitorDropsRepliesFromAnEndedWait
         step(monitor, true);
         EXPECT_NE(notice_line, "");
     }
+
+    // #373 review: a detach drops the old connection's queries outright, so
+    // the new connection's first reply is used, not discarded as stale.
+    Monitor monitor;
+    step(monitor, true);
+    EXPECT_TRUE(settings_reply == std::nullopt);
+    monitor.reset(show);
+    settings_reply = refused;
+    step(monitor, true);
+    EXPECT_NE(notice_line, "");
+    monitor.reset(show);
+    EXPECT_EQ(notice_line, "");
 }
 
 // #350 review: the blocker has its own wrapped line. A failed F12 save shows
@@ -2275,6 +2291,33 @@ TEST(DummyDisplayContractRender, ProfileNoticeStaysReadableBesideSaveFeedbackAtS
     EXPECT_EQ(widget.minimumSize(), (QSize{200, 120}));
     widget.set_notice({});
     EXPECT_TRUE(widget.notice_lines().isEmpty());
+}
+
+// #373 review: a cropped pane can sit under the notice. With a 240 px top
+// margin at the 200x120 minimum, the status still stays clear of the notice.
+TEST(DummyDisplayContractRender, ProfileNoticeLeavesTheStatusVisibleOverACroppedPane) {
+    static_cast<void>(qt_app());
+    CountingInputSink input;
+    aa::display::qt_adapter::ProjectionWidget widget(input, VideoProfile{800, 480, 30});
+    const auto geometry = aa::display::effective_margins({{"width", "800"}, {"height", "480"}, {"top", "240"},
+                                                          {"bottom", "0"}, {"left", "0"}, {"right", "0"}});
+    ASSERT_TRUE(geometry);
+    widget.set_content_margins(*geometry);
+    const std::map<std::string, std::string> settings{{"profile.status", "profile_unavailable"},
+                                                      {"session.profile", "1920x1080@60:h264"},
+                                                      {"preferred.profile", "1280x720@30:h264"}};
+    widget.set_notice(aa::display::profile_unavailable_notice(settings, {}));
+    widget.set_error("Could not save video settings");
+    widget.resize(widget.minimumSize());
+    ASSERT_EQ(widget.size(), (QSize{200, 120}));
+    static_cast<void>(widget.grab());
+    const auto status = widget.placeholder_status_rect();
+    const auto notice = widget.notice_rect();
+    ASSERT_FALSE(notice.isEmpty());
+    EXPECT_FALSE(status.isEmpty());
+    EXPECT_GE(status.top(), 0);
+    EXPECT_FALSE(status.intersects(notice)) << status.y() << "-" << status.bottom() << " vs " << notice.y();
+    EXPECT_NE(widget.notice_lines().join(' ').toStdString().find("Press F12"), std::string::npos);
 }
 
 TEST(DummyDisplayContractRender, VideoSettingsPollsDoNotWaitForAStalledReceiver) {
@@ -2749,33 +2792,44 @@ TEST(DummyDisplayContractInput, GpuCropStartsAtTheFirstContentColumnWhenScaledDo
 }
 
 // #355: the zero-copy texture filters NV12 chroma inside the driver. Scaled,
-// its clamp keeps every sample off chroma texels lying wholly in the margin.
+// its clamp keeps every sample between the centres of the first and last
+// chroma samples the crop retains, for the frame's siting.
 TEST(DummyDisplayContractInput, ZeroCopyClampKeepsFilteredChromaOffTheMargin) {
     using aa::display::quick_video::external_crop_clamp;
+    // Chroma centres in luma x: 2k + 1 centred, 2k + 0.5 cosited.
+    const auto px = [](float value) { return value * 1280; };
     // The 3 px width margin: columns 1..1277 of 1280 are content.
-    const QRectF crop(1.0 / 1280, 0, 1277.0 / 1280, 1);
-    const auto scaled = external_crop_clamp(crop.x(), crop.width(), 1280, true);
-    // Right: chroma texel 639 (columns 1278-1279) is all margin. A bilinear
-    // chroma tap at x (in luma columns) weights texel 639 by max(0, x/2 - 638.5).
-    EXPECT_FLOAT_EQ(scaled.max, 1277.0F / 1280);
-    EXPECT_LE(scaled.max * 1280 / 2 - 638.5, 0.0);
-    // Left: texel 0 (margin column 0, content column 1) is column 1's own
-    // chroma and may keep weight.
-    EXPECT_FLOAT_EQ(scaled.min, 2.0F / 1280);
+    const double start = 1.0 / 1280;
+    const double length = 1277.0 / 1280;
+    // Centred: samples at 1 and 1277 are retained; the luma inset binds left.
+    const auto centred = external_crop_clamp(start, length, 1280, true, false);
+    EXPECT_FLOAT_EQ(px(centred.min), 1.5F);
+    EXPECT_FLOAT_EQ(px(centred.max), 1277.0F);
+    // Cosited (the default left siting): 0.5 and 1278.5 lie in the margins.
+    const auto cosited = external_crop_clamp(start, length, 1280, true, true);
+    EXPECT_FLOAT_EQ(px(cosited.min), 2.5F);
+    EXPECT_FLOAT_EQ(px(cosited.max), 1276.5F);
+    // Review example: a 4 px right margin, left siting: 1276.5 is margin.
+    EXPECT_FLOAT_EQ(px(external_crop_clamp(0, 1276.0 / 1280, 1280, true, true).max), 1274.5F);
+    EXPECT_FLOAT_EQ(px(external_crop_clamp(0, 1276.0 / 1280, 1280, true, false).max), 1275.0F);
+    // Review example: [1, 1277) centred keeps the half-pixel luma bounds.
+    const auto odd = external_crop_clamp(start, 1276.0 / 1280, 1280, true, false);
+    EXPECT_FLOAT_EQ(px(odd.min), 1.5F);
+    EXPECT_FLOAT_EQ(px(odd.max), 1276.5F);
     // Drawn 1:1 (nearest): the luma clamp, unchanged.
-    const auto exact = external_crop_clamp(crop.x(), crop.width(), 1280, false);
-    EXPECT_FLOAT_EQ(exact.min, 1.5F / 1280);
-    EXPECT_FLOAT_EQ(exact.max, 1277.5F / 1280);
+    const auto exact = external_crop_clamp(start, length, 1280, false, true);
+    EXPECT_FLOAT_EQ(px(exact.min), 1.5F);
+    EXPECT_FLOAT_EQ(px(exact.max), 1277.5F);
     // An edge at the texture border keeps the luma inset.
-    const auto whole = external_crop_clamp(0, 1, 720, true);
+    const auto whole = external_crop_clamp(0, 1, 720, true, true);
     EXPECT_FLOAT_EQ(whole.min, 0.5F / 720);
     EXPECT_FLOAT_EQ(whole.max, 719.5F / 720);
-    // An even 4 px right margin: no tap reaches texel 638 (columns 1276-1277).
-    const auto even = external_crop_clamp(0, 1276.0 / 1280, 1280, true);
-    EXPECT_FLOAT_EQ(even.max, 1275.0F / 1280);
-    EXPECT_LE(even.max * 1280 / 2 - 637.5, 0.0);
-    // Under two texels it collapses to the middle.
-    const auto narrow = external_crop_clamp(0.5, 1.0 / 1280, 1280, true);
+    // Vertical top-left siting moves the top and bottom edges too.
+    const auto rows = external_crop_clamp(10.0 / 720, 700.0 / 720, 720, true, true);
+    EXPECT_FLOAT_EQ(rows.min * 720, 10.5F);
+    EXPECT_FLOAT_EQ(rows.max * 720, 708.5F);
+    // A crop narrower than the retained samples collapses to its middle.
+    const auto narrow = external_crop_clamp(0.5, 1.0 / 1280, 1280, true, false);
     EXPECT_FLOAT_EQ(narrow.min, narrow.max);
 }
 

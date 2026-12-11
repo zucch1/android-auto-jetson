@@ -176,19 +176,29 @@ struct CropClamp final {
 
 // Review of #355: an external NV12 texture (zero copy) is one sampler, so the
 // driver may filter the half-resolution chroma plane around the luma sample
-// point before converting to RGB. Filtered, each edge that borders a cropped
-// margin is also inset by half a chroma texel, so no chroma texel lying wholly
-// in the margin gets weight; a chroma texel shared by a margin and a content
-// pixel is the content pixel's own chroma and stays. An edge at the texture
-// border has nothing outside to blend and keeps the luma inset. Unfiltered
-// (drawn 1:1), the nearest luma texel's own chroma is sampled: luma inset only.
-[[nodiscard]] inline CropClamp external_crop_clamp(double start, double length, double texels, bool filtered) {
+// point before converting to RGB. Filtered, the sample also stays between the
+// centres of the first and last chroma samples the crop retains (a centre on
+// or inside the crop edge), so no chroma sample beyond them gets weight. Chroma
+// sample k is centred at luma x 2k + 1 (siting 0.5) or 2k + 0.5 (cosited,
+// siting 0), as the importer's siting hints say. An edge at the texture border
+// has nothing outside to blend and keeps the luma inset. Unfiltered (drawn
+// 1:1), the nearest luma texel's own chroma is sampled: luma inset only.
+[[nodiscard]] inline CropClamp external_crop_clamp(double start, double length, double texels, bool filtered,
+                                                   bool cosited) {
     auto clamp = crop_clamp(start, length, texels);
     if (!filtered || texels <= 0) return clamp;
-    const auto chroma = crop_clamp(start, length, std::ceil(texels / 2.0));
-    constexpr double kEdge = 1e-9;
-    if (start > kEdge) clamp.min = std::max(clamp.min, chroma.min);
-    if (start + length < 1.0 - kEdge) clamp.max = std::min(clamp.max, chroma.max);
+    const double offset = cosited ? 0.5 : 1.0;
+    const double begin = start * texels;
+    const double end = (start + length) * texels;
+    constexpr double kEdge = 1e-6;
+    if (start > kEdge / texels) {
+        const double first = 2.0 * std::ceil((begin - offset) / 2.0 - kEdge) + offset;
+        clamp.min = std::max(clamp.min, static_cast<float>(first / texels));
+    }
+    if (start + length < 1.0 - kEdge / texels) {
+        const double last = 2.0 * std::floor((end - offset) / 2.0 + kEdge) + offset;
+        clamp.max = std::min(clamp.max, static_cast<float>(last / texels));
+    }
     if (clamp.min > clamp.max) {
         clamp.min = clamp.max = static_cast<float>(start + length / 2.0);
     }

@@ -301,6 +301,14 @@ public:
         set_notice({}, show);
     }
 
+    // The receiver connection is gone, and its outstanding queries with it:
+    // forget them (a new connection's first reply is not stale) and clear.
+    void reset(const auto& show) {
+        auto notice = std::move(notice_);
+        *this = ProfileNoticeMonitor{};
+        if (!notice.empty()) show(notice_);
+    }
+
     [[nodiscard]] const std::string& notice() const noexcept { return notice_; }
 
 private:

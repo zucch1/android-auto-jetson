@@ -457,8 +457,13 @@ void ZeroCopyScene::render(const QSGRenderNode::RenderState& state, const QSGRen
         && std::abs(drawn_height - crop.height() * draw->frame.visible.height) < 0.5;
     const GLint filter = one_to_one ? GL_NEAREST : GL_LINEAR;
     // Filtered, the clamp also keeps chroma off the margin (#355).
-    const auto clamp_x = external_crop_clamp(crop.left(), crop.width(), draw->frame.visible.width, !one_to_one);
-    const auto clamp_y = external_crop_clamp(crop.top(), crop.height(), draw->frame.visible.height, !one_to_one);
+    // Siting as the importer hints it: left is cosited horizontally only,
+    // top_left on both axes, center on neither.
+    const auto siting = draw->frame.colour.siting;
+    const auto clamp_x = external_crop_clamp(crop.left(), crop.width(), draw->frame.visible.width, !one_to_one,
+                                             siting != consumer::gpu::ChromaSiting::center);
+    const auto clamp_y = external_crop_clamp(crop.top(), crop.height(), draw->frame.visible.height, !one_to_one,
+                                             siting == consumer::gpu::ChromaSiting::top_left);
     program->setUniformValue("uv_min", QVector2D(clamp_x.min, clamp_y.min));
     program->setUniformValue("uv_max", QVector2D(clamp_x.max, clamp_y.max));
     program->setUniformValue("transform", *state.projectionMatrix() * model);

@@ -797,6 +797,8 @@ int display_main(int argc, char** argv) {
         margins_timer.setInterval(250);
         margins_pending = false;
         margins_reason.reset();
+        // The client and its outstanding queries go with the receiver.
+        profile_notice.reset(show_notice);
         widget.set_margin_shortcuts({});
         widget.set_day_night_shortcuts({});
         widget.set_content_margins(std::nullopt);
@@ -921,6 +923,9 @@ int display_main(int argc, char** argv) {
                         widget.set_error("Could not change content margins");
                         return reply;
                     }
+                    // An accepted request clears the receiver's reason: a
+                    // later one is news again, even the same value.
+                    margins_reason.reset();
                     if (outcome.value() == "pending") {
                         margins_pending = true;
                         margins_timer.setInterval(50);

@@ -609,9 +609,9 @@ QStringList ProjectionWidget::notice_lines() const {
     // status (#353).
     if (frame_.isNull()) {
         QFont pill_font = font();
-        pill_font.setPixelSize(ui_unit(video_rect().height()));
+        pill_font.setPixelSize(unit);
         pill_font.setBold(true);
-        available -= QFontMetrics(pill_font).height() + ui_unit(video_rect().height()) * 2;
+        available -= QFontMetrics(pill_font).height() + unit * 2;
     }
     const int max_lines = std::max(1, available / std::max(1, metrics.height()));
     return wrap_text(notice_, metrics, text_width, max_lines);
@@ -880,7 +880,9 @@ ProjectionWidget::~ProjectionWidget() {
 
 ProjectionWidget::PlaceholderLayout ProjectionWidget::placeholder_layout() const {
     PlaceholderLayout layout;
-    const QRect area = video_rect();
+    // With a notice, the waiting screen lays out over the whole widget, as the
+    // notice does: a cropped pane can sit anywhere, even under it (#353).
+    const QRect area = notice_.isEmpty() ? video_rect() : rect();
     const int unit = ui_unit(area.height());
     layout.unit = unit;
     layout.title_font = font();
