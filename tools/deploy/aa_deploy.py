@@ -621,11 +621,18 @@ try:
             path = root / name
             packaged_paths.add(path)
             if member.isdir():
-                matches = path.is_dir()
-            elif member.issym():
-                matches = path.is_symlink() and os.readlink(path) == member.linkname
-            elif member.isfile() and stat.S_ISREG(path.lstat().st_mode):
-                matches = stat.S_IMODE(path.stat().st_mode) == member.mode
+                if not path.is_dir():
+                    sys.exit(f"adopt: installed payload differs at {member.name!r}")
+                # Directory entries can be shared with the OS or other packages.
+                continue
+
+            installed_stat = os.lstat(path)
+            if (installed_stat.st_uid, installed_stat.st_gid) != (member.uid, member.gid):
+                sys.exit(f"adopt: installed payload ownership differs at {member.name!r}")
+            if member.issym():
+                matches = stat.S_ISLNK(installed_stat.st_mode) and os.readlink(path) == member.linkname
+            elif member.isfile() and stat.S_ISREG(installed_stat.st_mode):
+                matches = stat.S_IMODE(installed_stat.st_mode) == member.mode
                 if matches:
                     with path.open("rb") as installed, payload.extractfile(member) as archived:
                         matches = digest(installed) == digest(archived)

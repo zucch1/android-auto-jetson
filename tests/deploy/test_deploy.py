@@ -116,7 +116,23 @@ import os
 import sys
 
 if sys.argv[1:3] == ["-I", "-c"] and sys.argv[4:5] == ["/"]:
-    os.execv("/usr/bin/python3", ["python3", *sys.argv[1:4], os.environ["FAKE_TARGET_ROOT"], *sys.argv[5:]])
+    payload_verifier = sys.argv[3]
+    target_root = os.environ["FAKE_TARGET_ROOT"]
+    sys.argv = ["-c", target_root, *sys.argv[5:]]
+    real_lstat = os.lstat
+
+    def fake_lstat(path, *args, **kwargs):
+        result = real_lstat(path, *args, **kwargs)
+        if os.fspath(path) == target_root + "/usr/bin/aa-wireless-receiver":
+            ownership = list(result)
+            ownership[4] += int(os.environ.get("FAKE_PAYLOAD_UID_OFFSET", "0"))
+            ownership[5] += int(os.environ.get("FAKE_PAYLOAD_GID_OFFSET", "0"))
+            return os.stat_result(ownership)
+        return result
+
+    os.lstat = fake_lstat
+    exec(compile(payload_verifier, "<remote payload verifier>", "exec"))
+    sys.exit(0)
 if sys.argv[1:4] != ["-I", "-", "/"]:
     os.execv("/usr/bin/python3", ["python3", *sys.argv[1:]])
 sys.argv = ["-", os.environ["FAKE_TARGET_ROOT"], *sys.argv[4:]]
@@ -727,6 +743,22 @@ class DeployHarnessTest(unittest.TestCase):
             self.assertIn(f"/{path.relative_to(self.target)}", result.stderr)
         self.assertFalse(current.exists())
         self.assertFalse(list(state.glob("runs/*-adopt")))
+
+    def test_adopt_rejects_payload_ownership_drift(self) -> None:
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = self.target / "var/lib/android-auto-receiver/deploy"
+        current = state / "current.env"
+        current.unlink()
+
+        for field in ("UID", "GID"):
+            with self.subTest(field=field):
+                result = self.adopt(self.pkg_v1, **{f"FAKE_PAYLOAD_{field}_OFFSET": "1"})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("installed payload ownership differs", result.stderr)
+                self.assertIn("usr/bin/aa-wireless-receiver", result.stderr)
+                self.assertFalse(current.exists())
+                self.assertFalse(list(state.glob("runs/*-adopt")))
 
     def test_adopt_rejects_control_dropins_and_shadowing_units(self) -> None:
         result = self.install()

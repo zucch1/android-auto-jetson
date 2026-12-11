@@ -442,6 +442,17 @@ class IntegrationContractTests(unittest.TestCase):
                 self.assertIn("INTEGRATION_CONTRACT_UNIT_DRIFT", res.stdout)
                 self.assertIn(directive, res.stdout)
 
+    def test_receiver_unit_partof_in_fenced_excerpt_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage_tree(root)
+            path = root / "docs/INTEGRATION-CONTRACT.md"
+            with path.open("a", encoding="utf-8") as doc:
+                doc.write("\n\n```ini\n[Unit]\n  PartOf = graphical-session.target\n```\n")
+            res = run_checker(root)
+            self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+            self.assertIn("documentation must omit PartOf=", res.stdout)
+
     def test_missing_systemd_unit_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
