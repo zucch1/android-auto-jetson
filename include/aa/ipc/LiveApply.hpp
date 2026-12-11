@@ -121,6 +121,11 @@ public:
     // queued, so nothing settles this turn (review of #356 round 8), for at
     // most kSettleHoldLimit (round 9).
     void tick(std::optional<Viewport> viewport, Clock::time_point now, bool settle = true);
+    // Before the turn's bus calls: `held` true keeps every result
+    // provisional until the turn's tick(), so no call settles a batch ahead
+    // of a session answer queued meanwhile. Settles nothing itself (review
+    // of #356, PR bot P2-a).
+    void hold_settlement(bool held) noexcept { settle_held_ = held; }
     // The running session's answer to the send_insets() request `id`. Only
     // the request in flight counts; a late or foreign answer is ignored.
     // Records the answer; the batch settles at the next tick().

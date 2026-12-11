@@ -393,9 +393,15 @@ void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now, bo
     if (held_since_ && now - *held_since_ >= kSettleHoldLimit) {
         // The worker's statuses never drained: settle with what was recorded;
         // a part still without a result fails (review of #356 round 9).
+        // A path switch cut short is tried again by the next apply, as after
+        // path_not_reported (Sol round 9 verify).
+        if (path_.state == State::in_progress) path_timed_out_ = true;
         for (auto* axis : {&insets_, &path_, &restart_}) {
             if (axis->state == State::in_progress) *axis = {State::failed, "worker_backlog"};
         }
+        // A request abandoned without its answer leaves the phone unknown,
+        // as a timeout does: its echo may still be queued (bot P2-b).
+        if (insets_in_flight_) phone_insets_ = PhoneInsets{insets_in_flight_->session, std::nullopt, {}};
         insets_in_flight_.reset();
         insets_desired_.reset();
         restart_again_ = false;

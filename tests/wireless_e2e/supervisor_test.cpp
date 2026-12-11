@@ -485,6 +485,68 @@ TEST(ManagedSupervisor, AnAnswerQueuedBeforeTheBusCallsCountsForApplySettingsNow
     EXPECT_TRUE(rig.finished.empty());  // the path still switches
 }
 
+TEST(ManagedSupervisor, BusCallsOnTheFirstBackloggedTurnSettleNothingAheadOfTheQueue) {
+    // PR bot P2-a: the drain before the bus calls reads the echo and leaves
+    // the reset queued; the turn before was drained.
+    const auto first_backlogged_turn = [](ApplyRig& rig) {
+        rig.limit = 13;
+        rig.apply_insets_and_path();
+        ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+        rig.h.step();
+        ASSERT_EQ(rig.status("path"), "applied");
+        rig.queue.push_back(aa::tools::live_insets_status(rig.sent.back().id, true));
+        for (int i = 0; i < 13; ++i) rig.queue.push_back(aa::tools::live_insets_status(9000, false));
+        rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    };
+    // ApplySettingsNow in that turn.
+    ApplyRig rig;
+    first_backlogged_turn(rig);
+    rig.h.on_cycle = [&] {
+        EXPECT_EQ(rig.status("insets"), "applied");
+        (void)rig.call();
+        EXPECT_TRUE(rig.finished.empty());
+        EXPECT_EQ(rig.status("outcome"), "applying");
+    };
+    rig.h.step();
+    rig.h.on_cycle = {};
+    EXPECT_TRUE(rig.queue.empty());
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+
+    // StopProjection in that turn.
+    ApplyRig stop;
+    first_backlogged_turn(stop);
+    stop.h.on_cycle = [&] { EXPECT_TRUE(stop.h.service.stop_projection(stop.h.owner)); };
+    stop.h.step();
+    stop.h.on_cycle = {};
+    EXPECT_EQ(stop.status("outcome"), "cancelled");
+    EXPECT_EQ(stop.finished, std::vector<std::string>{"cancelled"});
+    stop.h.step();
+    EXPECT_EQ(stop.finished.size(), 1U);
+
+    // Sol round 9 verify: the drain before the bus calls empties the queue
+    // (it reads the echo); the reset queues during dispatch, before a
+    // repeat ApplySettingsNow.
+    ApplyRig late;
+    late.apply_insets_and_path();
+    ASSERT_TRUE(late.video.report_path(1, "nvdec_cpu", "", false));
+    late.h.step();
+    late.queue.push_back(aa::tools::live_insets_status(late.sent.back().id, true));
+    late.h.on_cycle = [&] {
+        EXPECT_TRUE(late.queue.empty());
+        EXPECT_EQ(late.status("insets"), "applied");
+        late.queue.push_back(std::string{aa::tools::kLinkResetToken});
+        (void)late.call();
+        EXPECT_TRUE(late.finished.empty());
+    };
+    late.h.step();
+    late.h.on_cycle = {};
+    EXPECT_EQ(late.status("outcome"), "failed");
+    EXPECT_EQ(late.status("reason"), "link_reset");
+    EXPECT_EQ(late.finished, std::vector<std::string>{"failed"});
+}
+
 TEST(ManagedSupervisor, ControlledRestartEndsTheWirelessRunAndRunsItAgain) {
     Harness h;
     h.approve_wireless(9, kWirelessA);

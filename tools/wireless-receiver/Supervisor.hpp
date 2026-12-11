@@ -219,6 +219,10 @@ public:
         // calls (an ApplySettingsNow at a deadline must not expire an
         // acknowledged request; review of #356 round 9).
         if (ports_.worker_status) (void)ports_.worker_status();
+        // Worker-backed results stay provisional through the bus calls (a
+        // status can queue meanwhile): only the tick after the second drain
+        // settles a batch (PR bot P2-a, Sol round 9 verify).
+        if (auto* apply = ports_.service().live_apply()) apply->hold_settlement(true);
         if (auto cycled = ports_.cycle(wait); !cycled) {
             ports_.report("session bus dispatch", cycled.error().code());
             return 1;

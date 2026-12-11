@@ -1148,4 +1148,39 @@ TEST(LiveApply, ALinkResetOutsideABatchChangesNothing) {
     EXPECT_EQ(rig.sent.back().link, 1U);
 }
 
+TEST(LiveApply, ARequestTheHoldLimitAbandonedLeavesThePhoneUnknown) {
+    // PR bot P2-b: the phone may have applied B with its echo still queued;
+    // reverting to the launch insets must send them.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 1U);
+    rig.apply.tick(std::nullopt, rig.now, /*settle=*/false);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kSettleHoldLimit, /*settle=*/false);
+    EXPECT_EQ(rig.status("reason"), "worker_backlog");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+    rig.insets(0);
+    rig.now += LiveApply::kSettleHoldLimit;
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 0, 0}));
+}
+
+TEST(LiveApply, APathSwitchTheHoldLimitFailedIsTriedAgain) {
+    // Sol round 9 verify: no display report before the hold limit.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    const auto attempt = rig.video.path_attempt();
+    rig.apply.tick(std::nullopt, rig.now, /*settle=*/false);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kSettleHoldLimit, /*settle=*/false);
+    EXPECT_EQ(rig.status("path"), "failed");
+    EXPECT_EQ(rig.status("reason"), "worker_backlog");
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "switching");
+    EXPECT_GT(rig.video.path_attempt(), attempt);  // a new attempt
+}
+
 } // namespace
