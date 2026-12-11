@@ -344,6 +344,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (policy.active_transport == ipc::ProjectionTransport::wired) {
                 if (wired.send_insets(request)) return {};
             } else if (policy.active_transport == ipc::ProjectionTransport::wireless) {
+                // No relink inside a wireless session (#361).
+                if (request.discovery_only) return {};
                 if (auto* session = receiver.session()) {
                     session->queue_live_insets(request);
                     return {};

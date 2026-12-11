@@ -15,6 +15,7 @@
 #include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
+#include <aa/ipc/LiveApply.hpp>
 #include <aa/config/VideoProfiles.hpp>
 
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
@@ -1507,7 +1508,8 @@ TEST(BusBoundary, LegacyCapabilitiesFitA16ClientUnderTheFullPackagedPolicy) {
     aa::ipc::DisplaySettings display(std::filesystem::path(directory) / "display-description",
                                      operator_screen, true, margins);
     ASSERT_TRUE(display.load());
-    aa::ipc::ProjectionPolicy policy{.ready = false, .video = &video, .display = &display};
+    aa::ipc::LiveApply apply{video, display, margins, {}};
+    aa::ipc::ProjectionPolicy policy{.ready = false, .video = &video, .display = &display, .apply = &apply};
     aa::ipc::test::SequencePairingIds ids;
     aa::ipc::test::RecordingPhoneDirectory phones;
     auto service = aa::ipc::ControlBusService::start(
@@ -1536,6 +1538,49 @@ TEST(BusBoundary, LegacyCapabilitiesFitA16ClientUnderTheFullPackagedPolicy) {
     for (const auto& [key, value] : legacy.value()) EXPECT_EQ(extended.value().at(key), value) << key;
     EXPECT_EQ(extended.value().at("display.description"), "true");
     EXPECT_EQ(extended.value().at("display.description.experimental_geometry"), "true");
+    EXPECT_EQ(extended.value().at("settings.apply_now"), "true");  // #359
+    EXPECT_FALSE(legacy.value().contains("settings.apply_now"));
+}
+
+TEST(BusBoundary, ApplyNowRoundTripsOverTheBus) {
+    // #359 and #357: ApplySettingsNow and GetApplyStatus through the real bus,
+    // with each authorization error on the wire.
+    auto directory = (std::filesystem::temp_directory_path() / "aa-apply-now-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    aa::ipc::VideoSettings video(std::filesystem::path(directory) / "video-settings",
+                                 aa::config::default_video_profiles(), false);
+    ASSERT_TRUE(video.load());
+    aa::config::ContentMargins margins{{}, video.margin_offers()};
+    aa::ipc::DisplaySettings display(std::filesystem::path(directory) / "display-description", {}, false, margins);
+    ASSERT_TRUE(display.load());
+    aa::ipc::LiveApply apply{video, display, margins, {}};
+    aa::ipc::ProjectionPolicy policy{.ready = false, .video = &video, .display = &display, .apply = &apply};
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones, nullptr, {}, &policy, {}, &margins, true});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    auto outsider = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client && outsider);
+    // No consumer registered: ConsumerRejected.
+    EXPECT_EQ(client.value().apply_settings_now().error().code(), ErrorCode::ipc_consumer_rejected);
+    EXPECT_EQ(client.value().get_apply_status().error().code(), ErrorCode::ipc_consumer_rejected);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    // Another caller holds the registration: PeerUnauthorized.
+    EXPECT_EQ(outsider.value().apply_settings_now().error().code(), ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(outsider.value().get_apply_status().error().code(), ErrorCode::ipc_peer_unauthorized);
+    // Not projecting: everything waits for the next session.
+    EXPECT_EQ(client.value().apply_settings_now().value(), "next_session");
+    EXPECT_EQ(client.value().get_apply_status().value(),
+              (std::map<std::string, std::string>{{"outcome", "idle"}}));
 }
 
 } // namespace

@@ -332,7 +332,8 @@ struct ApplyRig final {
 
 TEST(ManagedSupervisor, WorkerLinkResetIsReadBeforeApplyNowSettlesTheTurn) {
     // Review of #356 round 7: a ReportVideoPath and the worker's link_reset in
-    // one turn never settle the batch as applied.
+    // one turn never settle the batch as applied when the new link came up
+    // before the worker read the request (it advertised the launch screen).
     ApplyRig rig;
     rig.apply_insets_and_path();
     rig.queue.push_back(aa::tools::live_insets_status(rig.sent.back().id, true));
@@ -343,78 +344,82 @@ TEST(ManagedSupervisor, WorkerLinkResetIsReadBeforeApplyNowSettlesTheTurn) {
     // One turn: the bus delivers the path report, the worker its reset.
     rig.h.on_cycle = [&] { EXPECT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false)); };
     rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.queue.push_back(aa::tools::link_advertised_status({})  /* the launch screen */);
+    rig.queue.push_back("1280x720@30:h264");  // the new link selects its stream (#367 round 9)
     rig.h.step();
     EXPECT_EQ(rig.status("outcome"), "failed");
     EXPECT_EQ(rig.status("reason"), "link_reset");
     EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+    EXPECT_EQ(rig.sent.size(), 1U);  // nothing replayed on the new link
 }
 
-TEST(ManagedSupervisor, QueuedInsetsAnswerAndLinkResetSettleTogetherAtTheTick) {
-    // Review of #356 round 8, P2-1: the path already applied; the worker
-    // queued the insets echo, then a link reset. The echo alone must not
-    // settle the batch before the reset is read.
+TEST(ManagedSupervisor, ARelinkThatAdvertisedTheLatestInsetsKeepsThemApplied) {
+    // #361: the worker advertises the latest request's insets on a new link,
+    // so the batch settles as applied and nothing goes out again.
     ApplyRig rig;
     rig.apply_insets_and_path();
     ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
     rig.h.step();
     ASSERT_EQ(rig.status("path"), "applied");
     ASSERT_EQ(rig.status("outcome"), "applying");  // the insets are in flight
-    rig.queue.push_back(aa::tools::live_insets_status(rig.sent.back().id, true));
+    const auto id = rig.sent.back().id;
+    // The old link drops the request unanswered; the new link advertises it.
     rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.queue.push_back(aa::tools::link_advertised_status({aa::config::ScreenInsets{0, 0, 200, 0}, aa::config::ScreenInsets{}}));
+    rig.queue.push_back("1280x720@30:h264");  // the new link selects its stream (#367 round 9)
+    rig.queue.push_back(aa::tools::live_insets_status(id, false));
     rig.h.step();
     EXPECT_TRUE(rig.queue.empty());
-    EXPECT_EQ(rig.status("insets"), "failed");
-    EXPECT_EQ(rig.status("reason"), "link_reset");
-    EXPECT_EQ(rig.status("outcome"), "failed");
-    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("reason"), "");
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    EXPECT_EQ(rig.sent.size(), 1U);
+    // The new link has them: calling again finds nothing to apply.
+    EXPECT_EQ(rig.call(), ipc::LiveApply::Reply::nothing_to_apply);
+
+    // A relink after the batch settled changes nothing either.
+    rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.queue.push_back(aa::tools::link_advertised_status({aa::config::ScreenInsets{0, 0, 200, 0}, aa::config::ScreenInsets{}}));
+    rig.queue.push_back("1280x720@30:h264");  // the new link selects its stream (#367 round 9)
+    rig.h.step();
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished.size(), 1U);
+    EXPECT_EQ(rig.call(), ipc::LiveApply::Reply::nothing_to_apply);
+    EXPECT_EQ(rig.sent.size(), 1U);
+}
+
+TEST(ManagedSupervisor, OnlyTheNewLinksSelectionSettlesARelink) {
+    // #367 round 9 (bot P2, r4891457668): the worker's selection_reset goes
+    // separately from its queued statuses, so link_reset and link_advertised
+    // can arrive first. The old link's selection never settles the wait.
+    ApplyRig rig;
+    rig.apply_insets_and_path();
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.h.step();
+    ASSERT_EQ(rig.status("path"), "applied");
+    rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.queue.push_back(aa::tools::link_advertised_status({aa::config::ScreenInsets{0, 0, 200, 0}, aa::config::ScreenInsets{}}));
+    rig.h.step();
+    EXPECT_FALSE(rig.video.selected_profile());
+    EXPECT_EQ(rig.status("insets"), "pending");
+    EXPECT_EQ(rig.status("outcome"), "applying");
+    EXPECT_TRUE(rig.finished.empty());
+    rig.queue.push_back(std::string{aa::tools::kVideoSelectionResetToken});  // the delayed reset
+    rig.h.step();
+    EXPECT_EQ(rig.status("insets"), "pending");
+    rig.queue.push_back("1280x720@30:h264");  // the new link selects its stream
+    rig.h.step();
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    EXPECT_EQ(rig.sent.size(), 1U);
 }
 
 TEST(ManagedSupervisor, AWorkerStatusBacklogIsReadBeforeTheBatchSettles) {
     // Review of #356 round 8, P2-1: more statuses than the old 8 per turn,
-    // with the echo and the reset at the end.
-    const auto backlog = [](ApplyRig& rig) {
-        rig.apply_insets_and_path();
-        ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
-        rig.h.step();
-        const auto foreign = [&](int count) {
-            for (int i = 0; i < count; ++i) rig.queue.push_back(aa::tools::live_insets_status(9000, false));
-        };
-        // A turn drains twice (before the bus calls and before the tick):
-        // with 13 per drain, the echo is read in the first and the reset
-        // stays queued after the second.
-        foreign(12);
-        rig.queue.push_back(aa::tools::live_insets_status(rig.sent.back().id, true));
-        foreign(13);
-        rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
-    };
-    // All of it in one turn.
+    // with the echo and a launch-screen reset at the end.
     ApplyRig rig;
-    backlog(rig);
-    rig.h.step();
-    EXPECT_TRUE(rig.queue.empty());
-    EXPECT_EQ(rig.status("outcome"), "failed");
-    EXPECT_EQ(rig.status("reason"), "link_reset");
-    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
-
-    // A turn that reads the echo but not the reset behind it settles nothing.
-    ApplyRig slow;
-    slow.limit = 13;
-    backlog(slow);
-    slow.h.step();
-    ASSERT_EQ(slow.queue.size(), 1U);  // the reset is still queued
-    EXPECT_EQ(slow.status("insets"), "applied");
-    EXPECT_EQ(slow.status("outcome"), "applying");
-    EXPECT_TRUE(slow.finished.empty());
-    slow.h.step();
-    EXPECT_EQ(slow.status("outcome"), "failed");
-    EXPECT_EQ(slow.status("reason"), "link_reset");
-    EXPECT_EQ(slow.finished, std::vector<std::string>{"failed"});
-}
-
-// The packaged supervisor's worker statuses keep a batch held: 12 foreign
-// answers, the echo, 13 more and a link reset, read 13 per drain.
-void held_batch(ApplyRig& rig) {
-    rig.limit = 13;
     rig.apply_insets_and_path();
     ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
     rig.h.step();
@@ -422,51 +427,13 @@ void held_batch(ApplyRig& rig) {
     rig.queue.push_back(aa::tools::live_insets_status(rig.sent.back().id, true));
     for (int i = 0; i < 13; ++i) rig.queue.push_back(aa::tools::live_insets_status(9000, false));
     rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.queue.push_back(aa::tools::link_advertised_status({})  /* the launch screen */);
+    rig.queue.push_back("1280x720@30:h264");  // the new link selects its stream (#367 round 9)
     rig.h.step();
-    ASSERT_EQ(rig.queue.size(), 1U);
-    ASSERT_EQ(rig.status("insets"), "applied");
-    ASSERT_EQ(rig.status("outcome"), "applying");
-    ASSERT_TRUE(rig.finished.empty());
-}
-
-TEST(ManagedSupervisor, AStopWhileABatchIsHeldSettlesItAsCancelled) {
-    // Review of #356 round 9, P2-1: the reset behind the echo is still queued.
-    ApplyRig rig;
-    held_batch(rig);
-    ASSERT_TRUE(rig.h.service.stop_projection(rig.h.owner));
-    EXPECT_EQ(rig.status("outcome"), "cancelled");
-    EXPECT_EQ(rig.finished, std::vector<std::string>{"cancelled"});
-    rig.h.step();  // the reset is read now
     EXPECT_TRUE(rig.queue.empty());
-    EXPECT_EQ(rig.status("outcome"), "cancelled");
-    EXPECT_EQ(rig.finished.size(), 1U);  // no second event
-}
-
-TEST(ManagedSupervisor, ABacklogThatNeverDrainsSettlesAfterTheHoldLimit) {
-    // Review of #356 round 9, P2-2: more statuses arrive every turn than a
-    // turn reads; the echo never gets read.
-    ApplyRig rig;
-    rig.limit = 4;
-    rig.apply_insets_and_path();
-    rig.h.on_cycle = [&] {
-        while (rig.queue.size() < 40) rig.queue.push_back(aa::tools::live_insets_status(9000, false));
-    };
-    rig.h.step();
-    EXPECT_EQ(rig.status("outcome"), "applying");
-    rig.h.fake_now += ipc::LiveApply::kSettleHoldLimit - 1ms;
-    rig.h.step();
-    EXPECT_EQ(rig.status("outcome"), "applying");
-    EXPECT_TRUE(rig.finished.empty());
-    rig.h.fake_now += 1ms;
-    rig.h.step();
-    EXPECT_EQ(rig.status("insets"), "failed");
-    EXPECT_EQ(rig.status("path"), "failed");
-    EXPECT_EQ(rig.status("reason"), "worker_backlog");
     EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
     EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
-    rig.h.fake_now += 10s;
-    rig.h.step(3);
-    EXPECT_EQ(rig.finished.size(), 1U);
 }
 
 TEST(ManagedSupervisor, AnAnswerQueuedBeforeTheBusCallsCountsForApplySettingsNow) {
@@ -483,68 +450,6 @@ TEST(ManagedSupervisor, AnAnswerQueuedBeforeTheBusCallsCountsForApplySettingsNow
     EXPECT_EQ(rig.status("insets"), "applied");
     EXPECT_EQ(rig.status("reason"), "");
     EXPECT_TRUE(rig.finished.empty());  // the path still switches
-}
-
-TEST(ManagedSupervisor, BusCallsOnTheFirstBackloggedTurnSettleNothingAheadOfTheQueue) {
-    // PR bot P2-a: the drain before the bus calls reads the echo and leaves
-    // the reset queued; the turn before was drained.
-    const auto first_backlogged_turn = [](ApplyRig& rig) {
-        rig.limit = 13;
-        rig.apply_insets_and_path();
-        ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
-        rig.h.step();
-        ASSERT_EQ(rig.status("path"), "applied");
-        rig.queue.push_back(aa::tools::live_insets_status(rig.sent.back().id, true));
-        for (int i = 0; i < 13; ++i) rig.queue.push_back(aa::tools::live_insets_status(9000, false));
-        rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
-    };
-    // ApplySettingsNow in that turn.
-    ApplyRig rig;
-    first_backlogged_turn(rig);
-    rig.h.on_cycle = [&] {
-        EXPECT_EQ(rig.status("insets"), "applied");
-        (void)rig.call();
-        EXPECT_TRUE(rig.finished.empty());
-        EXPECT_EQ(rig.status("outcome"), "applying");
-    };
-    rig.h.step();
-    rig.h.on_cycle = {};
-    EXPECT_TRUE(rig.queue.empty());
-    EXPECT_EQ(rig.status("outcome"), "failed");
-    EXPECT_EQ(rig.status("reason"), "link_reset");
-    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
-
-    // StopProjection in that turn.
-    ApplyRig stop;
-    first_backlogged_turn(stop);
-    stop.h.on_cycle = [&] { EXPECT_TRUE(stop.h.service.stop_projection(stop.h.owner)); };
-    stop.h.step();
-    stop.h.on_cycle = {};
-    EXPECT_EQ(stop.status("outcome"), "cancelled");
-    EXPECT_EQ(stop.finished, std::vector<std::string>{"cancelled"});
-    stop.h.step();
-    EXPECT_EQ(stop.finished.size(), 1U);
-
-    // Sol round 9 verify: the drain before the bus calls empties the queue
-    // (it reads the echo); the reset queues during dispatch, before a
-    // repeat ApplySettingsNow.
-    ApplyRig late;
-    late.apply_insets_and_path();
-    ASSERT_TRUE(late.video.report_path(1, "nvdec_cpu", "", false));
-    late.h.step();
-    late.queue.push_back(aa::tools::live_insets_status(late.sent.back().id, true));
-    late.h.on_cycle = [&] {
-        EXPECT_TRUE(late.queue.empty());
-        EXPECT_EQ(late.status("insets"), "applied");
-        late.queue.push_back(std::string{aa::tools::kLinkResetToken});
-        (void)late.call();
-        EXPECT_TRUE(late.finished.empty());
-    };
-    late.h.step();
-    late.h.on_cycle = {};
-    EXPECT_EQ(late.status("outcome"), "failed");
-    EXPECT_EQ(late.status("reason"), "link_reset");
-    EXPECT_EQ(late.finished, std::vector<std::string>{"failed"});
 }
 
 TEST(ManagedSupervisor, ControlledRestartEndsTheWirelessRunAndRunsItAgain) {

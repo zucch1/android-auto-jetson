@@ -67,20 +67,39 @@ std::optional<config::ScreenExtent> LiveApply::selected_stream() const {
     return config::ScreenExtent{selected->width, selected->height};
 }
 
-bool LiveApply::phone_matches(const Insets& reference, std::optional<config::ScreenExtent> stream) const {
+std::optional<LiveApply::Insets> LiveApply::phone_on(config::ScreenExtent stream) const {
     const auto advertised = margins_.advertised();
-    if (!advertised) return false;
+    if (!advertised) return std::nullopt;
     if (phone_insets_ && phone_insets_->session == session_key()) {
-        // Unknown (a request without an answer), or confirmed on another
-        // stream: only a send makes it known again.
-        if (!phone_insets_->confirmed || (stream && *stream != phone_insets_->stream)) return false;
-        return scaled(reference, phone_insets_->stream) == *phone_insets_->confirmed;
+        // Unknown (a link reset before its advertisement, or a request
+        // without an answer), or confirmed on another stream: no evidence.
+        if (!phone_insets_->confirmed || phone_insets_->stream != stream) return std::nullopt;
+        return phone_insets_->confirmed;
     }
+    // The screen the current link advertised, as the phone lays it out on `stream`.
     const config::ScreenInsets none{};
-    const auto at = stream.value_or(advertised->primary);
-    const auto screen = config::scale_screen(advertised->screen, advertised->primary, at);
-    return scaled(reference, at) ==
-           Insets{screen.content_insets.value_or(none), screen.stable_content_insets.value_or(none)};
+    const auto screen = config::scale_screen(advertised->screen, advertised->primary, stream);
+    return Insets{screen.content_insets.value_or(none), screen.stable_content_insets.value_or(none)};
+}
+
+std::optional<config::ScreenExtent> LiveApply::compare_stream() const {
+    if (auto stream = selected_stream()) return stream;
+    // An engaged part settles only on evidence for a running stream.
+    if (insets_engaged_) return std::nullopt;
+    // Planning only (is there anything to send?): without a running stream,
+    // the stream the phone's last report is for.
+    if (phone_insets_ && phone_insets_->session == session_key()) {
+        return phone_insets_->confirmed ? std::optional{phone_insets_->stream} : std::nullopt;
+    }
+    const auto advertised = margins_.advertised();
+    return advertised ? std::optional{advertised->primary} : std::nullopt;
+}
+
+bool LiveApply::phone_has(const Insets& reference) const {
+    const auto stream = compare_stream();
+    if (!stream) return false;
+    const auto phone = phone_on(*stream);
+    return phone && *phone == scaled(reference, *stream);
 }
 
 std::optional<LiveApply::Insets> LiveApply::reference_insets(std::optional<Viewport> viewport) const {
@@ -103,8 +122,8 @@ void LiveApply::begin_batch() {
     if (batch_) return;
     batch_ = true;
     batch_cancelled_ = false;
-    insets_sent_ = false;
-    insets_confirmed_ = false;
+    insets_engaged_ = false;
+    insets_failure_.reset();
     for (auto* axis : {&insets_, &path_, &restart_}) {
         if (axis->state != State::in_progress) *axis = Axis{};
     }
@@ -140,26 +159,65 @@ void LiveApply::start_restart(Clock::time_point now) {
     // of #356 rounds 7 and 8).
     insets_in_flight_.reset();
     insets_desired_.reset();
-    insets_ = Axis{};
-    insets_sent_ = false;
-    insets_confirmed_ = false;
+    insets_engaged_ = false;
+    insets_failure_.reset();
     phone_insets_.reset();
+    link_wait_.reset();
+    derive_insets();  // no insets part: the new session advertises the saved insets
 }
 
 void LiveApply::fail_insets(std::string_view reason) {
-    insets_ = {State::failed, std::string{reason}};
+    insets_failure_ = std::string{reason};
+    insets_engaged_ = true;
     insets_in_flight_.reset();
     insets_desired_.reset();
+    link_wait_.reset();
+}
+
+void LiveApply::derive_insets() {
+    if (!batch_) return;  // the last batch's status stays as it settled
+    // One comparison (#367 round 8): the latest target scaled to the running
+    // stream against what the phone last reported for that stream. Pending
+    // while a send or the new link's advertisement is awaited; an engaged
+    // part never disappears (reconcile_insets() sends it again or fails it).
+    const bool matches = insets_target_ && video_.phone_generation() == insets_generation_ &&
+                         phone_has(*insets_target_);
+    if (link_wait_ || insets_desired_) {
+        insets_ = {State::in_progress, {}};
+    } else if (insets_engaged_ && matches) {
+        insets_ = {State::applied, {}};
+    } else if (insets_failure_) {
+        insets_ = {State::failed, *insets_failure_};
+    } else {
+        insets_ = insets_engaged_ ? Axis{State::in_progress, {}} : Axis{};
+    }
 }
 
 void LiveApply::plan_insets(std::optional<Viewport> viewport, Clock::time_point now) {
     const auto reference = reference_insets(viewport);
     if (!reference) return;
-    if (!insets_in_flight_ && !insets_desired_ && phone_matches(*reference, selected_stream())) return;
+    // The same target as the relink wait joins it: no deadline or state
+    // changes (#367 round 4). Only a different target supersedes it. (Behind
+    // a request in flight, the same target still queues one re-check after
+    // the answer, which catches a stream change: review of #356.)
+    if (link_wait_ && insets_target_ == *reference) return;
+    insets_target_ = *reference;  // the open batch settles against the latest plan
+    if (insets_generation_ != video_.phone_generation()) {
+        insets_generation_ = video_.phone_generation();
+        insets_failure_.reset();  // a failure of another session's part
+    }
+    if (!insets_in_flight_ && !insets_desired_ && phone_has(*reference)) {
+        update_discovery(*reference);  // a later link still advertises the plan (#367)
+        reconcile_insets(now);
+        return;
+    }
+    link_wait_.reset();  // this plan replaces what the new link may have
+    // A new attempt supersedes the previous attempt's failure (#367 round 9);
+    // a failure of this attempt is recorded from here on.
+    insets_failure_.reset();
     // The latest call's target, even when it equals what the phone had
     // before (a revert behind a request in flight).
     insets_desired_ = Desired{*reference, session_key(), next_desired_seq_++, now + kStreamWaitTimeout};
-    insets_ = {State::in_progress, {}};
     reconcile_insets(now);
 }
 
@@ -180,29 +238,46 @@ void LiveApply::reconcile_insets(Clock::time_point now, bool dispatch) {
             insets_in_flight_.reset();
         }
     }
-    if (!insets_desired_) return;
-    if (!video_.phone_active() || !margins_.advertised() || insets_desired_->session != key) {
-        fail_insets("insets_send_failed");  // planned for a session or link that is gone
-        return;
-    }
-    if (insets_in_flight_ || !dispatch) return;  // its answer comes first
-    const auto stream = selected_stream();
-    if (phone_matches(insets_desired_->reference, stream)) {
-        // Nothing to send. Applied only when this batch's sends got the phone
-        // there; a target that never went out leaves no trace (round 5 P2-4).
-        if (insets_confirmed_) {
-            insets_ = {State::applied, {}};
-        } else {
-            insets_ = Axis{};
+    if (link_wait_) {
+        if (!video_.phone_active() || video_.phone_generation() != link_wait_->session.generation ||
+            now >= link_wait_->deadline) {
+            // The phone session that would advertise is gone, or the new link
+            // never advertised (and ran a stream) in time.
+            fail_insets("link_reset");
+        } else if (link_wait_->advertised && selected_stream()) {
+            // The new link's advertisement is evidence once a stream runs.
+            link_wait_.reset();
+            if (!phone_has(*insets_target_)) insets_failure_ = "link_reset";
         }
-        insets_desired_.reset();
-        return;
     }
-    if (!stream) {
-        if (now >= insets_desired_->stream_deadline) fail_insets("insets_send_failed");  // no stream in time
-        return;
+    if (insets_desired_ && (!video_.phone_active() || !margins_.advertised() || insets_desired_->session != key)) {
+        fail_insets("insets_send_failed");  // planned for a session or link that is gone
     }
-    send_desired(*stream, now);
+    const bool settled_part = batch_ && insets_engaged_ && !link_wait_ && !insets_desired_ && !insets_in_flight_;
+    if (settled_part && !insets_failure_ &&
+        (!video_.phone_active() || video_.phone_generation() != insets_generation_)) {
+        fail_insets("link_reset");  // its phone session ended or was replaced
+    }
+    if (settled_part && insets_target_ && video_.phone_generation() == insets_generation_) {
+        if (phone_has(*insets_target_)) {
+            insets_failure_.reset();  // the phone lays out the latest target
+        } else if (!insets_failure_) {
+            // A stream change (or a stopped stream) left no evidence for the
+            // running one: the target is due again, with its own deadline.
+            insets_desired_ = Desired{*insets_target_, key, next_desired_seq_++, now + kStreamWaitTimeout};
+        }
+    }
+    if (insets_desired_ && !insets_in_flight_ && dispatch) {  // else its answer comes first
+        if (phone_has(insets_desired_->reference)) {
+            update_discovery(insets_desired_->reference);  // nothing to send
+            insets_desired_.reset();
+        } else if (const auto stream = selected_stream()) {
+            send_desired(*stream, now);
+        } else if (now >= insets_desired_->stream_deadline) {
+            fail_insets("insets_send_failed");  // no stream in time
+        }
+    }
+    derive_insets();
 }
 
 void LiveApply::send_desired(config::ScreenExtent stream, Clock::time_point now) {
@@ -215,13 +290,19 @@ void LiveApply::send_desired(config::ScreenExtent stream, Clock::time_point now)
         return;
     }
     const auto key = session_key();
-    const config::LiveInsetsRequest request{next_insets_id_++, stream, target.content, target.stable, key.link};
+    // A later link inside the session advertises them (#361), in the pixels
+    // of the primary the session advertised.
+    const auto discovery = scaled(insets_desired_->reference, margins_.advertised()->primary);
+    const config::LiveInsetsRequest request{next_insets_id_++, stream, target.content, target.stable, key.link,
+                                            discovery.content, discovery.stable};
     if (!ports_.send_insets || !ports_.send_insets(request)) {
         // Never left the supervisor: the phone's layout is unchanged.
         fail_insets("insets_send_failed");
         return;
     }
-    insets_sent_ = true;
+    insets_engaged_ = true;
+    last_sent_ = Sent{discovery, key.generation};
+    discovery_owed_.reset();  // this request carries the latest discovery insets
     insets_in_flight_ = InFlight{request.id, target, stream, key, insets_desired_->seq, now + kInsetsTimeout};
 }
 
@@ -321,11 +402,18 @@ void LiveApply::insets_result(std::uint32_t id, bool applied, Clock::time_point 
         // A refusal or a lost echo leaves the phone's layout unknown.
         phone_insets_ = PhoneInsets{answered.session,
                                     applied ? std::optional{answered.target} : std::nullopt, answered.stream};
-        if (applied) insets_confirmed_ = true;
         if (insets_desired_ && insets_desired_->seq == answered.seq) {
             // The answer for the latest target settles the part.
-            insets_desired_.reset();
-            insets_ = applied ? Axis{State::applied, {}} : Axis{State::failed, "insets_not_acknowledged"};
+            if (applied) {
+                // Confirmed on the stream it was sent for. If the phone runs
+                // another stream now, reconcile_insets() finds no evidence for
+                // it and sends the target again there. The echo supersedes
+                // any earlier attempt's failure.
+                insets_desired_.reset();
+                insets_failure_.reset();
+            } else {
+                fail_insets("insets_not_acknowledged");
+            }
         }
     }
     // A newer target goes out now, whatever the older answer was. The batch
@@ -334,29 +422,90 @@ void LiveApply::insets_result(std::uint32_t id, bool applied, Clock::time_point 
     reconcile_insets(now);
 }
 
+const LiveApply::Launch& LiveApply::launch_insets() {
+    // Taken before any link_advertised() replaced the advertised insets.
+    const auto generation = video_.phone_generation();
+    if (!launch_ || launch_->generation != generation) {
+        const auto advertised = margins_.advertised();
+        launch_ = Launch{generation, advertised ? advertised->screen.content_insets : std::nullopt,
+                         advertised ? advertised->screen.stable_content_insets : std::nullopt};
+    }
+    return *launch_;
+}
+
+void LiveApply::update_discovery(const Insets& reference) {
+    discovery_owed_ = Owed{reference, video_.phone_generation()};
+    flush_discovery();
+}
+
+void LiveApply::flush_discovery() {
+    // The worker keeps one request: never overwrite the one in flight.
+    if (!discovery_owed_ || insets_in_flight_) return;
+    const auto advertised = margins_.advertised();
+    const auto generation = video_.phone_generation();
+    if (!advertised || !ports_.send_insets || discovery_owed_->generation != generation) {
+        discovery_owed_.reset();  // its session is gone
+        return;
+    }
+    const auto discovery = scaled(discovery_owed_->reference, advertised->primary);
+    const config::ScreenInsets none{};
+    const auto& launch = launch_insets();
+    const auto current = last_sent_ && last_sent_->generation == generation
+                             ? last_sent_->discovery
+                             : Insets{launch.content.value_or(none), launch.stable.value_or(none)};
+    if (current == discovery) {
+        discovery_owed_.reset();
+        return;
+    }
+    config::LiveInsetsRequest request{};
+    request.id = next_insets_id_++;
+    request.link = session_key().link;
+    request.discovery_content = discovery.content;
+    request.discovery_stable = discovery.stable;
+    request.discovery_only = true;
+    if (!ports_.send_insets(request)) return;  // owed: the next tick tries again
+    last_sent_ = Sent{discovery, generation};
+    discovery_owed_.reset();
+}
+
 void LiveApply::link_reset(Clock::time_point now) {
+    reconcile_insets(now, /*dispatch=*/false);  // a wait of an ended phone session fails first
+    (void)launch_insets();
     const auto generation = video_.phone_generation();
     if (link_generation_ != generation) {
         link_generation_ = generation;
         link_count_ = 0;
     }
     ++link_count_;
-    // Insets this open batch sent or confirmed may be gone with the old link:
-    // the part fails, and the consumer applies again (a new link that already
-    // has them then replies nothing_to_apply). Review of #356 round 8.
-    if (batch_ && (insets_sent_ || insets_confirmed_) &&
-        (insets_.state == State::applied || insets_.state == State::in_progress)) {
-        insets_ = {State::failed, "link_reset"};
+    // Nothing is known about the new link until it advertises its screen.
+    phone_insets_ = PhoneInsets{session_key(), std::nullopt, {}};
+    // #361: the insets this open batch applies or applied wait for what the
+    // new link advertises; nothing is sent again on it.
+    if (batch_ && insets_target_ && (insets_.state == State::applied || insets_.state == State::in_progress)) {
         insets_in_flight_.reset();
         insets_desired_.reset();
+        insets_engaged_ = true;
+        // A reset while already waiting keeps the first deadline; the newest
+        // link of the same phone session is the one that advertises.
+        link_wait_ = LinkWait{link_wait_ ? link_wait_->deadline : now + kStreamWaitTimeout, session_key(), false};
     }
     reconcile_insets(now);
 }
 
-void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now, bool settle) {
-    settle_held_ = !settle;
-    if (settle || !batch_) held_since_.reset();
-    else if (!held_since_) held_since_ = now;
+void LiveApply::link_advertised(std::optional<config::ScreenInsets> content,
+                                std::optional<config::ScreenInsets> stable, Clock::time_point now) {
+    reconcile_insets(now, /*dispatch=*/false);  // before another session's report could settle it
+    (void)launch_insets();  // before the advertised screen changes
+    // What the new link really advertised is what the phone lays out.
+    margins_.readvertise_insets(content, stable);
+    phone_insets_.reset();
+    // The wait settles against it once a stream runs on the new link.
+    if (link_wait_ && link_wait_->session == session_key()) link_wait_->advertised = true;
+    reconcile_insets(now);
+}
+
+void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now) {
+    flush_discovery();
     if (!batch_) return;
     reconcile_insets(now);
     if (path_.state == State::in_progress) {
@@ -413,24 +562,6 @@ void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now, bo
             restart_again_ = false;
         }
     }
-    if (held_since_ && now - *held_since_ >= kSettleHoldLimit) {
-        // The worker's statuses never drained: settle with what was recorded;
-        // a part still without a result fails (review of #356 round 9).
-        // A path switch cut short is tried again by the next apply, as after
-        // path_not_reported (Sol round 9 verify).
-        if (path_.state == State::in_progress) path_timed_out_ = true;
-        for (auto* axis : {&insets_, &path_, &restart_}) {
-            if (axis->state == State::in_progress) *axis = {State::failed, "worker_backlog"};
-        }
-        // A request abandoned without its answer leaves the phone unknown,
-        // as a timeout does: its echo may still be queued (bot P2-b).
-        if (insets_in_flight_) phone_insets_ = PhoneInsets{insets_in_flight_->session, std::nullopt, {}};
-        insets_in_flight_.reset();
-        insets_desired_.reset();
-        restart_again_ = false;
-        held_since_.reset();
-        settle_held_ = false;
-    }
     finish_if_done();
 }
 
@@ -445,13 +576,9 @@ void LiveApply::end_projection() {
     restart_again_ = false;
     path_timed_out_ = false;
     phone_insets_.reset();
+    link_wait_.reset();
     insets_in_flight_.reset();
     insets_desired_.reset();
-    // A batch held behind queued answers is provisional: what it recorded
-    // may be undone by a status still queued (review of #356 round 9).
-    if (batch_ && settle_held_) cancelled = true;
-    settle_held_ = false;
-    held_since_.reset();
     if (batch_ && cancelled) batch_cancelled_ = true;
     // A batch still open settles now, as cancelled when it was cut short.
     finish_if_done();
@@ -485,7 +612,7 @@ std::string_view LiveApply::outcome_name(Outcome outcome) noexcept {
 }
 
 void LiveApply::finish_if_done() {
-    if (!batch_ || settle_held_ || insets_.state == State::in_progress || path_.state == State::in_progress ||
+    if (!batch_ || insets_.state == State::in_progress || path_.state == State::in_progress ||
         restart_.state == State::in_progress) {
         return;
     }

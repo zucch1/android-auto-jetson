@@ -104,6 +104,13 @@ std::optional<ContentMargins::Advertised> ContentMargins::advertised() {
     return Advertised{*primary_, advertised_};
 }
 
+void ContentMargins::readvertise_insets(std::optional<ScreenInsets> content, std::optional<ScreenInsets> stable) {
+    const std::lock_guard lock(mutex_);
+    if (!primary_) return;
+    advertised_.content_insets = content;
+    advertised_.stable_content_insets = stable;
+}
+
 core::Result<ContentMargins::Outcome> ContentMargins::set(Geometry value, Clock::time_point now) {
     const std::lock_guard lock(mutex_);
     expire(now);

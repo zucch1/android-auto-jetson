@@ -113,7 +113,8 @@ TEST(ManagedWiredWorker, HandoffCarriesLiveInsetsAndForcedKeyframes) {
     // Apply now (#221): supervisor -> worker messages beside install/clear.
     int pair[2]{-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
-    const aa::config::LiveInsetsRequest request{7, {1280, 720}, {1, 2, 3, 4}, {5, 6, 7, 8}, 2};
+    const aa::config::LiveInsetsRequest request{7, {1280, 720}, {1, 2, 3, 4}, {5, 6, 7, 8}, 2,
+                                                {9, 10, 11, 12}, {13, 14, 15, 16}, true};
     const auto values = aa::tools::to_video_handoff_insets(request);
     // The planned link survives the handoff, and the worker sends a request
     // only on that link (review of #356 round 5).
@@ -124,6 +125,10 @@ TEST(ManagedWiredWorker, HandoffCarriesLiveInsetsAndForcedKeyframes) {
     EXPECT_EQ(aa::tools::from_video_handoff_insets(values).stream, request.stream);
     EXPECT_EQ(aa::tools::from_video_handoff_insets(values).id, 7U);
     EXPECT_EQ(aa::tools::from_video_handoff_insets(values).stable, request.stable);
+    // #361: the insets a later link advertises.
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).discovery_content, request.discovery_content);
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).discovery_stable, request.discovery_stable);
+    EXPECT_TRUE(aa::tools::from_video_handoff_insets(values).discovery_only);
     ASSERT_TRUE(aa::tools::send_video_handoff_insets(pair[0], values));
     ASSERT_TRUE(aa::tools::send_video_handoff_keyframe(pair[0]));
     ASSERT_TRUE(aa::tools::send_video_handoff_clear(pair[0]));
@@ -159,8 +164,31 @@ TEST(ManagedWiredWorker, LiveInsetsAnswersCarryTheRequestId) {
     EXPECT_FALSE(failed->applied);
     EXPECT_LE(aa::tools::live_insets_status(4294967295U, false).size(), 32U);
     for (const char* bad : {"insets_applied", "insets_applied ", "insets_applied 1x", "insets_applied 4294967296",
-                            "insets_failed  1", "link_reset", "800x480@30:h264"}) {
+                            "insets_failed  1", "link_reset", "link_reset 3", "800x480@30:h264"}) {
         EXPECT_FALSE(parse_live_insets_status(bad)) << bad;
+    }
+}
+
+TEST(ManagedWiredWorker, LinkAdvertisementsCarryTheAdvertisedInsets) {
+    // #361, #367 round 2: the insets themselves, "-" for none.
+    using aa::tools::LinkAdvertised;
+    using aa::tools::parse_link_advertised_status;
+    const LinkAdvertised none{};
+    const LinkAdvertised both{aa::config::ScreenInsets{0, 0, 200, 0}, aa::config::ScreenInsets{1, 2, 3, 4}};
+    const LinkAdvertised widest{aa::config::ScreenInsets{4294967295U, 4294967295U, 4294967295U, 4294967295U},
+                                aa::config::ScreenInsets{4294967295U, 4294967295U, 4294967295U, 4294967295U}};
+    EXPECT_EQ(aa::tools::link_advertised_status(none), "link_advertised - -");
+    EXPECT_EQ(aa::tools::link_advertised_status(both), "link_advertised 0,0,200,0 1,2,3,4");
+    for (const auto& value : {none, both, widest}) {
+        EXPECT_EQ(parse_link_advertised_status(aa::tools::link_advertised_status(value)), value);
+    }
+    EXPECT_LE(aa::tools::link_advertised_status(widest).size(), aa::tools::kWorkerStatusMax);
+    for (const char* bad : {"link_reset", "link_advertised", "link_advertised -", "link_advertised - - -",
+                            "link_advertised  - -", "link_advertised 1,2,3 -", "link_advertised 1,2,3,4,5 -",
+                            "link_advertised 1,2,3,x -", "link_advertised 1,,3,4 -",
+                            "link_advertised 4294967296,0,0,0 -", "link_advertised - 1,2,3,4 ",
+                            "insets_applied 1"}) {
+        EXPECT_FALSE(parse_link_advertised_status(bad)) << bad;
     }
 }
 

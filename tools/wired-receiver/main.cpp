@@ -1254,6 +1254,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     std::deque<std::string> pending_status;
     std::uint64_t reported_link_epoch = 0;
     std::uint32_t link_resets = 0;  // link_reset tokens sent this session
+    bool advertisement_owed = false;  // link_advertised for the current link
     auto service_video_recovery = [&]() -> bool {
         if (in_video_recovery) {
             return true;
@@ -1288,16 +1289,24 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 return false;
             }
         }
-        // A new link inside this worker re-advertised the launch screen: the
-        // supervisor forgets insets it confirmed on the old one (#356 P2-1).
-        // Checked before taking a request, so one planned for the old link is
-        // refused here instead of reaching the new one (round 5 P2-3).
+        // A new link inside this worker: insets confirmed on the old one are
+        // gone (#356 P2-1). Checked before taking a request, so one planned
+        // for the old link is refused here instead of reaching the new one
+        // (round 5 P2-3). Once the new link's service discovery went out,
+        // the supervisor learns which insets it advertised (#361).
         if (session.link_epoch() != reported_link_epoch) {
             if (reported_link_epoch != 0) {
                 pending_status.push_back(std::string{aa::tools::kLinkResetToken});
                 ++link_resets;
+                advertisement_owed = true;
             }
             reported_link_epoch = session.link_epoch();
+        }
+        if (advertisement_owed) {
+            if (const auto advertised = session.link_advertised_insets()) {
+                pending_status.push_back(aa::tools::link_advertised_status({advertised->content, advertised->stable}));
+                advertisement_owed = false;
+            }
         }
         if (std::optional<aa::tools::VideoHandoffInsets> insets; [&] {
                 const std::lock_guard lock(g_live_insets_mutex);
@@ -1305,7 +1314,14 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 return insets.has_value();
             }()) {
             const auto request = aa::tools::from_video_handoff_insets(*insets);
-            if (aa::tools::live_insets_for_link(request, link_resets)) {
+            // The latest target is what a later link advertises (#361), also
+            // when this one is refused as stale.
+            if (!session.set_discovery_insets(request.id, request.discovery_content, request.discovery_stable)) {
+                log_line_nonblocking("{\"event\":\"live_insets\",\"outcome\":\"discovery_refused\"}");
+            }
+            if (request.discovery_only) {
+                // Nothing to send live and no answer (#367).
+            } else if (aa::tools::live_insets_for_link(request, link_resets)) {
                 session.queue_live_insets(request);
             } else {
                 pending_status.push_back(aa::tools::live_insets_status(request.id, false));
@@ -1397,7 +1413,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             log_line_nonblocking(aa::ipc::video_selection_timeout_json(
                 aa::ipc::kVideoSelectionWarningTimeout, video_profiles.size()));
         }
-        if (!pending_profile_status.empty() &&
+        // After every queued status (#367 round 9): a new link's selection
+        // never reaches the supervisor before that link's link_reset.
+        if (!pending_profile_status.empty() && pending_status.empty() &&
             aa::tools::send_video_profile_status(video_handoff_fd, pending_profile_status)) {
             pending_profile_status.clear();
         }
@@ -1495,6 +1513,19 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         return aa::Error{aa::ErrorCode::cancelled};
     };
 
+    // A request the main thread received while the link was down reaches
+    // the next link's service discovery (#367): peek at it there, and leave
+    // it for service_video_recovery to answer.
+    session.set_before_discovery([&session] {
+        std::optional<aa::tools::VideoHandoffInsets> insets;
+        {
+            const std::lock_guard lock(g_live_insets_mutex);
+            insets = g_live_insets;
+        }
+        if (!insets) return;
+        const auto request = aa::tools::from_video_handoff_insets(*insets);
+        (void)session.set_discovery_insets(request.id, request.discovery_content, request.discovery_stable);
+    });
     std::thread session_thread([&] {
         control.bind_owner();
         control.bind_phone(link->phone);

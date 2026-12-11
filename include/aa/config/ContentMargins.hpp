@@ -26,6 +26,14 @@ struct LiveInsetsRequest final {
     // The link it was planned for: link resets seen in this phone session
     // (#356 round 5). The wired worker refuses it on any other link.
     std::uint32_t link{};
+    // The same insets in the pixels of the primary stream the session
+    // advertised (#361): a wired worker advertises the latest of these on
+    // every new link inside the session.
+    ScreenInsets discovery_content{};
+    ScreenInsets discovery_stable{};
+    // Only the discovery insets: nothing is sent live and no answer comes
+    // (the phone already lays out these insets on its stream; #367).
+    bool discovery_only{};
 };
 
 // One owner for the receiver's preference and the phone's current geometry.
@@ -100,6 +108,10 @@ public:
     };
     // The screen the current session start advertised, in its primary's pixels.
     [[nodiscard]] std::optional<Advertised> advertised();
+    // A link that replaced another inside the running session advertised
+    // these insets with the same screen otherwise (a wired worker's USB
+    // reconnect, #361): advertised() reports them from now on.
+    void readvertise_insets(std::optional<ScreenInsets> content, std::optional<ScreenInsets> stable);
 
     // Take the startup snapshot for the offer this session really sends, in
     // its primary's pixels. The requested margins are advertised only when

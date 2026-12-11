@@ -86,9 +86,6 @@ public:
     // Insets planned while the session runs no stream yet wait this long for
     // the phone to start one (a spike restart projected within 4.3 s).
     static constexpr auto kStreamWaitTimeout = std::chrono::milliseconds{30'000};
-    // A batch held because worker statuses stay queued settles after this
-    // long anyway: parts without a result fail with worker_backlog.
-    static constexpr auto kSettleHoldLimit = std::chrono::milliseconds{2'000};
     // Automatic restarts for runtime settings that changed again after a
     // replacement run read them, per batch, within its kRestartTimeout.
     static constexpr unsigned kMaxRestartFollowUps = 3;
@@ -127,33 +124,34 @@ public:
     // GetApplyStatus.
     [[nodiscard]] std::map<std::string, std::string> status() const;
     // Drives completion and timeouts; call from every control-loop turn,
-    // after recording the turn's session answers. The only place a batch
-    // settles while the projection runs. `settle` false: answers are still
-    // queued, so nothing settles this turn (review of #356 round 8), for at
-    // most kSettleHoldLimit (round 9).
-    void tick(std::optional<Viewport> viewport, Clock::time_point now, bool settle = true);
-    // Before the turn's bus calls: `held` true keeps every result
-    // provisional until the turn's tick(), so no call settles a batch ahead
-    // of a session answer queued meanwhile. Settles nothing itself (review
-    // of #356, PR bot P2-a).
-    void hold_settlement(bool held) noexcept { settle_held_ = held; }
+    // after recording the turn's session answers.
+    void tick(std::optional<Viewport> viewport, Clock::time_point now);
     // The running session's answer to the send_insets() request `id`. Only
     // the request in flight counts; a late or foreign answer is ignored.
     // Records the answer; the batch settles at the next tick().
     void insets_result(std::uint32_t id, bool applied, Clock::time_point now);
     // The phone link under the running session was replaced inside the
-    // session (a wired worker's USB reconnect): it advertised the launch
-    // screen again, so live insets confirmed before are gone and a request
-    // in flight cannot be confirmed. Insets this open batch sent or
-    // confirmed fail with link_reset: they may have been lost. Records only;
-    // the batch settles at the next tick().
+    // session (a wired worker's USB reconnect). Insets confirmed on the old
+    // link are gone and a request in flight cannot be confirmed: the insets
+    // this open batch applies or applied wait for link_advertised() and a
+    // running stream, at most kStreamWaitTimeout from the first reset, then
+    // fail with link_reset.
+    // They also fail with link_reset when that phone session ends or is
+    // replaced first. Nothing is sent again.
     void link_reset(Clock::time_point now);
+    // The new link sent its service discovery advertising these insets
+    // (#361). ContentMargins::advertised() reports them from now on, and a
+    // waiting insets part is applied when, on the running stream, they are
+    // the latest plan, failed with link_reset otherwise (it keeps waiting
+    // while no stream runs). Records only; the batch settles at the next
+    // tick().
+    void link_advertised(std::optional<config::ScreenInsets> content, std::optional<config::ScreenInsets> stable,
+                         Clock::time_point now);
     // A path switch waits for its keyframe: RequestIdrRecovery forces one.
     [[nodiscard]] bool path_switch_waiting() const noexcept { return path_.state == State::in_progress; }
     // The projection stopped (StopProjection, mode or transport change,
     // unregister): whatever is in flight is cancelled and the batch settles
-    // as cancelled (finished("cancelled") once), also a batch held behind
-    // queued answers. Saved values stay.
+    // as cancelled (finished("cancelled") once). Saved values stay.
     void end_projection();
     // The consumer unregistered: also forget the last outcome.
     void forget();
@@ -217,16 +215,50 @@ private:
         std::optional<Insets> confirmed{};
         config::ScreenExtent stream{};
     };
+    // The latest request the worker got (live or discovery-only): a new
+    // link advertises its discovery insets once the worker has read it.
+    struct Sent final {
+        Insets discovery{};  // in the advertised primary's pixels
+        std::uint64_t generation{};
+    };
+    // Discovery insets the worker still has to get (a discovery-only send
+    // failed or waits for the request in flight), in reference pixels.
+    struct Owed final {
+        Insets reference{};
+        std::uint64_t generation{};
+    };
+    // The insets the session's launch screen advertised.
+    struct Launch final {
+        std::uint64_t generation{};
+        std::optional<config::ScreenInsets> content{}, stable{};
+    };
+    [[nodiscard]] const Launch& launch_insets();
+    // Gives the worker `reference` as its discovery insets when its latest
+    // differ, without a live send (the phone already lays them out). A send
+    // that fails, or that would overwrite the request in flight, is retried
+    // by flush_discovery() from every tick().
+    void update_discovery(const Insets& reference);
+    void flush_discovery();
     // One part of a batch and why it failed or was deferred.
     struct Axis final {
         State state{State::none};
         std::string reason{};
     };
     [[nodiscard]] SessionKey session_key() const;
+    // The insets axis of the open batch, derived (see insets_engaged_).
+    void derive_insets();
     [[nodiscard]] std::optional<config::ScreenExtent> selected_stream() const;
-    // The phone already lays out `reference` (scaled) on `stream`, or on
-    // what it last confirmed when no stream is selected.
-    [[nodiscard]] bool phone_matches(const Insets& reference, std::optional<config::ScreenExtent> stream) const;
+    // What the phone last reported it lays out on `stream`, in its pixels: a
+    // live echo for that stream, else the screen the current link advertised
+    // (nullopt: unknown, or confirmed only on another stream).
+    [[nodiscard]] std::optional<Insets> phone_on(config::ScreenExtent stream) const;
+    // The stream insets are compared on: the running one. Only a part that
+    // never touched the phone falls back, without a stream, to the stream of
+    // the phone's last report (to decide that there is nothing to send).
+    [[nodiscard]] std::optional<config::ScreenExtent> compare_stream() const;
+    // The one comparison (#367 round 8): `reference` scaled to
+    // compare_stream() equals phone_on() for it.
+    [[nodiscard]] bool phone_has(const Insets& reference) const;
     // The planned insets in the reference stream's pixels (the first
     // supported extent), and scaled to `to`.
     [[nodiscard]] std::optional<Insets> reference_insets(std::optional<Viewport>) const;
@@ -237,7 +269,10 @@ private:
     // what the phone has or anything is pending.
     void plan_insets(std::optional<Viewport>, Clock::time_point now);
     // The one place live insets move: expires work for a gone session or
-    // link, times out the request in flight, and sends or settles `desired`.
+    // link, times out the request in flight and the relink wait, settles the
+    // relink wait once a stream runs, makes the target due again when the
+    // phone has no evidence of it for the running stream, and sends or
+    // settles `desired`.
     // `dispatch` false: only expire and time out (ApplySettingsNow plans its
     // own target before anything goes out).
     void reconcile_insets(Clock::time_point now, bool dispatch = true);
@@ -263,19 +298,37 @@ private:
     std::optional<Desired> insets_desired_{};
     std::optional<InFlight> insets_in_flight_{};
     std::optional<PhoneInsets> phone_insets_{};
+    std::optional<Sent> last_sent_{};
+    std::optional<Launch> launch_{};
+    std::optional<Owed> discovery_owed_{};
+    // The insets part waits for the replaced link's advertisement, from the
+    // phone session it was reset in (#367 round 3): another session's
+    // reports never settle it. Once advertised, it settles when a stream runs.
+    struct LinkWait final {
+        Clock::time_point deadline{};
+        SessionKey session{};
+        bool advertised{};
+    };
+    std::optional<LinkWait> link_wait_{};
+    // The latest insets plan (reference pixels), also one that needed no send.
+    std::optional<Insets> insets_target_{};
     std::uint32_t next_insets_id_{1};
     std::uint64_t next_desired_seq_{1};
     std::uint64_t link_generation_{};
     std::uint32_t link_count_{};
-    // Insets this batch sent, and insets the phone confirmed in it.
-    bool insets_sent_{};
-    bool insets_confirmed_{};
+    // The batch's insets part (#367 rounds 6 and 8). Its state is derived in
+    // derive_insets() from one comparison (phone_has(): the target on the
+    // running stream against what the phone last reported for it), the work
+    // pending (a relink wait or a desired target) and these: whether the part
+    // touched the phone (a send, a relink wait or a failure; a target never
+    // sent and reverted leaves no key), the phone session it belongs to, and
+    // its latest failure. An engaged part never disappears: without evidence
+    // for the running stream it is due again (pending) or failed.
+    bool insets_engaged_{};
+    std::uint64_t insets_generation_{};
+    std::optional<std::string> insets_failure_{};
     // A call answered this open batch with applying: it ends with an event.
     bool replied_applying_{};
-    // Session answers are still queued: no batch settles until they are read,
-    // or until the hold is kSettleHoldLimit old.
-    bool settle_held_{};
-    std::optional<Clock::time_point> held_since_{};
     std::uint64_t path_attempt_{};
     // The last path attempt in this projection got no report in time: the
     // next apply tries it again.
