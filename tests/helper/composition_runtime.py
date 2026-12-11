@@ -93,7 +93,7 @@ class ComposedSurface(Surface):
             raise AssertionError("unexpected completed external revocation")
         assert time.monotonic() - started < 1.15
 
-    def forget_after_ap_shutdown(self, phone: int) -> None:
+    def forget_after_ap_shutdown(self, phone: int, *, require_initial_timeout: bool = False) -> None:
         """Finish a committed forget if the AP worker outlives the first reply."""
         def complete() -> bool:
             try:
@@ -105,6 +105,12 @@ class ComposedSurface(Surface):
                         or command(self.receiver, f"progress {phone}").split()[0] != "0"):
                     raise
                 return False
+
+        finished = complete()
+        if require_initial_timeout:
+            assert not finished, "ForgetPhone succeeded before the injected AP shutdown delay"
+        if finished:
+            return
 
         # The helper keeps rotating credentials and shutting down after its
         # 250 ms reply deadline. A new call resumes the recorded revocation
@@ -204,7 +210,7 @@ def cleanup_and_unregister(surface: ComposedSurface) -> None:
     print("PASS composed_persistent_unregister_and_receiver_loss_cleanup_both", flush=True)
 
 
-def live_peer_after_wired_revoke(surface: ComposedSurface) -> int:
+def live_peer_after_wired_revoke(surface: ComposedSurface, *, require_initial_timeout: bool = False) -> int:
     assert command(surface.receiver, "seed-wired") == "0"
     wired = surface.phone()
     assert wired != 0
@@ -215,7 +221,7 @@ def live_peer_after_wired_revoke(surface: ComposedSurface) -> int:
     wait(lambda: surface.nm_state()["active"])
     assert command(surface.mock, "NewConnection") == "allowed"
     assert command(surface.mock, "fd-eof") == "open"
-    surface.forget_after_ap_shutdown(wired)
+    surface.forget_after_ap_shutdown(wired, require_initial_timeout=require_initial_timeout)
     assert surface.phone() not in (0, wired)
     assert command(surface.receiver, "pending-revocations") == "0"
     assert not surface.nm_state()["active"] and not surface.nm_state()["table"]
@@ -262,7 +268,7 @@ def cancel_after_wired_revoke(surface: ComposedSurface) -> None:
 def consumer_loss_after_wired_revoke(surface: ComposedSurface) -> None:
     # Given: the AP stop outlasts the helper's initial reply deadline (#262).
     command(surface.nm, "delay-stop")
-    live_peer_after_wired_revoke(surface)
+    live_peer_after_wired_revoke(surface, require_initial_timeout=True)
     # When: only the registered consumer name loses its owner.
     released = surface.consumer.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
         "ReleaseName", GLib.Variant("(s)", ("org.custom.BluezConsumer",)), None, Gio.DBusCallFlags.NONE, 1000, None)

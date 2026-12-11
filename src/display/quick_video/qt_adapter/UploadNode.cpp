@@ -389,6 +389,14 @@ std::size_t UploadSceneTestAccess::pending_fences(UploadScene& scene) {
     return scene.watchdog_->entries_.size();
 }
 
+std::uint64_t UploadSceneTestAccess::delivery_started_ns(const UploadScene& scene) {
+    const std::lock_guard lock(scene.watchdog_->mutex_);
+    const auto started = scene.watchdog_->delivery_since_;
+    if (!started) { return 0; }
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        started->time_since_epoch()).count());
+}
+
 void UploadSceneTestAccess::set_clock(UploadScene& scene, std::function<std::uint64_t()> clock) {
     scene.clock_ = std::move(clock);
 }

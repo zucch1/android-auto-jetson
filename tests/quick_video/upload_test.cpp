@@ -422,13 +422,13 @@ void lock_writer_forever(TelemetryWriter& writer) {
 }
 
 void print_render_fault(TelemetryWriter& writer, const UploadEvent& event) {
-    std::printf("render_fault:%s:%llu\n", event.reason, static_cast<unsigned long long>(monotonic_ns()));
+    std::printf("render_fault:%s:%llu\n", event.reason, static_cast<unsigned long long>(event.observed_ns));
     std::fflush(stdout);
     report_render_fault(writer, event);
 }
 
-void print_stall_onset() {
-    std::printf("delivery_stall_started:%llu\n", static_cast<unsigned long long>(monotonic_ns()));
+void print_stall_onset(std::uint64_t started_ns = monotonic_ns()) {
+    std::printf("delivery_stall_started:%llu\n", static_cast<unsigned long long>(started_ns));
     std::fflush(stdout);
 }
 
@@ -446,10 +446,12 @@ void print_stall_onset() {
     window->setGeometry(0, 0, 4, 4);
     auto* item = new VideoItem(window->contentItem());
     item->setSize(QSizeF(4, 4));
+    UploadScene* scene = nullptr;
     item->enable_upload([&](const UploadEvent& event) {
         if (event.stage == UploadEvent::Stage::queued) {
             queued = true;
         } else if (event.stage == UploadEvent::Stage::fence_seen && event.frame.frame == stall_frame) {
+            print_stall_onset(UploadSceneTestAccess::delivery_started_ns(*scene));
             static_cast<void>(writer.enqueue("{\"event\":\"video_fence_seen\"}")); // Blocks.
         } else if (event.stage == UploadEvent::Stage::fault) {
             if (!stall_armed.load() && std::strcmp(event.reason, "opengl_driver_timeout") == 0) {
@@ -460,6 +462,7 @@ void print_stall_onset() {
             print_render_fault(writer, event);
         }
     });
+    scene = &UploadSceneTestAccess::scene(*item);
     const auto pump_until = [](auto done) {
         QElapsedTimer timer;
         timer.start();
@@ -482,16 +485,16 @@ void print_stall_onset() {
     child_require(pump_until([&] { return queued.load(); }), "first_frame_queued");
 
     // Queue one observation for the render thread; nothing else is pending.
-    auto& scene = UploadSceneTestAccess::scene(*item);
     auto observation = upload_frame();
     observation.frame = stall_frame;
     const auto signal = UploadSceneTestAccess::watch_pending_fence(
-        scene, UploadEvent{UploadEvent::Stage::fence_seen, observation});
+        *scene, UploadEvent{UploadEvent::Stage::fence_seen, observation});
     child_require(static_cast<bool>(signal), "fence_queued");
-    print_stall_onset();
     stall_armed = true;
+    std::printf("delivery_stall_requested:%llu\n", static_cast<unsigned long long>(monotonic_ns()));
+    std::fflush(stdout);
     signal();
-    child_require(wait_until([&] { return UploadSceneTestAccess::pending_fences(scene) == 0; }),
+    child_require(wait_until([&] { return UploadSceneTestAccess::pending_fences(*scene) == 0; }),
                   "fence_observed");
     if (mode == "swap") {
         window->update(); // A redraw: swapped() with no frame awaiting its swap.
@@ -655,7 +658,14 @@ void expect_delivery_stall_exit(const char* mode, const char* test, bool slow_fi
     const auto ns = [](auto duration) {
         return static_cast<std::uint64_t>(std::chrono::nanoseconds(duration).count());
     };
+    if (std::strcmp(mode, "swap") == 0 || std::strcmp(mode, "release") == 0) {
+        const auto requested = stamp_after(run.output, "delivery_stall_requested:");
+        ASSERT_NE(requested, 0U) << run.output.constData();
+        ASSERT_GE(onset, requested);
+        EXPECT_LT(onset - requested, ns(2s)) << "synthetic fence delivery setup";
+    }
     // Both stamps come from the child, so parent scheduling cannot move them.
+    ASSERT_GE(fault, onset);
     EXPECT_GE(fault - onset, ns(500ms));
     EXPECT_LT(fault - onset, ns(1500ms));
     // The fallback exits 750 ms after the fault. The parent sees the exit no

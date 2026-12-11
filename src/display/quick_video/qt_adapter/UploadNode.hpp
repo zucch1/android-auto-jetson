@@ -50,6 +50,8 @@ struct UploadSceneTestAccess final {
     // What the render thread does after a swap or context release.
     static void deliver_observations(UploadScene& scene);
     static std::size_t pending_fences(UploadScene& scene);
+    // The active delivery deadline's start on the steady clock, or zero if disarmed.
+    static std::uint64_t delivery_started_ns(const UploadScene& scene);
     static UploadScene& scene(VideoItem& item); // The item's upload scene (enable_upload first).
     // #290: the scene's pacing clock, publish's watchdog checkpoint, and a
     // held render thread reporting progress (barrier tests).
