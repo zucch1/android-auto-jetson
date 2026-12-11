@@ -1024,7 +1024,8 @@ public:
         }
         return id;
     }
-    void slice(unsigned type, std::span<const std::uint8_t> payload) {
+    // Every PPS ID a slice named, resolved or not.
+    void slice(unsigned type, std::span<const std::uint8_t> payload, std::set<std::uint32_t>& named) {
         Bits bits(payload.first(std::min(payload.size(), kHeaderBytes)));
         std::uint32_t id = 0;
         if (h264_) {
@@ -1044,6 +1045,9 @@ public:
             }
             id = bits.ue(); // slice_pic_parameter_set_id
         }
+        if (bits.good()) {
+            named.insert(id);
+        }
         const auto pps = bits.good() ? pps_.find(id) : pps_.end();
         const auto sps = pps != pps_.end() ? sps_.find(pps->second) : sps_.end();
         if (sps == sps_.end() || (!h264_ && vps_.count(sps->second.vps) == 0)) {
@@ -1053,6 +1057,14 @@ public:
             return unresolved();
         }
         active_ = sps->second;
+    }
+    // The PPS IDs whose SPS (and, H.265, VPS) were defined before them.
+    [[nodiscard]] std::set<std::uint32_t> usable() const {
+        std::set<std::uint32_t> ids;
+        for (const auto& [id, sps] : pps_) {
+            ids.insert(id);
+        }
+        return ids;
     }
     // The SPS all slices reference, when every one of them resolved.
     [[nodiscard]] std::optional<Sps> active() const {
@@ -1137,7 +1149,7 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
             if (foreign && (vcl || set)) {
                 references.unresolved();
             } else if (vcl) {
-                references.slice(type, payload);
+                references.slice(type, payload, info.slice_pps);
                 const SliceHead head = slice_head(h264, type, *nal, payload, slices);
                 if (has_picture_start
                     && (delimited || (h264 ? h264_new_picture(last, head, picture_at_start) : head.at_start))) {
@@ -1223,6 +1235,37 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
     }
     info.dpb = sps_seen && !info.error ? dpb : DpbVerdict::unproven;
     return info;
+}
+
+std::set<std::uint32_t> usable_pps(protocol::VideoCodec codec,
+                                   const std::vector<std::vector<std::uint8_t>>& parameter_sets) {
+    const bool h264 = codec == protocol::VideoCodec::h264;
+    if (!h264 && codec != protocol::VideoCodec::h265) {
+        return {};
+    }
+    const std::size_t header = h264 ? 1U : 2U;
+    References references{h264};
+    // A decoder keeps sets by ID: VPS, then SPS, then PPS, whatever their order.
+    for (const unsigned pass : {0U, 1U, 2U}) {
+        for (const auto& nal : parameter_sets) {
+            if (nal.size() < header) {
+                continue;
+            }
+            const unsigned type = h264 ? (nal[0] & 0x1fU) : ((nal[0] >> 1U) & 0x3fU);
+            const std::span<const std::uint8_t> payload{nal.data() + header, nal.size() - header};
+            if (pass == 0 && !h264 && type == 32) {
+                static_cast<void>(references.vps(payload));
+            } else if (pass == 1 && type == (h264 ? 7U : 33U) && payload.size() <= kMaxSpsBytes) {
+                ParsedSps parsed;
+                if (!(h264 ? h264_sps(payload, parsed) : h265_sps(payload, parsed))) {
+                    references.sps(parsed);
+                }
+            } else if (pass == 2 && type == (h264 ? 8U : 34U)) {
+                static_cast<void>(references.pps(payload));
+            }
+        }
+    }
+    return references.usable();
 }
 
 } // namespace aa::consumer::gpu

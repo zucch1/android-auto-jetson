@@ -207,12 +207,12 @@ inline std::vector<std::uint8_t> h264_sps(const H264Sps& sps) {
     return nal;
 }
 
-// A Baseline (CAVLC) PPS of ID `id` (0 unless given) on SPS 0.
+// A Baseline (CAVLC) PPS of ID `id` (0 unless given) on SPS `sps_id` (0 unless given).
 inline std::vector<std::uint8_t> h264_pps(bool redundant_pic_cnt_present = false, std::uint32_t id = 0,
-                                          bool bottom_poc_present = false) {
+                                          bool bottom_poc_present = false, std::uint32_t sps_id = 0) {
     BitWriter w;
     w.ue(id);      // pic_parameter_set_id
-    w.ue(0);       // seq_parameter_set_id
+    w.ue(sps_id);  // seq_parameter_set_id
     w.flag(false); // entropy_coding_mode_flag
     w.flag(bottom_poc_present); // bottom_field_pic_order_in_frame_present_flag
     w.ue(0);       // num_slice_groups_minus1

@@ -83,8 +83,9 @@ private:
         report_.execution = consumer::DecodeExecution::worker;
         report_.frames_delivered = source.pictures_delivered;
         report_.frames_lost_retention = source.lost_retention;
-        // Faults and stream changes lose accepted AUs the way capacity does.
-        report_.frames_lost_capacity = source.lost_fault + source.lost_stream_change;
+        // Faults, stream changes and units naming unknown parameter sets (#316)
+        // lose accepted AUs the way capacity does.
+        report_.frames_lost_capacity = source.lost_fault + source.lost_stream_change + source.lost_unknown_parameter_set;
         report_.frames_lost_eos = source.lost_eos;
         report_.frames_lost_close = source.lost_close;
         report_.frames_discarded_awaiting_idr = source.discarded_awaiting_idr;

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -126,6 +127,10 @@ struct AccessUnitInfo final {
     // header. A decoder would silently use a set with the same ID left over
     // from an earlier stream, such as the known IDR's.
     bool references_resolved{};
+    // The PPS IDs the unit's slices name, whether or not this unit defines them
+    // (#316: a decoder handle must know each, with its SPS, before the unit is
+    // queued to it).
+    std::set<std::uint32_t> slice_pps{};
 
     // Carries every parameter set a decoder needs to start here: SPS and PPS,
     // and for H.265 the VPS; when it has a picture, exactly the ones its
@@ -140,5 +145,12 @@ struct AccessUnitInfo final {
 // read and updated with the unit's parameter sets.
 [[nodiscard]] AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const std::uint8_t> annex_b,
                                                  SliceContext* context = nullptr);
+
+// The PPS IDs of `parameter_sets` (NALs, header included, as in
+// AccessUnitInfo::parameter_sets) whose SPS, and for H.265 that SPS's VPS, is
+// among them too: the IDs a decoder configured with exactly these sets can
+// decode a slice of. Order inside the list does not matter.
+[[nodiscard]] std::set<std::uint32_t> usable_pps(protocol::VideoCodec codec,
+                                                 const std::vector<std::vector<std::uint8_t>>& parameter_sets);
 
 } // namespace aa::consumer::gpu

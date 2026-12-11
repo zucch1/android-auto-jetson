@@ -1441,5 +1441,29 @@ TEST(BitstreamFraming, AParameterSetAfterThePictureIsAnotherAccessUnit) {
     EXPECT_EQ(info.framing, PictureFraming::several_pictures);
 }
 
+// #316: the PPS IDs a decoder given exactly these sets can decode, and the IDs
+// the slices of a unit name.
+TEST(Bitstream, UsablePpsNeedTheirSpsAndVpsAmongTheSets) {
+    for (const auto codec : {VideoCodec::h264, VideoCodec::h265}) {
+        SCOPED_TRACE(static_cast<int>(codec));
+        const KnownIdr* idr = find_known_idr(codec, 8, 1280, 720);
+        const auto info = inspect_access_unit(codec, idr->access_unit);
+        ASSERT_TRUE(info.references_resolved);
+        EXPECT_EQ(info.slice_pps, std::set<std::uint32_t>{0});
+        auto sets = info.parameter_sets;
+        EXPECT_EQ(usable_pps(codec, sets), std::set<std::uint32_t>{0});
+        std::reverse(sets.begin(), sets.end()); // order does not matter
+        EXPECT_EQ(usable_pps(codec, sets), std::set<std::uint32_t>{0});
+        sets.erase(sets.begin() + 1); // the SPS
+        EXPECT_TRUE(usable_pps(codec, sets).empty());
+    }
+    // An H.264 PPS on an SPS ID that was never defined.
+    auto sets = inspect_access_unit(VideoCodec::h264, find_known_idr(VideoCodec::h264, 8, 1280, 720)->access_unit)
+                    .parameter_sets;
+    sets.push_back(test::h264_pps(false, 1, false, 1));
+    sets.push_back(test::h264_pps(false, 2));
+    EXPECT_EQ(usable_pps(VideoCodec::h264, sets), (std::set<std::uint32_t>{0, 2}));
+}
+
 } // namespace
 } // namespace aa::consumer::gpu

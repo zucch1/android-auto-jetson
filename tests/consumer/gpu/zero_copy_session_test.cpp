@@ -1694,6 +1694,135 @@ TEST(ZeroCopySession, AChangedPictureParameterSetAloneAlsoReopens) {
     EXPECT_EQ(harness.session->report().pictures_published, 3U);
 }
 
+// #316: the known IDR with `extra` parameter sets (NALs, header included)
+// behind its own, ahead of its slices. Its slices still name only its own PPS.
+std::vector<std::uint8_t> idr_with_extra_sets(const std::vector<std::vector<std::uint8_t>>& extra,
+                                              bool change_own_pps = false) {
+    const auto au = idr_au();
+    auto sets = inspect_access_unit(VideoCodec::h264, au).parameter_sets;
+    if (change_own_pps) {
+        sets.back().back() ^= 0x01; // another definition of the same PPS ID
+    }
+    sets.insert(sets.end(), extra.begin(), extra.end());
+    for (std::size_t at = 0; at + 3 < au.size(); ++at) {
+        if (au[at] == 0 && au[at + 1] == 0 && au[at + 2] == 1 && (au[at + 3] & 0x1fU) == 5) {
+            auto result = annex_b_of(sets);
+            result.insert(result.end(), {0, 0, 1});
+            result.insert(result.end(), au.begin() + static_cast<std::ptrdiff_t>(at + 3), au.end());
+            return result;
+        }
+    }
+    return {};
+}
+
+// A P slice at macroblock 0 of the known IDR's stream that names PPS `pps_id`.
+std::vector<std::uint8_t> p_au_on_pps(std::uint32_t pps_id) {
+    SliceContext context;
+    static_cast<void>(inspect_access_unit(VideoCodec::h264, idr_au(), &context));
+    const auto& sps = context.sps.begin()->second;
+    return annex_b_of({test::h264_slice({.frame_num = 1,
+                                         .poc_lsb = 2,
+                                         .pps_id = pps_id,
+                                         .frame_num_bits = sps.frame_num_bits,
+                                         .poc_lsb_bits = sps.poc_type == 0 ? sps.poc_lsb_bits : 0U})});
+}
+
+// Whether the decoder was last given `data`.
+bool last_queued(Harness& harness, const std::vector<std::uint8_t>& data) {
+    const auto payloads = harness.decoder->output_payloads();
+    return !payloads.empty() && payloads.back() == data;
+}
+
+// #316: a unit whose slice names a PPS the decoder handle does not know (or
+// one whose SPS it lacks) never reaches the decoder. The stream recovers at the
+// next self-configuring IDR, as after a lost unit, without a fault.
+void expect_dropped_then_recovered(Harness& harness, const std::vector<std::uint8_t>& bad, std::uint64_t opens) {
+    const auto before = harness.decoder->output_payloads();
+    const auto earlier = std::count(before.begin(), before.end(), bad); // decoded by an earlier handle
+    ASSERT_TRUE(harness.submit(bad)) << harness.session->report().last_refusal;
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().awaiting_idr; }));
+    EXPECT_EQ(harness.session->report().lost_unknown_parameter_set, 1U);
+    EXPECT_TRUE(harness.saw_event("\"cause\":\"unknown_parameter_set\""));
+    const auto payloads = harness.decoder->output_payloads();
+    EXPECT_EQ(payloads.size(), before.size());
+    const auto rejected = harness.submit(p_au());
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error().code(), ErrorCode::ipc_consumer_rejected);
+    // Recovery: the next IDR, then decoding goes on.
+    ASSERT_TRUE(harness.submit(idr_au())) << harness.session->report().last_refusal;
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.session->end_of_stream().has_value());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }));
+    const auto report = harness.session->report();
+    EXPECT_FALSE(report.worker_fault) << report.last_refusal;
+    EXPECT_FALSE(report.awaiting_idr);
+    EXPECT_EQ(report.opens, opens);
+    const auto after = harness.decoder->output_payloads();
+    EXPECT_EQ(std::count(after.begin(), after.end(), bad), earlier);
+    ASSERT_GE(after.size(), 2U);
+    EXPECT_EQ(after[after.size() - 2], idr_au());
+    EXPECT_EQ(after.back(), p_au());
+}
+
+
+TEST(ZeroCopySession, ASliceNamingAnUnknownPpsIsDroppedAndTheStreamRecoversAtTheNextIdr) {
+    Harness harness;
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return last_queued(harness, p_au()); }));
+    expect_dropped_then_recovered(harness, p_au_on_pps(1), 1);
+}
+
+// PPS 1 is defined with the handle's configuration, but on SPS 1, which never was.
+TEST(ZeroCopySession, ASliceWhosePpsNamesAnUnknownSpsIsDropped) {
+    Harness harness;
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_with_extra_sets({test::h264_pps(false, 1, false, 1)})));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return last_queued(harness, p_au()); }));
+    expect_dropped_then_recovered(harness, p_au_on_pps(1), 1);
+}
+
+// PPS 1 was known to the first handle only: the second opened for a changed
+// PPS 0 and was never given PPS 1, though the stream defined it earlier.
+TEST(ZeroCopySession, AfterAReopenAPpsKnownOnlyToTheRetiredHandleIsDropped) {
+    Harness harness;
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_with_extra_sets({test::h264_pps(false, 1)})));
+    ASSERT_TRUE(harness.submit(p_au_on_pps(1))); // fine on the first handle
+    const auto changed = idr_with_extra_sets({}, true);
+    ASSERT_TRUE(harness.submit(changed));
+    ASSERT_TRUE(harness.pump_until([&] {
+        return harness.session->report().opens == 2 && last_queued(harness, changed);
+    }));
+    EXPECT_EQ(harness.session->report().lost_unknown_parameter_set, 0U);
+    // The recovery IDR changes PPS 0 back: a third handle.
+    expect_dropped_then_recovered(harness, p_au_on_pps(1), 3);
+}
+
+// A stream that keeps naming sets it never gave the decoder, with no inter
+// picture decoded between recoveries, is refused on the third time.
+TEST(ZeroCopySession, AStreamThatKeepsNamingUnknownSetsIsRefused) {
+    Harness harness;
+    harness.release_delivered = true;
+    harness.open();
+    for (int episode = 1; episode <= 3; ++episode) {
+        SCOPED_TRACE(episode);
+        ASSERT_TRUE(harness.submit(idr_au())) << harness.session->report().last_refusal;
+        ASSERT_TRUE(harness.submit(p_au_on_pps(1)));
+        ASSERT_TRUE(harness.pump_until([&] {
+            return harness.session->report().lost_unknown_parameter_set == static_cast<std::uint64_t>(episode);
+        }));
+    }
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); }));
+    EXPECT_EQ(*harness.session->report().worker_fault, ErrorCode::codec_unsupported);
+    EXPECT_NE(harness.session->report().last_refusal.find("unknown_parameter_set"), std::string::npos);
+}
+
 TEST(ZeroCopySession, AMissingPictureLeavesTheEndDrainIncompleteAndCounted) {
     test::MockKnobs knobs;
     knobs.drop_timestamp = 17; // the second stream AU

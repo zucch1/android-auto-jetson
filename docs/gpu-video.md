@@ -653,6 +653,14 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
     concealed by the decoder, before its continuation shows the split (that unit has no slice at macroblock 0, or
     starts a new picture); at most that one picture was shown wrong, and the stream stops. `queue_output()`
     still copies each unit into exactly one buffer and refuses a unit that does not fit, never splitting it.
+  - **A slice must name a parameter set its handle knows (#316).** A handle knows only the sets of the unit it
+    opened from (a change reopens, so never those of the handle it replaced). A unit with a slice naming a PPS
+    outside them, or a PPS whose SPS (H.265: whose VPS) is outside them, never reaches the decoder: the owner drops
+    it and every unit behind it up to the next entry point, logs one `gpu_access_unit_dropped` line per episode
+    (cause `unknown_parameter_set`), counts them in `lost_unknown_parameter_set` and raises the usual loss
+    (`awaiting_idr`, `ipc_consumer_rejected` from `pump()`), so the caller requests an IDR as for any lost unit.
+    The third episode in a row with no inter picture decoded between them stops the path with `codec_unsupported`
+    (cause `access_unit:unknown_parameter_set`): such a stream does not carry the sets it uses.
   - **The built-in picture runs under the same mode.** The controls last for the handle, and the built-in known IDR
     (§8 "Opening a qualified-layout handle") is decoded on it before the stream's first access unit. So
     `DISABLE_DPB` is asked only when the stream's SPS **and** the known IDR's own SPS prove it

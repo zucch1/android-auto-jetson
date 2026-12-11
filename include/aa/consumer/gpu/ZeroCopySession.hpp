@@ -150,6 +150,10 @@ struct ZeroCopyReport final {
     std::uint64_t lost_stream_change{};
     std::uint64_t lost_fault{};
     std::uint64_t discarded_awaiting_idr{};
+    // #316: units the owner dropped because a slice named a PPS (or its SPS)
+    // the decoder handle did not know, and the units behind them up to the
+    // next entry point.
+    std::uint64_t lost_unknown_parameter_set{};
     std::uint64_t opens{}; // handles armed
     std::uint64_t faults{};
     bool awaiting_idr{};
