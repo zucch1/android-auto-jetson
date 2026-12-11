@@ -63,11 +63,12 @@ bounded schema validation and durable replacement. The trust store is
 plaintext on disk. Store summaries use redacted labels.
 
 Wired admission compares the approved USB descriptor identity. A serial-backed
-approval can reconnect on another port. An explicit port-only approval is the
-weaker tier for serial-less devices and covers indistinguishable devices
-presenting that descriptor tuple on the same port. USB descriptors can be
-spoofed by someone with physical access. Wireless enrolment binds a live
-Bluetooth peer and adapter to explicit numeric-comparison consent. The helper
+approval can reconnect on another port. The trust-store API supports an explicit
+port-only grant for a USB descriptor tuple on a single port. Production enrolment
+rejects serial-less candidates, and the managed wired worker requires a USB
+serial on approved records. USB descriptors can be spoofed by someone with
+physical access. Wireless enrolment binds a live Bluetooth peer and adapter to
+explicit numeric-comparison consent. The helper
 acknowledges the bond before the receiver persists approval. Subsequent
 wireless projection also requires the approved-peer handoff. Each AP activation
 generates a fresh in-memory SSID and 63-character WPA2 passphrase conveyed over
@@ -188,9 +189,10 @@ credential scanning, including the exact-path and digest rule.
 The source-tree scanner recognizes key and certificate PEM armor, selected
 GitHub token formats, historical HU filenames and pinned historical HU
 digests, including supported re-encodings. It rejects symlinks, special files
-and unreadable entries outside its top-level local metadata and build
-exclusions. Coverage excludes Git history, arbitrary binary containers and
-unrecognized secret formats.
+and unreadable entries outside Git metadata and known top-level local
+directories. In Git checkouts, it skips those directories only when ignored
+and free of tracked paths. It also skips them in source archives. Coverage
+excludes Git history, arbitrary binary containers and unrecognized secret formats.
 
 The host profile uses disposable fixtures. Installed-system hardening and
 storage retention remain deployment checks. Observed-sysroot ELF/runtime

@@ -21,7 +21,9 @@ Rejects:
 - recognizable re-encodings of that same removed certificate/private key:
   raw DER, whitespace-stripped base64 or hex of any of the above (decoded, then
   matched again as digest or PEM armor; decodes nest),
-- any symlink outside the excluded top-level development/cache directories;
+- any symlink outside Git metadata and known top-level development/cache
+  directories. In Git checkouts these directories are excluded only when
+  ignored and free of tracked paths;
   symlinks are reported as `symlink-present`,
 - non-regular filesystem entries (for example FIFOs), reported as
   `non-regular-source`.
@@ -57,6 +59,7 @@ import binascii
 import hashlib
 import re
 import stat
+import subprocess
 import sys
 from typing import Final
 
@@ -83,7 +86,7 @@ PEM_BLOCK: Final = re.compile(
     rb'(.*?)'
     rb'-----END (?:[A-Z0-9]+ )*(?:PRIVATE KEY|CERTIFICATE)-----', re.DOTALL)
 HEX: Final = re.compile(rb'[0-9a-fA-F]+')
-EXCLUDED: Final = frozenset(('.git', '.omo', '.claude', 'build', '.local'))
+LOCAL_DIRECTORIES: Final = ('.omo', '.claude', 'build', '.local')
 MAX_DERIVED: Final = 16
 COMPATIBILITY_DIRECTORY: Final = Path('third_party/compat-credentials')
 # The removed reference remains denied. An entry here would identify one
@@ -139,6 +142,37 @@ def hits(data: bytes, *, permit_public_pem: bool = False) -> bool:
     return False
 
 
+def excluded_directories(root: Path, names: list[str]) -> set[str]:
+    candidates = [name for name in LOCAL_DIRECTORIES
+                  if name in names and not (root / name).is_symlink()]
+    metadata = root / '.git'
+    if metadata.is_symlink():
+        return set()
+    if not metadata.exists():
+        return set(candidates)
+
+    paths = [name + '/' for name in candidates]
+    tracked = subprocess.run(
+        ['git', 'ls-files', '--cached', '-z', '--', '.git', *paths],
+        cwd=root, capture_output=True, check=True, timeout=30)
+    excluded = {'.git'}
+    if not paths:
+        return excluded
+
+    tracked_dirs = {path.partition(b'/')[0] for path in tracked.stdout.split(b'\0')}
+    ignored = subprocess.run(
+        ['git', 'check-ignore', '-z', '--stdin'], cwd=root, capture_output=True,
+        input=b''.join(path.encode('ascii') + b'\0' for path in paths), timeout=30)
+    if ignored.returncode not in (0, 1):
+        raise OSError('cannot determine Git ignore status')
+    ignored_paths = set(ignored.stdout.split(b'\0'))
+    for name in candidates:
+        encoded = name.encode('ascii')
+        if encoded not in tracked_dirs and encoded + b'/' in ignored_paths:
+            excluded.add(name)
+    return excluded
+
+
 def rejection(root: Path) -> str | None:
     """Return a distinct rejection reason; fail closed on invalid/partial scans.
 
@@ -159,8 +193,10 @@ def rejection(root: Path) -> str | None:
 
     for directory, subdirectories, files in root.walk(on_error=raise_error):
         if directory == root:
-            subdirectories[:] = [name for name in subdirectories if name not in EXCLUDED]
-            files = [name for name in files if name not in EXCLUDED]
+            excluded = excluded_directories(root, subdirectories)
+            subdirectories[:] = [name for name in subdirectories if name not in excluded]
+            if '.git' in excluded and '.git' in files:
+                files.remove('.git')
         for name in subdirectories:
             if (directory / name).is_symlink():
                 return 'symlink-present'
@@ -204,7 +240,7 @@ def main() -> int:
     except ValueError:
         print('tls-key-scan: FAIL invalid-root')
         return 1
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         print('tls-key-scan: FAIL unreadable-source')
         return 1
     if rejected is not None:

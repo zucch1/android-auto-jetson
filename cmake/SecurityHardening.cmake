@@ -55,6 +55,8 @@ set_tests_properties(
     security_hardening_video_peer security_hardening_input_peer security_hardening_helper_authority
     security_hardening_unknown_device security_hardening_trust_store
     PROPERTIES FAIL_REGULAR_EXPRESSION "\\[==========\\] 0 tests from 0 test (suites|cases) ran\\.")
+set_property(TEST security_hardening_trust_store APPEND PROPERTY FAIL_REGULAR_EXPRESSION
+    "\\[  SKIPPED \\] StorePermissions\\.UnownedParentDirectoryFailsClosed")
 # Preserve the isolation used by the source suites for their timed IPC work.
 set_tests_properties(security_hardening_ipc_authority security_hardening_helper_authority
     PROPERTIES RUN_SERIAL TRUE)
