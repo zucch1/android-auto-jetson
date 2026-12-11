@@ -156,6 +156,7 @@ void WiredSession::reset_link() noexcept {
     if (config_.content_margins) config_.content_margins->end();
     ++link_epoch_;
     link_discovery_ = discovery_insets_;
+    link_advertised_.reset();
     if (live_insets_queued_) settle_live_insets(live_insets_queued_->id, false);
     if (live_insets_sent_) settle_live_insets(live_insets_sent_->id, false);
     live_insets_queued_.reset();
@@ -437,7 +438,9 @@ core::Result<std::size_t> WiredSession::announce_services() {
             }
         }
     }
-    return send_payload(discovery);
+    auto sent = send_payload(discovery);
+    if (sent && !config_.content_margins) link_advertised_ = link_discovery_ ? link_discovery_->id : 0U;
+    return sent;
 }
 
 core::Result<std::size_t> WiredSession::send_version_request(std::uint16_t major,

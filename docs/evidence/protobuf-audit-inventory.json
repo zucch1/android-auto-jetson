@@ -66420,12 +66420,12 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "669",
+      "lines": "672",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "if (auto sent = announce_services(); !sent) {",
-      "lines": "676",
+      "lines": "679",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -67003,7 +67003,7 @@
      "evidence": [
       {
        "contains": "if (auto sent = announce_services(); !sent) {",
-       "lines": "676",
+       "lines": "679",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67022,7 +67022,7 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "669",
+      "lines": "672",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -67061,7 +67061,7 @@
      "evidence": [
       {
        "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-       "lines": "562",
+       "lines": "565",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67082,12 +67082,12 @@
     "citations": [
      {
       "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-      "lines": "562",
+      "lines": "565",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "request = protocol::decode_in_band_channel_open_request(message.payload);",
-      "lines": "564",
+      "lines": "567",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -67781,7 +67781,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "980",
+       "lines": "983",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67811,7 +67811,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "980",
+      "lines": "983",
       "path": "src/app/WiredSession.cpp"
      },
      {

@@ -343,7 +343,8 @@ TEST(ManagedSupervisor, WorkerLinkResetIsReadBeforeApplyNowSettlesTheTurn) {
 
     // One turn: the bus delivers the path report, the worker its reset.
     rig.h.on_cycle = [&] { EXPECT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false)); };
-    rig.queue.push_back(aa::tools::link_reset_status(0));
+    rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.queue.push_back(aa::tools::link_advertised_status(0));
     rig.h.step();
     EXPECT_EQ(rig.status("outcome"), "failed");
     EXPECT_EQ(rig.status("reason"), "link_reset");
@@ -362,7 +363,8 @@ TEST(ManagedSupervisor, ARelinkThatAdvertisedTheLatestInsetsKeepsThemApplied) {
     ASSERT_EQ(rig.status("outcome"), "applying");  // the insets are in flight
     const auto id = rig.sent.back().id;
     // The old link drops the request unanswered; the new link advertises it.
-    rig.queue.push_back(aa::tools::link_reset_status(id));
+    rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.queue.push_back(aa::tools::link_advertised_status(id));
     rig.queue.push_back(aa::tools::live_insets_status(id, false));
     rig.h.step();
     EXPECT_TRUE(rig.queue.empty());
@@ -375,7 +377,8 @@ TEST(ManagedSupervisor, ARelinkThatAdvertisedTheLatestInsetsKeepsThemApplied) {
     EXPECT_EQ(rig.call(), ipc::LiveApply::Reply::nothing_to_apply);
 
     // A relink after the batch settled changes nothing either.
-    rig.queue.push_back(aa::tools::link_reset_status(id));
+    rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.queue.push_back(aa::tools::link_advertised_status(id));
     rig.h.step();
     EXPECT_EQ(rig.status("outcome"), "applied");
     EXPECT_EQ(rig.finished.size(), 1U);
@@ -393,7 +396,8 @@ TEST(ManagedSupervisor, AWorkerStatusBacklogIsReadBeforeTheBatchSettles) {
     for (int i = 0; i < 12; ++i) rig.queue.push_back(aa::tools::live_insets_status(9000, false));
     rig.queue.push_back(aa::tools::live_insets_status(rig.sent.back().id, true));
     for (int i = 0; i < 13; ++i) rig.queue.push_back(aa::tools::live_insets_status(9000, false));
-    rig.queue.push_back(aa::tools::link_reset_status(0));
+    rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.queue.push_back(aa::tools::link_advertised_status(0));
     rig.h.step();
     EXPECT_TRUE(rig.queue.empty());
     EXPECT_EQ(rig.status("outcome"), "failed");

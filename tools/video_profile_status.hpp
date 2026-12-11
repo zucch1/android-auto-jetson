@@ -19,18 +19,20 @@ inline constexpr std::string_view kVideoSelectionTimeoutToken = "selection_timeo
 inline constexpr std::string_view kVideoSelectionResetToken = "selection_reset";
 // Apply now (#221): the phone echoed, or did not echo, the live insets
 // request `<id>` ("insets_applied <id>"), and the worker's phone link was
-// replaced inside the session ("link_reset <id>": the new link advertised the
-// discovery insets of request `<id>`, or the launch screen for 0; #361).
+// replaced inside the session ("link_reset"), and that new link sent its
+// service discovery with the discovery insets of request `<id>`, or the
+// launch screen for 0 ("link_advertised <id>"; #361).
 inline constexpr std::string_view kLiveInsetsAppliedToken = "insets_applied";
 inline constexpr std::string_view kLiveInsetsFailedToken = "insets_failed";
 inline constexpr std::string_view kLinkResetToken = "link_reset";
+inline constexpr std::string_view kLinkAdvertisedToken = "link_advertised";
 
 inline std::string live_insets_status(std::uint32_t id, bool applied) {
     return std::string{applied ? kLiveInsetsAppliedToken : kLiveInsetsFailedToken} + " " + std::to_string(id);
 }
 
-inline std::string link_reset_status(std::uint32_t advertised) {
-    return std::string{kLinkResetToken} + " " + std::to_string(advertised);
+inline std::string link_advertised_status(std::uint32_t advertised) {
+    return std::string{kLinkAdvertisedToken} + " " + std::to_string(advertised);
 }
 
 struct LiveInsetsStatus final {
@@ -60,10 +62,10 @@ inline std::optional<LiveInsetsStatus> parse_live_insets_status(std::string_view
     return std::nullopt;
 }
 
-// Parses a link_reset_status() token: the request whose discovery insets the
-// new link advertised (0: the launch screen). nullopt for anything else.
-inline std::optional<std::uint32_t> parse_link_reset_status(std::string_view token) {
-    return parse_status_id(token, kLinkResetToken);
+// Parses a link_advertised_status() token: the request whose discovery
+// insets the new link advertised (0: the launch screen). nullopt otherwise.
+inline std::optional<std::uint32_t> parse_link_advertised_status(std::string_view token) {
+    return parse_status_id(token, kLinkAdvertisedToken);
 }
 
 inline bool send_video_profile_status(int fd, std::string_view status) {

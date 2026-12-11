@@ -143,7 +143,7 @@ protected:
         connect(identity);
     }
     // Attaches the transport as a new link and brings it up to projecting.
-    void connect(const aa::trust::PhoneIdentity& identity) {
+    void connect(const aa::trust::PhoneIdentity& identity, const std::function<void()>& before_discovery = {}) {
         if (session.authenticated()) {
             // A second link (an in-session USB reconnect): a fresh phone end.
             ASSERT_TRUE(session.apply(aa::session::Event::link_lost));
@@ -175,6 +175,7 @@ protected:
         ASSERT_TRUE(session.authenticated());
         ASSERT_TRUE(phone->is_active());
         (void)drain();
+        if (before_discovery) before_discovery();
         ASSERT_TRUE(session.announce_services());
         auto discovery_messages = drain();
         ASSERT_EQ(discovery_messages.size(), 1U);
@@ -327,15 +328,18 @@ TEST_F(WiredIdrIo, ANewLinkAdvertisesTheLatestDiscoveryInsets) {
     // supervisor gave, fixed when the link is attached.
     ASSERT_TRUE(advertised);
     const auto launch = *advertised;
-    EXPECT_EQ(session.link_discovery_insets(), 0U);
+    EXPECT_EQ(session.link_advertised_insets(), std::optional<std::uint32_t>{0U});
     const aa::config::ScreenInsets content{0, 0, 200, 0};
     const aa::config::ScreenInsets stable{10, 0, 0, 0};
     // Wider than the screen: refused, and nothing changes.
     EXPECT_FALSE(session.set_discovery_insets(4, {0, 0, 5000, 0}, {}));
     EXPECT_TRUE(session.set_discovery_insets(5, content, stable));
-    EXPECT_EQ(session.link_discovery_insets(), 0U);  // this link keeps its screen
-    connect(aa::trust::PhoneIdentity{"idr-io-synthetic"});
-    EXPECT_EQ(session.link_discovery_insets(), 5U);
+    EXPECT_EQ(session.link_advertised_insets(), std::optional<std::uint32_t>{0U});  // this link keeps its screen
+    connect(aa::trust::PhoneIdentity{"idr-io-synthetic"}, [&] {
+        // Attached, discovery not sent yet: nothing advertised (#367).
+        EXPECT_EQ(session.link_advertised_insets(), std::nullopt);
+    });
+    EXPECT_EQ(session.link_advertised_insets(), std::optional<std::uint32_t>{5U});
     ASSERT_TRUE(advertised);
     auto expected = launch;
     expected.content_insets = content;
@@ -343,7 +347,7 @@ TEST_F(WiredIdrIo, ANewLinkAdvertisesTheLatestDiscoveryInsets) {
     EXPECT_EQ(*advertised, expected);  // only the insets differ
     // A later request is for the link after this one.
     EXPECT_TRUE(session.set_discovery_insets(6, {}, {}));
-    EXPECT_EQ(session.link_discovery_insets(), 5U);
+    EXPECT_EQ(session.link_advertised_insets(), std::optional<std::uint32_t>{5U});
 }
 
 TEST_F(WiredContentMarginsIo, ContentMarginsOwnTheDiscoveryScreen) {

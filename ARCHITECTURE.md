@@ -248,9 +248,11 @@ the session re-checks it against the running stream before sending, and the
 phone's echo confirms only that request (worker token `insets_applied <id>`).
 Each request also carries the insets in the advertised primary's pixels: the
 worker advertises the latest of them on every new link after an in-worker USB
-reconnect and reports `link_reset <id>` naming the request it advertised, so
-the supervisor settles the insets against the new link without sending again
-(#361). A changed
+reconnect. It reports `link_reset` when the link attaches and
+`link_advertised <id>` once that link's service discovery went out, so the
+supervisor updates its advertised screen and settles the insets against the
+new link without sending again (#361). A plan the phone already lays out
+still moves that target, as a discovery-only request. A changed
 video path switches the display's plan inside the
 projection; the display's next `RequestIdrRecovery` becomes a forced focus
 transition (`IdrRecoveryCoordinator::force_transition`, handoff kind

@@ -220,7 +220,7 @@ class WiredSession final {
     // One settled request (oldest first), once each.
     [[nodiscard]] std::optional<LiveInsetsResult> take_live_insets_result(std::chrono::steady_clock::time_point now);
     // Counts links (attach_transport). Insets confirmed on an earlier link
-    // are gone with it; the new link advertises link_discovery_insets().
+    // are gone with it; the new link advertises its discovery insets.
     [[nodiscard]] std::uint64_t link_epoch() const noexcept { return link_epoch_; }
     // #361: the content and stable insets every later link advertises at
     // service discovery, from the live insets request `id`, given in the
@@ -230,9 +230,10 @@ class WiredSession final {
     // Not for a session with content margins (they own its screen).
     [[nodiscard]] bool set_discovery_insets(std::uint32_t id, const config::ScreenInsets& content,
                                             const config::ScreenInsets& stable);
-    // The request whose discovery insets this link advertises: the latest
-    // accepted when the link was attached. 0: the configured screen.
-    [[nodiscard]] std::uint32_t link_discovery_insets() const noexcept { return link_discovery_ ? link_discovery_->id : 0; }
+    // The request whose discovery insets this link's service discovery
+    // response carried (the latest accepted when the link was attached; 0:
+    // the configured screen). nullopt until that response was sent.
+    [[nodiscard]] std::optional<std::uint32_t> link_advertised_insets() const noexcept { return link_advertised_; }
     [[nodiscard]] bool video_projecting() const noexcept;
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_video_profile() const noexcept;
     // During an outbound message, success admits a coalesced pending request;
@@ -339,6 +340,7 @@ class WiredSession final {
     };
     std::optional<DiscoveryInsets> discovery_insets_{};  // the latest accepted
     std::optional<DiscoveryInsets> link_discovery_{};    // this link's
+    std::optional<std::uint32_t> link_advertised_{};
     void reset_owned_av() noexcept;
     [[nodiscard]] core::Result<std::size_t>
     send_payload(const protocol::ServiceDiscoveryResponse &response);

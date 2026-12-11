@@ -1254,6 +1254,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     std::deque<std::string> pending_status;
     std::uint64_t reported_link_epoch = 0;
     std::uint32_t link_resets = 0;  // link_reset tokens sent this session
+    bool advertisement_owed = false;  // link_advertised for the current link
     auto service_video_recovery = [&]() -> bool {
         if (in_video_recovery) {
             return true;
@@ -1289,16 +1290,23 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             }
         }
         // A new link inside this worker: insets confirmed on the old one are
-        // gone, and the new one advertises the discovery insets of the
-        // request named in the token (#356 P2-1, #361). Checked before taking
-        // a request, so one planned for the old link is refused here instead
-        // of reaching the new one (round 5 P2-3).
+        // gone (#356 P2-1). Checked before taking a request, so one planned
+        // for the old link is refused here instead of reaching the new one
+        // (round 5 P2-3). Once the new link's service discovery went out,
+        // the supervisor learns which insets it advertised (#361).
         if (session.link_epoch() != reported_link_epoch) {
             if (reported_link_epoch != 0) {
-                pending_status.push_back(aa::tools::link_reset_status(session.link_discovery_insets()));
+                pending_status.push_back(std::string{aa::tools::kLinkResetToken});
                 ++link_resets;
+                advertisement_owed = true;
             }
             reported_link_epoch = session.link_epoch();
+        }
+        if (advertisement_owed) {
+            if (const auto advertised = session.link_advertised_insets()) {
+                pending_status.push_back(aa::tools::link_advertised_status(*advertised));
+                advertisement_owed = false;
+            }
         }
         if (std::optional<aa::tools::VideoHandoffInsets> insets; [&] {
                 const std::lock_guard lock(g_live_insets_mutex);
@@ -1311,7 +1319,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             if (!session.set_discovery_insets(request.id, request.discovery_content, request.discovery_stable)) {
                 log_line_nonblocking("{\"event\":\"live_insets\",\"outcome\":\"discovery_refused\"}");
             }
-            if (aa::tools::live_insets_for_link(request, link_resets)) {
+            if (request.discovery_only) {
+                // Nothing to send live and no answer (#367).
+            } else if (aa::tools::live_insets_for_link(request, link_resets)) {
                 session.queue_live_insets(request);
             } else {
                 pending_status.push_back(aa::tools::live_insets_status(request.id, false));

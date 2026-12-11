@@ -132,15 +132,18 @@ public:
     // Records the answer; the batch settles at the next tick().
     void insets_result(std::uint32_t id, bool applied, Clock::time_point now);
     // The phone link under the running session was replaced inside the
-    // session (a wired worker's USB reconnect). The new link advertised the
-    // insets of the send_insets() request `advertised` (its discovery
-    // insets; #361), or the launch screen for 0. Insets confirmed on the old
+    // session (a wired worker's USB reconnect). Insets confirmed on the old
     // link are gone and a request in flight cannot be confirmed: the insets
-    // this open batch applies or applied settle against what the new link
-    // advertised, applied when it has the latest target and failed with
-    // link_reset otherwise. Nothing is sent again. Records only; the batch
-    // settles at the next tick().
-    void link_reset(std::uint32_t advertised, Clock::time_point now);
+    // this open batch applies or applied wait for link_advertised(), at most
+    // kStreamWaitTimeout, then fail with link_reset. Nothing is sent again.
+    void link_reset(Clock::time_point now);
+    // The new link sent its service discovery with the discovery insets of
+    // the send_insets() request `advertised`, or the launch screen for 0
+    // (#361). ContentMargins::advertised() reports them from now on, and a
+    // waiting insets part is applied when the link advertised the batch's
+    // latest target, failed with link_reset otherwise. Records only; the
+    // batch settles at the next tick().
+    void link_advertised(std::uint32_t advertised, Clock::time_point now);
     // A path switch waits for its keyframe: RequestIdrRecovery forces one.
     [[nodiscard]] bool path_switch_waiting() const noexcept { return path_.state == State::in_progress; }
     // The projection stopped (StopProjection, mode or transport change,
@@ -209,20 +212,22 @@ private:
         std::optional<Insets> confirmed{};
         config::ScreenExtent stream{};
     };
-    // What a link that replaced another inside the session advertised, in
-    // reference pixels (nullopt: an older request's, not known here). No
-    // entry for a key: the launch screen.
-    struct LinkScreen final {
-        SessionKey session{};
-        std::optional<Insets> reference{};
-    };
-    // The latest request sent, for link_reset(): a new link advertises its
-    // discovery insets once the worker has read it.
+    // The latest request the worker got (live or discovery-only): a new
+    // link advertises its discovery insets once the worker has read it.
     struct Sent final {
         std::uint32_t id{};
-        Insets reference{};
+        Insets discovery{};  // in the advertised primary's pixels
         std::uint64_t generation{};
     };
+    // The insets the session's launch screen advertised.
+    struct Launch final {
+        std::uint64_t generation{};
+        std::optional<config::ScreenInsets> content{}, stable{};
+    };
+    [[nodiscard]] const Launch& launch_insets();
+    // Gives the worker `reference` as its discovery insets when its latest
+    // differ, without a live send (the phone already lays them out).
+    void update_discovery(const Insets& reference);
     // One part of a batch and why it failed or was deferred.
     struct Axis final {
         State state{State::none};
@@ -269,8 +274,10 @@ private:
     std::optional<Desired> insets_desired_{};
     std::optional<InFlight> insets_in_flight_{};
     std::optional<PhoneInsets> phone_insets_{};
-    std::optional<LinkScreen> link_screen_{};
     std::optional<Sent> last_sent_{};
+    std::optional<Launch> launch_{};
+    // The insets part waits for the replaced link's advertisement.
+    std::optional<Clock::time_point> link_deadline_{};
     // The latest insets target planned (reference pixels).
     std::optional<Insets> insets_target_{};
     std::uint32_t next_insets_id_{1};
