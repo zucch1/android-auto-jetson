@@ -1674,14 +1674,6 @@ def _run_cli(args) -> int:
             return moving_map.adb_runner(args.serial, cancel=cancel)(*a)
         return _adb(args.serial, *a)
 
-    def deadline_adb(probe_deadline: float):
-        def _run_adb(*a: str) -> subprocess.CompletedProcess:
-            remaining = probe_deadline - time.monotonic()
-            if remaining <= 0:
-                return subprocess.CompletedProcess(["adb", *a], 1, "", "teardown probe deadline expired")
-            return moving_map.adb_runner(args.serial, timeout=remaining)(*a)
-        return _run_adb
-
     workload = moving_map.MovingMap(phone_adb, media_uri=args.media_uri,
                                     media_type=args.media_type,
                                     media_component=args.media_component, geo_uri=args.geo_uri,
@@ -1692,20 +1684,21 @@ def _run_cli(args) -> int:
         """Wireless: prove the receiver's AP session peer belongs to this cabled phone."""
         interface = args.ap_interface
         deadline, reason = time.monotonic() + ADB_BIND_TIMEOUT_S, "adb_unreachable"
+        bind_adb = transport.deadline_adb(args.serial, deadline, cancel=lambda: bool(stop))
         while not stop and time.monotonic() < deadline:
             if receiver.poll() is not None:
                 # A receiver crash is a product failure, not an adb harness block.
                 run["failure"] = "receiver exited before adb was bound"
                 return False
             matched, reason = transport.verify_bound_session(
-                receiver.pid, interface, phone_adb, deadline=deadline)
+                receiver.pid, interface, bind_adb, deadline=deadline)
             if matched:
                 base["link"]["adb_bound"] = True
-                base["link"]["before"] = transport.link_snapshot(phone_adb)
-                base["link"]["phone_power"]["before"] = transport.phone_power_snapshot(phone_adb)
-                base["phone_model"] = phone_adb("shell", "getprop", "ro.product.model").stdout.strip()
+                base["link"]["before"] = transport.link_snapshot(bind_adb)
+                base["link"]["phone_power"]["before"] = transport.phone_power_snapshot(bind_adb)
+                base["phone_model"] = bind_adb("shell", "getprop", "ro.product.model").stdout.strip()
                 return True
-            stop.sleep(1.0)
+            stop.sleep(min(1.0, deadline - time.monotonic()))
         run["adb_failure"] = reason
         return False
 
@@ -1831,7 +1824,7 @@ def _run_cli(args) -> int:
         if wireless:
             if base["link"]["adb_bound"]:
                 probe_deadline = time.monotonic() + transport.TEARDOWN_PROBE_BUDGET_S
-                probe_adb = deadline_adb(probe_deadline)
+                probe_adb = transport.deadline_adb(args.serial, probe_deadline)
                 ok, reason = False, "adb_session_peer_unknown"
                 receiver_proc = children[0] if children else None
                 try:
@@ -2030,8 +2023,11 @@ def main(argv: list[str]) -> int:
         return _check_cli(args)
     if args.command == "analyze":
         result = analyze_dir(Path(args.dir))
+        if result["verdict"] == "PASS":
+            _print_summary({**result, "verdict": "OFFLINE_ONLY"})
+            return 0
         _print_summary(result)
-        return 0 if result["verdict"] == "PASS" else 1
+        return 1
     if args.duration <= 0:
         parser.error("--duration must be positive")
     if not args.build_dir:

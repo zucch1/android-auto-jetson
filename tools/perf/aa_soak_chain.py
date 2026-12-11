@@ -22,6 +22,10 @@ not PASS stops the chain; later stages get a ``stage-<N>s-not-run.json``. The
 60 s stage is retired (the #137 gate out): the drive smoke runs before the
 chain instead.
 
+Each successful wireless launch must also prove its cabled, AP-bound link
+across the stage's measured window. A gap BLOCKS the stage and is recorded
+in ``stage-<N>s-wireless-evidence.json``.
+
 Everything for a stage lands in ``--out``: ``stage-<N>s-command.json``,
 ``-console.log``, ``-build-watch.jsonl`` (5 s process watch while the stage
 runs), ``-result.json``, ``-capture.json`` and ``-logs/`` (exported as
@@ -66,6 +70,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import signal
 import subprocess
@@ -76,6 +81,7 @@ from pathlib import Path
 
 import aa_host_preflight
 from aa_projection_collect import ancestors, build_processes, startup_timeout_seconds
+from aa_transport import link_gap
 
 STAGES = (1800, 7200)  # the 60 s stage is retired (#137)
 WATCH_PERIOD_S = 5
@@ -374,11 +380,50 @@ def run_stage(args: argparse.Namespace, seconds: int, stop: StopFlag,
         _retire_interrupted(args, name, seen, process.returncode, stop)
         return 128 + stop.signum
     result = args.out / f"{name}-result.json"
-    verdict = json.loads(result.read_text()).get("verdict") if result.exists() else None
+    try:
+        document = json.loads(result.read_text()) if result.exists() else {}
+        verdict = document.get("verdict")
+    except (OSError, ValueError, AttributeError):
+        if args.transport != "wireless":
+            raise
+        document, verdict = None, None
     print(f"{name} END rc={process.returncode} verdict={verdict}", flush=True)
     if seen:
         return _disqualify(args, name, seen, result, verdict, process.returncode)
+    if args.transport == "wireless" and process.returncode == 0:
+        gap = _wireless_stage_gap(document, seconds)
+        if gap:
+            if verdict == "PASS":
+                result.rename(result.with_name(f"{name}-result.disqualified.json"))
+            write_record(args.out / f"{name}-wireless-evidence.json",
+                         {"verdict": "BLOCKED", "reason": gap})
+            print(f"{name} BLOCKED: {gap}", flush=True)
+            return 3
     return process.returncode
+
+
+def _wireless_stage_gap(document: object, seconds: int) -> str | None:
+    if not isinstance(document, dict) or document.get("verdict") != "PASS":
+        return "wireless_stage_pass_unrecorded"
+    if document.get("mode") != "wireless":
+        return "wireless_stage_mode_unrecorded"
+    status = document.get("run_status")
+    if not isinstance(status, dict):
+        return "wireless_stage_window_unrecorded"
+    startup, active = status.get("startup_wait_seconds"), status.get("active_projection_seconds")
+    if any(type(value) not in (int, float) for value in (startup, active)):
+        return "wireless_stage_window_unrecorded"
+    try:
+        if any(not math.isfinite(value) or value < 0 for value in (startup, active)):
+            return "wireless_stage_window_unrecorded"
+        window_seconds = max(seconds, active)
+        end = startup + window_seconds
+        if not math.isfinite(end):
+            return "wireless_stage_window_unrecorded"
+        return link_gap(document.get("link"), window_seconds=window_seconds,
+                        window_start_s=startup, window_end_s=end)
+    except OverflowError:
+        return "wireless_stage_evidence_out_of_range"
 
 
 def _result_verdict(result: Path) -> object:

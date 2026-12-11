@@ -199,6 +199,18 @@ class AnalyzerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="drive-smoke-") as directory:
             return smoke.analyze_dir(run.write(Path(directory)))
 
+    def test_offline_cli_labels_success_without_wireless_link_or_cleanup_evidence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="drive-smoke-offline-") as directory:
+            run = Run(duration=60)
+            run.run["transport"] = "wireless"
+            run.receiver[2] = {"kind": "session_state_changed", "session": 1, "mono_ns": ACTIVE,
+                               "to_state": "active", "transport": "wireless"}
+            out = run.write(Path(directory))
+            result = subprocess.run([sys.executable, "-B", str(SMOKE), "analyze", str(out)],
+                                    capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.splitlines()[0], "drive smoke: OFFLINE_ONLY")
+
     def test_healthy_default_profile_passes_every_window(self) -> None:
         # Given ten minutes of 720p30 painting at the negotiated rate.
         result = self.analyze(Run())
