@@ -393,7 +393,16 @@ void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now, bo
         }
     }
     if (restart_.state == State::in_progress) {
-        if (restart_reached_new_session()) {
+        // Runtime settings (review of #364 round 2): a restart is applied only
+        // when the running snapshot matches the saved values. A replacement
+        // run or session that read values older than the latest change gets
+        // a fresh restart at once, whether or not a phone has connected yet.
+        if (runtime_session() != restart_runtime_session_ && runtime_pending()) {
+            // Still waits for a phone session if the first restart did.
+            const bool phoneless = restart_without_phone_;
+            start_restart(now);
+            restart_without_phone_ = restart_without_phone_ && phoneless;
+        } else if (restart_reached_new_session()) {
             restart_.state = State::applied;
             if (restart_again_) {
                 restart_again_ = false;
