@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Malformed-input handling and fuzz smoke (task 16): every deterministic
 // malformed length, type and reassembly failure is a typed error that closes the
-// stream safely, and 10000 malformed frames must not crash (verified under ASAN).
+// stream safely, and 10000 random or mutated inputs must not crash.
 
 #include <aa/transport/Framing.hpp>
 #include <aa/transport/Frames.hpp>
@@ -218,44 +218,54 @@ TEST(Malformed, ParserBoundsReturnedQueueForLargeInput) {
     }
 }
 
-TEST(FuzzSmoke, TenThousandMalformedFramesDoNotCrash) {
-    // Deterministic pseudo-random malformed input across decode, the stream
-    // parser and the reassembler. Under ASAN any out-of-bounds read/write or
-    // use-after-free aborts here; surviving is the proof.
+TEST(FuzzSmoke, RandomAndMutatedFramesExerciseFragmentHandling) {
     Rng rng(0x1234567887654321ull);
-    tr::MessageReassembler reassembler(nullptr);
-    tr::FrameStreamParser parser;
+    const auto first = bytes({0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0xAA});
+    const auto last = bytes({0x01, 0x02, 0x00, 0x01, 0xBB});
     constexpr int iterations = 10000;
-    int parser_inputs = 0;
-    int reassembler_inputs = 0;
+    constexpr int seed_interval = 4;
+    std::size_t frames_emitted = 0;
+    int first_fragments_accepted = 0;
+    int fragmented_messages_completed = 0;
     for (int i = 0; i < iterations; ++i) {
-        const std::size_t size = 1u + static_cast<std::size_t>(rng.next() % 40u);
-        std::vector<std::byte> buffer(size);
-        for (std::size_t j = 0; j < size; ++j) {
-            buffer[j] = static_cast<std::byte>(rng.next() & 0xFFu);
+        tr::FrameStreamParser parser;
+        tr::MessageReassembler reassembler(nullptr);
+        std::vector<std::byte> buffer;
+        const bool seeded = i % seed_interval == 0;
+        if (seeded) {
+            // Start a message before mutating the channel, flags, length or
+            // payload of its final fragment.
+            const auto fed = parser.feed(first);
+            ASSERT_TRUE(fed.has_value());
+            frames_emitted += fed.value().size();
+            const auto pending = reassembler.push(first);
+            if (pending.has_value() && !pending.value().has_value()) {
+                ++first_fragments_accepted;
+            }
+            buffer = last;
+            const auto offset = static_cast<std::size_t>(rng.next() % buffer.size());
+            buffer[offset] ^= static_cast<std::byte>(1u << (rng.next() % 8u));
+        } else {
+            buffer.resize(1u + static_cast<std::size_t>(rng.next() % 40u));
+            for (auto& byte : buffer) {
+                byte = static_cast<std::byte>(rng.next() & 0xFFu);
+            }
         }
-        // Byte-level decode: must always return a value or a typed error.
-        auto decoded = tr::decode_frame(buffer);
-        (void)decoded;
-        // Keep partial stream state, but replace a closed fixture before the
-        // next input so an early rejection cannot suppress later coverage.
-        if (!parser.closed()) {
-            auto fed = parser.feed(buffer);
-            (void)fed;
-            ++parser_inputs;
+
+        (void)tr::decode_frame(buffer);
+        const auto fed = parser.feed(buffer);
+        if (fed.has_value()) {
+            frames_emitted += fed.value().size();
         }
-        if (!reassembler.closed()) {
-            auto pushed = reassembler.push(buffer);
-            (void)pushed;
-            ++reassembler_inputs;
-        }
-        if (reassembler.closed()) {
-            reassembler = tr::MessageReassembler(nullptr);
-        }
-        if (parser.closed()) {
-            parser = tr::FrameStreamParser();
+        const auto pushed = reassembler.push(buffer);
+        if (seeded && pushed.has_value() && pushed.value().has_value()) {
+            ++fragmented_messages_completed;
         }
     }
-    EXPECT_EQ(parser_inputs, iterations);
-    EXPECT_EQ(reassembler_inputs, iterations);
+    RecordProperty("frames_emitted", static_cast<int>(frames_emitted));
+    RecordProperty("first_fragments_accepted", first_fragments_accepted);
+    RecordProperty("fragmented_messages_completed", fragmented_messages_completed);
+    EXPECT_GT(frames_emitted, 0u);
+    EXPECT_EQ(first_fragments_accepted, iterations / seed_interval);
+    EXPECT_GT(fragmented_messages_completed, 0);
 }

@@ -77,7 +77,6 @@ def plant_rejections(root: Path) -> None:
         (fixture / 'synthetic-hu.crt').unlink()
         cases = {
             'planted.pem': key,
-            '.local/untracked.pem': key,
             'tools/build/planted.pem': key,
             'src/__pycache__/planted.pem': key,
             'third_party/aasdk/planted.pem': key,
@@ -113,24 +112,42 @@ def plant_rejections(root: Path) -> None:
             assert result.returncode == 1, (name, result)
             assert result.stdout == 'tls-key-scan: FAIL symlink-present\n', (name, result)
             link.unlink()
-        # Exclude only ignored local directories with no indexed paths.
+        # Archive extractions lack Git metadata and may contain local build outputs.
+        build = fixture / 'build'
+        build.mkdir()
+        library = build / 'libfoo.so.1'
+        library.write_bytes(b'fixture library\n')
+        link = build / 'libfoo.so'
+        link.symlink_to(library.name)
+        assert run(scanner, fixture).returncode == 0, 'archive build directory was scanned'
+        link.unlink()
+        library.unlink()
+        build.rmdir()
+        build.write_bytes(key)
+        assert run(scanner, fixture).returncode == 1, 'archive root build file was skipped'
+        build.unlink()
+
+        # In a checkout, exclusion requires an ignored directory with no indexed paths.
         def git(*args: str) -> None:
             subprocess.run(['git', *args], cwd=fixture, capture_output=True,
                            check=True, timeout=30)
 
         git('init', '--quiet')
-        (fixture / '.gitignore').write_text('/.claude/\n/.local/\n/build/\n')
+        ignore = fixture / '.gitignore'
+        ignore.write_text('!/.local/\n!/.local/**\n')
+        local_key = fixture / '.local/planted.pem'
+        local_key.parent.mkdir()
+        local_key.write_bytes(key)
+        assert run(scanner, fixture).returncode == 1, 'unignored local key was skipped'
+        ignore.write_text('/.claude/\n/.local/\n/build/\n')
         workspace = fixture / '.claude/worktrees'
         workspace.mkdir(parents=True)
         (workspace / 'local').symlink_to(fixture, target_is_directory=True)
         result = run(scanner, fixture)
         assert result.returncode == 0, result
         (workspace / 'local').unlink()
-        local_key = fixture / '.local/planted.pem'
-        local_key.write_bytes(key)
         assert run(scanner, fixture).returncode == 0
-        build_file = fixture / 'build'
-        for target in (local_key, build_file):
+        for target in (local_key, build):
             target.write_bytes(key)
             relative = target.relative_to(fixture)
             git('add', '-f', '--', str(relative))

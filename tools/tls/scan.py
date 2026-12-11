@@ -21,8 +21,9 @@ Rejects:
 - recognizable re-encodings of that same removed certificate/private key:
   raw DER, whitespace-stripped base64 or hex of any of the above (decoded, then
   matched again as digest or PEM armor; decodes nest),
-- any symlink outside Git metadata and the ignored top-level development/cache
-  directories that contain no tracked paths;
+- any symlink outside Git metadata and known top-level development/cache
+  directories. In Git checkouts these directories are excluded only when
+  ignored and free of tracked paths;
   symlinks are reported as `symlink-present`,
 - non-regular filesystem entries (for example FIFOs), reported as
   `non-regular-source`.
@@ -142,12 +143,14 @@ def hits(data: bytes, *, permit_public_pem: bool = False) -> bool:
 
 
 def excluded_directories(root: Path, names: list[str]) -> set[str]:
-    metadata = root / '.git'
-    if metadata.is_symlink() or not metadata.exists():
-        return set()
-
     candidates = [name for name in LOCAL_DIRECTORIES
                   if name in names and not (root / name).is_symlink()]
+    metadata = root / '.git'
+    if metadata.is_symlink():
+        return set()
+    if not metadata.exists():
+        return set(candidates)
+
     paths = [name + '/' for name in candidates]
     tracked = subprocess.run(
         ['git', 'ls-files', '--cached', '-z', '--', '.git', *paths],

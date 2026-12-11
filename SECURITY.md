@@ -189,9 +189,10 @@ credential scanning, including the exact-path and digest rule.
 The source-tree scanner recognizes key and certificate PEM armor, selected
 GitHub token formats, historical HU filenames and pinned historical HU
 digests, including supported re-encodings. It rejects symlinks, special files
-and unreadable entries outside Git metadata and ignored top-level local
-directories with no tracked paths. Coverage excludes Git history, arbitrary
-binary containers and unrecognized secret formats.
+and unreadable entries outside Git metadata and known top-level local
+directories. In Git checkouts, it skips those directories only when ignored
+and free of tracked paths. It also skips them in source archives. Coverage
+excludes Git history, arbitrary binary containers and unrecognized secret formats.
 
 The host profile uses disposable fixtures. Installed-system hardening and
 storage retention remain deployment checks. Observed-sysroot ELF/runtime

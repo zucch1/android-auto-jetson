@@ -269,10 +269,10 @@ TEST(StorePermissions, UnownedParentDirectoryFailsClosed) {
                   0);
     }
     struct stat info {};
-    ASSERT_EQ(::lstat(foreign.c_str(), &info), 0) << foreign;
-    ASSERT_TRUE(S_ISDIR(info.st_mode)) << foreign;
-    ASSERT_NE(info.st_uid, ::geteuid()) << "expected a foreign-owned parent at " << foreign;
-    ASSERT_EQ(::access(foreign.c_str(), W_OK | X_OK), 0) << foreign;
+    if (::lstat(foreign.c_str(), &info) != 0 || !S_ISDIR(info.st_mode) ||
+        info.st_uid == ::geteuid() || ::access(foreign.c_str(), W_OK | X_OK) != 0) {
+        GTEST_SKIP() << "expected a writable foreign-owned directory at " << foreign;
+    }
 
     const auto path = foreign / ("aa-unowned-parent-" + std::to_string(::getpid()) + ".json");
     // Review fix (PR #93, P2): the unowned parent is rejected at load() too
