@@ -135,7 +135,8 @@ public:
     // link are gone and a request in flight cannot be confirmed: the insets
     // this open batch applies or applied wait for link_advertised(), at most
     // kStreamWaitTimeout from the first reset, then fail with link_reset.
-    // Nothing is sent again.
+    // They also fail with link_reset when that phone session ends or is
+    // replaced first. Nothing is sent again.
     void link_reset(Clock::time_point now);
     // The new link sent its service discovery advertising these insets
     // (#361). ContentMargins::advertised() reports them from now on, and a
@@ -242,6 +243,8 @@ private:
         std::string reason{};
     };
     [[nodiscard]] SessionKey session_key() const;
+    // Fails a relink wait whose phone session ended or was replaced.
+    void expire_link_wait();
     [[nodiscard]] std::optional<config::ScreenExtent> selected_stream() const;
     // The phone already lays out `reference` (scaled) on `stream`, or on
     // what it last confirmed when no stream is selected.
@@ -285,8 +288,14 @@ private:
     std::optional<Sent> last_sent_{};
     std::optional<Launch> launch_{};
     std::optional<Owed> discovery_owed_{};
-    // The insets part waits for the replaced link's advertisement.
-    std::optional<Clock::time_point> link_deadline_{};
+    // The insets part waits for the replaced link's advertisement, from the
+    // phone session it was reset in (#367 round 3): another session's
+    // reports never settle it.
+    struct LinkWait final {
+        Clock::time_point deadline{};
+        SessionKey session{};
+    };
+    std::optional<LinkWait> link_wait_{};
     // The latest insets plan (reference pixels), also one that needed no send.
     std::optional<Insets> insets_target_{};
     std::uint32_t next_insets_id_{1};

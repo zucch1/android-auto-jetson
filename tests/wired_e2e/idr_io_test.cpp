@@ -349,6 +349,25 @@ TEST_F(WiredIdrIo, ANewLinkAdvertisesTheLatestDiscoveryInsets) {
     // A later request is for the link after this one.
     EXPECT_TRUE(session.set_discovery_insets(6, {}, {}));
     EXPECT_EQ(session.link_advertised_insets(), (Advertised{content, stable}));
+    // #367 round 3: a repeat discovery on this link re-sends its first
+    // screen, not the newer target the supervisor was never told about.
+    unsigned peeks = 0;
+    session.set_before_discovery([&] { ++peeks; });
+    ASSERT_TRUE(session.announce_services());
+    auto again = drain();
+    ASSERT_EQ(again.size(), 1U);
+    const auto repeat = p::decode_service_discovery_response(again.front().payload);
+    ASSERT_TRUE(repeat);
+    bool found = false;
+    for (const auto& descriptor : repeat.value().services) {
+        if (const auto* video = std::get_if<p::VideoConfiguration>(&descriptor.configuration)) {
+            EXPECT_EQ(video->screen, expected);
+            found = true;
+        }
+    }
+    EXPECT_TRUE(found);
+    EXPECT_EQ(peeks, 0U);
+    EXPECT_EQ(session.link_advertised_insets(), (Advertised{content, stable}));
 }
 
 TEST_F(WiredIdrIo, ARequestReceivedDuringTheRelinkReachesItsDiscovery) {

@@ -1444,6 +1444,35 @@ TEST(LiveApply, RepeatedLinkResetsKeepTheFirstDeadline) {
     EXPECT_EQ(rig.status("reason"), "link_reset");
 }
 
+TEST(LiveApply, ARelinkWaitEndsWithItsPhoneSession) {
+    // #367 round 3 (bot P2): the worker exits before the new link's
+    // discovery; a replacement worker's reports never confirm the old batch.
+    for (const bool tick_between : {true, false}) {
+        Rig rig;
+        rig.project();
+        ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));  // keeps the batch open
+        rig.insets(200);
+        EXPECT_EQ(rig.call(), Reply::applying);
+        ASSERT_EQ(rig.sent.size(), 1U);  // in flight, never answered
+        rig.apply.link_reset(rig.now);
+        EXPECT_EQ(rig.status("insets"), "pending") << tick_between;
+        rig.end_session();  // no advertisement
+        if (tick_between) {
+            rig.apply.tick(std::nullopt, rig.now);
+            EXPECT_EQ(rig.status("insets"), "failed");
+            EXPECT_EQ(rig.status("reason"), "link_reset");
+        }
+        rig.session();  // the replacement worker's phone session
+        rig.apply.link_reset(rig.now);
+        rig.advertise(rig.sent.front().id, rig.now);  // it even advertises 200
+        rig.apply.tick(std::nullopt, rig.now);
+        EXPECT_EQ(rig.status("insets"), "failed") << tick_between;
+        EXPECT_EQ(rig.status("reason"), "link_reset") << tick_between;
+        rig.apply.tick(std::nullopt, rig.now + LiveApply::kStreamWaitTimeout);
+        EXPECT_EQ(rig.status("insets"), "failed") << tick_between;
+    }
+}
+
 TEST(LiveApply, AFailedDiscoveryOnlySendIsRetriedAtTheNextTick) {
     // Bot round 2 P3: the worker must still get the latest plan.
     const auto [base, twin] = round2::rounding_twins();

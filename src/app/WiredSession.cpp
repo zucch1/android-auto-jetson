@@ -419,7 +419,7 @@ core::Result<std::size_t> WiredSession::announce_services() {
         return not_configured();
     }
     reset_owned_av();
-    if (!config_.content_margins && before_discovery_) before_discovery_();
+    if (!config_.content_margins && !link_advertised_ && before_discovery_) before_discovery_();
     auto discovery = negotiator_->start();
     if (config_.content_margins) {
         for (auto& service : discovery.services) {
@@ -428,12 +428,16 @@ core::Result<std::size_t> WiredSession::announce_services() {
                 video->screen = *screen; if (config_.on_screen_advertised) { config_.on_screen_advertised(video->screen); } break;
             }
         }
-    } else if (discovery_insets_) {
-        // #361: this link advertises the latest live insets it was given.
+    } else if (link_advertised_ || discovery_insets_) {
+        // #361: this link advertises the latest live insets it was given,
+        // frozen after its first response: a repeat discovery on the same
+        // link re-sends that screen (#367 round 3, as ContentMargins does).
+        const auto content = link_advertised_ ? link_advertised_->content : discovery_insets_->content;
+        const auto stable = link_advertised_ ? link_advertised_->stable : discovery_insets_->stable;
         for (auto& service : discovery.services) {
             if (auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) {
-                video->screen.content_insets = discovery_insets_->content;
-                video->screen.stable_content_insets = discovery_insets_->stable;
+                video->screen.content_insets = content;
+                video->screen.stable_content_insets = stable;
                 break;
             }
         }
@@ -446,7 +450,7 @@ core::Result<std::size_t> WiredSession::announce_services() {
         }
     }
     auto sent = send_payload(discovery);
-    if (sent && !config_.content_margins) link_advertised_ = carried;
+    if (sent && !config_.content_margins && !link_advertised_) link_advertised_ = carried;
     return sent;
 }
 

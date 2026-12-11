@@ -142,7 +142,7 @@ void LiveApply::start_restart(Clock::time_point now) {
     insets_ = Axis{};
     insets_confirmed_ = false;
     phone_insets_.reset();
-    link_deadline_.reset();
+    link_wait_.reset();
 }
 
 void LiveApply::fail_insets(std::string_view reason) {
@@ -159,7 +159,7 @@ void LiveApply::plan_insets(std::optional<Viewport> viewport, Clock::time_point 
         update_discovery(*reference);  // a later link still advertises the plan (#367)
         return;
     }
-    link_deadline_.reset();  // this plan replaces what the new link may have
+    link_wait_.reset();  // this plan replaces what the new link may have
     // The latest call's target, even when it equals what the phone had
     // before (a revert behind a request in flight).
     insets_desired_ = Desired{*reference, session_key(), next_desired_seq_++, now + kStreamWaitTimeout};
@@ -239,6 +239,7 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
     // Nothing runs: every saved value is read at the next start.
     // Work left by an ended session settles first, as its own batch. A
     // waiting target is not sent here: this call plans the newer one.
+    expire_link_wait();
     reconcile_insets(now, /*dispatch=*/false);
     finish_if_done();
     if (!projecting || video_.projection_path().empty()) return Reply::next_session;
@@ -390,7 +391,15 @@ void LiveApply::flush_discovery() {
     discovery_owed_.reset();
 }
 
+void LiveApply::expire_link_wait() {
+    if (!link_wait_) return;
+    if (video_.phone_active() && video_.phone_generation() == link_wait_->session.generation) return;
+    link_wait_.reset();  // the phone session that would advertise is gone
+    if (insets_.state == State::in_progress) insets_ = {State::failed, "link_reset"};
+}
+
 void LiveApply::link_reset(Clock::time_point now) {
+    expire_link_wait();
     (void)launch_insets();
     const auto generation = video_.phone_generation();
     if (link_generation_ != generation) {
@@ -406,19 +415,23 @@ void LiveApply::link_reset(Clock::time_point now) {
         insets_in_flight_.reset();
         insets_desired_.reset();
         insets_ = {State::in_progress, {}};
-        // A reset while already waiting keeps the first deadline.
-        if (!link_deadline_) link_deadline_ = now + kStreamWaitTimeout;
+        // A reset while already waiting keeps the first deadline; the newest
+        // link of the same phone session is the one that advertises.
+        link_wait_ = LinkWait{link_wait_ ? link_wait_->deadline : now + kStreamWaitTimeout, session_key()};
     }
     reconcile_insets(now);
 }
 
 void LiveApply::link_advertised(std::optional<config::ScreenInsets> content,
                                 std::optional<config::ScreenInsets> stable, Clock::time_point now) {
+    expire_link_wait();  // before another session's report could settle it
     (void)launch_insets();  // before the advertised screen changes
     // What the new link really advertised is what the phone lays out.
     margins_.readvertise_insets(content, stable);
     phone_insets_.reset();
-    if (std::exchange(link_deadline_, std::nullopt) && insets_.state == State::in_progress) {
+    const bool waited = link_wait_ && link_wait_->session == session_key();
+    if (waited) link_wait_.reset();
+    if (waited && insets_.state == State::in_progress) {
         insets_ = insets_target_ && phone_matches(*insets_target_, std::nullopt) ? Axis{State::applied, {}}
                                                                                  : Axis{State::failed, "link_reset"};
     }
@@ -428,8 +441,9 @@ void LiveApply::link_advertised(std::optional<config::ScreenInsets> content,
 void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now) {
     flush_discovery();
     if (!batch_) return;
-    if (link_deadline_ && now >= *link_deadline_) {
-        link_deadline_.reset();  // the new link never advertised its screen
+    expire_link_wait();
+    if (link_wait_ && now >= link_wait_->deadline) {
+        link_wait_.reset();  // the new link never advertised its screen
         if (insets_.state == State::in_progress) insets_ = {State::failed, "link_reset"};
     }
     reconcile_insets(now);
@@ -501,7 +515,7 @@ void LiveApply::end_projection() {
     restart_again_ = false;
     path_timed_out_ = false;
     phone_insets_.reset();
-    link_deadline_.reset();
+    link_wait_.reset();
     insets_in_flight_.reset();
     insets_desired_.reset();
     if (batch_ && cancelled) batch_cancelled_ = true;

@@ -236,7 +236,8 @@ class WiredSession final {
     void set_before_discovery(std::function<void()> refresh) { before_discovery_ = std::move(refresh); }
     // The content and stable insets this link's service discovery response
     // carried: the latest discovery insets accepted before it was built,
-    // else the configured screen's. nullopt until it was sent.
+    // else the configured screen's. nullopt until it was sent. Frozen for
+    // the link: a repeat discovery on it re-sends the same insets.
     struct AdvertisedInsets final {
         std::optional<config::ScreenInsets> content{}, stable{};
         friend bool operator==(const AdvertisedInsets&, const AdvertisedInsets&) = default;
