@@ -97,6 +97,14 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         $<TARGET_FILE:aa-decode-probe>
         ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/fixtures/media/h264_720p30_baseline_90f.h264)
     set_tests_properties(decode-probe-corrections PROPERTIES RUN_SERIAL TRUE TIMEOUT 45)
+    add_library(decode-probe-stdout-chatter MODULE ../../tests/media/decode_probe_stdout_chatter.cpp)
+    target_link_libraries(decode-probe-stdout-chatter PRIVATE PkgConfig::GST ${CMAKE_DL_LIBS})
+    add_test(NAME decode-probe-stdout-chatter COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/media/test_decode_probe_corrections.py
+        $<TARGET_FILE:aa-decode-probe>
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/fixtures/media/h264_720p30_baseline_90f.h264
+        $<TARGET_FILE:decode-probe-stdout-chatter>)
+    set_tests_properties(decode-probe-stdout-chatter PROPERTIES RUN_SERIAL TRUE TIMEOUT 15)
 endif()
 aa_harden_project_targets()
 if(COMMAND aa_label_host_tests)
