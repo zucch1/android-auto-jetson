@@ -71,8 +71,8 @@ protected:
     // No SSID, PSK, BSSID, IP, port or any MAC-shaped address (phone or adapter) in a log line.
     void expect_secret_free(const std::string& log) {
         for (const auto& secret : {snapshot.ssid, snapshot.password, snapshot.bssid, snapshot.ip, std::to_string(snapshot.port)})
-            EXPECT_EQ(log.find(secret), std::string::npos) << log;
-        EXPECT_FALSE(std::regex_search(log, std::regex{"([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}"})) << log;
+            EXPECT_EQ(log.find(secret), std::string::npos) << "a snapshot field reached the log (value not printed)";
+        EXPECT_FALSE(std::regex_search(log, std::regex{"([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}"})) << "a MAC-shaped address reached the log (value not printed)";
     }
     void info() { raw(std::string_view{"\x00\x00\x00\x02", 4}); tick(); ASSERT_EQ(read(), info_response()); }
     std::size_t lines(const std::string& log, std::string_view needle) {

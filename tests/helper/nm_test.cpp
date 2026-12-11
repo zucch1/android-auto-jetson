@@ -546,7 +546,7 @@ TEST_F(NmDaemon, DelayedDeactivationDoesNotConsumeRekey) {
         replacement = snapshot.value(); return true;
     }, 10s));
     ASSERT_TRUE(replacement);
-    EXPECT_NE(replacement->ssid, first.value().ssid); EXPECT_NE(replacement->password, first.value().password);
+    EXPECT_NE(replacement->ssid, first.value().ssid); EXPECT_FALSE(replacement->password == first.value().password);
     EXPECT_EQ(nm->starts, 2);
     nm->deactivate_delay_ms = 0;
 }
@@ -1131,17 +1131,17 @@ TEST_F(NmDaemon, FailedShutdownRetainsRulesAndRevocationRetries) {
     const auto rotated = read_text(directory / "state/ap.credentials");
     nm->fail_stop = false; nm->active_now = false; nm->pending = false;
     ASSERT_TRUE(eventually([&] { return revoke_ap(snapshot).has_value(); }));
-    EXPECT_FALSE(boundary->table); EXPECT_EQ(rotated, read_text(directory / "state/ap.credentials"));
+    EXPECT_FALSE(boundary->table); EXPECT_TRUE(rotated == read_text(directory / "state/ap.credentials"));
 }
 TEST_F(NmDaemon, ForgetRotatesButOrdinaryInvalidateDoesNot) {
     start(); acquire(); ASSERT_TRUE(state(State::active));
     const auto before = read_text(directory / "state/ap.credentials");
     ASSERT_TRUE(client->cancel(core::ConsumerId{1}, core::PairingRequestId{1}));
-    ASSERT_TRUE(eventually([this] { return !boundary->table; })); EXPECT_EQ(before, read_text(directory / "state/ap.credentials"));
+    ASSERT_TRUE(eventually([this] { return !boundary->table; })); EXPECT_TRUE(before == read_text(directory / "state/ap.credentials"));
     acquire(2, true); ASSERT_TRUE(state(State::active));
     const RevocationV1 snapshot{core::PhoneId{2}, trust::WirelessIdentity{"exact-bond", "adapter"}};
     ASSERT_TRUE(eventually([&] { return revoke_ap(snapshot).has_value(); }));
-    EXPECT_FALSE(nm->active_now); EXPECT_FALSE(boundary->table); EXPECT_NE(before, read_text(directory / "state/ap.credentials"));
+    EXPECT_FALSE(nm->active_now); EXPECT_FALSE(boundary->table); EXPECT_FALSE(before == read_text(directory / "state/ap.credentials"));
 }
 TEST_F(NmDaemon, StrictPolicyAndCredentialFilesystem) {
     const auto path = directory.string();
@@ -1157,8 +1157,8 @@ TEST_F(NmDaemon, StrictPolicyAndCredentialFilesystem) {
     save(directory / "ap.conf", "v1 wlan-test US jurisdiction-confirmed 5277\n");
     const auto policy = load_policy(path, ::getuid()); ASSERT_TRUE(policy); EXPECT_EQ(policy.value().channel, 36U);
     const auto first = credentials(policy.value(), false); ASSERT_TRUE(first);
-    const auto same = credentials(policy.value(), false); ASSERT_TRUE(same); EXPECT_EQ(first.value().psk, same.value().psk);
-    const auto next = credentials(policy.value(), true); ASSERT_TRUE(next); EXPECT_NE(next.value().psk, first.value().psk);
+    const auto same = credentials(policy.value(), false); ASSERT_TRUE(same); EXPECT_TRUE(first.value().psk == same.value().psk);
+    const auto next = credentials(policy.value(), true); ASSERT_TRUE(next); EXPECT_FALSE(next.value().psk == first.value().psk);
     ::chmod((directory / "state/ap.credentials").c_str(), 0640); EXPECT_FALSE(credentials(policy.value(), false));
     std::filesystem::remove(directory / "state/ap.credentials");
     std::filesystem::create_symlink(directory / "ap.conf", directory / "state/ap.credentials");
@@ -1184,7 +1184,7 @@ TEST_F(NmDaemon, CommittedForget703ReachesRealDaemonButPrecommitDoesNot) {
         const auto result = control.forget_phone(caller, phone.value()); ASSERT_FALSE(result);
         EXPECT_EQ(result.error().code(), ErrorCode::trust_store_io);
     }
-    EXPECT_TRUE(nm->active_now); EXPECT_EQ(before, read_text(directory / "state/ap.credentials"));
+    EXPECT_TRUE(nm->active_now); EXPECT_TRUE(before == read_text(directory / "state/ap.credentials"));
     {
         const trust::test::faults::ScopedFault fault{trust::test::faults::Fault::dir_fsync};
         const auto result = control.forget_phone(caller, phone.value()); ASSERT_FALSE(result);
@@ -1347,7 +1347,7 @@ TEST_F(NmDaemon, ActualDaemonDefersVerifiedStatusAndRejectsForeignRevokes) {
     check("RevokeAP1", g_variant_new("(t)", guint64{1}), 1001);
     check("RevokeAP1", g_variant_new("(s)", "bad-schema"), 1002);
     (void)g_dbus_connection_close_sync(rogue, nullptr, nullptr); g_object_unref(rogue);
-    EXPECT_TRUE(nm->active_now); EXPECT_EQ(before, read_text(directory / "state/ap.credentials"));
+    EXPECT_TRUE(nm->active_now); EXPECT_TRUE(before == read_text(directory / "state/ap.credentials"));
 }
 TEST_F(NmDaemon, ExpiredGrantNeverReachesPlatformEffects) {
     start(); ASSERT_TRUE(client->prepare(core::ConsumerId{1}, core::PairingRequestId{1}));

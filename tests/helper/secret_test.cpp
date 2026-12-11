@@ -11,8 +11,10 @@
 #include <sys/stat.h>
 #include <vector>
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fcntl.h>
 #include <future>
@@ -29,15 +31,20 @@ std::mutex wipes_mutex;
 std::vector<Wipe> wipes;
 std::atomic<bool> recording{};
 constexpr std::string_view sentinel = "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
-}
-extern "C" void real_explicit_bzero(void*, std::size_t) asm("__real_explicit_bzero");
-extern "C" void tracked_explicit_bzero(void*, std::size_t) asm("__wrap_explicit_bzero");
-extern "C" void tracked_explicit_bzero(void* data, std::size_t size) {
+// The wipe probe. The helper wipes only through explicit_bzero. Built with
+// optimisation and _FORTIFY_SOURCE (Ubuntu's GCC defines _FORTIFY_SOURCE=3 at -O1
+// and above), glibc's header turns a call whose buffer size is known into
+// __explicit_bzero_chk, a different symbol. Both are wrapped (SystemHelper.cmake),
+// or a Release build wipes while the probe sees nothing (#242).
+std::atomic<int> probed_wipes{};
+template <typename Real>
+void tracked_wipe(void* data, std::size_t size, Real real) {
+    ++probed_wipes;
     const auto* bytes = static_cast<const char*>(data);
     const bool secret = observing && std::string_view{bytes, size}.find(sentinel.substr(0, 8)) != std::string_view::npos;
     std::string before;
     if (recording) before.assign(bytes, size);
-    real_explicit_bzero(data, size);
+    real();
     if (recording) {
         bool clean = true;
         for (std::size_t i = 0; i < size; ++i) clean = clean && bytes[i] == 0;
@@ -49,9 +56,42 @@ extern "C" void tracked_explicit_bzero(void* data, std::size_t size) {
         for (std::size_t i = 0; i < size; ++i) if (bytes[i] != 0) { ++nonzero_after_wipe; break; }
     }
 }
+}
+extern "C" void real_explicit_bzero(void*, std::size_t) asm("__real_explicit_bzero");
+extern "C" void tracked_explicit_bzero(void*, std::size_t) asm("__wrap_explicit_bzero");
+extern "C" void tracked_explicit_bzero(void* data, std::size_t size) {
+    tracked_wipe(data, size, [&] { real_explicit_bzero(data, size); });
+}
+extern "C" void real_explicit_bzero_chk(void*, std::size_t, std::size_t) asm("__real___explicit_bzero_chk");
+extern "C" void tracked_explicit_bzero_chk(void*, std::size_t, std::size_t) asm("__wrap___explicit_bzero_chk");
+extern "C" void tracked_explicit_bzero_chk(void* data, std::size_t size, std::size_t capacity) {
+    // The real function keeps glibc's overflow check (size > capacity aborts).
+    tracked_wipe(data, size, [&] { real_explicit_bzero_chk(data, size, capacity); });
+}
 namespace aa::helper {
 namespace {
 using namespace std::chrono_literals;
+// The probe must see every form a wipe can compile to in this build: a direct
+// call (fortified to __explicit_bzero_chk when optimised) and a call through a
+// pointer (always plain explicit_bzero). If either is missed, every wipe check
+// below would fail without saying why, or, worse, a wipe the compiler dropped
+// could go unnoticed.
+TEST(WipeProbe, SeesDirectAndIndirectExplicitBzero) {
+    char direct[32];
+    std::memset(direct, 'Q', sizeof direct);
+    const int before = probed_wipes;
+    ::explicit_bzero(direct, sizeof direct);
+    EXPECT_EQ(probed_wipes - before, 1)
+        << "the wipe probe missed a direct explicit_bzero call; check the build's _FORTIFY_SOURCE "
+           "mapping and the --wrap list in cmake/SystemHelper.cmake";
+    char indirect[32];
+    std::memset(indirect, 'Q', sizeof indirect);
+    void (*volatile wipe)(void*, std::size_t) = ::explicit_bzero;
+    wipe(indirect, sizeof indirect);
+    EXPECT_EQ(probed_wipes - before, 2) << "the wipe probe missed an explicit_bzero call through a pointer";
+    EXPECT_TRUE(std::all_of(std::begin(direct), std::end(direct), [](char c) { return c == 0; }));
+    EXPECT_TRUE(std::all_of(std::begin(indirect), std::end(indirect), [](char c) { return c == 0; }));
+}
 class SecretLifetime : public ::testing::Test {
 protected:
     void SetUp() override { secret_strings = 0; secret_buffers = 0; nonzero_after_wipe = 0; observing = true; }
@@ -61,13 +101,13 @@ TEST_F(SecretLifetime, CopyAssignmentWipesReplacedPasswordBeforeStorageReuse) {
     ApSnapshot target{{"ssid", sentinel, "bssid", "ip", 5277, 1}};
     const ApSnapshot source{{"ssid", "replacement", "bssid", "ip", 5277, 2}};
     target = source;
-    EXPECT_GE(secret_strings, 1); EXPECT_EQ(target.password, "replacement");
+    EXPECT_GE(secret_strings, 1); EXPECT_TRUE(target.password == "replacement");
 }
 TEST_F(SecretLifetime, MoveAssignmentWipesReplacedPasswordBeforeStorageRelease) {
     ApSnapshot target{{"ssid", sentinel, "bssid", "ip", 5277, 1}};
     ApSnapshot source{{"ssid", "replacement", "bssid", "ip", 5277, 2}};
     target = std::move(source);
-    EXPECT_GE(secret_strings, 1); EXPECT_EQ(target.password, "replacement");
+    EXPECT_GE(secret_strings, 1); EXPECT_TRUE(target.password == "replacement");
 }
 TEST_F(SecretLifetime, SmallStringMoveWipesSourceAndAssignmentWipesOldInlineSecret) {
     ApSnapshot source{{"ssid", sentinel.substr(0, 8), "bssid", "ip", 5277, 1}};
@@ -251,7 +291,7 @@ TEST_F(SecretLifetime, OrdinaryReceiveOnIndependentConnectionRemainsNonSensitive
     // When the ordinary reply is received, generic buffers are not opted into cleanup.
     const auto reply = client.value().await_reply(123, server.value().unique_name());
     // Then the data is intact and there were no secret-buffer wipes.
-    ASSERT_TRUE(reply); EXPECT_EQ(reply_string(reply.value()).value(), sentinel);
+    ASSERT_TRUE(reply); EXPECT_TRUE(reply_string(reply.value()).value() == sentinel);
     EXPECT_EQ(secret_buffers, 0);
 }
 TEST_F(SecretLifetime, TimedOutSendWipesWireAndWriterWithoutChangingGenericMessages) {
@@ -324,7 +364,7 @@ TEST_F(PskLifetime, PersistedCredentialFileBytesAreCleansedAfterLoad) {
     {
         const auto loaded = nm::credentials(policy, false); ASSERT_TRUE(loaded);
         EXPECT_EQ(loaded.value().ssid, "AA-0123456789abcdef");
-        EXPECT_EQ(loaded.value().psk.view(), psk);
+        EXPECT_TRUE(loaded.value().psk.view() == psk);
     }
     const auto found = cleansed(psk);
     // The whole read buffer (file line and PSK together) is cleansed, not just
@@ -423,7 +463,7 @@ TEST_F(PskLifetime, PskVariantIsReadInPlaceAndCleansedOnLastRelease) {
     GVariant* value = g_variant_ref_sink(nm::psk_variant(psk));
     ASSERT_TRUE(g_variant_is_of_type(value, G_VARIANT_TYPE_STRING));
     const char* text = g_variant_get_string(value, nullptr);
-    EXPECT_EQ(std::string_view{text}, sentinel);
+    EXPECT_TRUE(std::string_view{text} == sentinel);
     // Held inside an NM settings section the way Connection::start builds it.
     GVariantBuilder fields;
     g_variant_builder_init(&fields, G_VARIANT_TYPE_VARDICT);
