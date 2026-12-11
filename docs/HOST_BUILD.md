@@ -112,6 +112,14 @@ ctest --preset host-dev -L wireless_e2e --output-on-failure
 ctest --preset host-dev -L system_helper --output-on-failure
 ```
 
+The helper, wireless, `dummy_display_exec` and `target_safety_sizing` suites need the following host setup:
+
+- The build directory and every directory above it must not be group- or world-writable. A checkout made under umask 002 needs `chmod go-w` on the checkout root, `build/` and `build/<preset>`.
+- The build directory path must be at most 82 bytes, and TMPDIR at most 41 bytes. The suites bind Unix sockets under both, and a socket path is limited to 107 bytes.
+- If `XDG_RUNTIME_DIR` is set, it must be an existing directory that belongs to you with mode 0700.
+
+The `helper_env_preflight` test checks all three. These suites require it as a CTest fixture, so CTest adds it automatically even under `-R` or `-L` filters. When it fails, it prints the unmet need and the fix, and the dependent suites are reported as `Not Run`. Without it, the same problem surfaces only as obscure errors, such as the helper's "invalid provisioned identity policy" or a fixture daemon that exits at startup.
+
 ## Static analysis and linting
 
 Run format and tidy checks on project-owned sources:

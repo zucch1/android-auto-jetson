@@ -31,7 +31,17 @@ set(idle_host_tests
     wired_perf_moving_map wired_perf_host_preflight
     wired_perf_remote_stop_launcher wired_perf_remote_stop_fallback wired_perf_remote_stop_production_budget)
 get_property(host_tests DIRECTORY PROPERTY TESTS)
+# Suites that start the helper, bind Unix sockets under the build dir or TMPDIR, or
+# create private state there. They need non-writable-by-others ancestors and short
+# socket paths; the preflight names an unmet need instead of letting them fail
+# obscurely (#242). CTest adds the setup test even when -R/-L filters it out.
+add_test(NAME helper_env_preflight COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/helper/env_preflight.py" "${CMAKE_BINARY_DIR}")
+set_tests_properties(helper_env_preflight PROPERTIES FIXTURES_SETUP aa_helper_env TIMEOUT 10)
 foreach(test IN LISTS host_tests)
+    if(test MATCHES "^(system_helper_|wireless_|dbus_contract|bluez_startup|diagnostics_redaction|dummy_display_exec|target_safety_sizing)")
+        set_property(TEST "${test}" APPEND PROPERTY FIXTURES_REQUIRED aa_helper_env)
+    endif()
     # Tag system_helper and wireless_e2e suites so `ctest -L` replaces duplicate aliases.
     if(test MATCHES "^system_helper_")
         set_property(TEST "${test}" APPEND PROPERTY LABELS system_helper)
