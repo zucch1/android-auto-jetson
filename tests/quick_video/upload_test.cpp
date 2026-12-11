@@ -31,9 +31,10 @@ namespace {
 
 constexpr auto teardown_case_env = "AA_TEST_UPLOAD_TEARDOWN";
 constexpr auto stall_shader_env = "AA_TEST_UPLOAD_STALL_SHADER_DELETE";
-// Test-only: one watched GL call in the shader child's warm-up runs past the
-// driver deadline, as a slow software-GL runner can (#298 CI).
+// Test-only: run a watched GL call past the driver deadline during warm-up,
+// as a slow software-GL runner can (#298, #312).
 constexpr auto slow_warmup_env = "AA_TEST_UPLOAD_SLOW_WARMUP";
+constexpr auto blocked_observation_env = "AA_TEST_UPLOAD_BLOCKED_FENCE_OBSERVATION";
 // Test-only: a watched call in the shader child's teardown runs past the
 // driver deadline before the injected stall (a teardown regression).
 constexpr auto slow_teardown_env = "AA_TEST_UPLOAD_SLOW_TEARDOWN";
@@ -59,8 +60,9 @@ void QOpenGLShaderProgram::bindAttributeLocation(const char* name, int location)
     static const auto bind = reinterpret_cast<Bind>(
         dlsym(RTLD_NEXT, "_ZN20QOpenGLShaderProgram21bindAttributeLocationEPKci"));
     bind(this, name, location);
-    if (qEnvironmentVariable(teardown_case_env) == "shader" && std::strcmp(name, "corner") == 0 &&
-        qEnvironmentVariableIsSet(slow_warmup_env) && !qEnvironmentVariableIsSet(stall_shader_env)) {
+    if (std::strcmp(name, "corner") == 0 && qEnvironmentVariableIsSet(slow_warmup_env) &&
+        (qEnvironmentVariableIsSet(blocked_observation_env) ||
+         (qEnvironmentVariable(teardown_case_env) == "shader" && !qEnvironmentVariableIsSet(stall_shader_env)))) {
         QThread::msleep(700); // inside initialize's watched driver call
     }
     if (qEnvironmentVariable(teardown_case_env) == "shader" && std::strcmp(name, "corner") == 0) {
@@ -371,11 +373,6 @@ TEST(UploadPixels, TelemetryMutexStallExitsProcess) {
     EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
 }
 
-// #292: fence-observation telemetry must never hold up fault detection, scene
-// destruction or frame memory. Each case runs in a child process that holds
-// its TelemetryWriter mutex forever, so every enqueue blocks.
-constexpr auto blocked_observation_env = "AA_TEST_UPLOAD_BLOCKED_FENCE_OBSERVATION";
-
 // steady_clock is CLOCK_MONOTONIC here, so parent and child stamps compare.
 std::uint64_t monotonic_ns() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -411,6 +408,8 @@ consumer::DecodedFrame upload_frame(std::size_t bytes = 0) {
     return frame;
 }
 
+// #292: fence-observation telemetry must never hold up fault detection, scene
+// destruction or frame memory. The child holds its writer mutex to wedge enqueue.
 void lock_writer_forever(TelemetryWriter& writer) {
     std::promise<void> locked;
     auto writer_locked = locked.get_future();
@@ -423,13 +422,13 @@ void lock_writer_forever(TelemetryWriter& writer) {
 }
 
 void print_render_fault(TelemetryWriter& writer, const UploadEvent& event) {
-    std::printf("render_fault:%s:%llu\n", event.reason, static_cast<unsigned long long>(monotonic_ns()));
+    std::printf("render_fault:%s:%llu\n", event.reason, static_cast<unsigned long long>(event.observed_ns));
     std::fflush(stdout);
     report_render_fault(writer, event);
 }
 
-void print_stall_onset() {
-    std::printf("delivery_stall_started:%llu\n", static_cast<unsigned long long>(monotonic_ns()));
+void print_stall_onset(std::uint64_t started_ns = monotonic_ns()) {
+    std::printf("delivery_stall_started:%llu\n", static_cast<unsigned long long>(started_ns));
     std::fflush(stdout);
 }
 
@@ -440,21 +439,30 @@ void print_stall_onset() {
 [[noreturn]] void run_real_path_delivery_child(const QString& mode) {
     TelemetryWriter writer;
     lock_writer_forever(writer);
-    std::atomic<bool> wedge{false};
+    std::atomic<bool> stall_armed{false};
     std::atomic<bool> queued{false};
+    constexpr std::uint64_t stall_frame = 42;
     auto window = std::make_unique<QQuickWindow>();
     window->setGeometry(0, 0, 4, 4);
     auto* item = new VideoItem(window->contentItem());
     item->setSize(QSizeF(4, 4));
+    UploadScene* scene = nullptr;
     item->enable_upload([&](const UploadEvent& event) {
         if (event.stage == UploadEvent::Stage::queued) {
             queued = true;
-        } else if (event.stage == UploadEvent::Stage::fence_seen && wedge.load()) {
+        } else if (event.stage == UploadEvent::Stage::fence_seen && event.frame.frame == stall_frame) {
+            print_stall_onset(UploadSceneTestAccess::delivery_started_ns(*scene));
             static_cast<void>(writer.enqueue("{\"event\":\"video_fence_seen\"}")); // Blocks.
         } else if (event.stage == UploadEvent::Stage::fault) {
+            if (!stall_armed.load() && std::strcmp(event.reason, "opengl_driver_timeout") == 0) {
+                std::puts("fault_before_stall opengl_driver_timeout");
+                std::fflush(stdout);
+                _exit(kFaultBeforeStallExit);
+            }
             print_render_fault(writer, event);
         }
     });
+    scene = &UploadSceneTestAccess::scene(*item);
     const auto pump_until = [](auto done) {
         QElapsedTimer timer;
         timer.start();
@@ -477,15 +485,17 @@ void print_stall_onset() {
     child_require(pump_until([&] { return queued.load(); }), "first_frame_queued");
 
     // Queue one observation for the render thread; nothing else is pending.
-    wedge = true;
-    auto& scene = UploadSceneTestAccess::scene(*item);
+    auto observation = upload_frame();
+    observation.frame = stall_frame;
     const auto signal = UploadSceneTestAccess::watch_pending_fence(
-        scene, UploadEvent{UploadEvent::Stage::fence_seen, upload_frame()});
+        *scene, UploadEvent{UploadEvent::Stage::fence_seen, observation});
     child_require(static_cast<bool>(signal), "fence_queued");
+    stall_armed = true;
+    std::printf("delivery_stall_requested:%llu\n", static_cast<unsigned long long>(monotonic_ns()));
+    std::fflush(stdout);
     signal();
-    child_require(wait_until([&] { return UploadSceneTestAccess::pending_fences(scene) == 0; }),
+    child_require(wait_until([&] { return UploadSceneTestAccess::pending_fences(*scene) == 0; }),
                   "fence_observed");
-    print_stall_onset();
     if (mode == "swap") {
         window->update(); // A redraw: swapped() with no frame awaiting its swap.
         pump_until([] { return false; });
@@ -591,9 +601,10 @@ struct ChildRun {
     std::uint64_t finished_ns{};
 };
 
-ChildRun run_blocked_observation_child(const char* mode, const char* test) {
+ChildRun run_blocked_observation_child(const char* mode, const char* test, bool slow_warmup = false) {
     auto env = QProcessEnvironment::systemEnvironment();
     env.insert(blocked_observation_env, mode);
+    if (slow_warmup) { env.insert(slow_warmup_env, "1"); }
     QProcess child;
     child.setProcessEnvironment(env);
     child.start(QGuiApplication::applicationFilePath(), {QString("--gtest_filter=") + test});
@@ -620,9 +631,22 @@ std::uint64_t stamp_after(const QByteArray& output, const QByteArray& marker) {
     return output.mid(at + marker.size(), end - at - marker.size()).toULongLong();
 }
 
-void expect_delivery_stall_exit(const char* mode, const char* test) {
+void expect_delivery_stall_exit(const char* mode, const char* test, bool slow_first_warmup = false) {
     using namespace std::chrono_literals;
-    const auto run = run_blocked_observation_child(mode, test);
+    const auto setup_fault = [](const ChildRun& child) {
+        return child.finished && child.status == QProcess::NormalExit &&
+            child.exit_code == kFaultBeforeStallExit &&
+            child.output.contains("fault_before_stall opengl_driver_timeout") &&
+            !child.output.contains("delivery_stall_started:");
+    };
+    auto run = run_blocked_observation_child(mode, test, slow_first_warmup);
+    if (slow_first_warmup) { ASSERT_TRUE(setup_fault(run)) << run.output.constData(); }
+    QByteArray setup_faults;
+    for (int attempt = 1; attempt < 3 && setup_fault(run); ++attempt) {
+        setup_faults += run.output;
+        run = run_blocked_observation_child(mode, test);
+    }
+    SCOPED_TRACE(setup_faults.constData());
     ASSERT_TRUE(run.finished) << "child hung: " << run.output.constData();
     EXPECT_EQ(run.status, QProcess::NormalExit);
     EXPECT_EQ(run.exit_code, kRestartRequiredExit) << run.output.constData();
@@ -634,7 +658,14 @@ void expect_delivery_stall_exit(const char* mode, const char* test) {
     const auto ns = [](auto duration) {
         return static_cast<std::uint64_t>(std::chrono::nanoseconds(duration).count());
     };
+    if (std::strcmp(mode, "swap") == 0 || std::strcmp(mode, "release") == 0) {
+        const auto requested = stamp_after(run.output, "delivery_stall_requested:");
+        ASSERT_NE(requested, 0U) << run.output.constData();
+        ASSERT_GE(onset, requested);
+        EXPECT_LT(onset - requested, ns(2s)) << "synthetic fence delivery setup";
+    }
     // Both stamps come from the child, so parent scheduling cannot move them.
+    ASSERT_GE(fault, onset);
     EXPECT_GE(fault - onset, ns(500ms));
     EXPECT_LT(fault - onset, ns(1500ms));
     // The fallback exits 750 ms after the fault. The parent sees the exit no
@@ -662,7 +693,7 @@ TEST(UploadPixels, WedgedDeliveryAfterSwapFaultsAndExits) {
     if (qEnvironmentVariableIsSet(blocked_observation_env)) {
         run_blocked_fence_observation_child(qEnvironmentVariable(blocked_observation_env));
     }
-    expect_delivery_stall_exit("swap", "UploadPixels.WedgedDeliveryAfterSwapFaultsAndExits");
+    expect_delivery_stall_exit("swap", "UploadPixels.WedgedDeliveryAfterSwapFaultsAndExits", true);
 }
 
 TEST(UploadPixels, WedgedDeliveryOnSceneInvalidationFaultsAndExits) {

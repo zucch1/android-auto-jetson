@@ -4,7 +4,7 @@
 # dependencies = []
 # ///
 # Run: python3 -B tests/target_safety/namespace.py
-"""Exact-policy and real-kernel namespace-only qualification; retain fixtures."""
+"""Exact-policy and real-kernel namespace-only qualification."""
 from __future__ import annotations
 
 import hashlib
@@ -31,9 +31,8 @@ CASES: tuple[Case, ...] = ("allowed", "wrong-text", "wrong-literal", "wrong-path
                            "codegraph-write")
 
 
-def scenario(case: Case, slot: Slot) -> None:
+def scenario(case: Case, slot: Slot, fixture: Path) -> None:
     """Given isolated policy fixtures, When guarded, Then enforce namespace limits."""
-    fixture = Path(tempfile.mkdtemp(prefix="namespace-"))
     repo, external = fixture / "repo", fixture / "external"
     repo.mkdir()
     external.mkdir()
@@ -174,7 +173,8 @@ def main() -> int:
     print("PASS production exact-pair and sibling rejection")
     for slot in SLOTS:
         for case in CASES:
-            scenario(case, slot)
+            with tempfile.TemporaryDirectory(prefix="namespace-") as directory:
+                scenario(case, slot, Path(directory))
     return 0
 
 

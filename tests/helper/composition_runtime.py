@@ -93,14 +93,38 @@ class ComposedSurface(Surface):
             raise AssertionError("unexpected completed external revocation")
         assert time.monotonic() - started < 1.15
 
+    def forget_after_ap_shutdown(self, phone: int, *, require_initial_timeout: bool = False) -> None:
+        """Finish a committed forget if the AP worker outlives the first reply."""
+        def complete() -> bool:
+            try:
+                self.forget(phone)
+                return True
+            except GLib.Error as error:
+                if (not error.matches(Gio.dbus_error_quark(), Gio.DBusError.FAILED)
+                        or error.message != "GDBus.Error:org.freedesktop.DBus.Error.Failed: system helper unavailable"
+                        or command(self.receiver, f"progress {phone}").split()[0] != "0"):
+                    raise
+                return False
+
+        finished = complete()
+        if require_initial_timeout:
+            assert not finished, "ForgetPhone succeeded before the injected AP shutdown delay"
+        if finished:
+            return
+
+        # The helper keeps rotating credentials and shutting down after its
+        # 250 ms reply deadline. A new call resumes the recorded revocation
+        # and can succeed only after the real helper confirms completion.
+        wait(complete)
+
 
 def ap_complete_bond_pending(surface: ComposedSurface) -> None:
     phone = surface.approve_and_acquire()
     before = surface.nm_state()["deactivations"]
     command(surface.mock, "fail-remove")
     # The bond leg needs no BlueZ removal (shared adapter, #136), so a refusing BlueZ cannot hold
-    # the forget: both legs complete at once, and the bond stays paired, refused.
-    surface.forget(phone)
+    # the forget: both legs complete, and the bond stays paired, refused.
+    surface.forget_after_ap_shutdown(phone)
     deactivated = surface.nm_state()["deactivations"]
     assert deactivated == before + 1
     assert not surface.nm_state()["active"] and not surface.nm_state()["table"]
@@ -162,7 +186,7 @@ def durability_and_precommit(surface: ComposedSurface) -> None:
 
 def wired_ap_only(surface: ComposedSurface) -> None:
     assert command(surface.receiver, "seed-wired") == "0"
-    surface.forget(surface.phone())
+    surface.forget_after_ap_shutdown(surface.phone())
     assert not surface.nm_state()["active"]
     assert command(surface.receiver, "pending-revocations") == "0"
     assert surface.state()["removed"] == []
@@ -186,7 +210,7 @@ def cleanup_and_unregister(surface: ComposedSurface) -> None:
     print("PASS composed_persistent_unregister_and_receiver_loss_cleanup_both", flush=True)
 
 
-def live_peer_after_wired_revoke(surface: ComposedSurface) -> int:
+def live_peer_after_wired_revoke(surface: ComposedSurface, *, require_initial_timeout: bool = False) -> int:
     assert command(surface.receiver, "seed-wired") == "0"
     wired = surface.phone()
     assert wired != 0
@@ -197,7 +221,7 @@ def live_peer_after_wired_revoke(surface: ComposedSurface) -> int:
     wait(lambda: surface.nm_state()["active"])
     assert command(surface.mock, "NewConnection") == "allowed"
     assert command(surface.mock, "fd-eof") == "open"
-    surface.forget(wired)
+    surface.forget_after_ap_shutdown(wired, require_initial_timeout=require_initial_timeout)
     assert surface.phone() not in (0, wired)
     assert command(surface.receiver, "pending-revocations") == "0"
     assert not surface.nm_state()["active"] and not surface.nm_state()["table"]
@@ -242,8 +266,9 @@ def cancel_after_wired_revoke(surface: ComposedSurface) -> None:
 
 
 def consumer_loss_after_wired_revoke(surface: ComposedSurface) -> None:
-    # Given
-    live_peer_after_wired_revoke(surface)
+    # Given: the AP stop outlasts the helper's initial reply deadline (#262).
+    command(surface.nm, "delay-stop")
+    live_peer_after_wired_revoke(surface, require_initial_timeout=True)
     # When: only the registered consumer name loses its owner.
     released = surface.consumer.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
         "ReleaseName", GLib.Variant("(s)", ("org.custom.BluezConsumer",)), None, Gio.DBusCallFlags.NONE, 1000, None)
@@ -260,7 +285,7 @@ def pending_bind_survives_other_phone_forget(surface: ComposedSurface) -> None:
     phone_a = surface.phone()
     request_b = surface.request()
     # When: A's committed retirement completes before B confirms.
-    surface.forget(phone_a)
+    surface.forget_after_ap_shutdown(phone_a)
     assert command(surface.receiver, "pending-revocations") == "0"
     # Then: B's exact binding still opens a usable pairing window.
     surface.confirm(request_b)
@@ -277,7 +302,7 @@ def pending_ap_survives_other_phone_forget(surface: ComposedSurface) -> None:
     command(surface.mock, "paired")
     assert surface.nm_state()["starts"] == 0
     # When: A's committed retirement completes before B acquires AP.
-    surface.forget(phone_a)
+    surface.forget_after_ap_shutdown(phone_a)
     assert command(surface.receiver, "pending-revocations") == "0"
     # Then: default-source lookup and both local/remote grants remain usable.
     assert command(surface.receiver, "acquire") == "0"
@@ -298,7 +323,7 @@ def pending_bind_survives_lease_owner_forget(surface: ComposedSurface) -> None:
     command(surface.mock, "observe-first")
     command(surface.mock, "multiple")
     # When: retiring A closes its lease; A's BlueZ bond is kept (shared adapter, #136).
-    surface.forget(phone_a)
+    surface.forget_after_ap_shutdown(phone_a)
     assert command(surface.receiver, "pending-revocations") == "0"
     assert surface.phone() == 0
     assert surface.state()["removed"] == []
