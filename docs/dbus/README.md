@@ -113,8 +113,8 @@ mode is reported, and a same-mode call re-arms delivery. The receiver no longer 
 `settings.apply_now`, extended only), the `apply_class` keys (values `live`,
 `live_gap` and `reconnect`) in `ListVideoOptions`, `GetVideoSettings` and
 `GetDisplayDescription` (`takes_effect` keeps `next_session`), and the
-`settings_applied`, `settings_apply_partial` and `settings_apply_failed`
-`DiagnosticEvent`s. `GetApplyStatus` `outcome` is one of `idle`, `applying`,
+`settings_applied`, `settings_apply_partial`, `settings_apply_deferred` and
+`settings_apply_failed` `DiagnosticEvent`s. `GetApplyStatus` `outcome` is one of `idle`, `applying`,
 `applied`, `partial`, `next_session`, `failed` or `cancelled`.
 Consumers feature-detect by reading `ContractSemVer` (or `contract.semver` and
 feature keys in `GetCapabilities`, then `GetExtendedCapabilities` from `1.8.0`)

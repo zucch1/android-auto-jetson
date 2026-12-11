@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include "../video_profile_status.hpp"
+#include <aa/config/ContentMargins.hpp>
+#include <aa/config/VideoProfiles.hpp>
+#include <aa/ipc/LiveApply.hpp>
+#include <aa/ipc/VideoSettings.hpp>
+
+#include <functional>
+#include <string>
+
+namespace aa::wireless_receiver {
+
+// The most worker statuses one supervisor turn reads.
+inline constexpr unsigned kWorkerStatusLimit = 64;
+
+struct WorkerStatusSinks final {
+    ipc::LiveApply& apply;
+    ipc::VideoSettings& video;
+    config::ContentMargins& margins;
+};
+
+// Reads what the wired worker reported (insets answers, link resets, phone
+// selections) and records it. Nothing here settles an apply-now batch: that
+// happens in LiveApply::tick. Returns true when the queue was read empty, and
+// false while a backlog remains, so the turn does not settle a batch ahead
+// of a status still queued (review of #356 round 8).
+inline bool drain_worker_status(const std::function<std::string()>& receive, WorkerStatusSinks sinks,
+                                ipc::LiveApply::Clock::time_point now, unsigned limit = kWorkerStatusLimit) {
+    for (unsigned i = 0; i < limit; ++i) {
+        const auto status = receive();
+        if (status.empty()) return true;
+        if (const auto insets = tools::parse_live_insets_status(status)) {
+            sinks.apply.insets_result(insets->id, insets->applied, now);
+        } else if (status == tools::kLinkResetToken) {
+            sinks.apply.link_reset(now);
+        } else if (status == tools::kVideoSelectionTimeoutToken) {
+            sinks.video.phone_selection_timeout();
+        } else if (status == tools::kVideoSelectionResetToken) {
+            sinks.margins.select(std::nullopt);
+            sinks.video.reset_phone_selection();
+        } else if (const auto parsed = config::parse_video_profiles(status); parsed && parsed.value().size() == 1) {
+            const auto& profile = parsed.value().front();
+            sinks.margins.select(config::ScreenExtent{profile.width, profile.height});
+            sinks.video.observe_phone(profile);
+        }
+    }
+    return false;
+}
+
+} // namespace aa::wireless_receiver

@@ -285,7 +285,7 @@
          next_session, nothing_to_apply or applying; GetApplyStatus (outcome
          applied, partial, next_session, failed or cancelled) and the
          DiagnosticEvent settings_applied / settings_apply_partial /
-         settings_apply_failed report the outcome. No identifiers. -->
+         settings_apply_deferred / settings_apply_failed report the outcome. No identifiers. -->
     <method name="ApplySettingsNow">
       <arg name="outcome" type="s" direction="out"/>
     </method>

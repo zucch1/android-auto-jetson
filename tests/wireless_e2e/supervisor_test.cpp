@@ -6,6 +6,7 @@
 #include "../../tools/wired-receiver/VideoOutlet.hpp"
 #include "../../tools/wireless-receiver/ManagedVideo.hpp"
 #include "../../tools/wireless-receiver/Supervisor.hpp"
+#include "../../tools/wireless-receiver/WorkerStatus.hpp"
 #include "../../tools/wireless-receiver/WirelessStartup.hpp"
 #include "../dbus/fakes.hpp"
 
@@ -21,6 +22,7 @@
 #include <atomic>
 #include <climits>
 #include <condition_variable>
+#include <deque>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -95,7 +97,7 @@ struct Harness final {
     std::function<int(const wr::WirelessKeep&)> wireless = [](const wr::WirelessKeep&) { return 0; };
     // Bus calls dispatched in a turn, and what the wired worker reported.
     std::function<void()> on_cycle{};
-    std::function<void()> on_worker_status{};
+    std::function<bool()> on_worker_status{};
 
     wr::Supervisor supervisor;
 
@@ -139,9 +141,7 @@ struct Harness final {
                   return video_blocked;
               },
               [this] { ++keyframes; },
-              [this] {
-                  if (on_worker_status) on_worker_status();
-              },
+              [this] { return on_worker_status ? on_worker_status() : true; },
           }, arbitration) {
         credentials.add_connection(owner, kUid);
         credentials.set_owner(name, owner);
@@ -247,66 +247,159 @@ TEST(ManagedSupervisor, ControlledRestartStartsANewWiredWorkerAtOnceWithoutCount
     EXPECT_EQ(h.worker_starts, 7U);
 }
 
-TEST(ManagedSupervisor, WorkerLinkResetIsReadBeforeApplyNowSettlesTheTurn) {
-    // Review of #356 round 7: a ReportVideoPath and the worker's link_reset in
-    // one turn never settle the batch as applied.
-    char pattern[] = "/tmp/aa-supervisor-apply-XXXXXX";
-    ASSERT_NE(::mkdtemp(pattern), nullptr);
-    const std::filesystem::path dir{pattern};
-    {
-        ipc::VideoSettings video{dir / "video-settings",
-                                 aa::config::parse_video_profiles("1280x720@30:h264").value(), true};
-        aa::config::ContentMargins margins{{}, video.margin_offers()};
-        ipc::DisplaySettings display{dir / "display-description", {}, false, margins};
-        std::vector<aa::config::LiveInsetsRequest> sent{};
-        std::vector<std::string> finished{};
-        ipc::LiveApply apply{video, display, margins,
-                             {[&](const aa::config::LiveInsetsRequest& request) -> aa::core::Result<void> {
-                                  sent.push_back(request);
-                                  return {};
-                              },
-                              [] { return true; },
-                              [&](std::string_view outcome) { finished.emplace_back(outcome); }}};
-        Harness h{fast_policy(), true};
+// Apply now (#221) behind the packaged supervisor: the worker's statuses go
+// through drain_worker_status from a fake queue.
+struct ApplyRig final {
+    struct Dir final {
+        std::filesystem::path path;
+        Dir() {
+            char pattern[] = "/tmp/aa-supervisor-apply-XXXXXX";
+            if (::mkdtemp(pattern) != nullptr) path = pattern;
+        }
+        ~Dir() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    } dir;
+    ipc::VideoSettings video{dir.path / "video-settings",
+                             aa::config::parse_video_profiles("1280x720@30:h264").value(), true};
+    aa::config::ContentMargins margins{{}, video.margin_offers()};
+    ipc::DisplaySettings display{dir.path / "display-description", {}, false, margins};
+    std::vector<aa::config::LiveInsetsRequest> sent{};
+    std::vector<std::string> finished{};
+    ipc::LiveApply apply{video, display, margins,
+                         {[this](const aa::config::LiveInsetsRequest& request) -> aa::core::Result<void> {
+                              sent.push_back(request);
+                              return {};
+                          },
+                          [] { return true; },
+                          [this](std::string_view outcome) { finished.emplace_back(outcome); }}};
+    std::deque<std::string> queue{};  // the worker's statuses, oldest first
+    unsigned limit{wr::kWorkerStatusLimit};
+    Harness h{fast_policy(), true};
+
+    ApplyRig() {
         h.policy.video = &video;
         h.policy.display = &display;
         h.policy.apply = &apply;
-        h.approve_wired();
-        h.attach();
-        h.start();
-        h.step();
-        ASSERT_TRUE(h.worker_running);
-        // The worker's phone session selects its stream.
-        const auto offer = video.begin_phone(std::nullopt);
-        display.begin_phone(std::nullopt);
-        ASSERT_TRUE(margins.begin(aa::config::offer_extents(offer)));
-        video.observe_phone(offer.front());
-        margins.select(aa::config::ScreenExtent{offer.front().width, offer.front().height});
-
-        ASSERT_TRUE(video.set_path(ipc::kCopyVideo));
-        ASSERT_TRUE(display.set({{"content_insets.top", "0"}, {"content_insets.bottom", "0"},
-                                 {"content_insets.left", "200"}, {"content_insets.right", "0"},
-                                 {"width", "1280"}, {"height", "720"}}, std::nullopt));
-        ASSERT_EQ(h.service.apply_settings_now(h.owner).value(), "applying");
-        ASSERT_EQ(sent.size(), 1U);
-        apply.insets_result(sent.back().id, true, h.fake_now);
-        ASSERT_EQ(apply.status().at("insets"), "applied");
-
-        // One turn: the bus delivers the path report, the worker its reset.
-        h.on_cycle = [&] { EXPECT_TRUE(video.report_path(1, "nvdec_cpu", "", false)); };
-        h.on_worker_status = [&] { apply.link_reset(h.fake_now); };
-        h.step();
-        EXPECT_EQ(apply.status().at("outcome"), "failed");
-        EXPECT_EQ(apply.status().at("reason"), "link_reset");
-        EXPECT_EQ(finished, std::vector<std::string>{"failed"});
+        h.on_worker_status = [this] {
+            return wr::drain_worker_status(
+                [this] {
+                    if (queue.empty()) return std::string{};
+                    auto front = std::move(queue.front());
+                    queue.pop_front();
+                    return front;
+                },
+                {apply, video, margins}, h.fake_now, limit);
+        };
+    }
+    ~ApplyRig() {
         h.on_cycle = {};
         h.on_worker_status = {};
         h.policy.apply = nullptr;
         h.policy.video = nullptr;
         h.policy.display = nullptr;
     }
-    std::error_code ignored;
-    std::filesystem::remove_all(dir, ignored);
+    // Projecting on wired; the phone selected its stream. Then one apply of
+    // insets (left 200) and a path switch: the insets are in flight.
+    void apply_insets_and_path() {
+        h.approve_wired();
+        h.attach();
+        h.start();
+        h.step();
+        ASSERT_TRUE(h.worker_running);
+        const auto offer = video.begin_phone(std::nullopt);
+        display.begin_phone(std::nullopt);
+        ASSERT_TRUE(margins.begin(aa::config::offer_extents(offer)));
+        queue.push_back("1280x720@30:h264");  // the worker reports the selection
+        h.step();
+        ASSERT_TRUE(video.selected_profile());
+        ASSERT_TRUE(video.set_path(ipc::kCopyVideo));
+        ASSERT_TRUE(display.set({{"content_insets.top", "0"}, {"content_insets.bottom", "0"},
+                                 {"content_insets.left", "200"}, {"content_insets.right", "0"},
+                                 {"width", "1280"}, {"height", "720"}}, std::nullopt));
+        ASSERT_EQ(h.service.apply_settings_now(h.owner).value(), "applying");
+        ASSERT_EQ(sent.size(), 1U);
+    }
+    [[nodiscard]] std::string status(const std::string& key) const {
+        const auto all = apply.status();
+        const auto found = all.find(key);
+        return found == all.end() ? std::string{} : found->second;
+    }
+};
+
+TEST(ManagedSupervisor, WorkerLinkResetIsReadBeforeApplyNowSettlesTheTurn) {
+    // Review of #356 round 7: a ReportVideoPath and the worker's link_reset in
+    // one turn never settle the batch as applied.
+    ApplyRig rig;
+    rig.apply_insets_and_path();
+    rig.queue.push_back(aa::tools::live_insets_status(rig.sent.back().id, true));
+    rig.h.step();
+    ASSERT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "applying");  // the path still switches
+
+    // One turn: the bus delivers the path report, the worker its reset.
+    rig.h.on_cycle = [&] { EXPECT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false)); };
+    rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.h.step();
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+}
+
+TEST(ManagedSupervisor, QueuedInsetsAnswerAndLinkResetSettleTogetherAtTheTick) {
+    // Review of #356 round 8, P2-1: the path already applied; the worker
+    // queued the insets echo, then a link reset. The echo alone must not
+    // settle the batch before the reset is read.
+    ApplyRig rig;
+    rig.apply_insets_and_path();
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.h.step();
+    ASSERT_EQ(rig.status("path"), "applied");
+    ASSERT_EQ(rig.status("outcome"), "applying");  // the insets are in flight
+    rig.queue.push_back(aa::tools::live_insets_status(rig.sent.back().id, true));
+    rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.h.step();
+    EXPECT_TRUE(rig.queue.empty());
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+}
+
+TEST(ManagedSupervisor, AWorkerStatusBacklogIsReadBeforeTheBatchSettles) {
+    // Review of #356 round 8, P2-1: more statuses than the old 8 per turn,
+    // with the echo and the reset at the end.
+    const auto backlog = [](ApplyRig& rig) {
+        rig.apply_insets_and_path();
+        ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+        rig.h.step();
+        for (int i = 0; i < 12; ++i) rig.queue.push_back(aa::tools::live_insets_status(9000, false));  // foreign
+        rig.queue.push_back(aa::tools::live_insets_status(rig.sent.back().id, true));
+        rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    };
+    // All of it in one turn.
+    ApplyRig rig;
+    backlog(rig);
+    rig.h.step();
+    EXPECT_TRUE(rig.queue.empty());
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+
+    // A turn that reads the echo but not the reset behind it settles nothing.
+    ApplyRig slow;
+    slow.limit = 13;
+    backlog(slow);
+    slow.h.step();
+    ASSERT_EQ(slow.queue.size(), 1U);  // the reset is still queued
+    EXPECT_EQ(slow.status("insets"), "applied");
+    EXPECT_EQ(slow.status("outcome"), "applying");
+    EXPECT_TRUE(slow.finished.empty());
+    slow.h.step();
+    EXPECT_EQ(slow.status("outcome"), "failed");
+    EXPECT_EQ(slow.status("reason"), "link_reset");
+    EXPECT_EQ(slow.finished, std::vector<std::string>{"failed"});
 }
 
 TEST(ManagedSupervisor, ControlledRestartEndsTheWirelessRunAndRunsItAgain) {

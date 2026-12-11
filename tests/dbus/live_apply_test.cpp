@@ -93,8 +93,12 @@ struct Rig final {
         video.end_phone();
     }
     [[nodiscard]] Reply call() { return apply.apply(std::nullopt, true, now); }
-    // The session's answer to the last insets request.
-    void answer(bool applied) { apply.insets_result(sent.back().id, applied, now); }
+    // The session's answer to the last insets request, then the turn's tick
+    // (answers only record; the tick settles).
+    void answer(bool applied) {
+        apply.insets_result(sent.back().id, applied, now);
+        apply.tick(std::nullopt, now);
+    }
     void insets(std::uint32_t left) {
         ASSERT_TRUE(display.set({{"content_insets.top", "0"}, {"content_insets.bottom", "0"},
                                  {"content_insets.left", std::to_string(left)}, {"content_insets.right", "0"},
@@ -391,7 +395,7 @@ TEST(LiveApply, ALinkResetForgetsConfirmedInsetsAndFailsTheOneInFlight) {
     ASSERT_EQ(rig.sent.size(), 2U);
     rig.apply.link_reset(rig.now);
     EXPECT_EQ(rig.status("insets"), "failed");
-    EXPECT_EQ(rig.status("reason"), "insets_not_acknowledged");
+    EXPECT_EQ(rig.status("reason"), "link_reset");  // round 8: may have been lost
     // Confirmations are bound to the stream they were confirmed on.
     rig.insets(200);
     EXPECT_EQ(rig.call(), Reply::applying);
@@ -974,7 +978,11 @@ TEST(LiveApply, RevertingInsetsThatNeverWentOutIsNoLiveWork) {
     EXPECT_EQ(rig.status("insets"), "");
     EXPECT_EQ(rig.status("path"), "next_projection");
     EXPECT_EQ(rig.status("outcome"), "next_session");
-    EXPECT_TRUE(rig.finished.empty());  // no settings_apply_partial
+    // Not partial; but the first call replied applying, so the batch still
+    // ends with one event (review of #356 round 8, P3-2).
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"next_session"});
+    EXPECT_EQ(LiveApply::diagnostic_for("next_session").name, "settings_apply_deferred");
+    EXPECT_FALSE(LiveApply::diagnostic_for("next_session").warning);
     EXPECT_TRUE(rig.sent.empty());
 }
 
@@ -1046,15 +1054,98 @@ TEST(LiveApply, ARestartTakesOverTheInsetsTheOldSessionConfirmed) {
     ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
     EXPECT_EQ(rig.call(), Reply::applying);
     EXPECT_EQ(rig.status("restart"), "restarting");
+    EXPECT_EQ(rig.status("insets"), "");  // round 8, P3-1: no stale applied
     rig.insets(0);  // saved before the new session starts, which advertises it
     ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
     rig.end_session();
     rig.session();
     rig.apply.tick(std::nullopt, rig.now);
     EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_EQ(rig.status("insets"), "");  // the restart carried them (round 8, P3-1)
     EXPECT_EQ(rig.status("reason"), "");
     EXPECT_EQ(rig.status("outcome"), "applied");
     EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, AnswersAndLinkResetsOnlyRecordTheTickSettles) {
+    // Review of #356 round 8, P2-1.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.insets_result(rig.sent.back().id, true, rig.now);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "applying");
+    EXPECT_TRUE(rig.finished.empty());
+    // Answers still queued: the turn settles nothing.
+    rig.apply.tick(std::nullopt, rig.now, /*settle=*/false);
+    EXPECT_EQ(rig.status("outcome"), "applying");
+    // A call while the hold lasts does not settle the batch either.
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_TRUE(rig.finished.empty());
+    rig.apply.link_reset(rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_TRUE(rig.finished.empty());
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+}
+
+TEST(LiveApply, ALinkResetFailsInsetsTheBatchSentWhateverTheNewLinkHas) {
+    // Review of #356 round 8, P2-2: no comparison against the new link. Here
+    // the new link even advertises the target; calling again then finds
+    // nothing to apply.
+    Rig rig;
+    rig.insets(200);
+    rig.project();  // the session advertises left 200
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 2U);  // the phone was known at 100
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    rig.apply.link_reset(rig.now);  // the new link starts at 200 again
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.sent.size(), 2U);
+
+    // Insets sent but not answered yet fail the same way.
+    Rig flight;
+    flight.project();
+    ASSERT_TRUE(flight.video.set_path(aa::ipc::kCopyVideo));
+    flight.insets(200);
+    EXPECT_EQ(flight.call(), Reply::applying);
+    flight.apply.link_reset(flight.now);
+    flight.apply.tick(std::nullopt, flight.now);
+    EXPECT_EQ(flight.status("insets"), "failed");
+    EXPECT_EQ(flight.status("reason"), "link_reset");
+}
+
+TEST(LiveApply, ALinkResetOutsideABatchChangesNothing) {
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    ASSERT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    rig.apply.link_reset(rig.now);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.finished.size(), 1U);
+    // The next call sends them on the new link.
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.sent.back().link, 1U);
 }
 
 } // namespace

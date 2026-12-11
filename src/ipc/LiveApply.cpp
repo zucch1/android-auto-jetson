@@ -104,8 +104,8 @@ void LiveApply::begin_batch() {
     batch_cancelled_ = false;
     path_deferral_pending_ = false;
     live_done_ = false;
+    insets_sent_ = false;
     insets_confirmed_ = false;
-    insets_applied_.reset();
     for (auto* axis : {&insets_, &path_, &restart_}) {
         if (axis->state != State::in_progress) *axis = Axis{};
     }
@@ -127,13 +127,16 @@ void LiveApply::start_restart(Clock::time_point now) {
     // The new session advertises the planned insets, so a request that was
     // waiting, in flight or failed is replaced by the restart, not cancelled
     // (cancelled means a projection stop; review of #356 round 4).
+    // The restart owns the phone from here: the new session advertises the
+    // saved insets, so the insets part leaves the batch (no `insets` key) and
+    // what the old session confirmed says nothing about the new one (review
+    // of #356 rounds 7 and 8).
     insets_in_flight_.reset();
     insets_desired_.reset();
-    if (insets_.state == State::in_progress || insets_.state == State::failed) insets_ = Axis{};
-    // The restart owns the phone from here: what the old session confirmed
-    // says nothing about the new one (review of #356 round 7).
+    insets_ = Axis{};
+    insets_sent_ = false;
+    insets_confirmed_ = false;
     phone_insets_.reset();
-    insets_applied_.reset();
 }
 
 void LiveApply::fail_insets(std::string_view reason) {
@@ -170,15 +173,6 @@ void LiveApply::reconcile_insets(Clock::time_point now, bool dispatch) {
             insets_in_flight_.reset();
         }
     }
-    if (batch_ && insets_.state == State::applied && insets_applied_ && insets_applied_->session != key &&
-        video_.phone_active() && margins_.advertised()) {
-        // A wired reconnect replaced the link under insets this open batch
-        // confirmed. The new link starts from its launch screen; when that
-        // lacks them the part fails and the consumer applies again (review of
-        // #356 round 7). Nothing is sent on the new link.
-        if (!phone_matches(insets_applied_->reference, selected_stream())) insets_ = {State::failed, "link_reset"};
-        insets_applied_.reset();
-    }
     if (!insets_desired_) return;
     if (!video_.phone_active() || !margins_.advertised() || insets_desired_->session != key) {
         fail_insets("insets_send_failed");  // planned for a session or link that is gone
@@ -190,7 +184,6 @@ void LiveApply::reconcile_insets(Clock::time_point now, bool dispatch) {
         // Nothing to send. Applied only when this batch's sends got the phone
         // there; a target that never went out leaves no trace (round 5 P2-4).
         if (insets_confirmed_) {
-            insets_applied_ = AppliedInsets{insets_desired_->reference, key};
             insets_ = {State::applied, {}};
         } else {
             insets_ = Axis{};
@@ -221,8 +214,8 @@ void LiveApply::send_desired(config::ScreenExtent stream, Clock::time_point now)
         fail_insets("insets_send_failed");
         return;
     }
-    insets_in_flight_ =
-        InFlight{request.id, target, stream, key, insets_desired_->seq, now + kInsetsTimeout, insets_desired_->reference};
+    insets_sent_ = true;
+    insets_in_flight_ = InFlight{request.id, target, stream, key, insets_desired_->seq, now + kInsetsTimeout};
 }
 
 LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool projecting, Clock::time_point now) {
@@ -303,9 +296,13 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
         }
         // This call settled the batch an earlier call opened (its pending
         // work is no longer needed): it ends now, with its signal.
+        replied_applying_ = true;
         finish_if_done();
         return Reply::applying;
     }
+    // A batch answered with applying always ends with one event, even when
+    // a later call leaves only a deferral (review of #356 round 8, P3-2).
+    if (live) replied_applying_ = true;
     finish_if_done();
     return live ? Reply::applying : Reply::next_session;
 }
@@ -319,14 +316,14 @@ void LiveApply::insets_result(std::uint32_t id, bool applied, Clock::time_point 
         if (applied) insets_confirmed_ = true;
         if (insets_desired_ && insets_desired_->seq == answered.seq) {
             // The answer for the latest target settles the part.
-            if (applied) insets_applied_ = AppliedInsets{answered.reference, answered.session};
             insets_desired_.reset();
             insets_ = applied ? Axis{State::applied, {}} : Axis{State::failed, "insets_not_acknowledged"};
         }
     }
-    // A newer target goes out now, whatever the older answer was.
+    // A newer target goes out now, whatever the older answer was. The batch
+    // settles at the next tick(), after every queued answer was read (review
+    // of #356 round 8).
     reconcile_insets(now);
-    finish_if_done();
 }
 
 void LiveApply::link_reset(Clock::time_point now) {
@@ -336,11 +333,20 @@ void LiveApply::link_reset(Clock::time_point now) {
         link_count_ = 0;
     }
     ++link_count_;
+    // Insets this open batch sent or confirmed may be gone with the old link:
+    // the part fails, and the consumer applies again (a new link that already
+    // has them then replies nothing_to_apply). Review of #356 round 8.
+    if (batch_ && (insets_sent_ || insets_confirmed_) &&
+        (insets_.state == State::applied || insets_.state == State::in_progress)) {
+        insets_ = {State::failed, "link_reset"};
+        insets_in_flight_.reset();
+        insets_desired_.reset();
+    }
     reconcile_insets(now);
-    finish_if_done();
 }
 
-void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now) {
+void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now, bool settle) {
+    settle_held_ = !settle;
     if (!batch_) return;
     reconcile_insets(now);
     if (path_.state == State::in_progress) {
@@ -399,11 +405,12 @@ void LiveApply::end_projection() {
     phone_insets_.reset();
     insets_in_flight_.reset();
     insets_desired_.reset();
-    insets_applied_.reset();
+    settle_held_ = false;
     if (batch_ && cancelled) batch_cancelled_ = true;
     // A batch still open settles now, as cancelled when it was cut short.
     finish_if_done();
     batch_ = false;
+    replied_applying_ = false;
 }
 
 void LiveApply::forget() {
@@ -415,6 +422,7 @@ void LiveApply::forget() {
 LiveApply::Diagnostic LiveApply::diagnostic_for(std::string_view outcome) noexcept {
     if (outcome == "applied") return {false, "settings_applied"};
     if (outcome == "partial") return {false, "settings_apply_partial"};
+    if (outcome == "next_session") return {false, "settings_apply_deferred"};
     return {true, "settings_apply_failed"};
 }
 
@@ -431,7 +439,8 @@ std::string_view LiveApply::outcome_name(Outcome outcome) noexcept {
 }
 
 void LiveApply::finish_if_done() {
-    if (!batch_ || insets_.state == State::in_progress || path_.state == State::in_progress || restart_.state == State::in_progress) {
+    if (!batch_ || settle_held_ || insets_.state == State::in_progress || path_.state == State::in_progress ||
+        restart_.state == State::in_progress) {
         return;
     }
     batch_ = false;
@@ -442,8 +451,10 @@ void LiveApply::finish_if_done() {
             : !any(State::deferred)   ? Outcome::applied
             : any(State::applied) || live_done_ ? Outcome::partial
                                       : Outcome::next_session;
-    // Nothing ran live when the only change waits for the next projection.
-    if (last_ != Outcome::next_session && ports_.finished) ports_.finished(outcome_name(last_));
+    // Nothing ran live when the only change waits for the next projection;
+    // a batch a call answered with applying still gets its event.
+    const bool replied = std::exchange(replied_applying_, false);
+    if ((last_ != Outcome::next_session || replied) && ports_.finished) ports_.finished(outcome_name(last_));
 }
 
 std::string LiveApply::reason() const {

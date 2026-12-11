@@ -68,9 +68,11 @@ enum class ApplyClass { live, live_gap, reconnect };
 //   new session started is coalesced into at most one follow-up restart.
 //
 // The outcome is a token from apply(), the status() keys and one finished()
-// call per batch that ran something (DiagnosticEvent settings_applied,
-// settings_apply_partial or settings_apply_failed). A batch that only
-// deferred settles as next_session without a finished() call.
+// call per batch that ran something or that a call answered with applying
+// (DiagnosticEvent settings_applied, settings_apply_partial,
+// settings_apply_failed or settings_apply_deferred). A batch that only
+// deferred, and that no call answered with applying, settles as
+// next_session without a finished() call.
 // Nothing here carries an identifier.
 class LiveApply final {
 public:
@@ -93,10 +95,12 @@ public:
         // Ends the running phone session so a new one starts with the saved
         // settings, keeping projection requested. False: not possible now.
         std::function<bool()> restart{};
-        // A batch that started live work settled: "applied", "partial"
-        // (some parts applied live, the rest waits for the next projection),
-        // "failed" or "cancelled". Never called for a batch whose only work
-        // waits for the next projection (outcome next_session).
+        // A batch that started live work, or that a call answered with
+        // applying, settled: "applied", "partial" (some parts applied live,
+        // the rest waits for the next projection), "failed", "cancelled" or
+        // "next_session" (an applying batch whose live work went away and
+        // only a deferral is left). Not called for a batch that only deferred
+        // and whose calls replied next_session.
         std::function<void(std::string_view)> finished{};
     };
 
@@ -108,15 +112,21 @@ public:
     [[nodiscard]] Reply apply(std::optional<Viewport> viewport, bool projecting, Clock::time_point now);
     // GetApplyStatus.
     [[nodiscard]] std::map<std::string, std::string> status() const;
-    // Drives completion and timeouts; call from every control-loop turn.
-    void tick(std::optional<Viewport> viewport, Clock::time_point now);
+    // Drives completion and timeouts; call from every control-loop turn,
+    // after recording the turn's session answers. The only place a batch
+    // settles while the projection runs. `settle` false: answers are still
+    // queued, so nothing settles this turn (review of #356 round 8).
+    void tick(std::optional<Viewport> viewport, Clock::time_point now, bool settle = true);
     // The running session's answer to the send_insets() request `id`. Only
     // the request in flight counts; a late or foreign answer is ignored.
+    // Records the answer; the batch settles at the next tick().
     void insets_result(std::uint32_t id, bool applied, Clock::time_point now);
     // The phone link under the running session was replaced inside the
     // session (a wired worker's USB reconnect): it advertised the launch
     // screen again, so live insets confirmed before are gone and a request
-    // in flight cannot be confirmed.
+    // in flight cannot be confirmed. Insets this open batch sent or
+    // confirmed fail with link_reset: they may have been lost. Records only;
+    // the batch settles at the next tick().
     void link_reset(Clock::time_point now);
     // A path switch waits for its keyframe: RequestIdrRecovery forces one.
     [[nodiscard]] bool path_switch_waiting() const noexcept { return path_.state == State::in_progress; }
@@ -130,8 +140,9 @@ public:
     [[nodiscard]] static std::string_view to_string(Reply) noexcept;
     // The DiagnosticEvent for a finished() outcome: settings_applied (info),
     // settings_apply_partial (info: some parts applied live, the rest waits
-    // for the next projection) or settings_apply_failed (warning: failed or
-    // cancelled).
+    // for the next projection), settings_apply_deferred (info: a batch a call
+    // answered with applying ended with only a deferral) or
+    // settings_apply_failed (warning: failed or cancelled).
     struct Diagnostic final {
         bool warning;
         std::string_view name;
@@ -175,14 +186,6 @@ private:
         SessionKey session{};
         std::uint64_t seq{};  // the Desired it carries
         Clock::time_point deadline{};
-        Insets reference{};
-    };
-    // The insets this batch got the phone to lay out, and where. If the link
-    // is replaced while the batch is open and the new link lacks them, the
-    // insets part fails with link_reset (review of #356 round 7).
-    struct AppliedInsets final {
-        Insets reference{};
-        SessionKey session{};
     };
     // What the phone lays out for one session and link, as far as answers
     // tell: confirmed insets on a stream, or unknown after a request without
@@ -243,9 +246,13 @@ private:
     std::uint64_t next_desired_seq_{1};
     std::uint64_t link_generation_{};
     std::uint32_t link_count_{};
-    // Insets the phone confirmed in this batch.
+    // Insets this batch sent, and insets the phone confirmed in it.
+    bool insets_sent_{};
     bool insets_confirmed_{};
-    std::optional<AppliedInsets> insets_applied_{};
+    // A call answered this open batch with applying: it ends with an event.
+    bool replied_applying_{};
+    // Session answers are still queued: no batch settles until they are read.
+    bool settle_held_{};
     std::uint64_t path_attempt_{};
     // The last path attempt in this projection got no report in time: the
     // next apply tries it again.

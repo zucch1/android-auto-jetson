@@ -153,7 +153,8 @@ class IntegrationContractTests(unittest.TestCase):
         # Review of #356 P2-4: every GetApplyStatus outcome and apply
         # DiagnosticEvent the receiver can produce is documented.
         for old, new in (("`partial` (some parts", "`some` (some parts"),
-                         ('"settings_apply_partial"', '"settings_apply_some"')):
+                         ('"settings_apply_partial"', '"settings_apply_some"'),
+                         ('"settings_apply_deferred"', '"settings_apply_later"')):
             with self.subTest(old=old), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 stage_tree(root)
