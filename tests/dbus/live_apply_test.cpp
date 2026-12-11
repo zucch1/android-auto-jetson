@@ -751,6 +751,62 @@ TEST(LiveApply, AWaitingTargetIsScaledToTheStreamRunningWhenItGoesOut) {
     EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 100, 0}));
 }
 
+TEST(LiveApply, AnEchoOnAnotherStreamDoesNotApplyTheTarget) {
+    // #367 round 7 (bot P2): the identical target waits behind a request
+    // for 800x480, the phone switches to 1280x720 and the resend fails: an
+    // echo for the old stream does not make the part applied.
+    Rig rig;
+    rig.project({800, 480});
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    const auto third = rig.sent.back().id;
+    EXPECT_EQ(rig.call(), Reply::applying);  // the same target waits
+    rig.margins.select(ScreenExtent{1280, 720});
+    rig.video.observe_phone(profiles().front());
+    rig.send_ok = false;
+    rig.apply.insets_result(third, true, rig.now);
+    rig.apply.tick(std::nullopt, rig.now);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().stream, (ScreenExtent{1280, 720}));
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "insets_send_failed");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+
+    // Without the queued call: the answer still leaves the target due on
+    // the running stream.
+    Rig once;
+    once.project({800, 480});
+    once.insets(100);
+    EXPECT_EQ(once.call(), Reply::applying);
+    once.margins.select(ScreenExtent{1280, 720});
+    once.video.observe_phone(profiles().front());
+    once.apply.insets_result(once.sent.back().id, true, once.now);
+    ASSERT_EQ(once.sent.size(), 2U);
+    EXPECT_EQ(once.sent.back().stream, (ScreenExtent{1280, 720}));
+    EXPECT_EQ(once.status("insets"), "pending");
+    once.answer(true);
+    EXPECT_EQ(once.status("insets"), "applied");
+
+    // Sol round 6: confirmed on 1280x720, the phone switches to 800x480 and
+    // a repeat apply's resend (left 125) fails.
+    Rig repeat;
+    repeat.project();
+    repeat.insets(200);
+    EXPECT_EQ(repeat.call(), Reply::applying);
+    repeat.answer(true);
+    EXPECT_EQ(repeat.status("outcome"), "applied");
+    repeat.margins.select(ScreenExtent{800, 480});
+    repeat.video.observe_phone(profiles().back());
+    repeat.send_ok = false;
+    EXPECT_EQ(repeat.call(), Reply::applying);
+    ASSERT_EQ(repeat.sent.size(), 2U);
+    EXPECT_EQ(repeat.sent.back().content, (ScreenInsets{0, 0, 125, 0}));
+    repeat.apply.tick(std::nullopt, repeat.now);
+    EXPECT_EQ(repeat.status("insets"), "failed");
+    EXPECT_EQ(repeat.status("reason"), "insets_send_failed");
+    EXPECT_EQ(repeat.finished, (std::vector<std::string>{"applied", "failed"}));
+}
+
 TEST(LiveApply, InsetsPlannedBeforeTheStreamStartsGoOutOnceItRuns) {
     // Review of #356 P2-2: the session advertised its screen, no stream yet.
     Rig rig;

@@ -160,8 +160,12 @@ void LiveApply::derive_insets() {
     // Target == what the phone lays out (in the part's own phone session):
     // applied, whatever the part said before. Unknown or different: the
     // relink wait or the target still pending, else the last failure.
+    // A live echo counts on the stream it was confirmed for, so it must be
+    // the running one; an advertised screen is compared in the primary's
+    // coordinates, as the relink advertisement is settled (#367 round 7).
+    const bool echoed = phone_insets_ && phone_insets_->session == session_key() && phone_insets_->confirmed;
     const bool matches = insets_target_ && video_.phone_generation() == insets_generation_ &&
-                         phone_matches(*insets_target_, std::nullopt);
+                         phone_matches(*insets_target_, echoed ? selected_stream() : std::nullopt);
     if (link_wait_ || insets_desired_) {
         insets_ = {State::in_progress, {}};
     } else if (matches) {
@@ -359,7 +363,10 @@ void LiveApply::insets_result(std::uint32_t id, bool applied, Clock::time_point 
         if (insets_desired_ && insets_desired_->seq == answered.seq) {
             // The answer for the latest target settles the part.
             if (applied) {
-                insets_desired_.reset();
+                // Confirmed on the stream it was sent for; if the phone switched
+                // since, the target is still due on the running one.
+                const auto stream = selected_stream();
+                if (!stream || *stream == answered.stream) insets_desired_.reset();
             } else {
                 fail_insets("insets_not_acknowledged");
             }
