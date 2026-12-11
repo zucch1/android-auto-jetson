@@ -452,7 +452,8 @@ Healthy teardown has a **1 s** deadline.
     (`producer_endpoint.hpp`) and `TerminalReportExit` (`video_path_report.hpp`) are tool code, not library API. A
     display built on `DisplayController` needs the same behaviour:
     1. **Before any NVIDIA decoder open:** if the latch is set, don't open. Start the restart exit (step 4) instead.
-       The reference display does this in its open callback, with cause `restart_pending`. Software decode is exempt.
+       The reference display does this in its open callback, logging `restart_pending` as the local reason. Software
+       decode is exempt.
     2. **After a replacement:** in `DisplayConfig::after_decoder_replaced`, return `restart_required` when the latch is
        set, so a live switch is never reported applied.
     3. **On every pump turn,** even with no switch pending:
@@ -463,8 +464,11 @@ Healthy teardown has a **1 s** deadline.
        - if an owner is still running within its bound (final pickup plus teardown plus one call limit), hold the path
          report, so a live switch stays `applying` until retirement is proven;
        - past that bound, mark the teardown overdue and start the restart exit.
-    4. **Restart exit:** stop decoding and take no new work. Seal one terminal path result, `restart_required` with its
-       cause. Arm an independent 500 ms timer that requests exit with status 1.
+    4. **Restart exit:** stop decoding and take no new work. Seal one terminal path result. On the wire it is
+       [`ReportVideoPath`](INTEGRATION-CONTRACT.md#video-preferences) with the active projection token, an empty
+       effective route and the cause exactly `restart_required`. The receiver rejects any other cause. The specific
+       reason (`restart_pending`, `decoder_owner_outstanding`, `video_path_switch_unresolved`, …) goes only into local
+       telemetry (`video_path_restart_required`). Arm an independent 500 ms timer that requests exit with status 1.
        - From the pump, retry delivery of that one result every 50 ms while it is pending.
        - Request exit early once it is delivered or rejected, the projection is gone, or the receiver is lost.
        - The timer asks the event loop to quit; shutdown work then runs before the process ends, so 500 ms bounds the
