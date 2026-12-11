@@ -60,7 +60,8 @@ set(AA_DBUS_TEST_SOURCES
     tests/dbus/bus_lookup_test.cpp
     tests/dbus/bus_boundary_test.cpp
     tests/dbus/bus_spoof_test.cpp
-    tests/dbus/bus_socket_auth_test.cpp)
+    tests/dbus/bus_socket_auth_test.cpp
+    tests/trust/syscall_faults.cpp)
 foreach(source IN LISTS AA_IPC_CONTROL_SOURCES AA_IPC_DBUS_SOURCES AA_DBUS_TEST_SOURCES)
     if(NOT EXISTS "${CMAKE_SOURCE_DIR}/${source}")
         message(FATAL_ERROR "AA_DBUS_CONTRACT_SOURCE_MISSING: ${source} (dbus contract source inventory)")
@@ -109,6 +110,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     find_program(AA_DBUS_RUN_SESSION NAMES dbus-run-session REQUIRED)
     add_executable(aa_dbus_contract_test ${AA_DBUS_TEST_SOURCES})
     target_link_libraries(aa_dbus_contract_test PRIVATE aa_ipc_dbus GTest::gtest_main)
+    target_link_options(aa_dbus_contract_test PRIVATE -Wl,--wrap=fsync -Wl,--wrap=renameat)
     set_target_properties(aa_dbus_contract_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     target_compile_definitions(aa_dbus_contract_test PRIVATE

@@ -4,8 +4,10 @@
 // active-consumer gate.
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/DayNightSettings.hpp>
+#include <aa/ipc/StateFile.hpp>
 
 #include "fakes.hpp"
+#include "../trust/syscall_faults.hpp"
 
 #include <cstdint>
 #include <cstdlib>
@@ -15,6 +17,7 @@
 #include <map>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -26,6 +29,7 @@ using aa::ipc::ControlService;
 using aa::ipc::ControlServiceConfig;
 using aa::ipc::ControlServiceDeps;
 using aa::ipc::DayNightSettings;
+namespace faults = aa::trust::test::faults;
 
 constexpr std::uint32_t kSessionUid = 1000;
 
@@ -148,6 +152,114 @@ TEST(DayNightSettings, MalformedFileIsRefusedAndLeavesDay) {
         EXPECT_EQ(loaded.error().code(), ErrorCode::config_invalid);
         EXPECT_FALSE(settings.night());
         EXPECT_EQ(settings.status().at("source"), "default");
+    }
+}
+
+TEST(DayNightSettings, LoadRefusesSymlinkAndDirectory) {
+    TempDir dir;
+    ASSERT_FALSE(dir.path.empty());
+    const auto target = dir.path / "saved";
+    const auto symlink = dir.path / "symlink";
+    write(target, "mode=night\n");
+    std::filesystem::create_symlink(target, symlink);
+    for (const auto& file : {symlink, dir.path}) {
+        DayNightSettings settings{file};
+        const auto loaded = settings.load();
+        ASSERT_FALSE(loaded) << file;
+        EXPECT_EQ(loaded.error().code(), ErrorCode::transport_io);
+        EXPECT_FALSE(settings.night());
+        EXPECT_EQ(settings.generation(), 0U);
+    }
+}
+
+TEST(DayNightSettings, StateFileRejectsTheReadCapacityBoundary) {
+    TempDir dir;
+    ASSERT_FALSE(dir.path.empty());
+    const auto file = dir.path / "day-night";
+    const std::string contents(63, 'x');
+    write(file, contents);
+    const auto below_limit = aa::ipc::read_state_file(file, 64);
+    ASSERT_TRUE(below_limit);
+    EXPECT_EQ(below_limit.value(), std::optional<std::string>{contents});
+
+    write(file, contents + 'x');
+    const auto at_limit = aa::ipc::read_state_file(file, 64);
+    ASSERT_FALSE(at_limit);
+    EXPECT_EQ(at_limit.error().code(), ErrorCode::config_invalid);
+}
+
+TEST(DayNightSettings, FailedWriteKeepsOldFileAndRemovesTemporaryFile) {
+    for (const auto phase : {faults::Fault::temp_fsync, faults::Fault::renameat}) {
+        SCOPED_TRACE(phase == faults::Fault::temp_fsync ? "temp fsync" : "renameat");
+        TempDir dir;
+        ASSERT_FALSE(dir.path.empty());
+        const auto file = dir.path / "day-night";
+        DayNightSettings settings{file};
+        ASSERT_TRUE(settings.set("day"));
+
+        {
+            const faults::ScopedFault fault{phase};
+            const auto set = settings.set("night");
+            ASSERT_FALSE(set);
+            EXPECT_EQ(set.error().code(), ErrorCode::transport_io);
+        }
+        EXPECT_EQ(read(file), "mode=day\n");
+        std::vector<std::filesystem::path> files;
+        for (const auto& entry : std::filesystem::directory_iterator(dir.path)) {
+            files.push_back(entry.path().filename());
+        }
+        EXPECT_EQ(files, (std::vector<std::filesystem::path>{"day-night"}));
+    }
+}
+
+TEST(DayNightSettings, WriteRefusesSymlinkedParent) {
+    TempDir dir;
+    ASSERT_FALSE(dir.path.empty());
+    const auto real = dir.path / "real";
+    const auto alias = dir.path / "alias";
+    ASSERT_TRUE(std::filesystem::create_directory(real));
+    std::filesystem::create_directory_symlink(real, alias);
+    write(real / "day-night", "mode=day\n");
+
+    DayNightSettings settings{alias / "day-night"};
+    const auto set = settings.set("night");
+    ASSERT_FALSE(set);
+    EXPECT_EQ(set.error().code(), ErrorCode::transport_io);
+    EXPECT_EQ(read(real / "day-night"), "mode=day\n");
+    EXPECT_FALSE(settings.night());
+    EXPECT_EQ(settings.generation(), 0U);
+}
+
+TEST(DayNightSettings, DirectorySyncFailureKeepsCommittedValue) {
+    TempDir dir;
+    ASSERT_FALSE(dir.path.empty());
+    const auto file = dir.path / "day-night";
+    DayNightSettings settings{file};
+    ASSERT_TRUE(settings.set("day"));
+    auto seen = settings.generation();
+    {
+        const faults::ScopedFault fault{faults::Fault::dir_fsync};
+        const auto set = settings.set("night");
+        ASSERT_FALSE(set);
+        EXPECT_EQ(set.error().code(), ErrorCode::trust_store_not_durable);
+    }
+    EXPECT_TRUE(settings.night());
+    EXPECT_EQ(settings.take(seen), std::optional<bool>{true});
+    EXPECT_EQ(read(file), "mode=night\n");
+}
+
+TEST(DayNightSettings, RetriesInterruptedFileAndDirectorySync) {
+    TempDir dir;
+    ASSERT_FALSE(dir.path.empty());
+    const auto file = dir.path / "day-night";
+    DayNightSettings settings{file};
+    for (const auto phase : {faults::Fault::temp_fsync_eintr_once, faults::Fault::dir_fsync_eintr_once}) {
+        SCOPED_TRACE(static_cast<int>(phase));
+        ASSERT_TRUE(settings.set("day"));
+        const faults::ScopedFault fault{phase};
+        ASSERT_TRUE(settings.set("night"));
+        EXPECT_TRUE(settings.night());
+        EXPECT_EQ(read(file), "mode=night\n");
     }
 }
 

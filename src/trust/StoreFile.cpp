@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "StoreFile.hpp"
+#include "../core/PosixFile.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -9,7 +10,6 @@
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
-#include <random>
 #include <string>
 
 namespace aa::trust::detail {
@@ -58,16 +58,6 @@ constexpr mode_t kDirMode = 0700;
         return Error{ErrorCode::trust_store_io};
     }
     return {};
-}
-
-// fsync with EINTR retry: where a spurious interrupt must not be mistaken
-// for a durability failure (the post-rename directory sync reports the
-// committed-but-not-durable outcome, so a retryable errno must retry first).
-[[nodiscard]] int fsync_interruptible(int fd) {
-    int status;
-    while ((status = ::fsync(fd)) != 0 && errno == EINTR) {
-    }
-    return status;
 }
 
 // Resolve every component relative to the preceding descriptor. Never normalize
@@ -119,7 +109,7 @@ constexpr mode_t kDirMode = 0700;
             const bool durable = ::fstat(next, &info) == 0 && S_ISDIR(info.st_mode) &&
                 info.st_uid == ::geteuid() && ::fchmod(next, kDirMode) == 0 &&
                 ::fstat(next, &info) == 0 && (info.st_mode & 07777) == kDirMode &&
-                fsync_interruptible(next) == 0 && fsync_interruptible(current) == 0;
+                core::fsync_interruptible(next) == 0 && core::fsync_interruptible(current) == 0;
             if (!durable) {
                 ::close(next);
                 (void)::unlinkat(current, component.c_str(), AT_REMOVEDIR);
@@ -141,21 +131,6 @@ constexpr mode_t kDirMode = 0700;
         return -1;
     }
     return current;
-}
-
-// Unpredictable temp name: a pre-placed file or symlink at any predictable
-// name can no longer intercept the write (O_CREAT|O_EXCL rejects collisions).
-[[nodiscard]] std::string random_temp_name() {
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::random_device device;
-    std::string name = ".aa-store-";
-    for (int draw = 0; draw < 4; ++draw) {
-        const auto value = static_cast<std::uint32_t>(device()) & 0xFFFFU;
-        for (int shift = 12; shift >= 0; shift -= 4) {
-            name.push_back(kHex[(value >> static_cast<unsigned>(shift)) & 0xFU]);
-        }
-    }
-    return name;
 }
 
 } // namespace
@@ -260,7 +235,7 @@ static core::Result<void> write_private(const std::filesystem::path& path, std::
     if (dirfd < 0) {
         return Error{ErrorCode::trust_store_io};
     }
-    const std::string temp_name = random_temp_name();
+    const std::string temp_name = core::random_temp_name(".aa-store-");
     const int fd = ::openat(dirfd, temp_name.c_str(),
                             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, kFileMode);
     if (fd < 0) {
@@ -320,7 +295,7 @@ static core::Result<void> write_private(const std::filesystem::path& path, std::
             const int existing = failure == EEXIST ? ::openat(dirfd, filename.c_str(),
                 O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC) : -1;
             const bool safe = existing >= 0 && validate_private_fd(existing).has_value() &&
-                fsync_interruptible(existing) == 0;
+                core::fsync_interruptible(existing) == 0;
             if (existing >= 0) ::close(existing);
             if (!safe) { ::close(dirfd); return Error{ErrorCode::trust_store_io}; }
         }
@@ -334,7 +309,7 @@ static core::Result<void> write_private(const std::filesystem::path& path, std::
     // committed-but-not-durable outcome instead of losing the mutation:
     // trust_store_not_durable keeps the replacement in memory and on disk and
     // only flags crash durability of the new directory entry as unconfirmed.
-    const int synced = fsync_interruptible(dirfd);
+    const int synced = core::fsync_interruptible(dirfd);
     ::close(dirfd);
     if (synced != 0) {
         return Error{ErrorCode::trust_store_not_durable};
@@ -351,7 +326,7 @@ core::Result<void> sync_parent_directory(const std::filesystem::path& path) {
     if (dirfd < 0) {
         return Error{ErrorCode::trust_store_not_durable};
     }
-    const int synced = fsync_interruptible(dirfd);
+    const int synced = core::fsync_interruptible(dirfd);
     ::close(dirfd);
     if (synced != 0) {
         return Error{ErrorCode::trust_store_not_durable};
