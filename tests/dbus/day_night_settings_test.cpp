@@ -4,6 +4,7 @@
 // active-consumer gate.
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/DayNightSettings.hpp>
+#include <aa/ipc/StateFile.hpp>
 
 #include "fakes.hpp"
 #include "../trust/syscall_faults.hpp"
@@ -16,6 +17,7 @@
 #include <map>
 #include <string>
 #include <system_error>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -170,18 +172,43 @@ TEST(DayNightSettings, LoadRefusesSymlinkAndDirectory) {
     }
 }
 
-TEST(DayNightSettings, LoadRefusesFilesAtOrAboveTheSizeLimit) {
+TEST(DayNightSettings, StateFileRejectsTheReadCapacityBoundary) {
     TempDir dir;
     ASSERT_FALSE(dir.path.empty());
     const auto file = dir.path / "day-night";
-    for (const std::size_t size : {64U, 65U}) {
-        write(file, "mode=night\n" + std::string(size - 11, 'x'));
+    const std::string contents(63, 'x');
+    write(file, contents);
+    const auto below_limit = aa::ipc::read_state_file(file, 64);
+    ASSERT_TRUE(below_limit);
+    EXPECT_EQ(below_limit.value(), std::optional<std::string>{contents});
+
+    write(file, contents + 'x');
+    const auto at_limit = aa::ipc::read_state_file(file, 64);
+    ASSERT_FALSE(at_limit);
+    EXPECT_EQ(at_limit.error().code(), ErrorCode::config_invalid);
+}
+
+TEST(DayNightSettings, FailedWriteKeepsOldFileAndRemovesTemporaryFile) {
+    for (const auto phase : {faults::Fault::temp_fsync, faults::Fault::renameat}) {
+        SCOPED_TRACE(phase == faults::Fault::temp_fsync ? "temp fsync" : "renameat");
+        TempDir dir;
+        ASSERT_FALSE(dir.path.empty());
+        const auto file = dir.path / "day-night";
         DayNightSettings settings{file};
-        const auto loaded = settings.load();
-        ASSERT_FALSE(loaded) << size;
-        EXPECT_EQ(loaded.error().code(), ErrorCode::config_invalid);
-        EXPECT_FALSE(settings.night());
-        EXPECT_EQ(settings.generation(), 0U);
+        ASSERT_TRUE(settings.set("day"));
+
+        {
+            const faults::ScopedFault fault{phase};
+            const auto set = settings.set("night");
+            ASSERT_FALSE(set);
+            EXPECT_EQ(set.error().code(), ErrorCode::transport_io);
+        }
+        EXPECT_EQ(read(file), "mode=day\n");
+        std::vector<std::filesystem::path> files;
+        for (const auto& entry : std::filesystem::directory_iterator(dir.path)) {
+            files.push_back(entry.path().filename());
+        }
+        EXPECT_EQ(files, (std::vector<std::filesystem::path>{"day-night"}));
     }
 }
 
