@@ -446,6 +446,22 @@ Healthy teardown has a **1 s** deadline.
 - **Restart.** If teardown is stuck, or a second fault would exceed the budget, the GPU path stops and reports
   `restart_required`. Recovery then goes to process supervision. Wedged-worker recovery is tested separately, under
   supervision.
+  - **Host duty for any display on the zero-copy path (#366, #368).** Once a zero-copy teardown is unresolved, the
+    process must not decode with NVIDIA again; `GpuPathState::process()->restart_required()` reports it. Today only the
+    reference display (`tools/dummy-display/main.cpp`) acts on it. Its helpers `DecoderPathWatch`
+    (`producer_endpoint.hpp`) and `TerminalReportExit` (`video_path_report.hpp`) are tool code, not library API. A
+    display built on `DisplayController` needs the same three steps:
+    1. In `DisplayConfig::after_decoder_replaced`, return `restart_required` when the latch is set, so a live switch is
+       not reported applied.
+    2. On every pump turn, check whether an old owner that `close()` left running has outlived its bound (final pickup
+       plus teardown plus one call limit).
+    3. When either trips, stop decoding and take no new work. Report the path once as `restart_required`, then exit
+       with status 1 within 500 ms, or at once if the receiver goes away.
+  - Known limits of that exit, all needing a refused `REQBUFS(0)` or a stalled teardown:
+    - The terminal report is a synchronous D-Bus call, so a hung receiver can block the GUI thread for its timeout.
+    - A report that misses the 500 ms window makes the receiver settle the batch `cancelled` rather than
+      `restart_required`.
+    - The receiver doesn't acknowledge the report end to end.
 - **Decoder error:** the generation faults. Today's typed errors (`channel_decode_failed`) and IDR recovery apply.
 - **Consumer crash.** Process exit closes user-space ownership and lets the driver clean up. The receiver sees the
   socket close, as today. Reopen after a crash is qualified on its own.
