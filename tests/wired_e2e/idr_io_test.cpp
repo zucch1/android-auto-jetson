@@ -325,21 +325,22 @@ TEST_F(WiredContentMarginsIo, LiveInsetsGoOutAloneAndTheEchoConfirmsThem) {
 
 TEST_F(WiredIdrIo, ANewLinkAdvertisesTheLatestDiscoveryInsets) {
     // #361: an in-session relink advertises the latest live insets the
-    // supervisor gave, fixed when the link is attached.
+    // supervisor gave, fixed when its service discovery goes out.
     ASSERT_TRUE(advertised);
     const auto launch = *advertised;
-    EXPECT_EQ(session.link_advertised_insets(), std::optional<std::uint32_t>{0U});
+    using Advertised = aa::app::WiredSession::AdvertisedInsets;
+    EXPECT_EQ(session.link_advertised_insets(), (Advertised{launch.content_insets, launch.stable_content_insets}));
     const aa::config::ScreenInsets content{0, 0, 200, 0};
     const aa::config::ScreenInsets stable{10, 0, 0, 0};
     // Wider than the screen: refused, and nothing changes.
     EXPECT_FALSE(session.set_discovery_insets(4, {0, 0, 5000, 0}, {}));
     EXPECT_TRUE(session.set_discovery_insets(5, content, stable));
-    EXPECT_EQ(session.link_advertised_insets(), std::optional<std::uint32_t>{0U});  // this link keeps its screen
+    EXPECT_EQ(session.link_advertised_insets(), (Advertised{launch.content_insets, launch.stable_content_insets}));
     connect(aa::trust::PhoneIdentity{"idr-io-synthetic"}, [&] {
         // Attached, discovery not sent yet: nothing advertised (#367).
         EXPECT_EQ(session.link_advertised_insets(), std::nullopt);
     });
-    EXPECT_EQ(session.link_advertised_insets(), std::optional<std::uint32_t>{5U});
+    EXPECT_EQ(session.link_advertised_insets(), (Advertised{content, stable}));
     ASSERT_TRUE(advertised);
     auto expected = launch;
     expected.content_insets = content;
@@ -347,7 +348,47 @@ TEST_F(WiredIdrIo, ANewLinkAdvertisesTheLatestDiscoveryInsets) {
     EXPECT_EQ(*advertised, expected);  // only the insets differ
     // A later request is for the link after this one.
     EXPECT_TRUE(session.set_discovery_insets(6, {}, {}));
-    EXPECT_EQ(session.link_advertised_insets(), std::optional<std::uint32_t>{5U});
+    EXPECT_EQ(session.link_advertised_insets(), (Advertised{content, stable}));
+}
+
+TEST_F(WiredIdrIo, ARequestReceivedDuringTheRelinkReachesItsDiscovery) {
+    // #367 live A26 check: a request that reached the worker while the link
+    // was down is advertised by the new link, not the previous target.
+    ASSERT_TRUE(advertised);
+    using Advertised = aa::app::WiredSession::AdvertisedInsets;
+    const aa::config::ScreenInsets older{0, 0, 200, 0};
+    const aa::config::ScreenInsets latest{0, 0, 100, 0};
+    EXPECT_TRUE(session.set_discovery_insets(5, older, {}));
+    // The worker's handoff mailbox, peeked just before discovery is built.
+    std::optional<aa::config::ScreenInsets> mailbox;
+    unsigned peeks = 0;
+    session.set_before_discovery([&] {
+        ++peeks;
+        if (mailbox) EXPECT_TRUE(session.set_discovery_insets(6, *mailbox, {}));
+    });
+    connect(aa::trust::PhoneIdentity{"idr-io-synthetic"}, [&] {
+        mailbox = latest;  // arrives after the attach, before discovery
+    });
+    EXPECT_EQ(peeks, 1U);
+    EXPECT_EQ(session.link_advertised_insets(), (Advertised{latest, aa::config::ScreenInsets{}}));
+    ASSERT_TRUE(advertised);
+    EXPECT_EQ(advertised->content_insets, latest);
+
+    // Without the hook, a request accepted after the attach still counts:
+    // the screen is built when discovery goes out.
+    session.set_before_discovery({});
+    connect(aa::trust::PhoneIdentity{"idr-io-synthetic"}, [&] {
+        EXPECT_TRUE(session.set_discovery_insets(7, older, {}));
+    });
+    EXPECT_EQ(session.link_advertised_insets(), (Advertised{older, aa::config::ScreenInsets{}}));
+}
+
+TEST_F(WiredContentMarginsIo, ContentMarginsDoNotAskForDiscoveryInsets) {
+    // Content margins own the screen: the hook is not consulted.
+    unsigned peeks = 0;
+    session.set_before_discovery([&] { ++peeks; });
+    connect(aa::trust::PhoneIdentity{"idr-io-synthetic"});
+    EXPECT_EQ(peeks, 0U);
 }
 
 TEST_F(WiredContentMarginsIo, ContentMarginsOwnTheDiscoveryScreen) {

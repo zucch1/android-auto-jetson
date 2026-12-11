@@ -84,6 +84,7 @@ struct Rig final {
         const auto offer = video.begin_phone(std::nullopt);
         display.begin_phone(std::nullopt);
         ASSERT_TRUE(margins.begin(aa::config::offer_extents(offer)));
+        launch = margins.advertised()->screen;
         for (const auto& profile : offer) {
             if (profile.width == selected.width && profile.height == selected.height) {
                 video.observe_phone(profile);
@@ -97,6 +98,23 @@ struct Rig final {
         video.end_phone();
     }
     [[nodiscard]] Reply call() { return apply.apply(std::nullopt, true, now); }
+    // The session's launch screen.
+    aa::config::Screen launch{};
+    // A replaced link sent its discovery with the launch screen (0) or with
+    // the discovery insets of request `id`, as the worker reports it.
+    void advertise(std::uint32_t id, LiveApply::Clock::time_point at) {
+        if (id == 0) {
+            apply.link_advertised(launch.content_insets, launch.stable_content_insets, at);
+            return;
+        }
+        for (const auto& request : sent) {
+            if (request.id == id) {
+                apply.link_advertised(request.discovery_content, request.discovery_stable, at);
+                return;
+            }
+        }
+        ADD_FAILURE() << "no request " << id;
+    }
     // The session's answer to the last insets request, then the turn's tick
     // (answers only record; the tick settles).
     void answer(bool applied) {
@@ -566,11 +584,11 @@ TEST(LiveApply, ALinkResetForgetsConfirmedInsetsAndFailsTheOneInFlight) {
     rig.answer(true);
     EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(0, rig.now);  // the new link advertised the launch screen
+    rig.advertise(0, rig.now);  // the new link advertised the launch screen
     EXPECT_EQ(rig.call(), Reply::applying);  // the new link lost them
     ASSERT_EQ(rig.sent.size(), 2U);
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(0, rig.now);
+    rig.advertise(0, rig.now);
     EXPECT_EQ(rig.status("insets"), "failed");
     EXPECT_EQ(rig.status("reason"), "link_reset");
     // Confirmations are bound to the stream they were confirmed on.
@@ -1075,6 +1093,7 @@ void advertised_without_stream(Rig& rig) {
     const auto offer = rig.video.begin_phone(std::nullopt);
     rig.display.begin_phone(std::nullopt);
     ASSERT_TRUE(rig.margins.begin(aa::config::offer_extents(offer)));
+    rig.launch = rig.margins.advertised()->screen;
 }
 void start_stream(Rig& rig) {
     rig.video.observe_phone(profiles().front());
@@ -1125,7 +1144,7 @@ TEST(LiveApply, InsetsPlannedForOneLinkNeverGoOutOnTheNext) {
     rig.insets(200);
     EXPECT_EQ(rig.call(), Reply::applying);
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(0, rig.now);
+    rig.advertise(0, rig.now);
     EXPECT_EQ(rig.status("insets"), "failed");
     EXPECT_EQ(rig.status("reason"), "link_reset");  // the new link lacks them
     round5::start_stream(rig);
@@ -1181,7 +1200,7 @@ TEST(LiveApply, ALinkResetUnderConfirmedInsetsFailsThemWithLinkReset) {
     EXPECT_EQ(rig.status("insets"), "applied");
     EXPECT_EQ(rig.status("path"), "switching");
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(0, rig.now);
+    rig.advertise(0, rig.now);
     EXPECT_EQ(rig.status("insets"), "failed");
     EXPECT_EQ(rig.status("reason"), "link_reset");
     EXPECT_EQ(rig.sent.size(), 1U);  // nothing on the new link
@@ -1217,7 +1236,7 @@ TEST(LiveApply, APathReportAndALinkResetInOneTurnNeverSettleAsApplied) {
     rig.answer(true);
     ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));  // ReportVideoPath (bus)
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(0, rig.now);                                // worker status
+    rig.advertise(0, rig.now);                                // worker status
     rig.apply.tick(std::nullopt, rig.now);
     EXPECT_EQ(rig.status("outcome"), "failed");
     EXPECT_EQ(rig.status("reason"), "link_reset");
@@ -1261,7 +1280,7 @@ TEST(LiveApply, AnswersAndLinkResetsOnlyRecordTheTickSettles) {
     EXPECT_EQ(rig.status("outcome"), "applying");
     EXPECT_TRUE(rig.finished.empty());
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(0, rig.now);
+    rig.advertise(0, rig.now);
     EXPECT_EQ(rig.status("insets"), "failed");
     EXPECT_TRUE(rig.finished.empty());
     rig.apply.tick(std::nullopt, rig.now);
@@ -1287,7 +1306,7 @@ TEST(LiveApply, ALinkResetSettlesTheInsetsAgainstWhatTheNewLinkAdvertised) {
     rig.answer(true);
     EXPECT_EQ(rig.status("insets"), "applied");
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(0, rig.now);  // the new link starts at 200 again
+    rig.advertise(0, rig.now);  // the new link starts at 200 again
     rig.apply.tick(std::nullopt, rig.now);
     EXPECT_EQ(rig.status("insets"), "applied");
     ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
@@ -1304,7 +1323,7 @@ TEST(LiveApply, ALinkResetSettlesTheInsetsAgainstWhatTheNewLinkAdvertised) {
     flight.insets(200);
     EXPECT_EQ(flight.call(), Reply::applying);
     flight.apply.link_reset(flight.now);
-    flight.apply.link_advertised(flight.sent.back().id, flight.now);
+    flight.advertise(flight.sent.back().id, flight.now);
     flight.apply.insets_result(flight.sent.back().id, false, flight.now);  // the old link's answer
     flight.apply.tick(std::nullopt, flight.now);
     EXPECT_EQ(flight.status("insets"), "applied");
@@ -1319,17 +1338,17 @@ TEST(LiveApply, ALinkResetSettlesTheInsetsAgainstWhatTheNewLinkAdvertised) {
     launch.insets(200);
     EXPECT_EQ(launch.call(), Reply::applying);
     launch.apply.link_reset(launch.now);
-    launch.apply.link_advertised(0, launch.now);
+    launch.advertise(0, launch.now);
     launch.apply.tick(std::nullopt, launch.now);
     EXPECT_EQ(launch.status("insets"), "failed");
     EXPECT_EQ(launch.status("reason"), "link_reset");
     EXPECT_EQ(launch.sent.size(), 1U);
 }
 
-TEST(LiveApply, ARelinkWithAnOlderRequestsInsetsLeavesThePhoneUnknown) {
-    // #361: the worker came up on the new link before it read the latest
-    // request, so the new link has an older request's insets. Only the
-    // latest is known here: the part fails and the next call sends again.
+TEST(LiveApply, ARelinkWithAnOlderRequestsInsetsIsKnownAndPublished) {
+    // #367 round 2: the worker came up on the new link before it read the
+    // latest request, so the link advertised an older plan. The worker
+    // reports the insets themselves, so the phone's layout stays known.
     Rig rig;
     rig.project();
     rig.insets(200);
@@ -1340,13 +1359,20 @@ TEST(LiveApply, ARelinkWithAnOlderRequestsInsetsLeavesThePhoneUnknown) {
     EXPECT_EQ(rig.call(), Reply::applying);
     ASSERT_EQ(rig.sent.size(), 2U);
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(older, rig.now);
+    rig.advertise(older, rig.now);
     rig.apply.tick(std::nullopt, rig.now);
-    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("insets"), "failed");  // not the latest plan
     EXPECT_EQ(rig.status("reason"), "link_reset");
-    rig.insets(200);  // even the older target is sent: the phone is unknown
+    EXPECT_EQ(rig.display.status(std::nullopt).at("advertised.content_insets.left"), "200");
+    rig.insets(200);  // what the link has
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    ASSERT_EQ(rig.sent.size(), 3U);  // the worker's next link advertises 200
+    EXPECT_TRUE(rig.sent.back().discovery_only);
+    EXPECT_EQ(rig.sent.back().discovery_content, (ScreenInsets{0, 0, 200, 0}));
+    rig.insets(100);
     EXPECT_EQ(rig.call(), Reply::applying);
-    ASSERT_EQ(rig.sent.size(), 3U);
+    ASSERT_EQ(rig.sent.size(), 4U);
+    EXPECT_FALSE(rig.sent.back().discovery_only);
     EXPECT_EQ(rig.sent.back().link, 1U);
 }
 
@@ -1365,7 +1391,7 @@ TEST(LiveApply, ReplacedLinkInsetsWaitForItsServiceDiscovery) {
     EXPECT_EQ(rig.status("insets"), "pending");  // the new link is not up yet
     // A second link replaces it before its discovery; that one advertises.
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(id, rig.now);
+    rig.advertise(id, rig.now);
     rig.apply.tick(std::nullopt, rig.now);
     EXPECT_EQ(rig.status("insets"), "applied");
     EXPECT_EQ(rig.sent.size(), 1U);
@@ -1395,34 +1421,40 @@ TEST(LiveApply, TheAdvertisedScreenFollowsWhatTheNewLinkAdvertised) {
     const auto id = rig.sent.back().id;
     rig.answer(true);
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(id, rig.now);
+    rig.advertise(id, rig.now);
     ASSERT_TRUE(rig.margins.advertised());
     EXPECT_EQ(rig.margins.advertised()->screen.content_insets, (ScreenInsets{0, 0, 200, 0}));
     EXPECT_EQ(rig.display.status(std::nullopt).at("advertised.content_insets.left"), "200");
     EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
     // A later link back on the launch screen.
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(0, rig.now);
+    rig.advertise(0, rig.now);
     EXPECT_FALSE(rig.margins.advertised()->screen.content_insets);
     EXPECT_FALSE(rig.display.status(std::nullopt).contains("advertised.content_insets.left"));
     EXPECT_EQ(rig.call(), Reply::applying);  // sent on this link
     EXPECT_EQ(rig.sent.size(), 2U);
 }
 
-TEST(LiveApply, APlanThatRoundsToTheRunningInsetsStillMovesTheRelinkTarget) {
-    // #367 round 1: on 800x480 two planned values can scale to the same
-    // pixels; nothing goes out live, but the next link advertises the plan.
-    Rig rig;
-    rig.project({800, 480});
+namespace round2 {
+// Two neighbouring planned values that scale to the same pixels on 800x480.
+std::pair<std::uint32_t, std::uint32_t> rounding_twins() {
     const auto at_800 = [](std::uint32_t left) {
         aa::config::Screen screen;
         screen.content_insets = ScreenInsets{0, 0, left, 0};
         return aa::config::scale_screen(screen, {1280, 720}, {800, 480}).content_insets->left;
     };
-    // Two neighbours that scale to the same pixels, whichever way it rounds.
     std::uint32_t base = 201;
     while (at_800(base) != at_800(base + 1)) ++base;
-    const std::uint32_t twin = base + 1;
+    return {base, base + 1};
+}
+} // namespace round2
+
+TEST(LiveApply, APlanThatRoundsToTheRunningInsetsStillMovesTheRelinkTarget) {
+    // #367 round 1: on 800x480 two planned values can scale to the same
+    // pixels; nothing goes out live, but the next link advertises the plan.
+    Rig rig;
+    rig.project({800, 480});
+    const auto [base, twin] = round2::rounding_twins();
     rig.insets(base);
     EXPECT_EQ(rig.call(), Reply::applying);
     rig.answer(true);
@@ -1434,9 +1466,86 @@ TEST(LiveApply, APlanThatRoundsToTheRunningInsetsStillMovesTheRelinkTarget) {
     EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
     EXPECT_EQ(rig.sent.size(), 2U);  // only when the target moves
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(rig.sent.back().id, rig.now);
+    rig.advertise(rig.sent.back().id, rig.now);
     EXPECT_EQ(rig.margins.advertised()->screen.content_insets, (ScreenInsets{0, 0, twin, 0}));
     EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+}
+
+TEST(LiveApply, AnOpenBatchSettlesARelinkAgainstARoundedLatestPlan) {
+    // Sol round 2 reproducer: a path switch keeps the batch open, the insets
+    // were acknowledged at `base`, then `twin` rounds to the same pixels at
+    // 800 wide (no live send). A relink advertising `twin` applies them.
+    const auto [base, twin] = round2::rounding_twins();
+    Rig rig;
+    rig.project({800, 480});
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(base);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    rig.insets(twin);
+    EXPECT_EQ(rig.call(), Reply::applying);  // the path still switches
+    ASSERT_EQ(rig.sent.size(), 2U);
+    ASSERT_TRUE(rig.sent.back().discovery_only);
+    rig.apply.link_reset(rig.now);
+    rig.advertise(rig.sent.back().id, rig.now);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("reason"), "");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+}
+
+TEST(LiveApply, RepeatedLinkResetsKeepTheFirstDeadline) {
+    // Sol round 2 reproducer: a reset every 20 s never extends the wait.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    const auto first = rig.now;
+    rig.apply.link_reset(first);
+    rig.apply.tick(std::nullopt, first + 20s);
+    EXPECT_EQ(rig.status("insets"), "pending");
+    rig.apply.link_reset(first + 20s);  // a second relink before discovery
+    rig.apply.tick(std::nullopt, first + LiveApply::kStreamWaitTimeout - 1ms);
+    EXPECT_EQ(rig.status("insets"), "pending");
+    rig.apply.tick(std::nullopt, first + LiveApply::kStreamWaitTimeout);
+    EXPECT_EQ(rig.status("insets"), "failed");  // not 20 s + 30 s
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+}
+
+TEST(LiveApply, AFailedDiscoveryOnlySendIsRetriedAtTheNextTick) {
+    // Bot round 2 P3: the worker must still get the latest plan.
+    const auto [base, twin] = round2::rounding_twins();
+    Rig rig;
+    rig.project({800, 480});
+    rig.insets(base);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    rig.send_ok = false;  // the handoff channel is full
+    rig.insets(twin);
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    rig.apply.tick(std::nullopt, rig.now);
+    ASSERT_EQ(rig.sent.size(), 3U);  // tried again, still failing
+    rig.send_ok = true;
+    rig.apply.tick(std::nullopt, rig.now);
+    ASSERT_EQ(rig.sent.size(), 4U);
+    EXPECT_TRUE(rig.sent.back().discovery_only);
+    EXPECT_EQ(rig.sent.back().discovery_content, (ScreenInsets{0, 0, twin, 0}));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.sent.size(), 4U);  // delivered: nothing owed
+
+    // Owed while a live request is in flight: it waits for the answer, so
+    // it never takes the worker's one request slot.
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 5U);
+    EXPECT_FALSE(rig.sent.back().discovery_only);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.sent.size(), 5U);
 }
 
 TEST(LiveApply, ALinkResetOutsideABatchChangesNothing) {
@@ -1448,14 +1557,14 @@ TEST(LiveApply, ALinkResetOutsideABatchChangesNothing) {
     ASSERT_EQ(rig.finished, std::vector<std::string>{"applied"});
     const auto id = rig.sent.back().id;
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(id, rig.now);  // the new link advertised them
+    rig.advertise(id, rig.now);  // the new link advertised them
     rig.apply.tick(std::nullopt, rig.now);
     EXPECT_EQ(rig.status("outcome"), "applied");
     EXPECT_EQ(rig.status("insets"), "applied");
     EXPECT_EQ(rig.finished.size(), 1U);
     EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
     rig.apply.link_reset(rig.now);
-    rig.apply.link_advertised(0, rig.now);  // the launch screen
+    rig.advertise(0, rig.now);  // the launch screen
     EXPECT_EQ(rig.finished.size(), 1U);
     // The next call sends them on the new link.
     EXPECT_EQ(rig.call(), Reply::applying);

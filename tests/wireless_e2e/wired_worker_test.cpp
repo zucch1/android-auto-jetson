@@ -168,14 +168,25 @@ TEST(ManagedWiredWorker, LiveInsetsAnswersCarryTheRequestId) {
     }
 }
 
-TEST(ManagedWiredWorker, LinkAdvertisementsNameTheRequestTheNewLinkAdvertised) {
-    // #361: 0 is the launch screen.
+TEST(ManagedWiredWorker, LinkAdvertisementsCarryTheAdvertisedInsets) {
+    // #361, #367 round 2: the insets themselves, "-" for none.
+    using aa::tools::LinkAdvertised;
     using aa::tools::parse_link_advertised_status;
-    EXPECT_EQ(parse_link_advertised_status(aa::tools::link_advertised_status(0)), 0U);
-    EXPECT_EQ(parse_link_advertised_status(aa::tools::link_advertised_status(4294967295U)), 4294967295U);
-    EXPECT_LE(aa::tools::link_advertised_status(4294967295U).size(), 32U);
-    for (const char* bad : {"link_reset", "link_reset 1", "link_advertised", "link_advertised ",
-                            "link_advertised 1x", "link_advertised 4294967296", "insets_applied 1"}) {
+    const LinkAdvertised none{};
+    const LinkAdvertised both{aa::config::ScreenInsets{0, 0, 200, 0}, aa::config::ScreenInsets{1, 2, 3, 4}};
+    const LinkAdvertised widest{aa::config::ScreenInsets{4294967295U, 4294967295U, 4294967295U, 4294967295U},
+                                aa::config::ScreenInsets{4294967295U, 4294967295U, 4294967295U, 4294967295U}};
+    EXPECT_EQ(aa::tools::link_advertised_status(none), "link_advertised - -");
+    EXPECT_EQ(aa::tools::link_advertised_status(both), "link_advertised 0,0,200,0 1,2,3,4");
+    for (const auto& value : {none, both, widest}) {
+        EXPECT_EQ(parse_link_advertised_status(aa::tools::link_advertised_status(value)), value);
+    }
+    EXPECT_LE(aa::tools::link_advertised_status(widest).size(), aa::tools::kWorkerStatusMax);
+    for (const char* bad : {"link_reset", "link_advertised", "link_advertised -", "link_advertised - - -",
+                            "link_advertised  - -", "link_advertised 1,2,3 -", "link_advertised 1,2,3,4,5 -",
+                            "link_advertised 1,2,3,x -", "link_advertised 1,,3,4 -",
+                            "link_advertised 4294967296,0,0,0 -", "link_advertised - 1,2,3,4 ",
+                            "insets_applied 1"}) {
         EXPECT_FALSE(parse_link_advertised_status(bad)) << bad;
     }
 }

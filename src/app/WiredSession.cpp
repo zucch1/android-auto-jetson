@@ -155,7 +155,6 @@ void WiredSession::attach_transport(transport::Transport *transport) noexcept {
 void WiredSession::reset_link() noexcept {
     if (config_.content_margins) config_.content_margins->end();
     ++link_epoch_;
-    link_discovery_ = discovery_insets_;
     link_advertised_.reset();
     if (live_insets_queued_) settle_live_insets(live_insets_queued_->id, false);
     if (live_insets_sent_) settle_live_insets(live_insets_sent_->id, false);
@@ -420,6 +419,7 @@ core::Result<std::size_t> WiredSession::announce_services() {
         return not_configured();
     }
     reset_owned_av();
+    if (!config_.content_margins && before_discovery_) before_discovery_();
     auto discovery = negotiator_->start();
     if (config_.content_margins) {
         for (auto& service : discovery.services) {
@@ -428,18 +428,25 @@ core::Result<std::size_t> WiredSession::announce_services() {
                 video->screen = *screen; if (config_.on_screen_advertised) { config_.on_screen_advertised(video->screen); } break;
             }
         }
-    } else if (link_discovery_) {
+    } else if (discovery_insets_) {
         // #361: this link advertises the latest live insets it was given.
         for (auto& service : discovery.services) {
             if (auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) {
-                video->screen.content_insets = link_discovery_->content;
-                video->screen.stable_content_insets = link_discovery_->stable;
+                video->screen.content_insets = discovery_insets_->content;
+                video->screen.stable_content_insets = discovery_insets_->stable;
                 break;
             }
         }
     }
+    std::optional<AdvertisedInsets> carried;
+    for (const auto& service : discovery.services) {
+        if (const auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) {
+            carried = AdvertisedInsets{video->screen.content_insets, video->screen.stable_content_insets};
+            break;
+        }
+    }
     auto sent = send_payload(discovery);
-    if (sent && !config_.content_margins) link_advertised_ = link_discovery_ ? link_discovery_->id : 0U;
+    if (sent && !config_.content_margins) link_advertised_ = carried;
     return sent;
 }
 

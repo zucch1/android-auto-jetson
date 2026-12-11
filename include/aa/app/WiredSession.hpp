@@ -230,10 +230,18 @@ class WiredSession final {
     // Not for a session with content margins (they own its screen).
     [[nodiscard]] bool set_discovery_insets(std::uint32_t id, const config::ScreenInsets& content,
                                             const config::ScreenInsets& stable);
-    // The request whose discovery insets this link's service discovery
-    // response carried (the latest accepted when the link was attached; 0:
-    // the configured screen). nullopt until that response was sent.
-    [[nodiscard]] std::optional<std::uint32_t> link_advertised_insets() const noexcept { return link_advertised_; }
+    // Called just before each service discovery response is built (sessions
+    // without content margins), so the owner can hand over the latest
+    // request it received: a relink then carries it (#367).
+    void set_before_discovery(std::function<void()> refresh) { before_discovery_ = std::move(refresh); }
+    // The content and stable insets this link's service discovery response
+    // carried: the latest discovery insets accepted before it was built,
+    // else the configured screen's. nullopt until it was sent.
+    struct AdvertisedInsets final {
+        std::optional<config::ScreenInsets> content{}, stable{};
+        friend bool operator==(const AdvertisedInsets&, const AdvertisedInsets&) = default;
+    };
+    [[nodiscard]] std::optional<AdvertisedInsets> link_advertised_insets() const noexcept { return link_advertised_; }
     [[nodiscard]] bool video_projecting() const noexcept;
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_video_profile() const noexcept;
     // During an outbound message, success admits a coalesced pending request;
@@ -339,8 +347,8 @@ class WiredSession final {
         config::ScreenInsets content{}, stable{};
     };
     std::optional<DiscoveryInsets> discovery_insets_{};  // the latest accepted
-    std::optional<DiscoveryInsets> link_discovery_{};    // this link's
-    std::optional<std::uint32_t> link_advertised_{};
+    std::function<void()> before_discovery_{};
+    std::optional<AdvertisedInsets> link_advertised_{};
     void reset_owned_av() noexcept;
     [[nodiscard]] core::Result<std::size_t>
     send_payload(const protocol::ServiceDiscoveryResponse &response);

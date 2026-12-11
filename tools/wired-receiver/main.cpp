@@ -1304,7 +1304,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         }
         if (advertisement_owed) {
             if (const auto advertised = session.link_advertised_insets()) {
-                pending_status.push_back(aa::tools::link_advertised_status(*advertised));
+                pending_status.push_back(aa::tools::link_advertised_status({advertised->content, advertised->stable}));
                 advertisement_owed = false;
             }
         }
@@ -1511,6 +1511,19 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         return aa::Error{aa::ErrorCode::cancelled};
     };
 
+    // A request the main thread received while the link was down reaches
+    // the next link's service discovery (#367): peek at it there, and leave
+    // it for service_video_recovery to answer.
+    session.set_before_discovery([&session] {
+        std::optional<aa::tools::VideoHandoffInsets> insets;
+        {
+            const std::lock_guard lock(g_live_insets_mutex);
+            insets = g_live_insets;
+        }
+        if (!insets) return;
+        const auto request = aa::tools::from_video_handoff_insets(*insets);
+        (void)session.set_discovery_insets(request.id, request.discovery_content, request.discovery_stable);
+    });
     std::thread session_thread([&] {
         control.bind_owner();
         control.bind_phone(link->phone);

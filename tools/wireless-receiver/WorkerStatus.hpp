@@ -35,7 +35,7 @@ inline bool drain_worker_status(const std::function<std::string()>& receive, Wor
         } else if (status == tools::kLinkResetToken) {
             sinks.apply.link_reset(now);
         } else if (const auto advertised = tools::parse_link_advertised_status(status)) {
-            sinks.apply.link_advertised(*advertised, now);
+            sinks.apply.link_advertised(advertised->content, advertised->stable, now);
         } else if (status == tools::kVideoSelectionTimeoutToken) {
             sinks.video.phone_selection_timeout();
         } else if (status == tools::kVideoSelectionResetToken) {

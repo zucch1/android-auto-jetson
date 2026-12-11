@@ -135,15 +135,16 @@ public:
     // session (a wired worker's USB reconnect). Insets confirmed on the old
     // link are gone and a request in flight cannot be confirmed: the insets
     // this open batch applies or applied wait for link_advertised(), at most
-    // kStreamWaitTimeout, then fail with link_reset. Nothing is sent again.
+    // kStreamWaitTimeout from the first reset, then fail with link_reset.
+    // Nothing is sent again.
     void link_reset(Clock::time_point now);
-    // The new link sent its service discovery with the discovery insets of
-    // the send_insets() request `advertised`, or the launch screen for 0
+    // The new link sent its service discovery advertising these insets
     // (#361). ContentMargins::advertised() reports them from now on, and a
-    // waiting insets part is applied when the link advertised the batch's
-    // latest target, failed with link_reset otherwise. Records only; the
-    // batch settles at the next tick().
-    void link_advertised(std::uint32_t advertised, Clock::time_point now);
+    // waiting insets part is applied when they are the latest plan, failed
+    // with link_reset otherwise. Records only; the batch settles at the next
+    // tick().
+    void link_advertised(std::optional<config::ScreenInsets> content, std::optional<config::ScreenInsets> stable,
+                         Clock::time_point now);
     // A path switch waits for its keyframe: RequestIdrRecovery forces one.
     [[nodiscard]] bool path_switch_waiting() const noexcept { return path_.state == State::in_progress; }
     // The projection stopped (StopProjection, mode or transport change,
@@ -215,8 +216,13 @@ private:
     // The latest request the worker got (live or discovery-only): a new
     // link advertises its discovery insets once the worker has read it.
     struct Sent final {
-        std::uint32_t id{};
         Insets discovery{};  // in the advertised primary's pixels
+        std::uint64_t generation{};
+    };
+    // Discovery insets the worker still has to get (a discovery-only send
+    // failed or waits for the request in flight), in reference pixels.
+    struct Owed final {
+        Insets reference{};
         std::uint64_t generation{};
     };
     // The insets the session's launch screen advertised.
@@ -226,8 +232,11 @@ private:
     };
     [[nodiscard]] const Launch& launch_insets();
     // Gives the worker `reference` as its discovery insets when its latest
-    // differ, without a live send (the phone already lays them out).
+    // differ, without a live send (the phone already lays them out). A send
+    // that fails, or that would overwrite the request in flight, is retried
+    // by flush_discovery() from every tick().
     void update_discovery(const Insets& reference);
+    void flush_discovery();
     // One part of a batch and why it failed or was deferred.
     struct Axis final {
         State state{State::none};
@@ -276,9 +285,10 @@ private:
     std::optional<PhoneInsets> phone_insets_{};
     std::optional<Sent> last_sent_{};
     std::optional<Launch> launch_{};
+    std::optional<Owed> discovery_owed_{};
     // The insets part waits for the replaced link's advertisement.
     std::optional<Clock::time_point> link_deadline_{};
-    // The latest insets target planned (reference pixels).
+    // The latest insets plan (reference pixels), also one that needed no send.
     std::optional<Insets> insets_target_{};
     std::uint32_t next_insets_id_{1};
     std::uint64_t next_desired_seq_{1};
