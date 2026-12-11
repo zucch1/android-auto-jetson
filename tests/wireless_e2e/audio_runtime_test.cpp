@@ -748,10 +748,12 @@ TEST(WirelessAudioRuntime, VideoSelectionClearsBetweenWirelessSessions) {
 // #245: with no named phone the run admits whichever approved phone the helper observes
 // (BusClient::reconnect_observed) and hands that identity to the supervisor's keep predicate.
 TEST(WirelessAudioRuntime, ObservedAdmissionHandsTheAdmittedPhoneToTheSupervisor) {
-    RuntimeFixture f;
-    f.admit_observed = true;
+    // Declared before the fixture: its destructor joins the runtime thread, which calls
+    // keep_running, so these outlive every call even when an assertion returns early.
     std::mutex kept_mutex;
     std::vector<std::optional<aa::trust::TransportIdentity>> kept;
+    RuntimeFixture f;
+    f.admit_observed = true;
     f.keep_running = [&](ipc::StateSnapshot, const std::optional<aa::trust::TransportIdentity>& admitted) {
         std::lock_guard lock(kept_mutex);
         kept.push_back(admitted);
