@@ -9,6 +9,7 @@
 #include <aa/trust/Store.hpp>
 
 #include <algorithm>
+#include <array>
 
 #include <cerrno>
 #include <chrono>
@@ -264,6 +265,15 @@ public:
 
     void request_idr() const {
         if (pid_ > 0) (void)::kill(pid_, SIGUSR1);
+    }
+
+    // Apply now (#221): live insets for the running session (content, then
+    // stable: top, bottom, left, right) and a forced focus-transition keyframe.
+    [[nodiscard]] bool send_insets(const config::LiveInsetsRequest& request) const noexcept {
+        return pid_ > 0 && tools::send_video_handoff_insets(video_handoff_fd_, tools::to_video_handoff_insets(request));
+    }
+    [[nodiscard]] bool force_keyframe() const noexcept {
+        return pid_ > 0 && tools::send_video_handoff_keyframe(video_handoff_fd_);
     }
 
     void stop() {

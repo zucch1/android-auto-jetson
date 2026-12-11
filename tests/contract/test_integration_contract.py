@@ -46,6 +46,7 @@ COPIED_FILES = (
     "include/aa/audio/AudioMix.hpp",
     "include/aa/audio/AudioRouter.hpp",
     "src/ipc/ControlService.cpp",
+    "src/ipc/LiveApply.cpp",
     "src/ipc/ControlPairing.cpp",
     "src/ipc/ControlComparison.cpp",
     "src/ipc/ControlRevocation.cpp",
@@ -147,6 +148,23 @@ class IntegrationContractTests(unittest.TestCase):
             res = run_checker(root)
             self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
             self.assertIn("INTEGRATION_CONTRACT_RUNTIME_CAPABILITIES", res.stdout)
+
+    def test_apply_outcome_drift_fails(self) -> None:
+        # Review of #356 P2-4: every GetApplyStatus outcome and apply
+        # DiagnosticEvent the receiver can produce is documented.
+        for old, new in (("`partial` (some parts", "`some` (some parts"),
+                         ('"settings_apply_partial"', '"settings_apply_some"'),
+                         ('"settings_apply_deferred"', '"settings_apply_later"')):
+            with self.subTest(old=old), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stage_tree(root)
+                doc = root / "docs/INTEGRATION-CONTRACT.md"
+                text = doc.read_text(encoding="utf-8")
+                self.assertIn(old, text)
+                doc.write_text(text.replace(old, new), encoding="utf-8")
+                res = run_checker(root)
+                self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+                self.assertIn("INTEGRATION_CONTRACT_APPLY_OUTCOMES", res.stdout)
 
     def test_runtime_receiver_object_path_drift_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

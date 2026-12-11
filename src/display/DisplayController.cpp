@@ -88,6 +88,7 @@ struct DisplayController::Impl final {
     std::function<core::Result<void>()> acquire_decode_plan{};
     bool decode_refused{false};
     bool profile_reopen_pending{false};
+    bool reopen_requested{false};
     std::optional<std::chrono::steady_clock::time_point> projection_started_at{};
     ipc::IdrRecoveryCoordinator idr_recovery{};
 
@@ -172,6 +173,7 @@ struct DisplayController::Impl final {
         pending_unit.reset();
         saw_video_unit = false;
         profile_reopen_pending = false;
+        reopen_requested = false;
         decode_refused = false;
         projection_started_at.reset();
         idr_recovery.reset();
@@ -377,6 +379,14 @@ void DisplayController::observe_projection_state(ipc::StateSnapshot snapshot) no
     impl_->state = DisplayState::idle;
 }
 
+core::Result<void> DisplayController::reopen_at_next_idr() {
+    if (!impl_ || impl_->state != DisplayState::projecting) return Error{ErrorCode::session_illegal_transition};
+    impl_->reopen_requested = true;
+    // A path the display refused earlier may run now.
+    impl_->decode_refused = false;
+    return impl_->control.request_idr_recovery();
+}
+
 core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
     if (!impl_) {
         return Error{ErrorCode::transport_closed};
@@ -438,10 +448,15 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
         }
         impl_->saw_video_unit = true;
         const auto& unit = impl_->video->access_unit();
-        if (impl_->session && unit.profile && *unit.profile == impl_->active_caps) {
+        if (impl_->session && unit.profile && *unit.profile == impl_->active_caps &&
+            !impl_->reopen_requested) {
             impl_->profile_reopen_pending = false;
         }
-        if (!impl_->session || (unit.profile && *unit.profile != impl_->active_caps)) {
+        const bool reopen_now = impl_->reopen_requested && unit.idr;
+        if (!impl_->session || reopen_now || (unit.profile && *unit.profile != impl_->active_caps)) {
+            // A requested reopen (live path switch) stays owed until a
+            // decoder opens or the path is refused, so a missing plan or a
+            // decoder timeout retries it on the next IDR.
             if (!unit.idr) {
                 if (impl_->profile_reopen_pending) { impl_->observe_idr_recovery(); }
                 return Error{ErrorCode::channel_caps_unsupported};
@@ -464,6 +479,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                     // Keep audio and the phone session while the display shows
                     // the refusal. A different path needs a new user start.
                     impl_->decode_refused = true;
+                    impl_->reopen_requested = false;
                     if (impl_->session) {
                         impl_->session->close();
                         impl_->session.reset();
@@ -473,6 +489,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                 return opened.error();
             }
             impl_->profile_reopen_pending = false;
+            impl_->reopen_requested = false;
             if (impl_->session) impl_->session->close();
             impl_->session = std::move(opened.value());
             impl_->helper_started = true;

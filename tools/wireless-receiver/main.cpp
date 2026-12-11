@@ -3,11 +3,13 @@
 #include "Runtime.hpp"
 #include "Supervisor.hpp"
 #include "WiredWorker.hpp"
+#include "WorkerStatus.hpp"
 #include "WirelessStartup.hpp"
 #include "../day_night_event.hpp"
 #include "../screen_description.hpp"
 #include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
+#include <aa/ipc/LiveApply.hpp>
 #include <aa/tls/Credentials.hpp>
 #include <aa/trust/PairingPolicy.hpp>
 #include <algorithm>
@@ -277,6 +279,37 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     // The generation the running wired worker last received.
     std::uint64_t wired_day_night{};
     WiredWorker wired;
+    Supervisor* supervisor_ptr = nullptr;
+    // Apply now (#221): live insets through the running transport, one
+    // controlled restart for reconnect-class settings, outcome as a signal.
+    ipc::LiveApply live_apply{video_settings, display, margins, {
+        [&](const config::LiveInsetsRequest& request) -> core::Result<void> {
+            if (policy.active_transport == ipc::ProjectionTransport::wired) {
+                if (wired.send_insets(request)) return {};
+            } else if (policy.active_transport == ipc::ProjectionTransport::wireless) {
+                if (auto* session = receiver.session()) {
+                    session->queue_live_insets(request);
+                    return {};
+                }
+            }
+            return Error{ErrorCode::transport_closed};
+        },
+        [&] {
+            const bool started = supervisor_ptr != nullptr && supervisor_ptr->request_restart();
+            if (started) log_line_nonblocking("{\"event\":\"settings_restart\"}");
+            return started;
+        },
+        [&bus_ptr](std::string_view outcome) {
+            log_line_nonblocking(std::string{"{\"event\":\"settings_apply\",\"outcome\":\""} +
+                                 std::string{outcome} + "\"}");
+            if (bus_ptr != nullptr) {
+                auto& service = bus_ptr->service();
+                const auto event = ipc::LiveApply::diagnostic_for(outcome);
+                service.emit_diagnostic(event.warning ? ipc::DiagnosticSeverity::warning : ipc::DiagnosticSeverity::info,
+                                        event.name, service.registered_consumer().value);
+            }
+        }}};
+    policy.apply = &live_apply;
     auto bus = ipc::ControlBusService::start({ipc::current_uid()},
         {ids, phones, &receiver.confirmation(),
          [&] { return receiver.active() || wired.running(); }, &policy, {}, &margins, true, &day_night});
@@ -382,21 +415,6 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                     log_line_nonblocking(tools::day_night_forwarded_json(night));
                 }
             }
-            for (unsigned i = 0; i < 8; ++i) {
-                const auto status = wired.receive_profile_status();
-                if (status.empty()) break;
-                if (status == tools::kVideoSelectionTimeoutToken) {
-                    video_settings.phone_selection_timeout();
-                } else if (status == tools::kVideoSelectionResetToken) {
-                    margins.select(std::nullopt);
-                    video_settings.reset_phone_selection();
-                } else if (const auto parsed = config::parse_video_profiles(status);
-                           parsed && parsed.value().size() == 1) {
-                    const auto& profile = parsed.value().front();
-                    margins.select(config::ScreenExtent{profile.width, profile.height});
-                    video_settings.observe_phone(profile);
-                }
-            }
         },
         [&] {
             if (!sockets) return;
@@ -425,7 +443,16 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             }
             return gate != Gate::open;
         },
+        [&] {
+            if (!wired.force_keyframe()) report("wired keyframe request", ErrorCode::transport_closed);
+        },
+        [&] {
+            if (!sockets || !wired.running()) return true;
+            return drain_worker_status([&] { return wired.receive_profile_status(); },
+                                       {live_apply, video_settings, margins}, Supervisor::Clock::now());
+        },
     }};
+    supervisor_ptr = &supervisor;
     log_line("{\"event\":\"ready\",\"state\":\"pairing_only\"}");
     while (running.load() && Runtime::Clock::now() < deadline) {
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(

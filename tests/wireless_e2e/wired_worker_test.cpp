@@ -106,6 +106,61 @@ std::vector<std::byte> make_fragmented_idr(std::size_t total_bytes, std::uint8_t
     return out;
 }
 
+TEST(ManagedWiredWorker, HandoffCarriesLiveInsetsAndForcedKeyframes) {
+    // Apply now (#221): supervisor -> worker messages beside install/clear.
+    int pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
+    const aa::config::LiveInsetsRequest request{7, {1280, 720}, {1, 2, 3, 4}, {5, 6, 7, 8}, 2};
+    const auto values = aa::tools::to_video_handoff_insets(request);
+    // The planned link survives the handoff, and the worker sends a request
+    // only on that link (review of #356 round 5).
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).link, 2U);
+    EXPECT_TRUE(aa::tools::live_insets_for_link(request, 2));
+    EXPECT_FALSE(aa::tools::live_insets_for_link(request, 1));
+    EXPECT_FALSE(aa::tools::live_insets_for_link(request, 3));
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).stream, request.stream);
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).id, 7U);
+    EXPECT_EQ(aa::tools::from_video_handoff_insets(values).stable, request.stable);
+    ASSERT_TRUE(aa::tools::send_video_handoff_insets(pair[0], values));
+    ASSERT_TRUE(aa::tools::send_video_handoff_keyframe(pair[0]));
+    ASSERT_TRUE(aa::tools::send_video_handoff_clear(pair[0]));
+    auto insets = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000});
+    ASSERT_TRUE(insets);
+    EXPECT_EQ(insets.value().kind, aa::tools::VideoHandoffKind::insets);
+    EXPECT_EQ(insets.value().insets, values);
+    EXPECT_FALSE(insets.value().producer);
+    auto keyframe = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000});
+    ASSERT_TRUE(keyframe);
+    EXPECT_EQ(keyframe.value().kind, aa::tools::VideoHandoffKind::keyframe);
+    auto clear = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000});
+    ASSERT_TRUE(clear);
+    EXPECT_EQ(clear.value().kind, aa::tools::VideoHandoffKind::clear);
+    // A packet of the insets size with another kind is refused.
+    aa::tools::VideoHandoffInsetsPacket bogus{static_cast<std::uint32_t>(aa::tools::VideoHandoffKind::install), {}};
+    ASSERT_TRUE(aa::tools::send_video_handoff_bytes(pair[0], &bogus, sizeof(bogus)));
+    EXPECT_FALSE(aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000}));
+    ::close(pair[0]);
+    ::close(pair[1]);
+}
+
+TEST(ManagedWiredWorker, LiveInsetsAnswersCarryTheRequestId) {
+    // Review of #356 P1-1: the supervisor settles only the request in flight.
+    using aa::tools::parse_live_insets_status;
+    const auto applied = parse_live_insets_status(aa::tools::live_insets_status(42, true));
+    ASSERT_TRUE(applied);
+    EXPECT_EQ(applied->id, 42U);
+    EXPECT_TRUE(applied->applied);
+    const auto failed = parse_live_insets_status(aa::tools::live_insets_status(4294967295U, false));
+    ASSERT_TRUE(failed);
+    EXPECT_EQ(failed->id, 4294967295U);
+    EXPECT_FALSE(failed->applied);
+    EXPECT_LE(aa::tools::live_insets_status(4294967295U, false).size(), 32U);
+    for (const char* bad : {"insets_applied", "insets_applied ", "insets_applied 1x", "insets_applied 4294967296",
+                            "insets_failed  1", "link_reset", "800x480@30:h264"}) {
+        EXPECT_FALSE(parse_live_insets_status(bad)) << bad;
+    }
+}
+
 TEST(ManagedWiredWorker, ScreenArgumentsCarryTheAdvertisedDescription) {
     std::vector<std::string> defaults;
     wr::append_screen_arguments(defaults, {});

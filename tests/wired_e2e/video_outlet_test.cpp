@@ -895,6 +895,26 @@ TEST(WiredReceiver, VideoOutletEscalatesOrderAndEnforcesTransitionCooldown) {
     EXPECT_EQ(std::count_if(logs.begin(), logs.end(), [](const std::string& s) {
         return s.find("\"event\":\"idr_escalated\"") != std::string::npos;
     }), 2);
+
+    // Apply now (#221): a live path switch asked inside the cooldown sends
+    // nothing yet (no nudge) but stays owed; service_pending() alone sends the
+    // focus transition once the cooldown allows, with no further request.
+    steady_now += std::chrono::milliseconds{1000};
+    const std::size_t mark_forced = transport.sent_count();
+    {
+        const auto res = outlet.request_idr_forced("settings_apply");
+        ASSERT_TRUE(res);
+        EXPECT_FALSE(res.value());
+    }
+    ASSERT_TRUE(outlet.service_pending());
+    EXPECT_TRUE(decode_focus_notifications_since(mark_forced).empty());
+    steady_now += std::chrono::milliseconds{4000};
+    ASSERT_TRUE(outlet.service_pending());
+    EXPECT_EQ(decode_focus_notifications_since(mark_forced),
+              (std::vector<p::VideoFocusMode>{p::VideoFocusMode::native,
+                                              p::VideoFocusMode::projected}));
+    ASSERT_TRUE(outlet.service_pending());
+    EXPECT_EQ(decode_focus_notifications_since(mark_forced).size(), 2u);
 }
 
 TEST(WiredReceiver, VideoOutletPartialFocusRestoreFailureFailsSessionAndPreservesSnapshot) {
@@ -1169,6 +1189,45 @@ TEST(WiredReceiver, IdrRecoveryStrategyParserAndModes) {
               IdrRecoveryStep::none);
     EXPECT_EQ(trans_only.try_request_step(t0 + aa::ipc::kIdrTransitionCooldown, true),
               IdrRecoveryStep::focus_transition);
+}
+
+TEST(WiredReceiver, IdrRecoveryForcedTransitionForALivePathSwitch) {
+    using aa::ipc::IdrRecoveryCoordinator;
+    using aa::ipc::IdrRecoveryStep;
+    using aa::ipc::IdrRecoveryStrategy;
+    const auto t0 = std::chrono::steady_clock::time_point{std::chrono::seconds{1}};
+    // Apply now (#221): even the nudge-only strategy sends one transition.
+    IdrRecoveryCoordinator coord{IdrRecoveryCoordinator::Config{
+        aa::ipc::kIdrRequestMinInterval, aa::ipc::kIdrEscalationDelay,
+        aa::ipc::kIdrEscalationMaxNudges, aa::ipc::kIdrTransitionCooldown,
+        IdrRecoveryStrategy::nudge}};
+    coord.begin_wait(t0);
+    coord.force_transition();
+    EXPECT_EQ(coord.try_request_step(t0, true), IdrRecoveryStep::focus_transition);
+    EXPECT_FALSE(coord.transition_forced());
+    // Inside the cooldown a forced request waits (no nudge) and stays owed,
+    // then transitions once the cooldown allows.
+    coord.force_transition();
+    EXPECT_EQ(coord.try_request_step(t0 + std::chrono::seconds{1}, true), IdrRecoveryStep::none);
+    EXPECT_TRUE(coord.transition_forced());
+    EXPECT_TRUE(coord.forced_transition_owed());
+    EXPECT_EQ(coord.try_request_step(t0 + aa::ipc::kIdrTransitionCooldown, true),
+              IdrRecoveryStep::focus_transition);
+    EXPECT_FALSE(coord.forced_transition_owed());
+    // A forced transition whose send failed is owed again.
+    coord.force_transition();
+    const auto t1 = t0 + 2 * aa::ipc::kIdrTransitionCooldown;
+    EXPECT_EQ(coord.try_request_step(t1, true), IdrRecoveryStep::focus_transition);
+    coord.note_request_failed(t1);
+    EXPECT_TRUE(coord.forced_transition_owed());
+    EXPECT_EQ(coord.try_request_step(t1 + std::chrono::seconds{1}, true), IdrRecoveryStep::focus_transition);
+    // A delivered keyframe or a reset drops it.
+    coord.force_transition();
+    static_cast<void>(coord.on_idr_delivered(t0 + std::chrono::seconds{6}));
+    EXPECT_FALSE(coord.transition_forced());
+    coord.force_transition();
+    coord.reset();
+    EXPECT_FALSE(coord.transition_forced());
 }
 
 TEST(WiredReceiver, IdrRecoveryCoordinatorHoldsCooldownThroughIdrDeliveredAndReset) {

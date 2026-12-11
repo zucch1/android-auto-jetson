@@ -136,6 +136,10 @@ TEST(DisplaySettings, ConsumerFieldsReplaceOperatorFieldsOneByOne) {
     const auto status = settings.status({});
     EXPECT_EQ(status.at("request.status"), "active");
     EXPECT_EQ(status.at("takes_effect"), "next_session");
+    EXPECT_EQ(status.at("apply_class"), "reconnect");
+    EXPECT_EQ(status.at("apply_class.real_density"), "reconnect");
+    EXPECT_EQ(status.at("apply_class.width_margin"), "reconnect");
+    EXPECT_EQ(status.at("apply_class.stable_content_insets"), "live");
     EXPECT_EQ(status.at("reference.width"), "1280");
     EXPECT_EQ(status.at("default.content_insets.left"), "100");
     EXPECT_EQ(status.at("planned.content_insets.right"), "80");

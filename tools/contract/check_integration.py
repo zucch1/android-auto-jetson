@@ -45,6 +45,7 @@ CONTRACT_REL: Final[str] = "docs/INTEGRATION-CONTRACT.md"
 RECEIVER_XML_REL: Final[str] = "docs/dbus/org.custom.AndroidAutoReceiver1.xml"
 HELPER_XML_REL: Final[str] = "docs/dbus/org.custom.AndroidAutoSystemHelper1.xml"
 CONTROL_SERVICE_REL: Final[str] = "src/ipc/ControlService.cpp"
+LIVE_APPLY_REL: Final[str] = "src/ipc/LiveApply.cpp"
 CONTRACT_HPP_REL: Final[str] = "include/aa/ipc/Contract.hpp"
 BUS_WIRE_HPP_REL: Final[str] = "src/ipc/dbus_adapter/BusWire.hpp"
 DISPATCH_REPLY_HPP_REL: Final[str] = "src/ipc/dbus_adapter/DispatchReply.hpp"
@@ -510,7 +511,7 @@ def check_contract(root: Path) -> list[Violation]:
             # Check runtime capability literals, excluding base capabilities
             # such as display.viewport that belong to the GetCapabilities row.
             runtime_caps = set(re.findall(
-                r'"((?:(?:projection|transport|video)\.[a-z_]+(?:\.[a-z_]+)*|display\.(?:live_margins|description|day_night)(?:\.[a-z_]+)*))"',
+                r'"((?:(?:projection|transport|video)\.[a-z_]+(?:\.[a-z_]+)*|display\.(?:live_margins|description|day_night)(?:\.[a-z_]+)*|settings\.apply_now))"',
                 control_service.read_text(encoding="utf-8"),
             ))
             documented_caps = {
@@ -524,6 +525,27 @@ def check_contract(root: Path) -> list[Violation]:
                      f"doc={sorted(documented_caps)!r} code={sorted(runtime_caps)!r}")
         else:
             fail("INTEGRATION_CONTRACT_MISSING_SOURCE", CONTROL_SERVICE_REL)
+
+        # GetApplyStatus outcome tokens and the DiagnosticEvent names a batch
+        # ends with (#221, 1.10.0) must all be documented.
+        live_apply = root / LIVE_APPLY_REL
+        if live_apply.is_file():
+            source = live_apply.read_text(encoding="utf-8")
+            outcomes = set(re.findall(r'return "([a-z_]+)";',
+                                      extract_cpp_function_body(source, "LiveApply::outcome_name") or ""))
+            events = set(re.findall(r'"(settings_[a-z_]+)"',
+                                    extract_cpp_function_body(source, "LiveApply::diagnostic_for") or ""))
+            row = re.search(r"^\| `outcome` \| `idle`.*$", doc, re.MULTILINE)
+            documented = set(re.findall(r"`([a-z_]+)`", row.group(0))) if row else set()
+            if not outcomes or not events:
+                fail("INTEGRATION_CONTRACT_APPLY_OUTCOMES", f"no outcome tokens found in {LIVE_APPLY_REL}")
+            for token in sorted(outcomes - documented):
+                fail("INTEGRATION_CONTRACT_APPLY_OUTCOMES", f"GetApplyStatus outcome {token!r} undocumented")
+            for event in sorted(events):
+                if f'"{event}"' not in doc:
+                    fail("INTEGRATION_CONTRACT_APPLY_OUTCOMES", f"DiagnosticEvent {event!r} undocumented")
+        else:
+            fail("INTEGRATION_CONTRACT_MISSING_SOURCE", LIVE_APPLY_REL)
 
         doc_signals = {
             unquote_code(row[0]): unquote_code(row[1])

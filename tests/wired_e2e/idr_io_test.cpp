@@ -229,6 +229,70 @@ TEST_F(WiredContentMarginsIo, SendsOnlyMarginsAndAcceptsEncryptedPhoneEcho) {
     EXPECT_EQ(restarted.effective, half);
 }
 
+TEST_F(WiredContentMarginsIo, LiveInsetsGoOutAloneAndTheEchoConfirmsThem) {
+    // Apply now (#221): content and stable insets only, never margins or a theme.
+    using Result = aa::app::WiredSession::LiveInsetsResult;
+    const auto profile = session.selected_video_profile();
+    ASSERT_TRUE(profile.has_value());
+    const aa::config::ScreenExtent stream{profile->width, profile->height};
+    const aa::config::ScreenInsets content{0, 0, 200, 0};
+    const aa::config::ScreenInsets stable{10, 0, 0, 0};
+    session.queue_live_insets({1, stream, content, stable});
+    session.service_content_margins();
+    auto outbound = drain();
+    ASSERT_EQ(outbound.size(), 1U);
+    EXPECT_EQ(outbound[0].channel, 99U);
+    EXPECT_EQ(outbound[0].payload, p::encode(p::VideoUiConfig{{}, content, stable, {}}).value());
+    const auto now = std::chrono::steady_clock::now();
+    EXPECT_EQ(session.take_live_insets_result(now), std::nullopt);
+    // The phone echoes its whole UiConfig, margins included. encode() frames
+    // a 0x8009 request; turn it into the phone's 0x800A reply.
+    auto reply = p::encode(p::VideoUiConfig{aa::config::ScreenInsets{0, 0, 854, 0}, content, stable, {}}).value();
+    reply[1] = std::byte{0x0a};
+    receive(99, std::move(reply));
+    EXPECT_EQ(session.take_live_insets_result(now), (Result{1, true}));
+    EXPECT_EQ(session.take_live_insets_result(now), std::nullopt);
+
+    // Zero insets match an echo that leaves them out; no echo times out.
+    session.queue_live_insets({2, stream, {}, {}});
+    session.service_content_margins();
+    ASSERT_EQ(drain().size(), 1U);
+    EXPECT_EQ(session.take_live_insets_result(now + aa::app::WiredSession::kLiveInsetsTimeout + std::chrono::seconds{1}),
+              (Result{2, false}));
+    session.queue_live_insets({3, stream, {}, {}});
+    session.service_content_margins();
+    ASSERT_EQ(drain().size(), 1U);
+    // A newer request replaces an unconfirmed one, which fails: an echo
+    // answers only the request in flight (review of #356 P1-1).
+    session.queue_live_insets({4, stream, {}, {}});
+    session.service_content_margins();
+    ASSERT_EQ(drain().size(), 1U);
+    EXPECT_EQ(session.take_live_insets_result(now), (Result{3, false}));
+    auto bare = p::encode(p::VideoUiConfig{aa::config::ScreenInsets{0, 0, 854, 0}, {}, {}, {}}).value();
+    bare[1] = std::byte{0x0a};
+    receive(99, std::move(bare));
+    EXPECT_EQ(session.take_live_insets_result(std::chrono::steady_clock::now()), (Result{4, true}));
+
+    // Review of #356 P1-2: insets checked for another stream than the one
+    // running fail unsent, and so do insets that break the screen rules on
+    // the running stream (here wider than its 1280 px).
+    session.queue_live_insets({5, {800, 480}, content, stable});
+    session.service_content_margins();
+    EXPECT_TRUE(drain().empty());
+    EXPECT_EQ(session.take_live_insets_result(now), (Result{5, false}));
+    session.queue_live_insets({6, stream, {0, 0, 1280, 0}, {}});
+    session.service_content_margins();
+    EXPECT_TRUE(drain().empty());
+    EXPECT_EQ(session.take_live_insets_result(now), (Result{6, false}));
+
+    // Without projecting video the send fails at once.
+    receive(99, p::encode(p::AvSinkStop{}).value());
+    session.queue_live_insets({7, stream, content, stable});
+    session.service_content_margins();
+    EXPECT_TRUE(drain().empty());
+    EXPECT_EQ(session.take_live_insets_result(std::chrono::steady_clock::now()), (Result{7, false}));
+}
+
 TEST_F(WiredIdrIo, RuntimeUiConfigCommandIsOptIn) {
     EXPECT_FALSE(command(Command::half));
     EXPECT_TRUE(drain().empty());

@@ -5,6 +5,7 @@
 #include "Media.hpp"
 #include "../day_night_event.hpp"
 #include <aa/ipc/DayNightSettings.hpp>
+#include <aa/ipc/LiveApply.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 #include <aa/app/WirelessReceiver.hpp>
 #include <aa/ipc/ControlBusService.hpp>
@@ -201,8 +202,14 @@ struct Runtime final {
                 }
             }
         }
+        auto* live_apply = bus.service().live_apply();
+        if (live_apply) live_apply->tick(bus.service().viewport(), Clock::now());
         if (recovery_session && !recovery_session->outbound_in_progress()) {
             recovery_session->service_content_margins();
+            // Apply now (#221): the phone's answer to live insets.
+            while (const auto result = recovery_session->take_live_insets_result(std::chrono::steady_clock::now())) {
+                if (live_apply) live_apply->insets_result(result->id, result->applied, Clock::now());
+            }
             if (auto pending = recovery_session->service_pending_video_idr(); !pending) {
                 report("idr recovery", pending.error().code());
             }
@@ -219,6 +226,18 @@ struct Runtime final {
                 report("video pending flush", pending_video.error().code());
                 if (auto* live = receiver.session(); live && !live->failure()) {
                     (void)live->fail(pending_video.error());
+                }
+            }
+        }
+        if ((!recovery_session || !recovery_session->outbound_in_progress()) &&
+            !media.video.idr_dispatching() && bus.service().consume_forced_keyframe_request()) {
+            // A live video path switch (#221): force a focus-transition keyframe.
+            if (const auto idr = media.video.request_idr_forced("settings_apply"); !idr) {
+                report("idr recovery", idr.error().code());
+                if (idr.error().code() == ErrorCode::channel_focus_restore_failed) {
+                    if (auto* live = receiver.session(); live && !live->failure()) {
+                        (void)live->fail(idr.error());
+                    }
                 }
             }
         }

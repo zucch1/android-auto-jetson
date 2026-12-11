@@ -74,6 +74,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -97,6 +98,11 @@ std::atomic<bool> g_running{true};
 // A process-level stop (signal): never resume a session after it.
 std::atomic<bool> g_shutdown{false};
 std::atomic<bool> g_managed_idr{false};
+// Apply now (#221), from the supervisor's handoff channel (main thread) to
+// the session thread.
+std::atomic<bool> g_forced_keyframe{false};
+std::mutex g_live_insets_mutex;
+std::optional<aa::tools::VideoHandoffInsets> g_live_insets;
 
 void log_line(const std::string &json) {
     auto *writer = aa::wired_receiver::active_stdout_log.load();
@@ -1172,6 +1178,15 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 managed_night.store(event.value().night ? 1 : 0);
                 continue;
             }
+            if (event.value().kind == aa::tools::VideoHandoffKind::keyframe) {
+                g_forced_keyframe.store(true);
+                continue;
+            }
+            if (event.value().kind == aa::tools::VideoHandoffKind::insets) {
+                const std::lock_guard lock(g_live_insets_mutex);
+                g_live_insets = event.value().insets;
+                continue;
+            }
             latest.emplace(std::move(event.value()));
         }
         if (!latest.has_value() || !g_running.load() ||
@@ -1228,6 +1243,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     bool in_receive_poll = false;
     std::optional<aa::protocol::VideoProfile> reported_profile;
     std::string pending_profile_status;
+    // Apply now (#221) tokens for the supervisor: insets answers and link resets.
+    std::deque<std::string> pending_status;
+    std::uint64_t reported_link_epoch = 0;
+    std::uint32_t link_resets = 0;  // link_reset tokens sent this session
     auto service_video_recovery = [&]() -> bool {
         if (in_video_recovery) {
             return true;
@@ -1262,6 +1281,30 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 return false;
             }
         }
+        // A new link inside this worker re-advertised the launch screen: the
+        // supervisor forgets insets it confirmed on the old one (#356 P2-1).
+        // Checked before taking a request, so one planned for the old link is
+        // refused here instead of reaching the new one (round 5 P2-3).
+        if (session.link_epoch() != reported_link_epoch) {
+            if (reported_link_epoch != 0) {
+                pending_status.push_back(std::string{aa::tools::kLinkResetToken});
+                ++link_resets;
+            }
+            reported_link_epoch = session.link_epoch();
+        }
+        if (std::optional<aa::tools::VideoHandoffInsets> insets; [&] {
+                const std::lock_guard lock(g_live_insets_mutex);
+                insets = std::exchange(g_live_insets, std::nullopt);
+                return insets.has_value();
+            }()) {
+            const auto request = aa::tools::from_video_handoff_insets(*insets);
+            if (aa::tools::live_insets_for_link(request, link_resets)) {
+                session.queue_live_insets(request);
+            } else {
+                pending_status.push_back(aa::tools::live_insets_status(request.id, false));
+                log_line_nonblocking("{\"event\":\"live_insets\",\"outcome\":\"stale_link\"}");
+            }
+        }
         session.service_content_margins();
         {
             std::optional<bool> night;
@@ -1273,6 +1316,28 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 // Sent only once the phone has requested night mode on this
                 // link; before that it is stored and answers the request.
                 log_line_nonblocking(aa::tools::day_night_event_json(*night, sensor_sink.set_night_mode(*night)));
+            }
+        }
+        while (const auto result = session.take_live_insets_result(std::chrono::steady_clock::now())) {
+            pending_status.push_back(aa::tools::live_insets_status(result->id, result->applied));
+            log_line_nonblocking(std::string{"{\"event\":\"live_insets\",\"outcome\":\""} +
+                                 (result->applied ? "applied" : "not_acknowledged") + "\"}");
+        }
+        while (!pending_status.empty() && video_handoff_fd >= 0 &&
+               aa::tools::send_video_profile_status(video_handoff_fd, pending_status.front())) {
+            pending_status.pop_front();
+        }
+        if (video_handoff_fd < 0) pending_status.clear();
+        if (!video_outlet.idr_dispatching() && g_forced_keyframe.exchange(false)) {
+            const auto idr = video_outlet.request_idr_forced("settings_apply");
+            if (!idr) {
+                log_line_nonblocking(poll_error_json(idr.error().code(), session, audio_sink));
+                if (idr.error().code() == aa::ErrorCode::channel_focus_restore_failed) {
+                    session_failed.store(true);
+                    g_running.store(false);
+                    if (!session.failure()) (void)session.fail(idr.error());
+                    return false;
+                }
             }
         }
         if (auto pending = session.service_pending_video_idr(); !pending) {

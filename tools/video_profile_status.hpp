@@ -4,6 +4,10 @@
 #include <aa/config/VideoProfiles.hpp>
 
 #include <array>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <cerrno>
 #include <sys/socket.h>
 
@@ -13,6 +17,44 @@ namespace aa::tools {
 // only a bounded profile token when selection changes or times out.
 inline constexpr std::string_view kVideoSelectionTimeoutToken = "selection_timeout";
 inline constexpr std::string_view kVideoSelectionResetToken = "selection_reset";
+// Apply now (#221): the phone echoed, or did not echo, the live insets
+// request `<id>` ("insets_applied <id>"), and the worker's phone link was
+// replaced inside the session (the new link advertised the launch screen).
+inline constexpr std::string_view kLiveInsetsAppliedToken = "insets_applied";
+inline constexpr std::string_view kLiveInsetsFailedToken = "insets_failed";
+inline constexpr std::string_view kLinkResetToken = "link_reset";
+
+inline std::string live_insets_status(std::uint32_t id, bool applied) {
+    return std::string{applied ? kLiveInsetsAppliedToken : kLiveInsetsFailedToken} + " " + std::to_string(id);
+}
+
+struct LiveInsetsStatus final {
+    std::uint32_t id{};
+    bool applied{};
+};
+
+// Parses a live_insets_status() token; nullopt for anything else.
+inline std::optional<LiveInsetsStatus> parse_live_insets_status(std::string_view token) {
+    bool applied;
+    if (token.starts_with(kLiveInsetsAppliedToken)) {
+        applied = true;
+        token.remove_prefix(kLiveInsetsAppliedToken.size());
+    } else if (token.starts_with(kLiveInsetsFailedToken)) {
+        applied = false;
+        token.remove_prefix(kLiveInsetsFailedToken.size());
+    } else {
+        return std::nullopt;
+    }
+    if (token.size() < 2 || token.front() != ' ' || token.size() > 11) return std::nullopt;
+    token.remove_prefix(1);
+    std::uint64_t id = 0;
+    for (const char c : token) {
+        if (c < '0' || c > '9') return std::nullopt;
+        id = id * 10 + static_cast<std::uint64_t>(c - '0');
+    }
+    if (id > 0xffffffffULL) return std::nullopt;
+    return LiveInsetsStatus{static_cast<std::uint32_t>(id), applied};
+}
 
 inline bool send_video_profile_status(int fd, std::string_view status) {
     ssize_t sent;

@@ -81,6 +81,9 @@ public:
     // mode. trust_store_not_durable: applied, directory sync failed.
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_day_night();
     [[nodiscard]] core::Result<void> set_day_night(std::string_view mode);
+    // 1.10.0 settings.apply_now: next_session, nothing_to_apply or applying.
+    [[nodiscard]] core::Result<std::string> apply_settings_now();
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_apply_status();
     // Starts or collects one status call on the registered connection.
     // Empty means a reply is outstanding. Drive reads with wait_signal(0).
     [[nodiscard]] core::Result<std::optional<std::map<std::string, std::string>>> poll_content_margins_status();

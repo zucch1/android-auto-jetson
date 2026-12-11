@@ -4341,6 +4341,74 @@ TEST(DummyDisplayStartupReadiness, ConnectFailureClosesHelperExactlyOnceAndRolls
     EXPECT_FALSE(controller.value().helper_started());
 }
 
+TEST(DummyDisplayContractRender, ARequestedReopenSurvivesAFailedPlanLookup) {
+    // Review of #356 P3: a live path switch asks for a reopen at the next IDR.
+    // When that IDR cannot get a decode plan the reopen stays owed and runs
+    // at the IDR after.
+    OwnedRuntime runtime;
+    ASSERT_FALSE(runtime.path().empty());
+    auto service = ServiceHarness::start();
+    ASSERT_NE(service, nullptr);
+    auto client = ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    int opens = 0, closes = 0, submits = 0, eofs = 0;
+    auto factory = [&](const aa::consumer::DecodeConfig&)
+        -> aa::core::Result<std::unique_ptr<DecodeSession>> {
+        ++opens;
+        return std::unique_ptr<DecodeSession>(
+            std::make_unique<RecordingSession>(&opens, &closes, &submits, &eofs));
+    };
+    RecordingFrameTarget frames;
+    auto controller = DisplayController::attach(
+        DisplayController::Deps{client.value(), factory, frames}, test_config("ReopenRetry"));
+    ASSERT_TRUE(controller);
+    int lookups = 0;
+    controller.value().defer_decode_until_video([&]() -> aa::core::Result<void> {
+        if (++lookups == 2) return aa::Error{ErrorCode::timeout};
+        return {};
+    });
+    const auto socket = aa::ipc::video_socket_path_in(runtime.path());
+    auto server = aa::ipc::VideoServer::listen(socket, {{}, aa::ipc::current_uid()});
+    ASSERT_TRUE(server);
+    std::optional<aa::ipc::VideoProducer> producer;
+    std::thread accept([&] {
+        auto accepted = server.value().accept_consumer(Milliseconds{1000});
+        if (accepted) producer.emplace(std::move(accepted.value()));
+    });
+    ThreadGuard guard(accept);
+    ASSERT_TRUE(controller.value().start_projection(socket));
+    accept.join();
+    ASSERT_TRUE(producer);
+    const auto units = fixture_units();
+    ASSERT_FALSE(units.empty());
+    const auto send_idr = [&](std::uint64_t frame) {
+        return producer->send_access_unit({frame, kTimestampBaseNs + frame * kFramePeriodNs, true,
+                                           units.front().data, kCaps});
+    };
+
+    ASSERT_TRUE(send_idr(0));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    ASSERT_EQ(opens, 1);
+
+    // The keyframe request may fail on this harness; the reopen is owed anyway.
+    static_cast<void>(controller.value().reopen_at_next_idr());
+    ASSERT_TRUE(send_idr(1));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(lookups, 2);
+    EXPECT_EQ(opens, 1);  // no plan, the running decoder stays
+
+    ASSERT_TRUE(send_idr(2));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(lookups, 3);
+    EXPECT_EQ(opens, 2);  // the owed reopen ran
+    EXPECT_EQ(closes, 1);
+
+    ASSERT_TRUE(send_idr(3));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    EXPECT_EQ(opens, 2);  // and only once
+    EXPECT_TRUE(controller.value().stop_projection());
+}
+
 TEST(DummyDisplayContractRender, ManagedPlanLookupRetriesAtIdrAndPreservesTheDecoder) {
     OwnedRuntime runtime;
     ASSERT_FALSE(runtime.path().empty());

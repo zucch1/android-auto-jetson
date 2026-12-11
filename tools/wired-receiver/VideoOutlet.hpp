@@ -413,6 +413,23 @@ public:
         return dispatch_idr_request_locked(lock, now, reason);
     }
 
+    // Apply now (#221): as request_idr_external(), but the request is a focus
+    // transition (once the transition cooldown allows) because the display
+    // reopens its decoder on another path at this keyframe and the A26
+    // ignores a plain IDR request.
+    [[nodiscard]] core::Result<bool> request_idr_forced(std::string_view reason) {
+        std::unique_lock lock(mutex_);
+        const DeferredMedia logs{*this, lock};
+        if (idr_dispatching_.load(std::memory_order_acquire) ||
+            !has_idr_request_hook_locked() || !projecting_locked()) {
+            return false;
+        }
+        const auto now = now_locked();
+        begin_idr_wait_locked(now, reason);
+        idr_coordinator_.force_transition();
+        return dispatch_idr_request_locked(lock, now, reason);
+    }
+
     // Releases held frames that are due without any session I/O (it may run
     // while the session is mid-send): an IDR request a release would make is
     // deferred to the next service_pending(). Window 12 (349.5 s): during a
@@ -483,6 +500,15 @@ public:
         if (idr_dispatching_.load(std::memory_order_acquire) || !producer_.has_value()) { return {}; }
         if (!pending_queue_.empty()) {
             if (const auto drained = drain_pending_locked(lock); !drained) { return drained.error(); }
+        }
+        if (idr_coordinator_.forced_transition_owed() && projecting_locked()) {
+            // Apply now (#221): a live path switch waits for a forced focus
+            // transition. Asked during the transition cooldown, or after a
+            // send that failed, it is still owed: keep driving it here, since
+            // a phone that ignores nudges (the A26) sends no keyframe and no
+            // other path asks again while deltas flow.
+            if (auto idr = maybe_request_idr_locked(lock, "settings_apply"); !idr) { return idr.error(); }
+            if (idr_dispatching_.load(std::memory_order_acquire)) { return {}; }
         }
         if (startup_idr_wait_ && producer_.has_value() && projecting_locked()) {
             // The phone can be silent while starting its encoder. Keep the

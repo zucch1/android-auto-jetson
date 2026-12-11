@@ -191,6 +191,7 @@ enum class ProjectionTransport { wired, wireless };
 class VideoSettings;
 class DisplaySettings;
 class DayNightSettings;
+class LiveApply;
 
 struct ProjectionPolicy final {
     bool ready{};
@@ -206,6 +207,8 @@ struct ProjectionPolicy final {
     std::optional<ProjectionTransport> active_transport{};
     VideoSettings* video{};
     DisplaySettings* display{};
+    // ApplySettingsNow / GetApplyStatus (1.10.0, settings.apply_now).
+    LiveApply* apply{};
 };
 
 struct ControlServiceDeps final {
@@ -309,6 +312,19 @@ public:
     [[nodiscard]] DayNightSettings* day_night() const noexcept { return day_night_; }
     [[nodiscard]] bool consume_idr_recovery_request() noexcept {
         return idr_recovery_requested_.exchange(false);
+    }
+    // ApplySettingsNow (1.10.0): applies the saved settings to the running
+    // projection. Returns next_session, nothing_to_apply or applying.
+    [[nodiscard]] core::Result<std::string> apply_settings_now(const BusName&);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> apply_status(const BusName&);
+    [[nodiscard]] LiveApply* live_apply() const {
+        return projection_policy_ ? projection_policy_->apply : nullptr;
+    }
+    // A RequestIdrRecovery that arrived while a live path switch waits for
+    // its keyframe: the transport forces a focus transition (the A26 ignores
+    // a plain IDR request). Consumed instead of the plain request.
+    [[nodiscard]] bool consume_forced_keyframe_request() noexcept {
+        return forced_keyframe_requested_.exchange(false);
     }
 
     // Pairing flow: one-time request ids, window opens only on confirm.
@@ -440,6 +456,7 @@ private:
     ProjectionState projection_{ProjectionState::stopped};
     std::optional<Viewport> viewport_{};
     std::atomic<bool> idr_recovery_requested_{false};
+    std::atomic<bool> forced_keyframe_requested_{false};
     std::uint64_t next_consumer_id_{1};
     struct OpenPairing {
         core::PairingRequestId request;

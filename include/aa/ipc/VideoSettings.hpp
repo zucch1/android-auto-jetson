@@ -56,6 +56,32 @@ public:
     void retire_phone();
     void end_phone();
 
+    // Apply now (#221, 1.10.0). The path the display plans for this projection
+    // follows the saved one (projecting only). Clears the reported result so
+    // the display reports the new route. Also a retry of the same path after
+    // a reported failure. keep_effective: the running route already is the
+    // new path's route (automatic and software), so nothing reopens.
+    void switch_path_now(bool keep_effective = false);
+    // Counts switch_path_now() calls: one per live path attempt.
+    [[nodiscard]] std::uint64_t path_attempt() const noexcept { return path_attempt_; }
+    [[nodiscard]] const std::string& projection_path() const noexcept { return projection_path_; }
+    [[nodiscard]] const std::string& effective_path() const noexcept { return effective_path_; }
+    [[nodiscard]] const std::string& path_cause() const noexcept { return path_cause_; }
+    [[nodiscard]] const std::string& requested_path() const noexcept { return path_; }
+    // The profile choice the running phone session was offered with.
+    [[nodiscard]] const std::string& session_profile() const noexcept { return phone_profile_; }
+    // A phone session is prepared with a non-empty offer.
+    [[nodiscard]] bool phone_active() const noexcept { return phone_started_ && !offered_.empty(); }
+    [[nodiscard]] const std::optional<protocol::VideoProfile>& selected_profile() const noexcept { return selected_; }
+    // Counts begin_phone() calls: a controlled restart is complete once a
+    // later session has selected a stream.
+    [[nodiscard]] std::uint64_t phone_generation() const noexcept { return phone_generation_; }
+    // The registered display reported gpu_zero_copy at least once (#354: a
+    // later live switch to nvdec_cpu in that display process failed).
+    [[nodiscard]] bool zero_copy_reported() const noexcept { return zero_copy_reported_; }
+    // The registered consumer changed: forget what its display process ran.
+    void end_consumer() noexcept { zero_copy_reported_ = false; }
+
 private:
     [[nodiscard]] core::Result<void> save(std::string_view path, std::string_view profile);
     [[nodiscard]] std::vector<protocol::VideoProfile> ranked_profiles(std::optional<Viewport> viewport) const;
@@ -76,6 +102,9 @@ private:
     bool selection_timeout_{};
     bool phone_started_{};
     bool profile_refused_{};
+    std::uint64_t phone_generation_{};
+    std::uint64_t path_attempt_{};
+    bool zero_copy_reported_{};
 };
 
 } // namespace aa::ipc

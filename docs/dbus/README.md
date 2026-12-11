@@ -82,7 +82,7 @@ Typed errors added with the method:
 
 ## Contract versioning
 
-`ContractSemVer` is `1.9.0`. The major version is carried in the interface
+`ContractSemVer` is `1.10.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
@@ -109,6 +109,13 @@ such as `display.description`, are only in `GetExtendedCapabilities`.
 and at every session start. Pending calls coalesce: only the latest accepted
 mode is reported, and a same-mode call re-arms delivery. The receiver no longer sends `ui_theme` in a live
 `UpdateUiConfig`, which stalls the phone's video.
+`1.10.0` (#221) added `ApplySettingsNow` and `GetApplyStatus` (key
+`settings.apply_now`, extended only), the `apply_class` keys (values `live`,
+`live_gap` and `reconnect`) in `ListVideoOptions`, `GetVideoSettings` and
+`GetDisplayDescription` (`takes_effect` keeps `next_session`), and the
+`settings_applied`, `settings_apply_partial`, `settings_apply_deferred` and
+`settings_apply_failed` `DiagnosticEvent`s. `GetApplyStatus` `outcome` is one of `idle`, `applying`,
+`applied`, `partial`, `next_session`, `failed` or `cancelled`.
 Consumers feature-detect by reading `ContractSemVer` (or `contract.semver` and
 feature keys in `GetCapabilities`, then `GetExtendedCapabilities` from `1.8.0`)
 and calling newer methods only when advertised. An older receiver answers
@@ -119,7 +126,7 @@ unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
 
 - `tools/ipc/dbus_contract.py` runs in `check` (validate the checked XML) and
   `generate` (validate, then emit the introspection header) modes.
-- Validation is a structural allowlist: exactly 32 methods, 6 signals and
+- Validation is a structural allowlist: exactly 34 methods, 6 signals and
   one read-only property, with argument types restricted to scalars, the string
   map (`a{ss}`), and the bounded string-map array (`aa{ss}`) so bulk or
   high-rate payload shapes are rejected.

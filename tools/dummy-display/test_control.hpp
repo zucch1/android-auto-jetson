@@ -120,6 +120,11 @@ public:
         return *sent ? "{\"event\":\"ok\",\"cmd\":\"daynight\"}"
                      : "{\"event\":\"err\",\"cmd\":\"daynight\",\"reason\":\"failed\"}";
     }
+    // Test-only settings commands (#221 apply now): `apply`, `apply_status`
+    // and `video path|profile VALUE`. The hook returns the reply line, or
+    // nullopt for a command it does not handle.
+    using SettingsHook = std::function<std::optional<std::string>(const std::vector<std::string>&)>;
+    void set_settings_hook(SettingsHook hook) { settings_ = std::move(hook); }
 
     static std::string description_reply_line(const std::optional<aa::core::Result<void>>& result) {
         if (!result) return "{\"event\":\"err\",\"cmd\":\"description\"}";
@@ -328,6 +333,12 @@ private:
             write_line(day_night_reply_line(widget_.request_day_night(tok[1] == "night")));
             return;
         }
+        if (settings_) {
+            if (auto reply = settings_(tok)) {
+                write_line(*reply);
+                return;
+            }
+        }
         if (tok[0] == "quit" && tok.size() == 1) {
             write_line("{\"event\":\"ok\",\"cmd\":\"quit\"}");
             QApplication::quit();
@@ -405,6 +416,7 @@ private:
     StatusProbe probe_{};
     TelemetryWriter* writer_{nullptr};
     DescriptionHook description_{};
+    SettingsHook settings_{};
     QTimer poll_{};
     std::string buffer_{};
 };

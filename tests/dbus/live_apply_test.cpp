@@ -1,0 +1,1186 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// #221 apply now (contract 1.10.0): takes_effect classes, ApplySettingsNow for
+// each class, restart batching and coalescing, the #354 path fallback, and the
+// consumer-only control surface.
+#include <aa/config/VideoProfiles.hpp>
+#include <aa/ipc/ControlService.hpp>
+#include <aa/ipc/DisplaySettings.hpp>
+#include <aa/ipc/LiveApply.hpp>
+#include <aa/ipc/VideoSettings.hpp>
+
+#include "fakes.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+namespace {
+
+using aa::ErrorCode;
+using aa::config::ScreenExtent;
+using aa::config::ScreenInsets;
+using aa::ipc::DisplaySettings;
+using aa::ipc::LiveApply;
+using aa::ipc::VideoSettings;
+using Reply = LiveApply::Reply;
+using namespace std::chrono_literals;
+
+constexpr std::uint32_t kSessionUid = 1000;
+
+struct TempDir final {
+    std::filesystem::path path;
+    TempDir() {
+        auto pattern = (std::filesystem::temp_directory_path() / "aa-live-apply-XXXXXX").string();
+        if (::mkdtemp(pattern.data()) != nullptr) path = pattern;
+    }
+    ~TempDir() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+};
+
+std::vector<aa::protocol::VideoProfile> profiles() {
+    return aa::config::parse_video_profiles("1280x720@30:h264,800x480@30:h264").value();
+}
+
+// The packaged supervisor's pieces, with a fake transport behind the ports.
+struct Rig final {
+    TempDir dir;
+    VideoSettings video{dir.path / "video-settings", profiles(), true};
+    aa::config::ContentMargins margins{{}, video.margin_offers()};
+    DisplaySettings display{dir.path / "display-description", {}, false, margins};
+    std::vector<aa::config::LiveInsetsRequest> sent{};
+    bool send_ok{true};
+    int restarts{};
+    bool restart_ok{true};
+    std::vector<std::string> finished{};
+    LiveApply apply{video, display, margins,
+                    {[this](const aa::config::LiveInsetsRequest& request) -> aa::core::Result<void> {
+                         sent.push_back(request);
+                         if (!send_ok) return aa::Error{ErrorCode::transport_closed};
+                         return {};
+                     },
+                     [this] {
+                         ++restarts;
+                         return restart_ok;
+                     },
+                     [this](std::string_view outcome) { finished.emplace_back(outcome); }}};
+    LiveApply::Clock::time_point now{LiveApply::Clock::now()};
+
+    // StartProjection, then one phone session that selects `selected`.
+    void project(ScreenExtent selected = {1280, 720}) {
+        video.begin_projection();
+        session(selected);
+    }
+    void session(ScreenExtent selected = {1280, 720}) {
+        const auto offer = video.begin_phone(std::nullopt);
+        display.begin_phone(std::nullopt);
+        ASSERT_TRUE(margins.begin(aa::config::offer_extents(offer)));
+        for (const auto& profile : offer) {
+            if (profile.width == selected.width && profile.height == selected.height) {
+                video.observe_phone(profile);
+                margins.select(selected);
+            }
+        }
+    }
+    // The supervisor ends the session for a restart.
+    void end_session() {
+        margins.end();
+        video.end_phone();
+    }
+    [[nodiscard]] Reply call() { return apply.apply(std::nullopt, true, now); }
+    // The session's answer to the last insets request, then the turn's tick
+    // (answers only record; the tick settles).
+    void answer(bool applied) {
+        apply.insets_result(sent.back().id, applied, now);
+        apply.tick(std::nullopt, now);
+    }
+    void insets(std::uint32_t left) {
+        ASSERT_TRUE(display.set({{"content_insets.top", "0"}, {"content_insets.bottom", "0"},
+                                 {"content_insets.left", std::to_string(left)}, {"content_insets.right", "0"},
+                                 {"width", "1280"}, {"height", "720"}}, std::nullopt));
+    }
+    [[nodiscard]] std::string status(const std::string& key) const {
+        const auto all = apply.status();
+        const auto found = all.find(key);
+        return found == all.end() ? std::string{} : found->second;
+    }
+};
+
+TEST(LiveApply, ReportsApplyClassForEveryOptionAndField) {
+    using aa::ipc::ApplyClass;
+    EXPECT_EQ(aa::ipc::display_field_apply_class("content_insets.left"), ApplyClass::live);
+    EXPECT_EQ(aa::ipc::display_field_apply_class("stable_content_insets"), ApplyClass::live);
+    for (const auto* field : {"density", "real_density", "pixel_aspect_ratio_e4", "width_margin", "height_margin"}) {
+        EXPECT_EQ(aa::ipc::display_field_apply_class(field), ApplyClass::reconnect) << field;
+    }
+    Rig rig;
+    for (const auto& option : rig.video.options(std::nullopt)) {
+        EXPECT_EQ(option.at("takes_effect"), "next_session");  // 1.8.0 clients see no change
+        EXPECT_EQ(option.at("apply_class"), option.at("kind") == "path" ? "live_gap" : "reconnect");
+    }
+    const auto settings = rig.video.status(std::nullopt, false);
+    EXPECT_EQ(settings.at("apply_class.path"), "live_gap");
+    EXPECT_EQ(settings.at("apply_class.profile"), "reconnect");
+    const auto description = rig.display.status(std::nullopt);
+    EXPECT_EQ(description.at("takes_effect"), "next_session");
+    EXPECT_EQ(description.at("apply_class"), "reconnect");
+    EXPECT_EQ(description.at("apply_class.content_insets"), "live");
+    EXPECT_EQ(description.at("apply_class.density"), "reconnect");
+}
+
+TEST(LiveApply, WithoutARunningProjectionEverythingWaitsForTheNextStart) {
+    Rig rig;
+    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(rig.apply.apply(std::nullopt, false, rig.now), Reply::next_session);
+    // Projecting, but no phone session yet: the next session reads them.
+    rig.video.begin_projection();
+    EXPECT_EQ(rig.call(), Reply::next_session);
+    EXPECT_EQ(rig.restarts, 0);
+    EXPECT_TRUE(rig.sent.empty());
+    EXPECT_EQ(rig.status("outcome"), "idle");
+    EXPECT_TRUE(rig.finished.empty());
+}
+
+TEST(LiveApply, NothingChangedIsNothingToApply) {
+    Rig rig;
+    rig.project();
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.restarts, 0);
+    EXPECT_TRUE(rig.sent.empty());
+}
+
+TEST(LiveApply, InsetsGoOutLiveScaledToTheSelectedStreamAndTheEchoConfirmsThem) {
+    Rig rig;
+    rig.project({800, 480});
+    ASSERT_TRUE(rig.display.set({{"content_insets.top", "0"}, {"content_insets.bottom", "0"},
+                                 {"content_insets.left", "200"}, {"content_insets.right", "0"},
+                                 {"width", "1280"}, {"height", "720"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 1U);
+    EXPECT_EQ(rig.sent[0].content, (ScreenInsets{0, 0, 125, 0}));  // 200 * 800 / 1280
+    EXPECT_EQ(rig.sent[0].stable, ScreenInsets{});
+    EXPECT_EQ(rig.sent[0].stream, (ScreenExtent{800, 480}));  // checked for this stream
+    EXPECT_EQ(rig.restarts, 0);
+    EXPECT_EQ(rig.status("insets"), "pending");
+    EXPECT_EQ(rig.status("outcome"), "applying");
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    ASSERT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    // The confirmed insets are now the running ones.
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.sent.size(), 1U);
+}
+
+TEST(LiveApply, UnacknowledgedOrUnsendableInsetsFail) {
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.display.set({{"stable_content_insets.top", "40"}, {"stable_content_insets.bottom", "0"},
+                                 {"stable_content_insets.left", "0"}, {"stable_content_insets.right", "0"},
+                                 {"width", "1280"}, {"height", "720"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kInsetsTimeout);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "insets_not_acknowledged");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+    // A late echo changes nothing.
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "failed");
+
+    rig.send_ok = false;
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "insets_send_failed");
+    EXPECT_EQ(rig.finished, (std::vector<std::string>{"failed", "failed"}));
+}
+
+TEST(LiveApply, PathSwitchesInTheProjectionAndCompletesWhenTheDisplayReportsIt) {
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    EXPECT_EQ(rig.video.projection_path(), "automatic");
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.video.projection_path(), "gpu_zero_copy");
+    EXPECT_EQ(rig.video.status(std::nullopt, true).at("planned.path"), "gpu_zero_copy");
+    EXPECT_TRUE(rig.apply.path_switch_waiting());
+    EXPECT_EQ(rig.status("path"), "switching");
+    EXPECT_EQ(rig.restarts, 0);
+    // The old route no longer matches the plan.
+    EXPECT_EQ(rig.video.report_path(1, "software", "", false).error().code(), ErrorCode::invalid_argument);
+    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_FALSE(rig.apply.path_switch_waiting());
+    EXPECT_EQ(rig.status("path"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, PathFailureIsReportedWithTheDisplaysCauseNeverAFallback) {
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("path"), "failed");
+    EXPECT_EQ(rig.status("reason"), "decode_failed");
+    EXPECT_EQ(rig.video.requested_path(), "nvdec_cpu");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+
+    // No report at all times out.
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kPathTimeout);
+    EXPECT_EQ(rig.status("reason"), "path_not_reported");
+}
+
+TEST(LiveApply, NvdecAfterZeroCopyWaitsForTheNextProjection354) {
+    Rig rig;
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::next_session);
+    EXPECT_EQ(rig.video.projection_path(), "gpu_zero_copy");
+    EXPECT_FALSE(rig.apply.path_switch_waiting());
+    EXPECT_EQ(rig.status("path"), "next_projection");
+    EXPECT_EQ(rig.status("reason"), "path_switch_unsupported");
+    // Nothing ran live: outcome next_session and no signal (review P2-4).
+    EXPECT_EQ(rig.status("outcome"), "next_session");
+    EXPECT_TRUE(rig.finished.empty());
+    // The next StartProjection plans the saved path; a new consumer starts clean.
+    rig.video.end_projection();
+    rig.video.begin_projection();
+    EXPECT_EQ(rig.video.projection_path(), "nvdec_cpu");
+    rig.video.end_consumer();
+    EXPECT_FALSE(rig.video.zero_copy_reported());
+}
+
+TEST(LiveApply, ReconnectChangesShareOneRestart) {
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.display.set({{"density", "240"}, {"content_insets.top", "10"}, {"content_insets.bottom", "0"},
+                                 {"content_insets.left", "0"}, {"content_insets.right", "0"},
+                                 {"width", "1280"}, {"height", "720"}}, std::nullopt));
+    ASSERT_TRUE(rig.video.set_profile("800x480@30:h264"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 1);
+    EXPECT_TRUE(rig.sent.empty());  // the new session advertises the insets
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    // More calls before the new session starts are absorbed by it.
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 1);
+    EXPECT_EQ(rig.status("restart.follow_up"), "");
+
+    rig.end_session();
+    rig.session({800, 480});
+    EXPECT_EQ(rig.margins.advertised()->screen.density, 240U);
+    rig.apply.tick(std::nullopt, rig.now + 4s);
+    EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.restarts, 1);
+}
+
+TEST(LiveApply, ARequestAfterTheNewSessionStartedGetsOneFollowUpRestart) {
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.end_session();
+    rig.session();  // new session started, no selection seen by tick yet
+    ASSERT_TRUE(rig.display.set({{"density", "320"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 1);
+    EXPECT_EQ(rig.status("restart.follow_up"), "true");
+    rig.apply.tick(std::nullopt, rig.now + 4s);
+    EXPECT_EQ(rig.restarts, 2);  // exactly one more, for both calls
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    EXPECT_TRUE(rig.finished.empty());
+    rig.end_session();
+    rig.session();
+    EXPECT_EQ(rig.margins.advertised()->screen.density, 320U);
+    rig.apply.tick(std::nullopt, rig.now + 8s);
+    EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, RestartFailuresAreReported) {
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_profile("800x480@30:h264"));
+    rig.restart_ok = false;
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("restart"), "failed");
+    EXPECT_EQ(rig.status("reason"), "restart_unavailable");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+
+    rig.restart_ok = true;
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kRestartTimeout);
+    EXPECT_EQ(rig.status("restart"), "failed");
+    EXPECT_EQ(rig.status("reason"), "restart_timeout");
+    EXPECT_EQ(rig.finished, (std::vector<std::string>{"failed", "failed"}));
+}
+
+TEST(LiveApply, StoppingProjectionCancelsWhatIsInFlight) {
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_profile("800x480@30:h264"));
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.end_projection();
+    EXPECT_EQ(rig.status("restart"), "cancelled");
+    EXPECT_EQ(rig.status("path"), "cancelled");
+    EXPECT_FALSE(rig.apply.path_switch_waiting());
+    // The cut-short batch settles as cancelled, once, never as a previous
+    // batch's outcome (review of #356 P2-3).
+    EXPECT_EQ(rig.status("outcome"), "cancelled");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"cancelled"});
+    rig.apply.end_projection();
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"cancelled"});
+    // A new consumer starts with no outcome.
+    rig.apply.forget();
+    EXPECT_EQ(rig.status("outcome"), "idle");
+    EXPECT_EQ(rig.status("restart"), "");
+}
+
+TEST(LiveApply, AStaleEchoNeverCompletesANewerApplyAndARevertStillGoesOut) {
+    // Review of #356 P1-1: one request in flight; its answer settles only it.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 1U);
+    const auto first = rig.sent.back().id;
+    // The user reverts to the original insets before the phone answered.
+    ASSERT_TRUE(rig.display.set({}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.sent.size(), 1U);  // waits for the one in flight
+    // A foreign or repeated id is ignored.
+    rig.apply.insets_result(first + 100, true, rig.now);
+    EXPECT_EQ(rig.status("insets"), "pending");
+    // The first answer settles the first request only, then the revert goes out.
+    rig.apply.insets_result(first, true, rig.now);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_NE(rig.sent.back().id, first);
+    EXPECT_EQ(rig.sent.back().content, ScreenInsets{});
+    EXPECT_EQ(rig.status("insets"), "pending");
+    EXPECT_EQ(rig.status("outcome"), "applying");
+    EXPECT_TRUE(rig.finished.empty());
+    rig.apply.insets_result(first, true, rig.now);  // stale again
+    EXPECT_EQ(rig.status("insets"), "pending");
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+}
+
+TEST(LiveApply, ALinkResetForgetsConfirmedInsetsAndFailsTheOneInFlight) {
+    // Review of #356 P2-1: a wired worker's in-session USB reconnect.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    rig.apply.link_reset(rig.now);
+    EXPECT_EQ(rig.call(), Reply::applying);  // the new link lost them
+    ASSERT_EQ(rig.sent.size(), 2U);
+    rig.apply.link_reset(rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");  // round 8: may have been lost
+    // Confirmations are bound to the stream they were confirmed on.
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    rig.margins.select(ScreenExtent{800, 480});
+    rig.video.observe_phone(profiles().back());
+    EXPECT_EQ(rig.call(), Reply::applying);
+}
+
+TEST(LiveApply, AnEquivalentRouteSettlesAtOnceAndAFailedPathCanBeRetried) {
+    // Review of #356 P2-2.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));  // automatic runs software
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.video.projection_path(), "software");
+    EXPECT_EQ(rig.status("path"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    EXPECT_FALSE(rig.apply.path_switch_waiting());
+    // A path that failed in this projection is tried again on the next apply.
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("path"), "failed");
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "switching");
+    EXPECT_TRUE(rig.video.path_cause().empty());
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("path"), "applied");
+}
+
+struct ServiceFixture final {
+    aa::ipc::test::FakePeerCredentials credentials{};
+    aa::ipc::test::RecordingEventSink events{};
+    aa::ipc::test::SequencePairingIds ids{};
+    aa::ipc::test::RecordingPhoneDirectory phones{};
+};
+
+TEST(LiveApply, OnlyTheActiveConsumerOnThePackagedSupervisorMayApply) {
+    Rig rig;
+    ServiceFixture fixture;
+    aa::ipc::ProjectionPolicy policy{};
+    policy.ready = true;
+    policy.video = &rig.video;
+    policy.display = &rig.display;
+    policy.apply = &rig.apply;
+    aa::ipc::ControlService service{{kSessionUid}, {fixture.credentials, fixture.events, fixture.ids,
+                                                    fixture.phones, nullptr, {}, {}, &policy, {}, &rig.margins}};
+    aa::ipc::ControlService standalone{{kSessionUid}, {fixture.credentials, fixture.events, fixture.ids,
+                                                       fixture.phones, nullptr, {}, {}, nullptr, {}, &rig.margins}};
+    EXPECT_EQ(service.capabilities().at("settings.apply_now"), "true");
+    EXPECT_FALSE(service.legacy_capabilities().contains("settings.apply_now"));
+    EXPECT_LE(service.legacy_capabilities().size(), 16U);
+    EXPECT_FALSE(standalone.capabilities().contains("settings.apply_now"));
+
+    const aa::ipc::BusName owner{":1.81"};
+    const aa::ipc::BusName same_uid{":1.82"};
+    const aa::ipc::BusName wrong_uid{":1.83"};
+    const aa::ipc::BusName name{"org.custom.ConsumerA"};
+    fixture.credentials.add_connection(owner, kSessionUid);
+    fixture.credentials.add_connection(same_uid, kSessionUid);
+    fixture.credentials.add_connection(wrong_uid, kSessionUid + 1);
+    fixture.credentials.set_owner(name, owner);
+
+    EXPECT_EQ(service.apply_settings_now(owner).error().code(), ErrorCode::ipc_consumer_rejected);
+    ASSERT_TRUE(service.register_consumer(owner, name));
+    for (const auto& outsider : {same_uid, wrong_uid}) {
+        EXPECT_EQ(service.apply_settings_now(outsider).error().code(), ErrorCode::ipc_peer_unauthorized);
+        EXPECT_EQ(service.apply_status(outsider).error().code(), ErrorCode::ipc_peer_unauthorized);
+    }
+    EXPECT_EQ(service.apply_settings_now(owner).value(), "next_session");
+    EXPECT_EQ(service.apply_status(owner).value().at("outcome"), "idle");
+
+    // A path switch turns the display's next IDR request into a forced keyframe.
+    ASSERT_TRUE(service.start_projection(owner));
+    rig.session();
+    ASSERT_TRUE(service.set_video_choice(owner, true, aa::ipc::kSoftwareVideo));
+    EXPECT_EQ(service.apply_settings_now(owner).value(), "applying");
+    EXPECT_EQ(service.apply_status(owner).value().at("path"), "switching");
+    ASSERT_TRUE(service.request_idr_recovery(owner));
+    EXPECT_TRUE(service.consume_forced_keyframe_request());
+    EXPECT_FALSE(service.consume_idr_recovery_request());
+    // StopProjection cancels it.
+    ASSERT_TRUE(service.stop_projection(owner));
+    EXPECT_EQ(service.apply_status(owner).value().at("path"), "cancelled");
+
+    ASSERT_TRUE(standalone.register_consumer(owner, name));
+    EXPECT_EQ(standalone.apply_settings_now(owner).error().code(), ErrorCode::session_illegal_transition);
+    EXPECT_EQ(standalone.apply_status(owner).error().code(), ErrorCode::session_illegal_transition);
+}
+
+TEST(LiveApply, InsetsAppliedLiveWithTheRestDeferredIsPartial) {
+    // Review of #356 P2-4: insets live plus the #354 deferral.
+    Rig rig;
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "next_projection");
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "partial");
+    EXPECT_EQ(rig.status("reason"), "path_switch_unsupported");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"partial"});
+    EXPECT_EQ(LiveApply::diagnostic_for("partial").name, "settings_apply_partial");
+    EXPECT_FALSE(LiveApply::diagnostic_for("partial").warning);
+    EXPECT_EQ(LiveApply::diagnostic_for("applied").name, "settings_applied");
+    EXPECT_TRUE(LiveApply::diagnostic_for("cancelled").warning);
+}
+
+TEST(LiveApply, AWaitingTargetIsScaledToTheStreamRunningWhenItGoesOut) {
+    // Review of #356 P2-1 (second round): the target that waits behind the
+    // request in flight keeps reference pixels, not the old stream's.
+    Rig rig;
+    rig.project();  // 1280x720
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    const auto first = rig.sent.back().id;
+    rig.insets(700);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 1U);
+    // The phone switches to 800x480 before the first request is answered.
+    rig.margins.select(ScreenExtent{800, 480});
+    rig.video.observe_phone(profiles().back());
+    rig.apply.insets_result(first, true, rig.now);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().stream, (ScreenExtent{800, 480}));
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 438, 0}));  // 700 * 800 / 1280
+    rig.answer(true);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+
+    // The same planned insets confirmed on another stream go out again for
+    // the new one.
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    const auto third = rig.sent.back().id;
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 63, 0}));
+    EXPECT_EQ(rig.call(), Reply::applying);  // the same target waits
+    rig.margins.select(ScreenExtent{1280, 720});
+    rig.video.observe_phone(profiles().front());
+    rig.apply.insets_result(third, true, rig.now);
+    ASSERT_EQ(rig.sent.size(), 4U);
+    EXPECT_EQ(rig.sent.back().stream, (ScreenExtent{1280, 720}));
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 100, 0}));
+}
+
+TEST(LiveApply, InsetsPlannedBeforeTheStreamStartsGoOutOnceItRuns) {
+    // Review of #356 P2-2: the session advertised its screen, no stream yet.
+    Rig rig;
+    rig.video.begin_projection();
+    const auto offer = rig.video.begin_phone(std::nullopt);
+    rig.display.begin_phone(std::nullopt);
+    ASSERT_TRUE(rig.margins.begin(aa::config::offer_extents(offer)));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);  // never nothing_to_apply
+    EXPECT_TRUE(rig.sent.empty());
+    EXPECT_EQ(rig.status("insets"), "pending");
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_TRUE(rig.sent.empty());
+    rig.video.observe_phone(profiles().front());
+    rig.margins.select(ScreenExtent{1280, 720});
+    rig.apply.tick(std::nullopt, rig.now + 2s);
+    ASSERT_EQ(rig.sent.size(), 1U);
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 200, 0}));
+    rig.answer(true);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+
+    // No stream within the wait fails the insets.
+    Rig late;
+    late.video.begin_projection();
+    const auto again = late.video.begin_phone(std::nullopt);
+    late.display.begin_phone(std::nullopt);
+    ASSERT_TRUE(late.margins.begin(aa::config::offer_extents(again)));
+    late.insets(200);
+    EXPECT_EQ(late.call(), Reply::applying);
+    late.apply.tick(std::nullopt, late.now + LiveApply::kStreamWaitTimeout);
+    EXPECT_EQ(late.status("insets"), "failed");
+    EXPECT_EQ(late.status("reason"), "insets_send_failed");
+
+    // Before the session advertised anything, discovery reads the saved values.
+    Rig early;
+    early.video.begin_projection();
+    static_cast<void>(early.video.begin_phone(std::nullopt));
+    early.insets(200);
+    EXPECT_EQ(early.call(), Reply::next_session);
+}
+
+TEST(LiveApply, APathThatWasNeverReportedCanBeRetried) {
+    // Review of #356 P2-3: after path_not_reported the same path is retried.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kPathTimeout);
+    EXPECT_EQ(rig.status("reason"), "path_not_reported");
+    EXPECT_TRUE(rig.video.path_cause().empty());
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "switching");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("path"), "applied");
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+}
+
+TEST(LiveApply, APathAttemptCutShortInTickCountsAsCancelled) {
+    // Review of #356 P3: tick() cancelling a path settles the batch as cancelled.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.video.end_projection();  // the plan is gone before the display reported
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("path"), "cancelled");
+    EXPECT_EQ(rig.status("outcome"), "cancelled");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"cancelled"});
+}
+
+TEST(LiveApply, InsetsWorkNeverOutlivesItsPhoneSession) {
+    // Review of #356 round 3, P2-1: waiting and in-flight insets belong to
+    // the phone session that was running when they were planned.
+    Rig rig;
+    rig.video.begin_projection();
+    const auto offer = rig.video.begin_phone(std::nullopt);
+    rig.display.begin_phone(std::nullopt);
+    ASSERT_TRUE(rig.margins.begin(aa::config::offer_extents(offer)));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);  // waits for a stream
+    rig.end_session();  // the wired worker exits
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "insets_send_failed");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+    rig.insets(50);
+    rig.session();  // the next session advertises 50 and selects a stream
+    rig.apply.tick(std::nullopt, rig.now + 2s);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kStreamWaitTimeout);
+    EXPECT_TRUE(rig.sent.empty());  // session 1's 200 never reaches session 2
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+
+    // A request in flight when its session ends fails before the next call
+    // starts its own batch, so the new insets do not queue behind it.
+    Rig flight;
+    flight.project();
+    flight.insets(200);
+    EXPECT_EQ(flight.call(), Reply::applying);
+    flight.end_session();
+    flight.session();
+    flight.insets(100);
+    EXPECT_EQ(flight.call(), Reply::applying);
+    EXPECT_EQ(flight.finished, std::vector<std::string>{"failed"});
+    ASSERT_EQ(flight.sent.size(), 2U);
+    EXPECT_EQ(flight.sent.back().content, (ScreenInsets{0, 0, 100, 0}));
+    flight.answer(true);
+    EXPECT_EQ(flight.status("outcome"), "applied");
+    EXPECT_EQ(flight.finished, (std::vector<std::string>{"failed", "applied"}));
+}
+
+TEST(LiveApply, ANewerCallSupersedesAWaitingTarget) {
+    // Review of #356 round 3, P2-2.
+    const auto waiting = [](Rig& rig) {
+        rig.video.begin_projection();
+        const auto offer = rig.video.begin_phone(std::nullopt);
+        rig.display.begin_phone(std::nullopt);
+        ASSERT_TRUE(rig.margins.begin(aa::config::offer_extents(offer)));
+        rig.insets(200);
+        EXPECT_EQ(rig.call(), Reply::applying);
+        EXPECT_TRUE(rig.sent.empty());
+    };
+    // (a) The stream starts and a newer call runs before tick(): only the
+    // newer insets go out, the older 200 never follows them.
+    Rig rig;
+    waiting(rig);
+    rig.video.observe_phone(profiles().front());
+    rig.margins.select(ScreenExtent{1280, 720});
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 1U);
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 100, 0}));
+    rig.answer(true);
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_EQ(rig.sent.size(), 1U);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+
+    // (b) The consumer reverts to what the phone has: the waiting 200 settles
+    // without going out.
+    Rig revert;
+    waiting(revert);
+    revert.insets(0);
+    EXPECT_EQ(revert.call(), Reply::applying);
+    // Nothing went out, so nothing applied live (round 5 P2-4).
+    EXPECT_EQ(revert.status("insets"), "");
+    EXPECT_EQ(revert.status("outcome"), "applied");
+    revert.video.observe_phone(profiles().front());
+    revert.margins.select(ScreenExtent{1280, 720});
+    revert.apply.tick(std::nullopt, revert.now + 1s);
+    EXPECT_TRUE(revert.sent.empty());
+}
+
+TEST(LiveApply, EachPartKeepsItsOwnReason) {
+    // Review of #356 round 3, P2-3.
+    // (a) The #354 path is reverted while the restart of the same batch runs:
+    // nothing waits any more, the batch applies in full.
+    Rig rig;
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "next_projection");
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "");
+    rig.end_session();
+    rig.session();
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.status("reason"), "");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+
+    // (b) A deferral replaced by a path attempt that succeeds leaves no reason.
+    Rig retry;
+    ASSERT_TRUE(retry.video.set_path(aa::ipc::kZeroCopyVideo));
+    retry.project();
+    ASSERT_TRUE(retry.video.report_path(1, "gpu_zero_copy", "", false));
+    ASSERT_TRUE(retry.video.set_path(aa::ipc::kCopyVideo));
+    ASSERT_TRUE(retry.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(retry.call(), Reply::applying);
+    EXPECT_EQ(retry.status("reason"), "path_switch_unsupported");
+    ASSERT_TRUE(retry.video.set_path(aa::ipc::kSoftwareVideo));
+    EXPECT_EQ(retry.call(), Reply::applying);
+    EXPECT_EQ(retry.status("path"), "switching");
+    ASSERT_TRUE(retry.video.report_path(1, "software", "", false));
+    retry.end_session();
+    retry.session();
+    retry.apply.tick(std::nullopt, retry.now);
+    EXPECT_EQ(retry.status("path"), "applied");
+    EXPECT_EQ(retry.status("outcome"), "applied");
+    EXPECT_EQ(retry.status("reason"), "");
+
+    // (c) A real failure's reason wins over a deferral in the same batch.
+    Rig both;
+    ASSERT_TRUE(both.video.set_path(aa::ipc::kZeroCopyVideo));
+    both.project();
+    ASSERT_TRUE(both.video.report_path(1, "gpu_zero_copy", "", false));
+    ASSERT_TRUE(both.video.set_path(aa::ipc::kCopyVideo));
+    both.insets(200);
+    both.send_ok = false;
+    EXPECT_EQ(both.call(), Reply::applying);
+    EXPECT_EQ(both.status("outcome"), "failed");
+    EXPECT_EQ(both.status("path"), "next_projection");
+    EXPECT_EQ(both.status("reason"), "insets_send_failed");
+}
+
+TEST(LiveApply, ARevertWithoutAStreamComparesWithTheConfirmedInsets) {
+    // Review of #356 round 3, P3-1: the phone stops its stream on the same
+    // link (no link reset) after it confirmed 200 live.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    rig.video.reset_phone_selection();
+    rig.margins.select(std::nullopt);
+    rig.insets(0);  // what the session advertised
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.sent.size(), 1U);
+    rig.video.observe_phone(profiles().front());
+    rig.margins.select(ScreenExtent{1280, 720});
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 0, 0}));
+}
+
+TEST(LiveApply, ACallThatStartsNothingKeepsTheLastStatus) {
+    // Review of #356 round 3, P3-2.
+    // The request never left the supervisor, so the phone's layout is known.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    rig.send_ok = false;
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    rig.insets(0);  // back to what the phone has
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "insets_send_failed");
+}
+
+TEST(LiveApply, A354RequestDuringASwitchLetsTheSwitchFinishFirst) {
+    // Review of #356 round 4, P2-1.
+    const auto switching = [](Rig& rig) {
+        ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+        rig.project();
+        ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+        ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
+        EXPECT_EQ(rig.call(), Reply::applying);
+        ASSERT_TRUE(rig.apply.path_switch_waiting());
+        ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+        EXPECT_EQ(rig.call(), Reply::applying);
+        // The display is still reopening for software: keyframes stay forced.
+        EXPECT_TRUE(rig.apply.path_switch_waiting());
+        EXPECT_EQ(rig.status("path"), "switching");
+        EXPECT_TRUE(rig.finished.empty());
+    };
+    Rig rig;
+    switching(rig);
+    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("path"), "next_projection");
+    EXPECT_EQ(rig.status("reason"), "path_switch_unsupported");
+    EXPECT_EQ(rig.status("outcome"), "partial");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"partial"});
+
+    // A real failure of the attempt still settles failed.
+    Rig failing;
+    switching(failing);
+    ASSERT_TRUE(failing.video.report_path(1, "", "decode_failed", false));
+    failing.apply.tick(std::nullopt, failing.now);
+    EXPECT_EQ(failing.status("path"), "failed");
+    EXPECT_EQ(failing.status("reason"), "decode_failed");
+    EXPECT_EQ(failing.finished, std::vector<std::string>{"failed"});
+}
+
+TEST(LiveApply, ARestartReplacesInsetsThatFailedOrWereInFlight) {
+    // Review of #356 round 4, P2-2: the restart carries the planned insets.
+    // (a) Insets failed while the path still switched.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    rig.send_ok = false;
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("insets"), "");
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.end_session();
+    rig.session();
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.status("reason"), "");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+
+    // (b) Insets in flight when a restart starts are not shown as cancelled.
+    Rig flight;
+    flight.project();
+    flight.insets(200);
+    EXPECT_EQ(flight.call(), Reply::applying);
+    ASSERT_TRUE(flight.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(flight.call(), Reply::applying);
+    EXPECT_EQ(flight.status("insets"), "");
+    flight.end_session();
+    flight.session();
+    flight.apply.tick(std::nullopt, flight.now);
+    EXPECT_EQ(flight.status("outcome"), "applied");
+    EXPECT_EQ(flight.status("insets"), "");
+    EXPECT_EQ(flight.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, RevertingADeferralToAFailedPathRetriesIt) {
+    // Review of #356 round 4, P3-1.
+    Rig rig;
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    ASSERT_EQ(rig.status("path"), "failed");
+    // A restart keeps the next batch open while the path is deferred.
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "next_projection");
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));  // the failed path
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "switching");
+}
+
+// Review of #356 round 5: live insets are reconciled against what the phone is
+// known to lay out.
+namespace round5 {
+// Projecting with an advertised screen but no stream (video stopped).
+void advertised_without_stream(Rig& rig) {
+    rig.video.begin_projection();
+    const auto offer = rig.video.begin_phone(std::nullopt);
+    rig.display.begin_phone(std::nullopt);
+    ASSERT_TRUE(rig.margins.begin(aa::config::offer_extents(offer)));
+}
+void start_stream(Rig& rig) {
+    rig.video.observe_phone(profiles().front());
+    rig.margins.select(ScreenExtent{1280, 720});
+}
+} // namespace round5
+
+TEST(LiveApply, ALostEchoLeavesThePhoneUnknownSoARevertIsSent) {
+    // P2-1: the phone applied 200 but its echo was lost.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kInsetsTimeout);
+    EXPECT_EQ(rig.status("reason"), "insets_not_acknowledged");
+    rig.insets(0);  // what the session advertised
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 0, 0}));
+    rig.answer(true);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    // Known again: the same call is now a no-op.
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+}
+
+TEST(LiveApply, AFailedRequestStillLetsTheNewerTargetGoOut) {
+    // P2-2: 200 is refused while 100 waits behind it.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    const auto first = rig.sent.back().id;
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.insets_result(first, false, rig.now);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 100, 0}));
+    EXPECT_EQ(rig.status("insets"), "pending");
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, InsetsPlannedForOneLinkNeverGoOutOnTheNext) {
+    // P2-3: video stopped, insets wait, the wired link resets in the worker.
+    Rig rig;
+    round5::advertised_without_stream(rig);
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.link_reset(rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "insets_send_failed");
+    round5::start_stream(rig);
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_TRUE(rig.sent.empty());
+    // A request planned on the new link carries it for the worker's check.
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 1U);
+    EXPECT_EQ(rig.sent.back().link, 1U);
+    // A new phone session starts counting links again.
+    rig.end_session();
+    rig.session();
+    rig.insets(50);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.sent.back().link, 0U);
+}
+
+TEST(LiveApply, RevertingInsetsThatNeverWentOutIsNoLiveWork) {
+    // P2-4: insets wait for a stream, then the consumer reverts them and
+    // applies a deferred nvdec_cpu.
+    Rig rig;
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    round5::advertised_without_stream(rig);
+    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.insets(0);
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::next_session);
+    EXPECT_EQ(rig.status("insets"), "");
+    EXPECT_EQ(rig.status("path"), "next_projection");
+    EXPECT_EQ(rig.status("outcome"), "next_session");
+    // Not partial; but the first call replied applying, so the batch still
+    // ends with one event (review of #356 round 8, P3-2).
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"next_session"});
+    EXPECT_EQ(LiveApply::diagnostic_for("next_session").name, "settings_apply_deferred");
+    EXPECT_FALSE(LiveApply::diagnostic_for("next_session").warning);
+    EXPECT_TRUE(rig.sent.empty());
+}
+
+TEST(LiveApply, ALinkResetUnderConfirmedInsetsFailsThemWithLinkReset) {
+    // Review of #356 rounds 6 and 7: one batch applies insets and switches the
+    // path; the phone echoes the insets, then USB reconnects while the path
+    // still switches and the new link starts from its launch screen. Nothing
+    // is sent again: the insets part fails and the consumer applies again.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("path"), "switching");
+    rig.apply.link_reset(rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.sent.size(), 1U);  // nothing on the new link
+    EXPECT_EQ(rig.status("outcome"), "applying");  // the path still switches
+    EXPECT_TRUE(rig.finished.empty());
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("path"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});  // one event
+    rig.apply.tick(std::nullopt, rig.now + 10s);
+    EXPECT_EQ(rig.finished.size(), 1U);
+    EXPECT_EQ(rig.sent.size(), 1U);
+
+    // Calling again sends them on the new link.
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().link, 1U);
+    rig.answer(true);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+}
+
+TEST(LiveApply, APathReportAndALinkResetInOneTurnNeverSettleAsApplied) {
+    // Review of #356 round 7: the supervisor reads the worker's link reset
+    // before the turn's tick, so the path report from the same turn cannot
+    // settle the batch as applied first.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));  // ReportVideoPath (bus)
+    rig.apply.link_reset(rig.now);                                   // worker status
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+}
+
+TEST(LiveApply, ARestartTakesOverTheInsetsTheOldSessionConfirmed) {
+    // Review of #356 round 7: the new session's launch screen is not checked
+    // against insets the old session confirmed.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    EXPECT_EQ(rig.status("insets"), "");  // round 8, P3-1: no stale applied
+    rig.insets(0);  // saved before the new session starts, which advertises it
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.end_session();
+    rig.session();
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_EQ(rig.status("insets"), "");  // the restart carried them (round 8, P3-1)
+    EXPECT_EQ(rig.status("reason"), "");
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, AnswersAndLinkResetsOnlyRecordTheTickSettles) {
+    // Review of #356 round 8, P2-1.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.insets_result(rig.sent.back().id, true, rig.now);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "applying");
+    EXPECT_TRUE(rig.finished.empty());
+    // Answers still queued: the turn settles nothing.
+    rig.apply.tick(std::nullopt, rig.now, /*settle=*/false);
+    EXPECT_EQ(rig.status("outcome"), "applying");
+    // A call while the hold lasts does not settle the batch either.
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_TRUE(rig.finished.empty());
+    rig.apply.link_reset(rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_TRUE(rig.finished.empty());
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+}
+
+TEST(LiveApply, ALinkResetFailsInsetsTheBatchSentWhateverTheNewLinkHas) {
+    // Review of #356 round 8, P2-2: no comparison against the new link. Here
+    // the new link even advertises the target; calling again then finds
+    // nothing to apply.
+    Rig rig;
+    rig.insets(200);
+    rig.project();  // the session advertises left 200
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 2U);  // the phone was known at 100
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    rig.apply.link_reset(rig.now);  // the new link starts at 200 again
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.sent.size(), 2U);
+
+    // Insets sent but not answered yet fail the same way.
+    Rig flight;
+    flight.project();
+    ASSERT_TRUE(flight.video.set_path(aa::ipc::kCopyVideo));
+    flight.insets(200);
+    EXPECT_EQ(flight.call(), Reply::applying);
+    flight.apply.link_reset(flight.now);
+    flight.apply.tick(std::nullopt, flight.now);
+    EXPECT_EQ(flight.status("insets"), "failed");
+    EXPECT_EQ(flight.status("reason"), "link_reset");
+}
+
+TEST(LiveApply, ALinkResetOutsideABatchChangesNothing) {
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    ASSERT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    rig.apply.link_reset(rig.now);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.finished.size(), 1U);
+    // The next call sends them on the new link.
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.sent.back().link, 1U);
+}
+
+TEST(LiveApply, ARequestTheHoldLimitAbandonedLeavesThePhoneUnknown) {
+    // PR bot P2-b: the phone may have applied B with its echo still queued;
+    // reverting to the launch insets must send them.
+    Rig rig;
+    rig.project();
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 1U);
+    rig.apply.tick(std::nullopt, rig.now, /*settle=*/false);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kSettleHoldLimit, /*settle=*/false);
+    EXPECT_EQ(rig.status("reason"), "worker_backlog");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+    rig.insets(0);
+    rig.now += LiveApply::kSettleHoldLimit;
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 0, 0}));
+}
+
+TEST(LiveApply, APathSwitchTheHoldLimitFailedIsTriedAgain) {
+    // Sol round 9 verify: no display report before the hold limit.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    const auto attempt = rig.video.path_attempt();
+    rig.apply.tick(std::nullopt, rig.now, /*settle=*/false);
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kSettleHoldLimit, /*settle=*/false);
+    EXPECT_EQ(rig.status("path"), "failed");
+    EXPECT_EQ(rig.status("reason"), "worker_backlog");
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("path"), "switching");
+    EXPECT_GT(rig.video.path_attempt(), attempt);  // a new attempt
+}
+
+} // namespace

@@ -247,7 +247,7 @@ constexpr const char* kUsage =
                "TEST-ONLY Android Auto projection consumer.\n"
                "  F5 start projection   F6 stop projection\n"
                "  F7 toggle projection mode   F8 toggle wired   F9 toggle wireless (1.3+)\n"
-               "  F1 toggle HUD         F11 toggle full screen\n"
+               "  F1 toggle HUD         F11 toggle full screen   F4 apply saved settings now (1.10+)\n"
                "  Alt+D/N day/night (receiver 1.9+: night-mode sensor, applied live)\n"
                "  Alt+1/2/3 full/half/third pane, Alt+0 inspect full frame (live UI test)\n"
                "  arrows/enter/letters  forwarded as keys; left mouse button = touch\n";
@@ -541,6 +541,7 @@ int display_main(int argc, char** argv) {
     std::unique_ptr<ControlBusClient> client;
     bool contract_video_settings = false;
     bool contract_display_description = false;
+    bool contract_apply_now = false;
     std::uint64_t video_projection = 0;
     bool path_running = false;
     std::string recommended_path;
@@ -724,6 +725,7 @@ int display_main(int argc, char** argv) {
         client.reset();
         contract_video_settings = false;
         contract_display_description = false;
+        contract_apply_now = false;
         reset_video_projection();
         widget.set_status(DisplayState::unavailable);
         widget.set_error({});
@@ -810,6 +812,8 @@ int display_main(int argc, char** argv) {
                                    set.error().code() == aa::ErrorCode::trust_store_not_durable;
                         });
                     }
+                    // 1.10.0: ApplySettingsNow (F4).
+                    contract_apply_now = extended_cap("settings.apply_now");
                 }
             }
             if (has_cap("display.live_margins") && !test_live_ui_config) {
@@ -930,8 +934,8 @@ int display_main(int argc, char** argv) {
                 option.at("reason")));
         }
         if (labels.empty()) return;
-        auto prompt = path ? QString{"Applies on the next projection start"}
-                           : QString{"Applies in the next phone session"};
+        auto prompt = path ? QString{"Applies on the next projection start, or now with F4"}
+                           : QString{"Applies in the next phone session, or now with F4 (restarts the session)"};
         if (path && operator_path) prompt += "\nThe command line sets the display path in this process.";
         if (path && !field("path.cause").empty()) {
             prompt += "\nLast path result: " + QString::fromStdString(field("path.cause"));
@@ -972,6 +976,76 @@ int display_main(int argc, char** argv) {
             [&](const std::string& text) { widget.set_notice(text); });
     });
     profile_timer.start();
+    // Apply now (#221, 1.10.0): F4 applies the saved settings to the running
+    // projection. A live path switch reopens the decoder at the keyframe the
+    // receiver forces; the outcome is polled until it settles.
+    QTimer apply_timer;
+    apply_timer.setInterval(std::chrono::milliseconds{250});
+    const auto apply_status_json = [](const std::map<std::string, std::string>& status) {
+        // Receiver status keys and values are fixed lowercase tokens.
+        std::string line = "{\"event\":\"settings_apply_status\"";
+        for (const auto& [key, value] : status) line += ",\"" + key + "\":\"" + value + "\"";
+        return line + "}";
+    };
+    QObject::connect(&apply_timer, &QTimer::timeout, [&] {
+        if (!client || !contract_apply_now) {
+            apply_timer.stop();
+            return;
+        }
+        const auto status = client->get_apply_status();
+        if (!status) return;
+        const auto field = [&](const char* key) {
+            const auto found = status.value().find(key);
+            return found == status.value().end() ? std::string{} : found->second;
+        };
+        if (field("outcome") == "applying") return;
+        apply_timer.stop();
+        static_cast<void>(telemetry.enqueue(apply_status_json(status.value())));
+        // partial: the live parts ran, the rest waits for the next projection.
+        const auto outcome = field("outcome");
+        if (outcome == "applied") {
+            widget.set_error("");
+        } else if (outcome == "partial" || outcome == "next_session") {
+            widget.set_error((outcome == "partial" ? "Some settings apply at the next session ("
+                                                   : "Settings apply at the next session (") +
+                             field("reason") + ")");
+        } else {
+            widget.set_error("Settings not fully applied (" + field("reason") + ")");
+        }
+    });
+    const auto apply_now = [&]() -> aa::core::Result<std::string> {
+        if (!client || !contract_apply_now) {
+            widget.set_error("Receiver does not support applying settings now");
+            return aa::Error{aa::ErrorCode::session_illegal_transition};
+        }
+        auto outcome = client->apply_settings_now();
+        if (!outcome) {
+            errors->report("apply_settings_now", outcome.error().code());
+            widget.set_error("Could not apply settings");
+            return outcome;
+        }
+        static_cast<void>(telemetry.enqueue("{\"event\":\"settings_apply_requested\",\"outcome\":\"" +
+                                            outcome.value() + "\"}"));
+        if (outcome.value() == "applying") {
+            const auto status = client->get_apply_status();
+            if (status && status.value().contains("path") && status.value().at("path") == "switching" &&
+                controller) {
+                // Each path attempt reports afresh, even the same route or
+                // cause as before (review of #356 P2-2).
+                path_reports.reset();
+                if (const auto reopened = controller->reopen_at_next_idr(); !reopened) {
+                    errors->report("reopen_at_next_idr", reopened.error().code());
+                }
+            }
+            widget.set_error("Applying settings");
+            apply_timer.start();
+        } else {
+            widget.set_error(outcome.value() == "next_session" ? "Settings apply at the next session" : "");
+        }
+        return outcome;
+    };
+    QShortcut apply_shortcut{QKeySequence{Qt::Key_F4}, &widget};
+    QObject::connect(&apply_shortcut, &QShortcut::activated, [&] { static_cast<void>(apply_now()); });
     QShortcut path_shortcut{QKeySequence{Qt::Key_F10}, &widget};
     QObject::connect(&path_shortcut, &QShortcut::activated, [&] { choose_video(true); });
     QShortcut profile_shortcut{QKeySequence{Qt::Key_F12}, &widget};
@@ -1081,12 +1155,33 @@ int display_main(int argc, char** argv) {
             if (!client || !contract_display_description) return std::nullopt;
             return client->set_display_description(fields);
         });
+        control->set_settings_hook([&](const std::vector<std::string>& tok) -> std::optional<std::string> {
+            if (tok[0] == "apply" && tok.size() == 1) {
+                const auto outcome = apply_now();
+                return outcome ? "{\"event\":\"ok\",\"cmd\":\"apply\",\"outcome\":\"" + outcome.value() + "\"}"
+                               : std::string{"{\"event\":\"err\",\"cmd\":\"apply\"}"};
+            }
+            if (tok[0] == "apply_status" && tok.size() == 1) {
+                if (!client || !contract_apply_now) return std::string{"{\"event\":\"err\",\"cmd\":\"apply_status\"}"};
+                const auto status = client->get_apply_status();
+                return status ? apply_status_json(status.value())
+                              : std::string{"{\"event\":\"err\",\"cmd\":\"apply_status\"}"};
+            }
+            if (tok[0] == "video" && tok.size() == 3 && (tok[1] == "path" || tok[1] == "profile")) {
+                if (!client || !contract_video_settings) return std::string{"{\"event\":\"err\",\"cmd\":\"video\"}"};
+                const auto set = tok[1] == "path" ? client->set_video_path(tok[2]) : client->set_video_profile(tok[2]);
+                return set ? std::string{"{\"event\":\"ok\",\"cmd\":\"video\"}"}
+                           : std::string{"{\"event\":\"err\",\"cmd\":\"video\"}"};
+            }
+            return std::nullopt;
+        });
     }
 
     widget.show();
     int outcome = app.exec();
     receiver_timer.stop();
     profile_timer.stop();
+    apply_timer.stop();
     pump_timer.stop();
     // Retire upload frames and keep the watchdog active through native detach
     // before the (up to ~1 s) controller shutdown.
