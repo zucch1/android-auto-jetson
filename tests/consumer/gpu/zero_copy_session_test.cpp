@@ -657,6 +657,40 @@ TEST(ZeroCopySession, ARefusedFreeLeavesThePoolUnresolved) {
     harness.session->close();
 }
 
+// Review of #366 round 2: an open that fails and cannot tear its decoder down
+// (the ownership probe fails twice, or the library refuses the free) keeps the
+// node and buffers for good, so it latches a process restart: later sessions
+// open nothing until then.
+TEST(ZeroCopySession, AFailedOpenThatCannotTearDownLatchesARestart) {
+    const std::vector<std::pair<const char*, test::MockKnobs>> faults{
+        {"probe", test::MockKnobs{.library_owned_exports = true, .fail_expbuf = {2, 3}}},
+        // EXPBUF of OUTPUT 1 fails the open; its free is then refused.
+        {"free", test::MockKnobs{.fail_expbuf = {3}, .refuse_free = true}},
+    };
+    for (const auto& [name, knobs] : faults) {
+        SCOPED_TRACE(name);
+        Harness harness{knobs};
+        harness.open();
+        ASSERT_TRUE(harness.submit(idr_au()));
+        ASSERT_TRUE(harness.pump_until([&] { return harness.saw_event("gpu_pool_unresolved"); }));
+        EXPECT_TRUE(harness.saw_event("decoder_teardown_unresolved"));
+        EXPECT_TRUE(harness.state->restart_required());
+        EXPECT_EQ(harness.session->report().opens, 0U);
+        EXPECT_EQ(harness.decoder->opens(), 1U);
+        EXPECT_EQ(harness.decoder->closes(), 0U);
+        EXPECT_EQ(harness.decoder->library_fds_lost(), 0U);
+        harness.session->close();
+        for (int session = 0; session < 2; ++session) {
+            Refusal refused;
+            const auto again = ZeroCopySession::open(harness.runtime(), harness.config(), &refused);
+            ASSERT_FALSE(again.has_value()) << session;
+            EXPECT_EQ(again.error().code(), ErrorCode::restart_required);
+            EXPECT_EQ(refused.cause, "restart_pending");
+        }
+        EXPECT_EQ(harness.decoder->opens(), 1U);
+    }
+}
+
 // §8 "Decoder input mode" -------------------------------------------------
 
 // Annex-B of NALs given without start codes.

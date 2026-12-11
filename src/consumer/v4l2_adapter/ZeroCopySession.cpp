@@ -437,6 +437,7 @@ private:
                                   .number("capture_generation", handle.generation));
                 if (!closed) {
                     abandon(std::move(handle));
+                    shared_->stop_path(Refusal{GpuRefusal::restart_required, "teardown_unresolved"});
                 }
             } else {
                 // Quarantined buffers keep the pool live in the budget; a
@@ -648,6 +649,14 @@ private:
         auto decoder = StatefulDecoder::open(device_, shared_->runtime.device_path, config.caps.codec,
                                              config.output_buffers, config.output_buffer_bytes, mode);
         if (auto* refused = std::get_if<Refusal>(&decoder)) {
+            if (refused->code == GpuRefusal::restart_required) {
+                // The refused open could not tear its decoder down (review of
+                // #366): kept for good, and no zero-copy open until a restart.
+                shared_->runtime.state->teardown_overdue();
+                shared_->emit(JsonLine{"gpu_pool_unresolved"}
+                                  .number("capture_generation", handle.generation)
+                                  .add("cause", refused->cause));
+            }
             return refuse(*refused);
         }
         handle.decoder = std::move(std::get<std::unique_ptr<StatefulDecoder>>(decoder));
@@ -981,9 +990,12 @@ private:
     }
 
     // §9: a decoder's reservation returns to the budget only when it is proven
-    // closed; a close given up by the watchdog is not.
+    // closed; a close given up by the watchdog is not. A close that does not
+    // finish keeps what the library still holds outside the budget, so it
+    // latches a process restart (review of #366).
     bool close_and_release(StatefulDecoder& decoder, std::uint64_t generation) {
         if (!decoder.close() || watchdog_->stalled()) {
+            shared_->runtime.state->teardown_overdue();
             return false;
         }
         shared_->runtime.state->pool_reclaimed(generation);
