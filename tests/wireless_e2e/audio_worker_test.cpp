@@ -218,19 +218,24 @@ struct SessionHarness final {
 
     std::size_t count_payload(std::size_t from_index, std::uint8_t channel,
                               const std::vector<std::byte>& expected) const {
-        std::size_t count = 0;
+        const auto all = payloads(from_index, channel);
+        return static_cast<std::size_t>(std::count(all.begin(), all.end(), expected));
+    }
+
+    // Every decrypted payload sent on `channel` from `from_index`, in send order.
+    std::vector<std::vector<std::byte>> payloads(std::size_t from_index, std::uint8_t channel) const {
+        std::vector<std::vector<std::byte>> out;
         const auto& sent = transport.sent_frames();
         for (std::size_t i = from_index; i < sent.size(); ++i) {
             const auto frame = tr::decode_frame(sent[i]);
             if (!frame || frame.value().header.channel != channel) {
                 continue;
             }
-            const auto plain = cipher->open(frame.value().payload);
-            if (plain && plain.value() == expected) {
-                ++count;
+            if (auto plain = cipher->open(frame.value().payload)) {
+                out.push_back(std::move(plain).value());
             }
         }
-        return count;
+        return out;
     }
 
     std::size_t count_ping_responses(std::size_t from_index, std::int64_t timestamp) const {
@@ -1221,6 +1226,48 @@ TEST(WirelessAudioWorker, VideoCreditWindowDefaultsToFourAndHonorsOverride) {
         audio.stop();
         EXPECT_TRUE(audio.finish());
     }
+}
+
+// #330: read the video READY the phone really gets, then use its credit: four
+// pictures back to back, each delivered to the display and ACKed exactly once,
+// in order, for the started session.
+TEST(WirelessAudioWorker, VideoPicturesUseTheAdvertisedCreditWindow) {
+    auto gate = std::make_shared<SinkGate>();
+    audio::AudioRenderWorker audio{quiet_wireless_config(), {}, fake_router(gate)};
+    ASSERT_TRUE(audio.ready());
+    wr::Media media{audio};
+    auto video_pair = videotest::make_pair(ipc::NegotiatedLimits{});
+    ASSERT_TRUE(video_pair);
+    media.video.install(std::move(video_pair.value().producer));
+    SessionHarness h;
+    ASSERT_NO_FATAL_FAILURE(h.start(media));
+
+    std::vector<std::uint64_t> windows;
+    for (const auto& payload : h.payloads(0, 99)) {
+        if (const auto window = wiredtest::ready_max_unacked(payload)) { windows.push_back(*window); }
+    }
+    ASSERT_EQ(windows, std::vector<std::uint64_t>{4U});
+
+    const std::size_t baseline = h.transport.sent_count();
+    const std::vector<std::byte> p_picture{std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+                                           std::byte{0x01}, std::byte{0x41}, std::byte{0x9a}};
+    for (std::uint64_t i = 0; i < windows.front(); ++i) {
+        ASSERT_TRUE(h.send_service(99, av_data_message(1'000'000'000ULL + i * 16'666'000ULL,
+                                                       i == 0 ? wiredtest::kVideoIdr : p_picture)));
+    }
+    for (std::uint64_t i = 0; i < windows.front(); ++i) {
+        const auto received = video_pair.value().consumer.receive(aa::core::Milliseconds{1000});
+        ASSERT_TRUE(received) << i;
+        ASSERT_EQ(received.value(), ipc::ReceiveStatus::complete) << i;
+        const auto& unit = video_pair.value().consumer.access_unit().payload;
+        std::vector<std::byte> bytes(unit.size());
+        std::transform(unit.begin(), unit.end(), bytes.begin(), [](auto b) { return std::byte{b}; });
+        EXPECT_EQ(bytes, i == 0 ? wiredtest::kVideoIdr : p_picture) << i;
+    }
+    const std::vector<std::vector<std::byte>> acks(windows.front(), proto::encode_av_sink_ack(1).value());
+    EXPECT_EQ(h.payloads(baseline, 99), acks);
+    audio.stop();
+    EXPECT_TRUE(audio.finish());
 }
 
 struct WorkerReplay final {

@@ -1013,3 +1013,162 @@ TEST(AvSinkCreditWindow, VideoDeferredReadyObservationMatchesAdvertisedWindow) {
     ASSERT_NE(ready, observed.end());
     EXPECT_EQ(ready->count, 4u);
 }
+
+// #330: legal four-picture bursts on the video credit window (max_unacked 4)
+// across a held IDR and across a stream restart. One ordered log holds every
+// picture the sink hands downstream and every payload it sends the phone, so a
+// lost, duplicated, reordered or wrong-session ACK changes the log.
+namespace {
+struct VideoBurstLog final : p::MessageSink {
+    std::vector<std::string> events;
+    aa::core::Result<void> on_message(const p::MessageView& message) override {
+        events.push_back(picture_event(message));
+        return {};
+    }
+    static std::string picture_event(const p::MessageView& message) {
+        const auto session = message.header.video_session ? std::to_string(*message.header.video_session) : "-";
+        return "picture s" + session + " tag" + std::to_string(std::to_integer<int>(message.payload.back()))
+            + " bytes" + std::to_string(message.payload.size());
+    }
+    aa::channels::AvSink::Send send() {
+        return [this](Bytes bytes) -> aa::core::Result<void> {
+            events.push_back(describe(bytes));
+            return {};
+        };
+    }
+    static std::string describe(const Bytes& bytes) {
+        for (const std::int32_t session : {3, 4}) {
+            if (bytes == p::encode_av_sink_ack(session).value()) { return "ack s" + std::to_string(session); }
+        }
+        const std::array<std::uint32_t, 2> indices{0, 1};
+        if (bytes == p::encode_av_sink_ready(indices, 4).value()) { return "ready 4"; }
+        return "other";
+    }
+};
+// One coded picture: the data header (timestamp) then a body ending in `tag`.
+Bytes picture(std::uint8_t tag, std::size_t size = 4) {
+    auto bytes = data(size);
+    std::fill(bytes.begin() + 10, bytes.end(), std::byte{tag});
+    return bytes;
+}
+aa::core::Result<void> on_video(aa::channels::AvSink& sink, const Bytes& bytes) {
+    static std::uint64_t sequence = 0;
+    return sink.on_message({{p::ChannelRole::video, ++sequence, aa::core::Nanoseconds{10}}, bytes});
+}
+const Bytes& kIdr() { static const auto bytes = picture(0x65); return bytes; }
+} // namespace
+
+TEST(AvSinkCreditWindow, VideoFourPictureBurstAcrossAHeldIdrAcksEveryPictureInOrder) {
+    VideoBurstLog log;
+    aa::channels::AvSink sink{video(), log, log.send(), 4};
+    ASSERT_TRUE(on_video(sink, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    // The parameter sets arrive before the start: their credit is staged and
+    // the bytes are held until they lead the IDR.
+    ASSERT_TRUE(on_video(sink, config()));
+    ASSERT_TRUE(on_video(sink, p::encode(p::AvSinkStart{3, 0}).value()));
+    // The phone uses its whole window back to back: IDR, then three P pictures.
+    ASSERT_TRUE(on_video(sink, kIdr()));
+    for (std::uint8_t tag = 1; tag <= 3; ++tag) { ASSERT_TRUE(on_video(sink, picture(tag))); }
+    const std::vector<std::string> expected{
+        "ready 4", "other" /* focus */, "ack s3" /* staged codec config */,
+        "picture s3 tag101 bytes7" /* 3 held config bytes + IDR */, "ack s3",
+        "picture s3 tag1 bytes4", "ack s3",
+        "picture s3 tag2 bytes4", "ack s3",
+        "picture s3 tag3 bytes4", "ack s3"};
+    EXPECT_EQ(log.events, expected);
+}
+
+TEST(AvSinkCreditWindow, VideoDeferredBurstHoldsTheIdrAndAcksEachCompletionOnce) {
+    DeliveryRecorder delivery;
+    std::vector<Bytes> sent;
+    auto callbacks = delivery.callbacks();
+    callbacks.window = 4;
+    aa::channels::AvSink sink{video(), std::move(callbacks), [&](Bytes bytes) -> aa::core::Result<void> {
+        sent.push_back(std::move(bytes));
+        return {};
+    }};
+    ASSERT_TRUE(on_video(sink, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    ASSERT_TRUE(on_video(sink, p::encode(p::AvSinkStart{3, 0}).value()));
+    ASSERT_TRUE(on_video(sink, config()));
+    ASSERT_EQ(sent.size(), 3u); // ready, focus, codec config ack
+    // The IDR stays held downstream while three P pictures fill the window.
+    ASSERT_TRUE(on_video(sink, kIdr()));
+    for (std::uint8_t tag = 1; tag <= 3; ++tag) { ASSERT_TRUE(on_video(sink, picture(tag))); }
+    ASSERT_EQ(delivery.ids.size(), 4u);
+    EXPECT_EQ(sent.size(), 3u);
+    EXPECT_EQ(delivery.bodies[0].size(), 7u); // held config + IDR
+    // A fifth picture is past the advertised credit.
+    const auto over = on_video(sink, picture(4));
+    ASSERT_FALSE(over);
+    EXPECT_EQ(over.error().code(), aa::ErrorCode::ipc_queue_full);
+    // Completions in order give exactly one ACK each for the current session.
+    for (std::size_t i = 0; i < 4; ++i) {
+        ASSERT_TRUE(sink.complete_av_delivery(delivery.ids[i], {}));
+        ASSERT_EQ(sent.size(), 4u + i) << i;
+        EXPECT_EQ(sent.back(), p::encode_av_sink_ack(3).value()) << i;
+        // A duplicate completion never earns a second ACK.
+        ASSERT_TRUE(sink.complete_av_delivery(delivery.ids[i], {}));
+        EXPECT_EQ(sent.size(), 4u + i) << i;
+    }
+}
+
+TEST(AvSinkCreditWindow, VideoFourPictureBurstAcrossAStreamRestartAcksEachPictureForItsSession) {
+    VideoBurstLog log;
+    aa::channels::AvSink sink{video(), log, log.send(), 4};
+    ASSERT_TRUE(on_video(sink, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    ASSERT_TRUE(on_video(sink, p::encode(p::AvSinkStart{3, 0}).value()));
+    ASSERT_TRUE(on_video(sink, kIdr()));
+    ASSERT_TRUE(on_video(sink, picture(1)));
+    // The phone restarts its encoder mid-burst: a new session, new parameter
+    // sets and a new IDR, then one more P picture.
+    ASSERT_TRUE(on_video(sink, p::encode(p::AvSinkStart{4, 1}).value()));
+    ASSERT_TRUE(on_video(sink, config()));
+    ASSERT_TRUE(on_video(sink, kIdr()));
+    ASSERT_TRUE(on_video(sink, picture(2)));
+    const std::vector<std::string> expected{
+        "ready 4", "other" /* focus */,
+        "picture s3 tag101 bytes4", "ack s3",
+        "picture s3 tag1 bytes4", "ack s3",
+        "ack s4" /* codec config */,
+        "picture s4 tag101 bytes7", "ack s4",
+        "picture s4 tag2 bytes4", "ack s4"};
+    EXPECT_EQ(log.events, expected);
+}
+
+TEST(AvSinkCreditWindow, VideoDeferredBurstAcrossAStreamRestartNeverAcksTheRetiredSession) {
+    DeliveryRecorder delivery;
+    std::vector<Bytes> sent;
+    auto callbacks = delivery.callbacks();
+    callbacks.window = 4;
+    std::uint64_t generations = 0;
+    aa::channels::AvSink sink{video(), std::move(callbacks), [&](Bytes bytes) -> aa::core::Result<void> {
+        sent.push_back(std::move(bytes));
+        return {};
+    }, generations};
+    ASSERT_TRUE(on_video(sink, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    ASSERT_TRUE(on_video(sink, p::encode(p::AvSinkStart{3, 0}).value()));
+    // Session 3: a held IDR and one P picture, neither completed.
+    ASSERT_TRUE(on_video(sink, kIdr()));
+    ASSERT_TRUE(on_video(sink, picture(1)));
+    const auto retired = delivery.ids;
+    ASSERT_EQ(sent.size(), 2u); // ready, focus
+    // Restart: the old deliveries are invalidated and the window is whole again.
+    ASSERT_TRUE(on_video(sink, p::encode(p::AvSinkStart{4, 1}).value()));
+    ASSERT_FALSE(delivery.invalidations.empty());
+    ASSERT_TRUE(on_video(sink, config()));
+    ASSERT_EQ(sent.size(), 3u);
+    EXPECT_EQ(sent.back(), p::encode_av_sink_ack(4).value());
+    ASSERT_TRUE(on_video(sink, kIdr()));
+    for (std::uint8_t tag = 2; tag <= 4; ++tag) { ASSERT_TRUE(on_video(sink, picture(tag))); }
+    ASSERT_EQ(delivery.ids.size(), 6u);
+    // Late completions of the retired session's pictures send nothing.
+    for (const auto& id : retired) { ASSERT_TRUE(sink.complete_av_delivery(id, {})); }
+    EXPECT_EQ(sent.size(), 3u);
+    // The new session's four pictures each earn one ACK for session 4, in order.
+    for (std::size_t i = 2; i < 6; ++i) {
+        EXPECT_EQ(delivery.ids[i].session_id, 4);
+        ASSERT_TRUE(sink.complete_av_delivery(delivery.ids[i], {}));
+    }
+    ASSERT_EQ(sent.size(), 7u);
+    for (std::size_t i = 3; i < 7; ++i) { EXPECT_EQ(sent[i], p::encode_av_sink_ack(4).value()) << i; }
+}

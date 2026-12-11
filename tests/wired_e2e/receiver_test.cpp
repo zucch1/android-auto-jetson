@@ -1383,6 +1383,8 @@ std::atomic<int> runtime_video_native_sends{0};
 std::vector<std::string> runtime_extra_args;
 std::mutex runtime_discovery_mutex;
 std::vector<std::vector<std::byte>> runtime_discovery_payloads;
+// Every media READY (0x8003) the receiver sent, with its channel (#330).
+std::vector<std::pair<std::uint8_t, std::vector<std::byte>>> runtime_ready_payloads;
 std::size_t runtime_audio_bytes = 0;
 bool runtime_ack_send_failure = false;
 std::atomic<int> runtime_audio_ack_attempts{0};
@@ -1467,6 +1469,18 @@ class RuntimeTransport final : public aa::transport::Transport {
     }
     aa::core::Result<void> send(std::span<const std::byte> bytes) override {
         ++runtime_sends;
+        if (const auto frame = aa::transport::decode_frame(bytes);
+            frame && frame.value().header.channel != 0 &&
+            frame.value().header.encryption == aa::transport::Encryption::encrypted) {
+            std::vector<std::byte> plain;
+            for (auto byte : frame.value().payload) {
+                plain.push_back(static_cast<std::byte>(~std::to_integer<unsigned char>(byte)));
+            }
+            if (plain.size() >= 2 && plain[0] == std::byte{0x80} && plain[1] == std::byte{0x03}) {
+                const std::lock_guard lock(runtime_discovery_mutex);
+                runtime_ready_payloads.emplace_back(frame.value().header.channel, std::move(plain));
+            }
+        }
         if (const auto frame = aa::transport::decode_frame(bytes);
             frame && frame.value().header.channel == 0) {
             std::vector<std::byte> plain;
@@ -6846,6 +6860,39 @@ TEST(WiredReceiver, WiredDefaultPlayoutConfigAndPolicy) {
     EXPECT_NE(result.output.find("\"playout_target_ms\":60,"), std::string::npos) << result.output;
     EXPECT_NE(result.output.find("\"frames_trimmed\":0,"), std::string::npos) << result.output;
     EXPECT_EQ(result.output.find("\"event\":\"audio_catch_up\""), std::string::npos) << result.output;
+}
+
+// #330: wired stays stop-and-wait. Read max_unacked from the READY payloads the
+// receiver actually sends on the video and audio channels, not only from the
+// wired_media_policy line, so the log and the wire cannot drift apart.
+TEST(WiredReceiver, WiredReadyPayloadsAdvertiseStopAndWaitOnVideoAndAudio) {
+    {
+        const std::lock_guard lock(runtime_discovery_mutex);
+        runtime_ready_payloads.clear();
+    }
+    runtime_send_audio = true;
+    runtime_send_video = true;
+    const auto result = run_runtime(false, 200, true);
+    runtime_send_audio = false;
+    runtime_send_video = false;
+    std::vector<std::pair<std::uint8_t, std::vector<std::byte>>> ready;
+    {
+        const std::lock_guard lock(runtime_discovery_mutex);
+        ready = std::exchange(runtime_ready_payloads, {});
+    }
+
+    EXPECT_EQ(result.code, 0) << result.output;
+    std::vector<std::pair<std::uint8_t, std::optional<std::uint64_t>>> windows;
+    for (const auto &[channel, payload] : ready) {
+        windows.emplace_back(channel, wiredtest::ready_max_unacked(payload));
+    }
+    std::sort(windows.begin(), windows.end());
+    const std::vector<std::pair<std::uint8_t, std::optional<std::uint64_t>>> expected{
+        {99, std::optional<std::uint64_t>{1}}, {100, std::optional<std::uint64_t>{1}}};
+    EXPECT_EQ(windows, expected) << result.output;
+    // The policy line names the same window the wire carries.
+    EXPECT_NE(result.output.find("\"audio_max_unacked\":1,\"video_max_unacked\":1,"), std::string::npos)
+        << result.output;
 }
 
 // #228: wired default playout keeps frames_trimmed == 0 for media AND guidance
