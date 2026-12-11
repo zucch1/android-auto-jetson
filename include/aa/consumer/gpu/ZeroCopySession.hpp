@@ -97,6 +97,14 @@ struct ZeroCopyRuntime final {
 [[nodiscard]] std::optional<Refusal> check_zero_copy(const ZeroCopyRuntime& runtime,
                                                      const protocol::VideoProfile& profile);
 
+// #316: the third unknown-parameter-set episode within this window stops the
+// stream (codec_unsupported). A healthy stream has none. One that keeps naming
+// sets it never sent has one per recovery, and an IDR request is answered in
+// well under a second, so three come within a few seconds. Ten seconds holds
+// those three with room for a slow answer, while isolated damage, minutes
+// apart, never adds up.
+inline constexpr std::chrono::milliseconds kUnknownParameterSetWindow{10000};
+
 struct ZeroCopyTiming final {
     std::chrono::milliseconds open_deadline{1000}; // §8
     std::chrono::milliseconds call_limit{500};     // §9 warm watchdog
@@ -107,6 +115,7 @@ struct ZeroCopyTiming final {
     // taken before it goes back unused and detach is announced.
     std::chrono::milliseconds final_pickup{100};
     std::chrono::milliseconds teardown{1000};       // §9 healthy teardown
+    std::chrono::milliseconds unknown_set_window{kUnknownParameterSetWindow}; // #316
 };
 
 struct ZeroCopyConfig final {
@@ -150,6 +159,10 @@ struct ZeroCopyReport final {
     std::uint64_t lost_stream_change{};
     std::uint64_t lost_fault{};
     std::uint64_t discarded_awaiting_idr{};
+    // #316: units the owner dropped because a slice named a PPS (or its SPS)
+    // the decoder handle did not know. The units behind them, up to the IDR
+    // that opens the next handle, count as lost_stream_change.
+    std::uint64_t lost_unknown_parameter_set{};
     std::uint64_t opens{}; // handles armed
     std::uint64_t faults{};
     bool awaiting_idr{};

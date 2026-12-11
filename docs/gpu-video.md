@@ -653,6 +653,22 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
     concealed by the decoder, before its continuation shows the split (that unit has no slice at macroblock 0, or
     starts a new picture); at most that one picture was shown wrong, and the stream stops. `queue_output()`
     still copies each unit into exactly one buffer and refuses a unit that does not fit, never splitting it.
+  - **A slice must name a parameter set its handle knows (#316).** A handle knows only the sets of the unit it
+    opened from (a change reopens, so never those of the handle it replaced). The handle that would decode a unit
+    is the current one, or for a unit that brings new sets the one reopened from that unit's sets alone. A unit
+    with a slice naming a PPS outside them, or a PPS whose SPS (H.265: whose VPS) is outside them, never reaches
+    the decoder: the owner drops it, logs one `gpu_access_unit_dropped` line (cause `unknown_parameter_set`),
+    counts it in `lost_unknown_parameter_set` and raises the usual loss (`awaiting_idr`, `ipc_consumer_rejected`
+    from `pump()`), so the caller requests an IDR as for any lost unit. **Recovery always uses a fresh handle:** the
+    current one drains and retires at once, and the next self-configuring IDR opens a new one through the normal
+    open path, from that IDR's own sets alone. No definition of the old handle's, nor of the dropped unit's,
+    survives the episode, even when the recovery IDR carries only a subset of the old sets. Units between the drop
+    and that IDR are lost to the reopen (`lost_stream_change`). An IDR already queued behind the dropped unit is
+    that recovery: the open clears `awaiting_idr` again unless a unit was refused since. The third episode within
+    `timing.unknown_set_window` (`kUnknownParameterSetWindow`, 10 s) stops the path with `codec_unsupported` (cause
+    `access_unit:unknown_parameter_set`). A healthy stream has no episodes. One that keeps naming sets it never sent
+    has one per recovery, and an IDR request is answered in well under a second, so three come within a few
+    seconds; isolated damage, minutes apart, never adds up.
   - **The built-in picture runs under the same mode.** The controls last for the handle, and the built-in known IDR
     (§8 "Opening a qualified-layout handle") is decoded on it before the stream's first access unit. So
     `DISABLE_DPB` is asked only when the stream's SPS **and** the known IDR's own SPS prove it
