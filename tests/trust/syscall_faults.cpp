@@ -74,8 +74,9 @@ extern "C" int wrap_fsync(int fd) {
                 errno = EIO;
                 return -1;
             }
-            if (fault == faults::Fault::dir_fsync_eintr_once && is_dir &&
-                faults::consume_eintr_once()) {
+            const bool interrupt = is_dir ? fault == faults::Fault::dir_fsync_eintr_once
+                                          : fault == faults::Fault::temp_fsync_eintr_once;
+            if (interrupt && faults::consume_eintr_once()) {
                 errno = EINTR;
                 return -1;
             }

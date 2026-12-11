@@ -15,6 +15,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <poll.h>
@@ -204,14 +205,35 @@ TEST(ManagedWiredWorker, NightModeHandoffCarriesOnlyTheDayNightValue) {
         EXPECT_EQ(event.value().night, night);
     }
     // A value other than 0|1 or stray fields are refused.
-    for (const auto packet : {aa::tools::VideoHandoffPacket{3, 2, 0, 0}, aa::tools::VideoHandoffPacket{3, 1, 7, 0}}) {
+    const auto kind = static_cast<std::uint32_t>(aa::tools::VideoHandoffKind::night_mode);
+    for (const auto packet : {aa::tools::VideoHandoffPacket{kind, 2, 0, 0},
+                              aa::tools::VideoHandoffPacket{kind, 1, 7, 0},
+                              aa::tools::VideoHandoffPacket{kind, 1, 0, 7}}) {
         ASSERT_EQ(::send(handoff[0], &packet, sizeof(packet), 0), static_cast<ssize_t>(sizeof(packet)));
         const auto event = aa::tools::receive_video_handoff(handoff[1], aa::core::Milliseconds{1000});
         ASSERT_FALSE(event);
         EXPECT_EQ(event.error().code(), aa::ErrorCode::transport_io);
     }
+    aa::tools::VideoHandoffPacket packet{kind, 1, 0, 0};
+    iovec payload{&packet, sizeof(packet)};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    auto* rights = CMSG_FIRSTHDR(&message);
+    ASSERT_NE(rights, nullptr);
+    rights->cmsg_level = SOL_SOCKET;
+    rights->cmsg_type = SCM_RIGHTS;
+    rights->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(rights), &handoff[0], sizeof(int));
+    ASSERT_EQ(::sendmsg(handoff[0], &message, MSG_NOSIGNAL), static_cast<ssize_t>(sizeof(packet)));
+    const auto event = aa::tools::receive_video_handoff(handoff[1], aa::core::Milliseconds{1000});
     ::close(handoff[0]);
     ::close(handoff[1]);
+    ASSERT_FALSE(event);
+    EXPECT_EQ(event.error().code(), aa::ErrorCode::transport_io);
 }
 
 TEST(ManagedWiredWorker, IdrRecoveryHandoffCarriesOnlyTheStrategy) {
