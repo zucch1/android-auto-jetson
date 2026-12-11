@@ -342,6 +342,8 @@ TEST(ManagedWiredWorker, LaunchCarriesTheWiredRuntimeSettings) {
     EXPECT_NE(text.find("--idr-recovery\ntransition\n--video-pacing\non\n--video-delay-ms\n40\n"),
               std::string::npos)
         << text;
+    // #245: a short link-loss window, so wireless can take over soon after an unplug.
+    EXPECT_NE(text.find("--reconnect-ms\n5000\n"), std::string::npos) << text;
 }
 
 TEST(ManagedWiredWorker, LaunchCarriesTheStoredNightMode) {

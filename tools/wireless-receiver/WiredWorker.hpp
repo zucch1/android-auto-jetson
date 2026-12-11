@@ -139,6 +139,12 @@ inline void append_screen_arguments(std::vector<std::string>& arguments, const c
     add_insets("stable-content-insets", screen.stable_content_insets);
 }
 
+// The managed worker's link-loss window (#245). Standalone wired keeps 30 s;
+// under the supervisor a phone still plugged in gets a fresh worker within the
+// arbiter's backoff anyway, and an unplugged phone should hand over to
+// wireless in seconds, not after 30 s. 5 s still covers an AOA re-enumeration.
+inline constexpr std::chrono::milliseconds kManagedWiredReconnect{5'000};
+
 class WiredWorker final {
 public:
     WiredWorker() = default;
@@ -167,7 +173,8 @@ public:
         std::vector<std::string> arguments{
             executable.string(), "--no-bus", "--managed-by", std::to_string(::getpid()),
             "--port", candidate.port, "--managed-phone-id", std::to_string(candidate.phone.value),
-            "--store", store.string(), "--require-video-consumer"};
+            "--store", store.string(), "--require-video-consumer",
+            "--reconnect-ms", std::to_string(kManagedWiredReconnect.count())};
         std::string offer;
         for (const auto& profile : profiles) {
             if (!offer.empty()) offer += ',';

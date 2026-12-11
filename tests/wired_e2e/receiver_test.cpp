@@ -965,6 +965,34 @@ TEST(WiredReceiver, StdoutLogBrokenPipeFailsWithoutChangingCallerSigpipeMask) {
     EXPECT_EQ(disposition_before.sa_handler, disposition_after.sa_handler);
 }
 
+// #245: a stdout-log failure that lands after the resume wait's last check, just before
+// g_running is re-armed for the next session, still ends the receiver with an error.
+TEST(WiredReceiver, StdoutLogFailureBeforeResumeRearmStillStopsTheReceiver) {
+    LogChild pipe;
+    ASSERT_EQ(::pipe2(pipe.output, O_CLOEXEC), 0);
+    LogChild::close_fd(pipe.output[0]);
+    StdoutRestore restore;
+    ASSERT_GE(restore.saved, 0);
+    ASSERT_EQ(::dup2(pipe.output[1], STDOUT_FILENO), STDOUT_FILENO);
+    g_shutdown.store(false);
+    g_running.store(true);
+    aa::wired_receiver::StdoutLog log{g_running};
+    // The failure clears g_running, as one would in the window before the re-arm.
+    EXPECT_FALSE(log.submit("broken"));
+    ASSERT_EQ(log.finish().value(), EPIPE);
+    restore.restore();
+    ASSERT_FALSE(g_running.load());
+    EXPECT_EQ(arm_resumed_session(&log), ResumeArm::log_failed);
+    EXPECT_FALSE(g_running.load());
+    // Without a failure or a signal the next session starts.
+    EXPECT_EQ(arm_resumed_session(nullptr), ResumeArm::start);
+    EXPECT_TRUE(g_running.load());
+    g_shutdown.store(true);
+    EXPECT_EQ(arm_resumed_session(nullptr), ResumeArm::shutdown);
+    g_shutdown.store(false);
+    g_running.store(true);
+}
+
 TEST(WiredReceiver, VideoOutletNoConsumerDropsAreNotSent) {
     ReceiverLogScope logging{g_running};
     VideoOutlet outlet{log_line};
