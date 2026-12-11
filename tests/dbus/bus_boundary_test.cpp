@@ -23,6 +23,7 @@
 #include "fakes.hpp"
 #include "../../src/ipc/dbus_adapter/DropDiagnostic.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -993,6 +994,64 @@ TEST_F(SignalWait, FiniteWaitEndsAtItsDeadlineUnderForeignTraffic) {
     EXPECT_EQ(expired.error().code(), ErrorCode::timeout);
     EXPECT_GE(elapsed, std::chrono::milliseconds{300});
     EXPECT_LT(elapsed, std::chrono::milliseconds{2000});
+}
+
+// Interruptions every 100 ms must not restart the 2 s stall closure of a
+// partial frame: a wait that outlives it fails as I/O at about 2 s.
+TEST(SignalWaitStall, InterruptedWaitClosesAStalledPartialFrameOnTime) {
+    const auto sockets = [] {
+        std::vector<int> found;
+        for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+            std::error_code ignored;
+            const auto target = std::filesystem::read_symlink(entry.path(), ignored).string();
+            if (target.starts_with("socket:")) found.push_back(std::stoi(entry.path().filename()));
+        }
+        return found;
+    };
+    const auto before = sockets();
+    auto connected = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::ignore);
+    ASSERT_TRUE(connected.has_value());
+    auto& client = connected.value();
+    int transport = -1;
+    for (const int fd : sockets()) {
+        if (std::find(before.begin(), before.end(), fd) == before.end()) {
+            ASSERT_EQ(transport, -1) << "more than one new socket";
+            transport = fd;
+        }
+    }
+    ASSERT_GE(transport, 0);
+    int pair[2]{};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), 0);
+    ASSERT_EQ(::dup2(pair[0], transport), transport);
+    ::close(pair[0]);
+    const int peer = pair[1];
+
+    bus::MessageWriter ping;
+    ping.path(kReceiverPath).member("Ping");
+    const auto bytes = ping.build(bus::MessageType::signal, 42);
+    ASSERT_TRUE(bus::bus_io::write_full(peer, std::span{bytes}.first(20)));
+
+    struct sigaction action{};
+    struct sigaction previous{};
+    action.sa_handler = [](int) {}; // no SA_RESTART: poll() returns EINTR
+    ASSERT_EQ(::sigaction(SIGUSR1, &action, &previous), 0);
+    const auto waiting = ::pthread_self();
+    std::jthread interrupter{[waiting](const std::stop_token& stop) {
+        while (!stop.stop_requested()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+            if (!stop.stop_requested()) (void)::pthread_kill(waiting, SIGUSR1);
+        }
+    }};
+    const auto start_time = std::chrono::steady_clock::now();
+    const auto result = client.wait_signal(aa::core::Milliseconds{5000});
+    const auto elapsed = std::chrono::steady_clock::now() - start_time;
+    interrupter.request_stop();
+    interrupter.join();
+    ASSERT_EQ(::sigaction(SIGUSR1, &previous, nullptr), 0);
+    ::close(peer);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error().code(), ErrorCode::transport_io);
+    EXPECT_LT(elapsed, std::chrono::milliseconds{bus::bus_io::kIoTimeoutMs + 500});
 }
 
 // Substitute only the authenticated connection's transport, leaving production

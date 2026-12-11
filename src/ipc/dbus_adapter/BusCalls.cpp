@@ -4,6 +4,7 @@
 #include "BusIo.hpp"
 
 #include <string_view>
+#include <vector>
 #include <utility>
 
 namespace aa::ipc::dbus_adapter {
@@ -198,14 +199,36 @@ core::Result<void> BusConnection::release_name(const BusName& name) {
 }
 
 core::Result<void> BusConnection::add_match(std::string_view rule) {
-    MessageWriter body;
-    body.put_string(rule);
-    const auto reply = call("AddMatch", "s", body);
-    if (!reply.has_value()) {
-        return reply.error();
+    return add_matches(std::span{&rule, 1});
+}
+
+core::Result<void> BusConnection::add_matches(std::span<const std::string_view> rules) {
+    // Every call goes out before any reply is read: the daemon answers in
+    // order, so the batch costs one round trip instead of one per rule.
+    std::vector<std::uint32_t> serials;
+    serials.reserve(rules.size());
+    for (const auto rule : rules) {
+        MessageWriter body;
+        body.put_string(rule);
+        body.destination(kDaemonName)
+            .path(kDaemonPath)
+            .interface_name(kDaemonName)
+            .member("AddMatch")
+            .body_signature("s");
+        const auto sent = send_message(MessageType::method_call, body);
+        if (!sent.has_value()) {
+            return sent.error();
+        }
+        serials.push_back(sent.value());
     }
-    if (reply.value().type != MessageType::method_return || !reply.value().body.empty()) {
-        return Error{ErrorCode::transport_io};
+    for (const auto serial : serials) {
+        const auto reply = await_reply(serial, BusName{std::string{kDaemonName}});
+        if (!reply.has_value()) {
+            return reply.error();
+        }
+        if (reply.value().type != MessageType::method_return || !reply.value().body.empty()) {
+            return Error{ErrorCode::transport_io};
+        }
     }
     return {};
 }
