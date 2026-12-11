@@ -654,8 +654,11 @@ try:
     }
     directories = {
         "system": ("etc/systemd/system.control", "run/systemd/system.control",
-                   "etc/systemd/system", "run/systemd/system",
-                   "usr/local/lib/systemd/system", "usr/lib/systemd/system"),
+                   "run/systemd/transient", "run/systemd/generator.early",
+                   "etc/systemd/system", "etc/systemd/system.attached",
+                   "run/systemd/system", "run/systemd/system.attached",
+                   "run/systemd/generator", "usr/local/lib/systemd/system",
+                   "usr/lib/systemd/system", "run/systemd/generator.late"),
         "user": ("etc/systemd/user", "run/systemd/user",
                  "usr/local/lib/systemd/user", "usr/lib/systemd/user"),
     }

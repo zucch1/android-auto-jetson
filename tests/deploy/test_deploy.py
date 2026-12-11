@@ -772,6 +772,11 @@ class DeployHarnessTest(unittest.TestCase):
         overrides.append(self.target / "etc/systemd/system/aa-system-helper.service")
         overrides.append(self.target / "run/systemd/system/aa-system-helper.service")
         overrides.append(self.target / "etc/systemd/user/aa-receiver.service")
+        # systemd.mask=aa-system-helper.service generates the early mask.
+        overrides.append(self.target / "run/systemd/generator.early/aa-system-helper.service")
+        overrides.append(self.target / "run/systemd/generator/aa-system-helper.service")
+        overrides.append(self.target / "run/systemd/transient/aa-system-helper.service")
+        overrides.append(self.target / "run/systemd/generator.late/aa-system-helper.service.d/generated.conf")
         for path in overrides:
             with self.subTest(path=path):
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -780,11 +785,11 @@ class DeployHarnessTest(unittest.TestCase):
                 else:
                     path.symlink_to("/dev/null")
                 result = self.adopt(self.pkg_v1)
+                path.unlink()
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("unexpected machine-wide systemd drop-ins or unit overrides", result.stderr)
                 self.assertIn(f"/{path.relative_to(self.target)}", result.stderr)
                 self.assertFalse(current.exists())
-                path.unlink()
         shadow = self.target / "etc/systemd/system/aa-system-helper.service"
         shadow.write_text("[Service]\nExecStart=/usr/libexec/aa-system-helper\n")
         result = self.adopt(self.pkg_v1)
