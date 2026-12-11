@@ -57,6 +57,7 @@ using hardware::clip_from_file;
 constexpr const char* kEvidenceMultimedia = "39.2.2-20261112230500";
 constexpr std::uint64_t kModifier = 0x0300000000606014ULL;
 constexpr const char* kEvidence = "#85 layout evidence, probe run probefix-9 (2026-12-02), provisional";
+constexpr auto kArmSchedulingMargin = 1s;
 
 struct Platform {
     std::shared_ptr<V4l2Device> device;
@@ -166,6 +167,7 @@ struct Presenter {
     std::vector<ErrorCode> errors;
     Pixels pixels;
     std::uint64_t next_frame{1};
+    std::chrono::milliseconds first_arm_budget{};
 
     ~Presenter() {
         {
@@ -203,6 +205,7 @@ struct Presenter {
         return config;
     }
     bool open(const ZeroCopyRuntime& value, ZeroCopyConfig configuration) {
+        first_arm_budget = kDecoderPrewarmWait + configuration.timing.open_deadline + kArmSchedulingMargin;
         Refusal refused;
         auto opened = ZeroCopySession::open(value, std::move(configuration), &refused);
         if (!opened.has_value()) {
@@ -313,13 +316,20 @@ struct Presenter {
             // The first AU is held until the handle is armed (§8): AUs queued
             // behind it would reach the decoder in one burst, and the one-slot
             // mailbox would supersede pictures before they are compared.
+            if (i == 0) {
+                if (!pump_until([&] {
+                        take();
+                        return session->report().opens != 0;
+                    }, first_arm_budget)) {
+                    return false;
+                }
+                continue;
+            }
             const std::uint64_t before = last_seen;
-            static_cast<void>(pump_until(
-                [&] {
-                    take();
-                    return i == 0 ? session->report().opens != 0 : last_seen > before;
-                },
-                i == 0 ? 2s : 100ms));
+            static_cast<void>(pump_until([&] {
+                take();
+                return last_seen > before;
+            }, 100ms));
         }
         if (!session->end_of_stream().has_value()) {
             return false;
