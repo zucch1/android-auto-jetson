@@ -65,6 +65,10 @@ struct MockKnobs {
     // closes at REQBUFS(0) and not at the node's close, as NVIDIA's libv4l2
     // does (#354). Otherwise each EXPBUF is a new fd, as from the kernel.
     bool library_owned_exports{false};
+    // Fault injection (#366 review): these EXPBUF calls (1-based, counted per
+    // mock) fail with EMFILE, and REQBUFS(0) fails with EIO.
+    std::vector<unsigned> fail_expbuf{};
+    bool refuse_free{false};
 };
 
 // The NVIDIA control IDs StatefulDecoder sets (docs/gpu-video.md §8).
@@ -167,6 +171,7 @@ public:
     // With library_owned_exports: the mock's own fds still open at the node's
     // close because nobody freed the buffers with REQBUFS(0).
     unsigned library_fds_leaked() const { return locked(library_fds_leaked_); }
+    unsigned frees() const { return locked(frees_); } // REQBUFS(0) calls
 
 private:
     struct Input {
@@ -389,6 +394,10 @@ private:
         case VIDIOC_REQBUFS: {
             auto* buffers = static_cast<v4l2_requestbuffers*>(argument);
             if (buffers->count == 0) {
+                ++frees_;
+                if (knobs_.refuse_free) {
+                    return fail(EIO);
+                }
                 free_buffers(h, buffers->type);
                 return 0;
             }
@@ -415,6 +424,10 @@ private:
             return 0;
         }
         case VIDIOC_EXPBUF: {
+            ++expbufs_;
+            if (std::find(knobs_.fail_expbuf.begin(), knobs_.fail_expbuf.end(), expbufs_) != knobs_.fail_expbuf.end()) {
+                return fail(EMFILE);
+            }
             auto* exported = static_cast<v4l2_exportbuffer*>(argument);
             int own = -1;
             if (exported->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
@@ -585,6 +598,8 @@ private:
     unsigned controls_refused_{};
     unsigned library_fds_lost_{};
     unsigned library_fds_leaked_{};
+    unsigned expbufs_{};
+    unsigned frees_{};
     unsigned opens_{};
     unsigned closes_{};
     unsigned capture_reqbufs_{};

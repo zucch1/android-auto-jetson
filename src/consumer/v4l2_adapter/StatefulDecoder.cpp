@@ -174,8 +174,9 @@ std::variant<std::unique_ptr<StatefulDecoder>, Refusal> StatefulDecoder::open(
     request.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
     request.memory = V4L2_MEMORY_MMAP;
     request.count = output_buffers;
-    if (!decoder->call(VIDIOC_REQBUFS, &request, "REQBUFS(OUTPUT)") || request.count == 0
-        || request.count > kMaxCaptureBuffers) {
+    const bool requested = decoder->call(VIDIOC_REQBUFS, &request, "REQBUFS(OUTPUT)");
+    decoder->output_allocated_ = requested && request.count != 0;
+    if (!requested || request.count == 0 || request.count > kMaxCaptureBuffers) {
         return missing("output_buffers:" + decoder->last_error_);
     }
     decoder->output_capacity_ = output_bytes;
@@ -207,15 +208,13 @@ std::variant<std::unique_ptr<StatefulDecoder>, Refusal> StatefulDecoder::open(
         if (index == 0) {
             // Who owns an export (#354): the kernel hands out a new fd on each
             // call, NVIDIA's libv4l2 its own fd, the same number every time.
-            v4l2_exportbuffer again = exported;
-            again.fd = -1;
-            if (!decoder->call(VIDIOC_EXPBUF, &again, "EXPBUF(OUTPUT)")) {
+            // Until the second call answers, the first export is held as of
+            // unknown ownership; close() settles it.
+            decoder->unprobed_export_ = exported.fd;
+            if (!decoder->probe_export_ownership()) {
                 return missing(decoder->last_error_);
             }
-            decoder->library_owns_exports_ = again.fd == exported.fd;
-            if (!decoder->library_owns_exports_) {
-                ::close(again.fd);
-            }
+            decoder->unprobed_export_ = -1; // recorded below, as its owner says
         }
         Output output;
         output.fd = decoder->own_export(exported.fd);
@@ -255,18 +254,44 @@ void StatefulDecoder::stream_off() noexcept {
     capture_streaming_ = false;
 }
 
-void StatefulDecoder::free_buffers() noexcept {
+bool StatefulDecoder::probe_export_ownership() noexcept {
+    v4l2_exportbuffer again{};
+    again.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    again.index = 0;
+    again.flags = O_RDWR | O_CLOEXEC;
+    if (!call(VIDIOC_EXPBUF, &again, "EXPBUF(OUTPUT)")) {
+        return false;
+    }
+    library_owns_exports_ = again.fd == unprobed_export_;
+    if (!library_owns_exports_) {
+        ::close(again.fd);
+    }
+    return true;
+}
+
+bool StatefulDecoder::free_buffers() noexcept {
     // REQBUFS(0) is where NVIDIA's libv4l2 destroys its buffers and closes the
     // fds it answered EXPBUF with; it does not at v4l2_close (#354, measured).
     // What this decoder holds are its own fds, so a GPU still sampling one
-    // keeps the memory.
-    for (const auto type : {V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE}) {
+    // keeps the memory. A refused free on an allocated queue leaves the
+    // library's buffers and fds in place: not reclaimed.
+    bool freed = true;
+    for (auto [type, allocated] : {std::pair{V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, &capture_allocated_},
+                                   std::pair{V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, &output_allocated_}}) {
+        if (!*allocated) {
+            continue;
+        }
         v4l2_requestbuffers request{};
         request.type = type;
         request.memory = V4L2_MEMORY_MMAP;
         request.count = 0;
-        static_cast<void>(xioctl(VIDIOC_REQBUFS, &request));
+        if (call(VIDIOC_REQBUFS, &request, "REQBUFS(0)")) {
+            *allocated = false;
+        } else {
+            freed = false;
+        }
     }
+    return freed;
 }
 
 bool StatefulDecoder::close() noexcept {
@@ -279,16 +304,24 @@ bool StatefulDecoder::close() noexcept {
     if (!device_->given_up()) {
         stream_off();
     }
-    if (!device_->given_up()) {
-        free_buffers();
+    // The first export's owner, if the open could not ask (#354 review): only
+    // then is it known whether this decoder may close it.
+    bool resolved = device_->given_up() || unprobed_export_ < 0 || probe_export_ownership();
+    if (resolved && !device_->given_up()) {
+        resolved = free_buffers();
     }
     // §9: a call that stalled before or during the STREAMOFFs or the frees,
-    // even one that returned late, leaves the decoder unproven: keep every fd
-    // and mapping.
-    if (device_->given_up()) {
+    // even one that returned late, leaves the decoder unproven, and so does a
+    // free the library refused or an export of unknown owner: keep every fd
+    // and mapping, and report the teardown unresolved.
+    if (device_->given_up() || !resolved) {
         abandoned_ = true;
         return false;
     }
+    if (unprobed_export_ >= 0 && !library_owns_exports_) {
+        ::close(unprobed_export_);
+    }
+    unprobed_export_ = -1;
     if (exports_owned_) {
         std::vector<int> closed;
         for (const auto& planes : captures_) {
@@ -460,6 +493,7 @@ std::variant<CaptureSetup, Refusal> StatefulDecoder::setup_capture(std::uint32_t
     if (!call(VIDIOC_REQBUFS, &request, "REQBUFS(CAPTURE)")) {
         return missing(last_error_);
     }
+    capture_allocated_ = request.count != 0;
     // §6: the progress reserve the decoder needs, plus the presenter credits.
     if (request.count < setup.min_buffers + kPresenterCredits || request.count > kMaxCaptureBuffers) {
         return unusable("budget");

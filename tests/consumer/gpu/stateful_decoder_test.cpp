@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // StatefulDecoder against the mock decoder: the input-mode controls
-// (docs/gpu-video.md §8 "Decoder input mode") and the one-unit-per-buffer rule
-// that complete-frame mode depends on.
+// (docs/gpu-video.md §8 "Decoder input mode"), the one-unit-per-buffer rule
+// that complete-frame mode depends on, and teardown faults around export
+// ownership (#354, review of #366).
 #include "MockDecoder.hpp"
 #include "StatefulDecoder.hpp"
 
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <filesystem>
 #include <memory>
 #include <numeric>
 #include <utility>
@@ -116,6 +118,68 @@ TEST(StatefulDecoderInputMode, EachUnitGoesIntoExactlyOneOutputBufferAndIsNeverS
     EXPECT_EQ(decoder->last_error(), "access_unit_exceeds_output_buffer");
     EXPECT_EQ(mock->output_payloads(), units); // nothing of it was queued
     EXPECT_EQ(decoder->outputs_queued(), units.size());
+}
+
+
+std::size_t open_fds() {
+    std::size_t count = 0;
+    for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator{"/proc/self/fd"}) {
+        ++count;
+    }
+    return count;
+}
+
+// Review of #366: the ownership probe (the second EXPBUF of OUTPUT 0) fails
+// after the first export succeeded. The refused open's teardown asks again and
+// closes the first export only when it is the decoder's own.
+TEST(StatefulDecoderTeardown, AFailedOwnershipProbeIsSettledWhenTheDecoderCloses) {
+    for (const bool library : {false, true}) {
+        SCOPED_TRACE(library);
+        const auto before = open_fds();
+        auto mock = std::make_shared<MockDecoder>(
+            test::MockKnobs{.library_owned_exports = library, .fail_expbuf = {2}});
+        const auto opened = StatefulDecoder::open(mock, "/dev/null", VideoCodec::h264, 4, 64U * 1024U, {});
+        ASSERT_TRUE(std::holds_alternative<Refusal>(opened));
+        EXPECT_NE(std::get<Refusal>(opened).cause.find("EXPBUF(OUTPUT)"), std::string::npos)
+            << describe(std::get<Refusal>(opened));
+        EXPECT_EQ(mock->closes(), mock->opens());
+        EXPECT_EQ(mock->frees(), 1U); // OUTPUT only: no CAPTURE was allocated
+        EXPECT_EQ(mock->library_fds_lost(), 0U);
+        EXPECT_EQ(mock->library_fds_leaked(), 0U);
+        EXPECT_EQ(open_fds(), before);
+    }
+}
+
+// The owner stays unknown (the probe fails again at close): nothing of the
+// decoder is closed, the node included, and the close reports unresolved.
+TEST(StatefulDecoderTeardown, AnExportOfUnknownOwnerKeepsTheDecoderUnresolved) {
+    for (const bool library : {false, true}) {
+        SCOPED_TRACE(library);
+        auto mock = std::make_shared<MockDecoder>(
+            test::MockKnobs{.library_owned_exports = library, .fail_expbuf = {2, 3}});
+        const auto opened = StatefulDecoder::open(mock, "/dev/null", VideoCodec::h264, 4, 64U * 1024U, {});
+        ASSERT_TRUE(std::holds_alternative<Refusal>(opened));
+        EXPECT_EQ(mock->closes(), 0U);
+        EXPECT_EQ(mock->frees(), 0U);
+        EXPECT_EQ(mock->library_fds_lost(), 0U);
+    }
+}
+
+// Review of #366: NVIDIA refuses REQBUFS(0). Its buffers and fds stay, so the
+// close is unresolved and keeps the decoder's own fds and the node too.
+TEST(StatefulDecoderTeardown, ARefusedFreeLeavesTheCloseUnresolved) {
+    for (const bool library : {false, true}) {
+        SCOPED_TRACE(library);
+        auto mock = std::make_shared<MockDecoder>(
+            test::MockKnobs{.library_owned_exports = library, .refuse_free = true});
+        const auto decoder = open_on(mock, {});
+        ASSERT_NE(decoder, nullptr);
+        EXPECT_FALSE(decoder->close());
+        EXPECT_FALSE(decoder->close()); // stays unresolved
+        EXPECT_GE(mock->frees(), 1U);
+        EXPECT_EQ(mock->closes(), 0U);
+        EXPECT_EQ(mock->library_fds_lost(), 0U);
+    }
 }
 
 } // namespace

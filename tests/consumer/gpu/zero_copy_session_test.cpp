@@ -639,6 +639,24 @@ TEST(ZeroCopySession, ClosesOnlyItsOwnExportsWhenTheLibraryKeepsItsFds354) {
     }
 }
 
+// Review of #366: a free the library refused leaves its buffers and fds, so the
+// session never counts the pool as reclaimed.
+TEST(ZeroCopySession, ARefusedFreeLeavesThePoolUnresolved) {
+    Harness harness{test::MockKnobs{.library_owned_exports = true, .refuse_free = true}};
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.session->end_of_stream().has_value());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }));
+    harness.drop_pictures();
+    ASSERT_TRUE(harness.pump_until([&] { return harness.saw_event("gpu_pool_unresolved"); }));
+    EXPECT_FALSE(harness.saw_event("gpu_pool_reclaimed"));
+    EXPECT_EQ(harness.decoder->closes(), 0U);
+    EXPECT_EQ(harness.decoder->library_fds_lost(), 0U);
+    harness.session->close();
+}
+
 // §8 "Decoder input mode" -------------------------------------------------
 
 // Annex-B of NALs given without start codes.
