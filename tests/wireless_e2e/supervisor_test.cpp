@@ -345,6 +345,7 @@ TEST(ManagedSupervisor, WorkerLinkResetIsReadBeforeApplyNowSettlesTheTurn) {
     rig.h.on_cycle = [&] { EXPECT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false)); };
     rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
     rig.queue.push_back(aa::tools::link_advertised_status({})  /* the launch screen */);
+    rig.queue.push_back("1280x720@30:h264");  // the new link selects its stream (#367 round 9)
     rig.h.step();
     EXPECT_EQ(rig.status("outcome"), "failed");
     EXPECT_EQ(rig.status("reason"), "link_reset");
@@ -365,6 +366,7 @@ TEST(ManagedSupervisor, ARelinkThatAdvertisedTheLatestInsetsKeepsThemApplied) {
     // The old link drops the request unanswered; the new link advertises it.
     rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
     rig.queue.push_back(aa::tools::link_advertised_status({aa::config::ScreenInsets{0, 0, 200, 0}, aa::config::ScreenInsets{}}));
+    rig.queue.push_back("1280x720@30:h264");  // the new link selects its stream (#367 round 9)
     rig.queue.push_back(aa::tools::live_insets_status(id, false));
     rig.h.step();
     EXPECT_TRUE(rig.queue.empty());
@@ -379,10 +381,38 @@ TEST(ManagedSupervisor, ARelinkThatAdvertisedTheLatestInsetsKeepsThemApplied) {
     // A relink after the batch settled changes nothing either.
     rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
     rig.queue.push_back(aa::tools::link_advertised_status({aa::config::ScreenInsets{0, 0, 200, 0}, aa::config::ScreenInsets{}}));
+    rig.queue.push_back("1280x720@30:h264");  // the new link selects its stream (#367 round 9)
     rig.h.step();
     EXPECT_EQ(rig.status("outcome"), "applied");
     EXPECT_EQ(rig.finished.size(), 1U);
     EXPECT_EQ(rig.call(), ipc::LiveApply::Reply::nothing_to_apply);
+    EXPECT_EQ(rig.sent.size(), 1U);
+}
+
+TEST(ManagedSupervisor, OnlyTheNewLinksSelectionSettlesARelink) {
+    // #367 round 9 (bot P2, r4891457668): the worker's selection_reset goes
+    // separately from its queued statuses, so link_reset and link_advertised
+    // can arrive first. The old link's selection never settles the wait.
+    ApplyRig rig;
+    rig.apply_insets_and_path();
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.h.step();
+    ASSERT_EQ(rig.status("path"), "applied");
+    rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
+    rig.queue.push_back(aa::tools::link_advertised_status({aa::config::ScreenInsets{0, 0, 200, 0}, aa::config::ScreenInsets{}}));
+    rig.h.step();
+    EXPECT_FALSE(rig.video.selected_profile());
+    EXPECT_EQ(rig.status("insets"), "pending");
+    EXPECT_EQ(rig.status("outcome"), "applying");
+    EXPECT_TRUE(rig.finished.empty());
+    rig.queue.push_back(std::string{aa::tools::kVideoSelectionResetToken});  // the delayed reset
+    rig.h.step();
+    EXPECT_EQ(rig.status("insets"), "pending");
+    rig.queue.push_back("1280x720@30:h264");  // the new link selects its stream
+    rig.h.step();
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
     EXPECT_EQ(rig.sent.size(), 1U);
 }
 
@@ -398,6 +428,7 @@ TEST(ManagedSupervisor, AWorkerStatusBacklogIsReadBeforeTheBatchSettles) {
     for (int i = 0; i < 13; ++i) rig.queue.push_back(aa::tools::live_insets_status(9000, false));
     rig.queue.push_back(std::string{aa::tools::kLinkResetToken});
     rig.queue.push_back(aa::tools::link_advertised_status({})  /* the launch screen */);
+    rig.queue.push_back("1280x720@30:h264");  // the new link selects its stream (#367 round 9)
     rig.h.step();
     EXPECT_TRUE(rig.queue.empty());
     EXPECT_EQ(rig.status("outcome"), "failed");

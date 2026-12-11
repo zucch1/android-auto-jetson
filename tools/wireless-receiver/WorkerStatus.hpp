@@ -33,6 +33,10 @@ inline bool drain_worker_status(const std::function<std::string()>& receive, Wor
         if (const auto insets = tools::parse_live_insets_status(status)) {
             sinks.apply.insets_result(insets->id, insets->applied, now);
         } else if (status == tools::kLinkResetToken) {
+            // The old link's stream selection is gone with it (#367 round 9):
+            // only a selection the worker reports after this reset counts.
+            sinks.margins.select(std::nullopt);
+            sinks.video.reset_phone_selection();
             sinks.apply.link_reset(now);
         } else if (const auto advertised = tools::parse_link_advertised_status(status)) {
             sinks.apply.link_advertised(advertised->content, advertised->stable, now);

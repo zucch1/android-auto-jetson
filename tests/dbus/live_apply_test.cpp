@@ -1765,6 +1765,51 @@ TEST(LiveApply, AnEngagedPartWhosePhoneSessionEndsFailsWithLinkReset) {
     EXPECT_EQ(rig.sent.size(), 1U);
 }
 
+TEST(LiveApply, ANewAttemptSupersedesThePreviousAttemptsFailure) {
+    // #367 round 9 (bot P2, r4891457659): A fails to send while the path
+    // switches; B goes out on 1280x720 and the phone selects 800x480 before
+    // B's echo. B is due again on 800x480; A's failure is obsolete.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));  // keeps the batch open
+    rig.insets(200);
+    rig.send_ok = false;
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    rig.send_ok = true;
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("insets"), "pending");
+    EXPECT_EQ(rig.status("reason"), "");
+    ASSERT_EQ(rig.sent.size(), 2U);
+    rig.margins.select(ScreenExtent{800, 480});
+    rig.video.observe_phone(profiles().back());
+    rig.answer(true);  // B's echo for 1280x720
+    ASSERT_EQ(rig.sent.size(), 3U);
+    EXPECT_EQ(rig.sent.back().stream, (ScreenExtent{800, 480}));
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 63, 0}));
+    EXPECT_EQ(rig.status("insets"), "pending");
+    EXPECT_EQ(rig.status("reason"), "");
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+
+    // A failure of the current attempt is kept.
+    Rig current;
+    current.project();
+    ASSERT_TRUE(current.video.set_path(aa::ipc::kCopyVideo));
+    current.insets(200);
+    EXPECT_EQ(current.call(), Reply::applying);
+    current.send_ok = false;
+    current.insets(100);
+    EXPECT_EQ(current.call(), Reply::applying);  // waits behind 200
+    current.answer(true);  // 200's echo; 100 then fails to send
+    EXPECT_EQ(current.status("insets"), "failed");
+    EXPECT_EQ(current.status("reason"), "insets_send_failed");
+}
+
 TEST(LiveApply, ALinkResetOutsideABatchChangesNothing) {
     Rig rig;
     rig.project();

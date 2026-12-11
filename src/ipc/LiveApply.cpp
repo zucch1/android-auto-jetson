@@ -212,6 +212,9 @@ void LiveApply::plan_insets(std::optional<Viewport> viewport, Clock::time_point 
         return;
     }
     link_wait_.reset();  // this plan replaces what the new link may have
+    // A new attempt supersedes the previous attempt's failure (#367 round 9);
+    // a failure of this attempt is recorded from here on.
+    insets_failure_.reset();
     // The latest call's target, even when it equals what the phone had
     // before (a revert behind a request in flight).
     insets_desired_ = Desired{*reference, session_key(), next_desired_seq_++, now + kStreamWaitTimeout};
@@ -404,8 +407,10 @@ void LiveApply::insets_result(std::uint32_t id, bool applied, Clock::time_point 
             if (applied) {
                 // Confirmed on the stream it was sent for. If the phone runs
                 // another stream now, reconcile_insets() finds no evidence for
-                // it and sends the target again there.
+                // it and sends the target again there. The echo supersedes
+                // any earlier attempt's failure.
                 insets_desired_.reset();
+                insets_failure_.reset();
             } else {
                 fail_insets("insets_not_acknowledged");
             }

@@ -1413,7 +1413,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             log_line_nonblocking(aa::ipc::video_selection_timeout_json(
                 aa::ipc::kVideoSelectionWarningTimeout, video_profiles.size()));
         }
-        if (!pending_profile_status.empty() &&
+        // After every queued status (#367 round 9): a new link's selection
+        // never reaches the supervisor before that link's link_reset.
+        if (!pending_profile_status.empty() && pending_status.empty() &&
             aa::tools::send_video_profile_status(video_handoff_fd, pending_profile_status)) {
             pending_profile_status.clear();
         }
