@@ -604,7 +604,15 @@ QStringList ProjectionWidget::notice_lines() const {
     notice_font.setPixelSize(unit);
     const QFontMetrics metrics(notice_font);
     const int text_width = std::max(1, width() - 2 * unit);
-    const int available = height() - error_bar_height() - unit;
+    int available = height() - error_bar_height() - unit;
+    // On the waiting screen, keep a band above the notice for the projection
+    // status (#353).
+    if (frame_.isNull()) {
+        QFont pill_font = font();
+        pill_font.setPixelSize(unit);
+        pill_font.setBold(true);
+        available -= QFontMetrics(pill_font).height() + unit * 2;
+    }
     const int max_lines = std::max(1, available / std::max(1, metrics.height()));
     return wrap_text(notice_, metrics, text_width, max_lines);
 }
@@ -870,6 +878,71 @@ ProjectionWidget::~ProjectionWidget() {
     if (upload_stats_) { upload_stats_->pacing.store(false, std::memory_order_relaxed); }
 }
 
+ProjectionWidget::PlaceholderLayout ProjectionWidget::placeholder_layout() const {
+    PlaceholderLayout layout;
+    // With a notice, the waiting screen lays out over the whole widget, as the
+    // notice does: a cropped pane can sit anywhere, even under it (#353).
+    const QRect area = notice_.isEmpty() ? video_rect() : rect();
+    const int unit = ui_unit(area.height());
+    layout.unit = unit;
+    layout.title_font = font();
+    layout.title_font.setPixelSize(unit * 3);
+    layout.title_font.setBold(true);
+    layout.body_font = font();
+    layout.body_font.setPixelSize(unit);
+    layout.pill_font = font();
+    layout.pill_font.setPixelSize(unit);
+    layout.pill_font.setBold(true);
+    layout.pill_font.setLetterSpacing(QFont::PercentageSpacing, 110);
+    layout.footer_font = font();
+    layout.footer_font.setPixelSize(std::max(10, unit * 4 / 5));
+    layout.pill = status_.toUpper().replace(QLatin1Char('_'), QLatin1Char(' '));
+
+    const QFontMetrics title_metrics(layout.title_font);
+    const QFontMetrics body_metrics(layout.body_font);
+    const QFontMetrics pill_metrics(layout.pill_font);
+    const QFontMetrics footer_metrics(layout.footer_font);
+    const int pill_height = pill_metrics.height() + unit;
+    const int pill_width = pill_metrics.horizontalAdvance(layout.pill) + unit * 3;
+    const int total = title_metrics.height() + unit / 2 + body_metrics.height() + unit * 2 +
+                      pill_height + unit + body_metrics.height();
+
+    // A blocking notice keeps its own band at the bottom (#353): the screen
+    // lays out above it, compacted to the projection status when short.
+    QRect content = area;
+    const int notice_top = height() - error_bar_height() - notice_box_height();
+    const bool blocked = !notice_.isEmpty();
+    if (blocked) content.setBottom(std::min(content.bottom(), notice_top - 1));
+    const int footer_band = footer_metrics.height() + unit * 2;
+    const bool compact = blocked && content.height() < total + footer_band;
+    const auto centred = [&](int y, int width, int height) {
+        return QRect(content.center().x() - width / 2, y, width, height);
+    };
+    if (compact) {
+        int y = content.top() + std::max(0, (content.height() - pill_height) / 2);
+        if (content.height() >= pill_height + unit + body_metrics.height()) {
+            y = content.top() + (content.height() - pill_height - unit - body_metrics.height()) / 2;
+            layout.hint = QRect(content.left() + unit, y + pill_height + unit, content.width() - unit * 2,
+                                body_metrics.height());
+        }
+        layout.pill_rect = centred(y, std::min(pill_width, content.width()), pill_height);
+        return layout;
+    }
+    const QRect column = blocked ? content.adjusted(0, 0, 0, -footer_band) : area;
+    int y = column.center().y() - total / 2;
+    layout.title = QRect(content.left(), y, content.width(), title_metrics.height());
+    y += title_metrics.height() + unit / 2;
+    layout.subtitle = QRect(content.left(), y, content.width(), body_metrics.height());
+    y += body_metrics.height() + unit * 2;
+    layout.pill_rect = centred(y, pill_width, pill_height);
+    y += pill_height + unit;
+    layout.hint = QRect(content.left() + unit, y, content.width() - unit * 2, body_metrics.height());
+    layout.footer = content.adjusted(unit, unit, -unit, -unit);
+    return layout;
+}
+
+QRect ProjectionWidget::placeholder_status_rect() const { return placeholder_layout().pill_rect; }
+
 void ProjectionWidget::paint_placeholder(QPainter& painter) const {
     painter.save();
     painter.setRenderHint(QPainter::Antialiasing);
@@ -877,73 +950,50 @@ void ProjectionWidget::paint_placeholder(QPainter& painter) const {
     painter.fillRect(rect(), QColor(12, 13, 15));
     const QRect area = video_rect();
     painter.fillRect(area, QColor(24, 26, 30));
-    const int unit = ui_unit(area.height());
+    const auto layout = placeholder_layout();
+    const int unit = layout.unit;
 
-    QFont title_font = font();
-    title_font.setPixelSize(unit * 3);
-    title_font.setBold(true);
-    QFont body_font = font();
-    body_font.setPixelSize(unit);
-    QFont pill_font = font();
-    pill_font.setPixelSize(unit);
-    pill_font.setBold(true);
-    pill_font.setLetterSpacing(QFont::PercentageSpacing, 110);
-    QFont footer_font = font();
-    footer_font.setPixelSize(std::max(10, unit * 4 / 5));
-
-    const QString title = QStringLiteral("Android Auto");
-    const QString subtitle = QStringLiteral("Dummy projection display · test consumer only");
-    const QString pill = status_.toUpper().replace(QLatin1Char('_'), QLatin1Char(' '));
-    const QString hint = state_hint(state_);
-
-    const QFontMetrics title_metrics(title_font);
-    const QFontMetrics body_metrics(body_font);
-    const QFontMetrics pill_metrics(pill_font);
-    const int pill_height = pill_metrics.height() + unit;
-    const int pill_width = pill_metrics.horizontalAdvance(pill) + unit * 3;
-    const int total = title_metrics.height() + unit / 2 + body_metrics.height() + unit * 2 +
-                      pill_height + unit + body_metrics.height();
-    int y = area.center().y() - total / 2;
-
-    painter.setFont(title_font);
-    painter.setPen(QColor(240, 242, 245));
-    painter.drawText(QRect(area.left(), y, area.width(), title_metrics.height()), Qt::AlignCenter,
-                     title);
-    y += title_metrics.height() + unit / 2;
-
-    painter.setFont(body_font);
-    painter.setPen(QColor(154, 160, 166));
-    painter.drawText(QRect(area.left(), y, area.width(), body_metrics.height()), Qt::AlignCenter,
-                     subtitle);
-    y += body_metrics.height() + unit * 2;
+    if (!layout.title.isEmpty()) {
+        painter.setFont(layout.title_font);
+        painter.setPen(QColor(240, 242, 245));
+        painter.drawText(layout.title, Qt::AlignCenter, QStringLiteral("Android Auto"));
+        painter.setFont(layout.body_font);
+        painter.setPen(QColor(154, 160, 166));
+        painter.drawText(layout.subtitle, Qt::AlignCenter,
+                         QStringLiteral("Dummy projection display · test consumer only"));
+    }
 
     const QColor accent = state_color(state_);
-    const QRect pill_rect(area.center().x() - pill_width / 2, y, pill_width, pill_height);
+    const QRect& pill_rect = layout.pill_rect;
     QColor pill_fill = accent;
     pill_fill.setAlpha(48);
     painter.setPen(QPen(accent, 1.5));
     painter.setBrush(pill_fill);
-    painter.drawRoundedRect(pill_rect, pill_height / 2.0, pill_height / 2.0);
-    painter.setFont(pill_font);
+    painter.drawRoundedRect(pill_rect, pill_rect.height() / 2.0, pill_rect.height() / 2.0);
+    painter.setFont(layout.pill_font);
     painter.setPen(accent.lighter(130));
-    painter.drawText(pill_rect, Qt::AlignCenter, pill);
-    y += pill_height + unit;
+    painter.drawText(pill_rect, Qt::AlignCenter,
+                     QFontMetrics(layout.pill_font).elidedText(layout.pill, Qt::ElideRight,
+                                                               std::max(1, pill_rect.width() - unit)));
 
-    painter.setFont(body_font);
-    painter.setPen(QColor(208, 212, 217));
-    const QRect hint_rect(area.left() + unit, y, area.width() - unit * 2, body_metrics.height());
-    painter.drawText(hint_rect, Qt::AlignCenter,
-                     body_metrics.elidedText(hint, Qt::ElideRight, hint_rect.width()));
+    if (!layout.hint.isEmpty()) {
+        painter.setFont(layout.body_font);
+        painter.setPen(QColor(208, 212, 217));
+        const QFontMetrics body_metrics(layout.body_font);
+        painter.drawText(layout.hint, Qt::AlignCenter,
+                         body_metrics.elidedText(state_hint(state_), Qt::ElideRight, layout.hint.width()));
+    }
 
-    painter.setFont(footer_font);
-    painter.setPen(QColor(128, 134, 139));
-    const QString footer =
-        QStringLiteral("F5 start  ·  F6 stop  ·  F1 HUD  ·  F11 full screen        %1×%2 @ %3 fps")
-            .arg(static_cast<int>(width_))
-            .arg(static_cast<int>(height_))
-            .arg(static_cast<int>(fps_cap_));
-    painter.drawText(area.adjusted(unit, unit, -unit, -unit), Qt::AlignHCenter | Qt::AlignBottom,
-                     footer);
+    if (!layout.footer.isEmpty()) {
+        painter.setFont(layout.footer_font);
+        painter.setPen(QColor(128, 134, 139));
+        const QString footer =
+            QStringLiteral("F5 start  ·  F6 stop  ·  F1 HUD  ·  F11 full screen        %1×%2 @ %3 fps")
+                .arg(static_cast<int>(width_))
+                .arg(static_cast<int>(height_))
+                .arg(static_cast<int>(fps_cap_));
+        painter.drawText(layout.footer, Qt::AlignHCenter | Qt::AlignBottom, footer);
+    }
     painter.restore();
 }
 
@@ -1011,6 +1061,20 @@ void ProjectionWidget::paint_hud_box(QPainter& painter, const QString& text, con
     painter.drawText(box.adjusted(pad * 2 + dot, 0, -pad, 0), Qt::AlignLeft | Qt::AlignVCenter,
                      text);
     painter.restore();
+}
+
+int ProjectionWidget::notice_box_height() const {
+    const auto lines = notice_lines();
+    if (lines.isEmpty()) return 0;
+    QFont notice_font = font();
+    notice_font.setPixelSize(ui_unit(height()));
+    return static_cast<int>(lines.size()) * QFontMetrics(notice_font).height() + ui_unit(height());
+}
+
+QRect ProjectionWidget::notice_rect() const {
+    const int box_height = notice_box_height();
+    if (box_height == 0) return {};
+    return {0, height() - error_bar_height() - box_height, width(), box_height};
 }
 
 void ProjectionWidget::paint_notice(QPainter& painter) const {

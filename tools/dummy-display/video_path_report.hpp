@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace aa::display {
@@ -205,6 +206,34 @@ inline std::string profile_unavailable_notice(const std::map<std::string, std::s
     return notice;
 }
 
+// The error-bar line for a GetContentMarginsStatus `reason` (#346): when the
+// receiver ran a session on its baseline (offer_unchecked, offer_refused),
+// "Restart projection to apply." no longer holds. observe() returns the text to
+// show when the reason appears or changes, an empty string to clear the line
+// it showed once the key disappears (only if that line is still shown), and
+// nothing otherwise, so later feedback is not overwritten every poll.
+class MarginsReasonLine final {
+public:
+    [[nodiscard]] std::optional<std::string> observe(const std::map<std::string, std::string>& status,
+                                                     std::string_view shown_error) {
+        const auto reason = status.find("reason");
+        if (reason != status.end()) {
+            auto message = "Margins not applied (" + reason->second + ")";
+            if (message == message_) return std::nullopt;
+            message_ = message;
+            return message;
+        }
+        if (message_.empty()) return std::nullopt;
+        const bool still_shown = shown_error == message_;
+        message_.clear();
+        return still_shown ? std::optional<std::string>{std::string{}} : std::nullopt;
+    }
+    void reset() noexcept { message_.clear(); }
+
+private:
+    std::string message_;
+};
+
 // Keeps the profile notice up to date while projection waits on it (#347),
 // driven by a display timer without blocking the GUI thread. Settings are read
 // every kRefresh through a nonblocking poll. The option list is read only when
@@ -222,17 +251,22 @@ public:
     // show(text): sets the display's notice line (empty clears it).
     void tick(bool waiting, Clock::time_point now, const auto& poll_settings, const auto& poll_options,
               const auto& show) {
+        if (!waiting) interrupt(show);
         if (options_pending_) {
             const auto options = poll_options();
             if (!options) {
                 options_pending_ = false;
+                options_stale_ = false;
             } else if (options.value()) {
                 options_pending_ = false;
-                options_ = std::move(*options.value());
-                options_key_ = pending_key_;
-                // Name the recommendation the list gives once it arrives.
-                if (waiting && !notice_.empty() && options_key_ == settings_key_) {
-                    set_notice(profile_unavailable_notice(settings_, options_), show);
+                // A list asked for before the wait was interrupted is dropped.
+                if (!std::exchange(options_stale_, false)) {
+                    options_ = std::move(*options.value());
+                    options_key_ = pending_key_;
+                    // Name the recommendation the list gives once it arrives.
+                    if (waiting && !notice_.empty() && options_key_ == settings_key_) {
+                        set_notice(profile_unavailable_notice(settings_, options_), show);
+                    }
                 }
             }
         }
@@ -244,16 +278,35 @@ public:
             const auto settings = poll_settings();
             if (!settings) {
                 settings_pending_ = false;
+                settings_stale_ = false;
             } else if (settings.value()) {
                 settings_pending_ = false;
-                // A reply for a wait that has since ended is discarded.
-                if (waiting) observe(*settings.value(), poll_options, show);
+                // A reply to a query sent before the wait was interrupted,
+                // even if a new wait has begun since, is discarded (#353).
+                if (!std::exchange(settings_stale_, false) && waiting) {
+                    observe(*settings.value(), poll_options, show);
+                }
             }
         }
-        if (!waiting) {
-            set_notice({}, show);
-            next_settings_ = {};
-        }
+    }
+
+    // The wait ended or its cause changed: a confirmed projection stop, a
+    // decoder start, or a successful profile save (#353). The notice clears
+    // and replies to queries already sent are discarded when they arrive, so
+    // a new wait only shows what the receiver reports after this call.
+    void interrupt(const auto& show) {
+        settings_stale_ = settings_stale_ || settings_pending_;
+        options_stale_ = options_stale_ || options_pending_;
+        next_settings_ = {};
+        set_notice({}, show);
+    }
+
+    // The receiver connection is gone, and its outstanding queries with it:
+    // forget them (a new connection's first reply is not stale) and clear.
+    void reset(const auto& show) {
+        auto notice = std::move(notice_);
+        *this = ProfileNoticeMonitor{};
+        if (!notice.empty()) show(notice_);
     }
 
     [[nodiscard]] const std::string& notice() const noexcept { return notice_; }
@@ -294,6 +347,8 @@ private:
     std::string notice_;
     bool settings_pending_{};
     bool options_pending_{};
+    bool settings_stale_{};
+    bool options_stale_{};
     Clock::time_point next_settings_{};
     Settings settings_;
     std::string settings_key_;

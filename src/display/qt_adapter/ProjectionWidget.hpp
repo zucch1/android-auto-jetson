@@ -131,6 +131,11 @@ public:
     // The notice as painted at the current size: wrapped to the width, with
     // the last line elided only when the pane is too short for all of it.
     [[nodiscard]] QStringList notice_lines() const;
+    // Where the notice box and the waiting screen's status pill paint at the
+    // current size (#353). The notice reserves a band for the status, so they
+    // never overlap; an empty rect means no notice.
+    [[nodiscard]] QRect notice_rect() const;
+    [[nodiscard]] QRect placeholder_status_rect() const;
 
     // Test-display controls (task 24 F2): F5 requests projection start and F6
     // requests projection stop through this seam. Null leaves the shortcuts
@@ -182,6 +187,15 @@ private:
     bool handle_control_key(QKeyEvent* event);
     bool handle_view_key(QKeyEvent* event);
     bool handle_margin_shortcut(QKeyEvent* event);
+    struct PlaceholderLayout {
+        int unit{};
+        QFont title_font, body_font, pill_font, footer_font;
+        QString pill;
+        // Empty rects are not painted (a compact screen drops them).
+        QRect title, subtitle, pill_rect, hint, footer;
+    };
+    [[nodiscard]] PlaceholderLayout placeholder_layout() const;
+    [[nodiscard]] int notice_box_height() const;
     void paint_placeholder(QPainter& painter) const;
     void paint_hud(QPainter& painter);
     [[nodiscard]] QString hud_text();
