@@ -61,6 +61,10 @@ struct MockKnobs {
     bool refuses_dpb{false};        // with accepts_input_mode: partial
     bool refuses_complete_frames{false}; // with accepts_input_mode: held, DPB control taken
     bool eos_before_source_change{false}; // the flush's EOS overtakes the open's SOURCE_CHANGE
+    // EXPBUF answers with the mock's own fd, the same on every call, which it
+    // closes at REQBUFS(0) and not at the node's close, as NVIDIA's libv4l2
+    // does (#354). Otherwise each EXPBUF is a new fd, as from the kernel.
+    bool library_owned_exports{false};
 };
 
 // The NVIDIA control IDs StatefulDecoder sets (docs/gpu-video.md §8).
@@ -108,6 +112,13 @@ public:
     int close(int fd) override {
         const std::lock_guard lock{mutex_};
         ++closes_;
+        if (const auto found = handles_.find(fd); found != handles_.end()) {
+            // Buffers never freed: the real library would keep them, and their fds.
+            library_fds_leaked_ += static_cast<unsigned>(found->second->library_fds.size());
+            for (const auto& [owned, inode] : found->second->library_fds) {
+                check_library_fd(owned, inode);
+            }
+        }
         handles_.erase(fd);
         const int result = ::close(fd);
         return knobs_.fail_close ? fail(EIO) : result;
@@ -150,6 +161,12 @@ public:
         return controls_set_;
     }
     unsigned controls_refused() const { return locked(controls_refused_); }
+    // With library_owned_exports: the mock's own fds that someone else closed
+    // (or that name another file) when the node closed.
+    unsigned library_fds_lost() const { return locked(library_fds_lost_); }
+    // With library_owned_exports: the mock's own fds still open at the node's
+    // close because nobody freed the buffers with REQBUFS(0).
+    unsigned library_fds_leaked() const { return locked(library_fds_leaked_); }
 
 private:
     struct Input {
@@ -169,6 +186,8 @@ private:
     struct Handle {
         std::map<std::uint32_t, int> allocations;
         std::map<std::uint32_t, std::pair<void*, std::size_t>> outputs;
+        std::map<std::uint32_t, int> output_fds;
+        std::map<int, ino_t> library_fds; // with library_owned_exports: fd -> inode handed out
         std::deque<Input> pending;
         std::deque<std::uint32_t> outputs_done;
         std::deque<std::uint32_t> capture_free;
@@ -197,6 +216,9 @@ private:
             }
             for (const auto& [index, map] : outputs) {
                 munmap(map.first, map.second);
+            }
+            for (const auto& [index, fd] : output_fds) {
+                ::close(fd);
             }
         }
         std::uint32_t pitch() const { return (sequence->coded_width + 63) / 64 * 64; }
@@ -235,6 +257,31 @@ private:
     static int fail(int error) {
         errno = error;
         return -1;
+    }
+
+    // Someone else closed the mock's own fd, or its number names another file.
+    void check_library_fd(int fd, ino_t inode) {
+        struct stat info {};
+        if (fstat(fd, &info) != 0 || info.st_ino != inode) {
+            ++library_fds_lost_;
+        }
+    }
+    void free_buffers(Handle& h, std::uint32_t type) {
+        auto& fds = type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ? h.output_fds : h.allocations;
+        for (const auto& [index, fd] : fds) {
+            if (const auto owned = h.library_fds.find(fd); owned != h.library_fds.end()) {
+                check_library_fd(fd, owned->second);
+                h.library_fds.erase(owned);
+            }
+            ::close(fd);
+        }
+        fds.clear();
+        if (type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+            for (const auto& [index, map] : h.outputs) {
+                munmap(map.first, map.second);
+            }
+            h.outputs.clear();
+        }
     }
 
     void note_export(int fd) {
@@ -341,6 +388,10 @@ private:
             return 0;
         case VIDIOC_REQBUFS: {
             auto* buffers = static_cast<v4l2_requestbuffers*>(argument);
+            if (buffers->count == 0) {
+                free_buffers(h, buffers->type);
+                return 0;
+            }
             if (buffers->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
                 h.output_buffers_requested = true;
             }
@@ -365,15 +416,26 @@ private:
         }
         case VIDIOC_EXPBUF: {
             auto* exported = static_cast<v4l2_exportbuffer*>(argument);
+            int own = -1;
             if (exported->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
-                const int fd = mock_memfd(h.output_bytes);
-                void* map = mmap(nullptr, h.output_bytes, PROT_READ, MAP_SHARED, fd, 0);
-                h.outputs[exported->index] = {map, h.output_bytes};
-                exported->fd = fd;
-                note_export(fd);
-                return 0;
+                if (!h.output_fds.contains(exported->index)) {
+                    const int fd = mock_memfd(h.output_bytes);
+                    void* map = mmap(nullptr, h.output_bytes, PROT_READ, MAP_SHARED, fd, 0);
+                    h.outputs[exported->index] = {map, h.output_bytes};
+                    h.output_fds[exported->index] = fd;
+                }
+                own = h.output_fds.at(exported->index);
+            } else {
+                own = h.allocations.at(exported->index);
             }
-            exported->fd = dup(h.allocations.at(exported->index));
+            if (knobs_.library_owned_exports) {
+                struct stat info {};
+                fstat(own, &info);
+                h.library_fds.emplace(own, info.st_ino);
+                exported->fd = own;
+            } else {
+                exported->fd = dup(own);
+            }
             note_export(exported->fd);
             return 0;
         }
@@ -426,6 +488,7 @@ private:
                 h.capture_free.clear();
                 h.capture_done.clear();
                 if (knobs_.replace_allocation_after_restart && !h.allocations.empty() && h.streamoffs >= 2) {
+                    h.library_fds.erase(h.allocations[1]);
                     ::close(h.allocations[1]);
                     h.allocations[1] = mock_memfd(h.allocation_bytes());
                 }
@@ -520,6 +583,8 @@ private:
     std::vector<std::vector<std::uint8_t>> output_payloads_;
     std::vector<std::pair<std::uint32_t, std::int32_t>> controls_set_;
     unsigned controls_refused_{};
+    unsigned library_fds_lost_{};
+    unsigned library_fds_leaked_{};
     unsigned opens_{};
     unsigned closes_{};
     unsigned capture_reqbufs_{};

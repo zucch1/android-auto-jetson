@@ -105,6 +105,10 @@ int StatefulDecoder::set_codec_control(std::uint32_t id, std::int32_t value) {
     return errno != 0 ? errno : -1;
 }
 
+int StatefulDecoder::own_export(int exported) const noexcept {
+    return library_owns_exports_ ? ::fcntl(exported, F_DUPFD_CLOEXEC, 0) : exported;
+}
+
 Io StatefulDecoder::failed(const char* name) {
     last_error_ = std::string{name} + ":errno=" + std::to_string(errno);
     return Io::failed;
@@ -200,8 +204,24 @@ std::variant<std::unique_ptr<StatefulDecoder>, Refusal> StatefulDecoder::open(
         if (!decoder->call(VIDIOC_EXPBUF, &exported, "EXPBUF(OUTPUT)")) {
             return missing(decoder->last_error_);
         }
+        if (index == 0) {
+            // Who owns an export (#354): the kernel hands out a new fd on each
+            // call, NVIDIA's libv4l2 its own fd, the same number every time.
+            v4l2_exportbuffer again = exported;
+            again.fd = -1;
+            if (!decoder->call(VIDIOC_EXPBUF, &again, "EXPBUF(OUTPUT)")) {
+                return missing(decoder->last_error_);
+            }
+            decoder->library_owns_exports_ = again.fd == exported.fd;
+            if (!decoder->library_owns_exports_) {
+                ::close(again.fd);
+            }
+        }
         Output output;
-        output.fd = exported.fd;
+        output.fd = decoder->own_export(exported.fd);
+        if (output.fd < 0) {
+            return missing("dup(OUTPUT):errno=" + std::to_string(errno));
+        }
         output.length = planes[0].length;
         output.map = mmap(nullptr, output.length, PROT_READ | PROT_WRITE, MAP_SHARED, output.fd, 0);
         if (output.map == MAP_FAILED) {
@@ -235,6 +255,20 @@ void StatefulDecoder::stream_off() noexcept {
     capture_streaming_ = false;
 }
 
+void StatefulDecoder::free_buffers() noexcept {
+    // REQBUFS(0) is where NVIDIA's libv4l2 destroys its buffers and closes the
+    // fds it answered EXPBUF with; it does not at v4l2_close (#354, measured).
+    // What this decoder holds are its own fds, so a GPU still sampling one
+    // keeps the memory.
+    for (const auto type : {V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE}) {
+        v4l2_requestbuffers request{};
+        request.type = type;
+        request.memory = V4L2_MEMORY_MMAP;
+        request.count = 0;
+        static_cast<void>(xioctl(VIDIOC_REQBUFS, &request));
+    }
+}
+
 bool StatefulDecoder::close() noexcept {
     if (abandoned_) {
         return false;
@@ -245,8 +279,12 @@ bool StatefulDecoder::close() noexcept {
     if (!device_->given_up()) {
         stream_off();
     }
-    // §9: a call that stalled before or during the STREAMOFFs, even one that
-    // returned late, leaves the decoder unproven: keep every fd and mapping.
+    if (!device_->given_up()) {
+        free_buffers();
+    }
+    // §9: a call that stalled before or during the STREAMOFFs or the frees,
+    // even one that returned late, leaves the decoder unproven: keep every fd
+    // and mapping.
     if (device_->given_up()) {
         abandoned_ = true;
         return false;
@@ -451,9 +489,13 @@ std::variant<CaptureSetup, Refusal> StatefulDecoder::setup_capture(std::uint32_t
             if (!call(VIDIOC_EXPBUF, &exported, "EXPBUF(CAPTURE)")) {
                 return missing(last_error_);
             }
-            const auto identity = identity_of(exported.fd);
+            const int owned = own_export(exported.fd);
+            if (owned < 0) {
+                return missing("dup(CAPTURE):errno=" + std::to_string(errno));
+            }
+            const auto identity = identity_of(owned);
             Plane record;
-            record.fd = exported.fd;
+            record.fd = owned;
             record.data_offset = planes[plane].data_offset;
             if (identity) {
                 record.inode = identity->inode;
@@ -562,12 +604,12 @@ std::optional<PoolIdentities> StatefulDecoder::observe_identities() {
                 return std::nullopt;
             }
             const auto identity = identity_of(exported.fd);
-            // The library may hand back an fd it already gave us: never close it.
+            // The library's own fd is never ours to close; neither is one we hold.
             const bool held = std::any_of(captures_.begin(), captures_.end(), [&](const auto& planes) {
                 return std::any_of(planes.begin(), planes.end(),
                                    [&](const Plane& each) { return each.fd == exported.fd; });
             });
-            if (!held) {
+            if (!library_owns_exports_ && !held) {
                 ::close(exported.fd);
             }
             if (!identity) {

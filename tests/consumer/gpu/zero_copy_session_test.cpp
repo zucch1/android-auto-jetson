@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iterator>
@@ -594,6 +595,48 @@ TEST(ZeroCopySession, OpensThroughTheQualifiedSequenceDrainsWithoutLastAndNeverP
     harness.session->close();
     EXPECT_EQ(harness.decoder->closes(), harness.decoder->opens());
     EXPECT_FALSE(harness.state->restart_required());
+}
+
+std::size_t open_fds() {
+    std::size_t count = 0;
+    for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator{"/proc/self/fd"}) {
+        ++count;
+    }
+    return count;
+}
+
+// #354: NVIDIA's libv4l2 answers EXPBUF with its own fd and closes it only
+// when REQBUFS(0) frees the buffers. The session closed those fds itself and
+// never freed the buffers, so the library still knew them by numbers that
+// nvvidconv's buffers got next (decode_failed after a switch to nvdec_cpu).
+// Whoever owns the exports, a session frees the buffers and closes exactly
+// what it opened.
+TEST(ZeroCopySession, ClosesOnlyItsOwnExportsWhenTheLibraryKeepsItsFds354) {
+    for (const bool library : {false, true}) {
+        SCOPED_TRACE(library);
+        const auto before = open_fds();
+        {
+            Harness harness{test::MockKnobs{.library_owned_exports = library}};
+            harness.release_delivered = true;
+            harness.open();
+            ASSERT_TRUE(harness.submit(idr_au()));
+            for (int i = 0; i < 5; ++i) {
+                ASSERT_TRUE(harness.submit(p_au()));
+            }
+            ASSERT_TRUE(harness.session->end_of_stream().has_value());
+            ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }));
+            ASSERT_TRUE(
+                harness.pump_until([&] { return harness.frames().size() >= 1 && harness.frames().back() == 6; }));
+            EXPECT_FALSE(harness.session->report().worker_fault) << harness.session->report().last_refusal;
+            harness.drop_pictures();
+            ASSERT_TRUE(harness.pump_until([&] { return harness.saw_event("gpu_pool_reclaimed"); }));
+            harness.session->close();
+            EXPECT_EQ(harness.decoder->closes(), harness.decoder->opens());
+            EXPECT_EQ(harness.decoder->library_fds_lost(), 0U);
+            EXPECT_EQ(harness.decoder->library_fds_leaked(), 0U);
+        }
+        EXPECT_EQ(open_fds(), before);
+    }
 }
 
 // §8 "Decoder input mode" -------------------------------------------------
