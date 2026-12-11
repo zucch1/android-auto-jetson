@@ -763,6 +763,22 @@ class DeployHarnessTest(unittest.TestCase):
         for directory in kept_others:
             self.assertTrue(directory.is_dir(), directory)
 
+    def test_adopt_pruning_keeps_current_run_despite_clock_skew(self) -> None:
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runs = self.target / "var/lib/android-auto-receiver/deploy/runs"
+        future = [runs / f"299901{day:02d}T000000Z-1-adopt" for day in range(1, 13)]
+        for directory in future:
+            directory.mkdir(mode=0o700)
+        result = self.adopt(self.pkg_v1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        current = next(line.split("=", 1)[1] for line in result.stdout.splitlines()
+                       if line.startswith("run_dir="))
+        adopts = sorted(path.name for path in runs.glob("*-adopt"))
+        self.assertEqual(len(adopts), 10, adopts)
+        self.assertIn(Path(current).name, adopts)
+        self.assertEqual(adopts[-9:], [path.name for path in future[3:]])
+
     def test_adopt_rejects_payload_ownership_drift(self) -> None:
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)

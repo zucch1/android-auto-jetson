@@ -24,6 +24,8 @@ DOC = f"usr/share/doc/{NAME}"
 LIB = f"usr/lib/{NAME}"
 ARCHITECTURES = {"arm64": "AArch64", "amd64": "Advanced Micro Devices X86-64"}
 PRIVATE_BUILD_PATH = re.compile(rb"(?<![A-Za-z0-9_./-])/(?:tmp|var/tmp|opt|src|build|workspace)/")
+# Shipped Markdown docs may show temporary example paths such as TMPDIR=/tmp/x.
+DOC_BUILD_PATH = re.compile(rb"(?<![A-Za-z0-9_./-])/(?:opt|src|build|workspace)/")
 APPS = (
     "aa-wireless-receiver", "aa-wired-receiver", "aa-wired-enrol", "aa-dummy-display",
     "aa-decode-probe", "aa-usb-aoa-probe", "aa-ipc-bench",
@@ -171,12 +173,13 @@ def control_file(template, version, architecture, installed_size):
 
 
 def has_private_path(relative, data, private_paths):
-    """Home, root and checkout paths are rejected everywhere. Build scratch paths
-    such as /tmp/ are rejected in binaries and configuration, but shipped docs may
-    show them in examples."""
+    """Home, root, checkout and build scratch paths are rejected everywhere, except
+    that shipped Markdown docs may show temporary /tmp/ and /var/tmp/ examples.
+    Config examples and interface XML stay fully checked."""
     if any(private_path in data for private_path in private_paths):
         return True
-    return not relative.startswith(f"{DOC}/") and bool(PRIVATE_BUILD_PATH.search(data))
+    is_doc = relative.startswith(f"{DOC}/") and relative.endswith(".md")
+    return bool((DOC_BUILD_PATH if is_doc else PRIVATE_BUILD_PATH).search(data))
 
 
 def build(stage, output, architecture):

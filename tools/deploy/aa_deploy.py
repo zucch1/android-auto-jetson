@@ -717,14 +717,16 @@ def build_adopt_script(state_dir: str, run_dir: str, expected_sha: str) -> str:
 
         install -d -m 0700 -o root -g root -- "$state_dir/runs"
         mkdir -m 0700 -- "$run_dir"
-        # Keep the newest {ADOPT_RUNS_KEPT} adoption inventories; deploy and rollback runs
-        # hold backups and stay.
+        # Keep this run plus the newest {ADOPT_RUNS_KEPT - 1} other adoption inventories;
+        # deploy and rollback runs hold backups and stay. Clock skew can sort this
+        # run anywhere, so it is excluded before choosing.
         mapfile -t stale_adopt_runs < <(
             find "$state_dir/runs" -mindepth 1 -maxdepth 1 -type d \
-                -regextype posix-extended -regex '.*/[0-9]{{8}}T[0-9]{{6}}Z-[0-9]+-adopt' -printf '%f\n' |
-                sort -r | tail -n +{ADOPT_RUNS_KEPT + 1})
+                -regextype posix-extended -regex '.*/[0-9]{{8}}T[0-9]{{6}}Z-[0-9]+-adopt' \
+                ! -name "${{run_dir##*/}}" -printf '%f\n' |
+                sort -r | tail -n +{ADOPT_RUNS_KEPT})
         for stale in "${{stale_adopt_runs[@]}}"; do
-            [ "$state_dir/runs/$stale" = "$run_dir" ] || rm -rf -- "$state_dir/runs/$stale"
+            rm -rf -- "$state_dir/runs/$stale"
         done
         dpkg-query -W > "$run_dir/dpkg-query-before.txt"
         printf 'run_dir=%s\n' "$run_dir"

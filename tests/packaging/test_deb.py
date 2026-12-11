@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -206,7 +207,33 @@ def check_assembler_helpers():
     assert not build_deb.has_private_path(f"{DOC}/HOST_BUILD.md", example, private)
     assert build_deb.has_private_path("usr/bin/aa-decode-probe", example, private)
     assert build_deb.has_private_path(UDEV_RULE, example, private)
+    for relative in (f"{DOC}/examples/ap.conf.example", f"{DOC}/dbus/org.custom.AndroidAutoReceiver1.xml"):
+        assert build_deb.has_private_path(relative, example, private), relative
+    for stale in (b"/opt/sdk/build/x", b"/workspace/checkout", b"/src/aasdk", b"/build/out"):
+        assert build_deb.has_private_path(f"{DOC}/HOST_BUILD.md", stale, private), stale
     assert build_deb.has_private_path(f"{DOC}/HOST_BUILD.md", b"/home/someone/checkout", private)
+
+
+def skip(message):
+    """Skip (77), or fail when AA_REQUIRE_STAGED_DEB=1 forbids every skip."""
+    if os.environ.get("AA_REQUIRE_STAGED_DEB") == "1":
+        print(f"FAIL: {message} (AA_REQUIRE_STAGED_DEB=1)")
+        return 1
+    print(f"SKIP: {message}")
+    return 77
+
+
+def check_required_mode(owner):
+    # Re-run this script with no packaging tools on PATH: it must skip
+    # normally and fail when a skip is forbidden.
+    empty = owner / "empty-path"
+    empty.mkdir()
+    command = [sys.executable, "-B", __file__, "cc", "ar"]
+    for required, expected in (("", 77), ("1", 1)):
+        result = subprocess.run(command, text=True, capture_output=True,
+                                env={**os.environ, "PATH": str(empty), "AA_REQUIRE_STAGED_DEB": required})
+        assert result.returncode == expected, (required, result.returncode, result.stdout, result.stderr)
+        assert "unavailable tools: dpkg, dpkg-deb, readelf" in result.stdout, result.stdout
 
 
 def main():
@@ -223,19 +250,13 @@ def main():
     check_assembler_helpers()
     unbuilt = [path.name for path in args.built if not path.is_file()]
     if unbuilt:
-        message = f"receiver-deb-binaries not built: {', '.join(unbuilt)}"
-        if os.environ.get("AA_REQUIRE_STAGED_DEB") == "1":
-            print(f"FAIL: {message}")
-            return 1
-        print(f"SKIP: {message}")
-        return 77
+        return skip(f"receiver-deb-binaries not built: {', '.join(unbuilt)}")
     required_tools = ["dpkg", "dpkg-deb", "readelf"]
     if args.lintian:
         required_tools.append("lintian")
     missing = [tool for tool in required_tools if not shutil.which(tool)]
     if missing:
-        print(f"SKIP: unavailable tools: {', '.join(missing)}")
-        return 77
+        return skip(f"unavailable tools: {', '.join(missing)}")
 
     arch = args.arch or run("dpkg", "--print-architecture", text=True).strip()
     with tempfile.TemporaryDirectory(prefix="aa-deb-test-") as directory:
@@ -255,6 +276,7 @@ def main():
         inspect(package, owner, arch)
         if args.build_dir:
             return 0
+        check_required_mode(owner)
         run(*build, owner / "second", env={**os.environ, "TZ": "Pacific/Auckland"}, umask=0o077)
         assert package.read_bytes() == (owner / "second" / package.name).read_bytes()
         if arch == "amd64":
