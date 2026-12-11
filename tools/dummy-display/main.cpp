@@ -593,16 +593,17 @@ int display_main(int argc, char** argv) {
     // not decode with NVIDIA again. Whenever the restart latch trips, the path
     // is reported restart_required with its cause, never applied, and the
     // display exits for a restart.
-    bool restart_exit_requested = false;
+    // The exit waits, without blocking, for one bounded delivery of that
+    // report (the pump stops decoding and drives terminal_report).
+    aa::display::TerminalReportExit terminal_report;
     const auto restart_for_latch = [&](std::string_view cause) {
-        if (restart_exit_requested) return;
-        restart_exit_requested = true;
+        if (terminal_report.active()) return;
+        terminal_report.begin(aa::display::TerminalReportExit::Clock::now());
         path_running = false;
         telemetry_path.refused();
         report_path({}, "restart_required");
         static_cast<void>(telemetry.enqueue("{\"event\":\"video_path_restart_required\",\"cause\":\"" +
                                             std::string{cause} + "\"}"));
-        QTimer::singleShot(0, &app, [&app] { app.exit(aa::display::kRestartRequiredExit); });
     };
     // A live switch opens the new decoder first and closes the old one after
     // it. When that close left the zero-copy teardown unresolved, the switch
@@ -648,7 +649,7 @@ int display_main(int argc, char** argv) {
             if (effective_config.backend != aa::consumer::DecodeBackend::software &&
                 aa::consumer::gpu::GpuPathState::process()->restart_required()) {
                 setup_refusal = true;
-                report_path({}, "restart_required");
+                restart_for_latch("restart_pending");
                 return aa::Error{aa::ErrorCode::restart_required};
             }
 #endif
@@ -699,7 +700,11 @@ int display_main(int argc, char** argv) {
         if (!opened.has_value()) {
             telemetry_path.refused();
             if (!setup_refusal) report_path({}, path_failure(opened.error().code()));
-            if (opened.error().code() == aa::ErrorCode::restart_required) {
+            bool exit_now = opened.error().code() == aa::ErrorCode::restart_required;
+#ifdef AA_DISPLAY_ZERO_COPY
+            exit_now = exit_now && !terminal_report.active(); // it exits after its report
+#endif
+            if (exit_now) {
                 QTimer::singleShot(0, &app, [&app] { app.exit(aa::display::kRestartRequiredExit); });
             }
             return opened;
@@ -1107,6 +1112,18 @@ int display_main(int argc, char** argv) {
             telemetry_reported = true;
             widget.set_error("telemetry failure: events undelivered");
         }
+#ifdef AA_DISPLAY_ZERO_COPY
+        // Restart exit: no more decoding, only the terminal path report.
+        if (terminal_report.active()) {
+            const bool done = !client || terminal_report.step(
+                path_reports, video_projection, aa::display::TerminalReportExit::Clock::now(),
+                [&](std::uint64_t projection, std::string_view path, std::string_view cause) {
+                    return client->report_video_path(projection, path, cause, operator_path);
+                });
+            if (done) app.exit(aa::display::kRestartRequiredExit);
+            return;
+        }
+#endif
         if (controller.has_value()) {
             if (client && controller->state() != DisplayState::unavailable) {
                 for (int drained = 0; drained < 8; ++drained) {
@@ -1163,13 +1180,24 @@ int display_main(int argc, char** argv) {
                         QCoreApplication::exit(1);
                     }
                     if (effective_path.load() == VideoPath::gpu_zero_copy && code == aa::ErrorCode::restart_required) {
+#ifdef AA_DISPLAY_ZERO_COPY
+                        restart_for_latch("decoder_restart_required");
+#else
                         QCoreApplication::exit(aa::display::kRestartRequiredExit);
+#endif
                     }
                 }
             }
             // An old zero-copy owner still retiring holds the path report
             // back (a live switch stays applying); the restart latch exits.
             bool hold_path_report = false;
+            const auto terminal_started = [&] {
+#ifdef AA_DISPLAY_ZERO_COPY
+                return terminal_report.active();
+#else
+                return false;
+#endif
+            };
 #ifdef AA_DISPLAY_ZERO_COPY
             switch (decoder_path_watch.tick(std::chrono::steady_clock::now())) {
             case aa::display::DecoderPathTick::report: break;
@@ -1185,7 +1213,7 @@ int display_main(int argc, char** argv) {
             }
             if (video_projection != 0 && (state == DisplayState::idle || state == DisplayState::unavailable)) {
                 reset_video_projection();
-            } else if (client && video_projection != 0 && !hold_path_report) {
+            } else if (client && video_projection != 0 && !hold_path_report && !terminal_started()) {
                 const auto sent = path_reports.flush(
                     video_projection, aa::display::VideoPathReportQueue::Clock::now,
                     [&](std::uint64_t projection, std::string_view path, std::string_view cause) {

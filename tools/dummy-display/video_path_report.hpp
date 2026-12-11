@@ -59,6 +59,13 @@ public:
         next_attempt_.reset();
     }
 
+    // A result is queued and not yet delivered.
+    [[nodiscard]] bool pending() const noexcept { return latest_.has_value() && next_attempt_.has_value(); }
+    // The next flush sends at once, whatever backoff an earlier failure set.
+    void expedite() noexcept {
+        if (pending()) next_attempt_ = Clock::time_point::min();
+    }
+
 private:
     struct Report {
         std::uint64_t projection;
@@ -67,6 +74,40 @@ private:
     };
     std::optional<Report> latest_;
     std::optional<Clock::time_point> next_attempt_;
+};
+
+// Review of #366 round 5: the last report before a restart exit. The display
+// stops decoding and calls step() from its pump: each attempt ignores the
+// queue's backoff, attempts repeat every kRetry, and the display may exit once
+// the report is delivered or rejected, the projection is gone, or kDeadline
+// has passed. Never waits.
+class TerminalReportExit final {
+public:
+    using Clock = VideoPathReportQueue::Clock;
+    static constexpr auto kDeadline = std::chrono::milliseconds{500};
+    static constexpr auto kRetry = std::chrono::milliseconds{50};
+
+    void begin(Clock::time_point now) {
+        if (active()) return;
+        deadline_ = now + kDeadline;
+        next_ = now;
+    }
+    [[nodiscard]] bool active() const noexcept { return deadline_.has_value(); }
+
+    // True when the display may exit.
+    [[nodiscard]] bool step(VideoPathReportQueue& queue, std::uint64_t projection, Clock::time_point now,
+                            const auto& send) {
+        if (projection == 0 || !queue.pending() || now >= *deadline_) return true;
+        if (now < next_) return false;
+        next_ = now + kRetry;
+        queue.expedite();
+        static_cast<void>(queue.flush(projection, [now] { return now; }, send));
+        return !queue.pending();
+    }
+
+private:
+    std::optional<Clock::time_point> deadline_;
+    Clock::time_point next_{};
 };
 
 // Adds the effective path to a video_* telemetry record (gpu-video.md §10).
