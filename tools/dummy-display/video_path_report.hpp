@@ -24,8 +24,8 @@ public:
 
     // Returns true on a new result, including a refusal with an empty path.
     [[nodiscard]] bool update(std::uint64_t projection, std::string_view path, std::string_view cause) {
-        if (projection == 0) return false;
-        if (latest_ && latest_->projection != projection) reset();
+        if (projection == 0 || sealed_) return false;
+        if (latest_ && latest_->projection != projection) clear();
         if (latest_ && latest_->path == path && latest_->cause == cause) return false;
         latest_ = Report{projection, std::string{path}, std::string{cause}};
         if (!next_attempt_) next_attempt_ = Clock::time_point::min();
@@ -36,7 +36,7 @@ public:
     [[nodiscard]] core::Result<void> flush(std::uint64_t projection, const auto& now, const auto& send) {
         if (!latest_) return {};
         if (latest_->projection != projection) {
-            reset();
+            clear();
             return {};
         }
         if (!next_attempt_ || now() < *next_attempt_) return {};
@@ -50,15 +50,17 @@ public:
             next_attempt_ = now() + kRetryInterval;
         } else {
             // The receiver rejects a report whose projection already ended.
-            reset();
+            clear();
         }
         return sent;
     }
 
     void reset() noexcept {
-        latest_.reset();
-        next_attempt_.reset();
+        if (!sealed_) clear();
     }
+    // Review of #366 round 7: the restart exit's terminal report is the last
+    // one. Later updates and resets are ignored; flush still delivers it.
+    void seal() noexcept { sealed_ = true; }
 
     // A result is queued and not yet delivered.
     [[nodiscard]] bool pending() const noexcept { return latest_.has_value() && next_attempt_.has_value(); }
@@ -68,6 +70,11 @@ public:
     }
 
 private:
+    void clear() noexcept {
+        latest_.reset();
+        next_attempt_.reset();
+    }
+
     struct Report {
         std::uint64_t projection;
         std::string path;
@@ -75,6 +82,7 @@ private:
     };
     std::optional<Report> latest_;
     std::optional<Clock::time_point> next_attempt_;
+    bool sealed_{};
 };
 
 // Review of #366 rounds 5-6: the last report before a restart exit. The exit

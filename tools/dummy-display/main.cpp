@@ -145,17 +145,20 @@ public:
     ControlWiring(std::optional<aa::display::DisplayController>& controller,
                   aa::ipc::VideoSocketPath video, aa::display::qt_adapter::ProjectionWidget& widget,
                   ErrorReporter& errors, aa::display::TelemetryWriter& diagnostics,
-                  std::function<void()> reset_video_projection)
+                  std::function<void()> reset_video_projection, std::function<bool()> accepting)
         : controller_(controller), video_(std::move(video)), widget_(widget), errors_(errors),
-          diagnostics_(diagnostics), reset_video_projection_(std::move(reset_video_projection)) {}
+          diagnostics_(diagnostics), reset_video_projection_(std::move(reset_video_projection)),
+          accepting_(std::move(accepting)) {}
 
     void on_start_projection() override {
+        if (!accepting_()) return;
         if (controller_ && controller_->state() == DisplayState::idle) reset_video_projection_();
         report("StartProjection", controller_ ? controller_->start_projection(video_)
                                                : unavailable());
     }
 
     void on_stop_projection() override {
+        if (!accepting_()) return;
         const auto stopped = controller_ ? controller_->stop_projection() : unavailable();
         if (controller_ && (controller_->state() == DisplayState::idle ||
                             controller_->state() == DisplayState::unavailable)) {
@@ -199,6 +202,7 @@ private:
     ErrorReporter& errors_;
     aa::display::TelemetryWriter& diagnostics_;
     std::function<void()> reset_video_projection_;
+    std::function<bool()> accepting_; // false during a restart exit
 };
 
 aa::display::testcontrol::Status probe_status(
@@ -606,6 +610,7 @@ int display_main(int argc, char** argv) {
         path_running = false;
         telemetry_path.refused();
         report_path({}, "restart_required");
+        path_reports.seal();
         static_cast<void>(telemetry.enqueue("{\"event\":\"video_path_restart_required\",\"cause\":\"" +
                                             std::string{cause} + "\"}"));
     };
@@ -625,6 +630,16 @@ int display_main(int argc, char** argv) {
         *aa::consumer::gpu::GpuPathState::process(),
         owner_timing.final_pickup + owner_timing.teardown + owner_timing.call_limit};
 #endif
+    // Review of #366 round 7: during a restart exit the display takes no new
+    // work (apply, path or profile choices, receiver options, projection
+    // start/stop, test-control settings).
+    const auto accepting_work = [&] {
+#ifdef AA_DISPLAY_ZERO_COPY
+        return !terminal_report.active();
+#else
+        return true;
+#endif
+    };
     bool contract_phones_list = false;
     bool contract_pairing_outcomes = false;
     bool contract_projection_mode = false;
@@ -930,11 +945,11 @@ int display_main(int argc, char** argv) {
         poll_receiver();
         receiver_timer.start();
     });
-    ControlWiring controls{controller, video_path, widget, *errors, diagnostics, reset_video_projection};
+    ControlWiring controls{controller, video_path, widget, *errors, diagnostics, reset_video_projection, accepting_work};
     widget.set_projection_control(&controls);
 
     const auto toggle_receiver_option = [&](std::string_view transport) {
-        if (!client || !controller) return;
+        if (!client || !controller || !accepting_work()) return;
         const auto caps = client->get_capabilities();
         if (!caps) {
             errors->report("capabilities", caps.error().code());
@@ -970,6 +985,7 @@ int display_main(int argc, char** argv) {
 
     aa::display::ProfileNoticeMonitor profile_notice;
     const auto choose_video = [&](bool path) {
+        if (!accepting_work()) return;
         if (!client || !contract_video_settings) {
             widget.set_error("Receiver does not support video settings");
             return;
@@ -1081,6 +1097,7 @@ int display_main(int argc, char** argv) {
         }
     });
     const auto apply_now = [&]() -> aa::core::Result<std::string> {
+        if (!accepting_work()) return aa::Error{aa::ErrorCode::restart_required};
         if (!client || !contract_apply_now) {
             widget.set_error("Receiver does not support applying settings now");
             return aa::Error{aa::ErrorCode::session_illegal_transition};
@@ -1254,10 +1271,14 @@ int display_main(int argc, char** argv) {
             &telemetry);
         control->set_description_hook([&](const std::map<std::string, std::string>& fields)
                                           -> std::optional<aa::core::Result<void>> {
+            if (!accepting_work()) return aa::core::Result<void>{aa::Error{aa::ErrorCode::restart_required}};
             if (!client || !contract_display_description) return std::nullopt;
             return client->set_display_description(fields);
         });
         control->set_settings_hook([&](const std::vector<std::string>& tok) -> std::optional<std::string> {
+            if (!accepting_work()) {
+                return std::string{"{\"event\":\"err\",\"reason\":\"restart_pending\"}"}; // input is never echoed
+            }
             if (tok[0] == "apply" && tok.size() == 1) {
                 const auto outcome = apply_now();
                 return outcome ? "{\"event\":\"ok\",\"cmd\":\"apply\",\"outcome\":\"" + outcome.value() + "\"}"

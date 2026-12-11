@@ -1915,6 +1915,38 @@ TEST(DummyDisplayContractRender, AReceiverLostDuringTheRestartExitStillExits) {
     }
 }
 
+// Review of #366 round 7: an apply (F4 or test-control) during the terminal
+// delivery resets the queue and queues a new attempt. Once the restart exit
+// sealed the queue, neither touches it, and restart_required still goes out.
+TEST(DummyDisplayContractRender, AnApplyDuringTheRestartExitDoesNotDropTheTerminalReport) {
+    constexpr std::uint64_t projection = 42;
+    TerminalReportExit::Clock::time_point now{std::chrono::seconds{100}};
+    std::vector<std::string> sent;
+    bool fail = true;
+    const auto send = [&](std::uint64_t, std::string_view path, std::string_view cause) -> aa::core::Result<void> {
+        sent.push_back(std::string{path} + "/" + std::string{cause});
+        if (fail) return aa::Error{ErrorCode::timeout};
+        return {};
+    };
+    int exits = 0;
+    VideoPathReportQueue reports;
+    ASSERT_TRUE(reports.update(projection, "", "restart_required"));
+    reports.seal();
+    TerminalReportExit exit{[&] { ++exits; }};
+    exit.begin(now, [](std::chrono::milliseconds, std::function<void()>) {});
+    exit.step(reports, projection, now, send); // the first attempt fails
+    for (int apply = 0; apply < 3; ++apply) {
+        reports.reset(); // what apply_now() did before reopening
+        EXPECT_FALSE(reports.update(projection, "nvdec_cpu", ""));
+        EXPECT_TRUE(reports.pending());
+    }
+    fail = false;
+    now += TerminalReportExit::kRetry;
+    exit.step(reports, projection, now, send);
+    EXPECT_EQ(exits, 1);
+    EXPECT_EQ(sent, (std::vector<std::string>{"/restart_required", "/restart_required"}));
+}
+
 TEST(DummyDisplayContractRender, PathReportQueueReplacesPendingReportsAndDiscardsRetiredProjections) {
     VideoPathReportQueue reports;
     constexpr std::uint64_t projection = 42;
