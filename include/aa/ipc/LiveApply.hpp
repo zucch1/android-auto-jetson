@@ -245,6 +245,8 @@ private:
     [[nodiscard]] SessionKey session_key() const;
     // Fails a relink wait whose phone session ended or was replaced.
     void expire_link_wait();
+    // Settles the insets part for a latest target the phone already lays out.
+    void insets_match(const Insets& reference);
     [[nodiscard]] std::optional<config::ScreenExtent> selected_stream() const;
     // The phone already lays out `reference` (scaled) on `stream`, or on
     // what it last confirmed when no stream is selected.

@@ -1503,6 +1503,34 @@ TEST(LiveApply, AnIdenticalApplyJoinsTheRelinkWait) {
     }
 }
 
+TEST(LiveApply, ALatestTargetThePhoneAdvertisedIsApplied) {
+    // #367 round 5 (bot P2): the relink advertised the launch screen, so
+    // the insets part failed while the path still switched; saving the
+    // launch insets again makes the latest target what the phone lays out.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));  // pending throughout
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    rig.apply.link_reset(rig.now);
+    rig.advertise(0, rig.now);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    ASSERT_TRUE(rig.launch.content_insets.value_or(ScreenInsets{}) == ScreenInsets{});
+    rig.insets(0);  // the launch screen's insets
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 2U);  // nothing sent live: the worker's next
+    EXPECT_TRUE(rig.sent.back().discovery_only);  // link advertises the plan
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("path"), "switching");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished.back(), "applied");
+}
+
 TEST(LiveApply, AFailedDiscoveryOnlySendIsRetriedAtTheNextTick) {
     // Bot round 2 P3: the worker must still get the latest plan.
     const auto [base, twin] = round2::rounding_twins();

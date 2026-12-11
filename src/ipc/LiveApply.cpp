@@ -161,7 +161,7 @@ void LiveApply::plan_insets(std::optional<Viewport> viewport, Clock::time_point 
     if (link_wait_ && insets_.state == State::in_progress && insets_target_ == *reference) return;
     insets_target_ = *reference;  // the open batch settles against the latest plan
     if (!insets_in_flight_ && !insets_desired_ && phone_matches(*reference, selected_stream())) {
-        update_discovery(*reference);  // a later link still advertises the plan (#367)
+        insets_match(*reference);
         return;
     }
     link_wait_.reset();  // this plan replaces what the new link may have
@@ -170,6 +170,20 @@ void LiveApply::plan_insets(std::optional<Viewport> viewport, Clock::time_point 
     insets_desired_ = Desired{*reference, session_key(), next_desired_seq_++, now + kStreamWaitTimeout};
     insets_ = {State::in_progress, {}};
     reconcile_insets(now);
+}
+
+void LiveApply::insets_match(const Insets& reference) {
+    // The latest target is what the phone lays out (confirmed or advertised):
+    // nothing to send. The insets part is applied when this batch got the
+    // phone there or reported a failure for an earlier target (#367 round 5);
+    // a target that never went out leaves no trace (review of #356 round 5
+    // P2-4).
+    if (insets_confirmed_ || insets_.state == State::failed) {
+        insets_ = {State::applied, {}};
+    } else {
+        insets_ = Axis{};
+    }
+    update_discovery(reference);  // a later link still advertises the plan (#367)
 }
 
 void LiveApply::reconcile_insets(Clock::time_point now, bool dispatch) {
@@ -197,14 +211,7 @@ void LiveApply::reconcile_insets(Clock::time_point now, bool dispatch) {
     if (insets_in_flight_ || !dispatch) return;  // its answer comes first
     const auto stream = selected_stream();
     if (phone_matches(insets_desired_->reference, stream)) {
-        // Nothing to send. Applied only when this batch's sends got the phone
-        // there; a target that never went out leaves no trace (round 5 P2-4).
-        if (insets_confirmed_) {
-            insets_ = {State::applied, {}};
-        } else {
-            insets_ = Axis{};
-        }
-        update_discovery(insets_desired_->reference);
+        insets_match(insets_desired_->reference);
         insets_desired_.reset();
         return;
     }
