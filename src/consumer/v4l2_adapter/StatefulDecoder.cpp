@@ -105,6 +105,10 @@ int StatefulDecoder::set_codec_control(std::uint32_t id, std::int32_t value) {
     return errno != 0 ? errno : -1;
 }
 
+int StatefulDecoder::own_export(int exported) const noexcept {
+    return library_owns_exports_ ? ::fcntl(exported, F_DUPFD_CLOEXEC, 0) : exported;
+}
+
 Io StatefulDecoder::failed(const char* name) {
     last_error_ = std::string{name} + ":errno=" + std::to_string(errno);
     return Io::failed;
@@ -120,109 +124,137 @@ std::variant<std::unique_ptr<StatefulDecoder>, Refusal> StatefulDecoder::open(
         return Refusal{GpuRefusal::codec_unsupported, "codec"};
     }
     std::unique_ptr<StatefulDecoder> decoder{new StatefulDecoder{std::move(device)}};
-    decoder->fd_ = decoder->device_->open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-    if (decoder->fd_ < 0) {
-        return missing("decoder_open:errno=" + std::to_string(errno));
-    }
-    // The coded format the decoder offers (E3 recorded 'H265' where the UAPI
-    // names 'HEVC'); S_FMT must keep it.
-    std::vector<std::uint32_t> offered;
-    for (std::uint32_t index = 0; index < 64; ++index) {
-        v4l2_fmtdesc description{};
-        description.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-        description.index = index;
-        if (decoder->xioctl(VIDIOC_ENUM_FMT, &description) != 0) {
-            break;
+    // Every refusal below tears the half-open decoder down here: a teardown
+    // that cannot finish (a refused free, an export of unknown owner, a stall)
+    // keeps its node and buffers, and says so as restart_required, so the
+    // caller latches a process restart instead of leaking one per open.
+    const auto refused = [&]() -> std::optional<Refusal> {
+        decoder->fd_ = decoder->device_->open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (decoder->fd_ < 0) {
+            return missing("decoder_open:errno=" + std::to_string(errno));
         }
-        offered.push_back(description.pixelformat);
-    }
-    const std::vector<std::uint32_t> preferred = codec == protocol::VideoCodec::h264
-        ? std::vector<std::uint32_t>{V4L2_PIX_FMT_H264}
-        : std::vector<std::uint32_t>{V4L2_PIX_FMT_HEVC, v4l2_fourcc('H', '2', '6', '5')};
-    const auto chosen = std::find_first_of(preferred.begin(), preferred.end(), offered.begin(), offered.end());
-    if (chosen == preferred.end()) {
-        return Refusal{GpuRefusal::codec_unsupported, "decoder_offers_no_format"};
-    }
-    v4l2_format format{};
-    format.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-    format.fmt.pix_mp.pixelformat = *chosen;
-    format.fmt.pix_mp.num_planes = 1;
-    format.fmt.pix_mp.plane_fmt[0].sizeimage = static_cast<std::uint32_t>(output_bytes);
-    if (!decoder->call(VIDIOC_S_FMT, &format, "S_FMT(OUTPUT)")) {
-        return missing(decoder->last_error_);
-    }
-    if (format.fmt.pix_mp.pixelformat != *chosen) {
-        return Refusal{GpuRefusal::codec_unsupported, "format_replaced:" + fourcc_text(format.fmt.pix_mp.pixelformat)};
-    }
-    // The input mode, between the OUTPUT format and its buffers (measured, see
-    // above). It lasts for the handle, restarts included.
-    InputModeResult& result = decoder->input_mode_;
-    if (mode.complete_frames) {
-        result.complete_frames_errno = decoder->set_codec_control(kNvDisableCompleteFrameInput, 0);
-        result.complete_frames =
-            result.complete_frames_errno == 0 ? ControlResult::applied : ControlResult::refused;
-    }
-    if (mode.disable_dpb) {
-        result.disable_dpb_errno = decoder->set_codec_control(kNvDisableDpb, 1);
-        result.disable_dpb = result.disable_dpb_errno == 0 ? ControlResult::applied : ControlResult::refused;
-    }
-    v4l2_requestbuffers request{};
-    request.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-    request.memory = V4L2_MEMORY_MMAP;
-    request.count = output_buffers;
-    if (!decoder->call(VIDIOC_REQBUFS, &request, "REQBUFS(OUTPUT)") || request.count == 0
-        || request.count > kMaxCaptureBuffers) {
-        return missing("output_buffers:" + decoder->last_error_);
-    }
-    decoder->output_capacity_ = output_bytes;
-    for (std::uint32_t index = 0; index < request.count; ++index) {
-        v4l2_plane planes[VIDEO_MAX_PLANES]{};
-        v4l2_buffer buffer{};
-        buffer.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-        buffer.memory = V4L2_MEMORY_MMAP;
-        buffer.index = index;
-        buffer.length = 1;
-        buffer.m.planes = planes;
-        if (!decoder->call(VIDIOC_QUERYBUF, &buffer, "QUERYBUF(OUTPUT)")) {
+        // The coded format the decoder offers (E3 recorded 'H265' where the UAPI
+        // names 'HEVC'); S_FMT must keep it.
+        std::vector<std::uint32_t> offered;
+        for (std::uint32_t index = 0; index < 64; ++index) {
+            v4l2_fmtdesc description{};
+            description.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+            description.index = index;
+            if (decoder->xioctl(VIDIOC_ENUM_FMT, &description) != 0) {
+                break;
+            }
+            offered.push_back(description.pixelformat);
+        }
+        const std::vector<std::uint32_t> preferred = codec == protocol::VideoCodec::h264
+            ? std::vector<std::uint32_t>{V4L2_PIX_FMT_H264}
+            : std::vector<std::uint32_t>{V4L2_PIX_FMT_HEVC, v4l2_fourcc('H', '2', '6', '5')};
+        const auto chosen = std::find_first_of(preferred.begin(), preferred.end(), offered.begin(), offered.end());
+        if (chosen == preferred.end()) {
+            return Refusal{GpuRefusal::codec_unsupported, "decoder_offers_no_format"};
+        }
+        v4l2_format format{};
+        format.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+        format.fmt.pix_mp.pixelformat = *chosen;
+        format.fmt.pix_mp.num_planes = 1;
+        format.fmt.pix_mp.plane_fmt[0].sizeimage = static_cast<std::uint32_t>(output_bytes);
+        if (!decoder->call(VIDIOC_S_FMT, &format, "S_FMT(OUTPUT)")) {
             return missing(decoder->last_error_);
         }
-        // §13: the negotiated access-unit limit must fit the real allocation.
-        if (planes[0].length < output_bytes) {
-            return Refusal{GpuRefusal::codec_unsupported,
-                           "output_buffer_too_small:" + std::to_string(planes[0].length)};
+        if (format.fmt.pix_mp.pixelformat != *chosen) {
+            return Refusal{GpuRefusal::codec_unsupported, "format_replaced:" + fourcc_text(format.fmt.pix_mp.pixelformat)};
         }
-        // v4l2_mmap of OUTPUT buffers fails with ENODEV on this decoder;
-        // EXPBUF + mmap works (E3).
-        v4l2_exportbuffer exported{};
-        exported.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-        exported.index = index;
-        exported.flags = O_RDWR | O_CLOEXEC;
-        if (!decoder->call(VIDIOC_EXPBUF, &exported, "EXPBUF(OUTPUT)")) {
+        // The input mode, between the OUTPUT format and its buffers (measured, see
+        // above). It lasts for the handle, restarts included.
+        InputModeResult& result = decoder->input_mode_;
+        if (mode.complete_frames) {
+            result.complete_frames_errno = decoder->set_codec_control(kNvDisableCompleteFrameInput, 0);
+            result.complete_frames =
+                result.complete_frames_errno == 0 ? ControlResult::applied : ControlResult::refused;
+        }
+        if (mode.disable_dpb) {
+            result.disable_dpb_errno = decoder->set_codec_control(kNvDisableDpb, 1);
+            result.disable_dpb = result.disable_dpb_errno == 0 ? ControlResult::applied : ControlResult::refused;
+        }
+        v4l2_requestbuffers request{};
+        request.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+        request.memory = V4L2_MEMORY_MMAP;
+        request.count = output_buffers;
+        const bool requested = decoder->call(VIDIOC_REQBUFS, &request, "REQBUFS(OUTPUT)");
+        decoder->output_allocated_ = requested && request.count != 0;
+        if (!requested || request.count == 0 || request.count > kMaxCaptureBuffers) {
+            return missing("output_buffers:" + decoder->last_error_);
+        }
+        decoder->output_capacity_ = output_bytes;
+        for (std::uint32_t index = 0; index < request.count; ++index) {
+            v4l2_plane planes[VIDEO_MAX_PLANES]{};
+            v4l2_buffer buffer{};
+            buffer.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+            buffer.memory = V4L2_MEMORY_MMAP;
+            buffer.index = index;
+            buffer.length = 1;
+            buffer.m.planes = planes;
+            if (!decoder->call(VIDIOC_QUERYBUF, &buffer, "QUERYBUF(OUTPUT)")) {
+                return missing(decoder->last_error_);
+            }
+            // §13: the negotiated access-unit limit must fit the real allocation.
+            if (planes[0].length < output_bytes) {
+                return Refusal{GpuRefusal::codec_unsupported,
+                               "output_buffer_too_small:" + std::to_string(planes[0].length)};
+            }
+            // v4l2_mmap of OUTPUT buffers fails with ENODEV on this decoder;
+            // EXPBUF + mmap works (E3).
+            v4l2_exportbuffer exported{};
+            exported.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+            exported.index = index;
+            exported.flags = O_RDWR | O_CLOEXEC;
+            if (!decoder->call(VIDIOC_EXPBUF, &exported, "EXPBUF(OUTPUT)")) {
+                return missing(decoder->last_error_);
+            }
+            if (index == 0) {
+                // Who owns an export (#354): the kernel hands out a new fd on each
+                // call, NVIDIA's libv4l2 its own fd, the same number every time.
+                // Until the second call answers, the first export is held as of
+                // unknown ownership; close() settles it.
+                decoder->unprobed_export_ = exported.fd;
+                if (!decoder->probe_export_ownership()) {
+                    return missing(decoder->last_error_);
+                }
+                decoder->unprobed_export_ = -1; // recorded below, as its owner says
+            }
+            Output output;
+            output.fd = decoder->own_export(exported.fd);
+            if (output.fd < 0) {
+                return missing("dup(OUTPUT):errno=" + std::to_string(errno));
+            }
+            output.length = planes[0].length;
+            output.map = mmap(nullptr, output.length, PROT_READ | PROT_WRITE, MAP_SHARED, output.fd, 0);
+            if (output.map == MAP_FAILED) {
+                ::close(output.fd);
+                return missing("mmap(OUTPUT):errno=" + std::to_string(errno));
+            }
+            decoder->outputs_.push_back(output);
+        }
+        v4l2_event_subscription source_change{};
+        source_change.type = V4L2_EVENT_SOURCE_CHANGE;
+        if (!decoder->call(VIDIOC_SUBSCRIBE_EVENT, &source_change, "SUBSCRIBE_EVENT(SOURCE_CHANGE)")) {
             return missing(decoder->last_error_);
         }
-        Output output;
-        output.fd = exported.fd;
-        output.length = planes[0].length;
-        output.map = mmap(nullptr, output.length, PROT_READ | PROT_WRITE, MAP_SHARED, output.fd, 0);
-        if (output.map == MAP_FAILED) {
-            ::close(output.fd);
-            return missing("mmap(OUTPUT):errno=" + std::to_string(errno));
+        v4l2_event_subscription end_of_stream{};
+        end_of_stream.type = V4L2_EVENT_EOS;
+        static_cast<void>(decoder->xioctl(VIDIOC_SUBSCRIBE_EVENT, &end_of_stream)); // recorded only
+        int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+        if (!decoder->call(VIDIOC_STREAMON, &type, "STREAMON(OUTPUT)")) {
+            return missing(decoder->last_error_);
         }
-        decoder->outputs_.push_back(output);
+        return std::nullopt;
+    }();
+    if (!refused) {
+        return decoder;
     }
-    v4l2_event_subscription source_change{};
-    source_change.type = V4L2_EVENT_SOURCE_CHANGE;
-    if (!decoder->call(VIDIOC_SUBSCRIBE_EVENT, &source_change, "SUBSCRIBE_EVENT(SOURCE_CHANGE)")) {
-        return missing(decoder->last_error_);
+    if (!decoder->close()) {
+        return Refusal{GpuRefusal::restart_required, "decoder_teardown_unresolved:" + describe(*refused)};
     }
-    v4l2_event_subscription end_of_stream{};
-    end_of_stream.type = V4L2_EVENT_EOS;
-    static_cast<void>(decoder->xioctl(VIDIOC_SUBSCRIBE_EVENT, &end_of_stream)); // recorded only
-    int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
-    if (!decoder->call(VIDIOC_STREAMON, &type, "STREAMON(OUTPUT)")) {
-        return missing(decoder->last_error_);
-    }
-    return decoder;
+    return *refused;
 }
 
 StatefulDecoder::~StatefulDecoder() { close(); }
@@ -235,6 +267,46 @@ void StatefulDecoder::stream_off() noexcept {
     capture_streaming_ = false;
 }
 
+bool StatefulDecoder::probe_export_ownership() noexcept {
+    v4l2_exportbuffer again{};
+    again.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+    again.index = 0;
+    again.flags = O_RDWR | O_CLOEXEC;
+    if (!call(VIDIOC_EXPBUF, &again, "EXPBUF(OUTPUT)")) {
+        return false;
+    }
+    library_owns_exports_ = again.fd == unprobed_export_;
+    if (!library_owns_exports_) {
+        ::close(again.fd);
+    }
+    return true;
+}
+
+bool StatefulDecoder::free_buffers() noexcept {
+    // REQBUFS(0) is where NVIDIA's libv4l2 destroys its buffers and closes the
+    // fds it answered EXPBUF with; it does not at v4l2_close (#354, measured).
+    // What this decoder holds are its own fds, so a GPU still sampling one
+    // keeps the memory. A refused free on an allocated queue leaves the
+    // library's buffers and fds in place: not reclaimed.
+    bool freed = true;
+    for (auto [type, allocated] : {std::pair{V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, &capture_allocated_},
+                                   std::pair{V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, &output_allocated_}}) {
+        if (!*allocated) {
+            continue;
+        }
+        v4l2_requestbuffers request{};
+        request.type = type;
+        request.memory = V4L2_MEMORY_MMAP;
+        request.count = 0;
+        if (call(VIDIOC_REQBUFS, &request, "REQBUFS(0)")) {
+            *allocated = false;
+        } else {
+            freed = false;
+        }
+    }
+    return freed;
+}
+
 bool StatefulDecoder::close() noexcept {
     if (abandoned_) {
         return false;
@@ -245,12 +317,24 @@ bool StatefulDecoder::close() noexcept {
     if (!device_->given_up()) {
         stream_off();
     }
-    // §9: a call that stalled before or during the STREAMOFFs, even one that
-    // returned late, leaves the decoder unproven: keep every fd and mapping.
-    if (device_->given_up()) {
+    // The first export's owner, if the open could not ask (#354 review): only
+    // then is it known whether this decoder may close it.
+    bool resolved = device_->given_up() || unprobed_export_ < 0 || probe_export_ownership();
+    if (resolved && !device_->given_up()) {
+        resolved = free_buffers();
+    }
+    // §9: a call that stalled before or during the STREAMOFFs or the frees,
+    // even one that returned late, leaves the decoder unproven, and so does a
+    // free the library refused or an export of unknown owner: keep every fd
+    // and mapping, and report the teardown unresolved.
+    if (device_->given_up() || !resolved) {
         abandoned_ = true;
         return false;
     }
+    if (unprobed_export_ >= 0 && !library_owns_exports_) {
+        ::close(unprobed_export_);
+    }
+    unprobed_export_ = -1;
     if (exports_owned_) {
         std::vector<int> closed;
         for (const auto& planes : captures_) {
@@ -422,6 +506,7 @@ std::variant<CaptureSetup, Refusal> StatefulDecoder::setup_capture(std::uint32_t
     if (!call(VIDIOC_REQBUFS, &request, "REQBUFS(CAPTURE)")) {
         return missing(last_error_);
     }
+    capture_allocated_ = request.count != 0;
     // §6: the progress reserve the decoder needs, plus the presenter credits.
     if (request.count < setup.min_buffers + kPresenterCredits || request.count > kMaxCaptureBuffers) {
         return unusable("budget");
@@ -451,9 +536,13 @@ std::variant<CaptureSetup, Refusal> StatefulDecoder::setup_capture(std::uint32_t
             if (!call(VIDIOC_EXPBUF, &exported, "EXPBUF(CAPTURE)")) {
                 return missing(last_error_);
             }
-            const auto identity = identity_of(exported.fd);
+            const int owned = own_export(exported.fd);
+            if (owned < 0) {
+                return missing("dup(CAPTURE):errno=" + std::to_string(errno));
+            }
+            const auto identity = identity_of(owned);
             Plane record;
-            record.fd = exported.fd;
+            record.fd = owned;
             record.data_offset = planes[plane].data_offset;
             if (identity) {
                 record.inode = identity->inode;
@@ -562,12 +651,12 @@ std::optional<PoolIdentities> StatefulDecoder::observe_identities() {
                 return std::nullopt;
             }
             const auto identity = identity_of(exported.fd);
-            // The library may hand back an fd it already gave us: never close it.
+            // The library's own fd is never ours to close; neither is one we hold.
             const bool held = std::any_of(captures_.begin(), captures_.end(), [&](const auto& planes) {
                 return std::any_of(planes.begin(), planes.end(),
                                    [&](const Plane& each) { return each.fd == exported.fd; });
             });
-            if (!held) {
+            if (!library_owns_exports_ && !held) {
                 ::close(exported.fd);
             }
             if (!identity) {

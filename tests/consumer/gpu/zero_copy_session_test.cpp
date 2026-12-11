@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iterator>
@@ -594,6 +595,126 @@ TEST(ZeroCopySession, OpensThroughTheQualifiedSequenceDrainsWithoutLastAndNeverP
     harness.session->close();
     EXPECT_EQ(harness.decoder->closes(), harness.decoder->opens());
     EXPECT_FALSE(harness.state->restart_required());
+}
+
+std::size_t open_fds() {
+    std::size_t count = 0;
+    for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator{"/proc/self/fd"}) {
+        ++count;
+    }
+    return count;
+}
+
+// #354: NVIDIA's libv4l2 answers EXPBUF with its own fd and closes it only
+// when REQBUFS(0) frees the buffers. The session closed those fds itself and
+// never freed the buffers, so the library still knew them by numbers that
+// nvvidconv's buffers got next (decode_failed after a switch to nvdec_cpu).
+// Whoever owns the exports, a session frees the buffers and closes exactly
+// what it opened.
+TEST(ZeroCopySession, ClosesOnlyItsOwnExportsWhenTheLibraryKeepsItsFds354) {
+    for (const bool library : {false, true}) {
+        SCOPED_TRACE(library);
+        const auto before = open_fds();
+        {
+            Harness harness{test::MockKnobs{.library_owned_exports = library}};
+            harness.release_delivered = true;
+            harness.open();
+            ASSERT_TRUE(harness.submit(idr_au()));
+            for (int i = 0; i < 5; ++i) {
+                ASSERT_TRUE(harness.submit(p_au()));
+            }
+            ASSERT_TRUE(harness.session->end_of_stream().has_value());
+            ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }));
+            ASSERT_TRUE(
+                harness.pump_until([&] { return harness.frames().size() >= 1 && harness.frames().back() == 6; }));
+            EXPECT_FALSE(harness.session->report().worker_fault) << harness.session->report().last_refusal;
+            harness.drop_pictures();
+            ASSERT_TRUE(harness.pump_until([&] { return harness.saw_event("gpu_pool_reclaimed"); }));
+            harness.session->close();
+            EXPECT_EQ(harness.decoder->closes(), harness.decoder->opens());
+            EXPECT_EQ(harness.decoder->library_fds_lost(), 0U);
+            EXPECT_EQ(harness.decoder->library_fds_leaked(), 0U);
+        }
+        EXPECT_EQ(open_fds(), before);
+    }
+}
+
+// Review of #366: a free the library refused leaves its buffers and fds, so the
+// session never counts the pool as reclaimed.
+TEST(ZeroCopySession, ARefusedFreeLeavesThePoolUnresolved) {
+    Harness harness{test::MockKnobs{.library_owned_exports = true, .refuse_free = true}};
+    harness.release_delivered = true;
+    harness.open();
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.session->end_of_stream().has_value());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->drained(); }));
+    harness.drop_pictures();
+    ASSERT_TRUE(harness.pump_until([&] { return harness.saw_event("gpu_pool_unresolved"); }));
+    EXPECT_FALSE(harness.saw_event("gpu_pool_reclaimed"));
+    EXPECT_EQ(harness.decoder->closes(), 0U);
+    EXPECT_EQ(harness.decoder->library_fds_lost(), 0U);
+    harness.session->close();
+}
+
+// Review of #366 round 2: an open that fails and cannot tear its decoder down
+// (the ownership probe fails twice, or the library refuses the free) keeps the
+// node and buffers for good, so it latches a process restart: later sessions
+// open nothing until then.
+TEST(ZeroCopySession, AFailedOpenThatCannotTearDownLatchesARestart) {
+    const std::vector<std::pair<const char*, test::MockKnobs>> faults{
+        {"probe", test::MockKnobs{.library_owned_exports = true, .fail_expbuf = {2, 3}}},
+        // EXPBUF of OUTPUT 1 fails the open; its free is then refused.
+        {"free", test::MockKnobs{.fail_expbuf = {3}, .refuse_free = true}},
+    };
+    for (const auto& [name, knobs] : faults) {
+        SCOPED_TRACE(name);
+        Harness harness{knobs};
+        harness.open();
+        ASSERT_TRUE(harness.submit(idr_au()));
+        ASSERT_TRUE(harness.pump_until([&] { return harness.saw_event("gpu_pool_unresolved"); }));
+        EXPECT_TRUE(harness.saw_event("decoder_teardown_unresolved"));
+        EXPECT_TRUE(harness.state->restart_required());
+        EXPECT_EQ(harness.session->report().opens, 0U);
+        EXPECT_EQ(harness.decoder->opens(), 1U);
+        EXPECT_EQ(harness.decoder->closes(), 0U);
+        EXPECT_EQ(harness.decoder->library_fds_lost(), 0U);
+        harness.session->close();
+        for (int session = 0; session < 2; ++session) {
+            Refusal refused;
+            const auto again = ZeroCopySession::open(harness.runtime(), harness.config(), &refused);
+            ASSERT_FALSE(again.has_value()) << session;
+            EXPECT_EQ(again.error().code(), ErrorCode::restart_required);
+            EXPECT_EQ(refused.cause, "restart_pending");
+        }
+        EXPECT_EQ(harness.decoder->opens(), 1U);
+    }
+}
+
+// Review of #366 round 3: a transient open failure (validation_timeout) whose
+// cleanup is refused (REQBUFS(0)) is terminal, so the next IDR opens nothing.
+TEST(ZeroCopySession, ATransientOpenFaultWithARefusedFreeIsTerminal) {
+    Harness harness{test::MockKnobs{.refuse_free = true, .no_source_change = true}};
+    auto config = harness.config();
+    config.timing.open_deadline = 300ms;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.saw_event("gpu_pool_unresolved"); }));
+    EXPECT_TRUE(harness.state->restart_required());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); }));
+    const auto report = harness.session->report();
+    EXPECT_EQ(report.last_refusal.rfind("restart_required (cause decoder_teardown_unresolved:", 0), 0U)
+        << report.last_refusal;
+    // A second IDR on the same session: refused, and no second device open.
+    const auto again = harness.submit(idr_au());
+    if (again.has_value()) {
+        static_cast<void>(harness.pump_until([] { return false; }, 500ms));
+    } else {
+        EXPECT_EQ(again.error().code(), ErrorCode::restart_required);
+    }
+    EXPECT_EQ(harness.decoder->opens(), 1U);
+    EXPECT_EQ(harness.decoder->closes(), 0U);
+    harness.session->close();
 }
 
 // §8 "Decoder input mode" -------------------------------------------------

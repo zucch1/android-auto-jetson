@@ -145,17 +145,20 @@ public:
     ControlWiring(std::optional<aa::display::DisplayController>& controller,
                   aa::ipc::VideoSocketPath video, aa::display::qt_adapter::ProjectionWidget& widget,
                   ErrorReporter& errors, aa::display::TelemetryWriter& diagnostics,
-                  std::function<void()> reset_video_projection)
+                  std::function<void()> reset_video_projection, std::function<bool()> accepting)
         : controller_(controller), video_(std::move(video)), widget_(widget), errors_(errors),
-          diagnostics_(diagnostics), reset_video_projection_(std::move(reset_video_projection)) {}
+          diagnostics_(diagnostics), reset_video_projection_(std::move(reset_video_projection)),
+          accepting_(std::move(accepting)) {}
 
     void on_start_projection() override {
+        if (!accepting_()) return;
         if (controller_ && controller_->state() == DisplayState::idle) reset_video_projection_();
         report("StartProjection", controller_ ? controller_->start_projection(video_)
                                                : unavailable());
     }
 
     void on_stop_projection() override {
+        if (!accepting_()) return;
         const auto stopped = controller_ ? controller_->stop_projection() : unavailable();
         if (controller_ && (controller_->state() == DisplayState::idle ||
                             controller_->state() == DisplayState::unavailable)) {
@@ -199,6 +202,7 @@ private:
     ErrorReporter& errors_;
     aa::display::TelemetryWriter& diagnostics_;
     std::function<void()> reset_video_projection_;
+    std::function<bool()> accepting_; // false during a restart exit
 };
 
 aa::display::testcontrol::Status probe_status(
@@ -588,6 +592,54 @@ int display_main(int argc, char** argv) {
         recommended_path = settings["recommended.path"];
         return {};
     };
+#ifdef AA_DISPLAY_ZERO_COPY
+    // Review of #366: once a decoder teardown is unresolved the process may
+    // not decode with NVIDIA again. Whenever the restart latch trips, the path
+    // is reported restart_required with its cause, never applied, and the
+    // display exits for a restart.
+    // The exit comes at most 500 ms later on its own timer, or at once if the
+    // receiver goes away; until then the pump stops decoding and only tries
+    // to deliver that report.
+    aa::display::TerminalReportExit terminal_report{[&app] { app.exit(aa::display::kRestartRequiredExit); }};
+    const auto restart_for_latch = [&](std::string_view cause) {
+        if (terminal_report.active()) return;
+        terminal_report.begin(aa::display::TerminalReportExit::Clock::now(),
+                              [&app](std::chrono::milliseconds delay, std::function<void()> fn) {
+                                  QTimer::singleShot(delay, &app, std::move(fn));
+                              });
+        path_running = false;
+        telemetry_path.refused();
+        report_path({}, "restart_required");
+        path_reports.seal();
+        static_cast<void>(telemetry.enqueue("{\"event\":\"video_path_restart_required\",\"cause\":\"" +
+                                            std::string{cause} + "\"}"));
+    };
+    // A live switch opens the new decoder first and closes the old one after
+    // it. When that close left the zero-copy teardown unresolved, the switch
+    // is not applied. An old owner that close() left running is watched on
+    // each pump turn (decoder_path_watch below).
+    config.after_decoder_replaced = [&]() -> aa::core::Result<void> {
+        if (!aa::consumer::gpu::GpuPathState::process()->restart_required()) return {};
+        restart_for_latch("video_path_switch_unresolved");
+        return aa::Error{aa::ErrorCode::restart_required};
+    };
+    // The owner's own bound: final pickup, then its teardown deadline, and
+    // one watched call that may be in progress at that deadline.
+    const aa::consumer::gpu::ZeroCopyTiming owner_timing{};
+    aa::display::DecoderPathWatch<aa::consumer::gpu::GpuPathState> decoder_path_watch{
+        *aa::consumer::gpu::GpuPathState::process(),
+        owner_timing.final_pickup + owner_timing.teardown + owner_timing.call_limit};
+#endif
+    // Review of #366 round 7: during a restart exit the display takes no new
+    // work (apply, path or profile choices, receiver options, projection
+    // start/stop, test-control settings).
+    const auto accepting_work = [&] {
+#ifdef AA_DISPLAY_ZERO_COPY
+        return !terminal_report.active();
+#else
+        return true;
+#endif
+    };
     bool contract_phones_list = false;
     bool contract_pairing_outcomes = false;
     bool contract_projection_mode = false;
@@ -610,6 +662,16 @@ int display_main(int argc, char** argv) {
         }
         bool setup_refusal = false;
         auto open = [&]() -> aa::core::Result<std::unique_ptr<aa::display::DecodeSession>> {
+#ifdef AA_DISPLAY_ZERO_COPY
+            // After an unresolved decoder teardown no NVIDIA decoder opens in
+            // this process (review of #366): terminal, the display restarts.
+            if (effective_config.backend != aa::consumer::DecodeBackend::software &&
+                aa::consumer::gpu::GpuPathState::process()->restart_required()) {
+                setup_refusal = true;
+                restart_for_latch("restart_pending");
+                return aa::Error{aa::ErrorCode::restart_required};
+            }
+#endif
             if (!dynamic_zero_copy) {
 #ifdef AA_DISPLAY_ZERO_COPY
                 if (managed_zero_copy) {
@@ -657,7 +719,11 @@ int display_main(int argc, char** argv) {
         if (!opened.has_value()) {
             telemetry_path.refused();
             if (!setup_refusal) report_path({}, path_failure(opened.error().code()));
-            if (opened.error().code() == aa::ErrorCode::restart_required) {
+            bool exit_now = opened.error().code() == aa::ErrorCode::restart_required;
+#ifdef AA_DISPLAY_ZERO_COPY
+            exit_now = exit_now && !terminal_report.active(); // it exits after its report
+#endif
+            if (exit_now) {
                 QTimer::singleShot(0, &app, [&app] { app.exit(aa::display::kRestartRequiredExit); });
             }
             return opened;
@@ -738,6 +804,17 @@ int display_main(int argc, char** argv) {
         if (client_disconnected) {
             detach();
         }
+#ifdef AA_DISPLAY_ZERO_COPY
+        // A restart exit: losing the receiver ends it, and nothing reattaches.
+        if (terminal_report.active()) {
+            if (controller && !client_disconnected && watcher.has_value()) {
+                const auto owner = watcher->receiver_owner();
+                if (!owner || !owner.value() || !controller->attached_to(*owner.value())) detach();
+            }
+            if (!controller) terminal_report.receiver_lost();
+            return;
+        }
+#endif
         if (!watcher.has_value()) {
             auto connected = ControlBusClient::connect(ControlBusClient::Signals::ignore);
             if (!connected.has_value()) {
@@ -868,11 +945,11 @@ int display_main(int argc, char** argv) {
         poll_receiver();
         receiver_timer.start();
     });
-    ControlWiring controls{controller, video_path, widget, *errors, diagnostics, reset_video_projection};
+    ControlWiring controls{controller, video_path, widget, *errors, diagnostics, reset_video_projection, accepting_work};
     widget.set_projection_control(&controls);
 
     const auto toggle_receiver_option = [&](std::string_view transport) {
-        if (!client || !controller) return;
+        if (!client || !controller || !accepting_work()) return;
         const auto caps = client->get_capabilities();
         if (!caps) {
             errors->report("capabilities", caps.error().code());
@@ -908,6 +985,7 @@ int display_main(int argc, char** argv) {
 
     aa::display::ProfileNoticeMonitor profile_notice;
     const auto choose_video = [&](bool path) {
+        if (!accepting_work()) return;
         if (!client || !contract_video_settings) {
             widget.set_error("Receiver does not support video settings");
             return;
@@ -1019,6 +1097,7 @@ int display_main(int argc, char** argv) {
         }
     });
     const auto apply_now = [&]() -> aa::core::Result<std::string> {
+        if (!accepting_work()) return aa::Error{aa::ErrorCode::restart_required};
         if (!client || !contract_apply_now) {
             widget.set_error("Receiver does not support applying settings now");
             return aa::Error{aa::ErrorCode::session_illegal_transition};
@@ -1065,6 +1144,20 @@ int display_main(int argc, char** argv) {
             telemetry_reported = true;
             widget.set_error("telemetry failure: events undelivered");
         }
+#ifdef AA_DISPLAY_ZERO_COPY
+        // Restart exit: no more decoding, only the terminal path report.
+        if (terminal_report.active()) {
+            if (!client) {
+                terminal_report.receiver_lost();
+                return;
+            }
+            terminal_report.step(path_reports, video_projection, aa::display::TerminalReportExit::Clock::now(),
+                                 [&](std::uint64_t projection, std::string_view path, std::string_view cause) {
+                                     return client->report_video_path(projection, path, cause, operator_path);
+                                 });
+            return;
+        }
+#endif
         if (controller.has_value()) {
             if (client && controller->state() != DisplayState::unavailable) {
                 for (int drained = 0; drained < 8; ++drained) {
@@ -1121,10 +1214,31 @@ int display_main(int argc, char** argv) {
                         QCoreApplication::exit(1);
                     }
                     if (effective_path.load() == VideoPath::gpu_zero_copy && code == aa::ErrorCode::restart_required) {
+#ifdef AA_DISPLAY_ZERO_COPY
+                        restart_for_latch("decoder_restart_required");
+#else
                         QCoreApplication::exit(aa::display::kRestartRequiredExit);
+#endif
                     }
                 }
             }
+            // An old zero-copy owner still retiring holds the path report
+            // back (a live switch stays applying); the restart latch exits.
+            bool hold_path_report = false;
+            const auto terminal_started = [&] {
+#ifdef AA_DISPLAY_ZERO_COPY
+                return terminal_report.active();
+#else
+                return false;
+#endif
+            };
+#ifdef AA_DISPLAY_ZERO_COPY
+            switch (decoder_path_watch.tick(std::chrono::steady_clock::now())) {
+            case aa::display::DecoderPathTick::report: break;
+            case aa::display::DecoderPathTick::hold: hold_path_report = true; break;
+            case aa::display::DecoderPathTick::restart: restart_for_latch(decoder_path_watch.cause()); break;
+            }
+#endif
             const auto state = controller->state();
             if (state != previous_state) widget.set_status(state);
             if (state != previous_state && (state == DisplayState::idle || state == DisplayState::unavailable)) {
@@ -1133,7 +1247,7 @@ int display_main(int argc, char** argv) {
             }
             if (video_projection != 0 && (state == DisplayState::idle || state == DisplayState::unavailable)) {
                 reset_video_projection();
-            } else if (client && video_projection != 0) {
+            } else if (client && video_projection != 0 && !hold_path_report && !terminal_started()) {
                 const auto sent = path_reports.flush(
                     video_projection, aa::display::VideoPathReportQueue::Clock::now,
                     [&](std::uint64_t projection, std::string_view path, std::string_view cause) {
@@ -1157,10 +1271,14 @@ int display_main(int argc, char** argv) {
             &telemetry);
         control->set_description_hook([&](const std::map<std::string, std::string>& fields)
                                           -> std::optional<aa::core::Result<void>> {
+            if (!accepting_work()) return aa::core::Result<void>{aa::Error{aa::ErrorCode::restart_required}};
             if (!client || !contract_display_description) return std::nullopt;
             return client->set_display_description(fields);
         });
         control->set_settings_hook([&](const std::vector<std::string>& tok) -> std::optional<std::string> {
+            if (!accepting_work()) {
+                return std::string{"{\"event\":\"err\",\"reason\":\"restart_pending\"}"}; // input is never echoed
+            }
             if (tok[0] == "apply" && tok.size() == 1) {
                 const auto outcome = apply_now();
                 return outcome ? "{\"event\":\"ok\",\"cmd\":\"apply\",\"outcome\":\"" + outcome.value() + "\"}"

@@ -54,8 +54,6 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
     viewport_.reset();
     idr_recovery_requested_.store(false);
     forced_keyframe_requested_.store(false);
-    // The next consumer is another display process (#354 is per process).
-    if (auto* video = video_policy()) video->end_consumer();
     events_.emit(StateChanged{ProjectionState::stopped, core::ConsumerId{}});
     events_.emit(DiagnosticEmitted{severity, reason, consumer.value});
 }

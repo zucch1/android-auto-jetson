@@ -1799,6 +1799,154 @@ TEST(DummyDisplayContractRender, PathAndRefusalReportsRetryWithoutAnotherDecoder
     }
 }
 
+// Review of #366 round 5: the restart exit's terminal report goes out despite
+// a retry backoff the queue inherited from an earlier failed report, survives
+// one transient failure, and the exit waits for it only up to the deadline.
+TEST(DummyDisplayContractRender, ARestartExitDeliversItsTerminalReportWithinTheDeadline) {
+    constexpr std::uint64_t projection = 42;
+    using Clock = TerminalReportExit::Clock;
+    Clock::time_point now{std::chrono::seconds{100}};
+    const auto clock = [&] { return now; };
+    std::vector<std::string> sent;
+    int transient = 0; // failures still to return
+    const auto send = [&](std::uint64_t, std::string_view path, std::string_view cause) -> aa::core::Result<void> {
+        sent.push_back(std::string{path} + "/" + std::string{cause});
+        if (transient > 0) {
+            --transient;
+            return aa::Error{ErrorCode::timeout};
+        }
+        return {};
+    };
+    // The single-shot timer the display arms: one deadline callback.
+    std::vector<std::pair<std::chrono::milliseconds, std::function<void()>>> timers;
+    const auto schedule = [&](std::chrono::milliseconds delay, std::function<void()> fn) {
+        timers.emplace_back(delay, std::move(fn));
+    };
+    int exits = 0;
+
+    // The nvdec_cpu success timed out once: the queue now backs off 500 ms.
+    VideoPathReportQueue reports;
+    ASSERT_TRUE(reports.update(projection, "nvdec_cpu", ""));
+    transient = 1;
+    ASSERT_FALSE(reports.flush(projection, clock, send));
+    // The latch trips: the terminal report replaces it, and the next send
+    // fails once more.
+    ASSERT_TRUE(reports.update(projection, "", "restart_required"));
+    EXPECT_TRUE(reports.flush(projection, clock, send)); // an ordinary flush sends nothing yet
+    EXPECT_EQ(sent.size(), 1U);
+    TerminalReportExit exit{[&] { ++exits; }};
+    exit.begin(now, schedule);
+    ASSERT_EQ(timers.size(), 1U);
+    EXPECT_EQ(timers[0].first, TerminalReportExit::kDeadline);
+    transient = 1;
+    exit.step(reports, projection, now, send); // sent at once, failed
+    ASSERT_EQ(sent.size(), 2U);
+    EXPECT_EQ(sent.back(), "/restart_required");
+    EXPECT_EQ(exits, 0);
+    now += std::chrono::milliseconds{10};
+    exit.step(reports, projection, now, send); // between attempts
+    EXPECT_EQ(sent.size(), 2U);
+    now += TerminalReportExit::kRetry;
+    exit.step(reports, projection, now, send); // delivered: exit
+    ASSERT_EQ(sent.size(), 3U);
+    EXPECT_EQ(sent.back(), "/restart_required");
+    EXPECT_EQ(exits, 1);
+    timers[0].second(); // the deadline timer still fires: no second exit
+    EXPECT_EQ(exits, 1);
+
+    // A receiver that never answers: the deadline timer exits.
+    VideoPathReportQueue silent;
+    ASSERT_TRUE(silent.update(projection, "", "restart_required"));
+    TerminalReportExit bounded{[&] { ++exits; }};
+    bounded.begin(now, schedule);
+    transient = 1000;
+    for (int pass = 0; pass < 5; ++pass) {
+        bounded.step(silent, projection, now, send);
+        now += TerminalReportExit::kRetry;
+    }
+    EXPECT_EQ(exits, 1);
+    timers.back().second();
+    EXPECT_EQ(exits, 2);
+
+    // The projection is gone: nothing to report, exit at once.
+    VideoPathReportQueue gone;
+    ASSERT_TRUE(gone.update(projection, "", "restart_required"));
+    TerminalReportExit ended{[&] { ++exits; }};
+    ended.begin(now, schedule);
+    const auto before = sent.size();
+    ended.step(gone, 0, now, send);
+    EXPECT_EQ(sent.size(), before);
+    EXPECT_EQ(exits, 3);
+}
+
+// Review of #366 round 6: the terminal report fails once, then the receiver
+// goes away before the next attempt (the pump stops and the client is gone).
+// Losing the receiver exits at once, and without it the deadline timer
+// would: the exit never depends on the pump.
+TEST(DummyDisplayContractRender, AReceiverLostDuringTheRestartExitStillExits) {
+    constexpr std::uint64_t projection = 42;
+    TerminalReportExit::Clock::time_point now{std::chrono::seconds{100}};
+    const auto fail = [](std::uint64_t, std::string_view, std::string_view) -> aa::core::Result<void> {
+        return aa::Error{ErrorCode::timeout};
+    };
+    for (const bool detach_seen : {true, false}) {
+        SCOPED_TRACE(detach_seen ? "receiver_lost" : "deadline");
+        std::function<void()> deadline;
+        int exits = 0;
+        VideoPathReportQueue reports;
+        ASSERT_TRUE(reports.update(projection, "", "restart_required"));
+        TerminalReportExit exit{[&] { ++exits; }};
+        exit.begin(now, [&](std::chrono::milliseconds delay, std::function<void()> fn) {
+            EXPECT_EQ(delay, TerminalReportExit::kDeadline);
+            deadline = std::move(fn);
+        });
+        exit.step(reports, projection, now, fail);
+        EXPECT_TRUE(reports.pending());
+        EXPECT_EQ(exits, 0);
+        // The pump stops: step() is never called again.
+        if (detach_seen) {
+            exit.receiver_lost();
+            EXPECT_EQ(exits, 1);
+        }
+        ASSERT_TRUE(deadline);
+        deadline();
+        EXPECT_EQ(exits, 1);
+        EXPECT_TRUE(exit.finished());
+    }
+}
+
+// Review of #366 round 7: an apply (F4 or test-control) during the terminal
+// delivery resets the queue and queues a new attempt. Once the restart exit
+// sealed the queue, neither touches it, and restart_required still goes out.
+TEST(DummyDisplayContractRender, AnApplyDuringTheRestartExitDoesNotDropTheTerminalReport) {
+    constexpr std::uint64_t projection = 42;
+    TerminalReportExit::Clock::time_point now{std::chrono::seconds{100}};
+    std::vector<std::string> sent;
+    bool fail = true;
+    const auto send = [&](std::uint64_t, std::string_view path, std::string_view cause) -> aa::core::Result<void> {
+        sent.push_back(std::string{path} + "/" + std::string{cause});
+        if (fail) return aa::Error{ErrorCode::timeout};
+        return {};
+    };
+    int exits = 0;
+    VideoPathReportQueue reports;
+    ASSERT_TRUE(reports.update(projection, "", "restart_required"));
+    reports.seal();
+    TerminalReportExit exit{[&] { ++exits; }};
+    exit.begin(now, [](std::chrono::milliseconds, std::function<void()>) {});
+    exit.step(reports, projection, now, send); // the first attempt fails
+    for (int apply = 0; apply < 3; ++apply) {
+        reports.reset(); // what apply_now() did before reopening
+        EXPECT_FALSE(reports.update(projection, "nvdec_cpu", ""));
+        EXPECT_TRUE(reports.pending());
+    }
+    fail = false;
+    now += TerminalReportExit::kRetry;
+    exit.step(reports, projection, now, send);
+    EXPECT_EQ(exits, 1);
+    EXPECT_EQ(sent, (std::vector<std::string>{"/restart_required", "/restart_required"}));
+}
+
 TEST(DummyDisplayContractRender, PathReportQueueReplacesPendingReportsAndDiscardsRetiredProjections) {
     VideoPathReportQueue reports;
     constexpr std::uint64_t projection = 42;
@@ -4406,6 +4554,96 @@ TEST(DummyDisplayContractRender, ARequestedReopenSurvivesAFailedPlanLookup) {
     ASSERT_TRUE(send_idr(3));
     ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
     EXPECT_EQ(opens, 2);  // and only once
+    EXPECT_TRUE(controller.value().stop_projection());
+}
+
+TEST(DummyDisplayContractRender, AHandoffWhoseOldTeardownIsUnresolvedIsNotApplied) {
+    // Review of #366 round 3: a live switch opens the new decoder, then closes
+    // the old one. When that close leaves the teardown unresolved (in the
+    // reference display: a refused REQBUFS(0) trips the restart latch), the
+    // after_decoder_replaced check fails the reopen instead of applying it.
+    OwnedRuntime runtime;
+    ASSERT_FALSE(runtime.path().empty());
+    auto service = ServiceHarness::start();
+    ASSERT_NE(service, nullptr);
+    auto client = ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    int opens = 0, closes = 0, submits = 0, eofs = 0;
+    bool latch = false;
+    std::vector<std::string> order;
+    // The first session stands in for zero copy: its close trips the latch.
+    class Unresolved final : public DecodeSession {
+    public:
+        Unresolved(DecodeSession* inner, bool* latch, std::vector<std::string>* order)
+            : inner_(inner), latch_(latch), order_(order) {}
+        aa::core::Result<void> submit(const aa::ipc::VideoAccessUnit& unit) override { return inner_->submit(unit); }
+        aa::core::Result<void> end_of_stream() override { return inner_->end_of_stream(); }
+        aa::core::Result<std::size_t> pump(Milliseconds wait) override { return inner_->pump(wait); }
+        const aa::consumer::DecodeReport& report() const noexcept override { return inner_->report(); }
+        void close() noexcept override {
+            order_->push_back("close_old");
+            *latch_ = true;
+            inner_->close();
+        }
+    private:
+        DecodeSession* inner_;
+        bool* latch_;
+        std::vector<std::string>* order_;
+    };
+    std::vector<std::unique_ptr<DecodeSession>> inners;
+    auto factory = [&](const aa::consumer::DecodeConfig&)
+        -> aa::core::Result<std::unique_ptr<DecodeSession>> {
+        ++opens;
+        order.push_back("open");
+        inners.push_back(std::make_unique<RecordingSession>(&opens, &closes, &submits, &eofs));
+        if (opens == 1) {
+            return std::unique_ptr<DecodeSession>(std::make_unique<Unresolved>(inners.back().get(), &latch, &order));
+        }
+        return std::move(inners.back());
+    };
+    RecordingFrameTarget frames;
+    auto config = test_config("HandoffLatch");
+    int checks = 0;
+    config.after_decoder_replaced = [&]() -> aa::core::Result<void> {
+        ++checks;
+        order.push_back("check");
+        if (latch) return aa::Error{ErrorCode::restart_required};
+        return {};
+    };
+    auto controller = DisplayController::attach(DisplayController::Deps{client.value(), factory, frames}, config);
+    ASSERT_TRUE(controller);
+    const auto socket = aa::ipc::video_socket_path_in(runtime.path());
+    auto server = aa::ipc::VideoServer::listen(socket, {{}, aa::ipc::current_uid()});
+    ASSERT_TRUE(server);
+    std::optional<aa::ipc::VideoProducer> producer;
+    std::thread accept([&] {
+        auto accepted = server.value().accept_consumer(Milliseconds{1000});
+        if (accepted) producer.emplace(std::move(accepted.value()));
+    });
+    ThreadGuard guard(accept);
+    ASSERT_TRUE(controller.value().start_projection(socket));
+    accept.join();
+    ASSERT_TRUE(producer);
+    const auto units = fixture_units();
+    ASSERT_FALSE(units.empty());
+    const auto send_idr = [&](std::uint64_t frame) {
+        return producer->send_access_unit({frame, kTimestampBaseNs + frame * kFramePeriodNs, true,
+                                           units.front().data, kCaps});
+    };
+    ASSERT_TRUE(send_idr(0));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    ASSERT_EQ(opens, 1);
+    EXPECT_EQ(checks, 0); // a first open replaces nothing
+
+    static_cast<void>(controller.value().reopen_at_next_idr());
+    ASSERT_TRUE(send_idr(1));
+    const auto switched = controller.value().pump(Milliseconds{1000});
+    ASSERT_FALSE(switched.has_value());
+    EXPECT_EQ(switched.error().code(), ErrorCode::restart_required);
+    // Open-then-close order kept; the check comes after the old close.
+    EXPECT_EQ(order, (std::vector<std::string>{"open", "open", "close_old", "check"}));
+    EXPECT_EQ(closes, 2); // the old session and the refused new one
+    EXPECT_EQ(submits, 1); // the IDR never reached the new decoder
     EXPECT_TRUE(controller.value().stop_projection());
 }
 

@@ -76,11 +76,6 @@ public:
     // Counts begin_phone() calls: a controlled restart is complete once a
     // later session has selected a stream.
     [[nodiscard]] std::uint64_t phone_generation() const noexcept { return phone_generation_; }
-    // The registered display reported gpu_zero_copy at least once (#354: a
-    // later live switch to nvdec_cpu in that display process failed).
-    [[nodiscard]] bool zero_copy_reported() const noexcept { return zero_copy_reported_; }
-    // The registered consumer changed: forget what its display process ran.
-    void end_consumer() noexcept { zero_copy_reported_ = false; }
 
 private:
     [[nodiscard]] core::Result<void> save(std::string_view path, std::string_view profile);
@@ -104,7 +99,6 @@ private:
     bool profile_refused_{};
     std::uint64_t phone_generation_{};
     std::uint64_t path_attempt_{};
-    bool zero_copy_reported_{};
 };
 
 } // namespace aa::ipc

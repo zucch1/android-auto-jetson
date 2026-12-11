@@ -165,6 +165,11 @@ if(NOT CMAKE_CROSSCOMPILING)
     if(AA_ENABLE_GPU_V4L2 AND TARGET aa_gpu_import AND TARGET aareceiver-consumer-gpu-v4l2)
         add_executable(aa_gpu_hw_test tests/consumer/gpu/hardware/zero_copy_hw_test.cpp)
         target_link_libraries(aa_gpu_hw_test PRIVATE aareceiver-consumer-gpu-v4l2 aa_gpu_import GTest::gtest_main)
+        # #354: the nvdec_cpu path (DecodeHelper) after zero copy, in one process.
+        if(TARGET aareceiver-consumer)
+            target_link_libraries(aa_gpu_hw_test PRIVATE aareceiver-consumer)
+            target_compile_definitions(aa_gpu_hw_test PRIVATE AA_GPU_HW_NVDEC_CPU=1)
+        endif()
         target_include_directories(aa_gpu_hw_test PRIVATE tools/gpu-layout-probe src/consumer/v4l2_adapter)
         target_compile_definitions(aa_gpu_hw_test PRIVATE
             AA_GPU_TEST_FIXTURE_720P="${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264")
