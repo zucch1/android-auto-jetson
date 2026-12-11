@@ -81,8 +81,9 @@ tools/deploy/aa-deploy.sh "$target" --adopt-installed "$sha"
 ```
 
 Adoption checks dpkg's installed version, the matching version-keyed archive in
-`packages/`, and the installed payload, including file modes. It lists and
-rejects unexpected machine-wide systemd overrides for the helper and receiver:
+`packages/`, and the installed payload, including file modes and the numeric
+owner and group of files and symlinks. It lists and rejects unexpected
+machine-wide systemd overrides for the helper and receiver:
 drop-ins in `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and the
 `system.control` directories used by `systemctl set-property`, plus unit files
 or mask symlinks that shadow the packaged units, such as a legacy

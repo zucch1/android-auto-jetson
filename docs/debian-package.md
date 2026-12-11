@@ -86,13 +86,14 @@ and starting the system helper, run
 `systemctl --user enable --now aa-receiver.service` as the intended receiver
 user. If that user already enabled the unit when it used
 `graphical-session.target`, run `systemctl --user reenable aa-receiver.service`
-to replace the old enablement link. After refreshing the digest and restarting
-the helper, run `systemctl --user restart aa-receiver.service` so any running
-pre-upgrade receiver is replaced by the newly installed binary.
+to replace the old enablement link.
+
+After each package upgrade, refresh the receiver digest and restart the helper.
+Then run `systemctl --user restart aa-receiver.service` as the intended receiver
+user to pick up the newly installed binary.
 
 On removal, `prerm` stops a running `aa-system-helper.service` before its
-default-deny policy is removed, and `postrm` reloads udev. After an upgrade,
-restart the helper once you have refreshed the receiver digest.
+default-deny policy is removed, and `postrm` reloads udev.
 
 [System helper provisioning](system-helper.md#explicit-fail-closed-provisioning-not-installed-by-this-task)
 covers the session UID, receiver executable digest, and per-user D-Bus

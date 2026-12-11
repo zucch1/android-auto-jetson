@@ -858,7 +858,9 @@ def check_contract(root: Path) -> list[Violation]:
             if line.startswith("- **Packaged user unit (")
             for token in BACKTICK_RE.findall(line)
         ]
-        if any(token.startswith("PartOf=") for token in BACKTICK_RE.findall(doc)):
+        # Unit excerpts also show directives on their own lines without inline backticks.
+        if (re.search(r"(?m)^[ \t]*PartOf[ \t]*=", doc)
+                or any(re.match(r"PartOf[ \t]*=", token) for token in BACKTICK_RE.findall(doc))):
             fail("INTEGRATION_CONTRACT_UNIT_DRIFT",
                  f"{RECEIVER_SERVICE_REL} documentation must omit PartOf=")
         if "PartOf" in unit.get("Unit", {}):
