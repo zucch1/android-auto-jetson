@@ -67,20 +67,39 @@ std::optional<config::ScreenExtent> LiveApply::selected_stream() const {
     return config::ScreenExtent{selected->width, selected->height};
 }
 
-bool LiveApply::phone_matches(const Insets& reference, std::optional<config::ScreenExtent> stream) const {
+std::optional<LiveApply::Insets> LiveApply::phone_on(config::ScreenExtent stream) const {
     const auto advertised = margins_.advertised();
-    if (!advertised) return false;
+    if (!advertised) return std::nullopt;
     if (phone_insets_ && phone_insets_->session == session_key()) {
-        // Unknown (a request without an answer), or confirmed on another
-        // stream: only a send makes it known again.
-        if (!phone_insets_->confirmed || (stream && *stream != phone_insets_->stream)) return false;
-        return scaled(reference, phone_insets_->stream) == *phone_insets_->confirmed;
+        // Unknown (a link reset before its advertisement, or a request
+        // without an answer), or confirmed on another stream: no evidence.
+        if (!phone_insets_->confirmed || phone_insets_->stream != stream) return std::nullopt;
+        return phone_insets_->confirmed;
     }
+    // The screen the current link advertised, as the phone lays it out on `stream`.
     const config::ScreenInsets none{};
-    const auto at = stream.value_or(advertised->primary);
-    const auto screen = config::scale_screen(advertised->screen, advertised->primary, at);
-    return scaled(reference, at) ==
-           Insets{screen.content_insets.value_or(none), screen.stable_content_insets.value_or(none)};
+    const auto screen = config::scale_screen(advertised->screen, advertised->primary, stream);
+    return Insets{screen.content_insets.value_or(none), screen.stable_content_insets.value_or(none)};
+}
+
+std::optional<config::ScreenExtent> LiveApply::compare_stream() const {
+    if (auto stream = selected_stream()) return stream;
+    // An engaged part settles only on evidence for a running stream.
+    if (insets_engaged_) return std::nullopt;
+    // Planning only (is there anything to send?): without a running stream,
+    // the stream the phone's last report is for.
+    if (phone_insets_ && phone_insets_->session == session_key()) {
+        return phone_insets_->confirmed ? std::optional{phone_insets_->stream} : std::nullopt;
+    }
+    const auto advertised = margins_.advertised();
+    return advertised ? std::optional{advertised->primary} : std::nullopt;
+}
+
+bool LiveApply::phone_has(const Insets& reference) const {
+    const auto stream = compare_stream();
+    if (!stream) return false;
+    const auto phone = phone_on(*stream);
+    return phone && *phone == scaled(reference, *stream);
 }
 
 std::optional<LiveApply::Insets> LiveApply::reference_insets(std::optional<Viewport> viewport) const {
@@ -152,28 +171,25 @@ void LiveApply::fail_insets(std::string_view reason) {
     insets_engaged_ = true;
     insets_in_flight_.reset();
     insets_desired_.reset();
-    derive_insets();
+    link_wait_.reset();
 }
 
 void LiveApply::derive_insets() {
     if (!batch_) return;  // the last batch's status stays as it settled
-    // Target == what the phone lays out (in the part's own phone session):
-    // applied, whatever the part said before. Unknown or different: the
-    // relink wait or the target still pending, else the last failure.
-    // A live echo counts on the stream it was confirmed for, so it must be
-    // the running one; an advertised screen is compared in the primary's
-    // coordinates, as the relink advertisement is settled (#367 round 7).
-    const bool echoed = phone_insets_ && phone_insets_->session == session_key() && phone_insets_->confirmed;
+    // One comparison (#367 round 8): the latest target scaled to the running
+    // stream against what the phone last reported for that stream. Pending
+    // while a send or the new link's advertisement is awaited; an engaged
+    // part never disappears (reconcile_insets() sends it again or fails it).
     const bool matches = insets_target_ && video_.phone_generation() == insets_generation_ &&
-                         phone_matches(*insets_target_, echoed ? selected_stream() : std::nullopt);
+                         phone_has(*insets_target_);
     if (link_wait_ || insets_desired_) {
         insets_ = {State::in_progress, {}};
-    } else if (matches) {
-        insets_ = insets_engaged_ ? Axis{State::applied, {}} : Axis{};
+    } else if (insets_engaged_ && matches) {
+        insets_ = {State::applied, {}};
     } else if (insets_failure_) {
         insets_ = {State::failed, *insets_failure_};
     } else {
-        insets_ = Axis{};
+        insets_ = insets_engaged_ ? Axis{State::in_progress, {}} : Axis{};
     }
 }
 
@@ -190,9 +206,9 @@ void LiveApply::plan_insets(std::optional<Viewport> viewport, Clock::time_point 
         insets_generation_ = video_.phone_generation();
         insets_failure_.reset();  // a failure of another session's part
     }
-    if (!insets_in_flight_ && !insets_desired_ && phone_matches(*reference, selected_stream())) {
+    if (!insets_in_flight_ && !insets_desired_ && phone_has(*reference)) {
         update_discovery(*reference);  // a later link still advertises the plan (#367)
-        derive_insets();
+        reconcile_insets(now);
         return;
     }
     link_wait_.reset();  // this plan replaces what the new link may have
@@ -219,19 +235,43 @@ void LiveApply::reconcile_insets(Clock::time_point now, bool dispatch) {
             insets_in_flight_.reset();
         }
     }
-    if (insets_desired_) {
-        if (!video_.phone_active() || !margins_.advertised() || insets_desired_->session != key) {
-            fail_insets("insets_send_failed");  // planned for a session or link that is gone
-        } else if (!insets_in_flight_ && dispatch) {  // else its answer comes first
-            const auto stream = selected_stream();
-            if (phone_matches(insets_desired_->reference, stream)) {
-                update_discovery(insets_desired_->reference);  // nothing to send
-                insets_desired_.reset();
-            } else if (!stream) {
-                if (now >= insets_desired_->stream_deadline) fail_insets("insets_send_failed");  // no stream in time
-            } else {
-                send_desired(*stream, now);
-            }
+    if (link_wait_) {
+        if (!video_.phone_active() || video_.phone_generation() != link_wait_->session.generation ||
+            now >= link_wait_->deadline) {
+            // The phone session that would advertise is gone, or the new link
+            // never advertised (and ran a stream) in time.
+            fail_insets("link_reset");
+        } else if (link_wait_->advertised && selected_stream()) {
+            // The new link's advertisement is evidence once a stream runs.
+            link_wait_.reset();
+            if (!phone_has(*insets_target_)) insets_failure_ = "link_reset";
+        }
+    }
+    if (insets_desired_ && (!video_.phone_active() || !margins_.advertised() || insets_desired_->session != key)) {
+        fail_insets("insets_send_failed");  // planned for a session or link that is gone
+    }
+    const bool settled_part = batch_ && insets_engaged_ && !link_wait_ && !insets_desired_ && !insets_in_flight_;
+    if (settled_part && !insets_failure_ &&
+        (!video_.phone_active() || video_.phone_generation() != insets_generation_)) {
+        fail_insets("link_reset");  // its phone session ended or was replaced
+    }
+    if (settled_part && insets_target_ && video_.phone_generation() == insets_generation_) {
+        if (phone_has(*insets_target_)) {
+            insets_failure_.reset();  // the phone lays out the latest target
+        } else if (!insets_failure_) {
+            // A stream change (or a stopped stream) left no evidence for the
+            // running one: the target is due again, with its own deadline.
+            insets_desired_ = Desired{*insets_target_, key, next_desired_seq_++, now + kStreamWaitTimeout};
+        }
+    }
+    if (insets_desired_ && !insets_in_flight_ && dispatch) {  // else its answer comes first
+        if (phone_has(insets_desired_->reference)) {
+            update_discovery(insets_desired_->reference);  // nothing to send
+            insets_desired_.reset();
+        } else if (const auto stream = selected_stream()) {
+            send_desired(*stream, now);
+        } else if (now >= insets_desired_->stream_deadline) {
+            fail_insets("insets_send_failed");  // no stream in time
         }
     }
     derive_insets();
@@ -267,7 +307,6 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
     // Nothing runs: every saved value is read at the next start.
     // Work left by an ended session settles first, as its own batch. A
     // waiting target is not sent here: this call plans the newer one.
-    expire_link_wait();
     reconcile_insets(now, /*dispatch=*/false);
     finish_if_done();
     if (!projecting || video_.projection_path().empty()) return Reply::next_session;
@@ -363,10 +402,10 @@ void LiveApply::insets_result(std::uint32_t id, bool applied, Clock::time_point 
         if (insets_desired_ && insets_desired_->seq == answered.seq) {
             // The answer for the latest target settles the part.
             if (applied) {
-                // Confirmed on the stream it was sent for; if the phone switched
-                // since, the target is still due on the running one.
-                const auto stream = selected_stream();
-                if (!stream || *stream == answered.stream) insets_desired_.reset();
+                // Confirmed on the stream it was sent for. If the phone runs
+                // another stream now, reconcile_insets() finds no evidence for
+                // it and sends the target again there.
+                insets_desired_.reset();
             } else {
                 fail_insets("insets_not_acknowledged");
             }
@@ -424,15 +463,8 @@ void LiveApply::flush_discovery() {
     discovery_owed_.reset();
 }
 
-void LiveApply::expire_link_wait() {
-    if (!link_wait_) return;
-    if (video_.phone_active() && video_.phone_generation() == link_wait_->session.generation) return;
-    link_wait_.reset();  // the phone session that would advertise is gone
-    fail_insets("link_reset");
-}
-
 void LiveApply::link_reset(Clock::time_point now) {
-    expire_link_wait();
+    reconcile_insets(now, /*dispatch=*/false);  // a wait of an ended phone session fails first
     (void)launch_insets();
     const auto generation = video_.phone_generation();
     if (link_generation_ != generation) {
@@ -450,35 +482,26 @@ void LiveApply::link_reset(Clock::time_point now) {
         insets_engaged_ = true;
         // A reset while already waiting keeps the first deadline; the newest
         // link of the same phone session is the one that advertises.
-        link_wait_ = LinkWait{link_wait_ ? link_wait_->deadline : now + kStreamWaitTimeout, session_key()};
+        link_wait_ = LinkWait{link_wait_ ? link_wait_->deadline : now + kStreamWaitTimeout, session_key(), false};
     }
     reconcile_insets(now);
 }
 
 void LiveApply::link_advertised(std::optional<config::ScreenInsets> content,
                                 std::optional<config::ScreenInsets> stable, Clock::time_point now) {
-    expire_link_wait();  // before another session's report could settle it
+    reconcile_insets(now, /*dispatch=*/false);  // before another session's report could settle it
     (void)launch_insets();  // before the advertised screen changes
     // What the new link really advertised is what the phone lays out.
     margins_.readvertise_insets(content, stable);
     phone_insets_.reset();
-    if (link_wait_ && link_wait_->session == session_key()) {
-        link_wait_.reset();
-        // Derived from what it advertised: applied when that is the latest
-        // plan, else this failure.
-        insets_failure_ = "link_reset";
-    }
+    // The wait settles against it once a stream runs on the new link.
+    if (link_wait_ && link_wait_->session == session_key()) link_wait_->advertised = true;
     reconcile_insets(now);
 }
 
 void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now) {
     flush_discovery();
     if (!batch_) return;
-    expire_link_wait();
-    if (link_wait_ && now >= link_wait_->deadline) {
-        link_wait_.reset();  // the new link never advertised its screen
-        fail_insets("link_reset");
-    }
     reconcile_insets(now);
     if (path_.state == State::in_progress) {
         const auto& planned = video_.projection_path();

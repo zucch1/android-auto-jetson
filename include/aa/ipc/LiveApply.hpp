@@ -133,15 +133,17 @@ public:
     // The phone link under the running session was replaced inside the
     // session (a wired worker's USB reconnect). Insets confirmed on the old
     // link are gone and a request in flight cannot be confirmed: the insets
-    // this open batch applies or applied wait for link_advertised(), at most
-    // kStreamWaitTimeout from the first reset, then fail with link_reset.
+    // this open batch applies or applied wait for link_advertised() and a
+    // running stream, at most kStreamWaitTimeout from the first reset, then
+    // fail with link_reset.
     // They also fail with link_reset when that phone session ends or is
     // replaced first. Nothing is sent again.
     void link_reset(Clock::time_point now);
     // The new link sent its service discovery advertising these insets
     // (#361). ContentMargins::advertised() reports them from now on, and a
-    // waiting insets part is applied when they are the latest plan, failed
-    // with link_reset otherwise. Records only; the batch settles at the next
+    // waiting insets part is applied when, on the running stream, they are
+    // the latest plan, failed with link_reset otherwise (it keeps waiting
+    // while no stream runs). Records only; the batch settles at the next
     // tick().
     void link_advertised(std::optional<config::ScreenInsets> content, std::optional<config::ScreenInsets> stable,
                          Clock::time_point now);
@@ -243,14 +245,20 @@ private:
         std::string reason{};
     };
     [[nodiscard]] SessionKey session_key() const;
-    // Fails a relink wait whose phone session ended or was replaced.
-    void expire_link_wait();
     // The insets axis of the open batch, derived (see insets_engaged_).
     void derive_insets();
     [[nodiscard]] std::optional<config::ScreenExtent> selected_stream() const;
-    // The phone already lays out `reference` (scaled) on `stream`, or on
-    // what it last confirmed when no stream is selected.
-    [[nodiscard]] bool phone_matches(const Insets& reference, std::optional<config::ScreenExtent> stream) const;
+    // What the phone last reported it lays out on `stream`, in its pixels: a
+    // live echo for that stream, else the screen the current link advertised
+    // (nullopt: unknown, or confirmed only on another stream).
+    [[nodiscard]] std::optional<Insets> phone_on(config::ScreenExtent stream) const;
+    // The stream insets are compared on: the running one. Only a part that
+    // never touched the phone falls back, without a stream, to the stream of
+    // the phone's last report (to decide that there is nothing to send).
+    [[nodiscard]] std::optional<config::ScreenExtent> compare_stream() const;
+    // The one comparison (#367 round 8): `reference` scaled to
+    // compare_stream() equals phone_on() for it.
+    [[nodiscard]] bool phone_has(const Insets& reference) const;
     // The planned insets in the reference stream's pixels (the first
     // supported extent), and scaled to `to`.
     [[nodiscard]] std::optional<Insets> reference_insets(std::optional<Viewport>) const;
@@ -261,7 +269,10 @@ private:
     // what the phone has or anything is pending.
     void plan_insets(std::optional<Viewport>, Clock::time_point now);
     // The one place live insets move: expires work for a gone session or
-    // link, times out the request in flight, and sends or settles `desired`.
+    // link, times out the request in flight and the relink wait, settles the
+    // relink wait once a stream runs, makes the target due again when the
+    // phone has no evidence of it for the running stream, and sends or
+    // settles `desired`.
     // `dispatch` false: only expire and time out (ApplySettingsNow plans its
     // own target before anything goes out).
     void reconcile_insets(Clock::time_point now, bool dispatch = true);
@@ -292,10 +303,11 @@ private:
     std::optional<Owed> discovery_owed_{};
     // The insets part waits for the replaced link's advertisement, from the
     // phone session it was reset in (#367 round 3): another session's
-    // reports never settle it.
+    // reports never settle it. Once advertised, it settles when a stream runs.
     struct LinkWait final {
         Clock::time_point deadline{};
         SessionKey session{};
+        bool advertised{};
     };
     std::optional<LinkWait> link_wait_{};
     // The latest insets plan (reference pixels), also one that needed no send.
@@ -304,12 +316,14 @@ private:
     std::uint64_t next_desired_seq_{1};
     std::uint64_t link_generation_{};
     std::uint32_t link_count_{};
-    // The batch's insets part (#367 round 6). Its state is derived in
-    // derive_insets() from the one known phone value (phone_insets_, else
-    // the advertised screen), the work pending (a relink wait or a desired
-    // target) and these: whether the part touched the phone (a send, a relink
-    // wait or a failure; a target never sent and reverted leaves no key), the
-    // phone session it belongs to, and its latest failure.
+    // The batch's insets part (#367 rounds 6 and 8). Its state is derived in
+    // derive_insets() from one comparison (phone_has(): the target on the
+    // running stream against what the phone last reported for it), the work
+    // pending (a relink wait or a desired target) and these: whether the part
+    // touched the phone (a send, a relink wait or a failure; a target never
+    // sent and reverted leaves no key), the phone session it belongs to, and
+    // its latest failure. An engaged part never disappears: without evidence
+    // for the running stream it is due again (pending) or failed.
     bool insets_engaged_{};
     std::uint64_t insets_generation_{};
     std::optional<std::string> insets_failure_{};

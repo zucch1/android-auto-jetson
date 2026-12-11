@@ -1136,10 +1136,12 @@ TEST(LiveApply, InsetsPlannedForOneLinkNeverGoOutOnTheNext) {
     EXPECT_EQ(rig.call(), Reply::applying);
     rig.apply.link_reset(rig.now);
     rig.advertise(0, rig.now);
-    EXPECT_EQ(rig.status("insets"), "failed");
-    EXPECT_EQ(rig.status("reason"), "link_reset");  // the new link lacks them
+    // #367 round 8: the advertisement counts once a stream runs.
+    EXPECT_EQ(rig.status("insets"), "pending");
     round5::start_stream(rig);
     rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");  // the new link lacks them
     EXPECT_TRUE(rig.sent.empty());
     // A request planned on the new link carries it for the worker's check.
     rig.insets(100);
@@ -1632,6 +1634,135 @@ TEST(LiveApply, AFailedDiscoveryOnlySendIsRetriedAtTheNextTick) {
     EXPECT_FALSE(rig.sent.back().discovery_only);
     rig.apply.tick(std::nullopt, rig.now);
     EXPECT_EQ(rig.sent.size(), 5U);
+}
+
+// #367 round 8: one comparison, the target on the running stream against what
+// the phone last reported for that stream; an engaged part never disappears.
+TEST(LiveApply, AStreamChangeUnderAnEngagedPartKeepsItPending) {
+    // Bot P2 (r4890405368): the insets were echoed on 1280x720 while the
+    // path switched, then the phone selected 800x480. That echo is no
+    // evidence for 800x480, so the part is due again; a relink that then
+    // advertises the launch screen fails it.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    rig.margins.select(ScreenExtent{800, 480});
+    rig.video.observe_phone(profiles().back());
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "pending");
+    ASSERT_EQ(rig.sent.size(), 2U);  // sent again for the running stream
+    EXPECT_EQ(rig.sent.back().stream, (ScreenExtent{800, 480}));
+    EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 125, 0}));
+    rig.apply.link_reset(rig.now);
+    rig.advertise(0, rig.now);  // the launch screen
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+
+    // The resend's echo on the running stream applies it.
+    Rig echo;
+    echo.project();
+    ASSERT_TRUE(echo.video.set_path(aa::ipc::kCopyVideo));
+    echo.insets(200);
+    EXPECT_EQ(echo.call(), Reply::applying);
+    echo.answer(true);
+    echo.margins.select(ScreenExtent{800, 480});
+    echo.video.observe_phone(profiles().back());
+    echo.apply.tick(std::nullopt, echo.now);
+    EXPECT_EQ(echo.status("insets"), "pending");
+    echo.answer(true);
+    EXPECT_EQ(echo.status("insets"), "applied");
+    ASSERT_TRUE(echo.video.report_path(1, "nvdec_cpu", "", false));
+    echo.apply.tick(std::nullopt, echo.now);
+    EXPECT_EQ(echo.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, ALinkResetAfterAStreamChangeWaitsForTheNewLink) {
+    // Independent review of 8a05d2b8: acknowledged on 1280x720, the phone
+    // switches to 800x480, then the link resets and the path completes. The
+    // batch waits for the new link's advertisement, which lacks the insets.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    rig.margins.select(ScreenExtent{800, 480});
+    rig.video.observe_phone(profiles().back());
+    rig.apply.tick(std::nullopt, rig.now);
+    rig.apply.link_reset(rig.now);
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("path"), "applied");
+    EXPECT_EQ(rig.status("insets"), "pending");
+    EXPECT_EQ(rig.status("outcome"), "applying");
+    EXPECT_TRUE(rig.finished.empty());
+    rig.advertise(0, rig.now);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+}
+
+TEST(LiveApply, ARoundedApplyAfterALinkResetIsComparedOnTheRunningStream) {
+    // Bot P2 (r4890405372): the relink advertised the launch screen (`base`),
+    // failing the insets while the path switched. `twin` scales to the same
+    // pixels on 800x480, the stream the new link runs, so it is applied.
+    const auto [base, twin] = round2::rounding_twins();
+    Rig rig;
+    rig.insets(base);
+    rig.project({800, 480});  // the session advertises `base`
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(100);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 1U);
+    rig.apply.link_reset(rig.now);
+    rig.margins.select(std::nullopt);  // the new link selects its stream again
+    rig.video.reset_phone_selection();
+    rig.advertise(0, rig.now);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "pending");  // no stream on the new link yet
+    rig.margins.select(ScreenExtent{800, 480});
+    rig.video.observe_phone(profiles().back());
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    rig.insets(twin);
+    EXPECT_EQ(rig.call(), Reply::applying);  // the path still switches
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_TRUE(rig.sent.back().discovery_only);  // nothing to send live
+    EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("reason"), "");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, AnEngagedPartWhosePhoneSessionEndsFailsWithLinkReset) {
+    // #367 round 8: the session under applied insets ends while the batch is
+    // still open (the path switches); the part fails rather than vanishing,
+    // and the old target never reaches the next session.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    rig.end_session();
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    rig.session();
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.sent.size(), 1U);
 }
 
 TEST(LiveApply, ALinkResetOutsideABatchChangesNothing) {
