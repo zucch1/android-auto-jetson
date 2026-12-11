@@ -3383,6 +3383,31 @@ TEST(WiredReceiver, PhonePacingDeadlinesIgnoreTheDispatchDelay) {
     EXPECT_EQ(f.outlet.missed_slots(), 1U);
 }
 
+TEST(WiredReceiver, PhonePacingCountsHoldsClippedByTheIngressDeadline) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    const auto start = f.ns();
+    f.outlet.set_presentation_delay_source([start](aa::core::Nanoseconds stamp) {
+        return std::chrono::nanoseconds{stamp.count > start ? 400ms : 350ms};
+    });
+    ASSERT_NO_FATAL_FAILURE(f.frame(50'000'000));
+    ASSERT_NO_FATAL_FAILURE(f.frame(50'033'000)); // same ingress, later content time
+    ASSERT_NO_FATAL_FAILURE(f.advance(399));
+    ASSERT_EQ(f.released.size(), 1U);
+    EXPECT_EQ(f.released.front().second - start, 350 * kMs);
+    EXPECT_EQ(f.outlet.capped_holds(), 0U);
+
+    ASSERT_NO_FATAL_FAILURE(f.advance(1));
+    ASSERT_EQ(f.released.size(), 2U);
+    EXPECT_GT(f.released.back().first, start);
+    EXPECT_EQ(f.released.back().second - start, 400 * kMs);
+    EXPECT_EQ(f.outlet.capped_holds(), 1U);
+    EXPECT_EQ(std::count_if(f.media.begin(), f.media.end(), [](const std::string& line) {
+        return line.find("\"event\":\"video_hold_capped\",\"requested_ms\":400,\"cap_ms\":400,"
+                         "\"capped_frames\":1}") != std::string::npos;
+    }), 1);
+}
+
 // The same re-anchored bursts through the outlet: separate releases, none held
 // past the cap, the ordinary hold again within 3 s. With a hold that leaves the
 // cap no room the burst leaves together at the cap, as without a lead.
@@ -4677,6 +4702,40 @@ TEST(WiredReceiver, StaleKeyframeCreditDoesNotEndNewStreamStartupWait) {
         ASSERT_TRUE(outlet.request_startup_idr());
         EXPECT_EQ(hook_attempts, 2U);
     }
+}
+
+TEST(WiredReceiver, StaleBareKeyframeReleasedFromPresentationHoldKeepsStartupWaitOpen) {
+    HeldKeyframe f;
+    ASSERT_NO_FATAL_FAILURE(f.frame(true));
+    ASSERT_NO_FATAL_FAILURE(f.advance(120));
+    ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
+    ASSERT_NO_FATAL_FAILURE(f.frame(true, 1024, /*bare=*/true));
+    ASSERT_TRUE(f.outlet.request_startup_idr());
+    ASSERT_EQ(f.requests(), 1U);
+
+    ASSERT_NO_FATAL_FAILURE(f.advance(120));
+    ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
+    ASSERT_NO_FATAL_FAILURE(f.advance(130));
+    EXPECT_EQ(f.requests(), 2U);
+}
+
+TEST(WiredReceiver, StaleBareKeyframeDrainedFromPendingQueueKeepsStartupWaitOpen) {
+    HeldKeyframe f;
+    ASSERT_NO_FATAL_FAILURE(f.frame(true));
+    ASSERT_NO_FATAL_FAILURE(f.advance(120));
+    ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
+    f.blocked = true;
+    ASSERT_NO_FATAL_FAILURE(f.frame(true, 1024, /*bare=*/true));
+    ASSERT_NO_FATAL_FAILURE(f.advance(120));
+    ASSERT_EQ(f.outlet.pending_units(), 1U);
+    ASSERT_TRUE(f.outlet.request_startup_idr());
+    ASSERT_EQ(f.requests(), 1U);
+
+    f.blocked = false;
+    ASSERT_TRUE(f.outlet.service_pending());
+    ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
+    ASSERT_NO_FATAL_FAILURE(f.advance(250));
+    EXPECT_EQ(f.requests(), 2U);
 }
 
 // Item 4: Over-cap AU while blocked through the real AvSink preserves the AAP

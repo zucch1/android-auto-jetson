@@ -963,15 +963,16 @@ private:
     // since it arrived: a phone delivering in groups is up to a group late).
     // It never falls faster than half the content spacing below the hold of
     // the frame released before it, so content + hold only ever rises.
-    // `requested` is the source's value before the cap and the slew: one
-    // lookup per check, so the cap accounting uses the hold applied.
+    // Read the source once per check and record whether either cap clips the hold.
     struct FrontHold final {
         std::chrono::nanoseconds hold;
         std::chrono::nanoseconds requested;
+        bool capped;
     };
     [[nodiscard]] FrontHold front_hold_locked(const DelayedMessage& front) const {
         const auto requested = requested_delay_locked(front.header.timestamp);
         auto hold = std::min(requested, std::chrono::nanoseconds{max_delay_});
+        bool capped = hold < requested;
         if (last_released_) {
             const auto spacing = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 front.content - last_released_->content);
@@ -979,21 +980,21 @@ private:
         }
         if (pacing_) {
             // Both bounds only rise from frame to frame, so the slot does too.
-            const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                front.ingress + max_delay_ - front.content);
-            hold = std::max(std::chrono::nanoseconds{0}, std::min(hold, left));
+            const auto left = std::max(std::chrono::nanoseconds{0},
+                std::chrono::duration_cast<std::chrono::nanoseconds>(front.ingress + max_delay_ - front.content));
+            capped = capped || left < hold;
+            hold = std::min(hold, left);
         }
-        return {hold, requested};
+        return {hold, requested, capped};
     }
 
     void note_released_locked(const DelayedMessage& front, std::chrono::nanoseconds hold) {
         last_released_ = ReleasedHold{front.content, hold};
     }
 
-    // Counts and logs a frame whose requested hold the cap clips (once per
+    // Counts and logs a frame whose hold a cap clips (once per
     // frame, when it is released with the capped hold).
     void note_capped_locked(std::chrono::nanoseconds requested) {
-        if (requested <= max_delay_) { return; }
         ++capped_holds_;
         if (capped_holds_ == 1 || capped_holds_ % 30 == 0) {
             defer_media("video_hold_capped", "{\"event\":\"video_hold_capped\",\"requested_ms\":" +
@@ -1013,7 +1014,7 @@ private:
     [[nodiscard]] core::Result<void> release_front_locked(std::unique_lock<std::mutex>& lock,
                                                           std::optional<FrontHold> hold = {}) {
         const auto applied = hold ? *hold : front_hold_locked(delayed_.front());
-        note_capped_locked(applied.requested);
+        if (applied.capped) { note_capped_locked(applied.requested); }
         auto item = std::move(delayed_.front());
         delayed_.pop_front();
         delayed_bytes_ -= item.payload.size();
