@@ -6872,7 +6872,26 @@ TEST(WiredReceiver, WiredReadyPayloadsAdvertiseStopAndWaitOnVideoAndAudio) {
     }
     runtime_send_audio = true;
     runtime_send_video = true;
-    const auto result = run_runtime(false, 200, true);
+    // Stop as soon as both READYs are on the wire, not on a fixed duration that
+    // must also cover startup and authentication; the deadline is only a backstop.
+    std::jthread stopper([](const std::stop_token &stop) {
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (!stop.stop_requested() && std::chrono::steady_clock::now() < give_up) {
+            {
+                const std::lock_guard lock(runtime_discovery_mutex);
+                const auto seen = [](std::uint8_t channel) {
+                    return std::any_of(runtime_ready_payloads.begin(), runtime_ready_payloads.end(),
+                                       [&](const auto &entry) { return entry.first == channel; });
+                };
+                if (seen(99) && seen(100)) { break; }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        }
+        g_running.store(false);
+    });
+    const auto result = run_runtime(false, 15000, true);
+    stopper.request_stop();
+    stopper.join();
     runtime_send_audio = false;
     runtime_send_video = false;
     std::vector<std::pair<std::uint8_t, std::vector<std::byte>>> ready;

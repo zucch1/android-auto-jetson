@@ -1164,11 +1164,15 @@ TEST(AvSinkCreditWindow, VideoDeferredBurstAcrossAStreamRestartNeverAcksTheRetir
     // Late completions of the retired session's pictures send nothing.
     for (const auto& id : retired) { ASSERT_TRUE(sink.complete_av_delivery(id, {})); }
     EXPECT_EQ(sent.size(), 3u);
-    // The new session's four pictures each earn one ACK for session 4, in order.
+    // The new session's four pictures each earn exactly one ACK for session 4,
+    // sent by their own completion, and a duplicate completion earns nothing.
     for (std::size_t i = 2; i < 6; ++i) {
         EXPECT_EQ(delivery.ids[i].session_id, 4);
+        const auto before = sent.size();
         ASSERT_TRUE(sink.complete_av_delivery(delivery.ids[i], {}));
+        ASSERT_EQ(sent.size(), before + 1) << i;
+        EXPECT_EQ(sent.back(), p::encode_av_sink_ack(4).value()) << i;
+        ASSERT_TRUE(sink.complete_av_delivery(delivery.ids[i], {}));
+        EXPECT_EQ(sent.size(), before + 1) << i;
     }
-    ASSERT_EQ(sent.size(), 7u);
-    for (std::size_t i = 3; i < 7; ++i) { EXPECT_EQ(sent[i], p::encode_av_sink_ack(4).value()) << i; }
 }

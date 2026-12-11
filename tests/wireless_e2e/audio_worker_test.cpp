@@ -1248,12 +1248,19 @@ TEST(WirelessAudioWorker, VideoPicturesUseTheAdvertisedCreditWindow) {
     }
     ASSERT_EQ(windows, std::vector<std::uint64_t>{4U});
 
-    const std::size_t baseline = h.transport.sent_count();
-    const std::vector<std::byte> p_picture{std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
-                                           std::byte{0x01}, std::byte{0x41}, std::byte{0x9a}};
+    // Each picture has its own bytes (IDR, then P pictures with distinct slice
+    // data), so a swapped, duplicated or lost picture changes what arrives.
+    const auto picture = [](std::uint64_t i) {
+        if (i == 0) { return wiredtest::kVideoIdr; }
+        return std::vector<std::byte>{std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x01},
+                                      std::byte{0x41}, static_cast<std::byte>(0x90U + i)};
+    };
     for (std::uint64_t i = 0; i < windows.front(); ++i) {
-        ASSERT_TRUE(h.send_service(99, av_data_message(1'000'000'000ULL + i * 16'666'000ULL,
-                                                       i == 0 ? wiredtest::kVideoIdr : p_picture)));
+        // Each picture earns exactly one ACK for the started session, at once.
+        const auto before = h.transport.sent_count();
+        ASSERT_TRUE(h.send_service(99, av_data_message(1'000'000'000ULL + i * 16'666'000ULL, picture(i))));
+        EXPECT_EQ(h.payloads(before, 99),
+                  std::vector<std::vector<std::byte>>{proto::encode_av_sink_ack(1).value()}) << i;
     }
     for (std::uint64_t i = 0; i < windows.front(); ++i) {
         const auto received = video_pair.value().consumer.receive(aa::core::Milliseconds{1000});
@@ -1262,10 +1269,8 @@ TEST(WirelessAudioWorker, VideoPicturesUseTheAdvertisedCreditWindow) {
         const auto& unit = video_pair.value().consumer.access_unit().payload;
         std::vector<std::byte> bytes(unit.size());
         std::transform(unit.begin(), unit.end(), bytes.begin(), [](auto b) { return std::byte{b}; });
-        EXPECT_EQ(bytes, i == 0 ? wiredtest::kVideoIdr : p_picture) << i;
+        EXPECT_EQ(bytes, picture(i)) << i;
     }
-    const std::vector<std::vector<std::byte>> acks(windows.front(), proto::encode_av_sink_ack(1).value());
-    EXPECT_EQ(h.payloads(baseline, 99), acks);
     audio.stop();
     EXPECT_TRUE(audio.finish());
 }
