@@ -980,6 +980,14 @@ void remember_h264_pps(std::span<const std::uint8_t> payload, SliceContext& cont
     }
 }
 
+// A NAL header (`nal`, at least the whole header) a base-layer decoder would
+// skip or reject: forbidden_zero_bit set; for H.265 also a nuh_layer_id other
+// than 0 or a nuh_temporal_id_plus1 of 0. One rule for slices and sets alike.
+bool foreign_header(bool h264, const std::uint8_t* nal) {
+    return (nal[0] & 0x80U) != 0
+        || (!h264 && ((nal[0] & 0x01U) != 0 || (nal[1] & 0xf8U) != 0 || (nal[1] & 0x07U) == 0));
+}
+
 // The parameter sets an access unit has carried so far, by ID, and whether
 // every slice found its chain among them.
 class References final {
@@ -1142,9 +1150,7 @@ AccessUnitInfo inspect_access_unit(protocol::VideoCodec codec, std::span<const s
             info.has_picture = info.has_picture || vcl;
             const std::span<const std::uint8_t> payload{&*nal + header, length - header};
             const bool set = h264 ? (type == 7 || type == 8) : (type >= 32 && type <= 34);
-            // forbidden_zero_bit; H.265 also nuh_layer_id 0 and a temporal ID.
-            const bool foreign = (*nal & 0x80U) != 0
-                || (!h264 && ((*nal & 0x01U) != 0 || (*(nal + 1) & 0xf8U) != 0 || (*(nal + 1) & 0x07U) == 0));
+            const bool foreign = foreign_header(h264, &*nal);
             std::optional<std::uint32_t> id;
             if (foreign && (vcl || set)) {
                 references.unresolved();
@@ -1248,8 +1254,8 @@ std::set<std::uint32_t> usable_pps(protocol::VideoCodec codec,
     // A decoder keeps sets by ID: VPS, then SPS, then PPS, whatever their order.
     for (const unsigned pass : {0U, 1U, 2U}) {
         for (const auto& nal : parameter_sets) {
-            if (nal.size() < header) {
-                continue;
+            if (nal.size() < header || foreign_header(h264, nal.data())) {
+                continue; // never a definition the decoder uses (as in inspect_access_unit)
             }
             const unsigned type = h264 ? (nal[0] & 0x1fU) : ((nal[0] >> 1U) & 0x3fU);
             const std::span<const std::uint8_t> payload{nal.data() + header, nal.size() - header};

@@ -1944,6 +1944,33 @@ TEST(ZeroCopySession, ANonPositiveUnknownSetWindowIsRefusedAtOpen) {
     }
 }
 
+// #316 review: a unit that brings PPS 1 with forbidden_zero_bit set (a set the
+// decoder skips) and a slice naming it takes the unknown-set rule, not the
+// change drain, and repeating it ends the stream.
+TEST(ZeroCopySession, ARepeatedPpsWithAForeignHeaderTakesTheUnknownSetRule) {
+    const auto sets = inspect_access_unit(VideoCodec::h264, idr_au()).parameter_sets;
+    auto pps = test::h264_pps(false, 1);
+    pps[0] |= 0x80U;
+    auto bad = annex_b_of({sets.front(), pps}); // the stream's SPS 0, then the bad PPS 1
+    const auto slice = p_au_on_pps(1);
+    bad.insert(bad.end(), slice.begin(), slice.end());
+    Harness harness;
+    harness.release_delivered = true;
+    harness.open();
+    for (int episode = 1; episode <= 3; ++episode) {
+        SCOPED_TRACE(episode);
+        ASSERT_TRUE(harness.submit(idr_au())) << harness.session->report().last_refusal;
+        ASSERT_TRUE(harness.submit(bad)) << harness.session->report().last_refusal;
+        ASSERT_TRUE(harness.pump_until([&] {
+            return harness.session->report().lost_unknown_parameter_set == static_cast<std::uint64_t>(episode);
+        }));
+    }
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); }));
+    EXPECT_EQ(*harness.session->report().worker_fault, ErrorCode::codec_unsupported);
+    const auto queued = harness.decoder->output_payloads();
+    EXPECT_EQ(std::count(queued.begin(), queued.end(), bad), 0);
+}
+
 TEST(ZeroCopySession, AMissingPictureLeavesTheEndDrainIncompleteAndCounted) {
     test::MockKnobs knobs;
     knobs.drop_timestamp = 17; // the second stream AU

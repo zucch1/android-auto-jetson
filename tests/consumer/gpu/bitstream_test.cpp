@@ -1465,5 +1465,26 @@ TEST(Bitstream, UsablePpsNeedTheirSpsAndVpsAmongTheSets) {
     EXPECT_EQ(usable_pps(VideoCodec::h264, sets), (std::set<std::uint32_t>{0, 2}));
 }
 
+// #316 review: a set whose NAL header a base-layer decoder skips or rejects is
+// no definition, by the same rule inspection uses.
+TEST(Bitstream, UsablePpsIgnoresSetsWithAForeignHeader) {
+    auto h264 = inspect_access_unit(VideoCodec::h264, find_known_idr(VideoCodec::h264, 8, 1280, 720)->access_unit)
+                    .parameter_sets;
+    h264.back()[0] |= 0x80U; // the PPS: forbidden_zero_bit
+    EXPECT_TRUE(usable_pps(VideoCodec::h264, h264).empty());
+    const auto h265 =
+        inspect_access_unit(VideoCodec::h265, find_known_idr(VideoCodec::h265, 8, 1280, 720)->access_unit)
+            .parameter_sets;
+    for (const std::size_t at : {0U, 1U, 2U}) { // the VPS, the SPS, the PPS
+        SCOPED_TRACE(at);
+        auto layered = h265;
+        layered[at][1] = static_cast<std::uint8_t>((layered[at][1] & 0x07U) | 0x08U); // nuh_layer_id 1
+        EXPECT_TRUE(usable_pps(VideoCodec::h265, layered).empty());
+        auto forbidden = h265;
+        forbidden[at][0] |= 0x80U;
+        EXPECT_TRUE(usable_pps(VideoCodec::h265, forbidden).empty());
+    }
+}
+
 } // namespace
 } // namespace aa::consumer::gpu
