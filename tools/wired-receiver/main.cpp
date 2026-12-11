@@ -1172,9 +1172,16 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             auto event = aa::tools::receive_video_handoff(video_handoff_fd, wait);
             wait = Milliseconds{0};
             if (!event.has_value()) {
-                if (event.error().code() == aa::ErrorCode::transport_closed) {
-                    g_running.store(false);
+                const auto code = event.error().code();
+                if (code == aa::ErrorCode::timeout) break;
+                // A failed install may already count as delivered in the
+                // supervisor. Exit so the next worker gets the current generation.
+                if (code != aa::ErrorCode::transport_closed) {
+                    session_failed.store(true);
+                    log_line_nonblocking(std::string{"{\"event\":\"video_handoff_failed\",\"code\":\""} +
+                                         std::string{aa::to_string(code)} + "\"}");
                 }
+                g_running.store(false);
                 break;
             }
             if (event.value().kind == aa::tools::VideoHandoffKind::night_mode) {

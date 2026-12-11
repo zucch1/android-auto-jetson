@@ -484,7 +484,7 @@ TEST(ManagedWiredWorker, StopReapsWorkerAndKeepsTheTwoSupervisorListeners) {
     ::close(ready_rd);
 
     const auto stop_started = std::chrono::steady_clock::now();
-    worker.stop();
+    const auto status = worker.stop();
     const auto stop_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - stop_started);
     EXPECT_FALSE(worker.running());
@@ -493,6 +493,9 @@ TEST(ManagedWiredWorker, StopReapsWorkerAndKeepsTheTwoSupervisorListeners) {
         << " ms)";
     EXPECT_LT(stop_elapsed.count(), 2000)
         << "worker.stop() exceeded bounded stop/reap window";
+    ASSERT_TRUE(status.has_value());
+    ASSERT_TRUE(WIFEXITED(*status)) << "worker wait status " << *status;
+    EXPECT_EQ(WEXITSTATUS(*status), 0);
     auto inherited_video = aa::ipc::VideoServer::adopt_listener(
         ::dup(video.value().native_handle()), {{}, aa::ipc::current_uid()});
     auto inherited_input = aa::ipc::InputServer::adopt_listener(

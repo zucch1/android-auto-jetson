@@ -34,8 +34,9 @@ public:
     // 2. Poll the listener (0 ms accept wait, 2 s internal pending-handshake
     //    deadline). Ensures the server prepares its size-sealed shared
     //    stream-counter memfd BEFORE sending its AAL1 record so counter setup
-    //    failures close the socket prior to handshake completion and surface a
-    //    receiver diagnostic instead of post-AAL1 EOF.
+    //    failures close the socket before handshake completion. After sending
+    //    AAL1, the peer's record can still time out, fail to read or validate,
+    //    or fail negotiation or socket budget setup.
     // Returns true when the held connection changed (cleared or replaced).
     bool poll(ipc::VideoServer& server) {
         bool changed = false;
@@ -48,6 +49,7 @@ public:
         }
         if (!server.closed()) {
             server.set_prepare_shared_state(true);
+            const bool was_pending = server.has_pending_handshake();
             auto accepted = server.accept_consumer(core::Milliseconds{0});
             if (accepted.has_value()) {
                 auto prepared = accepted.value().prepare_shared_state();
@@ -63,7 +65,8 @@ public:
                     report_error("video shared state", prepared.error().code());
                     accepted.value().close();
                 }
-            } else if (accepted.error().code() != ErrorCode::timeout) {
+            } else if (accepted.error().code() != ErrorCode::timeout ||
+                       (was_pending && !server.has_pending_handshake())) {
                 report_error("video consumer accept", accepted.error().code());
             }
         }

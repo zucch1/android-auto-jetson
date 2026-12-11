@@ -49,6 +49,9 @@ constexpr std::string_view kMarginsStatus = "GetContentMarginsStatus";
     if (error_name == "org.custom.AndroidAutoReceiver1.Error.NotDurable") {
         return ErrorCode::trust_store_not_durable;
     }
+    if (error_name == "org.freedesktop.DBus.Error.Failed") {
+        return ErrorCode::transport_io;
+    }
     if (error_name == "org.custom.AndroidAutoReceiver1.Error.MalformedRequest" ||
         error_name == "org.custom.AndroidAutoReceiver1.Error.UnsupportedContractMajor" ||
         error_name == "org.freedesktop.DBus.Error.InvalidArgs" ||

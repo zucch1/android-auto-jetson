@@ -217,6 +217,8 @@ struct ProjectionSockets final {
     ipc::VideoServer video;
     ipc::InputServer input;
     ManagedVideoBroker video_broker{};
+    // The generation last queued for the wired worker. A receive failure
+    // exits the worker, and its replacement gets the current generation.
     std::uint64_t wired_video_generation{0};
 
     static core::Result<ProjectionSockets> listen(const Options& options,
@@ -297,7 +299,6 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     if (auto loaded = day_night.load(); !loaded) {
         report("day/night load", loaded.error().code());
     }
-    // The generation the running wired worker last received.
     std::uint64_t wired_day_night{};
     // Runtime settings (#221, 1.11.0): the operator flags are the defaults;
     // the consumer's choices persist in runtime-settings. The wired worker
