@@ -1028,6 +1028,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     // (service_video_recovery), live once the phone has requested night mode.
     std::uint64_t day_night_seen = resumable.day_night.generation();
     std::atomic<int> managed_night{-1};
+    // Runtime settings (#221, 1.11.0): the supervisor's live IDR recovery
+    // strategy for this worker, applied on the session thread.
+    std::atomic<int> managed_idr_strategy{-1};
     {
         // The consumer's choice, else --night-mode, else day.
         const bool night = resumable.day_night.night();
@@ -1182,6 +1185,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 g_forced_keyframe.store(true);
                 continue;
             }
+            if (event.value().kind == aa::tools::VideoHandoffKind::idr_recovery) {
+                managed_idr_strategy.store(static_cast<int>(event.value().idr_recovery));
+                continue;
+            }
             if (event.value().kind == aa::tools::VideoHandoffKind::insets) {
                 const std::lock_guard lock(g_live_insets_mutex);
                 g_live_insets = event.value().insets;
@@ -1306,6 +1313,12 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             }
         }
         session.service_content_margins();
+        if (const int managed = managed_idr_strategy.exchange(-1); managed >= 0) {
+            const auto strategy = static_cast<aa::ipc::IdrRecoveryStrategy>(managed);
+            video_outlet.set_idr_strategy(strategy);
+            log_line_nonblocking(std::string{"{\"event\":\"idr_recovery_strategy\",\"strategy\":\""} +
+                                 std::string{aa::ipc::idr_recovery_strategy_name(strategy)} + "\"}");
+        }
         {
             std::optional<bool> night;
             if (const int managed = managed_night.exchange(-1); managed >= 0) night = managed == 1;

@@ -2,6 +2,7 @@
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
+#include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/ipc/LiveApply.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 
@@ -349,6 +350,35 @@ core::Result<std::map<std::string, std::string>> ControlService::day_night_statu
     return day_night_->status();
 }
 
+core::Result<std::vector<std::map<std::string, std::string>>> ControlService::runtime_settings(
+    const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    const auto* runtime = runtime_settings_policy();
+    if (!runtime) return Error{ErrorCode::session_illegal_transition};
+    return runtime->rows();
+}
+
+core::Result<void> ControlService::set_runtime_setting(const BusName& caller, std::string_view name,
+                                                       std::string_view value) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    auto* runtime = runtime_settings_policy();
+    if (!runtime) return Error{ErrorCode::session_illegal_transition};
+    return runtime->set(name, value);
+}
+
+core::Result<void> ControlService::reset_runtime_setting(const BusName& caller, std::string_view name) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    auto* runtime = runtime_settings_policy();
+    if (!runtime) return Error{ErrorCode::session_illegal_transition};
+    return runtime->reset(name);
+}
+
 core::Result<std::string> ControlService::apply_settings_now(const BusName& caller) {
     const auto active = require_consumer();
     if (!active) return active.error();
@@ -488,6 +518,8 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     if (day_night_) result.emplace("display.day_night", "true");
     // 1.10.0: extended only.
     if (live_apply()) result.emplace("settings.apply_now", "true");
+    // 1.11.0: extended only.
+    if (runtime_settings_policy()) result.emplace("settings.runtime", "true");
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");

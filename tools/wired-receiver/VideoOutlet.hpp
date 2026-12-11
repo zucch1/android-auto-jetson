@@ -257,6 +257,14 @@ public:
         idr_hooks_ = std::move(hooks);
     }
 
+    // Runtime settings (#221, 1.11.0): a new IDR recovery strategy for the
+    // running session; the next recovery step follows it.
+    void set_idr_strategy(ipc::IdrRecoveryStrategy strategy) {
+        std::lock_guard lock(mutex_);
+        idr_coordinator_.set_strategy(strategy);
+        idr_hooks_.strategy = strategy;
+    }
+
     // Opt-in pacing evidence (#85 PR 7). Null (the default) records nothing.
     // Set before media starts.
     void set_release_log(std::shared_ptr<ReleaseLog> log) {

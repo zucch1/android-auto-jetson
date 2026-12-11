@@ -41,6 +41,7 @@ std::string_view LiveApply::state_name(State state, bool restart) noexcept {
 
 bool LiveApply::needs_restart(std::optional<Viewport> viewport) const {
     if (video_.requested_profile() != video_.session_profile()) return true;
+    if (ports_.runtime_restart_pending && ports_.runtime_restart_pending()) return true;
     // A content margin request the running session cannot take live (the
     // packaged wired worker reads margins only at launch).
     if (margins_.status(Clock::now()).outcome == config::ContentMargins::Outcome::restart_required) return true;

@@ -28,6 +28,7 @@ EXPECTED = frozenset({
     'dbus_contract_control',
     'dbus_contract_display',
     'dbus_contract_day_night',
+    'dbus_contract_runtime_settings',
     'dbus_contract_apply',
     'dbus_contract_access',
     'dbus_contract_pairing',

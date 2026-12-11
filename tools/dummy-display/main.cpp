@@ -44,6 +44,7 @@
 #include <QSurfaceFormat>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -542,6 +543,7 @@ int display_main(int argc, char** argv) {
     bool contract_video_settings = false;
     bool contract_display_description = false;
     bool contract_apply_now = false;
+    bool contract_runtime_settings = false;
     std::uint64_t video_projection = 0;
     bool path_running = false;
     std::string recommended_path;
@@ -726,6 +728,7 @@ int display_main(int argc, char** argv) {
         contract_video_settings = false;
         contract_display_description = false;
         contract_apply_now = false;
+        contract_runtime_settings = false;
         reset_video_projection();
         widget.set_status(DisplayState::unavailable);
         widget.set_error({});
@@ -814,6 +817,8 @@ int display_main(int argc, char** argv) {
                     }
                     // 1.10.0: ApplySettingsNow (F4).
                     contract_apply_now = extended_cap("settings.apply_now");
+                    // 1.11.0: runtime settings (test-only `runtime` command).
+                    contract_runtime_settings = extended_cap("settings.runtime");
                 }
             }
             if (has_cap("display.live_margins") && !test_live_ui_config) {
@@ -1166,6 +1171,41 @@ int display_main(int argc, char** argv) {
                 const auto status = client->get_apply_status();
                 return status ? apply_status_json(status.value())
                               : std::string{"{\"event\":\"err\",\"cmd\":\"apply_status\"}"};
+            }
+            // 1.11.0 (#221): `runtime` lists name=value; `runtime NAME VALUE`
+            // sets one (VALUE `default` resets it). Input is never echoed.
+            if (tok[0] == "runtime" && (tok.size() == 1 || tok.size() == 3)) {
+                if (!client || !contract_runtime_settings) return std::string{"{\"event\":\"err\",\"cmd\":\"runtime\"}"};
+                if (tok.size() == 1) {
+                    const auto rows = client->get_runtime_settings();
+                    if (!rows) return std::string{"{\"event\":\"err\",\"cmd\":\"runtime\"}"};
+                    std::string line = "{\"event\":\"runtime_settings\"";
+                    for (const auto& row : rows.value()) {
+                        const auto name = row.find("name");
+                        const auto value = row.find("value");
+                        // Receiver tokens are lowercase words and numbers; skip anything else.
+                        const auto plain = [](const std::string& text) {
+                            return !text.empty() && std::all_of(text.begin(), text.end(), [](char c) {
+                                return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_';
+                            });
+                        };
+                        if (name == row.end() || value == row.end() || !plain(name->second) || !plain(value->second)) {
+                            continue;
+                        }
+                        line += ",\"" + name->second + "\":\"" + value->second + "\"";
+                    }
+                    return line + "}";
+                }
+                const auto set = tok[2] == "default" ? client->reset_runtime_setting(tok[1])
+                                                     : client->set_runtime_setting(tok[1], tok[2]);
+                if (set) return std::string{"{\"event\":\"ok\",\"cmd\":\"runtime\"}"};
+                switch (set.error().code()) {
+                case aa::ErrorCode::invalid_argument:
+                    return std::string{"{\"event\":\"err\",\"cmd\":\"runtime\",\"reason\":\"invalid_args\"}"};
+                case aa::ErrorCode::trust_store_not_durable:
+                    return std::string{"{\"event\":\"ok\",\"cmd\":\"runtime\",\"reason\":\"not_durable\"}"};
+                default: return std::string{"{\"event\":\"err\",\"cmd\":\"runtime\",\"reason\":\"failed\"}"};
+                }
             }
             if (tok[0] == "video" && tok.size() == 3 && (tok[1] == "path" || tok[1] == "profile")) {
                 if (!client || !contract_video_settings) return std::string{"{\"event\":\"err\",\"cmd\":\"video\"}"};

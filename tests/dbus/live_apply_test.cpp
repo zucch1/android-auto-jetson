@@ -6,6 +6,7 @@
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
 #include <aa/ipc/LiveApply.hpp>
+#include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 
 #include "fakes.hpp"
@@ -58,6 +59,7 @@ struct Rig final {
     int restarts{};
     bool restart_ok{true};
     std::vector<std::string> finished{};
+    aa::ipc::RuntimeSettings runtime{{}};
     LiveApply apply{video, display, margins,
                     {[this](const aa::config::LiveInsetsRequest& request) -> aa::core::Result<void> {
                          sent.push_back(request);
@@ -68,7 +70,8 @@ struct Rig final {
                          ++restarts;
                          return restart_ok;
                      },
-                     [this](std::string_view outcome) { finished.emplace_back(outcome); }}};
+                     [this](std::string_view outcome) { finished.emplace_back(outcome); },
+                     [this] { return runtime.restart_pending(); }}};
     LiveApply::Clock::time_point now{LiveApply::Clock::now()};
 
     // StartProjection, then one phone session that selects `selected`.
@@ -280,6 +283,31 @@ TEST(LiveApply, ReconnectChangesShareOneRestart) {
     rig.end_session();
     rig.session({800, 480});
     EXPECT_EQ(rig.margins.advertised()->screen.density, 240U);
+    rig.apply.tick(std::nullopt, rig.now + 4s);
+    EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.restarts, 1);
+}
+
+TEST(LiveApply, NonLiveRuntimeSettingsJoinTheControlledRestart) {
+    // Runtime settings (#221, 1.11.0): a changed next_session setting of the
+    // running transport restarts the session; a live one never does.
+    Rig rig;
+    rig.project();
+    rig.runtime.begin_session(aa::ipc::RuntimeSettings::Transport::wired);
+    ASSERT_TRUE(rig.runtime.set("wired.idr_recovery", "transition"));
+    ASSERT_TRUE(rig.runtime.set("wireless.video_pacing", "off"));
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.restarts, 0);
+    ASSERT_TRUE(rig.runtime.set("wired.video_pacing", "on"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 1);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    rig.end_session();
+    rig.runtime.end_session();
+    rig.session();
+    rig.runtime.begin_session(aa::ipc::RuntimeSettings::Transport::wired);
     rig.apply.tick(std::nullopt, rig.now + 4s);
     EXPECT_EQ(rig.status("restart"), "applied");
     EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});

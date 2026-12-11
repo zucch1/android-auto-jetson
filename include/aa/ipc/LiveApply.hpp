@@ -29,7 +29,8 @@ class DisplaySettings;
 //               path: the display reopens its decoder at a keyframe the
 //               receiver forces with a focus transition, ~0.7-1.6 s).
 //   reconnect : needs a new phone session (density, real density, pixel
-//               aspect, stream margins, the video profile). ApplySettingsNow
+//               aspect, stream margins, the video profile, and the non-live
+//               runtime settings of 1.11.0). ApplySettingsNow
 //               batches them into one controlled session restart (~4 s).
 enum class ApplyClass { live, live_gap, reconnect };
 
@@ -105,6 +106,10 @@ public:
         // only a deferral is left). Not called for a batch that only deferred
         // and whose calls replied next_session.
         std::function<void(std::string_view)> finished{};
+        // Runtime settings (#221, 1.11.0): true while a non-live runtime
+        // setting of the running transport differs from what its session
+        // read. Such a change joins the controlled restart.
+        std::function<bool()> runtime_restart_pending{};
     };
 
     enum class Reply { next_session, nothing_to_apply, applying };

@@ -84,6 +84,11 @@ public:
     // 1.10.0 settings.apply_now: next_session, nothing_to_apply or applying.
     [[nodiscard]] core::Result<std::string> apply_settings_now();
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_apply_status();
+    // 1.11.0 settings.runtime. invalid_argument: unknown name or a value the
+    // receiver refused. trust_store_not_durable: applied, directory sync failed.
+    [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> get_runtime_settings();
+    [[nodiscard]] core::Result<void> set_runtime_setting(std::string_view name, std::string_view value);
+    [[nodiscard]] core::Result<void> reset_runtime_setting(std::string_view name);
     // Starts or collects one status call on the registered connection.
     // Empty means a reply is outstanding. Drive reads with wait_signal(0).
     [[nodiscard]] core::Result<std::optional<std::map<std::string, std::string>>> poll_content_margins_status();

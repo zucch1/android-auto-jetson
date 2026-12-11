@@ -2,6 +2,7 @@
 #pragma once
 #include "ServiceDescription.hpp"
 #include <aa/app/AvAudioRegistration.hpp>
+#include <atomic>
 #include <aa/app/WirelessLink.hpp>
 #include <aa/audio/AudioRenderWorker.hpp>
 #include <aa/audio/AudioRouter.hpp>
@@ -76,10 +77,13 @@ class DiagnosticOutput final : public diagnostics::DiagnosticSink {
 public:
     explicit DiagnosticOutput(bool enabled) : enabled_(enabled) {}
     void emit_json(std::string_view json) override {
-        if (enabled_) log_line_nonblocking(diagnostics::diag_event_json(json));
+        if (enabled_.load(std::memory_order_relaxed)) log_line_nonblocking(diagnostics::diag_event_json(json));
     }
+    // Runtime settings (#221, 1.11.0): wireless.diagnostics applies live.
+    void set_enabled(bool enabled) noexcept { enabled_.store(enabled, std::memory_order_relaxed); }
+    [[nodiscard]] bool enabled() const noexcept { return enabled_.load(std::memory_order_relaxed); }
 private:
-    bool enabled_;
+    std::atomic<bool> enabled_;
 };
 
 // #155: wireless catch-up is configurable and defaults to off (0). With

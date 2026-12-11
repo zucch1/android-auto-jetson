@@ -791,6 +791,43 @@ core::Result<std::map<std::string, std::string>> ControlBusClient::get_apply_sta
     return parse_map_reply(reply.value().body, 32);
 }
 
+core::Result<std::vector<std::map<std::string, std::string>>> ControlBusClient::get_runtime_settings() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("GetRuntimeSettings", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) return Error{error_code_for(reply.value().error_name)};
+    return parse_map_array_reply(reply.value().body);
+}
+
+namespace {
+[[nodiscard]] core::Result<void> runtime_setting_reply(const core::Result<ParsedMessage>& reply) {
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        if (reply.value().error_name == "org.freedesktop.DBus.Error.InvalidArgs") {
+            return Error{ErrorCode::invalid_argument};
+        }
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    if (!reply.value().body.empty()) return Error{ErrorCode::ipc_malformed_request};
+    return {};
+}
+} // namespace
+
+core::Result<void> ControlBusClient::set_runtime_setting(std::string_view name, std::string_view value) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_string(name).put_string(value);
+    return runtime_setting_reply(impl_->exchange("SetRuntimeSetting", "ss", body));
+}
+
+core::Result<void> ControlBusClient::reset_runtime_setting(std::string_view name) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_string(name);
+    return runtime_setting_reply(impl_->exchange("ResetRuntimeSetting", "s", body));
+}
+
 core::Result<std::map<std::string, std::string>> ControlBusClient::get_content_margins_status() {
     if (!impl_) return Error{ErrorCode::transport_closed};
     MessageWriter body;

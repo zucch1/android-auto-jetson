@@ -6,6 +6,7 @@
 #include "../day_night_event.hpp"
 #include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/LiveApply.hpp>
+#include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 #include <aa/app/WirelessReceiver.hpp>
 #include <aa/ipc/ControlBusService.hpp>
@@ -47,6 +48,8 @@ struct Runtime final {
     app::WiredSession* configured{};
     // The DayNightSettings generation the sensor sink holds.
     std::uint64_t day_night_seen{};
+    // The RuntimeSettings generation this projection last applied (#221).
+    std::uint64_t runtime_settings_seen{};
     const std::size_t* offered_video_profiles{};
     ipc::VideoSelectionWatchdog selection_watchdog{};
     std::function<void(bool session_live)> on_turn_for_test{};
@@ -201,6 +204,16 @@ struct Runtime final {
                     log_line_nonblocking(tools::day_night_event_json(*night, media.sensors.set_night_mode(*night)));
                 }
             }
+        }
+        // Runtime settings (#221, 1.11.0): wireless.idr_recovery is live; the
+        // next recovery step follows the new strategy.
+        if (const auto* runtime_settings = bus.service().runtime_settings_policy();
+            runtime_settings && runtime_settings->generation() != runtime_settings_seen) {
+            runtime_settings_seen = runtime_settings->generation();
+            const auto strategy = runtime_settings->idr_recovery(ipc::RuntimeSettings::Transport::wireless);
+            media.video.set_idr_strategy(strategy);
+            log_line_nonblocking(std::string{"{\"event\":\"idr_recovery_strategy\",\"strategy\":\""} +
+                                 std::string{ipc::idr_recovery_strategy_name(strategy)} + "\"}");
         }
         auto* live_apply = bus.service().live_apply();
         if (live_apply) live_apply->tick(bus.service().viewport(), Clock::now());

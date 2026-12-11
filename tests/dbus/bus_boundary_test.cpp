@@ -13,6 +13,7 @@
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 #include <aa/ipc/DayNightSettings.hpp>
+#include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
 #include <aa/config/VideoProfiles.hpp>
 
@@ -479,7 +480,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x31, 0x30, 0x2e, 0x30, 0x00};
+                                             0x31, 0x2e, 0x31, 0x31, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -487,7 +488,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.10.0");
+    EXPECT_EQ(value.value(), "1.11.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -512,7 +513,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
         0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
         0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x31,
-        0x30, 0x2e, 0x30, 0x00};
+        0x31, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto array_length = cursor.read_u32();
@@ -529,7 +530,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.10.0");
+    EXPECT_EQ(value.value(), "1.11.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -552,7 +553,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.10.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.11.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -732,7 +733,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.10.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.11.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1344,6 +1345,73 @@ TEST(BusBoundary, DayNightRoundTripsOverTheBusAndPersists) {
     EXPECT_TRUE(restarted.night());
 }
 
+TEST(BusBoundary, RuntimeSettingsRoundTripOverTheBusAndPersist) {
+    auto directory = (std::filesystem::temp_directory_path() / "aa-runtime-settings-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    const auto file = std::filesystem::path(directory) / "runtime-settings";
+    aa::ipc::RuntimeSettings settings{{}, file};
+    ASSERT_TRUE(settings.load());
+    aa::ipc::ProjectionPolicy policy{};
+    policy.runtime = &settings;
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    aa::ipc::ControlBusService::Deps deps{ids, phones};
+    deps.projection_policy = &policy;
+    auto service = aa::ipc::ControlBusService::start({static_cast<std::uint32_t>(::getuid())}, std::move(deps));
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    auto outsider = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client && outsider);
+    EXPECT_EQ(client.value().get_extended_capabilities().value().at("settings.runtime"), "true");
+    EXPECT_FALSE(client.value().get_capabilities().value().contains("settings.runtime"));
+    EXPECT_EQ(client.value().set_runtime_setting("wireless.diagnostics", "on").error().code(),
+              ErrorCode::ipc_consumer_rejected);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    EXPECT_EQ(outsider.value().set_runtime_setting("wireless.diagnostics", "on").error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(outsider.value().get_runtime_settings().error().code(), ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(outsider.value().reset_runtime_setting("wireless.diagnostics").error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+    const auto rows = client.value().get_runtime_settings();
+    ASSERT_TRUE(rows);
+    ASSERT_EQ(rows.value().size(), 8U);
+    EXPECT_EQ(rows.value().front().at("name"), "wireless.diagnostics");
+    EXPECT_EQ(rows.value().front().at("source"), "default");
+    EXPECT_EQ(client.value().set_runtime_setting("wireless.video_max_unacked", "9").error().code(),
+              ErrorCode::invalid_argument);
+    EXPECT_EQ(client.value().set_runtime_setting("wireless.audio_playout_ms", "0").error().code(),
+              ErrorCode::invalid_argument);
+    EXPECT_EQ(client.value().reset_runtime_setting("store_dir").error().code(), ErrorCode::invalid_argument);
+    ASSERT_TRUE(client.value().set_runtime_setting("wired.idr_recovery", "transition"));
+    ASSERT_TRUE(client.value().set_runtime_setting("wireless.diagnostics", "on"));
+    ASSERT_TRUE(client.value().reset_runtime_setting("wireless.diagnostics"));
+    const auto after = client.value().get_runtime_settings();
+    ASSERT_TRUE(after);
+    for (const auto& entry : after.value()) {
+        if (entry.at("name") == "wired.idr_recovery") {
+            EXPECT_EQ(entry.at("value"), "transition");
+            EXPECT_EQ(entry.at("source"), "consumer");
+        }
+        if (entry.at("name") == "wireless.diagnostics") {
+            EXPECT_EQ(entry.at("source"), "default");
+        }
+    }
+    pump.request_stop();
+    pump.join();
+    aa::ipc::RuntimeSettings restarted{{}, file};
+    ASSERT_TRUE(restarted.load());
+    EXPECT_EQ(restarted.idr_recovery(aa::ipc::RuntimeSettings::Transport::wired),
+              aa::ipc::IdrRecoveryStrategy::transition);
+    EXPECT_FALSE(restarted.diagnostics());
+}
+
 TEST(BusBoundary, DisplayDescriptionRoundTripsOverTheBusAndPersists) {
     auto directory = (std::filesystem::temp_directory_path() / "aa-display-description-XXXXXX").string();
     ASSERT_NE(::mkdtemp(directory.data()), nullptr);
@@ -1455,7 +1523,7 @@ TEST(BusBoundary, LegacyCapabilitiesFitA16ClientUnderTheFullPackagedPolicy) {
     const auto legacy = client.value().get_capabilities();
     ASSERT_TRUE(legacy) << static_cast<int>(legacy.error().code());
     EXPECT_LE(legacy.value().size(), 16U);
-    EXPECT_EQ(legacy.value().at("contract.semver"), "1.10.0");
+    EXPECT_EQ(legacy.value().at("contract.semver"), "1.11.0");
     EXPECT_EQ(legacy.value().at("projection.mode.current"), "pairing_only");
     EXPECT_EQ(legacy.value().at("video.settings"), "true");
     EXPECT_EQ(legacy.value().at("display.live_margins"), "true");

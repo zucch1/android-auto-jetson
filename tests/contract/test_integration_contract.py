@@ -47,6 +47,7 @@ COPIED_FILES = (
     "include/aa/audio/AudioRouter.hpp",
     "src/ipc/ControlService.cpp",
     "src/ipc/LiveApply.cpp",
+    "src/ipc/RuntimeSettings.cpp",
     "src/ipc/ControlPairing.cpp",
     "src/ipc/ControlComparison.cpp",
     "src/ipc/ControlRevocation.cpp",
@@ -165,6 +166,27 @@ class IntegrationContractTests(unittest.TestCase):
                 res = run_checker(root)
                 self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
                 self.assertIn("INTEGRATION_CONTRACT_APPLY_OUTCOMES", res.stdout)
+
+    def test_runtime_settings_drift_fails(self) -> None:
+        # #221 runtime settings (1.11.0): every exposed setting is documented
+        # with the takes_effect the source gives it, and none is audio.
+        cases = (
+            ("docs/INTEGRATION-CONTRACT.md", "| `wired.video_pacing` | `on` or `off` | `off` | `next_session`",
+             "| `wired.video_pacing` | `on` or `off` | `off` | `live`"),
+            ("docs/INTEGRATION-CONTRACT.md", "| `wireless.video_max_unacked` |", "| `wireless.video_unacked` |"),
+            ("src/ipc/RuntimeSettings.cpp", '{"wired.video_delay_ms",', '{"wired.audio_delay_ms",'),
+        )
+        for rel, old, new in cases:
+            with self.subTest(old=old), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stage_tree(root)
+                target = root / rel
+                text = target.read_text(encoding="utf-8")
+                self.assertIn(old, text)
+                target.write_text(text.replace(old, new, 1), encoding="utf-8")
+                res = run_checker(root)
+                self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+                self.assertIn("INTEGRATION_CONTRACT_RUNTIME_SETTINGS", res.stdout)
 
     def test_runtime_receiver_object_path_drift_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

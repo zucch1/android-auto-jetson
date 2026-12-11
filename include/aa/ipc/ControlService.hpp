@@ -191,6 +191,7 @@ enum class ProjectionTransport { wired, wireless };
 class VideoSettings;
 class DisplaySettings;
 class DayNightSettings;
+class RuntimeSettings;
 class LiveApply;
 
 struct ProjectionPolicy final {
@@ -209,6 +210,9 @@ struct ProjectionPolicy final {
     DisplaySettings* display{};
     // ApplySettingsNow / GetApplyStatus (1.10.0, settings.apply_now).
     LiveApply* apply{};
+    // GetRuntimeSettings / SetRuntimeSetting / ResetRuntimeSetting (1.11.0,
+    // settings.runtime).
+    RuntimeSettings* runtime{};
 };
 
 struct ControlServiceDeps final {
@@ -317,6 +321,16 @@ public:
     // projection. Returns next_session, nothing_to_apply or applying.
     [[nodiscard]] core::Result<std::string> apply_settings_now(const BusName&);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> apply_status(const BusName&);
+    // GetRuntimeSettings / SetRuntimeSetting / ResetRuntimeSetting (1.11.0,
+    // settings.runtime): typed, bounded operator settings on the packaged
+    // supervisor; live ones reach the running session at once.
+    [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> runtime_settings(const BusName&);
+    [[nodiscard]] core::Result<void> set_runtime_setting(const BusName&, std::string_view name,
+                                                         std::string_view value);
+    [[nodiscard]] core::Result<void> reset_runtime_setting(const BusName&, std::string_view name);
+    [[nodiscard]] RuntimeSettings* runtime_settings_policy() const {
+        return projection_policy_ ? projection_policy_->runtime : nullptr;
+    }
     [[nodiscard]] LiveApply* live_apply() const {
         return projection_policy_ ? projection_policy_->apply : nullptr;
     }

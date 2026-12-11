@@ -10,6 +10,7 @@
 #include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
 #include <aa/ipc/LiveApply.hpp>
+#include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/tls/Credentials.hpp>
 #include <aa/trust/PairingPolicy.hpp>
 #include <algorithm>
@@ -75,11 +76,30 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
                                                      audio_sink.failure_context()));
         return 3;
     }
-    Media media{audio_sink, options.video_max_unacked};
-    const aa::tools::PlayoutOptions playout_options{options.audio_playout_ms,
-                                                    options.audio_catch_up_watermark_ms,
-                                                    options.video_delay_ms,
-                                                    options.video_pacing};
+    // Runtime settings (#221, 1.11.0, packaged supervisor): the consumer's
+    // values replace the operator flags for this projection. The non-live
+    // ones are read here, once per projection.
+    auto* runtime_settings = bus.service().runtime_settings_policy();
+    constexpr auto kWireless = ipc::RuntimeSettings::Transport::wireless;
+    const std::uint32_t video_max_unacked =
+        runtime_settings ? runtime_settings->video_max_unacked() : options.video_max_unacked;
+    const auto idr_recovery = runtime_settings ? runtime_settings->idr_recovery(kWireless) : options.idr_recovery;
+    std::uint64_t runtime_settings_seen = 0;
+    if (runtime_settings) {
+        runtime_settings_seen = runtime_settings->generation();
+        runtime_settings->begin_session(kWireless);
+    }
+    struct EndRuntimeSession {
+        ipc::RuntimeSettings* settings;
+        ~EndRuntimeSession() {
+            if (settings) settings->end_session();
+        }
+    } end_runtime_session{runtime_settings};
+    Media media{audio_sink, video_max_unacked};
+    const aa::tools::PlayoutOptions playout_options{
+        options.audio_playout_ms, options.audio_catch_up_watermark_ms,
+        runtime_settings ? runtime_settings->video_delay_ms(kWireless) : options.video_delay_ms,
+        runtime_settings ? runtime_settings->video_pacing(kWireless) : options.video_pacing};
     std::chrono::milliseconds video_hold{};
     bool follow = false;
     aa::tools::configure_video_hold(media.video, media.audio, playout_options, follow, video_hold);
@@ -99,7 +119,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     // until the first playout write when video_hold is "match".
     log_line(aa::tools::media_policy_json("wireless_media_policy", playout_options,
                                           options.audio_max_unacked, follow, video_hold,
-                                          options.video_max_unacked));
+                                          video_max_unacked));
     // Receiver precedes ControlService so its confirmation observer is valid
     // throughout bus dispatch and the bus's final owner teardown.
     auto link_config = media.config(options.video_profiles);
@@ -153,10 +173,11 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
             return session ? session->request_video_idr(focus_transition)
                            : aa::core::Result<void>{aa::Error{aa::ErrorCode::transport_closed}};
         },
-        options.idr_recovery,
+        idr_recovery,
     });
     Runtime runtime{receiver, helper, bus, video, input,
                     media, identity, deadline, std::nullopt, {}, std::nullopt};
+    runtime.runtime_settings_seen = runtime_settings_seen;
     runtime.keep_running = std::move(keep_running);
     runtime.managed_video = managed_video;
     runtime.offered_video_profiles = &offered_profiles;
@@ -211,7 +232,7 @@ struct ProjectionSockets final {
 
 int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper::BusClient& helper,
                 app::WirelessReceiver& receiver, ipc::PairingIdSource& ids, ipc::PhoneDirectory& phones,
-                Runtime::Clock::time_point deadline) {
+                Runtime::Clock::time_point deadline, DiagnosticOutput& diagnostic_output) {
     WirelessAudioLifecycle wireless_audio;
     std::optional<ProjectionSockets> sockets;
     ipc::ControlBusService* bus_ptr = nullptr;
@@ -278,6 +299,42 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     }
     // The generation the running wired worker last received.
     std::uint64_t wired_day_night{};
+    // Runtime settings (#221, 1.11.0): the operator flags are the defaults;
+    // the consumer's choices persist in runtime-settings. The wired worker
+    // gets none of the supervisor's media flags, so its defaults are its own.
+    ipc::RuntimeSettings runtime_settings{
+        ipc::RuntimeSettings::Defaults{
+            .wireless_diagnostics = options.diagnostics,
+            .wireless_idr_recovery = options.idr_recovery,
+            .wireless_video_pacing = options.video_pacing,
+            .wireless_video_delay_ms = options.video_delay_ms,
+            .wireless_video_max_unacked = options.video_max_unacked,
+            .wireless_audio_playout_ms = options.audio_playout_ms,
+            .wired_idr_recovery = ipc::IdrRecoveryStrategy::auto_escalate,
+            .wired_video_pacing = false,
+            .wired_video_delay_ms = std::nullopt,
+            .wired_audio_playout_ms = audio::kWiredPlayoutDepth.count / 1'000'000,
+        },
+        options.store_dir / "runtime-settings"};
+    if (auto loaded = runtime_settings.load(); !loaded) {
+        report("runtime settings load", loaded.error().code());
+    }
+    // wireless.diagnostics is live in this process.
+    const auto log_runtime_settings = [&] {
+        std::string line{"{\"event\":\"runtime_settings\""};
+        for (const auto& row : runtime_settings.rows()) {
+            line += ",\"" + row.at("name") + "\":\"" + row.at("value") + "\"";
+        }
+        log_line_nonblocking(line + "}");
+    };
+    diagnostic_output.set_enabled(runtime_settings.diagnostics());
+    runtime_settings.set_observer([&] {
+        diagnostic_output.set_enabled(runtime_settings.diagnostics());
+        log_runtime_settings();
+    });
+    policy.runtime = &runtime_settings;
+    // The wired IDR strategy the running worker last received.
+    std::optional<ipc::IdrRecoveryStrategy> wired_idr;
     WiredWorker wired;
     Supervisor* supervisor_ptr = nullptr;
     // Apply now (#221): live insets through the running transport, one
@@ -308,7 +365,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 service.emit_diagnostic(event.warning ? ipc::DiagnosticSeverity::warning : ipc::DiagnosticSeverity::info,
                                         event.name, service.registered_consumer().value);
             }
-        }}};
+        },
+        [&] { return runtime_settings.restart_pending(); }}};
     policy.apply = &live_apply;
     auto bus = ipc::ControlBusService::start({ipc::current_uid()},
         {ids, phones, &receiver.confirmation(),
@@ -363,15 +421,17 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             display.begin_phone(bus.value().service().viewport());
             const auto screen = margins.begin(config::offer_extents(profiles), false);
             wired_day_night = day_night.generation();
+            wired_idr = runtime_settings.idr_recovery(ipc::RuntimeSettings::Transport::wired);
             // The worker logs the screen_description it advertises. A screen
             // that misses the pane floor in this offer is never launched.
             if (!screen || !wired.start(wired_executable, candidate, store_path,
                                         sockets->input.native_handle(), profiles, *screen,
-                                        day_night.night())) {
+                                        day_night.night(), runtime_settings.wired_worker_arguments())) {
                 margins.end();
                 video_settings.end_phone();
                 return false;
             }
+            runtime_settings.begin_session(ipc::RuntimeSettings::Transport::wired);
             sockets->wired_video_generation = 0;
             if (sockets->video_broker.has_connection()) {
                 if (wired.send_video_client(sockets->video_broker.client_fd(),
@@ -386,9 +446,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (wired.running()) return true;
             margins.end();
             video_settings.end_phone();
+            runtime_settings.end_session();
             return false;
         },
-        [&] { wired.stop(); margins.end(); video_settings.end_phone(); },
+        [&] { wired.stop(); margins.end(); video_settings.end_phone(); runtime_settings.end_session(); },
         [&] { wired.request_idr(); },
         [&](const WirelessKeep& keep) {
             if (!sockets) return 3;
@@ -414,6 +475,14 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                     wired_day_night = generation;
                     log_line_nonblocking(tools::day_night_forwarded_json(night));
                 }
+            }
+            // Live wired.idr_recovery (#221, 1.11.0): forward a changed
+            // strategy to the worker. A full channel retries next step.
+            if (const auto strategy = runtime_settings.idr_recovery(ipc::RuntimeSettings::Transport::wired);
+                strategy != wired_idr && wired.send_idr_recovery(strategy)) {
+                wired_idr = strategy;
+                log_line_nonblocking(std::string{"{\"event\":\"idr_recovery_forwarded\",\"strategy\":\""} +
+                                     std::string{ipc::idr_recovery_strategy_name(strategy)} + "\"}");
             }
         },
         [&] {
@@ -546,7 +615,7 @@ int receiver_main(int argc, char **argv) {
     aa::app::WirelessReceiver receiver{
         {store, clock, diagnostics}, *helper.value(), aa::app::WirelessLink::Config{}};
     if (options->pairing_only) {
-        return run_managed(*options, store, *helper.value(), receiver, ids, phones, deadline);
+        return run_managed(*options, store, *helper.value(), receiver, ids, phones, deadline, output);
     }
     std::optional<aa::trust::TransportIdentity> identity;
     for (const auto &phone : store.phones()) {
