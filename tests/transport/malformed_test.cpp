@@ -225,7 +225,10 @@ TEST(FuzzSmoke, TenThousandMalformedFramesDoNotCrash) {
     Rng rng(0x1234567887654321ull);
     tr::MessageReassembler reassembler(nullptr);
     tr::FrameStreamParser parser;
-    for (int i = 0; i < 10000; ++i) {
+    constexpr int iterations = 10000;
+    int parser_inputs = 0;
+    int reassembler_inputs = 0;
+    for (int i = 0; i < iterations; ++i) {
         const std::size_t size = 1u + static_cast<std::size_t>(rng.next() % 40u);
         std::vector<std::byte> buffer(size);
         for (std::size_t j = 0; j < size; ++j) {
@@ -234,21 +237,25 @@ TEST(FuzzSmoke, TenThousandMalformedFramesDoNotCrash) {
         // Byte-level decode: must always return a value or a typed error.
         auto decoded = tr::decode_frame(buffer);
         (void)decoded;
-        // Stream parser: feed the malformed chunk; ignore the outcome.
+        // Keep partial stream state, but replace a closed fixture before the
+        // next input so an early rejection cannot suppress later coverage.
         if (!parser.closed()) {
             auto fed = parser.feed(buffer);
             (void)fed;
+            ++parser_inputs;
         }
-        // Reassembler: push the malformed frame; ignore the outcome.
         if (!reassembler.closed()) {
             auto pushed = reassembler.push(buffer);
             (void)pushed;
+            ++reassembler_inputs;
         }
-        // Reset the reassembler periodically so many shapes are exercised.
-        if (i % 97 == 0) {
+        if (reassembler.closed()) {
             reassembler = tr::MessageReassembler(nullptr);
+        }
+        if (parser.closed()) {
             parser = tr::FrameStreamParser();
         }
     }
-    SUCCEED();
+    EXPECT_EQ(parser_inputs, iterations);
+    EXPECT_EQ(reassembler_inputs, iterations);
 }

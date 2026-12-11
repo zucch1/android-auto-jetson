@@ -259,24 +259,20 @@ TEST(StorePermissions, UnTightenableParentDirectoryFailsClosed) {
 }
 
 TEST(StorePermissions, UnownedParentDirectoryFailsClosed) {
-    // A writable foreign-owned parent (world-writable /tmp) cannot be
-    // tightened to 0700: the chmod fails and the write must fail closed
-    // instead of trusting an unowned directory to hold the store.
-    std::filesystem::path foreign;
+    // Use a shared parent even when TMPDIR points to a private sandbox.
+    test::TempStoreDir dir;
+    std::filesystem::path foreign{"/tmp"};
     if (::geteuid() == 0) {
-        test::TempStoreDir dir;
         foreign = dir.dir() / "foreign";
         std::filesystem::create_directories(foreign);
         ASSERT_EQ(::chown(foreign.c_str(), static_cast<uid_t>(65534), static_cast<gid_t>(65534)),
                   0);
-    } else {
-        foreign = std::filesystem::temp_directory_path();
-        struct stat info {};
-        ASSERT_EQ(::stat(foreign.c_str(), &info), 0);
-        if (info.st_uid == ::geteuid()) {
-            GTEST_SKIP() << "no foreign-owned writable parent available in this environment";
-        }
     }
+    struct stat info {};
+    ASSERT_EQ(::lstat(foreign.c_str(), &info), 0) << foreign;
+    ASSERT_TRUE(S_ISDIR(info.st_mode)) << foreign;
+    ASSERT_NE(info.st_uid, ::geteuid()) << "expected a foreign-owned parent at " << foreign;
+    ASSERT_EQ(::access(foreign.c_str(), W_OK | X_OK), 0) << foreign;
 
     const auto path = foreign / ("aa-unowned-parent-" + std::to_string(::getpid()) + ".json");
     // Review fix (PR #93, P2): the unowned parent is rejected at load() too

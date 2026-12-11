@@ -77,6 +77,7 @@ def plant_rejections(root: Path) -> None:
         (fixture / 'synthetic-hu.crt').unlink()
         cases = {
             'planted.pem': key,
+            '.local/untracked.pem': key,
             'tools/build/planted.pem': key,
             'src/__pycache__/planted.pem': key,
             'third_party/aasdk/planted.pem': key,
@@ -112,13 +113,32 @@ def plant_rejections(root: Path) -> None:
             assert result.returncode == 1, (name, result)
             assert result.stdout == 'tls-key-scan: FAIL symlink-present\n', (name, result)
             link.unlink()
-        # Top-level local agent workspaces are non-source and excluded explicitly.
+        # Exclude only ignored local directories with no indexed paths.
+        def git(*args: str) -> None:
+            subprocess.run(['git', *args], cwd=fixture, capture_output=True,
+                           check=True, timeout=30)
+
+        git('init', '--quiet')
+        (fixture / '.gitignore').write_text('/.claude/\n/.local/\n/build/\n')
         workspace = fixture / '.claude/worktrees'
         workspace.mkdir(parents=True)
         (workspace / 'local').symlink_to(fixture, target_is_directory=True)
         result = run(scanner, fixture)
         assert result.returncode == 0, result
         (workspace / 'local').unlink()
+        local_key = fixture / '.local/planted.pem'
+        local_key.write_bytes(key)
+        assert run(scanner, fixture).returncode == 0
+        build_file = fixture / 'build'
+        for target in (local_key, build_file):
+            target.write_bytes(key)
+            relative = target.relative_to(fixture)
+            git('add', '-f', '--', str(relative))
+            result = run(scanner, fixture)
+            assert result.returncode == 1, relative
+            assert result.stdout == 'tls-key-scan: FAIL credential-material-present\n', relative
+            assert not result.stderr, relative
+            target.unlink()
         fifo = fixture / 'non-regular'
         os.mkfifo(fifo)
         result = run(scanner, fixture)
