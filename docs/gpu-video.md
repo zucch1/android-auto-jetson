@@ -108,7 +108,9 @@ that allocation. Any check that fails is a typed refusal.
        file (`fnv1a64:<hex>:<bytes>`). This identifies the build; it is not an authenticity check.
        - The identity is of the file the loader mapped: the path is opened once, and that descriptor's device and
          inode must equal those of the library's mapping in `/proc/self/maps` (not ` (deleted)`) before it is
-         hashed. A library replaced at that path after `dlopen` (a package upgrade or rollback) has no identity.
+         hashed. The check catches replacement by rename after `dlopen`, as in a package upgrade or rollback,
+         and leaves the identity empty. An in-place overwrite keeps the same device and inode, so the mapping
+         check cannot detect it.
    - A module or library identity that is missing or unreadable is refused as `fingerprint_changed`, never matched.
    - `automatic` then uses the next qualified path, with the cause recorded.
 4. **What the check proves.** A known-frame check, per pool or at start-up, only guards against regressions
@@ -545,10 +547,12 @@ decoder or EGL. It includes no NVIDIA, GStreamer, EGL or Qt header, uses only th
   replacement admission within a pool and byte budget. A second fault while an earlier faulted pool is still live
   gives `restart_required`.
 - **Evidence tool.** `tools/gpu-layout-probe/` is operator tooling run on the Jetson. It records what allowlist
-  entries need: the fingerprint; the capture format, crop, minimum buffers, granted count, and per plane its offset,
+  entries need: the product's canonical fingerprint in each row's `platform_fingerprint` JSON field; the
+  capture format, crop, minimum buffers, granted count, and per plane its offset,
   inode and allocation size; the EGL modifier list; and a modifier × pitch sweep with PSNR against a software decode.
   It also runs §8's first measurement: STREAMOFF, then STREAMON without REQBUFS into a real IDR with other parameter
-  sets. Its build inputs are public headers, with libv4l2 loaded by `dlopen`.
+  sets. It builds with the product's fingerprint collector and public system headers, with libv4l2 loaded by
+  `dlopen` in the probe process.
   - The coded format comes from `VIDIOC_ENUM_FMT`: `HEVC`, or the `H265` that E3 recorded. `S_FMT` must keep it.
   - A pixel pass needs the requested number of frames (`--sweep-frames`, `--check-frames`), each imported and
     compared. A short decode is reported as insufficient evidence; the requirement is never shrunk.
@@ -778,7 +782,11 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
 - **Qualification runs.** `--gpu-qualification-allowlist=FILE` (only with this path) uses the file's provisional
   entries instead, with the harness's admission; the run says `QUALIFICATION RUN` on stderr and
   `"admission":"qualification_harness"` in telemetry. A file cannot carry approval, and nothing reads one without the
-  flag.
+  flag. Older provisional files with fingerprints that lack the module and decoder library identity are deliberately
+  refused as `fingerprint_changed`. Regenerate them on the target Jetson in its desktop session with the updated
+  `aa_gpu_hw_test` hardware exporter from a test build configured with `-DAA_ENABLE_GPU_V4L2=ON`. Set
+  `AA_GPU_HW_TESTS=1` and `AA_GPU_HW_ALLOWLIST_OUT=FILE`, and run the test with
+  `--gtest_filter=Hardware.WritesTheEvidenceEntriesAsAQualificationAllowlist`.
 - **Telemetry.** `video_decode_completed` (copies 0) at the decoder, for every decoded picture; `video_presented` at
   the queued swap with `drawn_ns`; `video_zero_copy_disposition` for every picture not presented, from the decoder
   side (mailbox, credits, retirement) or the presenter; `video_fence_seen` when the fence of the first pass that drew

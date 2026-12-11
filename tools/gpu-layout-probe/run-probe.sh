@@ -72,7 +72,7 @@ command -v gst-launch-1.0 >/dev/null || { echo "gst-launch-1.0 is required" >&2;
 log "gpu-layout-probe evidence run $(date '+%Y-%m-%d %H:%M:%S %Z')"
 log "output: $out"
 
-# ---- platform fingerprint (the same fields PlatformFingerprint records) ----------
+# ---- host diagnostics (the probe records the product fingerprint in each row's JSON) ----
 packages="nvidia-l4t-core nvidia-l4t-kernel nvidia-l4t-multimedia nvidia-l4t-multimedia-openrm nvidia-l4t-3d-core nvidia-l4t-gstreamer libv4l-0 libegl1"
 {
     echo "nv_tegra_release: $(head -n1 /etc/nv_tegra_release 2>/dev/null || echo missing)"
@@ -90,8 +90,9 @@ cat "$out/platform.txt" >> "$summary"
 "$here/build-probe.sh" "$out/bin" > "$out/logs/build.log" 2>&1 || { cat "$out/logs/build.log" >&2; exit 2; }
 probe="$out/bin/gpu-layout-probe"
 sha256sum "$probe" >> "$out/platform.txt"
-# Names the sources even when run from a copy without git.
+# Record source digests even in a checkout without git metadata.
 (cd "$here" && sha256sum -- *.cpp *.hpp *.sh) >> "$out/platform.txt"
+(cd "$here/../.." && sha256sum -- src/consumer/gpu/{PlatformProbe,LayoutAllowlist,FrameDescriptor}.cpp) >> "$out/platform.txt"
 
 run_probe() { # name codec clip reference second second_reference generated_pictures
     local json="$out/json/$1.json" status=0

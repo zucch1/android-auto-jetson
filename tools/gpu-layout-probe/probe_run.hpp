@@ -856,6 +856,7 @@ struct Reference {
 
 // Everything one probe run takes, apart from the device interface and sampler.
 struct RunConfig {
+    std::optional<std::string> platform_fingerprint; // canonical product fingerprint, when collected
     std::string device{"/dev/v4l2-nvdec"};
     Codec codec{Codec::h264};
     std::vector<std::uint8_t> clip, second_clip;
@@ -1195,6 +1196,8 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
     const SampleScope checked_scope{options.check_frames, granted};
 
     std::string json = "{\"probe_version\":2";
+    json += ",\"platform_fingerprint\":"
+        + (options.platform_fingerprint ? json_string(*options.platform_fingerprint) : std::string{"null"});
     json += ",\"clip\":{\"path\":" + json_string(options.clip_path) + ",\"codec\":"
         + json_string(options.codec == Codec::h264 ? "h264" : "h265") + ",\"bytes\":" + std::to_string(clip.size())
         + ",\"access_units\":" + std::to_string(units.size()) + ",\"bit_depth\":" + std::to_string(options.bit_depth)

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Build the #85 layout probe from public headers only.
+# Build the #85 layout probe with the product's platform fingerprint collector.
 #   build-probe.sh OUTDIR                 build gpu-layout-probe (needs EGL/GLES headers and libs)
 #   build-probe.sh --self-test OUTDIR     build and run the pure-helper self-test (any host)
 #   build-probe.sh --compile-only OUTDIR  build the probe if EGL/GLES are installed, else exit 77
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root="$here/../.."
 mode=probe
 case "${1:-}" in
     --self-test) mode=selftest; shift ;;
@@ -28,7 +29,9 @@ if ! printf '#include <EGL/egl.h>\n#include <EGL/eglext.h>\n#include <GLES2/gl2.
     [ "$mode" = compile ] && exit 77
     exit 1
 fi
-if ! "$cxx" "${flags[@]}" "$here/probe.cpp" -o "$out/gpu-layout-probe" -lEGL -lGLESv2 -ldl; then
+if ! "$cxx" "${flags[@]}" -I "$root/include" "$here/probe.cpp" \
+        "$root"/src/consumer/gpu/{PlatformProbe,LayoutAllowlist,FrameDescriptor}.cpp \
+        -o "$out/gpu-layout-probe" -lEGL -lGLESv2 -ldl; then
     if [ "$mode" = compile ] && ! printf 'int main(){}\n' | "$cxx" -x c++ - -o /dev/null -lEGL -lGLESv2 2>/dev/null; then
         echo "gpu-layout-probe: libEGL/libGLESv2 development libraries are missing; compile check skipped" >&2
         exit 77
