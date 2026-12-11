@@ -645,8 +645,9 @@ try:
     # the packaged units, and drop-ins, including dash-prefix, service-wide
     # and systemctl set-property (system.control) ones. The bare "service"
     # entry rejects every host-wide service.d drop-in, even one unrelated to
-    # this package; that fails safe and the operator reviews it. Per-user
-    # projection overrides are operator configuration and are not checked.
+    # this package; that fails safe and the operator reviews it. The user scope
+    # covers shared directories for user units. Account-specific paths are
+    # outside the scan.
     unexpected = []
     units = {
         "system": ("aa-system-helper.service", "aa-system-.service", "aa-.service", "service"),
@@ -662,6 +663,10 @@ try:
         "user": ("etc/systemd/user", "run/systemd/user",
                  "usr/local/lib/systemd/user", "usr/lib/systemd/user"),
     }
+    # On merged-/usr systems, the legacy directory aliases the packaged path.
+    legacy_system = "lib/systemd/system"
+    if os.path.realpath(root / legacy_system) != os.path.realpath(root / "usr/lib/systemd/system"):
+        directories["system"] += (legacy_system,)
     for scope, names in units.items():
         for base in directories[scope]:
             unit_file = root / base / names[0]

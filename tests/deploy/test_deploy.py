@@ -765,12 +765,14 @@ class DeployHarnessTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         state = self.target / "var/lib/android-auto-receiver/deploy"
         current = state / "current.env"
-        current.unlink()
         overrides = []
         for base in ("etc/systemd/system.control", "run/systemd/system.control"):
             overrides.append(self.target / base / "aa-system-helper.service.d/50-MemoryMax.conf")
         overrides.append(self.target / "etc/systemd/system/aa-system-helper.service")
+        overrides.append(self.target / "etc/systemd/system.attached/aa-system-helper.service")
         overrides.append(self.target / "run/systemd/system/aa-system-helper.service")
+        overrides.append(self.target / "run/systemd/system.attached/aa-system-helper.service")
+        overrides.append(self.target / "lib/systemd/system/aa-system-helper.service")
         overrides.append(self.target / "etc/systemd/user/aa-receiver.service")
         # systemd.mask=aa-system-helper.service generates the early mask.
         overrides.append(self.target / "run/systemd/generator.early/aa-system-helper.service")
@@ -779,6 +781,7 @@ class DeployHarnessTest(unittest.TestCase):
         overrides.append(self.target / "run/systemd/generator.late/aa-system-helper.service.d/generated.conf")
         for path in overrides:
             with self.subTest(path=path):
+                current.unlink(missing_ok=True)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 if path.name.endswith(".conf") or path.parts[-3] == "user":
                     path.write_text("[Service]\n")
@@ -796,6 +799,8 @@ class DeployHarnessTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn(f"/{shadow.relative_to(self.target)}", result.stderr)
         shadow.unlink()
+        shutil.rmtree(self.target / "lib")
+        (self.target / "lib").symlink_to("usr/lib", target_is_directory=True)
         result = self.adopt(self.pkg_v1)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(current.exists())
