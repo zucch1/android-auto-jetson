@@ -283,7 +283,7 @@ def forget_then_reenrol(build: Path, directory: Path, failure: str) -> None:
         wait(lambda: surface.phone() != 0)
         assert peer_in(directory, "managed-bonds") and not peer_in(directory, "pending-removals")
         phone = surface.phone()
-        surface.forget(phone)
+        surface.forget_after_ap_shutdown(phone)
         assert not surface.state()["removed"], "a forgotten bond was deleted outside an enrolment window"
         assert not peer_in(directory, "managed-bonds") and peer_in(directory, "revoked-bonds")
         wait(lambda: command(surface.receiver, "pending-revocations") == "0")
@@ -325,7 +325,7 @@ def forget_with_failed_journal_and_removal(build: Path, directory: Path) -> None
         journal.unlink(missing_ok=True)
         journal.mkdir(mode=0o700)
         command(surface.mock, "fail-remove")
-        surface.forget(phone)
+        surface.forget_after_ap_shutdown(phone)
         assert surface.phone() == 0, "the forget did not remove trust"
         assert not peer_in(directory, "managed-bonds") and peer_in(directory, "revoked-bonds")
         wait(lambda: command(surface.receiver, "pending-revocations") == "0", 8)
@@ -355,7 +355,7 @@ def resurrected_approval_after_unaccepted_enrolment(build: Path, directory: Path
         wait(lambda: surface.phone() != 0)
         store = directory / "store"
         approved = store.read_bytes()
-        surface.forget(surface.phone())
+        surface.forget_after_ap_shutdown(surface.phone())
         assert not surface.state()["removed"], "a forgotten bond was deleted outside an enrolment window"
         assert peer_in(directory, "revoked-bonds")
         wait(lambda: command(surface.receiver, "pending-revocations") == "0")

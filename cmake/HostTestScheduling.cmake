@@ -22,6 +22,7 @@ set(idle_host_tests
     target_safety_acquire_blockers target_safety_acquire_integrity
     target_safety_ceiling_budget target_safety_ceiling_guard target_safety_ceiling_stdin target_safety_ceiling_window
     target_safety_diag_frames target_safety_diag_heartbeat target_safety_diag_writer
+    target_safety_namespace
     target_safety_sizing_collector target_safety_sizing_rss_lifecycle
     target_safety_sizing_admission target_safety_sizing_bundle target_safety_sizing_sqlite_stdin
     # Wired perf suites that assert real-clock wall-time bounds on subprocess stops/timeouts/readiness.
@@ -75,8 +76,8 @@ foreach(test IN LISTS host_tests)
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()
     # target_safety_* suites each receive an isolated per-test TMPDIR under the build dir
-    # so they run in parallel; suites with real elapsed-time bounds or shallow-TMPDIR watch
-    # ceilings remain in idle_host_tests above.
+    # so they run in parallel; suites with real elapsed-time bounds or a shared,
+    # shallow TMPDIR remain in idle_host_tests above.
     if(test IN_LIST idle_host_tests)
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()

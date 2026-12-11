@@ -1398,6 +1398,7 @@ int wire_double(const DoubleEndpoints& endpoints) {
         } else {
             if (command == "fail-stop") nm.fail_stop = true;
             else if (command == "allow-stop") nm.fail_stop = false;
+            else if (command == "delay-stop") nm.deactivate_delay_ms = 500;
             else if (command == "block-remove") boundary.block_remove = true;
             else if (command == "allow-remove") boundary.block_remove = false;
             else return 2;

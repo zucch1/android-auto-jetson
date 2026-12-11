@@ -1922,6 +1922,8 @@ overflow_mode = os.environ.get("FAKE_RECEIVER_OVERFLOW", "")
 state = {"stopping": False, "vframe": 0}
 def stop(*_):
     state["stopping"] = True
+
+def finish():
     if overflow_mode == "stderr_zero":
         print("stdout_log errno=105", flush=True)
         sys.exit(0)
@@ -1968,7 +1970,7 @@ if os.environ.get("FAKE_RECEIVER_HEALTHY_STREAM"):
                   '"payload_bytes":4096}' % (vframe, next_video, next_video), flush=True)
             state["vframe"] = vframe + 1
             next_video += vperiod
-        if overflow_mode and now >= overflow_at:
+        if overflow_mode and not state["stopping"] and now >= overflow_at:
             # Overflow submit_pending near cutoff: idr_* records are lost, g_running becomes false,
             # and teardown completes shortly after the cutoff exiting 1 (or stderr errno=105).
             if overflow_mode == "exit_before_stop":
@@ -1981,44 +1983,47 @@ if os.environ.get("FAKE_RECEIVER_HEALTHY_STREAM"):
             time.sleep(0.5)
             sys.exit(1)
         time.sleep(0.05)
-time.sleep(300)
+while not state["stopping"]:
+    time.sleep(0.05)
+# A signal can interrupt a telemetry write. Finish from ordinary control flow
+# so the completion records never re-enter stdout's buffered writer.
+finish()
 """
 
 FAKE_DISPLAY = """#!/usr/bin/env python3
 import os, signal, sys, threading, time
 with open(os.path.join(os.environ["FAKE_DIR"], "display.pids"), "w") as handle:
     handle.write(str(os.getpid()))
-if os.environ.get("FAKE_DISPLAY_HEALTHY_STREAM"):
-    # Like the real display (#90): a runner stop writes the completion record last.
+healthy = os.environ.get("FAKE_DISPLAY_HEALTHY_STREAM")
+stopping = False
+if healthy:
     def stop(*_):
-        print('{"event":"telemetry_complete"}', flush=True)
-        os._exit(0)
+        global stopping
+        stopping = True
     signal.signal(signal.SIGTERM, stop)
     time.sleep(0.55)
 t0 = time.monotonic_ns()
 print('{"event":"video_presented","frame":0,"scheduled_ns":%d,"completed_ns":%d,"count":1}'
       % (t0 - 22_000_000, t0), flush=True)
-if os.environ.get("FAKE_DISPLAY_HEALTHY_STREAM"):
+if healthy:
     def drain():
-        log_path = os.path.join(os.environ["FAKE_DIR"], "control.log") if os.environ.get("FAKE_DISPLAY_LOG_CONTROL") else None
-        out = open(log_path, "a") if log_path else None
-        for line in sys.stdin:
-            if out is not None:
-                out.write(f"{time.monotonic_ns()} {line}")
-                out.flush()
-        if out is not None:
-            out.close()
+        for _ in sys.stdin:
+            pass
     threading.Thread(target=drain, daemon=True).start()
     frame = 1
-    end_ns = t0 + 8 * 10**9
-    while time.monotonic_ns() < end_ns:
+    while not stopping:
         target = t0 + (frame * 10**9) // 30
         now = time.monotonic_ns()
         if target > now:
             time.sleep((target - now) / 1e9)
+        if stopping:
+            break
         print('{"event":"video_presented","frame":%d,"scheduled_ns":%d,"completed_ns":%d,"count":1}'
               % (frame, target - 22_000_000, target), flush=True)
         frame += 1
+    # The runner may have signalled during print; complete outside the handler.
+    print('{"event":"telemetry_complete"}', flush=True)
+    os._exit(0)
 elif not os.environ.get("FAKE_DISPLAY_STALL"):
     for _ in sys.stdin:
         pass
@@ -2102,6 +2107,21 @@ elif hook == "overflow":
     aa_drive_smoke.WINDOW_S = 1
     aa_drive_smoke.FPS_STARTUP_GRACE_S = 0
     aa_drive_smoke.av_contract.AV_STARTUP_GRACE_S = 0
+if os.environ.get("FAKE_TRACE_CONTROL_SENDS"):
+    import atexit, json
+    sends = []
+    send_control = aa_drive_smoke.moving_map.send_control
+    def traced_send(fd, data, stopped, **options):
+        started = time.monotonic_ns()
+        outcome = send_control(fd, data, stopped, **options)
+        if outcome == "sent":
+            sends.append((started, data.decode().strip()))
+        return outcome
+    def save_sends():
+        with open(os.path.join(fake, "control.json"), "w") as output:
+            json.dump(sends, output)
+    aa_drive_smoke.moving_map.send_control = traced_send
+    atexit.register(save_sends)
 sys.exit(aa_drive_smoke.main(sys.argv[2:]))
 """
 
@@ -2368,15 +2388,16 @@ class RunnerSignalTests(unittest.TestCase):
                 self.assertEqual(runner.returncode, 1, output)
 
     def test_p3_1_continuous_motion_stops_at_phase_end(self) -> None:
-        # P3-1 regression: drags must stop at phase_end_ns (the scored end) and
-        # not keep firing into the 500 ms drain tail.
+        # P3-1 regression: drags must stop at phase_end_ns (the scored end).
         with tempfile.TemporaryDirectory(prefix="drive-smoke-phase-end-") as directory:
             root = Path(directory)
             runner, output = self.run_to_end(
                 root, "overflow", "--duration", "6",
                 FAKE_RECEIVER_HEALTHY_STREAM="1", FAKE_DISPLAY_HEALTHY_STREAM="1",
-                FAKE_DISPLAY_LOG_CONTROL="1")
-            self.assertEqual(runner.returncode, 0, output)
+                FAKE_TRACE_CONTROL_SENDS="1")
+            if runner.returncode:
+                result = root / "out" / "result.json"
+                self.fail(output + (result.read_text() if result.exists() else ""))
             run_doc = json.loads((root / "out" / "run.json").read_text())
             phase = run_doc["continuous_motion_phase"]
             self.assertGreater(phase["drags"], 0, phase)
@@ -2388,12 +2409,17 @@ class RunnerSignalTests(unittest.TestCase):
             self.assertEqual(drag_ns, sorted(drag_ns), phase)
             # Window ran through the >= 1.0 s drain tail past phase_end_ns...
             self.assertGreaterEqual(run_doc["window_end_ns"] - phase["end_ns"], 1_000_000_000, run_doc)
-            # ...yet no touch input was written after phase_end_ns (+ small pipe scheduling jitter).
-            lines = (root / "control.log").read_text().splitlines()
-            self.assertTrue(lines)
-            last_input_ns = max(int(line.split(" ", 1)[0]) for line in lines)
-            self.assertLessEqual(last_input_ns - phase["end_ns"], 100_000_000,
-                                 (last_input_ns - phase["end_ns"], lines[-5:]))
+            # Judge the sender's decisions. The display can drain buffered
+            # input later, and a gesture interrupted at cutoff needs one up.
+            sends = json.loads((root / "control.json").read_text())
+            self.assertTrue(sends)
+            late = [command for at, command in sends if at > phase["end_ns"]]
+            self.assertLessEqual(len(late), 1, sends[-5:])
+            if late:
+                self.assertGreaterEqual(len(sends), 2, sends)
+                previous = sends[-2][1].split(" ", 2)
+                self.assertIn(previous[1], ("down", "move"), sends[-5:])
+                self.assertEqual(late[0], f"touch up {previous[2]}", sends[-5:])
 
 
 class SameContentTests(unittest.TestCase):

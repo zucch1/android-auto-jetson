@@ -180,7 +180,9 @@ foreach(suite IN LISTS AA_TARGET_SAFETY_SUITES)
     # production ancestor-watch ceiling (discovered + 7 in sizing_validation.py),
     # which deep checkout paths exceed; they keep the default shallow TMPDIR and
     # stay RUN_SERIAL in HostTestScheduling.cmake.
-    if(suite MATCHES "^(sizing_admission|sizing_bundle|sizing_sqlite_stdin)$")
+    # namespace checks real ancestor metadata during watch setup, so keep the
+    # mutable build directory out of its ancestry as well.
+    if(suite MATCHES "^(namespace|sizing_admission|sizing_bundle|sizing_sqlite_stdin)$")
         set_tests_properties(target_safety_${suite} PROPERTIES TIMEOUT 130)
     else()
         set(_aa_ts_tmp "${CMAKE_BINARY_DIR}/tmp/target_safety_${suite}")
