@@ -245,8 +245,8 @@ private:
     [[nodiscard]] SessionKey session_key() const;
     // Fails a relink wait whose phone session ended or was replaced.
     void expire_link_wait();
-    // Settles the insets part for a latest target the phone already lays out.
-    void insets_match(const Insets& reference);
+    // The insets axis of the open batch, derived (see insets_engaged_).
+    void derive_insets();
     [[nodiscard]] std::optional<config::ScreenExtent> selected_stream() const;
     // The phone already lays out `reference` (scaled) on `stream`, or on
     // what it last confirmed when no stream is selected.
@@ -304,8 +304,15 @@ private:
     std::uint64_t next_desired_seq_{1};
     std::uint64_t link_generation_{};
     std::uint32_t link_count_{};
-    // Insets the phone confirmed in this batch.
-    bool insets_confirmed_{};
+    // The batch's insets part (#367 round 6). Its state is derived in
+    // derive_insets() from the one known phone value (phone_insets_, else
+    // the advertised screen), the work pending (a relink wait or a desired
+    // target) and these: whether the part touched the phone (a send, a relink
+    // wait or a failure; a target never sent and reverted leaves no key), the
+    // phone session it belongs to, and its latest failure.
+    bool insets_engaged_{};
+    std::uint64_t insets_generation_{};
+    std::optional<std::string> insets_failure_{};
     // A call answered this open batch with applying: it ends with an event.
     bool replied_applying_{};
     std::uint64_t path_attempt_{};

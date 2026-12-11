@@ -1258,6 +1258,19 @@ TEST(LiveApply, ALinkResetSettlesTheInsetsAgainstWhatTheNewLinkAdvertised) {
     EXPECT_EQ(flight.status("reason"), "");
     EXPECT_EQ(flight.call(), Reply::applying);  // the path still switches; nothing new
     EXPECT_EQ(flight.sent.size(), 1U);
+    EXPECT_EQ(flight.status("insets"), "applied");  // #367 round 6: stays applied
+    // A second relink before the path completes waits for its own
+    // advertisement: the path alone does not finish the batch.
+    flight.apply.link_reset(flight.now);
+    ASSERT_TRUE(flight.video.report_path(1, "nvdec_cpu", "", false));
+    flight.apply.tick(std::nullopt, flight.now);
+    EXPECT_EQ(flight.status("path"), "applied");
+    EXPECT_EQ(flight.status("insets"), "pending");
+    EXPECT_TRUE(flight.finished.empty());
+    flight.advertise(flight.sent.front().id, flight.now);
+    flight.apply.tick(std::nullopt, flight.now);
+    EXPECT_EQ(flight.status("insets"), "applied");
+    EXPECT_EQ(flight.finished, std::vector<std::string>{"applied"});
 
     // In flight, but the new link came up with the launch screen.
     Rig launch;
@@ -1525,6 +1538,8 @@ TEST(LiveApply, ALatestTargetThePhoneAdvertisedIsApplied) {
     EXPECT_TRUE(rig.sent.back().discovery_only);  // link advertises the plan
     EXPECT_EQ(rig.status("insets"), "applied");
     EXPECT_EQ(rig.status("path"), "switching");
+    EXPECT_EQ(rig.call(), Reply::applying);  // again: still applied (round 6)
+    EXPECT_EQ(rig.status("insets"), "applied");
     ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
     rig.apply.tick(std::nullopt, rig.now);
     EXPECT_EQ(rig.status("outcome"), "applied");
