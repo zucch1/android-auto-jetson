@@ -262,6 +262,46 @@ inline std::vector<aa::protocol::ServiceDescriptor> golden_services() {
 inline const std::vector<std::byte> kVideoIdr = {std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
                                                  std::byte{0x01}, std::byte{0x65}, std::byte{0x88}};
 
+// Reads max_unacked (field 2) from a sent media READY (0x8003, the AAP media
+// Config message) independently of the encoder, so a test checks the credit
+// the phone is actually told. nullopt: not a READY, malformed, or no field.
+inline std::optional<std::uint64_t> ready_max_unacked(std::span<const std::byte> payload) {
+    if (payload.size() < 2 || payload[0] != std::byte{0x80} || payload[1] != std::byte{0x03}) {
+        return std::nullopt;
+    }
+    std::size_t at = 2;
+    const auto varint = [&]() -> std::optional<std::uint64_t> {
+        std::uint64_t value = 0;
+        for (unsigned shift = 0; shift < 64 && at < payload.size(); shift += 7) {
+            const auto byte = std::to_integer<std::uint64_t>(payload[at++]);
+            value |= (byte & 0x7fU) << shift;
+            if ((byte & 0x80U) == 0) { return value; }
+        }
+        return std::nullopt;
+    };
+    std::optional<std::uint64_t> found;
+    while (at < payload.size()) {
+        const auto key = varint();
+        if (!key) { return std::nullopt; }
+        switch (*key & 7U) {
+        case 0: {
+            const auto value = varint();
+            if (!value) { return std::nullopt; }
+            if ((*key >> 3U) == 2U) { found = value; }
+            break;
+        }
+        case 2: {
+            const auto length = varint();
+            if (!length || *length > payload.size() - at) { return std::nullopt; }
+            at += static_cast<std::size_t>(*length);
+            break;
+        }
+        default: return std::nullopt;
+        }
+    }
+    return found;
+}
+
 // 960 stereo 16-bit frames of constant tone (3840 bytes), the router's PCM
 // unit for one media_audio submit.
 inline std::vector<std::byte> pcm_unit() {
