@@ -356,6 +356,29 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         return status ? ok(status.value())
                       : error_reply(error_name_for(status.error().code()), status.error().message());
     }
+    case dbus_contract::kGetRuntimeSettingsIndex: {
+        if (!body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto rows = service.runtime_settings(sender);
+        return rows ? ok(rows.value()) : error_reply(error_name_for(rows.error().code()), rows.error().message());
+    }
+    case dbus_contract::kSetRuntimeSettingIndex: {
+        const auto name = cursor.read_string();
+        if (!name) return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        const auto value = cursor.read_string();
+        if (!value || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_durable_write(service.set_runtime_setting(sender, name.value(), value.value()));
+    }
+    case dbus_contract::kResetRuntimeSettingIndex: {
+        const auto name = cursor.read_string();
+        if (!name || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_durable_write(service.reset_runtime_setting(sender, name.value()));
+    }
     default: return error_reply("org.freedesktop.DBus.Error.UnknownMethod", "unknown member");
     }
 }

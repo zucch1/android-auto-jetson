@@ -11,6 +11,7 @@
 #include <aa/config/ContentMargins.hpp>
 #include <aa/core/Result.hpp>
 #include <aa/core/Time.hpp>
+#include <aa/ipc/IdrRecovery.hpp>
 #include <aa/ipc/VideoChannel.hpp>
 
 #include <algorithm>
@@ -39,6 +40,10 @@ enum class VideoHandoffKind : std::uint32_t {
     // focus-transition keyframe for a live video path switch.
     insets = 4,
     keyframe = 5,
+    // Runtime settings (#221, 1.11.0): the IDR recovery strategy for the
+    // running session, in the first value field (0 auto, 1 nudge,
+    // 2 transition), no descriptors.
+    idr_recovery = 6,
 };
 
 // kind = insets: the request id, the stream width and height it was checked
@@ -81,6 +86,7 @@ struct VideoHandoffEvent final {
     std::optional<ipc::VideoProducer> producer{};
     VideoHandoffInsets insets{};
     bool night{};  // night_mode only
+    ipc::IdrRecoveryStrategy idr_recovery{ipc::IdrRecoveryStrategy::auto_escalate};  // idr_recovery only
 };
 
 [[nodiscard]] inline bool send_video_handoff_bytes(int channel_fd, const void* data, std::size_t size) noexcept {
@@ -98,6 +104,12 @@ struct VideoHandoffEvent final {
 
 [[nodiscard]] inline bool send_video_handoff_insets(int channel_fd, const VideoHandoffInsets& values) noexcept {
     const VideoHandoffInsetsPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::insets), values};
+    return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));
+}
+
+[[nodiscard]] inline bool send_video_handoff_idr_recovery(int channel_fd, ipc::IdrRecoveryStrategy strategy) noexcept {
+    const VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::idr_recovery),
+                                    static_cast<std::uint32_t>(strategy), 0, 0};
     return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));
 }
 
@@ -300,6 +312,17 @@ struct VideoHandoffEvent final {
         close_all();
         if (!valid) return Error{ErrorCode::transport_io};
         return VideoHandoffEvent{VideoHandoffKind::night_mode, std::nullopt, {}, packet.max_datagram_payload == 1};
+    }
+    if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::idr_recovery)) {
+        const bool valid = fd_count == 0 &&
+                           packet.max_datagram_payload <=
+                               static_cast<std::uint32_t>(ipc::IdrRecoveryStrategy::transition) &&
+                           packet.max_access_unit_bytes == 0 && packet.socket_budget_bytes == 0;
+        close_all();
+        if (!valid) return Error{ErrorCode::transport_io};
+        VideoHandoffEvent event{VideoHandoffKind::idr_recovery, std::nullopt, {}};
+        event.idr_recovery = static_cast<ipc::IdrRecoveryStrategy>(packet.max_datagram_payload);
+        return event;
     }
     if (packet.kind != static_cast<std::uint32_t>(VideoHandoffKind::install) || fd_count != 2) {
         close_all();

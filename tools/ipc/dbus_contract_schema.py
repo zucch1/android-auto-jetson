@@ -19,7 +19,7 @@ from typing import Final
 
 INTERFACE: Final[str] = "org.custom.AndroidAutoReceiver1"
 OBJECT_PATH: Final[str] = "/org/custom/AndroidAutoReceiver"
-SEMVER: Final[str] = "1.10.0"
+SEMVER: Final[str] = "1.11.0"
 SEMVER_ANNOTATION: Final[str] = "org.custom.AndroidAutoReceiver1.ContractSemVer"
 INTERFACE_PREFIX: Final[str] = "org.custom.AndroidAutoReceiver"
 
@@ -59,6 +59,9 @@ METHODS: Final[dict[str, tuple[str, str]]] = {
     "GetDayNight": ("", "a{ss}"),
     "ApplySettingsNow": ("", "s"),
     "GetApplyStatus": ("", "a{ss}"),
+    "GetRuntimeSettings": ("", "aa{ss}"),
+    "SetRuntimeSetting": ("ss", ""),
+    "ResetRuntimeSetting": ("s", ""),
 }
 # name -> full signal argument signature
 SIGNALS: Final[dict[str, str]] = {

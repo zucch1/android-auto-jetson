@@ -6,6 +6,7 @@
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
 #include <aa/ipc/LiveApply.hpp>
+#include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 
 #include "fakes.hpp"
@@ -58,6 +59,7 @@ struct Rig final {
     int restarts{};
     bool restart_ok{true};
     std::vector<std::string> finished{};
+    aa::ipc::RuntimeSettings runtime{{}};
     LiveApply apply{video, display, margins,
                     {[this](const aa::config::LiveInsetsRequest& request) -> aa::core::Result<void> {
                          sent.push_back(request);
@@ -68,7 +70,9 @@ struct Rig final {
                          ++restarts;
                          return restart_ok;
                      },
-                     [this](std::string_view outcome) { finished.emplace_back(outcome); }}};
+                     [this](std::string_view outcome) { finished.emplace_back(outcome); },
+                     [this] { return runtime.restart_pending(); },
+                     [this] { return runtime.session_generation(); }}};
     LiveApply::Clock::time_point now{LiveApply::Clock::now()};
 
     // StartProjection, then one phone session that selects `selected`.
@@ -285,6 +289,174 @@ TEST(LiveApply, ReconnectChangesShareOneRestart) {
     EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
     EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
     EXPECT_EQ(rig.restarts, 1);
+}
+
+TEST(LiveApply, NonLiveRuntimeSettingsJoinTheControlledRestart) {
+    // Runtime settings (#221, 1.11.0): a changed next_session setting of the
+    // running transport restarts the session; a live one never does.
+    Rig rig;
+    rig.project();
+    rig.runtime.begin_session(aa::ipc::RuntimeSettings::Transport::wired);
+    ASSERT_TRUE(rig.runtime.set("wired.idr_recovery", "transition"));
+    ASSERT_TRUE(rig.runtime.set("wireless.video_pacing", "off"));
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.restarts, 0);
+    ASSERT_TRUE(rig.runtime.set("wired.video_pacing", "on"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 1);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    rig.end_session();
+    rig.runtime.end_session();
+    rig.session();
+    rig.runtime.begin_session(aa::ipc::RuntimeSettings::Transport::wired);
+    rig.apply.tick(std::nullopt, rig.now + 4s);
+    EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.restarts, 1);
+}
+
+TEST(LiveApply, PendingRuntimeSettingRestartsARunWithoutAPhone) {
+    // Review of #364: the wireless run reads its media settings when it
+    // starts, before any phone connects. A change while it waits for a phone
+    // (or between reconnects) restarts the run instead of deferring to a
+    // phone that would get the stale values.
+    using Transport = aa::ipc::RuntimeSettings::Transport;
+    Rig rig;
+    rig.video.begin_projection();
+    rig.runtime.begin_session(Transport::wireless);
+    EXPECT_EQ(rig.call(), Reply::next_session);  // nothing pending yet
+    EXPECT_EQ(rig.restarts, 0);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_pacing", "off"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 1);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    // The run ends; until the new one reads its settings the restart waits.
+    rig.runtime.end_session();
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    rig.runtime.begin_session(Transport::wireless);
+    rig.apply.tick(std::nullopt, rig.now + 2s);
+    EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    EXPECT_FALSE(rig.runtime.restart_pending());
+    EXPECT_EQ(rig.call(), Reply::next_session);
+    EXPECT_EQ(rig.restarts, 1);
+}
+
+TEST(LiveApply, RuntimeChangeAfterTheReplacementRunReadItsValuesRestartsAgain) {
+    // Review of #364 round 2: a phone is connected; the first apply restarts
+    // for video_max_unacked=2. The replacement run reads 2 before any phone
+    // reconnects; a second apply then saves 3. The batch must not settle
+    // applied on the phone's next session while the run still uses 2.
+    using Transport = aa::ipc::RuntimeSettings::Transport;
+    Rig rig;
+    rig.project();
+    rig.runtime.begin_session(Transport::wireless);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_max_unacked", "2"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 1);
+    // The controlled restart: the old run and phone session end, the
+    // replacement run reads its values, no phone yet.
+    rig.end_session();
+    rig.runtime.end_session();
+    rig.runtime.begin_session(Transport::wireless);
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    EXPECT_EQ(rig.restarts, 1);
+    // The second apply, between the replacement run's snapshot and its
+    // first phone offer: a fresh restart, at once.
+    ASSERT_TRUE(rig.runtime.set("wireless.video_max_unacked", "3"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_EQ(rig.restarts, 2);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    EXPECT_TRUE(rig.finished.empty());
+    // Had that run got a phone, its session would still not settle the batch.
+    rig.runtime.end_session();
+    rig.runtime.begin_session(Transport::wireless);  // reads 3
+    rig.apply.tick(std::nullopt, rig.now + 2s);
+    EXPECT_EQ(rig.status("restart"), "restarting");  // the first restart waited for a phone
+    rig.session();
+    rig.apply.tick(std::nullopt, rig.now + 3s);
+    EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_FALSE(rig.runtime.restart_pending());
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    EXPECT_EQ(rig.restarts, 2);
+}
+
+TEST(LiveApply, ARestartIsNeverAppliedWhileARuntimeSettingIsStillPending) {
+    // The general rule: the replacement session read stale runtime values
+    // (no second apply was called): a fresh restart, not applied.
+    using Transport = aa::ipc::RuntimeSettings::Transport;
+    Rig rig;
+    rig.project();
+    rig.runtime.begin_session(Transport::wired);
+    ASSERT_TRUE(rig.runtime.set("wired.video_pacing", "on"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.end_session();
+    rig.runtime.end_session();
+    rig.runtime.begin_session(Transport::wired);  // reads "on"
+    ASSERT_TRUE(rig.runtime.set("wired.video_pacing", "off"));
+    rig.session();
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_EQ(rig.restarts, 2);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    rig.end_session();
+    rig.runtime.end_session();
+    rig.runtime.begin_session(Transport::wired);
+    rig.session();
+    rig.apply.tick(std::nullopt, rig.now + 2s);
+    EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+}
+
+TEST(LiveApply, RuntimeValuesThatKeepChangingEndTheBatchAfterBoundedRestarts) {
+    // Review of #364 round 3: a value changed after every replacement run's
+    // snapshot must not restart forever. Follow-ups keep the batch deadline
+    // and stop after kMaxRestartFollowUps, ending the batch failed.
+    using Transport = aa::ipc::RuntimeSettings::Transport;
+    Rig rig;
+    rig.project();
+    rig.runtime.begin_session(Transport::wireless);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_max_unacked", "2"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    for (int turn = 0; turn < 50 && rig.status("restart") == "restarting"; ++turn) {
+        rig.runtime.end_session();
+        rig.runtime.begin_session(Transport::wireless);
+        ASSERT_TRUE(rig.runtime.set("wireless.video_max_unacked", turn % 2 == 0 ? "3" : "2"));
+        rig.apply.tick(std::nullopt, rig.now + std::chrono::milliseconds{100 * (turn + 1)});
+    }
+    EXPECT_EQ(rig.restarts, 1 + static_cast<int>(LiveApply::kMaxRestartFollowUps));
+    EXPECT_EQ(rig.status("restart"), "failed");
+    EXPECT_EQ(rig.status("reason"), "runtime_settings_pending");
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+    // A new call starts a fresh batch with a fresh deadline.
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 2 + static_cast<int>(LiveApply::kMaxRestartFollowUps));
+    EXPECT_EQ(rig.status("restart"), "restarting");
+}
+
+TEST(LiveApply, RuntimeFollowUpRestartsKeepTheBatchDeadline) {
+    using Transport = aa::ipc::RuntimeSettings::Transport;
+    Rig rig;
+    rig.project();
+    rig.runtime.begin_session(Transport::wireless);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_pacing", "off"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.runtime.end_session();
+    rig.runtime.begin_session(Transport::wireless);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_pacing", "on"));
+    rig.apply.tick(std::nullopt, rig.now + 20s);
+    EXPECT_EQ(rig.restarts, 2);  // one follow-up, inside the first 30 s
+    rig.runtime.end_session();
+    rig.runtime.begin_session(Transport::wireless);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_pacing", "off"));
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kRestartTimeout);
+    EXPECT_EQ(rig.restarts, 2);  // past the first restart's deadline: no more
+    EXPECT_EQ(rig.status("restart"), "failed");
+    EXPECT_EQ(rig.status("reason"), "runtime_settings_pending");
 }
 
 TEST(LiveApply, ARequestAfterTheNewSessionStartedGetsOneFollowUpRestart) {

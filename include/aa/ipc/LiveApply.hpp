@@ -29,7 +29,8 @@ class DisplaySettings;
 //               path: the display reopens its decoder at a keyframe the
 //               receiver forces with a focus transition, ~0.7-1.6 s).
 //   reconnect : needs a new phone session (density, real density, pixel
-//               aspect, stream margins, the video profile). ApplySettingsNow
+//               aspect, stream margins, the video profile, and the non-live
+//               runtime settings of 1.11.0). ApplySettingsNow
 //               batches them into one controlled session restart (~4 s).
 enum class ApplyClass { live, live_gap, reconnect };
 
@@ -89,6 +90,9 @@ public:
     // A batch held because worker statuses stay queued settles after this
     // long anyway: parts without a result fail with worker_backlog.
     static constexpr auto kSettleHoldLimit = std::chrono::milliseconds{2'000};
+    // Automatic restarts for runtime settings that changed again after a
+    // replacement run read them, per batch, within its kRestartTimeout.
+    static constexpr unsigned kMaxRestartFollowUps = 3;
 
     struct Ports final {
         // Queues one live UpdateUiConfig with these insets on the running
@@ -105,6 +109,14 @@ public:
         // only a deferral is left). Not called for a batch that only deferred
         // and whose calls replied next_session.
         std::function<void(std::string_view)> finished{};
+        // Runtime settings (#221, 1.11.0): true while a non-live runtime
+        // setting of the running transport differs from what its session
+        // read. Such a change joins the controlled restart.
+        std::function<bool()> runtime_restart_pending{};
+        // RuntimeSettings::session_generation: moves when a new transport run
+        // has read its runtime settings. A restart started while no phone
+        // session runs (the wireless run waits for a phone) is done then.
+        std::function<std::uint64_t()> runtime_session{};
     };
 
     enum class Reply { next_session, nothing_to_apply, applying };
@@ -276,6 +288,19 @@ private:
     // A path switch in this batch applied live before it was deferred.
     bool live_done_{};
     std::uint64_t restart_generation_{};
+    // The restart was started with no phone session, for runtime settings
+    // only: it is done when the new run read them (runtime_session moved).
+    bool restart_without_phone_{};
+    unsigned restart_follow_ups_{};
+    std::uint64_t restart_runtime_session_{};
+    [[nodiscard]] bool runtime_pending() const {
+        return ports_.runtime_restart_pending && ports_.runtime_restart_pending();
+    }
+    [[nodiscard]] std::uint64_t runtime_session() const {
+        return ports_.runtime_session ? ports_.runtime_session() : 0;
+    }
+    // The restart in flight reached a new session (or, without a phone, a new run).
+    [[nodiscard]] bool restart_reached_new_session() const;
     bool restart_again_{};
 };
 

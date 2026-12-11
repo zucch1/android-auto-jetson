@@ -82,7 +82,7 @@ Typed errors added with the method:
 
 ## Contract versioning
 
-`ContractSemVer` is `1.10.0`. The major version is carried in the interface
+`ContractSemVer` is `1.11.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
@@ -116,6 +116,13 @@ mode is reported, and a same-mode call re-arms delivery. The receiver no longer 
 `settings_applied`, `settings_apply_partial`, `settings_apply_deferred` and
 `settings_apply_failed` `DiagnosticEvent`s. `GetApplyStatus` `outcome` is one of `idle`, `applying`,
 `applied`, `partial`, `next_session`, `failed` or `cancelled`.
+`1.11.0` (#221) added `GetRuntimeSettings`, `SetRuntimeSetting` and
+`ResetRuntimeSetting` (key `settings.runtime`, extended only, packaged
+supervisor): typed, bounded operator settings (`wireless.diagnostics`,
+`wireless.idr_recovery`, `wireless.video_pacing`, `wireless.video_delay_ms`,
+`wireless.video_max_unacked`, `wired.idr_recovery`, `wired.video_pacing`,
+`wired.video_delay_ms`), each with `takes_effect` `live`, `next_session` or
+`next_projection`. Audio settings are not on the API.
 Consumers feature-detect by reading `ContractSemVer` (or `contract.semver` and
 feature keys in `GetCapabilities`, then `GetExtendedCapabilities` from `1.8.0`)
 and calling newer methods only when advertised. An older receiver answers

@@ -41,6 +41,7 @@ std::string_view LiveApply::state_name(State state, bool restart) noexcept {
 
 bool LiveApply::needs_restart(std::optional<Viewport> viewport) const {
     if (video_.requested_profile() != video_.session_profile()) return true;
+    if (runtime_pending()) return true;
     // A content margin request the running session cannot take live (the
     // packaged wired worker reads margins only at launch).
     if (margins_.status(Clock::now()).outcome == config::ContentMargins::Outcome::restart_required) return true;
@@ -111,12 +112,20 @@ void LiveApply::begin_batch() {
     }
 }
 
+bool LiveApply::restart_reached_new_session() const {
+    if (video_.phone_generation() != restart_generation_ && video_.selected_profile()) return true;
+    return restart_without_phone_ && runtime_session() != restart_runtime_session_;
+}
+
 void LiveApply::start_restart(Clock::time_point now) {
+    restart_follow_ups_ = 0;
     if (!video_.profile_offerable()) {
         restart_ = {State::failed, "profile_unavailable"};
         return;
     }
     restart_generation_ = video_.phone_generation();
+    restart_without_phone_ = !video_.phone_active();
+    restart_runtime_session_ = runtime_session();
     restart_again_ = false;
     if (!ports_.restart || !ports_.restart()) {
         restart_ = {State::failed, "restart_unavailable"};
@@ -273,9 +282,19 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
     if (restart_.state == State::in_progress) {
         // A session that started after the restart request missed this call's
         // values: one follow-up restart re-checks them when it is done.
-        if (video_.phone_generation() != restart_generation_) restart_again_ = true;
+        if (video_.phone_generation() != restart_generation_ ||
+            (restart_without_phone_ && runtime_session() != restart_runtime_session_)) {
+            restart_again_ = true;
+        }
     } else if (!video_.phone_active()) {
-        waits_for_session = true;
+        // A transport run that already read its runtime settings (the
+        // wireless run waiting for a phone, or between reconnects) would give
+        // the next phone stale values: restart the run now (review of #364).
+        if (runtime_pending()) {
+            start_restart(now);
+        } else {
+            waits_for_session = true;
+        }
     } else if (needs_restart(viewport)) {
         start_restart(now);
     } else if (!margins_.advertised()) {
@@ -375,13 +394,35 @@ void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now, bo
         }
     }
     if (restart_.state == State::in_progress) {
-        if (video_.phone_generation() != restart_generation_ && video_.selected_profile()) {
+        // Runtime settings (review of #364 round 2): a restart is applied only
+        // when the running snapshot matches the saved values. A replacement
+        // run or session that read values older than the latest change gets
+        // a fresh restart at once, whether or not a phone has connected yet.
+        if (runtime_session() != restart_runtime_session_ && runtime_pending()) {
+            // Automatic follow-ups keep the batch's deadline and are capped
+            // (review of #364 round 3): values that keep changing after each
+            // snapshot end the batch instead of restarting forever. Only a
+            // new ApplySettingsNow starts a fresh deadline.
+            if (now >= restart_deadline_ || restart_follow_ups_ >= kMaxRestartFollowUps) {
+                restart_ = {State::failed, "runtime_settings_pending"};
+                restart_again_ = false;
+            } else {
+                // Still waits for a phone session if the first restart did.
+                const bool phoneless = restart_without_phone_;
+                const auto deadline = restart_deadline_;
+                const auto follow_ups = restart_follow_ups_ + 1;
+                start_restart(now);
+                restart_without_phone_ = restart_without_phone_ && phoneless;
+                restart_deadline_ = deadline;
+                restart_follow_ups_ = follow_ups;
+            }
+        } else if (restart_reached_new_session()) {
             restart_.state = State::applied;
             if (restart_again_) {
                 restart_again_ = false;
                 if (needs_restart(viewport)) {
                     start_restart(now);
-                } else {
+                } else if (video_.phone_active()) {
                     plan_insets(viewport, now);
                 }
             }

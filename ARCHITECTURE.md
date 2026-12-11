@@ -256,6 +256,18 @@ restart: `Supervisor::request_restart` ends the wired worker (not counted as
 a failed attempt) or the wireless run, and the next turn starts a new session
 with the saved description and profile.
 
+**Runtime settings (#221, contract 1.11.0).** `ipc::RuntimeSettings` (packaged
+supervisor, saved in `runtime-settings` in the state directory) holds the
+consumer's values for the operator flags that are safe at run time; the flags
+stay the defaults. `wireless.diagnostics` toggles the supervisor's
+`DiagnosticOutput` at once; `wireless.idr_recovery` reaches the running
+`VideoOutlet` from the wireless runtime loop, and `wired.idr_recovery` reaches
+the wired worker over its handoff socket (kind `idr_recovery`). The wireless
+media settings are read once per wireless projection run, and the wired ones
+become worker launch arguments. `RuntimeSettings::begin_session` records what a
+session read, so `LiveApply` adds a changed non-live setting of the running
+transport to its controlled restart. Audio flags are not exposed.
+
 **Live UI configuration spike (#335).** Enable `--test-only-live-ui-config`
 on the wired receiver and on the reference display with `--video-path software`.
 Alt+1, Alt+2 and Alt+3 request a full, half or one-third right-aligned pane.

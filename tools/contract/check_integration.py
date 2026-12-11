@@ -46,6 +46,7 @@ RECEIVER_XML_REL: Final[str] = "docs/dbus/org.custom.AndroidAutoReceiver1.xml"
 HELPER_XML_REL: Final[str] = "docs/dbus/org.custom.AndroidAutoSystemHelper1.xml"
 CONTROL_SERVICE_REL: Final[str] = "src/ipc/ControlService.cpp"
 LIVE_APPLY_REL: Final[str] = "src/ipc/LiveApply.cpp"
+RUNTIME_SETTINGS_REL: Final[str] = "src/ipc/RuntimeSettings.cpp"
 CONTRACT_HPP_REL: Final[str] = "include/aa/ipc/Contract.hpp"
 BUS_WIRE_HPP_REL: Final[str] = "src/ipc/dbus_adapter/BusWire.hpp"
 DISPATCH_REPLY_HPP_REL: Final[str] = "src/ipc/dbus_adapter/DispatchReply.hpp"
@@ -511,7 +512,7 @@ def check_contract(root: Path) -> list[Violation]:
             # Check runtime capability literals, excluding base capabilities
             # such as display.viewport that belong to the GetCapabilities row.
             runtime_caps = set(re.findall(
-                r'"((?:(?:projection|transport|video)\.[a-z_]+(?:\.[a-z_]+)*|display\.(?:live_margins|description|day_night)(?:\.[a-z_]+)*|settings\.apply_now))"',
+                r'"((?:(?:projection|transport|video)\.[a-z_]+(?:\.[a-z_]+)*|display\.(?:live_margins|description|day_night)(?:\.[a-z_]+)*|settings\.(?:apply_now|runtime)))"',
                 control_service.read_text(encoding="utf-8"),
             ))
             documented_caps = {
@@ -546,6 +547,35 @@ def check_contract(root: Path) -> list[Violation]:
                     fail("INTEGRATION_CONTRACT_APPLY_OUTCOMES", f"DiagnosticEvent {event!r} undocumented")
         else:
             fail("INTEGRATION_CONTRACT_MISSING_SOURCE", LIVE_APPLY_REL)
+
+        # Runtime settings (#221, 1.11.0): every setting the receiver exposes
+        # is documented with its takes_effect, and no audio setting is exposed
+        # (pending owner decision: infotainment owns audio).
+        runtime_settings = root / RUNTIME_SETTINGS_REL
+        if runtime_settings.is_file():
+            source = runtime_settings.read_text(encoding="utf-8")
+            exposed = dict(re.findall(
+                r'\{"((?:wired|wireless)\.[a-z_]+)",.*?"(live|next_session|next_projection)"', source, re.S))
+            documented = {
+                unquote_code(row[0]): (re.match(r"`([a-z_]+)`", row[3]) or re.match(r"(.*)", row[3])).group(1)
+                for row in parse_markdown_table(doc, "Runtime settings")
+                if len(row) >= 4
+            }
+            if not exposed:
+                fail("INTEGRATION_CONTRACT_RUNTIME_SETTINGS", f"no settings found in {RUNTIME_SETTINGS_REL}")
+            for name, timing in sorted(exposed.items()):
+                if name not in documented:
+                    fail("INTEGRATION_CONTRACT_RUNTIME_SETTINGS", f"runtime setting {name!r} undocumented")
+                elif documented[name] != timing:
+                    fail("INTEGRATION_CONTRACT_RUNTIME_SETTINGS",
+                         f"runtime setting {name!r} documented as {documented[name]!r}, source says {timing!r}")
+                if "audio" in name:
+                    fail("INTEGRATION_CONTRACT_RUNTIME_SETTINGS", f"audio setting {name!r} is not on the API")
+            for name in sorted(set(documented) - set(exposed)):
+                if re.fullmatch(r"(?:wired|wireless)\.[a-z_]+", name):
+                    fail("INTEGRATION_CONTRACT_RUNTIME_SETTINGS", f"documented runtime setting {name!r} not in source")
+        else:
+            fail("INTEGRATION_CONTRACT_MISSING_SOURCE", RUNTIME_SETTINGS_REL)
 
         doc_signals = {
             unquote_code(row[0]): unquote_code(row[1])

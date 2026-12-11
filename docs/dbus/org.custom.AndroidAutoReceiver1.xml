@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.10.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.11.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -291,6 +291,33 @@
     </method>
     <method name="GetApplyStatus">
       <arg name="status" type="a{ss}" direction="out"/>
+    </method>
+
+    <!-- 1.11.0 (#221). Active consumer only. Detect settings.runtime (in
+         GetExtendedCapabilities, packaged supervisor). The operator flags
+         that are safe to change at run time, one row per setting: name,
+         transport (wired|wireless), type (choice|integer|match_or_integer),
+         choices, min, max, value, default, source (default|consumer|
+         not_applicable), saved (not_applicable only), takes_effect (live|
+         next_session|next_projection), apply_class (live|reconnect) and,
+         for a non-live setting of the running transport, pending (true|
+         false). SetRuntimeSetting validates and saves one value (InvalidArgs
+         for an unknown name or a value outside its type and bounds;
+         Error.NotDurable when saved without a directory sync); live settings
+         reach the running session at once, the others at the time
+         takes_effect names, or now through ApplySettingsNow's controlled
+         restart. ResetRuntimeSetting returns one setting to the operator
+         default. Audio, sockets, store paths, phone ids, ports and Wi-Fi
+         settings are never on this API. No identifiers. -->
+    <method name="GetRuntimeSettings">
+      <arg name="settings" type="aa{ss}" direction="out"/>
+    </method>
+    <method name="SetRuntimeSetting">
+      <arg name="name" type="s" direction="in"/>
+      <arg name="value" type="s" direction="in"/>
+    </method>
+    <method name="ResetRuntimeSetting">
+      <arg name="name" type="s" direction="in"/>
     </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->

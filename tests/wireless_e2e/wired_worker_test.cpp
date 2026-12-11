@@ -3,6 +3,8 @@
 #include "../../tools/wireless-receiver/ManagedVideo.hpp"
 #include "../../tools/wireless-receiver/WiredWorker.hpp"
 
+#include "../../tools/media_playout_options.hpp"
+#include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/ipc/InputChannel.hpp>
 #include <aa/ipc/VideoChannel.hpp>
 
@@ -210,6 +212,86 @@ TEST(ManagedWiredWorker, NightModeHandoffCarriesOnlyTheDayNightValue) {
     }
     ::close(handoff[0]);
     ::close(handoff[1]);
+}
+
+TEST(ManagedWiredWorker, IdrRecoveryHandoffCarriesOnlyTheStrategy) {
+    // Live wired.idr_recovery (#221, 1.11.0): supervisor -> worker packets.
+    int handoff[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff), 0);
+    for (const auto strategy : {aa::ipc::IdrRecoveryStrategy::transition, aa::ipc::IdrRecoveryStrategy::nudge,
+                                aa::ipc::IdrRecoveryStrategy::auto_escalate}) {
+        ASSERT_TRUE(aa::tools::send_video_handoff_idr_recovery(handoff[0], strategy));
+        const auto event = aa::tools::receive_video_handoff(handoff[1], aa::core::Milliseconds{1000});
+        ASSERT_TRUE(event);
+        EXPECT_EQ(event.value().kind, aa::tools::VideoHandoffKind::idr_recovery);
+        EXPECT_FALSE(event.value().producer.has_value());
+        EXPECT_EQ(event.value().idr_recovery, strategy);
+    }
+    // A strategy outside 0..2 or stray fields are refused.
+    for (const auto packet : {aa::tools::VideoHandoffPacket{6, 3, 0, 0}, aa::tools::VideoHandoffPacket{6, 1, 0, 9}}) {
+        ASSERT_EQ(::send(handoff[0], &packet, sizeof(packet), 0), static_cast<ssize_t>(sizeof(packet)));
+        const auto event = aa::tools::receive_video_handoff(handoff[1], aa::core::Milliseconds{1000});
+        ASSERT_FALSE(event);
+        EXPECT_EQ(event.error().code(), aa::ErrorCode::transport_io);
+    }
+    ::close(handoff[0]);
+    ::close(handoff[1]);
+}
+
+TEST(ManagedWiredWorker, EveryAcceptedRuntimeValueParsesWithTheWorkersParsers) {
+    // Review of #364: "-0" passed the settings validator but made the worker
+    // exit 2. Every value RuntimeSettings accepts for a wired setting must
+    // parse with the worker's own flag parser.
+    std::vector<std::string> candidates{"match", "-0", "00", "04", "+4", " 4", "4 ", "0x4", "181", "on", "off",
+                                        "auto", "nudge", "transition", "ON", "", "1e2"};
+    for (int number = 0; number <= 200; ++number) candidates.push_back(std::to_string(number));
+    std::size_t accepted = 0;
+    for (const auto& value : candidates) {
+        aa::ipc::RuntimeSettings settings{{}};
+        if (settings.set("wired.video_delay_ms", value)) {
+            ++accepted;
+            std::optional<std::int64_t> parsed;
+            EXPECT_TRUE(aa::tools::parse_video_delay_ms(value, parsed)) << value;
+        }
+        if (settings.set("wired.video_pacing", value)) {
+            ++accepted;
+            bool pacing{};
+            EXPECT_TRUE(aa::tools::parse_video_pacing(value, pacing)) << value;
+        }
+        if (settings.set("wired.idr_recovery", value)) {
+            ++accepted;
+            aa::ipc::IdrRecoveryStrategy strategy{};
+            EXPECT_TRUE(aa::ipc::parse_idr_recovery_strategy(value, strategy)) << value;
+        }
+    }
+    EXPECT_EQ(accepted, 182U + 2U + 3U);  // match and 0..180, on|off, three strategies
+    for (const auto* refused : {"-0", "00", "04", "+4"}) {
+        aa::ipc::RuntimeSettings settings{{}};
+        EXPECT_FALSE(settings.set("wired.video_delay_ms", refused)) << refused;
+    }
+}
+
+TEST(ManagedWiredWorker, LaunchCarriesTheWiredRuntimeSettings) {
+    Scratch scratch;
+    ASSERT_FALSE(scratch.path.empty());
+    auto input = aa::ipc::InputServer::listen({(scratch.path / "input.sock").string()}, {aa::ipc::current_uid()});
+    ASSERT_TRUE(input);
+    const auto worker_script = scratch.path / "fake-receiver";
+    {
+        std::ofstream fixture{worker_script};
+        fixture << "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"${0%/*}/args\"\n";
+    }
+    ASSERT_EQ(::chmod(worker_script.c_str(), 0700), 0);
+    wr::WiredWorker worker;
+    ASSERT_TRUE(worker.start(worker_script, {{17}, "1-2.3"}, scratch.path / "store", input.value().native_handle(),
+                             aa::config::default_video_profiles(), {}, false,
+                             {"--idr-recovery", "transition", "--video-pacing", "on", "--video-delay-ms", "40"}));
+    ASSERT_TRUE(worker.wait_exit());
+    std::ifstream args{scratch.path / "args"};
+    const std::string text{std::istreambuf_iterator<char>{args}, std::istreambuf_iterator<char>{}};
+    EXPECT_NE(text.find("--idr-recovery\ntransition\n--video-pacing\non\n--video-delay-ms\n40\n"),
+              std::string::npos)
+        << text;
 }
 
 TEST(ManagedWiredWorker, LaunchCarriesTheStoredNightMode) {

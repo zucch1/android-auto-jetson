@@ -157,7 +157,8 @@ public:
                              int input,
                              const std::vector<protocol::VideoProfile>& profiles = config::default_video_profiles(),
                              const config::Screen& screen = {},
-                             bool night = false) {
+                             bool night = false,
+                             const std::vector<std::string>& runtime_arguments = {}) {
         if (pid_ > 0) return false;
         int handoff[2]{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) {
@@ -178,6 +179,9 @@ public:
         // night-mode report (the worker defaults to day). Later changes go
         // over the handoff channel.
         if (night) arguments.insert(arguments.end(), {"--night-mode", "night"});
+        // The consumer's wired runtime settings (#221, 1.11.0), validated by
+        // RuntimeSettings: --idr-recovery, --video-pacing, --video-delay-ms.
+        arguments.insert(arguments.end(), runtime_arguments.begin(), runtime_arguments.end());
         std::vector<char*> argv;
         for (auto& argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);
@@ -229,6 +233,12 @@ public:
     [[nodiscard]] bool send_night_mode(bool night) const noexcept {
         if (pid_ <= 0 || video_handoff_fd_ < 0) return false;
         return tools::send_video_handoff_night_mode(video_handoff_fd_, night);
+    }
+
+    // Live IDR recovery strategy for the running worker (#221, 1.11.0).
+    [[nodiscard]] bool send_idr_recovery(ipc::IdrRecoveryStrategy strategy) const noexcept {
+        if (pid_ <= 0 || video_handoff_fd_ < 0) return false;
+        return tools::send_video_handoff_idr_recovery(video_handoff_fd_, strategy);
     }
 
     [[nodiscard]] std::string receive_profile_status() const {
