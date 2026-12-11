@@ -201,6 +201,13 @@ def main() -> int:
     build_release = next(step for step in release['steps'] if step['name'] == 'Build host release product targets')
     check(build_release['env']['CCACHE_NODIRECT'] == 'true',
           'the release build must resolve includes in the current source tree')
+    check('-DAA_ENABLE_DEB_PACKAGE=ON' in build_release['run'] and 'receiver-deb-binaries' in build_release['run'],
+          'the release build must build the Debian package binaries')
+    staged = next((step for step in release['steps']
+                   if step['name'] == 'Assemble and inspect the staged Debian package'), None)
+    check(staged is not None and staged.get('env', {}).get('AA_REQUIRE_STAGED_DEB') == '1'
+          and "-R '^deb_package_staged$'" in staged['run'],
+          'the release build must run the staged package test without allowing a skip')
     shard_action = ROOT / '.github' / 'actions' / 'host-build-test-shard' / 'action.yml'
     shard_steps = yaml.safe_load(shard_action.read_text(encoding='utf-8'))['runs']['steps']
     shard_cache = next(step for step in shard_steps if step['name'] == 'Configure compiler cache')

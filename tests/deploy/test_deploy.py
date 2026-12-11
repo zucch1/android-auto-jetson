@@ -744,6 +744,41 @@ class DeployHarnessTest(unittest.TestCase):
         self.assertFalse(current.exists())
         self.assertFalse(list(state.glob("runs/*-adopt")))
 
+    def test_adopt_prunes_old_adoption_inventories_only(self) -> None:
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runs = self.target / "var/lib/android-auto-receiver/deploy/runs"
+        old_adopts = [runs / f"200001{day:02d}T000000Z-1-adopt" for day in range(1, 13)]
+        kept_others = [runs / "20000101T000000Z-1-deploy", runs / "19990101T000000Z-1-adopt.notes"]
+        for directory in (*old_adopts, *kept_others):
+            directory.mkdir(mode=0o700)
+            (directory / "dpkg-query-before.txt").write_text("old\n")
+        result = self.adopt(self.pkg_v1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        adopts = sorted(path.name for path in runs.glob("*-adopt"))
+        self.assertEqual(len(adopts), 10, adopts)
+        self.assertEqual(adopts[:9], [path.name for path in old_adopts[3:]])
+        self.assertTrue(adopts[9].startswith("20"), adopts)
+        self.assertFalse(adopts[9].startswith("2000"), adopts)
+        for directory in kept_others:
+            self.assertTrue(directory.is_dir(), directory)
+
+    def test_adopt_pruning_keeps_current_run_despite_clock_skew(self) -> None:
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        runs = self.target / "var/lib/android-auto-receiver/deploy/runs"
+        future = [runs / f"299901{day:02d}T000000Z-1-adopt" for day in range(1, 13)]
+        for directory in future:
+            directory.mkdir(mode=0o700)
+        result = self.adopt(self.pkg_v1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        current = next(line.split("=", 1)[1] for line in result.stdout.splitlines()
+                       if line.startswith("run_dir="))
+        adopts = sorted(path.name for path in runs.glob("*-adopt"))
+        self.assertEqual(len(adopts), 10, adopts)
+        self.assertIn(Path(current).name, adopts)
+        self.assertEqual(adopts[-9:], [path.name for path in future[3:]])
+
     def test_adopt_rejects_payload_ownership_drift(self) -> None:
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1419,3 +1454,45 @@ class DeployHarnessTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DocumentedArchiveRestoreTest(unittest.TestCase):
+    """Run the docs/deploy.md archive-restore heredoc against a temp state dir."""
+
+    def setUp(self) -> None:
+        text = (ROOT / "docs/deploy.md").read_text()
+        self.script = text.split("<<'RECOVER'\n", 1)[1].split("\nRECOVER\n", 1)[0] + "\n"
+        temp = tempfile.TemporaryDirectory(prefix="aa-restore-")
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        shims = self.base / "shims"
+        shims.mkdir()
+        # The snippet runs as root; drop its ownership flags for this user.
+        write_exec(shims / "install", '#!/bin/bash\nargs=()\nwhile [ $# -gt 0 ]; do\n'
+                   '  case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac\ndone\n'
+                   f'exec {shutil.which("install")} "${{args[@]}}"\n')
+        self.env = {**os.environ, "PATH": f"{shims}:{os.environ['PATH']}"}
+        self.state = self.base / "state"
+        self.deb = make_deb(self.base, "1.0.0", b"ELF-RECEIVER-V1\n")
+        self.sha = hashlib.sha256(self.deb.read_bytes()).hexdigest()
+
+    def restore(self, archive: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-es", "--", str(self.state), str(archive), str(self.deb), self.sha],
+            input=self.script, text=True, capture_output=True, env=self.env, check=False)
+
+    def test_restores_matching_archive(self) -> None:
+        archive = self.state / "packages/android-auto-receiver_1.0.0_arm64.deb"
+        result = self.restore(archive)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(archive.read_bytes(), self.deb.read_bytes())
+
+    def test_refuses_archive_path_for_another_version(self) -> None:
+        archive = self.state / "packages/android-auto-receiver_2.0.0_arm64.deb"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"current v2 archive\n")
+        result = self.restore(archive)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("does not belong at", result.stderr)
+        self.assertEqual(archive.read_bytes(), b"current v2 archive\n")
+        self.assertEqual(sorted(p.name for p in archive.parent.iterdir()), [archive.name])
