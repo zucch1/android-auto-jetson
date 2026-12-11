@@ -130,6 +130,10 @@ void LiveApply::start_restart(Clock::time_point now) {
     insets_in_flight_.reset();
     insets_desired_.reset();
     if (insets_.state == State::in_progress || insets_.state == State::failed) insets_ = Axis{};
+    // The restart owns the phone from here: what the old session confirmed
+    // says nothing about the new one (review of #356 round 7).
+    phone_insets_.reset();
+    insets_applied_.reset();
 }
 
 void LiveApply::fail_insets(std::string_view reason) {
@@ -168,12 +172,12 @@ void LiveApply::reconcile_insets(Clock::time_point now, bool dispatch) {
     }
     if (batch_ && insets_.state == State::applied && insets_applied_ && insets_applied_->session != key &&
         video_.phone_active() && margins_.advertised()) {
-        // A wired reconnect (or a new session) replaced the link under insets
-        // this open batch confirmed: the new link starts from its launch
-        // screen, so they are confirmed again there before the batch settles.
-        insets_desired_ = Desired{insets_applied_->reference, key, next_desired_seq_++, now + kStreamWaitTimeout};
+        // A wired reconnect replaced the link under insets this open batch
+        // confirmed. The new link starts from its launch screen; when that
+        // lacks them the part fails and the consumer applies again (review of
+        // #356 round 7). Nothing is sent on the new link.
+        if (!phone_matches(insets_applied_->reference, selected_stream())) insets_ = {State::failed, "link_reset"};
         insets_applied_.reset();
-        insets_ = {State::in_progress, {}};
     }
     if (!insets_desired_) return;
     if (!video_.phone_active() || !margins_.advertised() || insets_desired_->session != key) {

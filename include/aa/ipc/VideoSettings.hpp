@@ -56,7 +56,7 @@ public:
     void retire_phone();
     void end_phone();
 
-    // Apply now (#221, 1.9.0). The path the display plans for this projection
+    // Apply now (#221, 1.10.0). The path the display plans for this projection
     // follows the saved one (projecting only). Clears the reported result so
     // the display reports the new route. Also a retry of the same path after
     // a reported failure. keep_effective: the running route already is the

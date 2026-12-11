@@ -198,6 +198,11 @@ struct SupervisorPorts final {
     std::function<bool()> video_blocked{};
     // A forced focus-transition keyframe on the wired worker (#221).
     std::function<void()> wired_keyframe{};
+    // Reads what the wired worker reported (insets answers, link resets,
+    // phone selections). Runs every turn before apply now settles a batch,
+    // so a batch never reports applied over a link reset from the same turn
+    // (review of #356 round 7).
+    std::function<void()> worker_status{};
 };
 
 class Supervisor final {
@@ -215,6 +220,7 @@ public:
             return 1;
         }
         auto& policy = ports_.policy;
+        if (ports_.worker_status) ports_.worker_status();
         const auto state = ports_.service().state();
         if (auto* apply = ports_.service().live_apply()) apply->tick(ports_.service().viewport(), now());
         const bool wants = state.consumer.value && policy.ready &&

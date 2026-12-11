@@ -414,25 +414,6 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                     log_line_nonblocking(tools::day_night_forwarded_json(night));
                 }
             }
-            for (unsigned i = 0; i < 8; ++i) {
-                const auto status = wired.receive_profile_status();
-                if (status.empty()) break;
-                if (const auto insets = tools::parse_live_insets_status(status)) {
-                    live_apply.insets_result(insets->id, insets->applied, Supervisor::Clock::now());
-                } else if (status == tools::kLinkResetToken) {
-                    live_apply.link_reset(Supervisor::Clock::now());
-                } else if (status == tools::kVideoSelectionTimeoutToken) {
-                    video_settings.phone_selection_timeout();
-                } else if (status == tools::kVideoSelectionResetToken) {
-                    margins.select(std::nullopt);
-                    video_settings.reset_phone_selection();
-                } else if (const auto parsed = config::parse_video_profiles(status);
-                           parsed && parsed.value().size() == 1) {
-                    const auto& profile = parsed.value().front();
-                    margins.select(config::ScreenExtent{profile.width, profile.height});
-                    video_settings.observe_phone(profile);
-                }
-            }
         },
         [&] {
             if (!sockets) return;
@@ -463,6 +444,28 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         },
         [&] {
             if (!wired.force_keyframe()) report("wired keyframe request", ErrorCode::transport_closed);
+        },
+        [&] {
+            if (!sockets || !wired.running()) return;
+            for (unsigned i = 0; i < 8; ++i) {
+                const auto status = wired.receive_profile_status();
+                if (status.empty()) break;
+                if (const auto insets = tools::parse_live_insets_status(status)) {
+                    live_apply.insets_result(insets->id, insets->applied, Supervisor::Clock::now());
+                } else if (status == tools::kLinkResetToken) {
+                    live_apply.link_reset(Supervisor::Clock::now());
+                } else if (status == tools::kVideoSelectionTimeoutToken) {
+                    video_settings.phone_selection_timeout();
+                } else if (status == tools::kVideoSelectionResetToken) {
+                    margins.select(std::nullopt);
+                    video_settings.reset_phone_selection();
+                } else if (const auto parsed = config::parse_video_profiles(status);
+                           parsed && parsed.value().size() == 1) {
+                    const auto& profile = parsed.value().front();
+                    margins.select(config::ScreenExtent{profile.width, profile.height});
+                    video_settings.observe_phone(profile);
+                }
+            }
         },
     }};
     supervisor_ptr = &supervisor;

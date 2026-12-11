@@ -10,6 +10,11 @@
 #include "../dbus/fakes.hpp"
 
 #include <aa/audio/AudioRenderWorker.hpp>
+#include <aa/config/ContentMargins.hpp>
+#include <aa/config/VideoProfiles.hpp>
+#include <aa/ipc/DisplaySettings.hpp>
+#include <aa/ipc/LiveApply.hpp>
+#include <aa/ipc/VideoSettings.hpp>
 #include <aa/ipc/VideoChannel.hpp>
 #include <gtest/gtest.h>
 
@@ -88,13 +93,19 @@ struct Harness final {
     bool use_fake_clock{false};
     // The wireless run: returns its status after `keep` says stop, or at once.
     std::function<int(const wr::WirelessKeep&)> wireless = [](const wr::WirelessKeep&) { return 0; };
+    // Bus calls dispatched in a turn, and what the wired worker reported.
+    std::function<void()> on_cycle{};
+    std::function<void()> on_worker_status{};
 
     wr::Supervisor supervisor;
 
     explicit Harness(wr::ArbitrationPolicy arbitration = fast_policy(), bool fake_clock = false)
         : use_fake_clock(fake_clock),
           supervisor(wr::SupervisorPorts{
-              [](aa::core::Milliseconds) -> aa::core::Result<void> { return {}; },
+              [this](aa::core::Milliseconds) -> aa::core::Result<void> {
+                  if (on_cycle) on_cycle();
+                  return {};
+              },
               [this]() -> ipc::ControlService& { return service; },
               policy,
               [this]() -> const std::vector<aa::trust::ApprovedPhone>& { return approved; },
@@ -128,6 +139,9 @@ struct Harness final {
                   return video_blocked;
               },
               [this] { ++keyframes; },
+              [this] {
+                  if (on_worker_status) on_worker_status();
+              },
           }, arbitration) {
         credentials.add_connection(owner, kUid);
         credentials.set_owner(name, owner);
@@ -231,6 +245,68 @@ TEST(ManagedSupervisor, ControlledRestartStartsANewWiredWorkerAtOnceWithoutCount
     h.step();
     EXPECT_TRUE(h.worker_running);
     EXPECT_EQ(h.worker_starts, 7U);
+}
+
+TEST(ManagedSupervisor, WorkerLinkResetIsReadBeforeApplyNowSettlesTheTurn) {
+    // Review of #356 round 7: a ReportVideoPath and the worker's link_reset in
+    // one turn never settle the batch as applied.
+    char pattern[] = "/tmp/aa-supervisor-apply-XXXXXX";
+    ASSERT_NE(::mkdtemp(pattern), nullptr);
+    const std::filesystem::path dir{pattern};
+    {
+        ipc::VideoSettings video{dir / "video-settings",
+                                 aa::config::parse_video_profiles("1280x720@30:h264").value(), true};
+        aa::config::ContentMargins margins{{}, video.margin_offers()};
+        ipc::DisplaySettings display{dir / "display-description", {}, false, margins};
+        std::vector<aa::config::LiveInsetsRequest> sent{};
+        std::vector<std::string> finished{};
+        ipc::LiveApply apply{video, display, margins,
+                             {[&](const aa::config::LiveInsetsRequest& request) -> aa::core::Result<void> {
+                                  sent.push_back(request);
+                                  return {};
+                              },
+                              [] { return true; },
+                              [&](std::string_view outcome) { finished.emplace_back(outcome); }}};
+        Harness h{fast_policy(), true};
+        h.policy.video = &video;
+        h.policy.display = &display;
+        h.policy.apply = &apply;
+        h.approve_wired();
+        h.attach();
+        h.start();
+        h.step();
+        ASSERT_TRUE(h.worker_running);
+        // The worker's phone session selects its stream.
+        const auto offer = video.begin_phone(std::nullopt);
+        display.begin_phone(std::nullopt);
+        ASSERT_TRUE(margins.begin(aa::config::offer_extents(offer)));
+        video.observe_phone(offer.front());
+        margins.select(aa::config::ScreenExtent{offer.front().width, offer.front().height});
+
+        ASSERT_TRUE(video.set_path(ipc::kCopyVideo));
+        ASSERT_TRUE(display.set({{"content_insets.top", "0"}, {"content_insets.bottom", "0"},
+                                 {"content_insets.left", "200"}, {"content_insets.right", "0"},
+                                 {"width", "1280"}, {"height", "720"}}, std::nullopt));
+        ASSERT_EQ(h.service.apply_settings_now(h.owner).value(), "applying");
+        ASSERT_EQ(sent.size(), 1U);
+        apply.insets_result(sent.back().id, true, h.fake_now);
+        ASSERT_EQ(apply.status().at("insets"), "applied");
+
+        // One turn: the bus delivers the path report, the worker its reset.
+        h.on_cycle = [&] { EXPECT_TRUE(video.report_path(1, "nvdec_cpu", "", false)); };
+        h.on_worker_status = [&] { apply.link_reset(h.fake_now); };
+        h.step();
+        EXPECT_EQ(apply.status().at("outcome"), "failed");
+        EXPECT_EQ(apply.status().at("reason"), "link_reset");
+        EXPECT_EQ(finished, std::vector<std::string>{"failed"});
+        h.on_cycle = {};
+        h.on_worker_status = {};
+        h.policy.apply = nullptr;
+        h.policy.video = nullptr;
+        h.policy.display = nullptr;
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(dir, ignored);
 }
 
 TEST(ManagedSupervisor, ControlledRestartEndsTheWirelessRunAndRunsItAgain) {

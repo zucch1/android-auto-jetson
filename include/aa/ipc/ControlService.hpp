@@ -207,7 +207,7 @@ struct ProjectionPolicy final {
     std::optional<ProjectionTransport> active_transport{};
     VideoSettings* video{};
     DisplaySettings* display{};
-    // ApplySettingsNow / GetApplyStatus (1.9.0, settings.apply_now).
+    // ApplySettingsNow / GetApplyStatus (1.10.0, settings.apply_now).
     LiveApply* apply{};
 };
 
@@ -313,7 +313,7 @@ public:
     [[nodiscard]] bool consume_idr_recovery_request() noexcept {
         return idr_recovery_requested_.exchange(false);
     }
-    // ApplySettingsNow (1.9.0): applies the saved settings to the running
+    // ApplySettingsNow (1.10.0): applies the saved settings to the running
     // projection. Returns next_session, nothing_to_apply or applying.
     [[nodiscard]] core::Result<std::string> apply_settings_now(const BusName&);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> apply_status(const BusName&);

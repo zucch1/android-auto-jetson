@@ -177,9 +177,9 @@ private:
         Clock::time_point deadline{};
         Insets reference{};
     };
-    // The insets this batch got the phone to lay out, and where. While the
-    // batch is open they are confirmed again if that session or link is
-    // replaced (review of #356 round 6).
+    // The insets this batch got the phone to lay out, and where. If the link
+    // is replaced while the batch is open and the new link lacks them, the
+    // insets part fails with link_reset (review of #356 round 7).
     struct AppliedInsets final {
         Insets reference{};
         SessionKey session{};

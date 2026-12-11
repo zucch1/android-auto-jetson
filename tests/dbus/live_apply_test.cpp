@@ -978,45 +978,83 @@ TEST(LiveApply, RevertingInsetsThatNeverWentOutIsNoLiveWork) {
     EXPECT_TRUE(rig.sent.empty());
 }
 
-TEST(LiveApply, InsetsConfirmedBeforeALinkResetAreConfirmedAgainBeforeTheBatchSettles) {
-    // Review of #356 round 6: one batch applies insets and switches the path;
-    // the phone echoes the insets, then USB reconnects while the path still
-    // switches and the new link starts from its launch screen.
-    const auto confirmed_then_reset = [](Rig& rig) {
-        rig.project();
-        ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
-        rig.insets(200);
-        EXPECT_EQ(rig.call(), Reply::applying);
-        rig.answer(true);
-        EXPECT_EQ(rig.status("insets"), "applied");
-        EXPECT_EQ(rig.status("path"), "switching");
-        rig.apply.link_reset(rig.now);
-        EXPECT_EQ(rig.status("insets"), "pending");
-        ASSERT_EQ(rig.sent.size(), 2U);
-        EXPECT_EQ(rig.sent.back().content, (ScreenInsets{0, 0, 200, 0}));
-        EXPECT_EQ(rig.sent.back().link, 1U);  // on the new link
-        ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
-    };
+TEST(LiveApply, ALinkResetUnderConfirmedInsetsFailsThemWithLinkReset) {
+    // Review of #356 rounds 6 and 7: one batch applies insets and switches the
+    // path; the phone echoes the insets, then USB reconnects while the path
+    // still switches and the new link starts from its launch screen. Nothing
+    // is sent again: the insets part fails and the consumer applies again.
     Rig rig;
-    confirmed_then_reset(rig);
-    rig.apply.tick(std::nullopt, rig.now);
-    EXPECT_EQ(rig.status("outcome"), "applying");  // waits for the new link's echo
-    EXPECT_TRUE(rig.finished.empty());
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
     rig.answer(true);
-    rig.apply.tick(std::nullopt, rig.now);
     EXPECT_EQ(rig.status("insets"), "applied");
+    EXPECT_EQ(rig.status("path"), "switching");
+    rig.apply.link_reset(rig.now);
+    EXPECT_EQ(rig.status("insets"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.sent.size(), 1U);  // nothing on the new link
+    EXPECT_EQ(rig.status("outcome"), "applying");  // the path still switches
+    EXPECT_TRUE(rig.finished.empty());
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("path"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});  // one event
+    rig.apply.tick(std::nullopt, rig.now + 10s);
+    EXPECT_EQ(rig.finished.size(), 1U);
+    EXPECT_EQ(rig.sent.size(), 1U);
+
+    // Calling again sends them on the new link.
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_EQ(rig.sent.size(), 2U);
+    EXPECT_EQ(rig.sent.back().link, 1U);
+    rig.answer(true);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+}
+
+TEST(LiveApply, APathReportAndALinkResetInOneTurnNeverSettleAsApplied) {
+    // Review of #356 round 7: the supervisor reads the worker's link reset
+    // before the turn's tick, so the path report from the same turn cannot
+    // settle the batch as applied first.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));  // ReportVideoPath (bus)
+    rig.apply.link_reset(rig.now);                                   // worker status
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.status("reason"), "link_reset");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+}
+
+TEST(LiveApply, ARestartTakesOverTheInsetsTheOldSessionConfirmed) {
+    // Review of #356 round 7: the new session's launch screen is not checked
+    // against insets the old session confirmed.
+    Rig rig;
+    rig.project();
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    rig.insets(200);
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.answer(true);
+    EXPECT_EQ(rig.status("insets"), "applied");
+    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    rig.insets(0);  // saved before the new session starts, which advertises it
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.end_session();
+    rig.session();
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_EQ(rig.status("reason"), "");
     EXPECT_EQ(rig.status("outcome"), "applied");
     EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
-
-    // The new link refuses them: the status says so, with one failure event.
-    Rig refused;
-    confirmed_then_reset(refused);
-    refused.answer(false);
-    refused.apply.tick(std::nullopt, refused.now);
-    EXPECT_EQ(refused.status("insets"), "failed");
-    EXPECT_EQ(refused.status("reason"), "insets_not_acknowledged");
-    EXPECT_EQ(refused.status("outcome"), "failed");
-    EXPECT_EQ(refused.finished, std::vector<std::string>{"failed"});
 }
 
 } // namespace
