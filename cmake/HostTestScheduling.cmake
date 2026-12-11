@@ -31,17 +31,46 @@ set(idle_host_tests
     wired_perf_moving_map wired_perf_host_preflight
     wired_perf_remote_stop_launcher wired_perf_remote_stop_fallback wired_perf_remote_stop_production_budget)
 get_property(host_tests DIRECTORY PROPERTY TESTS)
-# Suites that start the helper, bind Unix sockets under the build dir or TMPDIR, or
-# create private state there. They need non-writable-by-others ancestors and short
-# socket paths; the preflight names an unmet need instead of letting them fail
-# obscurely (#242). CTest adds the setup test even when -R/-L filters it out.
-add_test(NAME helper_env_preflight COMMAND "${Python3_EXECUTABLE}" -B
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/helper/env_preflight.py" "${CMAKE_BINARY_DIR}")
-set_tests_properties(helper_env_preflight PROPERTIES FIXTURES_SETUP aa_helper_env TIMEOUT 10)
-foreach(test IN LISTS host_tests)
-    if(test MATCHES "^(system_helper_|wireless_|dbus_contract|bluez_startup|diagnostics_redaction|dummy_display_exec|target_safety_sizing)")
-        set_property(TEST "${test}" APPEND PROPERTY FIXTURES_REQUIRED aa_helper_env)
+# Host-setup preflights (#242): each fixture names an unmet need instead of letting
+# its consumers fail obscurely, and CTest adds it even when -R/-L/-I filter it out.
+# Consumers are the suites measured to fail under that bad setup on 2026-12-11
+# (host-release and host-dev); pure validators such
+# as wireless_recovery_qa_gates are deliberately absent. Add a suite here when it
+# starts the helper, keeps fixture state under the build dir, or binds under TMPDIR.
+#   build: group-writable/foreign/symlinked ancestors and the build-dir socket budget
+#   tmpdir: the TMPDIR socket budget
+#   xdg-runtime: XDG_RUNTIME_DIR must be a private 0700 directory
+set(aa_preflight_build_consumers
+    "^system_helper_(bluez_lifecycle_unregister|bluez_runtime|bond_restart|composed_runtime|enrolment_retirement)$"
+    "^system_helper_(lifecycle_[A-Za-z]+|nm_ap_private_bus|nm_startup_private_bus|private_bus|security|several_bonds)$"
+    "^system_helper_retirement_budget_(703|durable|stderr_[a-z]+)$"
+    "^wireless_e2e_composed_[a-z_]+$" "^wireless_recovery_(ApOnly|R[0-9]+|ReconnectRetires)$")
+set(aa_preflight_tmpdir_consumers
+    "^dummy_display_exec_"
+    "^system_helper_(composed_runtime|enrolment_retirement)$" "^system_helper_retirement_budget_(703|durable|stderr_[a-z]+)$")
+set(aa_preflight_xdg-runtime_consumers
+    "^audio_pipeline_(mic|route|sink)$" "^dummy_display_exec_(replay|worker_replay)$")
+foreach(check IN ITEMS build tmpdir xdg-runtime)
+    set(arguments "${check}")
+    if(check STREQUAL "build")
+        list(APPEND arguments "${CMAKE_BINARY_DIR}")
     endif()
+    add_test(NAME helper_env_preflight_${check} COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/helper/env_preflight.py" ${arguments})
+    set_tests_properties(helper_env_preflight_${check} PROPERTIES FIXTURES_SETUP aa_env_${check} TIMEOUT 10)
+endforeach()
+add_test(NAME helper_env_preflight_unit COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/helper/env_preflight_test.py")
+set_tests_properties(helper_env_preflight_unit PROPERTIES TIMEOUT 30)
+foreach(test IN LISTS host_tests)
+    foreach(check IN ITEMS build tmpdir xdg-runtime)
+        foreach(pattern IN LISTS aa_preflight_${check}_consumers)
+            if(test MATCHES "${pattern}")
+                set_property(TEST "${test}" APPEND PROPERTY FIXTURES_REQUIRED aa_env_${check})
+                break()
+            endif()
+        endforeach()
+    endforeach()
     # Tag system_helper and wireless_e2e suites so `ctest -L` replaces duplicate aliases.
     if(test MATCHES "^system_helper_")
         set_property(TEST "${test}" APPEND PROPERTY LABELS system_helper)
