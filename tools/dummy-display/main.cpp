@@ -1001,6 +1001,14 @@ int display_main(int argc, char** argv) {
     QShortcut wireless_shortcut{QKeySequence{Qt::Key_F9}, &widget};
     QObject::connect(&wireless_shortcut, &QShortcut::activated, [&] { toggle_receiver_option("wireless"); });
 
+    // Saves a video path or profile (F12, F10 and the test-only `video`
+    // command). A replaced profile ends the refusal the notice names, so a
+    // settings reply queued before the save cannot bring it back (#353).
+    const auto save_video_setting = [&](bool path, const std::string& value) {
+        auto result = path ? client->set_video_path(value) : client->set_video_profile(value);
+        if (result && !path) profile_notice.interrupt(show_notice);
+        return result;
+    };
     const auto choose_video = [&](bool path) {
         if (!accepting_work()) return;
         if (!client || !contract_video_settings) {
@@ -1050,10 +1058,8 @@ int display_main(int argc, char** argv) {
         const auto row = labels.indexOf(dialog->textValue());
         if (!accepted || row < 0 || !client || client.get() != registered || !contract_video_settings) return;
         const auto& value = values[static_cast<std::size_t>(row)];
-        const auto result = path ? client->set_video_path(value) : client->set_video_profile(value);
+        const auto result = save_video_setting(path, value);
         widget.set_error(result ? "Saved for the next session" : "Could not save video settings");
-        // A replaced profile ends the refusal the notice names.
-        if (result && !path) profile_notice.interrupt(show_notice);
     };
     // A projection with no decoder yet may be waiting on a saved profile the
     // receiver no longer offers (#347). The monitor reads GetVideoSettings with
@@ -1351,7 +1357,7 @@ int display_main(int argc, char** argv) {
             }
             if (tok[0] == "video" && tok.size() == 3 && (tok[1] == "path" || tok[1] == "profile")) {
                 if (!client || !contract_video_settings) return std::string{"{\"event\":\"err\",\"cmd\":\"video\"}"};
-                const auto set = tok[1] == "path" ? client->set_video_path(tok[2]) : client->set_video_profile(tok[2]);
+                const auto set = save_video_setting(tok[1] == "path", tok[2]);
                 return set ? std::string{"{\"event\":\"ok\",\"cmd\":\"video\"}"}
                            : std::string{"{\"event\":\"err\",\"cmd\":\"video\"}"};
             }
