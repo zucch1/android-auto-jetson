@@ -35,8 +35,8 @@ using v4l2::StatefulDecoder;
 constexpr std::uint64_t kKnownId = 1;
 constexpr std::uint64_t kFlushId = 2;
 constexpr std::uint64_t kFirstId = 16;
-// #316: recoveries in a row, each from a unit naming a parameter set its
-// handle does not know, after which the stream is refused (see feed()).
+// #316: unknown-parameter-set episodes within timing.unknown_set_window
+// after which the stream is refused (see admit()).
 constexpr unsigned kUnknownSetEpisodes = 3;
 
 std::uint64_t now_ns() {
@@ -152,8 +152,9 @@ struct Handle {
     SequenceInfo sequence{};
     std::vector<std::vector<std::uint8_t>> parameter_sets; // the configuration the handle opened with
     std::set<std::uint32_t> decodable_pps;                 // PPS IDs of those whose SPS is there too
-    // A unit was dropped for naming an unknown set: later ones wait for an entry.
-    bool awaiting_entry{};
+    // A unit was dropped for naming an unknown set: the handle drains and
+    // retires, and the next one opens from a recovery IDR's own sets.
+    bool retire_for_unknown_set{};
     ResolvedColour colour{};
     std::map<std::uint64_t, Meta> in_flight; // by OUTPUT timestamp, oldest first
     std::uint64_t next_id{kFirstId};
@@ -1217,10 +1218,11 @@ private:
             }
             // §8: a changed configuration detected before submission. Nothing
             // from the changed AU on reaches this handle.
-            const bool change = unit != nullptr && changes_configuration(*unit, handle.parameter_sets);
+            const bool change = handle.retire_for_unknown_set
+                || (unit != nullptr && changes_configuration(*unit, handle.parameter_sets));
             // #316: one rule for every unit, before the change branch can drain
             // the handle for a unit that no handle could decode.
-            if (unit != nullptr && !admit(handle, *unit, change)) {
+            if (unit != nullptr && !handle.retire_for_unknown_set && !admit(handle, *unit, change)) {
                 if (stopping()) {
                     return false;
                 }
@@ -1260,9 +1262,6 @@ private:
             }
             ++handle.next_id;
             progressed = true;
-            if (unit->info.has_picture && !unit->info.random_access) {
-                unknown_set_episodes_ = 0; // decoding went on past an entry point
-            }
             const std::lock_guard lock{shared_->mutex};
             if (unit->info.has_picture) {
                 handle.in_flight.emplace(
@@ -1277,11 +1276,10 @@ private:
     // whose SPS it lacks) must not reach the decoder, which would use whatever
     // it holds under that ID, or nothing. That handle is this one, or for a
     // unit that changes the configuration the one reopened from the unit's own
-    // sets: never sets only a retired handle knew. Such a unit is dropped and
-    // the stream recovers as from a lost unit: everything up to the next entry
-    // point (a self-configuring IDR) is dropped too, and the caller is told to
-    // resume at one unless such an entry is already queued. False when the
-    // front unit was dropped (it is gone from the intake).
+    // sets. Such a unit is dropped, the loss is raised as for any lost unit,
+    // and this handle drains and retires: the recovery IDR opens a fresh one
+    // from its own sets alone, so no definition of this handle's (nor of the
+    // dropped unit's) survives the episode. False when the unit was dropped.
     bool admit(Handle& handle, const Unit& unit, bool change) {
         const auto codec = shared_->config.caps.codec;
         const std::set<std::uint32_t> reopened =
@@ -1289,47 +1287,34 @@ private:
         const auto& decodable = change ? reopened : handle.decodable_pps;
         const auto unknown = std::find_if(unit.info.slice_pps.begin(), unit.info.slice_pps.end(),
                                           [&decodable](std::uint32_t id) { return decodable.count(id) == 0; });
-        const bool entry = eligible(unit, codec);
-        if (unknown == unit.info.slice_pps.end() && (!handle.awaiting_entry || entry)) {
-            handle.awaiting_entry = handle.awaiting_entry && !entry;
+        if (unknown == unit.info.slice_pps.end()) {
             return true;
         }
-        const bool episode = unknown != unit.info.slice_pps.end() && !handle.awaiting_entry;
-        if (episode) {
-            handle.awaiting_entry = true;
-            ++unknown_set_episodes_;
-            // One line per episode: the next needs a new entry point first.
-            shared_->emit(JsonLine{"gpu_access_unit_dropped"}
-                              .add("cause", "unknown_parameter_set")
-                              .number("pps", *unknown)
-                              .number("capture_generation", handle.generation)
-                              .number("episode", unknown_set_episodes_));
+        handle.retire_for_unknown_set = true;
+        const auto now = Clock::now();
+        unknown_set_episodes_.push_back(now);
+        while (now - unknown_set_episodes_.front() >= shared_->config.timing.unknown_set_window) {
+            unknown_set_episodes_.pop_front();
         }
+        // One line per episode: the next needs a new handle first.
+        shared_->emit(JsonLine{"gpu_access_unit_dropped"}
+                          .add("cause", "unknown_parameter_set")
+                          .number("pps", *unknown)
+                          .number("capture_generation", handle.generation)
+                          .number("episodes_in_window", unknown_set_episodes_.size()));
         {
             const std::lock_guard lock{shared_->mutex};
             shared_->intake_bytes -= unit.data.size();
             shared_->intake.pop_front(); // `unit` is gone from here on
             ++shared_->report.lost_unknown_parameter_set;
-            if (episode) {
-                shared_->report.last_refusal =
-                    describe(Refusal{GpuRefusal::codec_unsupported, "access_unit:unknown_parameter_set"});
-                // An entry submitted behind the dropped unit already recovers
-                // the stream: submit() cleared need_entry for it, and nothing
-                // refused since then left a gap behind it.
-                const bool recovery_queued =
-                    std::any_of(shared_->intake.begin(), shared_->intake.end(),
-                                [codec](const Unit& queued) { return eligible(queued, codec); });
-                if (recovery_queued && !shared_->need_entry) {
-                    shared_->loss_notice = true;
-                    shared_->changed.notify_all();
-                } else {
-                    shared_->loss_locked();
-                }
-            }
+            shared_->report.last_refusal =
+                describe(Refusal{GpuRefusal::codec_unsupported, "access_unit:unknown_parameter_set"});
+            // An IDR already queued behind it still opens the next handle,
+            // which clears this unless a unit was refused since (open_handle()).
+            shared_->loss_locked();
         }
-        if (episode && unknown_set_episodes_ >= kUnknownSetEpisodes) {
-            // Every recovery since the last decoded inter picture ran into an
-            // unknown set again: the stream does not carry what it uses.
+        if (unknown_set_episodes_.size() >= kUnknownSetEpisodes) {
+            // The stream keeps naming sets it never gave the decoder.
             shared_->stop_path(Refusal{GpuRefusal::codec_unsupported, "access_unit:unknown_parameter_set"});
         }
         return false;
@@ -1384,8 +1369,8 @@ private:
         std::deque<Unit> dropped;
         {
             const std::lock_guard lock{shared_->mutex};
-            change = !shared_->intake.empty()
-                && changes_configuration(shared_->intake.front(), handle.parameter_sets);
+            change = handle.retire_for_unknown_set
+                || (!shared_->intake.empty() && changes_configuration(shared_->intake.front(), handle.parameter_sets));
             if (!change) {
                 unsent = shared_->intake.size();
                 dropped.swap(shared_->intake);
@@ -1547,7 +1532,7 @@ private:
     std::shared_ptr<CallWatchdog> watchdog_;
     std::shared_ptr<V4l2Device> device_;
     std::optional<Handle> handle_;
-    unsigned unknown_set_episodes_{}; // #316, over handles: see admit()
+    std::deque<Clock::time_point> unknown_set_episodes_; // #316, within the window: see admit()
     std::vector<Retiring> retiring_;
     unsigned fault_streak_{};
 };
