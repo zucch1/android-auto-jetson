@@ -589,21 +589,36 @@ int display_main(int argc, char** argv) {
         return {};
     };
 #ifdef AA_DISPLAY_ZERO_COPY
-    // A live switch opens the new decoder first and closes the old one after
-    // it. When that close left the zero-copy teardown unresolved, the switch
-    // is reported restart_required, not applied, and the display restarts.
-    // Teardown work that the retiring owner finishes later, within its own
-    // bounded deadline, is not waited for here.
-    config.after_decoder_replaced = [&]() -> aa::core::Result<void> {
-        if (!aa::consumer::gpu::GpuPathState::process()->restart_required()) return {};
+    // Review of #366: once a decoder teardown is unresolved the process may
+    // not decode with NVIDIA again. Whenever the restart latch trips, the path
+    // is reported restart_required with its cause, never applied, and the
+    // display exits for a restart.
+    bool restart_exit_requested = false;
+    const auto restart_for_latch = [&](std::string_view cause) {
+        if (restart_exit_requested) return;
+        restart_exit_requested = true;
         path_running = false;
         telemetry_path.refused();
         report_path({}, "restart_required");
-        static_cast<void>(telemetry.enqueue(
-            "{\"event\":\"video_path_switch_unresolved\",\"cause\":\"restart_required\"}"));
+        static_cast<void>(telemetry.enqueue("{\"event\":\"video_path_restart_required\",\"cause\":\"" +
+                                            std::string{cause} + "\"}"));
         QTimer::singleShot(0, &app, [&app] { app.exit(aa::display::kRestartRequiredExit); });
+    };
+    // A live switch opens the new decoder first and closes the old one after
+    // it. When that close left the zero-copy teardown unresolved, the switch
+    // is not applied. An old owner that close() left running is watched on
+    // each pump turn (decoder_path_watch below).
+    config.after_decoder_replaced = [&]() -> aa::core::Result<void> {
+        if (!aa::consumer::gpu::GpuPathState::process()->restart_required()) return {};
+        restart_for_latch("video_path_switch_unresolved");
         return aa::Error{aa::ErrorCode::restart_required};
     };
+    // The owner's own bound: final pickup, then its teardown deadline, and
+    // one watched call that may be in progress at that deadline.
+    const aa::consumer::gpu::ZeroCopyTiming owner_timing{};
+    aa::display::DecoderPathWatch<aa::consumer::gpu::GpuPathState> decoder_path_watch{
+        *aa::consumer::gpu::GpuPathState::process(),
+        owner_timing.final_pickup + owner_timing.teardown + owner_timing.call_limit};
 #endif
     bool contract_phones_list = false;
     bool contract_pairing_outcomes = false;
@@ -1152,6 +1167,16 @@ int display_main(int argc, char** argv) {
                     }
                 }
             }
+            // An old zero-copy owner still retiring holds the path report
+            // back (a live switch stays applying); the restart latch exits.
+            bool hold_path_report = false;
+#ifdef AA_DISPLAY_ZERO_COPY
+            switch (decoder_path_watch.tick(std::chrono::steady_clock::now())) {
+            case aa::display::DecoderPathTick::report: break;
+            case aa::display::DecoderPathTick::hold: hold_path_report = true; break;
+            case aa::display::DecoderPathTick::restart: restart_for_latch(decoder_path_watch.cause()); break;
+            }
+#endif
             const auto state = controller->state();
             if (state != previous_state) widget.set_status(state);
             if (state != previous_state && (state == DisplayState::idle || state == DisplayState::unavailable)) {
@@ -1160,7 +1185,7 @@ int display_main(int argc, char** argv) {
             }
             if (video_projection != 0 && (state == DisplayState::idle || state == DisplayState::unavailable)) {
                 reset_video_projection();
-            } else if (client && video_projection != 0) {
+            } else if (client && video_projection != 0 && !hold_path_report) {
                 const auto sent = path_reports.flush(
                     video_projection, aa::display::VideoPathReportQueue::Clock::now,
                     [&](std::uint64_t projection, std::string_view path, std::string_view cause) {
