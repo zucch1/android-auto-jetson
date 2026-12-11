@@ -437,6 +437,7 @@ private:
                                   .number("capture_generation", handle.generation));
                 if (!closed) {
                     abandon(std::move(handle));
+                    shared_->stop_path(Refusal{GpuRefusal::restart_required, "teardown_unresolved"});
                 }
             } else {
                 // Quarantined buffers keep the pool live in the budget; a
@@ -645,9 +646,22 @@ private:
         const bool dpb_off = held.info.dpb == DpbVerdict::skippable
             && inspect_access_unit(config.caps.codec, known->access_unit).dpb == DpbVerdict::skippable;
         const v4l2::InputMode mode{true, dpb_off};
+        // The process-wide latch: after any unresolved decoder teardown no
+        // NVIDIA decoder opens until a restart (review of #366, round 3).
+        if (shared_->runtime.state->restart_required()) {
+            return refuse(Refusal{GpuRefusal::restart_required, "restart_pending"});
+        }
         auto decoder = StatefulDecoder::open(device_, shared_->runtime.device_path, config.caps.codec,
                                              config.output_buffers, config.output_buffer_bytes, mode);
         if (auto* refused = std::get_if<Refusal>(&decoder)) {
+            if (refused->code == GpuRefusal::restart_required) {
+                // The refused open could not tear its decoder down (review of
+                // #366): kept for good, and no zero-copy open until a restart.
+                shared_->runtime.state->teardown_overdue();
+                shared_->emit(JsonLine{"gpu_pool_unresolved"}
+                                  .number("capture_generation", handle.generation)
+                                  .add("cause", refused->cause));
+            }
             return refuse(*refused);
         }
         handle.decoder = std::move(std::get<std::unique_ptr<StatefulDecoder>>(decoder));
@@ -981,9 +995,12 @@ private:
     }
 
     // §9: a decoder's reservation returns to the budget only when it is proven
-    // closed; a close given up by the watchdog is not.
+    // closed; a close given up by the watchdog is not. A close that does not
+    // finish keeps what the library still holds outside the budget, so it
+    // latches a process restart (review of #366).
     bool close_and_release(StatefulDecoder& decoder, std::uint64_t generation) {
         if (!decoder.close() || watchdog_->stalled()) {
+            shared_->runtime.state->teardown_overdue();
             return false;
         }
         shared_->runtime.state->pool_reclaimed(generation);
@@ -1001,16 +1018,23 @@ private:
                           .add("cause", "known_frame_gpu_use_unproven"));
     }
 
-    void open_failed(Handle handle, const Refusal& refusal, JsonLine& line, steady_clock::time_point opened_at,
+    void open_failed(Handle handle, const Refusal& original, JsonLine& line, steady_clock::time_point opened_at,
                      bool unproven) {
         const bool blocked = watchdog_->stalled();
         const std::string detail = handle.decoder ? handle.decoder->last_error() : std::string{};
+        Refusal refusal = original;
         if (unproven) {
             quarantine_open(std::move(handle), refusal);
         } else if (blocked) {
             abandon(std::move(handle));
-        } else if (handle.decoder) {
-            static_cast<void>(close_and_release(*handle.decoder, handle.generation));
+        } else if (handle.decoder && !close_and_release(*handle.decoder, handle.generation)) {
+            // The cleanup did not finish (it latched a restart): whatever the
+            // open's own cause, this is now terminal, never retried.
+            shared_->emit(JsonLine{"gpu_pool_unresolved"}
+                              .number("capture_generation", handle.generation)
+                              .add("cause", "decoder_teardown_unresolved"));
+            abandon(std::move(handle));
+            refusal = Refusal{GpuRefusal::restart_required, "decoder_teardown_unresolved:" + describe(original)};
         }
         watchdog_->set_limit(shared_->config.timing.call_limit);
         shared_->emit(line.add("result", "refused")

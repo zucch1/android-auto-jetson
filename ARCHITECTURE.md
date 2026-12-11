@@ -248,7 +248,9 @@ the session re-checks it against the running stream before sending, and the
 phone's echo confirms only that request (worker token `insets_applied <id>`).
 Each request also carries the insets in the advertised primary's pixels: the
 worker advertises the latest of them on every new link after an in-worker USB
-reconnect. It reports `link_reset` when the link attaches and
+reconnect, taking any request its main thread received while the link was down
+just before it builds that link's service discovery
+(`WiredSession::set_before_discovery`). It reports `link_reset` when the link attaches and
 `link_advertised <content> <stable>` (the insets themselves) once that link's
 service discovery went out, so the supervisor publishes them as its
 advertised screen and settles the insets when they equal the latest plan,

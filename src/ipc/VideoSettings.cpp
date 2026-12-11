@@ -244,7 +244,6 @@ core::Result<void> VideoSettings::report_path(std::uint64_t projection, std::str
     effective_path_ = effective;
     path_cause_ = cause;
     path_override_ = operator_override;
-    if (effective == kZeroCopyVideo) zero_copy_reported_ = true;
     return {};
 }
 

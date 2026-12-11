@@ -17,6 +17,9 @@
 #include <aa/consumer/gpu/PlatformProbe.hpp>
 #include <aa/consumer/gpu/QualificationAllowlist.hpp>
 #include <aa/consumer/gpu/ZeroCopySession.hpp>
+#ifdef AA_GPU_HW_NVDEC_CPU
+#include <aa/consumer/Decode.hpp>
+#endif
 
 #include "HardwareClips.hpp"
 #include "probe_core.hpp"
@@ -1229,6 +1232,113 @@ TEST(Hardware, WritesTheEvidenceEntriesAsAQualificationAllowlist) {
         EXPECT_TRUE(lookup.layout) << label << ": " << (lookup.refusal ? describe(*lookup.refusal) : "");
     }
 }
+
+
+#ifdef AA_GPU_HW_NVDEC_CPU
+// #354: the reference display switches paths inside one process. After the
+// zero-copy path ran, the nvdec_cpu path (nvv4l2decoder + nvvidconv) failed
+// with decode_failed: nvvidconv's VIC transform logged "NVMAP_IOC_DUP_HANDLE
+// failed" and "NvVicCompose Failed". The zero-copy decoder had closed the fds
+// libv4l2 answers EXPBUF with, which are the library's own, and never freed
+// the buffers, so the library still knew them by numbers nvvidconv got next. Three rounds of zero copy then nvdec_cpu on the same
+// clip: every nvdec_cpu round must bring out every picture, and a zero-copy
+// round must leave no dma-buf behind (NVIDIA's own fds go at REQBUFS(0)).
+// The dma-buf descriptors the process holds (decoder buffers, imports).
+std::size_t open_dmabufs() {
+    std::size_t count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator{"/proc/self/fd"}) {
+        std::error_code error;
+        if (std::filesystem::read_symlink(entry.path(), error).string().starts_with("/dmabuf:")) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::size_t nvdec_cpu_pictures(const Clip& fixture, std::string& failure) {
+    std::size_t pictures = 0;
+    DecodeConfig config;
+    config.caps = protocol::VideoProfile{1280, 720, 30, VideoCodec::h264};
+    config.backend = DecodeBackend::nvidia;
+    config.on_frame = [&](const DecodedFrame& frame) {
+        if (frame.width == 1280 && frame.height == 720 && !frame.i420.empty()) {
+            ++pictures;
+        }
+    };
+    auto helper = DecodeHelper::open(std::move(config));
+    if (!helper) {
+        failure = "open: " + std::string{aa::to_string(helper.error().code())};
+        return 0;
+    }
+    const auto record = [&](const char* stage, ErrorCode code) {
+        if (failure.empty()) {
+            failure = std::string{stage} + ": " + std::string{aa::to_string(code)};
+        }
+    };
+    std::uint64_t frame = 1;
+    for (const auto& unit : fixture.units) {
+        ipc::VideoAccessUnit access;
+        access.frame = frame;
+        access.sequence = frame;
+        access.timestamp_ns = frame * 33'333'333;
+        access.payload = unit;
+        ++frame;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        for (;;) {
+            const auto submitted = helper.value().submit(access);
+            if (submitted.has_value()) {
+                break;
+            }
+            if (submitted.error().code() != ErrorCode::ipc_queue_full
+                || std::chrono::steady_clock::now() > deadline) {
+                record("submit", submitted.error().code());
+                break;
+            }
+            static_cast<void>(helper.value().pump(core::Milliseconds{5}));
+        }
+        if (const auto pumped = helper.value().pump(core::Milliseconds{0}); !pumped.has_value()) {
+            record("pump", pumped.error().code());
+        }
+    }
+    if (const auto ended = helper.value().end_of_stream(); !ended.has_value()) {
+        record("end_of_stream", ended.error().code());
+    }
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (pictures < fixture.units.size() && failure.empty() && std::chrono::steady_clock::now() < deadline) {
+        if (const auto pumped = helper.value().pump(core::Milliseconds{20}); !pumped.has_value()) {
+            record("pump", pumped.error().code());
+        }
+    }
+    helper.value().close();
+    return pictures;
+}
+
+TEST(Hardware, NvdecCpuDecodesAfterTheZeroCopyPathInOneProcess354) {
+    AA_HW_OR_SKIP();
+    const auto fixture = clip(VideoCodec::h264, 1280, 720, 30);
+    ASSERT_NE(fixture, nullptr) << "clip generation (gst-launch with x264/x265 and avdec)";
+    for (int round = 1; round <= 3; ++round) {
+        const auto dmabufs_before = open_dmabufs();
+        {
+            Presenter run;
+            ASSERT_TRUE(run.open(run.runtime(), run.config(VideoCodec::h264, 1280, 720)));
+            ASSERT_TRUE(run.decode_all(fixture->units, fixture->references))
+                << round << ' ' << run.session->report().last_refusal;
+            EXPECT_GE(run.pixels.whole, 50.0) << round;
+            run.session->close();
+            ASSERT_FALSE(run.state->restart_required()) << round;
+        }
+        // The decoder's buffers are gone with it, its fds and NVIDIA's own.
+        EXPECT_EQ(open_dmabufs(), dmabufs_before) << "round " << round;
+        std::string failure;
+        const auto pictures = nvdec_cpu_pictures(*fixture, failure);
+        std::cout << "[hw] round " << round << " nvdec_cpu pictures " << pictures << "/" << fixture->units.size()
+                  << (failure.empty() ? "" : " failure " + failure) << std::endl;
+        EXPECT_TRUE(failure.empty()) << "round " << round << ": " << failure;
+        EXPECT_EQ(pictures, fixture->units.size()) << "round " << round;
+    }
+}
+#endif // AA_GPU_HW_NVDEC_CPU
 
 } // namespace
 } // namespace aa::consumer::gpu

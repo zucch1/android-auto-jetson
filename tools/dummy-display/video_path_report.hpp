@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -23,8 +24,8 @@ public:
 
     // Returns true on a new result, including a refusal with an empty path.
     [[nodiscard]] bool update(std::uint64_t projection, std::string_view path, std::string_view cause) {
-        if (projection == 0) return false;
-        if (latest_ && latest_->projection != projection) reset();
+        if (projection == 0 || sealed_) return false;
+        if (latest_ && latest_->projection != projection) clear();
         if (latest_ && latest_->path == path && latest_->cause == cause) return false;
         latest_ = Report{projection, std::string{path}, std::string{cause}};
         if (!next_attempt_) next_attempt_ = Clock::time_point::min();
@@ -35,7 +36,7 @@ public:
     [[nodiscard]] core::Result<void> flush(std::uint64_t projection, const auto& now, const auto& send) {
         if (!latest_) return {};
         if (latest_->projection != projection) {
-            reset();
+            clear();
             return {};
         }
         if (!next_attempt_ || now() < *next_attempt_) return {};
@@ -49,17 +50,31 @@ public:
             next_attempt_ = now() + kRetryInterval;
         } else {
             // The receiver rejects a report whose projection already ended.
-            reset();
+            clear();
         }
         return sent;
     }
 
     void reset() noexcept {
+        if (!sealed_) clear();
+    }
+    // Review of #366 round 7: the restart exit's terminal report is the last
+    // one. Later updates and resets are ignored; flush still delivers it.
+    void seal() noexcept { sealed_ = true; }
+
+    // A result is queued and not yet delivered.
+    [[nodiscard]] bool pending() const noexcept { return latest_.has_value() && next_attempt_.has_value(); }
+    // The next flush sends at once, whatever backoff an earlier failure set.
+    void expedite() noexcept {
+        if (pending()) next_attempt_ = Clock::time_point::min();
+    }
+
+private:
+    void clear() noexcept {
         latest_.reset();
         next_attempt_.reset();
     }
 
-private:
     struct Report {
         std::uint64_t projection;
         std::string path;
@@ -67,6 +82,65 @@ private:
     };
     std::optional<Report> latest_;
     std::optional<Clock::time_point> next_attempt_;
+    bool sealed_{};
+};
+
+// Review of #366 rounds 5-6: the last report before a restart exit. The exit
+// itself never depends on the report: begin() arms a standalone timer that
+// exits at kDeadline, losing the receiver exits at once, and the pump only
+// attempts delivery through step(). Each attempt ignores the queue's backoff
+// and attempts repeat every kRetry; delivery or rejection, or a lost
+// projection, exits early. Never waits.
+class TerminalReportExit final {
+public:
+    using Clock = VideoPathReportQueue::Clock;
+    static constexpr auto kDeadline = std::chrono::milliseconds{500};
+    static constexpr auto kRetry = std::chrono::milliseconds{50};
+
+    // `exit` ends the process run; `schedule(delay, fn)` runs fn once later
+    // on this thread (a single-shot timer).
+    explicit TerminalReportExit(std::function<void()> exit) : exit_(std::move(exit)) {}
+
+    void begin(Clock::time_point now, const auto& schedule) {
+        if (active()) return;
+        deadline_ = now + kDeadline;
+        next_ = now;
+        schedule(kDeadline, [this] { finish(); });
+    }
+    [[nodiscard]] bool active() const noexcept { return deadline_.has_value(); }
+    [[nodiscard]] bool finished() const noexcept { return finished_; }
+
+    // The receiver is gone: nothing more can be delivered.
+    void receiver_lost() {
+        if (active()) finish();
+    }
+
+    // One delivery attempt from the pump; exits once there is nothing left
+    // to try.
+    void step(VideoPathReportQueue& queue, std::uint64_t projection, Clock::time_point now, const auto& send) {
+        if (!active() || finished_) return;
+        if (projection == 0 || !queue.pending() || now >= *deadline_) {
+            finish();
+            return;
+        }
+        if (now < next_) return;
+        next_ = now + kRetry;
+        queue.expedite();
+        static_cast<void>(queue.flush(projection, [now] { return now; }, send));
+        if (!queue.pending()) finish();
+    }
+
+private:
+    void finish() {
+        if (finished_) return;
+        finished_ = true;
+        exit_();
+    }
+
+    std::function<void()> exit_;
+    std::optional<Clock::time_point> deadline_;
+    Clock::time_point next_{};
+    bool finished_{};
 };
 
 // Adds the effective path to a video_* telemetry record (gpu-video.md §10).

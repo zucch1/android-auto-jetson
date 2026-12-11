@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -109,5 +110,48 @@ template<class State>
     const bool restart = settle_decoder_owners(state, producers, telemetry, budget);
     return restart && outcome == 0 ? kRestartRequiredExit : outcome;
 }
+
+// The display's view of the decoder path on each pump turn (review of #366).
+// A zero-copy owner that close() left running (a presenter still held a
+// lease) has not yet proved its teardown: until it finishes, the path report
+// waits, so a live switch away from zero copy stays `applying`. The owner's
+// own teardown deadline bounds that; past `bound` the watch latches the
+// restart itself. The process restart latch is a restart whenever it trips,
+// not only at the next decoder open. Never waits. `State` is
+// consumer::gpu::GpuPathState.
+enum class DecoderPathTick { report, hold, restart };
+
+template<class State>
+class DecoderPathWatch final {
+public:
+    using Clock = std::chrono::steady_clock;
+    DecoderPathWatch(State& state, std::chrono::milliseconds bound) : state_(&state), bound_(bound) {}
+
+    [[nodiscard]] DecoderPathTick tick(Clock::time_point now) {
+        if (!cause_.empty()) return DecoderPathTick::restart;
+        const std::size_t running = state_->join_retired(std::chrono::milliseconds{0});
+        if (state_->restart_required()) {
+            cause_ = "gpu_path_restart_required";
+            return DecoderPathTick::restart;
+        }
+        if (running == 0) {
+            since_.reset();
+            return DecoderPathTick::report;
+        }
+        if (!since_) since_ = now;
+        if (now - *since_ < bound_) return DecoderPathTick::hold;
+        state_->teardown_overdue();
+        cause_ = "decoder_owner_outstanding";
+        return DecoderPathTick::restart;
+    }
+    // Why the watch asked for a restart; empty before.
+    [[nodiscard]] const std::string& cause() const noexcept { return cause_; }
+
+private:
+    State* state_;
+    std::chrono::milliseconds bound_;
+    std::optional<Clock::time_point> since_;
+    std::string cause_;
+};
 
 } // namespace aa::display

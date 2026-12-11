@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // #221 apply now (contract 1.10.0): takes_effect classes, ApplySettingsNow for
-// each class, restart batching and coalescing, the #354 path fallback, and the
-// consumer-only control surface.
+// each class, restart batching and coalescing, the live nvdec_cpu switch after
+// zero copy (#354), and the consumer-only control surface.
 #include <aa/config/VideoProfiles.hpp>
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
@@ -263,26 +263,25 @@ TEST(LiveApply, PathFailureIsReportedWithTheDisplaysCauseNeverAFallback) {
     EXPECT_EQ(rig.status("reason"), "path_not_reported");
 }
 
-TEST(LiveApply, NvdecAfterZeroCopyWaitsForTheNextProjection354) {
+TEST(LiveApply, NvdecAfterZeroCopySwitchesLive354) {
+    // #354 is fixed in the display (the zero-copy decoder freed NVIDIA's
+    // buffers wrongly): the switch runs live like any other.
     Rig rig;
     ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
     rig.project();
     ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
     ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
-    EXPECT_EQ(rig.call(), Reply::next_session);
-    EXPECT_EQ(rig.video.projection_path(), "gpu_zero_copy");
-    EXPECT_FALSE(rig.apply.path_switch_waiting());
-    EXPECT_EQ(rig.status("path"), "next_projection");
-    EXPECT_EQ(rig.status("reason"), "path_switch_unsupported");
-    // Nothing ran live: outcome next_session and no signal (review P2-4).
-    EXPECT_EQ(rig.status("outcome"), "next_session");
-    EXPECT_TRUE(rig.finished.empty());
-    // The next StartProjection plans the saved path; a new consumer starts clean.
-    rig.video.end_projection();
-    rig.video.begin_projection();
+    EXPECT_EQ(rig.call(), Reply::applying);
     EXPECT_EQ(rig.video.projection_path(), "nvdec_cpu");
-    rig.video.end_consumer();
-    EXPECT_FALSE(rig.video.zero_copy_reported());
+    EXPECT_TRUE(rig.apply.path_switch_waiting());
+    EXPECT_EQ(rig.status("path"), "switching");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_FALSE(rig.apply.path_switch_waiting());
+    EXPECT_EQ(rig.status("path"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.status("reason"), "");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
 }
 
 TEST(LiveApply, ReconnectChangesShareOneRestart) {
@@ -689,8 +688,9 @@ TEST(LiveApply, OnlyTheActiveConsumerOnThePackagedSupervisorMayApply) {
     EXPECT_EQ(standalone.apply_status(owner).error().code(), ErrorCode::session_illegal_transition);
 }
 
-TEST(LiveApply, InsetsAppliedLiveWithTheRestDeferredIsPartial) {
-    // Review of #356 P2-4: insets live plus the #354 deferral.
+TEST(LiveApply, InsetsAndANvdecSwitchAfterZeroCopyBothApplyLive) {
+    // Review of #356 P2-4 tested this batch as partial while #354 deferred
+    // the path; both parts now apply live.
     Rig rig;
     ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
     rig.project();
@@ -698,14 +698,19 @@ TEST(LiveApply, InsetsAppliedLiveWithTheRestDeferredIsPartial) {
     ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
     rig.insets(200);
     EXPECT_EQ(rig.call(), Reply::applying);
-    EXPECT_EQ(rig.status("path"), "next_projection");
+    EXPECT_EQ(rig.status("path"), "switching");
     rig.answer(true);
     EXPECT_EQ(rig.status("insets"), "applied");
-    EXPECT_EQ(rig.status("outcome"), "partial");
-    EXPECT_EQ(rig.status("reason"), "path_switch_unsupported");
-    EXPECT_EQ(rig.finished, std::vector<std::string>{"partial"});
+    EXPECT_TRUE(rig.finished.empty());
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    // The contract's outcome events, partial and next_session included.
     EXPECT_EQ(LiveApply::diagnostic_for("partial").name, "settings_apply_partial");
     EXPECT_FALSE(LiveApply::diagnostic_for("partial").warning);
+    EXPECT_EQ(LiveApply::diagnostic_for("next_session").name, "settings_apply_deferred");
+    EXPECT_FALSE(LiveApply::diagnostic_for("next_session").warning);
     EXPECT_EQ(LiveApply::diagnostic_for("applied").name, "settings_applied");
     EXPECT_TRUE(LiveApply::diagnostic_for("cancelled").warning);
 }
@@ -899,48 +904,8 @@ TEST(LiveApply, ANewerCallSupersedesAWaitingTarget) {
 }
 
 TEST(LiveApply, EachPartKeepsItsOwnReason) {
-    // Review of #356 round 3, P2-3.
-    // (a) The #354 path is reverted while the restart of the same batch runs:
-    // nothing waits any more, the batch applies in full.
-    Rig rig;
-    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
-    rig.project();
-    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
-    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
-    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
-    EXPECT_EQ(rig.call(), Reply::applying);
-    EXPECT_EQ(rig.status("path"), "next_projection");
-    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
-    EXPECT_EQ(rig.call(), Reply::applying);
-    EXPECT_EQ(rig.status("path"), "");
-    rig.end_session();
-    rig.session();
-    rig.apply.tick(std::nullopt, rig.now);
-    EXPECT_EQ(rig.status("outcome"), "applied");
-    EXPECT_EQ(rig.status("reason"), "");
-    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
-
-    // (b) A deferral replaced by a path attempt that succeeds leaves no reason.
-    Rig retry;
-    ASSERT_TRUE(retry.video.set_path(aa::ipc::kZeroCopyVideo));
-    retry.project();
-    ASSERT_TRUE(retry.video.report_path(1, "gpu_zero_copy", "", false));
-    ASSERT_TRUE(retry.video.set_path(aa::ipc::kCopyVideo));
-    ASSERT_TRUE(retry.display.set({{"density", "240"}}, std::nullopt));
-    EXPECT_EQ(retry.call(), Reply::applying);
-    EXPECT_EQ(retry.status("reason"), "path_switch_unsupported");
-    ASSERT_TRUE(retry.video.set_path(aa::ipc::kSoftwareVideo));
-    EXPECT_EQ(retry.call(), Reply::applying);
-    EXPECT_EQ(retry.status("path"), "switching");
-    ASSERT_TRUE(retry.video.report_path(1, "software", "", false));
-    retry.end_session();
-    retry.session();
-    retry.apply.tick(std::nullopt, retry.now);
-    EXPECT_EQ(retry.status("path"), "applied");
-    EXPECT_EQ(retry.status("outcome"), "applied");
-    EXPECT_EQ(retry.status("reason"), "");
-
-    // (c) A real failure's reason wins over a deferral in the same batch.
+    // Review of #356 round 3, P2-3: a real failure's reason is the batch's,
+    // whatever the path switch of the same batch does.
     Rig both;
     ASSERT_TRUE(both.video.set_path(aa::ipc::kZeroCopyVideo));
     both.project();
@@ -949,8 +914,12 @@ TEST(LiveApply, EachPartKeepsItsOwnReason) {
     both.insets(200);
     both.send_ok = false;
     EXPECT_EQ(both.call(), Reply::applying);
+    EXPECT_EQ(both.status("insets"), "failed");
+    EXPECT_EQ(both.status("path"), "switching");
+    ASSERT_TRUE(both.video.report_path(1, "nvdec_cpu", "", false));
+    both.apply.tick(std::nullopt, both.now);
     EXPECT_EQ(both.status("outcome"), "failed");
-    EXPECT_EQ(both.status("path"), "next_projection");
+    EXPECT_EQ(both.status("path"), "applied");
     EXPECT_EQ(both.status("reason"), "insets_send_failed");
 }
 
@@ -990,39 +959,26 @@ TEST(LiveApply, ACallThatStartsNothingKeepsTheLastStatus) {
     EXPECT_EQ(rig.status("reason"), "insets_send_failed");
 }
 
-TEST(LiveApply, A354RequestDuringASwitchLetsTheSwitchFinishFirst) {
-    // Review of #356 round 4, P2-1.
-    const auto switching = [](Rig& rig) {
-        ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
-        rig.project();
-        ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
-        ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
-        EXPECT_EQ(rig.call(), Reply::applying);
-        ASSERT_TRUE(rig.apply.path_switch_waiting());
-        ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
-        EXPECT_EQ(rig.call(), Reply::applying);
-        // The display is still reopening for software: keyframes stay forced.
-        EXPECT_TRUE(rig.apply.path_switch_waiting());
-        EXPECT_EQ(rig.status("path"), "switching");
-        EXPECT_TRUE(rig.finished.empty());
-    };
+TEST(LiveApply, AnNvdecRequestDuringASwitchAfterZeroCopyIsANewAttempt) {
+    // Review of #356 round 4, P2-1 let the running switch finish before the
+    // #354 deferral; with the deferral gone the newer path is a new attempt.
     Rig rig;
-    switching(rig);
-    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_TRUE(rig.apply.path_switch_waiting());
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_TRUE(rig.apply.path_switch_waiting());
+    EXPECT_EQ(rig.video.projection_path(), "nvdec_cpu");
+    EXPECT_EQ(rig.status("path"), "switching");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
     rig.apply.tick(std::nullopt, rig.now);
-    EXPECT_EQ(rig.status("path"), "next_projection");
-    EXPECT_EQ(rig.status("reason"), "path_switch_unsupported");
-    EXPECT_EQ(rig.status("outcome"), "partial");
-    EXPECT_EQ(rig.finished, std::vector<std::string>{"partial"});
-
-    // A real failure of the attempt still settles failed.
-    Rig failing;
-    switching(failing);
-    ASSERT_TRUE(failing.video.report_path(1, "", "decode_failed", false));
-    failing.apply.tick(std::nullopt, failing.now);
-    EXPECT_EQ(failing.status("path"), "failed");
-    EXPECT_EQ(failing.status("reason"), "decode_failed");
-    EXPECT_EQ(failing.finished, std::vector<std::string>{"failed"});
+    EXPECT_EQ(rig.status("path"), "applied");
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
 }
 
 TEST(LiveApply, ARestartReplacesInsetsThatFailedOrWereInFlight) {
@@ -1061,27 +1017,6 @@ TEST(LiveApply, ARestartReplacesInsetsThatFailedOrWereInFlight) {
     EXPECT_EQ(flight.status("outcome"), "applied");
     EXPECT_EQ(flight.status("insets"), "");
     EXPECT_EQ(flight.finished, std::vector<std::string>{"applied"});
-}
-
-TEST(LiveApply, RevertingADeferralToAFailedPathRetriesIt) {
-    // Review of #356 round 4, P3-1.
-    Rig rig;
-    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
-    rig.project();
-    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
-    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
-    EXPECT_EQ(rig.call(), Reply::applying);
-    ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
-    rig.apply.tick(std::nullopt, rig.now);
-    ASSERT_EQ(rig.status("path"), "failed");
-    // A restart keeps the next batch open while the path is deferred.
-    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
-    ASSERT_TRUE(rig.display.set({{"density", "240"}}, std::nullopt));
-    EXPECT_EQ(rig.call(), Reply::applying);
-    EXPECT_EQ(rig.status("path"), "next_projection");
-    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));  // the failed path
-    EXPECT_EQ(rig.call(), Reply::applying);
-    EXPECT_EQ(rig.status("path"), "switching");
 }
 
 // Review of #356 round 5: live insets are reconciled against what the phone is
@@ -1164,25 +1099,18 @@ TEST(LiveApply, InsetsPlannedForOneLinkNeverGoOutOnTheNext) {
 }
 
 TEST(LiveApply, RevertingInsetsThatNeverWentOutIsNoLiveWork) {
-    // P2-4: insets wait for a stream, then the consumer reverts them and
-    // applies a deferred nvdec_cpu.
+    // P2-4: insets wait for a stream, then the consumer reverts them. The
+    // first call replied applying, so the batch still ends with one event
+    // (review of #356 round 8, P3-2), and nothing is sent.
     Rig rig;
-    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
     round5::advertised_without_stream(rig);
-    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
     rig.insets(200);
     EXPECT_EQ(rig.call(), Reply::applying);
     rig.insets(0);
-    ASSERT_TRUE(rig.video.set_path(aa::ipc::kCopyVideo));
-    EXPECT_EQ(rig.call(), Reply::next_session);
+    EXPECT_EQ(rig.call(), Reply::applying);
     EXPECT_EQ(rig.status("insets"), "");
-    EXPECT_EQ(rig.status("path"), "next_projection");
-    EXPECT_EQ(rig.status("outcome"), "next_session");
-    // Not partial; but the first call replied applying, so the batch still
-    // ends with one event (review of #356 round 8, P3-2).
-    EXPECT_EQ(rig.finished, std::vector<std::string>{"next_session"});
-    EXPECT_EQ(LiveApply::diagnostic_for("next_session").name, "settings_apply_deferred");
-    EXPECT_FALSE(LiveApply::diagnostic_for("next_session").warning);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
     EXPECT_TRUE(rig.sent.empty());
 }
 

@@ -490,7 +490,16 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
             }
             impl_->profile_reopen_pending = false;
             impl_->reopen_requested = false;
+            const bool replaced = impl_->session != nullptr;
             if (impl_->session) impl_->session->close();
+            if (replaced && impl_->config.after_decoder_replaced) {
+                if (auto checked = impl_->config.after_decoder_replaced(); !checked.has_value()) {
+                    opened.value()->close();
+                    impl_->session.reset();
+                    impl_->frames.on_video_stream(0);
+                    return checked.error();
+                }
+            }
             impl_->session = std::move(opened.value());
             impl_->helper_started = true;
             impl_->begin_stream();

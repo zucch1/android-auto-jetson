@@ -103,8 +103,6 @@ void LiveApply::begin_batch() {
     if (batch_) return;
     batch_ = true;
     batch_cancelled_ = false;
-    path_deferral_pending_ = false;
-    live_done_ = false;
     insets_confirmed_ = false;
     for (auto* axis : {&insets_, &path_, &restart_}) {
         if (axis->state != State::in_progress) *axis = Axis{};
@@ -259,18 +257,9 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
         path_deadline_ = now + kPathTimeout;
     };
     const auto& requested = video_.requested_path();
-    const bool deferral = requested == kCopyVideo && video_.zero_copy_reported();
-    if (!deferral) path_deferral_pending_ = false;
-    if (requested != video_.projection_path() && deferral && path_.state == State::in_progress) {
-        // #354 while the display reopens for another path: let that attempt
-        // finish (it still needs its forced keyframe), then defer.
-        path_deferral_pending_ = true;
-    } else if (requested != video_.projection_path()) {
-        if (deferral) {
-            // #354: nvdec_cpu after gpu_zero_copy in one display process gave
-            // decode_failed. Never switched live; the saved path waits.
-            path_ = {State::deferred, "path_switch_unsupported"};
-        } else if (!video_.effective_path().empty() && video_.effective_path() == route(requested)) {
+    // Every path switches live, nvdec_cpu after gpu_zero_copy too (#354).
+    if (requested != video_.projection_path()) {
+        if (!video_.effective_path().empty() && video_.effective_path() == route(requested)) {
             // automatic and software run the same route: nothing reopens, and
             // the display would not report the same route again.
             video_.switch_path_now(/*keep_effective=*/true);
@@ -451,19 +440,12 @@ void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now) {
             // The projection ended, or another attempt replaced this one.
             path_.state = State::cancelled;
             batch_cancelled_ = true;
-            path_deferral_pending_ = false;
         } else if (!video_.effective_path().empty() && video_.effective_path() == route) {
             path_ = {State::applied, {}};
-            if (std::exchange(path_deferral_pending_, false)) {
-                live_done_ = true;
-                path_ = {State::deferred, "path_switch_unsupported"};
-            }
         } else if (video_.effective_path().empty() && !video_.path_cause().empty()) {
             path_ = {State::failed, video_.path_cause()};
-            path_deferral_pending_ = false;
         } else if (now >= path_deadline_) {
             path_ = {State::failed, "path_not_reported"};
-            path_deferral_pending_ = false;
             path_timed_out_ = true;
         }
     }
@@ -518,7 +500,6 @@ void LiveApply::end_projection() {
     }
     restart_again_ = false;
     path_timed_out_ = false;
-    path_deferral_pending_ = false;
     phone_insets_.reset();
     link_deadline_.reset();
     insets_in_flight_.reset();
@@ -566,7 +547,7 @@ void LiveApply::finish_if_done() {
     last_ = batch_cancelled_          ? Outcome::cancelled
             : any(State::failed)      ? Outcome::failed
             : !any(State::deferred)   ? Outcome::applied
-            : any(State::applied) || live_done_ ? Outcome::partial
+            : any(State::applied)     ? Outcome::partial
                                       : Outcome::next_session;
     // Nothing ran live when the only change waits for the next projection;
     // a batch a call answered with applying still gets its event.

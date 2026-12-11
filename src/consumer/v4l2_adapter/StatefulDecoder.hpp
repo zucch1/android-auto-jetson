@@ -162,6 +162,14 @@ private:
     Io failed(const char* name);
     int set_codec_control(std::uint32_t id, std::int32_t value);
     void stream_off() noexcept;
+    // REQBUFS(0) on each allocated queue; false if one was refused.
+    [[nodiscard]] bool free_buffers() noexcept;
+    // Asks EXPBUF of OUTPUT 0 a second time to learn who owns the exports
+    // (library_owns_exports_); false (last_error) when that call fails.
+    [[nodiscard]] bool probe_export_ownership() noexcept;
+    // An fd this decoder owns for what EXPBUF returned: the export itself, or a
+    // duplicate of the library's own fd (-1 with errno if that fails).
+    int own_export(int exported) const noexcept;
 
     const std::shared_ptr<V4l2Device> device_;
     int fd_{-1};
@@ -172,6 +180,17 @@ private:
     std::uint32_t capture_planes_{};
     bool capture_streaming_{};
     bool exports_owned_{true};
+    // NVIDIA's libv4l2 answers EXPBUF with the fd it keeps for the buffer and
+    // closes that fd itself when the node closes. Closing it here as well
+    // closed whatever reused the number by then: after zero copy, nvvidconv's
+    // buffers in the same process (#354). Every fd kept here is then a dup.
+    bool library_owns_exports_{false};
+    // The first OUTPUT export of an open whose ownership probe failed (-1:
+    // none). close() asks again: it closes the fd only if it is ours, and
+    // keeps it, unresolved, while the owner stays unknown.
+    int unprobed_export_{-1};
+    bool output_allocated_{false};
+    bool capture_allocated_{false};
     bool abandoned_{};
     bool closed_{true}; // no node open, or closed
     std::string last_error_;

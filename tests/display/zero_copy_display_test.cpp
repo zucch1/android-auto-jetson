@@ -14,6 +14,7 @@
 #include <aa/consumer/gpu/Bitstream.hpp>
 
 #include "../../tools/dummy-display/producer_endpoint.hpp"
+#include "../../tools/dummy-display/video_path_report.hpp"
 
 #include <gtest/gtest.h>
 
@@ -343,6 +344,107 @@ TEST(ZeroCopyDisplay, AHealthyShutdownKeepsItsCompletionRecord) {
     const std::lock_guard lock{mutex};
     ASSERT_EQ(written.size(), 1U);
     EXPECT_NE(written.front().find("telemetry_complete"), std::string::npos);
+}
+
+// Review of #366 round 4: a live switch away from zero copy, where the old
+// session's close() returns while the presenter still holds a lease, and its
+// owner's free is refused only after that. The new decoder's success report
+// waits while the owner retires, then the latch makes it a restart: the
+// receiver never sees the switch applied, and the display exits for a restart.
+TEST(ZeroCopyDisplay, AHandoffWaitsForTheOldOwnerAndADelayedRefusedFreeRestarts) {
+    auto decoder = std::make_shared<test::MockDecoder>(test::MockKnobs{.refuse_free = true});
+    const auto value = runtime(decoder);
+    std::vector<consumer::DecodedFrame> frames;
+    consumer::DecodeConfig config;
+    config.caps = protocol::VideoProfile{1280, 720, 30};
+    config.on_frame = [&](const consumer::DecodedFrame& frame) { frames.push_back(frame); };
+    auto opened = decode_sessions(value, SessionHooks{}, consumer::gpu::ZeroCopyTiming{})(config);
+    ASSERT_TRUE(opened.has_value());
+    auto old_session = std::move(opened.value());
+    std::uint64_t frame = 0;
+    for (const auto& payload : {idr(), std::vector<std::uint8_t>{0, 0, 0, 1, 0x41, 0x9a, 0x21, 0x40}}) {
+        ipc::VideoAccessUnit unit;
+        unit.frame = ++frame;
+        unit.sequence = frame;
+        unit.timestamp_ns = frame * 1000;
+        unit.payload = payload;
+        ASSERT_TRUE(old_session->submit(unit).has_value());
+    }
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (frames.empty() && std::chrono::steady_clock::now() < deadline) {
+        ASSERT_TRUE(old_session->pump(core::Milliseconds{5}).has_value());
+    }
+    ASSERT_EQ(frames.size(), 1U); // the presenter holds its lease
+
+    // The new decoder is open and its success is queued; then the old closes.
+    constexpr std::uint64_t kProjection = 9;
+    VideoPathReportQueue reports;
+    ASSERT_TRUE(reports.update(kProjection, "nvdec_cpu", ""));
+    const auto closing = std::chrono::steady_clock::now();
+    old_session->close();
+    EXPECT_LT(std::chrono::steady_clock::now() - closing, 500ms);
+    EXPECT_FALSE(value.state->restart_required()); // a synchronous check passes
+
+    std::vector<std::string> sent;
+    const auto flush = [&] {
+        static_cast<void>(reports.flush(kProjection, VideoPathReportQueue::Clock::now,
+                                        [&](std::uint64_t, std::string_view path, std::string_view cause) {
+                                            sent.push_back(std::string{path} + "/" + std::string{cause});
+                                            return core::Result<void>{};
+                                        }));
+    };
+    DecoderPathWatch watch{*value.state, 1600ms};
+    int exit_code = 0;
+    const auto turn = [&] {
+        switch (watch.tick(std::chrono::steady_clock::now())) {
+        case DecoderPathTick::report: flush(); return true;
+        case DecoderPathTick::hold: return false;
+        case DecoderPathTick::restart:
+            static_cast<void>(reports.update(kProjection, "", "restart_required"));
+            flush();
+            exit_code = kRestartRequiredExit;
+            return true;
+        }
+        return true;
+    };
+    for (int pass = 0; pass < 5; ++pass) {
+        EXPECT_FALSE(turn()) << pass; // the switch stays applying
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_TRUE(sent.empty());
+
+    frames.clear(); // the presenter retires; the owner's free is then refused
+    const auto settle = std::chrono::steady_clock::now() + 5s;
+    while (!turn() && std::chrono::steady_clock::now() < settle) {
+        std::this_thread::sleep_for(2ms);
+    }
+    EXPECT_TRUE(value.state->restart_required());
+    EXPECT_EQ(watch.cause(), "gpu_path_restart_required");
+    EXPECT_EQ(exit_code, kRestartRequiredExit);
+    EXPECT_EQ(sent, std::vector<std::string>{"/restart_required"});
+    EXPECT_EQ(decoder->closes(), 0U); // its unsafe resources are kept
+    decoder->release();
+}
+
+// The watch's own bound: an owner that never finishes is a restart, not an
+// endless hold.
+TEST(ZeroCopyDisplay, AnOwnerOutlivingTheWatchBoundIsARestart) {
+    auto state = std::make_shared<consumer::gpu::GpuPathState>();
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::thread owner{[released] { released.wait(); }};
+    state->adopt(std::move(owner), [released](std::chrono::steady_clock::time_point until) {
+        return released.wait_until(until) == std::future_status::ready;
+    });
+    DecoderPathWatch watch{*state, 50ms};
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(watch.tick(start), DecoderPathTick::hold);
+    EXPECT_EQ(watch.tick(start + 49ms), DecoderPathTick::hold);
+    EXPECT_EQ(watch.tick(start + 50ms), DecoderPathTick::restart);
+    EXPECT_EQ(watch.cause(), "decoder_owner_outstanding");
+    EXPECT_TRUE(state->restart_required());
+    release.set_value();
+    EXPECT_EQ(state->join_retired(5s), 0U);
 }
 
 TEST(ZeroCopyDisplay, AnUnlistedLayoutIsRefusedAtOpen) {

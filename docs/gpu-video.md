@@ -498,6 +498,15 @@ decoder or EGL. It includes no NVIDIA, GStreamer, EGL or Qt header, uses only th
   - A colour change within a pool faults the pool.
   - Teardown closes each distinct fd once, and only when nothing is outstanding or quarantined. Otherwise, or past
     its deadline, it reports `restart_required`.
+  - Ownership of an export (#354). The kernel answers each `VIDIOC_EXPBUF` with a new fd. NVIDIA's libv4l2 answers
+    with its own fd for the buffer, the same number on every call, and closes it only when `REQBUFS(0)` frees the
+    buffers, not at `v4l2_close`. The decoder asks for the first OUTPUT buffer twice to tell the two apart; against
+    NVIDIA's library every fd it keeps (OUTPUT maps, pool exports) is its own `F_DUPFD_CLOEXEC` duplicate, and the
+    library's fd is never closed here. Closing the node sends `REQBUFS(0)` on both queues first. Before this, the
+    decoder closed the library's fds and never freed the buffers. The library then still listed those buffers under
+    fd numbers that `nvv4l2decoder` and `nvvidconv` got next, so after zero copy an `nvdec_cpu` decoder in the same
+    process failed with "NVMAP_IOC_DUP_HANDLE failed" and "NvVicCompose Failed" (`decode_failed`). Measured on the
+    Jetson with `Hardware.NvdecCpuDecodesAfterTheZeroCopyPathInOneProcess354`.
 - **Faults** (`Supervisor.hpp`). These hold §9's watchdog classification (hiding pauses only render progress; a
   detach stays watched), the one-slot latest-wins mailbox, and
   replacement admission within a pool and byte budget. A second fault while an earlier faulted pool is still live

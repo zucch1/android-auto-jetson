@@ -59,9 +59,8 @@ enum class ApplyClass { live, live_gap, reconnect };
 // - A changed video path switches inside the projection: the plan the display
 //   reads changes now, and the next RequestIdrRecovery from the display
 //   forces a focus-transition keyframe (the A26 ignores a plain IDR request).
-//   A switch to nvdec_cpu after the display reported gpu_zero_copy is not
-//   done live (#354: decode_failed): it waits for the next StartProjection
-//   and reports reason path_switch_unsupported. The saved path never changes.
+//   Every path switches live, nvdec_cpu after gpu_zero_copy too (#354 fixed
+//   the display's decoder teardown). The saved path never changes.
 // - Every reconnect-class change (description fields, the profile, a content
 //   margin request that is restart_required) shares ONE controlled session
 //   restart. At most one restart is in flight. A request during a restart that
@@ -302,12 +301,6 @@ private:
     // The last path attempt in this projection got no report in time: the
     // next apply tries it again.
     bool path_timed_out_{};
-    // A #354 request arrived while a path attempt was in flight: the attempt
-    // finishes first (the display is already reopening), then the path reads
-    // next_projection (review of #356 round 4).
-    bool path_deferral_pending_{};
-    // A path switch in this batch applied live before it was deferred.
-    bool live_done_{};
     std::uint64_t restart_generation_{};
     // The restart was started with no phone session, for runtime settings
     // only: it is done when the new run read them (runtime_session moved).

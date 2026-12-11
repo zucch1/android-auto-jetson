@@ -364,7 +364,9 @@ TEST_F(WiredIdrIo, ARequestReceivedDuringTheRelinkReachesItsDiscovery) {
     unsigned peeks = 0;
     session.set_before_discovery([&] {
         ++peeks;
-        if (mailbox) EXPECT_TRUE(session.set_discovery_insets(6, *mailbox, {}));
+        if (mailbox) {
+            EXPECT_TRUE(session.set_discovery_insets(6, *mailbox, {}));
+        }
     });
     connect(aa::trust::PhoneIdentity{"idr-io-synthetic"}, [&] {
         mailbox = latest;  // arrives after the attach, before discovery
