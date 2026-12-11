@@ -118,6 +118,7 @@ bool LiveApply::restart_reached_new_session() const {
 }
 
 void LiveApply::start_restart(Clock::time_point now) {
+    restart_follow_ups_ = 0;
     if (!video_.profile_offerable()) {
         restart_ = {State::failed, "profile_unavailable"};
         return;
@@ -398,10 +399,23 @@ void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now, bo
         // run or session that read values older than the latest change gets
         // a fresh restart at once, whether or not a phone has connected yet.
         if (runtime_session() != restart_runtime_session_ && runtime_pending()) {
-            // Still waits for a phone session if the first restart did.
-            const bool phoneless = restart_without_phone_;
-            start_restart(now);
-            restart_without_phone_ = restart_without_phone_ && phoneless;
+            // Automatic follow-ups keep the batch's deadline and are capped
+            // (review of #364 round 3): values that keep changing after each
+            // snapshot end the batch instead of restarting forever. Only a
+            // new ApplySettingsNow starts a fresh deadline.
+            if (now >= restart_deadline_ || restart_follow_ups_ >= kMaxRestartFollowUps) {
+                restart_ = {State::failed, "runtime_settings_pending"};
+                restart_again_ = false;
+            } else {
+                // Still waits for a phone session if the first restart did.
+                const bool phoneless = restart_without_phone_;
+                const auto deadline = restart_deadline_;
+                const auto follow_ups = restart_follow_ups_ + 1;
+                start_restart(now);
+                restart_without_phone_ = restart_without_phone_ && phoneless;
+                restart_deadline_ = deadline;
+                restart_follow_ups_ = follow_ups;
+            }
         } else if (restart_reached_new_session()) {
             restart_.state = State::applied;
             if (restart_again_) {

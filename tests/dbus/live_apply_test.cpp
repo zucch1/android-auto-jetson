@@ -411,6 +411,54 @@ TEST(LiveApply, ARestartIsNeverAppliedWhileARuntimeSettingIsStillPending) {
     EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
 }
 
+TEST(LiveApply, RuntimeValuesThatKeepChangingEndTheBatchAfterBoundedRestarts) {
+    // Review of #364 round 3: a value changed after every replacement run's
+    // snapshot must not restart forever. Follow-ups keep the batch deadline
+    // and stop after kMaxRestartFollowUps, ending the batch failed.
+    using Transport = aa::ipc::RuntimeSettings::Transport;
+    Rig rig;
+    rig.project();
+    rig.runtime.begin_session(Transport::wireless);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_max_unacked", "2"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    for (int turn = 0; turn < 50 && rig.status("restart") == "restarting"; ++turn) {
+        rig.runtime.end_session();
+        rig.runtime.begin_session(Transport::wireless);
+        ASSERT_TRUE(rig.runtime.set("wireless.video_max_unacked", turn % 2 == 0 ? "3" : "2"));
+        rig.apply.tick(std::nullopt, rig.now + std::chrono::milliseconds{100 * (turn + 1)});
+    }
+    EXPECT_EQ(rig.restarts, 1 + static_cast<int>(LiveApply::kMaxRestartFollowUps));
+    EXPECT_EQ(rig.status("restart"), "failed");
+    EXPECT_EQ(rig.status("reason"), "runtime_settings_pending");
+    EXPECT_EQ(rig.status("outcome"), "failed");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"failed"});
+    // A new call starts a fresh batch with a fresh deadline.
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 2 + static_cast<int>(LiveApply::kMaxRestartFollowUps));
+    EXPECT_EQ(rig.status("restart"), "restarting");
+}
+
+TEST(LiveApply, RuntimeFollowUpRestartsKeepTheBatchDeadline) {
+    using Transport = aa::ipc::RuntimeSettings::Transport;
+    Rig rig;
+    rig.project();
+    rig.runtime.begin_session(Transport::wireless);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_pacing", "off"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    rig.runtime.end_session();
+    rig.runtime.begin_session(Transport::wireless);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_pacing", "on"));
+    rig.apply.tick(std::nullopt, rig.now + 20s);
+    EXPECT_EQ(rig.restarts, 2);  // one follow-up, inside the first 30 s
+    rig.runtime.end_session();
+    rig.runtime.begin_session(Transport::wireless);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_pacing", "off"));
+    rig.apply.tick(std::nullopt, rig.now + LiveApply::kRestartTimeout);
+    EXPECT_EQ(rig.restarts, 2);  // past the first restart's deadline: no more
+    EXPECT_EQ(rig.status("restart"), "failed");
+    EXPECT_EQ(rig.status("reason"), "runtime_settings_pending");
+}
+
 TEST(LiveApply, ARequestAfterTheNewSessionStartedGetsOneFollowUpRestart) {
     Rig rig;
     rig.project();

@@ -90,6 +90,9 @@ public:
     // A batch held because worker statuses stay queued settles after this
     // long anyway: parts without a result fail with worker_backlog.
     static constexpr auto kSettleHoldLimit = std::chrono::milliseconds{2'000};
+    // Automatic restarts for runtime settings that changed again after a
+    // replacement run read them, per batch, within its kRestartTimeout.
+    static constexpr unsigned kMaxRestartFollowUps = 3;
 
     struct Ports final {
         // Queues one live UpdateUiConfig with these insets on the running
@@ -288,6 +291,7 @@ private:
     // The restart was started with no phone session, for runtime settings
     // only: it is done when the new run read them (runtime_session moved).
     bool restart_without_phone_{};
+    unsigned restart_follow_ups_{};
     std::uint64_t restart_runtime_session_{};
     [[nodiscard]] bool runtime_pending() const {
         return ports_.runtime_restart_pending && ports_.runtime_restart_pending();
