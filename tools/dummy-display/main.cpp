@@ -593,12 +593,16 @@ int display_main(int argc, char** argv) {
     // not decode with NVIDIA again. Whenever the restart latch trips, the path
     // is reported restart_required with its cause, never applied, and the
     // display exits for a restart.
-    // The exit waits, without blocking, for one bounded delivery of that
-    // report (the pump stops decoding and drives terminal_report).
-    aa::display::TerminalReportExit terminal_report;
+    // The exit comes at most 500 ms later on its own timer, or at once if the
+    // receiver goes away; until then the pump stops decoding and only tries
+    // to deliver that report.
+    aa::display::TerminalReportExit terminal_report{[&app] { app.exit(aa::display::kRestartRequiredExit); }};
     const auto restart_for_latch = [&](std::string_view cause) {
         if (terminal_report.active()) return;
-        terminal_report.begin(aa::display::TerminalReportExit::Clock::now());
+        terminal_report.begin(aa::display::TerminalReportExit::Clock::now(),
+                              [&app](std::chrono::milliseconds delay, std::function<void()> fn) {
+                                  QTimer::singleShot(delay, &app, std::move(fn));
+                              });
         path_running = false;
         telemetry_path.refused();
         report_path({}, "restart_required");
@@ -785,6 +789,17 @@ int display_main(int argc, char** argv) {
         if (client_disconnected) {
             detach();
         }
+#ifdef AA_DISPLAY_ZERO_COPY
+        // A restart exit: losing the receiver ends it, and nothing reattaches.
+        if (terminal_report.active()) {
+            if (controller && !client_disconnected && watcher.has_value()) {
+                const auto owner = watcher->receiver_owner();
+                if (!owner || !owner.value() || !controller->attached_to(*owner.value())) detach();
+            }
+            if (!controller) terminal_report.receiver_lost();
+            return;
+        }
+#endif
         if (!watcher.has_value()) {
             auto connected = ControlBusClient::connect(ControlBusClient::Signals::ignore);
             if (!connected.has_value()) {
@@ -1115,12 +1130,14 @@ int display_main(int argc, char** argv) {
 #ifdef AA_DISPLAY_ZERO_COPY
         // Restart exit: no more decoding, only the terminal path report.
         if (terminal_report.active()) {
-            const bool done = !client || terminal_report.step(
-                path_reports, video_projection, aa::display::TerminalReportExit::Clock::now(),
-                [&](std::uint64_t projection, std::string_view path, std::string_view cause) {
-                    return client->report_video_path(projection, path, cause, operator_path);
-                });
-            if (done) app.exit(aa::display::kRestartRequiredExit);
+            if (!client) {
+                terminal_report.receiver_lost();
+                return;
+            }
+            terminal_report.step(path_reports, video_projection, aa::display::TerminalReportExit::Clock::now(),
+                                 [&](std::uint64_t projection, std::string_view path, std::string_view cause) {
+                                     return client->report_video_path(projection, path, cause, operator_path);
+                                 });
             return;
         }
 #endif

@@ -1817,6 +1817,12 @@ TEST(DummyDisplayContractRender, ARestartExitDeliversItsTerminalReportWithinTheD
         }
         return {};
     };
+    // The single-shot timer the display arms: one deadline callback.
+    std::vector<std::pair<std::chrono::milliseconds, std::function<void()>>> timers;
+    const auto schedule = [&](std::chrono::milliseconds delay, std::function<void()> fn) {
+        timers.emplace_back(delay, std::move(fn));
+    };
+    int exits = 0;
 
     // The nvdec_cpu success timed out once: the queue now backs off 500 ms.
     VideoPathReportQueue reports;
@@ -1828,46 +1834,85 @@ TEST(DummyDisplayContractRender, ARestartExitDeliversItsTerminalReportWithinTheD
     ASSERT_TRUE(reports.update(projection, "", "restart_required"));
     EXPECT_TRUE(reports.flush(projection, clock, send)); // an ordinary flush sends nothing yet
     EXPECT_EQ(sent.size(), 1U);
-    TerminalReportExit exit;
-    exit.begin(now);
+    TerminalReportExit exit{[&] { ++exits; }};
+    exit.begin(now, schedule);
+    ASSERT_EQ(timers.size(), 1U);
+    EXPECT_EQ(timers[0].first, TerminalReportExit::kDeadline);
     transient = 1;
-    EXPECT_FALSE(exit.step(reports, projection, now, send)); // sent at once, failed
+    exit.step(reports, projection, now, send); // sent at once, failed
     ASSERT_EQ(sent.size(), 2U);
     EXPECT_EQ(sent.back(), "/restart_required");
+    EXPECT_EQ(exits, 0);
     now += std::chrono::milliseconds{10};
-    EXPECT_FALSE(exit.step(reports, projection, now, send)); // between attempts
+    exit.step(reports, projection, now, send); // between attempts
     EXPECT_EQ(sent.size(), 2U);
     now += TerminalReportExit::kRetry;
-    EXPECT_TRUE(exit.step(reports, projection, now, send)); // delivered: exit
+    exit.step(reports, projection, now, send); // delivered: exit
     ASSERT_EQ(sent.size(), 3U);
     EXPECT_EQ(sent.back(), "/restart_required");
-    EXPECT_LT(now - Clock::time_point{std::chrono::seconds{100}}, TerminalReportExit::kDeadline);
+    EXPECT_EQ(exits, 1);
+    timers[0].second(); // the deadline timer still fires: no second exit
+    EXPECT_EQ(exits, 1);
 
-    // A receiver that never answers: the exit comes at the deadline.
+    // A receiver that never answers: the deadline timer exits.
     VideoPathReportQueue silent;
     ASSERT_TRUE(silent.update(projection, "", "restart_required"));
-    TerminalReportExit bounded;
-    const auto start = now;
-    bounded.begin(start);
+    TerminalReportExit bounded{[&] { ++exits; }};
+    bounded.begin(now, schedule);
     transient = 1000;
-    int attempts = 0;
-    while (!bounded.step(silent, projection, now, send)) {
-        ++attempts;
-        now += std::chrono::milliseconds{5};
-        ASSERT_LT(now - start, std::chrono::seconds{1});
+    for (int pass = 0; pass < 5; ++pass) {
+        bounded.step(silent, projection, now, send);
+        now += TerminalReportExit::kRetry;
     }
-    EXPECT_GE(now - start, TerminalReportExit::kDeadline);
-    EXPECT_LE(now - start, TerminalReportExit::kDeadline + std::chrono::milliseconds{5});
-    EXPECT_GT(attempts, 0);
+    EXPECT_EQ(exits, 1);
+    timers.back().second();
+    EXPECT_EQ(exits, 2);
 
     // The projection is gone: nothing to report, exit at once.
     VideoPathReportQueue gone;
     ASSERT_TRUE(gone.update(projection, "", "restart_required"));
-    TerminalReportExit ended;
-    ended.begin(now);
+    TerminalReportExit ended{[&] { ++exits; }};
+    ended.begin(now, schedule);
     const auto before = sent.size();
-    EXPECT_TRUE(ended.step(gone, 0, now, send));
+    ended.step(gone, 0, now, send);
     EXPECT_EQ(sent.size(), before);
+    EXPECT_EQ(exits, 3);
+}
+
+// Review of #366 round 6: the terminal report fails once, then the receiver
+// goes away before the next attempt (the pump stops and the client is gone).
+// Losing the receiver exits at once, and without it the deadline timer
+// would: the exit never depends on the pump.
+TEST(DummyDisplayContractRender, AReceiverLostDuringTheRestartExitStillExits) {
+    constexpr std::uint64_t projection = 42;
+    TerminalReportExit::Clock::time_point now{std::chrono::seconds{100}};
+    const auto fail = [](std::uint64_t, std::string_view, std::string_view) -> aa::core::Result<void> {
+        return aa::Error{ErrorCode::timeout};
+    };
+    for (const bool detach_seen : {true, false}) {
+        SCOPED_TRACE(detach_seen ? "receiver_lost" : "deadline");
+        std::function<void()> deadline;
+        int exits = 0;
+        VideoPathReportQueue reports;
+        ASSERT_TRUE(reports.update(projection, "", "restart_required"));
+        TerminalReportExit exit{[&] { ++exits; }};
+        exit.begin(now, [&](std::chrono::milliseconds delay, std::function<void()> fn) {
+            EXPECT_EQ(delay, TerminalReportExit::kDeadline);
+            deadline = std::move(fn);
+        });
+        exit.step(reports, projection, now, fail);
+        EXPECT_TRUE(reports.pending());
+        EXPECT_EQ(exits, 0);
+        // The pump stops: step() is never called again.
+        if (detach_seen) {
+            exit.receiver_lost();
+            EXPECT_EQ(exits, 1);
+        }
+        ASSERT_TRUE(deadline);
+        deadline();
+        EXPECT_EQ(exits, 1);
+        EXPECT_TRUE(exit.finished());
+    }
 }
 
 TEST(DummyDisplayContractRender, PathReportQueueReplacesPendingReportsAndDiscardsRetiredProjections) {

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -76,38 +77,62 @@ private:
     std::optional<Clock::time_point> next_attempt_;
 };
 
-// Review of #366 round 5: the last report before a restart exit. The display
-// stops decoding and calls step() from its pump: each attempt ignores the
-// queue's backoff, attempts repeat every kRetry, and the display may exit once
-// the report is delivered or rejected, the projection is gone, or kDeadline
-// has passed. Never waits.
+// Review of #366 rounds 5-6: the last report before a restart exit. The exit
+// itself never depends on the report: begin() arms a standalone timer that
+// exits at kDeadline, losing the receiver exits at once, and the pump only
+// attempts delivery through step(). Each attempt ignores the queue's backoff
+// and attempts repeat every kRetry; delivery or rejection, or a lost
+// projection, exits early. Never waits.
 class TerminalReportExit final {
 public:
     using Clock = VideoPathReportQueue::Clock;
     static constexpr auto kDeadline = std::chrono::milliseconds{500};
     static constexpr auto kRetry = std::chrono::milliseconds{50};
 
-    void begin(Clock::time_point now) {
+    // `exit` ends the process run; `schedule(delay, fn)` runs fn once later
+    // on this thread (a single-shot timer).
+    explicit TerminalReportExit(std::function<void()> exit) : exit_(std::move(exit)) {}
+
+    void begin(Clock::time_point now, const auto& schedule) {
         if (active()) return;
         deadline_ = now + kDeadline;
         next_ = now;
+        schedule(kDeadline, [this] { finish(); });
     }
     [[nodiscard]] bool active() const noexcept { return deadline_.has_value(); }
+    [[nodiscard]] bool finished() const noexcept { return finished_; }
 
-    // True when the display may exit.
-    [[nodiscard]] bool step(VideoPathReportQueue& queue, std::uint64_t projection, Clock::time_point now,
-                            const auto& send) {
-        if (projection == 0 || !queue.pending() || now >= *deadline_) return true;
-        if (now < next_) return false;
+    // The receiver is gone: nothing more can be delivered.
+    void receiver_lost() {
+        if (active()) finish();
+    }
+
+    // One delivery attempt from the pump; exits once there is nothing left
+    // to try.
+    void step(VideoPathReportQueue& queue, std::uint64_t projection, Clock::time_point now, const auto& send) {
+        if (!active() || finished_) return;
+        if (projection == 0 || !queue.pending() || now >= *deadline_) {
+            finish();
+            return;
+        }
+        if (now < next_) return;
         next_ = now + kRetry;
         queue.expedite();
         static_cast<void>(queue.flush(projection, [now] { return now; }, send));
-        return !queue.pending();
+        if (!queue.pending()) finish();
     }
 
 private:
+    void finish() {
+        if (finished_) return;
+        finished_ = true;
+        exit_();
+    }
+
+    std::function<void()> exit_;
     std::optional<Clock::time_point> deadline_;
     Clock::time_point next_{};
+    bool finished_{};
 };
 
 // Adds the effective path to a video_* telemetry record (gpu-video.md §10).
