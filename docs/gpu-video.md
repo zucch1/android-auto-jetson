@@ -446,6 +446,39 @@ Healthy teardown has a **1 s** deadline.
 - **Restart.** If teardown is stuck, or a second fault would exceed the budget, the GPU path stops and reports
   `restart_required`. Recovery then goes to process supervision. Wedged-worker recovery is tested separately, under
   supervision.
+  - **Host duty for any display on the zero-copy path (#366, #368).** Once a zero-copy teardown is unresolved, the
+    process must not decode with NVIDIA again; `GpuPathState::process()->restart_required()` reports it. Today only the
+    reference display (`tools/dummy-display/main.cpp`) acts on it. Its helpers `DecoderPathWatch`
+    (`producer_endpoint.hpp`) and `TerminalReportExit` (`video_path_report.hpp`) are tool code, not library API. A
+    display built on `DisplayController` needs the same behaviour:
+    1. **Before any NVIDIA decoder open:** if the latch is set, don't open. Start the restart exit (step 4) instead.
+       The reference display does this in its open callback, logging `restart_pending` as the local reason. Software
+       decode is exempt.
+    2. **After a replacement:** in `DisplayConfig::after_decoder_replaced`, return `restart_required` when the latch is
+       set, so a live switch is never reported applied.
+    3. **On every pump turn,** even with no switch pending:
+       - poll retired owners without waiting (`join_retired(0)`);
+       - if the latch is set, start the restart exit. A decoder fault or an owner that finished with a failed teardown
+         sets it with nothing else outstanding.
+       - if no owner is still running, report the path normally;
+       - if an owner is still running within its bound (final pickup plus teardown plus one call limit), hold the path
+         report, so a live switch stays `applying` until retirement is proven;
+       - past that bound, mark the teardown overdue and start the restart exit.
+    4. **Restart exit:** stop decoding and take no new work. Seal one terminal path result. On the wire it is
+       [`ReportVideoPath`](INTEGRATION-CONTRACT.md#video-preferences) with the active projection token, an empty
+       effective route and the cause exactly `restart_required`. The receiver rejects any other cause. The specific
+       reason (`restart_pending`, `decoder_owner_outstanding`, `video_path_switch_unresolved`, …) goes only into local
+       telemetry (`video_path_restart_required`). Arm an independent 500 ms timer that requests exit with status 1.
+       - From the pump, retry delivery of that one result every 50 ms while it is pending.
+       - Request exit early once it is delivered or rejected, the projection is gone, or the receiver is lost.
+       - The timer asks the event loop to quit; shutdown work then runs before the process ends, so 500 ms bounds the
+         exit request, not process termination.
+  - Known limits of that exit, all needing a refused `REQBUFS(0)` or a stalled teardown:
+    - Each delivery attempt is a synchronous D-Bus call. A hung receiver can block the GUI thread for that call's
+      timeout, which also delays the 500 ms timer.
+    - A result not delivered within the window makes the receiver see a display disconnect and settle the batch
+      `cancelled` rather than `restart_required`.
+    - The receiver doesn't acknowledge the result end to end.
 - **Decoder error:** the generation faults. Today's typed errors (`channel_decode_failed`) and IDR recovery apply.
 - **Consumer crash.** Process exit closes user-space ownership and lets the driver clean up. The receiver sees the
   socket close, as today. Reopen after a crash is qualified on its own.
