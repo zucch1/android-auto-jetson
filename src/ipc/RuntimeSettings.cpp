@@ -3,7 +3,6 @@
 #include <aa/ipc/StateFile.hpp>
 
 #include <array>
-#include <charconv>
 #include <utility>
 
 namespace aa::ipc {
@@ -12,14 +11,20 @@ constexpr std::size_t kMaxFileBytes = 1024;
 
 enum class Kind : std::uint8_t { choice, integer, match_or_integer };
 
+// Canonical unsigned decimal only: digits, no sign, no leading zero (except
+// "0" itself), so every accepted value is exactly what the wired worker's
+// unsigned flag parser accepts and one number has one spelling (review of
+// #364: "-0" passed here and made the worker exit 2; "04" made a spurious
+// pending restart).
 [[nodiscard]] std::optional<std::int64_t> parse_number(std::string_view value, std::int64_t min,
                                                       std::int64_t max) noexcept {
-    if (value.empty() || value.size() > 4) return std::nullopt;
+    if (value.empty() || value.size() > 4 || (value.size() > 1 && value.front() == '0')) return std::nullopt;
     std::int64_t number{};
-    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number);
-    if (error != std::errc{} || end != value.data() + value.size() || number < min || number > max) {
-        return std::nullopt;
+    for (const char c : value) {
+        if (c < '0' || c > '9') return std::nullopt;
+        number = number * 10 + (c - '0');
     }
+    if (number < min || number > max) return std::nullopt;
     return number;
 }
 
@@ -326,12 +331,18 @@ void RuntimeSettings::begin_session(Transport transport) {
     std::lock_guard lock{mutex_};
     session_transport_ = transport;
     session_values_ = session_values_locked(transport);
+    ++session_generation_;
 }
 
 void RuntimeSettings::end_session() {
     std::lock_guard lock{mutex_};
     session_transport_.reset();
     session_values_.clear();
+}
+
+std::uint64_t RuntimeSettings::session_generation() const {
+    std::lock_guard lock{mutex_};
+    return session_generation_;
 }
 
 bool RuntimeSettings::restart_pending() const {

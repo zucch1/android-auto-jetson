@@ -130,7 +130,11 @@ TEST(RuntimeSettings, ValidatesTypeAndBoundsAndChangesNothingOnRefusal) {
         {"wireless.video_max_unacked", "-1"}, {"wireless.video_max_unacked", "4 "},
         {"wireless.video_max_unacked", "+4"}, {"wireless.video_max_unacked", "04x"},
         {"wired.video_delay_ms", "181"}, {"wired.video_delay_ms", "-5"}, {"wired.video_delay_ms", "Match"},
-        {"wired.video_delay_ms", "99999999999999999999"}, {"wired.video_pacing", "1"}};
+        {"wired.video_delay_ms", "99999999999999999999"}, {"wired.video_pacing", "1"},
+        // Review of #364: only canonical unsigned decimal (no sign, no padding).
+        {"wired.video_delay_ms", "-0"}, {"wired.video_delay_ms", "00"}, {"wired.video_delay_ms", "04"},
+        {"wired.video_delay_ms", "+4"}, {"wireless.video_delay_ms", "-0"}, {"wireless.video_max_unacked", "04"},
+        {"wireless.video_max_unacked", "-1"}, {"wireless.video_max_unacked", "00"}};
     for (const auto& [name, value] : refused) {
         const auto result = settings.set(name, value);
         ASSERT_FALSE(result) << name << "=" << value;
@@ -265,7 +269,10 @@ TEST(RuntimeSettings, MalformedFileIsRefusedAndLeavesDefaults) {
     for (const auto* text :
          {"wired.idr_recovery=nudge", "wired.idr_recovery\n", "wired.idr_recovery=bogus\n",
           "wired.idr_recovery=nudge\nwired.idr_recovery=auto\n", "unknown.setting=1\n", "=on\n",
-          "wireless.video_max_unacked=12\n", "wireless.audio_playout_ms=60\n"}) {
+          "wireless.video_max_unacked=12\n", "wireless.audio_playout_ms=60\n",
+          // Review of #364: a non-canonical saved number falls back to the
+          // defaults (the receiver reports the refused load as a warning).
+          "wired.video_delay_ms=-0\n", "wired.video_delay_ms=04\n", "wireless.video_max_unacked=+4\n"}) {
         write(file, text);
         RuntimeSettings settings{{}, file};
         const auto loaded = settings.load();

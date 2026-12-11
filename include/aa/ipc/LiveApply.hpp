@@ -110,6 +110,10 @@ public:
         // setting of the running transport differs from what its session
         // read. Such a change joins the controlled restart.
         std::function<bool()> runtime_restart_pending{};
+        // RuntimeSettings::session_generation: moves when a new transport run
+        // has read its runtime settings. A restart started while no phone
+        // session runs (the wireless run waits for a phone) is done then.
+        std::function<std::uint64_t()> runtime_session{};
     };
 
     enum class Reply { next_session, nothing_to_apply, applying };
@@ -281,6 +285,18 @@ private:
     // A path switch in this batch applied live before it was deferred.
     bool live_done_{};
     std::uint64_t restart_generation_{};
+    // The restart was started with no phone session, for runtime settings
+    // only: it is done when the new run read them (runtime_session moved).
+    bool restart_without_phone_{};
+    std::uint64_t restart_runtime_session_{};
+    [[nodiscard]] bool runtime_pending() const {
+        return ports_.runtime_restart_pending && ports_.runtime_restart_pending();
+    }
+    [[nodiscard]] std::uint64_t runtime_session() const {
+        return ports_.runtime_session ? ports_.runtime_session() : 0;
+    }
+    // The restart in flight reached a new session (or, without a phone, a new run).
+    [[nodiscard]] bool restart_reached_new_session() const;
     bool restart_again_{};
 };
 

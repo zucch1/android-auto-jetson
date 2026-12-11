@@ -103,6 +103,9 @@ public:
     void begin_session(Transport transport);
     void end_session();
     [[nodiscard]] bool restart_pending() const;
+    // Bumped by every begin_session(): a controlled restart that ran without
+    // a phone session is done once the new run has read its values.
+    [[nodiscard]] std::uint64_t session_generation() const;
 
 private:
     struct Spec;
@@ -123,6 +126,7 @@ private:
     std::function<void()> observer_{};
     std::optional<Transport> session_transport_{};
     std::map<std::string, std::string> session_values_{};
+    std::uint64_t session_generation_{};
 };
 
 } // namespace aa::ipc

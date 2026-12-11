@@ -3,6 +3,8 @@
 #include "../../tools/wireless-receiver/ManagedVideo.hpp"
 #include "../../tools/wireless-receiver/WiredWorker.hpp"
 
+#include "../../tools/media_playout_options.hpp"
+#include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/ipc/InputChannel.hpp>
 #include <aa/ipc/VideoChannel.hpp>
 
@@ -234,6 +236,39 @@ TEST(ManagedWiredWorker, IdrRecoveryHandoffCarriesOnlyTheStrategy) {
     }
     ::close(handoff[0]);
     ::close(handoff[1]);
+}
+
+TEST(ManagedWiredWorker, EveryAcceptedRuntimeValueParsesWithTheWorkersParsers) {
+    // Review of #364: "-0" passed the settings validator but made the worker
+    // exit 2. Every value RuntimeSettings accepts for a wired setting must
+    // parse with the worker's own flag parser.
+    std::vector<std::string> candidates{"match", "-0", "00", "04", "+4", " 4", "4 ", "0x4", "181", "on", "off",
+                                        "auto", "nudge", "transition", "ON", "", "1e2"};
+    for (int number = 0; number <= 200; ++number) candidates.push_back(std::to_string(number));
+    std::size_t accepted = 0;
+    for (const auto& value : candidates) {
+        aa::ipc::RuntimeSettings settings{{}};
+        if (settings.set("wired.video_delay_ms", value)) {
+            ++accepted;
+            std::optional<std::int64_t> parsed;
+            EXPECT_TRUE(aa::tools::parse_video_delay_ms(value, parsed)) << value;
+        }
+        if (settings.set("wired.video_pacing", value)) {
+            ++accepted;
+            bool pacing{};
+            EXPECT_TRUE(aa::tools::parse_video_pacing(value, pacing)) << value;
+        }
+        if (settings.set("wired.idr_recovery", value)) {
+            ++accepted;
+            aa::ipc::IdrRecoveryStrategy strategy{};
+            EXPECT_TRUE(aa::ipc::parse_idr_recovery_strategy(value, strategy)) << value;
+        }
+    }
+    EXPECT_EQ(accepted, 182U + 2U + 3U);  // match and 0..180, on|off, three strategies
+    for (const auto* refused : {"-0", "00", "04", "+4"}) {
+        aa::ipc::RuntimeSettings settings{{}};
+        EXPECT_FALSE(settings.set("wired.video_delay_ms", refused)) << refused;
+    }
 }
 
 TEST(ManagedWiredWorker, LaunchCarriesTheWiredRuntimeSettings) {

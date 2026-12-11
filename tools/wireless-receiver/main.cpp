@@ -366,7 +366,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                                         event.name, service.registered_consumer().value);
             }
         },
-        [&] { return runtime_settings.restart_pending(); }}};
+        [&] { return runtime_settings.restart_pending(); },
+        [&] { return runtime_settings.session_generation(); }}};
     policy.apply = &live_apply;
     auto bus = ipc::ControlBusService::start({ipc::current_uid()},
         {ids, phones, &receiver.confirmation(),

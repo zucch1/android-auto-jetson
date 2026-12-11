@@ -71,7 +71,8 @@ struct Rig final {
                          return restart_ok;
                      },
                      [this](std::string_view outcome) { finished.emplace_back(outcome); },
-                     [this] { return runtime.restart_pending(); }}};
+                     [this] { return runtime.restart_pending(); },
+                     [this] { return runtime.session_generation(); }}};
     LiveApply::Clock::time_point now{LiveApply::Clock::now()};
 
     // StartProjection, then one phone session that selects `selected`.
@@ -312,6 +313,34 @@ TEST(LiveApply, NonLiveRuntimeSettingsJoinTheControlledRestart) {
     EXPECT_EQ(rig.status("restart"), "applied");
     EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
     EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_EQ(rig.restarts, 1);
+}
+
+TEST(LiveApply, PendingRuntimeSettingRestartsARunWithoutAPhone) {
+    // Review of #364: the wireless run reads its media settings when it
+    // starts, before any phone connects. A change while it waits for a phone
+    // (or between reconnects) restarts the run instead of deferring to a
+    // phone that would get the stale values.
+    using Transport = aa::ipc::RuntimeSettings::Transport;
+    Rig rig;
+    rig.video.begin_projection();
+    rig.runtime.begin_session(Transport::wireless);
+    EXPECT_EQ(rig.call(), Reply::next_session);  // nothing pending yet
+    EXPECT_EQ(rig.restarts, 0);
+    ASSERT_TRUE(rig.runtime.set("wireless.video_pacing", "off"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 1);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    // The run ends; until the new one reads its settings the restart waits.
+    rig.runtime.end_session();
+    rig.apply.tick(std::nullopt, rig.now + 1s);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    rig.runtime.begin_session(Transport::wireless);
+    rig.apply.tick(std::nullopt, rig.now + 2s);
+    EXPECT_EQ(rig.status("restart"), "applied");
+    EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+    EXPECT_FALSE(rig.runtime.restart_pending());
+    EXPECT_EQ(rig.call(), Reply::next_session);
     EXPECT_EQ(rig.restarts, 1);
 }
 
