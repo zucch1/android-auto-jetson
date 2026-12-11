@@ -199,9 +199,9 @@ struct SupervisorPorts final {
     // A forced focus-transition keyframe on the wired worker (#221).
     std::function<void()> wired_keyframe{};
     // Reads what the wired worker reported (insets answers, link resets,
-    // phone selections). Runs every turn before apply now ticks; returns
-    // false while statuses stay queued, and the turn then settles no batch
-    // (review of #356 rounds 7 and 8).
+    // phone selections). Runs at the start of every turn and again before
+    // apply now ticks; returns false while statuses stay queued, and the
+    // turn then settles no batch (review of #356 rounds 7 to 9).
     std::function<bool()> worker_status{};
 };
 
@@ -215,6 +215,10 @@ public:
     // One dispatch turn. Returns an exit status when the supervisor must end.
     std::optional<int> step(core::Milliseconds wait) {
         if (ports_.reap_wireless_audio) ports_.reap_wireless_audio();
+        // Answers the worker already queued count before this turn's bus
+        // calls (an ApplySettingsNow at a deadline must not expire an
+        // acknowledged request; review of #356 round 9).
+        if (ports_.worker_status) (void)ports_.worker_status();
         if (auto cycled = ports_.cycle(wait); !cycled) {
             ports_.report("session bus dispatch", cycled.error().code());
             return 1;

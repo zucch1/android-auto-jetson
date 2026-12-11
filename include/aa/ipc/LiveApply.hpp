@@ -86,6 +86,9 @@ public:
     // Insets planned while the session runs no stream yet wait this long for
     // the phone to start one (a spike restart projected within 4.3 s).
     static constexpr auto kStreamWaitTimeout = std::chrono::milliseconds{30'000};
+    // A batch held because worker statuses stay queued settles after this
+    // long anyway: parts without a result fail with worker_backlog.
+    static constexpr auto kSettleHoldLimit = std::chrono::milliseconds{2'000};
 
     struct Ports final {
         // Queues one live UpdateUiConfig with these insets on the running
@@ -115,7 +118,8 @@ public:
     // Drives completion and timeouts; call from every control-loop turn,
     // after recording the turn's session answers. The only place a batch
     // settles while the projection runs. `settle` false: answers are still
-    // queued, so nothing settles this turn (review of #356 round 8).
+    // queued, so nothing settles this turn (review of #356 round 8), for at
+    // most kSettleHoldLimit (round 9).
     void tick(std::optional<Viewport> viewport, Clock::time_point now, bool settle = true);
     // The running session's answer to the send_insets() request `id`. Only
     // the request in flight counts; a late or foreign answer is ignored.
@@ -132,7 +136,8 @@ public:
     [[nodiscard]] bool path_switch_waiting() const noexcept { return path_.state == State::in_progress; }
     // The projection stopped (StopProjection, mode or transport change,
     // unregister): whatever is in flight is cancelled and the batch settles
-    // as cancelled (finished("cancelled") once). Saved values stay.
+    // as cancelled (finished("cancelled") once), also a batch held behind
+    // queued answers. Saved values stay.
     void end_projection();
     // The consumer unregistered: also forget the last outcome.
     void forget();
@@ -251,8 +256,10 @@ private:
     bool insets_confirmed_{};
     // A call answered this open batch with applying: it ends with an event.
     bool replied_applying_{};
-    // Session answers are still queued: no batch settles until they are read.
+    // Session answers are still queued: no batch settles until they are read,
+    // or until the hold is kSettleHoldLimit old.
     bool settle_held_{};
+    std::optional<Clock::time_point> held_since_{};
     std::uint64_t path_attempt_{};
     // The last path attempt in this projection got no report in time: the
     // next apply tries it again.

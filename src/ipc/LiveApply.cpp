@@ -347,6 +347,8 @@ void LiveApply::link_reset(Clock::time_point now) {
 
 void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now, bool settle) {
     settle_held_ = !settle;
+    if (settle || !batch_) held_since_.reset();
+    else if (!held_since_) held_since_ = now;
     if (!batch_) return;
     reconcile_insets(now);
     if (path_.state == State::in_progress) {
@@ -388,6 +390,19 @@ void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now, bo
             restart_again_ = false;
         }
     }
+    if (held_since_ && now - *held_since_ >= kSettleHoldLimit) {
+        // The worker's statuses never drained: settle with what was recorded;
+        // a part still without a result fails (review of #356 round 9).
+        for (auto* axis : {&insets_, &path_, &restart_}) {
+            if (axis->state == State::in_progress) *axis = {State::failed, "worker_backlog"};
+        }
+        insets_in_flight_.reset();
+        insets_desired_.reset();
+        restart_again_ = false;
+        path_deferral_pending_ = false;
+        held_since_.reset();
+        settle_held_ = false;
+    }
     finish_if_done();
 }
 
@@ -405,7 +420,11 @@ void LiveApply::end_projection() {
     phone_insets_.reset();
     insets_in_flight_.reset();
     insets_desired_.reset();
+    // A batch held behind queued answers is provisional: what it recorded
+    // may be undone by a status still queued (review of #356 round 9).
+    if (batch_ && settle_held_) cancelled = true;
     settle_held_ = false;
+    held_since_.reset();
     if (batch_ && cancelled) batch_cancelled_ = true;
     // A batch still open settles now, as cancelled when it was cut short.
     finish_if_done();
