@@ -1218,6 +1218,15 @@ private:
             // §8: a changed configuration detected before submission. Nothing
             // from the changed AU on reaches this handle.
             const bool change = unit != nullptr && changes_configuration(*unit, handle.parameter_sets);
+            // #316: one rule for every unit, before the change branch can drain
+            // the handle for a unit that no handle could decode.
+            if (unit != nullptr && !admit(handle, *unit, change)) {
+                if (stopping()) {
+                    return false;
+                }
+                progressed = true;
+                continue;
+            }
             // The drain's budget runs from the request, including any wait for
             // OUTPUT buffers before the flush can be queued: for the end of the
             // stream from end_of_stream() itself, for a change from here.
@@ -1237,13 +1246,6 @@ private:
             if (unit == nullptr) {
                 return true;
             }
-            if (!admit(handle, *unit)) {
-                if (stopping()) {
-                    return false;
-                }
-                progressed = true;
-                continue;
-            }
             if (!device.output_free()) {
                 return true;
             }
@@ -1258,6 +1260,9 @@ private:
             }
             ++handle.next_id;
             progressed = true;
+            if (unit->info.has_picture && !unit->info.random_access) {
+                unknown_set_episodes_ = 0; // decoding went on past an entry point
+            }
             const std::lock_guard lock{shared_->mutex};
             if (unit->info.has_picture) {
                 handle.in_flight.emplace(
@@ -1268,24 +1273,25 @@ private:
         }
     }
 
-    // #316: a slice naming a PPS this handle was not configured with (or one
+    // #316: a slice naming a PPS the handle that would decode it lacks (or one
     // whose SPS it lacks) must not reach the decoder, which would use whatever
-    // it holds under that ID, or nothing. Such a unit is dropped and the stream
-    // recovers as from a lost unit: everything up to the next entry point (a
-    // self-configuring IDR) is dropped too, and the caller is told to resume at
-    // one. A handle reopened for a change knows only the sets it opened with,
-    // never those of the handle it replaced. False when the front unit was
-    // dropped (it is gone from the intake).
-    bool admit(Handle& handle, const Unit& unit) {
+    // it holds under that ID, or nothing. That handle is this one, or for a
+    // unit that changes the configuration the one reopened from the unit's own
+    // sets: never sets only a retired handle knew. Such a unit is dropped and
+    // the stream recovers as from a lost unit: everything up to the next entry
+    // point (a self-configuring IDR) is dropped too, and the caller is told to
+    // resume at one unless such an entry is already queued. False when the
+    // front unit was dropped (it is gone from the intake).
+    bool admit(Handle& handle, const Unit& unit, bool change) {
         const auto codec = shared_->config.caps.codec;
+        const std::set<std::uint32_t> reopened =
+            change ? usable_pps(codec, unit.info.parameter_sets) : std::set<std::uint32_t>{};
+        const auto& decodable = change ? reopened : handle.decodable_pps;
         const auto unknown = std::find_if(unit.info.slice_pps.begin(), unit.info.slice_pps.end(),
-                                          [&handle](std::uint32_t id) { return handle.decodable_pps.count(id) == 0; });
+                                          [&decodable](std::uint32_t id) { return decodable.count(id) == 0; });
         const bool entry = eligible(unit, codec);
         if (unknown == unit.info.slice_pps.end() && (!handle.awaiting_entry || entry)) {
             handle.awaiting_entry = handle.awaiting_entry && !entry;
-            if (unit.info.has_picture && !unit.info.random_access) {
-                unknown_set_episodes_ = 0; // decoding went on past the entry
-            }
             return true;
         }
         const bool episode = unknown != unit.info.slice_pps.end() && !handle.awaiting_entry;
@@ -1307,7 +1313,18 @@ private:
             if (episode) {
                 shared_->report.last_refusal =
                     describe(Refusal{GpuRefusal::codec_unsupported, "access_unit:unknown_parameter_set"});
-                shared_->loss_locked();
+                // An entry submitted behind the dropped unit already recovers
+                // the stream: submit() cleared need_entry for it, and nothing
+                // refused since then left a gap behind it.
+                const bool recovery_queued =
+                    std::any_of(shared_->intake.begin(), shared_->intake.end(),
+                                [codec](const Unit& queued) { return eligible(queued, codec); });
+                if (recovery_queued && !shared_->need_entry) {
+                    shared_->loss_notice = true;
+                    shared_->changed.notify_all();
+                } else {
+                    shared_->loss_locked();
+                }
             }
         }
         if (episode && unknown_set_episodes_ >= kUnknownSetEpisodes) {

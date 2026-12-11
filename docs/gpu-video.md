@@ -654,11 +654,15 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
     starts a new picture); at most that one picture was shown wrong, and the stream stops. `queue_output()`
     still copies each unit into exactly one buffer and refuses a unit that does not fit, never splitting it.
   - **A slice must name a parameter set its handle knows (#316).** A handle knows only the sets of the unit it
-    opened from (a change reopens, so never those of the handle it replaced). A unit with a slice naming a PPS
-    outside them, or a PPS whose SPS (H.265: whose VPS) is outside them, never reaches the decoder: the owner drops
+    opened from (a change reopens, so never those of the handle it replaced). The handle that would decode a unit
+    is the current one, or for a unit that brings new sets the one reopened from that unit's sets alone. A unit
+    with a slice naming a PPS outside them, or a PPS whose SPS (H.265: whose VPS) is outside them, never reaches
+    the decoder, and does not drain the handle for a change either: the owner drops
     it and every unit behind it up to the next entry point, logs one `gpu_access_unit_dropped` line per episode
     (cause `unknown_parameter_set`), counts them in `lost_unknown_parameter_set` and raises the usual loss
     (`awaiting_idr`, `ipc_consumer_rejected` from `pump()`), so the caller requests an IDR as for any lost unit.
+    When an entry point submitted behind the dropped unit is already queued, it is the recovery: only the loss
+    notice is raised, and the intake stays open.
     The third episode in a row with no inter picture decoded between them stops the path with `codec_unsupported`
     (cause `access_unit:unknown_parameter_set`): such a stream does not carry the sets it uses.
   - **The built-in picture runs under the same mode.** The controls last for the handle, and the built-in known IDR
