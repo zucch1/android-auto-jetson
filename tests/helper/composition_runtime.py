@@ -101,7 +101,7 @@ class ComposedSurface(Surface):
                 return True
             except GLib.Error as error:
                 if (not error.matches(Gio.dbus_error_quark(), Gio.DBusError.FAILED)
-                        or error.message != "GDBus.Error:org.freedesktop.DBus.Error.Failed: system helper unavailable (0)"
+                        or error.message != "GDBus.Error:org.freedesktop.DBus.Error.Failed: system helper unavailable"
                         or command(self.receiver, f"progress {phone}").split()[0] != "0"):
                     raise
                 return False
