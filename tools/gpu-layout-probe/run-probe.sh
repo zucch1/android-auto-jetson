@@ -22,7 +22,8 @@
 #     restart a SOURCE_CHANGE or moved or unrecorded allocations
 #   2 setup error
 #   3 evidence incomplete or diagnostic: anything missing or unfinished in
-#     either decode. A picture lost after the restart is 3 (restart_pass=false),
+#     the platform fingerprint or either decode. A picture lost after the
+#     restart is 3 (restart_pass=false),
 #     as a picture lost before it is; 1 wins when both apply.
 #   4 decoded only: no pixel check, so no layout evidence
 #

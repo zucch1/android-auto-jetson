@@ -24,9 +24,7 @@
 //    REQBUFS), STREAMON both, decode the second clip (same size, other
 //    parameter sets) and record any SOURCE_CHANGE, whether every output came
 //    from a recorded buffer, and its pixels.
-#include "probe_run.hpp"
-
-#include <aa/consumer/gpu/PlatformProbe.hpp>
+#include "probe_fingerprint.hpp"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -403,11 +401,9 @@ int main(int argc, char** argv) {
     sources.egl_version = gl.version;
     const V4l2 api = load_libv4l2(sources);
     const auto platform = aa::consumer::gpu::collect_platform_fingerprint(sources);
-    if (platform.fingerprint) {
-        config.platform_fingerprint = platform.fingerprint->canonical();
-    } else if (platform.refusal) {
-        std::fprintf(stderr, "gpu-layout-probe: platform fingerprint unavailable: %s\n",
-                     platform.refusal->cause.c_str());
+    record_platform_fingerprint(config, platform);
+    for (const auto& reason : config.platform_incomplete_reasons) {
+        std::fprintf(stderr, "gpu-layout-probe: %s\n", reason.c_str());
     }
     const RunReport report = run_experiment(api, sampler, config);
     if (out.empty()) {

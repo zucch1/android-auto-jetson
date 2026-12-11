@@ -552,7 +552,8 @@ decoder or EGL. It includes no NVIDIA, GStreamer, EGL or Qt header, uses only th
   inode and allocation size; the EGL modifier list; and a modifier × pitch sweep with PSNR against a software decode.
   It also runs §8's first measurement: STREAMOFF, then STREAMON without REQBUFS into a real IDR with other parameter
   sets. It builds with the product's fingerprint collector and public system headers, with libv4l2 loaded by
-  `dlopen` in the probe process.
+  `dlopen` in the probe process. The summary includes the fingerprint. When its identity is incomplete or the
+  collector refuses, the row still reports diagnostic measurements and cannot report complete evidence.
   - The coded format comes from `VIDIOC_ENUM_FMT`: `HEVC`, or the `H265` that E3 recorded. `S_FMT` must keep it.
   - A pixel pass needs the requested number of frames (`--sweep-frames`, `--check-frames`), each imported and
     compared. A short decode is reported as insufficient evidence; the requirement is never shrunk.

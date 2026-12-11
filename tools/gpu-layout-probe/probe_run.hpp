@@ -857,6 +857,7 @@ struct Reference {
 // Everything one probe run takes, apart from the device interface and sampler.
 struct RunConfig {
     std::optional<std::string> platform_fingerprint; // canonical product fingerprint, when collected
+    std::vector<std::string> platform_incomplete_reasons;
     std::string device{"/dev/v4l2-nvdec"};
     Codec codec{Codec::h264};
     std::vector<std::uint8_t> clip, second_clip;
@@ -1070,7 +1071,7 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
     const auto limit = std::chrono::seconds{options.limit_s} + std::chrono::ceil<std::chrono::seconds>(idle);
     FeedPolicy policy{options.extra_buffers, options.drains.back(), idle, limit, 1};
     std::vector<std::string> failures;
-    std::vector<std::string> incomplete;
+    std::vector<std::string> incomplete = options.platform_incomplete_reasons;
 
     // Every method but the last is first tried alone, on a fresh handle and
     // without pixel work; the first that selects_drain() accepts is measured,

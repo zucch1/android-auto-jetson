@@ -16,10 +16,11 @@ esac
 out=${1:?usage: build-probe.sh [--self-test|--compile-only] OUTDIR}
 mkdir -p "$out"
 cxx=${CXX:-c++}
-flags=(-std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
+flags=(-std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror -I "$root/include")
+fingerprint_sources=("$root"/src/consumer/gpu/{PlatformProbe,LayoutAllowlist,FrameDescriptor}.cpp)
 
 if [ "$mode" = selftest ]; then
-    "$cxx" "${flags[@]}" "$here/selftest.cpp" -o "$out/gpu-layout-probe-selftest"
+    "$cxx" "${flags[@]}" "$here/selftest.cpp" "${fingerprint_sources[@]}" -o "$out/gpu-layout-probe-selftest"
     exec "$out/gpu-layout-probe-selftest"
 fi
 
@@ -29,8 +30,7 @@ if ! printf '#include <EGL/egl.h>\n#include <EGL/eglext.h>\n#include <GLES2/gl2.
     [ "$mode" = compile ] && exit 77
     exit 1
 fi
-if ! "$cxx" "${flags[@]}" -I "$root/include" "$here/probe.cpp" \
-        "$root"/src/consumer/gpu/{PlatformProbe,LayoutAllowlist,FrameDescriptor}.cpp \
+if ! "$cxx" "${flags[@]}" "$here/probe.cpp" "${fingerprint_sources[@]}" \
         -o "$out/gpu-layout-probe" -lEGL -lGLESv2 -ldl; then
     if [ "$mode" = compile ] && ! printf 'int main(){}\n' | "$cxx" -x c++ - -o /dev/null -lEGL -lGLESv2 2>/dev/null; then
         echo "gpu-layout-probe: libEGL/libGLESv2 development libraries are missing; compile check skipped" >&2

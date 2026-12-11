@@ -117,10 +117,11 @@ def main() -> int:
             'pitch_sensitivity': [{'modifier': '0xa', 'pitch_ignored_for_modifier': True,
                                    'pitches_compared': [1920], 'pitches_import_failed': [], 'frames_compared': 3}]}))
         reason = 'pictures missing: 69 of 70 expected from the clip'
+        fingerprint = 'l4t=R39.2.2;module=;decoder_library=/lib/test.so;decoder_library_digest=fnv1a64:0000000000000000:1'
         trial = dict(decode(drain_method='decoder_cmd_stop'), method='decoder_cmd_stop', failure_reasons=[],
                      incomplete_reasons=['drain incomplete: trial reason'])
         (evidence / 'h264-1920x1080.json').write_text(json.dumps(dict(
-            header, trials=[trial], decode=decode(),
+            header, platform_fingerprint=fingerprint, trials=[trial], decode=decode(),
             result={'outcome': 'incomplete', 'exit_code': 3, 'failure_reasons': [], 'incomplete_reasons': [reason]},
             pitch_sensitivity=[
                 finding('0xa', 'matching_sampled_pixels', [1920, 2048]),
@@ -139,13 +140,14 @@ def main() -> int:
                         restart_fail_reasons=['per-index, per-plane allocation identities changed'],
                         checked=[dict(candidate('0xd', 1920, 0), flipped_max_db=56.2)]))))
         (evidence / 'h265-800x480.json').write_text(json.dumps(dict(
-            header, decode=decode(), checked=[],
+            header, platform_fingerprint=None, decode=decode(), checked=[],
             result={'outcome': 'incomplete', 'exit_code': 3, 'failure_reasons': [],
                     'incomplete_reasons': ['reopen not run: why not']},
             reopen={'ran': False, 'skip_reason': 'why not'})))
         summary = bash('summarize_evidence "$1"', str(evidence))
         check(summary.returncode == 0, f'summarize_evidence failed: {summary.stderr}')
         for needle in ('identities_after_restart_match=False', 'reexport_returned_held_fd=True',
+                       f'platform_fingerprint: {fingerprint}', 'platform_fingerprint: unavailable',
                        'restart_pass=False', f'INSUFFICIENT EVIDENCE: {reason}', 'result: incomplete (exit 3)',
                        'drain trial 1 (decoder_cmd_stop, fresh handle, no pixel work)', 'trial: drain incomplete',
                        'measured decode (empty_output_buffer)', 'drain INCOMPLETE: no LAST',

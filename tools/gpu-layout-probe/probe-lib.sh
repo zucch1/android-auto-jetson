@@ -229,6 +229,7 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob('*.json')):
         continue
     capture = data.get('capture', {})
     print(f"\n== {path.stem} ==")
+    print(f"platform_fingerprint: {data.get('platform_fingerprint') or 'unavailable'}")
     print(f"egl: {data['egl']['vendor']} {data['egl']['version']}; listed modifiers: "
           + ', '.join(m['modifier'] for m in data['egl']['modifiers']))
     print(f"capture: {capture.get('pixelformat')} {capture.get('width')}x{capture.get('height')} "

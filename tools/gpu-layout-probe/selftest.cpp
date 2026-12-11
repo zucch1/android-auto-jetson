@@ -2,6 +2,7 @@
 // Host self-test of the probe's pure helpers (ctest consumer_gpu_layout_probe_selftest).
 #include "mock_decoder.hpp"
 #include "probe_core.hpp"
+#include "probe_fingerprint.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -451,6 +452,47 @@ int main() {
     // ---- whole runs against the mock decoder (review of PR #299) --------------
     const auto has = [](const RunReport& report, const char* text) { return report.json.find(text) != std::string::npos; };
     const auto restart_passed = [&has](const RunReport& report) { return has(report, "\"restart_pass\":true"); };
+    {
+        namespace gpu = aa::consumer::gpu;
+        mock::Scenario refused;
+        gpu::FingerprintSources sources;
+        sources.nv_tegra_release_path.clear();
+        record_platform_fingerprint(refused.config, gpu::collect_platform_fingerprint(sources));
+        const RunReport refusal = refused.run();
+        expect(refusal.status == kExitIncomplete && restart_passed(refusal)
+                   && has(refusal, "\"platform_fingerprint\":null")
+                   && has(refusal, "\"incomplete_reasons\":[\"platform fingerprint unavailable: l4t_release_unreadable\"]"),
+               "refused fingerprint: incomplete with the refusal cause and completed restart evidence");
+
+        gpu::PlatformFingerprint complete;
+        complete.module = "module";
+        complete.decoder_library = "/lib/test.so";
+        complete.decoder_library_digest = "fnv1a64:0000000000000000:1";
+        struct MissingField {
+            std::string gpu::PlatformFingerprint::*member;
+            const char* reason;
+        };
+        for (const auto& field : {MissingField{&gpu::PlatformFingerprint::module, "platform fingerprint missing module"},
+                                  MissingField{&gpu::PlatformFingerprint::decoder_library,
+                                               "platform fingerprint missing decoder_library"},
+                                  MissingField{&gpu::PlatformFingerprint::decoder_library_digest,
+                                               "platform fingerprint missing decoder_library_digest"}}) {
+            mock::Scenario partial;
+            gpu::FingerprintResult platform;
+            platform.fingerprint = complete;
+            ((*platform.fingerprint).*field.member).clear();
+            record_platform_fingerprint(partial.config, platform);
+            const RunReport report = partial.run();
+            const auto reason = std::string{"\"incomplete_reasons\":["} + json_string(field.reason) + "]";
+            const auto fingerprint = "\"platform_fingerprint\":" + json_string(platform.fingerprint->canonical());
+            expect(report.status == kExitIncomplete && restart_passed(report) && has(report, reason.c_str())
+                       && has(report, fingerprint.c_str()),
+                   field.reason);
+        }
+        mock::Knobs knobs;
+        knobs.duplicate_timestamp_at = 1;
+        expect(refused.run(knobs).status == kExitFailed, "decode failure outranks a refused fingerprint");
+    }
     {
         // P2-1: totals alone call a run complete with a picture missing.
         mock::Knobs knobs;
