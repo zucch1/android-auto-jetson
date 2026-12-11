@@ -252,6 +252,10 @@ struct Presenter {
         }
         return false;
     }
+    // Later AUs would reach the decoder in a burst if queued before arming.
+    bool submit_first_and_wait_for_arm(const std::vector<std::uint8_t>& data) {
+        return submit(data) && pump_until([&] { return session->report().opens != 0; }, first_arm_budget);
+    }
     // Samples and retires every delivered picture against `references`,
     // indexed by AU id - `first`.
     std::vector<std::uint64_t> consume(const std::vector<std::vector<std::uint8_t>>& references,
@@ -310,20 +314,15 @@ struct Presenter {
             }
         };
         for (std::size_t i = 0; i < units.size(); ++i) {
-            if (!submit(units[i])) {
-                return false;
-            }
-            // The first AU is held until the handle is armed (§8): AUs queued
-            // behind it would reach the decoder in one burst, and the one-slot
-            // mailbox would supersede pictures before they are compared.
             if (i == 0) {
-                if (!pump_until([&] {
-                        take();
-                        return session->report().opens != 0;
-                    }, first_arm_budget)) {
+                if (!submit_first_and_wait_for_arm(units[i])) {
                     return false;
                 }
+                take();
                 continue;
+            }
+            if (!submit(units[i])) {
+                return false;
             }
             const std::uint64_t before = last_seen;
             static_cast<void>(pump_until([&] {
@@ -422,7 +421,7 @@ TEST(Hardware, AWrongModifierIsRefusedByTheKnownFrame) {
     Presenter run;
     ASSERT_TRUE(run.open(run.runtime(0x0300000000606010ULL), run.config(VideoCodec::h264, 1280, 720)));
     ASSERT_TRUE(run.submit(fixture->units[0]));
-    ASSERT_TRUE(run.pump_until([&] { return run.session->report().worker_fault.has_value(); }));
+    ASSERT_TRUE(run.pump_until([&] { return run.session->report().worker_fault.has_value(); }, run.first_arm_budget));
     run.print_events();
     EXPECT_EQ(run.session->report().last_refusal, "layout_unqualified (cause known_frame_mismatch)");
     EXPECT_EQ(run.session->report().pictures_published, 0U);
@@ -440,7 +439,8 @@ TEST(Hardware, RepeatedReopensStayWithinTheOpenDeadline) {
     for (int i = 0; i < count; ++i) {
         Presenter run;
         ASSERT_TRUE(run.open(run.runtime(), run.config(VideoCodec::h264, 1920, 1080)));
-        ASSERT_TRUE(run.submit(fixture->units[0]));
+        ASSERT_TRUE(run.submit_first_and_wait_for_arm(fixture->units[0]))
+            << i << ' ' << run.session->report().last_refusal;
         ASSERT_TRUE(run.submit(fixture->units[1]));
         ASSERT_TRUE(run.pump_until([&] { return !run.consume(fixture->references).empty(); }))
             << i << ' ' << run.session->report().last_refusal;
@@ -1127,9 +1127,10 @@ TEST(Hardware, AChangedParameterSetDrainsAndReopens) {
     references.insert(references.end(), second->references.begin(), second->references.end());
     Presenter run;
     ASSERT_TRUE(run.open(run.runtime(), run.config(VideoCodec::h264, 1280, 720)));
+    ASSERT_TRUE(run.submit_first_and_wait_for_arm(units.front())) << run.session->report().last_refusal;
     std::uint64_t seen = 0;
-    for (const auto& unit : units) {
-        ASSERT_TRUE(run.submit(unit));
+    for (std::size_t i = 1; i < units.size(); ++i) {
+        ASSERT_TRUE(run.submit(units[i]));
         static_cast<void>(run.pump_until(
             [&] {
                 for (const auto frame : run.consume(references)) {
@@ -1159,6 +1160,11 @@ TEST(Hardware, AChangedParameterSetDrainsAndReopens) {
 // of the expected outputs are decoded meanwhile.
 TEST(Hardware, AFiveSecondPresenterPauseKeepsDecoding) {
     AA_HW_OR_SKIP();
+    constexpr std::size_t kWarmupUnits = 30;
+    constexpr std::size_t kPauseEnd = kWarmupUnits + 150;
+    const auto decoded_count = [](const ZeroCopyReport& report) {
+        return report.pictures_published + report.dropped_credits;
+    };
     for (const auto codec : {VideoCodec::h264, VideoCodec::h265}) {
         const auto fixture = clip(codec, 1280, 720, 210);
         ASSERT_NE(fixture, nullptr);
@@ -1168,7 +1174,9 @@ TEST(Hardware, AFiveSecondPresenterPauseKeepsDecoding) {
         const auto submit_paced = [&](std::size_t from, std::size_t to, bool hold) {
             auto next = std::chrono::steady_clock::now();
             for (std::size_t i = from; i < to; ++i) {
-                ASSERT_TRUE(run.submit(fixture->units[i]));
+                if (!run.submit(fixture->units[i])) {
+                    return false;
+                }
                 next += 33ms;
                 while (std::chrono::steady_clock::now() < next) {
                     static_cast<void>(run.session->pump(core::Milliseconds{2}));
@@ -1185,15 +1193,24 @@ TEST(Hardware, AFiveSecondPresenterPauseKeepsDecoding) {
                     }
                 }
             }
+            return true;
         };
-        submit_paced(0, 30, false);
+        ASSERT_TRUE(run.submit_first_and_wait_for_arm(fixture->units.front())) << run.session->report().last_refusal;
+        ASSERT_TRUE(submit_paced(1, kWarmupUnits, false));
+        // Account for every warm-up output before starting the pause. A late
+        // warm-up picture must not contribute to the pause's decoded count.
+        ASSERT_TRUE(run.pump_until([&] {
+            static_cast<void>(run.consume(fixture->references));
+            return decoded_count(run.session->report()) == kWarmupUnits;
+        })) << run.session->report().last_refusal;
+        ASSERT_TRUE(run.session->pump(core::Milliseconds{0}).has_value());
+        static_cast<void>(run.consume(fixture->references));
         const auto before = run.session->report();
-        submit_paced(30, 180, true); // 150 AUs: 5 s
+        ASSERT_TRUE(submit_paced(kWarmupUnits, kPauseEnd, true)); // 150 AUs: 5 s
         const auto after = run.session->report();
         held.clear(); // never submitted: returned unused
-        submit_paced(180, 210, false);
-        const auto decoded = (after.pictures_published + after.dropped_credits)
-            - (before.pictures_published + before.dropped_credits);
+        ASSERT_TRUE(submit_paced(kPauseEnd, fixture->units.size(), false));
+        const auto decoded = decoded_count(after) - decoded_count(before);
         std::cout << "[hw] pause: decoded " << decoded << "/150 published " << after.pictures_published
                   << " dropped_credits " << after.dropped_credits << " outstanding_max "
                   << after.pool.leases_outstanding_max << std::endl;
