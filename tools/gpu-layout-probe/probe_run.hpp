@@ -856,6 +856,8 @@ struct Reference {
 
 // Everything one probe run takes, apart from the device interface and sampler.
 struct RunConfig {
+    std::optional<std::string> platform_fingerprint; // canonical product fingerprint, when collected
+    std::vector<std::string> platform_incomplete_reasons;
     std::string device{"/dev/v4l2-nvdec"};
     Codec codec{Codec::h264};
     std::vector<std::uint8_t> clip, second_clip;
@@ -1069,7 +1071,7 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
     const auto limit = std::chrono::seconds{options.limit_s} + std::chrono::ceil<std::chrono::seconds>(idle);
     FeedPolicy policy{options.extra_buffers, options.drains.back(), idle, limit, 1};
     std::vector<std::string> failures;
-    std::vector<std::string> incomplete;
+    std::vector<std::string> incomplete = options.platform_incomplete_reasons;
 
     // Every method but the last is first tried alone, on a fresh handle and
     // without pixel work; the first that selects_drain() accepts is measured,
@@ -1195,6 +1197,8 @@ inline RunReport run_experiment(const V4l2& api, Sampler& sampler, const RunConf
     const SampleScope checked_scope{options.check_frames, granted};
 
     std::string json = "{\"probe_version\":2";
+    json += ",\"platform_fingerprint\":"
+        + (options.platform_fingerprint ? json_string(*options.platform_fingerprint) : std::string{"null"});
     json += ",\"clip\":{\"path\":" + json_string(options.clip_path) + ",\"codec\":"
         + json_string(options.codec == Codec::h264 ? "h264" : "h265") + ",\"bytes\":" + std::to_string(clip.size())
         + ",\"access_units\":" + std::to_string(units.size()) + ",\"bit_depth\":" + std::to_string(options.bit_depth)

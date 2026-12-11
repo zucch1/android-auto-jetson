@@ -5,12 +5,13 @@
 // through run-probe.sh. It is NOT part of the product and qualifies nothing by
 // itself: the owner approves allowlist entries from its output.
 //
-// Build inputs are public interfaces only: Linux V4L2 UAPI (linux/videodev2.h),
-// Khronos EGL/GLES headers, and libv4l2's public API loaded with dlopen. No
+// External interfaces are Linux V4L2 UAPI (linux/videodev2.h), Khronos
+// EGL/GLES headers, and libv4l2's public API loaded with dlopen. No
 // NVIDIA header, library or constant is used; modifiers come from the EGL
 // driver's own eglQueryDmaBufModifiersEXT list.
 //
 // What it records for one clip:
+//  - the product's platform fingerprint, collected in this process;
 //  - the capture format, G_CROP, MIN_BUFFERS_FOR_CAPTURE, the granted count,
 //    and per buffer and plane: QUERYBUF length / mem_offset / data_offset,
 //    the EXPBUF fd, its inode and allocation size (lseek);
@@ -23,14 +24,17 @@
 //    REQBUFS), STREAMON both, decode the second clip (same size, other
 //    parameter sets) and record any SOURCE_CHANGE, whether every output came
 //    from a recorded buffer, and its pixels.
-#include "probe_run.hpp"
+#include "probe_fingerprint.hpp"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <dlfcn.h>
+#include <link.h>
 
+#include <climits>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -40,10 +44,16 @@ namespace {
 
 // ---- libv4l2 (public API, dlopen) ---------------------------------------------
 
-V4l2 load_libv4l2() {
+V4l2 load_libv4l2(aa::consumer::gpu::FingerprintSources& sources) {
     void* library = dlopen("libv4l2.so.0", RTLD_NOW | RTLD_LOCAL);
     if (library == nullptr) {
         die("cannot load libv4l2.so.0: %s", dlerror());
+    }
+    link_map* map = nullptr;
+    if (dlinfo(library, RTLD_DI_LINKMAP, &map) == 0 && map != nullptr && map->l_name != nullptr) {
+        char resolved[PATH_MAX];
+        sources.decoder_library = realpath(map->l_name, resolved) != nullptr ? resolved : map->l_name;
+        sources.decoder_library_address = map->l_ld;
     }
     V4l2 api;
     api.open = reinterpret_cast<int (*)(const char*, int, ...)>(dlsym(library, "v4l2_open"));
@@ -386,7 +396,16 @@ int main(int argc, char** argv) {
     Gl gl;
     init_gl(gl);
     GlSampler sampler{gl};
-    const RunReport report = run_experiment(load_libv4l2(), sampler, config);
+    aa::consumer::gpu::FingerprintSources sources;
+    sources.egl_vendor = gl.vendor;
+    sources.egl_version = gl.version;
+    const V4l2 api = load_libv4l2(sources);
+    const auto platform = aa::consumer::gpu::collect_platform_fingerprint(sources);
+    record_platform_fingerprint(config, platform);
+    for (const auto& reason : config.platform_incomplete_reasons) {
+        std::fprintf(stderr, "gpu-layout-probe: %s\n", reason.c_str());
+    }
+    const RunReport report = run_experiment(api, sampler, config);
     if (out.empty()) {
         std::fputs(report.json.c_str(), stdout);
     } else {
