@@ -36,6 +36,7 @@ EXPECTED: Final = frozenset({
     'decode-cross-root-overlay',
     'decode-probe-smoke',
     'decode-probe-corrections',
+    'decode-probe-stdout-chatter',
 })
 
 

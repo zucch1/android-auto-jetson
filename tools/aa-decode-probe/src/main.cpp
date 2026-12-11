@@ -10,15 +10,29 @@
 #include <chrono>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <exception>
+#include <string_view>
 #include <thread>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <gst/gst.h>
 
+static bool write_report(int fd, std::string_view json) {
+    while (!json.empty()) {
+        const ssize_t count = write(fd, json.data(), json.size());
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        json.remove_prefix(static_cast<std::size_t>(count));
+    }
+    return true;
+}
+
 static int emit_report(const aa::decode_probe::ProbeOptions& options,
                        const aa::decode_probe::DiscoveryResult& discovery,
-                       const aa::decode_probe::ProbeMetrics& metrics) {
+                       const aa::decode_probe::ProbeMetrics& metrics,
+                       int report_fd = STDOUT_FILENO) {
     auto result = metrics;
     auto json = aa::decode_probe::format_json_report(options, discovery, result);
     bool written = true;
@@ -35,7 +49,10 @@ static int emit_report(const aa::decode_probe::ProbeOptions& options,
             std::cerr << result.failure_reason << '\n';
         }
     }
-    std::cout << json << std::flush;
+    if (!write_report(report_fd, json)) {
+        std::cerr << "Failed to write JSON report to stdout\n";
+        return 2;
+    }
     return written && result.pass ? 0 : 2;
 }
 
@@ -58,19 +75,30 @@ int main(int argc, char* argv[]) {
     // Isolate plugin calls: even NULL/READY state changes can block inside a driver.
     const pid_t worker = fork();
     if (worker == 0) {
+        // Keep fd 1 pointed at stderr for the worker's entire lifetime. Drivers
+        // can write to it during discovery, decode, or teardown.
+        const int report_fd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (report_fd < 0 || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) {
+            aa::decode_probe::ProbeMetrics metrics;
+            metrics.failure_reason = "Failed to redirect decoder stdout to stderr";
+            std::cerr << metrics.failure_reason << '\n';
+            _exit(emit_report(options, {}, metrics));
+        }
+        // The worker uses _exit(), so buffered library diagnostics could be lost.
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
         try {
             gst_init(nullptr, nullptr);
             const auto discovery = aa::decode_probe::discover_decoders(options.forced_decoder);
             const auto metrics = aa::decode_probe::run_decode_probe(options, discovery);
-            _exit(emit_report(options, discovery, metrics));
+            _exit(emit_report(options, discovery, metrics, report_fd));
         } catch (const std::exception& error) {
             aa::decode_probe::ProbeMetrics metrics;
             metrics.failure_reason = std::string("Probe exception: ") + error.what();
-            _exit(emit_report(options, {}, metrics));
+            _exit(emit_report(options, {}, metrics, report_fd));
         } catch (...) {
             aa::decode_probe::ProbeMetrics metrics;
             metrics.failure_reason = "Unknown probe exception";
-            _exit(emit_report(options, {}, metrics));
+            _exit(emit_report(options, {}, metrics, report_fd));
         }
     }
     aa::decode_probe::ProbeMetrics failure;

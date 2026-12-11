@@ -100,8 +100,28 @@ def test_report_failure_when_output_is_unwritable(binary: str, fixture: str) -> 
     print("PASS: report write failure propagates to status and JSON")
 
 
+def test_decoder_stdout_chatter(binary: str, fixture: str, shim: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="decode-probe-chatter-") as directory:
+        output = Path(directory) / "report.json"
+        result = subprocess.run(
+            [binary, "--decoder", "openh264dec", "--duration", "1", "--fixture", fixture,
+             "--output", str(output)],
+            env=dict(os.environ, LD_PRELOAD=shim), capture_output=True, text=True, timeout=12,
+        )
+        report = json.loads(result.stdout)
+        assert report["decoder"] == "openh264dec" and report["smoke_pass"] is True, report
+        assert output.read_text() == result.stdout
+        assert "Test decoder: opening on stdout\n" in result.stderr, result.stderr
+        assert "Test decoder: closing on stdout\n" in result.stderr, result.stderr
+    print("PASS: decoder setup and teardown chatter goes to stderr")
+
+
 def main() -> int:
     binary, fixture = sys.argv[1:3]
+    if len(sys.argv) > 3:
+        test_decoder_stdout_chatter(binary, fixture, sys.argv[3])
+        return 0
+
     for test in (test_argument_errors_when_numeric_input_is_invalid,
                  test_json_when_missing_fixture_has_control_bytes,
                  test_classification_when_forcing_known_and_unknown_names,
