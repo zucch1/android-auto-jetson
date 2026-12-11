@@ -1450,20 +1450,18 @@ TEST(ManagedSupervisor, WirelessStartupServicesBrokerAndControlBusWhileAudioOpen
     std::condition_variable gate_cv;
     bool open_entered = false;
     bool release_open = false;
-
-    aa::audio::RouterConfig cfg = aa::audio::pcm_router_config();
-    aa::audio::AudioRenderWorker audio_sink{
-        cfg, {},
+    bool broker_installed = false;
+    const auto open_router =
         [&](const aa::audio::RouterConfig& config) -> aa::core::Result<aa::audio::AudioRouter> {
-            {
-                std::unique_lock lock(gate_mu);
-                open_entered = true;
-                gate_cv.notify_all();
-                gate_cv.wait_for(lock, 5s, [&] { return release_open; });
-            }
-            return aa::audio::detail::open_router_with_sink_for_test(
-                config, std::make_unique<NullAudioSink>());
-        }};
+        {
+            std::unique_lock lock(gate_mu);
+            open_entered = true;
+            gate_cv.notify_all();
+            gate_cv.wait_for(lock, 5s, [&] { return release_open; });
+        }
+        return aa::audio::detail::open_router_with_sink_for_test(
+            config, std::make_unique<NullAudioSink>());
+    };
 
     std::atomic<unsigned> bus_cycles{0};
     std::atomic<bool> running_flag{true};
@@ -1475,6 +1473,7 @@ TEST(ManagedSupervisor, WirelessStartupServicesBrokerAndControlBusWhileAudioOpen
         bool& release;
         std::atomic<bool>& running;
         std::thread& thread;
+        wr::WirelessAudioLifecycle& lifecycle;
         ~ThreadGuard() {
             running.store(false);
             {
@@ -1483,19 +1482,24 @@ TEST(ManagedSupervisor, WirelessStartupServicesBrokerAndControlBusWhileAudioOpen
             }
             cv.notify_all();
             if (thread.joinable()) thread.join();
+            lifecycle.drain_all();
         }
-    } guard{gate_mu, gate_cv, release_open, running_flag, startup_thread};
-
-    {
-        std::unique_lock lock(gate_mu);
-        ASSERT_TRUE(gate_cv.wait_for(lock, 3s, [&] { return open_entered; }));
-    }
+    } guard{gate_mu, gate_cv, release_open, running_flag, startup_thread, h.wireless_audio};
 
     startup_thread = std::thread([&] {
-        startup = wr::wait_for_wireless_audio_ready(
-            audio_sink,
+        startup = wr::start_wireless_audio_ready(
+            h.wireless_audio,
+            [&] {
+                return std::make_unique<aa::audio::AudioRenderWorker>(
+                    aa::audio::pcm_router_config(), aa::audio::AudioTelemetryCallbacks{}, open_router);
+            },
             [&](aa::core::Milliseconds) -> aa::core::Result<void> {
                 bus_cycles.fetch_add(1, std::memory_order_relaxed);
+                if (h.broker.has_connection()) {
+                    std::lock_guard lock(gate_mu);
+                    broker_installed = true;
+                    gate_cv.notify_all();
+                }
                 return {};
             },
             [&] { return h.service.state(); },
@@ -1507,25 +1511,30 @@ TEST(ManagedSupervisor, WirelessStartupServicesBrokerAndControlBusWhileAudioOpen
             running_flag);
     });
 
-    // Drive a real AAL1 handshake while audio initialization is STILL blocked.
-    // Release the opener gate and join startup_thread BEFORE reading broker
-    // state or making fatal assertions.
+    {
+        std::unique_lock lock(gate_mu);
+        ASSERT_TRUE(gate_cv.wait_for(lock, 3s, [&] { return open_entered; }));
+    }
+    // AAL1 can complete before installation. Read the checkpoint published
+    // by the startup thread while the audio gate is still closed.
     auto consumer = ipc::connect_video_consumer(
         h.video_path, {{}, ipc::current_uid(), aa::core::Milliseconds{1500}});
+    ASSERT_TRUE(consumer) << "AAL1 handshake blocked by pending audio initialization";
     {
-        std::lock_guard lock(gate_mu);
+        std::unique_lock lock(gate_mu);
+        ASSERT_TRUE(gate_cv.wait_for(lock, 2s, [&] { return broker_installed; }));
         release_open = true;
     }
     gate_cv.notify_all();
     startup_thread.join();
 
-    ASSERT_TRUE(consumer) << "AAL1 handshake blocked by pending audio initialization";
     EXPECT_TRUE(h.broker.has_connection());
     EXPECT_GT(bus_cycles.load(std::memory_order_relaxed), 0U);
     ASSERT_FALSE(startup.stopped);
     ASSERT_FALSE(startup.bus_error.has_value());
     ASSERT_TRUE(startup.opened.has_value());
     ASSERT_TRUE(startup.opened->has_value());
+    ASSERT_TRUE(startup.worker);
 
     aa::wired_receiver::VideoOutlet wireless_outlet{[](const std::string&) {}};
     auto borrowed = h.broker.borrow();
@@ -1901,6 +1910,42 @@ TEST(ManagedSupervisor, StartProjectionFailsWhenListenerDrainCannotClearStaleBac
     auto fresh_consumer =
         connect_via_supervisor(h.video_path, *h.server, h.broker, [&] { h.step(); });
     ASSERT_TRUE(fresh_consumer);
+}
+
+TEST(ManagedSupervisor, ExpiredVideoHandshakeReportsSetupFailureWhileIdlePollStaysQuiet) {
+    RealVideoHarness h;
+    h.start();
+    ASSERT_TRUE(h.server);
+    auto now = std::chrono::steady_clock::now();
+    h.server->set_clock_for_test([&] { return now; });
+    EXPECT_FALSE(h.broker.poll(*h.server));
+    EXPECT_TRUE(h.broker_errors.empty());
+
+    const int client = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    ASSERT_GE(client, 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    ASSERT_LT(h.video_path.value.size(), sizeof(addr.sun_path));
+    std::memcpy(addr.sun_path, h.video_path.value.c_str(), h.video_path.value.size() + 1);
+    const int connected = ::connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+    EXPECT_EQ(connected, 0);
+
+    EXPECT_FALSE(h.broker.poll(*h.server));
+    EXPECT_TRUE(h.server->has_pending_handshake());
+    EXPECT_TRUE(h.broker_errors.empty());
+    now += 3s;
+    EXPECT_FALSE(h.broker.poll(*h.server));
+    EXPECT_FALSE(h.server->has_pending_handshake());
+    ::close(client);
+
+    EXPECT_FALSE(h.broker.poll(*h.server));
+    EXPECT_EQ(h.broker_errors, (std::vector<std::pair<std::string, ErrorCode>>{
+                                   {"video consumer accept", ErrorCode::timeout}}));
+    EXPECT_TRUE(std::any_of(
+        h.events.events.begin(), h.events.events.end(), [](const ipc::ControlEvent& ev) {
+            const auto* diag = std::get_if<ipc::DiagnosticEmitted>(&ev);
+            return diag != nullptr && diag->event == "video_consumer_setup_failed";
+        }));
 }
 
 TEST(ManagedSupervisor, CounterStatePreparationFailureReportsDiagnosticWithoutCompletingAal1) {

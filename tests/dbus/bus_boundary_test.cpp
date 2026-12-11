@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <span>
 #include <thread>
+#include <utility>
 #include <pthread.h>
 #include <sys/socket.h>
 
@@ -701,6 +702,38 @@ TEST(BusBoundary, RuntimeProjectionControlsRoundTripOverRealSessionBus) {
     EXPECT_EQ(caps.value().at("projection.mode.current"), "projection_ready");
     EXPECT_EQ(caps.value().at("transport.wired.enabled"), "false");
     EXPECT_EQ(caps.value().at("transport.wireless.enabled"), "false");
+}
+
+TEST(BusBoundary, FailedProjectionStartReportsIoErrorAndCanRetry) {
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    aa::ipc::ProjectionPolicy policy{};
+    bool drain_failed = false;
+    policy.before_start_projection = [&]() -> aa::core::Result<void> {
+        if (std::exchange(drain_failed, true)) return {};
+        return aa::Error{ErrorCode::transport_io};
+    };
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones, nullptr, {}, &policy});
+    ASSERT_TRUE(service);
+    std::jthread server_thread([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    ASSERT_TRUE(client.value().set_projection_mode("projection_ready"));
+
+    const auto first = client.value().start_projection();
+    ASSERT_FALSE(first);
+    EXPECT_EQ(first.error().code(), ErrorCode::transport_io);
+    const auto stopped = client.value().get_state();
+    ASSERT_TRUE(stopped);
+    EXPECT_EQ(stopped.value().projection, ProjectionState::stopped);
+    ASSERT_TRUE(client.value().start_projection());
+    const auto started = client.value().get_state();
+    ASSERT_TRUE(started);
+    EXPECT_EQ(started.value().projection, ProjectionState::projecting);
 }
 
 TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {

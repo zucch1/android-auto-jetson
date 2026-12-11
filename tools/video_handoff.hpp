@@ -286,8 +286,12 @@ struct VideoHandoffEvent final {
     };
 
     if (received < 0) {
+        // The supervisor can close while worker status datagrams are still
+        // queued on its side of the duplex socket.
+        const auto code = errno == ECONNRESET ? ErrorCode::transport_closed
+                                              : ErrorCode::transport_io;
         close_all();
-        return Error{ErrorCode::transport_io};
+        return Error{code};
     }
     if (received == 0) {
         close_all();

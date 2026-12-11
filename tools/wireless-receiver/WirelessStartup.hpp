@@ -89,55 +89,6 @@ struct WirelessAudioStartupResult final {
     bool stopped{false};
 };
 
-inline WirelessAudioStartupResult wait_for_wireless_audio_ready(
-    audio::AudioRenderWorker& audio_sink,
-    const std::function<core::Result<void>(core::Milliseconds)>& bus_cycle,
-    const std::function<ipc::StateSnapshot()>& bus_state,
-    ipc::VideoServer& video,
-    ManagedVideoBroker* managed_video,
-    const std::function<bool(ipc::StateSnapshot, const std::optional<trust::TransportIdentity>&)>&
-        keep_running,
-    std::chrono::steady_clock::time_point deadline,
-    const std::atomic<bool>& running_flag) {
-    for (;;) {
-        if (auto ready = audio_sink.wait_ready_for(std::chrono::milliseconds{0})) {
-            return {nullptr, std::move(ready), std::nullopt, false};
-        }
-        if (bus_cycle) {
-            if (auto step = bus_cycle(core::Milliseconds{0}); !step) {
-                return {nullptr, std::nullopt, step.error(), true};
-            }
-        }
-        if (!running_flag.load() || std::chrono::steady_clock::now() >= deadline) {
-            return {nullptr, std::nullopt, std::nullopt, true};
-        }
-        if (keep_running && bus_state) {
-            if (!keep_running(bus_state(), std::nullopt)) {
-                return {nullptr, std::nullopt, std::nullopt, true};
-            }
-        }
-        if (managed_video != nullptr) {
-            (void)managed_video->poll(video);
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-            return {nullptr, std::nullopt, std::nullopt, true};
-        }
-        const auto slice_cap =
-            (managed_video != nullptr) ? std::chrono::milliseconds{5}
-                                       : std::chrono::milliseconds{10};
-        auto slice = slice_cap;
-        if (deadline != std::chrono::steady_clock::time_point::max()) {
-            const auto remaining =
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
-            slice = std::clamp(remaining, std::chrono::milliseconds{1}, slice_cap);
-        }
-        if (auto ready = audio_sink.wait_ready_for(slice)) {
-            return {nullptr, std::move(ready), std::nullopt, false};
-        }
-    }
-}
-
 inline WirelessAudioStartupResult start_wireless_audio_ready(
     WirelessAudioLifecycle& lifecycle,
     const std::function<std::unique_ptr<audio::AudioRenderWorker>()>& make_worker,

@@ -251,13 +251,7 @@ public:
     }
 
     bool running() {
-        if (pid_ <= 0) return false;
-        const auto result = ::waitpid(pid_, nullptr, WNOHANG);
-        if (result == pid_ || (result < 0 && errno == ECHILD)) {
-            pid_ = 0;
-            close_handoff();
-        }
-        return pid_ > 0;
+        return running(nullptr);
     }
 
     // Blocking reap for synchronized tests without timed polling loops.
@@ -286,26 +280,45 @@ public:
         return pid_ > 0 && tools::send_video_handoff_keyframe(video_handoff_fd_);
     }
 
-    void stop() {
-        if (!running()) {
+    std::optional<int> stop() {
+        std::optional<int> status;
+        if (!running(&status)) {
             close_handoff();
-            return;
+            return status;
         }
         close_handoff();
         (void)::kill(pid_, SIGTERM);
         using namespace std::chrono_literals;
         const auto until = std::chrono::steady_clock::now() + 750ms;
-        while (running() && std::chrono::steady_clock::now() < until) {
+        while (running(&status) && std::chrono::steady_clock::now() < until) {
             std::this_thread::sleep_for(10ms);
         }
         if (pid_ > 0) {
             (void)::kill(pid_, SIGKILL);
-            while (::waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {}
+            int forced_status = 0;
+            pid_t result;
+            do {
+                result = ::waitpid(pid_, &forced_status, 0);
+            } while (result < 0 && errno == EINTR);
+            if (result == pid_) status = forced_status;
             pid_ = 0;
         }
+        return status;
     }
 
 private:
+    bool running(std::optional<int>* exit_status) {
+        if (pid_ <= 0) return false;
+        int status = 0;
+        const auto result = ::waitpid(pid_, &status, WNOHANG);
+        if (result == pid_ && exit_status != nullptr) *exit_status = status;
+        if (result == pid_ || (result < 0 && errno == ECHILD)) {
+            pid_ = 0;
+            close_handoff();
+        }
+        return pid_ > 0;
+    }
+
     void close_handoff() noexcept {
         if (video_handoff_fd_ >= 0) {
             ::close(video_handoff_fd_);

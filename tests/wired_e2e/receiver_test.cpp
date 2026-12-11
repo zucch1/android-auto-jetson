@@ -11484,7 +11484,7 @@ TEST(WiredReceiver, StdoutLogFinishAbandonsStalledSinkWithParkedRecords) {
     LogWriteProbe::active = nullptr;
 }
 
-TEST(WiredReceiver, ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlaceReplacement) {
+static void verify_managed_wired_video(const char* test_name, bool truncate_handoff) {
     // Exercise the REAL production wired_receiver_main managed dispatch path
     // (fd 3 video handoff + fd 4 input listener + --managed-by + fake USB):
     // 1. Deliver a 32 KiB+ fragmented IDR under unequal negotiated limits.
@@ -11518,15 +11518,19 @@ TEST(WiredReceiver, ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlac
 
         // Move parent-side handoff[0] and temporary duplicates above fd 4 before
         // installing child fd 3 (handoff) and fd 4 (input listener).
-        const int handoff_parent = ::fcntl(handoff[0], F_DUPFD_CLOEXEC, 10);
-        const int handoff_child = ::fcntl(handoff[1], F_DUPFD_CLOEXEC, 10);
-        const int input_child = ::fcntl(input_server.value().native_handle(), F_DUPFD_CLOEXEC, 10);
-        ::close(handoff[0]);
-        ::close(handoff[1]);
-        if (handoff_parent < 0 || handoff_child < 0 || input_child < 0) { ::_exit(15); }
-        if (::dup2(handoff_child, 3) != 3 || ::dup2(input_child, 4) != 4) { ::_exit(16); }
-        ::close(handoff_child);
-        ::close(input_child);
+        const auto install_worker_fds = [&] {
+            const int parent = ::fcntl(handoff[0], F_DUPFD_CLOEXEC, 10);
+            const int child = ::fcntl(handoff[1], F_DUPFD_CLOEXEC, 10);
+            const int input = ::fcntl(input_server.value().native_handle(), F_DUPFD_CLOEXEC, 10);
+            ::close(handoff[0]);
+            ::close(handoff[1]);
+            if (parent < 0 || child < 0 || input < 0) { ::_exit(15); }
+            if (::dup2(child, 3) != 3 || ::dup2(input, 4) != 4) { ::_exit(16); }
+            ::close(child);
+            ::close(input);
+            return parent;
+        };
+        int handoff_parent = install_worker_fds();
 
         const aa::ipc::VideoSocketPath video_path{(root / "video.sock").string()};
         auto video_server = aa::ipc::VideoServer::listen(
@@ -11637,6 +11641,51 @@ TEST(WiredReceiver, ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlac
         custom.socket_budget_bytes = 192U * 1024U;
         auto consumer1 = connect_consumer(custom);
         if (!consumer1.has_value()) { fail_child(21); }
+        if (truncate_handoff) {
+            // The receiver has ancillary space for four descriptors. The
+            // kernel delivers the payload and sets MSG_CTRUNC for this install.
+            aa::tools::VideoHandoffPacket packet{
+                static_cast<std::uint32_t>(aa::tools::VideoHandoffKind::install),
+                custom.max_datagram_payload, custom.max_access_unit_bytes, custom.socket_budget_bytes};
+            const std::array<int, 5> fds{broker.client_fd(), broker.state_fd(),
+                                         broker.state_fd(), broker.state_fd(), broker.state_fd()};
+            alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(fds))> control{};
+            iovec iov{&packet, sizeof(packet)};
+            msghdr msg{};
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.data();
+            msg.msg_controllen = control.size();
+            auto* cmsg = CMSG_FIRSTHDR(&msg);
+            cmsg->cmsg_level = SOL_SOCKET;
+            cmsg->cmsg_type = SCM_RIGHTS;
+            cmsg->cmsg_len = CMSG_LEN(sizeof(fds));
+            std::memcpy(CMSG_DATA(cmsg), fds.data(), sizeof(fds));
+            if (::sendmsg(handoff_parent, &msg, MSG_NOSIGNAL) !=
+                static_cast<ssize_t>(sizeof(packet))) { fail_child(50); }
+
+            pollfd exited{handoff_parent, POLLRDHUP, 0};
+            if (::poll(&exited, 1, 3000) != 1 ||
+                (exited.revents & POLLRDHUP) == 0) { fail_child(51); }
+            receiver.join();
+            if (receiver_code != 1) { fail_child(52); }
+
+            // Model the supervisor's worker replacement with the same broker
+            // and consumer. Redeliver the same generation over the new channel.
+            ::close(handoff_parent);
+            if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) {
+                ::_exit(53);
+            }
+            handoff_parent = install_worker_fds();
+            state = std::make_shared<AdmissionState>();
+            admission_link_state = state;
+            runtime_connects.store(0);
+            runtime_ciphers.store(0);
+            g_running.store(true);
+            receiver = std::thread([&] {
+                receiver_code = wired_receiver_main(static_cast<int>(argv.size()), argv.data());
+            });
+        }
         if (!aa::tools::send_video_handoff_install(
                 handoff_parent, broker.client_fd(), broker.state_fd(), broker.limits())) {
             fail_child(22);
@@ -11819,8 +11868,7 @@ TEST(WiredReceiver, ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlac
     environment.push_back(child_env.data());
     environment.push_back(nullptr);
     std::string executable = "/proc/self/exe";
-    std::string filter =
-        "--gtest_filter=WiredReceiver.ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlaceReplacement";
+    std::string filter = std::string{"--gtest_filter=WiredReceiver."} + test_name;
     std::string repeat = "--gtest_repeat=1";
     char *child_argv[]{executable.data(), filter.data(), repeat.data(), nullptr};
     std::fflush(nullptr);
@@ -11855,4 +11903,13 @@ TEST(WiredReceiver, ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlac
     }
     ASSERT_TRUE(WIFEXITED(status)) << "child terminated abnormally, status=" << status;
     EXPECT_EQ(WEXITSTATUS(status), 0) << "child failed at checkpoint " << WEXITSTATUS(status);
+}
+
+TEST(WiredReceiver, ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlaceReplacement) {
+    verify_managed_wired_video(
+        "ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlaceReplacement", false);
+}
+
+TEST(WiredReceiver, ManagedWiredEntryPointRecoversFromTruncatedHandoff) {
+    verify_managed_wired_video("ManagedWiredEntryPointRecoversFromTruncatedHandoff", true);
 }
