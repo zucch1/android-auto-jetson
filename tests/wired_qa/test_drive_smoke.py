@@ -1136,14 +1136,16 @@ class AnalyzerTests(unittest.TestCase):
             self.assertEqual(c_down["failing_windows"][0]["arrival_floor_fps"], 15.0)
 
     def test_stamped_profile_change_uses_ingress_across_late_release(self) -> None:
-        for change_s, failing_windows in ((39.8, [30, 40, 50]), (40.2, [40, 50])):
+        # Each case's late emission alone would put the change in the wrong window.
+        for change_s, emit_s, failing_windows in ((39.8, 41.5, [30, 40, 50]),
+                                                  (40.2, 40.5, [40, 50])):
             with self.subTest(change_s=change_s):
                 run = Run(fps=30, arrival_fps=10, painted_fps=10, duration=60)
                 run.receiver.append({
                     "event": "video_profile", "width": 1920, "height": 1080,
                     "fps": 60, "codec": "h264",
                     "ingress_ns": run.first + round(change_s * S),
-                    "emit_ns": run.first + round(41.5 * S),
+                    "emit_ns": run.first + round(emit_s * S),
                 })
                 c_fps = criterion(self.analyze(run), "painted_fps_per_window")
                 self.assertFalse(c_fps["passed"])
