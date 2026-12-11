@@ -14,6 +14,7 @@
 #include "StatefulDecoder.hpp"
 
 #include <aa/consumer/gpu/Bitstream.hpp>
+#include <aa/consumer/gpu/DecoderPrewarm.hpp>
 #include <aa/consumer/gpu/PlatformProbe.hpp>
 #include <aa/consumer/gpu/QualificationAllowlist.hpp>
 #include <aa/consumer/gpu/ZeroCopySession.hpp>
@@ -184,6 +185,7 @@ struct Presenter {
         runtime.allowlist = std::make_shared<LayoutAllowlist>(evidence_entries(modifier));
         runtime.admission = OpenAdmission::qualification_harness;
         runtime.state = state;
+        runtime.prewarm = std::make_shared<DecoderPrewarm>(runtime.device, runtime.device_path);
         return runtime;
     }
     ZeroCopyConfig config(VideoCodec codec, unsigned width, unsigned height) {
