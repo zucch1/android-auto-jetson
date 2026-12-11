@@ -588,6 +588,23 @@ int display_main(int argc, char** argv) {
         recommended_path = settings["recommended.path"];
         return {};
     };
+#ifdef AA_DISPLAY_ZERO_COPY
+    // A live switch opens the new decoder first and closes the old one after
+    // it. When that close left the zero-copy teardown unresolved, the switch
+    // is reported restart_required, not applied, and the display restarts.
+    // Teardown work that the retiring owner finishes later, within its own
+    // bounded deadline, is not waited for here.
+    config.after_decoder_replaced = [&]() -> aa::core::Result<void> {
+        if (!aa::consumer::gpu::GpuPathState::process()->restart_required()) return {};
+        path_running = false;
+        telemetry_path.refused();
+        report_path({}, "restart_required");
+        static_cast<void>(telemetry.enqueue(
+            "{\"event\":\"video_path_switch_unresolved\",\"cause\":\"restart_required\"}"));
+        QTimer::singleShot(0, &app, [&app] { app.exit(aa::display::kRestartRequiredExit); });
+        return aa::Error{aa::ErrorCode::restart_required};
+    };
+#endif
     bool contract_phones_list = false;
     bool contract_pairing_outcomes = false;
     bool contract_projection_mode = false;
@@ -610,6 +627,16 @@ int display_main(int argc, char** argv) {
         }
         bool setup_refusal = false;
         auto open = [&]() -> aa::core::Result<std::unique_ptr<aa::display::DecodeSession>> {
+#ifdef AA_DISPLAY_ZERO_COPY
+            // After an unresolved decoder teardown no NVIDIA decoder opens in
+            // this process (review of #366): terminal, the display restarts.
+            if (effective_config.backend != aa::consumer::DecodeBackend::software &&
+                aa::consumer::gpu::GpuPathState::process()->restart_required()) {
+                setup_refusal = true;
+                report_path({}, "restart_required");
+                return aa::Error{aa::ErrorCode::restart_required};
+            }
+#endif
             if (!dynamic_zero_copy) {
 #ifdef AA_DISPLAY_ZERO_COPY
                 if (managed_zero_copy) {

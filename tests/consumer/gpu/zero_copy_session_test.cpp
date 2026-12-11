@@ -691,6 +691,32 @@ TEST(ZeroCopySession, AFailedOpenThatCannotTearDownLatchesARestart) {
     }
 }
 
+// Review of #366 round 3: a transient open failure (validation_timeout) whose
+// cleanup is refused (REQBUFS(0)) is terminal, so the next IDR opens nothing.
+TEST(ZeroCopySession, ATransientOpenFaultWithARefusedFreeIsTerminal) {
+    Harness harness{test::MockKnobs{.refuse_free = true, .no_source_change = true}};
+    auto config = harness.config();
+    config.timing.open_deadline = 300ms;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.saw_event("gpu_pool_unresolved"); }));
+    EXPECT_TRUE(harness.state->restart_required());
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); }));
+    const auto report = harness.session->report();
+    EXPECT_EQ(report.last_refusal.rfind("restart_required (cause decoder_teardown_unresolved:", 0), 0U)
+        << report.last_refusal;
+    // A second IDR on the same session: refused, and no second device open.
+    const auto again = harness.submit(idr_au());
+    if (again.has_value()) {
+        static_cast<void>(harness.pump_until([] { return false; }, 500ms));
+    } else {
+        EXPECT_EQ(again.error().code(), ErrorCode::restart_required);
+    }
+    EXPECT_EQ(harness.decoder->opens(), 1U);
+    EXPECT_EQ(harness.decoder->closes(), 0U);
+    harness.session->close();
+}
+
 // §8 "Decoder input mode" -------------------------------------------------
 
 // Annex-B of NALs given without start codes.

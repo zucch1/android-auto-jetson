@@ -125,6 +125,12 @@ struct DisplayConfig final {
     consumer::DecodeCompletionObserver on_decode_completion{};
     std::function<void(std::string)> on_diagnostic{};
     std::function<std::chrono::steady_clock::time_point()> clock{};
+    // Called when a reopen (a live path switch, a profile change) has opened
+    // the new decode session and closed the one it replaces. An error fails
+    // the reopen: the new session closes too and pump() returns the error.
+    // The reference display returns restart_required when the replaced
+    // session's teardown did not finish (review of #366).
+    std::function<core::Result<void>()> after_decoder_replaced{};
 };
 
 // Dummy display consumer (task 24). Projection control ALWAYS travels the

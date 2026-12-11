@@ -69,6 +69,7 @@ struct MockKnobs {
     // mock) fail with EMFILE, and REQBUFS(0) fails with EIO.
     std::vector<unsigned> fail_expbuf{};
     bool refuse_free{false};
+    bool no_source_change{false}; // the open never sees SOURCE_CHANGE (validation_timeout)
 };
 
 // The NVIDIA control IDs StatefulDecoder sets (docs/gpu-video.md §8).
@@ -297,6 +298,9 @@ private:
     }
 
     void raise_source_change(Handle& h) {
+        if (knobs_.no_source_change) {
+            return;
+        }
         h.events.push_back(V4L2_EVENT_SOURCE_CHANGE);
         if (knobs_.second_source_change) {
             h.events.push_back(V4L2_EVENT_SOURCE_CHANGE);

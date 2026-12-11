@@ -4409,6 +4409,96 @@ TEST(DummyDisplayContractRender, ARequestedReopenSurvivesAFailedPlanLookup) {
     EXPECT_TRUE(controller.value().stop_projection());
 }
 
+TEST(DummyDisplayContractRender, AHandoffWhoseOldTeardownIsUnresolvedIsNotApplied) {
+    // Review of #366 round 3: a live switch opens the new decoder, then closes
+    // the old one. When that close leaves the teardown unresolved (in the
+    // reference display: a refused REQBUFS(0) trips the restart latch), the
+    // after_decoder_replaced check fails the reopen instead of applying it.
+    OwnedRuntime runtime;
+    ASSERT_FALSE(runtime.path().empty());
+    auto service = ServiceHarness::start();
+    ASSERT_NE(service, nullptr);
+    auto client = ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    int opens = 0, closes = 0, submits = 0, eofs = 0;
+    bool latch = false;
+    std::vector<std::string> order;
+    // The first session stands in for zero copy: its close trips the latch.
+    class Unresolved final : public DecodeSession {
+    public:
+        Unresolved(DecodeSession* inner, bool* latch, std::vector<std::string>* order)
+            : inner_(inner), latch_(latch), order_(order) {}
+        aa::core::Result<void> submit(const aa::ipc::VideoAccessUnit& unit) override { return inner_->submit(unit); }
+        aa::core::Result<void> end_of_stream() override { return inner_->end_of_stream(); }
+        aa::core::Result<std::size_t> pump(Milliseconds wait) override { return inner_->pump(wait); }
+        const aa::consumer::DecodeReport& report() const noexcept override { return inner_->report(); }
+        void close() noexcept override {
+            order_->push_back("close_old");
+            *latch_ = true;
+            inner_->close();
+        }
+    private:
+        DecodeSession* inner_;
+        bool* latch_;
+        std::vector<std::string>* order_;
+    };
+    std::vector<std::unique_ptr<DecodeSession>> inners;
+    auto factory = [&](const aa::consumer::DecodeConfig&)
+        -> aa::core::Result<std::unique_ptr<DecodeSession>> {
+        ++opens;
+        order.push_back("open");
+        inners.push_back(std::make_unique<RecordingSession>(&opens, &closes, &submits, &eofs));
+        if (opens == 1) {
+            return std::unique_ptr<DecodeSession>(std::make_unique<Unresolved>(inners.back().get(), &latch, &order));
+        }
+        return std::move(inners.back());
+    };
+    RecordingFrameTarget frames;
+    auto config = test_config("HandoffLatch");
+    int checks = 0;
+    config.after_decoder_replaced = [&]() -> aa::core::Result<void> {
+        ++checks;
+        order.push_back("check");
+        if (latch) return aa::Error{ErrorCode::restart_required};
+        return {};
+    };
+    auto controller = DisplayController::attach(DisplayController::Deps{client.value(), factory, frames}, config);
+    ASSERT_TRUE(controller);
+    const auto socket = aa::ipc::video_socket_path_in(runtime.path());
+    auto server = aa::ipc::VideoServer::listen(socket, {{}, aa::ipc::current_uid()});
+    ASSERT_TRUE(server);
+    std::optional<aa::ipc::VideoProducer> producer;
+    std::thread accept([&] {
+        auto accepted = server.value().accept_consumer(Milliseconds{1000});
+        if (accepted) producer.emplace(std::move(accepted.value()));
+    });
+    ThreadGuard guard(accept);
+    ASSERT_TRUE(controller.value().start_projection(socket));
+    accept.join();
+    ASSERT_TRUE(producer);
+    const auto units = fixture_units();
+    ASSERT_FALSE(units.empty());
+    const auto send_idr = [&](std::uint64_t frame) {
+        return producer->send_access_unit({frame, kTimestampBaseNs + frame * kFramePeriodNs, true,
+                                           units.front().data, kCaps});
+    };
+    ASSERT_TRUE(send_idr(0));
+    ASSERT_TRUE(controller.value().pump(Milliseconds{1000}));
+    ASSERT_EQ(opens, 1);
+    EXPECT_EQ(checks, 0); // a first open replaces nothing
+
+    static_cast<void>(controller.value().reopen_at_next_idr());
+    ASSERT_TRUE(send_idr(1));
+    const auto switched = controller.value().pump(Milliseconds{1000});
+    ASSERT_FALSE(switched.has_value());
+    EXPECT_EQ(switched.error().code(), ErrorCode::restart_required);
+    // Open-then-close order kept; the check comes after the old close.
+    EXPECT_EQ(order, (std::vector<std::string>{"open", "open", "close_old", "check"}));
+    EXPECT_EQ(closes, 2); // the old session and the refused new one
+    EXPECT_EQ(submits, 1); // the IDR never reached the new decoder
+    EXPECT_TRUE(controller.value().stop_projection());
+}
+
 TEST(DummyDisplayContractRender, ManagedPlanLookupRetriesAtIdrAndPreservesTheDecoder) {
     OwnedRuntime runtime;
     ASSERT_FALSE(runtime.path().empty());
