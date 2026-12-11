@@ -48,6 +48,19 @@ class Ancestors(unittest.TestCase):
         self.assertIn("move the checkout", problem)
         self.assertNotIn("chmod go-w", problem)
 
+    def test_no_chmod_advice_for_sticky_or_system_directories_even_as_root(self):
+        tree = {"/tmp": (DIR | stat.S_ISVTX | 0o777, 0), "/tmp/w": (DIR | 0o755, 0),
+                "/tmp/w/build": (DIR | 0o755, 0)}
+        [problem] = preflight.build_problems("/tmp/w/build", 0, fake_lstat(tree))
+        self.assertIn("Do not chmod it", problem)
+        self.assertNotIn("chmod go-w", problem)
+
+    def test_no_chmod_advice_for_a_sticky_directory_the_caller_owns(self):
+        tree = dict(HEALTHY, **{"/home/u/src": (DIR | stat.S_ISVTX | 0o777, UID)})
+        [problem] = self.problems(tree)
+        self.assertIn("Do not chmod it", problem)
+        self.assertNotIn("chmod go-w", problem)
+
     def test_shared_mount_owned_by_another_user_is_refused(self):
         tree = dict(HEALTHY, **{"/home/u/src": (DIR | 0o755, UID + 1)})
         [problem] = self.problems(tree)
@@ -80,12 +93,20 @@ class Lengths(unittest.TestCase):
 
     def test_tmpdir_is_measured_as_spelled_not_resolved(self):
         # The suites append to tempfile.gettempdir(), which keeps a symlink alias's spelling.
+        # The base is /tmp/tmpXXXXXXXX, not HOME or TMPDIR, so every length below is known.
+        if not os.path.isdir("/tmp"):
+            self.skipTest("needs /tmp for a short, fixed-length base")
         script = Path(__file__).resolve().parent / "env_preflight.py"
-        with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as root:
-            short, long_target = Path(root) / "s", Path(root) / ("x" * 70)
+        budget = preflight.SUN_PATH_MAX - preflight.TMP_SOCKET_SUFFIX
+        with tempfile.TemporaryDirectory(dir="/tmp") as root:
+            base = len(os.fsencode(root)) + 1  # root plus the separator
+            short, long_target = Path(root) / "s", Path(root) / ("x" * (budget + 10 - base))
+            long_alias, short_alias = Path(root) / ("a" * (budget + 10 - base)), Path(root) / "l"
             short.mkdir(mode=0o700); long_target.mkdir(mode=0o700)
-            long_alias, short_alias = Path(root) / ("a" * 70), Path(root) / "l"
             long_alias.symlink_to(short); short_alias.symlink_to(long_target)
+            self.assertLessEqual(len(os.fsencode(short_alias)), budget)
+            self.assertGreater(len(os.fsencode(long_alias)), budget)
+            self.assertGreater(len(os.fsencode(long_target)), budget)
 
             def tmpdir_flagged(tmpdir):
                 env = dict(os.environ, TMPDIR=str(tmpdir))

@@ -63,15 +63,19 @@ def ancestor_problems(build: str, uid: int, lstat: Callable[[str], os.stat_resul
             continue
         if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             mode = f"{stat.S_IMODE(info.st_mode):o}"
-            if info.st_uid == uid:
+            # chmod advice only for a personal directory: owned by a non-root caller and not
+            # sticky. A sticky, root-owned or system directory is shared by design.
+            personal = info.st_uid == uid and uid != 0 and not info.st_mode & stat.S_ISVTX
+            if personal:
                 problems.append(
                     f"{prefix} is mode {mode}: group- or world-writable. The helper refuses state under it "
                     f"('state directory is missing, not private'). This is usually a umask 002 checkout. "
                     f"Fix: chmod go-w {prefix}")
             else:
                 problems.append(
-                    f"{prefix} is a shared root-owned directory (mode {mode}); the helper refuses policy files "
-                    f"under a group- or world-writable root-owned ancestor, even a sticky one like /tmp "
+                    f"{prefix} is a shared or system directory (owner {info.st_uid}, mode {mode}); the helper "
+                    f"refuses policy and state files under a group- or world-writable ancestor, even a sticky "
+                    f"one like /tmp "
                     f"('invalid provisioned identity policy'). Do not chmod it. Fix: move the checkout or "
                     f"build directory under a private directory you own")
     return problems
