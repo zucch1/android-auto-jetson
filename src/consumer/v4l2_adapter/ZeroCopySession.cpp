@@ -1557,7 +1557,7 @@ core::Result<std::unique_ptr<ZeroCopySession>> ZeroCopySession::open(ZeroCopyRun
         return Error{error_code_of(*refusal)};
     }
     if (config.output_buffers == 0 || config.output_buffer_bytes == 0 || config.intake_bytes == 0
-        || config.fault_attempts == 0) {
+        || config.fault_attempts == 0 || config.timing.unknown_set_window <= std::chrono::milliseconds::zero()) {
         return Error{ErrorCode::invalid_argument};
     }
     if (runtime.prewarm) {

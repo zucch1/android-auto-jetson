@@ -1932,6 +1932,18 @@ TEST(ZeroCopySession, UnknownSetEpisodesFurtherApartThanTheWindowDoNotEscalate) 
     EXPECT_FALSE(harness.saw_event("\"episodes_in_window\":2"));
 }
 
+// #316 review: a window that holds no time would make every episode the only one.
+TEST(ZeroCopySession, ANonPositiveUnknownSetWindowIsRefusedAtOpen) {
+    for (const auto window : {0ms, -1ms}) {
+        Harness harness;
+        auto config = harness.config();
+        config.timing.unknown_set_window = window;
+        const auto opened = ZeroCopySession::open(harness.runtime(), std::move(config));
+        ASSERT_FALSE(opened.has_value());
+        EXPECT_EQ(opened.error().code(), ErrorCode::invalid_argument);
+    }
+}
+
 TEST(ZeroCopySession, AMissingPictureLeavesTheEndDrainIncompleteAndCounted) {
     test::MockKnobs knobs;
     knobs.drop_timestamp = 17; // the second stream AU
