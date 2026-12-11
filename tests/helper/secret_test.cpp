@@ -101,13 +101,13 @@ TEST_F(SecretLifetime, CopyAssignmentWipesReplacedPasswordBeforeStorageReuse) {
     ApSnapshot target{{"ssid", sentinel, "bssid", "ip", 5277, 1}};
     const ApSnapshot source{{"ssid", "replacement", "bssid", "ip", 5277, 2}};
     target = source;
-    EXPECT_GE(secret_strings, 1); EXPECT_EQ(target.password, "replacement");
+    EXPECT_GE(secret_strings, 1); EXPECT_TRUE(target.password == "replacement");
 }
 TEST_F(SecretLifetime, MoveAssignmentWipesReplacedPasswordBeforeStorageRelease) {
     ApSnapshot target{{"ssid", sentinel, "bssid", "ip", 5277, 1}};
     ApSnapshot source{{"ssid", "replacement", "bssid", "ip", 5277, 2}};
     target = std::move(source);
-    EXPECT_GE(secret_strings, 1); EXPECT_EQ(target.password, "replacement");
+    EXPECT_GE(secret_strings, 1); EXPECT_TRUE(target.password == "replacement");
 }
 TEST_F(SecretLifetime, SmallStringMoveWipesSourceAndAssignmentWipesOldInlineSecret) {
     ApSnapshot source{{"ssid", sentinel.substr(0, 8), "bssid", "ip", 5277, 1}};
