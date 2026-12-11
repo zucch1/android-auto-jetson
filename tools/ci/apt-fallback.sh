@@ -30,7 +30,21 @@ use_primary_archive() {
   sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update
 }
 
+# The jobs install only Ubuntu packages. Third-party sources baked into
+# the runner image (e.g. packages.microsoft.com) can fail the update under
+# --error-on=any (a 403 seen on 2026-12-11) without being needed, so they
+# are set aside first: apt ignores files that don't end in .list/.sources.
+drop_third_party_sources() {
+  local f
+  for f in "$apt_config_dir"/sources.list.d/*.list "$apt_config_dir"/sources.list.d/*.sources; do
+    [ -e "$f" ] || continue
+    [ "${f##*/}" = ubuntu.sources ] && continue
+    sudo mv "$f" "$f.disabled"
+  done
+}
+
 apt_update() {
+  drop_third_party_sources
   if ! sudo timeout "$APT_UPDATE_S" apt-get "${apt_opts[@]}" --error-on=any update; then
     use_primary_archive update
   fi

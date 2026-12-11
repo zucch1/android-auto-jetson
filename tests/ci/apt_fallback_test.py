@@ -24,6 +24,10 @@ case $1 in
     [[ $# == 5 && $5 == "$APT_CONFIG_DIR/sources.list.d/ubuntu.sources" ]] || exit 98
     printf 'rewrite direct source\n' >> "$TRACE"
     ;;
+  mv)
+    [[ $# == 3 && $2 == "$APT_CONFIG_DIR/sources.list.d/"* && $3 == "$2.disabled" ]] || exit 98
+    printf 'disable %s\n' "${2##*/}" >> "$TRACE"
+    ;;
   apt-get|timeout) ;;
   *) exit 98 ;;
 esac
@@ -61,6 +65,7 @@ FALLBACK_UPDATE = f'fallback 17 {APT_OPTS} --error-on=any update'
 FALLBACK_DOWNLOAD = f'fallback 23 {APT_OPTS} --download-only install {PACKAGES}'
 INSTALL = f'untimed {APT_OPTS} --no-download install {PACKAGES}'
 SWITCH = ['rewrite mirror list', 'rewrite direct source']
+DISABLE = 'disable microsoft-prod.list'
 
 
 class AptFallbackTest(unittest.TestCase):
@@ -73,7 +78,7 @@ class AptFallbackTest(unittest.TestCase):
                 stub = commands / name
                 stub.write_text('#!/bin/bash\nset -euo pipefail\n' + body, encoding='utf-8')
                 stub.chmod(0o755)
-            for name in ('tee', 'sed'):
+            for name in ('tee', 'sed', 'mv'):
                 (commands / name).symlink_to(shutil.which(name, path='/usr/bin:/bin'))
 
             apt = root / 'etc' / 'apt'
@@ -82,6 +87,9 @@ class AptFallbackTest(unittest.TestCase):
             mirrors = apt / 'apt-mirrors.txt'
             mirrors.write_text(MIRROR + '\n', encoding='utf-8')
             sources.write_text(f'URIs: {MIRROR}\n', encoding='utf-8')
+            third_party = sources.parent / 'microsoft-prod.list'
+            third_party.write_text('deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n',
+                                   encoding='utf-8')
             trace = root / 'trace'
             trace.touch()
 
@@ -105,7 +113,10 @@ class AptFallbackTest(unittest.TestCase):
             )
             output = done.stdout + done.stderr
             self.assertEqual(done.returncode, status, output)
-            self.assertEqual(trace.read_text(encoding='utf-8').splitlines(), expected, output)
+            self.assertEqual(trace.read_text(encoding='utf-8').splitlines(),
+                             [DISABLE, *expected], output)
+            self.assertFalse(third_party.exists())
+            self.assertTrue(third_party.with_name('microsoft-prod.list.disabled').exists())
             uri = ARCHIVE if switched else MIRROR
             self.assertEqual(mirrors.read_text(encoding='utf-8'), uri + '\n')
             self.assertEqual(sources.read_text(encoding='utf-8'), f'URIs: {uri}\n')
