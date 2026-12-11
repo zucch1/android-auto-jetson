@@ -8,6 +8,7 @@
 #include "probe_core.hpp"
 
 #include <cstdlib>
+#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -37,10 +38,14 @@ inline std::vector<std::uint8_t> read(const std::filesystem::path& path) {
 
 // A software-encoded clip and its software decode. Variant 'a' and 'b' have
 // the same size and different parameter sets (the probe's choices).
+// `filter`, when set, is a gst-launch fragment placed after the source (it
+// must end in raw video the caps below accept), e.g. to pad a margin.
 inline std::unique_ptr<Clip> clip(protocol::VideoCodec codec, unsigned width, unsigned height, unsigned frames, char variant = 'a',
-                           const char* pattern = "smpte") {
+                           const char* pattern = "smpte", std::string_view filter = {}) {
     const std::string name = std::string{codec == protocol::VideoCodec::h264 ? "h264" : "h265"} + "-" + std::to_string(width)
-        + "x" + std::to_string(height) + "-" + std::to_string(frames) + variant + pattern;
+        + "x" + std::to_string(height) + "-" + std::to_string(frames) + variant
+        + std::to_string(std::hash<std::string_view>{}(pattern))
+        + (filter.empty() ? std::string{} : "-" + std::to_string(std::hash<std::string_view>{}(filter)));
     const char* tmp = std::getenv("TMPDIR");
     const std::filesystem::path directory = std::filesystem::path{tmp != nullptr ? tmp : "/tmp"} / "aa-gpu-hw";
     std::filesystem::create_directories(directory);
@@ -54,7 +59,8 @@ inline std::unique_ptr<Clip> clip(protocol::VideoCodec codec, unsigned width, un
             + (variant == 'a' ? "qp=22" : "qp=34:sao=0:cbqpoffs=2") + " ! h265parse";
     const std::string caps = std::string{"video/x-"} + (h264 ? "h264" : "h265") + ",stream-format=byte-stream,alignment=au";
     const std::string source = "gst-launch-1.0 -q videotestsrc num-buffers=" + std::to_string(frames)
-        + " pattern=" + pattern + " horizontal-speed=4 ! video/x-raw,format=I420,width=" + std::to_string(width)
+        + " pattern=" + pattern + " horizontal-speed=4 ! "
+        + (filter.empty() ? std::string{} : std::string{filter} + " ! ") + "video/x-raw,format=I420,width=" + std::to_string(width)
         + ",height=" + std::to_string(height) + ",framerate=30/1,colorimetry=bt709 ! " + encoder + " ! " + caps
         + " ! filesink location=" + stream.string();
     const std::string decode = "gst-launch-1.0 -q filesrc location=" + stream.string() + " ! "

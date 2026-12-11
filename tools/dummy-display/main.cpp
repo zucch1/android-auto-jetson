@@ -550,6 +550,10 @@ int display_main(int argc, char** argv) {
     bool contract_runtime_settings = false;
     std::uint64_t video_projection = 0;
     bool path_running = false;
+    // The unavailable-profile notice (#347). Every end of a wait interrupts
+    // it, so a reply to an older query cannot bring it back (#353).
+    aa::display::ProfileNoticeMonitor profile_notice;
+    const auto show_notice = [&widget](const std::string& text) { widget.set_notice(text); };
     std::string recommended_path;
     aa::display::VideoPathReportQueue path_reports;
     const auto report_path = [&](std::string_view actual, std::string_view cause) {
@@ -740,6 +744,7 @@ int display_main(int argc, char** argv) {
         effective_path.store(selected);
         telemetry_path.opened(selected);
         path_running = true;
+        profile_notice.interrupt(show_notice);
         const bool legacy_fallback = effective_config.backend == aa::consumer::DecodeBackend::automatic &&
                                      selected == VideoPath::software;
         report_path(video_path_name(selected), legacy_fallback ? "hardware_unavailable" : "");
@@ -765,6 +770,8 @@ int display_main(int argc, char** argv) {
     QTimer margins_timer;
     margins_timer.setInterval(250);
     bool margins_pending = false;
+    // Why the stored margins are not in use (offer_unchecked, #346).
+    aa::display::MarginsReasonLine margins_reason;
     QObject::connect(&margins_timer, &QTimer::timeout, [&] {
         if (!margins_pending && controller->state() != DisplayState::projecting) return;
         const auto status = client->poll_content_margins_status();
@@ -772,6 +779,11 @@ int display_main(int argc, char** argv) {
         const auto& fields = *status.value();
         widget.set_content_margins(aa::display::effective_margins(fields));
         const auto outcome = fields.find("outcome");
+        if (!margins_pending) {
+            if (const auto line = margins_reason.observe(fields, widget.error_text().toStdString())) {
+                widget.set_error(*line);
+            }
+        }
         if (!margins_pending || outcome == fields.end() || outcome->second == "pending") return;
         margins_pending = false;
         margins_timer.setInterval(250);
@@ -784,6 +796,7 @@ int display_main(int argc, char** argv) {
         margins_timer.stop();
         margins_timer.setInterval(250);
         margins_pending = false;
+        margins_reason.reset();
         widget.set_margin_shortcuts({});
         widget.set_day_night_shortcuts({});
         widget.set_content_margins(std::nullopt);
@@ -983,7 +996,6 @@ int display_main(int argc, char** argv) {
     QShortcut wireless_shortcut{QKeySequence{Qt::Key_F9}, &widget};
     QObject::connect(&wireless_shortcut, &QShortcut::activated, [&] { toggle_receiver_option("wireless"); });
 
-    aa::display::ProfileNoticeMonitor profile_notice;
     const auto choose_video = [&](bool path) {
         if (!accepting_work()) return;
         if (!client || !contract_video_settings) {
@@ -1035,6 +1047,8 @@ int display_main(int argc, char** argv) {
         const auto& value = values[static_cast<std::size_t>(row)];
         const auto result = path ? client->set_video_path(value) : client->set_video_profile(value);
         widget.set_error(result ? "Saved for the next session" : "Could not save video settings");
+        // A replaced profile ends the refusal the notice names.
+        if (result && !path) profile_notice.interrupt(show_notice);
     };
     // A projection with no decoder yet may be waiting on a saved profile the
     // receiver no longer offers (#347). The monitor reads GetVideoSettings with
@@ -1056,7 +1070,7 @@ int display_main(int argc, char** argv) {
                 if (!client) return aa::Error{aa::ErrorCode::transport_closed};
                 return client->poll_video_options();
             },
-            [&](const std::string& text) { widget.set_notice(text); });
+            show_notice);
     });
     profile_timer.start();
     // Apply now (#221, 1.10.0): F4 applies the saved settings to the running
@@ -1171,6 +1185,7 @@ int display_main(int argc, char** argv) {
                         // A queued registration/stop signal may predate a newer StartProjection.
                         if (const auto snapshot = client->get_state(); snapshot) {
                             controller->observe_projection_state(snapshot.value());
+                            if (controller->state() != DisplayState::projecting) profile_notice.interrupt(show_notice);
                             if (controller->state() == DisplayState::idle) reset_video_projection();
                             widget.set_status(controller->state());
                         }
@@ -1241,6 +1256,10 @@ int display_main(int argc, char** argv) {
 #endif
             const auto state = controller->state();
             if (state != previous_state) widget.set_status(state);
+            // A confirmed stop ends the wait before the next notice tick (#353).
+            if (previous_state == DisplayState::projecting && state != DisplayState::projecting) {
+                profile_notice.interrupt(show_notice);
+            }
             if (state != previous_state && (state == DisplayState::idle || state == DisplayState::unavailable)) {
                 // The decoder closed with its projection (also without a video plan).
                 telemetry_path.reset();

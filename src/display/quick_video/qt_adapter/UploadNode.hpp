@@ -5,7 +5,9 @@
 
 #include <QMatrix4x4>
 #include <QSGRenderNode>
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -170,6 +172,27 @@ struct CropClamp final {
     double high = start + length - half;
     if (low > high) low = high = start + length / 2.0;
     return {static_cast<float>(low), static_cast<float>(high)};
+}
+
+// Review of #355: an external NV12 texture (zero copy) is one sampler, so the
+// driver may filter the half-resolution chroma plane around the luma sample
+// point before converting to RGB. Filtered, each edge that borders a cropped
+// margin is also inset by half a chroma texel, so no chroma texel lying wholly
+// in the margin gets weight; a chroma texel shared by a margin and a content
+// pixel is the content pixel's own chroma and stays. An edge at the texture
+// border has nothing outside to blend and keeps the luma inset. Unfiltered
+// (drawn 1:1), the nearest luma texel's own chroma is sampled: luma inset only.
+[[nodiscard]] inline CropClamp external_crop_clamp(double start, double length, double texels, bool filtered) {
+    auto clamp = crop_clamp(start, length, texels);
+    if (!filtered || texels <= 0) return clamp;
+    const auto chroma = crop_clamp(start, length, std::ceil(texels / 2.0));
+    constexpr double kEdge = 1e-9;
+    if (start > kEdge) clamp.min = std::max(clamp.min, chroma.min);
+    if (start + length < 1.0 - kEdge) clamp.max = std::min(clamp.max, chroma.max);
+    if (clamp.min > clamp.max) {
+        clamp.min = clamp.max = static_cast<float>(start + length / 2.0);
+    }
+    return clamp;
 }
 
 } // namespace aa::display::quick_video

@@ -730,6 +730,9 @@ core::Result<std::map<std::string, std::string>> ControlBusClient::get_display_d
 
 core::Result<void> ControlBusClient::set_display_description(const std::map<std::string, std::string>& fields) {
     if (!impl_) return Error{ErrorCode::transport_closed};
+    // A new description clears offer_refused: a margins snapshot requested
+    // before it could still report the cleared reason (#355).
+    impl_->cancel_query(kMarginsStatus);
     MessageWriter body;
     body.put_string_map(fields);
     const auto reply = impl_->exchange("SetDisplayDescription", "a{ss}", body);

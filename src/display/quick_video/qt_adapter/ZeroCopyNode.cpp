@@ -437,23 +437,14 @@ void ZeroCopyScene::render(const QSGRenderNode::RenderState& state, const QSGRen
     // t = 0 is allocation row 0 (E5): it goes to the item's top edge.
     const GLfloat positions[] = {left, top, right, top, left, bottom, right, bottom};
     // The crop (review of #351) is scaled onto the whole rect, and samples are
-    // clamped to the centres of its edge texels so filtering never reads the
-    // stream margins around it.
+    // clamped inside it so filtering never reads the stream margins around it
+    // (external_crop_clamp, #355).
     const auto crop_left = static_cast<GLfloat>(crop.left());
     const auto crop_right = static_cast<GLfloat>(crop.left() + crop.width());
     const auto crop_top = static_cast<GLfloat>(crop.top());
     const auto crop_bottom = static_cast<GLfloat>(crop.top() + crop.height());
     const GLfloat coordinates[] = {crop_left, crop_top, crop_right, crop_top,
                                    crop_left, crop_bottom, crop_right, crop_bottom};
-    const auto clamp_x = crop_clamp(crop.left(), crop.width(), draw->frame.visible.width);
-    const auto clamp_y = crop_clamp(crop.top(), crop.height(), draw->frame.visible.height);
-    program->setUniformValue("uv_min", QVector2D(clamp_x.min, clamp_y.min));
-    program->setUniformValue("uv_max", QVector2D(clamp_x.max, clamp_y.max));
-    program->setUniformValue("transform", *state.projectionMatrix() * model);
-    program->setUniformValue("opacity", static_cast<float>(node.inheritedOpacity()));
-    program->setUniformValue("picture", 0);
-    f.glActiveTexture(GL_TEXTURE0);
-    f.glBindTexture(kTextureExternal, draw->import.texture);
     // Drawn 1:1, sample the nearest texel, as the known-frame check and the
     // gpu_upload shader do (§16 gate 1: no filtering of the reference); scaled,
     // filter linearly.
@@ -465,6 +456,16 @@ void ZeroCopyScene::render(const QSGRenderNode::RenderState& state, const QSGRen
     const bool one_to_one = std::abs(drawn_width - crop.width() * draw->frame.visible.width) < 0.5
         && std::abs(drawn_height - crop.height() * draw->frame.visible.height) < 0.5;
     const GLint filter = one_to_one ? GL_NEAREST : GL_LINEAR;
+    // Filtered, the clamp also keeps chroma off the margin (#355).
+    const auto clamp_x = external_crop_clamp(crop.left(), crop.width(), draw->frame.visible.width, !one_to_one);
+    const auto clamp_y = external_crop_clamp(crop.top(), crop.height(), draw->frame.visible.height, !one_to_one);
+    program->setUniformValue("uv_min", QVector2D(clamp_x.min, clamp_y.min));
+    program->setUniformValue("uv_max", QVector2D(clamp_x.max, clamp_y.max));
+    program->setUniformValue("transform", *state.projectionMatrix() * model);
+    program->setUniformValue("opacity", static_cast<float>(node.inheritedOpacity()));
+    program->setUniformValue("picture", 0);
+    f.glActiveTexture(GL_TEXTURE0);
+    f.glBindTexture(kTextureExternal, draw->import.texture);
     f.glTexParameteri(kTextureExternal, GL_TEXTURE_MIN_FILTER, filter);
     f.glTexParameteri(kTextureExternal, GL_TEXTURE_MAG_FILTER, filter);
     f.glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, positions);

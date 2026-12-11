@@ -86,7 +86,7 @@ struct Rig {
     std::unique_ptr<DecodeSession> session;
     std::uint64_t latest{};
 
-    void start(unsigned frames) {
+    void start(unsigned frames, std::shared_ptr<const gpu::hardware::Clip> clip_override = {}) {
         const protocol::VideoProfile profile{kWidth, kHeight, 30};
         const auto file = qualification_file();
         auto prepared = zero_copy::prepare(file, std::span{&profile, 1}, /*enable_prewarm=*/true);
@@ -98,7 +98,8 @@ struct Rig {
                                                 : gpu::OpenAdmission::production);
         std::cout << "[hw] admission " << (file ? "qualification_harness (file)" : "production (shipped allowlist)")
                   << std::endl;
-        fixture = gpu::hardware::clip(protocol::VideoCodec::h264, kWidth, kHeight, frames);
+        fixture = clip_override ? std::move(clip_override)
+                                : gpu::hardware::clip(protocol::VideoCodec::h264, kWidth, kHeight, frames);
         ASSERT_NE(fixture, nullptr);
         window.setColor(Qt::black);
         window.resize(kWidth, kHeight);
@@ -261,6 +262,63 @@ TEST(ZeroCopyQuickHardware, TheItemPaintsTheDecodersAllocationPixelExactly) {
     EXPECT_EQ(counters.quarantined, 0U);
     EXPECT_GT(counters.fences, 0U);
     EXPECT_EQ(counters.images_created, counters.images_destroyed);
+    rig.window.close();
+}
+
+// #355: scaled, the cropped pane's last column takes no colour from a
+// contrasting margin. The clip is a solid blue picture with a 4 px red right
+// margin, so chroma texels 638 and 639 are wholly margin. Without the
+// crop-aware clamp a bilinear chroma tap at the last pane column would weight
+// texel 638 by about a quarter, pulling red up by tens of levels.
+TEST(ZeroCopyQuickHardware, AScaledCropTakesNoChromaFromTheMargin) {
+    if (!hardware_requested()) {
+        GTEST_SKIP() << "set AA_GPU_HW_TESTS=1 on the Jetson";
+    }
+    constexpr unsigned kFrames = 4;
+    constexpr unsigned kContent = kWidth - 4;
+    std::shared_ptr<const gpu::hardware::Clip> edge = gpu::hardware::clip(
+        protocol::VideoCodec::h264, kWidth, kHeight, kFrames, 'a', "solid-color foreground-color=0xff2040c0",
+        "video/x-raw,format=I420,width=1276,height=720 ! videobox right=-4 fill=red");
+    ASSERT_NE(edge, nullptr) << "gst-launch could not make the edge clip";
+    Rig rig;
+    rig.start(kFrames, edge);
+    ASSERT_FALSE(HasFatalFailure());
+    // Scaled down (linear filtering), the pane shows columns 0..1275 only.
+    constexpr int kDrawnWidth = 957;
+    constexpr int kDrawnHeight = 540;
+    rig.item->setSize(QSizeF(kDrawnWidth, kDrawnHeight));
+    rig.item->set_source_crop(QRectF(0, 0, static_cast<double>(kContent) / kWidth, 1));
+    for (std::size_t i = 0; i < kFrames; ++i) {
+        ASSERT_TRUE(rig.step(i)) << i;
+    }
+    static_cast<void>(events_until([] { return false; }, 50ms));
+    const auto pixels = rgba_of(rig.window.grabWindow());
+    const auto expected = gpu_probe::i420_to_rgba(rig.fixture->references[kFrames - 1].data(), kWidth, kHeight,
+                                                  gpu_probe::Matrix::bt709);
+    // Mean colour of a column over the middle rows (away from the corners).
+    const auto mean = [](const std::vector<std::uint8_t>& rgba, unsigned stride, unsigned column, unsigned rows,
+                         unsigned channel) {
+        double sum = 0;
+        for (unsigned row = rows / 4; row < rows * 3 / 4; ++row) {
+            sum += rgba[(static_cast<std::size_t>(row) * stride + column) * 4 + channel];
+        }
+        return sum / (rows / 2);
+    };
+    for (unsigned channel = 0; channel < 3; ++channel) {
+        const double drawn = mean(pixels, kWidth, kDrawnWidth - 1, kDrawnHeight, channel);
+        const double inside = mean(pixels, kWidth, kDrawnWidth / 2, kDrawnHeight, channel);
+        const double reference = mean(expected, kWidth, kContent - 1, kHeight, channel);
+        std::cout << "[hw] edge channel " << channel << " last " << drawn << " middle " << inside << " reference "
+                  << reference << std::endl;
+        EXPECT_NEAR(drawn, reference, 6.0) << "channel " << channel;
+        EXPECT_NEAR(drawn, inside, 6.0) << "channel " << channel;
+    }
+    rig.session->close();
+    rig.item->clear_upload();
+    EXPECT_TRUE(rig.retired(3s));
+    for (const auto& fault : rig.faults) {
+        ADD_FAILURE() << "render fault " << fault;
+    }
     rig.window.close();
 }
 

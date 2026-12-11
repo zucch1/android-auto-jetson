@@ -1719,6 +1719,9 @@ TEST(BusBoundary, VideoSettingsDeclareEveryOfferBeginPhoneCanReturn) {
         for (const auto path : {aa::ipc::kAutomaticVideo, aa::ipc::kSoftwareVideo, aa::ipc::kCopyVideo,
                                 aa::ipc::kZeroCopyVideo}) {
             ASSERT_TRUE(settings.set_path(path)) << path;
+            // Activate the saved path, as StartProjection does, so a branch
+            // keyed on the projection's path is exercised too (#346).
+            settings.begin_projection();
             for (const auto& name : settings_names) {
                 ASSERT_TRUE(settings.set_profile(name)) << name;
                 for (const auto& viewport : viewports) {
@@ -1730,6 +1733,7 @@ TEST(BusBoundary, VideoSettingsDeclareEveryOfferBeginPhoneCanReturn) {
                         << (viewport ? viewport->height : 0) << '@' << (viewport ? viewport->dpi : 0);
                 }
             }
+            settings.end_projection();
         }
     }
 
@@ -1826,6 +1830,63 @@ TEST(BusBoundary, ContentMarginsStatusReportsARefusedSessionStart) {
     ASSERT_TRUE(margins.begin(std::array{primary, fallback}));
     EXPECT_FALSE(client.value().get_content_margins_status().value().contains("reason"));
     EXPECT_EQ(refusals, 1);
+}
+
+// #355: a margins status poll queued while offer_refused is set must not
+// report it after SetDisplayDescription has cleared it.
+TEST(BusBoundary, DisplayDescriptionSetterDropsAQueuedMarginsStatus) {
+    using Margins = aa::config::ContentMargins;
+    constexpr aa::config::ScreenExtent primary{1280, 720};
+    constexpr aa::config::ScreenExtent fallback{800, 480};
+    auto directory = (std::filesystem::temp_directory_path() / "aa-description-poll-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    struct Cleanup {
+        const std::string& path;
+        ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+    } cleanup{directory};
+    aa::config::Screen operator_screen;
+    operator_screen.margins = aa::config::ScreenInsets{0, 0, 950, 0};
+    Margins margins{operator_screen, {{primary, fallback}}};
+    aa::ipc::DisplaySettings settings(std::filesystem::path(directory) / "display-description", operator_screen,
+                                      false, margins);
+    ASSERT_TRUE(settings.load());
+    aa::ipc::ProjectionPolicy policy{.ready = true, .display = &settings};
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones, nullptr, {}, &policy, {}, &margins});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    EXPECT_EQ(client.value().set_content_margins({primary, {0, 0, 0, 0}}).value(), "next_session");
+    auto described = operator_screen;
+    described.width_margin = 100;
+    ASSERT_TRUE(margins.set_baseline(described));
+    ASSERT_EQ(margins.begin(std::array{fallback, primary}), std::nullopt);
+    margins.end();
+    ASSERT_EQ(client.value().get_content_margins_status().value().at("reason"), "offer_refused");
+
+    // Queue a poll and let the receiver answer it while the reason is set.
+    const auto queued = client.value().poll_content_margins_status();
+    ASSERT_TRUE(queued);
+    ASSERT_FALSE(queued.value());
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    ASSERT_TRUE(client.value().set_display_description({{"density", "automatic"}}));
+    EXPECT_FALSE(client.value().get_content_margins_status().value().contains("reason"));
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        static_cast<void>(client.value().wait_signal(aa::core::Milliseconds{10}));
+        const auto status = client.value().poll_content_margins_status();
+        ASSERT_TRUE(status);
+        if (status.value()) {
+            EXPECT_FALSE(status.value()->contains("reason"));
+            return;
+        }
+    }
+    ADD_FAILURE() << "The status poll never completed";
 }
 
 TEST(BusBoundary, ContentMarginsStatusReportsARequestSkippedAtSessionStart) {

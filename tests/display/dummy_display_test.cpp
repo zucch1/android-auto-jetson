@@ -2164,6 +2164,82 @@ TEST(DummyDisplayContractRender, ProfileNoticeMonitorPollsWithoutBlocking) {
     EXPECT_EQ(settings_polls, settings_before);
 }
 
+// #346: offer_unchecked replaces "Restart projection to apply." and clears
+// when the key disappears, without overwriting later feedback.
+TEST(DummyDisplayContractRender, MarginsReasonLineShowsAndClearsTheFallbackReason) {
+    aa::display::MarginsReasonLine line;
+    const std::map<std::string, std::string> unchecked{{"outcome", "next_session"}, {"reason", "offer_unchecked"}};
+    const std::map<std::string, std::string> clean{{"outcome", "next_session"}};
+    EXPECT_EQ(line.observe(clean, "Margins saved. Restart projection to apply."), std::nullopt);
+    EXPECT_EQ(line.observe(unchecked, "Margins saved. Restart projection to apply."),
+              "Margins not applied (offer_unchecked)");
+    // Repeated polls leave other feedback in place.
+    EXPECT_EQ(line.observe(unchecked, "Saved for the next session"), std::nullopt);
+    EXPECT_EQ(line.observe(clean, "Saved for the next session"), std::nullopt);
+    EXPECT_EQ(line.observe(unchecked, ""), "Margins not applied (offer_unchecked)");
+    EXPECT_EQ(line.observe(clean, "Margins not applied (offer_unchecked)"), "");
+    EXPECT_EQ(line.observe(clean, ""), std::nullopt);
+}
+
+// #353: a reply to a query sent before a stop, a profile save or a decoder
+// start never brings the notice back, even when a new wait has begun.
+TEST(DummyDisplayContractRender, ProfileNoticeMonitorDropsRepliesFromAnEndedWait) {
+    using Monitor = aa::display::ProfileNoticeMonitor;
+    using Settings = Monitor::Settings;
+    using Options = Monitor::Options;
+    const Settings refused{{"profile.status", "profile_unavailable"}, {"session.profile", "1920x1080@60:h264"}};
+    const Settings idle{{"profile.status", "idle"}};
+    std::optional<Settings> settings_reply;
+    std::optional<Options> options_reply;
+    int settings_polls = 0;
+    const auto poll_settings = [&]() -> aa::core::Result<std::optional<Settings>> {
+        ++settings_polls;
+        return std::exchange(settings_reply, std::nullopt);
+    };
+    const auto poll_options = [&]() -> aa::core::Result<std::optional<Options>> {
+        return std::exchange(options_reply, std::nullopt);
+    };
+    std::string notice_line;
+    const auto show = [&](const std::string& text) { notice_line = text; };
+    Monitor::Clock::time_point now{std::chrono::seconds{10}};
+    const auto step = [&](Monitor& monitor, bool waiting) {
+        now += std::chrono::milliseconds{250};
+        monitor.tick(waiting, now, poll_settings, poll_options, show);
+    };
+
+    for (const bool tick_between : {false, true}) {
+        SCOPED_TRACE(tick_between ? "a not-waiting tick ran" : "restart before the next tick");
+        Monitor monitor;
+        step(monitor, true);
+        settings_reply = refused;
+        options_reply = Options{};
+        step(monitor, true);
+        ASSERT_NE(notice_line, "");
+        // The next refresh is queued and still outstanding when projection stops.
+        now += Monitor::kRefresh;
+        step(monitor, true);
+        const auto polls = settings_polls;
+        monitor.interrupt(show);
+        EXPECT_EQ(notice_line, "");
+        if (tick_between) step(monitor, false);
+        // Projection restarts with an offered profile; the old reply lands.
+        settings_reply = refused;
+        step(monitor, true);
+        EXPECT_EQ(notice_line, "") << "stale reply shown";
+        EXPECT_GT(settings_polls, polls);
+        // A fresh query starts at once and reports the new projection.
+        settings_reply = idle;
+        step(monitor, true);
+        EXPECT_EQ(notice_line, "");
+        // A later refusal in the new wait still shows.
+        now += Monitor::kRefresh;
+        settings_reply = refused;
+        step(monitor, true);
+        step(monitor, true);
+        EXPECT_NE(notice_line, "");
+    }
+}
+
 // #350 review: the blocker has its own wrapped line. A failed F12 save shows
 // in the error bar and cannot hide the cause or the F12 hint, down to the
 // widget's 200x120 minimum.
@@ -2189,6 +2265,12 @@ TEST(DummyDisplayContractRender, ProfileNoticeStaysReadableBesideSaveFeedbackAtS
         const auto shown = lines.join(' ').toStdString();
         EXPECT_NE(shown.find("1920x1080@60:h264 is unavailable."), std::string::npos) << shown;
         EXPECT_NE(shown.find("Press F12"), std::string::npos) << shown;
+        // #353: the waiting screen keeps its projection status in view.
+        const auto status = widget.placeholder_status_rect();
+        EXPECT_FALSE(status.isEmpty());
+        EXPECT_GE(status.top(), 0);
+        EXPECT_LE(status.bottom(), widget.notice_rect().top() - 1);
+        EXPECT_FALSE(status.intersects(widget.notice_rect()));
     }
     EXPECT_EQ(widget.minimumSize(), (QSize{200, 120}));
     widget.set_notice({});
@@ -2663,6 +2745,37 @@ TEST(DummyDisplayContractInput, GpuCropStartsAtTheFirstContentColumnWhenScaledDo
     EXPECT_LT(chroma.max, 639.5F / 640);
     // A crop under one texel collapses to its middle.
     const auto narrow = crop_clamp(0.5, 0.0001, 100);
+    EXPECT_FLOAT_EQ(narrow.min, narrow.max);
+}
+
+// #355: the zero-copy texture filters NV12 chroma inside the driver. Scaled,
+// its clamp keeps every sample off chroma texels lying wholly in the margin.
+TEST(DummyDisplayContractInput, ZeroCopyClampKeepsFilteredChromaOffTheMargin) {
+    using aa::display::quick_video::external_crop_clamp;
+    // The 3 px width margin: columns 1..1277 of 1280 are content.
+    const QRectF crop(1.0 / 1280, 0, 1277.0 / 1280, 1);
+    const auto scaled = external_crop_clamp(crop.x(), crop.width(), 1280, true);
+    // Right: chroma texel 639 (columns 1278-1279) is all margin. A bilinear
+    // chroma tap at x (in luma columns) weights texel 639 by max(0, x/2 - 638.5).
+    EXPECT_FLOAT_EQ(scaled.max, 1277.0F / 1280);
+    EXPECT_LE(scaled.max * 1280 / 2 - 638.5, 0.0);
+    // Left: texel 0 (margin column 0, content column 1) is column 1's own
+    // chroma and may keep weight.
+    EXPECT_FLOAT_EQ(scaled.min, 2.0F / 1280);
+    // Drawn 1:1 (nearest): the luma clamp, unchanged.
+    const auto exact = external_crop_clamp(crop.x(), crop.width(), 1280, false);
+    EXPECT_FLOAT_EQ(exact.min, 1.5F / 1280);
+    EXPECT_FLOAT_EQ(exact.max, 1277.5F / 1280);
+    // An edge at the texture border keeps the luma inset.
+    const auto whole = external_crop_clamp(0, 1, 720, true);
+    EXPECT_FLOAT_EQ(whole.min, 0.5F / 720);
+    EXPECT_FLOAT_EQ(whole.max, 719.5F / 720);
+    // An even 4 px right margin: no tap reaches texel 638 (columns 1276-1277).
+    const auto even = external_crop_clamp(0, 1276.0 / 1280, 1280, true);
+    EXPECT_FLOAT_EQ(even.max, 1275.0F / 1280);
+    EXPECT_LE(even.max * 1280 / 2 - 637.5, 0.0);
+    // Under two texels it collapses to the middle.
+    const auto narrow = external_crop_clamp(0.5, 1.0 / 1280, 1280, true);
     EXPECT_FLOAT_EQ(narrow.min, narrow.max);
 }
 
