@@ -7202,6 +7202,48 @@ TEST_F(AudioPipelineRoute, WiredDefaultsPlayOnThroughASinkThatStoodStill) {
     }
 }
 
+TEST_F(AudioPipelineRoute, WiredDefaultsHoldTheExactBlockedShareOfALongRetime) {
+    constexpr std::int64_t blocked = 600'000 * kMs;
+    constexpr std::int64_t dry = 200'000 * kMs;
+    std::int64_t clock = 0;
+    WiredRoute route{{}, [&clock](aa::audio::RouterConfig& config) {
+        config.clock = [&clock] { return aa::core::Nanoseconds{clock}; };
+    }};
+    ASSERT_TRUE(route.router);
+    clock = route.start;
+    const auto submit = [&] {
+        const auto pcm = tone_pcm(0, kA26Frames);
+        const aa::core::Nanoseconds receipt{clock};
+        return route.router->submit(make_message(aa::protocol::ChannelRole::media_audio,
+                                                 ++route.media_chunks, receipt, pcm), receipt);
+    };
+    ASSERT_TRUE(submit());
+    ASSERT_TRUE(submit());
+    std::int64_t held = 0;
+    route.sink->on_hold = [&](aa::core::Nanoseconds by) {
+        held = by.count;
+        return true;
+    };
+    route.sink->during_write = [&] { clock = route.start + 60 * kMs + kA26ChunkNs + blocked; };
+    auto first = route.router->render_step();
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(first.value().pending);
+    route.sink->during_write = {};
+    clock += dry;
+    ASSERT_TRUE(route.drain());
+    // The sink held three quarters of the lateness, so it also holds 15 ms
+    // of the 20 ms lead. The old second chunk is cut and fresh audio plays.
+    EXPECT_EQ(held, blocked + 15 * kMs);
+    EXPECT_EQ(route.stats().playout_retimed.count, blocked + dry + 20 * kMs);
+    EXPECT_EQ(route.stats().frames_overflowed, kA26Frames);
+    ASSERT_TRUE(submit());
+    ASSERT_TRUE(route.drain());
+    EXPECT_EQ(route.stats().playout_retimes, 1U);
+    EXPECT_EQ(route.stats().frames_retained, 2 * kA26Frames);
+    ASSERT_FALSE(route.sink->write_ns.empty());
+    EXPECT_GE(route.sink->write_ns.back(), clock);
+}
+
 // A sink that cannot hold still cascades after a pause (as d0c5b41 did with
 // pulsesink) until the 2 s bound cuts. That cut can take a role's whole queue
 // in one step; d0c5b41 then planned the runs it had just popped and crashed.

@@ -8007,7 +8007,8 @@ TEST(WiredReceiver, LosslessBoundGoesByEachSharedPacketsReceipt) {
 // output of a decode to the earliest run that had any, and the audio of parents
 // that had none went by a later receipt: stale audio played past the 2 s bound.
 // Each packet's value says which it was, so every frame that plays is checked
-// against its own packet's receipt.
+// against its own packet's receipt. The 2,250 ms case also checks that a stall
+// longer than the bound triggers a retime before any of the voice is written.
 TEST(WiredReceiver, LosslessBoundJudgesResampledVoiceByEachSourcesReceipt) {
     struct Case {
         aa::protocol::ChannelRole role;
@@ -8022,6 +8023,7 @@ TEST(WiredReceiver, LosslessBoundJudgesResampledVoiceByEachSourcesReceipt) {
     for (const Case c : {Case{guidance, 1.0, 20, 44, 2'030, 10}, Case{system, 0.5, 20, 44, 2'030, 10},
                          Case{guidance, 1.0, 20, 108, 2'030, 10}, Case{guidance, 1.0, 39, 89, 2'090, 30},
                          Case{guidance, 1.0, 0, 64, 2'100, 34}, Case{guidance, 1.0, 0, 128, 2'100, 34},
+                         Case{guidance, 1.0, 0, 128, 2'250, 84},
                          Case{guidance, 1.0, 20, 44, 1'950, 0}}) {
         SCOPED_TRACE(std::to_string(c.old_packets) + "+" + std::to_string(c.new_packets) + " role " +
                      std::to_string(static_cast<unsigned>(c.role)) + " head " + std::to_string(c.head_ms));

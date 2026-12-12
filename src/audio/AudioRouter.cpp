@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -27,6 +28,16 @@
 
 namespace aa::audio {
 namespace {
+
+using WideNanoseconds = __int128_t;
+
+[[nodiscard]] std::int64_t clamp_nanoseconds(WideNanoseconds ns) noexcept {
+    return static_cast<std::int64_t>(std::clamp<WideNanoseconds>(ns, INT64_MIN, INT64_MAX));
+}
+
+[[nodiscard]] std::int64_t saturating_add_ns(std::int64_t ns, std::int64_t delta) noexcept {
+    return clamp_nanoseconds(static_cast<WideNanoseconds>(ns) + delta);
+}
 
 constexpr std::size_t kRoleCount = 4;
 constexpr std::size_t kMaxAudioPayloadBytes = std::size_t{64} * 1024;
@@ -531,6 +542,16 @@ struct AudioRouter::Impl final {
     // its placements.
     std::int64_t step_ns{};
 
+    [[nodiscard]] bool within_backlog(std::int64_t later, std::int64_t earlier) const noexcept {
+        const auto bound = config.playout.emergency_backlog.count;
+        return later < INT64_MIN + bound || later - bound <= earlier;
+    }
+
+    [[nodiscard]] bool on_receipt_clock(const Run& run) const noexcept {
+        return within_backlog(run.received_ns, run.timestamp.count)
+            && within_backlog(run.timestamp.count, run.received_ns);
+    }
+
     // Lossless: where a fresh run plays instead of at its anchor, arrival + depth,
     // when that (and its slot, plan_playout()) has passed and a late-slot retime does
     // not see to it: there is no timeline to move yet (at most a cut's bookkeeping),
@@ -544,13 +565,8 @@ struct AudioRouter::Impl final {
         const auto arrival = run.timestamp.count;
         if (!lossless() || (timeline_base && !timeline_unwritten && !run.held_back && !stale)
             || arrival > INT64_MAX - depth || arrival + depth >= step_ns) { return {}; }
-        const auto bound = config.playout.emergency_backlog.count;
-        const auto near = [bound](std::int64_t later, std::int64_t earlier) {
-            return later < INT64_MIN + bound || later - bound <= earlier;
-        };
-        if (!near(step_ns, arrival + depth)
-            && !(near(run.received_ns, arrival) && near(arrival, run.received_ns))) { return {}; }
-        return step_ns + std::min(kHoldLeadNs, depth / 2);
+        if (!within_backlog(step_ns, arrival + depth) && !on_receipt_clock(run)) { return {}; }
+        return saturating_add_ns(step_ns, std::min(kHoldLeadNs, depth / 2));
     }
 
     // Frames of committed parents the decoder still owes once `run` is
@@ -875,8 +891,8 @@ struct AudioRouter::Impl final {
 
     static void shift_depths(PlayoutRole& state, std::int64_t by) noexcept {
         for (auto& entry : state.depths) {
-            entry.low += by;
-            entry.high += by;
+            entry.low = saturating_add_ns(entry.low, by);
+            entry.high = saturating_add_ns(entry.high, by);
         }
     }
 
@@ -902,18 +918,18 @@ struct AudioRouter::Impl final {
     // plays that much later. Moves the timeline rather than writing the rest
     // at times that have passed, which a ring buffer throws away.
     void retime(std::int64_t by, std::int64_t held = 0) {
-        timeline_base = core::Nanoseconds{timeline_base->count + by};
+        timeline_base = core::Nanoseconds{saturating_add_ns(timeline_base->count, by)};
         for (std::size_t role = 0; role < kRoleCount; ++role) {
             auto& state = playout[role];
             if (!state.anchored) { continue; }
             shift_depths(state, by);
-            state.offset_ns += by;
+            state.offset_ns = saturating_add_ns(state.offset_ns, by);
             for (auto& run : pending[role]) {
                 if (run.playout && run.playout->mode == PlayoutPlan::Mode::steady) {
-                    run.playout->depth_ns += by;
+                    run.playout->depth_ns = saturating_add_ns(run.playout->depth_ns, by);
                 }
                 if (!run.placed) { continue; }
-                run.playout_offset_ns += by;
+                run.playout_offset_ns = saturating_add_ns(run.playout_offset_ns, by);
                 // The rest of a run already placed (render_step() decides the
                 // others again).
                 const auto used = run.trimmed + run.consumed;
@@ -922,9 +938,9 @@ struct AudioRouter::Impl final {
                                      run.frames - used, cut) || cut == 0) { continue; }
                 run.trimmed += cut;
                 const auto cut_ns = frames_to_ns(cut).count;
-                run.playout_offset_ns -= cut_ns;
+                run.playout_offset_ns = saturating_add_ns(run.playout_offset_ns, -cut_ns);
                 shift_depths(state, -cut_ns);
-                state.offset_ns -= cut_ns;
+                state.offset_ns = saturating_add_ns(state.offset_ns, -cut_ns);
                 report.stats.frames_trimmed += cut;
                 ++report.stats.playout_overflows;
                 report.stats.frames_overflowed += cut;
@@ -932,7 +948,7 @@ struct AudioRouter::Impl final {
         }
         auto& stats = report.stats;
         ++stats.playout_retimes;
-        stats.playout_retimed.count += by;
+        stats.playout_retimed.count = saturating_add_ns(stats.playout_retimed.count, by);
         std::int64_t offset = 0;
         for (std::size_t role = 0; role < kRoleCount; ++role) {
             if (playing(role)) { offset = std::max(offset, playout[role].offset_ns); }
@@ -1182,9 +1198,9 @@ struct AudioRouter::Impl final {
             const auto adjust = frames_to_ns(shifted).count
                 - frames_to_ns(entry.head_trim_frames).count + warped;
             shift_depths(state, adjust);
+            const auto depth = saturating_add_ns(plan.depth_ns, adjust);
             note_depth(state, run, entry.overflow_frames != 0
-                ? std::min(plan.depth_ns + adjust, config.playout.emergency_backlog.count)
-                : plan.depth_ns + adjust);
+                ? std::min(depth, config.playout.emergency_backlog.count) : depth);
             stats.frames_padded += pad;
             if (plan.shed) { stats.frames_shed += entry.head_trim_frames; }
             if (plan.warped_frames < 0) {
@@ -2664,15 +2680,18 @@ core::Result<RenderStep> AudioRouter::render_step() {
         // This piece's slot has passed: the sink ran dry while a write blocked
         // (or this thread was held up), and samples written behind its read
         // position would never be heard. Play on from here instead. A slot
-        // further back than the emergency bound is not a lateness: the stamps
-        // come from another clock; one passed by no more than kSlotJitterNs is
-        // not either: that is the two clocks' disagreement.
+        // passed by no more than kSlotJitterNs is clock jitter. For a slot
+        // further back than the emergency bound, check the input receipt
+        // against its stamp to distinguish a long stall from another clock.
         std::int64_t slot_ns = 0;
         const auto lead = std::min(kHoldLeadNs, impl_->config.playout.depth.count / 2);
         if (impl_->timeline_base && impl_->frame_time(cursor, base->count, slot_ns)
-            && now_ns - slot_ns > kSlotJitterNs
-            && now_ns - slot_ns <= impl_->config.playout.emergency_backlog.count) {
-            const auto late = now_ns - slot_ns;
+            && static_cast<WideNanoseconds>(now_ns) - slot_ns > kSlotJitterNs
+            && (impl_->within_backlog(now_ns, slot_ns)
+                || std::any_of(heads.begin(), heads.end(), [&](const auto& head) {
+                    return head && head->start_frame <= cursor && impl_->on_receipt_clock(*head->run);
+                }))) {
+            const auto late = static_cast<WideNanoseconds>(now_ns) - slot_ns;
             // The part of it the write before this piece spent blocked past its
             // own end. The output stood still meanwhile (a ring buffer is only
             // full while nothing drains it), and a sink whose clock stops with
@@ -2683,18 +2702,25 @@ core::Result<RenderStep> AudioRouter::render_step() {
             // cut 6.3 s (#228). The rest, time that passed between writes, the
             // sink played through dry, so its stamps move on with the schedule
             // (or what follows lands behind its read position).
-            std::int64_t stood = 0;
+            WideNanoseconds stood = 0;
             // A write that went in after its own end was late, not held: only
             // what it spent in the sink counts (Sol re-check of #229).
-            if (impl_->last_write && std::abs(impl_->last_write->end_ns - slot_ns) <= kSameInstantNs) {
-                stood = std::clamp<std::int64_t>(
-                    impl_->last_write->returned_ns - std::max(slot_ns, impl_->last_write->entered_ns), 0, late);
+            if (const auto& write = impl_->last_write; write) {
+                const auto end_delta = static_cast<WideNanoseconds>(write->end_ns) - slot_ns;
+                if (end_delta >= -kSameInstantNs && end_delta <= kSameInstantNs) {
+                    stood = std::clamp<WideNanoseconds>(
+                        static_cast<WideNanoseconds>(write->returned_ns) - std::max(slot_ns, write->entered_ns),
+                        0, late);
+                }
             }
             // Its share of the lead too, so the stamps of a sink that stood
-            // still the whole time do not move at all.
-            const auto held = stood + lead * stood / late;
+            // still the whole time do not move at all. Multiply before
+            // narrowing so even a multi-minute stall keeps the exact share.
+            const auto held = clamp_nanoseconds(stood + lead * stood / late);
             const bool kept = held > 0 && impl_->sink && impl_->sink->hold_stream(core::Nanoseconds{held});
-            impl_->retime(late + lead, kept ? held : 0);
+            impl_->retime(clamp_nanoseconds(late + lead), kept ? held : 0);
+            // Rebuild unplaced runs against the new base so their overflow
+            // cuts use the same timeline as the rechecked placed runs.
             impl_->retimed = true;
             lock.unlock();
             auto again = render_step();
@@ -2929,7 +2955,7 @@ core::Result<RenderStep> AudioRouter::render_step() {
         if (impl_->last_reported) {
             const auto [previous_end, previous_offset] = *impl_->last_reported;
             const auto gap = std::max<std::int64_t>(0, scheduled_ns - previous_end);
-            from = std::clamp(target, previous_offset - gap / 2, previous_offset + gap);
+            from = std::clamp(target, previous_offset - gap / 2, saturating_add_ns(previous_offset, gap));
         }
         from = std::max<std::int64_t>(0, from);
         const auto step = std::clamp(target - from, -length / 2, length / 2);
@@ -3004,9 +3030,10 @@ core::Result<RenderStep> AudioRouter::render_step() {
                 const auto finished = impl_->config.clock ? impl_->now_ns() : done;
                 const auto bound = impl_->config.playout.emergency_backlog.count;
                 const auto late = std::max(finished, presented ? presented->count : finished) - scheduled_ns;
-                if (late > kLatePlaybackNs && late <= bound) { plays_from += late; }
+                if (late > kLatePlaybackNs && late <= bound) { plays_from = saturating_add_ns(plays_from, late); }
                 if (const auto over = finished - end_ns; over > 0 && over <= bound) {
-                    plays_to += over + std::min(kHoldLeadNs, impl_->config.playout.depth.count / 2);
+                    const auto lead = std::min(kHoldLeadNs, impl_->config.playout.depth.count / 2);
+                    plays_to = clamp_nanoseconds(static_cast<WideNanoseconds>(plays_to) + over + lead);
                 }
             }
             if (impl_->config.on_write_media_phone) { impl_->config.on_write_media_phone(media_phone_ns); }
