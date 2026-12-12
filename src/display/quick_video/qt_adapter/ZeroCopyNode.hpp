@@ -11,6 +11,7 @@
 #include <aa/consumer/gpu/CallWatchdog.hpp>
 
 #include <QMatrix4x4>
+#include <QPointer>
 #include <QSGRenderNode>
 
 #include <atomic>
@@ -57,23 +58,26 @@ public:
     void set_wake(std::function<void()> wake);
     // The item's 100 ms check: render progress while visible (§9).
     void check_progress();
-    // The scene's existing nodes, in `window` and in any other. A window the
-    // item left keeps its node, and may use this scene on its render thread,
-    // until it cleans the node up or invalidates its scene graph.
+    // The scene's existing nodes, counted relative to `window`. The original
+    // window can keep its node after the item leaves and cleans it up on its
+    // own render thread.
     struct Nodes {
         std::size_t here{};
         std::size_t elsewhere{};
     };
     [[nodiscard]] Nodes nodes(const QQuickWindow* window) const;
-    // GUI thread: the window the item is in now (null: none).
-    void set_window(const QQuickWindow* window);
+    // GUI thread: the first window owns the scene. Removing the item detaches
+    // it. Attaching to a different window faults the scene and disables
+    // further attachments.
+    void set_window(QQuickWindow* window);
+    [[nodiscard]] bool attached_to(const QQuickWindow* window) const;
     void fault(std::string_view cause);
     [[nodiscard]] bool faulted() const noexcept { return faulted_.load(); }
 
     // Render thread, with Qt's context current.
     void process_pending(); // detaches and releases without drawing
-    // A render job scheduled for `window`: process_pending(), unless the item
-    // has left that window since or another window still has a node.
+    // A queued render job only processes releases while its window is still
+    // attached and owns all of the scene's nodes.
     void process_pending_in(const QQuickWindow* window);
     [[nodiscard]] std::uint64_t pending_passes() const noexcept { return pending_passes_.load(); } // for tests
     // `crop`: the normalized part of the picture drawn onto node.rect().
@@ -102,6 +106,7 @@ private:
     std::atomic<bool> faulted_{};
     mutable std::mutex nodes_mutex_;
     std::vector<const QQuickWindow*> node_windows_; // one per node; only compared
+    std::optional<QPointer<QQuickWindow>> owner_window_; // unset until first attachment
     const QQuickWindow* item_window_{};            // under nodes_mutex_; only compared
     std::atomic<std::uint64_t> pending_passes_{};  // process_pending() calls
     std::unique_ptr<Gl> gl_; // render thread only
