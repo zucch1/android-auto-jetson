@@ -314,16 +314,12 @@ struct Presenter {
             }
         };
         for (std::size_t i = 0; i < units.size(); ++i) {
-            if (i == 0) {
-                if (!submit_first_and_wait_for_arm(units[i])) {
-                    return false;
-                }
-                take();
-                continue;
-            }
-            if (!submit(units[i])) {
+            const bool submitted = i == 0 ? submit_first_and_wait_for_arm(units[i]) : submit(units[i]);
+            if (!submitted) {
                 return false;
             }
+            // Arming can finish before the first picture reaches the mailbox.
+            // Give that picture the same pickup window as every later input.
             const std::uint64_t before = last_seen;
             static_cast<void>(pump_until([&] {
                 take();
