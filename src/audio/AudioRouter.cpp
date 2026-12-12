@@ -531,6 +531,16 @@ struct AudioRouter::Impl final {
     // its placements.
     std::int64_t step_ns{};
 
+    [[nodiscard]] bool within_backlog(std::int64_t later, std::int64_t earlier) const noexcept {
+        const auto bound = config.playout.emergency_backlog.count;
+        return later < INT64_MIN + bound || later - bound <= earlier;
+    }
+
+    [[nodiscard]] bool on_receipt_clock(const Run& run) const noexcept {
+        return within_backlog(run.received_ns, run.timestamp.count)
+            && within_backlog(run.timestamp.count, run.received_ns);
+    }
+
     // Lossless: where a fresh run plays instead of at its anchor, arrival + depth,
     // when that (and its slot, plan_playout()) has passed and a late-slot retime does
     // not see to it: there is no timeline to move yet (at most a cut's bookkeeping),
@@ -544,12 +554,7 @@ struct AudioRouter::Impl final {
         const auto arrival = run.timestamp.count;
         if (!lossless() || (timeline_base && !timeline_unwritten && !run.held_back && !stale)
             || arrival > INT64_MAX - depth || arrival + depth >= step_ns) { return {}; }
-        const auto bound = config.playout.emergency_backlog.count;
-        const auto near = [bound](std::int64_t later, std::int64_t earlier) {
-            return later < INT64_MIN + bound || later - bound <= earlier;
-        };
-        if (!near(step_ns, arrival + depth)
-            && !(near(run.received_ns, arrival) && near(arrival, run.received_ns))) { return {}; }
+        if (!within_backlog(step_ns, arrival + depth) && !on_receipt_clock(run)) { return {}; }
         return step_ns + std::min(kHoldLeadNs, depth / 2);
     }
 
@@ -2664,14 +2669,17 @@ core::Result<RenderStep> AudioRouter::render_step() {
         // This piece's slot has passed: the sink ran dry while a write blocked
         // (or this thread was held up), and samples written behind its read
         // position would never be heard. Play on from here instead. A slot
-        // further back than the emergency bound is not a lateness: the stamps
-        // come from another clock; one passed by no more than kSlotJitterNs is
-        // not either: that is the two clocks' disagreement.
+        // passed by no more than kSlotJitterNs is clock jitter. For a slot
+        // further back than the emergency bound, check the input receipt
+        // against its stamp to distinguish a long stall from another clock.
         std::int64_t slot_ns = 0;
         const auto lead = std::min(kHoldLeadNs, impl_->config.playout.depth.count / 2);
         if (impl_->timeline_base && impl_->frame_time(cursor, base->count, slot_ns)
             && now_ns - slot_ns > kSlotJitterNs
-            && now_ns - slot_ns <= impl_->config.playout.emergency_backlog.count) {
+            && (impl_->within_backlog(now_ns, slot_ns)
+                || std::any_of(heads.begin(), heads.end(), [&](const auto& head) {
+                    return head && head->start_frame <= cursor && impl_->on_receipt_clock(*head->run);
+                }))) {
             const auto late = now_ns - slot_ns;
             // The part of it the write before this piece spent blocked past its
             // own end. The output stood still meanwhile (a ring buffer is only
@@ -2695,6 +2703,8 @@ core::Result<RenderStep> AudioRouter::render_step() {
             const auto held = stood + lead * stood / late;
             const bool kept = held > 0 && impl_->sink && impl_->sink->hold_stream(core::Nanoseconds{held});
             impl_->retime(late + lead, kept ? held : 0);
+            // Rebuild unplaced runs against the new base so their overflow
+            // cuts use the same timeline as the rechecked placed runs.
             impl_->retimed = true;
             lock.unlock();
             auto again = render_step();
