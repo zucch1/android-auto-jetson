@@ -3809,6 +3809,25 @@ TEST(WiredReceiver, AStartupWaitIsReAnchoredWhenItsFirstConsumerAttaches) {
     EXPECT_EQ(f.transitions, 1U);
 }
 
+// #396 review: a wait that escalated before any consumer attached (here a
+// second start sends the transition) still gives the first consumer its 1.5 s
+// of nudges; the transition cooldown is kept.
+TEST(WiredReceiver, AnEscalatedStartupWaitIsReAnchoredWhenItsFirstConsumerAttaches) {
+    HeldKeyframe f{false};
+    ASSERT_TRUE(f.outlet.request_startup_idr());
+    ASSERT_NO_FATAL_FAILURE(f.advance(2'000));
+    ASSERT_TRUE(f.outlet.request_startup_idr());
+    ASSERT_EQ(f.transitions, 1U); // escalated with no consumer
+    ASSERT_NO_FATAL_FAILURE(f.advance(6'000)); // past the 5 s transition cooldown
+    ASSERT_EQ(f.requests(), 2U);
+    f.install();
+    ASSERT_NO_FATAL_FAILURE(f.advance(1'400));
+    EXPECT_EQ(f.transitions, 1U);
+    EXPECT_GE(f.nudges, 6U);
+    ASSERT_NO_FATAL_FAILURE(f.advance(400));
+    EXPECT_EQ(f.transitions, 2U);
+}
+
 // The deferral belongs to its start: a consumer's request in it nudges too, a
 // wait already open cannot escalate early in the new stream, and a wait after
 // the start's keyframe escalates as before.
