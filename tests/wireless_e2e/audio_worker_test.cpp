@@ -1980,6 +1980,7 @@ struct PacedReplay final {
     struct Release final {
         std::int64_t stamp;
         std::int64_t at;
+        std::uint64_t frame{}; // the outlet's ingress frame id: 1 + its index in video_phone_us
     };
     std::vector<Release> releases{};
     std::vector<audio::WriteCompletion> completions{};
@@ -2004,6 +2005,7 @@ struct VideoHop final {
     std::int64_t late{};                  // extra delay
     std::optional<std::uint64_t> phone_us{}; // the timestamp it carries instead
     bool new_session{};                   // AvSinkStart of a new session before it
+    bool fresh_key{};                     // carries SPS + PPS + IDR (a self-configuring key)
 };
 using VideoLink = std::function<VideoHop(std::int64_t at, std::uint64_t phone_us)>;
 
@@ -2056,8 +2058,8 @@ using AudioPhone = std::function<std::uint64_t(std::int64_t at, std::uint64_t ph
             for (;;) {
                 const auto received = pair.value().consumer.receive(aa::core::Milliseconds{0});
                 if (!received || received.value() != ipc::ReceiveStatus::complete) { break; }
-                replay.releases.push_back({static_cast<std::int64_t>(pair.value().consumer.access_unit().timestamp_ns),
-                                           now_ns});
+                const auto& unit = pair.value().consumer.access_unit();
+                replay.releases.push_back({static_cast<std::int64_t>(unit.timestamp_ns), now_ns, unit.frame});
             }
             if (now_ns >= until) { return true; }
             now_ns = std::min(until, now_ns + 1'000'000);
@@ -2069,6 +2071,7 @@ using AudioPhone = std::function<std::uint64_t(std::int64_t at, std::uint64_t ph
         std::int64_t arrival;
         std::uint64_t sent_us{};
         bool new_session{};
+        bool fresh_key{};
     };
     std::vector<Message> messages;
     std::size_t used = 0;
@@ -2097,13 +2100,23 @@ using AudioPhone = std::function<std::uint64_t(std::int64_t at, std::uint64_t ph
             message.arrival = last_video = std::max(last_video, next.arrival + hop.late);
             message.sent_us = hop.phone_us.value_or(next.phone_us);
             message.new_session = hop.new_session;
+            message.fresh_key = hop.fresh_key;
         }
         messages.push_back(message);
     }
     std::stable_sort(messages.begin(), messages.end(),
                      [](const Message& a, const Message& b) { return a.arrival < b.arrival; });
     std::int32_t video_session = 1;
-    for (const auto& [video, phone_us, arrival, sent_us, new_session] : messages) {
+    // What a phone sends after an IDR request: SPS, PPS and the IDR slice.
+    static const std::vector<std::byte> kFreshKey = [] {
+        std::vector<std::byte> out;
+        for (const int b : {0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80}) {
+            out.push_back(static_cast<std::byte>(b));
+        }
+        out.insert(out.end(), wiredtest::kVideoIdr.begin(), wiredtest::kVideoIdr.end());
+        return out;
+    }();
+    for (const auto& [video, phone_us, arrival, sent_us, new_session, fresh_key] : messages) {
         if (!step_to(arrival)) { replay.failure = aa::ErrorCode::internal; break; }
         h.clock.set(aa::core::Nanoseconds{arrival});
         if (new_session
@@ -2111,8 +2124,8 @@ using AudioPhone = std::function<std::uint64_t(std::int64_t at, std::uint64_t ph
             replay.failure = aa::ErrorCode::internal;
             break;
         }
-        const auto sent = h.send_service(video ? 99 : 100,
-                                         av_data_message(sent_us, video ? wiredtest::kVideoIdr : chunk));
+        const auto& payload = !video ? chunk : fresh_key ? kFreshKey : wiredtest::kVideoIdr;
+        const auto sent = h.send_service(video ? 99 : 100, av_data_message(sent_us, payload));
         if (!sent) { replay.failure = sent.error().code(); break; }
         sample();
         (video ? replay.video_phone_us : replay.audio_phone_us).push_back(phone_us);
@@ -2285,7 +2298,8 @@ struct SameContent final {
             out.pair_max = std::max(out.pair_max, std::abs(skew));
             ++out.pairs;
         }
-        const auto phone = replay.video_phone_us[i];
+        if (frame.frame == 0 || frame.frame > replay.video_phone_us.size()) { continue; }
+        const auto phone = replay.video_phone_us[frame.frame - 1];
         const auto chunk = std::upper_bound(replay.audio_phone_us.begin(), replay.audio_phone_us.end(), phone);
         if (chunk == replay.audio_phone_us.begin()) { continue; }
         const auto into_us = static_cast<std::int64_t>(phone - *(chunk - 1));
@@ -2344,7 +2358,8 @@ struct SmokeWindow final {
                     - ((next - 1)->playout_offset.count + 2'000'000)) / 1e6;
                 ++window.pairs;
             }
-            const auto phone = replay.video_phone_us[i];
+            if (frame.frame == 0 || frame.frame > replay.video_phone_us.size()) { continue; }
+            const auto phone = replay.video_phone_us[frame.frame - 1];
             const auto chunk = std::upper_bound(replay.audio_phone_us.begin(), replay.audio_phone_us.end(), phone);
             if (chunk == replay.audio_phone_us.begin()) { continue; }
             const auto into_us = static_cast<std::int64_t>(phone - *(chunk - 1));
@@ -2498,33 +2513,54 @@ TEST(WirelessAudioWorker, AnExtremeAudioTimestampStepIsWithheldAndPlays) {
 }
 
 // #256 review P2: video-only re-anchors. A 6 s video gap that ends in a
-// late-first-frame burst (the restarted mapping leads its arrivals), then a
-// frame without a phone time, a repeated one, one 200 ms back, and a new video
-// session. Each window is either withheld or the skew at equal phone times.
+// late-first-frame burst, then a frame without a phone time, a repeated one,
+// one 200 ms back, and a new video session. Each window is either withheld or
+// the skew at equal phone times.
+//
+// #259: the burst's frames come 400 ms after their phone times, after their
+// audio has played. They and the bare (not self-configuring) slices behind
+// them are dropped until the phone's fresh SPS + PPS + IDR, its answer to the
+// late-video IDR request (this replay has no request hook, so it comes on a
+// schedule, at 26.6 s). Every other frame is shown.
 TEST(WirelessAudioWorker, VideoOnlyReanchorsAreWithheldOrTrue) {
+    constexpr std::int64_t kResume = 26'000'000'000;
+    constexpr std::int64_t kFreshKeyAt = 26'600'000'000;
     std::uint64_t previous = 0;
-    std::array<bool, 4> done{};
+    std::array<bool, 5> done{};
+    std::size_t before_gap = 0, skipped = 0, after_key = 0;
     const auto replay = replay_capture(true, {}, std::size(kA26WifiCapture),
                                        [&](std::int64_t at, std::uint64_t phone) {
         VideoHop hop;
-        hop.arrives = at < 20'000'000'000 || at >= 26'000'000'000;
-        if (at >= 26'000'000'000 && at < 26'400'000'000) { hop.late = 26'400'000'000 - at; }
+        hop.arrives = at < 20'000'000'000 || at >= kResume;
+        if (at >= kResume && at < 26'400'000'000) { hop.late = 26'400'000'000 - at; }
         // The first frame from `when` on.
         const auto once = [&](std::size_t event, std::int64_t when) {
             return at >= when && !std::exchange(done[event], true);
         };
+        hop.fresh_key = once(4, kFreshKeyAt);
         if (once(0, 36'000'000'000)) { hop.phone_us = 0; }
         if (once(1, 46'000'000'000)) { hop.phone_us = previous; }
         if (once(2, 56'000'000'000)) { hop.phone_us = phone - 200'000; }
         hop.new_session = once(3, 66'000'000'000);
         previous = phone;
+        if (hop.arrives) { ++(at < kResume ? before_gap : at < kFreshKeyAt ? skipped : after_key); }
         return hop;
     });
     ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
-    ASSERT_EQ(replay.releases.size(), replay.video_phone_us.size());
+    ASSERT_EQ(replay.video_phone_us.size(), before_gap + skipped + after_key);
+    ASSERT_GT(skipped, 10U);
+    // Frame ids are 1-based ingress order: exactly the frames from the late
+    // burst up to the fresh key are missing, each other frame shown once.
+    ASSERT_EQ(replay.releases.size(), before_gap + after_key);
+    for (std::size_t i = 0; i < replay.releases.size(); ++i) {
+        const auto expected = i < before_gap ? i + 1 : i + 1 + skipped;
+        ASSERT_EQ(replay.releases[i].frame, expected) << i;
+    }
     ASSERT_EQ(replay.completions.size(), replay.audio_phone_us.size());
     std::cout << "video re-anchors, pacing resets " << replay.pacing->resets << ":\n";
-    const auto windows = smoke_windows(replay, 10, 75);
+    // Records come every 30 released frames; with the skipped ones the last
+    // comes before 75 s, so the 70 s window has no record after it.
+    const auto windows = smoke_windows(replay, 10, 70);
     expect_windows_true(windows, 3);
     EXPECT_GE(replay.pacing->resets, 5U);
     // Each re-anchor withholds its window and no other; the gap's: the one
@@ -2537,7 +2573,7 @@ TEST(WirelessAudioWorker, VideoOnlyReanchorsAreWithheldOrTrue) {
         ASSERT_NE(w, windows.end());
         EXPECT_FALSE(w->judged) << withheld;
     }
-    for (const double judged : {10.0, 30.0, 40.0, 50.0, 60.0, 70.0}) {
+    for (const double judged : {10.0, 30.0, 40.0, 50.0, 60.0}) {
         const auto w = std::find_if(windows.begin(), windows.end(), [&](const SmokeWindow& x) {
             return x.start_s == judged;
         });
