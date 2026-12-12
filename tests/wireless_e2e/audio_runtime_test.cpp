@@ -472,6 +472,12 @@ struct RuntimeFixture final {
     // The phone's credit window (AudioCreditPolicy). 1 (stop-and-wait) unless a
     // test sets it; the wireless receiver's default is audio::kWirelessCreditWindow.
     std::uint32_t credit_window{1};
+    // Admit whichever approved phone the helper observes (reconnect_observed) instead of
+    // naming `identity`, as the supervisor's wireless run does.
+    bool admit_observed{false};
+    // The supervisor's keep predicate, set before start(): non-empty makes the run managed.
+    std::function<bool(ipc::StateSnapshot, const std::optional<aa::trust::TransportIdentity>&)>
+        keep_running{};
 
     void start(
         Clock::time_point deadline = Clock::now() + 20s,
@@ -583,8 +589,9 @@ struct RuntimeFixture final {
 
         runtime = std::make_unique<wr::Runtime>(
             *receiver, *helper_client, *bus, *video_server, *input_server,
-            *media, identity, deadline, std::nullopt, std::deque<ipc::InputEvent>{},
-            std::nullopt);
+            *media, admit_observed ? std::nullopt : std::optional{identity}, deadline,
+            std::nullopt, std::deque<ipc::InputEvent>{}, std::nullopt);
+        runtime->keep_running = keep_running;
         static constexpr std::size_t offered_profiles = 1;
         runtime->offered_video_profiles = &offered_profiles;
         runtime->on_turn_for_test = [this](bool live) {
@@ -796,6 +803,66 @@ TEST(WirelessAudioRuntime, IdrRecoveryRequestIsRefusedUnlessVideoProjects) {
     EXPECT_TRUE(f.consumer_client->stop_projection());
     phone.value()->close();
     EXPECT_EQ(f.stop_and_join(), 0);
+}
+
+// #245: with no named phone the run admits whichever approved phone the helper observes
+// (BusClient::reconnect_observed) and hands that identity to the supervisor's keep predicate.
+TEST(WirelessAudioRuntime, ObservedAdmissionHandsTheAdmittedPhoneToTheSupervisor) {
+    // Declared before the fixture: its destructor joins the runtime thread, which calls
+    // keep_running, so these outlive every call even when an assertion returns early.
+    std::mutex kept_mutex;
+    std::vector<std::optional<aa::trust::TransportIdentity>> kept;
+    RuntimeFixture f;
+    f.admit_observed = true;
+    f.keep_running = [&](ipc::StateSnapshot, const std::optional<aa::trust::TransportIdentity>& admitted) {
+        std::lock_guard lock(kept_mutex);
+        kept.push_back(admitted);
+        return true;
+    };
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    // The live session's turns hand the keep predicate the phone the helper observed.
+    const auto until = Clock::now() + 2s;
+    bool handed = false;
+    while (!handed && Clock::now() < until) {
+        {
+            std::lock_guard lock(kept_mutex);
+            handed = !kept.empty() && kept.back() == std::optional{f.identity};
+        }
+        if (!handed) std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_TRUE(handed);
+    {
+        std::lock_guard lock(kept_mutex);
+        EXPECT_TRUE(std::ranges::none_of(kept, [&](const auto& admitted) {
+            return admitted && *admitted != f.identity;
+        }));
+    }
+    phone.value()->close();
+    EXPECT_EQ(f.stop_and_join(), 0);
+}
+
+// #245: an observed phone the store does not approve is never reconnected or authorized.
+TEST(WirelessAudioRuntime, ObservedAdmissionRefusesAnUnapprovedPhone) {
+    RuntimeFixture f;
+    f.admit_observed = true;
+    // The store approves another phone; the helper observes 12:34:56:78:9A:BC.
+    f.identity = aa::trust::WirelessIdentity{"12:34:56:78:9A:BE", "12:34:56:78:9A:BD"};
+    f.keep_running = [](ipc::StateSnapshot, const std::optional<aa::trust::TransportIdentity>&) { return true; };
+    testing::internal::CaptureStderr();
+    f.start();
+    const bool authorized = f.backend && f.backend->wait_authorized(1, 1s);
+    const auto reconnects = f.backend ? f.backend->reconnect_calls() : 99U;
+    const int exit_code = f.stop_and_join();
+    const auto output = testing::internal::GetCapturedStderr();
+    EXPECT_FALSE(authorized);
+    EXPECT_EQ(reconnects, 0U);
+    EXPECT_EQ(exit_code, 0);
+    EXPECT_NE(output.find("approved wireless admission"), std::string::npos) << output;
 }
 
 // #221 review P2-1 / P2-3: the stored mode answers the phone's night-mode
@@ -1321,6 +1388,36 @@ TEST(WirelessAudioRuntime, AckSendDropRetiresRecoverablyWhileOwnerCancelCleanAnd
         EXPECT_TRUE(rt.failed);
         EXPECT_TRUE(rt.stopping);
         EXPECT_EQ(rt.run(), 1);
+        const std::string err_log = c.stop();
+        EXPECT_NE(err_log.find("\"detail\":\"audio_sink_failure\""), std::string::npos) << err_log;
+        bad_worker.stop();
+        (void)bad_worker.finish();
+    }
+
+    // #245: under the supervisor (keep_running set) the same failure ends only this run: the
+    // process-wide flag the supervisor runs on stays set and the shared bus stays up.
+    wr::running.store(true);
+    {
+        StdoutCapture c;
+        audio::AudioRenderWorker bad_worker{
+            wr::audio_config(audio::SinkBackend::pulse), wr::audio_telemetry(),
+            make_gated_router(std::make_shared<SinkGate>())};
+        ASSERT_TRUE(bad_worker.ready());
+        wr::Media bad_media{bad_worker};
+        wr::Runtime rt{wrx, *helper.value(), bus.value(), vserv.value(), iserv.value(),
+                       bad_media, std::nullopt, Clock::now() + 10s, std::nullopt, {}, std::nullopt};
+        rt.keep_running = [](ipc::StateSnapshot, const std::optional<aa::trust::TransportIdentity>&) {
+            return true;
+        };
+        const auto role = proto::ChannelRole::media_audio;
+        bad_worker.invalidate(role, 56);
+        ASSERT_TRUE(bad_worker.submit({{role, 56, {-1LL}}, wiredtest::pcm_unit()}, {role, 56, 56, 1}));
+        ASSERT_TRUE(bad_worker.wait_idle(Clock::now() + 2s));
+        ASSERT_TRUE(bad_worker.failure());
+        EXPECT_EQ(rt.run(), 1);
+        EXPECT_TRUE(rt.failed);
+        EXPECT_TRUE(wr::running.load()) << "a managed wireless failure stopped the supervisor";
+        EXPECT_TRUE(bus.value().cycle(aa::core::Milliseconds{0}));
         const std::string err_log = c.stop();
         EXPECT_NE(err_log.find("\"detail\":\"audio_sink_failure\""), std::string::npos) << err_log;
         bad_worker.stop();

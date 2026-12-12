@@ -122,6 +122,10 @@ core::Result<ParsedMessage> BusConnection::read_message(bool sensitive) {
     return std::move(*message.value());
 }
 
+std::chrono::steady_clock::time_point BusConnection::stall_deadline() const noexcept {
+    return inbound_.last_progress + std::chrono::milliseconds(bus_io::kIoTimeoutMs);
+}
+
 core::Result<std::optional<ParsedMessage>> BusConnection::try_read_message() {
     return next_message(false);
 }

@@ -388,7 +388,12 @@ Both enrolment flows keep all user-facing prompts in infotainment. Neither flow 
 
 The wired receiver allows 30 seconds by default from link loss to active projection.
 `--reconnect-ms` overrides this window (1–120000 ms). If the window expires,
-the wired lifecycle reports `failed` and the receiver exits.
+the wired lifecycle reports `failed` and the receiver exits. The packaged
+supervisor starts its wired worker with a 5 s window, so wireless can take
+over soon after an unplug. A phone still plugged in goes back through
+arbitration: a new wired worker starts after the backoff, unless wireless has
+started a session or bootstrap in the meantime. A live wireless session is
+never preempted.
 
 ### Receiver Properties
 

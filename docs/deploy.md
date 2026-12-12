@@ -88,11 +88,24 @@ drop-ins in `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and the
 `system.control` directories used by `systemctl set-property`, plus unit files
 or mask symlinks that shadow the packaged units, such as a legacy
 `/etc/systemd/system/aa-system-helper.service` left by an interrupted migration.
+The system-manager scan also covers transient and generated unit files, masks
+and drop-ins in `/run/systemd/transient`, `/run/systemd/generator.early`,
+`/run/systemd/generator` and `/run/systemd/generator.late`, as well as
+`/lib/systemd/system` when it is distinct from `/usr/lib/systemd/system`.
 Any host-wide `service.d` drop-in is rejected too, even an unrelated one,
 because it applies to every service. Review and resolve those overrides before
-retrying. Per-user receiver projection drop-ins are operator-owned.
+retrying.
+
+For the receiver's user unit, the scan covers the shared `systemd/user`
+directories under `/etc`, `/run`, `/usr/local/lib` and `/usr/lib`. Per-user
+overrides, including user-manager generator and transient units, other XDG user
+unit directories, and custom `SYSTEMD_UNIT_PATH` entries are outside the scan.
+The scan also excludes `.wants` and `.requires` dependency links, including links
+created by generators.
+
 Successful verification records a dpkg inventory under `runs/<id>-adopt/`
-even when `current.env` already matches. Adoption requires a root-owned
+even when `current.env` already matches, and keeps only the newest ten adoption
+inventories. Adoption requires a root-owned
 mode-0700 state directory and cache.
 If `previous.env` exists, review the recorded target before rolling back.
 If it is absent, rollback is unavailable until a later deploy records a previous
@@ -120,6 +133,11 @@ sudo flock --close --timeout 120 /run/aa-deploy.lock \
   actual=$(sha256sum -- "$temp")
   if [ "${actual%% *}" != "$4" ]; then
     echo "recovery: source package SHA-256 mismatch" >&2
+    exit 1
+  fi
+  field() { dpkg-deb --field -- "$temp" "$1"; }
+  if [ "$2" != "$1/packages/$(field Package)_$(field Version)_$(field Architecture).deb" ]; then
+    echo "recovery: source package does not belong at $2" >&2
     exit 1
   fi
   mv -fT -- "$temp" "$2"

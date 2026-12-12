@@ -645,8 +645,9 @@ try:
     # the packaged units, and drop-ins, including dash-prefix, service-wide
     # and systemctl set-property (system.control) ones. The bare "service"
     # entry rejects every host-wide service.d drop-in, even one unrelated to
-    # this package; that fails safe and the operator reviews it. Per-user
-    # projection overrides are operator configuration and are not checked.
+    # this package; that fails safe and the operator reviews it. The user scope
+    # covers shared directories for user units. Account-specific paths are
+    # outside the scan.
     unexpected = []
     units = {
         "system": ("aa-system-helper.service", "aa-system-.service", "aa-.service", "service"),
@@ -654,11 +655,18 @@ try:
     }
     directories = {
         "system": ("etc/systemd/system.control", "run/systemd/system.control",
-                   "etc/systemd/system", "run/systemd/system",
-                   "usr/local/lib/systemd/system", "usr/lib/systemd/system"),
+                   "run/systemd/transient", "run/systemd/generator.early",
+                   "etc/systemd/system", "etc/systemd/system.attached",
+                   "run/systemd/system", "run/systemd/system.attached",
+                   "run/systemd/generator", "usr/local/lib/systemd/system",
+                   "usr/lib/systemd/system", "run/systemd/generator.late"),
         "user": ("etc/systemd/user", "run/systemd/user",
                  "usr/local/lib/systemd/user", "usr/lib/systemd/user"),
     }
+    # On merged-/usr systems, the legacy directory aliases the packaged path.
+    legacy_system = "lib/systemd/system"
+    if os.path.realpath(root / legacy_system) != os.path.realpath(root / "usr/lib/systemd/system"):
+        directories["system"] += (legacy_system,)
     for scope, names in units.items():
         for base in directories[scope]:
             unit_file = root / base / names[0]
@@ -675,6 +683,9 @@ try:
 except (OSError, EOFError, ValueError, tarfile.TarError) as error:
     sys.exit(f"adopt: could not verify installed payload: {error}")
 """
+
+
+ADOPT_RUNS_KEPT = 10
 
 
 def build_adopt_script(state_dir: str, run_dir: str, expected_sha: str) -> str:
@@ -714,6 +725,17 @@ def build_adopt_script(state_dir: str, run_dir: str, expected_sha: str) -> str:
 
         install -d -m 0700 -o root -g root -- "$state_dir/runs"
         mkdir -m 0700 -- "$run_dir"
+        # Keep this run plus the newest {ADOPT_RUNS_KEPT - 1} other adoption inventories;
+        # deploy and rollback runs hold backups and stay. Clock skew can sort this
+        # run anywhere, so it is excluded before choosing.
+        mapfile -t stale_adopt_runs < <(
+            find "$state_dir/runs" -mindepth 1 -maxdepth 1 -type d \
+                -regextype posix-extended -regex '.*/[0-9]{{8}}T[0-9]{{6}}Z-[0-9]+-adopt' \
+                ! -name "${{run_dir##*/}}" -printf '%f\n' |
+                sort -r | tail -n +{ADOPT_RUNS_KEPT})
+        for stale in "${{stale_adopt_runs[@]}}"; do
+            rm -rf -- "$state_dir/runs/$stale"
+        done
         dpkg-query -W > "$run_dir/dpkg-query-before.txt"
         printf 'run_dir=%s\n' "$run_dir"
         if [[ -f "$current_env" && ! -L "$current_env" &&

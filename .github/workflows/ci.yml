@@ -361,10 +361,17 @@ jobs:
         run: |
           set -euo pipefail
           cmake --preset host-release -DAA_GOOGLETEST_ARCHIVE="$AA_GOOGLETEST_ARCHIVE" -DBUILD_TESTING=ON \
+            -DAA_ENABLE_DEB_PACKAGE=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build --preset host-release --parallel 4 --target \
-            aa-wireless-receiver aa-wired-receiver aa-dummy-display aa-system-helper aareceiver-consumer
+          # receiver-deb-binaries covers the receivers, display, helper and consumer library.
+          cmake --build --preset host-release --parallel 4 --target receiver-deb-binaries
           ccache --show-stats
+      - name: Assemble and inspect the staged Debian package
+        env:
+          AA_REQUIRE_STAGED_DEB: "1"
+        run: |
+          set -euo pipefail
+          ctest --preset host-release -R '^deb_package_staged$' --output-on-failure
 
   decode-overlay-cross:
     name: ci/decode-overlay-cross

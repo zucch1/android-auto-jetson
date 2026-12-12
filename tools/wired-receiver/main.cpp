@@ -1861,6 +1861,20 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     }
     return runtime_failed || session_failed.load() ? 1 : 0;
 }
+enum class ResumeArm { start, shutdown, log_failed };
+// Re-arms g_running for a resumed session. A stop that landed after the wait's
+// last check must still win over this store: a signal (g_shutdown), or a
+// stdout-log failure, which latches its error before it clears g_running, so
+// reading the latch after the store sees every failure the store overwrote.
+ResumeArm arm_resumed_session(const aa::wired_receiver::StdoutLog *writer) {
+    g_running.store(true);
+    if (g_shutdown.load()) return ResumeArm::shutdown;
+    if (writer && writer->latched_error()) {
+        g_running.store(false);
+        return ResumeArm::log_failed;
+    }
+    return ResumeArm::start;
+}
 int receiver_main(int argc, char **argv) {
     ResumableControl resumable;
     const auto close_bus = [&] {
@@ -1903,11 +1917,10 @@ int receiver_main(int argc, char **argv) {
             close_bus();
             return writer && writer->latched_error() ? 1 : 0;
         }
-        g_running.store(true);
-        // A signal between the wait above and this store must still win.
-        if (g_shutdown.load()) {
-            close_bus();
-            return 0;
+        switch (arm_resumed_session(writer)) {
+        case ResumeArm::start: break;
+        case ResumeArm::shutdown: close_bus(); return 0;
+        case ResumeArm::log_failed: close_bus(); return 1;
         }
     }
 }

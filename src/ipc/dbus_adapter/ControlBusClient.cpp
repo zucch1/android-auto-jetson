@@ -9,9 +9,11 @@
 
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <poll.h>
 
@@ -28,6 +30,13 @@ using dbus_adapter::ParsedMessage;
 constexpr int kMaxSkippedMessages = 32;
 constexpr int kMaxFramesPerNonBlockingWait = 16;
 constexpr int kPollCapMs = 2000;
+
+// Whole milliseconds until `when` on the monotonic clock, rounded up, >= 0.
+std::int64_t until_ms(std::chrono::steady_clock::time_point when) {
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(when - std::chrono::steady_clock::now());
+    return left.count() > 0 ? left.count() : 0;
+}
+
 constexpr std::string_view kMarginsStatus = "GetContentMarginsStatus";
 
 [[nodiscard]] ErrorCode error_code_for(std::string_view error_name) {
@@ -370,16 +379,19 @@ core::Result<ControlBusClient> ControlBusClient::connect(Signals signals) {
     } else if (signals != Signals::ignore) {
         // The daemon resolves a well-known sender to its current owner, so
         // broadcasts from any other connection never reach this socket.
+        std::vector<std::string> rules;
         for (const std::string_view member : {"PairingClosed", "PairingCompleted", "StateChanged"}) {
             if (member == "StateChanged" && signals == Signals::pairing_results) continue;
-            const std::string rule = "type='signal',sender='" + std::string{kContractBusName} +
-                                     "',path='" + std::string{kContractObjectPath} +
-                                     "',interface='" + std::string{kContractInterface} +
-                                     "',member='" + std::string{member} + "'";
-            const auto matched = impl->connection->add_match(rule);
-            if (!matched.has_value()) {
-                return matched.error();
-            }
+            rules.push_back("type='signal',sender='" + std::string{kContractBusName} +
+                            "',path='" + std::string{kContractObjectPath} +
+                            "',interface='" + std::string{kContractInterface} +
+                            "',member='" + std::string{member} + "'");
+        }
+        // One round trip for all rules: attach runs on the display's GUI thread.
+        const std::vector<std::string_view> views(rules.begin(), rules.end());
+        const auto matched = impl->connection->add_matches(views);
+        if (!matched.has_value()) {
+            return matched.error();
         }
     }
     return ControlBusClient(std::move(impl));
@@ -934,7 +946,8 @@ core::Result<ControlBusClient::ContractSignal> ControlBusClient::wait_signal(
     const bool non_blocking = timeout.count == 0;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout.count);
-    for (int examined = 0;; ++examined) {
+    int examined = 0; // counted only for non-blocking waits
+    for (;;) {
         if (!impl_->pending.empty()) {
             auto signal = std::move(impl_->pending.front());
             impl_->pending.pop_front();
@@ -945,28 +958,32 @@ core::Result<ControlBusClient::ContractSignal> ControlBusClient::wait_signal(
         if (non_blocking) {
             // Skipped frames (foreign senders, other traffic, drops) count too:
             // readable traffic must not hold a non-blocking caller here.
-            if (examined >= kMaxFramesPerNonBlockingWait) return Error{ErrorCode::timeout};
+            if (examined++ >= kMaxFramesPerNonBlockingWait) return Error{ErrorCode::timeout};
         } else if (block_forever) {
-            limit = impl_->connection->frame_pending() ? kPollCapMs : -1;
+            limit = -1;
         } else {
-            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
-                                       deadline - std::chrono::steady_clock::now())
-                                       .count();
+            const auto remaining = until_ms(deadline);
             // The deadline ends the wait even while traffic stays readable.
             if (remaining <= 0) return Error{ErrorCode::timeout};
             limit = remaining > kPollCapMs ? kPollCapMs : static_cast<int>(remaining);
         }
+        if (!non_blocking && impl_->connection->frame_pending()) {
+            // Wake by the stall deadline, kept on the monotonic clock by the
+            // connection, so interrupted polls cannot push the closure out.
+            const auto stall = until_ms(impl_->connection->stall_deadline());
+            if (limit < 0 || stall < limit) limit = static_cast<int>(stall);
+        }
         ::pollfd descriptor{impl_->connection->native_handle(), POLLIN, 0};
         const int ready = ::poll(&descriptor, 1, limit);
         if (ready < 0) {
-            if (errno == EINTR) {
-                continue; // the remaining time is recomputed above
-            }
-            return Error{ErrorCode::transport_io};
+            if (errno != EINTR) return Error{ErrorCode::transport_io};
+            // The remaining time is recomputed above. A partial frame still
+            // reads below, which closes it once its stall deadline passes.
+            if (!impl_->connection->frame_pending()) continue;
         }
         // With a partial frame buffered, an idle poll still reads so a peer
         // stalled mid-frame is detected.
-        if (ready == 0 && !impl_->connection->frame_pending()) {
+        if (ready <= 0 && !impl_->connection->frame_pending()) {
             if (non_blocking) return Error{ErrorCode::timeout};
             continue; // a capped poll may end before the deadline does
         }
