@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include <condition_variable>
+#include <filesystem>
 #include <future>
 #include <thread>
 
@@ -115,8 +116,32 @@ struct GatedPool {
     }
 };
 
+std::size_t thread_count() {
+    std::size_t count = 0;
+    for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator{"/proc/self/task"}) {
+        ++count;
+    }
+    return count;
+}
+
+// Runs `call` on its own thread and reports whether it returned within
+// `limit`. On a miss the gate is opened, so a regression fails the test
+// instead of hanging the suite.
+template <typename Call>
+bool returns_within(Gate& gate, std::chrono::milliseconds limit, Call call) {
+    auto future = std::async(std::launch::async, std::move(call));
+    if (future.wait_for(limit) == std::future_status::ready) {
+        future.get();
+        return true;
+    }
+    gate.release();
+    future.get();
+    return false;
+}
+
 // The F2 scenario: a stuck QBUF while the pool returns a buffer.
 TEST(BoundedBackendCalls, ShutdownAndPollNeverWaitPastAStuckRequeue) {
+    const std::size_t threads_before = thread_count();
     GatedPool fixture;
     {
         FrameLease lease = fixture.acquire(0);
@@ -125,19 +150,22 @@ TEST(BoundedBackendCalls, ShutdownAndPollNeverWaitPastAStuckRequeue) {
     std::thread owner{[&] { fixture.pool->poll(); }}; // issues the QBUF, which hangs
     ASSERT_TRUE(fixture.gate.entered());
 
-    const auto polled = std::chrono::steady_clock::now();
-    fixture.pool->poll(); // never blocks behind it
-    EXPECT_LT(std::chrono::steady_clock::now() - polled, 50ms);
+    EXPECT_TRUE(returns_within(fixture.gate, 50ms, [&] { fixture.pool->poll(); }))
+        << "poll blocked behind the stuck QBUF";
 
+    CapturePool::Teardown teardown{CapturePool::Teardown::pending};
     const auto started = std::chrono::steady_clock::now();
-    EXPECT_EQ(fixture.pool->shutdown(Clock::now() + 200ms), CapturePool::Teardown::restart_required);
+    EXPECT_TRUE(returns_within(fixture.gate, 2s,
+                               [&] { teardown = fixture.pool->shutdown(Clock::now() + 200ms); }))
+        << "shutdown waited past its deadline behind the stuck QBUF";
     const auto waited = std::chrono::steady_clock::now() - started;
+    EXPECT_EQ(teardown, CapturePool::Teardown::restart_required);
     EXPECT_GE(waited, 150ms);
-    EXPECT_LT(waited, 2s);
-    EXPECT_EQ(fixture.backend->closes.load(), 0U);
+    EXPECT_EQ(fixture.backend->closes.load(), 0U); // nothing reclaimed under a call in flight
     fixture.gate.release();
     owner.join();
     EXPECT_EQ(fixture.backend->requeues.load(), 1U);
+    EXPECT_EQ(thread_count(), threads_before); // no thread outlives the episode
 }
 
 TEST(BoundedBackendCalls, AcquireFaultsInsteadOfWaitingForever) {

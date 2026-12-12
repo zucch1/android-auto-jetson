@@ -2046,6 +2046,37 @@ TEST(ZeroCopySession, AHungQbufBecomesRestartRequiredAndCloseReturns) {
     harness.decoder->release();
 }
 
+// #297 F2 on the return path: the owner's poll requeues a picture the
+// presenter gave back, and that CAPTURE QBUF never returns. The watchdog turns
+// it into restart_required and close() does not wait for the stuck call.
+TEST(ZeroCopySession, AHungCaptureRequeueBecomesRestartRequiredAndCloseReturns) {
+    Harness harness;
+    auto config = harness.config();
+    config.timing.call_limit = 200ms;
+    config.timing.teardown = 300ms;
+    harness.open(std::move(config));
+    ASSERT_TRUE(harness.submit(idr_au()));
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() == 1; }));
+    harness.decoder->block(VIDIOC_QBUF, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+    harness.drop_pictures(); // the lease goes back: the owner's next poll requeues it
+    ASSERT_TRUE(harness.submit(p_au()));
+    ASSERT_TRUE(harness.decoder->wait_blocked());
+    const auto blocked = std::chrono::steady_clock::now();
+    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); }));
+    EXPECT_LT(std::chrono::steady_clock::now() - blocked, 1s);
+    EXPECT_EQ(harness.session->report().worker_fault, ErrorCode::restart_required);
+    EXPECT_TRUE(harness.state->restart_required());
+    const auto pumped = harness.session->pump(core::Milliseconds{0}); // never blocks behind the call
+    ASSERT_FALSE(pumped.has_value());
+    EXPECT_EQ(pumped.error().code(), ErrorCode::restart_required);
+    const auto closing = std::chrono::steady_clock::now();
+    harness.session->close();
+    EXPECT_LT(std::chrono::steady_clock::now() - closing, 1s);
+    EXPECT_TRUE(harness.saw_event("decoder_call_blocked"));
+    harness.decoder->release(); // ~Harness joins the adopted owner: no thread is leaked
+}
+
 TEST(ZeroCopySession, AHungCallDuringTheOpenIsBoundedByTheOpenDeadline) {
     Harness harness;
     auto config = harness.config();
