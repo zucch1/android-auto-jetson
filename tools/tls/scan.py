@@ -15,7 +15,8 @@ the historical reference was removed.
 Rejects:
 - any private-key or certificate PEM block, in any armor spelling (CERTIFICATE,
   TRUSTED CERTIFICATE, X509 CERTIFICATE, any *PRIVATE KEY*),
-- selected GitHub access token formats,
+- selected GitHub access token formats, including inside contiguous standard
+  base64 fragments (with or without padding),
 - any file named headunit.key or headunit.crt (the historical credential names),
 - any byte-identical copy of the removed 2026-10-10 credential (digest denylist),
 - recognizable re-encodings of that same removed certificate/private key:
@@ -81,6 +82,12 @@ MARKER: Final = re.compile(
     rb'|-----BEGIN (?:[A-Z0-9]+ )*CERTIFICATE-----')
 GITHUB_TOKEN: Final = re.compile(
     rb'(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{82,})')
+BASE64_ALPHABET: Final = b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+BASE64_MASK: Final = bytes(0 if value in BASE64_ALPHABET else 1 for value in range(256))
+# The shortest token is 40 bytes, which requires at least 54 base64 characters.
+MIN_BASE64_RUN: Final = bytes(54)
+MAX_BASE64_RUN_SIZE: Final = 16 * 1024
+MAX_BASE64_RUNS: Final = 128
 PEM_BLOCK: Final = re.compile(
     rb'-----BEGIN (?:[A-Z0-9]+ )*(?:PRIVATE KEY|CERTIFICATE)-----'
     rb'(.*?)'
@@ -131,6 +138,35 @@ def derived(data: bytes) -> set[bytes]:
     return seen
 
 
+def embedded_base64_token(blob: bytes) -> bool:
+    """Check the first 128 qualifying runs, decoding at most 16 KiB each."""
+    if len(blob) < len(MIN_BASE64_RUN):
+        return False
+
+    # Locate long runs with bytes.find rather than trying a regex at every byte.
+    mask = blob.translate(BASE64_MASK)
+    cursor = 0
+    for _ in range(MAX_BASE64_RUNS):
+        start = mask.find(MIN_BASE64_RUN, cursor)
+        if start == -1:
+            break
+        end = mask.find(b'\x01', start + len(MIN_BASE64_RUN))
+        if end == -1:
+            end = len(blob)
+        run = blob[start:min(end, start + MAX_BASE64_RUN_SIZE)]
+        # A token can start at any of three decoded byte positions. A clipped
+        # fragment can also start anywhere in a four-character base64 quartet.
+        for offset in range(4):
+            fragment = run[offset:]
+            if len(fragment) % 4 == 1:
+                fragment = fragment[:-1]  # A lone sextet cannot yield a byte.
+            decoded = base64.b64decode(fragment + b'=' * (-len(fragment) % 4))
+            if GITHUB_TOKEN.search(decoded):
+                return True
+        cursor = end + 1
+    return False
+
+
 def hits(data: bytes, *, permit_public_pem: bool = False) -> bool:
     """Return True when any derived shape is a known identity or a credential marker."""
     digests = FORBIDDEN_DIGESTS | FORBIDDEN_DER_DIGESTS
@@ -139,7 +175,7 @@ def hits(data: bytes, *, permit_public_pem: bool = False) -> bool:
             return True
         if GITHUB_TOKEN.search(blob) or (not permit_public_pem and MARKER.search(blob)):
             return True
-    return False
+    return embedded_base64_token(data)
 
 
 def excluded_directories(root: Path, names: list[str]) -> set[str]:

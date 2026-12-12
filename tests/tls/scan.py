@@ -34,6 +34,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,13 @@ def plant_rejections(root: Path) -> None:
             'anywhere/headunit.crt': certificate,
             'wrapped-cert.txt': b'prologue\n' + certificate + b'epilogue\n',
         }
+        for prefix, suffix_length in ((b'ghp_', 36), (b'github_pat_', 82)):
+            token = prefix + b'a' * suffix_length
+            for alignment in range(3):
+                encoded = base64.b64encode(b'xyz' + b'x' * alignment + token + b'!')
+                for clip in range(4):
+                    name = f'{prefix.decode()}byte-{alignment}-clip-{clip}.txt'
+                    cases[name] = b'credential = "' + encoded[clip:].rstrip(b'=') + b'"\n'
         for name, payload in cases.items():
             target = fixture / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -104,7 +112,13 @@ def plant_rejections(root: Path) -> None:
             target.unlink()
         # Workspace links have a distinct diagnosis, never a false credential claim.
         benign = fixture / 'benign.txt'
-        benign.write_text('no credential material\n')
+        benign.write_bytes(b'random = "' + base64.b64encode(random.Random(253).randbytes(3072))
+                           + b'"\n')
+        tracked_sample = fixture / 'tracked-binary-ish.txt'
+        tracked_sample.write_bytes((root / 'third_party/provenance/inventory.json').read_bytes())
+        result = run(scanner, fixture)
+        assert result.returncode == 0, result
+        tracked_sample.unlink()
         for name, target_path in (('source-link', benign), ('directory-link', fixture)):
             link = fixture / name
             link.symlink_to(target_path, target_is_directory=target_path.is_dir())
