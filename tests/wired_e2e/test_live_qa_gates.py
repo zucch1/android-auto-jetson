@@ -73,6 +73,38 @@ if [[ "$cmd" == *nohup* || "$cmd" == *kill* ]]; then
         if [[ "$cmd" == *nohup*disp* && "${FAKE_LAUNCH_FAILURE:-0}" == 1 ]]; then
             exit 55
         fi
+        if [[ "$cmd" == *nohup*disp* ]]; then
+            if [[ "${FAKE_WAIT_RACE:-0}" == 1 ]]; then
+                # Force the interrupted-wait interleaving after Bash has reaped
+                # the display. A second wait must retrieve its recorded status.
+                cmd='wait() {
+                    if [[ ! -e "$FAKE_TARGET/interrupted-wait" ]]; then
+                        local rc=0
+                        builtin wait "$@" || rc=$?
+                        [[ "$rc" == 143 ]] || return "$rc"
+                        builtin wait "$@" || true
+                        touch "$FAKE_TARGET/interrupted-wait"
+                        return 143
+                    fi
+                    builtin wait "$@"
+                }; '"$cmd"
+            fi
+            supervisor=$(bash -euc "$cmd")
+            if [[ "${FAKE_PAUSE_SUPERVISOR:-0}" == 1 ]]; then
+                for _ in $(seq 1 100); do
+                    [[ -e "$FAKE_TARGET/grandchild.actual-pid" ]] && break
+                    sleep 0.01
+                done
+                printf '%s\n' "$supervisor" > "$FAKE_TARGET/supervisor.actual-pid"
+                kill -STOP "$supervisor"
+            fi
+            printf '%s\n' "$supervisor"
+            exit 0
+        fi
+        if [[ "$cmd" == *kill* && "${FAKE_PAUSE_SUPERVISOR:-0}" == 1 ]]; then
+            # Exercise the outer escalation without a wall-clock 10 s delay.
+            cmd='seq() { command seq 1 2; }; '"$cmd"
+        fi
         bash -euc "$cmd"
         exit $?
     fi
@@ -95,7 +127,7 @@ if [[ "$cmd" == *nohup*--test-only-autostart* ]]; then
     # Execute the launch shell/redirections, validating the actual display CLI
     # and FIFO stdin rather than accepting any command containing 'nohup'.
     bash -euc 'nohup() {
-        [[ "$#" == 3 && "$2" == --test-only-autostart && "$3" == --test-only-control-stdin ]]
+        [[ "$#" == 4 && "$1" == setsid && "$3" == --test-only-autostart && "$4" == --test-only-control-stdin ]]
         [[ -p /dev/stdin && "${FAKE_CONTROL_READY:-1}" == 1 ]]
         touch "$FAKE_TARGET/control-ready"
         return "${FAKE_DISPLAY_EXIT:-0}"
@@ -465,7 +497,7 @@ class LiveQaGates(unittest.TestCase):
             # Then the real FIFO/CLI contract was used, not an unconditional input marker.
             self.assertEqual((code, doc["status"]), (0, "PASS"), doc)
             commands = log.read_text(encoding="utf-8")
-            self.assertRegex(commands, r"--test-only-autostart --test-only-control-stdin <>/\S+/aa-disp\.in")
+            self.assertRegex(commands, r"--test-only-autostart --test-only-control-stdin\s+<>/\S+/aa-disp\.in")
             # The status request carries its id; the reply is matched by it.
             self.assertRegex(commands, r"printf 'status q[0-9]+r[0-9]+\\n' > /\S+/aa-disp\.in")
             self.assertRegex(commands, r"grep '\"request\":\"q[0-9]+r[0-9]+\"'")
@@ -817,6 +849,11 @@ class LiveQaGates(unittest.TestCase):
         # #174 review P3: supervisor owns the display child, forwards TERM so a
         # healthy display exits 0, publishes exit status before exiting, and fails
         # both an early crash (exit 3) and a shutdown exit 3 after telemetry_complete.
+        wedged = (
+            'trap "" TERM\n'
+            'bash -c \'sleep 60 & echo "$!" > "$FAKE_TARGET/grandchild.actual-pid"; wait\' &\n'
+            'echo "$!" > "$FAKE_TARGET/child.actual-pid"\nwait\n'
+        )
         for label, disp_body, expect_code, expect_status, expect_reason in (
             ("graceful_term_exit_0",
              'trap \'kill "$!" 2>/dev/null; printf "%s\\n" "{\\"event\\":\\"telemetry_complete\\"}"; exit 0\' TERM\nsleep 60 & wait\n',
@@ -828,8 +865,15 @@ class LiveQaGates(unittest.TestCase):
              'exit 3\n',
              4, "FAILED", "display_exit_3"),
             ("wedged_ignores_term_killed_not_orphaned",
-             'trap "" TERM\nwhile true; do sleep 0.2; done\n',
+             wedged,
              4, "FAILED", "display_exit_137"),
+            ("teardown_escalates_when_supervisor_cannot_forward_term",
+             wedged,
+             3, "BLOCKED", "display_log_incomplete"),
+            ("term_interrupts_wait_after_display_is_reaped",
+             'trap \'printf "%s\\n" "{\\"event\\":\\"telemetry_complete\\"}"; exit 0\' TERM\n'
+             'while true; do sleep 0.05; done\n',
+             0, "PASS", ""),
         ):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as directory:
                 target = Path(directory)
@@ -848,15 +892,21 @@ class LiveQaGates(unittest.TestCase):
                     code, doc = self.run_qa(
                         False, projection_timeout_ms=PASS_BUDGET_MS, FAKE_PROCESSES="1",
                         FAKE_TARGET=directory, AA_DISPLAY_STOP_GRACE_STEPS="5",
+                        FAKE_PAUSE_SUPERVISOR=str(int(label.startswith("teardown_escalates"))),
+                        FAKE_WAIT_RACE=str(int(label.startswith("term_interrupts"))),
                     )
-                    self.assertEqual(code, expect_code, doc)
-                    self.assertEqual(doc["status"], expect_status, doc)
-                    self.assertEqual(doc["blocked_on"], expect_reason, doc)
+                    if disp_body == wedged:
+                        self.assertTrue((target / "grandchild.actual-pid").exists())
+                    if label.startswith("term_interrupts"):
+                        self.assertTrue((target / "interrupted-wait").exists())
                     for actual in target.glob("*.actual-pid"):
                         pid = int(actual.read_text(encoding="utf-8"))
                         proc = Path(f"/proc/{pid}/stat")
                         self.assertTrue(not proc.exists() or proc.read_text().split()[2] == "Z",
                                         f"display process {pid} was orphaned")
+                    self.assertEqual(code, expect_code, doc)
+                    self.assertEqual(doc["status"], expect_status, doc)
+                    self.assertEqual(doc["blocked_on"], expect_reason, doc)
                 finally:
                     for actual in target.glob("*.actual-pid"):
                         try:

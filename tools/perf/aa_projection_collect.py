@@ -1722,6 +1722,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     if receiver is not None:
         receiver_exit = receiver.returncode
     if display is not None:
+        # Record shutdown separately from survival through the sampling window.
         display_exit = display.returncode
     if not stopped_by_us and receiver_exit is not None and receiver_exit != 0:
         crashes = 1

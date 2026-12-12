@@ -86,6 +86,9 @@ never weakened.
    including the final boundary; loss of all positive evidence latches
    `display_connected: false` and a `display_disconnected` run violation even if
    the display process survives. Missing connection evidence blocks live qualification.
+   Live performance and soak qualification also require the display to survive
+   the measurement window and record an integer `run_status.display_exit_code`
+   of 0 after shutdown.
 
 Display session: with GDM automatic login the owner's session is on display
 `:0`, with its X authority cookie at `/run/user/<uid>/gdm/Xauthority`. The

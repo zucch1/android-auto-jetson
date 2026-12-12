@@ -9,8 +9,8 @@
 # Fail-closed by construction: every ssh runs under `timeout`; a missing
 # prerequisite (phone absent, udev policy not installed, no audio sink, display
 # disconnected, receiver binary not supplied) writes a BLOCKED result and exits
-# non-zero. Exit 0 requires projection plus painted frames, a successful audio
-# pump and delivered input - never a green smoke without delivery evidence.
+# non-zero. Exit 0 requires projection, painted frames, a successful audio
+# pump, delivered input, complete logs and a display exit status of 0.
 #
 # Usage:
 #   run-wired-live-qa.sh --receiver /opt/aa/aa-wired-receiver \
@@ -26,6 +26,8 @@
 #   aa-wired-receiver --port <usb-port-context> [--store PATH] [--no-bus]
 #
 # Environment overrides: HOST (default jetson.local), PORT (default 1-2.1).
+# AA_DISPLAY_STOP_GRACE_STEPS sets the display's TERM grace in 0.1 s steps
+# (positive integer, default 80). Teardown escalates independently at 10 s.
 
 set -euo pipefail
 
@@ -39,7 +41,7 @@ READINESS_ONLY=0
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2)
 
 usage() {
-    sed -n '2,28p' "$0"
+    sed -n '2,30p' "$0"
     exit 2
 }
 
@@ -225,9 +227,23 @@ teardown() {
         # Up to 10 s for a clean exit: the receiver logger's bounded shutdown
         # (admission plus drain, about 4 s) writes the log_complete record the
         # verdict requires (#90 review). A KILLed receiver leaves no proof.
-        # If escalation is still needed after 10 s, kill child processes too so
-        # a wedged display is never orphaned (#174 re-review).
-        remote "kill $pid 2>/dev/null || true; for n in \$(seq 1 100); do kill -0 $pid 2>/dev/null || exit 0; sleep 0.1; done; pkill -KILL -P $pid 2>/dev/null || true; kill -KILL -- -$pid 2>/dev/null || true; kill -KILL $pid 2>/dev/null || true; sleep 0.1; ! kill -0 $pid 2>/dev/null" || return 1
+        # If the display supervisor wedges, signal the display's own group.
+        remote "kill $pid 2>/dev/null || true
+            for n in \$(seq 1 100); do kill -0 $pid 2>/dev/null || exit 0; sleep 0.1; done
+            if [ $pid = ${display_pid:-0} ]; then
+                if IFS= read -r group < ${REMOTE_QA_DIR_Q}/aa-wired-display.pid; then
+                    case \$group in
+                        ''|*[!0-9]*|0*|1) ;;
+                        *) kill -KILL -- -\$group 2>/dev/null || true ;;
+                    esac
+                fi 2>/dev/null
+            else
+                kill -KILL -- -$pid 2>/dev/null || true
+            fi
+            pkill -KILL -P $pid 2>/dev/null || true
+            kill -KILL $pid 2>/dev/null || true
+            sleep 0.1
+            ! kill -0 $pid 2>/dev/null" || return 1
     done
     receiver_pid=""; display_pid=""
 }
@@ -244,8 +260,8 @@ trap 'exit 129' HUP
 receiver_pid="$(remote "nohup $(shq "$RECEIVER") --port ${PORT_Q} > ${REMOTE_QA_DIR_Q}/aa-wired-receiver.log 2>&1 & echo \$!")"
 # Open the FIFO read/write so startup does not wait for a separate writer and
 # the test-only channel stays open between bounded status/input requests.
-# Run the display under a small supervisor process whose PID we track for
-# teardown (#174 review): the supervisor owns the display child, forwards
+# Run the display in its own session and process group under a supervisor.
+# Track the supervisor PID for teardown (#174 review). It owns the child, forwards
 # SIGTERM to it (never signalling a reused numeric PID after an early crash),
 # escalates to SIGKILL inside a bounded grace window (8 s, under teardown's
 # 10 s ceiling) if the display wedges in TERM so it is never orphaned, traps
@@ -255,7 +271,40 @@ receiver_pid="$(remote "nohup $(shq "$RECEIVER") --port ${PORT_Q} > ${REMOTE_QA_
 # publish its real recorded status, not the interrupted wait's (#198 review).
 display_stop_steps="${AA_DISPLAY_STOP_GRACE_STEPS:-80}"
 [[ "$display_stop_steps" =~ ^[1-9][0-9]*$ ]] || display_stop_steps=80
-display_pid="$(remote "mkfifo ${REMOTE_QA_DIR_Q}/aa-disp.in && { ( child=''; stopping=0; stop_child() { stopping=1; [ -n \"\$child\" ] && kill -TERM \"\$child\" 2>/dev/null || true; }; cleanup_child() { [ -n \"\$child\" ] && kill -KILL \"\$child\" 2>/dev/null || true; }; trap stop_child TERM; trap cleanup_child EXIT; nohup $(shq "$DISPLAY") --test-only-autostart --test-only-control-stdin <>${REMOTE_QA_DIR_Q}/aa-disp.in > ${REMOTE_QA_DIR_Q}/aa-wired-display.log 2>&1 & child=\$!; rc=0; while true; do rc=0; wait \"\$child\" && break || rc=\$?; if ! kill -0 \"\$child\" 2>/dev/null; then rc=0; wait \"\$child\" || rc=\$?; break; fi; if [ \"\$stopping\" = 1 ]; then for _ in \$(seq 1 ${display_stop_steps}); do kill -0 \"\$child\" 2>/dev/null || break; sleep 0.1; done; if kill -0 \"\$child\" 2>/dev/null; then kill -KILL \"\$child\" 2>/dev/null || true; fi; rc=0; wait \"\$child\" || rc=\$?; break; fi; done; child=''; printf '%s\n' \"\$rc\" > ${REMOTE_QA_DIR_Q}/aa-wired-display.exit.tmp && mv ${REMOTE_QA_DIR_Q}/aa-wired-display.exit.tmp ${REMOTE_QA_DIR_Q}/aa-wired-display.exit ) </dev/null >/dev/null 2>&1 & echo \$!; }")"
+display_pid="$(remote "mkfifo ${REMOTE_QA_DIR_Q}/aa-disp.in && { (
+    child=''; stopping=0
+    stop_child() { stopping=1; [ -n \"\$child\" ] && kill -TERM \"\$child\" 2>/dev/null || true; }
+    cleanup_child() {
+        [ -n \"\$child\" ] || return 0
+        kill -KILL -- -\$child 2>/dev/null || kill -KILL \"\$child\" 2>/dev/null || true
+    }
+    trap stop_child TERM
+    trap cleanup_child EXIT
+    nohup setsid $(shq "$DISPLAY") --test-only-autostart --test-only-control-stdin \
+        <>${REMOTE_QA_DIR_Q}/aa-disp.in > ${REMOTE_QA_DIR_Q}/aa-wired-display.log 2>&1 &
+    child=\$!
+    printf '%s\n' \"\$child\" > ${REMOTE_QA_DIR_Q}/aa-wired-display.pid
+    while true; do
+        rc=0; wait \"\$child\" && break || rc=\$?
+        if ! kill -0 \"\$child\" 2>/dev/null; then
+            rc=0; wait \"\$child\" || rc=\$?
+            break
+        fi
+        if [ \"\$stopping\" = 1 ]; then
+            for _ in \$(seq 1 ${display_stop_steps}); do
+                kill -0 \"\$child\" 2>/dev/null || break
+                sleep 0.1
+            done
+            if kill -0 \"\$child\" 2>/dev/null; then cleanup_child; fi
+            rc=0; wait \"\$child\" || rc=\$?
+            break
+        fi
+    done
+    child=''
+    rm -f ${REMOTE_QA_DIR_Q}/aa-wired-display.pid
+    printf '%s\n' \"\$rc\" > ${REMOTE_QA_DIR_Q}/aa-wired-display.exit.tmp &&
+        mv ${REMOTE_QA_DIR_Q}/aa-wired-display.exit.tmp ${REMOTE_QA_DIR_Q}/aa-wired-display.exit
+) </dev/null >/dev/null 2>&1 & echo \$!; }")"
 
 projection="false"
 session_active="false"; video="false"; audio="false"; input="false"

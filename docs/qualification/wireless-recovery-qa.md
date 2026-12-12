@@ -22,14 +22,19 @@ tools/wireless-qa/aa-hfp-link-test-only.sh connect "<phone Bluetooth alias>"
 tools/wireless-qa/aa-hfp-link-test-only.sh disconnect "<phone Bluetooth alias>"
 ```
 
-The tool exits 0 only after it has confirmed the result in `bluetoothd -d`'s
-per-device HFP transition log (`journalctl -u bluetooth -o cat`, matching
-`src/service.c:change_state()` for the phone's MAC and profile `Hands-Free*`
-after a pre-action `--show-cursor` / `--after-cursor` cursor), or
-`Device1.Connected=false` for disconnect; WirePlumber/PipeWire (`pw-dump`) is
-optional secondary info only. `Device1.Connected=true` alone is not HFP (BlueZ
-5.72 may satisfy `ConnectProfile` with an LE ATT link on a dual-mode phone). A
-failed or unverified connect or disconnect exits 1.
+The tool verifies connect with a live `Device1.Connected=true` bearer and a
+`bluetoothd -d` transition to connected for the phone's `Hands-Free unit` service.
+For connect and disconnect it checks that the pre-action journal cursor still
+exists before using later records. A missing anchor reports
+`journal-cursor-lost`. A retained anchor with no later records reports
+`empty-post-cursor-window` when the action remains unverified.
+
+Disconnect also accepts a down bearer, BlueZ's `NotConnected` response, or
+existing down evidence from the current daemon when the action produces no
+new HFP transition. Status uses journal evidence from the current daemon
+invocation. WirePlumber/PipeWire (`pw-dump`) is informational. BlueZ 5.72
+may satisfy `ConnectProfile` with an LE ATT link on a dual-mode phone, so an
+up bearer alone leaves HFP unverified. A failed or unverified action exits 1.
 
 Without it, every attempt expires as
 `wireless_admission_expired` with `reason` `no_bluetooth_link` ("waiting for HFP

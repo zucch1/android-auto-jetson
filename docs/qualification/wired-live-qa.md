@@ -108,8 +108,15 @@ The harness exits non-zero with a `BLOCKED` result (`blocked_on`) whenever a
 prerequisite is unmet - an unreachable host, an absent phone, an uninstalled
 policy, a disconnected display, a missing audio sink, or a projection that never
 reaches the contract within the budget. Exit 0 requires the D-Bus `GetState`
-contract to report `projecting` **and** the receiver/display logs to show video
-and audio activity; a green smoke without those observables is never a pass.
+contract to report `projecting`, an active session, painted video, audio pump
+timing and delivered input. PASS also requires complete logs and the
+supervisor's recorded display exit status of 0. A confirmed nonzero exit
+reports `display_exit_<code>`, even with incomplete telemetry.
+
+`AA_DISPLAY_STOP_GRACE_STEPS` sets the display's SIGTERM grace in 100 ms
+steps. The default is 80 (8 seconds), also used for unset or invalid values.
+Teardown escalates independently at 10 seconds, so keep overrides below
+100 steps for the supervisor to have time to record the display's exit.
 
 ## Observables to record (fed into the task-30 receipt)
 
