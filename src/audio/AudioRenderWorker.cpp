@@ -219,6 +219,10 @@ std::chrono::nanoseconds AudioRenderWorker::playout_offset_at(core::Nanoseconds 
     // Its own lock: the render worker holds mutex_ while it submits a
     // post-stall burst, and the video hold must never wait for that.
     std::lock_guard lock(playout_mutex_);
+    return playout_offset_locked(content);
+}
+
+std::chrono::nanoseconds AudioRenderWorker::playout_offset_locked(core::Nanoseconds content) const {
     // The write's content time is rounded to whole frames (21 us).
     if (write_in_flight_ && content.count + kContentRoundingNs >= write_in_flight_->content_start) {
         const auto now = idle_clock_().count;
@@ -232,8 +236,13 @@ std::chrono::nanoseconds AudioRenderWorker::playout_offset_at(core::Nanoseconds 
     return recorded_offset_locked(content);
 }
 
-bool AudioRenderWorker::playout_covers(core::Nanoseconds content) const {
+std::optional<std::chrono::nanoseconds> AudioRenderWorker::covered_playout_offset(core::Nanoseconds content) const {
     std::lock_guard lock(playout_mutex_);
+    if (!playout_covers_locked(content)) { return std::nullopt; }
+    return playout_offset_locked(content);
+}
+
+bool AudioRenderWorker::playout_covers_locked(core::Nanoseconds content) const {
     const auto t = content.count;
     // Content times are rounded to whole frames (21 us).
     const auto holds = [t](std::int64_t start, std::int64_t end) {

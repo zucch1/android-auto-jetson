@@ -303,12 +303,14 @@ public:
         last_released_.reset();
     }
 
-    // #259: whether audio is really scheduled for a content time (a playout
-    // write holds it; not a delay extrapolated across a gap or past the newest
-    // write). The freshness cutoff (kVideoFreshnessBudget) needs a real audio
-    // slot to miss: with none a late frame is shown. Unset: always applies.
-    // Called under the outlet's lock.
-    void set_audio_slot_source(std::function<bool(core::Nanoseconds)> source) {
+    // #259: the audio slot a content time really plays in, as its playout
+    // offset; nothing when no playout write holds it (only a delay
+    // extrapolated across a gap or past the newest write). The freshness
+    // cutoff (kVideoFreshnessBudget) is judged against that slot, whatever
+    // the hold policy; with none a late frame is shown. Unset: the requested
+    // delay stands for the slot. Called under the outlet's lock.
+    void set_audio_slot_source(
+        std::function<std::optional<std::chrono::nanoseconds>(core::Nanoseconds)> source) {
         std::lock_guard lock(mutex_);
         audio_slot_source_ = std::move(source);
     }
@@ -1007,9 +1009,14 @@ private:
     [[nodiscard]] bool video_expired_locked(core::Nanoseconds content,
                                             std::chrono::steady_clock::time_point now,
                                             std::chrono::nanoseconds hold = {}) const {
+        auto slot = requested_delay_locked(content);
+        if (audio_slot_source_) {
+            const auto covered = audio_slot_source_(content);
+            if (!covered) { return false; }
+            slot = *covered;
+        }
         return std::chrono::nanoseconds{steady_ns(now) - content.count} >
-                   std::max(requested_delay_locked(content), hold) + kVideoFreshnessBudget &&
-            (!audio_slot_source_ || audio_slot_source_(content));
+            std::max(slot, hold) + kVideoFreshnessBudget;
     }
 
     void reset_late_video_locked() noexcept {
@@ -1965,7 +1972,7 @@ private:
     std::uint64_t role_offset_reports_{};
     std::string role_offset_{"null"};
     std::function<std::optional<std::uint64_t>()> audio_mapping_source_{};
-    std::function<bool(core::Nanoseconds)> audio_slot_source_{};
+    std::function<std::optional<std::chrono::nanoseconds>(core::Nanoseconds)> audio_slot_source_{};
     std::optional<std::chrono::steady_clock::time_point> recovery_deadline_;
     std::optional<BurstSample> burst_sample_;
     std::optional<std::int64_t> last_paced_arrival_;

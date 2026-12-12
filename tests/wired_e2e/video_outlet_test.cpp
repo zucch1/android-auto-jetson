@@ -3635,7 +3635,8 @@ TEST(WiredReceiver, PhonePacingShowsLateFramesWhileNoAudioIsScheduled) {
     using namespace std::chrono_literals;
     PacedOutlet f{true};
     f.outlet.set_presentation_delay(120ms);
-    f.outlet.set_audio_slot_source([](aa::core::Nanoseconds) { return false; });
+    f.outlet.set_audio_slot_source(
+        [](aa::core::Nanoseconds) { return std::optional<std::chrono::nanoseconds>{}; });
     std::uint64_t phone = 50'000'000;
     for (int n = 0; n < 60; ++n) {
         ASSERT_NO_FATAL_FAILURE(f.frame(phone));

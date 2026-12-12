@@ -2020,7 +2020,8 @@ using AudioPhone = std::function<std::uint64_t(std::int64_t at, std::uint64_t ph
 [[nodiscard]] PacedReplay replay_capture(bool pacing, const AudioLink& audio_link = {},
                                          std::size_t rows = std::size(kA26WifiCapture),
                                          const VideoLink& video_link = {},
-                                         const AudioPhone& audio_phone = {}) {
+                                         const AudioPhone& audio_phone = {},
+                                         std::optional<std::int64_t> video_delay_ms = std::nullopt) {
     using SteadyPoint = std::chrono::steady_clock::time_point;
     PacedReplay replay;
     auto gate = std::make_shared<SinkGate>();
@@ -2038,7 +2039,7 @@ using AudioPhone = std::function<std::uint64_t(std::int64_t at, std::uint64_t ph
     std::chrono::milliseconds fallback{};
     bool follow = false;
     aa::tools::configure_video_hold(media.video, audio,
-        {audio::kWirelessPlayoutDepth.count / 1'000'000, 0, std::nullopt, pacing}, follow, fallback);
+        {audio::kWirelessPlayoutDepth.count / 1'000'000, 0, video_delay_ms, pacing}, follow, fallback);
     auto pair = videotest::make_pair(ipc::NegotiatedLimits{});
     if (!audio.ready() || !pair) { replay.failure = aa::ErrorCode::internal; return replay; }
     media.video.install(std::move(pair.value().producer));
@@ -2516,6 +2517,28 @@ TEST(WirelessAudioWorker, LateVideoIsCutOffOnlyAgainstScheduledAudio) {
               << "; paused: shown " << paused.releases.size() << " of " << paused.sent << '\n';
     EXPECT_LT(playing.releases.size() + 100, playing.sent);
     EXPECT_EQ(paused.releases.size(), paused.sent);
+}
+
+// #411 review round 3: with a fixed video hold (--video-delay-ms 40, well
+// under where this replay's audio really plays) the cutoff is still judged
+// against the covered audio slot, not the hold. Frames held up to 170 ms are
+// inside that slot + 80 ms and are all shown; judged against the 40 ms hold
+// (120 ms), most of them would be cut off and video would stay dark.
+TEST(WirelessAudioWorker, FixedHoldCutoffIsJudgedAgainstTheAudioSlot) {
+    const auto video = [](std::int64_t at, std::uint64_t) {
+        VideoHop hop;
+        if (at >= 25'100'000'000 && at < 25'270'000'000) { hop.late = 25'270'000'000 - at; }
+        return hop;
+    };
+    const auto rows = std::size(kA26WifiCapture) / 2; // ~37 s
+    const auto replay = replay_capture(true, {}, rows, video, {}, 40);
+    ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
+    ASSERT_FALSE(replay.completions.empty());
+    // The slot really is far from the hold.
+    EXPECT_GT(replay.completions.back().playout_offset.count, 100'000'000);
+    std::cout << "fixed 40 ms hold, audio offset " << replay.completions.back().playout_offset.count / 1'000'000
+              << " ms: shown " << replay.releases.size() << " of " << replay.sent << '\n';
+    EXPECT_EQ(replay.releases.size(), replay.sent);
 }
 
 // The phone's audio times are its own: a step of 2^60 us (2^63 ns modulo 2^64, so
