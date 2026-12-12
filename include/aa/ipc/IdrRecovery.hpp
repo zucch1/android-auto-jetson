@@ -141,6 +141,20 @@ public:
         if (!escalation_deferred_until_.has_value()) { escalation_deferred_until_ = until; }
     }
 
+    // A start's wait whose consumer attached only now (#204): its escalation
+    // clock starts again here, so the consumer gets the nudges and deferral it
+    // would have had at a start with the consumer attached, even if the wait
+    // already escalated without one (a second start, or a consumer request
+    // before the socket attached). Cooldowns and request totals are kept.
+    // Called once per start, by the owner, so it cannot put escalation off
+    // forever.
+    void restart_startup_escalation(Clock::time_point until) noexcept {
+        if (!waiting_) { return; }
+        first_nudge_at_.reset();
+        episode_nudges_ = 0;
+        escalation_deferred_until_ = until;
+    }
+
     [[nodiscard]] IdrRecoveryStep try_request_step(Clock::time_point now,
                                                     bool projecting) noexcept {
         if (!waiting_ || !projecting) {

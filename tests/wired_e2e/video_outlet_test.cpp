@@ -3640,6 +3640,8 @@ struct HeldKeyframe final {
     std::chrono::steady_clock::time_point now{std::chrono::seconds{1500}};
     std::size_t nudges{};
     std::size_t transitions{};
+    std::size_t fail_next{}; // requests that fail before any reaches the phone
+    std::size_t failures{};
     std::vector<std::string> logs{};
     VideoOutlet outlet{[this](const std::string& line) { logs.push_back(line); }};
     std::optional<videotest::Pair> pair{};
@@ -3648,16 +3650,21 @@ struct HeldKeyframe final {
     std::uint64_t sequence{};
     p::VideoProfile profile{1920, 1080, 60, p::VideoCodec::h265};
 
-    HeldKeyframe() {
+    explicit HeldKeyframe(bool consumer = true) {
         VideoOutlet::IdrRecoveryHooks hooks;
         hooks.projecting = [] { return true; };
         hooks.request_idr_with_mode = [this](bool transition) -> aa::core::Result<void> {
+            if (fail_next > 0) {
+                --fail_next;
+                ++failures;
+                return aa::Error{aa::ErrorCode::transport_closed};
+            }
             ++(transition ? transitions : nudges);
             return {};
         };
         hooks.clock = [this] { return now; };
         outlet.set_idr_recovery(std::move(hooks));
-        install();
+        if (consumer) { install(); }
         outlet.set_presentation_delay(std::chrono::milliseconds{120});
     }
     void install() {
@@ -3755,6 +3762,70 @@ TEST(WiredReceiver, OnlyAHeldKeyframeStopsRequests) {
     ASSERT_NO_FATAL_FAILURE(f.advance(1));
     EXPECT_EQ(f.nudges, 6U);
     EXPECT_EQ(f.transitions, 1U);
+}
+
+// #204: a startup request that fails is retried by service_pending() alone (no
+// frame, no consumer IPC) once its backoff ends, and the failures do not count
+// toward the escalation.
+TEST(WiredReceiver, AFailedStartupRequestIsRetriedByServicePending) {
+    HeldKeyframe f;
+    f.fail_next = 2;
+    ASSERT_TRUE(f.outlet.request_startup_idr());
+    EXPECT_EQ(f.failures, 1U);
+    ASSERT_NO_FATAL_FAILURE(f.advance(249));
+    EXPECT_EQ(f.failures, 1U); // backoff 250 ms
+    ASSERT_NO_FATAL_FAILURE(f.advance(1));
+    EXPECT_EQ(f.failures, 2U);
+    EXPECT_EQ(f.requests(), 0U);
+    ASSERT_NO_FATAL_FAILURE(f.advance(499));
+    EXPECT_EQ(f.requests(), 0U); // backoff 500 ms
+    ASSERT_NO_FATAL_FAILURE(f.advance(1));
+    EXPECT_EQ(f.nudges, 1U);
+    ASSERT_NO_FATAL_FAILURE(f.advance(700));
+    EXPECT_EQ(f.transitions, 0U); // still inside the start's 1.5 s deferral
+    ASSERT_NO_FATAL_FAILURE(f.frame(true));
+    ASSERT_NO_FATAL_FAILURE(f.advance(120));
+    ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
+    const auto sent = f.requests();
+    ASSERT_NO_FATAL_FAILURE(f.advance(2'000));
+    EXPECT_EQ(f.requests(), sent); // the keyframe ended the wait
+    EXPECT_EQ(f.transitions, 0U);
+}
+
+// #204: a start with no consumer attached gets its escalation clock at the
+// consumer's install(), not at the video start: the first consumer is nudged
+// for the start's 1.5 s before any focus transition.
+TEST(WiredReceiver, AStartupWaitIsReAnchoredWhenItsFirstConsumerAttaches) {
+    HeldKeyframe f{false};
+    ASSERT_TRUE(f.outlet.request_startup_idr());
+    EXPECT_EQ(f.nudges, 1U); // the phone is asked at video start
+    ASSERT_NO_FATAL_FAILURE(f.advance(3'000));
+    EXPECT_EQ(f.requests(), 1U); // no consumer: nothing more is asked
+    f.install();
+    ASSERT_NO_FATAL_FAILURE(f.advance(1'400));
+    EXPECT_EQ(f.transitions, 0U);
+    EXPECT_GE(f.nudges, 6U);
+    ASSERT_NO_FATAL_FAILURE(f.advance(400));
+    EXPECT_EQ(f.transitions, 1U);
+}
+
+// #396 review: a wait that escalated before any consumer attached (here a
+// second start sends the transition) still gives the first consumer its 1.5 s
+// of nudges; the transition cooldown is kept.
+TEST(WiredReceiver, AnEscalatedStartupWaitIsReAnchoredWhenItsFirstConsumerAttaches) {
+    HeldKeyframe f{false};
+    ASSERT_TRUE(f.outlet.request_startup_idr());
+    ASSERT_NO_FATAL_FAILURE(f.advance(2'000));
+    ASSERT_TRUE(f.outlet.request_startup_idr());
+    ASSERT_EQ(f.transitions, 1U); // escalated with no consumer
+    ASSERT_NO_FATAL_FAILURE(f.advance(6'000)); // past the 5 s transition cooldown
+    ASSERT_EQ(f.requests(), 2U);
+    f.install();
+    ASSERT_NO_FATAL_FAILURE(f.advance(1'400));
+    EXPECT_EQ(f.transitions, 1U);
+    EXPECT_GE(f.nudges, 6U);
+    ASSERT_NO_FATAL_FAILURE(f.advance(400));
+    EXPECT_EQ(f.transitions, 2U);
 }
 
 // The deferral belongs to its start: a consumer's request in it nudges too, a
