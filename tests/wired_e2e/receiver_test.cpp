@@ -6,10 +6,12 @@
 #include <condition_variable>
 #include <future>
 #include <cstdlib>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -442,8 +444,10 @@ struct LogWriteProbe {
         cv.notify_all();
     }
     static ssize_t write(int fd, const void *data, std::size_t size) {
+        return write_to_sink(*active, fd, data, size);
+    }
+    static ssize_t write_to_sink(LogWriteProbe &probe, int fd, const void *data, std::size_t size) {
         EXPECT_EQ(fd, STDOUT_FILENO);
-        auto &probe = *active;
         std::unique_lock lock(probe.mutex);
         ++probe.calls;
         if (!probe.cv.wait_for(lock, std::chrono::seconds{5},
@@ -11552,32 +11556,31 @@ TEST(WiredReceiver, StdoutLogAbandonedSinkNeverWritesACompletionRecord) {
 // #174: finish() abandoning a stalled sink with parked records reports
 // ETIMEDOUT, records queued + parked in undelivered(), and writes no log_complete.
 TEST(WiredReceiver, StdoutLogFinishAbandonsStalledSinkWithParkedRecords) {
-    LogWriteProbe owned_probe;
-    LogWriteProbe::active = &owned_probe;
+    // A late writer uses only this test's probe, even if worker exit times out.
+    static LogWriteProbe *probe = nullptr;
+    ASSERT_EQ(probe, nullptr);
+    probe = new LogWriteProbe;
+    const auto write = +[](int fd, const void *data, std::size_t size) {
+        return LogWriteProbe::write_to_sink(*probe, fd, data, size);
+    };
     std::atomic<bool> running{true};
-    {
-        aa::wired_receiver::StdoutLog log{running, LogWriteProbe::write,
-                                          &aa::wired_receiver::StdoutLog::Clock::now, {},
-                                          aa::wired_receiver::StdoutLog::default_finish_timeout, true};
-        fill_log_queue(log);
-        ASSERT_TRUE(wait_probe_calls(owned_probe, 1));
-        constexpr std::size_t parked_count = 3;
-        for (std::size_t i = 0; i < parked_count; ++i) {
-            EXPECT_FALSE(log.submit_pending("{\"event\":\"parked\",\"seq\":" + std::to_string(i) + "}"));
-        }
-        EXPECT_EQ(log.pending_lossless(), parked_count);
-        EXPECT_EQ(log.finish(std::chrono::milliseconds{100}).value(), ETIMEDOUT);
-        EXPECT_TRUE(log.timed_out());
-        EXPECT_EQ(log.undelivered(), aa::wired_receiver::StdoutLog::entry_capacity + parked_count);
-        // Release the sink and observe detached-worker exit before inspecting output or clearing the probe.
-        owned_probe.release();
-        EXPECT_TRUE(log.wait_for_worker_exit());
+    aa::wired_receiver::StdoutLog log{running, write, &aa::wired_receiver::StdoutLog::Clock::now, {},
+                                      aa::wired_receiver::StdoutLog::default_finish_timeout, true};
+    fill_log_queue(log);
+    EXPECT_TRUE(wait_probe_calls(*probe, 1));
+    constexpr std::size_t parked_count = 3;
+    for (std::size_t i = 0; i < parked_count; ++i) {
+        EXPECT_FALSE(log.submit_pending("{\"event\":\"parked\",\"seq\":" + std::to_string(i) + "}"));
     }
-    {
-        const std::lock_guard lock(owned_probe.mutex);
-        EXPECT_EQ(owned_probe.bytes.find("log_complete"), std::string::npos);
-    }
-    LogWriteProbe::active = nullptr;
+    EXPECT_EQ(log.pending_lossless(), parked_count);
+    EXPECT_EQ(log.finish(std::chrono::milliseconds{100}).value(), ETIMEDOUT);
+    EXPECT_TRUE(log.timed_out());
+    EXPECT_EQ(log.undelivered(), aa::wired_receiver::StdoutLog::entry_capacity + parked_count);
+    probe->release();
+    ASSERT_TRUE(log.wait_for_worker_exit());
+
+    const std::unique_ptr<LogWriteProbe> finished_probe{std::exchange(probe, nullptr)};
+    EXPECT_EQ(finished_probe->bytes.find("log_complete"), std::string::npos);
 }
 
 static void verify_managed_wired_video(const char* test_name, bool truncate_handoff) {
