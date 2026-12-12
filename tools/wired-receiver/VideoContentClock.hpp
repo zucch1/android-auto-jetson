@@ -87,11 +87,11 @@ public:
 
 private:
     // A phase change must survive several arrivals. Keep the old lower envelope
-    // while testing it. A gap in arrival alone can be a queue building up. A
-    // gap in both clocks that leaves excess lateness is stronger evidence.
+    // while testing it. A late residual with ordinary phone spacing can be a
+    // queue building up, so require a larger jump in that case.
     static constexpr std::int64_t kPhaseToleranceNs = 50'000'000;
     static constexpr std::int64_t kAmbiguousGapNs = 200'000'000;
-    static constexpr std::int64_t kLatePhoneGapNs = 100'000'000;
+    static constexpr std::int64_t kCadenceToleranceShare = 8;
     struct Candidate final {
         std::int64_t offset;
         std::int64_t limit; // suspect side of the old envelope
@@ -99,7 +99,7 @@ private:
     };
 
     [[nodiscard]] Continuity observe_phase(std::int64_t offset, std::int64_t least,
-                                           std::int64_t delta_ns, std::int64_t arrival_ns) noexcept {
+                                           std::int64_t delta_ns, std::int64_t arrival_delta_ns) noexcept {
         if (candidate_) {
             auto& c = *candidate_;
             const bool early = c.offset < c.limit;
@@ -115,12 +115,14 @@ private:
                 return Continuity::suspect;
             }
         }
-        const auto late_jump = arrival_ns - last_arrival_ns_ - delta_ns;
-        const bool phone_gap = delta_ns > std::max(kPhaseToleranceNs, 2 * spacing_ns_);
-        const auto late_threshold = delta_ns > kLatePhoneGapNs ? kPhaseToleranceNs : kAmbiguousGapNs;
-        if (phone_gap && offset < least - kPhaseToleranceNs) {
+        const auto residual = arrival_delta_ns - delta_ns;
+        const auto cadence_tolerance = spacing_ns_ / kCadenceToleranceShare;
+        const bool cadence_changed = delta_ns < spacing_ns_ - cadence_tolerance
+                                  || delta_ns > spacing_ns_ + cadence_tolerance;
+        const auto late_threshold = cadence_changed ? kPhaseToleranceNs : kAmbiguousGapNs;
+        if (residual < -kPhaseToleranceNs && offset < least - kPhaseToleranceNs) {
             candidate_ = Candidate{offset, least - kPhaseToleranceNs};
-        } else if (late_jump > late_threshold && offset > least + late_threshold) {
+        } else if (residual > late_threshold && offset > least + late_threshold) {
             candidate_ = Candidate{offset, least + late_threshold};
         }
         return candidate_ ? Continuity::suspect : Continuity::steady;
@@ -148,19 +150,28 @@ private:
         if (last_phone_us_ == 0) { return restart(phone_us, arrival_ns, 1, max_lead_ns); }
         // Modular difference: a counter that wraps at 2^64 keeps advancing.
         const auto delta_us = static_cast<std::int64_t>(phone_us - last_phone_us_);
+        const auto arrival_delta_ns = arrival_ns - last_arrival_ns_;
         constexpr std::int64_t kMaxDeltaUs = 60'000'000;
         if (delta_us <= 0 || delta_us > kMaxDeltaUs) {
+            // Measure the residual before restart clears the old mapping. Use
+            // microseconds here so even an implausible phone delta fits.
+            const auto elapsed_us = arrival_delta_ns / 1'000;
+            constexpr auto tolerance_us = kPhaseToleranceNs / 1'000;
+            const bool phase_change = watch_steps && (delta_us < elapsed_us - tolerance_us
+                                                  || delta_us > elapsed_us + tolerance_us);
             const auto stamped = restart(phone_us, arrival_ns, 1, max_lead_ns);
-            if (watch_steps && delta_us < -kPhaseToleranceNs / 1'000 && delta_us > -kMaxLateNs / 1'000) {
-                continuity_ = Continuity::phase_change;
-            }
+            if (phase_change) { continuity_ = Continuity::phase_change; }
             return stamped;
         }
         const auto delta_ns = delta_us * 1'000;
         const auto since_origin = arrival_ns - origin_ns_;
         const auto offset = since_origin - (phone_ns_ + delta_ns);
         const auto least = window_.least(since_origin);
-        if (watch_steps && least) { continuity_ = observe_phase(offset, *least, delta_ns, arrival_ns); }
+        if (watch_steps) {
+            // A gap can age out the entire window before this frame arrives.
+            const auto prior_least = least ? least : window_.least(last_arrival_ns_ - origin_ns_);
+            if (prior_least) { continuity_ = observe_phase(offset, *prior_least, delta_ns, arrival_delta_ns); }
+        }
         if (continuity_ == Continuity::phase_change || !least || offset > envelope_ns_ + kMaxLateNs) {
             const auto continuity = continuity_;
             const auto stamped = restart(phone_us, arrival_ns, 1, max_lead_ns);

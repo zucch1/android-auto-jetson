@@ -3618,7 +3618,10 @@ TEST(WiredReceiver, RoleOffsetWaitsForBothRolesAfterSubTwoSecondVideoClockSteps)
         std::int64_t phone_ms;
         std::int64_t gap_ms;
     };
-    for (const auto [step, gap] : {Step{80, 0}, Step{-350, 0}, Step{-100, 170}, Step{-350, 500}}) {
+    for (const auto [step, gap] : {Step{51, 0}, Step{80, 0}, Step{80, 170}, Step{80, 4'200},
+                                  Step{-51, 0}, Step{-80, 0}, Step{-80, 35}, Step{-80, 47},
+                                  Step{-80, 100}, Step{-80, 4'200}, Step{-350, 0},
+                                  Step{-100, 170}, Step{-350, 500}}) {
         SCOPED_TRACE(::testing::Message{} << "step " << step << " ms, gap " << gap << " ms");
         PacedOutlet f{true};
         f.outlet.set_presentation_delay(50ms);
@@ -3642,14 +3645,22 @@ TEST(WiredReceiver, RoleOffsetWaitsForBothRolesAfterSubTwoSecondVideoClockSteps)
         ASSERT_NO_FATAL_FAILURE(f.frame(phone));
         EXPECT_EQ(f.outlet.role_offset_ms(), "null"); // ingress, before the step frame dispatches
         EXPECT_EQ(f.outlet.role_offset_report().first, before);
-        EXPECT_EQ(f.outlet.pacing_stats()->resets, gap || step > 0 ? 0U : 1U);
+        const bool restarts_on_ingress = 33 + gap + step <= 0
+                                      || gap * kMs >= aa::core::LeastWindow::kWindowNs;
+        EXPECT_EQ(f.outlet.pacing_stats()->resets, restarts_on_ingress ? 1U : 0U);
         ASSERT_NO_FATAL_FAILURE(f.advance(33));
         phone += 33'000;
         // Even a stable new video epoch cannot use audio still on the old basis.
-        for (int n = 0; n < 4; ++n) {
-            ASSERT_NO_FATAL_FAILURE(run(30));
-            EXPECT_EQ(f.outlet.role_offset_ms(), "null");
+        auto last_report = before;
+        for (int n = 0; n < 120; ++n) {
+            ASSERT_NO_FATAL_FAILURE(run(1));
+            const auto [count, offset] = f.outlet.role_offset_report();
+            if (count != last_report) {
+                EXPECT_EQ(offset, "null");
+                last_report = count;
+            }
         }
+        EXPECT_GE(last_report, before + 3);
         EXPECT_EQ(f.outlet.pacing_stats()->resets, 1U);
         audio.reset();
         ASSERT_NO_FATAL_FAILURE(run(60));
