@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <chrono>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -58,6 +59,8 @@ public:
     // org.freedesktop.DBus.AddMatch: subscribes this connection to the given
     // match rule (standard daemon interface, required to receive signals).
     [[nodiscard]] core::Result<void> add_match(std::string_view rule);
+    // Several AddMatch calls in one round trip; the first failure is returned.
+    [[nodiscard]] core::Result<void> add_matches(std::span<const std::string_view> rules);
     // An empty value means the daemon explicitly reported NameHasNoOwner.
     [[nodiscard]] core::Result<std::optional<BusName>> find_name_owner(const BusName& name);
     [[nodiscard]] core::Result<BusName> get_name_owner(const BusName& name);
@@ -85,6 +88,9 @@ public:
 
     // True while a partial frame is buffered between reads.
     [[nodiscard]] bool frame_pending() const noexcept { return inbound_.head_filled != 0; }
+    // When a pending partial frame that gains no byte counts as stalled; a
+    // non-blocking read at or after it closes the connection.
+    [[nodiscard]] std::chrono::steady_clock::time_point stall_deadline() const noexcept;
 
     // Per-connection diagnostic count of complete frames drained and dropped.
     [[nodiscard]] std::uint64_t dropped_messages() const noexcept { return dropped_messages_; }
@@ -106,6 +112,11 @@ public:
     // or timeout after forged candidates is a typed transport_unauthorized_peer.
     [[nodiscard]] core::Result<ParsedMessage> await_reply(std::uint32_t serial,
                                                           const BusName& expected_sender, bool sensitive = false);
+
+    // await_reply() for whichever of `serials` is answered first.
+    [[nodiscard]] core::Result<ParsedMessage> await_any_reply(std::span<const std::uint32_t> serials,
+                                                              const BusName& expected_sender,
+                                                              bool sensitive = false);
 
     // Sends a dispatch-boundary reply (typed body) addressed to `destination`.
     [[nodiscard]] core::Result<void> send_reply(std::uint32_t reply_serial,
