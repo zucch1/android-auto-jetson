@@ -136,6 +136,10 @@ inline void match_video_to_audio(wired_receiver::VideoOutlet& video,
         const auto offset = audio.playout_offset_at(content);
         return offset.count() > 0 ? offset : fallback;
     });
+    // No playout write covers the content: no audio for a late frame to miss.
+    video.set_audio_slot_source([&audio](core::Nanoseconds content) {
+        return audio.playout_offset_at(content).count() > 0;
+    });
 }
 
 inline void configure_video_hold(wired_receiver::VideoOutlet& video,
