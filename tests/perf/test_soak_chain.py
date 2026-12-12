@@ -90,6 +90,41 @@ def test_a_failed_stage_stops_the_chain() -> None:
         assert "stage-1800s" in marker["reason"], marker
 
 
+def test_wireless_chain_checks_link_evidence_before_advancing() -> None:
+    stub = STUB.replace('exit "$rc"', 'cp "$STUB_RESULTS/$duration.json" "$out"\nexit "$rc"')
+    clean = {"readable": True, "phone_attached": True, "aoa_attached": False}
+    power = {"usb_powered": True, "level": 80, "status": 2, "temperature_c": 29.0}
+    for bad_stage in (1800, 7200, None):
+        with tempfile.TemporaryDirectory(prefix="soak-chain-wireless-") as directory:
+            root = Path(directory)
+            for seconds in chain.STAGES:
+                link = {
+                    "phone_usb_cabled": True, "adb_bound": True, "adb_bound_after": True,
+                    "phone_power": {"before": power, "after": power},
+                    "host_usb": {"before": clean, "after": clean, "during": [
+                        {**clean, "t_s": t} for t in range(10, seconds + 11, 10)
+                    ]},
+                }
+                if seconds == bad_stage:
+                    link["host_usb"]["during"] = link["host_usb"]["during"][:1]
+                result = {"mode": "wireless", "verdict": "PASS", "link": link,
+                          "run_status": {"active_projection_seconds": seconds, "startup_wait_seconds": 10}}
+                (root / f"{seconds}s.json").write_text(json.dumps(result))
+            code, output = run(root, "--transport", "wireless", "--phone-id", "7",
+                               "--store", "/fake/approved-phones.json", "--ap-interface", "wlan0",
+                               stub_text=stub, env={"STUB_RESULTS": str(root)})
+            assert len(calls(root)) == (1 if bad_stage == 1800 else 2), output
+            if bad_stage is None:
+                assert code == 0 and "CHAIN COMPLETE" in output, output
+                continue
+            assert code == 3 and "wireless_host_usb_coverage_gap" in output, output
+            out = root / "chain"
+            assert not (out / f"stage-{bad_stage}s-result.json").exists()
+            assert (out / f"stage-{bad_stage}s-result.disqualified.json").is_file()
+            if bad_stage == 1800:
+                assert (out / "stage-7200s-not-run.json").is_file()
+
+
 def test_a_build_before_a_stage_blocks_it() -> None:
     with tempfile.TemporaryDirectory(prefix="soak-chain-") as directory:
         root = Path(directory)

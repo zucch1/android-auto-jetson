@@ -159,10 +159,13 @@ frame. There is no first-paint deadline: the latency from `active` to the
 first paint is reported as `measured.startup_to_first_paint_s`. The run writes
 `receiver.log`, `display.log`, `idr-events.jsonl` (`idr_*` lines stamped on
 arrival, because they carry no time), `run.json` and `result.json`.
-`aa_drive_smoke.py analyze DIR` re-evaluates a directory offline. SIGTERM or
-SIGINT only sets a stop flag, which the runner checks at every wait point. It
-then runs the same single cleanup as a normal finish: it stops each registered
-child's whole process group (TERM, then KILL), restores the phone's USB mode
+`aa_drive_smoke.py analyze DIR` re-evaluates a directory offline. Successful
+analysis reports `OFFLINE_ONLY` and exits 0. The soak gate uses the live
+`run` result through `check`.
+
+SIGTERM or SIGINT only sets a stop flag, which the runner checks at every wait
+point. It then runs the same single cleanup as a normal finish: it stops each
+registered child's whole process group (TERM, then KILL), restores the phone's USB mode
 and records the run as `BLOCKED interrupted` (exit 128+the first signal). A
 second signal cannot interrupt that cleanup. Touch control goes to the
 display through a non-blocking pipe, so a display whose GUI thread stops

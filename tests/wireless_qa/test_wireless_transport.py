@@ -161,6 +161,21 @@ aa_drive_smoke.transport.NM_LEASES = os.environ["FAKE_LEASES"]
 aa_drive_smoke.transport.PROC = Path(os.environ["FAKE_PROC"])
 aa_drive_smoke.ADB_BIND_TIMEOUT_S = 2.0
 aa_drive_smoke.HOST_USB_PERIOD_S = 0.3
+_run_adb = aa_drive_smoke.moving_map.run_adb
+def trace_adb(command, timeout, **kwargs):
+    with open(Path(os.environ["FAKE_DIR"]) / "adb-timeouts.log", "a") as stream:
+        print(timeout, file=stream)
+    return _run_adb(command, timeout, **kwargs)
+aa_drive_smoke.moving_map.run_adb = trace_adb
+if os.environ.get("FAKE_EXPIRE_BIND"):
+    _verify_bound_session = aa_drive_smoke.transport.verify_bound_session
+    def verify_and_expire(*args, deadline, **kwargs):
+        matched, reason = _verify_bound_session(*args, deadline=deadline, **kwargs)
+        if matched:
+            aa_drive_smoke.transport.verify_bound_session = _verify_bound_session
+            time.sleep(max(0.0, deadline - time.monotonic()))
+        return matched, reason
+    aa_drive_smoke.transport.verify_bound_session = verify_and_expire
 _real_sleep = aa_drive_smoke.StopFlag.sleep
 aa_drive_smoke.StopFlag.sleep = lambda self, seconds: _real_sleep(self, min(seconds, 0.2))
 """ + base.DRIVER.split("\n", 2)[2]
@@ -176,6 +191,23 @@ def usb_device(root: Path, name: str, vendor: str, product: str, serial: str | N
 
 
 class TransportUnitTests(unittest.TestCase):
+    def test_binding_rejects_an_ap_recheck_that_finishes_after_the_deadline(self) -> None:
+        from unittest.mock import patch
+        now = 0.0
+
+        def read_stations(_interface, timeout):
+            nonlocal now
+            now += 0.6
+            return [STATION]
+
+        adb = lambda *args: subprocess.CompletedProcess(
+            args, 0, f"28: wlan0 inet {STATION}/24 scope global wlan0", "")
+        with patch.object(transport.time, "monotonic", side_effect=lambda: now), \
+                patch.object(transport, "receiver_session_peers", return_value=[STATION]), \
+                patch.object(transport, "read_ap_stations", side_effect=read_stations):
+            self.assertEqual(transport.verify_bound_session(1, "wlan0", adb, deadline=1.0),
+                             (False, "adb_bind_deadline"))
+
     def test_wifi_status_keeps_only_numbers(self) -> None:
         parsed = transport.parse_wifi_status(WIFI)
         self.assertEqual(parsed, {"connected": True, "frequency_mhz": 5180, "channel": 36,
@@ -580,9 +612,10 @@ class WirelessRunnerTests(unittest.TestCase):
     def test_wireless_session_launch_bind_record_and_teardown(self) -> None:
         with tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-") as directory:
             root = Path(directory)
-            code, output = self.run_smoke(root)
+            code, output = self.run_smoke(root, FAKE_EXPIRE_BIND="1")
             argv = (root / "receiver.argv").read_text().splitlines()
             adb = (root / "adb.log").read_text().splitlines()
+            timeouts = [float(value) for value in (root / "adb-timeouts.log").read_text().splitlines()]
             result = json.loads((root / "out" / "result.json").read_text())
             run = json.loads((root / "out" / "run.json").read_text())
         # The wireless receiver for the approved phone, with its diagnostics; no USB port.
@@ -619,6 +652,13 @@ class WirelessRunnerTests(unittest.TestCase):
                                                     "channel": 36, "rssi_dbm": -48})
             self.assertEqual(link["phone_power"][moment],
                              {"usb_powered": True, "level": 85, "status": 2, "temperature_c": 29.5})
+        self.assertTrue(0 < timeouts[0] <= 2.0, timeouts)
+        self.assertEqual(adb[1:6], [f"-s {PHONE} {command}" for command in (
+            "shell getprop sys.usb.config", "shell cmd wifi status",
+            "shell settings get global bluetooth_on", "shell dumpsys battery",
+            "shell getprop ro.product.model",
+        )])
+        self.assertEqual(timeouts[1:6], [smoke.moving_map.ADB_TIMEOUT_S] * 5)
         self.assertNotIn("02:00:00", json.dumps(result))  # no MAC anywhere in the record
         self.assertEqual(result["cleanup_failures"], [], output)
         # The same criteria judge it over a real drive window that starts with a
@@ -848,7 +888,7 @@ class CollectorWirelessRunTests(unittest.TestCase):
 
     DEFAULT_ATTACHED = (("04e8", "6860", PHONE),)
 
-    def collect(self, root: Path, attached: tuple = DEFAULT_ATTACHED, **env_extra: str):
+    def collect(self, root: Path, attached: tuple = DEFAULT_ATTACHED, *, cli: bool = False, **env_extra: str):
         from unittest.mock import patch
         import aa_moving_map as mm
         bin_dir, usb = root / "bin", root / "usb"
@@ -888,14 +928,35 @@ class CollectorWirelessRunTests(unittest.TestCase):
             old = os.getcwd()
             os.chdir(root)
             try:
+                if cli:
+                    args.startup_timeout_seconds = collect.WIRELESS_STARTUP_BUDGET_S
+                    args.build_dir = args.build_dir_verified_locally = None
+                    args.allow_unoptimized_build = True
+                    return collect._run(args)
                 return collect.collect(args)
             finally:
                 os.chdir(old)
 
     def test_wireless_stage_binds_prepares_after_active_and_restores_before_teardown(self) -> None:
+        from unittest.mock import patch
+        import aa_moving_map as mm
+        verify = transport.verify_bound_session
+        bind_expired = False
+
+        def verify_and_expire(*args, deadline, **kwargs):
+            nonlocal bind_expired
+            matched, reason = verify(*args, deadline=deadline, **kwargs)
+            if matched and not bind_expired:
+                bind_expired = True
+                time_sleep(max(0.0, deadline - time.monotonic()))
+            return matched, reason
+
         with tempfile.TemporaryDirectory(prefix="collect-wireless-") as directory:
             root = Path(directory)
-            capture = self.collect(root)
+            with patch.object(transport, "verify_bound_session", side_effect=verify_and_expire), \
+                    patch.object(mm, "run_adb", wraps=mm.run_adb) as run_adb:
+                capture = self.collect(root)
+            timeouts = [call.args[1] for call in run_adb.call_args_list[:5]]
             adb = (root / "adb.log").read_text().splitlines()
             argv = (root / "rx.argv").read_text().splitlines()
             term = (root / "rx.argv.term").read_text()
@@ -920,11 +981,59 @@ class CollectorWirelessRunTests(unittest.TestCase):
         self.assertTrue(link["adb_bound"])
         self.assertTrue(link["adb_bound_after"])
         self.assertEqual(link["phone_power"]["before"]["usb_powered"], True)
+        self.assertEqual(link["before"]["wifi"]["frequency_mhz"], 5180)
+        self.assertTrue(0 < timeouts[0] <= 2.0, timeouts)
+        self.assertEqual(adb[1:5], [f"-s {PHONE} {command}" for command in (
+            "shell getprop sys.usb.config", "shell cmd wifi status",
+            "shell settings get global bluetooth_on", "shell dumpsys battery",
+        )])
+        self.assertEqual(timeouts[1:5], [mm.ADB_TIMEOUT_S] * 4)
         self.assertEqual(link["phone_power"]["after"]["level"], 85)
         self.assertTrue(link["host_usb"]["during"])
         self.assertIsNone(report.wireless_link_gap(capture))
         self.assertEqual(capture["workload"]["cleanup_failures"], [])
         self.assertTrue(capture["workload"]["stimulus_started"])
+
+    def test_slow_successful_adb_calls_cannot_exhaust_the_receiver_lifetime(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from unittest.mock import Mock, patch
+        import aa_moving_map as mm
+
+        elapsed = 0.0
+        bindings = 0
+        run_adb = mm.run_adb
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = lambda: time.monotonic() + elapsed
+        clock.monotonic_ns.side_effect = lambda: time.monotonic_ns() + round(elapsed * 1e9)
+
+        def slow_adb(command, timeout, **kwargs):
+            nonlocal elapsed, bindings
+            if command[3:5] == ["shell", "ip"]:
+                bindings += 1
+            elif bindings == 1:
+                # Every preparation call would succeed in the normal 20 s timeout.
+                elapsed += min(19.9, timeout)
+                if timeout < 19.9:
+                    return subprocess.CompletedProcess(command, 1, "", "adb timed out")
+            return run_adb(command, timeout, **kwargs)
+
+        with tempfile.TemporaryDirectory(prefix="collect-slow-prepare-") as directory:
+            root = Path(directory)
+            stdout, stderr = StringIO(), StringIO()
+            with patch.object(collect, "time", clock), patch.object(transport, "time", clock), \
+                    patch.object(collect, "WIRELESS_STARTUP_BUDGET_S", 10), \
+                    patch.object(mm, "run_adb", side_effect=slow_adb), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                code = self.collect(root, cli=True)
+            adb = (root / "adb.log").read_text()
+            self.assertEqual((root / "rx.argv.term").read_text(), "restored-before-teardown")
+        self.assertLess(elapsed, collect._WIRELESS_PREPARE_HEADROOM_SECONDS)
+        self.assertEqual(code, 2, stderr.getvalue())
+        self.assertIn("error: phone_setup_failed: wireless_prepare_deadline", stderr.getvalue())
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("shell dumpsys battery", adb.split("shell ip -4 -o addr show")[1])
+        self.assertNotIn("com.google.android.apps.maps", adb)
 
     def test_wireless_stage_refused_when_phone_missing_or_aoa(self) -> None:
         for attached, reason in (((), "phone_not_on_usb"),
@@ -2116,13 +2225,7 @@ class ReviewPR254RegressionTests(unittest.TestCase):
                 media_component="org.example.player/.Play", geo_uri=None,
                 thermal_policy="strict-all-zones", transport="wireless", phone_id=7,
                 ap_interface="wlan0", ap_channel=44)
-            seen_timeouts: list[float] = []
             import aa_moving_map as mm
-            real_runner = mm.adb_runner
-
-            def tracking_runner(serial: str, timeout: float = mm.ADB_TIMEOUT_S):
-                seen_timeouts.append(timeout)
-                return real_runner(serial, timeout=timeout)
 
             real_sleep = time_sleep
             with patch.dict(os.environ, env), \
@@ -2134,7 +2237,7 @@ class ReviewPR254RegressionTests(unittest.TestCase):
                     patch.object(transport, "USB_DEVICES", usb), \
                     patch.object(transport, "NM_LEASES", str(root / "absent-{interface}.leases")), \
                     patch.object(transport, "PROC", root / "proc"), \
-                    patch.object(mm, "adb_runner", side_effect=tracking_runner), \
+                    patch.object(mm, "run_adb", wraps=mm.run_adb) as run_adb, \
                     patch.object(collect.time, "sleep", side_effect=lambda s: real_sleep(min(s, 0.3))):
                 old = os.getcwd()
                 os.chdir(root)
@@ -2142,8 +2245,11 @@ class ReviewPR254RegressionTests(unittest.TestCase):
                     collect.collect(args)
                 finally:
                     os.chdir(old)
-            # Teardown probe calls received a bounded timeout <= 1.5 s (not the 20 s default).
-            self.assertTrue(any(0 < t <= 1.5 for t in seen_timeouts), seen_timeouts)
+            calls = [call.args for call in run_adb.call_args_list]
+            _, teardown = [i for i, (cmd, _) in enumerate(calls) if cmd[3:5] == ["shell", "ip"]]
+            timeouts = [timeout for _, timeout in calls[teardown:teardown + 5]]
+            self.assertEqual(len(timeouts), 5)
+            self.assertTrue(all(0 < timeout <= 1.5 for timeout in timeouts), timeouts)
 
     def test_finding2_unreadable_or_malformed_usb_descriptor_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory(prefix="usb-unreadable-") as directory:
@@ -2324,6 +2430,41 @@ class ReviewPR254RegressionTests(unittest.TestCase):
             finally:
                 rf.remove([])
             self.assertFalse(path.exists())
+
+    def test_run_file_publish_cannot_overwrite_a_concurrent_record(self) -> None:
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(prefix="runfile-contended-") as directory:
+            path = Path(directory) / "run"
+
+            def publish_with_competitor(publish):
+                def publish_file(source, destination):
+                    path.write_text("transport wireless\n")
+                    return publish(source, destination)
+                return publish_file
+
+            with patch.object(os, "link", side_effect=publish_with_competitor(os.link)), \
+                    patch.object(os, "replace", side_effect=publish_with_competitor(os.replace)):
+                with self.assertRaises(FileExistsError):
+                    collect.RunFile(str(path), initial_lines=[("transport", "wired")]).close()
+            self.assertEqual(path.read_text(), "transport wireless\n")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_run_file_cleanup_leaves_a_successor_record_alone(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="runfile-successor-") as directory:
+            path = Path(directory) / "run"
+            original = collect.RunFile(str(path), initial_lines=[("transport", "wired")])
+            try:
+                path.unlink()
+                successor = collect.RunFile(str(path), initial_lines=[("transport", "wireless")])
+                try:
+                    original.remove([])
+                    self.assertTrue(path.exists(), "the original removed its successor")
+                    self.assertEqual(path.read_text(), "transport wireless\n")
+                    self.assertFalse(path.with_suffix(".cleanup").exists())
+                finally:
+                    successor.remove()
+            finally:
+                original.close()
 
     def test_finding7_phone_power_valid_enforces_temperature_bounds(self) -> None:
         for bad_temp in (10000.0, 120.1, -40.1, float("nan"), float("inf")):
