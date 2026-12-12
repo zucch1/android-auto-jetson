@@ -145,6 +145,28 @@ std::optional<std::chrono::steady_clock::duration> call_time(Gate& gate, std::ch
     return std::nullopt;
 }
 
+// The decode owner's thread, stuck in a gated backend call. Every exit path,
+// an early ASSERT included, opens the gate and joins it: a still-joinable
+// std::thread would abort the process instead of failing the test.
+class GatedOwner final {
+public:
+    template <typename Call>
+    GatedOwner(Gate& gate, Call call) : gate_(gate), thread_(std::move(call)) {}
+    ~GatedOwner() { finish(); }
+    GatedOwner(const GatedOwner&) = delete;
+    GatedOwner& operator=(const GatedOwner&) = delete;
+    void finish() {
+        gate_.release();
+        if (thread_.joinable()) {
+            thread_.join();
+        }
+    }
+
+private:
+    Gate& gate_;
+    std::thread thread_;
+};
+
 // The F2 scenario: a stuck QBUF while the pool returns a buffer.
 TEST(BoundedBackendCalls, ShutdownAndPollNeverWaitPastAStuckRequeue) {
     const std::size_t threads_before = thread_count();
@@ -153,7 +175,7 @@ TEST(BoundedBackendCalls, ShutdownAndPollNeverWaitPastAStuckRequeue) {
         FrameLease lease = fixture.acquire(0);
         std::move(lease).return_unused();
     }
-    std::thread owner{[&] { fixture.pool->poll(); }}; // issues the QBUF, which hangs
+    GatedOwner owner{fixture.gate, [&] { fixture.pool->poll(); }}; // issues the QBUF, which hangs
     ASSERT_TRUE(fixture.gate.entered());
 
     const auto polled = call_time(fixture.gate, 2s, [&] { fixture.pool->poll(); });
@@ -167,8 +189,7 @@ TEST(BoundedBackendCalls, ShutdownAndPollNeverWaitPastAStuckRequeue) {
     EXPECT_GE(*waited, 150ms);
     EXPECT_LT(*waited, 2s);
     EXPECT_EQ(fixture.backend->closes.load(), 0U); // nothing reclaimed under a call in flight
-    fixture.gate.release();
-    owner.join();
+    owner.finish(); // the gate stays closed until here on the success path
     EXPECT_EQ(fixture.backend->requeues.load(), 1U);
     // No thread outlives the episode. A joined thread can stay listed in
     // /proc/self/task for a moment until the kernel reaps it; a leaked one never goes.
@@ -183,7 +204,7 @@ TEST(BoundedBackendCalls, AcquireFaultsInsteadOfWaitingForever) {
     GatedPool fixture;
     FrameLease first = fixture.acquire(0);
     std::move(first).return_unused();
-    std::thread owner{[&] { fixture.pool->poll(); }};
+    GatedOwner owner{fixture.gate, [&] { fixture.pool->poll(); }};
     ASSERT_TRUE(fixture.gate.entered());
     const auto started = std::chrono::steady_clock::now();
     const auto result = fixture.pool->acquire(FrameIdentity{1, 2, 1, 2, 2, 2}, ResolvedColour{});
@@ -192,8 +213,7 @@ TEST(BoundedBackendCalls, AcquireFaultsInsteadOfWaitingForever) {
     EXPECT_EQ(std::get<Refusal>(result).cause, "backend_call_blocked");
     EXPECT_EQ(fixture.pool->owner_of(1), BufferOwner::idle);
     ASSERT_TRUE(fixture.pool->fault());
-    fixture.gate.release();
-    owner.join();
+    owner.finish(); // the gate stays closed until here on the success path
     EXPECT_EQ(fixture.backend->requeues.load(), 1U); // nothing after the fault
 }
 
