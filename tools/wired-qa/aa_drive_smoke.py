@@ -1694,9 +1694,9 @@ def _run_cli(args) -> int:
                 receiver.pid, interface, bind_adb, deadline=deadline)
             if matched:
                 base["link"]["adb_bound"] = True
-                base["link"]["before"] = transport.link_snapshot(bind_adb)
-                base["link"]["phone_power"]["before"] = transport.phone_power_snapshot(bind_adb)
-                base["phone_model"] = bind_adb("shell", "getprop", "ro.product.model").stdout.strip()
+                base["link"]["before"] = transport.link_snapshot(phone_adb)
+                base["link"]["phone_power"]["before"] = transport.phone_power_snapshot(phone_adb)
+                base["phone_model"] = phone_adb("shell", "getprop", "ro.product.model").stdout.strip()
                 return True
             stop.sleep(min(1.0, deadline - time.monotonic()))
         run["adb_failure"] = reason

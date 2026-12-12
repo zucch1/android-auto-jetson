@@ -1363,8 +1363,8 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         if term_received():
             raise SystemExit(3)
         link["adb_bound"] = True
-        link["before"] = transport.link_snapshot(bind_adb)
-        link["phone_power"]["before"] = transport.phone_power_snapshot(bind_adb)
+        link["before"] = transport.link_snapshot(phone_adb)
+        link["phone_power"]["before"] = transport.phone_power_snapshot(phone_adb)
         if term_received():
             raise SystemExit(3)
         if workload is not None and not workload.prepare_phone(setup_sleep, stopped=term_received):

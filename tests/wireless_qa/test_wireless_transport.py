@@ -167,6 +167,15 @@ def trace_adb(command, timeout, **kwargs):
         print(timeout, file=stream)
     return _run_adb(command, timeout, **kwargs)
 aa_drive_smoke.moving_map.run_adb = trace_adb
+if os.environ.get("FAKE_EXPIRE_BIND"):
+    _verify_bound_session = aa_drive_smoke.transport.verify_bound_session
+    def verify_and_expire(*args, deadline, **kwargs):
+        matched, reason = _verify_bound_session(*args, deadline=deadline, **kwargs)
+        if matched:
+            aa_drive_smoke.transport.verify_bound_session = _verify_bound_session
+            time.sleep(max(0.0, deadline - time.monotonic()))
+        return matched, reason
+    aa_drive_smoke.transport.verify_bound_session = verify_and_expire
 _real_sleep = aa_drive_smoke.StopFlag.sleep
 aa_drive_smoke.StopFlag.sleep = lambda self, seconds: _real_sleep(self, min(seconds, 0.2))
 """ + base.DRIVER.split("\n", 2)[2]
@@ -603,7 +612,7 @@ class WirelessRunnerTests(unittest.TestCase):
     def test_wireless_session_launch_bind_record_and_teardown(self) -> None:
         with tempfile.TemporaryDirectory(prefix="drive-smoke-wireless-") as directory:
             root = Path(directory)
-            code, output = self.run_smoke(root)
+            code, output = self.run_smoke(root, FAKE_EXPIRE_BIND="1")
             argv = (root / "receiver.argv").read_text().splitlines()
             adb = (root / "adb.log").read_text().splitlines()
             timeouts = [float(value) for value in (root / "adb-timeouts.log").read_text().splitlines()]
@@ -623,8 +632,6 @@ class WirelessRunnerTests(unittest.TestCase):
         # adb goes over USB (-s PHONE); first command verifies the AP session peer
         # matches the phone's own wlan IPv4 address. Never connect/disconnect/5555/setFunctions.
         self.assertEqual(adb[0], f"-s {PHONE} shell ip -4 -o addr show", adb)
-        self.assertTrue(all(0 < timeout <= 2.0 for timeout in timeouts[:6]), timeouts)
-        self.assertEqual(timeouts[:6], sorted(timeouts[:6], reverse=True))
         self.assertTrue(all(line.startswith(f"-s {PHONE} ") for line in adb), adb)
         self.assertFalse([line for line in adb if "setFunctions" in line], adb)
         self.assertFalse([line for line in adb if "connect" in line or "5555" in line], adb)
@@ -645,6 +652,13 @@ class WirelessRunnerTests(unittest.TestCase):
                                                     "channel": 36, "rssi_dbm": -48})
             self.assertEqual(link["phone_power"][moment],
                              {"usb_powered": True, "level": 85, "status": 2, "temperature_c": 29.5})
+        self.assertTrue(0 < timeouts[0] <= 2.0, timeouts)
+        self.assertEqual(adb[1:6], [f"-s {PHONE} {command}" for command in (
+            "shell getprop sys.usb.config", "shell cmd wifi status",
+            "shell settings get global bluetooth_on", "shell dumpsys battery",
+            "shell getprop ro.product.model",
+        )])
+        self.assertEqual(timeouts[1:6], [smoke.moving_map.ADB_TIMEOUT_S] * 5)
         self.assertNotIn("02:00:00", json.dumps(result))  # no MAC anywhere in the record
         self.assertEqual(result["cleanup_failures"], [], output)
         # The same criteria judge it over a real drive window that starts with a
@@ -921,9 +935,21 @@ class CollectorWirelessRunTests(unittest.TestCase):
     def test_wireless_stage_binds_prepares_after_active_and_restores_before_teardown(self) -> None:
         from unittest.mock import patch
         import aa_moving_map as mm
+        verify = transport.verify_bound_session
+        bind_expired = False
+
+        def verify_and_expire(*args, deadline, **kwargs):
+            nonlocal bind_expired
+            matched, reason = verify(*args, deadline=deadline, **kwargs)
+            if matched and not bind_expired:
+                bind_expired = True
+                time_sleep(max(0.0, deadline - time.monotonic()))
+            return matched, reason
+
         with tempfile.TemporaryDirectory(prefix="collect-wireless-") as directory:
             root = Path(directory)
-            with patch.object(mm, "run_adb", wraps=mm.run_adb) as run_adb:
+            with patch.object(transport, "verify_bound_session", side_effect=verify_and_expire), \
+                    patch.object(mm, "run_adb", wraps=mm.run_adb) as run_adb:
                 capture = self.collect(root)
             timeouts = [call.args[1] for call in run_adb.call_args_list[:5]]
             adb = (root / "adb.log").read_text().splitlines()
@@ -938,8 +964,6 @@ class CollectorWirelessRunTests(unittest.TestCase):
         self.assertEqual(int(argv[argv.index("--duration-ms") + 1]),
                          (3 + 10 + 10 + 2 + collect._WIRELESS_PREPARE_HEADROOM_SECONDS) * 1000)
         self.assertEqual(adb[0], f"-s {PHONE} shell ip -4 -o addr show", adb)
-        self.assertTrue(all(0 < timeout <= 2.0 for timeout in timeouts), timeouts)
-        self.assertEqual(timeouts, sorted(timeouts, reverse=True))
         self.assertTrue(all(line.startswith(f"-s {PHONE} ") for line in adb), adb)
         self.assertFalse([line for line in adb if "setFunctions" in line], adb)
         self.assertFalse([line for line in adb if "connect" in line or "5555" in line], adb)
@@ -952,6 +976,13 @@ class CollectorWirelessRunTests(unittest.TestCase):
         self.assertTrue(link["adb_bound"])
         self.assertTrue(link["adb_bound_after"])
         self.assertEqual(link["phone_power"]["before"]["usb_powered"], True)
+        self.assertEqual(link["before"]["wifi"]["frequency_mhz"], 5180)
+        self.assertTrue(0 < timeouts[0] <= 2.0, timeouts)
+        self.assertEqual(adb[1:5], [f"-s {PHONE} {command}" for command in (
+            "shell getprop sys.usb.config", "shell cmd wifi status",
+            "shell settings get global bluetooth_on", "shell dumpsys battery",
+        )])
+        self.assertEqual(timeouts[1:5], [mm.ADB_TIMEOUT_S] * 4)
         self.assertEqual(link["phone_power"]["after"]["level"], 85)
         self.assertTrue(link["host_usb"]["during"])
         self.assertIsNone(report.wireless_link_gap(capture))
