@@ -3573,6 +3573,64 @@ TEST(WiredReceiver, PhonePacingSpreadsReanchoredBurstsWithinTheHoldCap) {
     }
 }
 
+// #411 review round 4: whether a held recovery key will still be admitted is
+// the dispatch rule itself, with the key's own hold. A fixed 300 ms hold with
+// audio at 120 ms: the key is admitted until 380 ms; a zero hold there called
+// it expired from 201 ms, and service_pending() asked for another IDR while it
+// waited out its hold.
+TEST(WiredReceiver, PhonePacingHeldRecoveryKeyIsJudgedWithItsOwnHold) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    std::size_t requests = 0;
+    VideoOutlet::IdrRecoveryHooks hooks;
+    hooks.clock = [&f] { return f.now; };
+    hooks.projecting = [] { return true; };
+    hooks.request_idr = [&requests] { ++requests; return aa::core::Result<void>{}; };
+    f.outlet.set_idr_recovery(std::move(hooks));
+    f.outlet.set_presentation_delay(300ms);
+    f.outlet.set_audio_slot_source(
+        [](aa::core::Nanoseconds) { return std::optional<std::chrono::nanoseconds>{120ms}; });
+    const auto step = [&](int ms) {
+        for (int n = 0; n < ms; ++n) {
+            f.now += 1ms;
+            ASSERT_TRUE(f.outlet.service_pending());
+            f.drain();
+        }
+    };
+    const auto start = f.ns();
+    const auto phone_now = [&] { return 50'000'000 + static_cast<std::uint64_t>((f.ns() - start) / 1'000); };
+    for (int n = 0; n < 60; ++n) {
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone_now()));
+        ASSERT_NO_FATAL_FAILURE(step(33));
+    }
+    ASSERT_NO_FATAL_FAILURE(step(400));
+    ASSERT_EQ(f.released.size(), 60U);
+    ASSERT_EQ(requests, 0U);
+    // The next frame, 400 ms late (past 300 + 80 ms), retires the chain: one request.
+    ASSERT_NO_FATAL_FAILURE(f.frame(phone_now() - 400'000));
+    ASSERT_NO_FATAL_FAILURE(step(1));
+    ASSERT_EQ(requests, 1U);
+    ASSERT_EQ(f.released.size(), 60U);
+    // The phone's fresh key 50 ms later waits out its 300 ms hold; requests
+    // are allowed again 250 ms after the first.
+    ASSERT_NO_FATAL_FAILURE(step(50));
+    const std::vector<std::byte> key{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x67},
+                                     std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x68}, std::byte{1}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x65}, std::byte{1}};
+    ASSERT_NO_FATAL_FAILURE(f.frame(phone_now(), 0, key));
+    for (int n = 0; n < 3; ++n) {
+        ASSERT_NO_FATAL_FAILURE(step(33));
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone_now()));
+    }
+    ASSERT_NO_FATAL_FAILURE(step(200)); // to 299 ms after the key
+    EXPECT_EQ(requests, 1U);
+    EXPECT_EQ(f.released.size(), 60U);
+    ASSERT_NO_FATAL_FAILURE(step(400));
+    EXPECT_EQ(requests, 1U);
+    EXPECT_EQ(f.released.size(), 64U); // the key and its three dependants
+}
+
 // #411 review round 2: a new generation's first frame advances the stream
 // epoch before the older stream's overdue frames leave. They still meet the
 // cutoff, from the hold and on a socket retry: the expired one and the rest of

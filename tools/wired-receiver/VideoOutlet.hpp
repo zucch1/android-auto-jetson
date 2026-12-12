@@ -644,9 +644,13 @@ public:
     }
 
 private:
-    // The hold a phone-paced AU was scheduled with (kVideoFreshnessBudget);
-    // none: not phone-paced, no freshness cutoff.
-    using Freshness = std::optional<std::chrono::nanoseconds>;
+    // A phone-paced AU released from the hold: its content time and the hold
+    // it was released with (expired_locked); none: not phone-paced, no cutoff.
+    struct PacedRelease final {
+        core::Nanoseconds content;
+        std::chrono::nanoseconds hold;
+    };
+    using Freshness = std::optional<PacedRelease>;
 
     struct StreamKey final {
         std::optional<protocol::VideoProfile> profile{};
@@ -700,7 +704,7 @@ private:
             }
         }
 
-        if (drop_late_video_locked(message.header.timestamp, au_epoch, freshness,
+        if (drop_late_video_locked(au_epoch, freshness,
                                    decoder_start, message.header.video_profile, !pending_queue_.empty())) {
             return {};
         }
@@ -971,21 +975,12 @@ private:
     // (disconnect, replacement, overflow, reset) clear delayed_, and a newer
     // stream's start or first frame makes its keyframe not count.
     [[nodiscard]] bool keyframe_held_locked() const {
-        const auto now = now_locked();
-        const auto usable = [&](bool decoder_start, std::uint64_t epoch,
-                                Freshness freshness, core::Nanoseconds content) {
-            return decoder_start && epoch == stream_epoch_ &&
-                (!freshness || !video_expired_locked(content, now, *freshness));
-        };
         return std::any_of(delayed_.begin(), delayed_.end(), [&](const DelayedMessage& held) {
-            // Its hold is decided at release; the requested delay is the floor.
-            return usable(held.idr, held.stream_epoch,
-                          held.check_freshness ? Freshness{std::chrono::nanoseconds{0}} : Freshness{},
-                          held.header.timestamp);
+            return held.idr && held.stream_epoch == stream_epoch_ && !expired_locked(held);
         }) || (skip_reference_chain_ &&
             std::any_of(pending_queue_.begin(), pending_queue_.end(), [&](const PendingAccessUnit& item) {
-                return usable(item.decoder_start, item.stream_epoch, item.freshness,
-                              {static_cast<std::int64_t>(item.timestamp_ns)});
+                return item.decoder_start && item.stream_epoch == stream_epoch_ &&
+                    !(item.freshness && expired_locked(*item.freshness));
             }));
     }
 
@@ -1006,17 +1001,27 @@ private:
         std::int64_t arrival_ns;
     };
 
-    [[nodiscard]] bool video_expired_locked(core::Nanoseconds content,
-                                            std::chrono::steady_clock::time_point now,
-                                            std::chrono::nanoseconds hold = {}) const {
-        auto slot = requested_delay_locked(content);
+    // The one expiry rule (kVideoFreshnessBudget), for every question of
+    // whether a phone-paced AU is stale: at dispatch, on a socket retry,
+    // whether a held key will still be admitted, at ingress. It derives every
+    // input from the AU itself: the covered audio slot of its content (or the
+    // requested delay without a slot source), its own hold (the one it was
+    // released with), and the budget.
+    [[nodiscard]] bool expired_locked(const PacedRelease& au) const {
+        auto slot = requested_delay_locked(au.content);
         if (audio_slot_source_) {
-            const auto covered = audio_slot_source_(content);
+            const auto covered = audio_slot_source_(au.content);
             if (!covered) { return false; }
             slot = *covered;
         }
-        return std::chrono::nanoseconds{steady_ns(now) - content.count} >
-            std::max(slot, hold) + kVideoFreshnessBudget;
+        return std::chrono::nanoseconds{steady_ns(now_locked()) - au.content.count} >
+            std::max(slot, au.hold) + kVideoFreshnessBudget;
+    }
+
+    // An AU still in the hold (or arriving): the hold it would be released
+    // with now (front_hold_locked: cap and slew included).
+    [[nodiscard]] bool expired_locked(const DelayedMessage& au) const {
+        return au.check_freshness && expired_locked(PacedRelease{au.header.timestamp, front_hold_locked(au).hold});
     }
 
     void reset_late_video_locked() noexcept {
@@ -1063,13 +1068,13 @@ private:
     }
 
     [[nodiscard]] bool drop_late_video_locked(
-        core::Nanoseconds content, std::uint64_t epoch, Freshness freshness, bool decoder_start,
+        std::uint64_t epoch, const Freshness& freshness, bool decoder_start,
         const std::optional<protocol::VideoProfile>& profile, bool can_queue = false) {
         // The one gate every AU passes on its way out (a release from the
         // hold, a send, a socket retry): the cutoff comes first, whatever
         // stream the AU belongs to.
         const bool current = epoch == stream_epoch_;
-        if (freshness && video_expired_locked(content, now_locked(), *freshness)) {
+        if (freshness && expired_locked(*freshness)) {
             if (current) {
                 if (can_queue) { clear_pending_locked(/*abandon_partial=*/false, "late_video"); }
                 retire_video_chain_locked();
@@ -1099,6 +1104,22 @@ private:
 
     [[nodiscard]] bool pace_locked(DelayedMessage& held) {
         auto& header = held.header;
+        // Absolute, not from `now`: the time from the session to here differs
+        // from frame to frame and must not move (or reorder) the deadlines.
+        const auto point = [](std::int64_t ns) {
+            return std::chrono::steady_clock::time_point{
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds{ns})};
+        };
+        // This AU as the pre-stall mapping would place it.
+        const auto expired_as_projected = [&](std::int64_t content_ns) {
+            auto probe = held;
+            probe.header.timestamp = {content_ns};
+            probe.ingress = std::min(point(header.timestamp.count), held.arrived);
+            probe.content = std::min(point(content_ns),
+                                     held.arrived + std::chrono::nanoseconds{VideoContentClock::kMaxLeadNs});
+            probe.check_freshness = true;
+            return expired_locked(probe);
+        };
         advance_late_video_locked(held.arrived);
         const auto arrival = header.timestamp.count;
         const auto projection = pacing_->project(header.peer_timestamp_us);
@@ -1138,7 +1159,7 @@ private:
                                    : (projection
                                        ? std::chrono::nanoseconds{lag} > kVideoFreshnessBudget &&
                                            pacing_->would_reanchor_late(arrival, lag) &&
-                                           video_expired_locked({projection->content_ns}, held.arrived)
+                                           expired_as_projected(projection->content_ns)
                                        : last_paced_arrival_ &&
                                            arrival - *last_paced_arrival_ > VideoContentClock::kMaxLateNs)) {
             start_late_video_locked(held.arrived, projection && projection->step_us <= kBurstMaxStepUs
@@ -1164,12 +1185,6 @@ private:
         }
         last_paced_arrival_ = header.peer_timestamp_us != 0 ? std::optional{arrival} : std::nullopt;
         held.mapping = mapping_;
-        // Absolute, not from `now`: the time from the session to here differs
-        // from frame to frame and must not move (or reorder) the deadlines.
-        const auto point = [](std::int64_t ns) {
-            return std::chrono::steady_clock::time_point{
-                std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::nanoseconds{ns})};
-        };
         held.ingress = std::min(point(arrival), held.arrived);
         held.content = std::min(point(header.timestamp.count),
                                 held.arrived + std::chrono::nanoseconds{VideoContentClock::kMaxLeadNs});
@@ -1248,8 +1263,9 @@ private:
         auto item = std::move(delayed_.front());
         delayed_.pop_front();
         delayed_bytes_ -= item.payload.size();
-        const Freshness freshness = item.check_freshness ? Freshness{applied.hold} : Freshness{};
-        if (drop_late_video_locked(item.header.timestamp, item.stream_epoch, freshness,
+        const Freshness freshness = item.check_freshness
+            ? Freshness{PacedRelease{item.header.timestamp, applied.hold}} : Freshness{};
+        if (drop_late_video_locked(item.stream_epoch, freshness,
                                    item.idr, item.header.video_profile, !pending_queue_.empty())) {
             return {};
         }
@@ -1663,7 +1679,7 @@ private:
         while (!pending_queue_.empty() && producer_.has_value()) {
             const auto now = now_locked();
             const auto& front = pending_queue_.front();
-            if (drop_late_video_locked({static_cast<std::int64_t>(front.timestamp_ns)}, front.stream_epoch,
+            if (drop_late_video_locked(front.stream_epoch,
                                        front.freshness, front.decoder_start, front.profile)) {
                 pending_bytes_ -= front.payload.size();
                 pending_queue_.pop_front();
