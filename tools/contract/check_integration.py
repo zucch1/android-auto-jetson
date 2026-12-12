@@ -509,12 +509,12 @@ def check_contract(root: Path) -> list[Violation]:
 
         control_service = root / CONTROL_SERVICE_REL
         if control_service.is_file():
-            # Check runtime capability literals, excluding base capabilities
-            # such as display.viewport that belong to the GetCapabilities row.
-            runtime_caps = set(re.findall(
-                r'"((?:(?:projection|transport|video)\.[a-z_]+(?:\.[a-z_]+)*|display\.(?:live_margins|description|day_night)(?:\.[a-z_]+)*|settings\.(?:apply_now|runtime)))"',
-                control_service.read_text(encoding="utf-8"),
-            ))
+            # The runtime keys are the ones ControlService::capabilities()
+            # adds with result.emplace(); its initializer list holds the base
+            # capabilities (such as display.viewport) of the GetCapabilities row.
+            caps_body = extract_cpp_function_body(
+                control_service.read_text(encoding="utf-8"), "ControlService::capabilities") or ""
+            runtime_caps = set(re.findall(r'result\.emplace\(\s*"([a-z_.]+)"', caps_body))
             documented_caps = {
                 unquote_code(row[0]) for row in parse_markdown_table(doc, "Runtime Capability Keys")
             }

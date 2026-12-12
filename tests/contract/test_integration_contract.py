@@ -150,6 +150,37 @@ class IntegrationContractTests(unittest.TestCase):
             self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
             self.assertIn("INTEGRATION_CONTRACT_RUNTIME_CAPABILITIES", res.stdout)
 
+    def test_stray_dotted_literal_is_not_a_capability(self) -> None:
+        # #245: only keys capabilities() publishes count, not any dotted string in the file.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage_tree(root)
+            source = root / "src/ipc/ControlService.cpp"
+            source.write_text(
+                source.read_text(encoding="utf-8")
+                + '\nnamespace { [[maybe_unused]] constexpr const char* kNote = "projection.not_a_key"; }\n',
+                encoding="utf-8",
+            )
+            res = run_checker(root)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+
+    def test_unlisted_published_capability_fails(self) -> None:
+        # #245: a key capabilities() publishes outside the old dotted prefixes is still checked.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage_tree(root)
+            source = root / "src/ipc/ControlService.cpp"
+            text = source.read_text(encoding="utf-8")
+            marker = '    if (video_policy()) result.emplace("video.settings", "true");'
+            self.assertIn(marker, text)
+            source.write_text(
+                text.replace(marker, marker + '\n    result.emplace("audio.policy", "true");'),
+                encoding="utf-8",
+            )
+            res = run_checker(root)
+            self.assertEqual(res.returncode, 1, msg=res.stdout + res.stderr)
+            self.assertIn("INTEGRATION_CONTRACT_RUNTIME_CAPABILITIES", res.stdout)
+
     def test_apply_outcome_drift_fails(self) -> None:
         # Review of #356 P2-4: every GetApplyStatus outcome and apply
         # DiagnosticEvent the receiver can produce is documented.
