@@ -3,6 +3,8 @@
 
 #include "BusIo.hpp"
 
+#include <algorithm>
+#include <span>
 #include <string_view>
 #include <vector>
 #include <utility>
@@ -56,6 +58,11 @@ core::Result<std::uint32_t> BusConnection::try_send_message(MessageType type,
 
 core::Result<ParsedMessage> BusConnection::await_reply(std::uint32_t serial,
                                                        const BusName& expected_sender, bool sensitive) {
+    return await_any_reply(std::span{&serial, 1}, expected_sender, sensitive);
+}
+
+core::Result<ParsedMessage> BusConnection::await_any_reply(std::span<const std::uint32_t> serials,
+                                                           const BusName& expected_sender, bool sensitive) {
     sensitive_receive_ = sensitive_receive_ || sensitive;
     bool saw_forged = false;
     const auto previous = deadline_;
@@ -77,7 +84,8 @@ core::Result<ParsedMessage> BusConnection::await_reply(std::uint32_t serial,
         core::SecretScope wipe_body{message.value().body, sensitive_receive_};
         const bool is_reply = message.value().type == MessageType::method_return ||
                               message.value().type == MessageType::error_reply;
-        if (!is_reply || message.value().reply_serial != serial) {
+        if (!is_reply || std::find(serials.begin(), serials.end(), message.value().reply_serial) ==
+                             serials.end()) {
             continue;
         }
         const bool from_expected = message.value().sender == expected_sender.value;
@@ -203,8 +211,8 @@ core::Result<void> BusConnection::add_match(std::string_view rule) {
 }
 
 core::Result<void> BusConnection::add_matches(std::span<const std::string_view> rules) {
-    // Every call goes out before any reply is read: the daemon answers in
-    // order, so the batch costs one round trip instead of one per rule.
+    // Every call goes out before any reply is read, so the batch costs one
+    // round trip instead of one per rule.
     std::vector<std::uint32_t> serials;
     serials.reserve(rules.size());
     for (const auto rule : rules) {
@@ -221,14 +229,16 @@ core::Result<void> BusConnection::add_matches(std::span<const std::string_view> 
         }
         serials.push_back(sent.value());
     }
-    for (const auto serial : serials) {
-        const auto reply = await_reply(serial, BusName{std::string{kDaemonName}});
+    // Replies may arrive in any order; the first error among them fails the batch.
+    while (!serials.empty()) {
+        const auto reply = await_any_reply(serials, BusName{std::string{kDaemonName}});
         if (!reply.has_value()) {
             return reply.error();
         }
         if (reply.value().type != MessageType::method_return || !reply.value().body.empty()) {
             return Error{ErrorCode::transport_io};
         }
+        std::erase(serials, reply.value().reply_serial);
     }
     return {};
 }

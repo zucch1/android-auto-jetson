@@ -113,6 +113,11 @@ public:
     [[nodiscard]] core::Result<ParsedMessage> await_reply(std::uint32_t serial,
                                                           const BusName& expected_sender, bool sensitive = false);
 
+    // await_reply() for whichever of `serials` is answered first.
+    [[nodiscard]] core::Result<ParsedMessage> await_any_reply(std::span<const std::uint32_t> serials,
+                                                              const BusName& expected_sender,
+                                                              bool sensitive = false);
+
     // Sends a dispatch-boundary reply (typed body) addressed to `destination`.
     [[nodiscard]] core::Result<void> send_reply(std::uint32_t reply_serial,
                                                 const BusName& destination,

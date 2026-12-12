@@ -998,7 +998,7 @@ TEST_F(SignalWait, FiniteWaitEndsAtItsDeadlineUnderForeignTraffic) {
 
 // Interruptions every 100 ms must not restart the 2 s stall closure of a
 // partial frame: a wait that outlives it fails as I/O at about 2 s.
-TEST(SignalWaitStall, InterruptedWaitClosesAStalledPartialFrameOnTime) {
+TEST_F(SignalWait, InterruptedWaitClosesAStalledPartialFrameOnTime) {
     const auto sockets = [] {
         std::vector<int> found;
         for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
@@ -1139,6 +1139,25 @@ TEST_F(SocketBoundary, NameHasOwnerRejectsInvalidReplies) {
         ASSERT_FALSE(result.has_value());
         EXPECT_EQ(result.error().code(), item.error);
     }
+}
+
+// The daemon may answer a batch in any order; every reply still counts.
+TEST_F(SocketBoundary, AddMatchesAcceptsRepliesInAnyOrder) {
+    // Hello used serial 1 before the socket was replaced, so the batch is 2..4.
+    for (std::uint32_t serial = 4; serial >= 2; --serial) {
+        bus::MessageWriter reply;
+        reply.interface_name("org.freedesktop.DBus")
+            .destination(receiver->unique_name().value).reply_serial(serial);
+        auto bytes = reply.build(bus::MessageType::method_return, 100 + serial);
+        // The first header field is string-typed. Mark it as the daemon-only sender.
+        ASSERT_EQ(bytes.at(16), static_cast<std::uint8_t>(bus::HeaderField::interface_name));
+        bytes[16] = static_cast<std::uint8_t>(bus::HeaderField::sender);
+        ASSERT_TRUE(bus::bus_io::write_full(peer, bytes));
+    }
+    const std::array<std::string_view, 3> rules{"type='signal',member='A'", "type='signal',member='B'",
+                                                "type='signal',member='C'"};
+    const auto matched = receiver->add_matches(rules);
+    ASSERT_TRUE(matched.has_value()) << aa::to_string(matched.error().code());
 }
 
 TEST_F(SocketBoundary, PeerClosingBeforeHeaderClosesConnection) {
