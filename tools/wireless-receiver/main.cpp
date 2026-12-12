@@ -129,7 +129,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     link_config.session.on_screen_advertised = [](const config::Screen& screen) {
         log_line_nonblocking(tools::screen_description_event(screen));
     };
-    std::size_t offered_profiles = options.video_profiles.size();
+    auto offered_profiles = options.video_profiles;
     auto* settings = bus.service().video_policy();
     auto* display = bus.service().display_policy();
     if (settings) {
@@ -139,7 +139,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
             }
             auto profiles = settings->begin_phone(bus.service().viewport());
             if (display) display->begin_phone(bus.service().viewport());
-            offered_profiles = profiles.size();
+            offered_profiles = profiles;
             return profiles;
         };
     }
@@ -507,7 +507,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 const auto& profile = video_settings.requested_profile();
                 std::fprintf(stderr,
                              "aa-wireless-receiver: video profile %s: profile_unavailable "
-                             "(not in --video-profiles); no phone session starts until another "
+                             "(not offered: absent from --video-profiles or refused by phones, "
+                             "see ListVideoOptions); no phone session starts until another "
                              "profile is chosen\n",
                              profile.c_str());
                 log_line("{\"event\":\"video_profile_unavailable\",\"profile\":\"" + profile + "\"}");
@@ -557,6 +558,9 @@ int receiver_main(int argc, char **argv) {
             std::fputs(parse_error.c_str(), stderr);
         std::fputs(usage, stderr);
         return 2;
+    }
+    for (const auto& dropped : options->dropped_video_profiles) {
+        log_line(aa::config::video_profile_dropped_json(dropped));
     }
     std::error_code fs_error;
     if (!std::filesystem::is_directory(options->store_dir, fs_error) || fs_error) {

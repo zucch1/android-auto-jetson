@@ -8,9 +8,9 @@ benchmarking is a one-line configuration change. No resolution or rate is
 rejected for performance reasons.
 
 ```
-aa-wired-receiver --port PORT --decoder software --video-profiles 2560x1440@60:h264,1920x1080@60:h265,1280x720@30:h264
+aa-wired-receiver --port PORT --decoder software --video-profiles 2560x1440@60:h265,1920x1080@60:h265,1280x720@30:h264
 aa-wireless-receiver --store-dir DIR --phone-id N --video-profiles 1920x1080@60:h264,1280x720@30:h264
-aa-dummy-display --decoder software --presentation cpu --media-thread gui --video-profiles 2560x1440@60:h264,1920x1080@60:h265,1280x720@30:h264
+aa-dummy-display --decoder software --presentation cpu --media-thread gui --video-profiles 2560x1440@60:h265,1920x1080@60:h265,1280x720@30:h264
 ```
 
 The reference display can start before the receiver and stays open across
@@ -30,9 +30,24 @@ in the vendored protocol is valid:
 | Frame rate | 30, 60 |
 | Codec | h264, h265, vp9, av1 |
 
-All 72 combinations can be offered, in caller preference order. Empty lists,
+All 72 combinations can be written, and all but the refused ones below can be
+offered, in caller preference order. Empty lists,
 duplicates, unknown protocol values and trailing commas are refused. The
 receiver validates protocol shape and decoder availability, **not throughput**.
+
+One combination is never offered: phones refuse H.264 at 2560x1440 and above,
+in either orientation (#405; the A26 logs `VideoCodecResolutionType 4 is not
+allowed for the codec type 3`). Both receivers drop such entries after parsing
+and log `{"event":"video_profile_dropped","profile":"2560x1440@60:h264","reason":"h264_resolution_refused"}`
+for each. Offer H.265 at those sizes instead. Dropping never changes the
+`--screen-*` basis: if the refused entry is the first one and `--screen-*`
+pixel values are given (in its pixels), startup fails (exit 2) and asks for the
+profile they describe to be listed first. Without `--exact-video-profiles`
+the 1280x720@30 fallback is still appended. An `--exact-video-profiles` list
+that only held such entries is a usage error (exit 2), because the phone would
+otherwise reconnect in a loop with no video. The control API (#221) can only
+choose profiles that are left after this, and a saved H.264 1440p choice shows
+as `available=false` with the refusal as its reason.
 `--screen-*` pixel quantities are in the first offered profile's pixels and
 scale per axis for every fallback, as in #103. Panel density and non-pixel
 properties remain unchanged.
@@ -50,7 +65,11 @@ size/aspect ratio; fps drives decoder duration and presentation telemetry.
 Touch retains the receiver's registered viewport coordinate space. A
 `video_profile` qualification record carries width, height, fps and codec once
 when media begins for a session. This is negotiation, not a physical panel
-refresh or scanout measurement.
+refresh or scanout measurement. When the phone selects any profile other than
+the first one offered, the receiver also logs
+`{"event":"video_profile_downgraded","requested":"…","selected":"…"}` once per
+selection, so a fallback is never silent. On the packaged supervisor the same
+case reads `profile.cause=phone_selected_alternate` in `GetVideoSettings`.
 
 ## Runtime codec discovery
 

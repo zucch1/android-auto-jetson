@@ -7,6 +7,7 @@
 #include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/LiveApply.hpp>
 #include <aa/ipc/RuntimeSettings.hpp>
+#include <aa/config/VideoProfiles.hpp>
 #include <aa/ipc/VideoSettings.hpp>
 #include <aa/app/WirelessReceiver.hpp>
 #include <aa/ipc/ControlBusService.hpp>
@@ -50,7 +51,9 @@ struct Runtime final {
     std::uint64_t day_night_seen{};
     // The RuntimeSettings generation this projection last applied (#221).
     std::uint64_t runtime_settings_seen{};
-    const std::size_t* offered_video_profiles{};
+    // The current phone session's offer, most preferred first.
+    const std::vector<protocol::VideoProfile>* offered_video_profiles{};
+    std::optional<protocol::VideoProfile> logged_selection{};
     ipc::VideoSelectionWatchdog selection_watchdog{};
     std::function<void(bool session_live)> on_turn_for_test{};
     std::function<void(app::WiredSession&, bool in_poll)> on_before_audio_completions_for_test{};
@@ -273,11 +276,19 @@ struct Runtime final {
         const bool has_selection = selected.has_value();
         auto* settings = bus.service().video_policy();
         if (settings && selected) settings->observe_phone(*selected);
+        if (selected != logged_selection) {
+            logged_selection = selected;
+            if (selected && offered_video_profiles &&
+                config::video_profile_downgraded(*offered_video_profiles, *selected)) {
+                log_line_nonblocking(
+                    config::video_profile_downgraded_json(offered_video_profiles->front(), *selected));
+            }
+        }
         if (selection_watchdog.check(session_ready, has_selection, Clock::now())) {
             if (settings) settings->phone_selection_timeout();
             log_media("video_selection_timeout",
                       ipc::video_selection_timeout_json(
-                          ipc::kVideoSelectionWarningTimeout, offered_video_profiles ? *offered_video_profiles : 0));
+                          ipc::kVideoSelectionWarningTimeout, offered_video_profiles ? offered_video_profiles->size() : 0));
         }
         // Owner loss is handled by WirelessConfirmation's confirmed-ACTIVE grace.
         // An explicit StopProjection by the still-live owner is immediate.

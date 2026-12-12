@@ -470,6 +470,32 @@ TEST(MediaWire, VideoProfileListIsStrictOrderedAndAtomic) {
     }
     EXPECT_EQ(aa::config::default_video_profiles(), (std::vector<proto::VideoProfile>{{1280,720,30},{800,480,30}}));
 }
+// #405: phones refuse H.264 at 1440p and above; H.265 there and lower
+// H.264 sizes stay offerable, in order.
+TEST(MediaWire, PhoneRefusedH264ProfilesAreDroppedInOrder) {
+    using C = proto::VideoCodec;
+    EXPECT_TRUE(aa::config::phone_refuses_video_profile({2560, 1440, 60, C::h264}));
+    EXPECT_TRUE(aa::config::phone_refuses_video_profile({1440, 2560, 30, C::h264}));
+    EXPECT_TRUE(aa::config::phone_refuses_video_profile({3840, 2160, 30, C::h264}));
+    EXPECT_FALSE(aa::config::phone_refuses_video_profile({2560, 1440, 60, C::h265}));
+    EXPECT_FALSE(aa::config::phone_refuses_video_profile({1920, 1080, 60, C::h264}));
+    std::vector<proto::VideoProfile> profiles{
+        {2560, 1440, 60, C::h264}, {2560, 1440, 60, C::h265}, {3840, 2160, 30, C::h264}, {1920, 1080, 60, C::h264}};
+    const auto dropped = aa::config::drop_phone_refused_video_profiles(profiles);
+    EXPECT_EQ(dropped, (std::vector<proto::VideoProfile>{{2560, 1440, 60, C::h264}, {3840, 2160, 30, C::h264}}));
+    EXPECT_EQ(profiles, (std::vector<proto::VideoProfile>{{2560, 1440, 60, C::h265}, {1920, 1080, 60, C::h264}}));
+    EXPECT_EQ(aa::config::video_profile_dropped_json(dropped.front()),
+              R"({"event":"video_profile_dropped","profile":"2560x1440@60:h264","reason":"h264_resolution_refused"})");
+}
+// #405: a selection below the first offered profile is reported.
+TEST(MediaWire, SelectionBelowTheFirstOfferIsADowngrade) {
+    const std::vector<proto::VideoProfile> offered{{1920, 1080, 60}, {1280, 720, 30}};
+    EXPECT_FALSE(aa::config::video_profile_downgraded(offered, offered.front()));
+    EXPECT_TRUE(aa::config::video_profile_downgraded(offered, offered.back()));
+    EXPECT_FALSE(aa::config::video_profile_downgraded({}, offered.back()));
+    EXPECT_EQ(aa::config::video_profile_downgraded_json(offered.front(), offered.back()),
+              R"({"event":"video_profile_downgraded","requested":"1920x1080@60:h264","selected":"1280x720@30:h264"})");
+}
 TEST(MediaWire, ExtendedProfilesAnnounceExactOrderedEnumsAndScaledScreen) {
     auto service = video();
     auto& cfg = std::get<proto::VideoConfiguration>(service.configuration);
