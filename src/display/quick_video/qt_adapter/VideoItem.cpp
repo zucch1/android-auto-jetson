@@ -490,7 +490,7 @@ QSGNode* VideoItem::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
     if (zero_copy_) {
         // Qt can synchronize the destination before it cleans up the old node.
         if (!zero_copy_->attached_to(window())) {
-            delete old;
+            Q_ASSERT(!old); // Qt leaves the node with its original window.
             return nullptr;
         }
         auto* node = old ? static_cast<ZeroCopyNode*>(old) : new ZeroCopyNode(window(), zero_copy_);

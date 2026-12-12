@@ -767,14 +767,15 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   persistence is turned off only for that, and restored once the window is exposed again (or the item leaves it).
   Qt reports no change of the setting, so a host that sets it off while the item has it off is overwritten.
 - **Retried releases.** The item's 100 ms check tries a release still owed again (a detach whose `glFinish` gave no
-  proof, with or without another frame): one attempt per tick, through the item's current window. After a window
-  change, that retry and a fresh detach or clear wait until the window left has destroyed its node, and a render job
-  still queued on that window does nothing. For a window that cannot render it retries only while the item has a node
-  there, for at most 10 ticks, until something new is owed.
+  proof, with or without another frame) once per tick through the window still attached to the scene. A queued
+  release job checks that its window is still attached before it runs. Attaching to a different window faults the
+  scene and disables further attachments and release jobs until restart. The original window still cleans up its own
+  node. For a window that cannot render, retries run only while the item has a node there, for at most 10 ticks,
+  until something new is owed.
 - **Qt Quick** (`ZeroCopyNode`, in the shared `VideoItem`): a `QSGRenderNode` with `samplerExternalOES` on an OpenGL ES
   context. GL calls run under the call watchdog; a stuck call, a visible picture no pass takes for 500 ms, a frame
-  the node rendered in that Qt has not submitted and swapped within 500 ms, or a blocked window teardown (500 ms) is
-  a render fault (`restart_required`, exit as `gpu_upload`).
+  the node rendered in that Qt has not submitted and swapped within 500 ms, a blocked window teardown (500 ms),
+  or a move to a different window (`video_window_changed`) is a render fault (`restart_required`, exit as `gpu_upload`).
 - **Selection.** `--video-path=gpu_zero_copy` only, never `automatic`. Without `AA_ENABLE_GPU_V4L2` it is refused
   `not_built`. Otherwise it needs EGL on X11 (`QT_XCB_GL_INTEGRATION=xcb_egl`, set if unset), libv4l2, the decoder,
   the platform fingerprint and an allowlist entry for every offered profile; any failure is a typed refusal before
