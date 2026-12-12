@@ -507,7 +507,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 const auto& profile = video_settings.requested_profile();
                 std::fprintf(stderr,
                              "aa-wireless-receiver: video profile %s: profile_unavailable "
-                             "(not in --video-profiles); no phone session starts until another "
+                             "(not offered: absent from --video-profiles or refused by phones, "
+                             "see ListVideoOptions); no phone session starts until another "
                              "profile is chosen\n",
                              profile.c_str());
                 log_line("{\"event\":\"video_profile_unavailable\",\"profile\":\"" + profile + "\"}");

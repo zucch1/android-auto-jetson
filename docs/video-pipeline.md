@@ -30,7 +30,8 @@ in the vendored protocol is valid:
 | Frame rate | 30, 60 |
 | Codec | h264, h265, vp9, av1 |
 
-All 72 combinations can be offered, in caller preference order. Empty lists,
+All 72 combinations can be written, and all but the refused ones below can be
+offered, in caller preference order. Empty lists,
 duplicates, unknown protocol values and trailing commas are refused. The
 receiver validates protocol shape and decoder availability, **not throughput**.
 
