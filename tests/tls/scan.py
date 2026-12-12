@@ -64,6 +64,23 @@ def prove_absence(root: Path) -> None:
         'third_party/aasdk/cert/headunit.crt'))
 
 
+def embedded_token_cases() -> dict[str, bytes]:
+    token = b'ghp_' + b'a' * 36
+    encoded = base64.b64encode(token)
+    cases = {
+        'token-after-window.txt': b'credential = "' + b'A' * 16388 + encoded + b'"\n',
+        'token-crossing-window.txt': b'credential = "' + b'A' * 16360 + encoded + b'"\n',
+        'token-after-decoys.txt': (b'A' * 64 + b'!') * 128 + encoded + b'!\n',
+    }
+    for width, line_break in ((64, b'\n'), (76, b'\r\n \t')):
+        # Start the token nine decoded bytes before the first line break.
+        payload = base64.b64encode(b'x' * (width // 4 * 3 - 9) + token)
+        wrapped = line_break.join(payload[start:start + width]
+                                  for start in range(0, len(payload), width))
+        cases[f'token-wrapped-{width}.txt'] = b'credential = "' + wrapped + b'"\n'
+    return cases
+
+
 def plant_rejections(root: Path) -> None:
     scanner = root / 'tools/tls/scan.py'
     synthetic = root / 'tools/tls/synthetic_credential.py'
@@ -95,10 +112,13 @@ def plant_rejections(root: Path) -> None:
             'anywhere/headunit.crt': certificate,
             'wrapped-cert.txt': b'prologue\n' + certificate + b'epilogue\n',
         }
+        cases.update(embedded_token_cases())
         for prefix, suffix_length in ((b'ghp_', 36), (b'github_pat_', 82)):
             token = prefix + b'a' * suffix_length
             for alignment in range(3):
                 encoded = base64.b64encode(b'xyz' + b'x' * alignment + token + b'!')
+                # Clip only the leading context. A clip that removes part of
+                # the token prefix is expected to miss the token.
                 for clip in range(4):
                     name = f'{prefix.decode()}byte-{alignment}-clip-{clip}.txt'
                     cases[name] = b'credential = "' + encoded[clip:].rstrip(b'=') + b'"\n'

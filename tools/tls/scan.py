@@ -15,8 +15,9 @@ the historical reference was removed.
 Rejects:
 - any private-key or certificate PEM block, in any armor spelling (CERTIFICATE,
   TRUSTED CERTIFICATE, X509 CERTIFICATE, any *PRIVATE KEY*),
-- selected GitHub access token formats, including inside contiguous standard
-  base64 fragments (with or without padding),
+- selected GitHub access token formats, including inside standard base64
+  fragments with optional padding and line wrapping (LF or CRLF, optionally
+  followed by spaces or tabs),
 - any file named headunit.key or headunit.crt (the historical credential names),
 - any byte-identical copy of the removed 2026-10-10 credential (digest denylist),
 - recognizable re-encodings of that same removed certificate/private key:
@@ -84,10 +85,13 @@ GITHUB_TOKEN: Final = re.compile(
     rb'(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{82,})')
 BASE64_ALPHABET: Final = b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 BASE64_MASK: Final = bytes(0 if value in BASE64_ALPHABET else 1 for value in range(256))
+BASE64_LINE_BREAK: Final = re.compile(rb'\n(?<=[A-Za-z0-9+/]\n)[ \t]*(?=[A-Za-z0-9+/])')
 # The shortest token is 40 bytes, which requires at least 54 base64 characters.
 MIN_BASE64_RUN: Final = bytes(54)
-MAX_BASE64_RUN_SIZE: Final = 16 * 1024
-MAX_BASE64_RUNS: Final = 128
+BASE64_WINDOW_SIZE: Final = 16 * 1024
+# The longest minimum match (github_pat_) takes 124 base64 characters for 93
+# decoded bytes. The overlap also leaves room to reach a quartet boundary.
+BASE64_WINDOW_OVERLAP: Final = 128
 PEM_BLOCK: Final = re.compile(
     rb'-----BEGIN (?:[A-Z0-9]+ )*(?:PRIVATE KEY|CERTIFICATE)-----'
     rb'(.*?)'
@@ -138,33 +142,47 @@ def derived(data: bytes) -> set[bytes]:
     return seen
 
 
+def base64_window_has_token(window: bytes) -> bool:
+    # The complete base64 sextets for the token's initial 'gh' or 'gi' are
+    # Z2, do/dp, or na, depending on its byte position within the quartet.
+    if not (b'Z2' in window or b'do' in window or b'dp' in window or b'na' in window):
+        return False
+    # A token can start at any of three decoded byte positions. A clipped
+    # fragment can also start anywhere in a four-character base64 quartet.
+    for offset in range(4):
+        fragment = window[offset:]
+        if len(fragment) % 4 == 1:
+            fragment = fragment[:-1]  # A lone sextet cannot yield a byte.
+        decoded = base64.b64decode(fragment + b'=' * (-len(fragment) % 4))
+        if GITHUB_TOKEN.search(decoded):
+            return True
+    return False
+
+
 def embedded_base64_token(blob: bytes) -> bool:
-    """Check the first 128 qualifying runs, decoding at most 16 KiB each."""
+    """Scan every qualifying run with bounded, overlapping decode windows."""
     if len(blob) < len(MIN_BASE64_RUN):
         return False
 
+    blob = BASE64_LINE_BREAK.sub(b'', blob.replace(b'\r\n', b'\n'))
     # Locate long runs with bytes.find rather than trying a regex at every byte.
     mask = blob.translate(BASE64_MASK)
     cursor = 0
-    for _ in range(MAX_BASE64_RUNS):
+    while True:
         start = mask.find(MIN_BASE64_RUN, cursor)
         if start == -1:
-            break
+            return False
         end = mask.find(b'\x01', start + len(MIN_BASE64_RUN))
         if end == -1:
             end = len(blob)
-        run = blob[start:min(end, start + MAX_BASE64_RUN_SIZE)]
-        # A token can start at any of three decoded byte positions. A clipped
-        # fragment can also start anywhere in a four-character base64 quartet.
-        for offset in range(4):
-            fragment = run[offset:]
-            if len(fragment) % 4 == 1:
-                fragment = fragment[:-1]  # A lone sextet cannot yield a byte.
-            decoded = base64.b64decode(fragment + b'=' * (-len(fragment) % 4))
-            if GITHUB_TOKEN.search(decoded):
+        while True:
+            window_end = min(end, start + BASE64_WINDOW_SIZE)
+            if base64_window_has_token(blob[start:window_end]):
                 return True
+            if window_end == end:
+                break
+            start = window_end - BASE64_WINDOW_OVERLAP
         cursor = end + 1
-    return False
 
 
 def hits(data: bytes, *, permit_public_pem: bool = False) -> bool:
