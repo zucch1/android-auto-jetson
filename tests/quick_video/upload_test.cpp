@@ -25,6 +25,7 @@
 #include <future>
 #include <thread>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -1177,6 +1178,95 @@ TEST(UploadPixels, RendererDispositionTimesAndReplacementsArePacingOnly) {
         } else {
             EXPECT_EQ(event.publication, 0U);
             EXPECT_EQ(event.observed_ns, 0U);
+        }
+    }
+}
+
+TEST(UploadPixels, ADrawnFrameReplacedBeforeItsSwapNamesItsReplacementOnlyWhilePacing) {
+    // #301: the renderer's own supersession path (retire_current) with a
+    // populated replacement. A grab is a pass that draws without a swap, so
+    // frame A is drawn and never queued; B then replaces it at the next pass.
+    // This runs on the GUI thread (basic loop), so nothing can render between
+    // the grab and B's publication: the case is deterministic.
+    std::mutex mutex;
+    std::vector<UploadEvent> events;
+    std::atomic<unsigned> queued{};
+    std::atomic<unsigned> faults{};
+    QQuickWindow window;
+    window.setGeometry(0, 0, 4, 4);
+    VideoItem item(window.contentItem());
+    item.setSize(QSizeF(4, 4));
+    item.enable_upload([&](const UploadEvent& event) {
+        if (event.stage == UploadEvent::Stage::queued) { ++queued; }
+        if (event.stage == UploadEvent::Stage::fault) { ++faults; }
+        const std::lock_guard lock(mutex);
+        events.push_back(event);
+    });
+    const auto find = [&](UploadEvent::Stage stage, std::uint64_t frame) -> std::optional<UploadEvent> {
+        const std::lock_guard lock(mutex);
+        const auto it = std::find_if(events.begin(), events.end(), [&](const UploadEvent& event) {
+            return event.stage == stage && event.frame.frame == frame;
+        });
+        if (it == events.end()) { return std::nullopt; }
+        return *it;
+    };
+    const auto wait = [](auto done) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!done() && timer.elapsed() < 3000) {
+            QGuiApplication::processEvents();
+            QThread::msleep(5);
+        }
+        return done();
+    };
+    auto pixels = std::make_shared<consumer::UploadFrame>();
+    pixels->planes = {{{0, 4}, {16, 2}, {20, 2}}};
+    pixels->bytes.resize(24, 128);
+    consumer::DecodedFrame frame;
+    frame.width = 4;
+    frame.height = 4;
+    frame.upload = pixels;
+
+    window.show();
+    ASSERT_TRUE(wait([&] { return window.isExposed(); }));
+    item.publish(frame);
+    ASSERT_TRUE(wait([&] { return queued.load() == 1; }));
+    for (const bool pacing : {false, true}) {
+        SCOPED_TRACE(pacing ? "pacing" : "no pacing");
+        item.set_upload_pacing(pacing);
+        const auto drawn = queued.load();
+        ++frame.frame;
+        frame.timestamp_ns = frame.frame * 1'000'000U;
+        const auto a = frame;
+        const auto a_publication = item.publish(a);
+        // Draws A in a pass with no swap. No events run before B is published.
+        static_cast<void>(window.grabWindow());
+        ASSERT_EQ(faults.load(), 0U);
+        ASSERT_EQ(queued.load(), drawn) << "the grab swapped A";
+        ++frame.frame;
+        frame.timestamp_ns = frame.frame * 1'000'000U;
+        const auto b = frame;
+        const auto b_publication = item.publish(b);
+        ASSERT_TRUE(wait([&] { return find(UploadEvent::Stage::queued, b.frame) || faults.load(); }));
+        ASSERT_EQ(faults.load(), 0U);
+        EXPECT_FALSE(find(UploadEvent::Stage::queued, a.frame));
+        const auto replaced = find(UploadEvent::Stage::superseded, a.frame);
+        ASSERT_TRUE(replaced);
+        EXPECT_NE(replaced->drawn_ns, 0U); // drawn before it was replaced
+        EXPECT_EQ(replaced->publication, a_publication);
+        if (pacing) {
+            ASSERT_NE(a_publication, 0U);
+            ASSERT_NE(b_publication, 0U);
+            EXPECT_NE(replaced->observed_ns, 0U);
+            EXPECT_EQ(replaced->by_publication, b_publication);
+            EXPECT_EQ(replaced->by_frame, b.frame);
+            EXPECT_EQ(replaced->by_timestamp_ns, b.timestamp_ns);
+        } else {
+            EXPECT_EQ(replaced->publication, 0U);
+            EXPECT_EQ(replaced->observed_ns, 0U);
+            EXPECT_EQ(replaced->by_publication, 0U);
+            EXPECT_EQ(replaced->by_frame, 0U);
+            EXPECT_EQ(replaced->by_timestamp_ns, 0U);
         }
     }
 }
