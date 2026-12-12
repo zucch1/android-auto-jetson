@@ -74,6 +74,23 @@ if [[ "$cmd" == *nohup* || "$cmd" == *kill* ]]; then
             exit 55
         fi
         if [[ "$cmd" == *nohup*disp* ]]; then
+            if [[ "${FAKE_STARTUP_TERM:-0}" == 1 ]]; then
+                export BASH_ENV="$FAKE_TARGET/startup-trap"
+                cat > "$BASH_ENV" <<'EOF'
+if [[ "$0" == aa-wired-display-supervisor ]]; then
+    startup_term() {
+        [[ "$BASH_COMMAND" == 'child=$!' ]] || return 0
+        for _ in $(seq 1 100); do
+            [[ -s "$FAKE_TARGET/grandchild.actual-pid" ]] && break
+            sleep 0.01
+        done
+        touch "$FAKE_TARGET/startup-term"
+        kill -TERM "$$"
+    }
+    trap startup_term DEBUG
+fi
+EOF
+            fi
             if [[ "${FAKE_WAIT_RACE:-0}" == 1 ]]; then
                 # Force the interrupted-wait interleaving after Bash has reaped
                 # the display. A second wait must retrieve its recorded status.
@@ -87,12 +104,21 @@ if [[ "$cmd" == *nohup* || "$cmd" == *kill* ]]; then
                         return 143
                     fi
                     builtin wait "$@"
-                }; '"$cmd"
+                }; export -f wait; '"$cmd"
             fi
             supervisor=$(bash -euc "$cmd")
+            if [[ "${FAKE_STARTUP_TERM:-0}" == 1 ]]; then
+                for _ in $(seq 1 200); do
+                    if [[ -s "$FAKE_TARGET/aa-wired-display.exit" ]]; then
+                        touch "$FAKE_TARGET/startup-exit-published"
+                        break
+                    fi
+                    sleep 0.01
+                done
+            fi
             if [[ "${FAKE_PAUSE_SUPERVISOR:-0}" == 1 ]]; then
                 for _ in $(seq 1 100); do
-                    [[ -e "$FAKE_TARGET/grandchild.actual-pid" ]] && break
+                    [[ -s "$FAKE_TARGET/grandchild.actual-pid" ]] && break
                     sleep 0.01
                 done
                 printf '%s\n' "$supervisor" > "$FAKE_TARGET/supervisor.actual-pid"
@@ -127,11 +153,11 @@ if [[ "$cmd" == *nohup*--test-only-autostart* ]]; then
     # Execute the launch shell/redirections, validating the actual display CLI
     # and FIFO stdin rather than accepting any command containing 'nohup'.
     bash -euc 'nohup() {
-        [[ "$#" == 4 && "$1" == setsid && "$3" == --test-only-autostart && "$4" == --test-only-control-stdin ]]
+        [[ "$#" == 3 && "$2" == --test-only-autostart && "$3" == --test-only-control-stdin ]]
         [[ -p /dev/stdin && "${FAKE_CONTROL_READY:-1}" == 1 ]]
         touch "$FAKE_TARGET/control-ready"
         return "${FAKE_DISPLAY_EXIT:-0}"
-    }; '"$cmd"'; wait' >/dev/null
+    }; export -f nohup; '"$cmd"'; wait' >/dev/null
     if [[ "${FAKE_DISPLAY_EXIT_MISSING:-0}" == 1 ]]; then
         rm -f "$FAKE_TARGET/aa-wired-display.exit"
     fi
@@ -497,7 +523,7 @@ class LiveQaGates(unittest.TestCase):
             # Then the real FIFO/CLI contract was used, not an unconditional input marker.
             self.assertEqual((code, doc["status"]), (0, "PASS"), doc)
             commands = log.read_text(encoding="utf-8")
-            self.assertRegex(commands, r"--test-only-autostart --test-only-control-stdin\s+<>/\S+/aa-disp\.in")
+            self.assertIn("--test-only-autostart --test-only-control-stdin", commands)
             # The status request carries its id; the reply is matched by it.
             self.assertRegex(commands, r"printf 'status q[0-9]+r[0-9]+\\n' > /\S+/aa-disp\.in")
             self.assertRegex(commands, r"grep '\"request\":\"q[0-9]+r[0-9]+\"'")
@@ -849,20 +875,23 @@ class LiveQaGates(unittest.TestCase):
         # #174 review P3: supervisor owns the display child, forwards TERM so a
         # healthy display exits 0, publishes exit status before exiting, and fails
         # both an early crash (exit 3) and a shutdown exit 3 after telemetry_complete.
-        wedged = (
-            'trap "" TERM\n'
+        start_descendants = (
             'bash -c \'sleep 60 & echo "$!" > "$FAKE_TARGET/grandchild.actual-pid"; wait\' &\n'
-            'echo "$!" > "$FAKE_TARGET/child.actual-pid"\nwait\n'
+            'echo "$!" > "$FAKE_TARGET/child.actual-pid"\n'
+            'while [[ ! -s "$FAKE_TARGET/grandchild.actual-pid" ]]; do sleep 0.01; done\n'
         )
+        wedged = 'trap "" TERM\n' + start_descendants + 'wait\n'
         for label, disp_body, expect_code, expect_status, expect_reason in (
             ("graceful_term_exit_0",
-             'trap \'kill "$!" 2>/dev/null; printf "%s\\n" "{\\"event\\":\\"telemetry_complete\\"}"; exit 0\' TERM\nsleep 60 & wait\n',
+             'trap \'printf "%s\\n" "{\\"event\\":\\"telemetry_complete\\"}"; exit 0\' TERM\n'
+             + start_descendants + 'wait\n',
              0, "PASS", ""),
             ("shutdown_exit_3_after_complete",
-             'trap \'kill "$!" 2>/dev/null; printf "%s\\n" "{\\"event\\":\\"telemetry_complete\\"}"; exit 3\' TERM\nsleep 60 & wait\n',
+             'trap \'printf "%s\\n" "{\\"event\\":\\"telemetry_complete\\"}"; exit 3\' TERM\n'
+             + start_descendants + 'wait\n',
              4, "FAILED", "display_exit_3"),
             ("early_crash_exit_3",
-             'exit 3\n',
+             start_descendants + 'exit 3\n',
              4, "FAILED", "display_exit_3"),
             ("wedged_ignores_term_killed_not_orphaned",
              wedged,
@@ -870,6 +899,9 @@ class LiveQaGates(unittest.TestCase):
             ("teardown_escalates_when_supervisor_cannot_forward_term",
              wedged,
              3, "BLOCKED", "display_log_incomplete"),
+            ("startup_term_before_child_assignment",
+             'trap "exit 3" TERM\n' + start_descendants + 'wait\n',
+             4, "FAILED", "display_exit_3"),
             ("term_interrupts_wait_after_display_is_reaped",
              'trap \'printf "%s\\n" "{\\"event\\":\\"telemetry_complete\\"}"; exit 0\' TERM\n'
              'while true; do sleep 0.05; done\n',
@@ -893,17 +925,25 @@ class LiveQaGates(unittest.TestCase):
                         False, projection_timeout_ms=PASS_BUDGET_MS, FAKE_PROCESSES="1",
                         FAKE_TARGET=directory, AA_DISPLAY_STOP_GRACE_STEPS="5",
                         FAKE_PAUSE_SUPERVISOR=str(int(label.startswith("teardown_escalates"))),
+                        FAKE_STARTUP_TERM=str(int(label.startswith("startup_term"))),
                         FAKE_WAIT_RACE=str(int(label.startswith("term_interrupts"))),
                     )
-                    if disp_body == wedged:
+                    if start_descendants in disp_body:
                         self.assertTrue((target / "grandchild.actual-pid").exists())
                     if label.startswith("term_interrupts"):
                         self.assertTrue((target / "interrupted-wait").exists())
+                    if label.startswith("startup_term"):
+                        self.assertTrue((target / "startup-term").exists())
+                        self.assertTrue((target / "startup-exit-published").exists(),
+                                        "the pending TERM needed a second signal from teardown")
                     for actual in target.glob("*.actual-pid"):
                         pid = int(actual.read_text(encoding="utf-8"))
                         proc = Path(f"/proc/{pid}/stat")
-                        self.assertTrue(not proc.exists() or proc.read_text().split()[2] == "Z",
-                                        f"display process {pid} was orphaned")
+                        try:
+                            state = proc.read_text().rsplit(")", 1)[1].split()[0]
+                        except FileNotFoundError:
+                            continue
+                        self.assertEqual(state, "Z", f"display process {actual.name} ({pid}) was orphaned")
                     self.assertEqual(code, expect_code, doc)
                     self.assertEqual(doc["status"], expect_status, doc)
                     self.assertEqual(doc["blocked_on"], expect_reason, doc)

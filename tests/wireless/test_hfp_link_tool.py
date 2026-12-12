@@ -19,6 +19,7 @@ DEVICE = "/org/bluez/hci0/dev_02_00_00_00_00_01"
 ADDRESS = "02:00:00:00:00:01"
 OTHER_ADDRESS = "02:00:00:00:00:99"
 INVOCATION = "0123456789abcdef0123456789abcdef"
+NEXT_INVOCATION = "fedcba98765432100123456789abcdef"
 HFP_AG = "0000111f-0000-1000-8000-00805f9b34fb"
 
 BUSCTL = r'''#!/usr/bin/env bash
@@ -86,9 +87,15 @@ if [ "$1" = call ]; then
       echo 'b false' > "$state/connected"
       rm -f "$state/hfp"
       ;;
-    vacuum-stale)
+    vacuum-*)
       echo 'b true' > "$state/connected"
       touch "$state/journal-vacuumed"
+      printf 'change_state() device %s profile Hands-Free unit state changed: connecting -> %s (0)\n' \
+        "$AA_STUB_ADDRESS" "${mode#vacuum-}" >> "$state/journal"
+      ;;
+    restart-keep-link)
+      echo 'b true' > "$state/connected"
+      touch "$state/restarted"
       ;;
     stuck-keep-link)
       echo 'b true' > "$state/connected"
@@ -107,7 +114,11 @@ exit 9
 SUDO = '#!/usr/bin/env bash\n[ "$1" = -n ] && shift\n[ "$1" = timeout ] && shift 2\nexec "$@"\n'
 SYSTEMCTL = r'''#!/usr/bin/env bash
 [[ "$*" == "show --property=InvocationID --value bluetooth.service" ]] || exit 9
-printf '%s\n' "$AA_STUB_INVOCATION"
+if [[ -f "$AA_STUB_DIR/restarted" ]]; then
+  printf '%s\n' "$AA_STUB_NEXT_INVOCATION"
+else
+  printf '%s\n' "$AA_STUB_INVOCATION"
+fi
 '''
 # Journal positions have real systemd cursor fields. Same-second entries
 # differ in sequence and microseconds. A missing cursor can seek elsewhere.
@@ -146,10 +157,12 @@ entries = [
 if "--show-cursor" in args:
     if not (state / "journal-no-cursor").exists():
         print("-- cursor:", entries[-1]["__CURSOR"])
+        (state / "cursor-count").write_text(str(len(entries)))
     sys.exit(0)
 
 if (state / "journal-vacuumed").exists():
-    entries = entries[:1]  # the newest record was removed, an older one survived
+    # Drop the oldest entries through the captured cursor.
+    entries = entries[int((state / "cursor-count").read_text()):]
 for option in ("--cursor", "--after-cursor"):
     if option in args:
         cursor = args[args.index(option) + 1]
@@ -162,6 +175,8 @@ for option in ("--cursor", "--after-cursor"):
 for arg in args:
     if arg.startswith("_SYSTEMD_INVOCATION_ID="):
         entries = [entry for entry in entries if arg.endswith("=" + entry["_SYSTEMD_INVOCATION_ID"])]
+if (state / "restart-on-journal-read").exists():
+    (state / "restarted").touch()
 for entry in entries:
     print(json.dumps(entry) if "json" in args else entry["MESSAGE"])
 '''
@@ -191,7 +206,8 @@ class HfpLinkTool(unittest.TestCase):
     def run_tool(self, action: str) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ, PATH=f"{self.stub}:{os.environ['PATH']}", AA_STUB_DIR=str(self.stub),
                    AA_STUB_DEVICE=DEVICE, AA_STUB_ADDRESS=ADDRESS,
-                   AA_STUB_INVOCATION=INVOCATION, AA_HFP_VERIFY_S="1",
+                   AA_STUB_INVOCATION=INVOCATION, AA_STUB_NEXT_INVOCATION=NEXT_INVOCATION,
+                   AA_HFP_VERIFY_S="1",
                    XDG_RUNTIME_DIR=str(self.stub))
         result = subprocess.run(["bash", str(TOOL), action, "Test Phone"], env=env, text=True,
                                 capture_output=True, timeout=30, check=False)
@@ -326,15 +342,30 @@ class HfpLinkTool(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("empty-post-cursor-window", result.stderr)
 
-    def test_vacuumed_cursor_rejects_surviving_connected_record(self) -> None:
-        (self.stub / "prior-journal").write_text(
+    def test_status_rejects_evidence_if_daemon_restarts(self) -> None:
+        (self.stub / "connected").write_text("b true")
+        (self.stub / "journal").write_text(
             f"change_state() device {ADDRESS} profile Hands-Free unit "
             "state changed: connecting -> connected (0)\n"
         )
-        (self.stub / "connect").write_text("vacuum-stale")
-        result = self.run_tool("connect")
-        self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertIn("journal-cursor-lost", result.stderr)
+        (self.stub / "restart-on-journal-read").touch()
+        result = self.run_tool("status")
+        self.assertEqual(result.returncode, 0)
+        self.assertTrue(result.stdout.startswith("HFP=unknown"), result.stdout)
+        self.assertIn("bluetooth-invocation-changed", result.stdout)
+
+    def test_vacuumed_cursor_rejects_surviving_profile_records(self) -> None:
+        for action, transition in (("connect", "connected"), ("disconnect", "disconnected")):
+            with self.subTest(action=action):
+                (self.stub / "journal-vacuumed").unlink(missing_ok=True)
+                (self.stub / "journal").write_text(
+                    f"change_state() device {ADDRESS} profile Hands-Free unit "
+                    "state changed: disconnecting -> disconnected (0)\n"
+                )
+                (self.stub / action).write_text(f"vacuum-{transition}")
+                result = self.run_tool(action)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("journal-cursor-lost", result.stderr)
 
     def test_disconnect_ignores_prior_daemon_disconnected_transition(self) -> None:
         (self.stub / "connected").write_text("b true")
@@ -348,21 +379,26 @@ class HfpLinkTool(unittest.TestCase):
         self.assertIn("unverifiable", result.stderr)
 
     def test_disconnect_already_down_with_bearer_up_and_no_transition(self) -> None:
-        (self.stub / "connected").write_text("b true")
-        (self.stub / "journal").write_text(
-            f"change_state() device {ADDRESS} profile Hands-Free unit "
-            "state changed: disconnecting -> disconnected (0)\n"
-        )
-        (self.stub / "disconnect").write_text("stuck-keep-link")
-        result = self.run_tool("disconnect")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(result.stdout.startswith("HFP=down Connected=b true"), result.stdout)
-        self.assertEqual(self.calls(), [f"DisconnectProfile {HFP_AG}"])
-
-        (self.stub / "disconnect").write_text("stuck-connected")
-        result = self.run_tool("disconnect")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("HFP still active", result.stderr)
+        for mode in ("stuck-keep-link", "no-debug", "restart-keep-link", "stuck-connected"):
+            with self.subTest(mode=mode):
+                (self.stub / "restarted").unlink(missing_ok=True)
+                (self.stub / "calls").unlink(missing_ok=True)
+                (self.stub / "connected").write_text("b true")
+                (self.stub / "journal").write_text(
+                    f"change_state() device {ADDRESS} profile Hands-Free unit "
+                    "state changed: disconnecting -> disconnected (0)\n"
+                )
+                (self.stub / "disconnect").write_text(mode)
+                result = self.run_tool("disconnect")
+                self.assertEqual(self.calls(), [f"DisconnectProfile {HFP_AG}"])
+                if mode in ("stuck-keep-link", "no-debug"):
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(result.stdout.startswith("HFP=down Connected=b true"), result.stdout)
+                    self.assertIn("source=journal-already-down", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    reason = "HFP still active" if mode == "stuck-connected" else "unverifiable"
+                    self.assertIn(reason, result.stderr)
 
     def test_disconnect_never_reports_down_when_journal_or_pipewire_unreadable(self) -> None:
         for flag in ("pw-broken", "journal-unreadable", "journal-no-cursor"):
