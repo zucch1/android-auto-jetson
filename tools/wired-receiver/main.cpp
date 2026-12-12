@@ -603,7 +603,8 @@ const char *const kUsage =
     "  --idr-recovery auto|nudge|transition  IDR recovery strategy (default auto)\n"
     "  --video-profiles WxH@FPS:CODEC,... (default 1280x720@30:h264,800x480@30:h264)\n"
     "  --exact-video-profiles offer only --video-profiles without appending the\n"
-    "  1280x720@30:h264 fallback profile.\n"
+    "  1280x720@30:h264 fallback profile. H.264 profiles at 2560x1440 and above\n"
+    "  are dropped (phones refuse them, #405); an exact list left empty exits 2.\n"
     "  Pixel values are in the first offered profile pixels (default\n"
     "  1280x720 (primary profile)) and scaled to every fallback offer. width-margin, height-margin, margins-* and a\n"
     "  pixel-aspect-ratio-e4 other than 10000 need --screen-experimental-geometry:\n"
@@ -759,6 +760,16 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         return 2;
     }
 
+    // Phones refuse H.264 at 1440p and above (#405): drop and log those.
+    // Without --exact-video-profiles the fallback refills an empty list.
+    for (const auto& dropped : aa::config::drop_phone_refused_video_profiles(video_profiles)) {
+        log_line(aa::config::video_profile_dropped_json(dropped));
+    }
+    if (video_profiles.empty() && exact_video_profiles) {
+        std::fprintf(stderr, "%.*s\n", static_cast<int>(aa::config::kNoOfferableVideoProfiles.size()),
+                     aa::config::kNoOfferableVideoProfiles.data());
+        return 2;
+    }
     aa::config::ensure_fallback_video_profile(video_profiles, exact_video_profiles);
 
     // The description is given in the primary profile's pixels and must stay
@@ -1256,6 +1267,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     bool in_video_recovery = false;
     bool in_receive_poll = false;
     std::optional<aa::protocol::VideoProfile> reported_profile;
+    std::optional<aa::protocol::VideoProfile> logged_selection;
     std::string pending_profile_status;
     // Apply now (#221) tokens for the supervisor: insets answers and link resets.
     std::deque<std::string> pending_status;
@@ -1409,6 +1421,12 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             session.state() == aa::session::State::active && session.authenticated();
         const auto selected = session.selected_video_profile();
         const bool has_selection = selected.has_value();
+        if (selected != logged_selection) {
+            logged_selection = selected;
+            if (selected && aa::config::video_profile_downgraded(video_profiles, *selected)) {
+                log_line_nonblocking(aa::config::video_profile_downgraded_json(video_profiles.front(), *selected));
+            }
+        }
         if (video_handoff_fd >= 0 && selected != reported_profile) {
             reported_profile = selected;
             pending_profile_status = selected ? aa::config::video_profile_name(*selected)

@@ -36,6 +36,8 @@ inline constexpr const char *usage =
     "                       the wired receiver; default 1280x720@30:h264,800x480@30:h264)\n"
     "  --exact-video-profiles offer only --video-profiles without appending the\n"
     "                       1280x720@30:h264 fallback profile\n"
+    "  H.264 profiles at 2560x1440 and above are dropped (phones refuse them, #405);\n"
+    "  use h265 there. An exact list left empty is a usage error.\n"
 #if defined(AA_WIRELESS_ALLOW_HELPER_BUS_ADDRESS) && AA_WIRELESS_ALLOW_HELPER_BUS_ADDRESS
     "  --helper-bus-address ADDRESS  explicit alternate helper bus (default: system bus)\n"
 #endif
@@ -98,6 +100,9 @@ struct Options final {
     std::uint32_t ap_channel{36};
     bool exact_video_profiles{};
     bool operator_video_profiles{};
+    // Profiles removed from --video-profiles because phones refuse them
+    // (#405); main logs one video_profile_dropped event for each.
+    std::vector<protocol::VideoProfile> dropped_video_profiles{};
     bool diagnostics{};
     bool pairing_only{};
     aa::config::Screen screen{};
@@ -239,6 +244,13 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
                                               options.audio_catch_up_watermark_ms,
                                               options.video_delay_ms}))
         return std::nullopt;
+    options.dropped_video_profiles = aa::config::drop_phone_refused_video_profiles(options.video_profiles);
+    // Without --exact-video-profiles the fallback below refills an empty list.
+    if (options.video_profiles.empty() && options.exact_video_profiles) {
+        if (error_out)
+            *error_out = "aa-wireless-receiver: " + std::string{aa::config::kNoOfferableVideoProfiles} + "\n";
+        return std::nullopt;
+    }
     aa::config::ensure_fallback_video_profile(options.video_profiles, options.exact_video_profiles);
     return options;
 }

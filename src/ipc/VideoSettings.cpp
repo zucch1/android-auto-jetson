@@ -40,6 +40,11 @@ bool configured(const std::vector<protocol::VideoProfile>& profiles, std::string
     });
 }
 
+bool refused_saved_profile(std::string_view profile) {
+    const auto parsed = config::parse_video_profiles(profile);
+    return parsed && parsed.value().size() == 1 && config::phone_refuses_video_profile(parsed.value().front());
+}
+
 bool valid_cause(std::string_view cause) {
     constexpr std::array<std::string_view, 11> causes{
         "", "not_built", "runtime_missing", "layout_unqualified", "codec_unsupported",
@@ -196,8 +201,11 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
         result.push_back({{"kind", "profile"}, {"value", profile_}, {"takes_effect", "next_session"}, {"apply_class", std::string{to_string(ApplyClass::reconnect)}},
                           {"qualified", "false"}, {"recommended", "false"}, {"phone", "unknown"},
                           {"available", "false"},
-                          {"reason", "Saved choice, but the receiver's --video-profiles list no longer includes it. "
-                                     "No phone session starts. Choose another profile."}});
+                          {"reason", refused_saved_profile(profile_)
+                               ? "Saved choice, but phones refuse H.264 at 2560x1440 and above (#405). "
+                                 "No phone session starts. Choose H.265 or a lower profile."
+                               : "Saved choice, but the receiver's --video-profiles list no longer includes it. "
+                                 "No phone session starts. Choose another profile."}});
     }
     return result;
 }

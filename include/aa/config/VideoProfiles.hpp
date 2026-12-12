@@ -4,6 +4,8 @@
 #include <aa/protocol/Messages.hpp>
 #include <algorithm>
 #include <charconv>
+#include <cstdint>
+#include <iterator>
 #include <span>
 #include <string>
 #include <string_view>
@@ -80,6 +82,48 @@ inline void ensure_fallback_video_profile(std::vector<protocol::VideoProfile>& p
     } else {
         profiles.push_back(kFallbackVideoProfile);
     }
+}
+
+// Phones refuse H.264 at 2560x1440 and above (#405): the A26 logs
+// "VideoCodecResolutionType 4 is not allowed for the codec type 3" and then
+// either picks a lower offered profile or, with nothing else offered, ends
+// the session in a reconnect loop. H.265 at the same sizes is accepted.
+inline bool phone_refuses_video_profile(const protocol::VideoProfile& profile) {
+    return profile.codec == protocol::VideoCodec::h264
+        && std::uint32_t{profile.width} * profile.height >= std::uint32_t{2560} * 1440;
+}
+
+// Removes every profile phones refuse, keeping the order of the rest, and
+// returns the removed ones in offer order. Callers log each one.
+inline std::vector<protocol::VideoProfile> drop_phone_refused_video_profiles(
+        std::vector<protocol::VideoProfile>& profiles) {
+    std::vector<protocol::VideoProfile> dropped;
+    std::copy_if(profiles.begin(), profiles.end(), std::back_inserter(dropped), phone_refuses_video_profile);
+    std::erase_if(profiles, phone_refuses_video_profile);
+    return dropped;
+}
+
+// The startup error when --exact-video-profiles leaves nothing to offer.
+inline constexpr std::string_view kNoOfferableVideoProfiles =
+    "--exact-video-profiles leaves no offerable profile: phones refuse H.264 at 2560x1440 "
+    "and above (#405); offer h265 or a lower H.264 profile";
+
+inline std::string video_profile_dropped_json(const protocol::VideoProfile& profile) {
+    return "{\"event\":\"video_profile_dropped\",\"profile\":\"" + video_profile_name(profile)
+        + "\",\"reason\":\"h264_resolution_refused\"}";
+}
+
+// The phone selected a profile other than the first (most preferred) one
+// offered: a downgrade is reported, never silent (#405).
+inline bool video_profile_downgraded(std::span<const protocol::VideoProfile> offered,
+                                     const protocol::VideoProfile& selected) {
+    return !offered.empty() && offered.front() != selected;
+}
+
+inline std::string video_profile_downgraded_json(const protocol::VideoProfile& requested,
+                                                 const protocol::VideoProfile& selected) {
+    return "{\"event\":\"video_profile_downgraded\",\"requested\":\"" + video_profile_name(requested)
+        + "\",\"selected\":\"" + video_profile_name(selected) + "\"}";
 }
 
 // The `--video-profiles` option as both receivers accept it: atomic, so a bad

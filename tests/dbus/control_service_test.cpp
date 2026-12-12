@@ -5,6 +5,9 @@
 #include <aa/ipc/Contract.hpp>
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/VideoSettings.hpp>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <aa/config/VideoProfiles.hpp>
 
 #include "fakes.hpp"
@@ -875,6 +878,28 @@ TEST(ControlService, VideoOfferRanksTheBaselineAndRecordsThePhoneSelection) {
     }
     EXPECT_FALSE(overridden.set_profile("2560x1440@60:h265"));
     EXPECT_EQ(overridden.status({}, false).at("requested.profile"), "automatic");
+}
+
+// #405: a saved H.264 1440p choice (from before the receiver dropped such
+// profiles) stays visible as unavailable, with the phone refusal as reason.
+TEST(ControlService, SavedH264At1440pIsUnavailableWithThePhoneRefusalReason) {
+    auto directory = (std::filesystem::temp_directory_path() / "aa-video-405-XXXXXX").string();
+    ASSERT_NE(::mkdtemp(directory.data()), nullptr);
+    const auto file = std::filesystem::path(directory) / "video-settings";
+    { std::ofstream{file} << "automatic\n2560x1440@60:h264\n"; }
+    aa::ipc::VideoSettings video(file, aa::config::default_video_profiles(), false);
+    ASSERT_TRUE(video.load());
+    EXPECT_FALSE(video.profile_offerable());
+    EXPECT_FALSE(video.set_profile("2560x1440@60:h264"));
+    bool found = false;
+    for (const auto& option : video.options({})) {
+        if (option.at("value") != "2560x1440@60:h264") continue;
+        found = true;
+        EXPECT_EQ(option.at("available"), "false");
+        EXPECT_NE(option.at("reason").find("H.264 at 2560x1440"), std::string::npos);
+    }
+    EXPECT_TRUE(found);
+    std::filesystem::remove_all(directory);
 }
 
 } // namespace

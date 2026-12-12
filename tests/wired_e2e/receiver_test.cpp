@@ -9999,26 +9999,43 @@ TEST(WiredReceiver, ActualMainOffersExtendedProfilesOnlyWhenExplicitlyConfigured
     EXPECT_EQ(defaults.video[1].codec_resolution(),video::VIDEO_800x480);
     EXPECT_EQ(defaults.video[0].frame_rate(),video::VIDEO_FPS_30);
     EXPECT_EQ(defaults.video[1].frame_rate(),video::VIDEO_FPS_30);
-    const auto exact = announce_with({"--video-profiles","2560x1440@60:h264,1920x1080@30:h264,800x480@30:h264",
+    // H.264 at 1440p is dropped and logged (#405); the rest keep their order.
+    const auto exact = announce_with({"--video-profiles",
+                                      "2560x1440@60:h264,1920x1080@60:h264,1920x1080@30:h264,800x480@30:h264",
                                       "--exact-video-profiles",
-                                      "--screen-content-insets-left","256"});
+                                      "--screen-content-insets-left","192"});
     ASSERT_EQ(exact.run.code,0) << exact.run.output;
+    EXPECT_NE(exact.run.output.find(
+                  R"({"event":"video_profile_dropped","profile":"2560x1440@60:h264","reason":"h264_resolution_refused"})"),
+              std::string::npos) << exact.run.output;
     ASSERT_EQ(exact.video.size(),3u);
-    EXPECT_EQ(exact.video[0].codec_resolution(),video::VIDEO_2560x1440);
+    EXPECT_EQ(exact.video[0].codec_resolution(),video::VIDEO_1920x1080);
     EXPECT_EQ(exact.video[0].frame_rate(),video::VIDEO_FPS_60);
     EXPECT_EQ(exact.video[1].codec_resolution(),video::VIDEO_1920x1080);
     EXPECT_EQ(exact.video[1].frame_rate(),video::VIDEO_FPS_30);
-    EXPECT_EQ(exact.video[0].ui_config().content_insets().left(),256u);
+    EXPECT_EQ(exact.video[0].ui_config().content_insets().left(),192u);
     EXPECT_EQ(exact.video[1].ui_config().content_insets().left(),192u);
     EXPECT_EQ(exact.video[2].ui_config().content_insets().left(),80u);
 
-    const auto with_fallback = announce_with({"--video-profiles","2560x1440@60:h264,1920x1080@30:h264,800x480@30:h264"});
+    const auto with_fallback = announce_with({"--video-profiles",
+                                              "2560x1440@60:h264,1920x1080@60:h264,1920x1080@30:h264,800x480@30:h264"});
     ASSERT_EQ(with_fallback.run.code,0) << with_fallback.run.output;
     ASSERT_EQ(with_fallback.video.size(),4u);
     EXPECT_EQ(with_fallback.video[3].codec_resolution(),video::VIDEO_1280x720);
     EXPECT_EQ(with_fallback.video[3].frame_rate(),video::VIDEO_FPS_30);
     EXPECT_EQ(with_fallback.video[3].video_codec_type(),
               aap_protobuf::service::media::shared::message::MEDIA_CODEC_VIDEO_H264_BP);
+}
+
+// #405: an exact offer of only H.264 1440p would loop with no video on the
+// phone; the receiver refuses it at startup instead.
+TEST(WiredReceiver, ActualMainRefusesAnExactOfferLeftEmptyByPhoneRefusedProfiles) {
+    testing::internal::CaptureStderr();
+    const auto result = announce_with({"--video-profiles","2560x1440@60:h264","--exact-video-profiles"});
+    const auto error = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(result.run.code,2) << result.run.output;
+    EXPECT_TRUE(result.video.empty());
+    EXPECT_NE(error.find("phones refuse H.264 at 2560x1440"),std::string::npos) << error;
 }
 
 TEST(WiredReceiver, HevcAvailabilityIsDeterminedByInstalledElements) {

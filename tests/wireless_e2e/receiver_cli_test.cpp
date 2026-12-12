@@ -81,6 +81,31 @@ TEST(WirelessReceiverCli, VideoPacingIsOnByDefaultAndReportedByThePolicy) {
     EXPECT_FALSE(aa::tools::PlayoutOptions{}.video_pacing); // the wired default
 }
 
+// #405: H.264 at 1440p and above is dropped from the offer; an exact list
+// that empties fails at startup instead of looping with no video.
+TEST(WirelessReceiverCli, PhoneRefusedH264ProfilesAreDroppedAndAnEmptyExactListFails) {
+    using C = aa::protocol::VideoCodec;
+    std::string error;
+    const auto parse = [&error](auto... extra) {
+        const std::array argv{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1", extra...};
+        return wr::parse_options(static_cast<int>(argv.size()), argv.data(), &error);
+    };
+    const auto mixed = parse("--video-profiles", "2560x1440@60:h264,1920x1080@60:h264");
+    ASSERT_TRUE(mixed);
+    EXPECT_EQ(mixed->video_profiles,
+              (std::vector<aa::protocol::VideoProfile>{{1920, 1080, 60}, aa::config::kFallbackVideoProfile}));
+    EXPECT_EQ(mixed->dropped_video_profiles, (std::vector<aa::protocol::VideoProfile>{{2560, 1440, 60}}));
+    const auto alone = parse("--video-profiles", "2560x1440@60:h264");
+    ASSERT_TRUE(alone);
+    EXPECT_EQ(alone->video_profiles, (std::vector<aa::protocol::VideoProfile>{aa::config::kFallbackVideoProfile}));
+    EXPECT_FALSE(parse("--video-profiles", "2560x1440@60:h264", "--exact-video-profiles"));
+    EXPECT_NE(error.find("phones refuse H.264 at 2560x1440"), std::string::npos);
+    const auto h265 = parse("--video-profiles", "2560x1440@60:h265", "--exact-video-profiles");
+    ASSERT_TRUE(h265);
+    EXPECT_EQ(h265->video_profiles, (std::vector<aa::protocol::VideoProfile>{{2560, 1440, 60, C::h265}}));
+    EXPECT_TRUE(h265->dropped_video_profiles.empty());
+}
+
 TEST(WirelessReceiverCli, VideoMaxUnackedDefaultsToFourAndLogsInPolicy) {
     const auto parse = [](auto... extra) {
         const std::array argv{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1", extra...};

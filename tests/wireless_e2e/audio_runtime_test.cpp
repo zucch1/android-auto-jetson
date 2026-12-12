@@ -592,7 +592,7 @@ struct RuntimeFixture final {
             *media, admit_observed ? std::nullopt : std::optional{identity}, deadline,
             std::nullopt, std::deque<ipc::InputEvent>{}, std::nullopt);
         runtime->keep_running = keep_running;
-        static constexpr std::size_t offered_profiles = 1;
+        static const std::vector<proto::VideoProfile> offered_profiles{{1280, 720, 30}};
         runtime->offered_video_profiles = &offered_profiles;
         runtime->on_turn_for_test = [this](bool live) {
             auto* s = live ? receiver->session() : nullptr;
