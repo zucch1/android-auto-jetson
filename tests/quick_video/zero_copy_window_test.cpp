@@ -100,6 +100,7 @@ std::shared_ptr<consumer::gpu::CapturePool> capture_pool(std::uint64_t generatio
 
 struct DisplayingItem {
     FakeGl gl;
+    Faults faults;
     std::shared_ptr<consumer::gpu::CapturePool> pool;
     QQuickWindow window;
     quick_video::VideoItem* item{};
@@ -109,7 +110,8 @@ struct DisplayingItem {
         window.resize(320, 180);
         item = new quick_video::VideoItem(window.contentItem());
         item->setSize(QSizeF(320, 180));
-        item->enable_zero_copy([](const gpu_import::PresenterEvent&) {}, [](std::string_view) {});
+        item->enable_zero_copy([](const gpu_import::PresenterEvent&) {},
+                               [this](std::string_view cause) { faults.add(std::string{cause}); });
         window.show();
         ASSERT_TRUE(events_until([this] { return window.isExposed(); }, 2s));
         static_cast<void>(events_until([] { return false; }, 200ms));
@@ -203,9 +205,7 @@ TEST(ZeroCopyWindow, AHiddenWindowGetsOneReleaseAttemptPerTickAndThenNone) {
     }
 }
 
-// An item moved to another window while the one it left still has its node: that
-// window's render thread may be in the scene, so no retry until it cleaned up.
-TEST(ZeroCopyWindow, NoRetryWhileTheWindowTheItemLeftStillHasItsNode) {
+TEST(ZeroCopyWindow, MovingALiveSceneToAnotherWindowRequiresRestart) {
     DisplayingItem shown;
     QQuickWindow other;
     shown.start();
@@ -214,32 +214,24 @@ TEST(ZeroCopyWindow, NoRetryWhileTheWindowTheItemLeftStillHasItsNode) {
     other.show();
     ASSERT_TRUE(events_until([&] { return other.isExposed(); }, 2s));
     Ticks::stop_progress_timer(*shown.item);
-    detach_without_proof(shown);
-    ASSERT_FALSE(HasFatalFailure());
-    settle_events();
     const auto scene = shown.item->zero_copy_scene();
+    ASSERT_EQ(scene->nodes(&shown.window).here, 1U);
     shown.item->setParentItem(other.contentItem());
-    // No events yet: the left window has not synchronised.
+    ASSERT_EQ(shown.item->window(), &other);
+    // Grab synchronizes the destination without pumping the old window's events.
+    ASSERT_FALSE(other.grabWindow().isNull());
     ASSERT_EQ(scene->nodes(&other).elsewhere, 1U);
-    auto attempts = Ticks::release_attempts(*shown.item);
-    Ticks::progress_tick(*shown.item);
-    Ticks::wake(*shown.item); // a fresh detach or clear
-    EXPECT_EQ(Ticks::release_attempts(*shown.item), attempts);
-    ASSERT_TRUE(events_until([&] { return scene->nodes(&other).elsewhere == 0 && scene->nodes(&other).here == 1; }, 2s));
-    // The left window's node released what was displayed; owe a release again.
-    shown.gl.live = true;
-    scene->presenter().process(shown.gl);
-    shown.pool = capture_pool(10);
-    shown.display(0);
+    EXPECT_EQ(scene->nodes(&other).here, 0U);
+    EXPECT_EQ(shown.faults.all(), (std::vector<std::string>{"video_window_changed"}));
+
     detach_without_proof(shown);
     ASSERT_FALSE(HasFatalFailure());
-    settle_events();
-    attempts = Ticks::release_attempts(*shown.item);
+    ASSERT_TRUE(events_until([&] { return scene->nodes(&other).elsewhere == 0; }, 2s));
+    const auto attempts = Ticks::release_attempts(*shown.item);
     Ticks::progress_tick(*shown.item);
-    EXPECT_EQ(Ticks::release_attempts(*shown.item), attempts + 1);
-    shown.gl.live = true;
-    scene->presenter().process(shown.gl);
-    shown.item->setParentItem(shown.window.contentItem()); // `other` goes first
+    Ticks::wake(*shown.item);
+    EXPECT_EQ(Ticks::release_attempts(*shown.item), attempts);
+    EXPECT_EQ(scene->nodes(&other).here, 0U);
 }
 
 // A render job still queued when the item moves must not run on the window it

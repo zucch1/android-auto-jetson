@@ -315,15 +315,35 @@ ZeroCopyScene::Nodes ZeroCopyScene::nodes(const QQuickWindow* window) const {
     return Nodes{here, node_windows_.size() - here};
 }
 
-void ZeroCopyScene::set_window(const QQuickWindow* window) {
+void ZeroCopyScene::set_window(QQuickWindow* window) {
+    bool moved;
+    {
+        const std::lock_guard lock{nodes_mutex_};
+        if (window && !owner_window_) {
+            owner_window_.emplace(window);
+        }
+        moved = window && window != owner_window_->data();
+        if (moved) {
+            // Keep the binding consumed even if the original window is gone
+            // or the item returns to it before restart.
+            owner_window_->clear();
+        }
+        item_window_ = moved ? nullptr : window;
+    }
+    if (moved) {
+        fault("video_window_changed");
+    }
+}
+
+bool ZeroCopyScene::attached_to(const QQuickWindow* window) const {
     const std::lock_guard lock{nodes_mutex_};
-    item_window_ = window;
+    return window && item_window_ == window;
 }
 
 void ZeroCopyScene::process_pending_in(const QQuickWindow* window) {
     {
         const std::lock_guard lock{nodes_mutex_};
-        if (window != item_window_
+        if (!window || window != item_window_
             || std::any_of(node_windows_.begin(), node_windows_.end(),
                            [window](const QQuickWindow* node) { return node != window; })) {
             return;

@@ -11,6 +11,7 @@
 #include <aa/consumer/gpu/CallWatchdog.hpp>
 
 #include <QMatrix4x4>
+#include <QPointer>
 #include <QSGRenderNode>
 
 #include <atomic>
@@ -65,8 +66,10 @@ public:
         std::size_t elsewhere{};
     };
     [[nodiscard]] Nodes nodes(const QQuickWindow* window) const;
-    // GUI thread: the window the item is in now (null: none).
-    void set_window(const QQuickWindow* window);
+    // GUI thread: the first window owns the scene. A move to another window
+    // faults the scene and disables further attachments.
+    void set_window(QQuickWindow* window);
+    [[nodiscard]] bool attached_to(const QQuickWindow* window) const;
     void fault(std::string_view cause);
     [[nodiscard]] bool faulted() const noexcept { return faulted_.load(); }
 
@@ -102,6 +105,7 @@ private:
     std::atomic<bool> faulted_{};
     mutable std::mutex nodes_mutex_;
     std::vector<const QQuickWindow*> node_windows_; // one per node; only compared
+    std::optional<QPointer<QQuickWindow>> owner_window_; // unset until first attachment
     const QQuickWindow* item_window_{};            // under nodes_mutex_; only compared
     std::atomic<std::uint64_t> pending_passes_{};  // process_pending() calls
     std::unique_ptr<Gl> gl_; // render thread only

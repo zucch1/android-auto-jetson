@@ -242,8 +242,8 @@ void VideoItem::wake_zero_copy() {
     update();
     unrenderable_retries_ = 0; // something new is owed
     auto* quick_window = window();
-    if (!quick_window || zero_copy_->nodes(quick_window).elsewhere != 0) {
-        return; // a window the item left still has its node: the retry takes it up
+    if (!zero_copy_->attached_to(quick_window)) {
+        return;
     }
     if (!quick_window->isExposed()) {
         release_unrenderable();
@@ -268,21 +268,17 @@ void VideoItem::zero_copy_tick() {
 
 // A release still owed (a proof that failed, or a render job Qt deleted when
 // the window stopped being renderable) is tried again, once per tick and only
-// through the item's window. After a window change it waits for the old
-// window's node: that render thread may still be in the scene.
+// through the window still attached to the scene.
 void VideoItem::retry_release() {
     if (!zero_copy_->presenter().release_pending()) {
         unrenderable_retries_ = 0;
         return;
     }
     auto* quick_window = window();
-    if (!quick_window) {
+    if (!zero_copy_->attached_to(quick_window)) {
         return;
     }
     const auto nodes = zero_copy_->nodes(quick_window);
-    if (nodes.elsewhere != 0) {
-        return;
-    }
     if (quick_window->isExposed()) {
         unrenderable_retries_ = 0;
         post_release_job(quick_window);
@@ -412,7 +408,7 @@ void VideoItem::attach(QQuickWindow* window) {
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
     restore_persistent_scene_graph(); // the window being left keeps its setting
     if (zero_copy_) {
-        zero_copy_->set_window(window); // jobs queued on the window being left do nothing
+        zero_copy_->set_window(window);
     }
 #endif
     observed_window_ = window;
@@ -456,7 +452,8 @@ void VideoItem::update_visibility() {
         restore_persistent_scene_graph();
     }
     if (zero_copy_) {
-        zero_copy_->presenter().set_visible(visible_window && upload_host_visible_ && quick_window->isExposed() &&
+        zero_copy_->presenter().set_visible(visible_window && zero_copy_->attached_to(quick_window) &&
+                                            upload_host_visible_ && quick_window->isExposed() &&
                                             !boundingRect().isEmpty() && has_opacity(this));
     }
 #endif
@@ -491,6 +488,11 @@ void VideoItem::set_source_crop(QRectF crop) {
 QSGNode* VideoItem::updatePaintNode(QSGNode* old, UpdatePaintNodeData*) {
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
     if (zero_copy_) {
+        // Qt can synchronize the destination before it cleans up the old node.
+        if (!zero_copy_->attached_to(window())) {
+            delete old;
+            return nullptr;
+        }
         auto* node = old ? static_cast<ZeroCopyNode*>(old) : new ZeroCopyNode(window(), zero_copy_);
         node->sync(boundingRect(), crop_);
         return node;
