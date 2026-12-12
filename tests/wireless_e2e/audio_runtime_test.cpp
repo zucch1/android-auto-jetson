@@ -2,6 +2,7 @@
 #include "../../src/audio/AudioSinkFactory.hpp"
 #include "../../src/helper/crypto_adapter/Crypto.hpp"
 #include "../../src/transport/tls_adapter/TlsRecordCodec.hpp"
+#include "../../tools/wireless-receiver/IdrGate.hpp"
 #include "../../tools/wireless-receiver/Runtime.hpp"
 #include "../session/Fakes.hpp"
 #include "../video_socket/pair.hpp"
@@ -454,6 +455,15 @@ struct RuntimeFixture final {
     std::condition_variable state_cv;
     bool session_live{false};
     bool session_active{false};
+    bool session_degraded{false};
+    // Set by a test: the runtime thread moves an active session to `degraded`
+    // on its next turn, as WirelessLink does when admission ends (#204).
+    std::atomic<bool> degrade_on_turn{false};
+    // Projection mode's wired worker, for the bus's RequestIdrRecovery gate.
+    struct FakeWired final {
+        std::atomic<bool> up{false};
+        bool running() { return up.load(); }
+    } wired;
     aa::core::Nanoseconds audio_catch_up_watermark{0};
     // The #182 drift rules (lossless off, wireless's default before #230): for
     // tests of the withheld credit a blocked write causes without lossless
@@ -538,7 +548,8 @@ struct RuntimeFixture final {
             std::move(link_cfg));
 
         auto bus_res = ipc::ControlBusService::start(
-            {ipc::current_uid()}, {ids, *phones, &receiver->confirmation(), {},
+            {ipc::current_uid()}, {ids, *phones, &receiver->confirmation(),
+                                   wr::projection_idr_gate(*receiver, wired),
                                    video_settings ? &video_policy : nullptr, {}, nullptr, false,
                                    day_night ? &*day_night : nullptr});
         ASSERT_TRUE(bus_res);
@@ -578,10 +589,14 @@ struct RuntimeFixture final {
         runtime->offered_video_profiles = &offered_profiles;
         runtime->on_turn_for_test = [this](bool live) {
             auto* s = live ? receiver->session() : nullptr;
+            if (s && s->state() == aa::session::State::active && degrade_on_turn.exchange(false)) {
+                (void)s->apply(aa::session::Event::degrade);
+            }
             const bool active = s && s->state() == aa::session::State::active && s->authenticated();
             std::lock_guard lock(state_mutex);
             session_live = live;
             session_active = active;
+            session_degraded = s && s->state() == aa::session::State::degraded;
             state_cv.notify_all();
         };
         runtime->on_before_audio_completions_for_test = std::move(on_before_audio_completions);
@@ -592,6 +607,11 @@ struct RuntimeFixture final {
     bool wait_session_active(std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
         std::unique_lock lock(state_mutex);
         return state_cv.wait_for(lock, timeout, [&] { return session_active; });
+    }
+
+    bool wait_session_degraded(std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
+        std::unique_lock lock(state_mutex);
+        return state_cv.wait_for(lock, timeout, [&] { return session_degraded; });
     }
 
     int join_runtime() {
@@ -735,6 +755,46 @@ TEST(WirelessAudioRuntime, VideoSelectionClearsBetweenWirelessSessions) {
     EXPECT_TRUE(waiting.value().at("effective.profile").empty());
     EXPECT_TRUE(f.consumer_client->stop_projection());
     second.value()->close();
+    EXPECT_EQ(f.stop_and_join(), 0);
+}
+
+// #204: RequestIdrRecovery answers OK only when a recovery would be
+// dispatched. The bus is built with projection mode's gate from main.cpp:
+// refused with no session, accepted while video projects, refused again once
+// the session is `degraded` (WiredSession::request_video_idr() refuses it
+// too), and accepted while the wired worker runs.
+TEST(WirelessAudioRuntime, IdrRecoveryRequestIsRefusedUnlessVideoProjects) {
+    RuntimeFixture f;
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    const auto refused = [&f] {
+        const auto answer = f.consumer_client->request_idr_recovery();
+        return !answer && answer.error().code() == aa::ErrorCode::session_illegal_transition;
+    };
+    EXPECT_TRUE(refused());
+
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    // Pings promote the session once its bootstrap confirmation lands.
+    std::int64_t ping = 100;
+    for (const auto until = Clock::now() + 2s; Clock::now() < until && !f.wait_session_active(20ms);) {
+        ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::PingRequest{++ping, false, {}}).value()));
+        (void)phone.value()->recv_msg(250ms);
+    }
+    ASSERT_TRUE(f.wait_session_active(100ms));
+    ASSERT_TRUE(f.consumer_client->request_idr_recovery());
+
+    f.degrade_on_turn.store(true);
+    ASSERT_TRUE(f.wait_session_degraded());
+    EXPECT_TRUE(refused());
+
+    f.wired.up.store(true);
+    EXPECT_TRUE(f.consumer_client->request_idr_recovery());
+    f.wired.up.store(false);
+
+    EXPECT_TRUE(f.consumer_client->stop_projection());
+    phone.value()->close();
     EXPECT_EQ(f.stop_and_join(), 0);
 }
 

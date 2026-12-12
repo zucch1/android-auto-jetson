@@ -102,7 +102,7 @@ time.sleep(0.5)
 print('{"event":"wireless_admission"}', flush=True)
 if not os.environ.get("FAKE_RECEIVER_DIE_AFTER_ACTIVE"):
     fake_session()
-print('{"kind":"session_state_changed","session":1,"mono_ns":%d,"to_state":"active","transport":"usb"}'
+print('{"kind":"session_state_changed","session":1,"mono_ns":%d,"to_state":"active","transport":"wireless"}'
       % time.monotonic_ns(), flush=True)
 print('{"event":"video_profile","width":1280,"height":720,"fps":30,"codec":"h264"}', flush=True)
 if os.environ.get("FAKE_USB_PLUG_AFTER_S"):
@@ -124,7 +124,7 @@ if os.environ.get("FAKE_RECEIVER_DIE_AFTER_ACTIVE"):
 if os.environ.get("FAKE_READMIT"):
     time.sleep(2.0)
     print('{"event":"wireless_admission"}', flush=True)
-    print('{"kind":"session_state_changed","session":2,"mono_ns":%d,"to_state":"active","transport":"usb"}'
+    print('{"kind":"session_state_changed","session":2,"mono_ns":%d,"to_state":"active","transport":"wireless"}'
           % time.monotonic_ns(), flush=True)
 time.sleep(300)
 """
@@ -191,6 +191,11 @@ class TransportUnitTests(unittest.TestCase):
     def test_a_record_without_transport_is_wired(self) -> None:
         self.assertEqual(transport.record_transport({}), "wired")
         self.assertEqual(transport.record_transport({"transport": "wireless"}), "wireless")
+
+    def test_wireless_fakes_report_the_wireless_transport(self) -> None:
+        # #204: a fake aa-wireless-receiver prints what the real one does.
+        usb = '"transport":' + '"usb"'
+        self.assertNotIn(usb, Path(__file__).read_text())
 
     def test_diag_kind_accepts_the_bare_and_the_wrapped_line(self) -> None:
         # P1-2: main's wireless receiver prints the bare form; #163 wraps it.
@@ -829,7 +834,7 @@ time.sleep(0.3)
 print('{"event":"wireless_admission"}', flush=True)
 if not os.environ.get("FAKE_RECEIVER_DIE_AFTER_ACTIVE"):
     fake_session()
-print('{"kind":"session_state_changed","session":1,"mono_ns":%d,"to_state":"active","transport":"usb"}'
+print('{"kind":"session_state_changed","session":1,"mono_ns":%d,"to_state":"active","transport":"wireless"}'
       % time.monotonic_ns(), flush=True)
 if os.environ.get("FAKE_RECEIVER_DIE_AFTER_ACTIVE"):
     time.sleep(float(os.environ["FAKE_RECEIVER_DIE_AFTER_ACTIVE"]))
@@ -1233,10 +1238,10 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
             17 * second: '{"event":"wireless_admission_expired"}',
             22 * second: '{"event":"wireless_admission"}',
             80 * second: '{"kind":"session_state_changed","session":1,"mono_ns":80000000000,'
-                         '"to_state":"negotiating","transport":"usb"}',
+                         '"to_state":"negotiating","transport":"wireless"}',
             90 * second: (
                 '{"kind":"session_state_changed","session":1,"mono_ns":90000000000,'
-                '"to_state":"active","transport":"usb"}\n'
+                '"to_state":"active","transport":"wireless"}\n'
                 '{"event":"video_sent","units":10}\n'
                 '{"event":"audio_chunks","count":10}\n'
                 '{"event":"audio_write_completed","scheduled_ns":90000000000,'
@@ -1432,10 +1437,10 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
             27 * second: '{"event":"wireless_admission_expired"}',
             29 * second: '{"event":"wireless_admission"}',
             86 * second: '{"kind":"session_state_changed","session":1,"mono_ns":86000000000,'
-                         '"to_state":"negotiating","transport":"usb"}',
+                         '"to_state":"negotiating","transport":"wireless"}',
             active_ns: (
                 f'{{"kind":"session_state_changed","session":1,"mono_ns":{active_ns},'
-                f'"to_state":"active","transport":"usb"}}\n'
+                f'"to_state":"active","transport":"wireless"}}\n'
                 '{"event":"video_sent","units":10}\n'
                 '{"event":"audio_chunks","count":10}\n'
                 f'{{"event":"audio_write_completed","scheduled_ns":{active_ns},'
@@ -1832,7 +1837,7 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
                 + 'print(\'{"event":"wireless_admission"}\', flush=True)\n'
                 + 'fake_session()\n'
                 + 'print(\'{"kind":"session_state_changed","session":1,"mono_ns":%d,'
-                + '"to_state":"active","transport":"usb"}\' % time.monotonic_ns(), flush=True)\n'
+                + '"to_state":"active","transport":"wireless"}\' % time.monotonic_ns(), flush=True)\n'
                 + 'print(\'{"event":"video_profile","width":1280,"height":720,"fps":30,"codec":"h264"}\', flush=True)\n'
                 + 'while True:\n    signal.pause()\n'
             )

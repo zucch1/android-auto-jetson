@@ -98,6 +98,12 @@ public:
         const auto* session = link_.session();
         return session && (session->state() == session::State::active || session->state() == session::State::degraded);
     }
+    // A RequestIdrRecovery would reach the phone: video is projecting. Unlike
+    // active(), this excludes `degraded` (#204), as request_video_idr() does.
+    [[nodiscard]] bool video_projecting() const {
+        const auto* session = link_.session();
+        return session && session->video_projecting();
+    }
 private:
     void stop(HandoffEligibilityCoordinator::Retirement retirement) {
         link_.stop(); eligibility_.retire(retirement); confirmation_.flush(true); last_source_.reset();

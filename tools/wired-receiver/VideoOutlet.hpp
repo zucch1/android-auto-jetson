@@ -405,6 +405,7 @@ public:
         resync_after_pending_epoch_.reset();
         if (!has_idr_request_hook_locked() || !projecting_locked()) { return {}; }
         startup_idr_wait_ = true;
+        startup_without_consumer_ = !producer_.has_value();
         idr_coordinator_.defer_escalation(now_locked() + ipc::kIdrStartupEscalationDelay);
         return maybe_request_idr_locked(lock, "video_start");
     }
@@ -813,6 +814,13 @@ public:
         if (dropped_before_consumer_ > 0 || profile_.has_value()) {
             armed_late_consumer_ = true;
             dropped_before_consumer_ = 0;
+        }
+        // A start with no consumer attached (#204): its wait's escalation clock
+        // starts at this install, not at the video start, so the first consumer
+        // is not met by an immediate focus transition.
+        if (std::exchange(startup_without_consumer_, false) && startup_idr_wait_ &&
+            !producer_.has_value()) {
+            idr_coordinator_.restart_startup_escalation(now_locked() + ipc::kIdrStartupEscalationDelay);
         }
         had_producer_ = true;
         had_backpressure_ = false;
@@ -1726,6 +1734,8 @@ private:
     std::uint64_t late_releases_{0};
     bool defer_idr_{false};
     bool startup_idr_wait_{false};
+    // The open start began with no consumer attached; install() re-anchors it.
+    bool startup_without_consumer_{false};
     std::optional<std::chrono::steady_clock::time_point> last_checkpoint_{};
     LogBatch deferred_media_{};
     std::uint64_t next_log_ticket_{};

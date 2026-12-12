@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "IdrGate.hpp"
 #include "Options.hpp"
 #include "Runtime.hpp"
 #include "Supervisor.hpp"
@@ -374,7 +375,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     policy.apply = &live_apply;
     auto bus = ipc::ControlBusService::start({ipc::current_uid()},
         {ids, phones, &receiver.confirmation(),
-         [&] { return receiver.active() || wired.running(); }, &policy, {}, &margins, true, &day_night});
+         projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night});
     if (!bus) {
         report("session control bus", bus.error().code());
         return 3;
@@ -641,7 +642,7 @@ int receiver_main(int argc, char **argv) {
     config::ContentMargins margins{options->screen, offers};
     auto bus = aa::ipc::ControlBusService::start({aa::ipc::current_uid()},
                                                  {ids, phones, &receiver.confirmation(),
-                                                  [&receiver] { return receiver.active(); }, {}, {}, &margins});
+                                                  standalone_idr_gate(receiver), {}, {}, &margins});
     if (!bus) {
         report("session control bus", bus.error().code());
         return 3;
