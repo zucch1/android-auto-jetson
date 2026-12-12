@@ -175,7 +175,7 @@ _BUILD_RECORDS_LIMIT = 256
 class RunFile:
     """The remote-stop record (``--run-file``): one ``ROLE VALUE [START]`` line each.
 
-    Published atomically via a private temp file (0600) + rename so a concurrent
+    Published atomically via a private temp file (0600) + hard link so a concurrent
     remote-stop never sees partial initial metadata; removed by the collector
     only after its cleanup and phone restore complete, which acknowledges a stop.
     """
@@ -193,16 +193,12 @@ class RunFile:
                     handle.write(" ".join(fields) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-            if os.path.lexists(self.path):
-                raise FileExistsError(f"run file already exists: {self.path}")
-            os.replace(tmp_path, self.path)
+            os.link(tmp_path, self.path)
         except Exception:
             handle.close()
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
             raise
+        finally:
+            tmp_path.unlink(missing_ok=True)
         self._handle = handle
 
     def process(self, role: str, pid: int) -> None:
@@ -224,19 +220,25 @@ class RunFile:
         """Remove the run file (the stop's acknowledgement). With a moving-map
         workload, first write ``PATH.cleanup``: one line per restore step that
         could not be done or verified (empty: a clean restore)."""
-        self.close()
-        if cleanup_failures is not None:
-            try:
-                fd = os.open(f"{self.path}.cleanup",
-                             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                with os.fdopen(fd, "w", encoding="utf-8") as report:
-                    report.writelines(" ".join(item.split()) + "\n" for item in cleanup_failures)
-            except OSError as exc:
-                print(f"cleanup failure: cannot write the cleanup report: {exc}", file=sys.stderr)
+        if self._handle.closed:
+            return
         try:
+            # Keep the fd open until unlink so the inode cannot be reused.
+            if not os.path.samestat(self.path.lstat(), os.fstat(self._handle.fileno())):
+                return
+            if cleanup_failures is not None:
+                try:
+                    fd = os.open(f"{self.path}.cleanup",
+                                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as report:
+                        report.writelines(" ".join(item.split()) + "\n" for item in cleanup_failures)
+                except OSError as exc:
+                    print(f"cleanup failure: cannot write the cleanup report: {exc}", file=sys.stderr)
             self.path.unlink()
         except FileNotFoundError:
             pass
+        finally:
+            self.close()
 
 
 def proc_starttime(pid: int) -> int | None:
@@ -257,6 +259,8 @@ _ADB_BIND_TIMEOUT_SECONDS = 20.0
 # Phone setup after the bind (snapshots, wake, media, Maps) plus one sampling
 # interval before the window starts, with margin.
 _WIRELESS_PREPARE_HEADROOM_SECONDS = 120
+# Reserve time for adb termination/reaping and the first sampling interval.
+_WIRELESS_PREPARE_BUDGET_SECONDS = _WIRELESS_PREPARE_HEADROOM_SECONDS - 10
 _RECEIVER_MAX_LIFETIME_MS = 86_400_000  # aa-wireless-receiver's --duration-ms limit
 _HOST_USB_PERIOD_SECONDS = 10.0
 
@@ -1240,20 +1244,24 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     # Both transports talk to the phone over USB `adb -s SERIAL`. In wireless
     # mode no workload command is sent until the AP session peer is proven to
     # match this phone's wlan IPv4 address.
+    prepare_deadline: float | None = None
+
+    def prepare_time_left(absolute_deadline: float) -> float:
+        remaining = absolute_deadline - time.monotonic()
+        if remaining <= 0:
+            raise PhoneSetupError("wireless_prepare_deadline: post-bind phone preparation timed out")
+        return remaining
+
     def phone_adb(*a: str) -> subprocess.CompletedProcess:
         if not phone_serial:
             return subprocess.CompletedProcess(["adb", *a], 1, "", "no phone serial")
-        return moving_map.adb_runner(phone_serial)(*a)
+        if prepare_deadline is None:
+            return moving_map.adb_runner(phone_serial)(*a)
+        timeout = min(moving_map.ADB_TIMEOUT_S, prepare_time_left(prepare_deadline))
+        result = moving_map.adb_runner(phone_serial, timeout=timeout)(*a)
+        prepare_time_left(prepare_deadline)
+        return result
 
-    def deadline_adb(probe_deadline: float):
-        def _run_adb(*a: str) -> subprocess.CompletedProcess:
-            if not phone_serial:
-                return subprocess.CompletedProcess(["adb", *a], 1, "", "no phone serial")
-            remaining = probe_deadline - time.monotonic()
-            if remaining <= 0:
-                return subprocess.CompletedProcess(["adb", *a], 1, "", "teardown probe deadline expired")
-            return moving_map.adb_runner(phone_serial, timeout=remaining)(*a)
-        return _run_adb
     prepared = not wireless
     if getattr(args, "workload", "none") == "moving-map":
         workload = moving_map.MovingMap(
@@ -1337,6 +1345,8 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         end_at = time.monotonic() + seconds
         while not term_received():
             rem = end_at - time.monotonic()
+            if prepare_deadline is not None:
+                rem = min(rem, prepare_time_left(prepare_deadline))
             if rem <= 0:
                 return True
             time.sleep(min(0.1, rem))
@@ -1348,9 +1358,10 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         False when the receiver exited meanwhile: the caller's early-exit path
         then judges the stage (a product failure, not an adb block).
         """
-        nonlocal deadline
+        nonlocal deadline, prepare_deadline
         began = time.monotonic()
         bind_deadline = began + _ADB_BIND_TIMEOUT_SECONDS
+        bind_adb = transport.deadline_adb(phone_serial, bind_deadline)
         interface = args.ap_interface
         reason = "adb_unreachable"
         matched = False
@@ -1360,23 +1371,27 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             if receiver.poll() is not None:
                 return False
             matched, reason = transport.verify_bound_session(
-                receiver.pid, interface, phone_adb, deadline=bind_deadline)
+                receiver.pid, interface, bind_adb, deadline=bind_deadline)
             if matched:
                 break
-            time.sleep(1.0)
+            time.sleep(max(0.0, min(1.0, bind_deadline - time.monotonic())))
         if not matched:
             raise PhoneSetupError(f"{reason}: AP session peer did not match --phone-serial wlan IPv4")
         if term_received():
             raise SystemExit(3)
         link["adb_bound"] = True
-        link["before"] = transport.link_snapshot(phone_adb)
-        link["phone_power"]["before"] = transport.phone_power_snapshot(phone_adb)
-        if term_received():
-            raise SystemExit(3)
-        if workload is not None and not workload.prepare_phone(setup_sleep, stopped=term_received):
+        prepare_deadline = time.monotonic() + _WIRELESS_PREPARE_BUDGET_SECONDS
+        try:
+            link["before"] = transport.link_snapshot(phone_adb)
+            link["phone_power"]["before"] = transport.phone_power_snapshot(phone_adb)
             if term_received():
                 raise SystemExit(3)
-            raise PhoneSetupError(workload.phone_failure or "phone setup did not complete")
+            if workload is not None and not workload.prepare_phone(setup_sleep, stopped=term_received):
+                if term_received():
+                    raise SystemExit(3)
+                raise PhoneSetupError(workload.phone_failure or "phone setup did not complete")
+        finally:
+            prepare_deadline = None  # workload relaunches and restore use their usual timeouts
         deadline += time.monotonic() - began  # the phone setup is not startup budget
         return True
 
@@ -1638,7 +1653,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             # within one short shared deadline so diagnostic probes cannot eat
             # the phone restore budget, then stop media without touching USB.
             probe_deadline = time.monotonic() + transport.TEARDOWN_PROBE_BUDGET_S
-            probe_adb = deadline_adb(probe_deadline)
+            probe_adb = transport.deadline_adb(phone_serial, probe_deadline)
             ok, reason = False, "adb_session_peer_unknown"
             try:
                 if receiver is not None and receiver.poll() is None:
@@ -1722,6 +1737,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     if receiver is not None:
         receiver_exit = receiver.returncode
     if display is not None:
+        # Record shutdown separately from survival through the sampling window.
         display_exit = display.returncode
     if not stopped_by_us and receiver_exit is not None and receiver_exit != 0:
         crashes = 1

@@ -64,6 +64,8 @@ import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
+import aa_moving_map as moving_map
+
 TRANSPORTS = ("wired", "wireless")
 DEFAULT_TRANSPORT = "wired"
 # /proc comm names (15 chars) of the receivers; any of them running blocks a run.
@@ -647,6 +649,20 @@ def session_candidate(peers: list[str] | None, stations: list[str]) -> tuple[str
     return peers[0], None
 
 
+def deadline_adb(
+    serial: str | None, deadline: float, *, cancel: Callable[[], bool] | None = None,
+) -> Callable[..., subprocess.CompletedProcess]:
+    """Run each adb probe with the time left on a shared monotonic deadline."""
+    def run(*args: str) -> subprocess.CompletedProcess:
+        if not serial:
+            return subprocess.CompletedProcess(["adb", *args], 1, "", "no phone serial")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return subprocess.CompletedProcess(["adb", *args], 1, "", "adb probe deadline expired")
+        return moving_map.adb_runner(serial, timeout=remaining, cancel=cancel)(*args)
+    return run
+
+
 def verify_bound_session(
     pid: int,
     interface: str | None,
@@ -694,11 +710,15 @@ def verify_bound_session(
     peer, reason = session_candidate(peers_before, stations_before)
     if not peer:
         return False, reason
+    if _remaining() <= 0:
+        return False, "adb_bind_deadline"
     ok, reason = verify_phone_session(peer, adb)
     if not ok:
         return False, reason
     stations_after = _read_stations()
     sockets_after, peers_after, _ = _read_sockets()
+    if _remaining() <= 0:
+        return False, "adb_bind_deadline"
     if track_inodes and sockets_after is not None and len(sockets_after) > 1:
         return False, "adb_session_ambiguous"
     peer_after, reason_after = session_candidate(peers_after, stations_after)

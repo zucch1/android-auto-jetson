@@ -9,10 +9,11 @@
 # usage: aa-hfp-link-test-only.sh connect|disconnect|status "<phone Bluetooth alias>"
 #
 # HFP is verified from bluetoothd's per-device service state transitions in the bluetooth unit
-# journal (`journalctl -u bluetooth -o cat`, emitted by `bluetoothd -d`:
+# journal (emitted by `bluetoothd -d`:
 # `src/service.c:change_state() ... device <MAC> profile Hands-Free... state changed: ... -> ...`),
-# anchored by a pre-action journal cursor (`--show-cursor` / `--after-cursor`) so same-second
-# transitions are never missed and stale prior transitions never satisfy disconnect.
+# anchored by a pre-action journal cursor so same-second transitions are visible and a
+# vacuumed cursor cannot make surviving entries look new. Status uses the current
+# bluetoothd invocation. Disconnect may also confirm an already-down profile.
 # `Device1.Connected=false` is also accepted as down evidence. `Device1.Connected=true` alone is
 # NEVER proof of HFP: BlueZ 5.72 may answer ConnectProfile successfully after falling back to an
 # LE ATT link on a dual-mode phone (src/device.c). WirePlumber/PipeWire (`pw-dump`) is secondary
@@ -41,50 +42,78 @@ device=${matches[0]}
 address=${device##*/dev_}; address=${address//_/:}   # internal only, never printed
 
 # Capture the current bluetooth journal cursor before mutating profile state so
-# subsequent polls (`--after-cursor`) observe only transitions caused by this
-# action, including transitions within the same second.
+# subsequent polls can distinguish new transitions from retained history.
 journal_cursor() {
   local out line
-  out=$(journalctl -u bluetooth -n 0 --show-cursor -o cat 2>/dev/null) || return 1
+  out=$(journalctl -u bluetooth -b -n 1 --show-cursor -o cat 2>/dev/null) || return 1
   line=$(printf '%s\n' "$out" | grep -E '^-- cursor: ' | tail -n 1) || return 1
   line=${line#-- cursor: }
   [ -n "$line" ] || return 1
   printf '%s\n' "$line"
 }
 
+bluetooth_invocation() {
+  local id
+  id=$(systemctl show --property=InvocationID --value bluetooth.service 2>/dev/null) || return 1
+  [[ "$id" =~ ^[0-9a-f]{32}$ && "$id" != 00000000000000000000000000000000 ]] || return 1
+  printf '%s\n' "$id"
+}
+
 # Primary signal: bluetoothd -d per-device Hands-Free state transitions in the bluetooth journal.
 # Only the local `Hands-Free unit` service (remote HFP AG, the UUID this tool connects) counts;
 # `Hands-Free Voice gateway` is the opposite role and never proves this link (#198 review).
-# Optional argument $1: `--after-cursor` value (empty reads the current boot's bluetooth journal).
+# Pass a cursor in $1, or read the history of the invocation in $2.
 # Prints "<code> <reason>" where code is:
 #   0: latest Hands-Free transition for this device is -> connected
 #   1: latest Hands-Free transition for this device is -> disconnected
 #   2: journalctl could not be read (treated as unknown, never down)
 #   3: unknown (no change_state lines, no Hands-Free transition for this device, or transient state)
 journal_hfp_state() {
-  local cursor=${1:-} logs
+  local cursor=$1 invocation=${2:-} logs
+  local -a match
   if [ -n "$cursor" ]; then
-    if ! logs=$(journalctl -u bluetooth -o cat --after-cursor "$cursor" 2>/dev/null); then
-      echo "2 journal-unreadable"
-      return 0
-    fi
+    # Read the anchor inclusively. A seek can fall back to a different entry
+    # if the original was vacuumed. Verify the anchor in the same query.
+    match=(--cursor "$cursor")
+  elif [ -n "$invocation" ]; then
+    match=("_SYSTEMD_INVOCATION_ID=$invocation")
   else
-    if ! logs=$(journalctl -u bluetooth -o cat -b 2>/dev/null); then
-      echo "2 journal-unreadable"
-      return 0
-    fi
+    echo "2 bluetooth-invocation-unavailable"
+    return 0
+  fi
+  if ! logs=$(journalctl -u bluetooth -b -o json --output-fields=MESSAGE "${match[@]}" 2>/dev/null); then
+    echo "2 journal-unreadable"
+    return 0
   fi
   AA_HFP_ADDRESS=$address python3 -I -c '
-import os, re, sys
+import json, os, re, sys
 
 address = os.environ["AA_HFP_ADDRESS"].upper()
+cursor = sys.argv[1]
+try:
+    entries = [json.loads(line) for line in sys.stdin if line.strip()]
+except ValueError:
+    print("2 journal-unreadable")
+    sys.exit(0)
+if cursor:
+    if not entries or entries[0].get("__CURSOR") != cursor:
+        print("2 journal-cursor-lost")
+        sys.exit(0)
+    entries.pop(0)
+    if not entries:
+        print("3 empty-post-cursor-window")
+        sys.exit(0)
+
 pattern = re.compile(
     r"change_state\(\).*?\bdevice\s+([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\s+"
     r"profile\s+Hands-Free\s+unit\s+state changed:\s+\S+\s*->\s*([A-Za-z0-9_-]+)"
 )
 saw_change_state = False
 latest = None
-for line in sys.stdin:
+for entry in entries:
+    line = entry.get("MESSAGE")
+    if not isinstance(line, str):
+        continue
     if "change_state()" in line:
         saw_change_state = True
     m = pattern.search(line)
@@ -101,7 +130,7 @@ elif not saw_change_state:
     print("3 no-bluetoothd-change-state-lines")
 else:
     print("3 no-hfp-transition-for-device")
-' <<<"$logs"
+' "$cursor" <<<"$logs"
 }
 
 # Secondary informational check: WirePlumber/PipeWire bluez5 graph. Never overrides journal/BlueZ.
@@ -137,9 +166,13 @@ link() { busctl get-property org.bluez "$device" org.bluez.Device1 Connected 2>/
 
 case "$action" in
   status)
+    invocation=$(bluetooth_invocation) || invocation=""
     conn=$(link)
     pw=$(pw_hfp_state)
-    read -r j_code j_reason < <(journal_hfp_state "")
+    read -r j_code j_reason < <(journal_hfp_state "" "$invocation")
+    if [ -n "$invocation" ] && [ "$(bluetooth_invocation || true)" != "$invocation" ]; then
+      j_code=2; j_reason="bluetooth-invocation-changed"
+    fi
     if [ "$conn" = "b false" ]; then
       echo "HFP=down Connected=$conn (source=bluez-disconnected pw=$pw)"
     elif [ "$j_code" -eq 0 ] && [ "$conn" = "b true" ]; then
@@ -173,8 +206,12 @@ case "$action" in
     done
     fail "ConnectProfile returned but no HFP profile became active within ${VERIFY_S}s (Connected=$(link) journal=$j_reason pw=$(pw_hfp_state)); an LE-only link is not HFP" ;;
   disconnect)
-    cursor=""
+    invocation=$(bluetooth_invocation) || invocation=""
     cursor=$(journal_cursor) || cursor=""
+    before_code=3
+    if [ -n "$cursor" ] && [ -n "$invocation" ]; then
+      read -r before_code _ < <(journal_hfp_state "" "$invocation")
+    fi
     if ! err=$(sudo -n timeout 25 busctl call org.bluez "$device" org.bluez.Device1 DisconnectProfile s "$HFP_AG" 2>&1 >/dev/null); then
       name=$(grep -oE 'org\.bluez\.Error\.[A-Za-z]+' <<<"$err" | head -1 || true)
       if [ "$name" = org.bluez.Error.NotConnected ]; then echo "HFP=down (BlueZ: not connected) Connected=$(link)"; exit 0; fi
@@ -193,6 +230,13 @@ case "$action" in
           echo "HFP=down Connected=$conn (source=$j_reason pw=$(pw_hfp_state))"
           exit 0
         fi
+        case "$j_reason" in
+          empty-post-cursor-window|no-bluetoothd-change-state-lines|no-hfp-transition-for-device)
+            if [ "$before_code" -eq 1 ] && [ "$(bluetooth_invocation || true)" = "$invocation" ]; then
+              echo "HFP=down Connected=$conn (source=journal-already-down pw=$(pw_hfp_state))"
+              exit 0
+            fi ;;
+        esac
       else
         j_code=2; j_reason="journal-cursor-unavailable"
       fi
