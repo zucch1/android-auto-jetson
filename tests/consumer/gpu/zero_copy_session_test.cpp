@@ -2061,6 +2061,7 @@ TEST(ZeroCopySession, AHungCaptureRequeueBecomesRestartRequiredAndCloseReturns) 
     harness.decoder->block(VIDIOC_QBUF, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
     harness.drop_pictures(); // the lease goes back: the owner's next poll requeues it, unprompted
     ASSERT_TRUE(harness.decoder->wait_blocked());
+    const auto blocked = std::chrono::steady_clock::now();
     // Every session call below runs under its own guard: one that blocks behind
     // the stuck QBUF fails the test (and releases the call) instead of hanging.
     const auto guarded = [&](std::chrono::milliseconds outer, auto call) {
@@ -2074,10 +2075,14 @@ TEST(ZeroCopySession, AHungCaptureRequeueBecomesRestartRequiredAndCloseReturns) 
         return false;
     };
     bool faulted = false;
+    std::chrono::steady_clock::duration fault_latency{};
     ASSERT_TRUE(guarded(10s, [&] {
         faulted = harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); });
+        fault_latency = std::chrono::steady_clock::now() - blocked;
     })) << "pump blocked behind the stuck QBUF";
     ASSERT_TRUE(faulted);
+    // The watchdog's bound: the 200 ms call limit plus margin for scheduling.
+    EXPECT_LT(fault_latency, 1s) << "the stall was reported late";
     EXPECT_EQ(harness.session->report().worker_fault, ErrorCode::restart_required);
     EXPECT_TRUE(harness.state->restart_required());
     std::optional<ErrorCode> pumped;
