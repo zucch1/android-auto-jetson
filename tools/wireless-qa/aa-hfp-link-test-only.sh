@@ -226,13 +226,20 @@ case "$action" in
       fi
       if [ -n "$cursor" ]; then
         read -r j_code j_reason < <(journal_hfp_state "$cursor")
+        if [ "$j_code" -ne 2 ]; then
+          if [ -z "$invocation" ]; then
+            j_code=2; j_reason="bluetooth-invocation-unavailable"
+          elif [ "$(bluetooth_invocation || true)" != "$invocation" ]; then
+            j_code=2; j_reason="bluetooth-invocation-changed"
+          fi
+        fi
         if [ "$j_code" -eq 1 ]; then
           echo "HFP=down Connected=$conn (source=$j_reason pw=$(pw_hfp_state))"
           exit 0
         fi
         case "$j_reason" in
           empty-post-cursor-window|no-bluetoothd-change-state-lines|no-hfp-transition-for-device)
-            if [ "$before_code" -eq 1 ] && [ "$(bluetooth_invocation || true)" = "$invocation" ]; then
+            if [ "$before_code" -eq 1 ]; then
               echo "HFP=down Connected=$conn (source=journal-already-down pw=$(pw_hfp_state))"
               exit 0
             fi ;;

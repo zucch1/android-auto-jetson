@@ -87,11 +87,15 @@ if [ "$1" = call ]; then
       echo 'b false' > "$state/connected"
       rm -f "$state/hfp"
       ;;
-    vacuum-*)
+    vacuum-connected|vacuum-disconnected)
       echo 'b true' > "$state/connected"
       touch "$state/journal-vacuumed"
-      printf 'change_state() device %s profile Hands-Free unit state changed: connecting -> %s (0)\n' \
-        "$AA_STUB_ADDRESS" "${mode#vacuum-}" >> "$state/journal"
+      case "$mode" in
+        vacuum-connected) transition='connecting -> connected' ;;
+        vacuum-disconnected) transition='disconnecting -> disconnected' ;;
+      esac
+      printf 'change_state() device %s profile Hands-Free unit state changed: %s (0)\n' \
+        "$AA_STUB_ADDRESS" "$transition" >> "$state/journal"
       ;;
     restart-keep-link)
       echo 'b true' > "$state/connected"
@@ -175,7 +179,9 @@ for option in ("--cursor", "--after-cursor"):
 for arg in args:
     if arg.startswith("_SYSTEMD_INVOCATION_ID="):
         entries = [entry for entry in entries if arg.endswith("=" + entry["_SYSTEMD_INVOCATION_ID"])]
-if (state / "restart-on-journal-read").exists():
+if (state / "restart-on-journal-read").exists() or (
+    "--cursor" in args and (state / "restart-on-post-cursor-read").exists()
+):
     (state / "restarted").touch()
 for entry in entries:
     print(json.dumps(entry) if "json" in args else entry["MESSAGE"])
@@ -355,17 +361,27 @@ class HfpLinkTool(unittest.TestCase):
         self.assertIn("bluetooth-invocation-changed", result.stdout)
 
     def test_vacuumed_cursor_rejects_surviving_profile_records(self) -> None:
-        for action, transition in (("connect", "connected"), ("disconnect", "disconnected")):
-            with self.subTest(action=action):
-                (self.stub / "journal-vacuumed").unlink(missing_ok=True)
-                (self.stub / "journal").write_text(
-                    f"change_state() device {ADDRESS} profile Hands-Free unit "
-                    "state changed: disconnecting -> disconnected (0)\n"
-                )
-                (self.stub / action).write_text(f"vacuum-{transition}")
-                result = self.run_tool(action)
-                self.assertEqual(result.returncode, 1, result.stdout)
-                self.assertIn("journal-cursor-lost", result.stderr)
+        (self.stub / "journal").write_text(
+            f"change_state() device {ADDRESS} profile Hands-Free unit "
+            "state changed: disconnecting -> disconnected (0)\n"
+        )
+        (self.stub / "connect").write_text("vacuum-connected")
+        result = self.run_tool("connect")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("journal-cursor-lost", result.stderr)
+
+    def test_disconnect_rejects_lost_cursor_even_when_already_down(self) -> None:
+        (self.stub / "connected").write_text("b true")
+        (self.stub / "journal").write_text(
+            f"change_state() device {ADDRESS} profile Hands-Free unit "
+            "state changed: disconnecting -> disconnected (0)\n"
+        )
+        (self.stub / "disconnect").write_text("vacuum-disconnected")
+        result = self.run_tool("disconnect")
+        self.assertEqual(self.calls(), [f"DisconnectProfile {HFP_AG}"])
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("journal-cursor-lost", result.stderr)
+        self.assertNotIn("HFP=down", result.stdout)
 
     def test_disconnect_ignores_prior_daemon_disconnected_transition(self) -> None:
         (self.stub / "connected").write_text("b true")
@@ -379,9 +395,8 @@ class HfpLinkTool(unittest.TestCase):
         self.assertIn("unverifiable", result.stderr)
 
     def test_disconnect_already_down_with_bearer_up_and_no_transition(self) -> None:
-        for mode in ("stuck-keep-link", "no-debug", "restart-keep-link", "stuck-connected"):
+        for mode in ("stuck-keep-link", "no-debug", "stuck-connected"):
             with self.subTest(mode=mode):
-                (self.stub / "restarted").unlink(missing_ok=True)
                 (self.stub / "calls").unlink(missing_ok=True)
                 (self.stub / "connected").write_text("b true")
                 (self.stub / "journal").write_text(
@@ -397,8 +412,28 @@ class HfpLinkTool(unittest.TestCase):
                     self.assertIn("source=journal-already-down", result.stdout)
                 else:
                     self.assertEqual(result.returncode, 1, result.stdout)
-                    reason = "HFP still active" if mode == "stuck-connected" else "unverifiable"
-                    self.assertIn(reason, result.stderr)
+                    self.assertIn("HFP still active", result.stderr)
+
+    def test_disconnect_rejects_old_daemon_evidence_after_restart(self) -> None:
+        for mode in ("restart-keep-link", "down-keep-link"):
+            with self.subTest(mode=mode):
+                (self.stub / "restarted").unlink(missing_ok=True)
+                (self.stub / "calls").unlink(missing_ok=True)
+                (self.stub / "connected").write_text("b true")
+                (self.stub / "journal").write_text(
+                    f"change_state() device {ADDRESS} profile Hands-Free unit "
+                    "state changed: disconnecting -> disconnected (0)\n"
+                )
+                (self.stub / "disconnect").write_text(mode)
+                if mode == "down-keep-link":
+                    # The original daemon logged a post-cursor disconnect, then restarted
+                    # while the tool was reading that evidence.
+                    (self.stub / "restart-on-post-cursor-read").touch()
+                result = self.run_tool("disconnect")
+                self.assertEqual(self.calls(), [f"DisconnectProfile {HFP_AG}"])
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("bluetooth-invocation-changed", result.stderr)
+                self.assertNotIn("HFP=down", result.stdout)
 
     def test_disconnect_never_reports_down_when_journal_or_pipewire_unreadable(self) -> None:
         for flag in ("pw-broken", "journal-unreadable", "journal-no-cursor"):
