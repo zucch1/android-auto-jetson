@@ -410,12 +410,13 @@ class AnalyzerWirelessDropTests(unittest.TestCase):
     """The drive smoke's no_session_drop sees wireless drops in either line shape."""
 
     def analyze(self, extra: list[str], stamped: list[dict] | None = None,
-                shape=bare_state) -> dict:
+                shape=bare_state, *, startup: list[dict] | None = None,
+                active_observed_ns: int = base.ACTIVE) -> dict:
         run = base.Run(duration=60)
         run.receiver = [line for line in run.receiver if line != {"event": "active"}]
-        run.receiver.insert(2, json.loads(shape(1, base.ACTIVE, "active")))
+        run.receiver[2:2] = [*(startup or []), json.loads(shape(1, base.ACTIVE, "active"))]
         run.receiver += [json.loads(line) for line in extra]
-        run.run["transport"] = "wireless"
+        run.run.update(transport="wireless", active_ns=active_observed_ns)
         run.stamped += stamped or []
         with tempfile.TemporaryDirectory() as directory:
             result = smoke.analyze_dir(run.write(Path(directory)))
@@ -424,6 +425,19 @@ class AnalyzerWirelessDropTests(unittest.TestCase):
     def test_clean_wireless_session_has_no_drop(self) -> None:
         for shape in (bare_state, wrapped_state):
             self.assertTrue(self.analyze([], shape=shape)["passed"], shape)
+
+    def test_buffered_startup_admission_is_not_a_drop(self) -> None:
+        # The logger can read both lines after the receiver has emitted active.
+        admission = {"event": "wireless_admission"}
+        observed_active = base.ACTIVE + 2_000_000
+        stamped = [{"observed_ns": base.ACTIVE + 1_000_000, "log": "receiver",
+                    "event": admission}]
+        for shape in (bare_state, wrapped_state):
+            with self.subTest(shape=shape.__name__):
+                drop = self.analyze([], stamped, shape, startup=[admission],
+                                    active_observed_ns=observed_active)
+                self.assertTrue(drop["passed"], drop)
+                self.assertEqual(drop["disconnects"], 0)
 
     def test_bare_disconnect_inside_the_window_is_a_drop(self) -> None:
         # P1-2: on 4a80062 the bare line (no "event":"diag") was invisible here.
@@ -437,12 +451,19 @@ class AnalyzerWirelessDropTests(unittest.TestCase):
         self.assertFalse(self.analyze([bare_state(2, base.ACTIVE + 9 * base.S, "active")])["passed"])
 
     def test_a_second_admission_is_a_drop(self) -> None:
-        readmitted = [{"observed_ns": base.ACTIVE + 15 * base.S, "log": "receiver",
-                       "event": {"event": "wireless_admission"}}]
-        self.assertFalse(self.analyze([], stamped=readmitted)["passed"])
-        expired = [{"observed_ns": base.ACTIVE + 15 * base.S, "log": "receiver",
-                    "event": {"event": "wireless_admission_expired"}}]
-        self.assertFalse(self.analyze([], stamped=expired)["passed"])
+        admission = {"event": "wireless_admission"}
+        observed_active = base.ACTIVE + 2_000_000
+        for name in ("wireless_admission", "wireless_admission_expired"):
+            with self.subTest(event=name):
+                event = {"event": name}
+                stamped = [{"observed_ns": base.ACTIVE + 1_000_000, "log": "receiver",
+                            "event": admission},
+                           {"observed_ns": observed_active + 1_000_000, "log": "receiver",
+                            "event": event}]
+                drop = self.analyze([json.dumps(event)], stamped, startup=[admission],
+                                    active_observed_ns=observed_active)
+                self.assertFalse(drop["passed"], drop)
+                self.assertEqual(drop["disconnects"], 1)
 
     def test_wired_keeps_its_own_rule(self) -> None:
         # Wired is unchanged: only a wrapped disconnect counts there.
