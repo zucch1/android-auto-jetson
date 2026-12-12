@@ -25,7 +25,8 @@ namespace aa::wired_receiver {
 // (the oldest of a burst), and then the next ones are placed after their
 // arrivals: up to max_lead, at three quarters of the phone's cadence or less,
 // until the envelope is reached. So a burst keeps a cadence instead of leaving
-// in one instant, and the extra delay is gone about a second later. Fixed-size
+// in one instant, and the extra delay is gone about a second later. The
+// outlet may explicitly preserve a corroborated pre-stall mapping. Fixed-size
 // state; no allocation.
 class VideoContentClock final {
 public:
@@ -51,15 +52,34 @@ public:
     // The content time is at most max_lead_ns after the arrival (but for 1 ns
     // steps that keep the order).
     [[nodiscard]] std::int64_t map(std::uint64_t phone_us, std::int64_t arrival_ns,
-                                   std::int64_t max_lead_ns = kMaxLeadNs) noexcept {
+                                   std::int64_t max_lead_ns = kMaxLeadNs,
+                                   bool retain_mapping = false) noexcept {
         max_lead_ns = std::clamp<std::int64_t>(max_lead_ns, 0, kMaxLeadNs);
-        auto stamped = phone_us != 0 ? envelope_time(phone_us, arrival_ns, max_lead_ns) : restart(0, arrival_ns);
+        auto stamped = phone_us != 0 ? envelope_time(phone_us, arrival_ns, max_lead_ns, retain_mapping)
+                                     : restart(0, arrival_ns);
         // The decoder needs strictly increasing, unique timestamps.
         if (last_content_ && stamped <= *last_content_) { stamped = *last_content_ + 1; }
         last_content_ = stamped;
         stats_.lateness_ns = std::max<std::int64_t>(0, arrival_ns - stamped);
         stats_.peak_lateness_ns = std::max(stats_.peak_lateness_ns, stats_.lateness_ns);
         return stamped;
+    }
+
+    struct Projection final {
+        std::int64_t content_ns;
+        std::int64_t step_us;
+    };
+
+    // The last accepted mapping, independent of the least-delay window's age.
+    [[nodiscard]] std::optional<Projection> project(std::uint64_t phone_us) const noexcept {
+        const auto delta = static_cast<std::int64_t>(phone_us - last_phone_us_);
+        if (last_phone_us_ == 0 || phone_us == 0 || delta <= 0 || delta > kMaxDeltaUs) { return {}; }
+        return Projection{origin_ns_ + phone_ns_ + delta * 1'000 + envelope_ns_, delta};
+    }
+
+    // A projection can outlive the least-delay samples used by normal pacing.
+    [[nodiscard]] bool would_reanchor_late(std::int64_t arrival_ns, std::int64_t lag_ns) const noexcept {
+        return lag_ns > kMaxLateNs || !window_.least(arrival_ns - origin_ns_);
     }
 
     // Forgets the mapping (a new session or stream), not the last content time.
@@ -76,6 +96,7 @@ public:
     }
 
 private:
+    static constexpr std::int64_t kMaxDeltaUs = 60'000'000;
     // `spacing`: the least time after the content time before.
     [[nodiscard]] std::int64_t restart(std::uint64_t phone_us, std::int64_t arrival_ns,
                                        std::int64_t spacing = 1, std::int64_t max_lead_ns = 0) noexcept {
@@ -94,15 +115,25 @@ private:
     }
 
     [[nodiscard]] std::int64_t envelope_time(std::uint64_t phone_us, std::int64_t arrival_ns,
-                                             std::int64_t max_lead_ns) noexcept {
-        if (last_phone_us_ == 0) { return restart(phone_us, arrival_ns, 1, max_lead_ns); }
+                                             std::int64_t max_lead_ns, bool retain_mapping) noexcept {
         // Modular difference: a counter that wraps at 2^64 keeps advancing.
-        const auto delta_us = static_cast<std::int64_t>(phone_us - last_phone_us_);
-        constexpr std::int64_t kMaxDeltaUs = 60'000'000;
-        if (delta_us <= 0 || delta_us > kMaxDeltaUs) { return restart(phone_us, arrival_ns, 1, max_lead_ns); }
-        const auto delta_ns = delta_us * 1'000;
+        const auto projected = project(phone_us);
+        if (!projected) { return restart(phone_us, arrival_ns, 1, max_lead_ns); }
+        const auto delta_ns = projected->step_us * 1'000;
         const auto since_origin = arrival_ns - origin_ns_;
         const auto offset = since_origin - (phone_ns_ + delta_ns);
+        if (retain_mapping) {
+            last_phone_us_ = phone_us;
+            phone_ns_ += delta_ns;
+            // Backlog is not an observation of the undelayed path. Seed the
+            // window when a near-on-time sample finally reaches the receiver.
+            if (offset <= envelope_ns_ + kMaxEarlyNs) {
+                window_.clear();
+                window_.note(since_origin, envelope_ns_);
+            }
+            ++stats_.paced;
+            return std::min(projected->content_ns, arrival_ns + max_lead_ns);
+        }
         const auto least = window_.least(since_origin);
         if (!least || offset > envelope_ns_ + kMaxLateNs) { return restart(phone_us, arrival_ns, 1, max_lead_ns); }
         if (offset < *least - kMaxEarlyNs) {

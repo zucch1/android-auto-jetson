@@ -175,6 +175,9 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME wired_receiver_unit COMMAND aa_wired_e2e_test
         "--gtest_filter=${_aa_wired_receiver_unit_filter}")
     set_tests_properties(wired_receiver_unit PROPERTIES TIMEOUT 60)
+    add_test(NAME wired_video_clock_and_stall_replay COMMAND aa_wired_e2e_test
+        "--gtest_filter=VideoContentClock.*:StallReplay/LateVideoReplay.*")
+    set_tests_properties(wired_video_clock_and_stall_replay PROPERTIES TIMEOUT 60)
     add_test(NAME wired_receiver COMMAND dbus-run-session --
         $<TARGET_FILE:aa_wired_e2e_test>
         "--gtest_filter=WiredReceiver.*:ReceiverAudioDispatch.*-${_aa_wired_receiver_unit_filter}")
