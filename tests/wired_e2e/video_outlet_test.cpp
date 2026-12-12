@@ -3277,6 +3277,7 @@ struct PacedOutlet final {
     std::uint64_t sequence{};
     std::optional<std::uint64_t> generation{1};
     std::optional<videotest::Pair> pair{};
+    bool socket_blocked{}; // sends fail with EAGAIN while set
 
     explicit PacedOutlet(bool pacing) {
         VideoOutlet::IdrRecoveryHooks hooks;
@@ -3286,6 +3287,16 @@ struct PacedOutlet final {
         auto made = videotest::make_pair({});
         if (!made) { std::abort(); }
         pair.emplace(std::move(made.value()));
+        pair->producer.set_datagram_send_for_test(
+            [this](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+                if (socket_blocked) {
+                    out_errno = EAGAIN;
+                    return -1;
+                }
+                const auto sent = ::send(fd, buf, len, flags);
+                out_errno = sent < 0 ? errno : 0;
+                return sent;
+            });
         outlet.install(std::move(pair->producer));
     }
     [[nodiscard]] std::int64_t ns() const {
@@ -3559,6 +3570,62 @@ TEST(WiredReceiver, PhonePacingSpreadsReanchoredBurstsWithinTheHoldCap) {
             EXPECT_EQ(together, hold == 400ms ? 5U : 0U);
             EXPECT_EQ(f.outlet.late_releases(), 0U);
         }
+    }
+}
+
+// #411 review round 2: a new generation's first frame advances the stream
+// epoch before the older stream's overdue frames leave. They still meet the
+// cutoff, from the hold and on a socket retry: the expired one and the rest of
+// its chain are dropped, and the new stream's chain is not retired.
+TEST(WiredReceiver, PhonePacingCutoffSpansAGenerationChange) {
+    using namespace std::chrono_literals;
+    const std::vector<std::byte> key{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x67},
+                                     std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x68}, std::byte{1}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x65}, std::byte{1}};
+    for (const bool pending : {false, true}) {
+        PacedOutlet f{true};
+        f.outlet.set_presentation_delay(120ms);
+        std::uint64_t phone = 50'000'000;
+        for (int n = 0; n < 30; ++n) {
+            ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+            phone += 33'000;
+            ASSERT_NO_FATAL_FAILURE(f.advance(33));
+        }
+        ASSERT_NO_FATAL_FAILURE(f.advance(200));
+        ASSERT_EQ(f.released.size(), 30U) << pending;
+        // Two more of the old stream, 80 ms apart: when the new generation
+        // comes the first is 250 ms old (past 120 + 80 ms), the second only
+        // 170 ms but it depends on the first.
+        const auto old = phone + 200'000;
+        ASSERT_NO_FATAL_FAILURE(f.frame(old));
+        f.now += 80ms;
+        ASSERT_NO_FATAL_FAILURE(f.frame(old + 80'000));
+        if (pending) {
+            // Unserviced until both are due; they leave together into a
+            // blocked socket, inside its 67 ms queue age at the generation.
+            f.now += 120ms;
+            f.socket_blocked = true;
+            ASSERT_TRUE(f.outlet.release_held());
+            ASSERT_EQ(f.outlet.pending_units(), 2U);
+            f.now += 50ms;
+        } else {
+            f.now += 170ms;
+            ASSERT_EQ(f.outlet.delayed_units(), 2U);
+        }
+        // The new generation's key arrives; then the socket unblocks.
+        f.generation = 2;
+        ASSERT_NO_FATAL_FAILURE(f.frame(90'000'000, 0, key));
+        f.socket_blocked = false;
+        for (int n = 1; n <= 3; ++n) {
+            ASSERT_NO_FATAL_FAILURE(f.advance(33));
+            ASSERT_NO_FATAL_FAILURE(f.frame(90'000'000 + static_cast<std::uint64_t>(n) * 33'000));
+        }
+        ASSERT_NO_FATAL_FAILURE(f.advance(300));
+        // Neither old frame is shown; the new key and its three dependants are.
+        EXPECT_EQ(f.released.size(), 34U) << pending;
+        EXPECT_EQ(f.outlet.pending_units(), 0U);
+        EXPECT_EQ(f.outlet.delayed_units(), 0U);
     }
 }
 

@@ -2491,6 +2491,33 @@ TEST(WirelessAudioWorker, VideoOnlyStepKeepsEveryJudgedWindowTrue) {
     EXPECT_GE(expect_windows_true(windows, 3) * 10, windows.size() * 8);
 }
 
+// #411 review round 2, through the production hold (configure_video_hold):
+// video held 500 ms (frames from 25.1 s to 25.3 s arrive together at 25.6 s)
+// is past its audio slot + 80 ms. With audio playing it is cut off (and, with
+// no self-configuring key in this replay, video stays dark). In a 600 ms media
+// audio gap the hold's delay is only extrapolated (playout_offset_at decays the
+// last write's offset for a second), but no playout write holds that content:
+// there is no audio slot to miss, and every frame is shown.
+TEST(WirelessAudioWorker, LateVideoIsCutOffOnlyAgainstScheduledAudio) {
+    const auto video = [](std::int64_t at, std::uint64_t) {
+        VideoHop hop;
+        if (at >= 25'100'000'000 && at < 25'600'000'000) { hop.late = 25'600'000'000 - at; }
+        return hop;
+    };
+    const auto gap = [](std::int64_t at) {
+        return at >= 25'000'000'000 && at < 25'600'000'000 ? std::nullopt : std::optional<std::int64_t>{0};
+    };
+    const auto rows = std::size(kA26WifiCapture) / 2; // ~37 s
+    const auto playing = replay_capture(true, {}, rows, video);
+    const auto paused = replay_capture(true, gap, rows, video);
+    ASSERT_FALSE(playing.failure) << aa::to_string(*playing.failure);
+    ASSERT_FALSE(paused.failure) << aa::to_string(*paused.failure);
+    std::cout << "playing: shown " << playing.releases.size() << " of " << playing.sent
+              << "; paused: shown " << paused.releases.size() << " of " << paused.sent << '\n';
+    EXPECT_LT(playing.releases.size() + 100, playing.sent);
+    EXPECT_EQ(paused.releases.size(), paused.sent);
+}
+
 // The phone's audio times are its own: a step of 2^60 us (2^63 ns modulo 2^64, so
 // two of them overflow a signed sum; run it under UBSan) is withheld and played
 // like any other audio.

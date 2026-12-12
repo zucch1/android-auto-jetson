@@ -232,6 +232,24 @@ std::chrono::nanoseconds AudioRenderWorker::playout_offset_at(core::Nanoseconds 
     return recorded_offset_locked(content);
 }
 
+bool AudioRenderWorker::playout_covers(core::Nanoseconds content) const {
+    std::lock_guard lock(playout_mutex_);
+    const auto t = content.count;
+    // Content times are rounded to whole frames (21 us).
+    const auto holds = [t](std::int64_t start, std::int64_t end) {
+        return t + kContentRoundingNs >= start && t < end + kContentRoundingNs;
+    };
+    if (write_in_flight_ && holds(write_in_flight_->content_start, write_in_flight_->content_end)) {
+        return true;
+    }
+    // Oldest first: from the newest, until the writes end before `t`.
+    for (auto it = playout_writes_.rbegin(); it != playout_writes_.rend(); ++it) {
+        if (holds(it->content_start, it->content_end)) { return true; }
+        if (it->content_end + kContentRoundingNs <= t) { return false; }
+    }
+    return false;
+}
+
 std::chrono::nanoseconds
 AudioRenderWorker::recorded_offset_locked(core::Nanoseconds content) const {
     if (playout_writes_.empty()) { return std::chrono::nanoseconds{0}; }
@@ -1200,7 +1218,8 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
             if (active_step_epoch_ != session_epoch_ || bypass_since_) { return; }
             std::lock_guard history(playout_mutex_);
             write_in_flight_ = InFlightWrite{value.scheduled.count,
-                                             value.scheduled.count - value.playout_offset.count};
+                                             value.scheduled.count - value.playout_offset.count,
+                                             value.scheduled_end.count - value.playout_end_offset.count};
         };
     }
     auto opened = open(config);

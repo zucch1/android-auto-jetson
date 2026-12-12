@@ -303,9 +303,10 @@ public:
         last_released_.reset();
     }
 
-    // #259: whether audio is scheduled for a content time. The freshness
-    // cutoff (kVideoFreshnessBudget) needs an audio slot to miss: with none
-    // (no media audio playing) a late frame is shown. Unset: always applies.
+    // #259: whether audio is really scheduled for a content time (a playout
+    // write holds it; not a delay extrapolated across a gap or past the newest
+    // write). The freshness cutoff (kVideoFreshnessBudget) needs a real audio
+    // slot to miss: with none a late frame is shown. Unset: always applies.
     // Called under the outlet's lock.
     void set_audio_slot_source(std::function<bool(core::Nanoseconds)> source) {
         std::lock_guard lock(mutex_);
@@ -1057,19 +1058,28 @@ private:
     [[nodiscard]] bool drop_late_video_locked(
         core::Nanoseconds content, std::uint64_t epoch, Freshness freshness, bool decoder_start,
         const std::optional<protocol::VideoProfile>& profile, bool can_queue = false) {
-        if (epoch != stream_epoch_) {
-            // An older stream's AU cannot retire the current stream's chain.
-            if (skip_reference_chain_) {
-                record_drop("late_video", frame_cadence(profile));
+        // The one gate every AU passes on its way out (a release from the
+        // hold, a send, a socket retry): the cutoff comes first, whatever
+        // stream the AU belongs to.
+        const bool current = epoch == stream_epoch_;
+        if (freshness && video_expired_locked(content, now_locked(), *freshness)) {
+            if (current) {
+                if (can_queue) { clear_pending_locked(/*abandon_partial=*/false, "late_video"); }
+                retire_video_chain_locked();
+            } else {
+                // An older stream's expiry retires its own chain, not the
+                // current one: the rest of it depends on this AU.
+                retired_epoch_ = std::max(retired_epoch_, epoch);
+            }
+            record_drop("late_video", frame_cadence(profile));
+            return true;
+        }
+        if (!current) {
+            if (skip_reference_chain_ || epoch <= retired_epoch_) {
+                record_drop("late_video_reference", frame_cadence(profile));
                 return true;
             }
             return false;
-        }
-        if (freshness && video_expired_locked(content, now_locked(), *freshness)) {
-            if (can_queue) { clear_pending_locked(/*abandon_partial=*/false, "late_video"); }
-            retire_video_chain_locked();
-            record_drop("late_video", frame_cadence(profile));
-            return true;
         }
         // A dependent AU can wait behind a pending key. The socket drain
         // applies this gate again after that key has either sent or expired.
@@ -1961,6 +1971,8 @@ private:
     std::optional<std::int64_t> last_paced_arrival_;
     bool retain_mapping_{};
     bool skip_reference_chain_{};
+    // Streams (epochs) older than the current one whose chain an expiry retired.
+    std::uint64_t retired_epoch_{};
     bool relock_from_key_{};
     bool freshness_unknown_{};
     std::uint64_t missed_slots_{0};

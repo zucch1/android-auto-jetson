@@ -136,10 +136,6 @@ inline void match_video_to_audio(wired_receiver::VideoOutlet& video,
         const auto offset = audio.playout_offset_at(content);
         return offset.count() > 0 ? offset : fallback;
     });
-    // No playout write covers the content: no audio for a late frame to miss.
-    video.set_audio_slot_source([&audio](core::Nanoseconds content) {
-        return audio.playout_offset_at(content).count() > 0;
-    });
 }
 
 inline void configure_video_hold(wired_receiver::VideoOutlet& video,
@@ -158,6 +154,9 @@ inline void configure_video_hold(wired_receiver::VideoOutlet& video,
     video_hold_out = video_delay(options.video_delay_ms, options.audio_playout_ms);
     follow_out = !options.video_delay_ms && options.audio_playout_ms > 0;
     video.set_phone_pacing(options.video_pacing);
+    // The freshness cutoff applies only where a playout write really holds
+    // the content, matched or fixed hold alike (#259).
+    video.set_audio_slot_source([&audio](core::Nanoseconds content) { return audio.playout_covers(content); });
     if (options.video_pacing) {
         video.set_audio_mapping_source([&audio] { return audio.take_media_mapping(); });
     }

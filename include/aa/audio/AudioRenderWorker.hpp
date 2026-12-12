@@ -98,6 +98,11 @@ public:
     // newest write instead, which pulsesink accepts up to ~200 ms ahead, held
     // frames for future audio's offset (window 12's startup pair, P2-5).
     [[nodiscard]] std::chrono::nanoseconds playout_offset_at(core::Nanoseconds content) const;
+    // Whether a playout write of this session really holds content time
+    // `content`: a reported write's content interval, or the write the sink
+    // holds now (lossless). Unlike playout_offset_at, nothing is extrapolated
+    // across a gap, past the newest write or before the first. Any thread.
+    [[nodiscard]] bool playout_covers(core::Nanoseconds content) const;
     // Lossless playout: these are the offsets the sink really plays with
     // (WriteCompletion::endpoint_offset), and while a write is blocked past its
     // slot the content it holds, and everything after it, is not due before the
@@ -443,6 +448,7 @@ private:
     struct InFlightWrite final {
         std::int64_t scheduled;
         std::int64_t content_start;
+        std::int64_t content_end;
     };
     std::optional<InFlightWrite> write_in_flight_; // under playout_mutex_
     // How far ahead of now content behind a blocked write is kept due: more
