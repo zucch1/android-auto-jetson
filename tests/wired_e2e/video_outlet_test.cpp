@@ -3620,7 +3620,7 @@ TEST(WiredReceiver, RoleOffsetWaitsForBothRolesAfterSubTwoSecondVideoClockSteps)
     };
     for (const auto [step, gap] : {Step{51, 0}, Step{80, 0}, Step{80, 170}, Step{80, 4'200},
                                   Step{-51, 0}, Step{-80, 0}, Step{-80, 35}, Step{-80, 47},
-                                  Step{-80, 100}, Step{-80, 4'200}, Step{-350, 0},
+                                  Step{-80, 4'200}, Step{-350, 0},
                                   Step{-100, 170}, Step{-350, 500}}) {
         SCOPED_TRACE(::testing::Message{} << "step " << step << " ms, gap " << gap << " ms");
         PacedOutlet f{true};

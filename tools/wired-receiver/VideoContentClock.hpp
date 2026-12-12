@@ -87,11 +87,14 @@ public:
 
 private:
     // A phase change must survive several arrivals. Keep the old lower envelope
-    // while testing it. A late residual with ordinary phone spacing can be a
-    // queue building up, so require a larger jump in that case.
+    // while testing it. A late residual without a phone gap can be a queue
+    // building up or a longer path: phone cadence varies by tens of ms over
+    // Wi-Fi (25-66 ms in the A26 capture), so only a gap past kLatePhoneGapNs
+    // counts as one. A backward step smaller than the arrival gap it lands in
+    // looks like a stall and is only caught above kAmbiguousGapNs.
     static constexpr std::int64_t kPhaseToleranceNs = 50'000'000;
     static constexpr std::int64_t kAmbiguousGapNs = 200'000'000;
-    static constexpr std::int64_t kCadenceToleranceShare = 8;
+    static constexpr std::int64_t kLatePhoneGapNs = 100'000'000;
     struct Candidate final {
         std::int64_t offset;
         std::int64_t limit; // suspect side of the old envelope
@@ -116,10 +119,7 @@ private:
             }
         }
         const auto residual = arrival_delta_ns - delta_ns;
-        const auto cadence_tolerance = spacing_ns_ / kCadenceToleranceShare;
-        const bool cadence_changed = delta_ns < spacing_ns_ - cadence_tolerance
-                                  || delta_ns > spacing_ns_ + cadence_tolerance;
-        const auto late_threshold = cadence_changed ? kPhaseToleranceNs : kAmbiguousGapNs;
+        const auto late_threshold = delta_ns > kLatePhoneGapNs ? kPhaseToleranceNs : kAmbiguousGapNs;
         if (residual < -kPhaseToleranceNs && offset < least - kPhaseToleranceNs) {
             candidate_ = Candidate{offset, least - kPhaseToleranceNs};
         } else if (residual > late_threshold && offset > least + late_threshold) {
