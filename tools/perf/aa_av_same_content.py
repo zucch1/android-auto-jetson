@@ -15,12 +15,14 @@ change. ``av_role_offset_ms`` (``video_sent``, phone pacing only) is the
 difference of the two clocks as they were really applied over the interval
 since the ``video_sent`` before (#256): the mean of (content start -
 phone time) of the media audio writes completed in it minus the mean of
-(stamp - phone time) of the frames released in it. It is ``null`` when either
-mapping restarted in the interval (a VideoContentClock restart: a missing,
+(stamp - phone time) of the frames sent in it. It is ``null`` when ingress
+suspects a video timestamp step, a queued frame has an obsolete mapping, or
+either mapping restarted in the interval (a VideoContentClock restart: a missing,
 repeated or backward phone time, a silence, a new session or generation; an
 audio output gap, re-anchor, new stream or cleared history), moved by more
 than 10 ms in it (the envelope or the playout offset slewing), or had too
-little data.
+little data. After a suspected step is confirmed, a numeric offset requires
+fresh, stable mappings that agree with the prior relationship between roles.
 
 With V and A the two mappings and a phone time t, the streams are stamped
 t + V and t + A, so
