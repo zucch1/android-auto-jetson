@@ -37,6 +37,10 @@ case "$args" in *fixture.opus*)
     if [ -n "${FAKE_ADB_SLOW:-}" ]; then echo "$$" > "$FAKE_ADB_SLOW"; sleep 4; fi ;;
 esac
 printf '%s\n' "$args" >> "$log"
+# Like adb shell, consume redirected stdin. Keep interactive test runs usable.
+if [[ " $args " == *" shell "* && ! -t 0 ]]; then
+    cat >/dev/null
+fi
 if [ -n "${FAKE_ADB_STALL_FILE:-}" ] && [ -e "$FAKE_ADB_STALL_FILE" ]; then
     # An ignored TERM survives the exec: the sleep itself ignores it.
     [ -n "${FAKE_ADB_IGNORE_TERM:-}" ] && trap '' TERM
