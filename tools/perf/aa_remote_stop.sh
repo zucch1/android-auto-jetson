@@ -56,7 +56,9 @@
 #
 # Every adb command is hard-bounded: TERM at ADB_COMMAND_S, KILL
 # ADB_KILL_GRACE_S later (`timeout -k`), so one costs at most ADB_CALL_S even
-# if it ignores TERM. Every deadline is on the kernel's boot-time clock
+# if it ignores TERM. Commands that may read stdin use /dev/null or explicit
+# input so they can't consume the script when Bash reads it over SSH (#406).
+# Every deadline is on the kernel's boot-time clock
 # (MONOTONIC_SOURCE, /proc/uptime), which wall-clock steps never move; bash's
 # EPOCHREALTIME and SECONDS are wall-clock and are not used.
 set -u
@@ -130,7 +132,7 @@ kill_group() {
 }
 collector_gone() { ! same_process "$collector_pid" "$collector_start"; }
 group_empty() { PGID_Q="$1" SID_Q="$2"; [[ -z "$(group_members)" ]]; }
-field() { awk -v key="$1" -v n="$2" '$1 == key { print $n; exit }' "$run_file" 2>/dev/null; }
+field() { awk -v key="$1" -v n="$2" '$1 == key { print $n; exit }' "$run_file" </dev/null 2>/dev/null; }
 now_us() {  # microseconds on MONOTONIC_SOURCE (a builtin read: no fork)
     local up _
     read -r up _ < "$MONOTONIC_SOURCE"
@@ -152,7 +154,7 @@ player_gone() {
     pidof_result="pidof rc ${rc}: ${pids:0:80}"
     ((rc == 1)) && [[ -z "$pids" ]]
 }
-adb_bounded() { timeout -k "$ADB_KILL_GRACE_S" "$ADB_COMMAND_S" adb "$@"; }
+adb_bounded() { timeout -k "$ADB_KILL_GRACE_S" "$ADB_COMMAND_S" adb "$@" </dev/null; }
 # wait_until SECONDS COMMAND...: poll every 0.1 s until COMMAND succeeds or the
 # deadline (wall clock, so slow polls cannot stretch it) passes.
 wait_until() {

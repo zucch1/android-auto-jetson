@@ -402,6 +402,26 @@ def forced_restore(stall: bool = False, *, transport: str | None = None,
         return stop, log.read_text().splitlines()[1:], running
 
 
+def test_stdin_script_rechecks_after_settle_and_finishes() -> None:
+    with tempfile.TemporaryDirectory(prefix="remote-stop-stdin-") as directory:
+        root = Path(directory)
+        bin_dir = stubs(root)
+        log = root / "adb.log"
+        run_file = root / "run"
+        run_file.write_text(f"collector 999999999 1\ntransport wireless\nphone {PHONE}\n"
+                            "media_package org.example.player\n")
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_ADB_LOG": str(log)}
+        with STOP.open() as script:
+            stop = subprocess.run(["bash", "-s", "--", str(run_file), "1", "1", "wireless"],
+                                  stdin=script, capture_output=True, text=True, timeout=20, env=env)
+        adb = log.read_text().splitlines()
+        assert adb == [f"-s {PHONE} shell am force-stop org.example.player",
+                       f"-s {PHONE} shell pidof org.example.player",
+                       f"-s {PHONE} shell pidof org.example.player"], adb
+        assert stop.returncode == 0 and stop.stdout.strip() == "remote-stop: forced", stop
+        assert not run_file.exists()
+
+
 def test_every_adb_call_stalling_still_restores_usb_and_reports_within_the_limit() -> None:
     # Sol's reproduction: every adb call hangs until its own timeout. With the
     # production budgets and explicit wired context, the stop still issues the
