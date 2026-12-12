@@ -852,9 +852,13 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
         dropped += [e for e in states if first_active
                     and e.get("session") != first_active.get("session")
                     and active_ns <= e["mono_ns"] < cutoff and e not in dropped]
-        # Re-admission lines carry no time: the runner's sidecar stamps them (#158).
+        # Untimed admissions and run["active_ns"] are observed by the same logger.
+        # A buffered startup admission can be read after active was emitted.
+        active_observed_ns = run.get("active_ns")
+        admission_floor_ns = (max(active_ns, active_observed_ns)
+                              if type(active_observed_ns) is int else active_ns)
         dropped += [x["event"] for x in sidecar or [] if x.get("event", {}).get("event") in WIRELESS_STAMPED
-                    and type(x.get("observed_ns")) is int and active_ns < x["observed_ns"] < cutoff]
+                    and type(x.get("observed_ns")) is int and admission_floor_ns < x["observed_ns"] < cutoff]
     terminal = [e for e in receiver + display if e.get("event") == "terminal_error"]
     full = bool(end_ns and stopped_ns and stopped_ns >= end_ns)
     survived = bool(run.get("receiver_alive_at_end") and run.get("display_alive_at_end"))
