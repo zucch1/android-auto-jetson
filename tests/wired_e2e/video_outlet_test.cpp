@@ -3843,6 +3843,7 @@ TEST(WiredReceiver, StartupEscalationDeferralEndsWithItsStart) {
         ASSERT_EQ(f.nudges, 3U);
         ASSERT_NO_FATAL_FAILURE(f.advance(250));
         ASSERT_TRUE(f.outlet.request_startup_idr());
+        EXPECT_NE(std::find(f.logs.begin(), f.logs.end(), "{\"event\":\"video_start\"}"), f.logs.end());
         EXPECT_EQ(f.nudges, 4U); // the old wait's fourth request
         f.now += std::chrono::milliseconds{250}; // unserviced: the consumer asks first
         EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), true);
@@ -3869,10 +3870,13 @@ TEST(WiredReceiver, StartupEscalationDeferralEndsWithItsStart) {
         ASSERT_NO_FATAL_FAILURE(f.advance(120));
         ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
         ASSERT_NO_FATAL_FAILURE(f.advance(250));
-        for (int n = 0; n < 4; ++n) { // within 1.5 s of the start
+        for (int n = 0; n < 3; ++n) {
             ASSERT_TRUE(f.outlet.request_idr_external("consumer_ipc").value());
             ASSERT_NO_FATAL_FAILURE(f.advance(250));
         }
+        EXPECT_EQ(f.nudges, 4U); // the startup nudge and three recovery nudges
+        EXPECT_EQ(f.transitions, 0U);
+        ASSERT_TRUE(f.outlet.request_idr_external("consumer_ipc").value());
         EXPECT_EQ(f.transitions, 1U);
     }
 }

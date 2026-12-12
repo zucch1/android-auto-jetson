@@ -406,6 +406,8 @@ public:
         if (!has_idr_request_hook_locked() || !projecting_locked()) { return {}; }
         startup_idr_wait_ = true;
         startup_without_consumer_ = !producer_.has_value();
+        // Record the start even if a consumer request already opened an IDR wait.
+        defer_media({}, "{\"event\":\"video_start\"}");
         idr_coordinator_.defer_escalation(now_locked() + ipc::kIdrStartupEscalationDelay);
         return maybe_request_idr_locked(lock, "video_start");
     }

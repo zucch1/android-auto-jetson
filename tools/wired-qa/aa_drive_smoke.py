@@ -410,6 +410,23 @@ def waiting_idr_episodes(stamped: list[dict], end_ns: int, run_start_ns: int | N
     return episodes
 
 
+def startup_keyframe_wait_s(receiver: list[dict], end_ns: int) -> float | None:
+    """Time from the first video start to the first producer keyframe delivery."""
+    start = next((e for e in receiver if e.get("event") == "video_start"), None)
+    if start is None:
+        # On older receivers the wait opener also marked a normal video start.
+        start = next((e for e in receiver if e.get("event") == "idr_wait_started"
+                      and e.get("source") == "producer" and e.get("reason") == "video_start"), None)
+    start_ns = integrity.emit_ns(start) if start is not None else None
+    if start_ns is None:
+        return None
+    recovered_ns = min((t for e in receiver if e.get("event") == "idr_recovered"
+                        and e.get("source") == "producer"
+                        and (t := integrity.emit_ns(e)) is not None and start_ns <= t <= end_ns),
+                       default=None)
+    return (recovered_ns - start_ns) / 1e9 if recovered_ns is not None else None
+
+
 def _valid_audio(audio: list[dict]) -> tuple[list[dict], int]:
     """Audio slots with a usable playback endpoint, by schedule; and the count of the rest."""
     valid, invalid = [], 0
@@ -1063,6 +1080,7 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
         "measured": {
             "window_seconds": seconds,
             "startup_to_first_paint_s": (first - active_ns) / 1e9 if first and active_ns else None,
+            "startup_keyframe_wait_s": startup_keyframe_wait_s(receiver, cutoff),
             "painted_fps": (sum(1 for e in window_paints if e["completed_ns"] >= start_ns) / seconds
                             if seconds else None),
             "painted_fps_windows": windows,
@@ -1961,6 +1979,9 @@ def _print_summary(result: dict) -> None:
             "coverage", "abs_p99_ms", "abs_max_ms", "worst_window_mean_ms",
             "judged_windows", "estimate_min_ms", "estimate_max_ms")}
         print(f"  {state:4} {c['name']} {json.dumps(extra)}")
+    startup_wait = result.get("measured", {}).get("startup_keyframe_wait_s")
+    if startup_wait is not None:
+        print(f"  info startup_keyframe_wait_s {startup_wait:.3f}")
     if "video_pacing" in result:
         print(f"  {video_pacing.format_summary(result.get('video_pacing'))}")
 
