@@ -38,7 +38,9 @@ One combination is never offered: phones refuse H.264 at 2560x1440 and above,
 in either orientation (#405; the A26 logs `VideoCodecResolutionType 4 is not
 allowed for the codec type 3`). Both receivers drop such entries after parsing
 and log `{"event":"video_profile_dropped","profile":"2560x1440@60:h264","reason":"h264_resolution_refused"}`
-for each. Offer H.265 at those sizes instead. Without `--exact-video-profiles`
+for each. Offer H.265 at those sizes instead. `--screen-*` pixel values stay
+in the pixels of the first profile as listed: when that one is dropped, they
+are rescaled to the new first profile. Without `--exact-video-profiles`
 the 1280x720@30 fallback is still appended. An `--exact-video-profiles` list
 that only held such entries is a usage error (exit 2), because the phone would
 otherwise reconnect in a loop with no video. The control API (#221) can only

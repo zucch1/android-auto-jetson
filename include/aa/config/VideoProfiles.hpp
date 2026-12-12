@@ -103,6 +103,17 @@ inline std::vector<protocol::VideoProfile> drop_phone_refused_video_profiles(
     return dropped;
 }
 
+// --screen-* pixel values are in the pixels of the first profile as the
+// operator listed it. When dropping refused profiles changes the first
+// offered profile, they are rescaled to it, so they still describe the same
+// panel (#405).
+inline Screen rebase_screen(const Screen& screen, ScreenExtent listed_front,
+                            std::span<const protocol::VideoProfile> offered) {
+    if (offered.empty()) return screen;
+    const ScreenExtent front{offered.front().width, offered.front().height};
+    return front == listed_front ? screen : scale_screen(screen, listed_front, front);
+}
+
 // The startup error when --exact-video-profiles leaves nothing to offer.
 inline constexpr std::string_view kNoOfferableVideoProfiles =
     "--exact-video-profiles leaves no offerable profile: phones refuse H.264 at 2560x1440 "

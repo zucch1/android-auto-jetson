@@ -762,6 +762,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
 
     // Phones refuse H.264 at 1440p and above (#405): drop and log those.
     // Without --exact-video-profiles the fallback refills an empty list.
+    const aa::config::ScreenExtent listed_front{video_profiles.front().width, video_profiles.front().height};
     for (const auto& dropped : aa::config::drop_phone_refused_video_profiles(video_profiles)) {
         log_line(aa::config::video_profile_dropped_json(dropped));
     }
@@ -771,6 +772,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         return 2;
     }
     aa::config::ensure_fallback_video_profile(video_profiles, exact_video_profiles);
+    screen = aa::config::rebase_screen(screen, listed_front, video_profiles);
 
     // The description is given in the primary profile's pixels and must stay
     // valid once scaled into every offered profile.

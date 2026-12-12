@@ -9999,11 +9999,12 @@ TEST(WiredReceiver, ActualMainOffersExtendedProfilesOnlyWhenExplicitlyConfigured
     EXPECT_EQ(defaults.video[1].codec_resolution(),video::VIDEO_800x480);
     EXPECT_EQ(defaults.video[0].frame_rate(),video::VIDEO_FPS_30);
     EXPECT_EQ(defaults.video[1].frame_rate(),video::VIDEO_FPS_30);
-    // H.264 at 1440p is dropped and logged (#405); the rest keep their order.
+    // H.264 at 1440p is dropped and logged (#405); the rest keep their order,
+    // and the inset given in 1440p pixels is rescaled to the new first profile.
     const auto exact = announce_with({"--video-profiles",
                                       "2560x1440@60:h264,1920x1080@60:h264,1920x1080@30:h264,800x480@30:h264",
                                       "--exact-video-profiles",
-                                      "--screen-content-insets-left","192"});
+                                      "--screen-content-insets-left","256"});
     ASSERT_EQ(exact.run.code,0) << exact.run.output;
     EXPECT_NE(exact.run.output.find(
                   R"({"event":"video_profile_dropped","profile":"2560x1440@60:h264","reason":"h264_resolution_refused"})"),
@@ -10025,6 +10026,23 @@ TEST(WiredReceiver, ActualMainOffersExtendedProfilesOnlyWhenExplicitlyConfigured
     EXPECT_EQ(with_fallback.video[3].frame_rate(),video::VIDEO_FPS_30);
     EXPECT_EQ(with_fallback.video[3].video_codec_type(),
               aap_protobuf::service::media::shared::message::MEDIA_CODEC_VIDEO_H264_BP);
+}
+
+// #405 review: --screen-* pixels are in the listed first profile's pixels.
+// When that profile is dropped they are rescaled to the new first profile.
+TEST(WiredReceiver, ActualMainRescalesScreenPixelsWhenTheFirstProfileIsDropped) {
+    namespace video = aap_protobuf::service::media::sink::message;
+    const auto announced = announce_with({"--video-profiles","2560x1440@60:h264,1920x1080@60:h264",
+                                          "--screen-content-insets-left","256",
+                                          "--screen-content-insets-top","144"});
+    ASSERT_EQ(announced.run.code,0) << announced.run.output;
+    ASSERT_EQ(announced.video.size(),2u) << announced.run.output;
+    EXPECT_EQ(announced.video[0].codec_resolution(),video::VIDEO_1920x1080);
+    EXPECT_EQ(announced.video[0].ui_config().content_insets().left(),192u);
+    EXPECT_EQ(announced.video[0].ui_config().content_insets().top(),108u);
+    EXPECT_EQ(announced.video[1].codec_resolution(),video::VIDEO_1280x720);
+    EXPECT_EQ(announced.video[1].ui_config().content_insets().left(),128u);
+    EXPECT_EQ(announced.video[1].ui_config().content_insets().top(),72u);
 }
 
 // #405: an exact offer of only H.264 1440p would loop with no video on the
