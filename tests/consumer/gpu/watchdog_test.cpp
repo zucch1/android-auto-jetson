@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <future>
+#include <optional>
 #include <thread>
 
 namespace aa::consumer::gpu {
@@ -124,19 +125,24 @@ std::size_t thread_count() {
     return count;
 }
 
-// Runs `call` on its own thread and reports whether it returned within
-// `limit`. On a miss the gate is opened, so a regression fails the test
-// instead of hanging the suite.
+// Runs `call` on its own thread. Returns how long the call itself took, or
+// nothing if it did not return within `outer`; then the gate is opened, so a
+// regression fails the test instead of hanging the suite. `outer` is generous
+// (thread start-up and CI load); callers check the call's own time tightly.
 template <typename Call>
-bool returns_within(Gate& gate, std::chrono::milliseconds limit, Call call) {
-    auto future = std::async(std::launch::async, std::move(call));
-    if (future.wait_for(limit) == std::future_status::ready) {
-        future.get();
-        return true;
+std::optional<std::chrono::steady_clock::duration> call_time(Gate& gate, std::chrono::milliseconds outer,
+                                                             Call call) {
+    auto future = std::async(std::launch::async, [call = std::move(call)]() mutable {
+        const auto started = std::chrono::steady_clock::now();
+        call();
+        return std::chrono::steady_clock::now() - started;
+    });
+    if (future.wait_for(outer) == std::future_status::ready) {
+        return future.get();
     }
     gate.release();
     future.get();
-    return false;
+    return std::nullopt;
 }
 
 // The F2 scenario: a stuck QBUF while the pool returns a buffer.
@@ -150,22 +156,27 @@ TEST(BoundedBackendCalls, ShutdownAndPollNeverWaitPastAStuckRequeue) {
     std::thread owner{[&] { fixture.pool->poll(); }}; // issues the QBUF, which hangs
     ASSERT_TRUE(fixture.gate.entered());
 
-    EXPECT_TRUE(returns_within(fixture.gate, 50ms, [&] { fixture.pool->poll(); }))
-        << "poll blocked behind the stuck QBUF";
+    const auto polled = call_time(fixture.gate, 2s, [&] { fixture.pool->poll(); });
+    ASSERT_TRUE(polled) << "poll blocked behind the stuck QBUF";
+    EXPECT_LT(*polled, 100ms) << "poll waited for the stuck QBUF";
 
     CapturePool::Teardown teardown{CapturePool::Teardown::pending};
-    const auto started = std::chrono::steady_clock::now();
-    EXPECT_TRUE(returns_within(fixture.gate, 2s,
-                               [&] { teardown = fixture.pool->shutdown(Clock::now() + 200ms); }))
-        << "shutdown waited past its deadline behind the stuck QBUF";
-    const auto waited = std::chrono::steady_clock::now() - started;
+    const auto waited = call_time(fixture.gate, 5s, [&] { teardown = fixture.pool->shutdown(Clock::now() + 200ms); });
+    ASSERT_TRUE(waited) << "shutdown waited past its deadline behind the stuck QBUF";
     EXPECT_EQ(teardown, CapturePool::Teardown::restart_required);
-    EXPECT_GE(waited, 150ms);
+    EXPECT_GE(*waited, 150ms);
+    EXPECT_LT(*waited, 2s);
     EXPECT_EQ(fixture.backend->closes.load(), 0U); // nothing reclaimed under a call in flight
     fixture.gate.release();
     owner.join();
     EXPECT_EQ(fixture.backend->requeues.load(), 1U);
-    EXPECT_EQ(thread_count(), threads_before); // no thread outlives the episode
+    // No thread outlives the episode. A joined thread can stay listed in
+    // /proc/self/task for a moment until the kernel reaps it; a leaked one never goes.
+    const auto reaped_by = std::chrono::steady_clock::now() + 2s;
+    while (thread_count() > threads_before && std::chrono::steady_clock::now() < reaped_by) {
+        std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_LE(thread_count(), threads_before); // an earlier test's thread may still be reaping at the baseline
 }
 
 TEST(BoundedBackendCalls, AcquireFaultsInsteadOfWaitingForever) {

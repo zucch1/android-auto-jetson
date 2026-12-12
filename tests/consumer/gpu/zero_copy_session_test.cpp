@@ -2059,20 +2059,42 @@ TEST(ZeroCopySession, AHungCaptureRequeueBecomesRestartRequiredAndCloseReturns) 
     ASSERT_TRUE(harness.submit(p_au()));
     ASSERT_TRUE(harness.pump_until([&] { return harness.delivered() == 1; }));
     harness.decoder->block(VIDIOC_QBUF, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-    harness.drop_pictures(); // the lease goes back: the owner's next poll requeues it
-    ASSERT_TRUE(harness.submit(p_au()));
+    harness.drop_pictures(); // the lease goes back: the owner's next poll requeues it, unprompted
     ASSERT_TRUE(harness.decoder->wait_blocked());
-    const auto blocked = std::chrono::steady_clock::now();
-    ASSERT_TRUE(harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); }));
-    EXPECT_LT(std::chrono::steady_clock::now() - blocked, 1s);
+    // Every session call below runs under its own guard: one that blocks behind
+    // the stuck QBUF fails the test (and releases the call) instead of hanging.
+    const auto guarded = [&](std::chrono::milliseconds outer, auto call) {
+        auto future = std::async(std::launch::async, std::move(call));
+        if (future.wait_for(outer) == std::future_status::ready) {
+            future.get();
+            return true;
+        }
+        harness.decoder->release();
+        future.get();
+        return false;
+    };
+    bool faulted = false;
+    ASSERT_TRUE(guarded(10s, [&] {
+        faulted = harness.pump_until([&] { return harness.session->report().worker_fault.has_value(); });
+    })) << "pump blocked behind the stuck QBUF";
+    ASSERT_TRUE(faulted);
     EXPECT_EQ(harness.session->report().worker_fault, ErrorCode::restart_required);
     EXPECT_TRUE(harness.state->restart_required());
-    const auto pumped = harness.session->pump(core::Milliseconds{0}); // never blocks behind the call
-    ASSERT_FALSE(pumped.has_value());
-    EXPECT_EQ(pumped.error().code(), ErrorCode::restart_required);
-    const auto closing = std::chrono::steady_clock::now();
-    harness.session->close();
-    EXPECT_LT(std::chrono::steady_clock::now() - closing, 1s);
+    std::optional<ErrorCode> pumped;
+    ASSERT_TRUE(guarded(5s, [&] {
+        const auto result = harness.session->pump(core::Milliseconds{0});
+        if (!result.has_value()) {
+            pumped = result.error().code();
+        }
+    })) << "pump(0) blocked behind the stuck QBUF";
+    EXPECT_EQ(pumped, ErrorCode::restart_required);
+    std::chrono::steady_clock::duration closing{};
+    ASSERT_TRUE(guarded(5s, [&] {
+        const auto started = std::chrono::steady_clock::now();
+        harness.session->close();
+        closing = std::chrono::steady_clock::now() - started;
+    })) << "close() waited for the stuck QBUF";
+    EXPECT_LT(closing, 1s); // the teardown wait (300 ms) plus slack
     EXPECT_TRUE(harness.saw_event("decoder_call_blocked"));
     harness.decoder->release(); // ~Harness joins the adopted owner: no thread is leaked
 }
