@@ -244,8 +244,11 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
                                               options.audio_catch_up_watermark_ms,
                                               options.video_delay_ms}))
         return std::nullopt;
-    const aa::config::ScreenExtent listed_front{options.video_profiles.front().width,
-                                                options.video_profiles.front().height};
+    if (aa::config::refused_screen_basis(options.screen, options.video_profiles)) {
+        if (error_out)
+            *error_out = "aa-wireless-receiver: " + std::string{aa::config::kRefusedScreenBasis} + "\n";
+        return std::nullopt;
+    }
     options.dropped_video_profiles = aa::config::drop_phone_refused_video_profiles(options.video_profiles);
     // Without --exact-video-profiles the fallback below refills an empty list.
     if (options.video_profiles.empty() && options.exact_video_profiles) {
@@ -254,7 +257,6 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
         return std::nullopt;
     }
     aa::config::ensure_fallback_video_profile(options.video_profiles, options.exact_video_profiles);
-    options.screen = aa::config::rebase_screen(options.screen, listed_front, options.video_profiles);
     return options;
 }
 
