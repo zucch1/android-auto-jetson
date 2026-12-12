@@ -259,6 +259,8 @@ _ADB_BIND_TIMEOUT_SECONDS = 20.0
 # Phone setup after the bind (snapshots, wake, media, Maps) plus one sampling
 # interval before the window starts, with margin.
 _WIRELESS_PREPARE_HEADROOM_SECONDS = 120
+# Reserve time for adb termination/reaping and the first sampling interval.
+_WIRELESS_PREPARE_BUDGET_SECONDS = _WIRELESS_PREPARE_HEADROOM_SECONDS - 10
 _RECEIVER_MAX_LIFETIME_MS = 86_400_000  # aa-wireless-receiver's --duration-ms limit
 _HOST_USB_PERIOD_SECONDS = 10.0
 
@@ -1242,10 +1244,23 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     # Both transports talk to the phone over USB `adb -s SERIAL`. In wireless
     # mode no workload command is sent until the AP session peer is proven to
     # match this phone's wlan IPv4 address.
+    prepare_deadline: float | None = None
+
+    def prepare_time_left(absolute_deadline: float) -> float:
+        remaining = absolute_deadline - time.monotonic()
+        if remaining <= 0:
+            raise PhoneSetupError("wireless_prepare_deadline: post-bind phone preparation timed out")
+        return remaining
+
     def phone_adb(*a: str) -> subprocess.CompletedProcess:
         if not phone_serial:
             return subprocess.CompletedProcess(["adb", *a], 1, "", "no phone serial")
-        return moving_map.adb_runner(phone_serial)(*a)
+        if prepare_deadline is None:
+            return moving_map.adb_runner(phone_serial)(*a)
+        timeout = min(moving_map.ADB_TIMEOUT_S, prepare_time_left(prepare_deadline))
+        result = moving_map.adb_runner(phone_serial, timeout=timeout)(*a)
+        prepare_time_left(prepare_deadline)
+        return result
 
     prepared = not wireless
     if getattr(args, "workload", "none") == "moving-map":
@@ -1330,6 +1345,8 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         end_at = time.monotonic() + seconds
         while not term_received():
             rem = end_at - time.monotonic()
+            if prepare_deadline is not None:
+                rem = min(rem, prepare_time_left(prepare_deadline))
             if rem <= 0:
                 return True
             time.sleep(min(0.1, rem))
@@ -1341,7 +1358,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         False when the receiver exited meanwhile: the caller's early-exit path
         then judges the stage (a product failure, not an adb block).
         """
-        nonlocal deadline
+        nonlocal deadline, prepare_deadline
         began = time.monotonic()
         bind_deadline = began + _ADB_BIND_TIMEOUT_SECONDS
         bind_adb = transport.deadline_adb(phone_serial, bind_deadline)
@@ -1363,14 +1380,18 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         if term_received():
             raise SystemExit(3)
         link["adb_bound"] = True
-        link["before"] = transport.link_snapshot(phone_adb)
-        link["phone_power"]["before"] = transport.phone_power_snapshot(phone_adb)
-        if term_received():
-            raise SystemExit(3)
-        if workload is not None and not workload.prepare_phone(setup_sleep, stopped=term_received):
+        prepare_deadline = time.monotonic() + _WIRELESS_PREPARE_BUDGET_SECONDS
+        try:
+            link["before"] = transport.link_snapshot(phone_adb)
+            link["phone_power"]["before"] = transport.phone_power_snapshot(phone_adb)
             if term_received():
                 raise SystemExit(3)
-            raise PhoneSetupError(workload.phone_failure or "phone setup did not complete")
+            if workload is not None and not workload.prepare_phone(setup_sleep, stopped=term_received):
+                if term_received():
+                    raise SystemExit(3)
+                raise PhoneSetupError(workload.phone_failure or "phone setup did not complete")
+        finally:
+            prepare_deadline = None  # workload relaunches and restore use their usual timeouts
         deadline += time.monotonic() - began  # the phone setup is not startup budget
         return True
 

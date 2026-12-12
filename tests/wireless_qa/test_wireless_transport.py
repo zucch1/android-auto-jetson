@@ -888,7 +888,7 @@ class CollectorWirelessRunTests(unittest.TestCase):
 
     DEFAULT_ATTACHED = (("04e8", "6860", PHONE),)
 
-    def collect(self, root: Path, attached: tuple = DEFAULT_ATTACHED, **env_extra: str):
+    def collect(self, root: Path, attached: tuple = DEFAULT_ATTACHED, *, cli: bool = False, **env_extra: str):
         from unittest.mock import patch
         import aa_moving_map as mm
         bin_dir, usb = root / "bin", root / "usb"
@@ -928,6 +928,11 @@ class CollectorWirelessRunTests(unittest.TestCase):
             old = os.getcwd()
             os.chdir(root)
             try:
+                if cli:
+                    args.startup_timeout_seconds = collect.WIRELESS_STARTUP_BUDGET_S
+                    args.build_dir = args.build_dir_verified_locally = None
+                    args.allow_unoptimized_build = True
+                    return collect._run(args)
                 return collect.collect(args)
             finally:
                 os.chdir(old)
@@ -988,6 +993,47 @@ class CollectorWirelessRunTests(unittest.TestCase):
         self.assertIsNone(report.wireless_link_gap(capture))
         self.assertEqual(capture["workload"]["cleanup_failures"], [])
         self.assertTrue(capture["workload"]["stimulus_started"])
+
+    def test_slow_successful_adb_calls_cannot_exhaust_the_receiver_lifetime(self) -> None:
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from unittest.mock import Mock, patch
+        import aa_moving_map as mm
+
+        elapsed = 0.0
+        bindings = 0
+        run_adb = mm.run_adb
+        clock = Mock(wraps=time)
+        clock.monotonic.side_effect = lambda: time.monotonic() + elapsed
+        clock.monotonic_ns.side_effect = lambda: time.monotonic_ns() + round(elapsed * 1e9)
+
+        def slow_adb(command, timeout, **kwargs):
+            nonlocal elapsed, bindings
+            if command[3:5] == ["shell", "ip"]:
+                bindings += 1
+            elif bindings == 1:
+                # Every preparation call would succeed in the normal 20 s timeout.
+                elapsed += min(19.9, timeout)
+                if timeout < 19.9:
+                    return subprocess.CompletedProcess(command, 1, "", "adb timed out")
+            return run_adb(command, timeout, **kwargs)
+
+        with tempfile.TemporaryDirectory(prefix="collect-slow-prepare-") as directory:
+            root = Path(directory)
+            stdout, stderr = StringIO(), StringIO()
+            with patch.object(collect, "time", clock), patch.object(transport, "time", clock), \
+                    patch.object(collect, "WIRELESS_STARTUP_BUDGET_S", 10), \
+                    patch.object(mm, "run_adb", side_effect=slow_adb), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                code = self.collect(root, cli=True)
+            adb = (root / "adb.log").read_text()
+            self.assertEqual((root / "rx.argv.term").read_text(), "restored-before-teardown")
+        self.assertLess(elapsed, collect._WIRELESS_PREPARE_HEADROOM_SECONDS)
+        self.assertEqual(code, 2, stderr.getvalue())
+        self.assertIn("error: phone_setup_failed: wireless_prepare_deadline", stderr.getvalue())
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("shell dumpsys battery", adb.split("shell ip -4 -o addr show")[1])
+        self.assertNotIn("com.google.android.apps.maps", adb)
 
     def test_wireless_stage_refused_when_phone_missing_or_aoa(self) -> None:
         for attached, reason in (((), "phone_not_on_usb"),
