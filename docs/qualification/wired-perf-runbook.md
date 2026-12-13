@@ -158,8 +158,14 @@ pauses, so the drive keeps relaunching media and A/V coverage falls to about 40%
 `StartActivity` hands the file to VLC's background player, which keeps playing.
 
 The drive is 600 s by default (`--duration`), measured from the first painted
-frame. There is no first-paint deadline: the latency from `active` to the
-first paint is reported as `measured.startup_to_first_paint_s`. The run writes
+frame. The report includes the time from `active` to the first paint as
+`measured.startup_to_first_paint_s`. It also reports
+`measured.startup_keyframe_wait_s` from the first stamped `video_start` to
+the first producer `idr_recovered` by the window end. This includes any
+playout hold before keyframe delivery. Older logs can supply the start with a
+stamped producer `idr_wait_started` whose reason is `video_start`. If either
+timestamp is unavailable, the figure is null. Both figures are informational.
+The run writes
 `receiver.log`, `display.log`, `idr-events.jsonl` (`idr_*` lines stamped on
 arrival, because they carry no time), `run.json` and `result.json`.
 `aa_drive_smoke.py analyze DIR` re-evaluates a directory offline. Successful

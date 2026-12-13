@@ -3277,7 +3277,7 @@ struct PacedOutlet final {
     std::uint64_t sequence{};
     std::optional<std::uint64_t> generation{1};
     std::optional<videotest::Pair> pair{};
-    bool socket_blocked{}; // sends fail with EAGAIN while set
+    bool blocked{}; // sends fail with EAGAIN while set
 
     explicit PacedOutlet(bool pacing) {
         VideoOutlet::IdrRecoveryHooks hooks;
@@ -3286,17 +3286,14 @@ struct PacedOutlet final {
         outlet.set_phone_pacing(pacing);
         auto made = videotest::make_pair({});
         if (!made) { std::abort(); }
-        pair.emplace(std::move(made.value()));
-        pair->producer.set_datagram_send_for_test(
+        made.value().producer.set_datagram_send_for_test(
             [this](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
-                if (socket_blocked) {
-                    out_errno = EAGAIN;
-                    return -1;
-                }
+                if (blocked) { out_errno = EAGAIN; return -1; }
                 const auto sent = ::send(fd, buf, len, flags);
-                out_errno = sent < 0 ? errno : 0;
+                out_errno = (sent < 0) ? errno : 0;
                 return sent;
             });
+        pair.emplace(std::move(made.value()));
         outlet.install(std::move(pair->producer));
     }
     [[nodiscard]] std::int64_t ns() const {
@@ -3663,7 +3660,7 @@ TEST(WiredReceiver, PhonePacingCutoffSpansAGenerationChange) {
             // Unserviced until both are due; they leave together into a
             // blocked socket, inside its 67 ms queue age at the generation.
             f.now += 120ms;
-            f.socket_blocked = true;
+            f.blocked = true;
             ASSERT_TRUE(f.outlet.release_held());
             ASSERT_EQ(f.outlet.pending_units(), 2U);
             f.now += 50ms;
@@ -3674,7 +3671,7 @@ TEST(WiredReceiver, PhonePacingCutoffSpansAGenerationChange) {
         // The new generation's key arrives; then the socket unblocks.
         f.generation = 2;
         ASSERT_NO_FATAL_FAILURE(f.frame(90'000'000, 0, key));
-        f.socket_blocked = false;
+        f.blocked = false;
         for (int n = 1; n <= 3; ++n) {
             ASSERT_NO_FATAL_FAILURE(f.advance(33));
             ASSERT_NO_FATAL_FAILURE(f.frame(90'000'000 + static_cast<std::uint64_t>(n) * 33'000));
@@ -4026,6 +4023,7 @@ TEST_P(LateVideoReplay, DecodesOnlyAdmittedPicturesAndPreservesCreditsAndPcm) {
         ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 1'400));
         EXPECT_EQ(delivered.size(), scenario == VideoReplay::ambiguous ? 13U :
                                     scenario == VideoReplay::ambiguous_untimed_key ? 15U : 14U);
+
         EXPECT_EQ(outlet.pacing_stats()->resets, scenario == VideoReplay::wifi_burst ? 0U : 1U);
     }
 
@@ -4180,6 +4178,154 @@ TEST(WiredReceiver, VideoSentReportsTheRoleOffsetOfTheStampsAndNullAcrossARestar
     EXPECT_EQ(after.front(), "null");
     EXPECT_EQ(after.back(), "80");
     EXPECT_EQ(f.outlet.role_offset_ms(), "80");
+}
+
+TEST(WiredReceiver, RoleOffsetWaitsForBothRolesAfterSubTwoSecondVideoClockSteps) {
+    using namespace std::chrono_literals;
+    struct Step {
+        std::int64_t phone_ms;
+        std::int64_t gap_ms;
+    };
+    for (const auto [step, gap] : {Step{51, 0}, Step{80, 0}, Step{80, 170}, Step{80, 4'200},
+                                  Step{-51, 0}, Step{-80, 0}, Step{-80, 35}, Step{-80, 47},
+                                  Step{-80, 4'200}, Step{-350, 0},
+                                  Step{-100, 170}, Step{-350, 500}}) {
+        SCOPED_TRACE(::testing::Message{} << "step " << step << " ms, gap " << gap << " ms");
+        PacedOutlet f{true};
+        // A hold that keeps the stepped frames (up to 383 ms past the old
+        // mapping) inside the #259 freshness cutoff: these frames carry no
+        // key, so a cutoff drop would freeze video for the rest of the test.
+        f.outlet.set_presentation_delay(350ms);
+        std::uint64_t phone = 50'000'000;
+        const auto original_audio = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
+        std::optional<std::uint64_t> audio{original_audio};
+        f.outlet.set_audio_mapping_source([&] { return audio; });
+        const auto run = [&](int frames) {
+            for (int n = 0; n < frames; ++n) {
+                ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+                ASSERT_NO_FATAL_FAILURE(f.advance(33));
+                phone += 33'000;
+            }
+        };
+        ASSERT_NO_FATAL_FAILURE(run(65));
+        ASSERT_EQ(f.outlet.role_offset_ms(), "80");
+
+        ASSERT_NO_FATAL_FAILURE(f.advance(gap));
+        phone += static_cast<std::uint64_t>((step + gap) * 1'000);
+        const auto before = f.outlet.role_offset_report().first;
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+        EXPECT_EQ(f.outlet.role_offset_ms(), "null"); // ingress, before the step frame dispatches
+        EXPECT_EQ(f.outlet.role_offset_report().first, before);
+        const bool restarts_on_ingress = 33 + gap + step <= 0
+                                      || gap * kMs >= aa::core::LeastWindow::kWindowNs;
+        EXPECT_EQ(f.outlet.pacing_stats()->resets, restarts_on_ingress ? 1U : 0U);
+        ASSERT_NO_FATAL_FAILURE(f.advance(33));
+        phone += 33'000;
+        // Even a stable new video epoch cannot use audio still on the old basis.
+        auto last_report = before;
+        for (int n = 0; n < 120; ++n) {
+            ASSERT_NO_FATAL_FAILURE(run(1));
+            const auto [count, offset] = f.outlet.role_offset_report();
+            if (count != last_report) {
+                EXPECT_EQ(offset, "null");
+                last_report = count;
+            }
+        }
+        EXPECT_GE(last_report, before + 3);
+        EXPECT_EQ(f.outlet.pacing_stats()->resets, 1U);
+        audio.reset();
+        ASSERT_NO_FATAL_FAILURE(run(60));
+        EXPECT_EQ(f.outlet.role_offset_ms(), "null");
+        audio = original_audio - static_cast<std::uint64_t>(step * kMs);
+        ASSERT_NO_FATAL_FAILURE(run(60));
+        EXPECT_EQ(f.outlet.role_offset_ms(), "80");
+    }
+}
+
+TEST(WiredReceiver, RoleOffsetFollowsASustainedVideoPathDelayWithContinuousPhoneTime) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    // Inside the #259 freshness cutoff while the envelope follows the 180 ms
+    // delay: these frames carry no key to resume at after a cutoff drop.
+    f.outlet.set_presentation_delay(350ms);
+    std::uint64_t phone = 50'000'000;
+    const auto audio = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
+    f.outlet.set_audio_mapping_source([&] { return std::optional{audio}; });
+    const auto run = [&](int frames) {
+        for (int n = 0; n < frames; ++n) {
+            ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+            ASSERT_NO_FATAL_FAILURE(f.advance(33));
+            phone += 33'000;
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(run(65));
+    ASSERT_EQ(f.outlet.role_offset_ms(), "80");
+    ASSERT_NO_FATAL_FAILURE(f.advance(180)); // later arrivals, same phone cadence
+    ASSERT_NO_FATAL_FAILURE(run(240));
+    EXPECT_EQ(f.outlet.role_offset_ms(), "-100");
+    EXPECT_EQ(f.outlet.pacing_stats()->resets, 0U);
+}
+
+TEST(WiredReceiver, RoleOffsetFencesHeldAndPendingVideoBeforeTheReportBoundary) {
+    using namespace std::chrono_literals;
+    for (const bool pending : {false, true}) {
+        SCOPED_TRACE(pending);
+        PacedOutlet f{true};
+        f.outlet.set_presentation_delay(50ms);
+        std::uint64_t phone = 50'000'000;
+        auto audio = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
+        f.outlet.set_audio_mapping_source([&] { return std::optional{audio}; });
+        const auto run = [&](int frames) {
+            for (int n = 0; n < frames; ++n) {
+                ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+                ASSERT_NO_FATAL_FAILURE(f.advance(33));
+                phone += 33'000;
+            }
+        };
+        ASSERT_NO_FATAL_FAILURE(run(61));
+        ASSERT_EQ(f.released.size(), 60U);
+        ASSERT_EQ(f.outlet.delayed_units(), 1U);
+        const auto [reports, offset] = f.outlet.role_offset_report();
+        ASSERT_EQ(offset, "80");
+        if (pending) {
+            f.blocked = true;
+            ASSERT_NO_FATAL_FAILURE(f.advance(17));
+            ASSERT_EQ(f.outlet.pending_units(), 1U);
+        } else {
+            f.now += 17ms; // the pre-step AU is due on the next ingress
+        }
+
+        phone += 90'000;
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone, 17 * kMs));
+        EXPECT_EQ(f.outlet.role_offset_ms(), "null");
+        EXPECT_EQ(f.outlet.pacing_stats()->resets, 0U); // still a candidate
+        if (pending) {
+            // Confirm while the old AU is still in the socket queue.
+            ASSERT_NO_FATAL_FAILURE(f.advance(16));
+            phone += 33'000;
+            ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+            ASSERT_NO_FATAL_FAILURE(f.advance(33));
+            phone += 33'000;
+            ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+            ASSERT_EQ(f.outlet.pacing_stats()->resets, 1U);
+            ASSERT_EQ(f.outlet.pending_units(), 1U);
+            f.blocked = false;
+            ASSERT_TRUE(f.outlet.service_pending());
+            f.drain();
+        }
+        ASSERT_EQ(f.released.size(), 61U);
+        EXPECT_EQ(f.outlet.role_offset_report(), (std::pair{reports + 1, std::string{"null"}}));
+        const auto report = std::find_if(f.media.rbegin(), f.media.rend(), [](const auto& line) {
+            return line.find("\"event\":\"video_sent\"") != std::string::npos;
+        });
+        ASSERT_NE(report, f.media.rend());
+        EXPECT_NE(report->find("\"av_role_offset_ms\":null"), std::string::npos);
+        ASSERT_NO_FATAL_FAILURE(f.advance(pending ? 33 : 16));
+        phone += 33'000;
+        audio -= 90'000'000;
+        ASSERT_NO_FATAL_FAILURE(run(90));
+        EXPECT_EQ(f.outlet.role_offset_ms(), "80");
+    }
 }
 
 // A restarted stream (generation) and reset() restart the mapping: no phone
@@ -4421,6 +4567,7 @@ TEST(WiredReceiver, StartupEscalationDeferralEndsWithItsStart) {
         ASSERT_EQ(f.nudges, 3U);
         ASSERT_NO_FATAL_FAILURE(f.advance(250));
         ASSERT_TRUE(f.outlet.request_startup_idr());
+        EXPECT_NE(std::find(f.logs.begin(), f.logs.end(), "{\"event\":\"video_start\"}"), f.logs.end());
         EXPECT_EQ(f.nudges, 4U); // the old wait's fourth request
         f.now += std::chrono::milliseconds{250}; // unserviced: the consumer asks first
         EXPECT_EQ(f.outlet.request_idr_external("consumer_ipc").value(), true);
@@ -4447,10 +4594,13 @@ TEST(WiredReceiver, StartupEscalationDeferralEndsWithItsStart) {
         ASSERT_NO_FATAL_FAILURE(f.advance(120));
         ASSERT_TRUE(receive_complete_au(f.pair->consumer).has_value());
         ASSERT_NO_FATAL_FAILURE(f.advance(250));
-        for (int n = 0; n < 4; ++n) { // within 1.5 s of the start
+        for (int n = 0; n < 3; ++n) {
             ASSERT_TRUE(f.outlet.request_idr_external("consumer_ipc").value());
             ASSERT_NO_FATAL_FAILURE(f.advance(250));
         }
+        EXPECT_EQ(f.nudges, 4U); // the startup nudge and three recovery nudges
+        EXPECT_EQ(f.transitions, 0U);
+        ASSERT_TRUE(f.outlet.request_idr_external("consumer_ipc").value());
         EXPECT_EQ(f.transitions, 1U);
     }
 }

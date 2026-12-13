@@ -269,6 +269,38 @@ class AnalyzerTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "BLOCKED", result["criteria"])
         self.assertIn("waiting_idr_max:active_unstamped", result["blocked_on"])
 
+    def test_startup_keyframe_wait_is_measured_from_video_start(self) -> None:
+        run = Run(duration=30)
+        # A wait already open at video start must not set the measurement's origin.
+        run.idr("producer", -3.5, 2.25, delay_ns=2 * S)
+        run.receiver.extend([
+            {"event": "video_start", "emit_ns": ACTIVE - S},
+            {"event": "video_start", "emit_ns": ACTIVE + S // 4},
+        ])
+        run.idr("consumer", -2.0, 0.5)
+        run.idr("producer", 3.0, 0.9)
+        result = self.analyze(run)
+        self.assertEqual(result["measured"]["startup_keyframe_wait_s"], 1.75)
+        self.assertAlmostEqual(criterion(result, "waiting_idr_max")["longest_s"], 0.9)
+        self.assertEqual(result["verdict"], "PASS")
+
+    def test_startup_keyframe_wait_uses_a_legacy_opener(self) -> None:
+        run = Run(duration=30).idr("producer", -1.75, 0.5)
+        run.stamped[0]["event"].update(event="idr_wait_started", reason="video_start")
+        result = self.analyze(run)
+        self.assertEqual(result["measured"]["startup_keyframe_wait_s"], 0.5)
+
+    def test_startup_keyframe_wait_requires_both_source_stamps_within_cutoff(self) -> None:
+        start = {"event": "video_start", "emit_ns": ACTIVE}
+        recovered = {"event": "idr_recovered", "source": "producer", "emit_ns": ACTIVE + S}
+        for records, cutoff in (
+            ([recovered], ACTIVE + S),
+            ([start, {**recovered, "emit_ns": None}], ACTIVE + S),
+            ([start, recovered], ACTIVE + S - 1),
+        ):
+            with self.subTest(records=records, cutoff=cutoff):
+                self.assertIsNone(smoke.startup_keyframe_wait_s(records, cutoff))
+
     def test_missing_idr_sidecar_is_blocked(self) -> None:
         # Review 4 probe (#90): removing only idr-events.jsonl (both IDR events
         # and the completion markers stay in the logs) must never PASS...

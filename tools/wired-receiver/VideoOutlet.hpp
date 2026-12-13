@@ -330,7 +330,7 @@ public:
         std::lock_guard lock(mutex_);
         if (enabled) { pacing_.emplace(); } else { pacing_.reset(); }
         reset_late_video_locked();
-        video_mapping_ = {};
+        reset_mapping_locked();
         last_released_.reset();
     }
 
@@ -353,8 +353,8 @@ public:
         return pacing_ ? std::optional{pacing_->stats()} : std::nullopt;
     }
 
-    // The av_role_offset_ms of the newest video_sent ("null": unknown, or none
-    // yet) and how many video_sent records carried one.
+    // The newest video_sent offset, invalidated immediately at ingress on a
+    // continuity fence, and how many video_sent records carried the field.
     [[nodiscard]] std::pair<std::uint64_t, std::string> role_offset_report() const {
         std::lock_guard lock(mutex_);
         return {role_offset_reports_, role_offset_};
@@ -421,6 +421,8 @@ public:
         if (!has_idr_request_hook_locked() || !projecting_locked()) { return {}; }
         startup_idr_wait_ = true;
         startup_without_consumer_ = !producer_.has_value();
+        // Record the start even if a consumer request already opened an IDR wait.
+        defer_media({}, "{\"event\":\"video_start\"}");
         idr_coordinator_.defer_escalation(now_locked() + ipc::kIdrStartupEscalationDelay);
         return maybe_request_idr_locked(lock, "video_start");
     }
@@ -568,7 +570,7 @@ public:
         forget_classified_locked();
         if (pacing_) { pacing_->reset(); }
         reset_late_video_locked();
-        video_mapping_ = {};
+        reset_mapping_locked();
     }
 
     [[nodiscard]] core::Result<void> on_message(const protocol::MessageView& message) override {
@@ -585,7 +587,10 @@ public:
         }
         if (stream_changed) {
             reset_late_video_locked();
-            if (pacing_) { pacing_->reset(); }
+            if (pacing_) {
+                pacing_->reset();
+                reset_mapping_locked();
+            }
         }
         ingress_stream_ = ingress_key;
         const std::uint64_t au_epoch = stream_epoch_;
@@ -611,6 +616,10 @@ public:
             }
         }
         const bool holding = delay_source_ || delay_.count() > 0;
+        // Observe this AU before releasing or draining anything that can close
+        // the report interval (pace_locked below, before any release). An
+        // unpaced AU carries no mapping.
+        if (pacing_ && !holding) { invalidate_mapping_locked(); }
         if (!holding && delayed_.empty()) { return deliver_locked(lock, message, au_epoch, frame_id); }
         DelayedMessage held{message.header, {}, now, now, now};
         held.keyframe = classify_locked(message);
@@ -660,13 +669,19 @@ private:
         [[nodiscard]] friend bool operator==(const StreamKey&, const StreamKey&) noexcept = default;
     };
 
+    struct MappedStamp final {
+        std::uint64_t epoch;
+        std::uint64_t offset; // stamp minus phone time, modulo 2^64
+    };
+
     [[nodiscard]] core::Result<void> deliver_locked(std::unique_lock<std::mutex>& lock,
                                                     const protocol::MessageView& message,
                                                     std::uint64_t au_epoch,
                                                     std::uint64_t frame_id,
                                                     std::optional<bool> classified = {},
                                                     Freshness freshness = {},
-                                                    bool decoder_start = false) {
+                                                    bool decoder_start = false,
+                                                    std::optional<MappedStamp> mapping = {}) {
         const bool released = classified.has_value(); // from the hold
         const auto releasing = std::exchange(releasing_, std::nullopt);
         if (!producer_.has_value()) {
@@ -778,7 +793,7 @@ private:
                 }
                 return overflow_backpressure_locked(lock, /*extra_drops=*/1);
             }
-            enqueue_pending_locked(frame_id, timestamp_ns, is_idr, au_epoch,
+            enqueue_pending_locked(frame_id, timestamp_ns, is_idr, au_epoch, mapping,
                                    std::move(payload), message.header.video_profile, now, budget,
                                    freshness, decoder_start);
             return {};
@@ -802,7 +817,7 @@ private:
             // max_bytes still apply.
             const ipc::VideoBackpressureBudget effective_budget{
                 std::max(budget.max_bytes, payload.size()), budget.max_age};
-            enqueue_pending_locked(frame_id, timestamp_ns, is_idr, au_epoch,
+            enqueue_pending_locked(frame_id, timestamp_ns, is_idr, au_epoch, mapping,
                                    std::move(payload), message.header.video_profile, now,
                                    effective_budget, freshness, decoder_start);
             return {};
@@ -821,7 +836,7 @@ private:
             return {};
         }
         case ipc::TrySendStatus::sent:
-            note_au_sent_locked(is_idr, au_epoch, now);
+            note_au_sent_locked(is_idr, au_epoch, now, mapping);
             break;
         }
         return {};
@@ -937,9 +952,7 @@ private:
         bool idr{}; // a keyframe of the current stream that starts any decoder (#257)
         std::uint64_t stream_epoch{}; // stream identity at ingress (#259)
         std::uint64_t frame_id{}; // assigned at ingress so drops and paints share one identity
-        // Phone pacing: counts the stamps that did not continue the mapping of
-        // the frame before (a VideoContentClock restart, or no phone time).
-        std::uint64_t mapping{};
+        std::optional<MappedStamp> mapping{};
         bool check_freshness{};
     };
 
@@ -1053,6 +1066,7 @@ private:
         recovery_deadline_ = now + kLateBurstWindow;
         burst_sample_ = sample;
         retain_mapping_ = false;
+        invalidate_mapping_locked();
         report_freshness_locked(true);
     }
 
@@ -1171,20 +1185,32 @@ private:
         const auto room = std::chrono::nanoseconds{max_delay_} - requested_delay_locked(header.timestamp);
         const auto paced = pacing_->stats().paced;
         held.check_freshness = true; // every phone-paced AU meets the cutoff at dispatch
-        header.timestamp = {pacing_->map(header.peer_timestamp_us, arrival, room.count(), retain_mapping_)};
+        using Continuity = VideoContentClock::Continuity;
+        const bool was_suspect = pacing_->continuity() == Continuity::suspect;
+        header.timestamp = {pacing_->map(header.peer_timestamp_us, arrival, room.count(), true, retain_mapping_)};
+        const auto continuity = pacing_->continuity();
         if (retain_mapping_ && lag <= VideoContentClock::kMaxEarlyNs) { retain_mapping_ = false; }
         if (pacing_->stats().paced == paced) {
-            ++mapping_;
-        } else if (freshness_unknown_ && !recovery_deadline_ && projection && last_paced_arrival_) {
-            // A fallback key can restart decode. Keep freshness unknown until
-            // another timestamp advances at a cadence consistent with ingress.
-            const auto ingress_step = arrival - *last_paced_arrival_;
-            if (ingress_step >= projection->step_us * 500 && ingress_step <= projection->step_us * 1500) {
-                report_freshness_locked(false);
+            ++mapping_epoch_;
+            video_mapping_ = {};
+            if (continuity == Continuity::phase_change || was_suspect) { basis_uncertain_ = true; }
+            invalidate_mapping_locked();
+        } else {
+            if (continuity == Continuity::suspect || was_suspect) { invalidate_mapping_locked(); }
+            if (freshness_unknown_ && !recovery_deadline_ && projection && last_paced_arrival_) {
+                // A fallback key can restart decode. Keep freshness unknown until
+                // another timestamp advances at a cadence consistent with ingress.
+                const auto ingress_step = arrival - *last_paced_arrival_;
+                if (ingress_step >= projection->step_us * 500 && ingress_step <= projection->step_us * 1500) {
+                    report_freshness_locked(false);
+                }
             }
         }
         last_paced_arrival_ = header.peer_timestamp_us != 0 ? std::optional{arrival} : std::nullopt;
-        held.mapping = mapping_;
+        if (header.peer_timestamp_us != 0 && continuity == Continuity::steady) {
+            held.mapping = MappedStamp{mapping_epoch_, static_cast<std::uint64_t>(header.timestamp.count)
+                                                       - header.peer_timestamp_us * 1'000};
+        }
         held.ingress = std::min(point(arrival), held.arrived);
         held.content = std::min(point(header.timestamp.count),
                                 held.arrived + std::chrono::nanoseconds{VideoContentClock::kMaxLeadNs});
@@ -1272,7 +1298,6 @@ private:
         if (applied.capped) { note_capped_locked(applied.requested); }
         if (by) { note_due_release_locked(item, applied.hold, now_locked(), by); }
         note_released_locked(item, applied.hold);
-        if (pacing_) { note_mapping_locked(item); }
         if (release_log_) {
             // Finished with the frame id in deliver_locked, where it is assigned.
             releasing_ = ReleaseRecord{0, static_cast<std::uint64_t>(item.header.timestamp.count),
@@ -1283,7 +1308,7 @@ private:
         try {
             return deliver_locked(lock, protocol::MessageView{item.header, item.payload},
                                   item.stream_epoch, item.frame_id, item.keyframe,
-                                  freshness, item.idr);
+                                  freshness, item.idr, item.mapping);
         } catch (const std::bad_alloc&) {
             record_drop("release_error", frame_cadence(profile_));
             throw;
@@ -1436,6 +1461,7 @@ private:
         std::uint64_t timestamp_ns{};
         bool idr{false};
         std::uint64_t stream_epoch{};
+        std::optional<MappedStamp> mapping{};
         std::vector<std::uint8_t> payload{};
         std::optional<protocol::VideoProfile> profile{};
         std::chrono::steady_clock::time_point enqueued_at{};
@@ -1477,6 +1503,7 @@ private:
                                 std::uint64_t timestamp_ns,
                                 bool is_idr,
                                 std::uint64_t stream_epoch,
+                                std::optional<MappedStamp> mapping,
                                 std::vector<std::uint8_t> payload,
                                 const std::optional<protocol::VideoProfile>& profile,
                                 std::chrono::steady_clock::time_point now,
@@ -1485,7 +1512,7 @@ private:
         const bool starting_hold = pending_queue_.empty();
         pending_bytes_ += payload.size();
         pending_queue_.push_back(PendingAccessUnit{
-            sequence, timestamp_ns, is_idr, stream_epoch, std::move(payload), profile, now,
+            sequence, timestamp_ns, is_idr, stream_epoch, mapping, std::move(payload), profile, now,
             freshness, decoder_start});
         ++hold_episode_units_;
         hold_peak_bytes_ = std::max(hold_peak_bytes_, pending_bytes_);
@@ -1500,7 +1527,8 @@ private:
 
     void note_au_sent_locked(bool is_idr,
                              std::uint64_t au_epoch,
-                             std::chrono::steady_clock::time_point now) {
+                             std::chrono::steady_clock::time_point now,
+                             std::optional<MappedStamp> mapping) {
         had_backpressure_ = false;
         replaced_consumer_ = false;
         armed_late_consumer_ = false;
@@ -1524,6 +1552,7 @@ private:
                 }
             }
         }
+        if (pacing_) { note_mapping_locked(mapping); }
         ++units_;
         if (!has_sent_report_ || units_ - last_sent_report_unit_ >= frame_cadence(profile_)) {
             has_sent_report_ = true;
@@ -1549,19 +1578,29 @@ private:
                ",\"av_role_offset_ms\":" + role_offset_locked();
     }
 
-    // #256: a released frame's stamp (the content time the signed A/V pairs
-    // use) minus its phone time, over the frames released since the last
-    // video_sent.
-    void note_mapping_locked(const DelayedMessage& item) noexcept {
+    void invalidate_mapping_locked() {
+        video_mapping_.broken = true;
+        role_offset_ = "null";
+    }
+
+    void reset_mapping_locked() {
+        ++mapping_epoch_;
+        video_mapping_ = {};
+        last_role_basis_.reset();
+        basis_uncertain_ = false;
+        invalidate_mapping_locked();
+    }
+
+    // #259: old or suspect AUs can still reach the decoder. They cannot
+    // establish the reference for the current mapping or close a valid interval.
+    void note_mapping_locked(std::optional<MappedStamp> mapping) {
         auto& m = video_mapping_;
-        const auto mapped = static_cast<std::uint64_t>(item.header.timestamp.count)
-            - item.header.peer_timestamp_us * 1'000;
-        // Compared with the last release: the frame that restarted the mapping
-        // may have been dropped from the hold.
-        if (m.mapping != item.mapping) {
-            m.mapping = item.mapping;
-            m.broken = true;
+        if (!mapping || mapping->epoch != mapping_epoch_
+            || pacing_->continuity() == VideoContentClock::Continuity::suspect) {
+            invalidate_mapping_locked();
+            return;
         }
+        const auto mapped = mapping->offset;
         const auto previous = std::exchange(m.last, mapped);
         // A broken interval is not summed: the phone's times are arbitrary, and
         // the next one starts from this frame's value.
@@ -1586,8 +1625,8 @@ private:
     // How much later (positive) media audio is stamped than video for equal
     // phone times, over the interval since the last video_sent: the mean of
     // (audio content - phone time) of its writes minus that of (stamp - phone
-    // time) of its released frames, i.e. what the signed pairs of that
-    // interval assume. "null" when either mapping restarted in the interval
+    // time) of its dispatched frames, i.e. what the signed pairs of that
+    // interval assume. "null" when either mapping is suspect or restarted
     // (a VideoContentClock restart, a frame without a phone time, a new
     // session or generation, reset(); an audio gap, re-anchor or clear), moved
     // by more than kMaxMappingMoveNs in it (counted from the interval before's
@@ -1600,12 +1639,21 @@ private:
         video_mapping_.broken = false;
         const auto audio = audio_mapping_source_ ? audio_mapping_source_() : std::nullopt;
         ++role_offset_reports_;
-        if (video.broken || video.count < kMinMappedFrames || video.high - video.low > kMaxMappingMoveNs
-            || !audio) {
-            role_offset_ = "null";
-        } else {
+        role_offset_ = "null";
+        if (!video.broken && video.count >= kMinMappedFrames && video.high - video.low <= kMaxMappingMoveNs
+            && audio && pacing_->continuity() != VideoContentClock::Continuity::suspect) {
             const auto mean = video.reference + static_cast<std::uint64_t>(video.sum / video.count);
-            role_offset_ = std::to_string(static_cast<std::int64_t>(*audio - mean) / 1'000'000);
+            const auto basis = *audio - mean;
+            // A video-only clock step invalidates the equal-phone-time
+            // comparison. A return to the prior phase or a matching audio
+            // shift lets both roles corroborate their prior relationship.
+            if (!basis_uncertain_ || (last_role_basis_
+                && static_cast<std::uint64_t>(basis - *last_role_basis_ + kBasisToleranceNs)
+                    <= 2 * kBasisToleranceNs)) {
+                last_role_basis_ = basis;
+                basis_uncertain_ = false;
+                role_offset_ = std::to_string(static_cast<std::int64_t>(basis) / 1'000'000);
+            }
         }
         return role_offset_;
     }
@@ -1720,13 +1768,14 @@ private:
             case ipc::TrySendStatus::sent: {
                 const bool was_idr = front.idr;
                 const std::uint64_t front_epoch = front.stream_epoch;
+                const auto mapping = front.mapping;
                 pending_bytes_ -= front.payload.size();
                 pending_queue_.pop_front();
                 const bool resync_due =
                     resync_after_pending_epoch_.has_value() &&
                     *resync_after_pending_epoch_ == stream_epoch_;
                 const bool credit_ok = !resync_due;
-                note_au_sent_locked(was_idr && credit_ok, front_epoch, now);
+                note_au_sent_locked(was_idr && credit_ok, front_epoch, now, mapping);
                 if (pending_queue_.empty()) {
                     const auto held_units = hold_episode_units_;
                     const auto held_bytes = hold_peak_bytes_;
@@ -1974,7 +2023,6 @@ private:
         std::uint32_t count{};
         bool broken{true};               // the first interval after a (re)start
         std::optional<std::uint64_t> last{}; // the newest value of a continued mapping
-        std::uint64_t mapping{};             // the newest released frame's
     };
     static constexpr std::uint32_t kMinMappedFrames = 10;
     // A record interval over which the video mapping moved more is withheld
@@ -1984,7 +2032,10 @@ private:
     // about a fifth of this there.
     static constexpr std::int64_t kMaxMappingMoveNs = 10'000'000;
     RoleMapping video_mapping_{};
-    std::uint64_t mapping_{};
+    std::uint64_t mapping_epoch_{};
+    static constexpr std::uint64_t kBasisToleranceNs = 30'000'000;
+    std::optional<std::uint64_t> last_role_basis_{};
+    bool basis_uncertain_{};
     std::uint64_t role_offset_reports_{};
     std::string role_offset_{"null"};
     std::function<std::optional<std::uint64_t>()> audio_mapping_source_{};
