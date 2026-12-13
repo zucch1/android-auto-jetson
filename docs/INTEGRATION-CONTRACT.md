@@ -205,7 +205,7 @@ The active registered consumer can set the screen description the packaged super
 
 How consumer values and operator flags combine:
 
-- The supervisor's `--screen-*` flags (same fields and rules as `aa-wired-receiver`, in the pixels of the reference profile: the first entry of `--video-profiles`; without that flag, the first profile of the default ranking. `GetDisplayDescription` reports it as `reference.width` and `reference.height`) define the default. Without flags the default is `density` 160 and nothing else.
+- The supervisor's `--screen-*` flags (same fields and rules as `aa-wired-receiver`, in the pixels of the reference profile: the first entry of `--video-profiles` that phones are offered, after refused entries such as H.264 at 1440p are dropped; without that flag, the first profile of the default ranking. Startup refuses pixel-valued `--screen-*` flags when the first written entry is dropped. `GetDisplayDescription` reports the reference as `reference.width` and `reference.height`; clients should use those values rather than parse `--video-profiles` themselves) define the default. Without flags the default is `density` 160 and nothing else.
 - Each key the consumer sends replaces that one operator field. A key the consumer leaves out keeps the operator value. Each call replaces the whole consumer request, so an empty map returns every field to the operator value.
 - Pixel values are scaled from the given stream size to the reference profile, then to each profile a session offers, rounding half up per axis.
 - `ui_theme`, `decoder_additional_depth` and ui margins are not part of this method. Day and night use `SetDayNight` and the night-mode sensor (see [Day/night](#daynight), #343). Margins stay with `SetContentMargins`, and they are applied on top of the description.
@@ -223,7 +223,7 @@ The supervisor saves the request in `display-description` in its state directory
 
 | Keys | Meaning |
 | --- | --- |
-| `reference.width`, `reference.height` | The reference profile: the first entry of `--video-profiles` (or of the default ranking). It does not change between sessions. `default.*` and `planned.*` pixel values are in its pixels. |
+| `reference.width`, `reference.height` | The reference profile: the first offered entry of `--video-profiles`, after refused entries are dropped (or the first profile of the default ranking). It can differ from the first written entry, so clients should read these fields. It does not change between sessions. `default.*` and `planned.*` pixel values are in its pixels. |
 | `takes_effect` | `next_session`. |
 | `apply_class`, `apply_class.*` | Since `1.10.0`, how `ApplySettingsNow` applies the description: `apply_class` is `reconnect` (a new phone session), and `apply_class.density`, `.real_density`, `.pixel_aspect_ratio_e4`, `.width_margin`, `.height_margin`, `.content_insets` and `.stable_content_insets` give each field's class: `live` for the two insets, `reconnect` for the rest. |
 | `experimental_geometry` | Same as the capability key. |
