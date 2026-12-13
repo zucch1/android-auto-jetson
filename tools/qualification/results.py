@@ -237,6 +237,9 @@ def audio_playout(metrics: Document, seconds: int) -> None:
     """
     for name, _ in aa_audio_gate.LOSS_COMPONENTS:
         require(metrics.child(name).integer('value') == 0, 'PERF_AUDIO_LOSS:' + name)
+    # The exported loss amounts must agree: no lost chunks, frames or ms either.
+    for name in ('audio_stall_dropped_chunks', 'audio_catch_up_frames', 'audio_catch_up_ms'):
+        require(metrics.child(name).number('value') == 0, 'PERF_AUDIO_LOSS:' + name)
     lost = metrics.child('audio_loss_sources')
     lost.equal('gated', True)
     lost.equal('status', 'PASS')

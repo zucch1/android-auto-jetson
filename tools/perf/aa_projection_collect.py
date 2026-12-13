@@ -559,6 +559,9 @@ _STALL_SURVIVED = frozenset({"write_returned", "sink_reopened"})
 _PLAYOUT_KEYS = ("audio_playout_underruns", "audio_playout_overflows", "audio_stop_discards",
                  "audio_stop_discarded_chunks", "audio_trimmed_frames")
 # envelope -> (lifetime field, target, minimum valid value) for peak counters.
+# Counters whose positive value proves lost audio even beside a doubtful record.
+_PLAYOUT_LOSS_COUNTS = frozenset({"audio_playout_overflows", "audio_stop_discards",
+                                  "audio_stop_discarded_chunks", "audio_trimmed_frames"})
 _PLAYOUT_LIFETIME = {"audio_playout_underrun": ("underruns_lifetime", "audio_playout_underruns", 1),
                      "media_timing": ("frames_trimmed", "audio_trimmed_frames", 0)}
 
@@ -603,10 +606,16 @@ class EventParser:
             "audio_playout_underruns": 0, "audio_playout_overflows": 0, "audio_stop_discards": 0,
             "audio_stop_discarded_chunks": 0, "audio_trimmed_frames": 0,
         }
-        # Playout counters made unknown after the metrics froze, and lifetime
-        # peaks of in-window records read then (merged at export).
+        # Playout counters (#186), finished by playout_counters(): those with a
+        # doubtful record (unknown), lifetime peaks and per-record counts of
+        # in-window records read after the metrics froze (merged at export),
+        # and the receiver's lifetime trim total from the earliest media_timing
+        # emitted at or after the window end, the only reading that certifies
+        # zero trims (a periodic in-window snapshot can miss a tail trim).
         self.playout_unknown: set[str] = set()
         self.playout_late: dict[str, int] = {}
+        self.playout_late_counts: dict[str, int] = {}
+        self.trim_boundary: tuple[int, int] | None = None  # (emit_ns, frames_trimmed)
         # Catch-up loss (#154), from the receiver's running lifetime totals:
         # (events, frames, rate) of the newest record, None once malformed.
         self.catch_up: tuple[int, int, int] | None = (0, 0, 0)
@@ -690,14 +699,15 @@ class EventParser:
         the worker stopped) and a trim (``media_timing.frames_trimmed``: drift
         head trims on the legacy arrival model, overflow cuts on playout) lose
         phone audio. Applies the measurement cutoff itself: a record emitted
-        after the window is ignored (the shutdown drain), one with no emission
-        time or a count read after the metrics froze makes its counter unknown,
-        and a lifetime peak read then merges at export. A malformed value makes
-        its counter unknown.
+        after the window is not counted (the shutdown drain), but a trim total
+        emitted then is kept as the boundary reading; an in-window record read
+        after the metrics froze still counts (merged at export); a record with
+        no emission time, or a malformed value, makes its counter unknown.
+        Nothing here touches invalid_telemetry, so wired verdicts cannot change.
         """
-        lifetime = _PLAYOUT_LIFETIME.get(envelope)  # type: ignore[arg-type]
         if envelope == "media_timing" and "frames_trimmed" not in event:
-            return  # an older media_timing record without the field: nothing to account
+            return  # an older media_timing record without the field: no evidence either way
+        lifetime = _PLAYOUT_LIFETIME.get(envelope)  # type: ignore[arg-type]
         if lifetime is None and envelope not in ("audio_playout_overflow", "audio_stop_discarded"):
             return
         if lifetime is not None:
@@ -707,45 +717,73 @@ class EventParser:
         else:
             targets = {"audio_stop_discards", "audio_stop_discarded_chunks"}
         late = False
+        raw = event.get(lifetime[0]) if lifetime is not None else None
+        valid = lifetime is not None and not isinstance(raw, bool) and isinstance(raw, int) \
+            and raw >= lifetime[2]
         if self.cutoff_ns is not None:
             stamp = aa_log_integrity.emit_ns(event)
             if stamp is None:
-                self._playout_unknown(targets)
+                self.playout_unknown |= targets
                 return
             if stamp > self.cutoff_ns:
+                if envelope == "media_timing" and valid and (
+                        self.trim_boundary is None or stamp < self.trim_boundary[0]):
+                    self.trim_boundary = (stamp, raw)  # type: ignore[assignment]
                 return
             late = self.video_measurements.frozen
         if lifetime is not None:
-            field, target, minimum = lifetime
-            raw = event.get(field)
-            if isinstance(raw, bool) or not isinstance(raw, int) or raw < minimum:
-                self._playout_unknown(targets)
+            target = lifetime[1]
+            if not valid:
+                self.playout_unknown |= targets
             elif late:
-                self.playout_late[target] = max(self.playout_late.get(target, raw), raw)
-            elif self.metrics[target] is not None:
-                self.metrics[target] = max(int(self.metrics[target]), raw)
-            return
-        if late:
-            self._playout_unknown(targets)  # a count cannot merge after the freeze
+                self.playout_late[target] = max(self.playout_late.get(target, raw), raw)  # type: ignore[arg-type]
+            else:
+                self.metrics[target] = max(int(self.metrics[target] or 0), raw)  # type: ignore[arg-type]
             return
         if envelope == "audio_playout_overflow":
-            self._count("audio_playout_overflows", 1)
+            self._count("audio_playout_overflows", 1, late)
             return
-        self._count("audio_stop_discards", 1)
+        self._count("audio_stop_discards", 1, late)
         chunks = event.get("chunks")
         if isinstance(chunks, int) and not isinstance(chunks, bool) and chunks >= 0:
-            self._count("audio_stop_discarded_chunks", chunks)
+            self._count("audio_stop_discarded_chunks", chunks, late)
         else:
-            self._playout_unknown({"audio_stop_discarded_chunks"})
+            self.playout_unknown.add("audio_stop_discarded_chunks")
 
-    def _playout_unknown(self, targets: set[str]) -> None:
-        self.playout_unknown |= targets
-        for target in targets:
-            self.metrics[target] = None
+    def _count(self, target: str, amount: int, late: bool) -> None:
+        if late:  # a distinct in-window record read after the freeze: merged at export
+            self.playout_late_counts[target] = self.playout_late_counts.get(target, 0) + amount
+        else:
+            self.metrics[target] = int(self.metrics[target] or 0) + amount
 
-    def _count(self, target: str, amount: int) -> None:
-        if self.metrics[target] is not None:
-            self.metrics[target] = int(self.metrics[target]) + amount
+    def playout_counters(self, frozen: dict) -> dict[str, int | None]:
+        """The exported playout counters from the frozen ones and later evidence.
+
+        A known loss stays known: a positive count, even with a doubtful
+        record beside it, is a lower bound and fails the zero-loss rule. A
+        counter with a doubtful record and no known positive is unknown. With
+        a cutoff, trims are certified zero only by the boundary reading (the
+        lifetime total at or after the window end; trims just after the end
+        count too, erring toward FAIL); without one they are unknown.
+        """
+        out: dict[str, int | None] = {}
+        for target in _PLAYOUT_KEYS:
+            value = frozen.get(target)
+            value = None if value is None else int(value)
+            if target in self.playout_late and value is not None:
+                value = max(value, self.playout_late[target])
+            if target in self.playout_late_counts:
+                value = (value or 0) + self.playout_late_counts[target]
+            if target in self.playout_unknown and not (
+                    target in _PLAYOUT_LOSS_COUNTS and value):
+                value = None
+            out[target] = value
+        if self.cutoff_ns is not None:
+            trims = out["audio_trimmed_frames"]
+            if not trims:
+                out["audio_trimmed_frames"] = (
+                    None if self.trim_boundary is None else self.trim_boundary[1])
+        return out
 
     def _media_dropped(self, event: dict) -> None:
         counters = [event.get(key) for key in ("rate_limited", "backpressure")]
@@ -1806,12 +1844,10 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             continue
         prior = events.get(target)
         events[target] = value if prior is None else max(prior, value)
-    # Playout counters (#186): late lifetime peaks merge, doubtful ones are unknown.
-    for target, value in parser.playout_late.items():
-        if events.get(target) is not None:
-            events[target] = max(int(events[target]), value)
-    for target in parser.playout_unknown:
-        events[target] = None
+    # Playout counters (#186): late in-window evidence merges, doubtful ones
+    # are unknown unless they already show a loss, and zero trims need the
+    # boundary reading (EventParser.playout_counters).
+    events.update(parser.playout_counters(events))
     if parser.late_targets:
         invalid_telemetry = sorted(set(invalid_telemetry) | parser.late_targets
                                    | {"late_in_window_telemetry"})

@@ -182,30 +182,31 @@ def parse(lines: list[str]) -> collector.EventParser:
     return parser
 
 
+def counters(parser: collector.EventParser) -> dict:
+    """What the collector exports: the frozen metrics finished by the parser."""
+    return parser.playout_counters(parser.metrics)
+
+
 UNDERRUN = '{"event":"audio_playout_underrun","underruns_lifetime":%s,"late_ms":8.3,"depth_ms":120}'
 TIMING = '{"event":"media_timing","audio_latency_ms":40.0,"frames_trimmed":%s,"frames_caught_up":0}'
 
 
 def test_collector_counts_underruns_overflows_stop_discards_and_trims() -> None:
-    empty = parse([])
+    empty = counters(parse([]))
     for key in collector._PLAYOUT_KEYS:
-        assert empty.metrics[key] == 0, (key, empty.metrics)
+        assert empty[key] == 0, (key, empty)
     # Underruns and trims from lifetime totals: a record the media log lost is restored.
-    parser = parse([UNDERRUN % 1, UNDERRUN % 3, TIMING % 240, TIMING % 480,
-                    '{"event":"audio_playout_overflow","frames":96,"frames_lifetime":96,"depth_ms":400}',
-                    '{"event":"audio_stop_discarded","role":1,"chunks":2}',
-                    '{"event":"audio_stop_discarded","role":null,"chunks":1,"frames":512}'])
-    assert parser.metrics["audio_playout_underruns"] == 3, parser.metrics
-    assert parser.metrics["audio_trimmed_frames"] == 480, parser.metrics
-    assert parser.metrics["audio_playout_overflows"] == 1, parser.metrics
-    assert parser.metrics["audio_stop_discards"] == 2, parser.metrics
-    assert parser.metrics["audio_stop_discarded_chunks"] == 3, parser.metrics
-    assert parser.invalid_telemetry == []
+    found = counters(parse([UNDERRUN % 1, UNDERRUN % 3, TIMING % 240, TIMING % 480,
+                            '{"event":"audio_playout_overflow","frames":96,"frames_lifetime":96,"depth_ms":400}',
+                            '{"event":"audio_stop_discarded","role":1,"chunks":2}',
+                            '{"event":"audio_stop_discarded","role":null,"chunks":1,"frames":512}']))
+    assert found == {"audio_playout_underruns": 3, "audio_trimmed_frames": 480, "audio_playout_overflows": 1,
+                     "audio_stop_discards": 2, "audio_stop_discarded_chunks": 3}, found
     # A catch-up's frames_lifetime is not an overflow, underrun or trim.
-    caught = parse(['{"event":"audio_catch_up","frames":480,"rate":48000,'
-                    '"events_lifetime":1,"frames_lifetime":480}'])
+    caught = counters(parse(['{"event":"audio_catch_up","frames":480,"rate":48000,'
+                             '"events_lifetime":1,"frames_lifetime":480}']))
     for key in ("audio_playout_overflows", "audio_playout_underruns", "audio_trimmed_frames"):
-        assert caught.metrics[key] == 0, (key, caught.metrics)
+        assert caught[key] == 0, (key, caught)
 
 
 def test_collector_malformed_playout_records_are_unknown_not_invalid_telemetry() -> None:
@@ -214,42 +215,93 @@ def test_collector_malformed_playout_records_are_unknown_not_invalid_telemetry()
     for line in ('{"event":"audio_playout_underrun","late_ms":8.3}', UNDERRUN % 0, UNDERRUN % -1,
                  UNDERRUN % "true"):
         parser = parse([line])
-        assert parser.metrics["audio_playout_underruns"] is None, (line, parser.metrics)
+        assert counters(parser)["audio_playout_underruns"] is None, line
         assert parser.invalid_telemetry == [], (line, parser.invalid_telemetry)
         # Sticky: a later valid record does not restore a doubtful count.
         parser._consume(UNDERRUN % 2)
-        assert parser.metrics["audio_playout_underruns"] is None, line
+        assert counters(parser)["audio_playout_underruns"] is None, line
     parser = parse([TIMING % -5])
-    assert parser.metrics["audio_trimmed_frames"] is None and parser.invalid_telemetry == []
+    assert counters(parser)["audio_trimmed_frames"] is None and parser.invalid_telemetry == []
     parser = parse(['{"event":"audio_stop_discarded","role":1,"chunks":"x"}'])
-    assert parser.metrics["audio_stop_discarded_chunks"] is None
-    assert parser.metrics["audio_stop_discards"] == 1 and parser.invalid_telemetry == []
+    assert counters(parser)["audio_stop_discarded_chunks"] is None
+    assert counters(parser)["audio_stop_discards"] == 1 and parser.invalid_telemetry == []
 
 
-def frozen_parser() -> collector.EventParser:
+def windowed(*, frozen: bool = False) -> collector.EventParser:
     parser = collector.EventParser()
     parser.cutoff_ns = 1_000
-    parser.video_measurements.frozen = True  # the final poll, after the metrics froze
+    parser.video_measurements.frozen = frozen  # True: the final poll, after the metrics froze
     return parser
 
 
-def test_collector_after_cutoff_merges_peaks_and_never_invalidates() -> None:
-    parser = frozen_parser()
-    parser._consume('{"event":"audio_playout_underrun","underruns_lifetime":2,"emit_ns":900}')
-    parser._consume('{"event":"media_timing","frames_trimmed":96,"emit_ns":950}')
+def stamped(template: str, value: object, emit_ns: int) -> str:
+    return (template % value)[:-1] + ',"emit_ns":%d}' % emit_ns
+
+
+def test_zero_trims_need_a_reading_at_or_after_the_window_end() -> None:
+    # #417 review round 2: media_timing is periodic (every 50 chunks), so the
+    # last in-window snapshot can miss a tail trim. Zero is certified only by
+    # the lifetime total emitted at or after the window end.
+    tail = windowed()
+    tail._consume(stamped(TIMING, 0, 900))
+    tail._consume(stamped(TIMING, 480, 1_100))  # the trim happened at ~950
+    assert counters(tail)["audio_trimmed_frames"] == 480, counters(tail)
+    # Without a boundary reading zero cannot be certified: unknown (wireless BLOCKED).
+    none = windowed()
+    none._consume(stamped(TIMING, 0, 900))
+    assert counters(none)["audio_trimmed_frames"] is None, counters(none)
+    assert none.invalid_telemetry == [] and none.late_targets == set()
+    # A clean boundary reading certifies zero; the earliest one counts.
+    clean = windowed(frozen=True)
+    clean._consume(stamped(TIMING, 0, 900))
+    clean._consume(stamped(TIMING, 0, 1_050))
+    clean._consume(stamped(TIMING, 96, 9_000))  # a trim long after the window
+    assert counters(clean)["audio_trimmed_frames"] == 0, counters(clean)
+    # A known in-window trim stays a loss whatever the boundary says.
+    known = windowed()
+    known._consume(stamped(TIMING, 240, 900))
+    assert counters(known)["audio_trimmed_frames"] == 240
+
+
+def test_in_window_loss_read_in_the_final_poll_still_counts() -> None:
+    # #417 review round 2: a well-formed in-window loss record read after the
+    # metrics froze is a confirmed loss (FAIL), not unknown (BLOCKED).
+    parser = windowed(frozen=True)
+    parser._consume(stamped(UNDERRUN, 2, 900))
+    parser._consume(stamped(TIMING, 0, 1_100))
     parser._consume('{"event":"audio_stop_discarded","role":null,"chunks":4,"emit_ns":2000}')
-    assert parser.playout_late == {"audio_playout_underruns": 2, "audio_trimmed_frames": 96}
-    assert parser.metrics["audio_stop_discards"] == 0  # the shutdown drain is after the window
-    # #417 review: an in-window stop discard read only now makes the count
-    # unknown (wireless BLOCKED) without touching invalid_telemetry (wired).
+    found = counters(parser)
+    assert found["audio_playout_underruns"] == 2 and found["audio_stop_discards"] == 0, found
     parser._consume('{"event":"audio_stop_discarded","role":1,"chunks":1,"emit_ns":950}')
-    assert {"audio_stop_discards", "audio_stop_discarded_chunks"} <= parser.playout_unknown
+    parser._consume('{"event":"audio_playout_overflow","frames":9,"frames_lifetime":9,"emit_ns":960}')
+    found = counters(parser)
+    assert found["audio_stop_discards"] == 1 and found["audio_stop_discarded_chunks"] == 1, found
+    assert found["audio_playout_overflows"] == 1, found
     assert parser.late_targets == set() and parser.invalid_telemetry == []
-    parser._consume('{"event":"audio_playout_underrun","underruns_lifetime":-3,"emit_ns":960}')
-    assert "audio_playout_underruns" in parser.playout_unknown
-    unstamped = frozen_parser()
+    # A known loss survives a doubtful record of the same kind (a lower bound).
+    parser._consume('{"event":"audio_playout_overflow","frames":1,"frames_lifetime":10}')  # no emit_ns
+    assert counters(parser)["audio_playout_overflows"] == 1
+    # A doubtful record with no known loss is unknown; a bad underrun lifetime too.
+    unstamped = windowed(frozen=True)
     unstamped._consume('{"event":"audio_playout_overflow","frames":1,"frames_lifetime":1}')
-    assert unstamped.playout_unknown == {"audio_playout_overflows"} and unstamped.late_targets == set()
+    assert counters(unstamped)["audio_playout_overflows"] is None
+    parser._consume(stamped(UNDERRUN, -3, 970))
+    assert counters(parser)["audio_playout_underruns"] is None
+
+
+def test_reporter_fails_the_final_poll_loss_and_blocks_the_unbounded_trim() -> None:
+    # The two round-2 cases end to end through the report.
+    late = windowed(frozen=True)
+    late._consume(stamped(TIMING, 0, 1_100))
+    late._consume('{"event":"audio_stop_discarded","role":1,"chunks":1,"emit_ns":950}')
+    doc = judged(capture("wireless", **counters(late)))
+    assert doc["verdict"] == "FAIL" and violation(doc, "audio_loss_sources"), doc["blocked_on"]
+    unbounded = windowed()
+    unbounded._consume(stamped(TIMING, 0, 900))
+    doc = judged(capture("wireless", **counters(unbounded)))
+    assert doc["verdict"] == "BLOCKED" and "audio_loss_sources" in doc["blocked_on"], doc["blocked_on"]
+    wired = judged(capture("wired", **counters(unbounded)))
+    assert wired["verdict"] == "PASS", (wired["violations"], wired["blocked_on"])
 
 
 if __name__ == "__main__":
