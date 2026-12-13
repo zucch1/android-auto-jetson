@@ -47,13 +47,20 @@ public:
         std::int64_t drift_ns{};         // envelope since the last restart
     };
 
+    enum class Continuity { steady, suspect, phase_change };
+
     // Arrivals are monotonic-clock nanoseconds; a phone time of 0 is missing.
     // The content time is at most max_lead_ns after the arrival (but for 1 ns
-    // steps that keep the order).
+    // steps that keep the order). Offset telemetry opts into the sub-2 s
+    // continuity check before using stamps from this mapping.
     [[nodiscard]] std::int64_t map(std::uint64_t phone_us, std::int64_t arrival_ns,
-                                   std::int64_t max_lead_ns = kMaxLeadNs) noexcept {
+                                   std::int64_t max_lead_ns = kMaxLeadNs,
+                                   bool watch_steps = false) noexcept {
         max_lead_ns = std::clamp<std::int64_t>(max_lead_ns, 0, kMaxLeadNs);
-        auto stamped = phone_us != 0 ? envelope_time(phone_us, arrival_ns, max_lead_ns) : restart(0, arrival_ns);
+        continuity_ = Continuity::steady;
+        auto stamped = phone_us != 0 ? envelope_time(phone_us, arrival_ns, max_lead_ns, watch_steps)
+                                     : restart(0, arrival_ns);
+        last_arrival_ns_ = arrival_ns;
         // The decoder needs strictly increasing, unique timestamps.
         if (last_content_ && stamped <= *last_content_) { stamped = *last_content_ + 1; }
         last_content_ = stamped;
@@ -66,9 +73,12 @@ public:
     void reset() noexcept {
         if (last_phone_us_ != 0) { ++stats_.resets; }
         last_phone_us_ = 0;
+        candidate_.reset();
+        continuity_ = Continuity::steady;
     }
 
     [[nodiscard]] const Stats& stats() const noexcept { return stats_; }
+    [[nodiscard]] Continuity continuity() const noexcept { return continuity_; }
     [[nodiscard]] std::int64_t take_peak() noexcept {
         const auto peak = stats_.peak_lateness_ns;
         stats_.peak_lateness_ns = stats_.lateness_ns;
@@ -76,6 +86,48 @@ public:
     }
 
 private:
+    // A phase change must survive several arrivals. Keep the old lower envelope
+    // while testing it. A late residual without a phone gap can be a queue
+    // building up or a longer path: phone cadence varies by tens of ms over
+    // Wi-Fi (25-66 ms in the A26 capture), so only a gap past kLatePhoneGapNs
+    // counts as one. A backward step smaller than the arrival gap it lands in
+    // looks like a stall and is only caught above kAmbiguousGapNs.
+    static constexpr std::int64_t kPhaseToleranceNs = 50'000'000;
+    static constexpr std::int64_t kAmbiguousGapNs = 200'000'000;
+    static constexpr std::int64_t kLatePhoneGapNs = 100'000'000;
+    struct Candidate final {
+        std::int64_t offset;
+        std::int64_t limit; // suspect side of the old envelope
+        unsigned samples{1};
+    };
+
+    [[nodiscard]] Continuity observe_phase(std::int64_t offset, std::int64_t least,
+                                           std::int64_t delta_ns, std::int64_t arrival_delta_ns) noexcept {
+        if (candidate_) {
+            auto& c = *candidate_;
+            const bool early = c.offset < c.limit;
+            if ((early && offset >= c.limit) || (!early && offset <= c.limit)) {
+                candidate_.reset();
+            } else {
+                if (offset < c.offset - kPhaseToleranceNs || offset > c.offset + kPhaseToleranceNs) {
+                    c.offset = offset;
+                    c.samples = 1;
+                } else if (++c.samples == 3) {
+                    return Continuity::phase_change;
+                }
+                return Continuity::suspect;
+            }
+        }
+        const auto residual = arrival_delta_ns - delta_ns;
+        const auto late_threshold = delta_ns > kLatePhoneGapNs ? kPhaseToleranceNs : kAmbiguousGapNs;
+        if (residual < -kPhaseToleranceNs && offset < least - kPhaseToleranceNs) {
+            candidate_ = Candidate{offset, least - kPhaseToleranceNs};
+        } else if (residual > late_threshold && offset > least + late_threshold) {
+            candidate_ = Candidate{offset, least + late_threshold};
+        }
+        return candidate_ ? Continuity::suspect : Continuity::steady;
+    }
+
     // `spacing`: the least time after the content time before.
     [[nodiscard]] std::int64_t restart(std::uint64_t phone_us, std::int64_t arrival_ns,
                                        std::int64_t spacing = 1, std::int64_t max_lead_ns = 0) noexcept {
@@ -94,30 +146,55 @@ private:
     }
 
     [[nodiscard]] std::int64_t envelope_time(std::uint64_t phone_us, std::int64_t arrival_ns,
-                                             std::int64_t max_lead_ns) noexcept {
+                                             std::int64_t max_lead_ns, bool watch_steps) noexcept {
         if (last_phone_us_ == 0) { return restart(phone_us, arrival_ns, 1, max_lead_ns); }
         // Modular difference: a counter that wraps at 2^64 keeps advancing.
         const auto delta_us = static_cast<std::int64_t>(phone_us - last_phone_us_);
+        const auto arrival_delta_ns = arrival_ns - last_arrival_ns_;
         constexpr std::int64_t kMaxDeltaUs = 60'000'000;
-        if (delta_us <= 0 || delta_us > kMaxDeltaUs) { return restart(phone_us, arrival_ns, 1, max_lead_ns); }
+        if (delta_us <= 0 || delta_us > kMaxDeltaUs) {
+            // Measure the residual before restart clears the old mapping. Use
+            // microseconds here so even an implausible phone delta fits.
+            const auto elapsed_us = arrival_delta_ns / 1'000;
+            constexpr auto tolerance_us = kPhaseToleranceNs / 1'000;
+            const bool phase_change = watch_steps && (delta_us < elapsed_us - tolerance_us
+                                                  || delta_us > elapsed_us + tolerance_us);
+            const auto stamped = restart(phone_us, arrival_ns, 1, max_lead_ns);
+            if (phase_change) { continuity_ = Continuity::phase_change; }
+            return stamped;
+        }
         const auto delta_ns = delta_us * 1'000;
         const auto since_origin = arrival_ns - origin_ns_;
         const auto offset = since_origin - (phone_ns_ + delta_ns);
         const auto least = window_.least(since_origin);
-        if (!least || offset > envelope_ns_ + kMaxLateNs) { return restart(phone_us, arrival_ns, 1, max_lead_ns); }
+        if (watch_steps) {
+            // A gap can age out the entire window before this frame arrives.
+            const auto prior_least = least ? least : window_.least(last_arrival_ns_ - origin_ns_);
+            if (prior_least) { continuity_ = observe_phase(offset, *prior_least, delta_ns, arrival_delta_ns); }
+        }
+        if (continuity_ == Continuity::phase_change || !least || offset > envelope_ns_ + kMaxLateNs) {
+            const auto continuity = continuity_;
+            const auto stamped = restart(phone_us, arrival_ns, 1, max_lead_ns);
+            if (continuity != Continuity::steady) { continuity_ = Continuity::phase_change; }
+            return stamped;
+        }
         if (offset < *least - kMaxEarlyNs) {
-            return restart(phone_us, arrival_ns, std::min(delta_ns, spacing_ns_), max_lead_ns);
+            const auto continuity = continuity_;
+            const auto stamped = restart(phone_us, arrival_ns, std::min(delta_ns, spacing_ns_), max_lead_ns);
+            if (continuity == Continuity::suspect) { continuity_ = Continuity::phase_change; }
+            return stamped;
         }
         last_phone_us_ = phone_us;
         if (delta_ns <= kMaxEarlyNs) { spacing_ns_ = delta_ns; }
         phone_ns_ += delta_ns;
-        window_.note(since_origin, offset);
+        if (continuity_ == Continuity::steady) { window_.note(since_origin, offset); }
         const auto lead = std::clamp<std::int64_t>(*last_content_ - arrival_ns, 0, max_lead_ns);
         const auto quarter = delta_ns / kFallShare;
         const auto fall = max_lead_ns == 0 ? delta_ns
             : quarter + static_cast<std::int64_t>(static_cast<double>(delta_ns - quarter)
                                                   * static_cast<double>(lead) / static_cast<double>(max_lead_ns));
-        envelope_ns_ += std::clamp(std::min(*least, offset) - envelope_ns_, -fall, delta_ns / kRiseShare);
+        const auto target = candidate_ ? *least : std::min(*least, offset);
+        envelope_ns_ += std::clamp(target - envelope_ns_, -fall, delta_ns / kRiseShare);
         // content <= arrival + max_lead
         envelope_ns_ = std::min(envelope_ns_, offset + max_lead_ns);
         stats_.drift_ns = envelope_ns_;
@@ -131,7 +208,10 @@ private:
     std::int64_t origin_ns_{};   // content time of the frame the mapping started at
     std::int64_t phone_ns_{};    // phone time since that frame
     std::int64_t envelope_ns_{}; // content = origin + phone time + envelope
+    std::int64_t last_arrival_ns_{};
     core::LeastWindow window_{}; // of arrival - origin - phone time
+    std::optional<Candidate> candidate_{};
+    Continuity continuity_{};
     Stats stats_{};
 };
 

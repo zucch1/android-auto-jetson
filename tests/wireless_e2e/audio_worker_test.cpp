@@ -2497,6 +2497,31 @@ TEST(WirelessAudioWorker, AnExtremeAudioTimestampStepIsWithheldAndPlays) {
     EXPECT_NEAR(after.offset, before.offset, 5);
 }
 
+TEST(WirelessAudioWorker, VideoClockStepsFenceTheOffsetWithoutChangingPcm) {
+    const auto plain = replay_capture(true, {}, 2'000);
+    const auto stepped = replay_capture(true, {}, 2'000, [](std::int64_t at, std::uint64_t phone) {
+        VideoHop hop;
+        if (at >= 12'000'000'000 && at < 18'000'000'000) { hop.phone_us = phone + 350'000; }
+        return hop;
+    });
+    ASSERT_FALSE(plain.failure);
+    ASSERT_FALSE(stepped.failure);
+    EXPECT_EQ(stepped.pcm, plain.pcm);
+    ASSERT_EQ(stepped.completions.size(), plain.completions.size());
+    for (std::size_t i = 0; i < plain.completions.size(); ++i) {
+        EXPECT_EQ(stepped.completions[i].scheduled, plain.completions[i].scheduled) << i;
+        EXPECT_EQ(stepped.completions[i].playout_offset, plain.completions[i].playout_offset) << i;
+    }
+    const auto during = same_content(stepped, 13, 18);
+    EXPECT_EQ(during.offsets, 0U);
+    EXPECT_GE(during.nulls, 4U);
+    const auto before = same_content(stepped, 7, 12);
+    const auto recovered = same_content(stepped, 21, 25);
+    EXPECT_GE(before.offsets, 3U);
+    EXPECT_GE(recovered.offsets, 3U);
+    EXPECT_NEAR(recovered.offset, before.offset, 5);
+}
+
 // #256 review P2: video-only re-anchors. A 6 s video gap that ends in a
 // late-first-frame burst (the restarted mapping leads its arrivals), then a
 // frame without a phone time, a repeated one, one 200 ms back, and a new video
