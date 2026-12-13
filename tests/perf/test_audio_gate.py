@@ -21,6 +21,7 @@ change a wired verdict.
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -187,7 +188,20 @@ def at(record: str, emit_ns: int | None) -> str:
 
 TIMING = '{"event":"media_timing","audio_latency_ms":%s,"frames_trimmed":%s}'
 UNDERRUN = '{"event":"audio_playout_underrun","underruns_lifetime":%s,"late_ms":8.3,"depth_ms":120}'
-BOUNDARY = at(TIMING % (1.0, 0), 1_100)
+# The window-end reading carries every cumulative counter (wireless always has
+# a playout target and lossless playout, so underruns and overflows are in it).
+COUNTERS = {"frames_trimmed": "audio_trimmed_frames", "frames_caught_up": "audio_catch_up_events",
+            "playout_overflows": "audio_playout_overflows", "playout_underruns": gate.UNDERRUNS}
+
+
+def reading(emit_ns: int = 1_100, *, drop: str | None = None, **fields: object) -> str:
+    values: dict[str, object] = {"audio_latency_ms": 1.0, **{field: 0 for field in COUNTERS}, **fields}
+    values.pop(drop, None)
+    body = ",".join('"%s":%s' % (key, json.dumps(value)) for key, value in values.items())
+    return at('{"event":"media_timing",%s}' % body, emit_ns)
+
+
+BOUNDARY = reading()
 # Per evidence key: a well-formed in-window record proving it, and a doubtful
 # record of the same kind (malformed value).
 PROOF = {
@@ -228,8 +242,7 @@ def test_collector_proves_each_counter_and_doubts_never_lower_it() -> None:
             assert parser.invalid_telemetry == [] or key == gate.LATENESS, (key, parser.invalid_telemetry)
         # The same proof emitted after the window proves nothing.
         found = feed(windowed(), at(proof, 2_000), BOUNDARY)
-        if key != "audio_trimmed_frames":  # a trim total there is the boundary reading itself
-            assert found["proven"][key] == 0, (key, found)
+        assert found["proven"][key] == (1.0 if key == gate.LATENESS else 0), (key, found)
 
 
 def test_final_poll_stall_bypass_is_a_proven_loss() -> None:
@@ -270,9 +283,9 @@ def test_zero_trims_need_a_reading_at_or_after_the_window_end() -> None:
     assert clean["proven"]["audio_trimmed_frames"] == 0 and "audio_trimmed_frames" not in clean["uncertain"]
     # Neon review of 33a2cd67: the boundary is inclusive - a reading stamped
     # exactly at the cutoff certifies (and also counts inside the window).
-    exact = feed(windowed(), IN_WINDOW_LATENESS, at(TIMING % (1.0, 0), 1_000))
+    exact = feed(windowed(), IN_WINDOW_LATENESS, reading(1_000))
     assert exact["uncertain"] == [] and exact["proven"]["audio_trimmed_frames"] == 0, exact
-    exact = feed(windowed(), IN_WINDOW_LATENESS, at(TIMING % (1.0, 48), 1_000), at(TIMING % (1.0, 96), 1_001))
+    exact = feed(windowed(), IN_WINDOW_LATENESS, reading(1_000, frames_trimmed=48), reading(1_001, frames_trimmed=96))
     assert exact["proven"]["audio_trimmed_frames"] == 48, exact  # the earliest reading at or after the end
     doc = judged(capture("wireless", audio_gate=none))
     assert doc["verdict"] == "BLOCKED" and "audio_loss_sources" in doc["blocked_on"], doc["blocked_on"]
@@ -285,38 +298,77 @@ IN_WINDOW_LATENESS = at(TIMING % (120.0, 0), 900)
 
 
 def test_every_key_starts_unobserved_and_blocks_without_an_observation() -> None:
-    # #417 review round 4: a clause passes only on positive evidence. Every
-    # key starts uncertain; lateness is observed by an in-window lateness
-    # record, the loss counters and underruns by the window-end reading.
+    # #417 review rounds 4 and 6: a clause passes only on positive evidence.
+    # Every key starts uncertain and only the window-end reading observes it:
+    # a counter it carries through its own field, the per-event loss counters
+    # through its existence.
     assert gate.Evidence().uncertain == set(gate.EVIDENCE_KEYS)
     assert feed(windowed())["uncertain"] == sorted(gate.EVIDENCE_KEYS)  # nothing read at all
+    # In-window records alone observe nothing, lateness included.
+    assert feed(windowed(), IN_WINDOW_LATENESS)["uncertain"] == sorted(gate.EVIDENCE_KEYS)
     full = feed(windowed(), IN_WINDOW_LATENESS, BOUNDARY)
     assert full["uncertain"] == [], full
     assert judged(capture("wireless", audio_gate=full))["verdict"] == "PASS"
-    for key in gate.EVIDENCE_KEYS:
-        # Drop only the observation this key depends on.
-        records = [BOUNDARY] if key == gate.LATENESS else [IN_WINDOW_LATENESS]
-        found = feed(windowed(), *records)
-        assert key in found["uncertain"] and found["proven"][key] == 0, (key, found)
-        doc = judged(capture("wireless", audio_gate=found))
-        assert doc["verdict"] == "BLOCKED" and METRIC[key] in doc["blocked_on"], (key, doc["blocked_on"])
-        assert judged(capture("wired", audio_gate=found))["verdict"] == "PASS", key
-    # A post-window lateness value does not observe the window.
-    late_only = feed(windowed(), BOUNDARY, at(TIMING % (50.0, 0), 1_200))
-    assert gate.LATENESS in late_only["uncertain"]
+    carried = {**{field: key for field, key in COUNTERS.items()}, "audio_latency_ms": gate.LATENESS}
+    for field, key in carried.items():
+        for bad in ({"drop": field}, {field: -1}, {field: "x"}):
+            found = feed(windowed(), IN_WINDOW_LATENESS, reading(**bad))  # type: ignore[arg-type]
+            assert found["uncertain"] == [key] and found["proven"][key] == (120.0 if key == gate.LATENESS else 0), (
+                field, bad, found)
+            doc = judged(capture("wireless", audio_gate=found))
+            assert doc["verdict"] == "BLOCKED" and METRIC[key] in doc["blocked_on"], (key, doc["blocked_on"])
+            assert judged(capture("wired", audio_gate=found))["verdict"] == "PASS", key
+    # A later reading never stands in for the earliest one at or after the end.
+    found = feed(windowed(), reading(drop="playout_underruns"), reading(1_200))
+    assert found["uncertain"] == [gate.UNDERRUNS], found
 
 
 def test_clean_run_evidence_passes_and_counts_live_records() -> None:
     parser = windowed(cutoff=None)
     found = feed(parser, at(UNDERRUN % 1, 100), at(TIMING % (120.5, 0), 200), at(TIMING % (248.0, 0), 300))
     assert found["proven"][gate.UNDERRUNS] == 1 and found["proven"][gate.LATENESS] == 248.0
-    # Lateness is observed; the rest waits for the window-end reading.
-    assert gate.LATENESS not in found["uncertain"] and parser.invalid_telemetry == []
-    assert set(found["uncertain"]) == set(gate.EVIDENCE_KEYS) - {gate.LATENESS}, found
+    # Nothing is observed until the window-end reading.
+    assert found["uncertain"] == sorted(gate.EVIDENCE_KEYS) and parser.invalid_telemetry == [], found
     parser.cutoff_ns = 10**18  # the window closes after everything was read
-    found = feed(parser, at(TIMING % (1.0, 0), 10**18 + 1))
+    found = feed(parser, reading(10**18 + 1, audio_latency_ms=248.0, playout_underruns=1))
+    assert found["uncertain"] == [], found
     doc = judged(capture("wireless", audio_gate=found))
     assert doc["verdict"] == "PASS", (doc["violations"], doc["blocked_on"])
+
+
+def test_window_end_reading_certifies_the_final_interval() -> None:
+    # #417 review round 6 (Sol, pullrequestreview-6317244417). P1: 248 ms read
+    # in the window, but the window-end reading's lifetime peak is 310 ms: the
+    # final interval breached the limit, which must FAIL.
+    found = feed(windowed(), at(TIMING % (248.0, 0), 900), reading(audio_latency_ms=310.0))
+    assert found["proven"][gate.LATENESS] == 310.0 and found["uncertain"] == [], found
+    doc = judged(capture("wireless", audio_gate=found))
+    assert doc["verdict"] == "FAIL" and violation(doc, "audio_latency_ms"), doc["blocked_on"]
+    # P2: one underrun in the window; its second is published just after the
+    # cutoff, but the window-end reading's lifetime count is 2 on an 1800 s
+    # stage (allowance 1): FAIL.
+    found = feed(windowed(), at(UNDERRUN % 1, 950), at(UNDERRUN % 2, 1_050), reading(playout_underruns=2))
+    assert found["proven"][gate.UNDERRUNS] == 2 and found["uncertain"] == [], found
+    doc = judged(capture("wireless", audio_gate=found))
+    assert doc["verdict"] == "FAIL" and violation(doc, "audio_playout_underruns"), doc["blocked_on"]
+
+
+def test_each_cumulative_counter_rising_only_at_the_window_end_fails() -> None:
+    # Table over every counter the window-end reading carries: the same
+    # in-window evidence PASSes when the reading shows no rise and FAILs when
+    # the counter rose only there.
+    rises = {**{field: (field, 1) for field in COUNTERS}, "audio_latency_ms": ("audio_latency_ms", 300.5)}
+    rises["playout_underruns"] = ("playout_underruns", 2)  # 1 is within the 1800 s allowance
+    for field, (name, risen) in rises.items():
+        key = COUNTERS.get(field, gate.LATENESS)
+        steady = feed(windowed(), at(TIMING % (250.0, 0), 900), at(UNDERRUN % 1, 950),
+                      reading(audio_latency_ms=250.0, playout_underruns=1))
+        assert judged(capture("wireless", audio_gate=steady))["verdict"] == "PASS", (field, steady)
+        rose = feed(windowed(), at(TIMING % (250.0, 0), 900), at(UNDERRUN % 1, 950),
+                    reading(**{"audio_latency_ms": 250.0, "playout_underruns": 1, name: risen}))
+        doc = judged(capture("wireless", audio_gate=rose))
+        assert doc["verdict"] == "FAIL" and violation(doc, METRIC[key]), (field, rose, doc["blocked_on"])
+        assert judged(capture("wired", audio_gate=rose))["verdict"] == "PASS", field
 
 
 def test_unstamped_records_before_the_cutoff_are_doubt_not_proof() -> None:
@@ -328,7 +380,7 @@ def test_unstamped_records_before_the_cutoff_are_doubt_not_proof() -> None:
         parser._consume(record)
         parser.cutoff_ns = 1_000  # the window closes; the boundary reading arrives
         found = feed(parser, IN_WINDOW_LATENESS if key != gate.LATENESS else BOUNDARY, BOUNDARY)
-        assert key in found["uncertain"] and found["proven"][key] == 0, (key, found)
+        assert key in found["uncertain"] and found["proven"][key] == (1.0 if key == gate.LATENESS else 0), (key, found)
         doc = judged(capture("wireless", audio_gate=found))
         assert doc["verdict"] == "BLOCKED" and METRIC[key] in doc["blocked_on"], (key, doc["blocked_on"])
     # A stamped proof after an unstamped repeat still fails: doubt never lowers it.

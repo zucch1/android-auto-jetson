@@ -161,6 +161,13 @@ def test_drain_cannot_mutate_any_measurement_field() -> None:
     for mode in ("late", "wait", "malformed", "whole"):
         # When the actual collector seals then drains, all measurement exports stay equal.
         capture = virtual(mode)
+        # The wireless audio gate evidence is the one deliberate exception
+        # (#417 review round 6): the earliest media_timing at or after the
+        # window end is its authoritative window-end reading, read after the
+        # seal. It may only add proof (erring toward FAIL), never remove it.
+        gate, base_gate = capture["events"].pop("audio_gate"), dict(baseline["events"]).pop("audio_gate")
+        assert all(gate["proven"][key] >= value for key, value in base_gate["proven"].items()), mode
+        capture["events"]["audio_gate"] = base_gate
         assert {key: capture[key] for key in fields} == {key: baseline[key] for key in fields}, mode
         assert not_qualifying(helper.result(capture, "3s")), mode
 

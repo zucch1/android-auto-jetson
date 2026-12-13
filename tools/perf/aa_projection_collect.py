@@ -555,6 +555,21 @@ _STALL_SURVIVED = frozenset({"write_returned", "sink_reopened"})
 # feed aa_audio_gate.Evidence, and the counter each one proves.
 _GATE_ENVELOPES = frozenset({"audio_stall_bypass", "audio_catch_up", "audio_playout_underrun",
                              "audio_playout_overflow", "audio_stop_discarded", "media_timing"})
+# The cumulative counters the window-end media_timing reading carries, and the
+# gate key each certifies (#417 review round 6). Every one is a lifetime value
+# from the receiver's launch, so the baseline is that launch: zero for counts,
+# and the lateness peak counts in full (both at or before the window start, so
+# the final interval and the startup count toward the stage, erring toward
+# FAIL). A key whose field the reading lacks or carries malformed stays
+# unobserved, which BLOCKs its clause. frames_caught_up counts frames: any
+# rise implies at least one catch-up.
+_BOUNDARY_COUNTERS = (("frames_trimmed", "audio_trimmed_frames"),
+                      ("frames_caught_up", "audio_catch_up_events"),
+                      ("playout_overflows", "audio_playout_overflows"),
+                      ("playout_underruns", audio_gate.UNDERRUNS))
+# Per-event loss records the reading carries no total for: their absence in
+# the window is observed once the receiver's media log ran past its end.
+_EVENT_ONLY_KEYS = ("audio_stall_dropouts", "audio_stall_unrecovered", "audio_stop_discards")
 
 class EventParser:
     """Incrementally parse newline-delimited JSON events from log files."""
@@ -596,10 +611,10 @@ class EventParser:
         }
         # Wireless audio gate evidence (#186): proven lower bounds per clause
         # counter, never lowered by a doubt (aa_audio_gate.Evidence), and the
-        # receiver's lifetime trim total from the earliest media_timing emitted
-        # after the window end, the only reading that certifies zero trims.
+        # earliest media_timing emitted at or after the window end, whose
+        # lifetime totals are authoritative for every counter they carry.
         self.gate = audio_gate.Evidence()
-        self.trim_boundary: tuple[int, int] | None = None  # (emit_ns, frames_trimmed)
+        self.boundary: tuple[int, dict] | None = None  # (emit_ns, record)
         # Catch-up loss (#154), from the receiver's running lifetime totals:
         # (events, frames, rate) of the newest record, None once malformed.
         self.catch_up: tuple[int, int, int] | None = (0, 0, 0)
@@ -685,8 +700,8 @@ class EventParser:
         (``audio_latency_ms``, any record carrying it). It applies the cutoff
         itself and runs before the generic one, so an in-window record read in
         the final poll still proves: the evidence never freezes. A record
-        emitted after the window proves nothing (a trim total then is kept as
-        the boundary reading); one without an emission time, or with a
+        emitted after the window proves nothing (the earliest media_timing at
+        or after the end is kept as the boundary reading); one without an emission time, or with a
         malformed value, or a positive media drop notice, only adds doubt,
         which never lowers what is proven. Nothing here touches
         invalid_telemetry or the frozen metrics, so wired verdicts cannot change.
@@ -710,13 +725,11 @@ class EventParser:
             gate.doubt(*keys)
             return
         if self.cutoff_ns is not None:
-            trims = event.get("frames_trimmed")
             if (stamp >= self.cutoff_ns and envelope == "media_timing"
-                    and type(trims) is int and trims >= 0
-                    and (self.trim_boundary is None or stamp < self.trim_boundary[0])):
+                    and (self.boundary is None or stamp < self.boundary[0])):
                 # The boundary reading: the earliest at or after the window end
                 # (inclusive; one stamped exactly at the end also counts in it).
-                self.trim_boundary = (stamp, trims)
+                self.boundary = (stamp, event)
             if stamp > self.cutoff_ns:
                 return
         if latency:
@@ -724,7 +737,6 @@ class EventParser:
             if (isinstance(value, (int, float)) and not isinstance(value, bool)
                     and math.isfinite(value) and value >= 0):
                 gate.peak(audio_gate.LATENESS, value)
-                gate.observe(audio_gate.LATENESS)
             else:
                 gate.doubt(audio_gate.LATENESS)
         if envelope == "audio_stall_bypass":
@@ -769,18 +781,31 @@ class EventParser:
 
     def gate_evidence(self) -> dict:
         """The exported gate evidence. Every counter starts unobserved
-        (uncertain). Lateness is observed by an in-window write-lateness
-        record; the loss counters and underruns only by the boundary reading
-        (the earliest media_timing at or after the window end; trims just
-        after the end count too, erring toward FAIL). Without a cutoff there
-        is no boundary, so they stay uncertain."""
+        (uncertain) and is observed only by the boundary reading, the
+        earliest media_timing at or after the window end (#417 review round
+        6). Its lifetime totals are authoritative for every counter they carry
+        (trims, catch-ups, overflows, underruns, the lateness peak): each
+        certified value is the larger of the in-window proof and what the
+        reading implies, so anything in the final interval counts toward the
+        stage (erring toward FAIL). A counter the reading lacks stays
+        uncertain; the per-event loss counters it carries no total for are
+        observed by its existence. Without a cutoff there is no boundary, so
+        everything stays uncertain. Doubts are kept: they never lower a value."""
         evidence = self.gate.copy()
-        if self.cutoff_ns is not None and self.trim_boundary is not None:
-            # The receiver's media log ran past the window end: an absent loss
-            # or underrun record in the window is an observed zero, and the
-            # lifetime trim total certifies the trims.
-            evidence.peak("audio_trimmed_frames", self.trim_boundary[1])
-            evidence.observe(*(key for key in audio_gate.EVIDENCE_KEYS if key != audio_gate.LATENESS))
+        if self.cutoff_ns is None or self.boundary is None:
+            return evidence.to_json()
+        reading = self.boundary[1]
+        evidence.observe(*_EVENT_ONLY_KEYS)
+        for field, key in _BOUNDARY_COUNTERS:
+            value = audio_gate.counter(reading.get(field))
+            if value is not None:
+                evidence.peak(key, min(value, 1) if field == "frames_caught_up" else value)
+                evidence.observe(key)
+        lateness = reading.get(audio_gate.LATENESS)
+        if (isinstance(lateness, (int, float)) and not isinstance(lateness, bool)
+                and math.isfinite(lateness) and lateness >= 0):
+            evidence.peak(audio_gate.LATENESS, lateness)
+            evidence.observe(audio_gate.LATENESS)
         return evidence.to_json()
 
     def _media_dropped(self, event: dict) -> None:
