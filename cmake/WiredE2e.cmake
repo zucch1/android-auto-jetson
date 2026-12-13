@@ -175,14 +175,49 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME wired_receiver_unit COMMAND aa_wired_e2e_test
         "--gtest_filter=${_aa_wired_receiver_unit_filter}")
     set_tests_properties(wired_receiver_unit PROPERTIES TIMEOUT 60)
+    # #418: the real-clock stall and real-GStreamer cases took ~196 s of wired_receiver's
+    # 240 s budget and timed out under load, so each group is its own serial entry. Measured
+    # on host-dev -j4 (one case each, ms): the list is every WiredReceiver case over ~4.5 s.
+    # Explicit positive names, so a renamed case falls back into serial wired_receiver and a
+    # new case lands there by default; the complement below keeps every case in exactly one entry.
+    # Sink stalls and bounded shutdowns (~63 s).
+    set(_aa_wired_receiver_stall_cases
+        WiredReceiver.SinkStallBeyondCreditWindowDropsAudioAndContinues
+        WiredReceiver.LosslessWorkerLosesNothingInAnyStallTheSinkRecoversFrom
+        WiredReceiver.LosslessShutdownSharesOneDeadlineAcrossWritesAndEndOfStream
+        WiredReceiver.WiredVideoHoldStaysInSyncThroughASinkStall
+        WiredReceiver.StdoutLogDropSummaryNeverTakesTheSlotAFreedRecordNeeds
+        WiredReceiver.ForgetPhoneWhileStdoutStalledCompletesShutdownBounded
+        WiredReceiver.ReceiverShutdownIsBoundedWithAFullQueueAndAStalledStdout)
+    # Real GStreamer pipelines plus runtime-deadline and reconnect-window expiries (~75 s).
+    set(_aa_wired_receiver_real_clock_cases
+        WiredReceiver.RealGstMidStreamStallRecoversToRealTime
+        WiredReceiver.RealGstSustainedCadenceKeepsPhoneAndSinkRealTime
+        WiredReceiver.RealGstReversibleBlockSeparatesPairAdmissionFromMarkerHandoff
+        WiredReceiver.ActualMainTransientStallIndependentCadenceAndWorstCaseBurst
+        WiredReceiver.ActualMainRealGstIndependentCadenceReversibleHoldControls
+        WiredReceiver.RequiredVideoConsumerNaturallyExpiresOriginal15SecondNegotiation
+        WiredReceiver.RequiredVideoConsumerDefersUpstreamUntilProducerInstalled
+        WiredReceiver.DefaultReconnectWindowSurvivesSlowUsbReenumeration)
+    string(JOIN ":" _aa_wired_receiver_stall_filter ${_aa_wired_receiver_stall_cases})
+    string(JOIN ":" _aa_wired_receiver_real_clock_filter ${_aa_wired_receiver_real_clock_cases})
+    add_test(NAME wired_receiver_stall COMMAND dbus-run-session --
+        $<TARGET_FILE:aa_wired_e2e_test> "--gtest_filter=${_aa_wired_receiver_stall_filter}")
+    add_test(NAME wired_receiver_real_clock COMMAND dbus-run-session --
+        $<TARGET_FILE:aa_wired_e2e_test> "--gtest_filter=${_aa_wired_receiver_real_clock_filter}")
+    set_tests_properties(wired_receiver_stall wired_receiver_real_clock PROPERTIES TIMEOUT 240)
     add_test(NAME wired_video_clock_and_stall_replay COMMAND aa_wired_e2e_test
         "--gtest_filter=VideoContentClock.*:StallReplay/LateVideoReplay.*")
     set_tests_properties(wired_video_clock_and_stall_replay PROPERTIES TIMEOUT 60)
     add_test(NAME wired_receiver COMMAND dbus-run-session --
         $<TARGET_FILE:aa_wired_e2e_test>
-        "--gtest_filter=WiredReceiver.*:ReceiverAudioDispatch.*-${_aa_wired_receiver_unit_filter}")
+        "--gtest_filter=WiredReceiver.*:ReceiverAudioDispatch.*-${_aa_wired_receiver_unit_filter}:${_aa_wired_receiver_stall_filter}:${_aa_wired_receiver_real_clock_filter}")
     unset(_aa_wired_receiver_unit_cases)
     unset(_aa_wired_receiver_unit_filter)
+    unset(_aa_wired_receiver_stall_cases)
+    unset(_aa_wired_receiver_stall_filter)
+    unset(_aa_wired_receiver_real_clock_cases)
+    unset(_aa_wired_receiver_real_clock_filter)
     # Exercise the receiver retry loop with the production libusb adapter and a fake USB runtime.
     add_test(NAME wired_receiver_usb_recovery COMMAND aa_wired_e2e_test
         --gtest_filter=WiredReceiverUsbRecovery.*)
@@ -190,7 +225,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME wired_enrolment COMMAND aa_wired_e2e_test --gtest_filter=WiredEnrolment.*:WiredEnrolFlow.*:WiredEnrolAnswerReader.*)
     set_tests_properties(wired_enrolment PROPERTIES TIMEOUT 60)
     # #133 receiver enrolment end to end over a real session bus (own budget:
-    # wired_receiver already runs for over two minutes).
+    # the serial wired_receiver entries already run for minutes).
     add_test(NAME wired_receiver_enrolment COMMAND dbus-run-session --
         $<TARGET_FILE:aa_wired_e2e_test> --gtest_filter=WiredReceiverEnrolment.*)
     set_tests_properties(wired_receiver_enrolment PROPERTIES TIMEOUT 90)
