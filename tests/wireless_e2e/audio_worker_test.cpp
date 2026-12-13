@@ -1877,6 +1877,41 @@ TEST(WirelessAudioWorker, LosslessPlayoutCutsOnlyBeyondTheEmergencyBound) {
     EXPECT_LE(*stats.playout_depth_max, aa::core::Nanoseconds{2'000'000'000LL + kChunkNs});
 }
 
+// #411 review: the covered audio slot of content that the write in flight
+// holds is that write's planned slot, not the recorded history's. Before the
+// first write returns the history is empty, and the slot came back as 0 ms
+// for audio scheduled 120 ms out: a 10 ms video hold then cut off video
+// arriving 100 ms after its content and retired its chain.
+TEST(WirelessAudioWorker, CoveredSlotOfTheWriteInFlightIsItsPlannedSlot) {
+    using namespace std::chrono_literals;
+    auto gate = std::make_shared<SinkGate>();
+    gate->block_write_index = 1;
+    audio::AudioRenderWorker audio{quiet_wireless_config(), {}, fake_router(gate),
+                                   audio::AudioRenderWorker::monotonic_now,
+                                   audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout,
+                                   audio::AudioCreditPolicy{audio::kWirelessCreditWindow}};
+    ASSERT_TRUE(audio.ready());
+    const auto role = proto::ChannelRole::media_audio;
+    const aa::core::Nanoseconds content{audio::AudioRenderWorker::monotonic_now().count};
+    ASSERT_TRUE(audio.submit({{role, 1, content}, pcm_chunk_2048()}, {role, 0, 1, 7}));
+    ASSERT_TRUE(gate->wait_entered(1));
+    // The write is in flight, well before its slot: nothing blocks it yet.
+    const auto slot = audio.covered_playout_offset(content);
+    ASSERT_TRUE(slot.has_value());
+    EXPECT_GE(*slot, audio::kWirelessPlayoutDepth.count * 1ns - 1ms);
+    EXPECT_LE(*slot, audio::kWirelessPlayoutDepth.count * 1ns + 1ms);
+    // Content inside the same write: the slot that write plans for it.
+    const auto later = audio.covered_playout_offset({content.count + kChunkNs / 2});
+    ASSERT_TRUE(later.has_value());
+    EXPECT_GE(*later, *slot - 1ms);
+    // Past the write: no write holds it.
+    EXPECT_FALSE(audio.covered_playout_offset({content.count + 2 * kChunkNs}).has_value());
+    gate->release();
+    ASSERT_TRUE(audio.wait_idle(std::chrono::steady_clock::now() + 2s));
+    audio.stop();
+    ASSERT_TRUE(audio.finish());
+}
+
 // #230, A/V: the deepest burst the phone can deliver over Wi-Fi is what it held
 // back, its credit window (4 chunks) and its 341 ms capture buffer (8): 12 chunks
 // at once, 120 ms + 11 x 42.67 ms = 589 ms deep. Lossless audio keeps them all,

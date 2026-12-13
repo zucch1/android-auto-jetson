@@ -1058,13 +1058,12 @@ private:
         if (producer_) { producer_->abandon_partial_send(); }
     }
 
-    void start_late_video_locked(std::chrono::steady_clock::time_point now,
-                                 std::optional<BurstSample> sample) {
+    void start_late_video_locked(std::chrono::steady_clock::time_point now) {
         clear_delayed_locked("late_video");
         clear_pending_locked(/*abandon_partial=*/false, "late_video");
         retire_video_chain_locked();
         recovery_deadline_ = now + kLateBurstWindow;
-        burst_sample_ = sample;
+        burst_sample_.reset();
         retain_mapping_ = false;
         invalidate_mapping_locked();
         report_freshness_locked(true);
@@ -1116,6 +1115,54 @@ private:
         return false;
     }
 
+    // The one ingress recovery transition: whether this phone-paced AU is
+    // admitted, for every AU while recovery runs, including the one that
+    // opened it. Unless timing corroborates a backlog, a self-configuring key
+    // ends recovery and starts a new mapping at its arrival, whatever phone
+    // time it carries (none included); freshness stays unknown until
+    // advancing, comparable timestamps return. Timing never holds back the
+    // picture. In the window:
+    //  - an AU that opens it with a projection (advancing within
+    //    kBurstMaxStepUs of the pre-stall mapping) is its first burst sample;
+    //    that projection is what opened recovery, so it is dropped;
+    //  - a later AU at a burst cadence from that sample corroborates backlog:
+    //    the pre-stall mapping is kept and the dispatch cutoff judges it;
+    //  - any other AU is ambiguous and gets the arrival fallback above.
+    [[nodiscard]] bool admit_locked(const DelayedMessage& held,
+                                    const std::optional<VideoContentClock::Projection>& projection,
+                                    std::int64_t lag, const BurstSample& sample, bool opened) {
+        const auto relock = [&] {
+            if (!held.idr) { return false; }
+            relock_from_key_ = false;
+            recovery_deadline_.reset();
+            burst_sample_.reset();
+            pacing_->reset();
+            last_paced_arrival_.reset();
+            retain_mapping_ = false;
+            return true;
+        };
+        if (relock_from_key_) { return relock(); }
+        if (!freshness_unknown_ || !recovery_deadline_) { return true; }
+        if (opened) {
+            if (!projection || projection->step_us > kBurstMaxStepUs) { return relock(); }
+            burst_sample_ = sample;
+            return false;
+        }
+        const auto step = burst_sample_
+            ? static_cast<std::int64_t>(sample.phone_us - burst_sample_->phone_us) : 0;
+        const auto ingress_step = burst_sample_ ? sample.arrival_ns - burst_sample_->arrival_ns : 0;
+        if (!burst_sample_ || !projection || step <= 0 || step > kBurstMaxStepUs || ingress_step < 0 ||
+            lag < -VideoContentClock::kMaxEarlyNs) {
+            burst_sample_.reset();
+            return relock();
+        }
+        // Phone content must gain on ingress during the bounded window.
+        if (ingress_step > step * 500) { return relock(); }
+        retain_mapping_ = true;
+        report_freshness_locked(false);
+        return true;
+    }
+
     [[nodiscard]] bool pace_locked(DelayedMessage& held) {
         auto& header = held.header;
         // Absolute, not from `now`: the time from the session to here differs
@@ -1139,47 +1186,19 @@ private:
         const auto projection = pacing_->project(header.peer_timestamp_us);
         const auto lag = projection ? arrival - projection->content_ns : 0;
         const BurstSample sample{header.peer_timestamp_us, arrival};
-        // Unless timing corroborates a backlog, any self-configuring key ends
-        // recovery and starts a new mapping at its arrival, whatever phone time
-        // it carries (none included). Freshness stays unknown until advancing,
-        // comparable timestamps return; timing never holds back the picture.
-        const auto relock = [&] {
-            if (!held.idr) { return false; }
-            relock_from_key_ = false;
-            recovery_deadline_.reset();
-            burst_sample_.reset();
-            pacing_->reset();
-            last_paced_arrival_.reset();
-            return true;
-        };
-        if (relock_from_key_) {
-            if (!relock()) { return false; }
-        } else if (freshness_unknown_ && recovery_deadline_) {
-            const auto step = burst_sample_
-                ? static_cast<std::int64_t>(sample.phone_us - burst_sample_->phone_us) : 0;
-            const auto ingress_step = burst_sample_ ? sample.arrival_ns - burst_sample_->arrival_ns : 0;
-            if (!burst_sample_ || !projection || step <= 0 || step > kBurstMaxStepUs ||
-                ingress_step < 0 || lag < -VideoContentClock::kMaxEarlyNs) {
-                burst_sample_.reset();
-                if (!relock()) { return false; }
-            } else if (ingress_step > step * 500) {
-                // Phone content must gain on ingress during the bounded window.
-                if (!relock()) { return false; }
-            } else {
-                retain_mapping_ = true;
-                report_freshness_locked(false);
-            }
-        } else if (retain_mapping_ ? (!projection || lag < -VideoContentClock::kMaxEarlyNs)
-                                   : (projection
-                                       ? std::chrono::nanoseconds{lag} > kVideoFreshnessBudget &&
-                                           pacing_->would_reanchor_late(arrival, lag) &&
-                                           expired_as_projected(projection->content_ns)
-                                       : last_paced_arrival_ &&
-                                           arrival - *last_paced_arrival_ > VideoContentClock::kMaxLateNs)) {
-            start_late_video_locked(held.arrived, projection && projection->step_us <= kBurstMaxStepUs
-                                               ? std::optional{sample} : std::nullopt);
-            return false;
-        }
+        // Open recovery when this AU shows a stall; then decide it like any AU
+        // of the window (admit_locked).
+        const bool in_recovery = relock_from_key_ || (freshness_unknown_ && recovery_deadline_);
+        const bool opens = !in_recovery &&
+            (retain_mapping_ ? (!projection || lag < -VideoContentClock::kMaxEarlyNs)
+                             : (projection
+                                 ? std::chrono::nanoseconds{lag} > kVideoFreshnessBudget &&
+                                     pacing_->would_reanchor_late(arrival, lag) &&
+                                     expired_as_projected(projection->content_ns)
+                                 : last_paced_arrival_ &&
+                                     arrival - *last_paced_arrival_ > VideoContentClock::kMaxLateNs));
+        if (opens) { start_late_video_locked(held.arrived); }
+        if (!admit_locked(held, projection, lag, sample, opens)) { return false; }
 
         // The lead a restarted mapping may take is what the cap leaves.
         const auto room = std::chrono::nanoseconds{max_delay_} - requested_delay_locked(header.timestamp);

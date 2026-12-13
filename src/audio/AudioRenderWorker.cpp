@@ -223,40 +223,61 @@ std::chrono::nanoseconds AudioRenderWorker::playout_offset_at(core::Nanoseconds 
 }
 
 std::chrono::nanoseconds AudioRenderWorker::playout_offset_locked(core::Nanoseconds content) const {
-    // The write's content time is rounded to whole frames (21 us).
-    if (write_in_flight_ && content.count + kContentRoundingNs >= write_in_flight_->content_start) {
-        const auto now = idle_clock_().count;
-        if (const auto blocked = now - write_in_flight_->scheduled;
-            blocked > -kBlockedWriteLeadNs && blocked <= emergency_backlog_ns_) {
-            // Not returned by its slot: this content cannot be heard yet.
-            return std::chrono::nanoseconds{
-                std::max(now + kBlockedWriteLeadNs - content.count, recorded_offset_locked(content).count())};
-        }
+    const auto recorded = recorded_offset_locked(content);
+    if (const auto floor = blocked_floor_locked(content)) {
+        return std::chrono::nanoseconds{std::max(*floor, recorded.count())};
     }
-    return recorded_offset_locked(content);
+    return recorded;
+}
+
+std::optional<std::int64_t> AudioRenderWorker::blocked_floor_locked(core::Nanoseconds content) const {
+    // The write's content time is rounded to whole frames (21 us).
+    if (!write_in_flight_ || content.count + kContentRoundingNs < write_in_flight_->write.content_start) {
+        return std::nullopt;
+    }
+    const auto now = idle_clock_().count;
+    const auto blocked = now - write_in_flight_->scheduled;
+    if (blocked <= -kBlockedWriteLeadNs || blocked > emergency_backlog_ns_) { return std::nullopt; }
+    // Not returned by its slot: this content cannot be heard yet.
+    return now + kBlockedWriteLeadNs - content.count;
 }
 
 std::optional<std::chrono::nanoseconds> AudioRenderWorker::covered_playout_offset(core::Nanoseconds content) const {
     std::lock_guard lock(playout_mutex_);
-    if (!playout_covers_locked(content)) { return std::nullopt; }
-    return playout_offset_locked(content);
+    // Coverage and offset come from the same write: the one holding this
+    // content (the write in flight with its planned slot, or a reported one).
+    const auto* write = covering_write_locked(content);
+    if (!write) { return std::nullopt; }
+    auto offset = offset_within(*write, content.count);
+    if (const auto floor = blocked_floor_locked(content)) { offset = std::max(offset, *floor); }
+    return std::chrono::nanoseconds{offset};
 }
 
-bool AudioRenderWorker::playout_covers_locked(core::Nanoseconds content) const {
+const AudioRenderWorker::PlayoutWrite*
+AudioRenderWorker::covering_write_locked(core::Nanoseconds content) const {
     const auto t = content.count;
     // Content times are rounded to whole frames (21 us).
-    const auto holds = [t](std::int64_t start, std::int64_t end) {
-        return t + kContentRoundingNs >= start && t < end + kContentRoundingNs;
+    const auto holds = [t](const PlayoutWrite& w) {
+        return t + kContentRoundingNs >= w.content_start && t < w.content_end + kContentRoundingNs;
     };
-    if (write_in_flight_ && holds(write_in_flight_->content_start, write_in_flight_->content_end)) {
-        return true;
-    }
+    if (write_in_flight_ && holds(write_in_flight_->write)) { return &write_in_flight_->write; }
     // Oldest first: from the newest, until the writes end before `t`.
     for (auto it = playout_writes_.rbegin(); it != playout_writes_.rend(); ++it) {
-        if (holds(it->content_start, it->content_end)) { return true; }
-        if (it->content_end + kContentRoundingNs <= t) { return false; }
+        if (holds(*it)) { return &*it; }
+        if (it->content_end + kContentRoundingNs <= t) { return nullptr; }
     }
-    return false;
+    return nullptr;
+}
+
+std::int64_t AudioRenderWorker::offset_within(const PlayoutWrite& write, std::int64_t t) {
+    // Interpolated across its slew. The A/V contract compares the chunk's
+    // start offset; the two differ by at most half a chunk of slew (DeepSeek
+    // P3-1), and by nothing in steady state.
+    const auto span = write.content_end - write.content_start;
+    const auto into = std::clamp<std::int64_t>(t - write.content_start, 0, std::max<std::int64_t>(0, span));
+    const auto delta = write.end_offset - write.start_offset;
+    // span <= 64 KiB of PCM (~340 ms in ns): the product cannot overflow.
+    return write.start_offset + delta * into / std::max<std::int64_t>(1, span);
 }
 
 std::chrono::nanoseconds
@@ -307,14 +328,8 @@ AudioRenderWorker::recorded_offset_locked(core::Nanoseconds content) const {
                 + (next->start_offset - it->end_offset) * (t - it->content_end)
                     / std::max<std::int64_t>(1, span)};
         }
-        // Inside a write: interpolated across its slew. The A/V contract
-        // compares the chunk's start offset; the two differ by at most half
-        // a chunk of slew (DeepSeek P3-1), and by nothing in steady state.
-        const auto span = it->content_end - it->content_start;
-        const auto into = t - it->content_start;
-        const auto delta = it->end_offset - it->start_offset;
-        // span <= 64 KiB of PCM (~340 ms in ns): the product cannot overflow.
-        return std::chrono::nanoseconds{it->start_offset + delta * into / std::max<std::int64_t>(1, span)};
+        // Inside a write.
+        return std::chrono::nanoseconds{offset_within(*it, t)};
     }
     return std::chrono::nanoseconds{playout_writes_.front().start_offset};
 }
@@ -1226,9 +1241,11 @@ void AudioRenderWorker::run(RouterConfig config, const OpenRouter& open) {
             std::lock_guard lock(mutex_);
             if (active_step_epoch_ != session_epoch_ || bypass_since_) { return; }
             std::lock_guard history(playout_mutex_);
+            // Its planned slot: the offsets the router scheduled it with.
             write_in_flight_ = InFlightWrite{value.scheduled.count,
-                                             value.scheduled.count - value.playout_offset.count,
-                                             value.scheduled_end.count - value.playout_end_offset.count};
+                PlayoutWrite{value.scheduled.count - value.playout_offset.count,
+                             value.scheduled_end.count - value.playout_end_offset.count,
+                             value.playout_offset.count, value.playout_end_offset.count}};
         };
     }
     auto opened = open(config);

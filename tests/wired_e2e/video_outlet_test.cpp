@@ -3710,7 +3710,7 @@ TEST(WiredReceiver, PhonePacingShowsLateFramesWhileNoAudioIsScheduled) {
 
 enum class VideoReplay {
     fresh_key, no_fresh_key, idle, clock_step, wifi_burst, ambiguous, held_expiry, pending_expiry,
-    short_hold, mapped_held_expiry, mapped_pending_expiry, ambiguous_untimed_key
+    short_hold, mapped_held_expiry, mapped_pending_expiry, ambiguous_untimed_key, untimed_key_opens
 };
 
 class LateVideoReplay : public testing::TestWithParam<VideoReplay> {};
@@ -3885,7 +3885,8 @@ TEST_P(LateVideoReplay, DecodesOnlyAdmittedPicturesAndPreservesCreditsAndPcm) {
                                 scenario == VideoReplay::mapped_pending_expiry;
     const bool long_burst = scenario == VideoReplay::fresh_key || scenario == VideoReplay::no_fresh_key ||
                             scenario == VideoReplay::held_expiry || scenario == VideoReplay::pending_expiry;
-    const bool ambiguous = scenario == VideoReplay::ambiguous || scenario == VideoReplay::ambiguous_untimed_key;
+    const bool ambiguous = scenario == VideoReplay::ambiguous || scenario == VideoReplay::ambiguous_untimed_key ||
+                           scenario == VideoReplay::untimed_key_opens;
     std::optional<std::int64_t> first_content_ms;
     std::optional<std::uint64_t> recovery_frame;
     if (long_burst || mapped_expiry || short_hold) {
@@ -3996,6 +3997,16 @@ TEST_P(LateVideoReplay, DecodesOnlyAdmittedPicturesAndPreservesCreditsAndPcm) {
             ASSERT_NO_FATAL_FAILURE(video(363, 0));
             ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 113));
             ASSERT_NO_FATAL_FAILURE(video(396, 1));
+        } else if (scenario == VideoReplay::untimed_key_opens) {
+            // The first AU after the stall is an SPS/PPS/IDR without a phone
+            // time, then untimed dependants (#411 review). The AU that opens
+            // recovery is decided like any other: a self-configuring key
+            // relocks at its arrival, so nothing waits on an IDR request.
+            ASSERT_NO_FATAL_FAILURE(video(kUntimed, 0));
+            for (std::size_t i = 1; i <= 3; ++i) {
+                ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + static_cast<std::int64_t>(i) * spacing_ms));
+                ASSERT_NO_FATAL_FAILURE(video(kUntimed, i));
+            }
         } else if (scenario == VideoReplay::ambiguous_untimed_key) {
             // The window ends without corroboration; the requested key and the
             // frames after it carry no phone time (#411 review). They are shown
@@ -4023,7 +4034,10 @@ TEST_P(LateVideoReplay, DecodesOnlyAdmittedPicturesAndPreservesCreditsAndPcm) {
         ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 1'400));
         EXPECT_EQ(delivered.size(), scenario == VideoReplay::ambiguous ? 13U :
                                     scenario == VideoReplay::ambiguous_untimed_key ? 15U : 14U);
-
+        if (scenario == VideoReplay::untimed_key_opens) {
+            ASSERT_GT(delivered.size(), 10U);
+            EXPECT_TRUE(delivered[10].key);
+        }
         EXPECT_EQ(outlet.pacing_stats()->resets, scenario == VideoReplay::wifi_burst ? 0U : 1U);
     }
 
@@ -4057,7 +4071,9 @@ TEST_P(LateVideoReplay, DecodesOnlyAdmittedPicturesAndPreservesCreditsAndPcm) {
     EXPECT_EQ(outlet.idr_snapshot().episode_requests, 0U);
     for (const auto* freshness : {"null", "\"mapped\""}) {
         const auto record = std::string{"{\"event\":\"video_freshness\",\"freshness\":"} + freshness + "}";
-        EXPECT_EQ(std::count(logs.begin(), logs.end(), record), long_burst || ambiguous ? 1 : 0);
+        // Only untimed AUs follow: freshness stays unknown.
+        const bool mapped_again = scenario != VideoReplay::untimed_key_opens || freshness[0] == 'n';
+        EXPECT_EQ(std::count(logs.begin(), logs.end(), record), (long_burst || ambiguous) && mapped_again ? 1 : 0);
     }
 }
 
@@ -4066,11 +4082,11 @@ INSTANTIATE_TEST_SUITE_P(StallReplay, LateVideoReplay,
                     VideoReplay::clock_step, VideoReplay::wifi_burst, VideoReplay::ambiguous,
                     VideoReplay::held_expiry, VideoReplay::pending_expiry, VideoReplay::short_hold,
                     VideoReplay::mapped_held_expiry, VideoReplay::mapped_pending_expiry,
-                    VideoReplay::ambiguous_untimed_key),
+                    VideoReplay::ambiguous_untimed_key, VideoReplay::untimed_key_opens),
     ([](const testing::TestParamInfo<VideoReplay>& param) {
         constexpr std::array names{"FreshKey", "NoFreshKey", "Idle", "ClockStep", "WifiBurst", "Ambiguous",
                                    "HeldExpiry", "PendingExpiry", "ShortHold", "MappedHeldExpiry",
-                                   "MappedPendingExpiry", "AmbiguousUntimedKey"};
+                                   "MappedPendingExpiry", "AmbiguousUntimedKey", "UntimedKeyOpens"};
         return names.at(static_cast<std::size_t>(param.param));
     }));
 
