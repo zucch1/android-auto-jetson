@@ -50,7 +50,7 @@ void ControlService::retire_acknowledged_pairing(core::ConsumerId consumer, core
         revocations_.back().next_attempt = now() + std::chrono::seconds{1};
     }
 }
-void ControlService::reconcile_bonds() {
+void ControlService::reconcile_bonds(core::PhoneId skip_phone) {
     next_reconcile_ = now() + std::chrono::seconds{1};
     const auto approved = phones_.approved_wireless();
     if (!approved) return;  // unusable store: no authority to send; the helper stays fail-closed
@@ -77,6 +77,10 @@ void ControlService::reconcile_bonds() {
                          [&](const helper::PeerIdentity& kept) { return phones_.same_wireless_identity(kept, *peer); }))
             it->progress.bond = helper::RevocationLeg::complete;
         if (it->progress.complete()) {
+            if (skip_phone && it->snapshot.phone == skip_phone) {
+                ++it;
+                continue;
+            }
             events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "phone_revocation_external_complete", it->snapshot.phone.value});
             it = revocations_.erase(it);
         } else ++it;
@@ -93,13 +97,18 @@ std::uint64_t ControlService::latest_pending_ap_sequence() const noexcept {
     }
     return latest;
 }
-void ControlService::settle_older_ap_revocations(std::uint64_t completed_sequence) {
+void ControlService::settle_older_ap_revocations(std::uint64_t completed_sequence,
+                                                 core::PhoneId skip_phone) {
     if (!completed_sequence) return;
     for (auto it = revocations_.begin(); it != revocations_.end();) {
         if (it->ap_sequence && it->ap_sequence < completed_sequence &&
             it->progress.ap == helper::RevocationLeg::pending) {
             it->progress.ap = helper::RevocationLeg::complete;
             if (it->progress.complete()) {
+                if (skip_phone && it->snapshot.phone == skip_phone) {
+                    ++it;
+                    continue;
+                }
                 events_.emit(DiagnosticEmitted{DiagnosticSeverity::info,
                                                "phone_revocation_external_complete",
                                                it->snapshot.phone.value});
@@ -125,8 +134,7 @@ bool ControlService::revocation_blocks(const helper::PeerIdentity& peer) const {
     return false;
 }
 core::Result<void> ControlService::attempt_revocation(PendingRevocation& record, bool defer_ap) {
-    helper::RevocationAttempt report;
-    if (defer_ap) report.ap = Error{ErrorCode::helper_revocation_pending};
+    helper::RevocationAttempt report{};
     const bool needs_ap = !defer_ap && record.progress.ap != helper::RevocationLeg::complete;
     const bool needs_bond = record.progress.bond == helper::RevocationLeg::pending;
     const bool needs_retirements = !record.progress.retirements.empty();
@@ -134,19 +142,16 @@ core::Result<void> ControlService::attempt_revocation(PendingRevocation& record,
         if (confirmation_) {
             auto progress = record.progress;
             if (defer_ap) progress.ap = helper::RevocationLeg::complete;
-            auto attempted = confirmation_->forgotten_v1(record.snapshot, progress);
-            if (!defer_ap) report.ap = std::move(attempted.ap);
-            report.bond = std::move(attempted.bond);
-            report.retired = attempted.retired;
-            report.retirement = std::move(attempted.retirement);
+            report = confirmation_->forgotten_v1(record.snapshot, progress);
         } else if (record.progress.bond) {
-            report.bond = Error{ErrorCode::helper_unavailable};
+            report.bond.emplace(Error{ErrorCode::helper_unavailable});
         }
-    } else if (!defer_ap) {
+    } else {
         report.ap = {};
-        if (record.progress.bond) report.bond = {};
+        if (record.progress.bond) report.bond.emplace();
         report.retirement = {};
     }
+    if (defer_ap) report.ap = Error{ErrorCode::helper_revocation_pending};
     if (!defer_ap && report.ap) record.progress.ap = helper::RevocationLeg::complete;
     if (record.progress.bond && report.bond && *report.bond)
         record.progress.bond = helper::RevocationLeg::complete;

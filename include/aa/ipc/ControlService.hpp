@@ -424,7 +424,7 @@ private:
     // start, after any helper failure and whenever an enrolment ends without a commit; otherwise a
     // cheap owner/set check per second that reconciles a reappeared helper. A success resolves
     // every revocation record's bond leg whose identity the store no longer approves.
-    void reconcile_bonds();
+    void reconcile_bonds(core::PhoneId skip_phone = {});
     void request_reconcile() { reconcile_due_ = true; next_reconcile_ = std::chrono::steady_clock::time_point::min(); }
     bool reconcile_enrolment(core::PairingRequestId, bool bond_recorded);
     void advance_enrolment();
@@ -438,7 +438,7 @@ private:
         std::uint64_t ap_sequence{0};
     };
     [[nodiscard]] std::uint64_t latest_pending_ap_sequence() const noexcept;
-    void settle_older_ap_revocations(std::uint64_t completed_sequence);
+    void settle_older_ap_revocations(std::uint64_t completed_sequence, core::PhoneId skip_phone = {});
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
     // A numeric-comparison bond the helper may already manage whose enrolment did not complete:
     // the existing revocation record (bond leg + source retirement) removes it and blocks the

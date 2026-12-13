@@ -692,4 +692,66 @@ TEST_F(HelperConfirmation, ExplicitRetryOfOlderPhoneSettlesBondWithoutTouchingAp
     EXPECT_EQ(timed.pending_revocations(), 0U);
     EXPECT_EQ(bridge.ap_attempts, 3);
 }
+
+TEST_F(HelperConfirmation, ExplicitRetryOfOlderPhoneWhenNewerIsDueCompletesWithoutUnknownPhone) {
+    auto clock_now = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
+    ipc::ControlService timed{{1000}, {credentials, events, ids, phones, &bridge,
+                                     [&] { return clock_now; }}};
+    ASSERT_TRUE(timed.register_consumer(caller, name));
+
+    const auto first = store.approve(trust::WirelessIdentity{"02:00:00:00:00:A1", "adapter"});
+    const auto second = store.approve(trust::WirelessIdentity{"02:00:00:00:00:A2", "adapter"});
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    bridge.expect_empty_store = false;
+    bridge.ap = Error{ErrorCode::helper_revocation_pending};
+
+    ASSERT_FALSE(timed.forget_phone(caller, first.value()));
+    ASSERT_FALSE(timed.forget_phone(caller, second.value()));
+    EXPECT_EQ(timed.pending_revocations(), 2U);
+    EXPECT_EQ(bridge.ap_attempts, 2);
+
+    // B is due and succeeds during ForgetPhone(A)'s refresh; A must complete cleanly (not trust_unknown_phone).
+    bridge.ap = {};
+    clock_now += std::chrono::milliseconds{250};
+    const auto retried = timed.forget_phone(caller, first.value());
+    EXPECT_TRUE(retried);
+    EXPECT_EQ(timed.pending_revocations(), 0U);
+    EXPECT_EQ(bridge.ap_attempts, 3);
+    ASSERT_FALSE(bridge.snapshots.empty());
+    EXPECT_EQ(bridge.snapshots.back().phone, second.value());
+}
+
+TEST_F(HelperConfirmation, ExplicitRetryOfOlder703PhoneWhenNewerIsDuePreservesNotDurable) {
+    auto clock_now = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
+    ipc::ControlService timed{{1000}, {credentials, events, ids, phones, &bridge,
+                                     [&] { return clock_now; }}};
+    ASSERT_TRUE(timed.register_consumer(caller, name));
+
+    const auto first = store.approve(trust::WirelessIdentity{"02:00:00:00:00:B1", "adapter"});
+    const auto second = store.approve(trust::WirelessIdentity{"02:00:00:00:00:B2", "adapter"});
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    bridge.expect_empty_store = false;
+    bridge.ap = Error{ErrorCode::helper_revocation_pending};
+
+    {
+        const trust::test::faults::ScopedFault fault{trust::test::faults::Fault::dir_fsync};
+        const auto initial = timed.forget_phone(caller, first.value());
+        ASSERT_FALSE(initial);
+        EXPECT_EQ(initial.error().code(), ErrorCode::trust_store_not_durable);
+    }
+    ASSERT_FALSE(timed.forget_phone(caller, second.value()));
+    EXPECT_EQ(timed.pending_revocations(), 2U);
+    EXPECT_EQ(bridge.ap_attempts, 2);
+
+    // B is due and succeeds during ForgetPhone(A)'s refresh; A's tracked 703 must be preserved.
+    bridge.ap = {};
+    clock_now += std::chrono::milliseconds{250};
+    const auto retried = timed.forget_phone(caller, first.value());
+    ASSERT_FALSE(retried);
+    EXPECT_EQ(retried.error().code(), ErrorCode::trust_store_not_durable);
+    EXPECT_EQ(timed.pending_revocations(), 0U);
+    EXPECT_EQ(bridge.ap_attempts, 3);
+}
 } // namespace
