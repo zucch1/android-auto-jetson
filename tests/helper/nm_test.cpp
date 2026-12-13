@@ -7,6 +7,7 @@
 #include <aa/helper/BluezBackend.hpp>
 #include <aa/helper/BackendRouter.hpp>
 #include "Bootstrap.pb.h"
+#include "confirmation_fixture.hpp"
 #include <aa/trust/PairingPolicy.hpp>
 #include "../dbus/fakes.hpp"
 #include "../trust/syscall_faults.hpp"
@@ -1142,6 +1143,92 @@ TEST_F(NmDaemon, ForgetRotatesButOrdinaryInvalidateDoesNot) {
     const RevocationV1 snapshot{core::PhoneId{2}, trust::WirelessIdentity{"exact-bond", "adapter"}};
     ASSERT_TRUE(eventually([&] { return revoke_ap(snapshot).has_value(); }));
     EXPECT_FALSE(nm->active_now); EXPECT_FALSE(boundary->table); EXPECT_FALSE(before == read_text(directory / "state/ap.credentials"));
+}
+TEST_F(NmDaemon, SlowRevokeReturnsPendingAndLaterRetryNeverRotatesActiveReplacementAp) {
+    Backend backend{Policy{"wlan-test", "US", 5277, (directory / "state").string(), ::getuid()}, address,
+        private_commands((directory / "commands").string())};
+    ASSERT_TRUE(backend.apply(Action::acquire_ap, 36));
+    ASSERT_TRUE(eventually([&] { return backend.apply(Action::ap_status, 0).value() == State::active; }));
+    const auto before = read_text(directory / "state/ap.credentials");
+    nm->deactivate_delay_ms = 500;
+    const auto initial = backend.revoke(1);
+    ASSERT_FALSE(initial);
+    EXPECT_EQ(initial.error().code(), ErrorCode::helper_revocation_pending);
+    ASSERT_TRUE(eventually([&] { return !nm->active_now && !boundary->table; }));
+    const auto rotated = read_text(directory / "state/ap.credentials");
+    EXPECT_NE(rotated, before);
+    const auto deactivations = nm->deactivations.load();
+    nm->deactivate_delay_ms = 0;
+    // Another phone acquires the AP after the revoke finished, before the retry arrives.
+    ASSERT_TRUE(backend.apply(Action::acquire_ap, 36));
+    ASSERT_TRUE(eventually([&] { return backend.apply(Action::ap_status, 0).value() == State::active; }));
+    // The delayed retry for phone 1 succeeds without tearing down or rotating the new AP.
+    ASSERT_TRUE(backend.revoke(1));
+    EXPECT_EQ(backend.apply(Action::ap_status, 0).value(), State::active);
+    EXPECT_EQ(nm->deactivations.load(), deactivations);
+    EXPECT_EQ(read_text(directory / "state/ap.credentials"), rotated);
+}
+TEST_F(NmDaemon, OlderExplicitRetryCannotTearDownReplacementAp) {
+    Backend backend{Policy{"wlan-test", "US", 5277, (directory / "state").string(), ::getuid()}, address,
+        private_commands((directory / "commands").string())};
+    ASSERT_TRUE(backend.apply(Action::acquire_ap, 36));
+    ASSERT_TRUE(eventually([&] { return backend.apply(Action::ap_status, 0).value() == State::active; }));
+    trust::SteadyClock policy_clock;
+    trust::PairingPolicy phones{*store, policy_clock};
+    ipc::test::FakePeerCredentials credentials;
+    ipc::test::RecordingEventSink events;
+    ipc::test::SequencePairingIds ids;
+    const ipc::BusName caller{":1.2"}, name{"org.custom.Consumer"};
+    credentials.add_connection(caller, 1000);
+    credentials.set_owner(name, caller);
+    helper::test::Bridge bridge{*store};
+    bridge.expect_empty_store = false;
+    auto clock_now = Clock::time_point{100s};
+    ipc::ControlService control{{1000}, {credentials, events, ids, phones, &bridge,
+        [&] { return clock_now; }}};
+    ASSERT_TRUE(control.register_consumer(caller, name));
+    const auto first = store->approve(trust::WirelessIdentity{"02:00:00:00:00:71", "adapter"});
+    const auto second = store->approve(trust::WirelessIdentity{"02:00:00:00:00:72", "adapter"});
+    ASSERT_TRUE(first); ASSERT_TRUE(second);
+    ASSERT_TRUE(store->approve(trust::WirelessIdentity{"02:00:00:00:00:73", "adapter"}));
+    // The first phone's revoke could not reach the helper, leaving an older AP leg pending.
+    bridge.ap = Error{ErrorCode::helper_unavailable};
+    ASSERT_FALSE(control.forget_phone(caller, first.value()));
+    // The helper is available for the second phone. A slow shutdown outlives its reply budget.
+    auto requested_phone = second.value();
+    bridge.on_forget = [&] {
+        bridge.ap = backend.revoke(requested_phone.value);
+        clock_now += 250ms;
+    };
+    nm->deactivate_delay_ms = 350;
+    const auto newer = control.forget_phone(caller, second.value());
+    ASSERT_FALSE(newer);
+    ASSERT_EQ(newer.error().code(), ErrorCode::helper_revocation_pending);
+    ASSERT_EQ(control.pending_revocations(), 2U);
+    ASSERT_TRUE(eventually([&] { return !nm->active_now && !boundary->table; }));
+    clock_now += 100ms;
+    // Shutdown has completed, but the receiver's next retry is not due yet. A kept phone acquires the AP.
+    nm->deactivate_delay_ms = 0;
+    ASSERT_TRUE(eventually([&] { return backend.apply(Action::acquire_ap, 36).has_value(); }));
+    ASSERT_TRUE(eventually([&] { return backend.apply(Action::ap_status, 0).value() == State::active; }));
+    const auto deactivations = nm->deactivations.load();
+    const auto rotated = read_text(directory / "state/ap.credentials");
+    // Explicit retry of the older phone must not touch the AP while a newer AP revocation is pending.
+    requested_phone = first.value();
+    const auto retried = control.forget_phone(caller, first.value());
+    ASSERT_FALSE(retried);
+    EXPECT_EQ(retried.error().code(), ErrorCode::helper_revocation_pending);
+    EXPECT_EQ(backend.apply(Action::ap_status, 0).value(), State::active);
+    EXPECT_EQ(nm->deactivations.load(), deactivations);
+    EXPECT_EQ(read_text(directory / "state/ap.credentials"), rotated);
+    // Once the newer phone's retry becomes due, both pending revocations settle without touching the AP.
+    requested_phone = second.value();
+    clock_now += 250ms;
+    control.refresh_consumer_owner();
+    EXPECT_EQ(control.pending_revocations(), 0U);
+    EXPECT_EQ(backend.apply(Action::ap_status, 0).value(), State::active);
+    EXPECT_EQ(nm->deactivations.load(), deactivations);
+    EXPECT_EQ(read_text(directory / "state/ap.credentials"), rotated);
 }
 TEST_F(NmDaemon, StrictPolicyAndCredentialFilesystem) {
     const auto path = directory.string();
