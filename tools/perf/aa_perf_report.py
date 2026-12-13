@@ -193,53 +193,62 @@ def _catch_up_metrics(events: dict) -> dict:
     }
 
 
-def _audio_playout_metrics(events: dict, *, mode: str, requested_seconds: float | None,
-                           catch_up_events: int | None) -> tuple[dict, dict[str, str]]:
+def _audio_playout_metrics(events: dict, *, mode: str,
+                           requested_seconds: float | None) -> tuple[dict, dict[str, str]]:
     """The wireless audio gate's loss and underrun clauses (#186, owner 2026-12-12).
 
-    ``audio_loss_sources`` applies the zero-lost-audio rule
-    (aa_audio_gate.loss_sources) to every loss component: sink-stall dropouts
-    and unrecovered stalls, catch-ups, playout overflows, stop discards and
-    trimmed frames. ``audio_playout_underruns`` counts playout re-anchors after
-    a late chunk. Every counter is validated once here: absent, malformed or
-    negative is unknown. Both clauses are gated on wireless (no loss source;
-    at most 2 underruns per 7200 s, pro rata over the requested stage, rounded
-    up). On wired they are informational and nothing here can change the
-    verdict, BLOCKED included.
+    Judged from the capture's ``audio_gate`` evidence (aa_audio_gate.Evidence,
+    validated once by read_evidence): per counter a proven lower bound and
+    whether a doubtful record left it uncertain. Every clause uses
+    aa_audio_gate.clause, so a proven breach fails whatever else is unknown
+    (#417 review round 3). ``audio_loss_sources`` counts loss components
+    proven nonzero: sink-stall dropouts and unrecovered stalls, catch-ups,
+    playout overflows, stop discards and trimmed frames.
+    ``audio_playout_underruns`` must stay within 2 per 7200 s, pro rata over the
+    requested stage, rounded up. Gated on wireless; informational on wired,
+    where nothing here can change the verdict, BLOCKED included. A capture
+    without the evidence (recorded before it existed) is all uncertain.
     """
     gated = mode in audio_gate.STRICT_PLAYOUT_MODES
-    components = {name: audio_gate.counter(events.get(name)) for name, _ in audio_gate.LOSS_COMPONENTS}
-    components["audio_catch_up_events"] = catch_up_events
-    underruns = audio_gate.counter(events.get("audio_playout_underruns"))
-    sources = audio_gate.loss_sources(components)
-    breakdown = audio_gate.loss_breakdown(components)
+    proven, uncertain = audio_gate.read_evidence(events.get("audio_gate"))
+    sources, breakdown = audio_gate.loss_clause(proven, uncertain)
     allowance = audio_gate.underrun_allowance(requested_seconds or 0.0)
+    underruns = audio_gate.clause(proven[audio_gate.UNDERRUNS], audio_gate.UNDERRUNS in uncertain,
+                                  allowance)
     rule = (f"at most {audio_gate.UNDERRUNS_PER_PERIOD} per {audio_gate.UNDERRUN_PERIOD_S:g} s, "
             "pro rata over the requested stage, rounded up")
     scope = "gated on wireless" if gated else "informational on wired"
+
+    def component(name: str) -> int | None:
+        # A proven loss is shown even when uncertain (a lower bound); a clean
+        # but uncertain component is unknown.
+        return audio_gate.clause(proven[name], name in uncertain, 0)  # type: ignore[return-value]
+
     metrics = {
         "audio_playout_overflows": _metric(
-            components["audio_playout_overflows"], "events",
+            component("audio_playout_overflows"), "events",
             note="audio_playout_overflow records: lossless playout hit its emergency bound and "
                  f"cut phone audio; a loss source ({scope})"),
         "audio_stop_discards": _metric(
-            components["audio_stop_discards"], "events",
+            component("audio_stop_discards"), "events",
             note="audio_stop_discarded records in the window: queued chunks dropped when a role or "
                  f"the worker stopped; a loss source ({scope})"),
         "audio_trimmed_frames": _metric(
-            components["audio_trimmed_frames"], "frames",
-            note="media_timing frames_trimmed lifetime total: drift head trims (legacy arrival "
-                 f"model) and overflow cuts; a loss source ({scope})"),
+            component("audio_trimmed_frames"), "frames",
+            note="media_timing frames_trimmed lifetime total, certified at the window end: drift "
+                 f"head trims (legacy arrival model) and overflow cuts; a loss source ({scope})"),
         "audio_loss_sources": _metric(
             sources, "sources", budget_max=float(audio_gate.AUDIO_LOSS_SOURCES_MAX) if gated else None,
             gated=gated,
-            note=("loss components showing lost phone audio (" + breakdown + "); every one must "
-                  "be known and zero; a known loss fails even with others unknown; "
+            note=("loss components proven to have lost phone audio (" + breakdown + "); a proven "
+                  "loss fails even with others unknown; zero needs every one known; "
                   + ("wireless allows none" if gated else "informational on wired")),
         ),
         "audio_playout_underruns": _metric(
             underruns, "events", budget_max=float(allowance) if gated else None, gated=gated,
-            note=("playout re-anchors after a late chunk (silence, no audio lost); "
+            note=("playout re-anchors after a late chunk (silence, no audio lost); proven "
+                  f"{proven[audio_gate.UNDERRUNS]}"
+                  + (" (uncertain)" if audio_gate.UNDERRUNS in uncertain else "") + "; "
                   + (f"wireless allows {allowance} ({rule})" if gated else "informational on wired")),
         ),
     }
@@ -489,8 +498,18 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
     if version3:
         metrics.update(_catch_up_metrics(events))
         audio_metrics, audio_details = _audio_playout_metrics(
-            events, mode=capture["mode"], requested_seconds=_as_float(capture.get("duration_seconds")),
-            catch_up_events=metrics["audio_catch_up_events"]["value"])
+            events, mode=capture["mode"], requested_seconds=_as_float(capture.get("duration_seconds")))
+        if capture["mode"] in audio_gate.STRICT_PLAYOUT_MODES:
+            # Wireless lateness is judged from the monotonic gate evidence too:
+            # a proven breach fails whatever is unknown (#417 review round 3).
+            proven, uncertain = audio_gate.read_evidence(events.get("audio_gate"))
+            metrics["audio_latency_ms"] = _metric(
+                audio_gate.clause(proven[audio_gate.LATENESS], audio_gate.LATENESS in uncertain,
+                                  latency_limit), "ms",
+                budget_max=latency_limit, gated=True,
+                note=f"lifetime max write lateness; wireless limit {latency_limit:g} ms; proven "
+                     f"peak {proven[audio_gate.LATENESS]:g} ms"
+                     + (" (uncertain)" if audio_gate.LATENESS in uncertain else ""))
         metrics.update(audio_metrics)
         details.update(audio_details)
 

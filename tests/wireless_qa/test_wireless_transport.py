@@ -1297,8 +1297,10 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
         capture["events"].update({
             "audio_stall_dropouts": 0, "audio_stall_dropped_chunks": 0, "audio_stall_unrecovered": 0,
             "audio_catch_up_events": 0, "audio_catch_up_frames": 0, "audio_catch_up_ms": 0.0,
-            "audio_playout_underruns": 0, "audio_playout_overflows": 0, "audio_stop_discards": 0,
-            "audio_stop_discarded_chunks": 0, "audio_trimmed_frames": 0})
+            "audio_gate": {"proven": {key: 0 for key in (
+                "audio_stall_dropouts", "audio_stall_unrecovered", "audio_catch_up_events",
+                "audio_playout_overflows", "audio_stop_discards", "audio_trimmed_frames",
+                "audio_playout_underruns", "audio_latency_ms")}, "uncertain": []}})
         capture["link"] = {
             "phone_id": 7,
             "phone_usb_cabled": True,

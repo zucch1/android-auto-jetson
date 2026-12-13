@@ -8,7 +8,8 @@ Wired keeps the lifetime max write lateness (``audio_latency_ms``) at or under
   the lifetime peak near 170-205 ms within the first seconds of a session);
 * zero lost audio: no sink-stall dropout or unrecovered stall, no catch-up, no
   playout overflow, no stop discard and no trimmed frame
-  (``audio_loss_sources`` == 0, every component known);
+  (``audio_loss_sources`` == 0, every component known; a proven loss fails
+  whatever else is unknown);
 * at most 2 playout underruns per 7200 s, pro rata over the requested stage and
   rounded up (1 for a 1800 s stage, 2 for 7200 s).
 
@@ -61,22 +62,85 @@ def counter(value: object) -> int | None:
     return value
 
 
-def loss_sources(components: dict[str, int | None]) -> int | None:
-    """The zero-lost-audio rule: how many loss components show a loss.
+# --- Monotonic gate evidence (#417 review round 3) --------------------------
+#
+# One mechanism for every wireless audio clause. The collector keeps, per
+# counter, a proven value (a lower bound: what well-formed in-window records
+# prove) and whether any doubtful record (no emission time, malformed value,
+# lost media telemetry, no trim reading at the window end) left it uncertain.
+# A doubt never lowers a proven value, so once records prove a FAIL clause no
+# later record can turn it into BLOCKED or PASS. ``clause`` judges each one.
+UNDERRUNS = "audio_playout_underruns"
+LATENESS = "audio_latency_ms"
+EVIDENCE_KEYS: Final = (*(name for name, _ in LOSS_COMPONENTS), UNDERRUNS, LATENESS)
 
-    Every component must be known and zero to pass (0). A known nonzero
-    component is a definite loss even when others are unknown (> 0, FAIL);
-    an unknown component with none known nonzero leaves the answer unknown
-    (None, BLOCKED).
+
+class Evidence:
+    """Proven lower bounds per gate counter; doubts mark uncertainty only."""
+
+    def __init__(self) -> None:
+        self.proven: dict[str, int | float] = {key: 0 for key in EVIDENCE_KEYS}
+        self.uncertain: set[str] = set()
+
+    def peak(self, key: str, value: int | float) -> None:
+        self.proven[key] = max(self.proven[key], value)
+
+    def add(self, key: str, amount: int = 1) -> None:
+        self.proven[key] += amount
+
+    def doubt(self, *keys: str) -> None:
+        self.uncertain.update(keys or EVIDENCE_KEYS)
+
+    def to_json(self) -> dict:
+        return {"proven": dict(self.proven), "uncertain": sorted(self.uncertain)}
+
+
+def read_evidence(raw: object) -> tuple[dict[str, int | float], set[str]]:
+    """A capture's ``audio_gate`` block, validated once: (proven, uncertain).
+
+    Absent or malformed as a whole: nothing proven, everything uncertain. A
+    malformed proven value (negative, non-finite, a non-integer count) is 0
+    and uncertain; latency may be fractional.
     """
-    values = [components.get(name) for name, _ in LOSS_COMPONENTS]
-    lossy = sum(1 for value in values if value is not None and value > 0)
-    if lossy:
-        return lossy
-    return None if any(value is None for value in values) else 0
+    proven: dict[str, int | float] = {key: 0 for key in EVIDENCE_KEYS}
+    if not isinstance(raw, dict) or not isinstance(raw.get("proven"), dict) \
+            or not isinstance(raw.get("uncertain"), list):
+        return proven, set(EVIDENCE_KEYS)
+    uncertain = {key for key in raw["uncertain"] if key in EVIDENCE_KEYS}
+    if len(uncertain) != len(raw["uncertain"]):
+        uncertain = set(EVIDENCE_KEYS)  # an unknown or malformed entry: trust no certainty
+    for key in EVIDENCE_KEYS:
+        value = raw["proven"].get(key)
+        if key == LATENESS:
+            valid = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                     and math.isfinite(value) and value >= 0)
+        else:
+            valid = counter(value) is not None
+        if valid:
+            proven[key] = value  # type: ignore[assignment]
+        else:
+            uncertain.add(key)
+    return proven, uncertain
 
 
-def loss_breakdown(components: dict[str, int | None]) -> str:
-    return ", ".join(
-        f"{label} {'unknown' if components.get(name) is None else components.get(name)}"
-        for name, label in LOSS_COMPONENTS)
+def clause(proven: int | float, uncertain: bool, limit: int | float) -> int | float | None:
+    """One clause: the proven value when it breaches ``limit`` (FAIL, whatever
+    else is unknown), otherwise None when uncertain (BLOCKED), otherwise the
+    proven value (PASS)."""
+    if proven > limit:
+        return proven
+    return None if uncertain else proven
+
+
+def loss_clause(proven: dict[str, int | float], uncertain: set[str]) -> tuple[int | None, str]:
+    """Zero lost audio over the evidence: (loss sources, breakdown text)."""
+    lossy = sum(1 for name, _ in LOSS_COMPONENTS if proven[name] > 0)
+    parts = []
+    for name, label in LOSS_COMPONENTS:
+        value = proven[name]
+        if name in uncertain:
+            parts.append(f"{label} {'unknown' if value == 0 else f'at least {value}'}")
+        else:
+            parts.append(f"{label} {value}")
+    value = clause(lossy, any(name in uncertain for name, _ in LOSS_COMPONENTS), AUDIO_LOSS_SOURCES_MAX)
+    return value, ", ".join(parts)  # type: ignore[return-value]

@@ -108,6 +108,7 @@ from array import array
 from pathlib import Path
 from typing import Literal
 
+import aa_audio_gate as audio_gate
 import aa_log_integrity
 from aa_video_measurements import DecodeEndpoint, IpcEndpoint, VideoMeasurements
 import aa_moving_map as moving_map
@@ -550,21 +551,10 @@ class ProjectionProgress:
 
 _CATCH_UP_KEYS = ("audio_catch_up_events", "audio_catch_up_frames", "audio_catch_up_ms")
 _STALL_SURVIVED = frozenset({"write_returned", "sink_reopened"})
-# Playout loss and underrun counters (#186 wireless audio gate, owner 2026-12-12).
-# Underruns and trimmed frames come from the receiver's running lifetime totals
-# (a peak, so a record the droppable media log lost is restored by a later one);
-# overflows and stop discards are counted per record. They feed only the
-# wireless audio gate: a doubtful record makes its counter unknown (null),
-# never invalid_telemetry, so wired verdicts cannot change (#417 review).
-_PLAYOUT_KEYS = ("audio_playout_underruns", "audio_playout_overflows", "audio_stop_discards",
-                 "audio_stop_discarded_chunks", "audio_trimmed_frames")
-# envelope -> (lifetime field, target, minimum valid value) for peak counters.
-# Counters whose positive value proves lost audio even beside a doubtful record.
-_PLAYOUT_LOSS_COUNTS = frozenset({"audio_playout_overflows", "audio_stop_discards",
-                                  "audio_stop_discarded_chunks", "audio_trimmed_frames"})
-_PLAYOUT_LIFETIME = {"audio_playout_underrun": ("underruns_lifetime", "audio_playout_underruns", 1),
-                     "media_timing": ("frames_trimmed", "audio_trimmed_frames", 0)}
-
+# Wireless audio gate evidence (#186, #417 review round 3): the records that
+# feed aa_audio_gate.Evidence, and the counter each one proves.
+_GATE_ENVELOPES = frozenset({"audio_stall_bypass", "audio_catch_up", "audio_playout_underrun",
+                             "audio_playout_overflow", "audio_stop_discarded", "media_timing"})
 
 class EventParser:
     """Incrementally parse newline-delimited JSON events from log files."""
@@ -603,18 +593,12 @@ class EventParser:
             "audio_scheduling_skew_ms": None, "audio_stall_dropouts": 0,
             "audio_stall_dropped_chunks": 0, "audio_stall_unrecovered": 0,
             "audio_catch_up_events": 0, "audio_catch_up_frames": 0, "audio_catch_up_ms": 0.0,
-            "audio_playout_underruns": 0, "audio_playout_overflows": 0, "audio_stop_discards": 0,
-            "audio_stop_discarded_chunks": 0, "audio_trimmed_frames": 0,
         }
-        # Playout counters (#186), finished by playout_counters(): those with a
-        # doubtful record (unknown), lifetime peaks and per-record counts of
-        # in-window records read after the metrics froze (merged at export),
-        # and the receiver's lifetime trim total from the earliest media_timing
-        # emitted at or after the window end, the only reading that certifies
-        # zero trims (a periodic in-window snapshot can miss a tail trim).
-        self.playout_unknown: set[str] = set()
-        self.playout_late: dict[str, int] = {}
-        self.playout_late_counts: dict[str, int] = {}
+        # Wireless audio gate evidence (#186): proven lower bounds per clause
+        # counter, never lowered by a doubt (aa_audio_gate.Evidence), and the
+        # receiver's lifetime trim total from the earliest media_timing emitted
+        # after the window end, the only reading that certifies zero trims.
+        self.gate = audio_gate.Evidence()
         self.trim_boundary: tuple[int, int] | None = None  # (emit_ns, frames_trimmed)
         # Catch-up loss (#154), from the receiver's running lifetime totals:
         # (events, frames, rate) of the newest record, None once malformed.
@@ -690,100 +674,106 @@ class EventParser:
         self.catch_up_unconfirmed = False
         self._publish_catch_up()
 
-    def _playout(self, event: dict, envelope: object) -> None:
-        """Account playout underruns, overflows, stop discards and trims (#186).
+    def _gate_record(self, event: dict, envelope: object) -> None:
+        """Feed the wireless audio gate evidence from one record (#186).
 
-        An underrun re-anchors the role after a late chunk: no phone audio is
-        lost, the hole is silence. An overflow (lossless playout hit its
-        emergency bound), a stop discard (queued chunks dropped when a role or
-        the worker stopped) and a trim (``media_timing.frames_trimmed``: drift
-        head trims on the legacy arrival model, overflow cuts on playout) lose
-        phone audio. Applies the measurement cutoff itself: a record emitted
-        after the window is not counted (the shutdown drain), but a trim total
-        emitted then is kept as the boundary reading; an in-window record read
-        after the metrics froze still counts (merged at export); a record with
-        no emission time, or a malformed value, makes its counter unknown.
-        Nothing here touches invalid_telemetry, so wired verdicts cannot change.
+        Proves, from well-formed records stamped inside the window: sink-stall
+        bypasses (each begin is a dropout; an end other than a resumed sink is
+        unrecovered), catch-ups and playout underruns (their lifetime counts),
+        playout overflows and stop discards (per record), trimmed frames
+        (``media_timing.frames_trimmed``) and write lateness
+        (``audio_latency_ms``, any record carrying it). It applies the cutoff
+        itself and runs before the generic one, so an in-window record read in
+        the final poll still proves: the evidence never freezes. A record
+        emitted after the window proves nothing (a trim total then is kept as
+        the boundary reading); one without an emission time, or with a
+        malformed value, or a positive media drop notice, only adds doubt,
+        which never lowers what is proven. Nothing here touches
+        invalid_telemetry or the frozen metrics, so wired verdicts cannot change.
         """
-        if envelope == "media_timing" and "frames_trimmed" not in event:
-            return  # an older media_timing record without the field: no evidence either way
-        lifetime = _PLAYOUT_LIFETIME.get(envelope)  # type: ignore[arg-type]
-        if lifetime is None and envelope not in ("audio_playout_overflow", "audio_stop_discarded"):
+        if envelope == "media_telemetry_dropped":
+            counts = [event.get(key) for key in ("rate_limited", "backpressure")]
+            if not all(type(value) is int and value >= 0 for value in counts) or sum(counts) > 0:
+                self.gate.doubt()  # a lost media record may have proven anything
             return
-        if lifetime is not None:
-            targets = {lifetime[1]}
-        elif envelope == "audio_playout_overflow":
-            targets = {"audio_playout_overflows"}
-        else:
-            targets = {"audio_stop_discards", "audio_stop_discarded_chunks"}
-        late = False
-        raw = event.get(lifetime[0]) if lifetime is not None else None
-        valid = lifetime is not None and not isinstance(raw, bool) and isinstance(raw, int) \
-            and raw >= lifetime[2]
+        latency = "audio_latency_ms" in event
+        if envelope not in _GATE_ENVELOPES and not latency:
+            return
+        gate = self.gate
+        keys = self._gate_keys(event, envelope, latency)
+        if not keys:
+            return
         if self.cutoff_ns is not None:
             stamp = aa_log_integrity.emit_ns(event)
             if stamp is None:
-                self.playout_unknown |= targets
+                gate.doubt(*keys)
                 return
             if stamp > self.cutoff_ns:
-                if envelope == "media_timing" and valid and (
-                        self.trim_boundary is None or stamp < self.trim_boundary[0]):
-                    self.trim_boundary = (stamp, raw)  # type: ignore[assignment]
+                trims = event.get("frames_trimmed")
+                if (envelope == "media_timing" and type(trims) is int and trims >= 0
+                        and (self.trim_boundary is None or stamp < self.trim_boundary[0])):
+                    self.trim_boundary = (stamp, trims)
                 return
-            late = self.video_measurements.frozen
-        if lifetime is not None:
-            target = lifetime[1]
-            if not valid:
-                self.playout_unknown |= targets
-            elif late:
-                self.playout_late[target] = max(self.playout_late.get(target, raw), raw)  # type: ignore[arg-type]
+        if latency:
+            value = event["audio_latency_ms"]
+            if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and math.isfinite(value) and value >= 0):
+                gate.peak(audio_gate.LATENESS, value)
             else:
-                self.metrics[target] = max(int(self.metrics[target] or 0), raw)  # type: ignore[arg-type]
-            return
-        if envelope == "audio_playout_overflow":
-            self._count("audio_playout_overflows", 1, late)
-            return
-        self._count("audio_stop_discards", 1, late)
-        chunks = event.get("chunks")
-        if isinstance(chunks, int) and not isinstance(chunks, bool) and chunks >= 0:
-            self._count("audio_stop_discarded_chunks", chunks, late)
-        else:
-            self.playout_unknown.add("audio_stop_discarded_chunks")
+                gate.doubt(audio_gate.LATENESS)
+        if envelope == "audio_stall_bypass":
+            phase, outcome = event.get("phase"), event.get("outcome")
+            if phase == "begin":
+                gate.add("audio_stall_dropouts")
+            elif phase == "end" and isinstance(outcome, str):
+                if outcome not in _STALL_SURVIVED:
+                    gate.add("audio_stall_unrecovered")
+            else:
+                gate.doubt("audio_stall_dropouts", "audio_stall_unrecovered")
+        elif envelope in ("audio_catch_up", "audio_playout_underrun"):
+            key, field = (("audio_catch_up_events", "events_lifetime") if envelope == "audio_catch_up"
+                          else (audio_gate.UNDERRUNS, "underruns_lifetime"))
+            value = event.get(field)
+            if type(value) is int and value >= 1:
+                gate.peak(key, value)
+            else:
+                gate.doubt(key)
+        elif envelope == "audio_playout_overflow":
+            gate.add("audio_playout_overflows")
+        elif envelope == "audio_stop_discarded":
+            gate.add("audio_stop_discards")
+        elif envelope == "media_timing" and "frames_trimmed" in event:
+            value = event["frames_trimmed"]
+            if type(value) is int and value >= 0:
+                gate.peak("audio_trimmed_frames", value)
+            else:
+                gate.doubt("audio_trimmed_frames")
 
-    def _count(self, target: str, amount: int, late: bool) -> None:
-        if late:  # a distinct in-window record read after the freeze: merged at export
-            self.playout_late_counts[target] = self.playout_late_counts.get(target, 0) + amount
-        else:
-            self.metrics[target] = int(self.metrics[target] or 0) + amount
+    @staticmethod
+    def _gate_keys(event: dict, envelope: object, latency: bool) -> tuple[str, ...]:
+        keys = [audio_gate.LATENESS] if latency else []
+        keys += {"audio_stall_bypass": ["audio_stall_dropouts", "audio_stall_unrecovered"],
+                 "audio_catch_up": ["audio_catch_up_events"],
+                 "audio_playout_underrun": [audio_gate.UNDERRUNS],
+                 "audio_playout_overflow": ["audio_playout_overflows"],
+                 "audio_stop_discarded": ["audio_stop_discards"]}.get(envelope, [])  # type: ignore[arg-type]
+        if envelope == "media_timing" and "frames_trimmed" in event:
+            keys.append("audio_trimmed_frames")
+        return tuple(keys)
 
-    def playout_counters(self, frozen: dict) -> dict[str, int | None]:
-        """The exported playout counters from the frozen ones and later evidence.
-
-        A known loss stays known: a positive count, even with a doubtful
-        record beside it, is a lower bound and fails the zero-loss rule. A
-        counter with a doubtful record and no known positive is unknown. With
-        a cutoff, trims are certified zero only by the boundary reading (the
-        lifetime total at or after the window end; trims just after the end
-        count too, erring toward FAIL); without one they are unknown.
-        """
-        out: dict[str, int | None] = {}
-        for target in _PLAYOUT_KEYS:
-            value = frozen.get(target)
-            value = None if value is None else int(value)
-            if target in self.playout_late and value is not None:
-                value = max(value, self.playout_late[target])
-            if target in self.playout_late_counts:
-                value = (value or 0) + self.playout_late_counts[target]
-            if target in self.playout_unknown and not (
-                    target in _PLAYOUT_LOSS_COUNTS and value):
-                value = None
-            out[target] = value
+    def gate_evidence(self) -> dict:
+        """The exported gate evidence. With a cutoff, zero trims are certified
+        only by the boundary reading (trims just after the end count too,
+        erring toward FAIL); without one they are uncertain."""
+        evidence = audio_gate.Evidence()
+        evidence.proven = dict(self.gate.proven)
+        evidence.uncertain = set(self.gate.uncertain)
         if self.cutoff_ns is not None:
-            trims = out["audio_trimmed_frames"]
-            if not trims:
-                out["audio_trimmed_frames"] = (
-                    None if self.trim_boundary is None else self.trim_boundary[1])
-        return out
+            if self.trim_boundary is None:
+                evidence.doubt("audio_trimmed_frames")
+            else:
+                evidence.peak("audio_trimmed_frames", self.trim_boundary[1])
+        return evidence.to_json()
 
     def _media_dropped(self, event: dict) -> None:
         counters = [event.get(key) for key in ("rate_limited", "backpressure")]
@@ -1155,8 +1145,8 @@ class EventParser:
             elif any(r.get("event") in ("log_complete", "telemetry_complete") for r in records[-1:]):
                 # A record after the completion record: the log was not proven complete.
                 records.append({"event": aa_log_integrity.AFTER_COMPLETION})
-        # Before the generic cutoff rules: the playout counters apply their own.
-        self._playout(event, envelope)
+        # Before the generic cutoff rules: the gate evidence applies its own.
+        self._gate_record(event, envelope)
         if self.cutoff_ns is not None and not self._admit_after_cutoff(event, envelope, kind):
             return
         if envelope in ("video_ipc_send", "video_ipc_receive") and not self.video_measurements.frozen:
@@ -1844,10 +1834,8 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             continue
         prior = events.get(target)
         events[target] = value if prior is None else max(prior, value)
-    # Playout counters (#186): late in-window evidence merges, doubtful ones
-    # are unknown unless they already show a loss, and zero trims need the
-    # boundary reading (EventParser.playout_counters).
-    events.update(parser.playout_counters(events))
+    # Wireless audio gate evidence (#186): proven bounds and doubts, read to the end.
+    events["audio_gate"] = parser.gate_evidence()
     if parser.late_targets:
         invalid_telemetry = sorted(set(invalid_telemetry) | parser.late_targets
                                    | {"late_in_window_telemetry"})
