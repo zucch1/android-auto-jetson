@@ -20,8 +20,8 @@ constexpr std::uint32_t kMaxViewportDpi = 2000;
 
 } // namespace
 
-core::Result<ControlService::Registered> ControlService::require_consumer() {
-    refresh_consumer_owner();
+core::Result<ControlService::Registered> ControlService::require_consumer(core::PhoneId skip_phone) {
+    refresh_consumer_owner(skip_phone);
     if (!registered_.has_value()) {
         return Error{ErrorCode::ipc_consumer_rejected};
     }
@@ -62,10 +62,10 @@ std::chrono::steady_clock::time_point ControlService::now() const {
     return clock_ ? clock_() : std::chrono::steady_clock::now();
 }
 
-void ControlService::refresh_consumer_owner() {
+void ControlService::refresh_consumer_owner(core::PhoneId skip_phone) {
     // Reconcile first: a success resolves bond legs, so those records never reach the retry loop.
     if (confirmation_ != nullptr && confirmation_->reconciles() && now() >= next_reconcile_) reconcile_bonds();
-    if (!revocations_.empty()) {
+    if (!revocations_.empty() && confirmation_ != nullptr) {
         const auto started = now();
         const auto deadline = started + kSourceRetirementTimeBudget;
         std::size_t index = source_retry_cursor_ % revocations_.size();
@@ -77,13 +77,24 @@ void ControlService::refresh_consumer_owner() {
             index %= revocations_.size();
             auto& record = revocations_[index];
             const auto attempt_now = now();
-            if (record.snapshot.phone || record.next_attempt > attempt_now) {
+            // The helper remembers only the last revoked phone: retry only the newest
+            // pending AP revocation, and settle older ones once it completes (#371).
+            const bool newer_ap_pending = record.ap_sequence &&
+                record.progress.ap == helper::RevocationLeg::pending &&
+                record.ap_sequence < latest_pending_ap_sequence();
+            if ((skip_phone && record.snapshot.phone == skip_phone) ||
+                newer_ap_pending ||
+                record.next_attempt > attempt_now) {
                 ++index;
                 --remaining;
                 continue;
             }
             ++attempts;
+            const auto ap_seq = record.ap_sequence;
+            const bool ap_was_pending = record.progress.ap == helper::RevocationLeg::pending;
             (void)attempt_revocation(record);
+            const bool ap_completed = ap_was_pending &&
+                record.progress.ap == helper::RevocationLeg::complete;
             if (record.progress.complete()) {
                 revocations_.erase(revocations_.begin() + static_cast<std::ptrdiff_t>(index));
                 --remaining;
@@ -98,6 +109,11 @@ void ControlService::refresh_consumer_owner() {
                 }
                 ++index;
                 --remaining;
+            }
+            if (ap_completed && ap_seq) {
+                settle_older_ap_revocations(ap_seq);
+                if (!revocations_.empty()) index %= revocations_.size();
+                remaining = std::min(remaining, revocations_.size());
             }
         }
         source_retry_cursor_ = revocations_.empty() ? 0 : (index % revocations_.size());

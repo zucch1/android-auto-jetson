@@ -210,7 +210,7 @@ core::Result<void> ControlService::cancel_phone_pairing(const BusName& caller, c
 }
 
 core::Result<void> ControlService::forget_phone(const BusName& caller, core::PhoneId phone) {
-    const auto active = require_consumer();
+    const auto active = require_consumer(phone);
     if (!active) return active.error();
     const auto admitted = admit(caller, active.value());
     if (!admitted) return admitted.error();
@@ -226,10 +226,18 @@ core::Result<void> ControlService::revoke_phone(const Registered& active, core::
         if (store_retraction) {
             *store_retraction = it->not_durable ? StoreRetraction::not_durable : StoreRetraction::durable;
         }
+        const auto seq = it->ap_sequence;
+        const bool ap_was_pending = it->progress.ap == helper::RevocationLeg::pending;
         const auto retried = attempt_revocation(*it);
+        const bool ap_completed = ap_was_pending &&
+            it->progress.ap == helper::RevocationLeg::complete;
         const bool not_durable = it->not_durable;
-        if (!it->progress.complete()) request_reconcile();
+        if (!it->progress.complete()) {
+            it->next_attempt = now() + std::chrono::milliseconds{250};
+            request_reconcile();
+        }
         if (it->progress.complete()) revocations_.erase(it);
+        if (ap_completed) settle_older_ap_revocations(seq);
         return not_durable ? core::Result<void>{Error{ErrorCode::trust_store_not_durable}} : retried;
     }
     if (revocations_.size() >= 256) return Error{ErrorCode::ipc_queue_full};
@@ -267,12 +275,26 @@ core::Result<void> ControlService::revoke_phone(const Registered& active, core::
             if (peer) progress.bond = helper::RevocationLeg::pending;
             progress.retirements.reserve(closed.size());
             for (const auto request : closed) progress.retirements.push_back({active.consumer, request});
-            revocations_.push_back({*snapshot, progress, !forgotten.has_value()});
+            const auto seq = next_ap_sequence_++;
+            revocations_.push_back({*snapshot, progress, !forgotten.has_value(), 0,
+                                    std::chrono::steady_clock::time_point::min(), seq});
+            const bool ap_was_pending = revocations_.back().progress.ap == helper::RevocationLeg::pending;
             external = attempt_revocation(revocations_.back());
-            if (revocations_.back().progress.complete()) revocations_.pop_back();
-            // The store no longer approves the identity: the next reconciliation (on the next
-            // refresh, whatever happened to the RevokePeerV1 fast path) resolves the bond leg.
-            else if (peer) request_reconcile();
+            const bool ap_completed = ap_was_pending &&
+                revocations_.back().progress.ap == helper::RevocationLeg::complete;
+            if (revocations_.back().progress.complete()) {
+                revocations_.pop_back();
+            } else {
+                // Pace the first background retry so a slow AP shutdown settles
+                // promptly in refresh_consumer_owner() without firing inside
+                // immediate synchronous follow-up calls (#371).
+                revocations_.back().failures = 1;
+                revocations_.back().next_attempt = now() + std::chrono::milliseconds{250};
+                // The store no longer approves the identity: the next reconciliation (on the next
+                // refresh, whatever happened to the RevokePeerV1 fast path) resolves the bond leg.
+                if (peer) request_reconcile();
+            }
+            if (ap_completed) settle_older_ap_revocations(seq);
         }
     }
     if (!forgotten) return forgotten.error();

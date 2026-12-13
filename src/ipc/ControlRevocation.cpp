@@ -83,6 +83,34 @@ void ControlService::reconcile_bonds() {
     }
     source_retry_cursor_ = revocations_.empty() ? 0 : source_retry_cursor_ % revocations_.size();
 }
+std::uint64_t ControlService::latest_pending_ap_sequence() const noexcept {
+    std::uint64_t latest = 0;
+    for (const auto& record : revocations_) {
+        if (record.ap_sequence && record.progress.ap == helper::RevocationLeg::pending &&
+            record.ap_sequence > latest) {
+            latest = record.ap_sequence;
+        }
+    }
+    return latest;
+}
+void ControlService::settle_older_ap_revocations(std::uint64_t completed_sequence) {
+    if (!completed_sequence) return;
+    for (auto it = revocations_.begin(); it != revocations_.end();) {
+        if (it->ap_sequence && it->ap_sequence < completed_sequence &&
+            it->progress.ap == helper::RevocationLeg::pending) {
+            it->progress.ap = helper::RevocationLeg::complete;
+            if (it->progress.complete()) {
+                events_.emit(DiagnosticEmitted{DiagnosticSeverity::info,
+                                               "phone_revocation_external_complete",
+                                               it->snapshot.phone.value});
+                it = revocations_.erase(it);
+                continue;
+            }
+        }
+        ++it;
+    }
+    source_retry_cursor_ = revocations_.empty() ? 0 : source_retry_cursor_ % revocations_.size();
+}
 std::optional<helper::RevocationProgress> ControlService::revocation_progress(core::PhoneId phone) const {
     for (const auto& record : revocations_) {
         if (record.snapshot.phone == phone) return record.progress;

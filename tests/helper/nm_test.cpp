@@ -1143,6 +1143,30 @@ TEST_F(NmDaemon, ForgetRotatesButOrdinaryInvalidateDoesNot) {
     ASSERT_TRUE(eventually([&] { return revoke_ap(snapshot).has_value(); }));
     EXPECT_FALSE(nm->active_now); EXPECT_FALSE(boundary->table); EXPECT_FALSE(before == read_text(directory / "state/ap.credentials"));
 }
+TEST_F(NmDaemon, SlowRevokeReturnsPendingAndLaterRetryNeverRotatesActiveReplacementAp) {
+    Backend backend{Policy{"wlan-test", "US", 5277, (directory / "state").string(), ::getuid()}, address,
+        private_commands((directory / "commands").string())};
+    ASSERT_TRUE(backend.apply(Action::acquire_ap, 36));
+    ASSERT_TRUE(eventually([&] { return backend.apply(Action::ap_status, 0).value() == State::active; }));
+    const auto before = read_text(directory / "state/ap.credentials");
+    nm->deactivate_delay_ms = 500;
+    const auto initial = backend.revoke(1);
+    ASSERT_FALSE(initial);
+    EXPECT_EQ(initial.error().code(), ErrorCode::helper_revocation_pending);
+    ASSERT_TRUE(eventually([&] { return !nm->active_now && !boundary->table; }));
+    const auto rotated = read_text(directory / "state/ap.credentials");
+    EXPECT_NE(rotated, before);
+    const auto deactivations = nm->deactivations.load();
+    nm->deactivate_delay_ms = 0;
+    // Another phone acquires the AP after the revoke finished, before the retry arrives.
+    ASSERT_TRUE(backend.apply(Action::acquire_ap, 36));
+    ASSERT_TRUE(eventually([&] { return backend.apply(Action::ap_status, 0).value() == State::active; }));
+    // The delayed retry for phone 1 succeeds without tearing down or rotating the new AP.
+    ASSERT_TRUE(backend.revoke(1));
+    EXPECT_EQ(backend.apply(Action::ap_status, 0).value(), State::active);
+    EXPECT_EQ(nm->deactivations.load(), deactivations);
+    EXPECT_EQ(read_text(directory / "state/ap.credentials"), rotated);
+}
 TEST_F(NmDaemon, StrictPolicyAndCredentialFilesystem) {
     const auto path = directory.string();
     EXPECT_FALSE(load_policy(path, 0));

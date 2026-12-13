@@ -277,7 +277,7 @@ public:
     // == revoked). With no registration this is a no-op. The future runtime
     // (task 24) MUST call this while idle: lookup-on-use cannot detect an idle
     // disconnect on its own.
-    void refresh_consumer_owner();
+    void refresh_consumer_owner() { refresh_consumer_owner({}); }
     void shutdown() {
         if (registered_) teardown("consumer_unregistered", DiagnosticSeverity::info);
     }
@@ -405,7 +405,8 @@ private:
     // cycling id source can never reissue a spent id after teardown.
     void teardown(std::string_view reason, DiagnosticSeverity severity);
 
-    [[nodiscard]] core::Result<Registered> require_consumer();
+    void refresh_consumer_owner(core::PhoneId skip_phone);
+    [[nodiscard]] core::Result<Registered> require_consumer(core::PhoneId skip_phone = {});
     [[nodiscard]] core::Result<void> admit(const BusName& caller, const Registered& active);
     // durable (optional out): false when the approval landed only as a committed-but-not-durable
     // store result (703).
@@ -434,7 +435,10 @@ private:
         std::uint32_t failures{0};
         std::chrono::steady_clock::time_point next_attempt{
             std::chrono::steady_clock::time_point::min()};
+        std::uint64_t ap_sequence{0};
     };
+    [[nodiscard]] std::uint64_t latest_pending_ap_sequence() const noexcept;
+    void settle_older_ap_revocations(std::uint64_t completed_sequence);
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
     // A numeric-comparison bond the helper may already manage whose enrolment did not complete:
     // the existing revocation record (bond leg + source retirement) removes it and blocks the
@@ -462,6 +466,7 @@ private:
     void publish_projection_stop(core::ConsumerId consumer);
     std::vector<PendingRevocation> revocations_;
     std::size_t source_retry_cursor_{0};
+    std::uint64_t next_ap_sequence_{1};
     bool reconcile_due_{true};
     bool reconcile_failing_{};
     std::uint64_t reconcile_unadmitted_{};

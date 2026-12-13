@@ -157,12 +157,11 @@ def failed_revocations(surface: ComposedSurface) -> None:
     phone = surface.approve_and_acquire()
     command(surface.nm, "fail-stop")
     for _ in range(3):
-        surface.forget_error(phone, "system helper unavailable")
+        surface.forget_error(phone, "revocation pending")
         assert command(surface.receiver, "pending-revocations") == "1"
     command(surface.nm, "allow-stop")
     wait(lambda: not surface.nm_state()["table"])
-    surface.forget(phone)
-    assert command(surface.receiver, "pending-revocations") == "0"
+    wait(lambda: command(surface.receiver, "pending-revocations") == "0")
     assert command(surface.receiver, "status") == "0"
 
 
