@@ -117,23 +117,9 @@ value. CPU uses adjacent raw tick reads without bridging missing/decreasing
 reads. Sustained CPU is duration-weighted and null unless the baseline and every
 interval exist. Startup/shutdown resource readings never contribute.
 
-The sole opt-in exception is `--thermal-policy orin-nano-cv-unavailable/1`,
-bound before launch to the exact approved Orin Nano model. It retains all nine
-raw zones and allows null only for CV0/1/2; continuous unique CPU/GPU/SoC0/1/2/TJ,
-other zones, stable inventory and cadence remain required. Numeric CV readings
-still contribute to peaks. Capture `thermal_policy` and exported
-`measurement_coverage.thermal_scope` disclose the operational approval, model,
-scope and numeric/unavailable counts. Nano results also retain a result-level
-`thermal_policy` equal to the scoped policy, independently of `thermal_scope`;
-export validation rejects either binding missing or disagreeing, even when
-intermittent CV readings yield numeric peaks. Preserve both bindings after
-removing the private capture pointer. The distinct scoped coverage policy is
-not a generic full-all-zone claim. Omission/`strict-all-zones` retains the shipped
-strict v2 layout. Offline `--thermal-policy` checks capture selection; it never
-adds a waiver. See the runbook's **Explicit owner-approved Orin Nano thermal
-availability policy** for the actual approval, precise scope and probe
-limitations. No budget changes or causal
-power-gating/sensor-absence claims are made.
+All runs use `strict-all-zones`. A capture or report marked
+`orin-nano-cv-unavailable/1` yields a retirement error (#404). Use the original
+tool revision to analyze evidence under that historical policy.
 
 Video evidence has one sealed summary per active sample interval for consumption,
 IPC matches and decode. Edge-inclusive coverage retains whole-window counts,
@@ -426,9 +412,9 @@ is host endpoint evidence only, not the 30-minute run or two-hour soak.
 adversarial summaries, missing resources/streams, sealing, edge gaps and synthetic
 long windows. Run these independently of readiness or the full suite.
 
-`wired_perf_v2_thermal_policy` exercises strict-vs-Nano replay, all required
-families, inventory changes, real CV peaks, nonfinite rejection, wrong models,
-budget/terminal precedence, forged exports and both real offline CLI paths.
+`wired_perf_v2_thermal_policy` covers the current six-zone inventory, missing
+thermal readings, and retirement errors for CLI selection and historical
+captures and reports.
 
 `wired_perf_build_guard` covers the qualification build guard: Debug/unset/
 unreadable builds refused before anything launches, Release/RelWithDebInfo/

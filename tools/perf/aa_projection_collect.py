@@ -114,7 +114,7 @@ import aa_moving_map as moving_map
 import aa_transport as transport
 import aa_video_pacing as video_pacing
 from aa_measurement_coverage import (
-    CoverageError, NANO_PROFILE, Sample, ThermalZone, VideoEvidence, thermal_policy_for_model,
+    CoverageError, STRICT_THERMAL_POLICY, Sample, ThermalZone, VideoEvidence, thermal_policy_option,
 )
 from aa_build_guard import (
     BINARY_REFUSAL_PREFIX, BuildDirMismatchError, BuildGuardError, REFUSAL_PREFIX,
@@ -352,9 +352,8 @@ def _thermal_inventory() -> Mapping[str, str]:
             for path in sorted(glob.glob("/sys/class/thermal/thermal_zone*"))}
 
 
-def _thermal_zones(expected: tuple[ThermalZone, ...] = (),
-                   observed: Mapping[str, str] | None = None) -> tuple[ThermalZone, ...]:
-    inventory = _thermal_inventory() if observed is None else observed
+def _thermal_zones(expected: tuple[ThermalZone, ...] = ()) -> tuple[ThermalZone, ...]:
+    inventory = _thermal_inventory()
     zones: list[ThermalZone] = []
     for name in sorted(set(inventory) | {zone.zone for zone in expected}):
         path = inventory.get(name)
@@ -1173,9 +1172,7 @@ def startup_timeout_seconds(transport_name: str, override_s: int | None = None, 
 
 
 def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
-    selected_policy = getattr(args, "thermal_policy", "strict-all-zones")
-    hardware = _target_hardware_state() if selected_policy != "strict-all-zones" else None
-    thermal_policy = thermal_policy_for_model(selected_policy, hardware.get("model") if hardware else None)
+    thermal_policy_option(getattr(args, "thermal_policy", STRICT_THERMAL_POLICY))
     state_dir = Path(args.state_dir)
     state_dir.mkdir(parents=True, exist_ok=True)
     receiver_log = state_dir / "receiver.log"
@@ -1313,11 +1310,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     def read_sample() -> Sample:
         nonlocal inventory
         poll_startup_logs()
-        observed = _thermal_inventory() if thermal_policy is not None else None
-        if observed is not None and inventory and set(observed) != {zone.zone for zone in inventory}:
-            parser.invalid_telemetry.append("thermal_inventory_changed")
-        zones = (_thermal_zones(inventory, observed) if observed is not None
-                 else _thermal_zones(inventory))
+        zones = _thermal_zones(inventory)
         assert receiver is not None
         return Sample(
             t_ns=time.monotonic_ns() - origin_ns,
@@ -1772,7 +1765,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         "events": events,
         "av_series": av_series,
         "video_telemetry": video_telemetry,
-        "target_hardware_state": hardware if hardware is not None else _target_hardware_state(),
+        "target_hardware_state": _target_hardware_state(),
     }
     # Provenance of the measured binaries: the build type the guard verified, the
     # build directory it checked and whether the qualification override was used,
@@ -1808,8 +1801,6 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         )
         capture["startup_basis"] = "harness_launch_to_active"
         capture["media_telemetry_dropped"] = parser.media_telemetry_dropped
-    if thermal_policy is not None:
-        capture["thermal_policy"] = asdict(thermal_policy)
     if pacing_enabled:
         # Opt-in report-only pacing evidence (#283): never alters capture validity or verdict.
         capture["video_pacing"] = video_pacing.summarize_files(
@@ -1849,8 +1840,8 @@ def _cli(argv: list[str]) -> int:
     parser.add_argument("--media-type", default=None)
     parser.add_argument("--media-component", default=None)
     parser.add_argument("--geo-uri", default=None)
-    parser.add_argument("--thermal-policy", choices=("strict-all-zones", NANO_PROFILE),
-                        default="strict-all-zones", help="explicit approved Nano CV availability exception")
+    parser.add_argument("--thermal-policy", type=thermal_policy_option, default=STRICT_THERMAL_POLICY,
+                        help="thermal policy (strict-all-zones)")
     parser.add_argument("--startup-timeout-seconds", type=int,
                         default=None,
                         help=f"startup timeout (wired: [1, {_PROJECTION_STARTUP_TIMEOUT_SECONDS}], "

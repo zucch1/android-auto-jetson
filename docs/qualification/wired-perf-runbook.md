@@ -942,7 +942,7 @@ tools/perf/aa_soak_chain.py --out "$RUN_DIR/chain" --host "$SOAK_SSH_HOST" \
     --media-uri file:///sdcard/Music/<tone>.opus --media-type audio/ogg \
     --media-component org.videolan.vlc/org.videolan.vlc.StartActivity \
     --receiver "$AA_BUILD_DIR/aa-wired-receiver" --display "$AA_BUILD_DIR/aa-dummy-display" \
-    --build-dir "$AA_BUILD_DIR" --store "$STORE" --thermal-policy orin-nano-cv-unavailable/1 \
+    --build-dir "$AA_BUILD_DIR" --store "$STORE" \
     --provenance "$RUN_DIR/provenance.json" --display-env ":0,/run/user/$(id -u)/gdm/Xauthority"
 ```
 
@@ -1098,67 +1098,19 @@ directory that produced the launched receiver/display — the run is BLOCKED
 without it, and BLOCKED with `build_dir_mismatch` when those binaries are not
 that build's (see Build).
 
-### Explicit owner-approved Orin Nano thermal availability policy
+### Thermal coverage
 
-Default `--thermal-policy strict-all-zones` (also the default when omitted) is
-unchanged: any unavailable first-active thermal-zone reading blocks coverage.
-Model detection alone never enables an exception.
+Every run uses `strict-all-zones`. Every zone in the first active sample must
+yield a finite temperature on every active sample, and the inventory must stay
+stable. The current Jetson (L4T R39.2.2) exposes CPU, GPU, SoC0/1/2 and TJ.
+If a later platform exposes CV zones or other additional zones, those readings
+are required too.
 
-The owner was asked: "May I revise qualification policy to retain those three
-readings explicitly as unavailable, while requiring continuous CPU/GPU/SoC/TJ
-and keeping every performance budget unchanged?" The actual reply was:
-"Approve Nano-specific policy (but I highly doubt there is no tegrastat command
-or other way...)". The approval is recorded as
-`owner-approved-nano-cv-availability-20261018`; it authorizes only this explicit
-availability exception, not fake temperatures or a universal Nano-model waiver.
-
-For the approved operation only, add this flag to **each** separately authorized
-live invocation above:
-
-```text
---thermal-policy orin-nano-cv-unavailable/1
-```
-
-The collector checks the actual hardware model before launching anything. Only
-the exact model `NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super`
-is admitted; absent, unknown, other Jetson and approximate model names fail
-closed. The observed probe platform was L4T R39.2.1, kernel
-6.8.12-1021-tegra. This approval does not certify another deployment/release.
-
-All nine CPU/GPU/CV0/CV1/CV2/SoC0/SoC1/SoC2/TJ zone identities remain in every raw
-sample. Every required CPU/GPU/SoC0/SoC1/SoC2/TJ reading must be finite at every
-active sample; each family must occur exactly once. Other discovered zones are
-still required. Only the three canonical CV types may be null/unavailable;
-every real numeric CV observation still contributes to its zone peak and the
-overall thermal peak. No value is carried forward or mapped from another zone.
-The first-active inventory remains stable, including directory/type identity;
-disappearing CV directories latch `thermal_inventory_changed` even though their
-raw entries are retained as null. Added/renamed identities still block. Cadence,
-edge coverage <=10s, budgets, A/V, freezes, terminal failures and provenance are
-unchanged.
-
-The capture contains `thermal_policy` with explicit profile/model/approval/scope.
-The result carries distinct coverage policy
-`active-window-coverage/orin-nano-cv-unavailable/1` plus
-`measurement_coverage.thermal_scope`: the same policy and per-zone counts of
-numeric and unavailable active observations. Keep that entire block, the nine
-zone peaks/nulls and the scope note when removing the private `capture` pointer
-for export. Both qualification runs must have the same policy and match the
-manifest target model. This is **not full-all-zone thermal qualification**.
-The marker records this operational approval; it is not cryptographic approval
-authentication or evidence that a live run occurred.
-
-Replay reads selection from the capture, never from the current machine. An
-optional `--thermal-policy` on `--capture` requires a matching existing marker;
-it cannot opt an old strict capture into Nano policy. Historical shipped v2
-strict captures/results retain their original contract and layout.
-
-Read-only probe receipts are retained privately.
-Sysfs CV reads returned ENODATA; four foreground tegrastats samples contained the
-six required families but no CV temperature fields, and hwmon exposed only NVMe
-temperature. No alternative CV measurement was demonstrated. Neither physical
-sensor absence nor a power-gating cause was proven; the approval is not such a
-finding. Future real CV measurements must be retained, not overridden by null.
+The `orin-nano-cv-unavailable/1` policy was retired in #404 after CV0/1/2 stopped
+appearing in the sysfs inventory. Current tools report the retirement when
+replaying a capture or validating a report that uses the policy. Use the
+original tool revision to inspect such historical evidence under its original
+rules. Existing strict v2 and v3 captures and reports retain their format.
 
 If a prerequisite is absent the tool writes a `BLOCKED` result and exits 3, with
 `blocked_on` naming the reason (`ssh_unreachable`, `receiver_binary_absent`,
