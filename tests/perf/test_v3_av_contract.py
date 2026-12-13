@@ -421,7 +421,7 @@ def replay_v4(mode: str, delay_ms: int = 0, *,
                          "presented_ns": audio, "emit_ns": audio})
         display.append({"event": "video_presented", "scheduled_ns": phone, "completed_ns": phone})
     boundary = None
-    for t in range(-NS // 2, 61 * NS, NS):
+    for t in range(-3 * NS // 2, 61 * NS, NS):
         row = {"event": "video_sent", "units": 1, "emit_ns": origin + t}
         row["av_role_offset_ms"] = role_offset(t, delay_ms)
         if t < 60 * NS:
@@ -465,6 +465,20 @@ def test_v4_clean_and_constant_audio_delay_for_both_transports() -> None:
             assert doc["av_same_content"]["judged_windows"] == 12
             assert violations(doc) == ({"av_same_content"} if delay else set())
             assert schema.validate(doc, schema.load_schema(schema.SCHEMA_V3))
+
+
+def test_v4_only_retained_malformed_offsets_block() -> None:
+    raw = replay_v4("wired", role_offset=lambda t, delay: "bad" if t < -NS else delay)
+    series = raw["av_same_content_series"]
+    assert series["unusable"] == 0 and series["offsets"][0] == [-NS // 2, 0]
+    assert result(raw)["verdict"] == "PASS"
+
+    for boundary in (-NS // 2, 60 * NS + NS // 2):
+        raw = replay_v4("wired", role_offset=lambda t, delay: "bad" if t == boundary else delay)
+        assert raw["av_same_content_series"]["unusable"] == 1
+        doc = result(raw)
+        assert doc["verdict"] == "BLOCKED"
+        assert doc["av_same_content"]["reason"] == "role_offset_unusable"
 
 
 def test_v4_uncertain_offsets_withhold_windows_and_block_on_lost_coverage() -> None:

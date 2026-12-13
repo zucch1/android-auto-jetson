@@ -2530,6 +2530,18 @@ class SameContentTests(unittest.TestCase):
         self.assertEqual(same["inconclusive"], why)
         return same
 
+    def test_superseded_malformed_offset_before_first_paint(self) -> None:
+        run = self.build()
+        first_send = next(i for i, row in enumerate(run.receiver)
+                          if isinstance(row, dict) and row.get("event") == "video_ipc_send")
+        run.receiver[first_send:first_send] = [
+            {"event": "video_sent", "emit_ns": run.first - S, "av_role_offset_ms": "bad"},
+            {"event": "video_sent", "emit_ns": run.first - S // 2, "av_role_offset_ms": 34},
+        ]
+        self.assertEqual(self.result(run)[0]["verdict"], "PASS")
+        del run.receiver[first_send + 1]
+        self.blocked(run, "role_offset_unusable")
+
     def test_the_live_shape_passes(self) -> None:
         result, same = self.result(self.build(lambda at_s: 31 + at_s % 7))
         self.assertEqual(result["verdict"], "PASS", result["criteria"])

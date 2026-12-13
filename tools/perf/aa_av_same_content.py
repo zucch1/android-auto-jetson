@@ -103,37 +103,48 @@ def phone_pacing(receiver: Iterable[dict]) -> bool:
     return any(p != "arrival" for p in policies) if policies else reported
 
 
-def offsets(receiver: Iterable[dict], *, cutoff_ns: int | None = None,
+def offsets(receiver: Iterable[dict], *, start_ns: int | None = None, cutoff_ns: int | None = None,
             require_field: bool = False) -> tuple[list[tuple[int, float | None]], int, int]:
     """``([(monotonic ns, offset ms or None)], nulls, unusable)`` of one receiver log.
 
     A wireless receiver from before #266 did not stamp its records. The outlet logs
     ``video_sent`` right after the ``video_ipc_send`` of the frame that made it,
-    in order, so that record's ``observed_ns`` is its time. For a soak, retain
-    the first record at or beyond cutoff: its interval covers the tail of the
-    measured window. Later intervals cannot contribute to any measured window.
+    in order, so that record's ``observed_ns`` is its time.
+    Select the predecessor of start and the first record at or beyond cutoff
+    before decoding offsets. Invalid records can bracket a window too.
     """
     sent_ns: int | None = None
-    out: list[tuple[int, float | None]] = []
-    nulls = unusable = 0
+    records: list[tuple[int, dict]] = []
+    unusable = 0
     for event in receiver:
         if event.get("event") == "video_ipc_send" and type(event.get("observed_ns")) is int:
             sent_ns = event["observed_ns"]
         if event.get("event") != "video_sent" or (FIELD not in event and not require_field):
             continue
-        value, stamp = event.get(FIELD), event.get("emit_ns")
+        stamp = event.get("emit_ns")
         when = stamp if type(stamp) is int and stamp > 0 else sent_ns
         sent_ns = None
-        if when is None or FIELD not in event or (value is not None and not valid_offset(value)):
+        if when is None:
+            unusable += 1  # Cannot prove this record lies outside the window.
+        else:
+            records.append((when, event))
+
+    records.sort(key=lambda record: record[0])
+    times = [t for t, _ in records]
+    lo = max(0, bisect.bisect_left(times, start_ns) - 1) if start_ns is not None else 0
+    hi = bisect.bisect_left(times, cutoff_ns) + 1 if cutoff_ns is not None else len(records)
+    out: list[tuple[int, float | None]] = []
+    nulls = 0
+    for when, event in records[lo:hi]:
+        value = event.get(FIELD)
+        if FIELD not in event or (value is not None and not valid_offset(value)):
             unusable += 1
         elif value is None:
             nulls += 1
             out.append((when, None))
         else:
             out.append((when, float(value)))
-        if cutoff_ns is not None and when is not None and when >= cutoff_ns:
-            break
-    return sorted(out, key=lambda sample: sample[0]), nulls, unusable
+    return out, nulls, unusable
 
 
 def valid_offset(value: object) -> bool:

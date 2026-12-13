@@ -979,10 +979,8 @@ class EventParser:
     def same_content_series(self, origin_ns: int, start_ns: int | None) -> dict:
         policy = av_same_content.pacing_policy(self.role_offset_records)
         samples, _, unusable = av_same_content.offsets(
-            self.role_offset_records, cutoff_ns=self.cutoff_ns, require_field=policy == "phone")
-        if start_ns is not None:
-            first = next((i for i, (t, _) in enumerate(samples) if t >= origin_ns + start_ns), len(samples))
-            samples = samples[max(0, first - 1):]  # retain the predecessor of the first window
+            self.role_offset_records, start_ns=origin_ns + start_ns if start_ns is not None else None,
+            cutoff_ns=self.cutoff_ns, require_field=policy == "phone")
         return {"pacing": policy, "unusable": unusable,
                 "offsets": [[t - origin_ns, value] for t, value in samples]}
 
