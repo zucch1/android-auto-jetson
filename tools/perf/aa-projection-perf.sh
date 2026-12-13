@@ -6,7 +6,7 @@
 #   aa-projection-perf.sh --mode wired --duration 30m --build-dir BUILD --out result.json
 #   aa-projection-perf.sh --mode wired --duration 2h  --build-dir BUILD --out soak.json
 #   aa-projection-perf.sh --mode wired --capture capture.json --out result.json
-#   Optional approved model-only policy: --thermal-policy orin-nano-cv-unavailable/1
+#   Thermal policy: strict-all-zones
 #   Optional X session: --display-env DISPLAY[,XAUTHORITY] (default :1)
 #   aa-projection-perf.sh --readiness-only [--out readiness.json]
 #   Every live stage needs --drive-smoke RESULT (or AA_DRIVE_SMOKE) and
@@ -93,7 +93,6 @@ PROVENANCE=""
 INTERVAL=5
 NOW=""
 READINESS_ONLY=0
-THERMAL_POLICY=""
 BUILD_DIR="${AA_BUILD_DIR:-}"
 ALLOW_UNOPTIMIZED=0
 DISPLAY_ENV="${AA_DISPLAY_ENV:-}"
@@ -148,7 +147,15 @@ while (($# > 0)); do
         --capture-out) require_value "$@"; CAPTURE_OUT="$2"; shift 2 ;;
         --provenance) require_value "$@"; PROVENANCE="$2"; shift 2 ;;
         --interval) require_value "$@"; INTERVAL="$2"; shift 2 ;;
-        --thermal-policy) require_value "$@"; THERMAL_POLICY="$2"; shift 2 ;;
+        --thermal-policy)
+            require_value "$@"
+            case "$2" in
+                strict-all-zones) shift 2 ;;
+                orin-nano-cv-unavailable/1)
+                    echo "usage error: thermal policy $2 is retired (#404). New runs use strict-all-zones." >&2
+                    exit 2 ;;
+                *) echo "usage error: unknown --thermal-policy (expected strict-all-zones)" >&2; exit 2 ;;
+            esac ;;
         --build-dir) require_value "$@"; BUILD_DIR="$2"; shift 2 ;;
         --display-env) require_value "$@"; DISPLAY_ENV="$2"; shift 2 ;;
         --drive-smoke) require_value "$@"; DRIVE_SMOKE="$2"; shift 2 ;;
@@ -169,15 +176,6 @@ while (($# > 0)); do
         *) echo "usage error: unknown argument: $1" >&2; usage ;;
     esac
 done
-
-case "$THERMAL_POLICY" in
-    "" | strict-all-zones | orin-nano-cv-unavailable/1) ;;
-    *) echo "usage error: unknown --thermal-policy" >&2; exit 2 ;;
-esac
-thermal_args=()
-if [[ -n "$THERMAL_POLICY" ]]; then
-    thermal_args=(--thermal-policy "$THERMAL_POLICY")
-fi
 
 # X session for every remote command: --display-env wins, then the tool's own
 # AA_DISPLAY/AA_XAUTHORITY, then the caller's DISPLAY/XAUTHORITY, and :1 is only
@@ -435,7 +433,6 @@ if [[ -n "$CAPTURE" ]]; then
     capture_sha="$(sha256sum "$CAPTURE" | cut -d' ' -f1)"
     set +e
     "$PY" -B "$REPORTER" --capture "$CAPTURE" --out "$OUT" \
-        "${thermal_args[@]}" \
         --duration-requested "${DURATION:-}" --capture-sha256 "$capture_sha" \
         --now "${NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
     rc=$?
@@ -684,7 +681,6 @@ if ((VIDEO_PACING)); then
 fi
 timeout -k "$SSH_KILL_GRACE_S" "$collector_timeout" ssh "${SSH_OPTS[@]}" "$HOST" "${REMOTE_ENV} python3 - --receiver '${RECEIVER}' --port '${PORT}' \
         --duration-seconds ${duration_secs} --interval ${INTERVAL} \
-        ${THERMAL_POLICY:+--thermal-policy '${THERMAL_POLICY}'} \
         ${DISPLAY_BIN:+--display '${DISPLAY_BIN}'} ${STORE:+--store '${STORE}'}${build_args_remote} \
         ${verified_serial:+--phone-serial '${verified_serial}'} \
         --workload moving-map --media-uri '${MEDIA_URI}' ${MEDIA_TYPE:+--media-type '${MEDIA_TYPE}'} \

@@ -45,7 +45,6 @@ import json
 import math
 import re
 import sys
-from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -56,7 +55,7 @@ import aa_av_contract as av_contract  # noqa: E402
 import aa_video_pacing as video_pacing  # noqa: E402
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ, cleanup_gaps, max_drag_gap_s  # noqa: E402
 from aa_measurement_coverage import (
-    CoverageError, NANO_PROFILE, Window, coverage_gaps, coverage_to_json, parse_capture, reduce_capture,
+    CoverageError, Window, coverage_gaps, coverage_to_json, parse_capture, reduce_capture, thermal_policy_option,
 )
 from aa_projection_collect import ProjectionProgress
 from aa_build_guard import is_optimized
@@ -575,8 +574,6 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
     provenance = _normalise_provenance(provenance_source)
     if not provenance["target_hardware_state"] and "target_hardware_state" in capture:
         provenance["target_hardware_state"] = capture["target_hardware_state"]
-    if evidence.thermal_policy is not None and provenance["target_hardware_state"].get("model") != evidence.thermal_policy.model:
-        raise ContractError("provenance hardware does not match approved Nano thermal policy")
     provenance_gaps = []
     if origin == "live":
         for name in ("source_digest", "build_artifact_digest", "configuration_digest"):
@@ -644,11 +641,6 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
             f"{NOT_QUALIFYING_UNOPTIMIZED}: the build guard was overridden, so the measured "
             "values are informational and this run is not a qualification result; "
             "re-run against an optimized build")
-    if evidence.thermal_policy is not None:
-        notes.append("Nano-specific owner-approved CV availability exception; not full-all-zone thermal qualification. "
-                     "CV nulls mean unavailable, not measured temperatures; cause unproven. "
-                     "Continuous CPU/GPU/SoC0/SoC1/SoC2/TJ and stable inventory remain required.")
-
     result = {
         "schema": RESULT_FOR_CAPTURE[capture["schema"]],
         "task": TASK,
@@ -675,8 +667,6 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         "notes": notes,
         "build": build,
     }
-    if evidence.thermal_policy is not None:
-        result["thermal_policy"] = asdict(evidence.thermal_policy)
     if version3:
         result["av_contract"] = av_block
         result["workload"] = _workload_record(capture.get("workload"), window)
@@ -1073,8 +1063,8 @@ def _cli(argv: list[str]) -> int:
     parser.add_argument("--blocked-on", default=None,
                          help="force a BLOCKED verdict with this reason (pre-run prerequisites)")
     parser.add_argument("--live", action="store_true")
-    parser.add_argument("--thermal-policy", choices=("strict-all-zones", NANO_PROFILE), default=None,
-                        help="require the capture's policy selection; never relabel a capture")
+    parser.add_argument("--thermal-policy", type=thermal_policy_option,
+                        help="thermal policy (strict-all-zones)")
     args = parser.parse_args(argv)
 
     provenance_override: dict | None = None
@@ -1104,11 +1094,6 @@ def _cli(argv: list[str]) -> int:
     if args.live and isinstance(capture, dict):
         capture["measurement_origin"] = "live"
     try:
-        if args.thermal_policy is not None:
-            evidence = parse_capture(capture)
-            selected = evidence.thermal_policy.profile if evidence.thermal_policy is not None else "strict-all-zones"
-            if args.thermal_policy != selected:
-                raise ContractError("requested thermal policy does not match capture; replay cannot opt in")
         result = build_result(
             capture,
             duration_requested=args.duration_requested,

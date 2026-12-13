@@ -80,6 +80,7 @@ import time
 from pathlib import Path
 
 import aa_host_preflight
+from aa_measurement_coverage import thermal_policy_option
 from aa_projection_collect import ancestors, build_processes, startup_timeout_seconds
 from aa_transport import link_gap
 
@@ -301,7 +302,7 @@ def stage_command(args: argparse.Namespace, seconds: int) -> list[str]:
     for flag, value in (("--media-type", args.media_type), ("--media-component", args.media_component),
                         ("--geo-uri", args.geo_uri), ("--receiver", args.receiver),
                         ("--display", args.display), ("--store", args.store),
-                        ("--build-dir", args.build_dir), ("--thermal-policy", args.thermal_policy),
+                        ("--build-dir", args.build_dir),
                         ("--provenance", args.provenance), ("--display-env", args.display_env),
                         ("--phone-id", args.phone_id), ("--ap-interface", args.ap_interface),
                         ("--ap-channel", args.ap_channel),
@@ -510,7 +511,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--display")
     parser.add_argument("--store")
     parser.add_argument("--build-dir", default=os.environ.get("AA_BUILD_DIR"))
-    parser.add_argument("--thermal-policy")
+    parser.add_argument("--thermal-policy", type=thermal_policy_option, help="thermal policy (strict-all-zones)")
     parser.add_argument("--provenance")
     parser.add_argument("--display-env")
     parser.add_argument("--interval", type=int, default=5)

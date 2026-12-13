@@ -11,7 +11,9 @@ from common import DIGEST, Document, EvidenceError, load, require
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'perf'))
 import aa_perf_schema
-from aa_measurement_coverage import CoverageError, coverage_gaps, parse_coverage
+from aa_measurement_coverage import (
+    RETIRED_THERMAL_POLICY_ERROR, CoverageError, coverage_gaps, has_retired_thermal_policy, parse_coverage,
+)
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ
 from aa_projection_collect import max_wireless_startup_timeout_seconds
 import aa_av_contract
@@ -126,17 +128,8 @@ def check_performance_runs(short: Document, long: Document, manifest: Document) 
     require(short.text('generated_at_utc') != long.text('generated_at_utc'),
             'PERF_RUNS_MUST_BE_DISTINCT')
     expected_provenance = manifest.child('provenance').values
-    target_model = manifest.child('target').text('model')
-    policies = []
     for result in (short, long):
         require(result.child('provenance').values == expected_provenance, 'PROVENANCE_MISMATCH')
-        coverage = result.child('measurement_coverage')
-        policy = None
-        if 'thermal_scope' in coverage.values:
-            policy = coverage.child('thermal_scope').child('policy')
-            policy.equal('model', target_model)
-        policies.append(policy)
-    require(policies[0] == policies[1], 'THERMAL_POLICY_RUN_MISMATCH')
 
 
 def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
@@ -144,6 +137,7 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
     require('capture' not in doc.values, 'RAW_CAPTURE_REFERENCE')
     version = doc.text('schema')
     require(version in ('aa-projection-perf/2', 'aa-projection-perf/3'), 'PERF_SCHEMA_VERSION')
+    require(not has_retired_thermal_policy(doc.values), RETIRED_THERMAL_POLICY_ERROR)
     schema = aa_perf_schema.load_schema(aa_perf_schema.schema_for(version))
     require(not aa_perf_schema.validate(doc.values, schema), 'PERF_SCHEMA')
     version3 = version == 'aa-projection-perf/3'

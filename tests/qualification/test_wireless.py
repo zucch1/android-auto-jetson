@@ -7,21 +7,17 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import asdict
 from pathlib import Path
 
 from fixture import ROOT, WIRELESS_PRIVACY_CONTROLS, binding, write
 from synthetic_capture import capture_v3
-from aa_measurement_coverage import NANO_THERMAL_POLICY
 from aa_perf_report import build_result
 from aa_projection_collect import max_wireless_startup_timeout_seconds
 from check_wireless import DURATIONS, SCHEMA, check
 from common import EvidenceError, load
-from results import performance
 
 
-def wireless_result(name: str, provenance: dict, stamp: str, *, scoped: bool = False,
-                    excursions: bool = True) -> dict:
+def wireless_result(name: str, provenance: dict, stamp: str, *, excursions: bool = True) -> dict:
     seconds, duration = DURATIONS[name]
     # A sparse synthetic series still exercises every signed A/V gate.
     raw = capture_v3(seconds, provenance, pair_interval_ns=500_000_000)
@@ -35,16 +31,6 @@ def wireless_result(name: str, provenance: dict, stamp: str, *, scoped: bool = F
                      'before': snapshot, 'after': snapshot,
                      'phone_power': {'before': power, 'after': power},
                      'host_usb': {'before': usb, 'during': usb_during, 'after': usb}})
-    if scoped:
-        raw['thermal_policy'] = asdict(NANO_THERMAL_POLICY)
-        raw['target_hardware_state'] = provenance['target_hardware_state']
-        for sample in raw['samples']:
-            sample['thermal_zones'] = [
-                {'zone': f'thermal_zone{index}:{family}-thermal',
-                 'temp_c': None if family.startswith('cv') else 45.0}
-                for index, family in enumerate(('cpu', 'gpu', 'cv0', 'cv1', 'cv2',
-                                                'soc0', 'soc1', 'soc2', 'tj'))
-            ]
     if excursions:
         # Exercise the exact allowance in both runs, including a pair at the hard cap.
         series = raw['av_series']['pair_skew_ns']
@@ -329,27 +315,16 @@ class WirelessTests(unittest.TestCase):
             self.install_stage_file(stage, 'result', path, result.values)
         check(self.manifest)
 
-    def test_wireless_runs_require_matching_thermal_policy(self) -> None:
-        manifest = load(self.manifest)
-        model = NANO_THERMAL_POLICY.model
-        manifest.child('target').values['model'] = model
-        provenance = manifest.child('provenance')
-        provenance.child('target_hardware_state').values['model'] = model
-        write(self.manifest, manifest.values)
-        for stage, (seconds, _) in DURATIONS.items():
-            path = self.root / f'{stage}.json'
-            stamp = load(path).text('generated_at_utc')
-            result = wireless_result(stage, provenance.values, stamp, scoped=stage == 'perf_30m')
-            self.install_stage_file(stage, 'result', path, result)
-            performance(load(path), seconds, mode='wireless')
-        with self.assertRaisesRegex(EvidenceError, '^THERMAL_POLICY_RUN_MISMATCH$'):
+    def test_wireless_rejects_retired_thermal_coverage(self) -> None:
+        stage = 'perf_30m'
+        path = self.root / f'{stage}.json'
+        result = load(path)
+        result.child('measurement_coverage').values['policy'] = (
+            'active-window-coverage/orin-nano-cv-unavailable/1'
+        )
+        self.install_stage_file(stage, 'result', path, result.values)
+        with self.assertRaisesRegex(EvidenceError, 'thermal policy .* is retired'):
             check(self.manifest)
-
-        path = self.root / 'soak_2h.json'
-        scoped_soak = wireless_result('soak_2h', provenance.values,
-                                      load(path).text('generated_at_utc'), scoped=True)
-        self.install_stage_file('soak_2h', 'result', path, scoped_soak)
-        check(self.manifest)
 
     def test_excursion_summary_consistency(self) -> None:
         short = self.root / 'perf_30m.json'
