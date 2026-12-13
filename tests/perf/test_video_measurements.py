@@ -178,7 +178,7 @@ def test_remote_stdin_bundle_contains_reducer_without_target_installation() -> N
     assert "--duration-seconds" in result.stdout
 
 
-def test_wrapper_blocked_capture_is_reportable_v2_without_live_readiness() -> None:
+def test_wrapper_blocked_capture_is_reportable_v4_without_live_readiness() -> None:
     # Given the wrapper's actual blocked-capture builder, without executing SSH readiness.
     tool = Path(__file__).resolve().parents[2] / "tools/perf"
     shell = (tool / "aa-projection-perf.sh").read_text()
@@ -193,9 +193,9 @@ def test_wrapper_blocked_capture_is_reportable_v2_without_live_readiness() -> No
                                  "--live", "--blocked-on", "fixture_absent"],
                                 text=True, capture_output=True, timeout=5)
         document = json.loads(output.read_text())
-    # Then missing prerequisites produce a (v3) BLOCKED, not malformed evidence or a live pass.
+    # Then missing prerequisites produce a v4 BLOCKED, not malformed evidence or a live pass.
     assert result.returncode == 3, result.stderr
-    assert document["schema"] == "aa-projection-perf/3"
+    assert document["schema"] == "aa-projection-perf/4"
     assert document["verdict"] == "BLOCKED"
     assert document["measurement_coverage"]["window"] is None
 

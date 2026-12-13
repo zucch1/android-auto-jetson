@@ -141,6 +141,7 @@ def main() -> int:
     audio_series = _series(os.environ.get("FAKE_RECEIVER_AUDIO_LATENCY_MS"), "40.5")
     ballast: list[bytes] = []
 
+    print(json.dumps({"event": "wired_media_policy", "video_pacing": "arrival"}), flush=True)
     print(json.dumps({"event": "ready", "state": "negotiating"}), flush=True)
     print(json.dumps({"event": "active", "startup_ms": 120}), flush=True)
     raw_telemetry = os.environ.get("FAKE_RECEIVER_RAW_TELEMETRY")

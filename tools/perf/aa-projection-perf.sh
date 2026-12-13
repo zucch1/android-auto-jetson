@@ -361,7 +361,7 @@ build_type = os.environ.get("AA_BLOCK_BUILD_TYPE") or None
 build_dir = os.environ.get("AA_BLOCK_BUILD_DIR") or None
 mode = os.environ.get("AA_BLOCK_MODE") or "wired"
 doc = {
-    "schema": "aa-projection-perf-capture/3",
+    "schema": "aa-projection-perf-capture/4",
     "av_series": {"pair_t_ns": [], "pair_skew_ns": [], "audio_intervals_ns": []},
     "workload": {"kind": "none"},
     "monotonic_origin_ns": 0,
@@ -393,7 +393,7 @@ PY
 }
 
 # Each result is validated against its own version's schema (a v2 capture
-# replays to a v2 result; live stages produce v3).
+# replays to a v2 result; live stages produce v4).
 validate_result() {
     "$PY" -B "$TOOL_DIR/aa_perf_schema.py" validate-auto "$OUT" >/dev/null
 }
@@ -606,7 +606,8 @@ root = pathlib.Path(sys.argv[1])
 collector = (root / "aa_projection_collect.py").read_text()
 print("import sys, types")
 for name in ("aa_measurement_coverage", "aa_video_measurements", "aa_build_guard", "aa_moving_map",
-             "aa_log_integrity", "aa_transport", "aa_video_pacing", "aa_audio_gate"):
+             "aa_log_integrity", "aa_transport", "aa_video_pacing", "aa_audio_gate",
+             "aa_av_contract", "aa_av_same_content"):
     source = (root / (name + ".py")).read_text()
     print("module = types.ModuleType(" + repr(name) + ")")
     print("sys.modules[module.__name__] = module")

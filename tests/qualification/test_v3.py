@@ -116,6 +116,30 @@ class V3PackageTests(PackageTest):
                         check(self.manifest)
 
 
+class V4PackageTests(PackageTest):
+    def test_v4_requires_consistent_same_content_evidence(self) -> None:
+        manifest = make_package(self.root, version=4)
+        check(manifest)
+        path = self.root / 'perf.json'
+        pristine = path.read_bytes()
+        cases = (
+            (('av_same_content', 'passed'), None, 'INVALID_FIELD:passed'),
+            (('av_same_content', 'window_coverage'), 0.7, 'PERF_AV_SAME_CONTENT_COVERAGE'),
+            (('av_same_content', 'judged_windows'), 0, 'PERF_AV_SAME_CONTENT_COVERAGE'),
+            (('av_same_content', 'estimate_max_ms'), 80, 'PERF_BUDGET:av_same_content'),
+            (('budgets', 'av_same_content_abs_ms_max'), 80, 'PERF_SCHEMA'),
+        )
+        for (block, key), value, reason in cases:
+            with self.subTest(key=key):
+                path.write_bytes(pristine)
+                doc = load(path).values
+                doc[block][key] = value
+                write(path, doc)
+                rebind(manifest, 'perf_30m')
+                with self.assertRaisesRegex(EvidenceError, reason):
+                    check(manifest)
+
+
 class V2HistoryTests(PackageTest):
     def test_v2_package_still_passes_under_its_own_contract(self) -> None:
         self.assertEqual(load(self.root / 'soak.json').text('schema'), 'aa-projection-perf/2')

@@ -17,6 +17,7 @@ from aa_measurement_coverage import (
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ
 from aa_projection_collect import max_wireless_startup_timeout_seconds
 import aa_av_contract
+import aa_av_same_content
 import aa_audio_gate
 
 RECOVERY: Final = {
@@ -137,13 +138,13 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
     doc.equal('task', '32. Measure wired performance and two-hour soak')
     require('capture' not in doc.values, 'RAW_CAPTURE_REFERENCE')
     version = doc.text('schema')
-    require(version in ('aa-projection-perf/2', 'aa-projection-perf/3'), 'PERF_SCHEMA_VERSION')
+    require(version in aa_perf_schema.SCHEMAS, 'PERF_SCHEMA_VERSION')
     require(not has_retired_thermal_policy(doc.values), RETIRED_THERMAL_POLICY_ERROR)
     schema = aa_perf_schema.load_schema(aa_perf_schema.schema_for(version))
     require(not aa_perf_schema.validate(doc.values, schema), 'PERF_SCHEMA')
-    version3 = version == 'aa-projection-perf/3'
+    signed_contract = version != 'aa-projection-perf/2'
     doc.equal('mode', mode)
-    require(mode == 'wired' or version3, 'WIRELESS_PERF_SCHEMA_VERSION')
+    require(mode == 'wired' or signed_contract, 'WIRELESS_PERF_SCHEMA_VERSION')
     doc.equal('measurement_origin', 'live')
     doc.equal('qualification_status', 'COMPLETE_LIVE')
     doc.equal('verdict', 'PASS')
@@ -174,8 +175,8 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
     for name in ('video_units', 'audio_chunks'):
         require(run.integer(name) > 0, 'MISSING_MEDIA_PROGRESS')
     metrics = doc.child('metrics')
-    for name, (ceiling, unit) in (GATES_V3 if version3 else GATES).items():
-        if name == 'audio_latency_ms' and version3:
+    for name, (ceiling, unit) in (GATES_V3 if signed_contract else GATES).items():
+        if name == 'audio_latency_ms' and signed_contract:
             # Per transport (owner decision 2026-12-12, #186): wired 200 ms, wireless 300 ms.
             ceiling = aa_audio_gate.latency_limit_ms(mode)
         metric = metrics.child(name)
@@ -190,10 +191,12 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
             metric.equal('op', 'lt')
         else:
             require(metric.values.get('op', 'le') == 'le', 'PERF_METRIC_OPERATOR')
-    if version3:
+    if signed_contract:
         signed_av(doc, metrics)
         if mode in aa_audio_gate.STRICT_PLAYOUT_MODES:
             audio_playout(metrics, seconds)
+    if version == 'aa-projection-perf/4':
+        same_content_av(doc, metrics, active)
     helper = metrics.child('helper_rss_mb')
     helper.equal('value', None)
     helper.equal('status', 'NOT_REQUIRED')
@@ -272,6 +275,47 @@ def excursion_pairs(contract: Document, active: float) -> None:
         require(maximum == max(magnitudes), 'AV_EXCURSION_MAX')
     else:
         require(maximum <= aa_av_contract.AV_SOAK_EXCURSION_MS, 'AV_EXCURSION_MISSING')
+
+
+def same_content_av(doc: Document, metrics: Document, active: float) -> None:
+    block = doc.child('av_same_content')
+    metric = metrics.child('av_same_content')
+    metric.equal('unit', 'ms')
+    require(metric.values.get('op', 'le') == 'le', 'PERF_METRIC_OPERATOR')
+    if block.get('pacing') == 'arrival':
+        block.keys({'pacing', 'limits', 'passed', 'reason'})
+        block.equal('reason', aa_av_same_content.NOT_APPLICABLE)
+        block.equal('passed', None)
+        metric.equal('status', 'NOT_REQUIRED')
+        metric.equal('gated', False)
+        metric.equal('value', None)
+        metric.equal('budget_max', None)
+        return
+
+    block.equal('pacing', 'phone')
+    block.equal('passed', True)
+    require('reason' not in block.values, 'PERF_AV_SAME_CONTENT_REASON')
+    block.equal('failing_windows', [])
+    windows = math.floor(active / aa_av_same_content.WINDOW_S)
+    grace = aa_av_same_content.STARTUP_GRACE_S // aa_av_same_content.WINDOW_S
+    expected = windows - grace
+    coverage = block.number('window_coverage')
+    judged = block.integer('judged_windows')
+    scored = round(coverage * expected)
+    block.equal('windows', windows)
+    require(expected > 0 and aa_av_same_content.WINDOW_COVERAGE_MIN <= coverage <= 1
+            and math.isclose(coverage * expected, scored, rel_tol=0, abs_tol=1e-9)
+            and scored <= judged <= scored + grace
+            and judged + block.integer('withheld_windows') <= windows, 'PERF_AV_SAME_CONTENT_COVERAGE')
+    low, high = block.number('estimate_min_ms'), block.number('estimate_max_ms')
+    limit = aa_av_same_content.SAME_CONTENT_MAX_ABS_MS
+    require(-limit <= low <= high <= limit, 'PERF_BUDGET:av_same_content')
+    require(block.number('role_offset_min_ms') <= block.number('role_offset_max_ms'),
+            'PERF_AV_SAME_CONTENT_OFFSET_RANGE')
+    metric.equal('status', 'PASS')
+    metric.equal('gated', True)
+    require(metric.number('value') == max(abs(low), abs(high)), 'PERF_AV_SAME_CONTENT_METRIC')
+    require(metric.number('budget_max') == limit, 'PERF_METRIC_BUDGET')
 
 
 def signed_av(doc: Document, metrics: Document) -> None:

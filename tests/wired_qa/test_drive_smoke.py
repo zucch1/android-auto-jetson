@@ -1961,7 +1961,7 @@ class CollectorPhoneBindingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="collector-phone-") as directory:
             result = self.collect(Path(directory), "--phone-serial", PHONE)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["schema"], "aa-projection-perf-capture/3")
+        self.assertEqual(json.loads(result.stdout)["schema"], "aa-projection-perf-capture/4")
 
     def test_other_phone_at_the_first_link_is_refused(self) -> None:
         with tempfile.TemporaryDirectory(prefix="collector-phone-") as directory:

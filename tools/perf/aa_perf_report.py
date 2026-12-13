@@ -52,22 +52,25 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aa_perf_schema  # noqa: E402
 import aa_transport as transport  # noqa: E402
 import aa_av_contract as av_contract  # noqa: E402
+import aa_av_same_content as av_same_content  # noqa: E402
 import aa_audio_gate as audio_gate  # noqa: E402
 import aa_video_pacing as video_pacing  # noqa: E402
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ, cleanup_gaps, max_drag_gap_s  # noqa: E402
 from aa_measurement_coverage import (
     CoverageError, Window, coverage_gaps, coverage_to_json, parse_capture, reduce_capture, thermal_policy_option,
 )
-from aa_projection_collect import ProjectionProgress
+from aa_projection_collect import CAPTURE_SCHEMA, ProjectionProgress
 from aa_build_guard import is_optimized
 
 TASK = "32. Measure wired performance and two-hour soak"
-SCHEMA_VERSION = "aa-projection-perf/3"
-CAPTURE_SCHEMA = "aa-projection-perf-capture/3"
-# Historical v2: replayed under its own contract, never promoted or relabelled.
+SCHEMA_VERSION = "aa-projection-perf/4"
+# Historical captures replay under their own contracts.
+SCHEMA_VERSION_V3 = "aa-projection-perf/3"
+CAPTURE_SCHEMA_V3 = "aa-projection-perf-capture/3"
 SCHEMA_VERSION_V2 = "aa-projection-perf/2"
 CAPTURE_SCHEMA_V2 = "aa-projection-perf-capture/2"
-RESULT_FOR_CAPTURE = {CAPTURE_SCHEMA_V2: SCHEMA_VERSION_V2, CAPTURE_SCHEMA: SCHEMA_VERSION}
+RESULT_FOR_CAPTURE = {CAPTURE_SCHEMA_V2: SCHEMA_VERSION_V2, CAPTURE_SCHEMA_V3: SCHEMA_VERSION_V3,
+                      CAPTURE_SCHEMA: SCHEMA_VERSION}
 # Marker recorded on a run the build guard admitted only through its debugging
 # override: the measured values stay visible, the run is never a PASS.
 NOT_QUALIFYING_UNOPTIMIZED = "NOT_QUALIFYING: unoptimized_build"
@@ -76,9 +79,7 @@ EVENT_METRICS = ("frame_drops", "decode_p50_ms", "decode_p95_ms", "decode_fps",
 
 # Contractual budgets (plan "Contract budgets" line + task-32 acceptance).
 # Do NOT edit to make a run pass.
-# BUDGETS is the current (v3) contract: the signed A/V contract replaces the
-# A/V max <= 50 ms budget (owner decision 2026-11-16; aa_av_contract.py). Its
-# maximum is the soak rate rule (owner decision 2026-11-17): at most one pair
+# The signed A/V contract uses the soak rate rule (owner decision 2026-11-17): at most one pair
 # over 90 ms per 1800 s of active window, none over 150 ms.
 BUDGETS = {
     "receiver_rss_mb_max": 250.0,
@@ -99,6 +100,8 @@ BUDGETS = {
     "crashes_max": 0,
     "helper_rss_mb_max": 32.0,
 }
+BUDGETS_V4 = {**BUDGETS, "av_same_content_abs_ms_max": av_same_content.SAME_CONTENT_MAX_ABS_MS,
+              "av_same_content_coverage_pct_min": av_same_content.WINDOW_COVERAGE_MIN * 100}
 # The historical v2 contract, applied only to v2 captures (never edit).
 BUDGETS_V2 = {
     "receiver_rss_mb_max": 250.0,
@@ -384,22 +387,24 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         raise ContractError("capture must be a JSON object")
     if capture.get("schema") not in RESULT_FOR_CAPTURE:
         raise ContractError(f"unexpected capture schema: {capture.get('schema')!r}")
-    version3 = capture["schema"] == CAPTURE_SCHEMA
-    if version3 and isinstance(capture.get("events"), dict):
+    version4 = capture["schema"] == CAPTURE_SCHEMA
+    signed_contract = capture["schema"] != CAPTURE_SCHEMA_V2
+    if signed_contract and isinstance(capture.get("events"), dict):
         raw_catch_up_ms = capture["events"].get("audio_catch_up_ms")
         if (isinstance(raw_catch_up_ms, (int, float)) and not isinstance(raw_catch_up_ms, bool)
                 and not math.isfinite(raw_catch_up_ms)):
             raise ContractError("audio_catch_up_ms must be a finite number or null")
-    budgets = BUDGETS if version3 else BUDGETS_V2
+    budgets = BUDGETS_V4 if version4 else BUDGETS if signed_contract else BUDGETS_V2
     evidence = parse_capture(capture)
     has_video_pacing = "video_pacing" in capture
     raw_video_pacing = capture.get("video_pacing")
     capture_for_checks = (
         {k: v for k, v in capture.items() if k != "video_pacing"} if has_video_pacing else capture
     )
+    raw_same_content = capture.get("av_same_content_series")
     capture, numeric_errors = aa_perf_schema.finite_numbers(capture_for_checks)
-    # Only v3 (moving-map soak) captures may be wireless; older ones are wired.
-    modes = ("wired", "wireless") if version3 else ("wired",)
+    # Only moving-map soak captures (v3 onward) may be wireless; older ones are wired.
+    modes = ("wired", "wireless") if signed_contract else ("wired",)
     if capture.get("mode") not in modes:
         raise ContractError(f"capture mode must be one of {modes}, got {capture.get('mode')!r}")
 
@@ -428,7 +433,7 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         )
 
     latency_limit = (budgets["audio_latency_ms_max_wireless"]
-                     if version3 and capture["mode"] == "wireless" else budgets["audio_latency_ms_max"])
+                     if signed_contract and capture["mode"] == "wireless" else budgets["audio_latency_ms_max"])
     # Verdict text for a violation, where the generic budget line says too little.
     details: dict[str, str] = {}
     thermal_state = ({"peak_c": reduced.thermal_state.peak_c,
@@ -452,7 +457,7 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         "av_sync_ms": (_metric(
             _as_float(events.get("av_sync_ms")), "ms", budget_max=budgets["av_sync_ms_max"],
             gated=True,
-        ) if not version3 else _metric(
+        ) if not signed_contract else _metric(
             _as_float(events.get("av_sync_ms")), "ms",
             note="run-cumulative max |skew| through the measurement cutoff; v3 gates the "
                  "signed contract (av_window_mean_abs_ms, av_p99_abs_ms, av_excursions, av_hard_cap_pairs, "
@@ -494,7 +499,7 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         "thermal_peak_c": _metric(values["thermal_peak_c"], "C"),
     }
 
-    if version3:
+    if signed_contract:
         metrics.update(_catch_up_metrics(events))
         audio_metrics, audio_details = _audio_playout_metrics(
             events, mode=capture["mode"], requested_seconds=_as_float(capture.get("duration_seconds")))
@@ -512,11 +517,14 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         metrics.update(audio_metrics)
         details.update(audio_details)
 
-    av_block = None
-    if version3:
-        av_block, av_metrics = _signed_av(capture, window, invalid=(
+    av_block = same_block = None
+    if signed_contract:
+        av_block, av_metrics, pairs = _signed_av(capture, window, invalid=(
             "av_sync_ms" in (capture.get("invalid_telemetry") or [])))
         metrics.update(av_metrics)
+    if version4:
+        same_block, metrics["av_same_content"] = _same_content(
+            raw_same_content, window, pairs, capture.get("invalid_telemetry") or [])
 
     # Violations + verdict. A measured violation is a definite FAIL; an
     # unavailable gated metric is BLOCKED (never a pass).
@@ -565,7 +573,7 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
                       startup_wait_seconds=progress.started_ns / 1e9
                       if progress.started_ns is not None else None,
                       projection_failure=progress.failure)
-    if version3:
+    if signed_contract:
         # Build/compiler processes the collector saw on the target during the
         # stage (#137); null when the capture carries no watch at all.
         builds_seen = capture.get("concurrent_builds")
@@ -625,7 +633,7 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
                 unavailable.append("run_evidence:" + name)
         if "observed_duration_seconds" not in capture:
             unavailable.append("run_evidence:observed_duration_seconds")
-        if version3:
+        if signed_contract:
             # v3 soak stages qualify the moving-map workload (#137), and the
             # capture must prove it ran: stimulus started and enough completed
             # drags over the active window. Missing or insufficient evidence is
@@ -764,7 +772,7 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         "notes": notes,
         "build": build,
     }
-    if version3:
+    if signed_contract:
         result["av_contract"] = av_block
         result["workload"] = _workload_record(capture.get("workload"), window)
         if capture["mode"] == "wireless":
@@ -778,6 +786,8 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
             # Harness-measured (launch to the active diagnostic), not the wired
             # receiver's own startup clock: never compare the two.
             result["startup_basis"] = "harness_launch_to_active"
+    if version4:
+        result["av_same_content"] = same_block
     if capture_path is not None:
         result["capture"] = {"path": capture_path, "sha256": capture_sha256}
 
@@ -790,7 +800,7 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
     # Optional report-only pacing evidence (#283): attach only if the resulting
     # document still validates; otherwise replace with available=false, reason=invalid
     # (or omit if the loaded schema does not define the optional property).
-    if version3 and has_video_pacing:
+    if signed_contract and has_video_pacing:
         try:
             candidate = _normalize_video_pacing(raw_video_pacing, schema_doc)
             result["video_pacing"] = candidate
@@ -874,7 +884,8 @@ def _normalize_video_pacing(raw: object, schema_doc: dict | None = None) -> dict
         return invalid
 
 
-def _signed_av(capture: dict, window: Window | None, *, invalid: bool) -> tuple[dict, dict]:
+def _signed_av(capture: dict, window: Window | None, *,
+               invalid: bool) -> tuple[dict, dict, list[tuple[int, float]] | None]:
     """The v3 signed A/V contract over the replayed active window.
 
     Pairs and audio intervals come from the capture's ``av_series`` (ns relative
@@ -884,7 +895,7 @@ def _signed_av(capture: dict, window: Window | None, *, invalid: bool) -> tuple[
     no audio at all, is a FAIL.
     """
     series = capture.get("av_series")
-    stats = None
+    stats = pairs = None
     if not invalid and window is not None and isinstance(series, dict):
         times, skews = series.get("pair_t_ns"), series.get("pair_skew_ns")
         intervals = series.get("audio_intervals_ns")
@@ -926,7 +937,45 @@ def _signed_av(capture: dict, window: Window | None, *, invalid: bool) -> tuple[
     }
     block = {"limits": dict(av_contract.SOAK_LIMITS), "valid": stats is not None,
              **({key: stats[key] for key in stats} if stats is not None else {"passed": None})}
-    return block, metrics
+    return block, metrics, pairs
+
+
+def _same_content(raw: object, window: Window | None, pairs: list[tuple[int, float]] | None,
+                  invalid_telemetry: list[str]) -> tuple[dict, dict]:
+    series = raw if isinstance(raw, dict) else {}
+    pacing = series.get("pacing")
+    unusable, offsets = series.get("unusable"), series.get("offsets")
+    limit = BUDGETS_V4["av_same_content_abs_ms_max"]
+    block = {"pacing": pacing if pacing in ("phone", "arrival") else None,
+             "limits": dict(av_same_content.LIMITS), "passed": None}
+    telemetry = set(invalid_telemetry)
+    if pacing not in ("phone", "arrival") or telemetry & {"receiver_log_incomplete", "state_log_dropped"}:
+        block["reason"] = "pacing_policy_unknown"
+    elif pacing == "arrival" and offsets == [] and type(unusable) is int and unusable == 0:
+        block["reason"] = av_same_content.NOT_APPLICABLE
+        return block, _metric(None, "ms", status="NOT_REQUIRED")
+    elif (pacing != "phone" or type(unusable) is not int or unusable != 0
+          or not isinstance(offsets, list)
+          or any(not isinstance(row, list) or len(row) != 2 or type(row[0]) is not int
+                 or (row[1] is not None and not av_same_content.valid_offset(row[1])) for row in offsets)):
+        block["reason"] = "role_offset_unusable"
+    elif window is None or pairs is None or telemetry & {"media_telemetry_dropped", "display_log_incomplete"}:
+        block["reason"] = "av_evidence_unavailable"
+    else:
+        try:
+            stats = av_same_content.evaluate(pairs, offsets, window.start_ns, window.end_ns)
+            _, errors = aa_perf_schema.finite_numbers(stats)
+        except OverflowError:
+            errors = ["same-content skew overflow"]
+        if errors:
+            block["reason"] = "role_offset_unusable"
+        else:
+            block.update(stats)
+    worst = None
+    if block["passed"] is not None:
+        worst = max(abs(block["estimate_min_ms"]), abs(block["estimate_max_ms"]))
+    return block, _metric(worst, "ms", budget_max=limit, gated=True,
+                          note=block.get("reason", "largest |mean signed skew minus mean role offset|"))
 
 
 def wireless_link_gap(capture: dict, *, window: Window | None = None) -> str | None:

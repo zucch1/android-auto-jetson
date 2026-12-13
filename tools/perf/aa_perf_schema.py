@@ -43,7 +43,9 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 DEFAULT_SCHEMA = _HERE / "aa-projection-perf-v2.schema.json"  # historical v2 results
 SCHEMA_V3 = _HERE / "aa-projection-perf-v3.schema.json"  # signed A/V contract (#137)
-SCHEMAS = {"aa-projection-perf/2": DEFAULT_SCHEMA, "aa-projection-perf/3": SCHEMA_V3}
+SCHEMA_V4 = _HERE / "aa-projection-perf-v4.schema.json"  # same-content A/V (#259)
+SCHEMAS = {"aa-projection-perf/2": DEFAULT_SCHEMA, "aa-projection-perf/3": SCHEMA_V3,
+           "aa-projection-perf/4": SCHEMA_V4}
 
 
 def schema_for(version: object) -> Path:
