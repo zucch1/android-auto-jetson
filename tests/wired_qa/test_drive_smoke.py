@@ -1961,7 +1961,7 @@ class CollectorPhoneBindingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="collector-phone-") as directory:
             result = self.collect(Path(directory), "--phone-serial", PHONE)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["schema"], "aa-projection-perf-capture/3")
+        self.assertEqual(json.loads(result.stdout)["schema"], "aa-projection-perf-capture/4")
 
     def test_other_phone_at_the_first_link_is_refused(self) -> None:
         with tempfile.TemporaryDirectory(prefix="collector-phone-") as directory:
@@ -2529,6 +2529,18 @@ class SameContentTests(unittest.TestCase):
         self.assertEqual(result["blocked_on"], f"av_same_content:{why}")
         self.assertEqual(same["inconclusive"], why)
         return same
+
+    def test_superseded_malformed_offset_before_first_paint(self) -> None:
+        run = self.build()
+        first_send = next(i for i, row in enumerate(run.receiver)
+                          if isinstance(row, dict) and row.get("event") == "video_ipc_send")
+        run.receiver[first_send:first_send] = [
+            {"event": "video_sent", "emit_ns": run.first - S, "av_role_offset_ms": "bad"},
+            {"event": "video_sent", "emit_ns": run.first - S // 2, "av_role_offset_ms": 34},
+        ]
+        self.assertEqual(self.result(run)[0]["verdict"], "PASS")
+        del run.receiver[first_send + 1]
+        self.blocked(run, "role_offset_unusable")
 
     def test_the_live_shape_passes(self) -> None:
         result, same = self.result(self.build(lambda at_s: 31 + at_s % 7))

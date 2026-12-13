@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / 'tools/qualification'))
 sys.path.insert(0, str(ROOT / 'tools/perf'))
 from common import JSON, Document
 from aa_perf_report import build_result
-from synthetic_capture import capture, capture_v3
+from synthetic_capture import capture, capture_v3, capture_v4
 
 
 # Invented inputs in the formats emitted by the wireless stack.
@@ -99,7 +99,7 @@ def make_package(root: Path, version: int = 2) -> Path:
     write(root / 'recovery.json', recovery)
     for name, seconds, stamp in (('perf.json', 1800, '2026-01-01T00:30:00Z'),
                                  ('soak.json', 7200, '2026-01-01T02:30:00Z')):
-        raw = (capture_v3 if version == 3 else capture)(seconds, provenance)
+        raw = {2: capture, 3: capture_v3, 4: capture_v4}[version](seconds, provenance)
         result = build_result(raw, duration_requested=None, now=stamp,
                                capture_path=None, capture_sha256=None)
         result['notes'].append('SYNTHETIC TEST ONLY; not observed on hardware')

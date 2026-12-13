@@ -37,8 +37,8 @@ def virtual(mode: str) -> dict:
     parsers = []
 
     class Parser(collector.EventParser):
-        def __init__(self) -> None:
-            super().__init__()
+        def __init__(self, receiver_log: str | None = None) -> None:
+            super().__init__(receiver_log)
             parsers.append(self)
 
     class Process(helper.Process):

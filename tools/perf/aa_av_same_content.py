@@ -77,43 +77,81 @@ LIMITS = {"window_s": WINDOW_S, "max_abs_ms": SAME_CONTENT_MAX_ABS_MS,
 
 NOT_APPLICABLE = "phone_pacing_off"
 FIELD = "av_role_offset_ms"
+POLICY_EVENTS = ("wireless_media_policy", "wired_media_policy")
+
+
+def pacing_policy(receiver: Sequence[dict]) -> str | None:
+    """The logged pacing policy, with the offset field as legacy phone evidence."""
+    policies = [event.get("video_pacing") for event in receiver if event.get("event") in POLICY_EVENTS]
+    reported = any(event.get("event") == "video_sent" and FIELD in event for event in receiver)
+    if policies:
+        if all(policy == "phone" for policy in policies):
+            return "phone"
+        if all(policy == "arrival" for policy in policies) and not reported:
+            return "arrival"
+        return None
+    return "phone" if reported else None
 
 
 def phone_pacing(receiver: Iterable[dict]) -> bool:
     """Whether the receiver reported phone pacing: its media policy, else the field itself."""
     policies, reported = [], False
     for event in receiver:
-        if event.get("event") in ("wireless_media_policy", "wired_media_policy") and "video_pacing" in event:
+        if event.get("event") in POLICY_EVENTS and "video_pacing" in event:
             policies.append(event["video_pacing"])
         reported = reported or (event.get("event") == "video_sent" and FIELD in event)
     return any(p != "arrival" for p in policies) if policies else reported
 
 
-def offsets(receiver: Iterable[dict]) -> tuple[list[tuple[int, float | None]], int, int]:
+def offsets(receiver: Iterable[dict], *, start_ns: int | None = None, cutoff_ns: int | None = None,
+            require_field: bool = False) -> tuple[list[tuple[int, float | None]], int, int]:
     """``([(monotonic ns, offset ms or None)], nulls, unusable)`` of one receiver log.
 
     A wireless receiver from before #266 did not stamp its records. The outlet logs
     ``video_sent`` right after the ``video_ipc_send`` of the frame that made it,
     in order, so that record's ``observed_ns`` is its time.
+    Select the predecessor of start and the first record at or beyond cutoff
+    before decoding offsets. Invalid records can bracket a window too.
     """
     sent_ns: int | None = None
-    out: list[tuple[int, float | None]] = []
-    nulls = unusable = 0
+    records: list[tuple[int, dict]] = []
+    unusable = 0
     for event in receiver:
         if event.get("event") == "video_ipc_send" and type(event.get("observed_ns")) is int:
             sent_ns = event["observed_ns"]
-        if event.get("event") != "video_sent" or FIELD not in event:
+        if event.get("event") != "video_sent" or (FIELD not in event and not require_field):
             continue
-        value, stamp = event[FIELD], event.get("emit_ns")
+        stamp = event.get("emit_ns")
         when = stamp if type(stamp) is int and stamp > 0 else sent_ns
-        if when is None or (value is not None and (type(value) not in (int, float) or not math.isfinite(value))):
+        sent_ns = None
+        if when is None:
+            unusable += 1  # Cannot prove this record lies outside the window.
+        else:
+            records.append((when, event))
+
+    records.sort(key=lambda record: record[0])
+    times = [t for t, _ in records]
+    lo = max(0, bisect.bisect_left(times, start_ns) - 1) if start_ns is not None else 0
+    hi = bisect.bisect_left(times, cutoff_ns) + 1 if cutoff_ns is not None else len(records)
+    out: list[tuple[int, float | None]] = []
+    nulls = 0
+    for when, event in records[lo:hi]:
+        value = event.get(FIELD)
+        if FIELD not in event or (value is not None and not valid_offset(value)):
             unusable += 1
         elif value is None:
             nulls += 1
             out.append((when, None))
         else:
             out.append((when, float(value)))
-    return sorted(out, key=lambda sample: sample[0]), nulls, unusable
+    return out, nulls, unusable
+
+
+def valid_offset(value: object) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def evaluate(pairs: Sequence[tuple[int, float]], samples: Sequence[tuple[int, float | None]],

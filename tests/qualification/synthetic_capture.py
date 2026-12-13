@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Explicit live-shaped v2/v3 evidence, invented entirely for contract tests."""
+"""Explicit live-shaped v2/v3/v4 evidence, invented entirely for contract tests."""
 from __future__ import annotations
 
 from common import JSON
@@ -74,4 +74,13 @@ def capture_v3(seconds: int, provenance: dict[str, JSON], *,
             'audio_stall_dropouts', 'audio_stall_unrecovered', 'audio_catch_up_events',
             'audio_playout_overflows', 'audio_stop_discards', 'audio_trimmed_frames',
             'audio_playout_underruns', 'audio_latency_ms')}, 'uncertain': []}})
+    return raw
+
+
+def capture_v4(seconds: int, provenance: dict[str, JSON], *,
+               pair_interval_ns: int = 100_000_000) -> dict[str, JSON]:
+    raw = capture_v3(seconds, provenance, pair_interval_ns=pair_interval_ns)
+    raw['schema'] = 'aa-projection-perf-capture/4'
+    raw['av_same_content_series'] = {'pacing': 'phone', 'unusable': 0,
+                                    'offsets': [[t * 1_000_000_000, 12] for t in range(seconds + 2)]}
     return raw

@@ -250,9 +250,13 @@ Live A26 at `ba947b7a`: pair means 14.3–19.4 ms, offsets 31–37 ms, estimates
   (unstamped), the `observed_ns` of the `video_ipc_send` logged before it.
 - **Cannot separate** a constant difference between the timestamps the phone
   gives its two streams from a link delay: both are in the offset. #58 does.
-- **Soak stages do not have this criterion**: the capture keeps no
-  `av_role_offset_ms` series and the v3 report schema is closed. They are gated
-  by a smoke of the same build and phone.
+- **Soak stages** apply the same criterion to the replayed active window on
+  wired and wireless when phone pacing applies. V4 captures keep the receiver
+  policy and timestamped, nullable offset series, including the last offset
+  before the window and the first at or after cutoff when available. The v4
+  report records coverage, withheld windows and failures in `av_same_content`.
+  Explicit arrival pacing makes the metric `NOT_REQUIRED`. Unknown pacing or
+  insufficient attribution evidence blocks the gate. #58 covers physical output.
 
 ### Signed A/V contract
 
@@ -695,13 +699,14 @@ reinterpreted:
   (A/V max <= 50 ms, gated), byte for byte what the origin/main reporter gives
   (checked on the 2026-11-15 1800 s PASS, FAIL and BLOCKED captures).
 - `aa-projection-perf-v2.schema.json` validates v2 results unchanged;
-  `aa-projection-perf-v3.schema.json` validates v3; `aa_perf_schema.py
+  `aa-projection-perf-v3.schema.json` validates v3, and the v4 schema adds
+  same-content A/V; `aa_perf_schema.py
   validate-auto` picks the schema from the document's own `schema`.
 - The qualification checker (`tools/qualification/results.py`) judges each
   result by its own version: v2 by the v2 gates, v3 by the v3 gates plus a
   passed `av_contract` that agrees with the metrics, coverage >= 90 % and the
-  moving-map workload. A package may hold either version per result.
-- Live stages from this version on produce v3 only.
+  moving-map workload, and v4 by the signed and same-content gates.
+- Live stages produce v4.
 - One limitation of history, unchanged by this: results written before the
   `build` block existed (for example the 2026-11-15 `av-outlier` 1800 s PASS)
   do not validate against the current v2 schema. Their captures still replay to
@@ -1189,8 +1194,8 @@ shutdown-only over-budget value changes neither metrics nor verdict, whereas a
 genuine failure during cleanup can still produce FAIL.
 
 Both runs write a result document (validated against
-`tools/perf/aa-projection-perf-v3.schema.json`; historical v2 results against
-`-v2`) whose gated metrics are compared to the contractual budgets:
+`tools/perf/aa-projection-perf-v4.schema.json`; historical v2 and v3 results
+use their own schemas) whose gated metrics are compared to the contractual budgets:
 
 - receiver RSS peak <= 250 MB; receiver CPU sustained <= 50 % of one core;
 - RSS growth < 10 %; audio latency <= 200 ms (wireless: 300 ms, plus zero
@@ -1297,8 +1302,7 @@ the withdrawn 33 ms gate is **not** restored.
 
 ## Provenance and equivalence
 
-Both runs require v3 captures and result `aa-projection-perf/3` (historical
-runs use `/2` with the v2 contract), with `measurement_coverage` policy
+New runs produce v4 captures and result `aa-projection-perf/4`, with `measurement_coverage` policy
 `active-window-coverage/1`. V1 results remain explicitly validatable against
 their unchanged schema, not automatically qualified as v2. Independently parse
 coverage after export removes the capture: labels/hashes alone prove neither

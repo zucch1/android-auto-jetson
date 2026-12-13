@@ -5,7 +5,7 @@
 # dependencies = []
 # ///
 # Run: python3 -B tests/perf/test_v3_av_contract.py
-"""v3 soak results: the signed A/V contract, the moving-map workload, v2 history (#137)."""
+"""Signed and same-content A/V soak contracts, moving-map workload and v2 history."""
 from __future__ import annotations
 
 import copy
@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "tools/perf"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aa_perf_report as reporter  # noqa: E402
 import aa_perf_schema as schema  # noqa: E402
+from aa_projection_collect import EventParser  # noqa: E402
 from test_v2_coverage import NS, synthetic  # noqa: E402
 
 FRAME_NS = 33_333_333
@@ -381,7 +382,9 @@ def test_evaluate_window_is_half_open_at_its_end() -> None:
 
 def test_reporter_cli_dispatches_by_capture_version() -> None:
     with tempfile.TemporaryDirectory(prefix="perf-v3-cli-") as directory:
-        for raw, version, code in ((v3(60), "aa-projection-perf/3", 0),
+        for raw, version, code in ((replay_v4("wired"), "aa-projection-perf/4", 0),
+                                   (replay_v4("wired", 80), "aa-projection-perf/4", 1),
+                                   (v3(60), "aa-projection-perf/3", 0),
                                    (synthetic(60), "aa-projection-perf/2", 0),
                                    (v3(60, audio=None), "aa-projection-perf/3", 1)):
             capture, out = Path(directory) / "capture.json", Path(directory) / "out.json"
@@ -393,8 +396,133 @@ def test_reporter_cli_dispatches_by_capture_version() -> None:
             assert json.loads(out.read_text())["schema"] == version
 
 
+def replay_v4(mode: str, delay_ms: int = 0, *,
+              role_offset=lambda t, delay: delay) -> dict:
+    """Feed source-clock audio, paint and offset records through the collector parser."""
+    raw = v3(60)
+    raw.update(schema="aa-projection-perf-capture/4", mode=mode)
+    if mode == "wireless":
+        from aa_audio_gate import EVIDENCE_KEYS, LATENESS
+        raw["events"]["audio_gate"] = {
+            "proven": {name: 40 if name == LATENESS else 0 for name in EVIDENCE_KEYS},
+            "uncertain": [],
+        }
+    origin = raw["monotonic_origin_ns"]
+    receiver = [{"event": f"{mode}_media_policy", "video_pacing": "phone"}]
+    display = []
+    delay = delay_ms * 1_000_000
+    # Matching phone times enter the audio and video streams on the same grid.
+    # The audio-only shift moves both its schedule and playback, so signed
+    # pairs remain zero even though equal phone times play apart.
+    for phone in range(origin - NS, origin + 60 * NS - FRAME_NS, FRAME_NS):
+        audio = phone + delay
+        receiver.append({"event": "audio_write_completed", "scheduled_ns": audio,
+                         "scheduled_end_ns": audio + FRAME_NS, "completed_ns": audio,
+                         "presented_ns": audio, "emit_ns": audio})
+        display.append({"event": "video_presented", "scheduled_ns": phone, "completed_ns": phone})
+    boundary = None
+    for t in range(-3 * NS // 2, 61 * NS, NS):
+        row = {"event": "video_sent", "units": 1, "emit_ns": origin + t}
+        row["av_role_offset_ms"] = role_offset(t, delay_ms)
+        if t < 60 * NS:
+            receiver.append(row)
+        else:
+            boundary = row
+
+    with tempfile.TemporaryDirectory(prefix="same-content-soak-") as directory:
+        rec, disp = (Path(directory) / name for name in ("receiver.log", "display.log"))
+        parser = EventParser(str(rec))
+        parser.cutoff_ns = origin + 60 * NS
+        for path, rows in ((rec, receiver[:1] + sorted(receiver[1:], key=lambda e: e["emit_ns"])),
+                           (disp, display)):
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            parser.poll(str(path))
+        raw["av_series"] = parser.av_series(origin)
+        # A record after the first boundary is outside the measurement, even
+        # when its offset is malformed. This also exercises the final poll.
+        with rec.open("a") as handle:
+            handle.write(json.dumps(boundary) + "\n")
+            handle.write(json.dumps({"event": "video_sent", "emit_ns": origin + 62 * NS,
+                                     "av_role_offset_ms": "late"}) + "\n")
+        parser.video_measurements.frozen = True
+        parser.poll(str(rec), final=True)
+        raw["av_same_content_series"] = parser.same_content_series(origin, 0)
+    return raw
+
+
+def test_v4_clean_and_constant_audio_delay_for_both_transports() -> None:
+    for mode in ("wired", "wireless"):
+        for delay, expected in ((0, "PASS"), (80, "FAIL")):
+            raw = replay_v4(mode, delay)
+            offsets = raw["av_same_content_series"]["offsets"]
+            assert offsets[0] == [-NS // 2, delay]
+            assert offsets[-1] == [60 * NS + NS // 2, delay]
+            doc = result(raw)
+            assert doc["verdict"] == expected, (doc["violations"], doc["blocked_on"])
+            assert doc["av_contract"]["passed"] is True
+            assert doc["metrics"]["av_same_content"]["value"] == delay
+            assert doc["av_same_content"]["estimate_min_ms"] == -delay
+            assert doc["av_same_content"]["judged_windows"] == 12
+            assert violations(doc) == ({"av_same_content"} if delay else set())
+            assert schema.validate(doc, schema.load_schema(schema.SCHEMA_V3))
+
+
+def test_v4_only_retained_malformed_offsets_block() -> None:
+    raw = replay_v4("wired", role_offset=lambda t, delay: "bad" if t < -NS else delay)
+    series = raw["av_same_content_series"]
+    assert series["unusable"] == 0 and series["offsets"][0] == [-NS // 2, 0]
+    assert result(raw)["verdict"] == "PASS"
+
+    for boundary in (-NS // 2, 60 * NS + NS // 2):
+        raw = replay_v4("wired", role_offset=lambda t, delay: "bad" if t == boundary else delay)
+        assert raw["av_same_content_series"]["unusable"] == 1
+        doc = result(raw)
+        assert doc["verdict"] == "BLOCKED"
+        assert doc["av_same_content"]["reason"] == "role_offset_unusable"
+
+
+def test_v4_uncertain_offsets_withhold_windows_and_block_on_lost_coverage() -> None:
+    one_gap = replay_v4("wired", role_offset=lambda t, delay: None if t == 10 * NS + NS // 2 else delay)
+    doc = result(one_gap)
+    assert doc["verdict"] == "PASS" and doc["av_same_content"]["withheld_windows"] == 2
+    assert doc["av_same_content"]["judged_windows"] == 10
+    for raw, reason in (
+        (replay_v4("wired", role_offset=lambda *_: None), "no_role_offset"),
+        (replay_v4("wired", role_offset=lambda *_: "invalid"), "role_offset_unusable"),
+        (replay_v4("wired", role_offset=lambda t, _: None if t < 45 * NS else 0), "window_coverage"),
+    ):
+        doc = result(raw)
+        assert doc["verdict"] == "BLOCKED" and doc["av_same_content"]["reason"] == reason
+        assert doc["metrics"]["av_same_content"]["status"] == "UNAVAILABLE"
+    # A missing or null successor withholds the tail window. A later record
+    # cannot replace the first one that brackets the cutoff.
+    raw = replay_v4("wired", role_offset=lambda t, delay: None if t >= 60 * NS else delay)
+    for offsets in (raw["av_same_content_series"]["offsets"], raw["av_same_content_series"]["offsets"][:-1]):
+        raw["av_same_content_series"]["offsets"] = offsets
+        doc = result(raw)
+        assert doc["av_same_content"]["withheld_windows"] == 1
+        assert doc["av_same_content"]["judged_windows"] == 11
+
+
+def test_v4_policy_and_integrity_evidence_fail_closed() -> None:
+    raw = v3(60)
+    raw["schema"] = "aa-projection-perf-capture/4"
+    doc = result(raw)
+    assert doc["verdict"] == "BLOCKED"
+    assert doc["av_same_content"]["reason"] == "pacing_policy_unknown"
+    raw["av_same_content_series"] = {"pacing": "arrival", "unusable": 0, "offsets": []}
+    doc = result(raw)
+    assert doc["verdict"] == "PASS"
+    assert doc["metrics"]["av_same_content"]["status"] == "NOT_REQUIRED"
+    raw = replay_v4("wired", 80)
+    raw["invalid_telemetry"] = ["display_log_incomplete"]
+    doc = result(raw)
+    assert doc["verdict"] == "BLOCKED" and doc["av_same_content"]["reason"] == "av_evidence_unavailable"
+    assert doc["av_contract"]["passed"] is True
+
+
 if __name__ == "__main__":
     tests = [value for name, value in list(globals().items()) if name.startswith("test_")]
     for test in tests:
         test()
-    print(f"PASS {len(tests)} v3 signed A/V soak contract tests")
+    print(f"PASS {len(tests)} A/V soak contract tests")

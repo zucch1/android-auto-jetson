@@ -12,15 +12,18 @@ the receiver (and optionally the dummy display), samples the receiver process
 and the thermal zones for the requested duration, parses the receiver/display
 JSON event stream, and writes ONE capture document to stdout:
 
-  {"schema":"aa-projection-perf-capture/3","mode":"wired",
+  {"schema":"aa-projection-perf-capture/4","mode":"wired",
    "duration_seconds":N,"crashes":0,"samples":[...],"events":{...},
-   "av_series":{...},"workload":{...},"target_hardware_state":{...}}
+   "av_series":{...},"av_same_content_series":{...},"workload":{...},
+   "target_hardware_state":{...}}
 
 Capture /3 (signed A/V contract, #137) adds ``av_series``: every A/V pair's
 paint-completion time and signed skew, and the merged union of valid audio
 slots' scheduled intervals, all in ns relative to ``monotonic_origin_ns`` and
 frozen at the measurement cutoff, so the reporter judges the four clauses over
-its own replayed active window (tools/perf/aa_av_contract.py).
+its own replayed active window (tools/perf/aa_av_contract.py). Capture /4
+adds ``av_same_content_series`` with the receiver's pacing policy, nullable
+role offsets and the boundary records used to attribute them.
 
 With ``--workload moving-map`` (the soak workload, #137) the collector prepares
 the phone (``adb -s --phone-serial``: USB reset, media, then Google Maps),
@@ -109,6 +112,7 @@ from pathlib import Path
 from typing import Literal
 
 import aa_audio_gate as audio_gate
+import aa_av_same_content as av_same_content
 import aa_log_integrity
 from aa_video_measurements import DecodeEndpoint, IpcEndpoint, VideoMeasurements
 import aa_moving_map as moving_map
@@ -122,7 +126,7 @@ from aa_build_guard import (
     describe_build, require_optimized_build, require_optimized_type, verify_launched_binaries,
 )
 
-CAPTURE_SCHEMA = "aa-projection-perf-capture/3"
+CAPTURE_SCHEMA = "aa-projection-perf-capture/4"
 # Retention bound of the signed A/V series (a 7200 s stage at 60 fps is 432,000
 # pairs); past it the series is incomplete and A/V is invalid, never truncated.
 _AV_SERIES_LIMIT = 1_000_000
@@ -573,7 +577,10 @@ _EVENT_ONLY_KEYS = ("audio_stall_dropouts", "audio_stall_unrecovered", "audio_st
 class EventParser:
     """Incrementally parse newline-delimited JSON events from log files."""
 
-    def __init__(self) -> None:
+    def __init__(self, receiver_log: str | None = None) -> None:
+        self.receiver_log = receiver_log
+        self.role_offset_records: list[dict] = []
+        self.role_offset_send: dict | None = None
         self.offsets: dict[str, int] = {}
         # Log-integrity evidence per log path, kept after the measurement freeze:
         # validity is decided after the final read (#90 review).
@@ -969,6 +976,26 @@ class EventParser:
                 "audio_intervals_ns": [[lo - origin_ns, hi - origin_ns]
                                        for lo, hi in self.audio_union]}
 
+    def same_content_series(self, origin_ns: int, start_ns: int | None) -> dict:
+        policy = av_same_content.pacing_policy(self.role_offset_records)
+        samples, _, unusable = av_same_content.offsets(
+            self.role_offset_records, start_ns=origin_ns + start_ns if start_ns is not None else None,
+            cutoff_ns=self.cutoff_ns, require_field=policy == "phone")
+        return {"pacing": policy, "unusable": unusable,
+                "offsets": [[t - origin_ns, value] for t, value in samples]}
+
+    def _role_offset_record(self, event: dict, envelope: object) -> None:
+        if envelope == "video_ipc_send":
+            # Older wireless logs use the preceding IPC send as the source clock.
+            self.role_offset_send = event
+        elif envelope == "video_sent":
+            if aa_log_integrity.emit_ns(event) is None and self.role_offset_send is not None:
+                self.role_offset_records.append(self.role_offset_send)
+            self.role_offset_records.append(event)
+            self.role_offset_send = None
+        elif envelope in av_same_content.POLICY_EVENTS:
+            self.role_offset_records.append(event)
+
     def _number(self, event: dict, key: str, target: str, *, integer: bool = False,
                 peak: bool = False) -> None:
         if key not in event:
@@ -1157,6 +1184,8 @@ class EventParser:
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
+            if self.receiver_log is not None and self._source == self.receiver_log and '"video_sent"' in line:
+                self.role_offset_records.append({"event": "video_sent", av_same_content.FIELD: False})
             # A cut-off catch-up record or drop notice hides what it carried.
             if '"audio_catch_up"' in line or '"media_telemetry_dropped"' in line:
                 self._doubt_catch_up()
@@ -1177,6 +1206,10 @@ class EventParser:
             elif any(r.get("event") in ("log_complete", "telemetry_complete") for r in records[-1:]):
                 # A record after the completion record: the log was not proven complete.
                 records.append({"event": aa_log_integrity.AFTER_COMPLETION})
+        # Offset intervals can straddle cutoff, so preserve their boundary
+        # evidence independently of the frozen signed-pair reducers.
+        if self.receiver_log is not None and self._source == self.receiver_log:
+            self._role_offset_record(event, envelope)
         # Before the generic cutoff rules: the gate evidence applies its own.
         self._gate_record(event, envelope)
         if self.cutoff_ns is not None and not self._admit_after_cutoff(event, envelope, kind):
@@ -1375,7 +1408,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         receiver_cmd += ["--require-video-consumer"]
 
     samples: list[Sample] = []
-    parser = EventParser()
+    parser = EventParser(str(receiver_log))
     parser.wireless = wireless
     progress = ProjectionProgress()
     receiver: subprocess.Popen | None = None
@@ -1912,6 +1945,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         "video_evidence": asdict(video_evidence),
         "events": events,
         "av_series": av_series,
+        "av_same_content_series": parser.same_content_series(origin_ns, progress.started_ns),
         "video_telemetry": video_telemetry,
         "target_hardware_state": _target_hardware_state(),
     }

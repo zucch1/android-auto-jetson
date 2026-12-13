@@ -18,11 +18,13 @@ tools/perf/
   aa_perf_report.py                capture -> result document + budget verdict
   aa_perf_schema.py                stdlib JSON Schema validator (own output)
   aa_av_contract.py                signed A/V contract (shared with the drive smoke)
+  aa_av_same_content.py            same-content A/V evaluator (shared with the drive smoke)
   aa_moving_map.py                 moving-map workload (shared with the drive smoke)
   aa_soak_chain.py                 the 1800 s + 7200 s soak chain
   aa_remote_stop.sh                stops a collector run on the target and confirms
                                    its cleanup (phone restore fallback)
-  aa-projection-perf-v3.schema.json current result-document contract (v3)
+  aa-projection-perf-v4.schema.json current result-document contract (v4)
+  aa-projection-perf-v3.schema.json historical v3 results (signed A/V)
   aa-projection-perf-v2.schema.json historical v2 results (A/V max <= 50 ms)
   aa-projection-perf.schema.json   historical v1 validation only (build block optional)
   README.md                        this file
@@ -30,9 +32,8 @@ tools/perf/
 
 ## Contractual budgets
 
-Fixed in `aa-projection-perf-v3.schema.json` and `aa_perf_report.py` (`BUDGETS`;
-v2 results keep `BUDGETS_V2` and the v2 schema). They are never weakened and a
-diagnostics-suppressing flag does not exist:
+The current contract is defined by `aa-projection-perf-v4.schema.json` and
+`aa_perf_report.py` (`BUDGETS_V4`). Historical results keep their own budgets.
 
 | Metric | Budget | Gate |
 | --- | --- | --- |
@@ -40,6 +41,7 @@ diagnostics-suppressing flag does not exist:
 | receiver CPU | <= 50 % of one core (sustained) | FAIL on miss |
 | RSS growth over the run | < 10 % | FAIL on miss |
 | A/V, every 5 s window mean | within ±40 ms (`av_window_mean_abs_ms`) | FAIL on miss |
+| Same-content A/V, phone pacing | within ±40 ms per judged 5 s window (`av_same_content`), with at least 80% judged after startup | FAIL on a measured miss, BLOCKED on insufficient evidence |
 | A/V, p99 \|skew\| | <= 50 ms (`av_p99_abs_ms`) | FAIL on miss |
 | A/V excursions (\|skew\| > 90 ms) | at most floor(active s / 1800) pairs (`av_excursions`) | FAIL on miss |
 | A/V hard cap | no pair over 150 ms (`av_hard_cap_pairs`) | FAIL on any |
@@ -97,8 +99,8 @@ the build record is never silent.
 
 ## V2 active-window completeness
 
-The reporter accepts `aa-projection-perf-capture/2` (emits `aa-projection-perf/2`)
-and the current `aa-projection-perf-capture/3` (emits `aa-projection-perf/3`);
+The reporter accepts `aa-projection-perf-capture/2`, `/3` and current `/4` captures
+and emits the matching `aa-projection-perf` result version;
 missing versions and historical v1 captures are not promoted. Historical results can still be checked explicitly with
 `aa_perf_schema.py validate tools/perf/aa-projection-perf.schema.json old.json`.
 That is historical validation, not current qualification.
@@ -378,13 +380,13 @@ digest, configuration digest, service definitions, dependency versions and the
 target hardware state. `package_digest` is forced to `null` and
 `equivalence_status` to `"provisional"`: post-package equivalence belongs to
 todo 43, and the tool rejects a capture that claims otherwise. The report
-validates its own output against its version's schema (v3, or v2 for a v2
-capture) before returning.
+validates its own output against the capture's corresponding result schema before returning.
 
 Versions (#137): a v2 capture replays to a v2 result under the v2 contract
-(A/V max <= 50 ms), never reinterpreted. Live stages write capture `/3`, whose
+(A/V max <= 50 ms), never reinterpreted. Live stages write capture `/4`, whose
 `av_series` (signed pairs and audio coverage) the reporter judges with the
-signed A/V contract, and whose `workload` must prove the moving-map workload
+signed A/V contract. Its `av_same_content_series` supplies pacing policy and
+role offsets for the shared smoke evaluator. Its `workload` proves the moving-map workload
 ran: it started, no phone command failed, the drag rate met the floor, and no
 gap was over 10 s. `--media-uri` is required for every live stage. A build seen
 on the target during a stage (`concurrent_builds`) BLOCKS it. See the runbook's

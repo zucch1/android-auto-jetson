@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 from fixture import ROOT, WIRELESS_PRIVACY_CONTROLS, binding, write
-from synthetic_capture import capture_v3
+from synthetic_capture import capture_v4
 from aa_perf_report import build_result
 from aa_projection_collect import max_wireless_startup_timeout_seconds
 from check_wireless import DURATIONS, SCHEMA, check
@@ -19,8 +19,8 @@ from common import EvidenceError, load
 
 def wireless_result(name: str, provenance: dict, stamp: str, *, excursions: bool = True) -> dict:
     seconds, duration = DURATIONS[name]
-    # A sparse synthetic series still exercises every signed A/V gate.
-    raw = capture_v3(seconds, provenance, pair_interval_ns=500_000_000)
+    # Ten pairs per second are enough to judge the same-content windows.
+    raw = capture_v4(seconds, provenance)
     usb = {'readable': True, 'phone_attached': True, 'aoa_attached': False}
     usb_during = [{'t_s': float(t), **usb} for t in range(0, seconds + 1, 30)]
     power = {'usb_powered': True, 'level': 85, 'status': 2, 'temperature_c': 29.5}
@@ -367,6 +367,10 @@ class WirelessTests(unittest.TestCase):
         self.install_stage_file(stage, 'result', path, result.values)
         with self.assertRaisesRegex(EvidenceError, 'thermal policy .* is retired'):
             check(self.manifest)
+
+    def test_v4_same_content_metric_must_match_the_summary(self) -> None:
+        self.assert_rejected(self.root / 'perf_30m.json', ('metrics', 'av_same_content', 'value'), 1.0,
+                             '^PERF_AV_SAME_CONTENT_METRIC$')
 
     def test_excursion_summary_consistency(self) -> None:
         short = self.root / 'perf_30m.json'
