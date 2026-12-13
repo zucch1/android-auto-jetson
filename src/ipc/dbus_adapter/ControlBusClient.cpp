@@ -559,6 +559,13 @@ core::Result<void> ControlBusClient::set_transport_enabled(std::string_view tran
     return impl_->exchange_void("SetTransportEnabled", "sb", body);
 }
 
+core::Result<void> ControlBusClient::set_screen_visible(bool visible) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u32(visible ? 1U : 0U);
+    return impl_->exchange_void("SetScreenVisible", "b", body);
+}
+
 core::Result<void> ControlBusClient::request_idr_recovery() {
     if (!impl_) {
         return Error{ErrorCode::transport_closed};

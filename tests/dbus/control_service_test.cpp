@@ -89,7 +89,7 @@ TEST(ControlService, StateCapabilitiesAndPingStayOpenToAnyCaller) {
     EXPECT_EQ(snapshot.projection, ProjectionState::stopped);
     EXPECT_EQ(snapshot.consumer, aa::core::ConsumerId{});
     EXPECT_EQ(caps.at("contract.interface"), aa::ipc::kContractInterface);
-    EXPECT_EQ(caps.at("contract.semver"), "1.11.0");
+    EXPECT_EQ(caps.at("contract.semver"), "1.12.0");
     EXPECT_EQ(caps.at("phones.list"), "true");
     EXPECT_EQ(caps.at("pairing.outcomes"), "true");
     EXPECT_GT(stamp, 0U);
@@ -664,6 +664,31 @@ TEST(ControlService, OwnerLossDoesNotResetPairingIdHistory) {
     EXPECT_EQ(confirmed.error().code(), ErrorCode::ipc_consumer_rejected);
     ASSERT_FALSE(reissued.has_value());
     EXPECT_EQ(reissued.error().code(), ErrorCode::internal);
+}
+
+TEST(ControlService, ScreenChoiceIsRegistrationScopedAndFencesQueuedRecovery) {
+    Fixture fixture;
+    auto& service = fixture.service;
+    const BusName caller{":1.10"}, other{":1.11"}, name{"org.custom.ConsumerA"};
+    fixture.credentials.add_connection(caller, kSessionUid);
+    fixture.credentials.add_connection(other, kSessionUid);
+    fixture.credentials.set_owner(name, caller);
+    ASSERT_FALSE(service.set_screen_visible(caller, false));
+    ASSERT_TRUE(service.register_consumer(caller, name));
+    ASSERT_FALSE(service.set_screen_visible(other, false));
+    EXPECT_EQ(service.screen_generation(), 0U);
+    ASSERT_TRUE(service.set_screen_visible(caller, false));
+    ASSERT_TRUE(service.start_projection(caller));
+    EXPECT_FALSE(service.request_idr_recovery(caller));
+    ASSERT_TRUE(service.set_screen_visible(caller, true));
+    ASSERT_TRUE(service.request_idr_recovery(caller));
+    ASSERT_TRUE(service.set_screen_visible(caller, false));
+    ASSERT_TRUE(service.set_screen_visible(caller, false));
+    EXPECT_EQ(service.screen_generation(), 3U);
+    EXPECT_FALSE(service.consume_idr_recovery_request());
+    EXPECT_EQ(service.state().projection, ProjectionState::projecting);
+    ASSERT_TRUE(service.unregister_consumer(caller));
+    EXPECT_EQ(service.screen_generation(), 0U);
 }
 
 TEST(ControlService, RequestIdrRecoveryRequiresProjectingActiveConsumer) {

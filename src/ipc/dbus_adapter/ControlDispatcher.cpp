@@ -372,6 +372,12 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         }
         return from_durable_write(service.set_runtime_setting(sender, name.value(), value.value()));
     }
+    case dbus_contract::kSetScreenVisibleIndex: {
+        const auto visible = cursor.read_u32();
+        if (!visible || visible.value() > 1 || !body_consumed(cursor))
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        return from_void(service.set_screen_visible(sender, visible.value() != 0));
+    }
     case dbus_contract::kResetRuntimeSettingIndex: {
         const auto name = cursor.read_string();
         if (!name || !body_consumed(cursor)) {

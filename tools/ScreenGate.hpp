@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include "wired-receiver/VideoOutlet.hpp"
+#include <aa/app/WiredSession.hpp>
+#include <deque>
+#include <mutex>
+#include <optional>
+#include <utility>
+
+namespace aa::tools {
+
+// Wired input arrives on a different thread. Changing admission and
+// retiring the queue must be one operation relative to a concurrent push.
+class ScreenInputQueue final {
+  public:
+    std::uint64_t set_visible(bool visible) {
+        std::lock_guard lock(mutex_);
+        visible_ = visible;
+        dropped_ += queue_.size();
+        queue_.clear();
+        return dropped_;
+    }
+    void push(const ipc::InputEvent &event) {
+        std::lock_guard lock(mutex_);
+        if (!visible_) { ++dropped_; return; }
+        if (queue_.size() < kMaxQueued) {
+            queue_.push_back(event);
+        }
+    }
+    std::optional<ipc::InputEvent> pop() {
+        std::lock_guard lock(mutex_);
+        if (queue_.empty()) {
+            return std::nullopt;
+        }
+        auto event = queue_.front();
+        queue_.pop_front();
+        return event;
+    }
+
+  private:
+    static constexpr std::size_t kMaxQueued = 64;
+    std::mutex mutex_{};
+    bool visible_{true};
+    std::uint64_t dropped_{};
+    std::deque<ipc::InputEvent> queue_{};
+};
+
+// Session-thread only. Both transports service this before IDR recovery.
+// Generation zero leaves legacy consumers independent of socket attachment.
+class ScreenGate final {
+public:
+    [[nodiscard]] bool visible() const noexcept { return visible_; }
+
+    template<class SetInput>
+    core::Result<void> service(std::uint64_t generation, app::WiredSession& session,
+                               wired_receiver::VideoOutlet& video, SetInput set_input) {
+        const bool show = !generation || (generation % 2 == 0 && video.attached());
+        if (generation == generation_ && show == visible_ && !native_pending_) {
+            // The phone can stop its encoder in native focus. On a return
+            // before AV START, wait until the new stream accepts IDR nudges.
+            if (!idr_pending_ || !session.video_projecting() ||
+                session.outbound_in_progress() || video.idr_dispatching()) return {};
+            idr_pending_ = false;
+            return video.request_startup_idr();
+        }
+        // Even if hide and show arrived in one turn, retire the old picture.
+        if (visible_ && (!show || (generation && generation != generation_))) {
+            visible_ = false;
+            native_pending_ = true;
+            idr_pending_ = false;
+            set_input(false);
+            video.retire_screen();
+        }
+        generation_ = generation;
+        // A checkpoint can close locally during an AAP send. Only the owner
+        // turn may write focus on the wire or reopen the gate.
+        if (session.outbound_in_progress()) {
+            if (native_pending_) return session.set_screen_visible(false);
+            return {};
+        }
+        if (video.idr_dispatching()) return {};
+        if (std::exchange(native_pending_, false)) {
+            if (auto result = session.set_screen_visible(false); !result && !show) return result;
+        }
+        if (show) {
+            visible_ = true;
+            set_input(true);
+            auto result = session.set_screen_visible(true);
+            // Use normal startup recovery, including retries on a silent phone.
+            if (session.video_projecting()) return video.request_startup_idr();
+            idr_pending_ = visible_;
+            return result;
+        }
+        return {};
+    }
+
+private:
+    std::uint64_t generation_{};
+    bool visible_{true};
+    bool native_pending_{};
+    bool idr_pending_{};
+};
+
+} // namespace aa::tools

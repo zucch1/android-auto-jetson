@@ -264,6 +264,21 @@ TEST(ManagedWiredWorker, NightModeHandoffCarriesOnlyTheDayNightValue) {
     EXPECT_EQ(event.error().code(), aa::ErrorCode::transport_io);
 }
 
+TEST(ManagedWiredWorker, ScreenHandoffPreservesHideAndShowGenerations) {
+    int handoff[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff), 0);
+    for (auto generation : {1ULL, 2ULL, 0x100000001ULL}) {
+        ASSERT_TRUE(aa::tools::send_video_handoff_screen(handoff[0], generation));
+        const auto event = aa::tools::receive_video_handoff(handoff[1], aa::core::Milliseconds{1000});
+        ASSERT_TRUE(event);
+        EXPECT_EQ(event.value().kind, aa::tools::VideoHandoffKind::screen);
+        EXPECT_EQ(event.value().screen_generation, generation);
+        EXPECT_FALSE(event.value().producer);
+    }
+    ::close(handoff[0]);
+    ::close(handoff[1]);
+}
+
 TEST(ManagedWiredWorker, IdrRecoveryHandoffCarriesOnlyTheStrategy) {
     // Live wired.idr_recovery (#221, 1.11.0): supervisor -> worker packets.
     int handoff[2]{-1, -1};

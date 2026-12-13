@@ -37,6 +37,7 @@ set(AA_WIRED_TEST_SOURCES
     tests/wired_e2e/wired_e2e_failures_test.cpp
     tests/wired_e2e/receiver_test.cpp
     tests/wired_e2e/av_credit_ledger_test.cpp
+    tests/wired_e2e/screen_gate_test.cpp
     tests/wired_e2e/video_outlet_test.cpp
     tests/wired_e2e/av_sink_test.cpp
     tests/wired_e2e/microphone_test.cpp
@@ -87,6 +88,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     endif()
     include("${CMAKE_CURRENT_LIST_DIR}/AudioWorker.cmake")
     add_executable(aa_wired_e2e_test ${AA_WIRED_TEST_SOURCES})
+    add_test(NAME screen_gate COMMAND aa_wired_e2e_test --gtest_filter=BothTransports/ScreenGateReplay.*)
     add_test(NAME wired_e2e_av_credit_ledger COMMAND aa_wired_e2e_test --gtest_filter=AvCreditLedger.*)
     set_target_properties(aa_wired_e2e_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)

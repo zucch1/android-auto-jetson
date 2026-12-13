@@ -177,7 +177,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
         idr_recovery,
     });
     Runtime runtime{receiver, helper, bus, video, input,
-                    media, identity, deadline, std::nullopt, {}, std::nullopt};
+                    media, identity, deadline};
     runtime.runtime_settings_seen = runtime_settings_seen;
     runtime.keep_running = std::move(keep_running);
     runtime.managed_video = managed_video;
@@ -393,8 +393,18 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     }
     const auto store_path = options.store_dir / "approved-phones.json";
     app::WirelessReceiver* const live_receiver = &receiver;
+    std::uint64_t wired_screen{};
+    // Deliver the initial gate before the consumer descriptor can admit the
+    // worker. Retry a full handoff socket on the next supervisor turn.
+    const auto sync_wired_screen = [&] {
+        const auto generation = bus.value().service().screen_generation();
+        if (generation == wired_screen) return true;
+        if (!wired.send_screen(generation)) return false;
+        wired_screen = generation;
+        return true;
+    };
     const auto sync_wired_video = [&] {
-        if (!sockets || !wired.running()) return;
+        if (!sockets || !wired.running() || !sync_wired_screen()) return;
         const auto gen = sockets->video_broker.generation();
         if (gen == sockets->wired_video_generation) return;
         if (sockets->video_broker.has_connection()) {
@@ -438,13 +448,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             }
             runtime_settings.begin_session(ipc::RuntimeSettings::Transport::wired);
             sockets->wired_video_generation = 0;
-            if (sockets->video_broker.has_connection()) {
-                if (wired.send_video_client(sockets->video_broker.client_fd(),
-                                            sockets->video_broker.state_fd(),
-                                            sockets->video_broker.limits())) {
-                    sockets->wired_video_generation = sockets->video_broker.generation();
-                }
-            }
+            wired_screen = 0;
+            sync_wired_video();
             return true;
         },
         [&] {

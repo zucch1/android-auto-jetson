@@ -85,6 +85,7 @@
 
 #include <signal.h>
 #include <sys/prctl.h>
+#include "../ScreenGate.hpp"
 #include "VideoOutlet.hpp"
 #include "StdoutLog.hpp"
 #include "AvCreditJson.hpp"
@@ -393,30 +394,6 @@ struct ResumableControl final {
         g_running.store(false);
         return true;
     }
-};
-
-class InputQueue final {
-  public:
-    void push(const aa::ipc::InputEvent &event) {
-        std::lock_guard lock(mutex_);
-        if (queue_.size() < kMaxQueued) {
-            queue_.push_back(event);
-        }
-    }
-    std::optional<aa::ipc::InputEvent> pop() {
-        std::lock_guard lock(mutex_);
-        if (queue_.empty()) {
-            return std::nullopt;
-        }
-        auto event = queue_.front();
-        queue_.pop_front();
-        return event;
-    }
-
-  private:
-    static constexpr std::size_t kMaxQueued = 64;
-    std::mutex mutex_{};
-    std::deque<aa::ipc::InputEvent> queue_{};
 };
 
 // Default routing element (#60, #80): pulsesink via pipewire-pulse. On the
@@ -1169,7 +1146,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     }
     log_line("{\"event\":\"ready\",\"state\":\"negotiating\"}");
 
-    InputQueue input_queue;
+    aa::tools::ScreenGate screen_gate;
+    std::atomic<std::uint64_t> managed_screen{};
+    aa::tools::ScreenInputQueue input_queue;
 #ifdef AA_WIRED_RECEIVER_SHUTDOWN_TEST
     ObservedSessionMutex session_mutex;
 #else
@@ -1199,6 +1178,13 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 }
                 g_running.store(false);
                 break;
+            }
+            if (event.value().kind == aa::tools::VideoHandoffKind::screen) {
+                managed_screen.store(event.value().screen_generation);
+                // A screen-aware worker can negotiate without a video client.
+                admitted.store(true);
+                gate_cv.notify_all();
+                continue;
             }
             if (event.value().kind == aa::tools::VideoHandoffKind::night_mode) {
                 managed_night.store(event.value().night ? 1 : 0);
@@ -1288,6 +1274,19 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             bool &active;
             ~Guard() { active = false; }
         } guard{in_video_recovery};
+        const auto generation = bus ? bus->service().screen_generation() : managed_screen.load();
+        const auto set_input = [&](bool visible) {
+            const auto dropped = input_queue.set_visible(visible);
+            if (!visible) {
+                g_managed_idr.store(false);
+                g_forced_keyframe.store(false);
+            }
+            log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
+                                 std::to_string(dropped) + "}");
+        };
+        if (auto focus = screen_gate.service(generation, session, video_outlet, set_input); !focus) {
+            log_line_nonblocking(poll_error_json(focus.error().code(), session, audio_sink));
+        }
         // Held video leaves on time even while the session is mid-send:
         // release_held() needs no session I/O (IDR requests wait for service_pending).
         if (auto held = video_outlet.release_held(); !held) {
@@ -1782,6 +1781,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             if (!step.has_value()) {
                 runtime_failed = true;
                 break;
+            }
+            if (require_video_consumer && bus->service().screen_generation()) {
+                admitted.store(true);
+                gate_cv.notify_all();
             }
             const auto control_state = bus->service().state();
             if (control_state.projection == aa::ipc::ProjectionState::projecting) {

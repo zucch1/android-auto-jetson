@@ -467,6 +467,24 @@ TEST_F(WiredUiConfigIo, CommandsSendOverLiveVideoChannelAndObservePeerUpdate) {
     EXPECT_EQ(updates.back().first, UiEvent::peer_session_unsupported);
 }
 
+TEST_F(WiredIdrIo, HideFencesAnAlreadyQueuedFocusTransition) {
+    bool queued = false;
+    transport->set_io_checkpoint([&] {
+        if (!session.outbound_in_progress() || queued) return;
+        queued = true;
+        EXPECT_TRUE(session.request_video_idr(true));
+    });
+    receive(0, {std::byte{0}, std::byte{18}, std::byte{8}, std::byte{1}});
+    transport->set_io_checkpoint({});
+    ASSERT_TRUE(queued);
+    ASSERT_EQ(drain().size(), 1U);
+    ASSERT_TRUE(session.set_screen_visible(false));
+    ASSERT_TRUE(session.set_screen_visible(true));
+    ASSERT_EQ(drain().size(), 2U);
+    ASSERT_TRUE(session.service_pending_video_idr());
+    EXPECT_TRUE(drain().empty());
+}
+
 TEST_F(WiredIdrIo, RecoveryDuringResponseWritePreservesTlsAndPartialFrameOrder) {
     for (const auto chunk : {std::size_t{65536}, std::size_t{3}}) {
         SCOPED_TRACE(chunk);

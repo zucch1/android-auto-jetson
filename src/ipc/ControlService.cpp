@@ -49,6 +49,7 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
         events_.emit(PairingClosed{request});
         finalize_pairing_outcome(request, "cancelled");
     }
+    screen_generation_.store(0);
     registered_.reset();
     open_pairing_.reset();
     viewport_.reset();
@@ -457,6 +458,20 @@ core::Result<void> ControlService::set_transport_enabled(const BusName& caller,
     return {};
 }
 
+core::Result<void> ControlService::set_screen_visible(const BusName& caller, bool visible) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    const auto generation = screen_generation();
+    if (generation && visible == (generation % 2 == 0)) return {};
+    if (!visible) {
+        idr_recovery_requested_.store(false);
+        forced_keyframe_requested_.store(false);
+    }
+    screen_generation_.store(generation == 0 && visible ? 2 : generation + 1);
+    return {};
+}
+
 core::Result<void> ControlService::request_idr_recovery(const BusName& caller) {
     const auto active = require_consumer();
     if (!active.has_value()) {
@@ -469,7 +484,7 @@ core::Result<void> ControlService::request_idr_recovery(const BusName& caller) {
     if (projection_ != ProjectionState::projecting) {
         return Error{ErrorCode::session_illegal_transition};
     }
-    if (session_active_ && !session_active_()) {
+    if (screen_generation() % 2 || (session_active_ && !session_active_())) {
         return Error{ErrorCode::session_illegal_transition};
     }
     if (auto* apply = live_apply(); apply && apply->path_switch_waiting()) {
@@ -518,6 +533,8 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     if (live_apply()) result.emplace("settings.apply_now", "true");
     // 1.11.0: extended only.
     if (runtime_settings_policy()) result.emplace("settings.runtime", "true");
+    // 1.12.0: extended only. Report the requested state, even before setup.
+    result.emplace("display.screen_visible", screen_generation() % 2 ? "false" : "true");
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");

@@ -3,6 +3,7 @@
 #include "AdmissionEvents.hpp"
 #include "ManagedVideo.hpp"
 #include "Media.hpp"
+#include "../ScreenGate.hpp"
 #include "../day_night_event.hpp"
 #include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/LiveApply.hpp>
@@ -16,7 +17,6 @@
 #include <aa/ipc/VideoChannel.hpp>
 #include <algorithm>
 #include <csignal>
-#include <deque>
 #include <limits>
 #include <thread>
 
@@ -34,9 +34,9 @@ struct Runtime final {
     // nullopt: admit whichever approved wireless phone the helper observes.
     std::optional<trust::TransportIdentity> identity;
     Clock::time_point deadline;
-    std::optional<ipc::InputEndpoint> input;
-    std::deque<ipc::InputEvent> queued_input;
-    std::optional<helper::Source> acquisition;
+    std::optional<ipc::InputEndpoint> input{};
+    tools::ScreenInputQueue queued_input{};
+    std::optional<helper::Source> acquisition{};
     core::ConsumerId owner{};
     std::uint64_t confirmation{};
     Clock::time_point retry{}, attempt_until{};
@@ -69,6 +69,8 @@ struct Runtime final {
     std::uint64_t managed_video_generation_{0};
     // The phone the current attempt admitted (the fixed identity, or the one observed).
     std::optional<trust::TransportIdentity> admitted{};
+
+    tools::ScreenGate screen{};
 
     void service_video_consumer(bool may_install) {
         if (managed_video != nullptr) {
@@ -162,6 +164,8 @@ struct Runtime final {
             return;
         }
         if (auto* session = receiver.session(); session && session != configured) {
+            screen = {};
+            queued_input.set_visible(true);
             configured = session;
             if (auto bound = media.bind(*session); !bound) {
                 report("session media sinks", bound.error().code()); failed = true; stop_runtime();
@@ -194,6 +198,17 @@ struct Runtime final {
             return;
         }
         auto* recovery_session = receiver.session();
+        if (recovery_session) {
+            const auto set_input = [&](bool visible) {
+                const auto input_dropped = queued_input.set_visible(visible);
+                log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
+                                     std::to_string(input_dropped) + "}");
+            };
+            if (auto focus = screen.service(bus.service().screen_generation(), *recovery_session,
+                                            media.video, set_input); !focus) {
+                report("screen focus", focus.error().code());
+            }
+        }
         // Day/night (#221): a newer choice goes to the running session once
         // the phone has requested night mode; before that, and without a
         // session, it is stored as the next night-mode report.
@@ -307,9 +322,9 @@ struct Runtime final {
                 if (event.error().code() != ErrorCode::timeout) input.reset();
                 break;
             }
-            if (queued_input.size() < 64 && receiver.active() &&
+            if (receiver.active() &&
                 state.projection == ipc::ProjectionState::projecting)
-                queued_input.push_back(event.value());
+                queued_input.push(event.value());
         }
         if (on_turn_for_test) { on_turn_for_test(receiver.session() != nullptr); }
     }
@@ -317,7 +332,7 @@ struct Runtime final {
         pending_ack_error_.reset();
         if (auto* settings = bus.service().video_policy()) settings->retire_phone();
         selection_watchdog.reset();
-        receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset(); queued_input.clear();
+        receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(true);
         if (!identity) admitted.reset();
         retry = Clock::now() + backoff;
         backoff = std::min(backoff * 2, std::chrono::milliseconds{5000});
@@ -362,13 +377,13 @@ struct Runtime final {
             const bool wants = state.consumer.value && state.projection == ipc::ProjectionState::projecting;
             if (wants && owner != state.consumer) {
                 receiver.stop(); media.video.reset(); configured = nullptr; owner = state.consumer; attempting = false;
-                acquisition.reset(); queued_input.clear();
+                acquisition.reset(); queued_input.set_visible(true);
                 retry = turn; backoff = std::chrono::milliseconds{250};
             }
             if (!wants && state.consumer.value) {
                 receiver.stop();
                 if (configured || media.video.has_pending()) media.video.reset();
-                configured = nullptr; attempting = false; acquisition.reset(); queued_input.clear();
+                configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(true);
             }
             // A bootstrap observed late in the attempt runs to its own bounded deadline: deferring
             // would deny it and leave the phone retrying against a fresh window (#161).
@@ -421,12 +436,13 @@ struct Runtime final {
             }
             if (on_turn_for_test) { on_turn_for_test(receiver.session() != nullptr); }
             if (receiver.active()) backoff = std::chrono::milliseconds{250};
-            for (unsigned i = 0; i < 8 && !queued_input.empty(); ++i) {
-                const auto event = queued_input.front(); queued_input.pop_front();
+            for (unsigned i = 0; i < 8; ++i) {
+                const auto event = queued_input.pop();
+                if (!event) break;
                 const auto live = bus.service().state();
                 if (receiver.active() && live.consumer == owner &&
                     live.projection == ipc::ProjectionState::projecting) {
-                    const auto sent = receiver.session()->submit_input(event);
+                    const auto sent = receiver.session()->submit_input(*event);
                     if (!sent) { report("input forwarding", sent.error().code()); break; }
                 }
             }

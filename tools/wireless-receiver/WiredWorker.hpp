@@ -237,6 +237,10 @@ public:
     }
 
     // Live day/night for the running worker's phone session (#221).
+    [[nodiscard]] bool send_screen(std::uint64_t generation) const noexcept {
+        return pid_ > 0 && tools::send_video_handoff_screen(video_handoff_fd_, generation);
+    }
+
     [[nodiscard]] bool send_night_mode(bool night) const noexcept {
         if (pid_ <= 0 || video_handoff_fd_ < 0) return false;
         return tools::send_video_handoff_night_mode(video_handoff_fd_, night);

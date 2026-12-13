@@ -549,11 +549,24 @@ public:
         return {};
     }
 
-    void reset() noexcept {
+    [[nodiscard]] bool attached() const {
+        std::lock_guard lock(mutex_);
+        return producer_.has_value();
+    }
+
+    void reset() noexcept { reset_stream("reset", false); }
+
+    void retire_screen() noexcept { reset_stream("screen_hidden", true); }
+
+private:
+    void reset_stream(const char* reason, bool retire_picture) noexcept {
         std::unique_lock lock(mutex_);
         const DeferredMedia logs{*this, lock};
-        clear_delayed_locked("reset");
-        clear_pending_locked(/*abandon_partial=*/true, "reset");
+        clear_delayed_locked(reason);
+        clear_pending_locked(/*abandon_partial=*/true, reason);
+        // Keep the connection and its monotonic counters. Even an empty
+        // queue needs a new reference chain after the decoder was hidden.
+        if (retire_picture && producer_) producer_->abandon_partial_send();
         release_error_.reset();
         idr_coordinator_.reset();
         startup_idr_wait_ = false;
@@ -573,6 +586,7 @@ public:
         reset_mapping_locked();
     }
 
+public:
     [[nodiscard]] core::Result<void> on_message(const protocol::MessageView& message) override {
         std::unique_lock lock(mutex_);
         const DeferredMedia logs{*this, lock};

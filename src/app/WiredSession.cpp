@@ -1184,6 +1184,17 @@ std::optional<protocol::VideoProfile> WiredSession::selected_video_profile() con
     return video->second->selected_profile();
 }
 
+core::Result<void> WiredSession::set_screen_visible(bool visible) {
+    const auto video = av_sinks_.find(protocol::ChannelRole::video);
+    if (video == av_sinks_.end() || (visible && outbound_in_progress())) {
+        return Error{ErrorCode::session_illegal_transition};
+    }
+    pending_video_idr_.reset();
+    // Close locally even from an I/O checkpoint. ScreenGate retries the
+    // native notification at the next safe session turn.
+    return video->second->set_screen_visible(visible, !outbound_in_progress());
+}
+
 core::Result<void> WiredSession::request_video_idr(bool focus_transition) {
     if (!video_projecting()) {
         return Error{ErrorCode::session_illegal_transition};
