@@ -37,6 +37,8 @@ TEST_P(ScreenGateReplay, TenReturnsKeepPcmAndDecodeOnlyFreshPictures) {
     VideoOutlet outlet{[&](const std::string& line) { logs.push_back(line); }};
     aa::app::WiredSessionConfig config;
     config.lifecycle.link = GetParam();
+    if (GetParam() == aa::session::LinkKind::wireless)
+        config.on_video_start = [&] { return outlet.request_startup_idr(); };
     aa::app::WiredSession session{{trust, clock, diagnostics}, config};
     outlet.set_idr_recovery({
         [&] { return session.video_projecting(); },
@@ -78,7 +80,7 @@ TEST_P(ScreenGateReplay, TenReturnsKeepPcmAndDecodeOnlyFreshPictures) {
         EXPECT_EQ(opened.value(), p::encode(p::VideoFocusNotification{mode, unsolicited}).value());
     };
     // Start without a consumer and verify setup does not override native focus.
-    ASSERT_TRUE(apply(1));
+    ASSERT_TRUE(apply(3));
     ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
     focus(p::VideoFocusMode::native, true);
     ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkStart{-7, 0}).value()));
@@ -105,7 +107,7 @@ TEST_P(ScreenGateReplay, TenReturnsKeepPcmAndDecodeOnlyFreshPictures) {
     std::vector<std::uint64_t> decoded;
     for (unsigned cycle = 0; cycle < 10; ++cycle) {
         SCOPED_TRACE(cycle);
-        ASSERT_TRUE(apply(2 * cycle + 1));
+        ASSERT_TRUE(apply(2 * cycle + 3));
         EXPECT_FALSE(gate.visible());
         input.push(aa::ipc::KeyEvent{66, true});
         EXPECT_FALSE(input.pop());
@@ -127,7 +129,7 @@ TEST_P(ScreenGateReplay, TenReturnsKeepPcmAndDecodeOnlyFreshPictures) {
         EXPECT_EQ(audio.payloads.back().back(), pcm.back());
 
         const auto hidden = transport.sent_count();
-        ASSERT_TRUE(apply(2 * cycle + 2));
+        ASSERT_TRUE(apply(2 * cycle + 4));
         // Focus changes immediately. A rapid return can hit the 250 ms
         // nudge limit, but a silent phone must still get the retry on time.
         ASSERT_GE(transport.sent_count(), hidden + 1);
@@ -170,7 +172,7 @@ TEST_P(ScreenGateReplay, TenReturnsKeepPcmAndDecodeOnlyFreshPictures) {
         outlet.set_presentation_delay(100ms);
         picture(0);
         ASSERT_TRUE(outlet.has_pending());
-        ASSERT_TRUE(apply(2 * cycle + 3));
+        ASSERT_TRUE(apply(2 * cycle + 5));
         focus(p::VideoFocusMode::native, true);
         EXPECT_EQ(dropped, 2 * cycle + 2);
         EXPECT_FALSE(input.pop());
@@ -178,11 +180,97 @@ TEST_P(ScreenGateReplay, TenReturnsKeepPcmAndDecodeOnlyFreshPictures) {
         ASSERT_TRUE(outlet.service_pending());
         empty();
     }
+    // Some phones stop the encoder while hidden. Show before the next
+    // AV START and make sure only one owner begins startup recovery.
+    receive(99, p::encode(p::AvSinkStop{}).value());
+    ASSERT_TRUE(apply(24));
+    const auto starts = [&] {
+        return std::count(logs.begin(), logs.end(), R"({"event":"video_start"})");
+    };
+    const auto before_start = starts();
+    receive(99, p::encode(p::AvSinkStart{-8, 0}).value());
+    ASSERT_TRUE(apply(24));
+    EXPECT_EQ(starts(), before_start + 1);
     // One pre-IDR delta and one held picture retired per cycle. Per-drop
     // diagnostics are rate limited, so check the final cumulative count.
     outlet.close();
     EXPECT_NE(std::find(logs.begin(), logs.end(), R"({"event":"decode_stats","frame_drops":20})"),
               logs.end());
+}
+
+TEST(ScreenGate, FirstShowKeepsAnAttachedPictureButCoalescedHideShowRetiresIt) {
+    using namespace std::chrono_literals;
+    aa::session::test::MapTrustStore trust;
+    aa::session::test::ManualClock clock;
+    wiredtest::CaptureSink capture;
+    aa::diagnostics::Diagnostics diagnostics{capture};
+    aa::app::WiredSession session{{trust, clock, diagnostics}};
+    VideoOutlet outlet{[](const auto&) {}};
+    ASSERT_TRUE(session.configure(wiredtest::golden_services()));
+    ASSERT_TRUE(session.register_av_sink(p::ChannelRole::video, outlet));
+    auto pair = videotest::make_pair({});
+    ASSERT_TRUE(pair);
+    outlet.install(std::move(pair.value().producer));
+    outlet.set_presentation_delay(100ms);
+    ASSERT_TRUE(outlet.on_message({{p::ChannelRole::video, 1, {1}}, wiredtest::kVideoIdr}));
+    ASSERT_TRUE(outlet.has_pending());
+    aa::tools::ScreenGate gate;
+    std::vector<bool> input;
+    const auto record = [&](bool enabled) { input.push_back(enabled); };
+    ASSERT_TRUE(gate.service(2, session, outlet, record));
+    EXPECT_TRUE(input.empty());
+    EXPECT_TRUE(outlet.has_pending());
+    ASSERT_TRUE(gate.service(4, session, outlet, record));
+    EXPECT_EQ(input, (std::vector<bool>{false, true}));
+    EXPECT_FALSE(outlet.has_pending());
+}
+
+TEST(ScreenGate, HideDuringOverflowFencesInFlightKeyframeAndDelayedArrival) {
+    using namespace std::chrono_literals;
+    for (const bool delayed : {false, true}) {
+        SCOPED_TRACE(delayed);
+        VideoOutlet outlet{[](const auto&) {}};
+        auto pair = videotest::make_pair({});
+        ASSERT_TRUE(pair);
+        bool blocked = true;
+        pair.value().producer.set_datagram_send_for_test(
+            [&](int fd, const void* data, std::size_t size, int flags, int& error) -> std::ptrdiff_t {
+                if (blocked) { error = EAGAIN; return -1; }
+                return ::send(fd, data, size, flags);
+            });
+        outlet.install(std::move(pair.value().producer));
+        auto now = std::chrono::steady_clock::time_point{10s};
+        unsigned hides{};
+        outlet.set_idr_recovery({
+            [] { return true; },
+            [&]() -> aa::core::Result<void> {
+                ++hides;
+                outlet.retire_screen();
+                return {};
+            },
+            [&] { return now; },
+        });
+        const auto key = [&](std::uint64_t sequence) {
+            return outlet.on_message({{p::ChannelRole::video, sequence, {1}}, wiredtest::kVideoIdr});
+        };
+        ASSERT_TRUE(key(1));
+        ASSERT_EQ(outlet.pending_units(), 1U);
+        if (delayed) {
+            outlet.set_presentation_delay(10ms);
+            ASSERT_TRUE(key(2));
+            ASSERT_EQ(outlet.delayed_units(), 1U);
+        }
+        blocked = false;
+        now += 2s;
+        ASSERT_TRUE(key(3)); // draining the over-age AU dispatches the hide
+        ASSERT_EQ(hides, 1U);
+        EXPECT_FALSE(outlet.has_pending());
+        now += 1s;
+        ASSERT_TRUE(outlet.service_pending());
+        const auto received = pair.value().consumer.receive(Milliseconds{0});
+        ASSERT_FALSE(received);
+        EXPECT_EQ(received.error().code(), aa::ErrorCode::timeout);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(BothTransports, ScreenGateReplay,

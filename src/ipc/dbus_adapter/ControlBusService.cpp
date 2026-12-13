@@ -125,7 +125,7 @@ core::Result<ControlBusService> ControlBusService::start(Config config, Deps dep
     if (!connection.has_value()) {
         return connection.error();
     }
-    auto impl = std::make_unique<Impl>(ControlServiceConfig{config.session_unix_uid}, std::move(deps));
+    auto impl = std::make_unique<Impl>(config, std::move(deps));
     impl->connection = std::move(connection.value());
     impl->emitter.bind(&*impl->connection);
     const auto owned =

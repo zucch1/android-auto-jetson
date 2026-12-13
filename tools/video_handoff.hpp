@@ -128,6 +128,16 @@ struct VideoHandoffEvent final {
     return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));
 }
 
+// Deliver the initial choice before a descriptor can admit a new worker.
+// A full handoff socket leaves the generation pending for the next turn.
+[[nodiscard]] inline bool sync_wired_screen(int fd, std::uint64_t generation,
+                                             std::uint64_t& sent) noexcept {
+    if (generation == sent) return true;
+    if (!send_video_handoff_screen(fd, generation)) return false;
+    sent = generation;
+    return true;
+}
+
 [[nodiscard]] inline bool send_video_handoff_keyframe(int channel_fd) noexcept {
     const VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::keyframe), 0, 0, 0};
     return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));

@@ -184,6 +184,7 @@ public:
 // this from the receiver's own session user; tests set it explicitly.
 struct ControlServiceConfig final {
     std::uint32_t session_unix_uid{};
+    bool screen_gate{};
 };
 
 enum class ProjectionTransport { wired, wireless };

@@ -373,7 +373,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         [&] { return runtime_settings.restart_pending(); },
         [&] { return runtime_settings.session_generation(); }}};
     policy.apply = &live_apply;
-    auto bus = ipc::ControlBusService::start({ipc::current_uid()},
+    auto bus = ipc::ControlBusService::start({ipc::current_uid(), true},
         {ids, phones, &receiver.confirmation(),
          projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night});
     if (!bus) {
@@ -393,18 +393,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     }
     const auto store_path = options.store_dir / "approved-phones.json";
     app::WirelessReceiver* const live_receiver = &receiver;
-    std::uint64_t wired_screen{};
-    // Deliver the initial gate before the consumer descriptor can admit the
-    // worker. Retry a full handoff socket on the next supervisor turn.
-    const auto sync_wired_screen = [&] {
-        const auto generation = bus.value().service().screen_generation();
-        if (generation == wired_screen) return true;
-        if (!wired.send_screen(generation)) return false;
-        wired_screen = generation;
-        return true;
-    };
     const auto sync_wired_video = [&] {
-        if (!sockets || !wired.running() || !sync_wired_screen()) return;
+        if (!sockets || !wired.running()) return;
+        if (!wired.sync_screen(bus.value().service().screen_generation())) return;
         const auto gen = sockets->video_broker.generation();
         if (gen == sockets->wired_video_generation) return;
         if (sockets->video_broker.has_connection()) {
@@ -448,7 +439,6 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             }
             runtime_settings.begin_session(ipc::RuntimeSettings::Transport::wired);
             sockets->wired_video_generation = 0;
-            wired_screen = 0;
             sync_wired_video();
             return true;
         },
@@ -649,7 +639,7 @@ int receiver_main(int argc, char **argv) {
         return 2;
     }
     config::ContentMargins margins{options->screen, offers};
-    auto bus = aa::ipc::ControlBusService::start({aa::ipc::current_uid()},
+    auto bus = aa::ipc::ControlBusService::start({aa::ipc::current_uid(), true},
                                                  {ids, phones, &receiver.confirmation(),
                                                   standalone_idr_gate(receiver), {}, {}, &margins});
     if (!bus) {

@@ -3135,7 +3135,7 @@ struct RequiredRun {
 };
 
 RequiredRun run_required_mode(bool require_flag, bool attach_consumer,
-                              std::int64_t duration_ms = 2500) {
+                              std::int64_t duration_ms = 2500, bool start_hidden = false) {
     RequiredFailureObservation failure;
     required_failure_observation = &failure;
     char directory[] = "/tmp/wired-required-XXXXXX";
@@ -3158,6 +3158,7 @@ RequiredRun run_required_mode(bool require_flag, bool attach_consumer,
                                   path.string(), "--video-socket", video_socket.string(),
                                   "--input-socket", (root / "input").string(), "--duration-ms",
                                   std::to_string(duration_ms)};
+    if (start_hidden) args.erase(std::find(args.begin(), args.end(), "--no-bus"));
     if (require_flag) {
         args.push_back("--require-video-consumer");
     }
@@ -3183,6 +3184,30 @@ RequiredRun run_required_mode(bool require_flag, bool attach_consumer,
             g_running.store(false);
         }
     });
+    std::optional<aa::ipc::ControlBusClient> control;
+    if (start_hidden) {
+        const auto exercise = [&] {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+            do {
+                auto client = aa::ipc::ControlBusClient::connect();
+                if (client && client.value().get_state()) {
+                    control.emplace(std::move(client.value()));
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            } while (std::chrono::steady_clock::now() < until);
+            ASSERT_TRUE(control);
+            ASSERT_TRUE(control->register_consumer(aa::ipc::BusName{"org.custom.HiddenStart"}));
+            ASSERT_TRUE(control->set_screen_visible(false));
+            std::this_thread::sleep_for(std::chrono::milliseconds{300});
+            const auto state = control->get_state();
+            ASSERT_TRUE(state);
+            EXPECT_EQ(state.value().projection, aa::ipc::ProjectionState::stopped);
+            EXPECT_EQ(runtime_sends.load(), 0);
+            ASSERT_TRUE(control->start_projection());
+        };
+        exercise();
+    }
     std::optional<aa::ipc::VideoConsumer> consumer;
     if (attach_consumer) {
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{3};
@@ -3215,6 +3240,12 @@ RequiredRun run_required_mode(bool require_flag, bool attach_consumer,
     required_failure_observation = nullptr;
     return {code, std::move(output), elapsed, runtime_sends.load(), runtime_connects.load(),
             watchdog_fired.load(), failure.negotiation_timeout};
+}
+
+TEST(WiredReceiver, HiddenStandaloneWaitsForStartBeforeNegotiatingWithoutConsumer) {
+    const auto result = run_required_mode(true, false, 4000, true);
+    EXPECT_GT(result.sends, 0) << result.output;
+    EXPECT_FALSE(result.watchdog_fired);
 }
 
 TEST(WiredReceiver, RequiredVideoConsumerDefersUpstreamUntilProducerInstalled) {
@@ -11624,7 +11655,8 @@ TEST(WiredReceiver, StdoutLogFinishAbandonsStalledSinkWithParkedRecords) {
     EXPECT_EQ(finished_probe->bytes.find("log_complete"), std::string::npos);
 }
 
-static void verify_managed_wired_video(const char* test_name, bool truncate_handoff) {
+static void verify_managed_wired_video(const char* test_name, bool truncate_handoff,
+                                      bool start_hidden = false) {
     // Exercise the REAL production wired_receiver_main managed dispatch path
     // (fd 3 video handoff + fd 4 input listener + --managed-by + fake USB):
     // 1. Deliver a 32 KiB+ fragmented IDR under unequal negotiated limits.
@@ -11773,6 +11805,18 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
             if (!created) { fail_child(20); }
         }
 
+        std::uint64_t screen_sent{};
+        if (start_hidden) {
+            // No video descriptor yet. The supervisor's screen handoff alone
+            // must admit this already-started projection and send VERSION.
+            if (!aa::tools::sync_wired_screen(handoff_parent, 3, screen_sent)) fail_child(54);
+            std::unique_lock lock(state->mutex);
+            if (!state->cv.wait_for(lock, std::chrono::seconds{3}, [&] { return !state->sent.empty(); })) {
+                lock.unlock();
+                fail_child(55);
+            }
+        }
+
         // Connect Consumer 1 with unequal limits (4 KiB datagram, 128 KiB AU)
         // and send the handoff over fd 3.
         aa::ipc::NegotiatedLimits custom{};
@@ -11869,6 +11913,28 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
             }
             return body;
         };
+        if (start_hidden) {
+            const auto wait_for = [&](const std::vector<std::byte>& expected) {
+                std::unique_lock lock(state->mutex);
+                return state->cv.wait_for(lock, std::chrono::seconds{3}, [&] {
+                    return std::any_of(state->sent.begin(), state->sent.end(), [&](const auto& bytes) {
+                        auto frame = aa::transport::decode_frame(bytes);
+                        if (!frame || frame.value().header.channel != 99) return false;
+                        auto plain = cipher->open(frame.value().payload);
+                        return plain && plain.value() == expected;
+                    });
+                });
+            };
+            if (!wait_for(p::encode(p::VideoFocusNotification{p::VideoFocusMode::native, true}).value()))
+                fail_child(56);
+            push_channel(99, av_data_message(0x900, make_idr(512, 0x11)));
+            if (!wait_for(p::encode_av_sink_ack(-7).value())) fail_child(57);
+            const auto hidden = consumer1.value().receive(Milliseconds{100});
+            if (hidden || hidden.error().code() != aa::ErrorCode::timeout) fail_child(58);
+            if (!aa::tools::sync_wired_screen(handoff_parent, 4, screen_sent)) fail_child(59);
+            if (!wait_for(p::encode(p::VideoFocusNotification{p::VideoFocusMode::projected, true}).value()))
+                fail_child(60);
+        }
         const auto idr1 = make_idr(32U * 1024U + 111U, 0x17U);
         push_channel(99, av_data_message(0x1000, idr1));
 
@@ -11915,7 +11981,7 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
             {
                 std::unique_lock lock(state->mutex);
                 acked_idr1 = state->cv.wait_for(lock, std::chrono::seconds{3},
-                                                [&] { return count_ch99_data_acks() >= 1U; });
+                                                [&] { return count_ch99_data_acks() >= (start_hidden ? 2U : 1U); });
             }
             if (!acked_idr1) { fail_child(26); }
         }
@@ -12043,6 +12109,10 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
     }
     ASSERT_TRUE(WIFEXITED(status)) << "child terminated abnormally, status=" << status;
     EXPECT_EQ(WEXITSTATUS(status), 0) << "child failed at checkpoint " << WEXITSTATUS(status);
+}
+
+TEST(WiredReceiver, ManagedWiredStartsHiddenAndShowsOnTheSameUsbLink) {
+    verify_managed_wired_video("ManagedWiredStartsHiddenAndShowsOnTheSameUsbLink", false, true);
 }
 
 TEST(WiredReceiver, ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlaceReplacement) {

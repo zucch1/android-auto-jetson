@@ -88,7 +88,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     endif()
     include("${CMAKE_CURRENT_LIST_DIR}/AudioWorker.cmake")
     add_executable(aa_wired_e2e_test ${AA_WIRED_TEST_SOURCES})
-    add_test(NAME screen_gate COMMAND aa_wired_e2e_test --gtest_filter=BothTransports/ScreenGateReplay.*)
+    add_test(NAME screen_gate COMMAND aa_wired_e2e_test --gtest_filter=ScreenGate.*:BothTransports/ScreenGateReplay.*)
     add_test(NAME wired_e2e_av_credit_ledger COMMAND aa_wired_e2e_test --gtest_filter=AvCreditLedger.*)
     set_target_properties(aa_wired_e2e_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)

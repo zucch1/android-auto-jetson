@@ -1657,7 +1657,7 @@ TEST(BusBoundary, ScreenVisibleRoundTripsBeforeStart) {
     aa::ipc::test::SequencePairingIds ids;
     aa::ipc::test::RecordingPhoneDirectory phones;
     auto service = aa::ipc::ControlBusService::start(
-        {static_cast<std::uint32_t>(::getuid())}, {ids, phones});
+        {static_cast<std::uint32_t>(::getuid()), true}, {ids, phones});
     ASSERT_TRUE(service);
     std::jthread pump([&](std::stop_token stop) {
         while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}

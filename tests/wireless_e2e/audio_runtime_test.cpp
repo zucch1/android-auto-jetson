@@ -557,7 +557,7 @@ struct RuntimeFixture final {
             std::move(link_cfg));
 
         auto bus_res = ipc::ControlBusService::start(
-            {ipc::current_uid()}, {ids, *phones, &receiver->confirmation(),
+            {ipc::current_uid(), true}, {ids, *phones, &receiver->confirmation(),
                                    wr::projection_idr_gate(*receiver, wired),
                                    video_settings ? &video_policy : nullptr, {}, nullptr, false,
                                    day_night ? &*day_night : nullptr});

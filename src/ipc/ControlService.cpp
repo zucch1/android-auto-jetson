@@ -480,13 +480,16 @@ core::Result<void> ControlService::set_screen_visible(const BusName& caller, boo
     const auto active = require_consumer();
     if (!active) return active.error();
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!config_.screen_gate) return Error{ErrorCode::session_illegal_transition};
     const auto generation = screen_generation();
     if (generation && visible == (generation % 2 == 0)) return {};
     if (!visible) {
         idr_recovery_requested_.store(false);
         forced_keyframe_requested_.store(false);
     }
-    screen_generation_.store(generation == 0 && visible ? 2 : generation + 1);
+    // Reserve 2 for an initial show. A coalesced first hide/show must
+    // remain distinguishable from that no-op on an attached screen.
+    screen_generation_.store(generation ? generation + 1 : (visible ? 2 : 3));
     return {};
 }
 
@@ -552,7 +555,7 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     // 1.11.0: extended only.
     if (runtime_settings_policy()) result.emplace("settings.runtime", "true");
     // 1.12.0: extended only. Report the requested state, even before setup.
-    result.emplace("display.screen_visible", screen_generation() % 2 ? "false" : "true");
+    if (config_.screen_gate) result.emplace("display.screen_visible", screen_generation() % 2 ? "false" : "true");
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");

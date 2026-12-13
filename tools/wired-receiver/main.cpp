@@ -957,7 +957,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     if (!no_bus) {
         if (!resumable.bus) {
             auto started_bus = aa::ipc::ControlBusService::start(
-                aa::ipc::ControlBusService::Config{aa::ipc::current_uid()},
+                aa::ipc::ControlBusService::Config{aa::ipc::current_uid(), true},
                 aa::ipc::ControlBusService::Deps{resumable.ids, resumable.phones, nullptr, {},
                                                 nullptr, [&resumable] {
                                                     return resumable.stop_session();
@@ -1782,13 +1782,12 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 runtime_failed = true;
                 break;
             }
-            if (require_video_consumer && bus->service().screen_generation()) {
-                admitted.store(true);
-                gate_cv.notify_all();
-            }
             const auto control_state = bus->service().state();
             if (control_state.projection == aa::ipc::ProjectionState::projecting) {
                 projection_started = true;
+                if (require_video_consumer && bus->service().screen_generation() && !admitted.exchange(true)) {
+                    gate_cv.notify_all();
+                }
             } else if (projection_started && resumable.stop_session()) {
                 break;
             }

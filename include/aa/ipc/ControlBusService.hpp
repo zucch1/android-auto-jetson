@@ -36,9 +36,7 @@ class ControlBusService final {
 public:
     static constexpr core::Milliseconds kIdleOwnerRefreshInterval{1000};
 
-    struct Config final {
-        std::uint32_t session_unix_uid{};
-    };
+    using Config = ControlServiceConfig;
 
     // Seams whose policy stays caller-owned (pairing id allocation and the
     // todo-27 phone directory plug-in).

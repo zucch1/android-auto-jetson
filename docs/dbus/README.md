@@ -126,7 +126,9 @@ supervisor): typed, bounded operator settings (`wireless.diagnostics`,
 
 `1.12.0` (#424) adds `SetScreenVisible(b)` and the requested visibility in
 `GetExtendedCapabilities` as `display.screen_visible`. The registered consumer
-can hide before starting or leave the screen without stopping audio.
+can hide before starting or leave the screen without stopping audio. A receiver
+without a screen gate (the `aa-test-receiver` harness) omits the key and rejects
+`SetScreenVisible`.
 
 Consumers feature-detect by reading `ContractSemVer` (or `contract.semver` and
 feature keys in `GetCapabilities`, then `GetExtendedCapabilities` from `1.8.0`)

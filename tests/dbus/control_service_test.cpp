@@ -42,7 +42,7 @@ struct Fixture final {
     bool session_active{true};
     ControlService service;
 
-    Fixture() : service(ControlServiceConfig{kSessionUid},
+    explicit Fixture(bool screen_gate = false) : service(ControlServiceConfig{kSessionUid, screen_gate},
                         ControlServiceDeps{credentials, events, ids, phones, nullptr, {},
                                            [this] { return session_active; }}) {}
 };
@@ -90,6 +90,7 @@ TEST(ControlService, StateCapabilitiesAndPingStayOpenToAnyCaller) {
     EXPECT_EQ(snapshot.consumer, aa::core::ConsumerId{});
     EXPECT_EQ(caps.at("contract.interface"), aa::ipc::kContractInterface);
     EXPECT_EQ(caps.at("contract.semver"), "1.12.0");
+    EXPECT_FALSE(caps.contains("display.screen_visible"));
     EXPECT_EQ(caps.at("phones.list"), "true");
     EXPECT_EQ(caps.at("pairing.outcomes"), "true");
     EXPECT_GT(stamp, 0U);
@@ -667,7 +668,7 @@ TEST(ControlService, OwnerLossDoesNotResetPairingIdHistory) {
 }
 
 TEST(ControlService, ScreenChoiceIsRegistrationScopedAndFencesQueuedRecovery) {
-    Fixture fixture;
+    Fixture fixture{true};
     auto& service = fixture.service;
     const BusName caller{":1.10"}, other{":1.11"}, name{"org.custom.ConsumerA"};
     fixture.credentials.add_connection(caller, kSessionUid);
@@ -684,7 +685,7 @@ TEST(ControlService, ScreenChoiceIsRegistrationScopedAndFencesQueuedRecovery) {
     ASSERT_TRUE(service.request_idr_recovery(caller));
     ASSERT_TRUE(service.set_screen_visible(caller, false));
     ASSERT_TRUE(service.set_screen_visible(caller, false));
-    EXPECT_EQ(service.screen_generation(), 3U);
+    EXPECT_EQ(service.screen_generation(), 5U);
     EXPECT_FALSE(service.consume_idr_recovery_request());
     EXPECT_EQ(service.state().projection, ProjectionState::projecting);
     ASSERT_TRUE(service.unregister_consumer(caller));

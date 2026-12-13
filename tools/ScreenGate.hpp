@@ -56,6 +56,10 @@ public:
     core::Result<void> service(std::uint64_t generation, app::WiredSession& session,
                                wired_receiver::VideoOutlet& video, SetInput set_input) {
         const bool show = !generation || (generation % 2 == 0 && video.attached());
+        if (!generation_ && generation == 2 && show && visible_) {
+            generation_ = generation; // First explicit show on an already visible screen.
+            return {};
+        }
         if (generation == generation_ && show == visible_ && !native_pending_) {
             // The phone can stop its encoder in native focus. On a return
             // before AV START, wait until the new stream accepts IDR nudges.
@@ -89,7 +93,7 @@ public:
             auto result = session.set_screen_visible(true);
             // Use normal startup recovery, including retries on a silent phone.
             if (session.video_projecting()) return video.request_startup_idr();
-            idr_pending_ = visible_;
+            idr_pending_ = visible_ && !session.has_video_start_hook();
             return result;
         }
         return {};
