@@ -4258,6 +4258,60 @@ TEST(WiredReceiver, RoleOffsetWaitsForBothRolesAfterSubTwoSecondVideoClockSteps)
     }
 }
 
+// #411 review: late-video recovery re-anchors the video clock (a relock at a
+// self-configuring key, or the window's timeout). Like any re-anchor it cannot
+// publish a numeric role offset until audio corroborates the new basis: after
+// 4.2 s of idle video, a resumed key whose phone time stepped back 350 ms was
+// reported as -270 ms instead of null.
+TEST(WiredReceiver, RoleOffsetWaitsForAudioAfterARecoveryRelock) {
+    using namespace std::chrono_literals;
+    const std::vector<std::byte> key{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x67},
+                                     std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x68}, std::byte{1}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x65}, std::byte{1}};
+    for (const auto hold : {50ms, 120ms}) {
+        SCOPED_TRACE(hold.count());
+        PacedOutlet f{true};
+        f.outlet.set_presentation_delay(hold);
+        std::uint64_t phone = 50'000'000;
+        const auto original_audio = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
+        std::optional<std::uint64_t> audio{original_audio};
+        f.outlet.set_audio_mapping_source([&] { return audio; });
+        const auto run = [&](int frames) {
+            for (int n = 0; n < frames; ++n) {
+                ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+                ASSERT_NO_FATAL_FAILURE(f.advance(33));
+                phone += 33'000;
+            }
+        };
+        ASSERT_NO_FATAL_FAILURE(run(65));
+        ASSERT_EQ(f.outlet.role_offset_ms(), "80");
+        ASSERT_NO_FATAL_FAILURE(f.advance(4'200));
+        phone += (4'200 - 350) * 1'000;
+        const auto shown = f.released.size();
+        const auto before = f.outlet.role_offset_report().first;
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone, 0, key));
+        ASSERT_NO_FATAL_FAILURE(f.advance(33));
+        phone += 33'000;
+        auto last_report = before;
+        for (int n = 0; n < 120; ++n) {
+            ASSERT_NO_FATAL_FAILURE(run(1));
+            const auto [count, offset] = f.outlet.role_offset_report();
+            if (count != last_report) {
+                EXPECT_EQ(offset, "null");
+                last_report = count;
+            }
+        }
+        EXPECT_GT(f.released.size(), shown + 100); // the key relocked and video resumed
+        EXPECT_GE(last_report, before + 3);
+        EXPECT_EQ(f.outlet.idr_snapshot().total_requests, 0U);
+        // Audio that moved with the video corroborates the new basis.
+        audio = original_audio + 350 * kMs;
+        ASSERT_NO_FATAL_FAILURE(run(60));
+        EXPECT_EQ(f.outlet.role_offset_ms(), "80");
+    }
+}
+
 TEST(WiredReceiver, RoleOffsetFollowsASustainedVideoPathDelayWithContinuousPhoneTime) {
     using namespace std::chrono_literals;
     PacedOutlet f{true};

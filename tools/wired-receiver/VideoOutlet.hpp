@@ -1210,9 +1210,16 @@ private:
         const auto continuity = pacing_->continuity();
         if (retain_mapping_ && lag <= VideoContentClock::kMaxEarlyNs) { retain_mapping_ = false; }
         if (pacing_->stats().paced == paced) {
+            // Every re-anchor of the video clock lands here, whatever caused
+            // it: a clock restart, a recovery relock or timeout (#259), an
+            // untimed frame. The new mapping cannot be compared with audio on
+            // the old basis until audio corroborates it. Only a new stream
+            // (reset_mapping_locked, which forgets the basis) starts fresh.
             ++mapping_epoch_;
             video_mapping_ = {};
-            if (continuity == Continuity::phase_change || was_suspect) { basis_uncertain_ = true; }
+            if (last_role_basis_ || continuity == Continuity::phase_change || was_suspect) {
+                basis_uncertain_ = true;
+            }
             invalidate_mapping_locked();
         } else {
             if (continuity == Continuity::suspect || was_suspect) { invalidate_mapping_locked(); }
