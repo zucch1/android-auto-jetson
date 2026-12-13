@@ -238,19 +238,30 @@ def main(argv: list[str]) -> int:
     for suite in SERIAL_TARGET_SAFETY_TIMING_SUITES:
         _assert_run_serial(text, suite)
 
-    unit_tokens = _parse_add_test_tokens(text, "wired_receiver_unit")
-    unit_filter = _extract_gtest_filter(unit_tokens, "wired_receiver_unit")
-    unit_cases = set(unit_filter.split(":"))
-    assert all(re.fullmatch(r"WiredReceiver\.[A-Za-z0-9_]+", case) for case in unit_cases), (
-        f"wired_receiver_unit must list explicit positive WiredReceiver cases: {unit_filter}"
-    )
+    # #418: wired_receiver is split into disjoint explicit-case entries plus the exact complement,
+    # so every WiredReceiver/ReceiverAudioDispatch case still runs in exactly one entry. All of
+    # them keep real-clock bounds, so all are RUN_SERIAL.
+    split_names = ("wired_receiver_unit", "wired_receiver_stall", "wired_receiver_real_clock")
+    split_cases: dict[str, list[str]] = {}
+    for split in split_names:
+        split_filter = _extract_gtest_filter(_parse_add_test_tokens(text, split), split)
+        split_cases[split] = split_filter.split(":")
+        assert all(re.fullmatch(r"WiredReceiver\.[A-Za-z0-9_]+", case) for case in split_cases[split]), (
+            f"{split} must list explicit positive WiredReceiver cases: {split_filter}"
+        )
+        assert len(split_cases[split]) == len(set(split_cases[split])), f"{split}: duplicate case"
+    all_split = [case for split in split_names for case in split_cases[split]]
+    assert len(all_split) == len(set(all_split)), "a case is listed in more than one wired_receiver split entry"
     serial_tokens = _parse_add_test_tokens(text, "wired_receiver")
     serial_filter = _extract_gtest_filter(serial_tokens, "wired_receiver")
-    assert serial_filter == f"WiredReceiver.*:ReceiverAudioDispatch.*-{unit_filter}", (
-        f"wired_receiver must be the exact complement of wired_receiver_unit: {serial_filter}"
+    assert serial_filter == "WiredReceiver.*:ReceiverAudioDispatch.*-" + ":".join(all_split), (
+        f"wired_receiver must be the exact complement of its split entries: {serial_filter}"
     )
+    for split in ("wired_receiver_stall", "wired_receiver_real_clock"):
+        _assert_run_serial(text, split)
+    unit_cases = set(split_cases["wired_receiver_unit"])
     for case in SERIAL_WIRED_RECEIVER_TIMING_CASES:
-        assert case not in unit_cases, f"{case} must stay in serial wired_receiver, not wired_receiver_unit"
+        assert case not in unit_cases, f"{case} must stay in a serial wired_receiver entry, not wired_receiver_unit"
 
     print("unittest shard coverage: PASS")
     return 0
