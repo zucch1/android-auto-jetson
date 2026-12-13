@@ -80,6 +80,7 @@ public:
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_profile() const noexcept {
         return selected_profile_;
     }
+    [[nodiscard]] core::Result<void> set_screen_visible(bool visible, bool notify);
     [[nodiscard]] core::Result<void> request_video_idr(bool focus_transition = false);
     [[nodiscard]] std::optional<std::uint64_t> peer_timestamp() const noexcept { return peer_timestamp_; }
     [[nodiscard]] std::optional<diagnostics::QueueRejection> last_queue_rejection() const noexcept {
@@ -130,6 +131,7 @@ private:
     std::optional<std::uint64_t> peer_timestamp_;
     std::vector<std::byte> codec_cache_;
     bool staged_credit_{};
+    bool screen_visible_{true};
     protocol::VideoFocusMode focus_{protocol::VideoFocusMode::projected};
 };
 

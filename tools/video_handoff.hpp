@@ -44,6 +44,7 @@ enum class VideoHandoffKind : std::uint32_t {
     // running session, in the first value field (0 auto, 1 nudge,
     // 2 transition), no descriptors.
     idr_recovery = 6,
+    screen = 7,
 };
 
 // kind = insets: the request id, the stream width and height it was checked
@@ -93,6 +94,7 @@ struct VideoHandoffEvent final {
     VideoHandoffInsets insets{};
     bool night{};  // night_mode only
     ipc::IdrRecoveryStrategy idr_recovery{ipc::IdrRecoveryStrategy::auto_escalate};  // idr_recovery only
+    std::uint64_t screen_generation{};
 };
 
 [[nodiscard]] inline bool send_video_handoff_bytes(int channel_fd, const void* data, std::size_t size) noexcept {
@@ -117,6 +119,23 @@ struct VideoHandoffEvent final {
     const VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::idr_recovery),
                                     static_cast<std::uint32_t>(strategy), 0, 0};
     return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));
+}
+
+[[nodiscard]] inline bool send_video_handoff_screen(int channel_fd, std::uint64_t generation) noexcept {
+    const VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::screen),
+                                    static_cast<std::uint32_t>(generation),
+                                    static_cast<std::uint32_t>(generation >> 32), 0};
+    return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));
+}
+
+// Deliver the initial choice before a descriptor can admit a new worker.
+// A full handoff socket leaves the generation pending for the next turn.
+[[nodiscard]] inline bool sync_wired_screen(int fd, std::uint64_t generation,
+                                             std::uint64_t& sent) noexcept {
+    if (generation == sent) return true;
+    if (!send_video_handoff_screen(fd, generation)) return false;
+    sent = generation;
+    return true;
 }
 
 [[nodiscard]] inline bool send_video_handoff_keyframe(int channel_fd) noexcept {
@@ -315,6 +334,14 @@ struct VideoHandoffEvent final {
     if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::clear)) {
         close_all();
         return VideoHandoffEvent{VideoHandoffKind::clear, std::nullopt};
+    }
+    if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::screen)) {
+        close_all();
+        if (fd_count || packet.socket_budget_bytes) return Error{ErrorCode::transport_io};
+        VideoHandoffEvent event{VideoHandoffKind::screen};
+        event.screen_generation = packet.max_datagram_payload |
+                                  (std::uint64_t{packet.max_access_unit_bytes} << 32);
+        return event;
     }
     if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::night_mode)) {
         const bool valid = fd_count == 0 && packet.max_datagram_payload <= 1 &&

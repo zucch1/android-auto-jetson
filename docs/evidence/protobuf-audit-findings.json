@@ -73,7 +73,7 @@
      },
      {
       "contains": "case protocol::kVideoUiConfigPeerUpdate:",
-      "lines": "372",
+      "lines": "385",
       "path": "src/channels/AvSink.cpp"
      }
     ],

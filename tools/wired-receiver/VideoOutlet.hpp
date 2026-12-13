@@ -550,11 +550,24 @@ public:
         return {};
     }
 
-    void reset() noexcept {
+    [[nodiscard]] bool attached() const {
+        std::lock_guard lock(mutex_);
+        return producer_.has_value();
+    }
+
+    void reset() noexcept { reset_stream("reset", false); }
+
+    void retire_screen() noexcept { reset_stream("screen_hidden", true); }
+
+private:
+    void reset_stream(const char* reason, bool retire_picture) noexcept {
         std::unique_lock lock(mutex_);
         const DeferredMedia logs{*this, lock};
-        clear_delayed_locked("reset");
-        clear_pending_locked(/*abandon_partial=*/true, "reset");
+        clear_delayed_locked(reason);
+        clear_pending_locked(/*abandon_partial=*/true, reason);
+        // Keep the connection and its monotonic counters. Even an empty
+        // queue needs a new reference chain after the decoder was hidden.
+        if (retire_picture && producer_) producer_->abandon_partial_send();
         release_error_.reset();
         idr_coordinator_.reset();
         startup_idr_wait_ = false;
@@ -567,6 +580,9 @@ public:
         session_.reset();
         generation_.reset();
         ++stream_epoch_;
+        // Only a screen retirement invalidates every earlier in-flight AU.
+        // Ordinary stream changes can still release older pictures in order.
+        if (retire_picture) screen_epoch_floor_ = stream_epoch_;
         ingress_stream_.reset();
         forget_classified_locked();
         if (pacing_) { pacing_->reset(); }
@@ -574,6 +590,7 @@ public:
         reset_mapping_locked();
     }
 
+public:
     [[nodiscard]] core::Result<void> on_message(const protocol::MessageView& message) override {
         std::unique_lock lock(mutex_);
         const DeferredMedia logs{*this, lock};
@@ -644,8 +661,10 @@ public:
             while (!delayed_.empty()) {
                 if (auto released = release_front_locked(lock); !released) { return released.error(); }
             }
+            if (retired_picture_locked(au_epoch, message.header)) return {};
             return deliver_locked(lock, message, au_epoch, frame_id);
         }
+        if (retired_picture_locked(au_epoch, message.header)) return {};
         held.payload.assign(message.payload.begin(), message.payload.end());
         delayed_bytes_ += held.payload.size();
         delayed_.push_back(std::move(held));
@@ -655,6 +674,14 @@ public:
     }
 
 private:
+    // An IDR send drops the mutex and may run a hide at an I/O checkpoint.
+    // The caller owns this AU on the stack, outside both queues just cleared.
+    bool retired_picture_locked(std::uint64_t epoch, const protocol::MessageHeader& header) {
+        if (epoch >= screen_epoch_floor_) return false;
+        record_drop("screen_hidden", frame_cadence(header.video_profile));
+        return true;
+    }
+
     // A phone-paced AU released from the hold: its content time and the hold
     // it was released with (expired_locked); none: not phone-paced, no cutoff.
     struct PacedRelease final {
@@ -714,6 +741,7 @@ private:
                 if (released) { record_drop("release_error", frame_cadence(profile_)); }
                 return drained.error();
             }
+            if (retired_picture_locked(au_epoch, message.header)) return {};
             if (!producer_.has_value()) {
                 ++dropped_before_consumer_;
                 record_drop("no_consumer", frame_cadence(message.header.video_profile));
@@ -2111,6 +2139,7 @@ private:
     std::size_t delayed_bytes_{0};
     std::size_t pending_bytes_{0};
     std::optional<std::uint64_t> resync_after_pending_epoch_{};
+    std::uint64_t screen_epoch_floor_{};
     std::uint64_t stream_epoch_{1};
     std::optional<StreamKey> ingress_stream_{};
     std::chrono::steady_clock::time_point hold_episode_started_at_{};

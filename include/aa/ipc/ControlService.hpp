@@ -184,6 +184,7 @@ public:
 // this from the receiver's own session user; tests set it explicitly.
 struct ControlServiceConfig final {
     std::uint32_t session_unix_uid{};
+    bool screen_gate{};
 };
 
 enum class ProjectionTransport { wired, wireless };
@@ -293,6 +294,10 @@ public:
     // StartProjection / StopProjection / RequestIdrRecovery.
     [[nodiscard]] core::Result<void> start_projection(const BusName& caller);
     [[nodiscard]] core::Result<void> stop_projection(const BusName& caller);
+    [[nodiscard]] core::Result<void> set_screen_visible(const BusName& caller, bool visible);
+    // Zero retains legacy behaviour. Odd generations are hidden. Even after
+    // a rapid hide/show the session must retire the previous picture.
+    [[nodiscard]] std::uint64_t screen_generation() const noexcept { return screen_generation_.load(); }
     [[nodiscard]] core::Result<void> request_idr_recovery(const BusName& caller);
     [[nodiscard]] core::Result<void> set_projection_mode(const BusName& caller, std::string_view mode);
     [[nodiscard]] core::Result<void> set_video_choice(const BusName& caller, bool path, std::string_view value);
@@ -480,6 +485,7 @@ private:
     std::optional<Registered> registered_{};
     ProjectionState projection_{ProjectionState::stopped};
     std::optional<Viewport> viewport_{};
+    std::atomic<std::uint64_t> screen_generation_{};
     std::atomic<bool> idr_recovery_requested_{false};
     std::atomic<bool> forced_keyframe_requested_{false};
     std::uint64_t next_consumer_id_{1};

@@ -557,7 +557,7 @@ struct RuntimeFixture final {
             std::move(link_cfg));
 
         auto bus_res = ipc::ControlBusService::start(
-            {ipc::current_uid()}, {ids, *phones, &receiver->confirmation(),
+            {ipc::current_uid(), true}, {ids, *phones, &receiver->confirmation(),
                                    wr::projection_idr_gate(*receiver, wired),
                                    video_settings ? &video_policy : nullptr, {}, nullptr, false,
                                    day_night ? &*day_night : nullptr});
@@ -592,8 +592,7 @@ struct RuntimeFixture final {
 
         runtime = std::make_unique<wr::Runtime>(
             *receiver, *helper_client, *bus, *video_server, *input_server,
-            *media, admit_observed ? std::nullopt : std::optional{identity}, deadline,
-            std::nullopt, std::deque<ipc::InputEvent>{}, std::nullopt);
+            *media, admit_observed ? std::nullopt : std::optional{identity}, deadline);
         runtime->keep_running = keep_running;
         static const std::vector<proto::VideoProfile> offered_profiles{{1280, 720, 30}};
         runtime->offered_video_profiles = &offered_profiles;
@@ -773,6 +772,39 @@ TEST(WirelessAudioRuntime, VideoSelectionClearsBetweenWirelessSessions) {
 // refused with no session, accepted while video projects, refused again once
 // the session is `degraded` (WiredSession::request_video_idr() refuses it
 // too), and accepted while the wired worker runs.
+TEST(WirelessAudioRuntime, ScreenChoiceReachesThePhoneWithoutInterruptingAudio) {
+    RuntimeFixture f;
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    ASSERT_TRUE(f.consumer_client->set_screen_visible(false));
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    auto consumer = ipc::connect_video_consumer({(f.dir.path / "v.sock").string()}, {{}, ipc::current_uid()});
+    ASSERT_TRUE(consumer);
+    const auto expect_focus = [&](proto::VideoFocusMode mode, bool unsolicited) {
+        auto message = phone.value()->recv_msg(3s);
+        ASSERT_TRUE(message);
+        EXPECT_EQ(message.value().channel, 99);
+        EXPECT_EQ(message.value().payload, proto::encode(proto::VideoFocusNotification{mode, unsolicited}).value());
+    };
+    for (unsigned cycle = 0; cycle < 10; ++cycle) {
+        SCOPED_TRACE(cycle);
+        ASSERT_TRUE(phone.value()->send_msg(99, proto::encode(
+            proto::VideoFocusRequest{proto::VideoFocusMode::projected}).value()));
+        ASSERT_NO_FATAL_FAILURE(expect_focus(proto::VideoFocusMode::native, false));
+        ASSERT_TRUE(phone.value()->send_msg(100, av_data_msg(1'000'000'000ULL + cycle * 50'000'000ULL, pcm_50ms())));
+        ASSERT_TRUE(phone.value()->wait_audio_ack(-7));
+        ASSERT_TRUE(f.consumer_client->set_screen_visible(true));
+        ASSERT_NO_FATAL_FAILURE(expect_focus(proto::VideoFocusMode::projected, true));
+        ASSERT_TRUE(f.consumer_client->set_screen_visible(false));
+        ASSERT_NO_FATAL_FAILURE(expect_focus(proto::VideoFocusMode::native, true));
+    }
+    EXPECT_TRUE(f.consumer_client->stop_projection());
+    phone.value()->close();
+    EXPECT_EQ(f.stop_and_join(), 0);
+}
+
 TEST(WirelessAudioRuntime, IdrRecoveryRequestIsRefusedUnlessVideoProjects) {
     RuntimeFixture f;
     ASSERT_NO_FATAL_FAILURE(f.start());

@@ -82,7 +82,7 @@ Typed errors added with the method:
 
 ## Contract versioning
 
-`ContractSemVer` is `1.11.0`. The major version is carried in the interface
+`ContractSemVer` is `1.12.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
@@ -123,6 +123,13 @@ supervisor): typed, bounded operator settings (`wireless.diagnostics`,
 `wireless.video_max_unacked`, `wired.idr_recovery`, `wired.video_pacing`,
 `wired.video_delay_ms`), each with `takes_effect` `live`, `next_session` or
 `next_projection`. Audio settings are not on the API.
+
+`1.12.0` (#424) adds `SetScreenVisible(b)` and the requested visibility in
+`GetExtendedCapabilities` as `display.screen_visible`. The registered consumer
+can hide before starting or leave the screen without stopping audio. A receiver
+without a screen gate (the `aa-test-receiver` harness) omits the key and rejects
+`SetScreenVisible`.
+
 Consumers feature-detect by reading `ContractSemVer` (or `contract.semver` and
 feature keys in `GetCapabilities`, then `GetExtendedCapabilities` from `1.8.0`)
 and calling newer methods only when advertised. An older receiver answers

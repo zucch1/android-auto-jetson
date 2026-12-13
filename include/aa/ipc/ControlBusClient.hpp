@@ -104,6 +104,7 @@ public:
                                                        std::string_view cause, bool operator_override);
     [[nodiscard]] core::Result<void> set_projection_mode(std::string_view mode);
     [[nodiscard]] core::Result<void> set_transport_enabled(std::string_view transport, bool enabled);
+    [[nodiscard]] core::Result<void> set_screen_visible(bool visible);
     [[nodiscard]] core::Result<void> request_idr_recovery();
     [[nodiscard]] core::Result<void> set_display_viewport(Viewport viewport);
     [[nodiscard]] core::Result<StateSnapshot> get_state();

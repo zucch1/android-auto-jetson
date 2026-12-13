@@ -177,7 +177,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
         idr_recovery,
     });
     Runtime runtime{receiver, helper, bus, video, input,
-                    media, identity, deadline, std::nullopt, {}, std::nullopt};
+                    media, identity, deadline};
     runtime.runtime_settings_seen = runtime_settings_seen;
     runtime.keep_running = std::move(keep_running);
     runtime.managed_video = managed_video;
@@ -373,7 +373,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         [&] { return runtime_settings.restart_pending(); },
         [&] { return runtime_settings.session_generation(); }}};
     policy.apply = &live_apply;
-    auto bus = ipc::ControlBusService::start({ipc::current_uid()},
+    auto bus = ipc::ControlBusService::start({ipc::current_uid(), true},
         {ids, phones, &receiver.confirmation(),
          projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night});
     if (!bus) {
@@ -395,6 +395,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     app::WirelessReceiver* const live_receiver = &receiver;
     const auto sync_wired_video = [&] {
         if (!sockets || !wired.running()) return;
+        if (!wired.sync_screen(bus.value().service().screen_generation())) return;
         const auto gen = sockets->video_broker.generation();
         if (gen == sockets->wired_video_generation) return;
         if (sockets->video_broker.has_connection()) {
@@ -438,13 +439,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             }
             runtime_settings.begin_session(ipc::RuntimeSettings::Transport::wired);
             sockets->wired_video_generation = 0;
-            if (sockets->video_broker.has_connection()) {
-                if (wired.send_video_client(sockets->video_broker.client_fd(),
-                                            sockets->video_broker.state_fd(),
-                                            sockets->video_broker.limits())) {
-                    sockets->wired_video_generation = sockets->video_broker.generation();
-                }
-            }
+            sync_wired_video();
             return true;
         },
         [&] {
@@ -644,7 +639,7 @@ int receiver_main(int argc, char **argv) {
         return 2;
     }
     config::ContentMargins margins{options->screen, offers};
-    auto bus = aa::ipc::ControlBusService::start({aa::ipc::current_uid()},
+    auto bus = aa::ipc::ControlBusService::start({aa::ipc::current_uid(), true},
                                                  {ids, phones, &receiver.confirmation(),
                                                   standalone_idr_gate(receiver), {}, {}, &margins});
     if (!bus) {

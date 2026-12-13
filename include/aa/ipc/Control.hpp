@@ -59,6 +59,7 @@ enum class ControlMethod {
     get_runtime_settings,
     set_runtime_setting,
     reset_runtime_setting,
+    set_screen_visible,
 };
 
 // Stable wire names (the D-Bus introspection contract).
@@ -100,6 +101,7 @@ enum class ControlMethod {
     case ControlMethod::get_apply_status: return "GetApplyStatus";
     case ControlMethod::get_runtime_settings: return "GetRuntimeSettings";
     case ControlMethod::set_runtime_setting: return "SetRuntimeSetting";
+    case ControlMethod::set_screen_visible: return "SetScreenVisible";
     case ControlMethod::reset_runtime_setting: return "ResetRuntimeSetting";
     }
     return {};

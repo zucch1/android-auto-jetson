@@ -77,7 +77,7 @@ void AvSink::reset() noexcept {
     peer_timestamp_.reset();
     codec_cache_.clear();
     staged_credit_ = false;
-    focus_ = protocol::VideoFocusMode::projected;
+    focus_ = screen_visible_ ? protocol::VideoFocusMode::projected : protocol::VideoFocusMode::native;
     invalidate_delivery();
 }
 
@@ -142,6 +142,15 @@ core::Result<void> AvSink::request_ui_config(unsigned pane_divisor) {
     return {};
 }
 
+core::Result<void> AvSink::set_screen_visible(bool visible, bool notify) {
+    screen_visible_ = visible;
+    focus_ = visible ? protocol::VideoFocusMode::projected : protocol::VideoFocusMode::native;
+    codec_cache_.clear();
+    // setup() advertises the same choice if the channel isn't ready yet.
+    if (!ready_ || !notify) return {};
+    return send(protocol::encode(protocol::VideoFocusNotification{focus_, true}));
+}
+
 core::Result<void> AvSink::request_video_idr(bool focus_transition) {
     if (!video_projecting()) {
         return Error{ErrorCode::session_illegal_transition};
@@ -158,8 +167,11 @@ core::Result<void> AvSink::request_video_idr(bool focus_transition) {
         !to_native) {
         return to_native.error();
     }
+    // An I/O checkpoint may have hidden the screen during the first send.
+    if (!screen_visible_) return {};
     if (auto restore = send(protocol::encode(protocol::VideoFocusNotification{prior_focus, true}));
         !restore) {
+        if (!screen_visible_) return {};
         // The phone may have already received native focus while restore failed;
         // do not claim projected focus or allow replay — escalate as terminal.
         focus_ = protocol::VideoFocusMode::native;
@@ -330,11 +342,12 @@ core::Result<void> AvSink::focus(std::span<const std::byte> payload) {
     if (service_.role != protocol::ChannelRole::video || !ready_) { return malformed(); }
     const auto request = protocol::decode_video_focus_request(payload);
     if (!request) { return request.error(); }
-    const auto granted = request.value().mode.value_or(focus_);
+    const auto granted = screen_visible_ ? request.value().mode.value_or(focus_)
+                                         : protocol::VideoFocusMode::native;
     if (auto result = send(protocol::encode(protocol::VideoFocusNotification{granted, false})); !result) {
         return result.error();
     }
-    focus_ = granted;
+    if (screen_visible_) focus_ = granted;
     return {};
 }
 

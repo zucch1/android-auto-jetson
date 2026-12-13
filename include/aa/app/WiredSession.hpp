@@ -246,6 +246,8 @@ class WiredSession final {
     [[nodiscard]] std::optional<AdvertisedInsets> link_advertised_insets() const noexcept { return link_advertised_; }
     [[nodiscard]] bool video_projecting() const noexcept;
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_video_profile() const noexcept;
+    [[nodiscard]] bool has_video_start_hook() const noexcept { return static_cast<bool>(config_.on_video_start); }
+    [[nodiscard]] core::Result<void> set_screen_visible(bool visible);
     // During an outbound message, success admits a coalesced pending request;
     // a transition takes precedence over a nudge. Owner/read checkpoints drain it.
     [[nodiscard]] core::Result<void> request_video_idr(bool focus_transition = false);
