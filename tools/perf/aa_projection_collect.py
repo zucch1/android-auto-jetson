@@ -703,11 +703,13 @@ class EventParser:
         keys = self._gate_keys(event, envelope, latency)
         if not keys:
             return
+        # An unstamped record can never be placed in the window: always doubt,
+        # never proof, live polling included (#417 review round 5).
+        stamp = aa_log_integrity.emit_ns(event)
+        if stamp is None:
+            gate.doubt(*keys)
+            return
         if self.cutoff_ns is not None:
-            stamp = aa_log_integrity.emit_ns(event)
-            if stamp is None:
-                gate.doubt(*keys)
-                return
             trims = event.get("frames_trimmed")
             if (stamp >= self.cutoff_ns and envelope == "media_timing"
                     and type(trims) is int and trims >= 0

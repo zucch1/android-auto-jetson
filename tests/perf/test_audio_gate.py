@@ -308,7 +308,7 @@ def test_every_key_starts_unobserved_and_blocks_without_an_observation() -> None
 
 def test_clean_run_evidence_passes_and_counts_live_records() -> None:
     parser = windowed(cutoff=None)
-    found = feed(parser, UNDERRUN % 1, TIMING % (120.5, 0), TIMING % (248.0, 0))
+    found = feed(parser, at(UNDERRUN % 1, 100), at(TIMING % (120.5, 0), 200), at(TIMING % (248.0, 0), 300))
     assert found["proven"][gate.UNDERRUNS] == 1 and found["proven"][gate.LATENESS] == 248.0
     # Lateness is observed; the rest waits for the window-end reading.
     assert gate.LATENESS not in found["uncertain"] and parser.invalid_telemetry == []
@@ -317,6 +317,24 @@ def test_clean_run_evidence_passes_and_counts_live_records() -> None:
     found = feed(parser, at(TIMING % (1.0, 0), 10**18 + 1))
     doc = judged(capture("wireless", audio_gate=found))
     assert doc["verdict"] == "PASS", (doc["violations"], doc["blocked_on"])
+
+
+def test_unstamped_records_before_the_cutoff_are_doubt_not_proof() -> None:
+    # #417 review round 5: during live polling (no cutoff yet) an unstamped
+    # record cannot be placed in the window, so it only adds doubt.
+    for key, record in ((gate.LATENESS, TIMING % (120.0, 0)), (gate.UNDERRUNS, UNDERRUN % 1),
+                        ("audio_playout_overflows", PROOF["audio_playout_overflows"][0])):
+        parser = windowed(cutoff=None)
+        parser._consume(record)
+        parser.cutoff_ns = 1_000  # the window closes; the boundary reading arrives
+        found = feed(parser, IN_WINDOW_LATENESS if key != gate.LATENESS else BOUNDARY, BOUNDARY)
+        assert key in found["uncertain"] and found["proven"][key] == 0, (key, found)
+        doc = judged(capture("wireless", audio_gate=found))
+        assert doc["verdict"] == "BLOCKED" and METRIC[key] in doc["blocked_on"], (key, doc["blocked_on"])
+    # A stamped proof after an unstamped repeat still fails: doubt never lowers it.
+    parser = windowed(cutoff=None)
+    found = feed(parser, at(UNDERRUN % 2, 100), UNDERRUN % 2)
+    assert found["proven"][gate.UNDERRUNS] == 2 and gate.UNDERRUNS in found["uncertain"]
 
 
 if __name__ == "__main__":
