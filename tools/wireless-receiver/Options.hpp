@@ -60,6 +60,7 @@ inline constexpr const char *usage =
     "  --video-pacing on|off  release held video by the phone's timestamps instead of\n"
     "                       its arrival times (default on)\n"
     "  --diagnostics        emit redacted diagnostic JSON to stdout\n"
+    "  --diagnostic-timing  emit per-chunk, per-frame and ACK timing JSON\n"
     "  With --pairing-only, --diagnostics, --idr-recovery, --video-pacing,\n"
     "                       --video-delay-ms and --video-max-unacked are the defaults\n"
     "                       the consumer's runtime settings replace (SetRuntimeSetting).\n"
@@ -104,6 +105,7 @@ struct Options final {
     // (#405); main logs one video_profile_dropped event for each.
     std::vector<protocol::VideoProfile> dropped_video_profiles{};
     bool diagnostics{};
+    bool diagnostic_timing{};
     bool pairing_only{};
     aa::config::Screen screen{};
     bool screen_experimental_geometry{};
@@ -118,6 +120,10 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
         const std::string_view arg{argv[i]};
         if (arg == "--diagnostics") {
             options.diagnostics = true;
+            continue;
+        }
+        if (arg == "--diagnostic-timing") {
+            options.diagnostic_timing = true;
             continue;
         }
         if (arg == "--pairing-only") {

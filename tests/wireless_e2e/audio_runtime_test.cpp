@@ -50,6 +50,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -475,6 +476,7 @@ struct RuntimeFixture final {
     // Admit whichever approved phone the helper observes (reconnect_observed) instead of
     // naming `identity`, as the supervisor's wireless run does.
     bool admit_observed{false};
+    bool diagnostic_timing{false};
     // The supervisor's keep predicate, set before start(): non-empty makes the run managed.
     std::function<bool(ipc::StateSnapshot, const std::optional<aa::trust::TransportIdentity>&)>
         keep_running{};
@@ -526,7 +528,7 @@ struct RuntimeFixture final {
         if (drift_rules) { audio_policy.playout.lossless = false; }
         audio_worker = std::make_unique<audio::AudioRenderWorker>(
             std::move(audio_policy),
-            wr::audio_telemetry(),
+            wr::audio_telemetry(diagnostic_timing),
             custom_open ? custom_open : make_gated_router(gate),
             audio::AudioRenderWorker::monotonic_now,
             audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout,
@@ -537,7 +539,8 @@ struct RuntimeFixture final {
         diag_out = std::make_unique<wr::DiagnosticOutput>(true);
         diagnostics = std::make_unique<aa::diagnostics::Diagnostics>(*diag_out);
         phones = std::make_unique<aa::trust::PairingPolicy>(store, trust_clock);
-        media = std::make_unique<wr::Media>(*audio_worker);
+        media = std::make_unique<wr::Media>(*audio_worker, aa::tools::kWirelessVideoCreditWindow,
+                                            diagnostic_timing);
         media->send = [this](proto::ChannelRole role, std::vector<std::byte> payload) {
             auto* session = receiver->session();
             return session ? session->send_channel_payload(role, std::move(payload))
@@ -939,6 +942,7 @@ TEST(WirelessAudioRuntime, ReconnectWithInFlightSessionOneSinkWriteIsolatesEpoch
     std::size_t opened = 0;
     {
         RuntimeFixture f;
+        f.diagnostic_timing = true;
         f.gate->block_first_write = true;
         f.gate->fail_first_write = true;
         f.gate->populate_playback_slot = true;
@@ -992,6 +996,33 @@ TEST(WirelessAudioRuntime, ReconnectWithInFlightSessionOneSinkWriteIsolatesEpoch
     EXPECT_GE(opened, 2U);
     EXPECT_EQ(entered, 2U);
     EXPECT_EQ(completed, 1U);
+
+    // Both links reuse the phone's AV session ID and message sequence.
+    // The receiver-assigned link session keeps the two ACK joins distinct.
+    std::vector<std::string> ingress;
+    std::vector<std::string> acks;
+    std::istringstream lines(output);
+    for (std::string line; std::getline(lines, line);) {
+        if (line.starts_with("{\"event\":\"audio_ingress\",")) {
+            ingress.push_back(line);
+        } else if (line.starts_with("{\"event\":\"av_ack\",\"role\":1,")
+                   && line.find("\"ack_for\":0,") != std::string::npos) {
+            acks.push_back(line);
+        }
+    }
+    ASSERT_EQ(ingress.size(), 2U) << output;
+    ASSERT_EQ(acks.size(), 2U) << output;
+    constexpr std::string_view sequence_key = "\"message_sequence\":";
+    const auto start = ingress[0].find(sequence_key);
+    ASSERT_NE(start, std::string::npos);
+    const auto sequence = ingress[0].substr(start, ingress[0].find(',', start) - start + 1);
+    for (std::size_t i = 0; i < ingress.size(); ++i) {
+        const auto link = "\"link_session\":" + std::to_string(i + 1) + ",";
+        EXPECT_NE(ingress[i].find(link), std::string::npos) << ingress[i];
+        EXPECT_NE(acks[i].find(link), std::string::npos) << acks[i];
+        EXPECT_NE(ingress[i].find(sequence), std::string::npos) << ingress[i];
+        EXPECT_NE(acks[i].find(sequence), std::string::npos) << acks[i];
+    }
     EXPECT_EQ(output.find("\"event\":\"err\""), std::string::npos) << output;
 }
 

@@ -247,6 +247,7 @@ core::Result<void> WiredSession::register_av_sink(protocol::ChannelRole role,
         [this, role](std::vector<std::byte> payload) {
             return send_channel_payload(role, std::move(payload));
         }, max_unacked);
+    wrapper->set_ack_observer(config_.on_av_ack);
     if (role == protocol::ChannelRole::video) {
         wrapper->set_on_video_start(config_.on_video_start);
         observe_ui_config(*wrapper);
@@ -277,6 +278,7 @@ core::Result<void> WiredSession::register_deferred_av_sink(protocol::ChannelRole
         [this, role](std::vector<std::byte> payload) {
             return send_channel_payload(role, std::move(payload));
         }, av_generation_);
+    wrapper->set_ack_observer(config_.on_av_ack);
     if (role == protocol::ChannelRole::video) {
         wrapper->set_on_video_start(config_.on_video_start);
         observe_ui_config(*wrapper);
@@ -609,7 +611,7 @@ core::Result<void> WiredSession::route(const transport::Message &message) {
     ++sequence_;
     const auto at = deps_.clock.now();
     auto dispatched = negotiator_->dispatch(
-        protocol::WireMessageView{message.channel, sequence_, at, message.payload});
+        protocol::WireMessageView{message.channel, sequence_, at, message.payload, session_id_});
     if (!dispatched && dispatched.error().code() == ErrorCode::channel_not_registered) {
         last_reject_ = RejectedFrame{message.channel, id};
     }

@@ -84,6 +84,7 @@ struct WireMessageView final {
     std::uint64_t sequence{};
     core::Nanoseconds timestamp{};
     std::span<const std::byte> payload{};
+    core::SessionId link_session{};
 };
 
 // Message identity on the wire side of the adapter. `timestamp` is the common
@@ -104,6 +105,7 @@ struct MessageHeader final {
 struct MessageView final {
     MessageHeader header{};
     std::span<const std::byte> payload{};
+    core::SessionId link_session{};
 };
 
 // Channel endpoint implemented by channel services (task 18). Invoked on the

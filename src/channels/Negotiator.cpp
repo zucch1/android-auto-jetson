@@ -41,7 +41,7 @@ core::Result<void> Negotiator::dispatch(const protocol::WireMessageView& message
     const auto* route = opened_route(protocol::ServiceKey{message.service});
     if (route == nullptr) { return Error{ErrorCode::channel_not_registered}; }
     const protocol::MessageView semantic{
-        {route->descriptor.role, message.sequence, message.timestamp}, message.payload};
+        {route->descriptor.role, message.sequence, message.timestamp}, message.payload, message.link_session};
     return registry_.dispatch(semantic, route->generation);
 }
 } // namespace aa::channels

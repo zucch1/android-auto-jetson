@@ -54,6 +54,8 @@ core::Result<void> WirelessLink::attach(std::unique_ptr<transport::TcpTransport>
     last_reject_.reset();
     last_queue_rejection_.reset();
     auto config = config_.session;
+    // The AP snapshot can survive a reconnect. Give each TCP session its own ID.
+    config.session.value += sessions_started_++;
     config.lifecycle.link = session::LinkKind::wireless;
     config.lifecycle.phases.negotiate = core::Milliseconds{10'000};
     session_ = std::make_unique<WiredSession>(deps_, config);

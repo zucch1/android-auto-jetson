@@ -28,9 +28,8 @@ in ``stage-<N>s-wireless-evidence.json``.
 
 Everything for a stage lands in ``--out``: ``stage-<N>s-command.json``,
 ``-console.log``, ``-build-watch.jsonl`` (5 s process watch while the stage
-runs), ``-result.json``, ``-capture.json`` and ``-logs/`` (exported as
-``SOAK_STATE_DIR`` for a local ssh adapter that sets the collector's state
-directory).
+runs), ``-result.json``, ``-capture.json`` and the raw ``-logs/`` directory (the
+launcher exports receiver, display and optional pacing logs into ``SOAK_STATE_DIR``).
 
 A build seen by the watch while the stage runs disqualifies it (interference,
 not a product FAIL): the chain writes ``stage-<N>s-interference.json`` with
@@ -90,8 +89,9 @@ WATCH_PERIOD_S = 5
 # which the whole group gets, whether or not its leader has already exited. The
 # launcher's TERM handler stops the collector on the target over its own ssh,
 # bounded at aa_remote_stop.sh --worst-case 30 15 (142 s) plus its 15 s
-# connect margin: 157 s. The grace covers that with margin (a test checks it).
-STOP_GRACE_S = 180.0
+# connect margin: 157 s. It then has up to 300 s to export the two-hour run's logs.
+# Each SSH can take another 5 s to kill. The grace covers both operations.
+STOP_GRACE_S = 480.0
 COUNTER_FIRST_S = 120.0  # the first in-stage ERR sample (the receiver's stream exists by then)
 COUNTER_PERIOD_S = 300.0
 COUNTER_JOIN_S = 5.0

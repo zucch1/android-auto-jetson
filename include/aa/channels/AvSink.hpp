@@ -35,6 +35,7 @@ public:
     enum class UiConfigEvent {
         sent, peer_update, malformed_peer_update, peer_stopped_video, peer_session_unsupported
     };
+    using AckObserver = void (*)(const AvObservation&);
     using UiConfigObserver = std::function<void(UiConfigEvent, const protocol::VideoUiConfig&)>;
 
     AvSink(protocol::ServiceDescriptor service, protocol::MessageSink& raw, Send send,
@@ -63,6 +64,7 @@ public:
     void set_on_video_start(std::function<core::Result<void>()> callback) {
         on_video_start_ = std::move(callback);
     }
+    void set_ack_observer(AckObserver observer) noexcept { ack_observer_ = observer; }
     void set_ui_config_observer(UiConfigObserver observer) { ui_config_observer_ = std::move(observer); }
     [[nodiscard]] core::Result<void> request_content_margins(config::ScreenInsets);
     // Apply now (#221): one UpdateUiConfig with only the content and stable
@@ -89,7 +91,8 @@ private:
         return deferred_ ? std::max<std::uint32_t>(1, deferred_->window) : raw_window_;
     }
     enum class AckFor : std::uint16_t { data = 0, codec_config = 1 };
-    void observe(AvCreditEvent event, std::optional<ErrorCode> error = {}, std::uint32_t count = 0) const;
+    void observe(AvCreditEvent event, std::optional<ErrorCode> error = {},
+                 std::uint32_t count = 0, AckObserver ack = nullptr) const;
     [[nodiscard]] core::Result<void> send_ack(std::int32_t session, AckFor for_message);
     void invalidate_delivery() noexcept;
     [[nodiscard]] core::Result<void> send(core::Result<std::vector<std::byte>> payload);
@@ -106,6 +109,7 @@ private:
     Send send_;
     std::function<core::Result<void>()> on_video_start_;
     UiConfigObserver ui_config_observer_;
+    AckObserver ack_observer_{};
     std::optional<protocol::VideoUiConfig> last_ui_config_;
     std::uint64_t generation_{};
     std::uint64_t* generation_counter_{};

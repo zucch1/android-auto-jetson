@@ -58,6 +58,45 @@ Retain the native `aa-projection-perf/4` result from each `aa-projection-perf.sh
 
 The A/V measurements use software endpoints. Record the physical A/V, HFP-call and other release scope limits separately in the limitations register where applicable. A missed gate fails full compliance. Any owner-signed withdrawal of claims belongs in the capability/readiness decision trail.
 
+## Diagnostics
+
+Add `--diagnostic-timing` to `aa-wireless-receiver` or to a live
+`aa-projection-perf.sh --mode wireless` stage. This opt-in logs one compact
+JSON record per audio chunk (`audio_ingress`), adds `peer_timestamp_us`
+to each `video_ingress`, and logs each ACK attempt (`av_ack`).
+Join data ACKs with ingress using `link_session`, `message_sequence`
+and role (0 for `video_ingress`). A reconnect gets a new `link_session`
+even when message sequences restart. Roles are 0 for video, 1 for media audio,
+2 for guidance audio and 3 for system audio. An `ack_for` value of 0 credits data
+and 1 credits codec configuration. `error_code` is null on success.
+
+Compare gaps in the phone's `peer_timestamp_us` with gaps in the
+Jetson's `receiver_input_at_ns` (audio) or `observed_ns` (video).
+These fields, `dispatch_ns` (when `WiredSession` stamps the message
+header) and `sent_at_ns` (ACK send return) share the Jetson's monotonic
+clock. The session thread stamps arrival after socket read and decryption.
+A session-thread stall can therefore appear as a joint audio and video
+arrival gap even while data reaches the socket. The phone's media
+timestamps have their own origin, so compare deltas within a stream. A
+zero timestamp can indicate that the phone did not supply one. A regular
+media cadence with clustered arrivals can also come from buffering on
+the phone before transmission.
+
+The receiver's bounded media logger reports rate-limited or dropped
+records. The stage exports the complete raw log set, including display
+logs and any pacing JSONL. The soak chain stores these files in
+`stage-<N>s-logs/`. A standalone stage prints its
+`<result-stem>-<run-id>-logs/` path and links the receiver log at
+`<result-stem>-receiver.log` when available. After a confirmed stop and
+durable local export, the launcher removes the target run's log directory.
+If export fails or cleanup is unconfirmed, the launcher reports the target
+directory for recovery.
+
+Both the standalone receiver and stage launcher accept
+`--audio-max-unacked N` and `--video-max-unacked N`. Each defaults
+to 4 and accepts 1 through 8. Use 8 to test the largest currently
+supported credit window.
+
 ## Validate the export
 
 Keep raw captures and credentials outside the export. Review every exported file for phone identifiers, serials, hardware addresses, SSIDs, PSKs and other private data. Omit these values or use the documented redaction forms. The privacy checker detects known formats and labelled fields. Review free text and filenames before publication.

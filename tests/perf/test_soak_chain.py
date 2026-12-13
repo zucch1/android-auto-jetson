@@ -301,10 +301,10 @@ def test_a_stage_whose_player_was_not_stopped_blocks_the_chain() -> None:
         assert code == 0 and len(calls(root)) == 2, output
 
 
-def test_the_stop_grace_covers_the_launchers_remote_stop() -> None:
+def test_the_stop_grace_covers_remote_stop_and_log_export() -> None:
     # The launcher's stop on a signal is bounded at the stop script's worst case
-    # (appearance 15 s, acknowledgement 30 s) plus its ssh margin; the chain
-    # must not KILL the stage before that bound can expire.
+    # (appearance 15 s, acknowledgement 30 s) plus its SSH margin. Leave
+    # time for the receiver log transfer after the stop.
     import re
     import subprocess
     worst = int(subprocess.run(["bash", str(ROOT / "tools/perf/aa_remote_stop.sh"), "--worst-case",
@@ -313,8 +313,8 @@ def test_the_stop_grace_covers_the_launchers_remote_stop() -> None:
     margin = int(re.search(r"^REMOTE_STOP_SSH_MARGIN_S=(\d+)$", launcher, re.M).group(1))
     kill_grace = int(re.search(r"^SSH_KILL_GRACE_S=(\d+)$", launcher, re.M).group(1))
     assert re.search(r'^REMOTE_STOP_ACK_S="\$\{AA_REMOTE_STOP_ACK_S:-30\}"$', launcher, re.M)
-    # Hard bound of that ssh: TERM at worst + margin, KILL kill_grace later.
-    assert chain.STOP_GRACE_S > worst + margin + kill_grace, (chain.STOP_GRACE_S, worst, margin)
+    log_copy = int(re.search(r"^RUN_LOG_SSH_TIMEOUT_S=(\d+)$", launcher, re.M).group(1))
+    assert chain.STOP_GRACE_S > worst + margin + log_copy + 2 * kill_grace
 
 
 def test_a_blocked_host_preflight_runs_no_stage_and_says_why() -> None:
