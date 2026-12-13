@@ -83,12 +83,14 @@ media cadence with clustered arrivals can also come from buffering on
 the phone before transmission.
 
 The receiver's bounded media logger reports rate-limited or dropped
-records. The stage retains the raw receiver log alongside the result
-(`<result-stem>-receiver.log`, or `stage-<N>s-logs/receiver.log` for
-the soak chain). After a confirmed stop and durable local save, the
-launcher removes the target run's log directory. If export fails or cleanup
-is unconfirmed, it reports the target directory for recovery. Keep the raw log
-with the local run evidence.
+records. The stage exports the complete raw log set, including display
+logs and any pacing JSONL. The soak chain stores these files in
+`stage-<N>s-logs/`. A standalone stage prints its
+`<result-stem>-<run-id>-logs/` path and links the receiver log at
+`<result-stem>-receiver.log` when available. After a confirmed stop and
+durable local export, the launcher removes the target run's log directory.
+If export fails or cleanup is unconfirmed, the launcher reports the target
+directory for recovery.
 
 Both the standalone receiver and stage launcher accept
 `--audio-max-unacked N` and `--video-max-unacked N`. Each defaults

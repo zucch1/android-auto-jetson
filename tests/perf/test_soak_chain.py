@@ -313,7 +313,7 @@ def test_the_stop_grace_covers_remote_stop_and_log_export() -> None:
     margin = int(re.search(r"^REMOTE_STOP_SSH_MARGIN_S=(\d+)$", launcher, re.M).group(1))
     kill_grace = int(re.search(r"^SSH_KILL_GRACE_S=(\d+)$", launcher, re.M).group(1))
     assert re.search(r'^REMOTE_STOP_ACK_S="\$\{AA_REMOTE_STOP_ACK_S:-30\}"$', launcher, re.M)
-    log_copy = int(re.search(r"^RECEIVER_LOG_SSH_TIMEOUT_S=(\d+)$", launcher, re.M).group(1))
+    log_copy = int(re.search(r"^RUN_LOG_SSH_TIMEOUT_S=(\d+)$", launcher, re.M).group(1))
     assert chain.STOP_GRACE_S > worst + margin + log_copy + 2 * kill_grace
 
 
