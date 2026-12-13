@@ -315,12 +315,19 @@ def validate(instance: object, schema: dict, root: dict | None = None) -> list[s
     """Return a list of human-readable errors; empty means valid."""
     if not isinstance(schema, dict):
         raise SchemaError("schema must be a JSON object")
+    version = instance.get("schema") if isinstance(instance, dict) else None
+    perf_result = (isinstance(version, str) and version in SCHEMAS
+                   and schema.get("properties", {}).get("schema", {}).get("const") == version)
+    if perf_result:
+        from aa_measurement_coverage import (
+            RETIRED_THERMAL_POLICY_ERROR, CoverageError, has_retired_thermal_policy,
+            parse_coverage, validate_thermal_export,
+        )
+        if has_retired_thermal_policy(instance):
+            return ["$: " + RETIRED_THERMAL_POLICY_ERROR]
     _, numeric_errors = finite_numbers(instance)
     errors = numeric_errors + _validate(instance, schema, root if root is not None else schema, "$", 0)
-    version = instance.get("schema") if isinstance(instance, dict) else None
-    if (not errors and version in SCHEMAS
-            and schema.get("properties", {}).get("schema", {}).get("const") == version):
-        from aa_measurement_coverage import CoverageError, parse_coverage, validate_thermal_export
+    if perf_result and not errors:
         try:
             coverage = parse_coverage(instance.get("measurement_coverage"))
             validate_thermal_export(instance, coverage)

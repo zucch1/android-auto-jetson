@@ -383,7 +383,7 @@ unchanged.
    the existing 1800 s and 7200 s stages (the 60 s stage is retired; a
    same-phone drive smoke gates them): A/V skew <=50 ms, audio latency
    <=200 ms, receiver CPU <=50% of one core, RSS <=250 MB and growth <10%, zero
-   crashes, and the existing Orin Nano thermal policy. Record copy/upload costs,
+   crashes, and strict all-zone thermal coverage. Record copy/upload costs,
    frame loss and per-thread load. Decode p95 remains informational. Choose the
    documented default from those results, rather than rejecting profiles in
    validation because they may be expensive.
