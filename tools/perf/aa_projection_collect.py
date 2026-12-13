@@ -708,17 +708,21 @@ class EventParser:
             if stamp is None:
                 gate.doubt(*keys)
                 return
+            trims = event.get("frames_trimmed")
+            if (stamp >= self.cutoff_ns and envelope == "media_timing"
+                    and type(trims) is int and trims >= 0
+                    and (self.trim_boundary is None or stamp < self.trim_boundary[0])):
+                # The boundary reading: the earliest at or after the window end
+                # (inclusive; one stamped exactly at the end also counts in it).
+                self.trim_boundary = (stamp, trims)
             if stamp > self.cutoff_ns:
-                trims = event.get("frames_trimmed")
-                if (envelope == "media_timing" and type(trims) is int and trims >= 0
-                        and (self.trim_boundary is None or stamp < self.trim_boundary[0])):
-                    self.trim_boundary = (stamp, trims)
                 return
         if latency:
             value = event["audio_latency_ms"]
             if (isinstance(value, (int, float)) and not isinstance(value, bool)
                     and math.isfinite(value) and value >= 0):
                 gate.peak(audio_gate.LATENESS, value)
+                gate.observe(audio_gate.LATENESS)
             else:
                 gate.doubt(audio_gate.LATENESS)
         if envelope == "audio_stall_bypass":
@@ -762,17 +766,19 @@ class EventParser:
         return tuple(keys)
 
     def gate_evidence(self) -> dict:
-        """The exported gate evidence. With a cutoff, zero trims are certified
-        only by the boundary reading (trims just after the end count too,
-        erring toward FAIL); without one they are uncertain."""
-        evidence = audio_gate.Evidence()
-        evidence.proven = dict(self.gate.proven)
-        evidence.uncertain = set(self.gate.uncertain)
-        if self.cutoff_ns is not None:
-            if self.trim_boundary is None:
-                evidence.doubt("audio_trimmed_frames")
-            else:
-                evidence.peak("audio_trimmed_frames", self.trim_boundary[1])
+        """The exported gate evidence. Every counter starts unobserved
+        (uncertain). Lateness is observed by an in-window write-lateness
+        record; the loss counters and underruns only by the boundary reading
+        (the earliest media_timing at or after the window end; trims just
+        after the end count too, erring toward FAIL). Without a cutoff there
+        is no boundary, so they stay uncertain."""
+        evidence = self.gate.copy()
+        if self.cutoff_ns is not None and self.trim_boundary is not None:
+            # The receiver's media log ran past the window end: an absent loss
+            # or underrun record in the window is an observed zero, and the
+            # lifetime trim total certifies the trims.
+            evidence.peak("audio_trimmed_frames", self.trim_boundary[1])
+            evidence.observe(*(key for key in audio_gate.EVIDENCE_KEYS if key != audio_gate.LATENESS))
         return evidence.to_json()
 
     def _media_dropped(self, event: dict) -> None:

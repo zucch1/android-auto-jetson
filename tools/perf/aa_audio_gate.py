@@ -67,7 +67,11 @@ def counter(value: object) -> int | None:
 # One mechanism for every wireless audio clause. The collector keeps, per
 # counter, a proven value (a lower bound: what well-formed in-window records
 # prove) and whether any doubtful record (no emission time, malformed value,
-# lost media telemetry, no trim reading at the window end) left it uncertain.
+# lost media telemetry) left it uncertain. Every counter starts uncertain
+# (unobserved): lateness is observed by an in-window write-lateness record,
+# the loss counters and underruns by the receiver's media_timing reading at or
+# after the window end, which proves its audio telemetry ran through the
+# window, so no loss record in it means none happened.
 # A doubt never lowers a proven value, so once records prove a FAIL clause no
 # later record can turn it into BLOCKED or PASS. ``clause`` judges each one.
 UNDERRUNS = "audio_playout_underruns"
@@ -76,11 +80,21 @@ EVIDENCE_KEYS: Final = (*(name for name, _ in LOSS_COMPONENTS), UNDERRUNS, LATEN
 
 
 class Evidence:
-    """Proven lower bounds per gate counter; doubts mark uncertainty only."""
+    """Proven lower bounds per gate counter, plus what is still uncertain.
+
+    A counter is uncertain until it is observed (#417 review round 4: a
+    clause passes only on positive evidence) and again for good once any
+    doubtful record touches it. Neither ever lowers a proven value.
+    """
 
     def __init__(self) -> None:
         self.proven: dict[str, int | float] = {key: 0 for key in EVIDENCE_KEYS}
-        self.uncertain: set[str] = set()
+        self.observed: set[str] = set()
+        self.doubted: set[str] = set()
+
+    @property
+    def uncertain(self) -> set[str]:
+        return (set(EVIDENCE_KEYS) - self.observed) | self.doubted
 
     def peak(self, key: str, value: int | float) -> None:
         self.proven[key] = max(self.proven[key], value)
@@ -88,8 +102,16 @@ class Evidence:
     def add(self, key: str, amount: int = 1) -> None:
         self.proven[key] += amount
 
+    def observe(self, *keys: str) -> None:
+        self.observed.update(keys)
+
     def doubt(self, *keys: str) -> None:
-        self.uncertain.update(keys or EVIDENCE_KEYS)
+        self.doubted.update(keys or EVIDENCE_KEYS)
+
+    def copy(self) -> "Evidence":
+        other = Evidence()
+        other.proven, other.observed, other.doubted = dict(self.proven), set(self.observed), set(self.doubted)
+        return other
 
     def to_json(self) -> dict:
         return {"proven": dict(self.proven), "uncertain": sorted(self.uncertain)}

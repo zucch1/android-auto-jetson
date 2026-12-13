@@ -268,16 +268,51 @@ def test_zero_trims_need_a_reading_at_or_after_the_window_end() -> None:
     clean = feed(windowed(frozen=True), at(TIMING % (1.0, 0), 900), at(TIMING % (1.0, 0), 1_050),
                  at(TIMING % (1.0, 96), 9_000))  # a trim long after the window: the earliest reading counts
     assert clean["proven"]["audio_trimmed_frames"] == 0 and "audio_trimmed_frames" not in clean["uncertain"]
+    # Neon review of 33a2cd67: the boundary is inclusive - a reading stamped
+    # exactly at the cutoff certifies (and also counts inside the window).
+    exact = feed(windowed(), IN_WINDOW_LATENESS, at(TIMING % (1.0, 0), 1_000))
+    assert exact["uncertain"] == [] and exact["proven"]["audio_trimmed_frames"] == 0, exact
+    exact = feed(windowed(), IN_WINDOW_LATENESS, at(TIMING % (1.0, 48), 1_000), at(TIMING % (1.0, 96), 1_001))
+    assert exact["proven"]["audio_trimmed_frames"] == 48, exact  # the earliest reading at or after the end
     doc = judged(capture("wireless", audio_gate=none))
     assert doc["verdict"] == "BLOCKED" and "audio_loss_sources" in doc["blocked_on"], doc["blocked_on"]
     assert judged(capture("wired", audio_gate=none))["verdict"] == "PASS"
+
+
+METRIC = {**{name: "audio_loss_sources" for name in LOSS}, gate.UNDERRUNS: "audio_playout_underruns",
+          gate.LATENESS: "audio_latency_ms"}
+IN_WINDOW_LATENESS = at(TIMING % (120.0, 0), 900)
+
+
+def test_every_key_starts_unobserved_and_blocks_without_an_observation() -> None:
+    # #417 review round 4: a clause passes only on positive evidence. Every
+    # key starts uncertain; lateness is observed by an in-window lateness
+    # record, the loss counters and underruns by the window-end reading.
+    assert gate.Evidence().uncertain == set(gate.EVIDENCE_KEYS)
+    assert feed(windowed())["uncertain"] == sorted(gate.EVIDENCE_KEYS)  # nothing read at all
+    full = feed(windowed(), IN_WINDOW_LATENESS, BOUNDARY)
+    assert full["uncertain"] == [], full
+    assert judged(capture("wireless", audio_gate=full))["verdict"] == "PASS"
+    for key in gate.EVIDENCE_KEYS:
+        # Drop only the observation this key depends on.
+        records = [BOUNDARY] if key == gate.LATENESS else [IN_WINDOW_LATENESS]
+        found = feed(windowed(), *records)
+        assert key in found["uncertain"] and found["proven"][key] == 0, (key, found)
+        doc = judged(capture("wireless", audio_gate=found))
+        assert doc["verdict"] == "BLOCKED" and METRIC[key] in doc["blocked_on"], (key, doc["blocked_on"])
+        assert judged(capture("wired", audio_gate=found))["verdict"] == "PASS", key
+    # A post-window lateness value does not observe the window.
+    late_only = feed(windowed(), BOUNDARY, at(TIMING % (50.0, 0), 1_200))
+    assert gate.LATENESS in late_only["uncertain"]
 
 
 def test_clean_run_evidence_passes_and_counts_live_records() -> None:
     parser = windowed(cutoff=None)
     found = feed(parser, UNDERRUN % 1, TIMING % (120.5, 0), TIMING % (248.0, 0))
     assert found["proven"][gate.UNDERRUNS] == 1 and found["proven"][gate.LATENESS] == 248.0
-    assert found["uncertain"] == [] and parser.invalid_telemetry == []
+    # Lateness is observed; the rest waits for the window-end reading.
+    assert gate.LATENESS not in found["uncertain"] and parser.invalid_telemetry == []
+    assert set(found["uncertain"]) == set(gate.EVIDENCE_KEYS) - {gate.LATENESS}, found
     parser.cutoff_ns = 10**18  # the window closes after everything was read
     found = feed(parser, at(TIMING % (1.0, 0), 10**18 + 1))
     doc = judged(capture("wireless", audio_gate=found))
