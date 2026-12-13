@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../tools/wired-receiver/VideoOutlet.hpp"
+#include "../../tools/aa-test-receiver/annexb_units.hpp"
 #include "harness.hpp"
 #include "../session/Fakes.hpp"
 #include "../video_socket/large_au_fixture.hpp"
 #include "../video_socket/pair.hpp"
 
 #include <gtest/gtest.h>
+#include <aa/consumer/Decode.hpp>
 #include <aa/ipc/VideoSocket.hpp>
 #include <algorithm>
 #include <array>
@@ -3275,7 +3277,7 @@ struct PacedOutlet final {
     std::uint64_t sequence{};
     std::optional<std::uint64_t> generation{1};
     std::optional<videotest::Pair> pair{};
-    bool blocked{};
+    bool blocked{}; // sends fail with EAGAIN while set
 
     explicit PacedOutlet(bool pacing) {
         VideoOutlet::IdrRecoveryHooks hooks;
@@ -3305,12 +3307,13 @@ struct PacedOutlet final {
         }
     }
     // `dispatch_ns`: how long ago the session stamped it.
-    void frame(std::uint64_t phone_us, std::int64_t dispatch_ns = 0) {
+    void frame(std::uint64_t phone_us, std::int64_t dispatch_ns = 0,
+               std::span<const std::byte> payload = wiredtest::kVideoIdr) {
         p::MessageHeader header{p::ChannelRole::video, ++sequence, aa::core::Nanoseconds{ns() - dispatch_ns}};
         header.video_session = 3;
         header.video_generation = generation;
         header.peer_timestamp_us = phone_us;
-        ASSERT_TRUE(outlet.on_message({header, wiredtest::kVideoIdr}));
+        ASSERT_TRUE(outlet.on_message({header, payload}));
         drain();
     }
     void advance(std::int64_t ms) {
@@ -3373,9 +3376,10 @@ TEST(WiredReceiver, PhonePacingSpreadsGroupedArrivals) {
     }
 }
 
-// A drought longer than the hold: the frames past their slot leave at once, in
-// order and are counted as the link's lateness, not as late releases; the rest
-// of the group keeps its slots. Nothing is dropped.
+// A drought longer than the hold but inside the freshness budget (the audio
+// slot + 80 ms): the frames past their slot leave at once, in order and are
+// counted as the link's lateness, not as late releases; the rest of the group
+// keeps its slots. Nothing is dropped.
 TEST(WiredReceiver, PhonePacingReleasesFramesPastTheirSlotAtOnce) {
     using namespace std::chrono_literals;
     PacedOutlet f{true};
@@ -3386,29 +3390,85 @@ TEST(WiredReceiver, PhonePacingReleasesFramesPastTheirSlotAtOnce) {
         phone += 33'000;
         ASSERT_NO_FATAL_FAILURE(f.advance(33));
     }
-    ASSERT_NO_FATAL_FAILURE(f.advance(297)); // ten frames' worth with the one above
+    ASSERT_NO_FATAL_FAILURE(f.advance(198)); // seven frames' worth with the one above
     const auto before = f.released.size();
     ASSERT_EQ(before, 60U);
     const auto burst = f.ns();
+    for (int n = 0; n < 7; ++n) {
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone)); // n is 198 - 33 n ms late
+        phone += 33'000;
+    }
+    EXPECT_EQ(f.outlet.missed_slots(), 3U); // 198 .. 132 ms late
+    ASSERT_EQ(f.released.size(), before + 3);
+    for (std::size_t i = before; i < f.released.size(); ++i) { EXPECT_EQ(f.released[i].second, burst); }
+    ASSERT_NO_FATAL_FAILURE(f.advance(300));
+    ASSERT_EQ(f.released.size(), before + 7);
+    for (std::size_t i = 1; i < f.released.size(); ++i) {
+        EXPECT_GT(f.released[i].first, f.released[i - 1].first);
+        if (i > before + 3) { EXPECT_EQ(f.released[i].second - f.released[i - 1].second, 33 * kMs); }
+    }
+    EXPECT_EQ(f.outlet.late_releases(), 0U);
+    // A checkpoint that does not run still is one: an on-time frame released
+    // 50 ms after its slot (inside the cutoff) is a late release.
+    ASSERT_NO_FATAL_FAILURE(f.frame(phone + 267'000));
+    f.now += 170ms;
+    ASSERT_TRUE(f.outlet.release_held());
+    f.drain();
+    EXPECT_EQ(f.released.size(), before + 8);
+    EXPECT_EQ(f.outlet.late_releases(), 1U);
+}
+
+// #411 review: the cutoff applies to every phone-paced frame, with the clock
+// kept (no re-anchor below 2 s). Past the audio slot + 80 ms a frame is
+// dropped at dispatch and the chain behind it waits for a self-configuring
+// key; a late release (here the checkpoint) is held to the same rule.
+TEST(WiredReceiver, PhonePacingDropsFramesPastTheirAudioAndResumesAtAKey) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    f.outlet.set_presentation_delay(120ms);
+    std::uint64_t phone = 50'000'000;
+    for (int n = 0; n < 60; ++n) {
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+        phone += 33'000;
+        ASSERT_NO_FATAL_FAILURE(f.advance(33));
+    }
+    ASSERT_NO_FATAL_FAILURE(f.advance(297));
     for (int n = 0; n < 10; ++n) {
         ASSERT_NO_FATAL_FAILURE(f.frame(phone)); // n is 297 - 33 n ms late
         phone += 33'000;
     }
-    EXPECT_EQ(f.outlet.missed_slots(), 6U); // 297 .. 132 ms late
-    ASSERT_EQ(f.released.size(), before + 6);
-    for (std::size_t i = before; i < f.released.size(); ++i) { EXPECT_EQ(f.released[i].second, burst); }
-    ASSERT_NO_FATAL_FAILURE(f.advance(200));
-    ASSERT_EQ(f.released.size(), before + 10);
-    for (std::size_t i = 1; i < f.released.size(); ++i) {
-        EXPECT_GT(f.released[i].first, f.released[i - 1].first);
-        if (i > before + 6) { EXPECT_EQ(f.released[i].second - f.released[i - 1].second, 33 * kMs); }
+    ASSERT_NO_FATAL_FAILURE(f.advance(300));
+    // 297, 264 and 231 ms late: past the cutoff; the 7 after them depend on
+    // them (late_video_reference), none shown.
+    EXPECT_EQ(f.released.size(), 60U);
+    const auto count = [&](std::string_view reason) {
+        return std::count_if(f.media.begin(), f.media.end(), [&](const std::string& line) {
+            return line.find("\"reason\":\"" + std::string{reason} + "\"") != std::string::npos;
+        });
+    };
+    EXPECT_GE(count("late_video"), 1);
+    EXPECT_EQ(f.outlet.pacing_stats()->resets, 0U);
+    phone += 270'000; // on time again
+    const std::vector<std::byte> key{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x67},
+                                     std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x68}, std::byte{1}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x65}, std::byte{1}};
+    ASSERT_NO_FATAL_FAILURE(f.frame(phone, 0, key));
+    phone += 33'000;
+    for (int n = 0; n < 3; ++n) {
+        ASSERT_NO_FATAL_FAILURE(f.advance(33));
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+        phone += 33'000;
     }
-    EXPECT_EQ(f.outlet.late_releases(), 0U);
-    // A checkpoint that does not run still is one.
+    ASSERT_NO_FATAL_FAILURE(f.advance(200));
+    EXPECT_EQ(f.released.size(), 64U);
+    // An on-time frame the checkpoint releases 300 ms late is past the cutoff too.
     ASSERT_NO_FATAL_FAILURE(f.frame(phone + 167'000));
     f.now += 300ms;
     ASSERT_TRUE(f.outlet.release_held());
-    EXPECT_EQ(f.outlet.late_releases(), 1U);
+    f.drain();
+    EXPECT_EQ(f.released.size(), 64U);
+    EXPECT_EQ(f.outlet.late_releases(), 0U);
 }
 
 // #256 review: the time a frame takes from the session to the outlet does not
@@ -3482,7 +3542,11 @@ TEST(WiredReceiver, PhonePacingSpreadsReanchoredBurstsWithinTheHoldCap) {
                 ASSERT_NO_FATAL_FAILURE(f.advance(17));
             }
             if (step) { phone += 450'000; }
-            else { ASSERT_NO_FATAL_FAILURE(f.advance(4'200)); }
+            else {
+                // An on-time frame after idle needs a new least-delay window.
+                ASSERT_NO_FATAL_FAILURE(f.advance(4'200));
+                phone += 4'200'000;
+            }
             for (int n = 0; n < 6; ++n) { ASSERT_NO_FATAL_FAILURE(send()); }
             for (int n = 0; n < 300; ++n) {
                 ASSERT_NO_FATAL_FAILURE(f.advance(17));
@@ -3505,6 +3569,526 @@ TEST(WiredReceiver, PhonePacingSpreadsReanchoredBurstsWithinTheHoldCap) {
         }
     }
 }
+
+// #411 review round 4: whether a held recovery key will still be admitted is
+// the dispatch rule itself, with the key's own hold. A fixed 300 ms hold with
+// audio at 120 ms: the key is admitted until 380 ms; a zero hold there called
+// it expired from 201 ms, and service_pending() asked for another IDR while it
+// waited out its hold.
+TEST(WiredReceiver, PhonePacingHeldRecoveryKeyIsJudgedWithItsOwnHold) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    std::size_t requests = 0;
+    VideoOutlet::IdrRecoveryHooks hooks;
+    hooks.clock = [&f] { return f.now; };
+    hooks.projecting = [] { return true; };
+    hooks.request_idr = [&requests] { ++requests; return aa::core::Result<void>{}; };
+    f.outlet.set_idr_recovery(std::move(hooks));
+    f.outlet.set_presentation_delay(300ms);
+    f.outlet.set_audio_slot_source(
+        [](aa::core::Nanoseconds) { return std::optional<std::chrono::nanoseconds>{120ms}; });
+    const auto step = [&](int ms) {
+        for (int n = 0; n < ms; ++n) {
+            f.now += 1ms;
+            ASSERT_TRUE(f.outlet.service_pending());
+            f.drain();
+        }
+    };
+    const auto start = f.ns();
+    const auto phone_now = [&] { return 50'000'000 + static_cast<std::uint64_t>((f.ns() - start) / 1'000); };
+    for (int n = 0; n < 60; ++n) {
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone_now()));
+        ASSERT_NO_FATAL_FAILURE(step(33));
+    }
+    ASSERT_NO_FATAL_FAILURE(step(400));
+    ASSERT_EQ(f.released.size(), 60U);
+    ASSERT_EQ(requests, 0U);
+    // The next frame, 400 ms late (past 300 + 80 ms), retires the chain: one request.
+    ASSERT_NO_FATAL_FAILURE(f.frame(phone_now() - 400'000));
+    ASSERT_NO_FATAL_FAILURE(step(1));
+    ASSERT_EQ(requests, 1U);
+    ASSERT_EQ(f.released.size(), 60U);
+    // The phone's fresh key 50 ms later waits out its 300 ms hold; requests
+    // are allowed again 250 ms after the first.
+    ASSERT_NO_FATAL_FAILURE(step(50));
+    const std::vector<std::byte> key{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x67},
+                                     std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x68}, std::byte{1}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x65}, std::byte{1}};
+    ASSERT_NO_FATAL_FAILURE(f.frame(phone_now(), 0, key));
+    for (int n = 0; n < 3; ++n) {
+        ASSERT_NO_FATAL_FAILURE(step(33));
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone_now()));
+    }
+    ASSERT_NO_FATAL_FAILURE(step(200)); // to 299 ms after the key
+    EXPECT_EQ(requests, 1U);
+    EXPECT_EQ(f.released.size(), 60U);
+    ASSERT_NO_FATAL_FAILURE(step(400));
+    EXPECT_EQ(requests, 1U);
+    EXPECT_EQ(f.released.size(), 64U); // the key and its three dependants
+}
+
+// #411 review round 2: a new generation's first frame advances the stream
+// epoch before the older stream's overdue frames leave. They still meet the
+// cutoff, from the hold and on a socket retry: the expired one and the rest of
+// its chain are dropped, and the new stream's chain is not retired.
+TEST(WiredReceiver, PhonePacingCutoffSpansAGenerationChange) {
+    using namespace std::chrono_literals;
+    const std::vector<std::byte> key{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x67},
+                                     std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x68}, std::byte{1}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x65}, std::byte{1}};
+    for (const bool pending : {false, true}) {
+        PacedOutlet f{true};
+        f.outlet.set_presentation_delay(120ms);
+        std::uint64_t phone = 50'000'000;
+        for (int n = 0; n < 30; ++n) {
+            ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+            phone += 33'000;
+            ASSERT_NO_FATAL_FAILURE(f.advance(33));
+        }
+        ASSERT_NO_FATAL_FAILURE(f.advance(200));
+        ASSERT_EQ(f.released.size(), 30U) << pending;
+        // Two more of the old stream, 80 ms apart: when the new generation
+        // comes the first is 250 ms old (past 120 + 80 ms), the second only
+        // 170 ms but it depends on the first.
+        const auto old = phone + 200'000;
+        ASSERT_NO_FATAL_FAILURE(f.frame(old));
+        f.now += 80ms;
+        ASSERT_NO_FATAL_FAILURE(f.frame(old + 80'000));
+        if (pending) {
+            // Unserviced until both are due; they leave together into a
+            // blocked socket, inside its 67 ms queue age at the generation.
+            f.now += 120ms;
+            f.blocked = true;
+            ASSERT_TRUE(f.outlet.release_held());
+            ASSERT_EQ(f.outlet.pending_units(), 2U);
+            f.now += 50ms;
+        } else {
+            f.now += 170ms;
+            ASSERT_EQ(f.outlet.delayed_units(), 2U);
+        }
+        // The new generation's key arrives; then the socket unblocks.
+        f.generation = 2;
+        ASSERT_NO_FATAL_FAILURE(f.frame(90'000'000, 0, key));
+        f.blocked = false;
+        for (int n = 1; n <= 3; ++n) {
+            ASSERT_NO_FATAL_FAILURE(f.advance(33));
+            ASSERT_NO_FATAL_FAILURE(f.frame(90'000'000 + static_cast<std::uint64_t>(n) * 33'000));
+        }
+        ASSERT_NO_FATAL_FAILURE(f.advance(300));
+        // Neither old frame is shown; the new key and its three dependants are.
+        EXPECT_EQ(f.released.size(), 34U) << pending;
+        EXPECT_EQ(f.outlet.pending_units(), 0U);
+        EXPECT_EQ(f.outlet.delayed_units(), 0U);
+    }
+}
+
+// #259: the cutoff is against same-content audio. While none is scheduled
+// (no media audio playing) the same late burst is shown, not dropped.
+TEST(WiredReceiver, PhonePacingShowsLateFramesWhileNoAudioIsScheduled) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    f.outlet.set_presentation_delay(120ms);
+    f.outlet.set_audio_slot_source(
+        [](aa::core::Nanoseconds) { return std::optional<std::chrono::nanoseconds>{}; });
+    std::uint64_t phone = 50'000'000;
+    for (int n = 0; n < 60; ++n) {
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+        phone += 33'000;
+        ASSERT_NO_FATAL_FAILURE(f.advance(33));
+    }
+    ASSERT_NO_FATAL_FAILURE(f.advance(297));
+    for (int n = 0; n < 10; ++n) {
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+        phone += 33'000;
+    }
+    ASSERT_NO_FATAL_FAILURE(f.advance(300));
+    EXPECT_EQ(f.released.size(), 70U);
+    EXPECT_EQ(f.outlet.missed_slots(), 6U);
+}
+
+enum class VideoReplay {
+    fresh_key, no_fresh_key, idle, clock_step, wifi_burst, ambiguous, held_expiry, pending_expiry,
+    short_hold, mapped_held_expiry, mapped_pending_expiry, ambiguous_untimed_key, untimed_key_opens
+};
+
+class LateVideoReplay : public testing::TestWithParam<VideoReplay> {};
+
+TEST_P(LateVideoReplay, DecodesOnlyAdmittedPicturesAndPreservesCreditsAndPcm) {
+    using namespace std::chrono_literals;
+    const auto scenario = GetParam();
+    const auto fixture = aatestreceiver::parse_annexb_units(
+        aa::videotest::load_media_fixture("h264_720p30_baseline_90f.h264"));
+    ASSERT_EQ(fixture.size(), 90U);
+    ASSERT_TRUE(fixture[0].idr);
+    ASSERT_TRUE(aa::wired_receiver::carries_decoder_start(fixture[0].data, p::VideoCodec::h264));
+    ASSERT_FALSE(fixture[1].idr);
+
+    aa::session::test::MapTrustStore trust;
+    const aa::trust::PhoneIdentity phone{"late-video-replay"};
+    trust.set(phone, aa::trust::Decision::approved);
+    aa::session::test::ManualClock clock;
+    wiredtest::CaptureSink capture;
+    aa::diagnostics::Diagnostics diagnostics{capture};
+    wiredtest::ScriptedTransport transport;
+    wiredtest::RecordingSink audio;
+    std::vector<std::string> logs;
+    VideoOutlet outlet{[&](const std::string& line) { logs.push_back(line); }};
+    outlet.set_phone_pacing(true);
+    outlet.set_presentation_delay_source([](aa::core::Nanoseconds) { return 120ms; });
+    auto pair = videotest::make_pair({});
+    ASSERT_TRUE(pair);
+    bool socket_blocked = false;
+    std::size_t blocked_sends = 0;
+    pair.value().producer.set_datagram_send_for_test(
+        [&](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
+            if (socket_blocked) {
+                ++blocked_sends;
+                out_errno = EAGAIN;
+                return -1;
+            }
+            const auto sent = ::send(fd, buf, len, flags);
+            out_errno = sent < 0 ? errno : 0;
+            return sent;
+        });
+    outlet.install(std::move(pair.value().producer));
+    aa::app::WiredSessionConfig config;
+    config.lifecycle.link = aa::session::LinkKind::wireless;
+    aa::app::WiredSession session{{trust, clock, diagnostics}, config};
+    outlet.set_idr_recovery({
+        [&] { return session.video_projecting(); },
+        [&] { return session.request_video_idr(); },
+        [&] { return std::chrono::steady_clock::time_point{std::chrono::nanoseconds{clock.now().count}}; },
+    });
+    ASSERT_TRUE(session.configure(wiredtest::golden_services()));
+    ASSERT_TRUE(session.register_av_sink(p::ChannelRole::video, outlet));
+    ASSERT_TRUE(session.register_av_sink(p::ChannelRole::media_audio, audio));
+    session.attach_transport(&transport);
+    auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
+    auto* cipher = owned.get();
+    session.attach_cipher(std::move(owned));
+    ASSERT_TRUE(session.apply(aa::session::Event::start_discovery));
+    ASSERT_TRUE(session.phone_discovered(phone));
+    ASSERT_TRUE(session.apply(aa::session::Event::transport_ready));
+    wiredtest::walk_auth(session, transport);
+    ASSERT_TRUE(session.authenticated());
+    ASSERT_TRUE(session.announce_services());
+    const auto receive = [&](std::uint8_t channel, std::vector<std::byte> payload) {
+        auto frames = tr::encode_message({channel, tr::MessageKind::specific, std::move(payload)},
+                                         tr::Encryption::encrypted, cipher);
+        ASSERT_TRUE(frames);
+        for (auto& frame : frames.value()) { transport.push_inbound(std::move(frame)); }
+        ASSERT_TRUE(session.poll_transport());
+    };
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkStart{-7, 0}).value()));
+    ASSERT_NO_FATAL_FAILURE(receive(100, p::encode(p::AvSinkSetup{p::AvSinkCodec::pcm}).value()));
+    ASSERT_NO_FATAL_FAILURE(receive(100, p::encode(p::AvSinkStart{8, 0}).value()));
+    ASSERT_TRUE(session.apply(aa::session::Event::negotiation_succeeded));
+
+    std::vector<std::uint64_t> decoded;
+    aa::consumer::DecodeConfig decode_config{};
+    decode_config.caps = {1280, 720, 30};
+    decode_config.backend = aa::consumer::DecodeBackend::software;
+    decode_config.on_frame = [&](const aa::consumer::DecodedFrame& frame) { decoded.push_back(frame.frame); };
+    auto decoder = aa::consumer::DecodeHelper::open(std::move(decode_config));
+    ASSERT_TRUE(decoder);
+    struct Delivery {
+        std::int64_t content_ns;
+        std::int64_t release_ns;
+        std::uint64_t frame;
+        bool key;
+    };
+    std::vector<Delivery> delivered;
+    const auto drain = [&] {
+        for (;;) {
+            const auto status = pair.value().consumer.receive(Milliseconds{0});
+            if (!status) {
+                ASSERT_EQ(status.error().code(), aa::ErrorCode::timeout);
+                break;
+            }
+            if (status.value() != aa::ipc::ReceiveStatus::complete) { continue; }
+            const auto& unit = pair.value().consumer.access_unit();
+            delivered.push_back({static_cast<std::int64_t>(unit.timestamp_ns), clock.now().count, unit.frame, unit.idr});
+            ASSERT_TRUE(decoder.value().submit(unit));
+        }
+    };
+
+    constexpr std::int64_t start_ms = 10'000;
+    constexpr std::int64_t spacing_ms = 33;
+    constexpr std::int64_t phone_base_us = 50'000'000;
+    constexpr std::int64_t kUntimed = INT64_MIN; // carries no phone time
+    const auto data = [&](std::uint8_t channel, std::int32_t session_id, std::int64_t phone_ms,
+                          std::span<const std::byte> body) {
+        std::vector<std::byte> payload(10);
+        const auto phone_us = phone_ms == kUntimed ? 0U
+                                                   : static_cast<std::uint64_t>(phone_base_us + phone_ms * 1'000);
+        for (unsigned i = 0; i < 8; ++i) {
+            payload[9 - i] = static_cast<std::byte>((phone_us >> (i * 8)) & 0xffU);
+        }
+        payload.insert(payload.end(), body.begin(), body.end());
+        const auto before = transport.sent_count();
+        ASSERT_NO_FATAL_FAILURE(receive(channel, std::move(payload)));
+        ASSERT_EQ(transport.sent_count(), before + 1);
+        const auto ack = tr::decode_frame(transport.last_sent());
+        ASSERT_TRUE(ack);
+        EXPECT_EQ(ack.value().header.channel, channel);
+        const auto opened = cipher->open(ack.value().payload);
+        ASSERT_TRUE(opened);
+        EXPECT_EQ(opened.value(), p::encode_av_sink_ack(session_id).value());
+    };
+
+    std::int64_t now_ms = start_ms;
+    std::vector<std::vector<std::byte>> expected_pcm;
+    const auto advance_to = [&](std::int64_t ms, bool service_video = true) {
+        for (; now_ms <= ms; ++now_ms) {
+            clock.set({now_ms * kMs});
+            if ((now_ms - start_ms) % spacing_ms == 0) {
+                // One chunk of 48 kHz, stereo, 16-bit PCM per source interval.
+                auto& pcm = expected_pcm.emplace_back(33 * 48 * 4);
+                for (std::size_t i = 0; i < pcm.size(); ++i) {
+                    pcm[i] = static_cast<std::byte>((expected_pcm.size() + i) & 0xffU);
+                }
+                ASSERT_NO_FATAL_FAILURE(data(100, 8, now_ms - start_ms, pcm));
+            }
+            if (service_video) {
+                ASSERT_TRUE(outlet.service_pending());
+                ASSERT_NO_FATAL_FAILURE(drain());
+            }
+        }
+    };
+    std::uint64_t ingress = 0;
+    const auto video = [&](std::int64_t phone_ms, std::size_t unit) {
+        ++ingress;
+        ASSERT_NO_FATAL_FAILURE(data(99, -7, phone_ms, std::as_bytes(std::span{fixture[unit].data})));
+        ASSERT_NO_FATAL_FAILURE(drain());
+    };
+
+    for (std::size_t i = 0; i < 10; ++i) {
+        const auto ms = static_cast<std::int64_t>(i) * spacing_ms;
+        ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + ms));
+        ASSERT_NO_FATAL_FAILURE(video(ms, i));
+    }
+
+    const auto request_sent = p::encode(p::VideoFocusNotification{p::VideoFocusMode::projected, true}).value();
+    const auto requests_before = transport.sent_count();
+    // The mapped cases keep the pre-stall clock without a re-anchor: an
+    // expiry at dispatch (from the hold or a socket retry) of an on-time key,
+    // and a 500 ms video-only hold whose oldest frames reach the outlet past
+    // their audio (#411 review: the cutoff is not gated on a recovery state).
+    const bool mapped_expiry = scenario == VideoReplay::mapped_held_expiry ||
+                               scenario == VideoReplay::mapped_pending_expiry;
+    const bool short_hold = scenario == VideoReplay::short_hold;
+    const bool expire_held = scenario == VideoReplay::held_expiry || scenario == VideoReplay::mapped_held_expiry;
+    const bool expire_pending = scenario == VideoReplay::pending_expiry ||
+                                scenario == VideoReplay::mapped_pending_expiry;
+    const bool long_burst = scenario == VideoReplay::fresh_key || scenario == VideoReplay::no_fresh_key ||
+                            scenario == VideoReplay::held_expiry || scenario == VideoReplay::pending_expiry;
+    const bool ambiguous = scenario == VideoReplay::ambiguous || scenario == VideoReplay::ambiguous_untimed_key ||
+                           scenario == VideoReplay::untimed_key_opens;
+    std::optional<std::int64_t> first_content_ms;
+    std::optional<std::uint64_t> recovery_frame;
+    if (long_burst || mapped_expiry || short_hold) {
+        std::size_t next = 10; // the phone frame index after the stall's
+        const auto resume = 10 * spacing_ms + (long_burst ? 2050 : 500);
+        if (long_burst) {
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume));
+            ASSERT_EQ(delivered.size(), 10U);
+            for (std::size_t i = 10; i < 72; ++i) {
+                // A complete stale key at 40 is followed by a real reference chain.
+                ASSERT_NO_FATAL_FAILURE(video(static_cast<std::int64_t>(i) * spacing_ms, i < 40 ? i : i - 40));
+            }
+            next = 72;
+        } else if (short_hold) {
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume));
+            ASSERT_EQ(delivered.size(), 10U);
+            // The held frames (330 .. 825 ms) arrive together, then on time:
+            // 10 .. 19 are past their audio's slot + 80 ms, the rest depend on them.
+            for (; next < 30; ++next) {
+                const auto ms = static_cast<std::int64_t>(next) * spacing_ms;
+                if (ms > resume) { ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + ms)); }
+                ASSERT_NO_FATAL_FAILURE(video(ms, next));
+            }
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + 30 * spacing_ms));
+            EXPECT_EQ(outlet.idr_snapshot().total_requests, 1U);
+            EXPECT_EQ(delivered.size(), 10U);
+        }
+        if (scenario == VideoReplay::fresh_key || short_hold) {
+            first_content_ms = static_cast<std::int64_t>(next) * spacing_ms;
+            recovery_frame = ingress + 1;
+            ASSERT_NO_FATAL_FAILURE(video(*first_content_ms, 0));
+        } else if (expire_held || expire_pending) {
+            const auto key_ms = static_cast<std::int64_t>(next) * spacing_ms;
+            if (mapped_expiry) { ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + key_ms)); }
+            ASSERT_NO_FATAL_FAILURE(video(key_ms, 0));
+            // The frames before an on-time key leave before the socket blocks.
+            if (mapped_expiry) { ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + key_ms + 100)); }
+            socket_blocked = expire_pending;
+            // Retire the dependent tail before pausing at the recovery key's slot.
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + key_ms + 119));
+            // Release 31 ms after the audio slot, once, into a blocked socket.
+            // At expiry the pending AU is only 50 ms old, inside its 67 ms
+            // socket hold, so the generic queue age limit cannot save this case.
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + key_ms + 150, false));
+            if (expire_pending) {
+                ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + key_ms + 151));
+                ASSERT_EQ(outlet.pending_units(), 1U);
+                ASSERT_GT(blocked_sends, 0U);
+            } else {
+                ASSERT_EQ(outlet.delayed_units(), 1U);
+            }
+            EXPECT_EQ(outlet.idr_snapshot().total_requests, 0U);
+            // Let the key become expired before the next release/socket retry.
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + key_ms + 200, false));
+            socket_blocked = false;
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + key_ms + 201));
+            EXPECT_EQ(outlet.idr_snapshot().total_requests, 1U);
+            EXPECT_EQ(delivered.size(), 10U);
+            first_content_ms = static_cast<std::int64_t>(next + 7) * spacing_ms;
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + *first_content_ms));
+            recovery_frame = ingress + 1;
+            ASSERT_NO_FATAL_FAILURE(video(*first_content_ms, 0));
+        } else {
+            ASSERT_NO_FATAL_FAILURE(video(72 * spacing_ms, 32)); // Fresh delta still needs the skipped chain.
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + 73 * spacing_ms));
+            ++ingress;
+            ASSERT_NO_FATAL_FAILURE(data(99, -7, 73 * spacing_ms, wiredtest::kVideoIdr)); // Bare key.
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 79));
+            EXPECT_EQ(outlet.idr_snapshot().total_requests, 0U);
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 80));
+            EXPECT_EQ(outlet.idr_snapshot().total_requests, 1U);
+            EXPECT_EQ(delivered.size(), 10U);
+            first_content_ms = 75 * spacing_ms;
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + *first_content_ms));
+            recovery_frame = ingress + 1;
+            ASSERT_NO_FATAL_FAILURE(video(*first_content_ms, 0));
+        }
+        for (std::size_t i = 1; i <= 4; ++i) {
+            const auto ms = *first_content_ms + static_cast<std::int64_t>(i) * spacing_ms;
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + ms));
+            ASSERT_NO_FATAL_FAILURE(video(ms, i));
+        }
+        ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + *first_content_ms + 1'400));
+        ASSERT_EQ(delivered.size(), 15U);
+        EXPECT_TRUE(delivered[10].key);
+        EXPECT_EQ(delivered[10].frame, *recovery_frame);
+        EXPECT_EQ(delivered[10].release_ns, (start_ms + *first_content_ms + 120) * kMs);
+        for (std::size_t i = 10; i < delivered.size(); ++i) {
+            EXPECT_EQ(delivered[i].content_ns, (start_ms + *first_content_ms +
+                static_cast<std::int64_t>(i - 10) * spacing_ms) * kMs);
+        }
+        EXPECT_EQ(outlet.pacing_stats()->resets, 0U);
+    } else {
+        const auto resume = scenario == VideoReplay::idle ? 4'530 :
+                            ambiguous ? 2'380 :
+                            scenario == VideoReplay::wifi_burst ? 429 : 330;
+        ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume));
+        if (scenario == VideoReplay::ambiguous) {
+            ASSERT_NO_FATAL_FAILURE(video(330, 10));
+            // A repeated timestamp cannot corroborate backlog, but a
+            // self-configuring key ends recovery whatever its timing (#411
+            // review): it starts a new mapping at its arrival, no IDR request.
+            ASSERT_NO_FATAL_FAILURE(video(330, 0));
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 79));
+            EXPECT_EQ(delivered.size(), 10U);
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 80));
+            EXPECT_EQ(outlet.idr_snapshot().total_requests, 0U);
+            ASSERT_NO_FATAL_FAILURE(video(363, 0));
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 113));
+            ASSERT_NO_FATAL_FAILURE(video(396, 1));
+        } else if (scenario == VideoReplay::untimed_key_opens) {
+            // The first AU after the stall is an SPS/PPS/IDR without a phone
+            // time, then untimed dependants (#411 review). The AU that opens
+            // recovery is decided like any other: a self-configuring key
+            // relocks at its arrival, so nothing waits on an IDR request.
+            ASSERT_NO_FATAL_FAILURE(video(kUntimed, 0));
+            for (std::size_t i = 1; i <= 3; ++i) {
+                ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + static_cast<std::int64_t>(i) * spacing_ms));
+                ASSERT_NO_FATAL_FAILURE(video(kUntimed, i));
+            }
+        } else if (scenario == VideoReplay::ambiguous_untimed_key) {
+            // The window ends without corroboration; the requested key and the
+            // frames after it carry no phone time (#411 review). They are shown
+            // at their arrivals; freshness is mapped again only once two
+            // advancing, comparable timestamps come.
+            ASSERT_NO_FATAL_FAILURE(video(330, 10));
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 80));
+            EXPECT_EQ(outlet.idr_snapshot().total_requests, 1U);
+            ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 100));
+            ASSERT_NO_FATAL_FAILURE(video(kUntimed, 0));
+            for (std::size_t i = 1; i <= 4; ++i) {
+                ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 100 + static_cast<std::int64_t>(i) * spacing_ms));
+                ASSERT_NO_FATAL_FAILURE(video(i <= 2 ? kUntimed : resume + 100 + static_cast<std::int64_t>(i) * spacing_ms, i));
+            }
+        } else {
+            for (std::size_t i = 0; i < 4; ++i) {
+                const auto step = static_cast<std::int64_t>(i) * spacing_ms;
+                if (scenario != VideoReplay::wifi_burst) {
+                    ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + step));
+                }
+                const auto pts = scenario == VideoReplay::idle ? resume : scenario == VideoReplay::clock_step ? 780 : 330;
+                ASSERT_NO_FATAL_FAILURE(video(pts + step, scenario == VideoReplay::idle ? i : 10 + i));
+            }
+        }
+        ASSERT_NO_FATAL_FAILURE(advance_to(start_ms + resume + 1'400));
+        EXPECT_EQ(delivered.size(), scenario == VideoReplay::ambiguous ? 13U :
+                                    scenario == VideoReplay::ambiguous_untimed_key ? 15U : 14U);
+        if (scenario == VideoReplay::untimed_key_opens) {
+            ASSERT_GT(delivered.size(), 10U);
+            EXPECT_TRUE(delivered[10].key);
+        }
+        EXPECT_EQ(outlet.pacing_stats()->resets, scenario == VideoReplay::wifi_burst ? 0U : 1U);
+    }
+
+    ASSERT_TRUE(decoder.value().end_of_stream());
+    for (int i = 0; i < 100 && decoded.size() < delivered.size(); ++i) {
+        ASSERT_TRUE(decoder.value().pump(Milliseconds{20}));
+    }
+    std::vector<std::uint64_t> expected_paints;
+    for (const auto& unit : delivered) { expected_paints.push_back(unit.frame); }
+    EXPECT_EQ(decoded, expected_paints);
+    EXPECT_EQ(ingress, outlet.ingress_units());
+    EXPECT_EQ(audio.payloads, expected_pcm);
+    ASSERT_EQ(audio.headers.size(), expected_pcm.size());
+    for (std::size_t i = 0; i < audio.headers.size(); ++i) {
+        const auto ms = static_cast<std::int64_t>(i) * spacing_ms;
+        EXPECT_EQ(audio.headers[i].timestamp.count, (start_ms + ms) * kMs);
+        EXPECT_EQ(audio.headers[i].peer_timestamp_us, static_cast<std::uint64_t>(phone_base_us + ms * 1'000));
+    }
+    std::uint64_t requests = 0;
+    for (std::size_t i = requests_before; i < transport.sent_frames().size(); ++i) {
+        const auto reply = tr::decode_frame(transport.sent_frames()[i]);
+        ASSERT_TRUE(reply);
+        if (reply.value().header.channel == 99 && cipher->open(reply.value().payload).value() == request_sent) {
+            ++requests;
+        }
+    }
+    const auto expected_requests = scenario == VideoReplay::no_fresh_key || short_hold ||
+        scenario == VideoReplay::ambiguous_untimed_key || expire_held || expire_pending ? 1U : 0U;
+    EXPECT_EQ(requests, expected_requests);
+    EXPECT_EQ(outlet.idr_snapshot().total_requests, expected_requests);
+    EXPECT_EQ(outlet.idr_snapshot().episode_requests, 0U);
+    for (const auto* freshness : {"null", "\"mapped\""}) {
+        const auto record = std::string{"{\"event\":\"video_freshness\",\"freshness\":"} + freshness + "}";
+        // Only untimed AUs follow: freshness stays unknown.
+        const bool mapped_again = scenario != VideoReplay::untimed_key_opens || freshness[0] == 'n';
+        EXPECT_EQ(std::count(logs.begin(), logs.end(), record), (long_burst || ambiguous) && mapped_again ? 1 : 0);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(StallReplay, LateVideoReplay,
+    testing::Values(VideoReplay::fresh_key, VideoReplay::no_fresh_key, VideoReplay::idle,
+                    VideoReplay::clock_step, VideoReplay::wifi_burst, VideoReplay::ambiguous,
+                    VideoReplay::held_expiry, VideoReplay::pending_expiry, VideoReplay::short_hold,
+                    VideoReplay::mapped_held_expiry, VideoReplay::mapped_pending_expiry,
+                    VideoReplay::ambiguous_untimed_key, VideoReplay::untimed_key_opens),
+    ([](const testing::TestParamInfo<VideoReplay>& param) {
+        constexpr std::array names{"FreshKey", "NoFreshKey", "Idle", "ClockStep", "WifiBurst", "Ambiguous",
+                                   "HeldExpiry", "PendingExpiry", "ShortHold", "MappedHeldExpiry",
+                                   "MappedPendingExpiry", "AmbiguousUntimedKey", "UntimedKeyOpens"};
+        return names.at(static_cast<std::size_t>(param.param));
+    }));
 
 // #256 review: av_role_offset_ms is the audio mapping minus the mean (stamp -
 // phone time) of the frames released since the record before, and "null" for
@@ -3624,7 +4208,10 @@ TEST(WiredReceiver, RoleOffsetWaitsForBothRolesAfterSubTwoSecondVideoClockSteps)
                                   Step{-100, 170}, Step{-350, 500}}) {
         SCOPED_TRACE(::testing::Message{} << "step " << step << " ms, gap " << gap << " ms");
         PacedOutlet f{true};
-        f.outlet.set_presentation_delay(50ms);
+        // A hold that keeps the stepped frames (up to 383 ms past the old
+        // mapping) inside the #259 freshness cutoff: these frames carry no
+        // key, so a cutoff drop would freeze video for the rest of the test.
+        f.outlet.set_presentation_delay(350ms);
         std::uint64_t phone = 50'000'000;
         const auto original_audio = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
         std::optional<std::uint64_t> audio{original_audio};
@@ -3671,10 +4258,66 @@ TEST(WiredReceiver, RoleOffsetWaitsForBothRolesAfterSubTwoSecondVideoClockSteps)
     }
 }
 
+// #411 review: late-video recovery re-anchors the video clock (a relock at a
+// self-configuring key, or the window's timeout). Like any re-anchor it cannot
+// publish a numeric role offset until audio corroborates the new basis: after
+// 4.2 s of idle video, a resumed key whose phone time stepped back 350 ms was
+// reported as -270 ms instead of null.
+TEST(WiredReceiver, RoleOffsetWaitsForAudioAfterARecoveryRelock) {
+    using namespace std::chrono_literals;
+    const std::vector<std::byte> key{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x67},
+                                     std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x68}, std::byte{1}, std::byte{0}, std::byte{0}, std::byte{1},
+                                     std::byte{0x65}, std::byte{1}};
+    for (const auto hold : {50ms, 120ms}) {
+        SCOPED_TRACE(hold.count());
+        PacedOutlet f{true};
+        f.outlet.set_presentation_delay(hold);
+        std::uint64_t phone = 50'000'000;
+        const auto original_audio = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
+        std::optional<std::uint64_t> audio{original_audio};
+        f.outlet.set_audio_mapping_source([&] { return audio; });
+        const auto run = [&](int frames) {
+            for (int n = 0; n < frames; ++n) {
+                ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+                ASSERT_NO_FATAL_FAILURE(f.advance(33));
+                phone += 33'000;
+            }
+        };
+        ASSERT_NO_FATAL_FAILURE(run(65));
+        ASSERT_EQ(f.outlet.role_offset_ms(), "80");
+        ASSERT_NO_FATAL_FAILURE(f.advance(4'200));
+        phone += (4'200 - 350) * 1'000;
+        const auto shown = f.released.size();
+        const auto before = f.outlet.role_offset_report().first;
+        ASSERT_NO_FATAL_FAILURE(f.frame(phone, 0, key));
+        ASSERT_NO_FATAL_FAILURE(f.advance(33));
+        phone += 33'000;
+        auto last_report = before;
+        for (int n = 0; n < 120; ++n) {
+            ASSERT_NO_FATAL_FAILURE(run(1));
+            const auto [count, offset] = f.outlet.role_offset_report();
+            if (count != last_report) {
+                EXPECT_EQ(offset, "null");
+                last_report = count;
+            }
+        }
+        EXPECT_GT(f.released.size(), shown + 100); // the key relocked and video resumed
+        EXPECT_GE(last_report, before + 3);
+        EXPECT_EQ(f.outlet.idr_snapshot().total_requests, 0U);
+        // Audio that moved with the video corroborates the new basis.
+        audio = original_audio + 350 * kMs;
+        ASSERT_NO_FATAL_FAILURE(run(60));
+        EXPECT_EQ(f.outlet.role_offset_ms(), "80");
+    }
+}
+
 TEST(WiredReceiver, RoleOffsetFollowsASustainedVideoPathDelayWithContinuousPhoneTime) {
     using namespace std::chrono_literals;
     PacedOutlet f{true};
-    f.outlet.set_presentation_delay(50ms);
+    // Inside the #259 freshness cutoff while the envelope follows the 180 ms
+    // delay: these frames carry no key to resume at after a cutoff drop.
+    f.outlet.set_presentation_delay(350ms);
     std::uint64_t phone = 50'000'000;
     const auto audio = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
     f.outlet.set_audio_mapping_source([&] { return std::optional{audio}; });

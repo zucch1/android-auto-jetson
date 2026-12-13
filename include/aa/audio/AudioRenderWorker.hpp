@@ -98,6 +98,12 @@ public:
     // newest write instead, which pulsesink accepts up to ~200 ms ahead, held
     // frames for future audio's offset (window 12's startup pair, P2-5).
     [[nodiscard]] std::chrono::nanoseconds playout_offset_at(core::Nanoseconds content) const;
+    // playout_offset_at(content) when a playout write of this session really
+    // holds content time `content` (a reported write's content interval, or
+    // the write the sink holds now, lossless); nothing when it is only
+    // extrapolated (across a gap, past the newest write or before the first).
+    // The slot that content's audio really plays in. Any thread.
+    [[nodiscard]] std::optional<std::chrono::nanoseconds> covered_playout_offset(core::Nanoseconds content) const;
     // Lossless playout: these are the offsets the sink really plays with
     // (WriteCompletion::endpoint_offset), and while a write is blocked past its
     // slot the content it holds, and everything after it, is not due before the
@@ -442,7 +448,7 @@ private:
     // The write the sink holds now (lossless).
     struct InFlightWrite final {
         std::int64_t scheduled;
-        std::int64_t content_start;
+        PlayoutWrite write; // content interval and planned offsets
     };
     std::optional<InFlightWrite> write_in_flight_; // under playout_mutex_
     // How far ahead of now content behind a blocked write is kept due: more
@@ -491,6 +497,13 @@ private:
     bool router_busy_{};
     std::uint64_t playout_retimes_logged_{};
     [[nodiscard]] std::chrono::nanoseconds recorded_offset_locked(core::Nanoseconds content) const;
+    [[nodiscard]] std::chrono::nanoseconds playout_offset_locked(core::Nanoseconds content) const;
+    // The write (in flight, or reported) that holds `content`; null if none.
+    [[nodiscard]] const PlayoutWrite* covering_write_locked(core::Nanoseconds content) const;
+    // While the write in flight is blocked past its slot: the least offset
+    // content at or after its start can still have.
+    [[nodiscard]] std::optional<std::int64_t> blocked_floor_locked(core::Nanoseconds content) const;
+    [[nodiscard]] static std::int64_t offset_within(const PlayoutWrite& write, std::int64_t t);
     void clear_playout_writes();
     std::optional<core::Nanoseconds> step_started_;
     core::Nanoseconds step_entered_{}; // step_started_ on the real monotonic clock

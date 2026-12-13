@@ -154,6 +154,12 @@ inline void configure_video_hold(wired_receiver::VideoOutlet& video,
     video_hold_out = video_delay(options.video_delay_ms, options.audio_playout_ms);
     follow_out = !options.video_delay_ms && options.audio_playout_ms > 0;
     video.set_phone_pacing(options.video_pacing);
+    // The freshness cutoff judges a frame against the slot its audio really
+    // plays in, where a playout write holds the content; matched or fixed
+    // hold alike (#259).
+    video.set_audio_slot_source([&audio](core::Nanoseconds content) {
+        return audio.covered_playout_offset(content);
+    });
     if (options.video_pacing) {
         video.set_audio_mapping_source([&audio] { return audio.take_media_mapping(); });
     }
