@@ -147,7 +147,7 @@ def test_collector_capture_with_a_dropped_tail_record_reports_unknown_loss() -> 
     for key in KEYS:
         assert doc["metrics"][key]["value"] is None and doc["metrics"][key]["status"] == "INFORMATIONAL"
     assert not any(name.startswith("audio_catch_up") for name in doc["blocked_on"]), doc["blocked_on"]
-    assert not schema.validate(doc, schema.load_schema(schema.SCHEMA_V3))
+    assert not schema.validate(doc, schema.load_schema(schema.SCHEMA_V4))
     # A dropped middle record is restored end to end.
     restored = collect([*lines[:4], DROP, *lines[5:]])
     assert restored["events"]["audio_catch_up_frames"] == BURST_FRAMES, restored["events"]
@@ -254,7 +254,7 @@ def test_collector_capture_replays_catch_up_into_the_report() -> None:
     # Given the receiver log of a stall burst survived by catch-up, no bypass.
     capture = collect(burst_lines())
     # When the collector writes its capture.
-    assert capture["schema"] == "aa-projection-perf-capture/3"
+    assert capture["schema"] == "aa-projection-perf-capture/4"
     events = capture["events"]
     # Then the capture carries the loss in frames and ms, apart from the stall counters.
     assert events["audio_catch_up_events"] == 12, events
@@ -270,7 +270,7 @@ def test_collector_capture_replays_catch_up_into_the_report() -> None:
     assert doc["metrics"]["audio_stall_dropped_chunks"]["value"] == 0
     assert "audio_catch_up_ms" not in {v["metric"] for v in doc["violations"]}
     assert not any(name.startswith("audio_catch_up") for name in doc["blocked_on"]), doc["blocked_on"]
-    assert not schema.validate(doc, schema.load_schema(schema.SCHEMA_V3))
+    assert not schema.validate(doc, schema.load_schema(schema.SCHEMA_V4))
 
 
 def test_a_drop_notice_read_only_at_shutdown_leaves_the_totals_unknown() -> None:
@@ -287,7 +287,7 @@ def test_a_drop_notice_read_only_at_shutdown_leaves_the_totals_unknown() -> None
     for key in KEYS:
         assert doc["metrics"][key]["value"] is None and doc["metrics"][key]["status"] == "INFORMATIONAL"
     assert not any(name.startswith("audio_catch_up") for name in doc["blocked_on"]), doc["blocked_on"]
-    assert not schema.validate(doc, schema.load_schema(schema.SCHEMA_V3))
+    assert not schema.validate(doc, schema.load_schema(schema.SCHEMA_V4))
     # A notice of no loss at shutdown, or none at all, keeps the exact totals.
     for clean in ('{"event":"media_telemetry_dropped","rate_limited":0,"backpressure":0}\n', ""):
         kept = collect(lines, shutdown=clean)

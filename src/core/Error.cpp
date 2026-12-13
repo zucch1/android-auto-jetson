@@ -72,6 +72,7 @@ std::string_view Error::message() const noexcept {
     case ErrorCode::helper_unavailable: return "system helper unavailable";
     case ErrorCode::helper_rejected: return "system helper rejected request";
     case ErrorCode::helper_protocol_mismatch: return "system helper protocol mismatch";
+    case ErrorCode::helper_revocation_pending: return "revocation pending";
     }
     return "unknown error";
 }
@@ -144,6 +145,7 @@ std::string_view to_string(ErrorCode code) noexcept {
     case ErrorCode::helper_unavailable: return "helper_unavailable";
     case ErrorCode::helper_rejected: return "helper_rejected";
     case ErrorCode::helper_protocol_mismatch: return "helper_protocol_mismatch";
+    case ErrorCode::helper_revocation_pending: return "helper_revocation_pending";
     }
     return "unknown";
 }

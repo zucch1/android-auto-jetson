@@ -94,28 +94,26 @@ class ComposedSurface(Surface):
         assert time.monotonic() - started < 1.15
 
     def forget_after_ap_shutdown(self, phone: int, *, require_initial_timeout: bool = False) -> None:
-        """Finish a committed forget if the AP worker outlives the first reply."""
-        def complete() -> bool:
-            try:
-                self.forget(phone)
-                return True
-            except GLib.Error as error:
-                if (not error.matches(Gio.dbus_error_quark(), Gio.DBusError.FAILED)
-                        or error.message != "GDBus.Error:org.freedesktop.DBus.Error.Failed: system helper unavailable"
-                        or command(self.receiver, f"progress {phone}").split()[0] != "0"):
-                    raise
-                return False
+        """Finish a committed forget when the AP worker outlives the first reply."""
+        timed_out = False
+        try:
+            self.forget(phone)
+        except GLib.Error as error:
+            if (not error.matches(Gio.dbus_error_quark(), Gio.DBusError.FAILED)
+                    or error.message != "GDBus.Error:org.freedesktop.DBus.Error.Failed: revocation pending"
+                    or command(self.receiver, f"progress {phone}").split()[0] != "0"):
+                raise
+            timed_out = True
 
-        finished = complete()
         if require_initial_timeout:
-            assert not finished, "ForgetPhone succeeded before the injected AP shutdown delay"
-        if finished:
+            assert timed_out, "ForgetPhone succeeded before the injected AP shutdown delay"
+        if not timed_out:
             return
 
         # The helper keeps rotating credentials and shutting down after its
-        # 250 ms reply deadline. A new call resumes the recorded revocation
-        # and can succeed only after the real helper confirms completion.
-        wait(complete)
+        # 250 ms reply deadline; the receiver's refresh loop finishes the
+        # pending AP revocation by itself without a second ForgetPhone (#371).
+        wait(lambda: command(self.receiver, "pending-revocations") == "0")
 
 
 def ap_complete_bond_pending(surface: ComposedSurface) -> None:
@@ -140,18 +138,17 @@ def ap_complete_bond_pending(surface: ComposedSurface) -> None:
 def bond_complete_ap_pending(surface: ComposedSurface) -> None:
     phone = surface.approve_and_acquire()
     command(surface.nm, "fail-stop")
-    surface.forget_error(phone, "system helper unavailable")
+    surface.forget_error(phone, "revocation pending")
     assert surface.state()["removed"] == []  # kept (shared adapter, #136)
     assert surface.nm_state()["quarantined"] and surface.nm_state()["table"]
     for _ in range(2):
-        surface.forget_error(phone, "system helper unavailable")
+        surface.forget_error(phone, "revocation pending")
         assert command(surface.receiver, f"progress {phone}") == "0 1"
         assert surface.state()["removed"] == []
         assert surface.nm_state()["starts"] == 1
     command(surface.nm, "allow-stop")
     wait(lambda: not surface.nm_state()["table"])
-    surface.forget(phone)
-    assert command(surface.receiver, "pending-revocations") == "0"
+    wait(lambda: command(surface.receiver, "pending-revocations") == "0")
     assert surface.state()["removed"] == []
     print("PASS composed_bond_ack_ap_retries_never_remove_the_bond", flush=True)
 
@@ -178,8 +175,7 @@ def durability_and_precommit(surface: ComposedSurface) -> None:
     command(surface.nm, "allow-stop")
     command(surface.mock, "allow-remove")
     wait(lambda: not surface.nm_state()["table"])
-    surface.forget_error(phone, "Trust store replaced; crash durability unconfirmed.")
-    assert command(surface.receiver, "pending-revocations") == "0"
+    wait(lambda: command(surface.receiver, "pending-revocations") == "0")
     assert surface.state()["removed"] == []  # the forgotten bond is kept (shared adapter, #136)
     print("PASS composed_precommit_no_effects_and_703_wins_every_failed_retry", flush=True)
 
@@ -343,11 +339,34 @@ def pending_bind_survives_lease_owner_forget(surface: ComposedSurface) -> None:
     print("PASS composed_pending_bind_survives_lease_owner_forget", flush=True)
 
 
+def slow_ap_revoke_reenrol_without_retry(surface: ComposedSurface) -> None:
+    # Given: an approved wireless phone with an active AP and slow NM deactivation (500 ms, #371).
+    phone = surface.approve_and_acquire()
+    before = surface.nm_state()["deactivations"]
+    command(surface.nm, "delay-stop")
+    # When: ForgetPhone runs once; trust is removed while AP shutdown outlives the 250 ms budget.
+    surface.forget_error(phone, "revocation pending")
+    assert surface.phone() == 0
+    assert command(surface.receiver, "pending-revocations") == "1"
+    # Then: the receiver finishes the pending AP revocation by itself with no extra rotation,
+    # and re-adding the same phone works without a second ForgetPhone or restart.
+    wait(lambda: command(surface.receiver, "pending-revocations") == "0")
+    assert not surface.nm_state()["active"] and not surface.nm_state()["table"]
+    assert surface.nm_state()["deactivations"] == before + 1
+    command(surface.mock, "unpaired")
+    request = surface.request()
+    surface.confirm(request)
+    assert surface.phone() not in (0, phone)
+    assert surface.nm_state()["deactivations"] == before + 1
+    print("PASS composed_slow_ap_revoke_finishes_automatically_and_allows_reenrolment", flush=True)
+
+
 def main() -> None:
     build = Path(sys.argv[1]).resolve()
     for scenario in (ap_complete_bond_pending, bond_complete_ap_pending, durability_and_precommit, wired_ap_only,
                      cleanup_and_unregister, unregister_after_wired_revoke, cancel_after_wired_revoke,
-                     consumer_loss_after_wired_revoke, pending_bind_survives_other_phone_forget,
+                     consumer_loss_after_wired_revoke, slow_ap_revoke_reenrol_without_retry,
+                     pending_bind_survives_other_phone_forget,
                      pending_ap_survives_other_phone_forget, pending_bind_survives_lease_owner_forget):
         with tempfile.TemporaryDirectory(prefix="cmp-", dir=build) as temporary:
             with contextlib.ExitStack() as stack:

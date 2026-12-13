@@ -102,6 +102,7 @@ enum class ErrorCode : std::uint16_t {
     helper_unavailable = 1000,
     helper_rejected = 1001,
     helper_protocol_mismatch = 1002,
+    helper_revocation_pending = 1003,
 };
 
 // Maps a code to its module domain by numeric band.

@@ -45,7 +45,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
                 audio_config(options.audio_backend,
                              aa::core::Nanoseconds{options.audio_catch_up_watermark_ms * 1'000'000LL},
                              aa::core::Nanoseconds{options.audio_playout_ms * 1'000'000LL}),
-                audio_telemetry(),
+                audio_telemetry(options.diagnostic_timing),
                 aa::audio::AudioRouter::open,
                 aa::audio::AudioRenderWorker::monotonic_now,
                 aa::audio::AudioRenderWorker::kDefaultAckReleaseDrainTimeout,
@@ -96,7 +96,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
             if (settings) settings->end_session();
         }
     } end_runtime_session{runtime_settings};
-    Media media{audio_sink, video_max_unacked};
+    Media media{audio_sink, video_max_unacked, options.diagnostic_timing};
     const aa::tools::PlayoutOptions playout_options{
         options.audio_playout_ms, options.audio_catch_up_watermark_ms,
         runtime_settings ? runtime_settings->video_delay_ms(kWireless) : options.video_delay_ms,

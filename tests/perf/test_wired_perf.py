@@ -337,7 +337,7 @@ def _collect(tmp: Path, state_dir: Path, seconds: int, env: dict | None = None) 
 def as_v2(path: Path) -> Path:
     """Report a collector capture under the historical v2 contract (A/V max <= 50 ms).
 
-    The collector writes capture /3; v2 captures stay reportable under their own
+    The collector writes capture /4; v2 captures stay reportable under their own
     budgets (#137), so the v2 budget paths keep their regression coverage.
     """
     doc = json.loads(path.read_text(encoding="utf-8"))
@@ -357,8 +357,9 @@ def case_collector(tmp: Path) -> None:
     capture_path = tmp / "capture.json"
     capture_path.write_text(res.stdout, encoding="utf-8")
     capture = load(capture_path)
-    assert capture["schema"] == "aa-projection-perf-capture/3"
+    assert capture["schema"] == "aa-projection-perf-capture/4"
     assert set(capture["av_series"]) == {"pair_t_ns", "pair_skew_ns", "audio_intervals_ns"}
+    assert capture["av_same_content_series"] == {"pacing": "arrival", "unusable": 0, "offsets": []}
     assert capture["workload"] == {"kind": "none"}
     assert len(capture["samples"]) >= 2, capture["samples"]
     assert all(s["receiver_rss_mb"] and s["receiver_rss_mb"] > 0 for s in capture["samples"])
@@ -373,7 +374,7 @@ def case_collector(tmp: Path) -> None:
     live_out = tmp / "live.json"
     assert report(capture_path, live_out).returncode == 3, "a live capture without gated metrics must BLOCK"
     unmeasured = load(live_out)
-    assert unmeasured["verdict"] == "BLOCKED" and unmeasured["schema"] == "aa-projection-perf/3"
+    assert unmeasured["verdict"] == "BLOCKED" and unmeasured["schema"] == "aa-projection-perf/4"
     assert unmeasured["metrics"]["av_coverage_pct"]["status"] == "UNAVAILABLE"
     # v2 (history): the same capture without gated metrics BLOCKS, as before.
     v2_out = tmp / "live-v2.json"

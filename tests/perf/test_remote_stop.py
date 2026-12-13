@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -37,6 +38,12 @@ COLLECTOR_DIR = ROOT / "tools/perf"
 FAKE_RECEIVER = ROOT / "tests/perf/fixtures/wired_perf/fake_receiver.py"
 PHONE = "TESTPHONE01"
 A, B = "a" * 64, "b" * 64
+RUN_LOGS = {
+    "receiver.log": '{"event":"log_complete"}\n',
+    "display.log": "display diagnostics\n",
+    "receiver-pacing-fixture.jsonl": '{"event":"receiver_pacing"}\n',
+    "display-pacing-fixture.jsonl": '{"event":"display_pacing"}\n',
+}
 
 SSH = r"""#!/usr/bin/env bash
 # FAKE_SSH_IGNORE_TERM models an ssh client that ignores TERM (timeout -k then KILLs it).
@@ -48,11 +55,40 @@ case "$cmd" in
         run_file="$(sed -n "s/.*--run-file '\([^']*\)'.*/\1/p" <<<"$cmd")"
         cat >/dev/null  # the collector source
         # The remote side: its own session, as under sshd.
-        setsid "$FAKE_REMOTE" "$run_file" </dev/null &
+        pacing=""
+        [[ "$cmd" != *" --video-pacing"* ]] || pacing=1
+        FAKE_VIDEO_PACING="$pacing" setsid "$FAKE_REMOTE" "$run_file" </dev/null &
         wait "$!"
         exit $? ;;
     "bash -s -- "*) eval "$cmd"; exit $? ;;
-    *sha256sum*aa-wired-receiver*) printf '%s  r\n' "$HASH_A"; exit 0 ;;
+    "test -d "*"printf 'end"*)
+        state_dir="$(sed -n "s/.*--state-dir '\([^']*\)'.*/\1/p" "$SSH_LOG" | head -1)"
+        [[ -n "$state_dir" && "$cmd" == *"'$state_dir'"* ]] || exit 1
+        target="$FAKE_REMOTE_MARKS/../target-logs"
+        case "${FAKE_LOG_EXPORT:-}" in
+            paused)
+                touch "$FAKE_REMOTE_MARKS/copy_started"
+                until [[ -e "$FAKE_REMOTE_MARKS/resume_copy" ]]; do sleep 0.05; done ;;
+            timeout)
+                printf 'display.log 100\npartial'
+                sleep 60 ;;
+        esac
+        # Run the real remote protocol with an isolated destination.
+        rm() {
+            if [[ -n "${FAKE_LOCAL_LOG:-}" ]]; then
+                cmp "$target/receiver.log" "$FAKE_LOCAL_LOG" || return 1
+                for dir in "${FAKE_LOCAL_LOG%-receiver.log}"-*-logs; do
+                    diff -r "$target" "$dir" || return 1
+                done
+            fi
+            if [[ -n "${FAKE_LOCAL_LOG_DIR:-}" ]]; then
+                diff -r "$target" "$FAKE_LOCAL_LOG_DIR" || return 1
+            fi
+            [[ "${FAKE_LOG_EXPORT:-}" != retire-failed ]] || return 10
+            command rm "$@"
+        }
+        eval "${cmd//"$state_dir"/"$target"}"; exit $? ;;
+    *sha256sum*aa-wired-receiver*|*sha256sum*aa-wireless-receiver*) printf '%s  r\n' "$HASH_A"; exit 0 ;;
     *sha256sum*aa-dummy-display*) printf '%s  d\n' "$HASH_B"; exit 0 ;;
     *"adb devices -l"*) printf 'List of devices attached\n%s device usb:1-2.1 model:FAKE\n' "$PHONE"; exit 0 ;;
     *xrandr* | *drm*) printf 'connected\n'; exit 0 ;;
@@ -77,13 +113,22 @@ if run_file:  # (a launcher without --run-file still starts the remote side)
                   "phone TESTPHONE01\nmedia_package org.example.player\n")
 def mark(name):
     open(os.path.join(marks, name), "w").write(str(os.getpid()))
-def on_term(*_):
-    mark("cleanup_began")
-    if mode == "hung":
-        while True:
-            time.sleep(1)
-    time.sleep(1)
+def finish():
     mark("restored")
+    directory = os.path.join(marks, "../target-logs")
+    os.makedirs(directory, exist_ok=True)
+    if os.environ.get("FAKE_LOG_EXPORT") != "missing":
+        with open(os.path.join(directory, "receiver.log"), "w") as log:
+            log.write('{"event":"log_complete"}\n')
+    with open(os.path.join(directory, "display.log"), "w") as log:
+        log.write("display diagnostics\n")
+    if os.environ.get("FAKE_VIDEO_PACING"):
+        for kind in ("receiver", "display"):
+            with open(os.path.join(directory, f"{kind}-pacing-fixture.jsonl"), "w") as log:
+                log.write('{"event":"' + kind + '_pacing"}\n')
+    if os.environ.get("FAKE_LOG_EXPORT") == "unsupported":
+        # An unexpected entry can appear after a valid file in the stream.
+        os.mkdir(os.path.join(directory, "z-unsupported"))
     if run_file:
         # As the real collector: the cleanup report, then the acknowledgement.
         report = os.environ.get("FAKE_REMOTE_CLEANUP", "")
@@ -91,7 +136,20 @@ def on_term(*_):
             with open(run_file + ".cleanup", "w") as out:
                 out.write(report + "\n" if report else "")
         os.unlink(run_file)
+
+def on_term(*_):
+    mark("cleanup_began")
+    if mode == "hung":
+        while True:
+            time.sleep(1)
+    time.sleep(1)
+    finish()
     sys.exit(3)
+
+if mode == "finished":
+    finish()
+    sys.exit(0)
+
 if mode == "adb-stall":
     # The measurement ends; the cleanup's adb command then stalls far past the
     # cleanup budget, and the stalled collector ignores TERM meanwhile.
@@ -158,8 +216,12 @@ def stop_launcher_mid_stage(mode: str, ack_seconds: str = "30", **extra_env: str
                "FAKE_REMOTE_MARKS": str(marks), "FAKE_REMOTE_MODE": mode,
                "FAKE_ADB_LOG": str(root / "adb.log"), "HASH_A": A, "HASH_B": B, "PHONE": PHONE,
                "AA_REMOTE_STOP_ACK_S": ack_seconds, **extra_env}
+        stage_logs = root / "stage-1800s-logs"
+        stage_logs.mkdir(mode=0o700)
+        env["SOAK_STATE_DIR"] = str(stage_logs)
+        env["FAKE_LOCAL_LOG_DIR"] = str(stage_logs)
         launcher = subprocess.Popen(
-            ["bash", str(LAUNCHER), "--mode", "wired", "--duration", "1800s",
+            ["bash", str(LAUNCHER), "--mode", "wired", "--duration", "1800s", "--video-pacing",
              "--out", str(root / "out.json"), "--media-uri", "file:///sdcard/Music/fixture.opus",
              "--media-component", "org.example.player/.Play", "--phone-serial", PHONE,
              "--drive-smoke", str(smoke_record)],
@@ -178,8 +240,12 @@ def stop_launcher_mid_stage(mode: str, ack_seconds: str = "30", **extra_env: str
                 outcome = chain.stop_group(launcher)
             output = launcher.stdout.read()
             time.sleep(0.5)  # a remote side that survived the stop is still alive now
+            receiver_log = stage_logs / "receiver.log"
             return {"outcome": outcome, "rc": launcher.returncode, "output": output,
+                    "receiver_log": receiver_log.read_text() if receiver_log.exists() else None,
                     "elapsed": time.monotonic() - started,
+                    "logs": {f.name: f.read_text() for f in stage_logs.iterdir()},
+                    "target_logs_left": (root / "target-logs").exists(),
                     "remote_alive": alive(remote_pid), "run_file": run_file,
                     "run_file_left": run_file is not None and Path(run_file).exists(),
                     "marks": sorted(path.name for path in marks.iterdir()),
@@ -207,6 +273,9 @@ def test_a_chain_stop_reaches_the_remote_collector_and_waits_for_its_cleanup() -
     assert seen["elapsed"] >= 1.0, seen
     assert any(line.startswith("bash -s -- '/tmp/aa-perf-run-") for line in seen["ssh"]), seen["ssh"]
     assert seen["adb"] == [], "the collector restored the phone itself; no fallback restore"
+    assert seen["receiver_log"] == '{"event":"log_complete"}\n', seen
+    assert seen["logs"] == RUN_LOGS, seen
+    assert not seen["target_logs_left"], seen
 
 
 def test_a_hung_remote_collector_is_killed_and_the_phone_restored_anyway() -> None:
@@ -286,7 +355,9 @@ def run_launcher_past_its_budget(mode: str, stop_budgets: bool = False, **extra_
         elapsed = time.monotonic() - started
         remote_pid = int((marks / "started").read_text()) if (marks / "started").exists() else None
         adb_child = int((marks / "adb_child").read_text()) if (marks / "adb_child").exists() else None
+        receiver_log = root / "out-receiver.log"
         seen = {"rc": run.returncode, "output": run.stdout + run.stderr, "elapsed": elapsed,
+                "receiver_log": receiver_log.read_text() if receiver_log.exists() else None,
                 "stop_limit": stop_limit,
                 "remote_alive": remote_pid is not None and alive(remote_pid),
                 "adb_child_alive": adb_child is not None and alive(adb_child),
@@ -302,6 +373,7 @@ def run_launcher_past_its_budget(mode: str, stop_budgets: bool = False, **extra_
 def test_a_collector_timeout_runs_the_remote_stop() -> None:
     # Given a remote collector still running when the ssh bound expires (exit 124).
     seen = run_launcher_past_its_budget("clean")
+    assert seen["receiver_log"] == '{"event":"log_complete"}\n', seen
     # Then the launcher stopped it on the target and confirmed its cleanup, and
     # the stage is BLOCKED collector_timeout (never collector_failed, never PASS).
     assert "the ssh bound of 5 s expired" in seen["output"], seen["output"]
@@ -348,9 +420,142 @@ def test_an_acknowledged_stop_relays_the_collectors_cleanup_failures() -> None:
             in seen["output"]), seen["output"]
     assert "the remote stop reported a failure (rc 1)" in seen["output"], seen["output"]
     assert not seen["remote_alive"] and seen["rc"] == 143, seen
+    assert seen["target_logs_left"] and "stop unconfirmed" in seen["output"], seen
     # A collector that acknowledges without any cleanup report is not clean either.
     seen = stop_launcher_mid_stage("clean", FAKE_REMOTE_NO_REPORT="1")
     assert "cleanup_not_reported" in seen["output"], seen["output"]
+
+
+DIAGNOSTIC_OPTIONS = ("--diagnostic-timing", "--audio-max-unacked", "7", "--video-max-unacked", "8")
+
+
+def finished_stage(root: Path, export: str = "", *, wireless: bool = False,
+                   pacing: bool = False) -> subprocess.Popen:
+    bin_dir = stubs(root)
+    marks = root / "marks"
+    marks.mkdir()
+    smoke_record = root / "smoke.json"
+    record = {
+        "schema": smoke.SCHEMA, "verdict": "PASS", "display_exit": 0,
+        "duration_s": 600, "video_profiles": None,
+        "finished_utc": datetime.now(timezone.utc).isoformat(), "phone_serial": PHONE,
+        "configuration": dict(smoke.DEFAULT_CONFIGURATION),
+        "binaries": {"receiver": {"sha256": A}, "display": {"sha256": B}},
+    }
+    transport_args = ["--mode", "wired"]
+    if wireless:
+        clean = {"readable": True, "phone_attached": True, "aoa_attached": False}
+        power = {"usb_powered": True, "level": 80, "status": 2, "temperature_c": 29.0}
+        record.update(transport="wireless", phone_id=7, ap_interface="wlan0", ap_channel=36,
+                      link={"phone_usb_cabled": True, "adb_bound": True, "adb_bound_after": True,
+                            "phone_power": {"before": power, "after": power},
+                            "host_usb": {"before": clean, "after": clean,
+                                         "during": [{**clean, "t_s": t} for t in range(10, 601, 10)]}})
+        transport_args = ["--mode", "wireless", "--phone-id", "7", "--ap-interface", "wlan0",
+                          "--store", str(root / "approved-phones.json"), *DIAGNOSTIC_OPTIONS]
+    smoke_record.write_text(json.dumps(record))
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "AA_PERF_HOST": "fake.local", "AA_DISPLAY": ":0",
+           "SSH_LOG": str(root / "ssh.log"), "FAKE_REMOTE": str(bin_dir / "fake-remote"),
+           "FAKE_REMOTE_MARKS": str(marks), "FAKE_REMOTE_MODE": "finished",
+           "FAKE_ADB_LOG": str(root / "adb.log"), "HASH_A": A, "HASH_B": B, "PHONE": PHONE,
+           "FAKE_LOG_EXPORT": export, "FAKE_LOCAL_LOG": str(root / "out-receiver.log")}
+    launcher = LAUNCHER
+    if export == "timeout":
+        launcher = short_budget_launcher(root)
+        text = launcher.read_text()
+        assert "RUN_LOG_SSH_TIMEOUT_S=300\n" in text
+        launcher.write_text(text.replace("RUN_LOG_SSH_TIMEOUT_S=300\n",
+                                         "RUN_LOG_SSH_TIMEOUT_S=2\n"))
+    return subprocess.Popen(
+        ["bash", str(launcher), *transport_args, *(["--video-pacing"] if pacing else []),
+         "--duration", "1s",
+         "--out", str(root / "out.json"), "--media-uri", "file:///sdcard/Music/fixture.opus",
+         "--media-component", "org.example.player/.Play", "--phone-serial", PHONE,
+         "--drive-smoke", str(smoke_record)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, start_new_session=True)
+
+
+def test_a_failed_export_cannot_leave_a_previous_runs_sidecar() -> None:
+    for export, message in (("missing", "receiver log export missing"),
+                            ("timeout", "run log export failed (rc 124)"),
+                            ("unsupported", "run log export failed (rc 1)")):
+        with tempfile.TemporaryDirectory(prefix="remote-log-rerun-") as directory:
+            root = Path(directory)
+            sidecar = root / "out-receiver.log"
+            sidecar.write_text('{"event":"log_complete","run":"previous"}\n')
+            with finished_stage(root, export, pacing=True) as launcher:
+                output, _ = launcher.communicate(timeout=20)
+            assert launcher.returncode == 3, output  # no capture from the fake collector
+            assert message in output and "fake.local:/tmp/aa-perf-run-" in output, output
+            assert not sidecar.exists() and not list(root.glob("out-receiver.log.*")), output
+            assert (root / "target-logs" / "display.log").exists(), output
+            if export == "missing":
+                logs, = root.glob("out-*-logs")
+                assert {f.name: f.read_text() for f in logs.iterdir()} == {
+                    name: data for name, data in RUN_LOGS.items() if name != "receiver.log"
+                }
+            else:
+                assert not list(root.glob("out-*-logs*")), output
+
+
+def test_all_standalone_logs_are_saved_before_target_retirement() -> None:
+    with tempfile.TemporaryDirectory(prefix="remote-log-standalone-") as directory:
+        root = Path(directory)
+        with finished_stage(root, pacing=True) as launcher:
+            output, _ = launcher.communicate(timeout=20)
+        logs, = root.glob("out-*-logs")
+        assert {f.name: f.read_text() for f in logs.iterdir()} == RUN_LOGS, output
+        assert (root / "out-receiver.log").samefile(logs / "receiver.log"), output
+        assert not (root / "target-logs").exists(), output
+
+
+def test_a_retirement_failure_is_reported_after_the_local_save() -> None:
+    with tempfile.TemporaryDirectory(prefix="remote-log-retire-") as directory:
+        root = Path(directory)
+        with finished_stage(root, "retire-failed") as launcher:
+            output, _ = launcher.communicate(timeout=20)
+        assert "target log removal unconfirmed (rc 10)" in output, output
+        assert "fake.local:/tmp/aa-perf-run-" in output, output
+        assert (root / "target-logs" / "receiver.log").read_bytes() == (root / "out-receiver.log").read_bytes()
+
+
+def test_a_stop_during_log_export_is_latched_until_cleanup_finishes() -> None:
+    for signum, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130)):
+        with tempfile.TemporaryDirectory(prefix="remote-log-cancel-") as directory:
+            root = Path(directory)
+            with finished_stage(root, "paused") as launcher:
+                try:
+                    assert wait_for(lambda: (root / "marks" / "copy_started").exists(), 10)
+                    assert not (root / "out-receiver.log").exists()
+                    os.killpg(launcher.pid, signum)
+                finally:
+                    (root / "marks" / "resume_copy").touch()
+                output, _ = launcher.communicate(timeout=20)
+            assert launcher.returncode == code and not (root / "out.json").exists(), output
+            assert (root / "out-receiver.log").read_text() == '{"event":"log_complete"}\n'
+            assert not (root / "target-logs").exists(), output
+
+
+def test_diagnostic_options_reach_the_wireless_collector() -> None:
+    with tempfile.TemporaryDirectory(prefix="remote-diagnostic-options-") as directory:
+        root = Path(directory)
+        with finished_stage(root, wireless=True) as launcher:
+            output, _ = launcher.communicate(timeout=20)
+        commands = (root / "ssh.log").read_text().splitlines()
+        command = next((line for line in commands if "python3 -" in line), None)
+        assert command, output
+        args = shlex.split(command)
+        assert args[args.index("--transport") + 1] == "wireless", args
+        assert tuple(args[args.index("--diagnostic-timing"):]) == DIAGNOSTIC_OPTIONS, args
+
+
+def test_each_diagnostic_option_requires_a_live_wireless_stage() -> None:
+    for stage in (["--mode", "wired"], ["--mode", "wireless", "--capture", "fixture.json"],
+                  ["--mode", "wireless", "--readiness-only"]):
+        for option in (DIAGNOSTIC_OPTIONS[:1], DIAGNOSTIC_OPTIONS[1:3], DIAGNOSTIC_OPTIONS[3:]):
+            run = subprocess.run(["bash", str(LAUNCHER), *stage, *option],
+                                 capture_output=True, text=True, timeout=10)
+            assert run.returncode == 2 and "require a live wireless stage" in run.stderr, run
 
 
 def forced_restore(stall: bool = False, *, transport: str | None = None,
@@ -992,6 +1197,12 @@ if __name__ == "__main__":
             "test_a_chain_stop_reaches_the_remote_collector_and_waits_for_its_cleanup",
             "test_a_hung_remote_collector_is_killed_and_the_phone_restored_anyway",
             "test_a_collector_timeout_runs_the_remote_stop",
+            "test_a_failed_export_cannot_leave_a_previous_runs_sidecar",
+            "test_a_retirement_failure_is_reported_after_the_local_save",
+            "test_all_standalone_logs_are_saved_before_target_retirement",
+            "test_a_stop_during_log_export_is_latched_until_cleanup_finishes",
+            "test_diagnostic_options_reach_the_wireless_collector",
+            "test_each_diagnostic_option_requires_a_live_wireless_stage",
             "test_a_term_resistant_ssh_past_its_bound_is_still_a_collector_timeout",
             "test_an_adb_cleanup_stall_past_the_budget_is_killed_and_the_phone_restored",
             "test_an_acknowledged_stop_relays_the_collectors_cleanup_failures",

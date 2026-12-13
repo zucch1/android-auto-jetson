@@ -657,7 +657,7 @@ def test_collector_runs_the_workload_for_the_stage() -> None:
     assert record["phone_failure"] is None and len(record["drag_t_ns"]) == record["drags"], record
     assert record["drag_t_ns"] == sorted(record["drag_t_ns"]) and record["drag_t_ns"][0] > 0
     assert capture["concurrent_builds"] == [], capture["concurrent_builds"]
-    assert capture["schema"] == "aa-projection-perf-capture/3"
+    assert capture["schema"] == "aa-projection-perf-capture/4"
 
 
 class LastIntervalClose(mm.SoakStimulus):

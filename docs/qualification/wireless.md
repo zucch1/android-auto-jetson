@@ -49,7 +49,7 @@ The checker compares every available phone-side reading with channel 36 and 5180
 
 ## Performance gates
 
-Retain the native `aa-projection-perf/3` result from each `aa-projection-perf.sh --mode wireless` run. Remove its optional raw capture pointer before export. Use the native live results for the 30m and 2h durations (or the soak chain’s equivalent second values), with complete active measurement coverage, distinct timestamps, a verified Release build, and AP settings matching the manifest. Wireless-only evidence includes cabled USB adb (`phone_usb_cabled: true`), AP session peer binding verified against the phone's wlan IPv4 before and after (`adb_bound`, `adb_bound_after`), battery/charging readings (`phone_power` before and after, recording USB power and charging state as sampled), and readable host USB readings showing the phone present with no AOA device before, during and after. The native report also supplies the thermal samples, moving-map workload and zero receiver crashes. Both runs use `strict-all-zones` thermal coverage. Wireless startup wait must be nonnegative and within the collector’s duration-dependent startup ceiling, which reserves the active window and preparation headroom within the receiver lifetime.
+Retain the native `aa-projection-perf/4` result from each `aa-projection-perf.sh --mode wireless` run. Remove its optional raw capture pointer before export. Use the native live results for the 30m and 2h durations (or the soak chain’s equivalent second values), with complete active measurement coverage, distinct timestamps, a verified Release build, and AP settings matching the manifest. Wireless-only evidence includes cabled USB adb (`phone_usb_cabled: true`), AP session peer binding verified against the phone's wlan IPv4 before and after (`adb_bound`, `adb_bound_after`), battery/charging readings (`phone_power` before and after, recording USB power and charging state as sampled), and readable host USB readings showing the phone present with no AOA device before, during and after. The native report also supplies the thermal samples, moving-map workload and zero receiver crashes. Both runs use `strict-all-zones` thermal coverage. Wireless startup wait must be nonnegative and within the collector’s duration-dependent startup ceiling, which reserves the active window and preparation headroom within the receiver lifetime.
 
 - Receiver RSS peak at most 250 MB, RSS growth strictly below 10%, sustained receiver CPU at most 50% of one core.
 - Audio (owner decision 2026-12-12, #186; `tools/perf/aa_audio_gate.py`): lifetime max write lateness (`audio_latency_ms`) at most 300 ms (wired keeps 200 ms); zero lost audio (`audio_loss_sources` is 0: every loss component is known and zero, meaning no sink-stall dropout or unrecovered stall, no catch-up, no playout overflow, no stop discard and no trimmed frame; a proven loss fails even when another component is unknown, and an unknown component with no proven loss is BLOCKED); at most 2 playout underruns per 2 hours (`audio_playout_underruns`), pro rata over the requested stage and rounded up, so 1 for the 30m stage and 2 for the 2h soak. Every audio clause is judged from monotonic evidence: once well-formed in-window records prove a breach (loss, underruns over the allowance, lateness over 300 ms), no later missing, malformed or unknown record can turn it into BLOCKED or PASS. A capture without the gate evidence is BLOCKED, not passed.
@@ -57,6 +57,45 @@ Retain the native `aa-projection-perf/3` result from each `aa-projection-perf.sh
 - Record thermal state, continuous AP uptime, helper peak RSS and helper crashes for each active window.
 
 The A/V measurements use software endpoints. Record the physical A/V, HFP-call and other release scope limits separately in the limitations register where applicable. A missed gate fails full compliance. Any owner-signed withdrawal of claims belongs in the capability/readiness decision trail.
+
+## Diagnostics
+
+Add `--diagnostic-timing` to `aa-wireless-receiver` or to a live
+`aa-projection-perf.sh --mode wireless` stage. This opt-in logs one compact
+JSON record per audio chunk (`audio_ingress`), adds `peer_timestamp_us`
+to each `video_ingress`, and logs each ACK attempt (`av_ack`).
+Join data ACKs with ingress using `link_session`, `message_sequence`
+and role (0 for `video_ingress`). A reconnect gets a new `link_session`
+even when message sequences restart. Roles are 0 for video, 1 for media audio,
+2 for guidance audio and 3 for system audio. An `ack_for` value of 0 credits data
+and 1 credits codec configuration. `error_code` is null on success.
+
+Compare gaps in the phone's `peer_timestamp_us` with gaps in the
+Jetson's `receiver_input_at_ns` (audio) or `observed_ns` (video).
+These fields, `dispatch_ns` (when `WiredSession` stamps the message
+header) and `sent_at_ns` (ACK send return) share the Jetson's monotonic
+clock. The session thread stamps arrival after socket read and decryption.
+A session-thread stall can therefore appear as a joint audio and video
+arrival gap even while data reaches the socket. The phone's media
+timestamps have their own origin, so compare deltas within a stream. A
+zero timestamp can indicate that the phone did not supply one. A regular
+media cadence with clustered arrivals can also come from buffering on
+the phone before transmission.
+
+The receiver's bounded media logger reports rate-limited or dropped
+records. The stage exports the complete raw log set, including display
+logs and any pacing JSONL. The soak chain stores these files in
+`stage-<N>s-logs/`. A standalone stage prints its
+`<result-stem>-<run-id>-logs/` path and links the receiver log at
+`<result-stem>-receiver.log` when available. After a confirmed stop and
+durable local export, the launcher removes the target run's log directory.
+If export fails or cleanup is unconfirmed, the launcher reports the target
+directory for recovery.
+
+Both the standalone receiver and stage launcher accept
+`--audio-max-unacked N` and `--video-max-unacked N`. Each defaults
+to 4 and accepts 1 through 8. Use 8 to test the largest currently
+supported credit window.
 
 ## Validate the export
 

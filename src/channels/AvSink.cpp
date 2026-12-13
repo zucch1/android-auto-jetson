@@ -16,8 +16,10 @@ core::Result<void> AvSink::send(core::Result<std::vector<std::byte>> payload) {
     return send_(std::move(payload).value());
 }
 
-void AvSink::observe(AvCreditEvent event, std::optional<ErrorCode> error, std::uint32_t count) const {
-    if (!deferred_ || !deferred_->observe) { return; }
+void AvSink::observe(AvCreditEvent event, std::optional<ErrorCode> error, std::uint32_t count,
+                     AckObserver ack) const {
+    const bool observe_deferred = deferred_ && deferred_->observe;
+    if (!observe_deferred && !ack) { return; }
     auto value = current_observation_;
     value.event = event;
     value.delivery.role = service_.role;
@@ -28,7 +30,8 @@ void AvSink::observe(AvCreditEvent event, std::optional<ErrorCode> error, std::u
     value.error = error;
     value.count = count;
     value.at_ns = av_observation_now();
-    deferred_->observe(value);
+    if (observe_deferred) { deferred_->observe(value); }
+    if (ack) { ack(value); }
 }
 
 void AvSink::observe_receive(bool entering) const {
@@ -38,7 +41,8 @@ void AvSink::observe_receive(bool entering) const {
 core::Result<void> AvSink::send_ack(std::int32_t session, AckFor for_message) {
     auto result = send(protocol::encode_av_sink_ack(session));
     current_observation_.ack_for = static_cast<std::uint16_t>(for_message);
-    observe(AvCreditEvent::ack, result ? std::nullopt : std::optional{result.error().code()}, 1);
+    observe(AvCreditEvent::ack, result ? std::nullopt : std::optional{result.error().code()},
+            1, ack_observer_);
     return result;
 }
 
@@ -320,7 +324,7 @@ core::Result<void> AvSink::data(const protocol::MessageView& message) {
             const AvDeliveryId id{service_.role, generation_, ++delivery_sequence_, *session_};
             current_observation_.delivery.sequence = id.sequence;
             pending_.push_back({id, current_observation_});
-            if (auto submitted = deferred_->submit({header, media}, id); !submitted) {
+            if (auto submitted = deferred_->submit({header, media, message.link_session}, id); !submitted) {
                 if (submitted.error().code() == ErrorCode::ipc_queue_full && deferred_->rejection) {
                     last_queue_rejection_ = deferred_->rejection();
                 }
@@ -329,7 +333,7 @@ core::Result<void> AvSink::data(const protocol::MessageView& message) {
             }
             return {};
         }
-        if (auto delivered = raw_->on_message({header, media}); !delivered) { return delivered.error(); }
+        if (auto delivered = raw_->on_message({header, media, message.link_session}); !delivered) { return delivered.error(); }
     }
     return send_ack(*session_, AckFor::data);
 }
@@ -355,6 +359,7 @@ core::Result<void> AvSink::on_message(const protocol::MessageView& message) {
     const auto id = (static_cast<unsigned>(payload[0]) << 8u) | static_cast<unsigned>(payload[1]);
     current_observation_ = {};
     current_observation_.message_sequence = message.header.sequence;
+    current_observation_.link_session = message.link_session;
     current_observation_.message_id = static_cast<std::uint16_t>(id);
     current_observation_.bytes = payload.size();
     observe(AvCreditEvent::arrival);

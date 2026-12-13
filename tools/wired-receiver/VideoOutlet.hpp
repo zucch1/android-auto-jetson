@@ -247,8 +247,9 @@ public:
     // (audit L13) carries the periodic, phone-driven records (video_sent,
     // video_dropped, running decode_stats): the receiver binds it to a
     // rate-limited, never-blocking sink. Without one they go to `log` unchanged.
-    explicit VideoOutlet(std::function<void(const std::string&)> log, MediaLog media_log = {})
-        : log_(std::move(log)), media_log_(std::move(media_log)) {}
+    explicit VideoOutlet(std::function<void(const std::string&)> log, MediaLog media_log = {},
+                         bool log_peer_timing = false)
+        : log_(std::move(log)), media_log_(std::move(media_log)), log_peer_timing_(log_peer_timing) {}
     ~VideoOutlet() override { close(); }
 
     void set_idr_recovery(IdrRecoveryHooks hooks) {
@@ -626,7 +627,8 @@ public:
                 reinterpret_cast<const std::uint8_t*>(message.payload.data()), message.payload.size()};
             if (au_has_picture(payload_u8, codec)) {
                 ++ingress_units_;
-                defer_media("video_ingress", video_ingress_json(frame_id, steady_ns(now)));
+                defer_media("video_ingress", video_ingress_json(frame_id, steady_ns(now),
+                    log_peer_timing_ ? &message : nullptr));
             }
         }
         const bool holding = delay_source_ || delay_.count() > 0;
@@ -1860,10 +1862,11 @@ private:
     }
 
     [[nodiscard]] static std::string video_ingress_json(std::uint64_t frame_id,
-                                                        std::int64_t observed_ns) {
+                                                        std::int64_t observed_ns,
+                                                        const protocol::MessageView* timing) {
         char digits[24];
         std::string line;
-        line.reserve(80);
+        line.reserve(timing ? 224 : 80);
         line += "{\"event\":\"video_ingress\",\"frame\":";
         if (const auto [ptr, ec] = std::to_chars(digits, digits + sizeof(digits), frame_id);
             ec == std::errc{}) {
@@ -1873,6 +1876,17 @@ private:
         if (const auto [ptr, ec] = std::to_chars(digits, digits + sizeof(digits), observed_ns);
             ec == std::errc{}) {
             line.append(digits, ptr);
+        }
+        if (timing) {
+            const auto append = [&](std::string_view key, auto value) {
+                line += key;
+                const auto [ptr, ec] = std::to_chars(digits, digits + sizeof(digits), value);
+                if (ec == std::errc{}) { line.append(digits, ptr); }
+            };
+            append(",\"peer_timestamp_us\":", timing->header.peer_timestamp_us);
+            append(",\"message_sequence\":", timing->header.sequence);
+            append(",\"dispatch_ns\":", timing->header.timestamp.count);
+            append(",\"link_session\":", timing->link_session.value);
         }
         line += '}';
         return line;
@@ -2028,6 +2042,7 @@ private:
 
     std::function<void(const std::string&)> log_;
     MediaLog media_log_;
+    bool log_peer_timing_;
     IdrRecoveryHooks idr_hooks_{};
     ipc::IdrRecoveryCoordinator idr_coordinator_{};
     mutable std::mutex mutex_{};

@@ -165,6 +165,9 @@ struct BusClient::Impl {
         case 0: return value.value();
         case 1000: return unavailable("helper operation", Error{ErrorCode::helper_unavailable});
         case 1001: return Error{ErrorCode::helper_rejected};
+        case 1003:
+            (void)unavailable("helper operation", Error{ErrorCode::helper_revocation_pending});
+            return Error{ErrorCode::helper_revocation_pending};
         default: return Error{ErrorCode::helper_protocol_mismatch};
         }
     }

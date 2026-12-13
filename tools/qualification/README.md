@@ -61,7 +61,7 @@ private raw paths are not exported. Never invent missing historical bytes.
   this does not claim a live malformed-input injection. Blocked/reduced-scope
   matrices are not accepted by version 1; owner-signoff support is not inferred.
 - Task32 requires the exact task `32. Measure wired performance and two-hour soak`,
-  requires `aa-projection-perf/2` or `aa-projection-perf/3` (wireless needs `/3`),
+  accepts `aa-projection-perf/2`, `/3` or `/4` (wireless needs `/3` or `/4`),
   validates against that version's perf schema, then independently
   checks live/COMPLETE_LIVE, PASS, empty gaps/violations/invalid telemetry, zero
   crashes, complete observed **and active** windows >=1800 / >=7200 seconds,

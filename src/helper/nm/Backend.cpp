@@ -182,7 +182,7 @@ core::Result<State> Backend::apply(Action action, std::uint32_t channel) {
         if (channel != impl_->policy.channel || impl_->revoke_pending) return Error{ErrorCode::helper_rejected};
         if (!impl_->wanted) {
             impl_->wanted = true; ++impl_->generation; impl_->state = State::inactive;
-            impl_->revoke_done = false; impl_->rotated = false; impl_->changed.notify_all();
+            impl_->changed.notify_all();
         }
         return impl_->state;
     case Action::ap_status: return impl_->state;
@@ -210,7 +210,7 @@ core::Result<void> Backend::revoke(std::uint64_t phone) {
     if (impl_->revoke_pending && impl_->revoking_phone != phone) {
         lock.unlock();
         log_revocation_failure("system-helper: AP revoke blocked by another pending revocation");
-        return Error{ErrorCode::helper_unavailable};
+        return Error{ErrorCode::helper_revocation_pending};
     }
     if (!impl_->revoke_pending) {
         impl_->revoking_phone = phone; impl_->revoke_done = false; impl_->rotated = false;
@@ -219,6 +219,6 @@ core::Result<void> Backend::revoke(std::uint64_t phone) {
     if (impl_->changed.wait_for(lock, std::chrono::milliseconds(250), [this] { return impl_->revoke_done; })) return {};
     lock.unlock();
     log_revocation_failure("system-helper: AP revoke did not confirm rotation and shutdown within 250 ms");
-    return Error{ErrorCode::helper_unavailable};
+    return Error{ErrorCode::helper_revocation_pending};
 }
 }

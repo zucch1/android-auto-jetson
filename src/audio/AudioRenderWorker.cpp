@@ -438,6 +438,7 @@ SinkReport AudioRenderWorker::sink_report() {
 core::Result<void>
 AudioRenderWorker::submit(const protocol::MessageView& message, channels::AvDeliveryId id) {
     const auto receiver_input_at = idle_clock_();
+    if (telemetry_.on_input) { telemetry_.on_input(message, receiver_input_at); }
     SettlementDiagnostics diagnostics{telemetry_};
     std::unique_lock lock(mutex_);
     cv_.wait(lock, [&] {

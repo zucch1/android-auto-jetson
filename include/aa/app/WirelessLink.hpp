@@ -42,6 +42,7 @@ private:
     std::unique_ptr<WiredSession> session_;
     std::string bssid_;
     std::uint64_t generation_{};
+    std::uint64_t sessions_started_{};
     HandoffEligibilityCoordinator* coordinator_{};
     std::chrono::steady_clock::time_point auth_until_{};
     std::chrono::milliseconds io_checkpoint_interval_{25};

@@ -33,6 +33,7 @@ struct AvObservation final {
     std::optional<ErrorCode> error;
     std::uint32_t count{};
     std::int64_t at_ns{};
+    core::SessionId link_session{};
     [[nodiscard]] friend bool operator==(const AvObservation&, const AvObservation&) = default;
 };
 

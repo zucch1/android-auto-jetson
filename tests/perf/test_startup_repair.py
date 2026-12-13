@@ -327,11 +327,41 @@ def cutoff_no_heal() -> None:
     assert "run_evidence:active_projection_progress" in doc["blocked_on"], doc["blocked_on"]
 
 
+def wireless_diagnostic_options() -> None:
+    clean_usb = {"readable": True, "phone_attached": True, "aoa_attached": False}
+
+    class ExitedReceiver(Process):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            self.returncode = 0
+
+    def run(args: argparse.Namespace) -> int:
+        run_collect(args, {}, ExitedReceiver)
+        return 0
+
+    args = ["--receiver", "receiver", "--port", "fixture", "--duration-seconds", "1",
+            "--transport", "wireless", "--phone-id", "7", "--phone-serial", "TESTPHONE01",
+            "--ap-interface", "wlan0", "--store", "approved-phones.json"]
+    options = ["--diagnostic-timing", "--audio-max-unacked", "7", "--video-max-unacked", "8"]
+    for flags in ([], options):
+        reset()
+        with (patch.object(collector, "_run", side_effect=run),
+              patch.object(collector.transport, "host_usb_evidence", return_value=clean_usb),
+              patch.object(collector.transport, "HostUsbSampler") as sampler):
+            sampler.return_value.stop.return_value = []
+            assert collector._cli([*args, *flags]) == 0
+        assert len(spawn) == 1
+        command = spawn[0].command
+        assert command[0] == "receiver", command
+        assert command[command.index("--duration-ms") + 2:] == flags, command
+
+
 CASES = {"ready_launch": ready_launch, "receiver_dies": receiver_dies,
          "ready_at_deadline": ready_at_deadline, "ready_after_deadline": ready_after_deadline,
          "deadline_before_launch": deadline_before_launch,
          "readiness_timeout": readiness_timeout, "no_display_default": no_display_default,
-         "endpoint_overrides": endpoint_overrides, "cutoff_no_heal": cutoff_no_heal}
+         "endpoint_overrides": endpoint_overrides, "cutoff_no_heal": cutoff_no_heal,
+         "wireless_diagnostic_options": wireless_diagnostic_options}
 
 if __name__ == "__main__":
     names = [sys.argv[1]] if len(sys.argv) > 1 else list(CASES)

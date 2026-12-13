@@ -900,7 +900,7 @@ def analyze(receiver: list[dict], display: list[dict], sidecar: list[dict] | Non
     same_applies = av_same_content.phone_pacing(receiver)
     same_taint = None
     if same_applies:
-        samples, nulls, unusable = av_same_content.offsets(receiver)
+        samples, nulls, unusable = av_same_content.offsets(receiver, start_ns=start_ns, cutoff_ns=end_ns)
         same = av_same_content.evaluate(pairs, samples, start_ns, end_ns)
         if same["passed"] is True and unusable:
             same.update(passed=None, reason="role_offset_unusable")
