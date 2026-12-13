@@ -510,6 +510,16 @@ for value in "$MEDIA_URI" "$MEDIA_TYPE" "$MEDIA_COMPONENT" "$GEO_URI"; do
     fi
 done
 
+RECEIVER_LOG_OUT="${OUT%.json}-receiver.log"
+if [[ -n "${SOAK_STATE_DIR:-}" ]]; then
+    RECEIVER_LOG_OUT="$SOAK_STATE_DIR/receiver.log"
+fi
+# Retire the previous stage's evidence even if preflight blocks this run.
+if ! rm -f -- "$RECEIVER_LOG_OUT"; then
+    echo "receiver log export: could not retire ${RECEIVER_LOG_OUT}" >&2
+    exit 4
+fi
+
 if ! check_readiness; then
     echo "BLOCKED: ${ready_reason}" >&2
     blocked_result "$ready_reason" "" "$BUILD_DIR" "$ALLOW_UNOPTIMIZED"
@@ -667,16 +677,12 @@ blocked_type=""
 run_id="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 RUN_FILE="/tmp/aa-perf-run-${run_id}"
 REMOTE_STATE="${RUN_FILE}-logs"
-RECEIVER_LOG_OUT="${OUT%.json}-receiver.log"
-if [[ -n "${SOAK_STATE_DIR:-}" ]]; then
-    RECEIVER_LOG_OUT="$SOAK_STATE_DIR/receiver.log"
-fi
 REMOTE_STOP_ACK_S="${AA_REMOTE_STOP_ACK_S:-30}"
 # The stop's ssh is bounded strictly above the script's own worst case
 # (aa_remote_stop.sh --worst-case: appearance + acknowledgement + group waits +
 # restore budget + report), by the ssh connect timeout (10 s) plus 5 s.
 REMOTE_STOP_SSH_MARGIN_S=15
-RECEIVER_LOG_SSH_TIMEOUT_S=30
+RECEIVER_LOG_SSH_TIMEOUT_S=300
 # The ssh calls are hard-bounded: TERM at their limit, KILL this much later.
 SSH_KILL_GRACE_S=5
 remote_stop_line="" remote_stop_rc=0
@@ -696,30 +702,46 @@ remote_stop() {
     echo "$remote_stop_line" >&2
     ((remote_stop_rc == 0)) || echo "remote cleanup: the remote stop reported a failure (rc ${remote_stop_rc})" >&2
 }
-# Save the raw log after the receiver has stopped, even on a failed stage.
-# Copy via a private temporary file beside the destination for an atomic rename.
+# A single SSH sends the log and waits for durable local publication before
+# deleting this run's directory. With unconfirmed cleanup it only sends a copy.
 save_receiver_log() {
-    local temporary rc=0
+    local temporary rc=0 retire="true"
+    local source="${REMOTE_STATE}/receiver.log"
     if ! mkdir -p -- "$(dirname -- "$RECEIVER_LOG_OUT")" ||
        ! temporary="$(mktemp -- "${RECEIVER_LOG_OUT}.XXXXXX")"; then
-        echo "receiver log remains at ${HOST}:${REMOTE_STATE}/receiver.log" >&2
+        echo "receiver log export failed; target logs preserved at ${HOST}:${REMOTE_STATE}" >&2
         return
     fi
-    timeout -k "$SSH_KILL_GRACE_S" "$RECEIVER_LOG_SSH_TIMEOUT_S" ssh "${SSH_OPTS[@]}" "$HOST" \
-        "test -f '${REMOTE_STATE}/receiver.log' || exit 44; cat -- '${REMOTE_STATE}/receiver.log'" \
-        </dev/null >"$temporary" || rc=$?
-    if ((rc == 0)) && mv -f -- "$temporary" "$RECEIVER_LOG_OUT"; then
-        echo "receiver log: ${RECEIVER_LOG_OUT}" >&2
+    if ((remote_stop_rc == 0)) && [[ "$remote_stop_line" != "remote-stop: no-run" ]]; then
+        retire="rm -rf -- '${REMOTE_STATE}'"
+    fi
+    timeout -k "$SSH_KILL_GRACE_S" "$RECEIVER_LOG_SSH_TIMEOUT_S" \
+        "$PY" -B "$TOOL_DIR/aa_export_receiver_log.py" "$temporary" "$RECEIVER_LOG_OUT" \
+        ssh -T "${SSH_OPTS[@]}" "$HOST" \
+        "test -f '${source}' || exit 44
+         size=\$(stat -c %s -- '${source}') || exit 1
+         printf '%s\n' \"\$size\" && head -c \"\$size\" -- '${source}' && printf '\n' || exit 1
+         IFS= read -r ack && [ \"\$ack\" = saved ] || exit 1
+         ${retire}" || rc=$?
+    rm -f -- "$temporary"
+    if ((rc == 44)); then
+        echo "receiver log export missing: ${HOST}:${source}; target log directory: ${HOST}:${REMOTE_STATE}" >&2
+    elif ((rc != 0)); then
+        if [[ -f "$RECEIVER_LOG_OUT" ]]; then
+            echo "receiver log saved at ${RECEIVER_LOG_OUT}; target log removal unconfirmed (rc ${rc}): ${HOST}:${REMOTE_STATE}" >&2
+        else
+            echo "receiver log export failed (rc ${rc}); target logs preserved at ${HOST}:${REMOTE_STATE}" >&2
+        fi
     else
-        rm -f -- "$temporary"
-        if ((rc != 44)); then
-            echo "receiver log export failed from ${HOST}:${REMOTE_STATE}/receiver.log" >&2
+        echo "receiver log: ${RECEIVER_LOG_OUT}" >&2
+        if [[ "$retire" == true ]]; then
+            echo "target logs preserved at ${HOST}:${REMOTE_STATE} (stop unconfirmed)" >&2
         fi
     fi
 }
 stop_signal=""
-trap 'stop_signal=TERM' TERM
-trap 'stop_signal=INT' INT
+trap 'stop_signal=${stop_signal:-TERM}' TERM
+trap 'stop_signal=${stop_signal:-INT}' INT
 # Monotonic seconds (wall-clock steps never move /proc/uptime).
 monotonic_s() { local up _rest; read -r up _rest </proc/uptime; printf '%s\n' "${up%%.*}"; }
 collector_started_s="$(monotonic_s)"
@@ -754,31 +776,35 @@ while :; do
     [[ -n "$stop_signal" ]] && break
     kill -0 "$collector_job" 2>/dev/null || break
 done
-trap '' TERM INT  # finish bounded remote cleanup and log export
 if [[ -n "$stop_signal" ]]; then
     echo "stopping: ${stop_signal}; stopping the collector on ${HOST}" >&2
     remote_stop 15  # the collector may still be starting
     # The remote command has ended (or was killed): drop the local client.
     kill -TERM "$collector_job" 2>/dev/null || true
     wait "$collector_job" 2>/dev/null || true
-    save_receiver_log
+else
+    # GNU timeout exits 137, not 124, when its KILL grace expires because the ssh
+    # client ignored TERM. That is still the ssh bound expiring: classify it as one.
+    if ((collector_rc == 137 && $(monotonic_s) - collector_started_s >= collector_timeout)); then
+        collector_rc=124
+    fi
+    # The collector has ended, however it ended. A timeout (124) or a dropped link
+    # can leave it, its receiver/display and the phone running on the target:
+    # confirm the target either way (a finished run only has its report relayed).
+    if ((collector_rc == 124)); then
+        echo "collector: the ssh bound of ${collector_timeout} s expired; stopping the collector on ${HOST}" >&2
+    fi
+    remote_stop 0
+fi
+# The SSH timeouts run in their own process groups. The launcher keeps its
+# signal traps so a stop during either bounded cleanup step is still honored.
+save_receiver_log
+trap 'exit 143' TERM
+trap 'exit 130' INT
+if [[ -n "$stop_signal" ]]; then
     [[ "$stop_signal" == INT ]] && exit 130
     exit 143
 fi
-# GNU timeout exits 137, not 124, when its KILL grace expires because the ssh
-# client ignored TERM. That is still the ssh bound expiring: classify it as one.
-if ((collector_rc == 137 && $(monotonic_s) - collector_started_s >= collector_timeout)); then
-    collector_rc=124
-fi
-# The collector has ended, however it ended. A timeout (124) or a dropped link
-# can leave it, its receiver/display and the phone running on the target:
-# confirm the target either way (a finished run only has its report relayed).
-if ((collector_rc == 124)); then
-    echo "collector: the ssh bound of ${collector_timeout} s expired; stopping the collector on ${HOST}" >&2
-fi
-remote_stop 0
-save_receiver_log
-trap - TERM INT
 # A stage whose target cleanup is not confirmed is never a PASS.
 cleanup_suffix=""
 ((remote_stop_rc == 0)) || cleanup_suffix=",remote_cleanup_unconfirmed"

@@ -1213,8 +1213,11 @@ TEST(WirelessAudioWorker, DiagnosticTimingLogsIngressAndAcksOnlyWhenEnabled) {
             media.video.set_idr_recovery({{}, {}, [] {
                 return std::chrono::steady_clock::time_point{std::chrono::nanoseconds{234567}};
             }});
-            SessionHarness h{media.config().session};
+            auto config = media.config().session;
+            config.session = aa::core::SessionId{42};
+            SessionHarness h{config};
             ASSERT_NO_FATAL_FAILURE(h.start(media));
+            h.clock.set(aa::core::Nanoseconds{345678});
             const auto ack_baseline = h.transport.sent_count();
             ASSERT_TRUE(h.send_service(100, av_data_message(987654, pcm_50ms())));
             ASSERT_TRUE(h.send_service(99, av_data_message(876543, wiredtest::kVideoIdr)));
@@ -1248,15 +1251,15 @@ TEST(WirelessAudioWorker, DiagnosticTimingLogsIngressAndAcksOnlyWhenEnabled) {
         }
         ASSERT_EQ(audio_ingress.size(), 1U);
         const std::regex audio_fields{
-            R"("role":1,"message_sequence":([0-9]+),"peer_timestamp_us":987654,"receiver_input_at_ns":123456,)"};
+            R"("role":1,"message_sequence":([0-9]+),"peer_timestamp_us":987654,"receiver_input_at_ns":123456,"dispatch_ns":345678,"link_session":42,)"};
         std::smatch audio_match;
         ASSERT_TRUE(std::regex_search(audio_ingress.front(), audio_match, audio_fields));
-        const std::regex video_fields{R"("peer_timestamp_us":876543,"message_sequence":([0-9]+),)"};
+        const std::regex video_fields{R"("peer_timestamp_us":876543,"message_sequence":([0-9]+),"dispatch_ns":345678,"link_session":42,)"};
         std::smatch video_match;
         ASSERT_TRUE(std::regex_search(video_line, video_match, video_fields));
         ASSERT_EQ(acks.size(), 2U);
         const std::regex ack_fields{
-            R"("role":([01]),"message_sequence":([0-9]+),"ack_for":0,"sent_at_ns":([0-9]+),"error_code":null,)"};
+            R"("role":([01]),"message_sequence":([0-9]+),"ack_for":0,"sent_at_ns":([0-9]+),"error_code":null,"link_session":42,)"};
         for (std::size_t i = 0; i < acks.size(); ++i) {
             std::smatch ack_match;
             ASSERT_TRUE(std::regex_search(acks[i], ack_match, ack_fields)) << acks[i];

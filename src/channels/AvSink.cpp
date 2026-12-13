@@ -312,7 +312,7 @@ core::Result<void> AvSink::data(const protocol::MessageView& message) {
             const AvDeliveryId id{service_.role, generation_, ++delivery_sequence_, *session_};
             current_observation_.delivery.sequence = id.sequence;
             pending_.push_back({id, current_observation_});
-            if (auto submitted = deferred_->submit({header, media}, id); !submitted) {
+            if (auto submitted = deferred_->submit({header, media, message.link_session}, id); !submitted) {
                 if (submitted.error().code() == ErrorCode::ipc_queue_full && deferred_->rejection) {
                     last_queue_rejection_ = deferred_->rejection();
                 }
@@ -321,7 +321,7 @@ core::Result<void> AvSink::data(const protocol::MessageView& message) {
             }
             return {};
         }
-        if (auto delivered = raw_->on_message({header, media}); !delivered) { return delivered.error(); }
+        if (auto delivered = raw_->on_message({header, media, message.link_session}); !delivered) { return delivered.error(); }
     }
     return send_ack(*session_, AckFor::data);
 }
@@ -346,6 +346,7 @@ core::Result<void> AvSink::on_message(const protocol::MessageView& message) {
     const auto id = (static_cast<unsigned>(payload[0]) << 8u) | static_cast<unsigned>(payload[1]);
     current_observation_ = {};
     current_observation_.message_sequence = message.header.sequence;
+    current_observation_.link_session = message.link_session;
     current_observation_.message_id = static_cast<std::uint16_t>(id);
     current_observation_.bytes = payload.size();
     observe(AvCreditEvent::arrival);

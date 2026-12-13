@@ -63,13 +63,16 @@ inline void log_line_nonblocking(const std::string& json) {
     write_stdout_line(line);
 }
 
-[[nodiscard]] inline std::string audio_ingress_json(const protocol::MessageHeader& header,
+[[nodiscard]] inline std::string audio_ingress_json(const protocol::MessageView& message,
                                                     core::Nanoseconds receiver_input_at) {
+    const auto& header = message.header;
     return "{\"event\":\"audio_ingress\",\"role\":" +
            std::to_string(static_cast<unsigned>(header.channel)) + ",\"message_sequence\":" +
            std::to_string(header.sequence) + ",\"peer_timestamp_us\":" +
            std::to_string(header.peer_timestamp_us) + ",\"receiver_input_at_ns\":" +
-           std::to_string(receiver_input_at.count) + "}";
+           std::to_string(receiver_input_at.count) + ",\"dispatch_ns\":" +
+           std::to_string(header.timestamp.count) + ",\"link_session\":" +
+           std::to_string(message.link_session.value) + "}";
 }
 
 [[nodiscard]] inline std::string av_ack_json(const channels::AvObservation& ack) {
@@ -78,14 +81,14 @@ inline void log_line_nonblocking(const std::string& json) {
            std::to_string(ack.message_sequence) + ",\"ack_for\":" + std::to_string(ack.ack_for) +
            ",\"sent_at_ns\":" + std::to_string(ack.at_ns) +
            ",\"error_code\":" + (ack.error ? std::to_string(static_cast<unsigned>(*ack.error)) : "null") +
-           "}";
+           ",\"link_session\":" + std::to_string(ack.link_session.value) + "}";
 }
 
 [[nodiscard]] inline audio::AudioTelemetryCallbacks audio_telemetry(bool diagnostic_timing = false) {
     audio::AudioTelemetryCallbacks telemetry{log_line, log_media, log_line_nonblocking};
     if (diagnostic_timing) {
-        telemetry.on_input = [](const protocol::MessageHeader& header, core::Nanoseconds at) {
-            log_media("audio_ingress", audio_ingress_json(header, at));
+        telemetry.on_input = [](const protocol::MessageView& message, core::Nanoseconds at) {
+            log_media("audio_ingress", audio_ingress_json(message, at));
         };
     }
     return telemetry;

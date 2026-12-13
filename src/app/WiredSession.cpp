@@ -611,7 +611,7 @@ core::Result<void> WiredSession::route(const transport::Message &message) {
     ++sequence_;
     const auto at = deps_.clock.now();
     auto dispatched = negotiator_->dispatch(
-        protocol::WireMessageView{message.channel, sequence_, at, message.payload});
+        protocol::WireMessageView{message.channel, sequence_, at, message.payload, session_id_});
     if (!dispatched && dispatched.error().code() == ErrorCode::channel_not_registered) {
         last_reject_ = RejectedFrame{message.channel, id};
     }

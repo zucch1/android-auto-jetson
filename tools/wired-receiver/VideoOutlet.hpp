@@ -614,7 +614,7 @@ public:
             if (au_has_picture(payload_u8, codec)) {
                 ++ingress_units_;
                 defer_media("video_ingress", video_ingress_json(frame_id, steady_ns(now),
-                    log_peer_timing_ ? &message.header : nullptr));
+                    log_peer_timing_ ? &message : nullptr));
             }
         }
         const bool holding = delay_source_ || delay_.count() > 0;
@@ -1849,10 +1849,10 @@ private:
 
     [[nodiscard]] static std::string video_ingress_json(std::uint64_t frame_id,
                                                         std::int64_t observed_ns,
-                                                        const protocol::MessageHeader* timing) {
+                                                        const protocol::MessageView* timing) {
         char digits[24];
         std::string line;
-        line.reserve(timing ? 160 : 80);
+        line.reserve(timing ? 224 : 80);
         line += "{\"event\":\"video_ingress\",\"frame\":";
         if (const auto [ptr, ec] = std::to_chars(digits, digits + sizeof(digits), frame_id);
             ec == std::errc{}) {
@@ -1864,14 +1864,15 @@ private:
             line.append(digits, ptr);
         }
         if (timing) {
-            line += ",\"peer_timestamp_us\":";
-            const auto [peer_end, peer_error] =
-                std::to_chars(digits, digits + sizeof(digits), timing->peer_timestamp_us);
-            if (peer_error == std::errc{}) { line.append(digits, peer_end); }
-            line += ",\"message_sequence\":";
-            const auto [sequence_end, sequence_error] =
-                std::to_chars(digits, digits + sizeof(digits), timing->sequence);
-            if (sequence_error == std::errc{}) { line.append(digits, sequence_end); }
+            const auto append = [&](std::string_view key, auto value) {
+                line += key;
+                const auto [ptr, ec] = std::to_chars(digits, digits + sizeof(digits), value);
+                if (ec == std::errc{}) { line.append(digits, ptr); }
+            };
+            append(",\"peer_timestamp_us\":", timing->header.peer_timestamp_us);
+            append(",\"message_sequence\":", timing->header.sequence);
+            append(",\"dispatch_ns\":", timing->header.timestamp.count);
+            append(",\"link_session\":", timing->link_session.value);
         }
         line += '}';
         return line;
