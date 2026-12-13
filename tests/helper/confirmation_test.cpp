@@ -754,4 +754,48 @@ TEST_F(HelperConfirmation, ExplicitRetryOfOlder703PhoneWhenNewerIsDuePreservesNo
     EXPECT_EQ(timed.pending_revocations(), 0U);
     EXPECT_EQ(bridge.ap_attempts, 3);
 }
+
+TEST_F(HelperConfirmation, ExplicitRetryPreservesOutcomeAcrossNestedEnrolmentRetraction) {
+    auto clock_now = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
+    ipc::ControlService timed{{1000}, {credentials, events, ids, phones, &bridge,
+                                     [&] { return clock_now; }}};
+    ASSERT_TRUE(timed.register_consumer(caller, name));
+
+    // Pending A (not yet due) whose initial forget landed non-durably (703).
+    const auto first = store.approve(trust::WirelessIdentity{"02:00:00:00:00:C1", "adapter"});
+    ASSERT_TRUE(first);
+    bridge.expect_empty_store = false;
+    bridge.ap = Error{ErrorCode::helper_revocation_pending};
+    {
+        const trust::test::faults::ScopedFault fault{trust::test::faults::Fault::dir_fsync};
+        const auto initial = timed.forget_phone(caller, first.value());
+        ASSERT_FALSE(initial);
+        EXPECT_EQ(initial.error().code(), ErrorCode::trust_store_not_durable);
+    }
+    ASSERT_EQ(timed.pending_revocations(), 1U);
+
+    // Separate comparison enrolment C is accepted and awaiting bond confirmation.
+    bridge.comparison_required = true;
+    bridge.bonded = false;
+    bridge.prepared = helper::PeerIdentity{"02:00:00:00:00:C2", "adapter"};
+    const auto request = timed.request_add_phone(caller);
+    ASSERT_TRUE(request);
+    ASSERT_TRUE(timed.confirm_phone_pairing(caller, request.value()));
+    bridge.challenge = helper::PairingComparison{1, 123456, *bridge.prepared};
+    ASSERT_TRUE(timed.pairing_comparison(caller, request.value()));
+    ASSERT_TRUE(timed.respond_pairing_comparison(caller, request.value(), {1, true}));
+
+    // During ForgetPhone(A), advance_enrolment() sees C bonded, commits C non-durably (703),
+    // and retracts C; C's successful AP revoke settles and erases A.
+    bridge.bonded = true;
+    bridge.ap = {};
+    {
+        const trust::test::faults::ScopedFault fault{trust::test::faults::Fault::dir_fsync};
+        const auto retried = timed.forget_phone(caller, first.value());
+        ASSERT_FALSE(retried);
+        EXPECT_EQ(retried.error().code(), ErrorCode::trust_store_not_durable);
+    }
+    EXPECT_EQ(timed.pending_revocations(), 0U);
+    EXPECT_EQ(bridge.ap_attempts, 2);
+}
 } // namespace

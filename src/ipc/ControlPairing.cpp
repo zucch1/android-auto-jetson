@@ -241,6 +241,15 @@ core::Result<void> ControlService::revoke_phone(const Registered& active, core::
         if (ap_completed) settle_older_ap_revocations(seq);
         return not_durable ? core::Result<void>{Error{ErrorCode::trust_store_not_durable}} : retried;
     }
+    for (auto it = completed_revocations_.begin(); it != completed_revocations_.end(); ++it) {
+        if (it->phone != phone) continue;
+        const bool not_durable = it->not_durable;
+        if (store_retraction) {
+            *store_retraction = not_durable ? StoreRetraction::not_durable : StoreRetraction::durable;
+        }
+        completed_revocations_.erase(it);
+        return not_durable ? core::Result<void>{Error{ErrorCode::trust_store_not_durable}} : core::Result<void>{};
+    }
     if (revocations_.size() >= 256) return Error{ErrorCode::ipc_queue_full};
     const auto forgotten = phones_.forget(phone);
     const bool landed = forgotten || forgotten.error().code() == ErrorCode::trust_store_not_durable;

@@ -50,7 +50,7 @@ void ControlService::retire_acknowledged_pairing(core::ConsumerId consumer, core
         revocations_.back().next_attempt = now() + std::chrono::seconds{1};
     }
 }
-void ControlService::reconcile_bonds(core::PhoneId skip_phone) {
+void ControlService::reconcile_bonds() {
     next_reconcile_ = now() + std::chrono::seconds{1};
     const auto approved = phones_.approved_wireless();
     if (!approved) return;  // unusable store: no authority to send; the helper stays fail-closed
@@ -77,15 +77,23 @@ void ControlService::reconcile_bonds(core::PhoneId skip_phone) {
                          [&](const helper::PeerIdentity& kept) { return phones_.same_wireless_identity(kept, *peer); }))
             it->progress.bond = helper::RevocationLeg::complete;
         if (it->progress.complete()) {
-            if (skip_phone && it->snapshot.phone == skip_phone) {
-                ++it;
-                continue;
-            }
+            record_completed_revocation(*it);
             events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "phone_revocation_external_complete", it->snapshot.phone.value});
             it = revocations_.erase(it);
         } else ++it;
     }
     source_retry_cursor_ = revocations_.empty() ? 0 : source_retry_cursor_ % revocations_.size();
+}
+void ControlService::record_completed_revocation(const PendingRevocation& record) {
+    if (!record.snapshot.phone) return;
+    for (auto& existing : completed_revocations_) {
+        if (existing.phone == record.snapshot.phone) {
+            existing.not_durable = existing.not_durable || record.not_durable;
+            return;
+        }
+    }
+    if (completed_revocations_.size() >= 256) completed_revocations_.erase(completed_revocations_.begin());
+    completed_revocations_.push_back({record.snapshot.phone, record.not_durable});
 }
 std::uint64_t ControlService::latest_pending_ap_sequence() const noexcept {
     std::uint64_t latest = 0;
@@ -97,18 +105,14 @@ std::uint64_t ControlService::latest_pending_ap_sequence() const noexcept {
     }
     return latest;
 }
-void ControlService::settle_older_ap_revocations(std::uint64_t completed_sequence,
-                                                 core::PhoneId skip_phone) {
+void ControlService::settle_older_ap_revocations(std::uint64_t completed_sequence) {
     if (!completed_sequence) return;
     for (auto it = revocations_.begin(); it != revocations_.end();) {
         if (it->ap_sequence && it->ap_sequence < completed_sequence &&
             it->progress.ap == helper::RevocationLeg::pending) {
             it->progress.ap = helper::RevocationLeg::complete;
             if (it->progress.complete()) {
-                if (skip_phone && it->snapshot.phone == skip_phone) {
-                    ++it;
-                    continue;
-                }
+                record_completed_revocation(*it);
                 events_.emit(DiagnosticEmitted{DiagnosticSeverity::info,
                                                "phone_revocation_external_complete",
                                                it->snapshot.phone.value});

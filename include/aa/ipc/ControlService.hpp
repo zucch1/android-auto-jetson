@@ -424,7 +424,7 @@ private:
     // start, after any helper failure and whenever an enrolment ends without a commit; otherwise a
     // cheap owner/set check per second that reconciles a reappeared helper. A success resolves
     // every revocation record's bond leg whose identity the store no longer approves.
-    void reconcile_bonds(core::PhoneId skip_phone = {});
+    void reconcile_bonds();
     void request_reconcile() { reconcile_due_ = true; next_reconcile_ = std::chrono::steady_clock::time_point::min(); }
     bool reconcile_enrolment(core::PairingRequestId, bool bond_recorded);
     void advance_enrolment();
@@ -437,8 +437,13 @@ private:
             std::chrono::steady_clock::time_point::min()};
         std::uint64_t ap_sequence{0};
     };
+    struct CompletedRevocation {
+        core::PhoneId phone{};
+        bool not_durable{};
+    };
+    void record_completed_revocation(const PendingRevocation& record);
     [[nodiscard]] std::uint64_t latest_pending_ap_sequence() const noexcept;
-    void settle_older_ap_revocations(std::uint64_t completed_sequence, core::PhoneId skip_phone = {});
+    void settle_older_ap_revocations(std::uint64_t completed_sequence);
     [[nodiscard]] std::chrono::steady_clock::time_point now() const;
     // A numeric-comparison bond the helper may already manage whose enrolment did not complete:
     // the existing revocation record (bond leg + source retirement) removes it and blocks the
@@ -465,6 +470,7 @@ private:
     DayNightSettings* day_night_{};
     void publish_projection_stop(core::ConsumerId consumer);
     std::vector<PendingRevocation> revocations_;
+    std::vector<CompletedRevocation> completed_revocations_;
     std::size_t source_retry_cursor_{0};
     std::uint64_t next_ap_sequence_{1};
     bool reconcile_due_{true};

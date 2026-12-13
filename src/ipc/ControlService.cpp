@@ -63,8 +63,9 @@ std::chrono::steady_clock::time_point ControlService::now() const {
 }
 
 void ControlService::refresh_consumer_owner(core::PhoneId skip_phone) {
+    completed_revocations_.clear();
     // Reconcile first: a success resolves bond legs, so those records never reach the retry loop.
-    if (confirmation_ != nullptr && confirmation_->reconciles() && now() >= next_reconcile_) reconcile_bonds(skip_phone);
+    if (confirmation_ != nullptr && confirmation_->reconciles() && now() >= next_reconcile_) reconcile_bonds();
     if (!revocations_.empty() && confirmation_ != nullptr) {
         const auto started = now();
         const auto deadline = started + kSourceRetirementTimeBudget;
@@ -96,6 +97,7 @@ void ControlService::refresh_consumer_owner(core::PhoneId skip_phone) {
             const bool ap_completed = ap_was_pending &&
                 record.progress.ap == helper::RevocationLeg::complete;
             if (record.progress.complete()) {
+                record_completed_revocation(record);
                 revocations_.erase(revocations_.begin() + static_cast<std::ptrdiff_t>(index));
                 --remaining;
             } else {
@@ -111,7 +113,7 @@ void ControlService::refresh_consumer_owner(core::PhoneId skip_phone) {
                 --remaining;
             }
             if (ap_completed && ap_seq) {
-                settle_older_ap_revocations(ap_seq, skip_phone);
+                settle_older_ap_revocations(ap_seq);
                 if (!revocations_.empty()) index %= revocations_.size();
                 remaining = std::min(remaining, revocations_.size());
             }
