@@ -15,6 +15,7 @@ from aa_measurement_coverage import CoverageError, coverage_gaps, parse_coverage
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ
 from aa_projection_collect import max_wireless_startup_timeout_seconds
 import aa_av_contract
+import aa_audio_gate
 
 RECOVERY: Final = {
     'usb_unplug_replug': 'dip+frames+pump+input',
@@ -180,6 +181,9 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
         require(run.integer(name) > 0, 'MISSING_MEDIA_PROGRESS')
     metrics = doc.child('metrics')
     for name, (ceiling, unit) in (GATES_V3 if version3 else GATES).items():
+        if name == 'audio_latency_ms' and version3:
+            # Per transport (owner decision 2026-12-12, #186): wired 200 ms, wireless 300 ms.
+            ceiling = aa_audio_gate.latency_limit_ms(mode)
         metric = metrics.child(name)
         value = metric.number('value')
         require(value < ceiling if name == 'rss_growth_pct' else 0 <= value <= ceiling,
@@ -194,6 +198,8 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
             require(metric.values.get('op', 'le') == 'le', 'PERF_METRIC_OPERATOR')
     if version3:
         signed_av(doc, metrics)
+        if mode in aa_audio_gate.STRICT_PLAYOUT_MODES:
+            audio_playout(metrics, seconds)
     helper = metrics.child('helper_rss_mb')
     helper.equal('value', None)
     helper.equal('status', 'NOT_REQUIRED')
@@ -220,6 +226,23 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
         require(math.isclose(metrics.child(name).number('value'), numerator * scale / duration,
                              rel_tol=1e-12, abs_tol=1e-12), 'PERF_RATE:' + name)
     provenance(doc.child('provenance'))
+
+
+def audio_playout(metrics: Document, seconds: int) -> None:
+    """Wireless audio gate (#186): no lost audio, underruns within the pro-rata allowance."""
+    lost = metrics.child('audio_lost_events')
+    lost.equal('gated', True)
+    lost.equal('status', 'PASS')
+    lost.equal('unit', 'events')
+    require(lost.number('budget_max') == aa_audio_gate.AUDIO_LOST_EVENTS_MAX, 'PERF_METRIC_BUDGET')
+    require(lost.integer('value') == 0, 'PERF_BUDGET:audio_lost_events')
+    allowance = aa_audio_gate.underrun_allowance(seconds)
+    underruns = metrics.child('audio_playout_underruns')
+    underruns.equal('gated', True)
+    underruns.equal('status', 'PASS')
+    underruns.equal('unit', 'events')
+    require(underruns.number('budget_max') == allowance, 'PERF_METRIC_BUDGET')
+    require(0 <= underruns.integer('value') <= allowance, 'PERF_BUDGET:audio_playout_underruns')
 
 
 def excursion_pairs(contract: Document, active: float) -> None:

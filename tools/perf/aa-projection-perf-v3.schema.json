@@ -212,6 +212,48 @@
         "$ref": "#/$defs/metric"
       },
       "properties": {
+        "audio_lost_events": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/metric"
+            },
+            {
+              "properties": {
+                "unit": {
+                  "const": "events"
+                },
+                "value": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              }
+            }
+          ]
+        },
+        "audio_playout_underruns": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/metric"
+            },
+            {
+              "properties": {
+                "unit": {
+                  "const": "events"
+                },
+                "value": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0
+                }
+              }
+            }
+          ]
+        },
         "audio_catch_up_events": {
           "allOf": [
             {
@@ -1027,6 +1069,18 @@
         },
         "audio_latency_ms_max": {
           "const": 200.0
+        },
+        "audio_latency_ms_max_wireless": {
+          "description": "Wireless lifetime max write lateness limit (owner decision 2026-12-12, #186); absent on results reported before it.",
+          "const": 300.0
+        },
+        "audio_lost_events_max": {
+          "description": "Wireless: audio loss events allowed (stall dropouts, unrecovered stalls, catch-ups, playout overflows, stop discards).",
+          "const": 0
+        },
+        "audio_playout_underruns_per_7200s": {
+          "description": "Wireless: playout underruns allowed per 7200 s, pro rata over the requested stage, rounded up.",
+          "const": 2
         },
         "rss_growth_pct_max": {
           "const": 10.0

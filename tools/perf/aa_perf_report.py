@@ -53,6 +53,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aa_perf_schema  # noqa: E402
 import aa_transport as transport  # noqa: E402
 import aa_av_contract as av_contract  # noqa: E402
+import aa_audio_gate as audio_gate  # noqa: E402
 import aa_video_pacing as video_pacing  # noqa: E402
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ, cleanup_gaps, max_drag_gap_s  # noqa: E402
 from aa_measurement_coverage import (
@@ -89,7 +90,12 @@ BUDGETS = {
     "av_excursions_per_s": av_contract.AV_SOAK_EXCURSIONS_PER_S,
     "av_hard_cap_ms": av_contract.AV_SOAK_HARD_CAP_MS,
     "av_coverage_pct_min": av_contract.AV_COVERAGE_MIN * 100,
-    "audio_latency_ms_max": 200.0,
+    "audio_latency_ms_max": audio_gate.AUDIO_LATENCY_MS_MAX["wired"],
+    # Wireless audio gate (owner decision 2026-12-12, #186; aa_audio_gate.py):
+    # its own lateness limit, zero lost audio and a pro-rata underrun allowance.
+    "audio_latency_ms_max_wireless": audio_gate.AUDIO_LATENCY_MS_MAX["wireless"],
+    "audio_lost_events_max": audio_gate.AUDIO_LOST_EVENTS_MAX,
+    "audio_playout_underruns_per_7200s": audio_gate.UNDERRUNS_PER_PERIOD,
     "rss_growth_pct_max": 10.0,  # strict: growth must be < 10 %
     "crashes_max": 0,
     "helper_rss_mb_max": 32.0,
@@ -185,6 +191,57 @@ def _catch_up_metrics(events: dict) -> dict:
                  "phone sent that is never played, invisible to the A/V metrics",
         ),
     }
+
+
+def _audio_playout_metrics(events: dict, *, mode: str, requested_seconds: float | None,
+                           catch_up_events: int | None) -> tuple[dict, dict[str, str]]:
+    """The wireless audio gate's loss and underrun clauses (#186, owner 2026-12-12).
+
+    ``audio_lost_events`` sums every way phone audio is dropped (sink-stall
+    dropouts and unrecovered stalls, catch-up, playout overflow, stop discard);
+    ``audio_playout_underruns`` counts playout re-anchors after a late chunk.
+    Both are gated on wireless (none lost; at most 2 underruns per 7200 s, pro
+    rata over the requested stage, rounded up) and reported on wired. A capture
+    recorded before the counters existed carries none of them: null, so a
+    wireless stage is BLOCKED rather than passed unmeasured.
+    """
+    gated = mode in audio_gate.STRICT_PLAYOUT_MODES
+    components = {
+        "audio_stall_dropouts": _as_int(events.get("audio_stall_dropouts")),
+        "audio_stall_unrecovered": _as_int(events.get("audio_stall_unrecovered")),
+        "audio_catch_up_events": catch_up_events,
+        "audio_playout_overflows": _as_int(events.get("audio_playout_overflows")),
+        "audio_stop_discards": _as_int(events.get("audio_stop_discards")),
+    }
+    if any(value is not None and value < 0 for value in components.values()):
+        raise ContractError("audio loss counters must be nonnegative")
+    underruns = _as_int(events.get("audio_playout_underruns"))
+    if underruns is not None and underruns < 0:
+        raise ContractError("audio_playout_underruns must be nonnegative")
+    lost = audio_gate.lost_events(components)
+    breakdown = audio_gate.lost_breakdown(components)
+    allowance = audio_gate.underrun_allowance(requested_seconds or 0.0)
+    rule = (f"at most {audio_gate.UNDERRUNS_PER_PERIOD} per {audio_gate.UNDERRUN_PERIOD_S:g} s, "
+            "pro rata over the requested stage, rounded up")
+    metrics = {
+        "audio_lost_events": _metric(
+            lost, "events", budget_max=float(audio_gate.AUDIO_LOST_EVENTS_MAX) if gated else None,
+            gated=gated,
+            note=("phone audio dropped by the receiver: " + breakdown
+                  + ("; wireless allows none" if gated else "; informational on wired")),
+        ),
+        "audio_playout_underruns": _metric(
+            underruns, "events", budget_max=float(allowance) if gated else None, gated=gated,
+            note=("playout re-anchors after a late chunk (silence, no audio lost); "
+                  + (f"wireless allows {allowance} ({rule})" if gated else "informational on wired")),
+        ),
+    }
+    details = {
+        "audio_lost_events": f"{lost} audio loss event(s) ({breakdown}); wireless allows none",
+        "audio_playout_underruns": (f"{underruns} playout underrun(s) in a {requested_seconds or 0:g} s "
+                                    f"stage; wireless allows {allowance} ({rule})"),
+    }
+    return metrics, details
 
 
 def _metric(
@@ -354,6 +411,10 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
             "helper_rss_mb must be null on the wired path until todo 34 (plan-mandated)"
         )
 
+    latency_limit = (budgets["audio_latency_ms_max_wireless"]
+                     if version3 and capture["mode"] == "wireless" else budgets["audio_latency_ms_max"])
+    # Verdict text for a violation, where the generic budget line says too little.
+    details: dict[str, str] = {}
     thermal_state = ({"peak_c": reduced.thermal_state.peak_c,
                       "zones": [{"zone": zone.zone, "temp_c": zone.temp_c}
                                 for zone in reduced.thermal_state.zones]}
@@ -382,7 +443,8 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
                  "av_coverage_pct) instead")),
         "audio_latency_ms": _metric(
             _as_float(events.get("audio_latency_ms")), "ms",
-            budget_max=budgets["audio_latency_ms_max"], gated=True,
+            budget_max=latency_limit, gated=True,
+            note=f"lifetime max write lateness; {capture['mode']} limit {latency_limit:g} ms",
         ),
         "audio_scheduling_skew_ms": _metric(
             _as_float(events.get("audio_scheduling_skew_ms")), "ms",
@@ -418,6 +480,11 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
 
     if version3:
         metrics.update(_catch_up_metrics(events))
+        audio_metrics, audio_details = _audio_playout_metrics(
+            events, mode=capture["mode"], requested_seconds=_as_float(capture.get("duration_seconds")),
+            catch_up_events=metrics["audio_catch_up_events"]["value"])
+        metrics.update(audio_metrics)
+        details.update(audio_details)
 
     av_block = None
     if version3:
@@ -436,12 +503,15 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
             unavailable.append(name)
         elif entry["status"] == "FAIL":
             bound = entry["budget_min"] if entry.get("op") == "ge" else entry["budget_max"]
+            if name == "audio_latency_ms":
+                details[name] = (f"lifetime max write lateness {entry['value']:g} ms exceeds the "
+                                 f"{capture['mode']} limit of {bound:g} ms")
             violations.append(
                 {
                     "metric": name,
                     "value": entry["value"],
                     "budget_max": bound,
-                    "detail": f"{entry['value']} {entry['unit']} violates budget "
+                    "detail": details.get(name) or f"{entry['value']} {entry['unit']} violates budget "
                     f"{bound} ({entry.get('op', 'le')})",
                 }
             )

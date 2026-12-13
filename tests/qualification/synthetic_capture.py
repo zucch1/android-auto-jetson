@@ -65,4 +65,10 @@ def capture_v3(seconds: int, provenance: dict[str, JSON], *,
                        'stimulus_started': True, 'phone_failure': None, 'drag_t_ns': drags,
                        'cleanup_failures': []}
     raw['concurrent_builds'] = []
+    # The audio loss and underrun counters the wireless audio gate reads (#186).
+    raw['events'].update({
+        'audio_stall_dropouts': 0, 'audio_stall_dropped_chunks': 0, 'audio_stall_unrecovered': 0,
+        'audio_catch_up_events': 0, 'audio_catch_up_frames': 0, 'audio_catch_up_ms': 0.0,
+        'audio_playout_underruns': 0, 'audio_playout_overflows': 0, 'audio_stop_discards': 0,
+        'audio_stop_discarded_chunks': 0})
     return raw
