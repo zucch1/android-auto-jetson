@@ -17,6 +17,8 @@
 #   and --media-component PKG/ACTIVITY (the player the cleanup stops and
 #   verifies; optional --media-type, --geo-uri): media for the whole stage,
 #   Google Maps dragged once a second (tools/perf/aa_moving_map.py).
+#   Wireless diagnostics: --diagnostic-timing, --audio-max-unacked N,
+#   --video-max-unacked N (1..8). Live runs save <result-stem>-receiver.log.
 #
 # --mode wireless (live stages only) launches aa-wireless-receiver (default
 # /opt/aa/aa-wireless-receiver) for --phone-id N, approved in --store
@@ -103,11 +105,14 @@ MEDIA_TYPE="${AA_MEDIA_TYPE:-}"
 MEDIA_COMPONENT="${AA_MEDIA_COMPONENT:-}"
 GEO_URI="${AA_GEO_URI:-}"
 VIDEO_PACING=0
+DIAGNOSTIC_TIMING=0
+AUDIO_MAX_UNACKED=""
+VIDEO_MAX_UNACKED=""
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 
 usage() {
-    sed -n '6,18p' "$0"
+    sed -n '6,20p' "$0"
     exit 2
 }
 
@@ -170,12 +175,28 @@ while (($# > 0)); do
         --geo-uri) require_value "$@"; GEO_URI="$2"; shift 2 ;;
         --allow-unoptimized-build) ALLOW_UNOPTIMIZED=1; shift ;;
         --video-pacing) VIDEO_PACING=1; shift ;;
+        --diagnostic-timing) DIAGNOSTIC_TIMING=1; shift ;;
+        --audio-max-unacked|--video-max-unacked)
+            require_value "$@"
+            if [[ ! "$2" =~ ^[1-8]$ ]]; then
+                echo "usage error: $1 needs a credit window in 1..8" >&2
+                exit 2
+            fi
+            if [[ "$1" == --audio-max-unacked ]]; then AUDIO_MAX_UNACKED="$2"; else VIDEO_MAX_UNACKED="$2"; fi
+            shift 2 ;;
         --now) require_value "$@"; NOW="$2"; shift 2 ;;
         --readiness-only) READINESS_ONLY=1; shift ;;
         -h | --help) usage ;;
         *) echo "usage error: unknown argument: $1" >&2; usage ;;
     esac
 done
+
+if ((DIAGNOSTIC_TIMING)) || [[ -n "$AUDIO_MAX_UNACKED$VIDEO_MAX_UNACKED" ]]; then
+    if [[ "$MODE" != wireless || -n "$CAPTURE" ]] || ((READINESS_ONLY)); then
+        echo "usage error: timing diagnostics and credit windows require a live wireless stage" >&2
+        exit 2
+    fi
+fi
 
 # X session for every remote command: --display-env wins, then the tool's own
 # AA_DISPLAY/AA_XAUTHORITY, then the caller's DISPLAY/XAUTHORITY, and :1 is only
@@ -645,12 +666,18 @@ blocked_type=""
 # restore), else KILLs the recorded processes and restores the phone itself.
 run_id="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 RUN_FILE="/tmp/aa-perf-run-${run_id}"
+REMOTE_STATE="${RUN_FILE}-logs"
+RECEIVER_LOG_OUT="${OUT%.json}-receiver.log"
+if [[ -n "${SOAK_STATE_DIR:-}" ]]; then
+    RECEIVER_LOG_OUT="$SOAK_STATE_DIR/receiver.log"
+fi
 REMOTE_STOP_ACK_S="${AA_REMOTE_STOP_ACK_S:-30}"
 # The stop's ssh is bounded strictly above the script's own worst case
 # (aa_remote_stop.sh --worst-case: appearance + acknowledgement + group waits +
 # restore budget + report), by the ssh connect timeout (10 s) plus 5 s.
 REMOTE_STOP_SSH_MARGIN_S=15
-# Both long ssh calls are hard-bounded: TERM at their limit, KILL this much later.
+RECEIVER_LOG_SSH_TIMEOUT_S=30
+# The ssh calls are hard-bounded: TERM at their limit, KILL this much later.
 SSH_KILL_GRACE_S=5
 remote_stop_line="" remote_stop_rc=0
 # remote_stop APPEAR_SECONDS: run aa_remote_stop.sh on the target. Its one-line
@@ -669,6 +696,27 @@ remote_stop() {
     echo "$remote_stop_line" >&2
     ((remote_stop_rc == 0)) || echo "remote cleanup: the remote stop reported a failure (rc ${remote_stop_rc})" >&2
 }
+# Save the raw log after the receiver has stopped, even on a failed stage.
+# Copy via a private temporary file beside the destination for an atomic rename.
+save_receiver_log() {
+    local temporary rc=0
+    if ! mkdir -p -- "$(dirname -- "$RECEIVER_LOG_OUT")" ||
+       ! temporary="$(mktemp -- "${RECEIVER_LOG_OUT}.XXXXXX")"; then
+        echo "receiver log remains at ${HOST}:${REMOTE_STATE}/receiver.log" >&2
+        return
+    fi
+    timeout -k "$SSH_KILL_GRACE_S" "$RECEIVER_LOG_SSH_TIMEOUT_S" ssh "${SSH_OPTS[@]}" "$HOST" \
+        "test -f '${REMOTE_STATE}/receiver.log' || exit 44; cat -- '${REMOTE_STATE}/receiver.log'" \
+        </dev/null >"$temporary" || rc=$?
+    if ((rc == 0)) && mv -f -- "$temporary" "$RECEIVER_LOG_OUT"; then
+        echo "receiver log: ${RECEIVER_LOG_OUT}" >&2
+    else
+        rm -f -- "$temporary"
+        if ((rc != 44)); then
+            echo "receiver log export failed from ${HOST}:${REMOTE_STATE}/receiver.log" >&2
+        fi
+    fi
+}
 stop_signal=""
 trap 'stop_signal=TERM' TERM
 trap 'stop_signal=INT' INT
@@ -679,6 +727,10 @@ video_pacing_remote=""
 if ((VIDEO_PACING)); then
     video_pacing_remote=" --video-pacing"
 fi
+diagnostic_timing_remote=""
+if ((DIAGNOSTIC_TIMING)); then
+    diagnostic_timing_remote=" --diagnostic-timing"
+fi
 timeout -k "$SSH_KILL_GRACE_S" "$collector_timeout" ssh "${SSH_OPTS[@]}" "$HOST" "${REMOTE_ENV} python3 - --receiver '${RECEIVER}' --port '${PORT}' \
         --duration-seconds ${duration_secs} --interval ${INTERVAL} \
         ${DISPLAY_BIN:+--display '${DISPLAY_BIN}'} ${STORE:+--store '${STORE}'}${build_args_remote} \
@@ -688,7 +740,9 @@ timeout -k "$SSH_KILL_GRACE_S" "$collector_timeout" ssh "${SSH_OPTS[@]}" "$HOST"
         --transport '${MODE}' ${PHONE_ID:+--phone-id '${PHONE_ID}'} \
         ${AP_INTERFACE:+--ap-interface '${AP_INTERFACE}'} ${AP_CHANNEL:+--ap-channel '${AP_CHANNEL}'} \
         ${STARTUP_TIMEOUT_SECONDS:+--startup-timeout-seconds '${STARTUP_TIMEOUT_SECONDS}'} \
-        --run-file '${RUN_FILE}'${video_pacing_remote}" \
+        --run-file '${RUN_FILE}' --state-dir '${REMOTE_STATE}'${video_pacing_remote}${diagnostic_timing_remote} \
+        ${AUDIO_MAX_UNACKED:+--audio-max-unacked ${AUDIO_MAX_UNACKED}} \
+        ${VIDEO_MAX_UNACKED:+--video-max-unacked ${VIDEO_MAX_UNACKED}}" \
         <"$BUFFER/collector.py" >"$capture_file" 2>"$BUFFER/collector.err" &
 collector_job=$!
 collector_rc=0
@@ -700,17 +754,17 @@ while :; do
     [[ -n "$stop_signal" ]] && break
     kill -0 "$collector_job" 2>/dev/null || break
 done
+trap '' TERM INT  # finish bounded remote cleanup and log export
 if [[ -n "$stop_signal" ]]; then
-    trap '' TERM INT  # the stop itself is not interrupted
     echo "stopping: ${stop_signal}; stopping the collector on ${HOST}" >&2
     remote_stop 15  # the collector may still be starting
     # The remote command has ended (or was killed): drop the local client.
     kill -TERM "$collector_job" 2>/dev/null || true
     wait "$collector_job" 2>/dev/null || true
+    save_receiver_log
     [[ "$stop_signal" == INT ]] && exit 130
     exit 143
 fi
-trap - TERM INT
 # GNU timeout exits 137, not 124, when its KILL grace expires because the ssh
 # client ignored TERM. That is still the ssh bound expiring: classify it as one.
 if ((collector_rc == 137 && $(monotonic_s) - collector_started_s >= collector_timeout)); then
@@ -723,6 +777,8 @@ if ((collector_rc == 124)); then
     echo "collector: the ssh bound of ${collector_timeout} s expired; stopping the collector on ${HOST}" >&2
 fi
 remote_stop 0
+save_receiver_log
+trap - TERM INT
 # A stage whose target cleanup is not confirmed is never a PASS.
 cleanup_suffix=""
 ((remote_stop_rc == 0)) || cleanup_suffix=",remote_cleanup_unconfirmed"

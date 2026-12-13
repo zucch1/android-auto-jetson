@@ -134,6 +134,17 @@ TEST(WirelessReceiverCli, DroppedProfilesNeverChangeTheScreenBasis) {
     EXPECT_TRUE(wr::invalid_operator_screen(*floor, wr::standalone_margin_offers(*floor)).empty());
 }
 
+TEST(WirelessReceiverCli, DiagnosticTimingIsOptIn) {
+    const std::array argv{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1",
+                          "--diagnostic-timing"};
+    const auto defaults = wr::parse_options(static_cast<int>(argv.size()) - 1, argv.data());
+    const auto enabled = wr::parse_options(static_cast<int>(argv.size()), argv.data());
+    ASSERT_TRUE(defaults);
+    ASSERT_TRUE(enabled);
+    EXPECT_FALSE(defaults->diagnostic_timing);
+    EXPECT_TRUE(enabled->diagnostic_timing);
+}
+
 TEST(WirelessReceiverCli, VideoMaxUnackedDefaultsToFourAndLogsInPolicy) {
     const auto parse = [](auto... extra) {
         const std::array argv{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1", extra...};
@@ -141,6 +152,8 @@ TEST(WirelessReceiverCli, VideoMaxUnackedDefaultsToFourAndLogsInPolicy) {
     };
     ASSERT_TRUE(parse());
     EXPECT_EQ(parse()->video_max_unacked, 4u);
+    EXPECT_EQ(parse()->audio_max_unacked, 4u);
+    EXPECT_EQ(parse("--audio-max-unacked", "8")->audio_max_unacked, 8u);
     EXPECT_EQ(parse("--video-max-unacked", "1")->video_max_unacked, 1u);
     EXPECT_EQ(parse("--video-max-unacked", "8")->video_max_unacked, 8u);
     for (const auto *bad : {"0", "9", "-1", "abc", "4x"}) {

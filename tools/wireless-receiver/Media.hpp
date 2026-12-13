@@ -2,7 +2,6 @@
 #pragma once
 #include "ServiceDescription.hpp"
 #include <aa/app/AvAudioRegistration.hpp>
-#include <atomic>
 #include <aa/app/WirelessLink.hpp>
 #include <aa/audio/AudioRenderWorker.hpp>
 #include <aa/audio/AudioRouter.hpp>
@@ -64,8 +63,32 @@ inline void log_line_nonblocking(const std::string& json) {
     write_stdout_line(line);
 }
 
-[[nodiscard]] inline audio::AudioTelemetryCallbacks audio_telemetry() {
-    return {log_line, log_media, log_line_nonblocking};
+[[nodiscard]] inline std::string audio_ingress_json(const protocol::MessageHeader& header,
+                                                    core::Nanoseconds receiver_input_at) {
+    return "{\"event\":\"audio_ingress\",\"role\":" +
+           std::to_string(static_cast<unsigned>(header.channel)) + ",\"message_sequence\":" +
+           std::to_string(header.sequence) + ",\"peer_timestamp_us\":" +
+           std::to_string(header.peer_timestamp_us) + ",\"receiver_input_at_ns\":" +
+           std::to_string(receiver_input_at.count) + "}";
+}
+
+[[nodiscard]] inline std::string av_ack_json(const channels::AvObservation& ack) {
+    return "{\"event\":\"av_ack\",\"role\":" +
+           std::to_string(static_cast<unsigned>(ack.delivery.role)) + ",\"message_sequence\":" +
+           std::to_string(ack.message_sequence) + ",\"ack_for\":" + std::to_string(ack.ack_for) +
+           ",\"sent_at_ns\":" + std::to_string(ack.at_ns) +
+           ",\"error_code\":" + (ack.error ? std::to_string(static_cast<unsigned>(*ack.error)) : "null") +
+           "}";
+}
+
+[[nodiscard]] inline audio::AudioTelemetryCallbacks audio_telemetry(bool diagnostic_timing = false) {
+    audio::AudioTelemetryCallbacks telemetry{log_line, log_media, log_line_nonblocking};
+    if (diagnostic_timing) {
+        telemetry.on_input = [](const protocol::MessageHeader& header, core::Nanoseconds at) {
+            log_media("audio_ingress", audio_ingress_json(header, at));
+        };
+    }
+    return telemetry;
 }
 
 inline void report(const char* operation, ErrorCode code) {
@@ -123,7 +146,7 @@ private:
 // The media endpoints outlive every per-link session; callbacks resolve the
 // current session instead of capturing an address that recovery can invalidate.
 struct Media final {
-    wired_receiver::VideoOutlet video{log_line_nonblocking, log_media};
+    wired_receiver::VideoOutlet video;
     audio::AudioRenderWorker& audio;
     channels::InputSink input;
     input::CapabilityDescriptor capabilities{input::CapabilityDescriptor::bench_defaults()};
@@ -136,13 +159,21 @@ struct Media final {
     }};
     std::uint32_t video_max_unacked{aa::tools::kWirelessVideoCreditWindow};
     explicit Media(audio::AudioRenderWorker& audio_worker,
-                   std::uint32_t video_credit_window = aa::tools::kWirelessVideoCreditWindow)
-        : audio(audio_worker), video_max_unacked(video_credit_window) {}
+                   std::uint32_t video_credit_window = aa::tools::kWirelessVideoCreditWindow,
+                   bool diagnostic_timing = false)
+        : video(log_line_nonblocking, log_media, diagnostic_timing), audio(audio_worker),
+          video_max_unacked(video_credit_window), diagnostic_timing_(diagnostic_timing) {}
     app::WirelessLink::Config config(
         std::vector<protocol::VideoProfile> profiles = aa::config::default_video_profiles()) {
         using protocol::ChannelRole;
         app::WirelessLink::Config config;
         config.session.input_enabled = true;
+        if (diagnostic_timing_) {
+            config.session.on_av_ack = [](const channels::AvObservation& ack) {
+                log_media(ack.delivery.role == ChannelRole::video ? "video_ack" : "audio_ack",
+                          av_ack_json(ack));
+            };
+        }
         config.session.input = capabilities;
         config.session.on_video_start = [this] { return video.request_startup_idr(); };
         config.services = service_descriptors(capabilities, std::move(profiles));
@@ -163,5 +194,7 @@ struct Media final {
         audio.begin_session();
         return app::register_av_sinks(session, video, audio, video_max_unacked);
     }
+private:
+    bool diagnostic_timing_;
 };
 } // namespace aa::wireless_receiver

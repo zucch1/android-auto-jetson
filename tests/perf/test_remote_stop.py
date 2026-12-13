@@ -52,6 +52,11 @@ case "$cmd" in
         wait "$!"
         exit $? ;;
     "bash -s -- "*) eval "$cmd"; exit $? ;;
+    "test -f "*"receiver.log"*)
+        state_dir="$(sed -n "s/.*--state-dir '\([^']*\)'.*/\1/p" "$SSH_LOG" | head -1)"
+        [[ -n "$state_dir" && "$cmd" == *"'$state_dir/receiver.log'"* ]] || exit 1
+        [[ -f "$FAKE_REMOTE_MARKS/../remote-receiver.log" ]] || exit 44
+        cat "$FAKE_REMOTE_MARKS/../remote-receiver.log"; exit $? ;;
     *sha256sum*aa-wired-receiver*) printf '%s  r\n' "$HASH_A"; exit 0 ;;
     *sha256sum*aa-dummy-display*) printf '%s  d\n' "$HASH_B"; exit 0 ;;
     *"adb devices -l"*) printf 'List of devices attached\n%s device usb:1-2.1 model:FAKE\n' "$PHONE"; exit 0 ;;
@@ -84,6 +89,8 @@ def on_term(*_):
             time.sleep(1)
     time.sleep(1)
     mark("restored")
+    with open(os.path.join(marks, "../remote-receiver.log"), "w") as log:
+        log.write('{"event":"log_complete"}\n')
     if run_file:
         # As the real collector: the cleanup report, then the acknowledgement.
         report = os.environ.get("FAKE_REMOTE_CLEANUP", "")
@@ -158,6 +165,9 @@ def stop_launcher_mid_stage(mode: str, ack_seconds: str = "30", **extra_env: str
                "FAKE_REMOTE_MARKS": str(marks), "FAKE_REMOTE_MODE": mode,
                "FAKE_ADB_LOG": str(root / "adb.log"), "HASH_A": A, "HASH_B": B, "PHONE": PHONE,
                "AA_REMOTE_STOP_ACK_S": ack_seconds, **extra_env}
+        stage_logs = root / "stage-1800s-logs"
+        stage_logs.mkdir(mode=0o700)
+        env["SOAK_STATE_DIR"] = str(stage_logs)
         launcher = subprocess.Popen(
             ["bash", str(LAUNCHER), "--mode", "wired", "--duration", "1800s",
              "--out", str(root / "out.json"), "--media-uri", "file:///sdcard/Music/fixture.opus",
@@ -178,7 +188,9 @@ def stop_launcher_mid_stage(mode: str, ack_seconds: str = "30", **extra_env: str
                 outcome = chain.stop_group(launcher)
             output = launcher.stdout.read()
             time.sleep(0.5)  # a remote side that survived the stop is still alive now
+            receiver_log = stage_logs / "receiver.log"
             return {"outcome": outcome, "rc": launcher.returncode, "output": output,
+                    "receiver_log": receiver_log.read_text() if receiver_log.exists() else None,
                     "elapsed": time.monotonic() - started,
                     "remote_alive": alive(remote_pid), "run_file": run_file,
                     "run_file_left": run_file is not None and Path(run_file).exists(),
@@ -207,6 +219,7 @@ def test_a_chain_stop_reaches_the_remote_collector_and_waits_for_its_cleanup() -
     assert seen["elapsed"] >= 1.0, seen
     assert any(line.startswith("bash -s -- '/tmp/aa-perf-run-") for line in seen["ssh"]), seen["ssh"]
     assert seen["adb"] == [], "the collector restored the phone itself; no fallback restore"
+    assert seen["receiver_log"] == '{"event":"log_complete"}\n', seen
 
 
 def test_a_hung_remote_collector_is_killed_and_the_phone_restored_anyway() -> None:
@@ -286,7 +299,9 @@ def run_launcher_past_its_budget(mode: str, stop_budgets: bool = False, **extra_
         elapsed = time.monotonic() - started
         remote_pid = int((marks / "started").read_text()) if (marks / "started").exists() else None
         adb_child = int((marks / "adb_child").read_text()) if (marks / "adb_child").exists() else None
+        receiver_log = root / "out-receiver.log"
         seen = {"rc": run.returncode, "output": run.stdout + run.stderr, "elapsed": elapsed,
+                "receiver_log": receiver_log.read_text() if receiver_log.exists() else None,
                 "stop_limit": stop_limit,
                 "remote_alive": remote_pid is not None and alive(remote_pid),
                 "adb_child_alive": adb_child is not None and alive(adb_child),
@@ -302,6 +317,7 @@ def run_launcher_past_its_budget(mode: str, stop_budgets: bool = False, **extra_
 def test_a_collector_timeout_runs_the_remote_stop() -> None:
     # Given a remote collector still running when the ssh bound expires (exit 124).
     seen = run_launcher_past_its_budget("clean")
+    assert seen["receiver_log"] == '{"event":"log_complete"}\n', seen
     # Then the launcher stopped it on the target and confirmed its cleanup, and
     # the stage is BLOCKED collector_timeout (never collector_failed, never PASS).
     assert "the ssh bound of 5 s expired" in seen["output"], seen["output"]

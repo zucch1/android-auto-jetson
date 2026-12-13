@@ -1320,7 +1320,7 @@ def startup_timeout_seconds(transport_name: str, override_s: int | None = None, 
 def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
     thermal_policy_option(getattr(args, "thermal_policy", STRICT_THERMAL_POLICY))
     state_dir = Path(args.state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     receiver_log = state_dir / "receiver.log"
     display_log = state_dir / "display.log"
     pacing_enabled = bool(getattr(args, "video_pacing", False))
@@ -1356,6 +1356,12 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
                         "--phone-id", str(args.phone_id), "--diagnostics",
                         *(["--ap-channel", str(args.ap_channel)] if getattr(args, "ap_channel", None) else []),
                         "--duration-ms", lifetime_ms]
+        if getattr(args, "diagnostic_timing", False):
+            receiver_cmd.append("--diagnostic-timing")
+        for stream in ("audio", "video"):
+            window = getattr(args, f"{stream}_max_unacked", None)
+            if window is not None:
+                receiver_cmd += [f"--{stream}-max-unacked", str(window)]
     else:
         receiver_cmd = [args.receiver, "--port", args.port, "--duration-ms", lifetime_ms]
     if args.store and not wireless:
@@ -2010,7 +2016,15 @@ def _cli(argv: list[str]) -> int:
     parser.add_argument("--video-pacing", action="store_true",
                         help="opt-in: collect receiver/display pacing logs and attach a non-gating "
                              "video_pacing summary (off by default)")
+    parser.add_argument("--diagnostic-timing", action="store_true",
+                        help="wireless: log media ingress and ACK timing")
+    for stream in ("audio", "video"):
+        parser.add_argument(f"--{stream}-max-unacked", type=int, choices=range(1, 9),
+                            help=f"wireless: override the {stream} credit window (default 4)")
     args = parser.parse_args(argv)
+    if args.transport != "wireless" and (args.diagnostic_timing or args.audio_max_unacked
+                                         or args.video_max_unacked):
+        parser.error("timing diagnostics and credit windows require wireless transport")
     args.run_file_record = None
     args.cleanup_failures = []  # nothing has touched the phone yet
     args.cleanup_complete = True

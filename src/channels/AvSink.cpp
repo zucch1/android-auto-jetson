@@ -16,8 +16,10 @@ core::Result<void> AvSink::send(core::Result<std::vector<std::byte>> payload) {
     return send_(std::move(payload).value());
 }
 
-void AvSink::observe(AvCreditEvent event, std::optional<ErrorCode> error, std::uint32_t count) const {
-    if (!deferred_ || !deferred_->observe) { return; }
+void AvSink::observe(AvCreditEvent event, std::optional<ErrorCode> error, std::uint32_t count,
+                     AckObserver ack) const {
+    const bool observe_deferred = deferred_ && deferred_->observe;
+    if (!observe_deferred && !ack) { return; }
     auto value = current_observation_;
     value.event = event;
     value.delivery.role = service_.role;
@@ -28,7 +30,8 @@ void AvSink::observe(AvCreditEvent event, std::optional<ErrorCode> error, std::u
     value.error = error;
     value.count = count;
     value.at_ns = av_observation_now();
-    deferred_->observe(value);
+    if (observe_deferred) { deferred_->observe(value); }
+    if (ack) { ack(value); }
 }
 
 void AvSink::observe_receive(bool entering) const {
@@ -38,7 +41,8 @@ void AvSink::observe_receive(bool entering) const {
 core::Result<void> AvSink::send_ack(std::int32_t session, AckFor for_message) {
     auto result = send(protocol::encode_av_sink_ack(session));
     current_observation_.ack_for = static_cast<std::uint16_t>(for_message);
-    observe(AvCreditEvent::ack, result ? std::nullopt : std::optional{result.error().code()}, 1);
+    observe(AvCreditEvent::ack, result ? std::nullopt : std::optional{result.error().code()},
+            1, ack_observer_);
     return result;
 }
 

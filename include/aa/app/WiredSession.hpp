@@ -89,6 +89,7 @@ struct WiredSessionConfig final {
     // Owner-thread callback with the screen description content_margins gave
     // this session's service discovery, in its primary stream's pixels (#221).
     std::function<void(const config::Screen&)> on_screen_advertised{};
+    channels::AvSink::AckObserver on_av_ack{};
 };
 
 class WiredSession final {

@@ -23,6 +23,7 @@ struct AudioTelemetryCallbacks final {
     std::function<void(const std::string&)> log_line{};
     std::function<void(std::string_view kind, const std::string&)> log_media{};
     std::function<void(const std::string&)> log_line_nonblocking{};
+    void (*on_input)(const protocol::MessageHeader&, core::Nanoseconds){};
 };
 
 struct AudioDispatchObservation final {

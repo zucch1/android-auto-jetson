@@ -168,8 +168,11 @@ struct SessionHarness final {
     wiredtest::CaptureSink diag_capture;
     diag::Diagnostics diagnostics{diag_capture};
     wiredtest::ScriptedTransport transport;
-    app::WiredSession session{{trust, clock, diagnostics}};
+    app::WiredSession session;
     wiredtest::FakeHandshakeCipher* cipher{nullptr};
+
+    explicit SessionHarness(app::WiredSessionConfig config = {})
+        : session({trust, clock, diagnostics}, std::move(config)) {}
 
     void start(wr::Media& media) {
         const aa::trust::PhoneIdentity phone{"wireless-test-phone"};
@@ -1193,6 +1196,77 @@ TEST(WirelessAudioWorker, CreditWindowAdvertisesFourAndKeepsFourChunksInFlight) 
     ASSERT_TRUE(audio.final_report());
     EXPECT_EQ(audio.final_report()->stats.frames_retained, 4U * 2048U);
     EXPECT_EQ(audio.final_report()->stats.frames_trimmed, 0U);
+}
+
+TEST(WirelessAudioWorker, DiagnosticTimingLogsIngressAndAcksOnlyWhenEnabled) {
+    for (const bool enabled : {false, true}) {
+        SCOPED_TRACE(enabled);
+        StdoutCapture capture;
+        const auto before = aa::channels::av_observation_now();
+        {
+            diag::StdoutLogScope logging{wr::running};
+            auto gate = std::make_shared<SinkGate>();
+            audio::AudioRenderWorker audio{quiet_wireless_config(), wr::audio_telemetry(enabled),
+                                           fake_router(gate), [] { return aa::core::Nanoseconds{123456}; }};
+            ASSERT_TRUE(audio.ready());
+            wr::Media media{audio, 4U, enabled};
+            media.video.set_idr_recovery({{}, {}, [] {
+                return std::chrono::steady_clock::time_point{std::chrono::nanoseconds{234567}};
+            }});
+            SessionHarness h{media.config().session};
+            ASSERT_NO_FATAL_FAILURE(h.start(media));
+            const auto ack_baseline = h.transport.sent_count();
+            ASSERT_TRUE(h.send_service(100, av_data_message(987654, pcm_50ms())));
+            ASSERT_TRUE(h.send_service(99, av_data_message(876543, wiredtest::kVideoIdr)));
+            // Admission grants credit while the chunk is still buffering.
+            ASSERT_TRUE(app::service_audio_completions(h.session, audio));
+            EXPECT_EQ(h.count_acks(ack_baseline, 100, -7), 1U);
+            EXPECT_EQ(h.count_acks(ack_baseline, 99, 1), 1U);
+            audio.stop();
+            EXPECT_TRUE(audio.finish());
+        }
+        const auto after = aa::channels::av_observation_now();
+        const std::string output = capture.stop();
+        const auto records = [&](std::string_view event) {
+            auto lines = split_lines(output);
+            const auto prefix = "{\"event\":\"" + std::string(event) + "\",";
+            std::erase_if(lines, [&](const auto& line) { return !line.starts_with(prefix); });
+            return lines;
+        };
+        const auto audio_ingress = records("audio_ingress");
+        const auto video_ingress = records("video_ingress");
+        const auto acks = records("av_ack");
+        ASSERT_EQ(video_ingress.size(), 1U);
+        const auto& video_line = video_ingress.front();
+        EXPECT_NE(video_line.find("\"frame\":1,\"observed_ns\":234567"), std::string::npos);
+        if (!enabled) {
+            EXPECT_TRUE(audio_ingress.empty());
+            EXPECT_TRUE(acks.empty());
+            EXPECT_EQ(video_line.find("\"peer_timestamp_us\""), std::string::npos);
+            EXPECT_EQ(video_line.find("\"message_sequence\""), std::string::npos);
+            continue;
+        }
+        ASSERT_EQ(audio_ingress.size(), 1U);
+        const std::regex audio_fields{
+            R"("role":1,"message_sequence":([0-9]+),"peer_timestamp_us":987654,"receiver_input_at_ns":123456,)"};
+        std::smatch audio_match;
+        ASSERT_TRUE(std::regex_search(audio_ingress.front(), audio_match, audio_fields));
+        const std::regex video_fields{R"("peer_timestamp_us":876543,"message_sequence":([0-9]+),)"};
+        std::smatch video_match;
+        ASSERT_TRUE(std::regex_search(video_line, video_match, video_fields));
+        ASSERT_EQ(acks.size(), 2U);
+        const std::regex ack_fields{
+            R"("role":([01]),"message_sequence":([0-9]+),"ack_for":0,"sent_at_ns":([0-9]+),"error_code":null,)"};
+        for (std::size_t i = 0; i < acks.size(); ++i) {
+            std::smatch ack_match;
+            ASSERT_TRUE(std::regex_search(acks[i], ack_match, ack_fields)) << acks[i];
+            EXPECT_EQ(ack_match[1].str(), std::to_string(i));
+            EXPECT_EQ(ack_match[2].str(), i == 0 ? video_match[1].str() : audio_match[1].str());
+            const auto sent_at = std::stoll(ack_match[3].str());
+            EXPECT_LE(before, sent_at);
+            EXPECT_LE(sent_at, after);
+        }
+    }
 }
 
 // The same worker with stop-and-wait keeps the old reservation exactly.
