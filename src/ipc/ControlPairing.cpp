@@ -228,8 +228,9 @@ core::Result<void> ControlService::revoke_phone(const Registered& active, core::
         }
         const auto seq = it->ap_sequence;
         const bool ap_was_pending = it->progress.ap == helper::RevocationLeg::pending;
-        const auto retried = attempt_revocation(*it);
-        const bool ap_completed = ap_was_pending &&
+        const bool defer_ap = seq && ap_was_pending && seq < latest_pending_ap_sequence();
+        const auto retried = attempt_revocation(*it, defer_ap);
+        const bool ap_completed = !defer_ap && ap_was_pending &&
             it->progress.ap == helper::RevocationLeg::complete;
         const bool not_durable = it->not_durable;
         if (!it->progress.complete()) {

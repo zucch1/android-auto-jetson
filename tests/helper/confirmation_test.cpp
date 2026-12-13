@@ -652,4 +652,44 @@ TEST_F(HelperConfirmation, CompletedNewerForgetSettlesOlderPendingApWithoutExtra
     timed.refresh_consumer_owner();
     EXPECT_EQ(bridge.ap_attempts, 2);
 }
+
+TEST_F(HelperConfirmation, ExplicitRetryOfOlderPhoneSettlesBondWithoutTouchingAp) {
+    auto clock_now = std::chrono::steady_clock::time_point{std::chrono::seconds{100}};
+    ipc::ControlService timed{{1000}, {credentials, events, ids, phones, &bridge,
+                                     [&] { return clock_now; }}};
+    ASSERT_TRUE(timed.register_consumer(caller, name));
+
+    const auto first = store.approve(trust::WirelessIdentity{"02:00:00:00:00:91", "adapter"});
+    const auto second = store.approve(trust::WirelessIdentity{"02:00:00:00:00:92", "adapter"});
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    bridge.expect_empty_store = false;
+    bridge.ap = Error{ErrorCode::helper_revocation_pending};
+    bridge.bond = Error{ErrorCode::helper_unavailable};
+
+    ASSERT_FALSE(timed.forget_phone(caller, first.value()));
+    ASSERT_FALSE(timed.forget_phone(caller, second.value()));
+    EXPECT_EQ(timed.pending_revocations(), 2U);
+    EXPECT_EQ(bridge.ap_attempts, 2);
+    EXPECT_EQ(bridge.bond_attempts, 2);
+
+    // Explicit retry of the older phone settles its bond leg without touching the AP.
+    bridge.bond = {};
+    const auto retried = timed.forget_phone(caller, first.value());
+    ASSERT_FALSE(retried);
+    EXPECT_EQ(retried.error().code(), ErrorCode::helper_revocation_pending);
+    EXPECT_EQ(bridge.ap_attempts, 2);
+    EXPECT_EQ(bridge.bond_attempts, 3);
+    const auto progress = timed.revocation_progress(first.value());
+    ASSERT_TRUE(progress);
+    EXPECT_EQ(progress->ap, helper::RevocationLeg::pending);
+    EXPECT_EQ(progress->bond, helper::RevocationLeg::complete);
+
+    // Completing the newer phone settles both records with a single AP retry.
+    bridge.ap = {};
+    clock_now += std::chrono::milliseconds{250};
+    timed.refresh_consumer_owner();
+    EXPECT_EQ(timed.pending_revocations(), 0U);
+    EXPECT_EQ(bridge.ap_attempts, 3);
+}
 } // namespace

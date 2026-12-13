@@ -445,7 +445,7 @@ private:
     // identity until acknowledged. It is retried by the same bounded loop as source-only records.
     void retire_acknowledged_pairing(core::ConsumerId, core::PairingRequestId,
                                      const std::optional<helper::PeerIdentity>&);
-    core::Result<void> attempt_revocation(PendingRevocation& record);
+    core::Result<void> attempt_revocation(PendingRevocation& record, bool defer_ap = false);
     void retire_failed_pairing(core::ConsumerId, core::PairingRequestId,
                                const std::optional<helper::PeerIdentity>&);
     bool revocation_blocks(const helper::PeerIdentity&) const;

@@ -124,11 +124,30 @@ bool ControlService::revocation_blocks(const helper::PeerIdentity& peer) const {
     }
     return false;
 }
-core::Result<void> ControlService::attempt_revocation(PendingRevocation& record) {
+core::Result<void> ControlService::attempt_revocation(PendingRevocation& record, bool defer_ap) {
     helper::RevocationAttempt report;
-    if (confirmation_) report = confirmation_->forgotten_v1(record.snapshot, record.progress);
-    else if (record.progress.bond) report.bond = Error{ErrorCode::helper_unavailable};
-    if (report.ap) record.progress.ap = helper::RevocationLeg::complete;
+    if (defer_ap) report.ap = Error{ErrorCode::helper_revocation_pending};
+    const bool needs_ap = !defer_ap && record.progress.ap != helper::RevocationLeg::complete;
+    const bool needs_bond = record.progress.bond == helper::RevocationLeg::pending;
+    const bool needs_retirements = !record.progress.retirements.empty();
+    if (needs_ap || needs_bond || needs_retirements) {
+        if (confirmation_) {
+            auto progress = record.progress;
+            if (defer_ap) progress.ap = helper::RevocationLeg::complete;
+            auto attempted = confirmation_->forgotten_v1(record.snapshot, progress);
+            if (!defer_ap) report.ap = std::move(attempted.ap);
+            report.bond = std::move(attempted.bond);
+            report.retired = attempted.retired;
+            report.retirement = std::move(attempted.retirement);
+        } else if (record.progress.bond) {
+            report.bond = Error{ErrorCode::helper_unavailable};
+        }
+    } else if (!defer_ap) {
+        report.ap = {};
+        if (record.progress.bond) report.bond = {};
+        report.retirement = {};
+    }
+    if (!defer_ap && report.ap) record.progress.ap = helper::RevocationLeg::complete;
     if (record.progress.bond && report.bond && *report.bond)
         record.progress.bond = helper::RevocationLeg::complete;
     record.progress.retirements.erase(record.progress.retirements.begin(),
