@@ -212,7 +212,28 @@ class WirelessTests(unittest.TestCase):
                 (('metrics', 'receiver_rss_peak_mb', 'value'), 250.001),
                 (('metrics', 'receiver_cpu_sustained_pct_one_core', 'value'), 50.001),
                 (('metrics', 'rss_growth_pct', 'value'), 10),
-                (('metrics', 'audio_latency_ms', 'value'), 200.001),
+                # Wireless audio gate (#186): 300 ms, no lost audio, pro-rata underruns.
+                (('metrics', 'audio_latency_ms', 'value'), 300.001),
+                (('metrics', 'audio_latency_ms', 'budget_max'), 200.0),
+                (('metrics', 'audio_loss_sources', 'value'), 1),
+                (('metrics', 'audio_loss_sources', 'status'), 'FAIL'),
+                (('metrics', 'audio_loss_sources', 'gated'), False),
+                (('metrics', 'audio_loss_sources', 'value'), None),
+                # A zero aggregate cannot hide a component showing a loss (#417 review).
+                (('metrics', 'audio_stall_dropouts', 'value'), 1),
+                (('metrics', 'audio_stall_unrecovered', 'value'), 1),
+                (('metrics', 'audio_catch_up_events', 'value'), 1),
+                (('metrics', 'audio_playout_overflows', 'value'), 1),
+                (('metrics', 'audio_stop_discards', 'value'), 1),
+                (('metrics', 'audio_trimmed_frames', 'value'), 480),
+                (('metrics', 'audio_trimmed_frames', 'value'), None),
+                (('metrics', 'audio_stall_dropped_chunks', 'value'), 2),
+                (('metrics', 'audio_catch_up_frames', 'value'), 480),
+                (('metrics', 'audio_catch_up_ms', 'value'), 10.0),
+                (('metrics', 'audio_catch_up_ms', 'value'), None),
+                (('metrics', 'audio_playout_underruns', 'value'), -(-seconds // 3600) + 1),
+                (('metrics', 'audio_playout_underruns', 'budget_max'), -(-seconds // 3600) + 1),
+                (('metrics', 'audio_playout_underruns', 'gated'), False),
                 (('metrics', 'av_p99_abs_ms', 'value'), 50.001),
                 (('metrics', 'av_window_mean_abs_ms', 'value'), 40.001),
                 (('metrics', 'av_coverage_pct', 'value'), 89.999),
@@ -227,6 +248,27 @@ class WirelessTests(unittest.TestCase):
             for field, value in cases:
                 with self.subTest(stage=name, field=field, value=value):
                     self.assert_rejected(file, field, value)
+
+    def test_wireless_audio_gate_accepts_its_limits(self) -> None:
+        # Owner decision 2026-12-12 (#186): lateness up to 300 ms and the full
+        # underrun allowance (1 per 1800 s stage, 2 per 7200 s) still qualify.
+        for name, (seconds, _) in DURATIONS.items():
+            file = self.root / f'{name}.json'
+            for field, value in ((('metrics', 'audio_latency_ms', 'value'), 300.0),
+                                 (('metrics', 'audio_playout_underruns', 'value'),
+                                  -(-seconds // 3600))):
+                with self.subTest(stage=name, field=field):
+                    document = load(self.source / file.name).values
+                    parent = document
+                    for key in field[:-1]:
+                        parent = parent[key]
+                    parent[field[-1]] = value
+                    self.install_stage_file(name, 'result', file, document)
+                    try:
+                        check(self.manifest)
+                    finally:
+                        shutil.copyfile(self.source / file.name, file)
+                        shutil.copyfile(self.source / self.manifest.name, self.manifest)
 
     def install_stage_file(self, stage: str, kind: str, path: Path, value: dict) -> None:
         write(path, value)

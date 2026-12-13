@@ -17,6 +17,7 @@ from aa_measurement_coverage import (
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ
 from aa_projection_collect import max_wireless_startup_timeout_seconds
 import aa_av_contract
+import aa_audio_gate
 
 RECOVERY: Final = {
     'usb_unplug_replug': 'dip+frames+pump+input',
@@ -174,6 +175,9 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
         require(run.integer(name) > 0, 'MISSING_MEDIA_PROGRESS')
     metrics = doc.child('metrics')
     for name, (ceiling, unit) in (GATES_V3 if version3 else GATES).items():
+        if name == 'audio_latency_ms' and version3:
+            # Per transport (owner decision 2026-12-12, #186): wired 200 ms, wireless 300 ms.
+            ceiling = aa_audio_gate.latency_limit_ms(mode)
         metric = metrics.child(name)
         value = metric.number('value')
         require(value < ceiling if name == 'rss_growth_pct' else 0 <= value <= ceiling,
@@ -188,6 +192,8 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
             require(metric.values.get('op', 'le') == 'le', 'PERF_METRIC_OPERATOR')
     if version3:
         signed_av(doc, metrics)
+        if mode in aa_audio_gate.STRICT_PLAYOUT_MODES:
+            audio_playout(metrics, seconds)
     helper = metrics.child('helper_rss_mb')
     helper.equal('value', None)
     helper.equal('status', 'NOT_REQUIRED')
@@ -214,6 +220,33 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
         require(math.isclose(metrics.child(name).number('value'), numerator * scale / duration,
                              rel_tol=1e-12, abs_tol=1e-12), 'PERF_RATE:' + name)
     provenance(doc.child('provenance'))
+
+
+def audio_playout(metrics: Document, seconds: int) -> None:
+    """Wireless audio gate (#186): no lost audio, underruns within the pro-rata allowance.
+
+    The aggregate is cross-checked against every exported loss component: each
+    must be present, known and zero, so a result whose components show a loss
+    cannot qualify on a zero aggregate.
+    """
+    for name, _ in aa_audio_gate.LOSS_COMPONENTS:
+        require(metrics.child(name).integer('value') == 0, 'PERF_AUDIO_LOSS:' + name)
+    # The exported loss amounts must agree: no lost chunks, frames or ms either.
+    for name in ('audio_stall_dropped_chunks', 'audio_catch_up_frames', 'audio_catch_up_ms'):
+        require(metrics.child(name).number('value') == 0, 'PERF_AUDIO_LOSS:' + name)
+    lost = metrics.child('audio_loss_sources')
+    lost.equal('gated', True)
+    lost.equal('status', 'PASS')
+    lost.equal('unit', 'sources')
+    require(lost.number('budget_max') == aa_audio_gate.AUDIO_LOSS_SOURCES_MAX, 'PERF_METRIC_BUDGET')
+    require(lost.integer('value') == 0, 'PERF_BUDGET:audio_loss_sources')
+    allowance = aa_audio_gate.underrun_allowance(seconds)
+    underruns = metrics.child('audio_playout_underruns')
+    underruns.equal('gated', True)
+    underruns.equal('status', 'PASS')
+    underruns.equal('unit', 'events')
+    require(underruns.number('budget_max') == allowance, 'PERF_METRIC_BUDGET')
+    require(0 <= underruns.integer('value') <= allowance, 'PERF_BUDGET:audio_playout_underruns')
 
 
 def excursion_pairs(contract: Document, active: float) -> None:

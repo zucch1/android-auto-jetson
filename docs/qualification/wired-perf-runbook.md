@@ -1193,7 +1193,9 @@ Both runs write a result document (validated against
 `-v2`) whose gated metrics are compared to the contractual budgets:
 
 - receiver RSS peak <= 250 MB; receiver CPU sustained <= 50 % of one core;
-- RSS growth < 10 %; audio latency <= 200 ms; zero crashes;
+- RSS growth < 10 %; audio latency <= 200 ms (wireless: 300 ms, plus zero
+  lost audio and at most 2 playout underruns per 7200 s pro rata, rounded up;
+  owner decision 2026-12-12, #186, `tools/perf/aa_audio_gate.py`); zero crashes;
 - the signed A/V contract: every 5 s mean within ±40 ms, p99 \|skew\| <= 50 ms,
   at most floor(active s / 1800) pairs over 90 ms and none over 150 ms
   (owner decision 2026-11-17), audio coverage >= 90 % (v2: A/V sync <= 50 ms);

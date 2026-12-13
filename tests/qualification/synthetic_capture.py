@@ -65,4 +65,13 @@ def capture_v3(seconds: int, provenance: dict[str, JSON], *,
                        'stimulus_started': True, 'phone_failure': None, 'drag_t_ns': drags,
                        'cleanup_failures': []}
     raw['concurrent_builds'] = []
+    # The audio loss and underrun counters the wireless audio gate reads (#186).
+    raw['events'].update({
+        'audio_stall_dropouts': 0, 'audio_stall_dropped_chunks': 0, 'audio_stall_unrecovered': 0,
+        'audio_catch_up_events': 0, 'audio_catch_up_frames': 0, 'audio_catch_up_ms': 0.0,
+        # Clean wireless gate evidence (aa_audio_gate.Evidence): nothing lost, all known.
+        'audio_gate': {'proven': {key: (84.0 if key == 'audio_latency_ms' else 0) for key in (
+            'audio_stall_dropouts', 'audio_stall_unrecovered', 'audio_catch_up_events',
+            'audio_playout_overflows', 'audio_stop_discards', 'audio_trimmed_frames',
+            'audio_playout_underruns', 'audio_latency_ms')}, 'uncertain': []}})
     return raw

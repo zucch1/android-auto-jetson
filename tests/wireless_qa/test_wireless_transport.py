@@ -1293,6 +1293,14 @@ class Issue171StartupBudgetAndApTests(unittest.TestCase):
         capture["measurement_origin"] = origin
         capture["startup_wait_seconds"] = 1.2
         capture["active_projection_seconds"] = 30.0
+        # The audio loss and underrun counters the wireless audio gate reads (#186).
+        capture["events"].update({
+            "audio_stall_dropouts": 0, "audio_stall_dropped_chunks": 0, "audio_stall_unrecovered": 0,
+            "audio_catch_up_events": 0, "audio_catch_up_frames": 0, "audio_catch_up_ms": 0.0,
+            "audio_gate": {"proven": {key: 0 for key in (
+                "audio_stall_dropouts", "audio_stall_unrecovered", "audio_catch_up_events",
+                "audio_playout_overflows", "audio_stop_discards", "audio_trimmed_frames",
+                "audio_playout_underruns", "audio_latency_ms")}, "uncertain": []}})
         capture["link"] = {
             "phone_id": 7,
             "phone_usb_cabled": True,
