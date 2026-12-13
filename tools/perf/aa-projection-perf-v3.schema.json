@@ -212,7 +212,7 @@
         "$ref": "#/$defs/metric"
       },
       "properties": {
-        "audio_lost_events": {
+        "audio_loss_sources": {
           "allOf": [
             {
               "$ref": "#/$defs/metric"
@@ -220,7 +220,7 @@
             {
               "properties": {
                 "unit": {
-                  "const": "events"
+                  "const": "sources"
                 },
                 "value": {
                   "type": [
@@ -1074,8 +1074,8 @@
           "description": "Wireless lifetime max write lateness limit (owner decision 2026-12-12, #186); absent on results reported before it.",
           "const": 300.0
         },
-        "audio_lost_events_max": {
-          "description": "Wireless: audio loss events allowed (stall dropouts, unrecovered stalls, catch-ups, playout overflows, stop discards).",
+        "audio_loss_sources_max": {
+          "description": "Wireless: loss components allowed to show lost audio (stall dropouts, unrecovered stalls, catch-ups, playout overflows, stop discards, trimmed frames).",
           "const": 0
         },
         "audio_playout_underruns_per_7200s": {

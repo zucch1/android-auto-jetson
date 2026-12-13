@@ -551,11 +551,16 @@ class ProjectionProgress:
 _CATCH_UP_KEYS = ("audio_catch_up_events", "audio_catch_up_frames", "audio_catch_up_ms")
 _STALL_SURVIVED = frozenset({"write_returned", "sink_reopened"})
 # Playout loss and underrun counters (#186 wireless audio gate, owner 2026-12-12).
-# Underruns come from the worker's running lifetime count (a peak, so a record
-# the droppable media log lost is restored by a later one); overflows and stop
-# discards are counted per record.
+# Underruns and trimmed frames come from the receiver's running lifetime totals
+# (a peak, so a record the droppable media log lost is restored by a later one);
+# overflows and stop discards are counted per record. They feed only the
+# wireless audio gate: a doubtful record makes its counter unknown (null),
+# never invalid_telemetry, so wired verdicts cannot change (#417 review).
 _PLAYOUT_KEYS = ("audio_playout_underruns", "audio_playout_overflows", "audio_stop_discards",
-                 "audio_stop_discarded_chunks")
+                 "audio_stop_discarded_chunks", "audio_trimmed_frames")
+# envelope -> (lifetime field, target, minimum valid value) for peak counters.
+_PLAYOUT_LIFETIME = {"audio_playout_underrun": ("underruns_lifetime", "audio_playout_underruns", 1),
+                     "media_timing": ("frames_trimmed", "audio_trimmed_frames", 0)}
 
 
 class EventParser:
@@ -596,8 +601,12 @@ class EventParser:
             "audio_stall_dropped_chunks": 0, "audio_stall_unrecovered": 0,
             "audio_catch_up_events": 0, "audio_catch_up_frames": 0, "audio_catch_up_ms": 0.0,
             "audio_playout_underruns": 0, "audio_playout_overflows": 0, "audio_stop_discards": 0,
-            "audio_stop_discarded_chunks": 0,
+            "audio_stop_discarded_chunks": 0, "audio_trimmed_frames": 0,
         }
+        # Playout counters made unknown after the metrics froze, and lifetime
+        # peaks of in-window records read then (merged at export).
+        self.playout_unknown: set[str] = set()
+        self.playout_late: dict[str, int] = {}
         # Catch-up loss (#154), from the receiver's running lifetime totals:
         # (events, frames, rate) of the newest record, None once malformed.
         self.catch_up: tuple[int, int, int] | None = (0, 0, 0)
@@ -672,35 +681,71 @@ class EventParser:
         self.catch_up_unconfirmed = False
         self._publish_catch_up()
 
-    def _playout(self, event: dict, envelope: str) -> None:
-        """Account playout underruns, overflows and stop discards (#186).
+    def _playout(self, event: dict, envelope: object) -> None:
+        """Account playout underruns, overflows, stop discards and trims (#186).
 
         An underrun re-anchors the role after a late chunk: no phone audio is
         lost, the hole is silence. An overflow (lossless playout hit its
-        emergency bound) and a stop discard (queued chunks dropped when a role
-        or the worker stopped) lose phone audio. A malformed record makes its
-        counter unknown (null) and invalid.
+        emergency bound), a stop discard (queued chunks dropped when a role or
+        the worker stopped) and a trim (``media_timing.frames_trimmed``: drift
+        head trims on the legacy arrival model, overflow cuts on playout) lose
+        phone audio. Applies the measurement cutoff itself: a record emitted
+        after the window is ignored (the shutdown drain), one with no emission
+        time or a count read after the metrics froze makes its counter unknown,
+        and a lifetime peak read then merges at export. A malformed value makes
+        its counter unknown.
         """
-        if envelope == "audio_playout_underrun":
-            self._number(event, "underruns_lifetime", "audio_playout_underruns",
-                         integer=True, peak=True)
-            if "underruns_lifetime" not in event:
-                self._number({"invalid": None}, "invalid", "audio_playout_underruns")
+        lifetime = _PLAYOUT_LIFETIME.get(envelope)  # type: ignore[arg-type]
+        if envelope == "media_timing" and "frames_trimmed" not in event:
+            return  # an older media_timing record without the field: nothing to account
+        if lifetime is None and envelope not in ("audio_playout_overflow", "audio_stop_discarded"):
+            return
+        if lifetime is not None:
+            targets = {lifetime[1]}
+        elif envelope == "audio_playout_overflow":
+            targets = {"audio_playout_overflows"}
+        else:
+            targets = {"audio_stop_discards", "audio_stop_discarded_chunks"}
+        late = False
+        if self.cutoff_ns is not None:
+            stamp = aa_log_integrity.emit_ns(event)
+            if stamp is None:
+                self._playout_unknown(targets)
+                return
+            if stamp > self.cutoff_ns:
+                return
+            late = self.video_measurements.frozen
+        if lifetime is not None:
+            field, target, minimum = lifetime
+            raw = event.get(field)
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw < minimum:
+                self._playout_unknown(targets)
+            elif late:
+                self.playout_late[target] = max(self.playout_late.get(target, raw), raw)
+            elif self.metrics[target] is not None:
+                self.metrics[target] = max(int(self.metrics[target]), raw)
+            return
+        if late:
+            self._playout_unknown(targets)  # a count cannot merge after the freeze
             return
         if envelope == "audio_playout_overflow":
             self._count("audio_playout_overflows", 1)
             return
-        chunks = event.get("chunks")
         self._count("audio_stop_discards", 1)
+        chunks = event.get("chunks")
         if isinstance(chunks, int) and not isinstance(chunks, bool) and chunks >= 0:
             self._count("audio_stop_discarded_chunks", chunks)
         else:
-            self._number({"invalid": None}, "invalid", "audio_stop_discarded_chunks")
+            self._playout_unknown({"audio_stop_discarded_chunks"})
+
+    def _playout_unknown(self, targets: set[str]) -> None:
+        self.playout_unknown |= targets
+        for target in targets:
+            self.metrics[target] = None
 
     def _count(self, target: str, amount: int) -> None:
-        if target in self.invalid_telemetry:
-            return
-        self.metrics[target] = int(self.metrics[target] or 0) + amount
+        if self.metrics[target] is not None:
+            self.metrics[target] = int(self.metrics[target]) + amount
 
     def _media_dropped(self, event: dict) -> None:
         counters = [event.get(key) for key in ("rate_limited", "backpressure")]
@@ -955,12 +1000,6 @@ class EventParser:
             targets |= {"audio_stall_dropouts", "audio_stall_dropped_chunks", "audio_stall_unrecovered"}
         if envelope == "audio_catch_up":
             targets |= set(_CATCH_UP_KEYS)
-        if envelope == "audio_playout_underrun":
-            targets.add("audio_playout_underruns")
-        if envelope == "audio_playout_overflow":
-            targets.add("audio_playout_overflows")
-        if envelope == "audio_stop_discarded":
-            targets |= {"audio_stop_discards", "audio_stop_discarded_chunks"}
         return targets
 
     def _admit_after_cutoff(self, event: dict, envelope: object, kind: object) -> bool:
@@ -1004,12 +1043,7 @@ class EventParser:
         for key, target in mergeable.items():
             if key in event:
                 self._late_value(event[key], target, integer=target == "frame_drops")
-        merged = set(mergeable.values())
-        if envelope == "audio_playout_underrun":
-            # A lifetime count: its peak merges like the other peaks.
-            self._late_value(event.get("underruns_lifetime"), "audio_playout_underruns", integer=True)
-            merged.add("audio_playout_underruns")
-        self.late_targets |= targets - merged
+        self.late_targets |= targets - set(mergeable.values())
         return False
 
     def _late_value(self, raw: object, target: str, *, integer: bool = False) -> None:
@@ -1083,6 +1117,8 @@ class EventParser:
             elif any(r.get("event") in ("log_complete", "telemetry_complete") for r in records[-1:]):
                 # A record after the completion record: the log was not proven complete.
                 records.append({"event": aa_log_integrity.AFTER_COMPLETION})
+        # Before the generic cutoff rules: the playout counters apply their own.
+        self._playout(event, envelope)
         if self.cutoff_ns is not None and not self._admit_after_cutoff(event, envelope, kind):
             return
         if envelope in ("video_ipc_send", "video_ipc_receive") and not self.video_measurements.frozen:
@@ -1123,8 +1159,6 @@ class EventParser:
             self.metrics["audio_stall_unrecovered"] = self.stall_failed + int(self.stall_open)
         if envelope == "audio_catch_up":
             self._catch_up(event)
-        if envelope in ("audio_playout_underrun", "audio_playout_overflow", "audio_stop_discarded"):
-            self._playout(event, envelope)
         if envelope == "media_telemetry_dropped":
             self._media_dropped(event)
         if envelope == "video_sent" and isinstance(event.get("units"), int):
@@ -1772,6 +1806,12 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             continue
         prior = events.get(target)
         events[target] = value if prior is None else max(prior, value)
+    # Playout counters (#186): late lifetime peaks merge, doubtful ones are unknown.
+    for target, value in parser.playout_late.items():
+        if events.get(target) is not None:
+            events[target] = max(int(events[target]), value)
+    for target in parser.playout_unknown:
+        events[target] = None
     if parser.late_targets:
         invalid_telemetry = sorted(set(invalid_telemetry) | parser.late_targets
                                    | {"late_in_window_telemetry"})

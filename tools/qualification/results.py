@@ -229,13 +229,20 @@ def performance(doc: Document, seconds: int, *, mode: str = 'wired') -> None:
 
 
 def audio_playout(metrics: Document, seconds: int) -> None:
-    """Wireless audio gate (#186): no lost audio, underruns within the pro-rata allowance."""
-    lost = metrics.child('audio_lost_events')
+    """Wireless audio gate (#186): no lost audio, underruns within the pro-rata allowance.
+
+    The aggregate is cross-checked against every exported loss component: each
+    must be present, known and zero, so a result whose components show a loss
+    cannot qualify on a zero aggregate.
+    """
+    for name, _ in aa_audio_gate.LOSS_COMPONENTS:
+        require(metrics.child(name).integer('value') == 0, 'PERF_AUDIO_LOSS:' + name)
+    lost = metrics.child('audio_loss_sources')
     lost.equal('gated', True)
     lost.equal('status', 'PASS')
-    lost.equal('unit', 'events')
-    require(lost.number('budget_max') == aa_audio_gate.AUDIO_LOST_EVENTS_MAX, 'PERF_METRIC_BUDGET')
-    require(lost.integer('value') == 0, 'PERF_BUDGET:audio_lost_events')
+    lost.equal('unit', 'sources')
+    require(lost.number('budget_max') == aa_audio_gate.AUDIO_LOSS_SOURCES_MAX, 'PERF_METRIC_BUDGET')
+    require(lost.integer('value') == 0, 'PERF_BUDGET:audio_loss_sources')
     allowance = aa_audio_gate.underrun_allowance(seconds)
     underruns = metrics.child('audio_playout_underruns')
     underruns.equal('gated', True)

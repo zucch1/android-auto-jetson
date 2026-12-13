@@ -94,7 +94,7 @@ BUDGETS = {
     # Wireless audio gate (owner decision 2026-12-12, #186; aa_audio_gate.py):
     # its own lateness limit, zero lost audio and a pro-rata underrun allowance.
     "audio_latency_ms_max_wireless": audio_gate.AUDIO_LATENCY_MS_MAX["wireless"],
-    "audio_lost_events_max": audio_gate.AUDIO_LOST_EVENTS_MAX,
+    "audio_loss_sources_max": audio_gate.AUDIO_LOSS_SOURCES_MAX,
     "audio_playout_underruns_per_7200s": audio_gate.UNDERRUNS_PER_PERIOD,
     "rss_growth_pct_max": 10.0,  # strict: growth must be < 10 %
     "crashes_max": 0,
@@ -197,38 +197,45 @@ def _audio_playout_metrics(events: dict, *, mode: str, requested_seconds: float 
                            catch_up_events: int | None) -> tuple[dict, dict[str, str]]:
     """The wireless audio gate's loss and underrun clauses (#186, owner 2026-12-12).
 
-    ``audio_lost_events`` sums every way phone audio is dropped (sink-stall
-    dropouts and unrecovered stalls, catch-up, playout overflow, stop discard);
-    ``audio_playout_underruns`` counts playout re-anchors after a late chunk.
-    Both are gated on wireless (none lost; at most 2 underruns per 7200 s, pro
-    rata over the requested stage, rounded up) and reported on wired. A capture
-    recorded before the counters existed carries none of them: null, so a
-    wireless stage is BLOCKED rather than passed unmeasured.
+    ``audio_loss_sources`` applies the zero-lost-audio rule
+    (aa_audio_gate.loss_sources) to every loss component: sink-stall dropouts
+    and unrecovered stalls, catch-ups, playout overflows, stop discards and
+    trimmed frames. ``audio_playout_underruns`` counts playout re-anchors after
+    a late chunk. Every counter is validated once here: absent, malformed or
+    negative is unknown. Both clauses are gated on wireless (no loss source;
+    at most 2 underruns per 7200 s, pro rata over the requested stage, rounded
+    up). On wired they are informational and nothing here can change the
+    verdict, BLOCKED included.
     """
     gated = mode in audio_gate.STRICT_PLAYOUT_MODES
-    components = {
-        "audio_stall_dropouts": _as_int(events.get("audio_stall_dropouts")),
-        "audio_stall_unrecovered": _as_int(events.get("audio_stall_unrecovered")),
-        "audio_catch_up_events": catch_up_events,
-        "audio_playout_overflows": _as_int(events.get("audio_playout_overflows")),
-        "audio_stop_discards": _as_int(events.get("audio_stop_discards")),
-    }
-    if any(value is not None and value < 0 for value in components.values()):
-        raise ContractError("audio loss counters must be nonnegative")
-    underruns = _as_int(events.get("audio_playout_underruns"))
-    if underruns is not None and underruns < 0:
-        raise ContractError("audio_playout_underruns must be nonnegative")
-    lost = audio_gate.lost_events(components)
-    breakdown = audio_gate.lost_breakdown(components)
+    components = {name: audio_gate.counter(events.get(name)) for name, _ in audio_gate.LOSS_COMPONENTS}
+    components["audio_catch_up_events"] = catch_up_events
+    underruns = audio_gate.counter(events.get("audio_playout_underruns"))
+    sources = audio_gate.loss_sources(components)
+    breakdown = audio_gate.loss_breakdown(components)
     allowance = audio_gate.underrun_allowance(requested_seconds or 0.0)
     rule = (f"at most {audio_gate.UNDERRUNS_PER_PERIOD} per {audio_gate.UNDERRUN_PERIOD_S:g} s, "
             "pro rata over the requested stage, rounded up")
+    scope = "gated on wireless" if gated else "informational on wired"
     metrics = {
-        "audio_lost_events": _metric(
-            lost, "events", budget_max=float(audio_gate.AUDIO_LOST_EVENTS_MAX) if gated else None,
+        "audio_playout_overflows": _metric(
+            components["audio_playout_overflows"], "events",
+            note="audio_playout_overflow records: lossless playout hit its emergency bound and "
+                 f"cut phone audio; a loss source ({scope})"),
+        "audio_stop_discards": _metric(
+            components["audio_stop_discards"], "events",
+            note="audio_stop_discarded records in the window: queued chunks dropped when a role or "
+                 f"the worker stopped; a loss source ({scope})"),
+        "audio_trimmed_frames": _metric(
+            components["audio_trimmed_frames"], "frames",
+            note="media_timing frames_trimmed lifetime total: drift head trims (legacy arrival "
+                 f"model) and overflow cuts; a loss source ({scope})"),
+        "audio_loss_sources": _metric(
+            sources, "sources", budget_max=float(audio_gate.AUDIO_LOSS_SOURCES_MAX) if gated else None,
             gated=gated,
-            note=("phone audio dropped by the receiver: " + breakdown
-                  + ("; wireless allows none" if gated else "; informational on wired")),
+            note=("loss components showing lost phone audio (" + breakdown + "); every one must "
+                  "be known and zero; a known loss fails even with others unknown; "
+                  + ("wireless allows none" if gated else "informational on wired")),
         ),
         "audio_playout_underruns": _metric(
             underruns, "events", budget_max=float(allowance) if gated else None, gated=gated,
@@ -237,7 +244,8 @@ def _audio_playout_metrics(events: dict, *, mode: str, requested_seconds: float 
         ),
     }
     details = {
-        "audio_lost_events": f"{lost} audio loss event(s) ({breakdown}); wireless allows none",
+        "audio_loss_sources": (f"lost audio from {sources} source(s) ({breakdown}); "
+                               "wireless allows none"),
         "audio_playout_underruns": (f"{underruns} playout underrun(s) in a {requested_seconds or 0:g} s "
                                     f"stage; wireless allows {allowance} ({rule})"),
     }
