@@ -212,7 +212,8 @@ public:
         if (method == "ResumeGrants") {
             Id generation;
             g_variant_get_child(args, 1, "t", &generation);
-            if (!barrier_ || generation != barrier_ || !resume()) return fail();
+            if (generation != generation_) return fail();
+            if (barrier_ && !resume()) return fail();
             return reply();
         }
         if (method == "OpenAudio") {

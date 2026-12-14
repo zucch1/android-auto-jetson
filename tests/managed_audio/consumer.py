@@ -73,6 +73,8 @@ def exercise(destination, link):
     call("ResumeGrants", "tt", inc ^ 1, barrier, error="StaleIncarnation")
     call("ResumeGrants", "tt", inc, barrier)
     state = call("GetResources")
+    call("ResumeGrants", "tt", inc, barrier)
+    assert call("GetResources") == state
     session, want = int(state["session"]), int(state["audio.want_id"])
     assert state["audio.state"] == "wanted" and want and session
     call("RefuseResource", "tsts", inc, "audio", want, "busy")
@@ -85,6 +87,9 @@ def exercise(destination, link):
     for version, block in ((2, 64), (1, 63)):
         call("OpenAudio", "tttuu", *args, version, block, error="MalformedRequest")
     sock = call("OpenAudio", "tttuu", *args, 1, 67)
+    active = call("GetResources")
+    call("ResumeGrants", "tt", inc, barrier)
+    assert call("GetResources") == active
     call("OpenAudio", "tttuu", *args, 1, 64, error="StaleState")
 
     def step(role, timestamp, frames, gap=0, **kwargs):
@@ -194,9 +199,31 @@ def exercise(destination, link):
     assert raised > barrier and raised == call("ReleaseAll", "t", inc)
     call("ResumeGrants", "tt", inc, barrier, error="StaleState")
     call("ResumeGrants", "tt", inc, raised)
+    call("ResumeGrants", "tt", inc, barrier, error="StaleState")
     want = int(call("GetResources")["audio.want_id"])
     grant = call("GrantResource", "tstt", inc, "audio", want, 0)
     sock = call("OpenAudio", "tttuu", inc, grant, session, 1, 64)
+    # Unknown time is invalid on the wire but preserves the comparison
+    # point. Only the backwards jump across it starts another epoch.
+    delivery = 5 + count
+    for epoch, final in ((6, 200), (8, 600)):
+        step(2, 500, 1)
+        read(START, 2, epoch, delivery, 0, 0, 500)
+        read(PCM, 2, epoch, delivery, 0, 1, 500)
+        step(2, 0, 1)
+        read(PCM, 2, epoch, delivery + 1, 1, 1, 0)
+        step(2, final, 1)
+        if final < 500:
+            read(RESET, 2, epoch, delivery + 2, 2, 0, final)
+            epoch += 1
+            read(START, 2, epoch, delivery + 2, 0, 0, final)
+            first = 0
+        else:
+            first = 2
+        read(PCM, 2, epoch, delivery + 2, first, 1, final)
+        step(2, 0, 0)
+        read(END, 2, epoch, delivery + 2, first + 1, 0, final)
+        delivery += 3
     stale = request(1)
     bus.close_sync()
     assert sock.recv(1) == b""

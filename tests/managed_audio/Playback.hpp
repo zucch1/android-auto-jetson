@@ -27,7 +27,7 @@ struct Totals {
 class Playback final : public p::MessageSink {
     enum Kind : unsigned { start = 1, pcm, discontinuity, end };
     struct Stream {
-        Id epoch{}, next{}, last_time{}, delivery{};
+        Id epoch{}, next{}, last_time{}, last_valid_time{}, delivery{};
     };
     struct Packet {
         Bytes bytes;
@@ -130,7 +130,8 @@ public:
 
         auto& stream = streams_[i];
         const auto timestamp = message.header.peer_timestamp_us;
-        const bool reset = timestamp && timestamp < stream.last_time;
+        const bool reset = timestamp && timestamp < stream.last_valid_time;
+        if (timestamp) stream.last_valid_time = timestamp;
         stream.delivery = ++delivery_;
         stream.last_time = timestamp;
         if (reset) record(i, discontinuity);

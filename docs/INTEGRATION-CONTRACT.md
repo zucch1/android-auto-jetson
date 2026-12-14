@@ -823,7 +823,9 @@ no production name. Its introspection describes only this provisional subset.
 2. Read `GetResources() → a{ss}` for `barrier`, `session`, `audio.state`,
    `audio.want_id`, `audio.grant` and `audio.reason`. Call
    `ResumeGrants(incarnation, barrier)` with the raised generation and read again.
-   This starts the simulated link. `ReleaseAll(incarnation) → barrier` fences
+   This starts the simulated link. Retrying the current generation succeeds
+   without changing the session, want or grant. Older generations fail.
+   `ReleaseAll(incarnation) → barrier` fences
    audio and returns the same generation until resumed.
 3. Use `GrantResource(incarnation, "audio", want_id, replaces) → grant`.
    Numbers are unsigned 64-bit. Match both current numbers, using zero for
@@ -851,7 +853,8 @@ first frame, source microseconds). Kind 1 starts an epoch at its first delivery,
 2 carries interleaved S16LE, 3 marks a backwards timestamp before a fresh
 epoch, and 4 ends the stream. Only PCM has a nonzero count and payload.
 Ranges are half-open and start at zero per epoch. Blocks of a delivery share
-its ID and original phone time. Zero time is unknown. End repeats the last
+its ID and original phone time. Zero time is unknown. Compare the next valid
+time with the last valid time for that role across any unknowns. End repeats the last
 delivery and time at the next frame index. Role 1 is 48 kHz stereo media,
 2 and 3 are 16 kHz mono guidance and system. No speech, calls or capture.
 
