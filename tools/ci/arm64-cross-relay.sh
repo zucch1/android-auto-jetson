@@ -382,6 +382,9 @@ else
     if [ "$overall_rc" -eq 0 ]; then
         run_sandbox_step 20-build cmake --build --preset jetson-aarch64 --parallel "$build_jobs"
     fi
+    if [ "$overall_rc" -eq 0 ]; then
+        run_sandbox_step 30-hardening ctest --test-dir build/jetson-aarch64 --no-tests=error --output-on-failure -R '^build_hardening$'
+    fi
 fi
 # Test hooks replace validation and builds; their results are NEVER attestations.
 # Exit before constructing an observed result or entering any production status path.

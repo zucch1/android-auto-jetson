@@ -189,6 +189,18 @@ if(NOT CMAKE_CROSSCOMPILING)
     set_tests_properties(consumer_gpu_backend PROPERTIES
         ENVIRONMENT "PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
         TIMEOUT 60)
+    add_executable(aa_hardware_clips_test tests/consumer/gpu/hardware/hardware_clips_test.cpp)
+    target_link_libraries(aa_hardware_clips_test PRIVATE GTest::gtest_main)
+    target_include_directories(aa_hardware_clips_test PRIVATE include tools/gpu-layout-probe)
+    target_compile_definitions(aa_hardware_clips_test PRIVATE
+        AA_GPU_TEST_FIXTURE_720P="${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264")
+    set_target_properties(aa_hardware_clips_test PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+    list(APPEND AA_GPU_VIDEO_TARGETS aa_hardware_clips_test)
+    add_test(NAME consumer_gpu_hardware_clips COMMAND aa_hardware_clips_test)
+    set_tests_properties(consumer_gpu_hardware_clips PROPERTIES
+        ENVIRONMENT "PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
+        TIMEOUT 120)
     # The Jetson layout probe must keep compiling and its pure parts (AU
     # splitting, colour conversion, PSNR) must keep passing on any host.
     add_test(NAME consumer_gpu_layout_probe_selftest

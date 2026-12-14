@@ -60,7 +60,12 @@ The approved-phone store contains raw identifiers. Its default location is
 `$HOME/.local/state/android-auto-receiver/approved-phones.json`. It uses an
 owner-private directory and file, symlink-resistant directory traversal,
 bounded schema validation and durable replacement. The trust store is
-plaintext on disk. Store summaries use redacted labels.
+plaintext on disk. Store summaries use redacted labels. Consumer preferences
+and runtime knobs (`video-settings`, `display-description`, `day-night`,
+`runtime-settings`) live under the same state directory and use parent-directory
+anchored, `O_NOFOLLOW`, `0600` atomic replacement; `runtime-settings` is
+allowlisted to media and recovery knobs and excludes paths, sockets, phone IDs,
+ports and Wi-Fi credentials.
 
 Wired admission compares the approved USB descriptor identity. A serial-backed
 approval can reconnect on another port. The trust-store API supports an explicit
@@ -84,11 +89,14 @@ projection TCP port from non-AP interfaces, permits only client DHCP (UDP
 on that interface, and drops forwarding to and from it.
 
 The receiver checks the session UID and registered consumer's D-Bus identity
-for consumer-authorized operations, including `StartProjection`,
-`SetProjectionMode`, `SetTransportEnabled`, `StopProjection`,
-`RequestAddPhone`, `ListPhones`, `ForgetPhone`, `RequestIdrRecovery` and
-`SetDisplayViewport`. Read-only status methods (`GetState`, `GetCapabilities`,
-`Ping`, `Introspect`) remain open before registration. The packaged
+for consumer-authorized operations (contract `1.13.0`), including
+`StartProjection`, `SetProjectionMode`, `SetTransportEnabled`,
+`StopProjection`, `RequestAddPhone`, `ListPhones`, `ForgetPhone`,
+`RequestIdrRecovery`, `SetDisplayViewport`, `SetScreenVisible`,
+`SetLocationProvider`, `PushLocation`, and the video, display, content-margin,
+day/night and runtime-settings methods. Read-only status methods (`GetState`,
+`GetCapabilities`, `GetExtendedCapabilities`, `Ping`, `Introspect`) remain open
+before registration. The packaged
 `aa-receiver.service` starts with `--pairing-only` as a startup default, not an
 access control: a registered same-UID consumer can switch to `projection_ready`
 at runtime through `SetProjectionMode`. Processes running as the trusted
@@ -139,7 +147,16 @@ correlation. Do not publish raw logs, captures,
 trust/helper state, AP credentials, Bluetooth link keys or the HU PEM.
 Media telemetry has bounded queues and rate limits. The receiver does not
 manage cumulative log retention. Configure and verify size and retention caps
-in the deployment's journal or rotating log sink (#89 L13).
+in the deployment's journal or rotating log sink (#89 L13; see
+[host log retention](docs/deploy.md#host-log-retention-journald)).
+
+Optional GNSS location forwarding (`SetLocationProvider` / `PushLocation`,
+contract `1.13.0`) shares consumer-supplied fixes with the connected approved
+phone over the AAP sensor channel only after explicit registration and opt-in.
+Fixes are validated for integer syntax, coordinate bounds and a 5-second
+`CLOCK_BOOTTIME` freshness window, held only in a single in-memory slot (never
+persisted to disk), withdrawn synchronously on consumer teardown, and excluded
+from logs and qualification packages.
 
 ## Updates and removal
 
@@ -161,7 +178,9 @@ OS Bluetooth pairings require separate cleanup. See the
 `ForgetPhone` revokes local projection approval. Wireless forget also requests
 AP credential rotation and demotes the bond to refused. The BlueZ pairing
 remains. If helper cleanup is incomplete, the call can return an error after
-local revocation, and the consumer can retry the same phone ID. Use the
+local revocation; the receiver automatically retries pending AP/bond
+revocations in the background with bounded attempts and backoff, and the
+consumer can also retry the same phone ID. Use the
 Bluetooth UI to unpair if the bond itself should be removed. See
 [ForgetPhone semantics](docs/INTEGRATION-CONTRACT.md#forgetphone-partial-outcomes-and-approved-phone-listing).
 

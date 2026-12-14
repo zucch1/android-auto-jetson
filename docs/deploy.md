@@ -232,6 +232,39 @@ reference before a fresh deploy.
     or the non-`.git` regular file-tree hash changed. The error reports that
     package and configuration changes have already completed.
 
+## Host log retention (journald)
+
+`aa-wireless-receiver`, `aa-wired-receiver`, and `aa-system-helper` bound their
+in-process telemetry queues and rate limits, but they do not manage cumulative
+on-disk journal retention (#89 L13). Provision a `journald` drop-in on the
+target Jetson (under `/etc/systemd/journald.conf.d/`, which is separate from
+service-unit overrides scanned by `--adopt-installed`) to cap disk usage and
+retention age:
+
+```sh
+sudo install -d -m 0755 /etc/systemd/journald.conf.d
+sudo tee /etc/systemd/journald.conf.d/60-android-auto-receiver.conf >/dev/null <<'EOF'
+[Journal]
+SystemMaxUse=256M
+RuntimeMaxUse=64M
+MaxRetentionSec=14day
+RateLimitIntervalSec=30s
+RateLimitBurst=1000
+EOF
+sudo systemctl restart systemd-journald
+```
+
+Verify the effective limits and current usage on the target:
+
+```sh
+systemd-analyze cat-config systemd/journald.conf
+journalctl --disk-usage
+```
+
+If the deployment forwards receiver or helper output to a file sink instead of
+`systemd-journald`, configure equivalent `maxsize` and `rotate` caps in
+`logrotate`.
+
 ## Automated host tests
 
 The hermetic fake-SSH/apt/dpkg test suite is registered in CTest:
