@@ -3,6 +3,7 @@
 
 import argparse
 from configparser import ConfigParser
+import hashlib
 import importlib.util
 import io
 import os
@@ -30,7 +31,7 @@ EXECUTABLES = {
 LIBRARIES = {f"{LIB}/libaasdk.so.0", f"{LIB}/libaap_protobuf.so.0", f"{LIB}/libaareceiver-consumer.a"}
 FILES = EXECUTABLES | LIBRARIES | {
     USER_UNIT, "usr/lib/systemd/system/aa-system-helper.service", POLICY,
-    UDEV_RULE,
+    UDEV_RULE, f"{LIB}/mode.py", f"{DOC}/installation-modes.md",
 } | {f"{DOC}/{doc}" for doc in (
     "changelog.gz", "copyright", "THIRD_PARTY_NOTICES.md", "debian-package.md", "HOST_BUILD.md",
     "decode-probe.md", "wired-enrolment.md", "wireless-handoff.md", "system-helper.md",
@@ -47,7 +48,7 @@ def run(*command, **kwargs):
 def fixture_executable(cc, target, *link_flags):
     run(cc, "-fstack-protector-all", "-Wl,-z,relro,-z,now", "-Wl,-z,noexecstack",
         "-s", "-fPIE", "-pie", "-x", "c", "-o", target, "-", *link_flags,
-        input=FIXTURE_SOURCE, text=True)
+        input=FIXTURE_SOURCE + 'const char modes[] = "AA-mode-v1:helper AA-mode-v1:wired AA-mode-v1:wireless";', text=True)
 
 
 def fixture(stage, cc, ar):
@@ -98,6 +99,10 @@ def inspect(package, owner, arch):
             data = archive.extractfile(member).read()
             assert all(value not in data for value in (b"fixture private data", b"/home/", b"/root/")), path
         assert archive.extractfile(actual[POLICY]).read() == (ROOT / "packaging/dbus" / Path(POLICY).name).read_bytes()
+        launcher = archive.extractfile(actual[f"{LIB}/mode.py"]).read()
+        for relative in ("usr/bin/aa-wired-receiver", "usr/bin/aa-wireless-receiver", "usr/libexec/aa-system-helper"):
+            image = archive.extractfile(actual[relative]).read()
+            assert hashlib.sha256(image).hexdigest().encode() in launcher
         receiver_unit = ConfigParser(interpolation=None)
         receiver_unit.read_string(archive.extractfile(actual[USER_UNIT]).read().decode())
         assert receiver_unit["Install"]["WantedBy"] == "default.target"
@@ -284,6 +289,13 @@ def main():
                                    text=True, stderr=subprocess.PIPE)
             assert wrong.returncode and "expected arm64 ELF objects" in wrong.stderr
             assert not list((owner / "wrong").glob("*.deb"))
+
+        helper = stage / "usr/libexec/aa-system-helper"
+        supported = helper.read_bytes()
+        helper.write_bytes(supported.replace(b"AA-mode-v1:helper", b"AA-mode-v0:helper"))
+        rejected = subprocess.run([*build, owner / "mixed"], text=True, stderr=subprocess.PIPE)
+        assert rejected.returncode and "missing mode support" in rejected.stderr, rejected.stderr
+        helper.write_bytes(supported)
 
         target = stage / "usr/bin/aa-decode-probe"
         clean = target.read_bytes()

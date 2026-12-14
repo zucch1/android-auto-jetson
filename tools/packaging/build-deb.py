@@ -16,6 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from tools.mode.mode import IMAGES
 from tools.build.hardening import check, readelf
 from tools.tls.scan import rejection
 
@@ -44,7 +45,7 @@ DATA = {
     "THIRD_PARTY_NOTICES.md": f"{DOC}/THIRD_PARTY_NOTICES.md",
     "tools/aa-decode-probe/README.md": f"{DOC}/decode-probe.md",
     **{f"docs/{doc}": f"{DOC}/{doc}" for doc in (
-        "debian-package.md", "HOST_BUILD.md", "wired-enrolment.md", "wireless-handoff.md", "system-helper.md",
+        "installation-modes.md", "debian-package.md", "HOST_BUILD.md", "wired-enrolment.md", "wireless-handoff.md", "system-helper.md",
         "tls-credentials.md", "networkmanager-ap.md", "task36-bluez.md",
         "dbus/README.md", "dbus/org.custom.AndroidAutoReceiver1.xml",
         "dbus/org.custom.AndroidAutoSystemHelper1.xml",
@@ -198,6 +199,15 @@ def build(stage, output, architecture):
         stage_binaries(stage, payload, architecture)
         for source, destination in DATA.items():
             copy_file(regular_file(ROOT / source, ROOT), payload / destination)
+
+        pins = {}
+        for role, relative in IMAGES.items():
+            image = (payload / relative).read_bytes()
+            if b"AA-mode-v1:" + role.encode() not in image:
+                raise ValueError(f"missing mode support in {relative}")
+            pins[role] = hashlib.sha256(image).hexdigest()
+        launcher = (ROOT / "tools/mode/mode.py").read_text()
+        write_metadata(payload / LIB / "mode.py", launcher.replace("PINS = {}", f"PINS = {pins!r}").encode())
 
         for script in ("postinst", "prerm", "postrm"):
             copy_file(regular_file(ROOT / "packaging/debian" / script, ROOT), control / script, 0o755)

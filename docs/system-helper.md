@@ -265,7 +265,9 @@ cannot be inferred safely and need explicit operator removal; they must be
 re-paired before they can reconnect. A staging file left by a power cut has a
 random name, blocks nothing and may be deleted by an operator.
 
-## System bus API 1.6.0
+## System bus API 1.7.0
+
+1.7.0 adds the [installation check](installation-modes.md) before reading identity or starting BlueZ or NetworkManager. The wire members are unchanged. The unit launcher checks the installed set offline. No new caller takes the receiver binding.
 
 Name `org.custom.AndroidAutoSystemHelper`, path
 `/org/custom/AndroidAutoSystemHelper`, interface

@@ -1,5 +1,7 @@
 # Building the Android Auto Receiver Debian package
 
+See [installation modes](installation-modes.md) for the optional test-only handoff boundary. Standard installations stay standalone.
+
 Build the ARM64 package in an Ubuntu 24.04 ARM64 environment. A native
 ARM64 builder or an ARM64 Ubuntu userspace under emulation can run the
 full `host-release` preset. Use the build dependencies and pre-staged

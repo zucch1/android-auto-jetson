@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <aa/config/InstallationMode.hpp>
 #include "IdrGate.hpp"
 #include "Options.hpp"
 #include "Runtime.hpp"
@@ -692,6 +693,7 @@ int receiver_main(int argc, char **argv) {
 } // namespace aa::wireless_receiver
 
 int main(int argc, char **argv) {
+    if (!aa::config::standalone_start(argc, argv, "AA-mode-v1:wireless")) return 2;
     aa::diagnostics::StdoutLogScope logging{aa::wireless_receiver::running};
     const int code = aa::wireless_receiver::receiver_main(argc, argv);
     const auto error = logging.log.finish();
