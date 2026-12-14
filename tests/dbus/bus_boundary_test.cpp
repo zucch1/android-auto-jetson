@@ -483,7 +483,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x31, 0x32, 0x2e, 0x30, 0x00};
+                                             0x31, 0x2e, 0x31, 0x33, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -491,7 +491,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.12.0");
+    EXPECT_EQ(value.value(), "1.13.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -516,7 +516,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
         0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
         0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x31,
-        0x32, 0x2e, 0x30, 0x00};
+        0x33, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto array_length = cursor.read_u32();
@@ -533,7 +533,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.12.0");
+    EXPECT_EQ(value.value(), "1.13.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -556,7 +556,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.12.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.13.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -768,7 +768,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.12.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.13.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1414,6 +1414,72 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     EXPECT_EQ(removed.status({}, true).at("profile.status"), "profile_unavailable");
 }
 
+TEST(BusBoundary, EarlierReaderTimestampCannotEraseANewlyPublishedFix) {
+    aa::ipc::LocationSource source;
+    source.set_provider(true);
+    // Model a reader paused after sampling time, while a writer publishes.
+    constexpr std::int64_t sampled = 10000;
+    constexpr std::int64_t published = sampled + 1;
+    ASSERT_TRUE(source.update(aa::core::Location{published, 0, 0, 1000}, published));
+    EXPECT_FALSE(source.current(sampled));
+    const auto fresh = source.current(published);
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh->monotonic_ms, published);
+    EXPECT_FALSE(source.current(published + 5000));
+}
+
+TEST(BusBoundary, LocationIsConsumerOnlyAndCanBeWithdrawn) {
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start({static_cast<std::uint32_t>(::getuid())}, {ids, phones});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{10})) {}
+    });
+    auto client = aa::ipc::ControlBusClient::connect();
+    auto outsider = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client && outsider);
+    EXPECT_EQ(client.value().get_extended_capabilities().value().at("sensor.location"), "true");
+    EXPECT_FALSE(client.value().get_capabilities().value().contains("sensor.location"));
+    EXPECT_EQ(client.value().push_location({}).error().code(), ErrorCode::ipc_consumer_rejected);
+    EXPECT_EQ(client.value().set_location_provider(true).error().code(), ErrorCode::ipc_consumer_rejected);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    auto& source = service.value().service().location();
+    EXPECT_FALSE(source.declared());
+    EXPECT_EQ(client.value().push_location({}).error().code(), ErrorCode::session_illegal_transition);
+    EXPECT_EQ(outsider.value().set_location_provider(true).error().code(), ErrorCode::ipc_peer_unauthorized);
+    ASSERT_TRUE(client.value().set_location_provider(true));
+    EXPECT_TRUE(source.declared());
+    EXPECT_FALSE(source.current());
+    const auto now = aa::core::Location::now_ms();
+    std::map<std::string, std::string> fix{{"latitude_e7", "-900000000"}, {"longitude_e7", "1800000000"},
+        {"accuracy_mm", "1000"}, {"monotonic_ms", std::to_string(now)}, {"speed_mm_s", "0"},
+        {"bearing_e6", "359999999"}, {"altitude_cm", "-4"}};
+    for (const auto& [key, value] : std::map<std::string, std::string>{
+        {"unknown", "1"}, {"latitude_e7", "900000001"}, {"longitude_e7", "-1800000001"},
+        {"accuracy_mm", "0"}, {"speed_mm_s", "-1"}, {"bearing_e6", "360000000"},
+        {"altitude_cm", "2147483648"}, {"monotonic_ms", std::to_string(now - 5000)}}) {
+        auto invalid = fix;
+        invalid[key] = value;
+        EXPECT_EQ(client.value().push_location(invalid).error().code(), ErrorCode::invalid_argument);
+    }
+    ASSERT_TRUE(client.value().push_location(fix));
+    EXPECT_EQ(client.value().push_location(fix).error().code(), ErrorCode::invalid_argument);
+    EXPECT_EQ(outsider.value().push_location({}).error().code(), ErrorCode::ipc_peer_unauthorized);
+    EXPECT_TRUE(source.current(now + 4999));
+    EXPECT_FALSE(source.current(now + 5000));
+    EXPECT_TRUE(source.declared());
+    ASSERT_TRUE(client.value().push_location(fix));
+    ASSERT_TRUE(client.value().push_location({}));
+    EXPECT_FALSE(source.current());
+    EXPECT_TRUE(source.declared());
+    ASSERT_TRUE(client.value().push_location(fix));
+    ASSERT_TRUE(client.value().set_location_provider(false));
+    EXPECT_FALSE(source.declared());
+    EXPECT_FALSE(source.current());
+    EXPECT_EQ(client.value().push_location(fix).error().code(), ErrorCode::session_illegal_transition);
+}
+
 TEST(BusBoundary, DayNightRoundTripsOverTheBusAndPersists) {
     auto directory = (std::filesystem::temp_directory_path() / "aa-day-night-XXXXXX").string();
     ASSERT_NE(::mkdtemp(directory.data()), nullptr);
@@ -1636,7 +1702,7 @@ TEST(BusBoundary, LegacyCapabilitiesFitA16ClientUnderTheFullPackagedPolicy) {
     const auto legacy = client.value().get_capabilities();
     ASSERT_TRUE(legacy) << static_cast<int>(legacy.error().code());
     EXPECT_LE(legacy.value().size(), 16U);
-    EXPECT_EQ(legacy.value().at("contract.semver"), "1.12.0");
+    EXPECT_EQ(legacy.value().at("contract.semver"), "1.13.0");
     EXPECT_EQ(legacy.value().at("projection.mode.current"), "pairing_only");
     EXPECT_EQ(legacy.value().at("video.settings"), "true");
     EXPECT_EQ(legacy.value().at("display.live_margins"), "true");

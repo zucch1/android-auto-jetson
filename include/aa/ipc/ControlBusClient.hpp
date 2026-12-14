@@ -81,6 +81,9 @@ public:
     // mode. trust_store_not_durable: applied, directory sync failed.
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_day_night();
     [[nodiscard]] core::Result<void> set_day_night(std::string_view mode);
+    // 1.13.0 (sensor.location). Empty map clears the fix. Never log these fields.
+    [[nodiscard]] core::Result<void> set_location_provider(bool enabled);
+    [[nodiscard]] core::Result<void> push_location(const std::map<std::string, std::string>& fields);
     // 1.10.0 settings.apply_now: next_session, nothing_to_apply or applying.
     [[nodiscard]] core::Result<std::string> apply_settings_now();
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_apply_status();

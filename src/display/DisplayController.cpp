@@ -560,12 +560,16 @@ core::Result<DisplayController> attach_test_only_autostart(const TestOnlyAutosta
     if (!is_test_only(gate)) {
         return Error{ErrorCode::invalid_argument};
     }
+    auto& control = deps.control;
     auto controller = DisplayController::attach(std::move(deps), std::move(config));
     if (!controller.has_value()) {
         return controller.error();
     }
     if (controller.value().state() == DisplayState::unavailable) {
         return controller;
+    }
+    if (gate.before_start) {
+        if (auto ready = gate.before_start(control); !ready) return ready.error();
     }
     const auto started = controller.value().start_projection(gate.video_socket);
     if (!started.has_value()) {

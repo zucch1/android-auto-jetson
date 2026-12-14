@@ -444,7 +444,7 @@ TEST(CallBoundary, PropertiesGetReturnsStringVariant) {
     ASSERT_TRUE(reply.has_value());
     ASSERT_FALSE(reply->is_error);
     ASSERT_TRUE(std::holds_alternative<aa::ipc::StringPropertyValue>(reply->body));
-    EXPECT_EQ(std::get<aa::ipc::StringPropertyValue>(reply->body).value, "1.12.0");
+    EXPECT_EQ(std::get<aa::ipc::StringPropertyValue>(reply->body).value, "1.13.0");
     EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
 }
 
@@ -471,7 +471,7 @@ TEST(CallBoundary, PropertiesGetAllReturnsContractMetadata) {
         ASSERT_TRUE(std::holds_alternative<aa::ipc::PropertyDictionary>((*reply)->body));
         const auto& dictionary = std::get<aa::ipc::PropertyDictionary>((*reply)->body);
         ASSERT_EQ(dictionary.entries.size(), 1U);
-        EXPECT_EQ(dictionary.entries.at("ContractSemVer"), "1.12.0");
+        EXPECT_EQ(dictionary.entries.at("ContractSemVer"), "1.13.0");
     }
 }
 
@@ -493,7 +493,7 @@ TEST(CallBoundary, PropertiesSetRejectsReadOnlyProperty) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_TRUE(reply->is_error);
     EXPECT_EQ(reply->error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(aa::ipc::contract_semver(), "1.12.0");
+    EXPECT_EQ(aa::ipc::contract_semver(), "1.13.0");
 }
 
 TEST(CallBoundary, PropertiesRejectInvalidArguments) {
@@ -682,6 +682,42 @@ TEST(CallBoundary, RejectsMalformedVideoControlArguments) {
     const auto length = static_cast<std::uint32_t>(body.size() - start);
     for (int byte = 0; byte < 4; ++byte) body[static_cast<std::size_t>(byte)] = static_cast<std::uint8_t>(length >> (8 * byte));
     return body;
+}
+
+TEST(CallBoundary, LocationNeverEchoesOrEmitsCoordinatesAndOwnerLossClearsTheFix) {
+    BoundaryFixture fixture;
+    const BusName name{"org.custom.ConsumerA"};
+    const BusName sender{":1.70"};
+    fixture.credentials.add_connection(sender, kSessionUid);
+    fixture.credentials.set_owner(name, sender);
+    ASSERT_TRUE(fixture.service.register_consumer(sender, name));
+    fixture.events.events.clear();
+    const auto bad = fixture.dispatcher.handle(call_from(sender.value, "SetLocationProvider", "b", {2, 0, 0, 0}));
+    ASSERT_TRUE(bad && bad->is_error);
+    EXPECT_FALSE(fixture.service.location().declared());
+    ASSERT_TRUE(fixture.service.set_location_provider(sender, true));
+    const auto push = [&](std::string latitude) {
+        return fixture.dispatcher.handle(call_from(sender.value, "PushLocation", "a{ss}", marshal_string_map({
+            {"monotonic_ms", std::to_string(aa::core::Location::now_ms())},
+            {"latitude_e7", latitude}, {"longitude_e7", "-754321987"}, {"accuracy_mm", "3210"}})));
+    };
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    const auto accepted = push("411234567");
+    const auto rejected = push("411234567x");
+    const auto output = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    EXPECT_EQ(output.find("411234567"), std::string::npos);
+    EXPECT_EQ(output.find("-754321987"), std::string::npos);
+    ASSERT_TRUE(accepted && !accepted->is_error && rejected && rejected->is_error);
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(accepted->body));
+    EXPECT_EQ(rejected->error_name, "org.freedesktop.DBus.Error.InvalidArgs");
+    EXPECT_EQ(std::get<std::string>(rejected->body).find("411234567"), std::string::npos);
+    EXPECT_TRUE(fixture.events.events.empty());
+    ASSERT_TRUE(fixture.service.location().current());
+    fixture.credentials.remove_owner(name);
+    fixture.service.refresh_consumer_owner();
+    EXPECT_FALSE(fixture.service.location().current());
+    EXPECT_FALSE(fixture.service.location().declared());
 }
 
 TEST(CallBoundary, DecodesDisplayDescriptionMapsStrictly) {

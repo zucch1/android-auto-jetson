@@ -31,7 +31,7 @@ SENSITIVE_LABEL: Final = (
     r'''android[_ -]?id|imei|imsi|(?:(?:bt|bluetooth|wifi|peer)[_ -]?)?mac(?:[_ -]?address)?|'''
     r'''bdaddr|(?:bt|bluetooth|wifi|peer)[_ -]?addr(?:ess)?|'''
     r'''(?:(?:ap|wifi|wpa|car[_ -]?wifi|aa|hotspot)[_ -]?)?(?:bssid|ssid|psk|passphrase)|'''
-    r'''pre[_ -]?shared[_ -]?key|latitude|longitude|'''
+    r'''pre[_ -]?shared[_ -]?key|(?:latitude|longitude)(?:_e7)?|'''
     r'''(?:phone|device|subscriber)[_ -]?(?:identifier|identity|id)|identity|meid|udid|uuid|guid|'''
     r'''location|gps|password|passwd|(?:access_|refresh_)?token|'''
     r'''api[_-]?key|private[_-]?key|(?:client_)?secret|authorization)''')

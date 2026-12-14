@@ -66,10 +66,12 @@ protected:
     aa::config::ContentMargins margins{{}, {aa::config::offer_extents(aa::config::default_video_profiles())}};
     aa::app::WiredSession session;
     wiredtest::RecordingSink sink;
+    wiredtest::RecordingSink sensor_sink;
     // The phone's end of the current link; connect() starts a fresh one.
     std::unique_ptr<Codec> phone = new_phone();
     tr::FrameStreamParser parser;
     tr::MessageReassembler messages{phone.get(), tr::PlaintextAfterHandshake::allow};
+    std::vector<p::SensorKind> advertised_sensors;
     std::optional<aa::config::Screen> advertised;  // by the link's discovery
     static std::unique_ptr<Codec> new_phone() {
         return std::make_unique<Codec>(
@@ -137,8 +139,11 @@ protected:
         const aa::trust::PhoneIdentity identity{"idr-io-synthetic"};
         trust.set(identity, aa::trust::Decision::approved);
         auto services = wiredtest::golden_services();
+        services.emplace_back(p::ServiceKey{105}, p::ChannelRole::sensors,
+                              p::SensorConfiguration{{p::SensorKind::night_mode}});
         std::get<p::VideoConfiguration>(services.front().configuration).screen.theme = screen_theme;
         ASSERT_TRUE(session.configure(services));
+        ASSERT_TRUE(session.register_sink(p::ChannelRole::sensors, sensor_sink));
         ASSERT_TRUE(session.register_av_sink(p::ChannelRole::video, sink));
         connect(identity);
     }
@@ -181,7 +186,11 @@ protected:
         ASSERT_EQ(discovery_messages.size(), 1U);
         const auto discovery = p::decode_service_discovery_response(discovery_messages.front().payload);
         ASSERT_TRUE(discovery);
+        advertised_sensors.clear();
         for (const auto& descriptor : discovery.value().services) {
+            if (const auto* sensors = std::get_if<p::SensorConfiguration>(&descriptor.configuration)) {
+                advertised_sensors = sensors->kinds;
+            }
             if (const auto* video = std::get_if<p::VideoConfiguration>(&descriptor.configuration)) {
                 startup_margins = video->screen.margins;
                 advertised = video->screen;
@@ -321,6 +330,17 @@ TEST_F(WiredContentMarginsIo, LiveInsetsGoOutAloneAndTheEchoConfirmsThem) {
     session.service_content_margins();
     EXPECT_TRUE(drain().empty());
     EXPECT_EQ(session.take_live_insets_result(std::chrono::steady_clock::now()), (Result{7, false}));
+}
+
+TEST_F(WiredIdrIo, LocationIsOptInAtDiscoveryOnEachUsbLink) {
+    EXPECT_EQ(advertised_sensors, std::vector{p::SensorKind::night_mode});
+    bool sharing = false;
+    session.set_location_offer([&] { return sharing; });
+    connect(aa::trust::PhoneIdentity{"idr-io-synthetic"}, [&] { sharing = true; });
+    EXPECT_EQ(advertised_sensors, (std::vector{p::SensorKind::night_mode, p::SensorKind::location}));
+    sharing = false;
+    connect(aa::trust::PhoneIdentity{"idr-io-synthetic"});
+    EXPECT_EQ(advertised_sensors, std::vector{p::SensorKind::night_mode});
 }
 
 TEST_F(WiredIdrIo, ANewLinkAdvertisesTheLatestDiscoveryInsets) {

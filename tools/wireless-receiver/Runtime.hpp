@@ -44,6 +44,7 @@ struct Runtime final {
     bool attempting{}, failed{}, stopping{};
     bool audio_failure_reported{};
     bool in_audio_completions{};
+    bool sending_location{};
     bool in_poll_{};
     std::optional<Error> pending_ack_error_{};
     app::WiredSession* configured{};
@@ -163,6 +164,9 @@ struct Runtime final {
             if (auto* session = receiver.session()) session->request_stop();
             return;
         }
+        // TCP send can re-enter this single-threaded checkpoint. Finish
+        // writing the batch before dispatching a clear/withdrawal on D-Bus.
+        if (sending_location) return;
         if (auto* session = receiver.session(); session && session != configured) {
             screen = {};
             queued_input.set_visible(true);
@@ -176,6 +180,9 @@ struct Runtime final {
                 if (const auto night = day_night->take(day_night_seen)) media.sensors.preset_night_mode(*night);
             }
             media.sensors.link_reset();
+            session->set_location_offer([this] {
+                return media.sensors.offer_location(bus.service().location().declared());
+            });
             log_line_nonblocking(tools::day_night_session_start_json(media.sensors.night_mode()));
         }
         service_audio_completions_if_ready();
@@ -207,6 +214,16 @@ struct Runtime final {
             if (auto focus = screen.service(bus.service().screen_generation(), *recovery_session,
                                             media.video, set_input); !focus) {
                 report("screen focus", focus.error().code());
+            }
+        }
+        if (recovery_session && media.sensors.location_requested() && !recovery_session->outbound_in_progress()) {
+            sending_location = true;
+            const auto sent = media.sensors.poll_location(bus.service().location().current());
+            sending_location = false;
+            if (!sent) {
+                report("location batch", sent.error().code());
+            } else if (sent.value()) {
+                log_line_nonblocking("{\"event\":\"location_first_batch\"}");
             }
         }
         // Day/night (#221): a newer choice goes to the running session once

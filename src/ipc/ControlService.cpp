@@ -9,6 +9,7 @@
 #include <aa/ipc/Contract.hpp>
 
 #include <array>
+#include <charconv>
 #include <chrono>
 
 namespace aa::ipc {
@@ -50,6 +51,7 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
         finalize_pairing_outcome(request, "cancelled");
     }
     screen_generation_.store(0);
+    clear_location(true);
     registered_.reset();
     open_pairing_.reset();
     viewport_.reset();
@@ -351,6 +353,54 @@ core::Result<void> ControlService::set_display_description(const BusName& caller
     return display->set(fields, viewport_);
 }
 
+void ControlService::clear_location(bool withdraw) {
+    if (withdraw) location_.set_provider(false);
+    else location_.clear();
+    if (projection_policy_ && projection_policy_->clear_worker_location) {
+        projection_policy_->clear_worker_location(withdraw);
+    }
+}
+
+core::Result<void> ControlService::set_location_provider(const BusName& caller, bool enabled) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (enabled) location_.set_provider(true);
+    else clear_location(true);
+    return {};
+}
+
+core::Result<void> ControlService::push_location(const BusName& caller,
+                                                std::map<std::string, std::string> fields) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!location_.declared()) return Error{ErrorCode::session_illegal_transition};
+    if (fields.empty()) {
+        clear_location(false);
+        return {};
+    }
+    const auto read = [&](const char* key, auto& value) {
+        const auto node = fields.extract(key);
+        if (!node) return false;
+        const auto& text = node.mapped();
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, value);
+        return parsed.ec == std::errc{} && parsed.ptr == end;
+    };
+    const auto optional = [&](const char* key, auto& field) {
+        return !fields.contains(key) || read(key, field.emplace());
+    };
+    core::Location fix;
+    if (!read("monotonic_ms", fix.monotonic_ms) || !read("latitude_e7", fix.latitude_e7) ||
+        !read("longitude_e7", fix.longitude_e7) || !read("accuracy_mm", fix.accuracy_mm) ||
+        !optional("speed_mm_s", fix.speed_mm_s) || !optional("bearing_e6", fix.bearing_e6) ||
+        !optional("altitude_cm", fix.altitude_cm) || !fields.empty() || !location_.update(fix)) {
+        return Error{ErrorCode::invalid_argument};
+    }
+    return {};
+}
+
 core::Result<void> ControlService::set_day_night(const BusName& caller, std::string_view mode) {
     const auto active = require_consumer();
     if (!active) return active.error();
@@ -556,6 +606,8 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     if (runtime_settings_policy()) result.emplace("settings.runtime", "true");
     // 1.12.0: extended only. Report the requested state, even before setup.
     if (config_.screen_gate) result.emplace("display.screen_visible", screen_generation() % 2 ? "false" : "true");
+    // 1.13.0: capability only, independent of current sharing consent.
+    result.emplace("sensor.location", "true");
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");

@@ -274,6 +274,7 @@ private:
 };
 
 struct PhonePeer final {
+    std::vector<proto::SensorKind> advertised_sensors;
     using Codec = tr::tls_adapter::TlsRecordCodec;
 
     std::unique_ptr<tr::TcpTransport> tcp;
@@ -362,6 +363,11 @@ struct PhonePeer final {
         auto services = proto::decode_service_discovery_response(discovery.value().payload);
         ASSERT_TRUE(services);
         ASSERT_GE(services.value().services.size(), 4U);
+        for (const auto& service : services.value().services) {
+            if (const auto* sensors = std::get_if<proto::SensorConfiguration>(&service.configuration)) {
+                advertised_sensors = sensors->kinds;
+            }
+        }
 
         // Open wifi_projection (73) and request credentials so bootstrap completes.
         ASSERT_TRUE(
@@ -900,6 +906,62 @@ TEST(WirelessAudioRuntime, ObservedAdmissionRefusesAnUnapprovedPhone) {
     EXPECT_NE(output.find("approved wireless admission"), std::string::npos) << output;
 }
 
+TEST(WirelessAudioRuntime, DeclaredProviderStartsSilentAndDeliversALateFixOverTls) {
+    RuntimeFixture f;
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    aa::core::Location fix{aa::core::Location::now_ms(), -123456789, 1234567890, 1234};
+    const auto push = [&] {
+        return f.consumer_client->push_location({{"latitude_e7", std::to_string(fix.latitude_e7)},
+            {"longitude_e7", std::to_string(fix.longitude_e7)}, {"accuracy_mm", "1234"},
+            {"monotonic_ms", std::to_string(fix.monotonic_ms)}});
+    };
+    ASSERT_TRUE(f.consumer_client->set_location_provider(true));
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    EXPECT_EQ(phone.value()->advertised_sensors,
+              (std::vector{proto::SensorKind::night_mode, proto::SensorKind::location}));
+    ASSERT_TRUE(phone.value()->send_msg(0,
+        proto::encode(proto::ChannelOpenRequest{0, proto::ServiceKey{105}}).value()));
+    ASSERT_TRUE(phone.value()->send_msg(105, {std::byte{0x80}, std::byte{1}, std::byte{8},
+        std::byte{1}, std::byte{16}, std::byte{0}}));
+    const auto expect_sensor = [&](const std::vector<std::byte>& expected) {
+        for (int i = 0; i < 64; ++i) {
+            const auto message = phone.value()->recv_msg(3s);
+            ASSERT_TRUE(message);
+            if (message.value().channel != 105) continue;
+            EXPECT_EQ(message.value().payload, expected);
+            return;
+        }
+        FAIL() << "Missing sensor message";
+    };
+    ASSERT_NO_FATAL_FAILURE(expect_sensor(proto::encode_sensor_response(true).value()));
+    // A ping round trip fences the subscription without a receive timeout.
+    ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::PingRequest{123, false, {}}).value()));
+    bool pong = false;
+    for (int i = 0; i < 64 && !pong; ++i) {
+        const auto message = phone.value()->recv_msg(3s);
+        ASSERT_TRUE(message);
+        ASSERT_NE(message.value().channel, 105);
+        if (message.value().channel == 0) {
+            const auto reply = proto::decode_ping_response(message.value().payload);
+            pong = reply && reply.value().timestamp == 123;
+        }
+    }
+    ASSERT_TRUE(pong);
+    fix.monotonic_ms = aa::core::Location::now_ms() - 1;  // Leave room for the next fix in the same tick.
+    ASSERT_TRUE(push());
+    ASSERT_NO_FATAL_FAILURE(expect_sensor(proto::encode_location_batch(fix).value()));
+    fix.latitude_e7++;
+    fix.monotonic_ms = aa::core::Location::now_ms();
+    ASSERT_TRUE(push());
+    ASSERT_NO_FATAL_FAILURE(expect_sensor(proto::encode_location_batch(fix).value()));
+    EXPECT_TRUE(f.consumer_client->stop_projection());
+    phone.value()->close();
+    EXPECT_EQ(f.stop_and_join(), 0);
+}
+
 // #221 review P2-1 / P2-3: the stored mode answers the phone's night-mode
 // request; a SetDayNight before the sensor channel is open and requested puts
 // nothing on channel 105, and one after it sends exactly one batch.
@@ -913,6 +975,7 @@ TEST(WirelessAudioRuntime, DayNightAnswersTheRequestAndGoesLiveOnlyAfterIt) {
     auto phone = PhonePeer::connect(f.port);
     ASSERT_TRUE(phone);
     ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    EXPECT_EQ(phone.value()->advertised_sensors, std::vector{proto::SensorKind::night_mode});
     // What the receiver sends on the sensor channel within `settle` plus one
     // ping round trip (a receive timeout would close the test transport).
     std::int64_t ping_id = 100;

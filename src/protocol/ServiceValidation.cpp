@@ -73,7 +73,8 @@ core::Result<void> validate_service(const ServiceDescriptor& service) {
     }
     case ChannelRole::sensors: {
         const auto* config = std::get_if<SensorConfiguration>(&service.configuration);
-        if (config == nullptr || config->kinds.size() != 1
+        if (config == nullptr || config->kinds.empty() || config->kinds.size() > 2
+            || (config->kinds.size() == 2 && config->kinds.back() != SensorKind::location)
             || config->kinds.front() != SensorKind::night_mode) { return malformed; }
         return {};
     }

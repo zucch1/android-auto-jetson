@@ -2,6 +2,7 @@
 #pragma once
 
 #include <aa/input/SensorService.hpp>
+#include <aa/core/Location.hpp>
 #include <aa/protocol/Protocol.hpp>
 
 #include <functional>
@@ -29,9 +30,22 @@ public:
     // next night-mode request carries it (session start).
     void preset_night_mode(bool night) noexcept { service_.preset_night_mode(night); }
     [[nodiscard]] bool night_mode() const noexcept { return service_.night_mode(); }
-    // A new link or session: the phone must request night mode again before
-    // any live batch is sent. The stored value is kept.
-    void link_reset() noexcept { night_mode_requested_ = false; }
+    // A new link must request each sensor again. Keep the manual theme,
+    // but re-evaluate GNSS availability on the next discovery.
+    void link_reset() noexcept {
+        night_mode_requested_ = false;
+        location_offered_.reset();
+        location_period_.reset();
+        last_fix_ = last_send_ = 0;
+    }
+    [[nodiscard]] bool offer_location(bool available) noexcept {
+        if (!location_offered_) location_offered_ = available;
+        return *location_offered_;
+    }
+    [[nodiscard]] bool location_requested() const noexcept { return location_period_.has_value(); }
+    // True only on the first successful fix for this link, for bench verification.
+    [[nodiscard]] core::Result<bool> poll_location(const std::optional<core::Location>& fix,
+                                                  std::int64_t now = core::Location::now_ms());
     [[nodiscard]] bool night_mode_requested() const noexcept { return night_mode_requested_; }
     [[nodiscard]] std::uint64_t unhandled() const noexcept { return unhandled_; }
 
@@ -41,6 +55,10 @@ private:
     input::SensorService service_;
     std::optional<Error> event_error_;
     std::uint64_t unhandled_{0};
+    std::optional<bool> location_offered_;
+    std::optional<std::uint64_t> location_period_;
+    std::int64_t last_fix_{};
+    std::int64_t last_send_{};
     bool night_mode_requested_{false};
 };
 

@@ -231,6 +231,9 @@ class WiredSession final {
     // Not for a session with content margins (they own its screen).
     [[nodiscard]] bool set_discovery_insets(std::uint32_t id, const config::ScreenInsets& content,
                                             const config::ScreenInsets& stable);
+    // Resolve the optional sensor at discovery, after the consumer has
+    // had a chance to opt in. The sensor sink freezes the decision per link.
+    void set_location_offer(std::function<bool()> offer) { location_offer_ = std::move(offer); }
     // Called just before each service discovery response is built (sessions
     // without content margins), so the owner can hand over the latest
     // request it received: a relink then carries it (#367).
@@ -351,6 +354,7 @@ class WiredSession final {
         config::ScreenInsets content{}, stable{};
     };
     std::optional<DiscoveryInsets> discovery_insets_{};  // the latest accepted
+    std::function<bool()> location_offer_{};
     std::function<void()> before_discovery_{};
     std::optional<AdvertisedInsets> link_advertised_{};
     void reset_owned_av() noexcept;

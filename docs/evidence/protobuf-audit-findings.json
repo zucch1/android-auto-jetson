@@ -524,12 +524,12 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "685",
+      "lines": "691",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "if (auto sent = announce_services(); !sent) {",
-      "lines": "692",
+      "lines": "698",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -733,12 +733,12 @@
     "citations": [
      {
       "contains": "case ChannelRole::guidance_audio: wire->set_audio_type(sink::AUDIO_STREAM_GUIDANCE); break;",
-      "lines": "248",
+      "lines": "249",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      },
      {
       "contains": "case ChannelRole::speech_audio: wire->set_audio_type(sink::AUDIO_STREAM_TELEPHONY); break;",
-      "lines": "250",
+      "lines": "251",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      }
     ],
@@ -996,7 +996,7 @@
      "evidence": [
       {
        "contains": "if (auto sent = announce_services(); !sent) {",
-       "lines": "692",
+       "lines": "698",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1015,7 +1015,7 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "685",
+      "lines": "691",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1040,7 +1040,7 @@
      "evidence": [
       {
        "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-       "lines": "578",
+       "lines": "584",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1061,12 +1061,12 @@
     "citations": [
      {
       "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-      "lines": "578",
+      "lines": "584",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "request = protocol::decode_in_band_channel_open_request(message.payload);",
-      "lines": "580",
+      "lines": "586",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -1444,7 +1444,7 @@
     "citations": [
      {
       "contains": "wire->set_available_type(shared::MEDIA_CODEC_VIDEO_H264_BP);",
-      "lines": "215",
+      "lines": "216",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      }
     ],
@@ -1488,13 +1488,18 @@
     {
      "evidence": [
       {
+       "contains": "auto* data = wire.add_location_data();",
+       "lines": "72",
+       "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+      },
+      {
        "contains": "wire.add_night_mode_data()->set_night_mode(night);",
        "lines": "66",
        "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
       }
      ],
      "result": "verified",
-     "text": "The receiver emits night mode only."
+     "text": "The receiver emits night mode and optional location."
     }
    ],
    "confidence": "high",
@@ -1529,12 +1534,17 @@
    "current_behavior": {
     "citations": [
      {
+      "contains": "auto* data = wire.add_location_data();",
+      "lines": "72",
+      "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+     },
+     {
       "contains": "wire.add_night_mode_data()->set_night_mode(night);",
       "lines": "66",
       "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
      }
     ],
-    "text": "encode_sensor_batch fills night_mode_data only."
+    "text": "The sensor adapter fills night_mode_data or location_data."
    },
    "disposition": "deferred",
    "domain": "sensors",
@@ -1542,8 +1552,8 @@
    "id": "D26-SEN-EV-ENERGY",
    "legacy": false,
    "owner": "child-4-input-nav-sensors",
-   "rationale": "Fields 23-26 exist only in OAA (mechanical). Previous text 'receiver supports tags up to 22' was inaccurate: the receiver supports night mode only.",
-   "receiver_impact": "None: the receiver sends only night-mode sensor data; EV telemetry has no source on this receiver.",
+   "rationale": "Fields 23-26 exist only in OAA (mechanical). The receiver emits night mode and optional location.",
+   "receiver_impact": "None: the receiver sends night mode and optional location; EV telemetry has no source on this receiver.",
    "severity": "medium",
    "status": "deferred",
    "version_gates": "AA 17.3 per OAA"
@@ -1644,7 +1654,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "996",
+       "lines": "1002",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -1674,7 +1684,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "996",
+      "lines": "1002",
       "path": "src/app/WiredSession.cpp"
      },
      {

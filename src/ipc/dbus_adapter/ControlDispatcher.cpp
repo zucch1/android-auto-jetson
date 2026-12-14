@@ -312,11 +312,19 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         return description ? ok(description.value())
                            : error_reply(error_name_for(description.error().code()), description.error().message());
     }
+    case dbus_contract::kSetLocationProviderIndex: {
+        const auto enabled = cursor.read_u32();
+        if (!enabled || enabled.value() > 1 || !body_consumed(cursor))
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        return from_void(service.set_location_provider(sender, enabled.value() != 0));
+    }
+    case dbus_contract::kPushLocationIndex:
     case dbus_contract::kSetDisplayDescriptionIndex: {
         const auto fields = read_string_map(cursor);
         if (!fields || !body_consumed(cursor)) {
             return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
         }
+        if (index == dbus_contract::kPushLocationIndex) return from_void(service.push_location(sender, fields.value()));
         return from_durable_write(service.set_display_description(sender, fields.value()));
     }
     case dbus_contract::kGetDayNightIndex: {
