@@ -97,6 +97,7 @@ struct Harness final {
     // Bus calls dispatched in a turn, and what the wired worker reported.
     std::function<void()> on_cycle{};
     std::function<bool()> on_worker_status{};
+    std::function<void()> on_service_video{};
 
     wr::Supervisor supervisor;
 
@@ -137,7 +138,10 @@ struct Harness final {
               [this] { return process_running; },
               [this](const char* what, ErrorCode) { reports.emplace_back(what); },
               [this] { return use_fake_clock ? fake_now : wr::Supervisor::Clock::now(); },
-              [this] { ++video_accepts; },
+              [this] {
+                  ++video_accepts;
+                  if (on_service_video) on_service_video();
+              },
               [this] { ++video_releases; },
               {},
               [this] {
@@ -320,6 +324,74 @@ TEST(ManagedSupervisor, RevokeForgetAndReleaseFenceWaitsAndPreventRetries) {
     EXPECT_FALSE(h.service.selected_session());
     h.step();
     EXPECT_EQ(h.worker_starts, 0U);
+}
+
+TEST(ManagedSupervisor, ManagedWiredStartsClosedWithoutConsumerAndSyncsExplicitPauseResume) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    h.attach();
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+
+    // Track explicit pause/resume generations synced to the supervised wired worker.
+    std::vector<std::uint64_t> synced_screen_generations;
+    std::uint64_t last_sent = 0;
+    h.on_service_video = [&] {
+        if (!h.worker_running) return;
+        const auto gen = h.service.screen_generation();
+        if (gen != last_sent) {
+            last_sent = gen;
+            synced_screen_generations.push_back(gen);
+        }
+        if (h.service.screen_retiring_attachment() != 0 && (gen % 2 == 1)) {
+            h.service.report_screen_receiver_retired();
+        }
+    };
+
+    // Session starts with gate closed and NO video consumer.
+    h.step();
+    EXPECT_EQ(h.worker_starts, 1U);
+    EXPECT_TRUE(h.worker_running);
+    EXPECT_FALSE(h.service.screen_gate_open());
+    EXPECT_EQ(h.service.screen_generation() % 2, 1U);
+    EXPECT_GE(h.video_accepts, 1U);
+
+    // Grant screen and attach consumer 1: supervisor resumes (even generation).
+    const auto screen_grant = h.service.grant_resource(h.owner, 42, "screen", 0, 0, {});
+    ASSERT_TRUE(screen_grant.has_value());
+    const auto att1 = h.service.on_screen_attached();
+    ASSERT_TRUE(h.service.try_activate_screen());
+    h.step();
+    EXPECT_TRUE(h.service.screen_gate_open());
+    ASSERT_FALSE(synced_screen_generations.empty());
+    EXPECT_EQ(synced_screen_generations.back() % 2, 0U);
+
+    // UI crashes (detach 1), UI 2 connects: supervisor pauses (odd generation),
+    // worker remains running, and UI 2 waits until ConfirmScreenRetired.
+    h.service.on_screen_detached(att1);
+    const auto att2 = h.service.on_screen_attached();
+    EXPECT_EQ(att2, 2ULL);
+    h.step();
+    EXPECT_TRUE(h.worker_running);
+    EXPECT_FALSE(h.service.screen_gate_open());
+    EXPECT_EQ(synced_screen_generations.back() % 2, 1U);
+    EXPECT_FALSE(h.service.try_activate_screen());
+
+    ASSERT_TRUE(h.service.confirm_screen_retired(h.owner, 42, screen_grant.value(), att1));
+    ASSERT_TRUE(h.service.try_activate_screen());
+    h.step();
+    EXPECT_TRUE(h.service.screen_gate_open());
+    EXPECT_EQ(synced_screen_generations.back() % 2, 0U);
+
+    // Revoking screen removes use at once and pauses the worker without stopping it.
+    ASSERT_TRUE(h.service.revoke_resource(h.owner, 42, "screen", screen_grant.value(), 500, "user"));
+    h.step();
+    EXPECT_TRUE(h.worker_running);
+    EXPECT_FALSE(h.service.screen_gate_open());
+    EXPECT_EQ(synced_screen_generations.back() % 2, 1U);
+    ASSERT_TRUE(h.service.confirm_screen_retired(h.owner, 42, screen_grant.value(), att2));
+    const auto res = h.service.get_resources(h.owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.state"), "idle");
 }
 
 TEST(ManagedSupervisor, ModeAndTransportChangesStartAndReapTheWiredWorker) {

@@ -50,6 +50,12 @@ class ScreenInputQueue final {
 // Generation zero leaves legacy consumers independent of socket attachment.
 class ScreenGate final {
 public:
+    ScreenGate() = default;
+    explicit ScreenGate(bool initially_closed) noexcept
+        : generation_(initially_closed ? 1 : 0),
+          visible_(!initially_closed),
+          native_pending_(initially_closed) {}
+
     [[nodiscard]] bool visible() const noexcept { return visible_; }
 
     template<class SetInput>

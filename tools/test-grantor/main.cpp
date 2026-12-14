@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test-only resource grantor tool (docs/resource-handoff.md §7, row 3, #269).
-// Exercises org.custom.AndroidAutoReceiver1 1.17.0 grant methods over the
+// Exercises org.custom.AndroidAutoReceiver1 1.18.0 grant methods over the
 // session D-Bus without installing into production packaging.
 #include <aa/ipc/ControlBusClient.hpp>
 
@@ -81,12 +81,13 @@ bool read_line_interruptible(int stdin_fd, int sig_read_fd, std::string& buffer,
 
 constexpr const char* kUsage =
     "usage: aa-test-grantor [--consumer-name NAME] [--stdin] [--help]\n"
-    "  Test-only resource grantor for org.custom.AndroidAutoReceiver1 (1.17.0, #269).\n"
+    "  Test-only resource grantor for org.custom.AndroidAutoReceiver1 (1.18.0, #269).\n"
     "  Reads commands from stdin (one per line) and writes ok/err lines to stdout:\n"
     "    caps\n"
     "    resources\n"
     "    attached\n"
     "    start <wired|wireless> <phone_id>\n"
+    "    confirm-screen-retired <grant> <attachment>\n"
     "    resume [barrier]\n"
     "    grant <resource> [want_id=0] [replaces=0] [key=val ...]\n"
     "    refuse <resource> <want_id> <reason>\n"
@@ -253,6 +254,18 @@ int main(int argc, char** argv) {
             const auto started = client.start_session(incarnation, tokens[1], {phone});
             if (!started) print_error("start", started.error());
             else std::cout << "ok start\n" << std::flush;
+            continue;
+        }
+        if (cmd == "confirm-screen-retired") {
+            std::uint64_t number = 0;
+            std::uint64_t attachment = 0;
+            if (tokens.size() != 3 || !parse_u64(tokens[1], number) || !parse_u64(tokens[2], attachment)) {
+                std::cout << "err confirm-screen-retired invalid_args\n" << std::flush;
+                continue;
+            }
+            const auto confirmed = client.confirm_screen_retired(incarnation, number, attachment);
+            if (!confirmed) print_error("confirm-screen-retired", confirmed.error());
+            else std::cout << "ok confirm-screen-retired grant=" << number << " attachment=" << attachment << '\n' << std::flush;
             continue;
         }
         if (cmd == "resume") {

@@ -49,6 +49,9 @@ class ScriptedTransport final : public aa::transport::Transport {
         if (!open_) {
             return aa::Error{aa::ErrorCode::transport_closed};
         }
+        if (on_send) {
+            if (auto hook = on_send(); !hook) return hook.error();
+        }
         if (fail_send_at_ == sent_.size()) {
             return aa::Error{aa::ErrorCode::transport_io};
         }
@@ -76,6 +79,7 @@ class ScriptedTransport final : public aa::transport::Transport {
     void push_inbound(std::vector<std::byte> frame) { inbound_.push_back(std::move(frame)); }
     void clear_sent() { sent_.clear(); }
     void fail_send_at(std::optional<std::size_t> index) { fail_send_at_ = index; }
+    std::function<aa::core::Result<void>()> on_send{};
 
     [[nodiscard]] std::size_t sent_count() const noexcept { return sent_.size(); }
     [[nodiscard]] const std::vector<std::byte> &last_sent() const noexcept { return sent_.back(); }

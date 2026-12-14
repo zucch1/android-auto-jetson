@@ -416,9 +416,40 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         }
     };
     const auto sync_wired_video = [&] {
-        if (!sockets || !wired.running()) return;
-        if (!wired.sync_navigation_focus(bus.value().service().phone_navigation_focus())) return;
-        if (!wired.sync_screen(bus.value().service().screen_generation())) return;
+        if (!sockets) return;
+        auto& service = bus.value().service();
+        if (service.resource_grants()) {
+            sync_managed_video_broker(sockets->video_broker, service, wired.running());
+            if (!wired.running()) {
+                if (service.screen_retiring_attachment() != 0) {
+                    service.report_screen_receiver_retired();
+                }
+                return;
+            }
+            if (!wired.sync_navigation_focus(service.phone_navigation_focus())) return;
+            const bool open = service.screen_gate_open() && sockets->video_broker.has_connection();
+            if (open) {
+                const auto gen = sockets->video_broker.generation();
+                if (gen != sockets->wired_video_generation) {
+                    if (!wired.send_video_client(sockets->video_broker.client_fd(),
+                                                 sockets->video_broker.state_fd(),
+                                                 sockets->video_broker.limits())) {
+                        return;
+                    }
+                    sockets->wired_video_generation = gen;
+                }
+                (void)wired.sync_screen(service.screen_generation());
+            } else {
+                if (!wired.sync_screen(service.screen_generation())) return;
+                if (sockets->wired_video_generation != 0 && wired.clear_video_client()) {
+                    sockets->wired_video_generation = 0;
+                }
+            }
+            return;
+        }
+        if (!wired.running()) return;
+        if (!wired.sync_navigation_focus(service.phone_navigation_focus())) return;
+        if (!wired.sync_screen(service.screen_generation())) return;
         const auto gen = sockets->video_broker.generation();
         if (gen == sockets->wired_video_generation) return;
         if (sockets->video_broker.has_connection()) {
@@ -457,7 +488,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             // that misses the pane floor in this offer is never launched.
             if (!screen || !wired.start(wired_executable, candidate, store_path,
                                         sockets->input.native_handle(), profiles, *screen,
-                                        day_night.night(), runtime_settings.wired_worker_arguments())) {
+                                        day_night.night(), runtime_settings.wired_worker_arguments(),
+                                        bus.value().service().resource_grants() != nullptr)) {
                 margins.end();
                 video_settings.end_phone();
                 return false;
@@ -556,6 +588,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             return drain_worker_status([&] { return wired.receive_profile_status(); },
                                        {live_apply, video_settings, margins, [&](std::optional<bool> request) {
                                            bus.value().service().report_navigation_request(request);
+                                       }, [&] {
+                                           bus.value().service().report_screen_receiver_retired();
                                        }}, Supervisor::Clock::now());
         },
     }};

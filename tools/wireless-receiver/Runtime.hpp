@@ -78,6 +78,23 @@ struct Runtime final {
     void service_video_consumer(bool may_install) {
         if (managed_video != nullptr) {
             (void)managed_video->poll(video_server);
+            if (bus.service().resource_grants()) {
+                sync_managed_video_broker(*managed_video, bus.service(), receiver.session() != nullptr);
+                if (!may_install) return;
+                if (!bus.service().screen_gate_open() || !managed_video->has_connection()) {
+                    if (media.video.attached()) media.video.clear_producer();
+                    managed_video_generation_ = 0;
+                    return;
+                }
+                const auto gen = managed_video->generation();
+                if (gen != managed_video_generation_ || !media.video.attached()) {
+                    if (auto borrowed = managed_video->borrow()) {
+                        media.video.install(std::move(borrowed.value()));
+                        managed_video_generation_ = gen;
+                    }
+                }
+                return;
+            }
             if (!may_install) return;
             const auto gen = managed_video->generation();
             if (gen != managed_video_generation_) {
@@ -94,6 +111,7 @@ struct Runtime final {
             return;
         }
         if (!may_install) return;
+        if (bus.service().resource_grants()) return;
         auto producer = video_server.accept_consumer(core::Milliseconds{0});
         if (producer) media.video.install(std::move(producer.value()));
     }
@@ -176,12 +194,14 @@ struct Runtime final {
             bus.service().report_navigation_request(std::nullopt);
         }
         if (auto* session = receiver.session(); session && session != configured) {
-            screen = {};
-            queued_input.set_visible(true);
+            const bool managed = bus.service().resource_grants() != nullptr;
+            screen = tools::ScreenGate{managed};
+            queued_input.set_visible(!managed);
             configured = session;
             if (auto bound = media.bind(*session); !bound) {
                 report("session media sinks", bound.error().code()); failed = true; stop_runtime();
             }
+            if (managed) (void)session->set_screen_visible(false);
             // Day/night (#221): the newest choice is this session's first
             // night-mode report; nothing is sent before the phone asks for it.
             if (const auto* day_night = bus.service().day_night()) {
@@ -219,6 +239,9 @@ struct Runtime final {
             return;
         }
         auto* recovery_session = receiver.session();
+        if (bus.service().resource_grants()) {
+            service_video_consumer(!recovery_session || !recovery_session->outbound_in_progress());
+        }
         if (recovery_session) {
             if (auto focus = recovery_session->sync_navigation_focus(bus.service().phone_navigation_focus()); !focus) {
                 retire_failed_write(*recovery_session, focus.error());
@@ -233,6 +256,13 @@ struct Runtime final {
                                             media.video, set_input); !focus) {
                 report("screen focus", focus.error().code());
             }
+            if (bus.service().resource_grants() && bus.service().screen_retiring_attachment() != 0 &&
+                !screen.visible() && !media.video.attached()) {
+                bus.service().report_screen_receiver_retired();
+            }
+        } else if (bus.service().resource_grants() && bus.service().screen_retiring_attachment() != 0 &&
+                   !media.video.attached()) {
+            bus.service().report_screen_receiver_retired();
         }
         if (recovery_session && media.sensors.location_requested() && !recovery_session->outbound_in_progress()) {
             sending_location = true;
@@ -368,7 +398,16 @@ struct Runtime final {
         bus.service().report_navigation_request(std::nullopt);
         if (auto* settings = bus.service().video_policy()) settings->retire_phone();
         selection_watchdog.reset();
-        receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(true);
+        receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset();
+        const bool managed = bus.service().resource_grants() != nullptr;
+        queued_input.set_visible(!managed);
+        if (managed) {
+            if (managed_video) managed_video->retire_active();
+            media.video.clear_producer();
+            managed_video_generation_ = 0;
+            bus.service().on_screen_session_ended();
+            bus.service().report_screen_receiver_retired();
+        }
         if (!identity || bus.service().resource_grants()) admitted.reset();
         // Only the initial wait may retry under this StartSession. The
         // supervisor retires this generation when the runtime returns.
@@ -419,13 +458,13 @@ struct Runtime final {
             const bool wants = state.consumer.value && state.projection == ipc::ProjectionState::projecting;
             if (wants && owner != state.consumer) {
                 receiver.stop(); media.video.reset(); configured = nullptr; owner = state.consumer; attempting = false;
-                acquisition.reset(); queued_input.set_visible(true);
+                acquisition.reset(); queued_input.set_visible(!bus.service().resource_grants());
                 retry = turn; backoff = std::chrono::milliseconds{250};
             }
             if (!wants && state.consumer.value) {
                 receiver.stop();
                 if (configured || media.video.has_pending()) media.video.reset();
-                configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(true);
+                configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(!bus.service().resource_grants());
             }
             // A bootstrap observed late in the attempt runs to its own bounded deadline: deferring
             // would deny it and leave the phone retrying against a fresh window (#161).
@@ -507,6 +546,13 @@ struct Runtime final {
         }
         media.audio.stop();
         receiver.stop();
+        if (bus.service().resource_grants()) {
+            if (managed_video) managed_video->retire_active();
+            media.video.clear_producer();
+            managed_video_generation_ = 0;
+            bus.service().on_screen_session_ended();
+            bus.service().report_screen_receiver_retired();
+        }
         if (on_turn_for_test) { on_turn_for_test(false); }
         media.video.close();
         if (auto finished = media.audio.finish(); !finished) {

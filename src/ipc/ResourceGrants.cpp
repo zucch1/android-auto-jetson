@@ -226,6 +226,16 @@ void ResourceGrantCore::complete_release(Slot& s, std::string_view reason) {
     s.reason.clear();
     s.release_reason.clear();
     s.deadline = Clock::time_point::max();
+    if (s.kind == ResourceKind::screen) {
+        screen_.active_attachment = 0;
+        screen_.active_grant = 0;
+        screen_.active_fence = {};
+        screen_.retiring_attachment = 0;
+        screen_.retiring_grant = 0;
+        screen_.receiver_retired = false;
+        screen_.infotainment_retired = false;
+        screen_.retiring_fence.reset();
+    }
 
     if (old_grant != 0) {
         record_retired(owner, s.kind, old_grant, ResourceState::released, final_reason);
@@ -281,9 +291,32 @@ void ResourceGrantCore::start_revoke(Slot& s, Clock::time_point deadline,
 
     const OperationFence retire_fence{
         GrantFence{incarnation_, s.owner, s.kind, s.grant}, s.pending_retire_operation};
+    if (s.kind == ResourceKind::screen) {
+        if (screen_.active_attachment != 0) {
+            screen_.retiring_attachment = screen_.active_attachment;
+            screen_.retiring_grant = screen_.active_grant;
+            screen_.active_attachment = 0;
+            screen_.active_grant = 0;
+            screen_.active_fence = {};
+            screen_.receiver_retired = false;
+            screen_.infotainment_retired = false;
+        }
+        if (screen_.retiring_attachment != 0) {
+            screen_.retiring_fence = retire_fence;
+        }
+    }
     RetireOutcome outcome = needs_proof ? RetireOutcome::pending : RetireOutcome::released;
     if (hooks_ != nullptr) {
         outcome = hooks_->begin_retire(retire_fence, revocation_reason);
+    }
+    if (s.kind == ResourceKind::screen && screen_.retiring_attachment != 0 &&
+        outcome != RetireOutcome::unproven) {
+        if (outcome == RetireOutcome::released) {
+            screen_.receiver_retired = true;
+        }
+        outcome = (screen_.receiver_retired && screen_.infotainment_retired)
+                      ? RetireOutcome::released
+                      : RetireOutcome::pending;
     }
 
     if (outcome == RetireOutcome::released) {
@@ -411,6 +444,10 @@ std::map<std::string, std::string> ResourceGrantCore::get_resources(
                            std::to_string(s.pending_replacement->grant));
         }
     }
+    result.emplace("screen.attachment",
+                   std::to_string(screen_.active_attachment ? screen_.active_attachment : screen_.attached));
+    result.emplace("screen.retiring_attachment", std::to_string(screen_.retiring_attachment));
+    result.emplace("screen.gate", screen_gate_open() ? "open" : "closed");
     return result;
 }
 
@@ -830,6 +867,15 @@ core::Result<OperationFence> ResourceGrantCore::end_use(const OperationFence& fe
     if (hooks_ != nullptr) {
         outcome = hooks_->begin_retire(retire_fence, "session_ended");
     }
+    if (s.kind == ResourceKind::screen && screen_.retiring_attachment != 0 &&
+        outcome != RetireOutcome::unproven) {
+        if (outcome == RetireOutcome::released) {
+            screen_.receiver_retired = true;
+        }
+        outcome = (screen_.receiver_retired && screen_.infotainment_retired)
+                      ? RetireOutcome::released
+                      : RetireOutcome::pending;
+    }
     if (outcome == RetireOutcome::released) {
         s.state = ResourceState::granted;
         s.held_hardware = false;
@@ -964,6 +1010,140 @@ core::Result<void> ResourceGrantCore::report_proof(const OperationFence& fence,
         return {};
     }
     complete_release(s, reason);
+    return {};
+}
+
+bool ResourceGrantCore::screen_gate_open() const noexcept {
+    const auto& s = slot(ResourceKind::screen);
+    return !barrier_raised_ && s.state == ResourceState::active && !s.use_cleanup_pending &&
+           screen_.active_attachment != 0 && screen_.retiring_attachment == 0;
+}
+
+void ResourceGrantCore::begin_screen_use_retire(Clock::time_point now) {
+    if (screen_.active_attachment == 0) {
+        return;
+    }
+    screen_.retiring_attachment = screen_.active_attachment;
+    screen_.retiring_grant = screen_.active_grant;
+    const auto active_fence = screen_.active_fence;
+    screen_.active_attachment = 0;
+    screen_.active_grant = 0;
+    screen_.active_fence = {};
+    screen_.receiver_retired = false;
+    screen_.infotainment_retired = false;
+    if (auto retire = end_use(active_fence, now); retire.has_value()) {
+        screen_.retiring_fence = retire.value();
+    }
+}
+
+void ResourceGrantCore::maybe_complete_screen_retirement(Clock::time_point now) {
+    if (screen_.retiring_attachment == 0 || !screen_.receiver_retired ||
+        !screen_.infotainment_retired) {
+        return;
+    }
+    const auto fence = screen_.retiring_fence;
+    screen_.retiring_attachment = 0;
+    screen_.retiring_grant = 0;
+    screen_.receiver_retired = false;
+    screen_.infotainment_retired = false;
+    screen_.retiring_fence.reset();
+    if (fence.has_value()) {
+        (void)report_proof(*fence, true, "", now);
+    }
+}
+
+std::uint64_t ResourceGrantCore::attach_screen(Clock::time_point now, std::uint64_t attachment) {
+    poll_deadlines(now);
+    const std::uint64_t id = attachment != 0 ? attachment : screen_.next_attachment++;
+    if (id >= screen_.next_attachment) {
+        screen_.next_attachment = id + 1;
+    }
+    if (screen_.active_attachment != 0 && screen_.active_attachment != id) {
+        begin_screen_use_retire(now);
+    }
+    screen_.attached = id;
+    return id;
+}
+
+void ResourceGrantCore::detach_screen(std::uint64_t attachment, Clock::time_point now) {
+    poll_deadlines(now);
+    if (attachment == 0) {
+        return;
+    }
+    if (screen_.attached == attachment) {
+        screen_.attached = 0;
+    }
+    if (screen_.active_attachment == attachment) {
+        begin_screen_use_retire(now);
+    }
+}
+
+bool ResourceGrantCore::try_activate_screen(core::ConsumerId registration, Clock::time_point now) {
+    poll_deadlines(now);
+    if (screen_.attached == 0 || screen_.retiring_attachment != 0) {
+        return false;
+    }
+    if (screen_.active_attachment != 0) {
+        return screen_gate_open();
+    }
+    const auto& s = slot(ResourceKind::screen);
+    if (barrier_raised_ || s.state != ResourceState::granted || s.owner != registration ||
+        s.use_cleanup_pending) {
+        return false;
+    }
+    auto fence = begin_acquire(ResourceKind::screen, now);
+    if (!fence) {
+        return false;
+    }
+    if (!confirm_acquired(fence.value(), now)) {
+        return false;
+    }
+    screen_.active_attachment = screen_.attached;
+    screen_.active_grant = slot(ResourceKind::screen).grant;
+    screen_.active_fence = fence.value();
+    return true;
+}
+
+void ResourceGrantCore::end_screen_session(Clock::time_point now) {
+    poll_deadlines(now);
+    if (screen_.active_attachment != 0) {
+        begin_screen_use_retire(now);
+    }
+}
+
+void ResourceGrantCore::report_screen_receiver_retired(Clock::time_point now) {
+    poll_deadlines(now);
+    if (screen_.retiring_attachment == 0) {
+        return;
+    }
+    screen_.receiver_retired = true;
+    maybe_complete_screen_retirement(now);
+}
+
+core::Result<void> ResourceGrantCore::confirm_screen_retired(
+    core::ConsumerId registration, std::uint64_t incarnation, std::uint64_t number,
+    std::uint64_t attachment, Clock::time_point now) {
+    if (incarnation != incarnation_) {
+        return Error{ErrorCode::ipc_stale_incarnation};
+    }
+    if (number == 0 || attachment == 0) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    poll_deadlines(now);
+
+    const auto owner = find_grant_owner(ResourceKind::screen, number);
+    if (!owner.has_value()) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    if (*owner != registration) {
+        return Error{ErrorCode::ipc_peer_unauthorized};
+    }
+    if (screen_.retiring_attachment == 0 || screen_.retiring_attachment != attachment ||
+        screen_.retiring_grant != number) {
+        return Error{ErrorCode::ipc_stale_state};
+    }
+    screen_.infotainment_retired = true;
+    maybe_complete_screen_retirement(now);
     return {};
 }
 

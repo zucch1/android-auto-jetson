@@ -609,6 +609,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     pid_t supervisor_pid = 0;
     aa::core::PhoneId managed_phone{};
     bool require_video_consumer = false;
+    bool managed_screen_gate = false;
     bool wired_enrolment = false;
     std::string required_usb_serial;
     aa::audio::SinkBackend audio_backend = aa::audio::SinkBackend::pulse;
@@ -683,6 +684,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             no_bus = true;
         } else if (std::strcmp(argv[index], "--require-video-consumer") == 0) {
             require_video_consumer = true;
+        } else if (std::strcmp(argv[index], "--managed-screen-gate") == 0) {
+            managed_screen_gate = true;
         } else if (std::strcmp(argv[index], "--wired-enrolment") == 0) {
             wired_enrolment = true;
         } else if (std::strcmp(argv[index], "--require-usb-serial") == 0 && index + 1 < argc) {
@@ -1142,7 +1145,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         log_line("{\"event\":\"err\",\"detail\":\"lifecycle\"}");
         return 1;
     }
-    if (!require_video_consumer) {
+    if (!require_video_consumer || managed_screen_gate) {
+        if (managed_screen_gate) {
+            (void)session.set_screen_visible(false);
+        }
         if (!session.send_version_request(1, 6).has_value()) {
             log_line("{\"event\":\"err\",\"detail\":\"version_request\"}");
             return 1;
@@ -1150,11 +1156,13 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     }
     log_line("{\"event\":\"ready\",\"state\":\"negotiating\"}");
 
-    aa::tools::ScreenGate screen_gate;
+    aa::tools::ScreenGate screen_gate{managed_screen_gate};
     std::atomic<bool> managed_phone_focus{true};
     std::optional<bool> pending_navigation;
-    std::atomic<std::uint64_t> managed_screen{};
+    std::atomic<std::uint64_t> managed_screen{managed_screen_gate ? 1ULL : 0ULL};
+    std::uint64_t reported_paused_screen{managed_screen_gate ? 1ULL : 0ULL};
     aa::tools::ScreenInputQueue input_queue;
+    if (managed_screen_gate) input_queue.set_visible(false);
 #ifdef AA_WIRED_RECEIVER_SHUTDOWN_TEST
     ObservedSessionMutex session_mutex;
 #else
@@ -1162,7 +1170,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
 #endif
     std::atomic<std::int64_t> active_ms{-1};
     std::atomic<bool> session_failed{false};
-    std::atomic<bool> admitted{false};
+    std::atomic<bool> admitted{managed_screen_gate};
     std::mutex gate_mutex;
     std::condition_variable gate_cv;
     const auto drain_video_handoff = [&](Milliseconds first_timeout) {
@@ -1303,6 +1311,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         };
         if (auto focus = screen_gate.service(generation, session, video_outlet, set_input); !focus) {
             log_line_nonblocking(poll_error_json(focus.error().code(), session, audio_sink));
+        }
+        if (video_handoff_fd >= 0 && (generation % 2 == 1) && generation != reported_paused_screen &&
+            !screen_gate.visible() && !video_outlet.attached()) {
+            reported_paused_screen = generation;
+            pending_status.push_back(std::string{aa::tools::kScreenPausedToken});
         }
         // Held video leaves on time even while the session is mid-send:
         // release_held() needs no session I/O (IDR requests wait for service_pending).
@@ -1621,7 +1634,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         control.bind_owner();
         control.bind_phone(link->phone);
         link->transport->set_io_checkpoint(io_checkpoint);
-        if (require_video_consumer) {
+        if (require_video_consumer && !managed_screen_gate) {
             while (!admitted.load() && g_running.load()) {
                 {
                     std::lock_guard lock(session_mutex);

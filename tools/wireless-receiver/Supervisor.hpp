@@ -338,6 +338,7 @@ private:
         auto& service = ports_.service();
         auto& active = ports_.policy.active_transport;
         scan_managed_usb();
+        if (ports_.service_video) ports_.service_video();
         const auto selected = service.selected_session();
         const auto& approved = ports_.approved();
         if (wired_) {
@@ -345,15 +346,25 @@ private:
                 ports_.stop_wired();
             } else if (ports_.wired_running()) {
                 if (service.consume_idr_recovery_request()) ports_.wired_idr();
+                if (service.consume_forced_keyframe_request() && ports_.wired_keyframe) {
+                    ports_.wired_keyframe();
+                }
                 return std::nullopt;
             }
+            service.on_screen_session_ended();
+            service.report_screen_receiver_retired();
             service.end_session(*worker_selection_);
             worker_selection_.reset();
             wired_.reset();
             active.reset();
             return std::nullopt;
         }
-        if (!selected) return std::nullopt;
+        if (!selected) {
+            if (service.screen_retiring_attachment() != 0) {
+                service.report_screen_receiver_retired();
+            }
+            return std::nullopt;
+        }
         const auto entry = std::find_if(approved.begin(), approved.end(), [&](const auto& row) {
             return row.phone_id == selected->phone;
         });

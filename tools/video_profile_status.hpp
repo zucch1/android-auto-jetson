@@ -30,6 +30,7 @@ inline constexpr std::string_view kLiveInsetsFailedToken = "insets_failed";
 inline constexpr std::string_view kNavigationResetToken = "navigation_reset";
 inline constexpr std::string_view kNavigationRequestToken = "navigation_request";
 inline constexpr std::string_view kNavigationReleaseToken = "navigation_release";
+inline constexpr std::string_view kScreenPausedToken = "screen_paused";
 inline constexpr std::string_view kLinkResetToken = "link_reset";
 inline constexpr std::string_view kLinkAdvertisedToken = "link_advertised";
 

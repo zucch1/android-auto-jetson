@@ -512,6 +512,16 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         }
         return from_void(service.resume_grants(sender, incarnation.value(), barrier.value()));
     }
+    case dbus_contract::kConfirmScreenRetiredIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto number = cursor.read_u64();
+        const auto attachment = cursor.read_u64();
+        if (!incarnation || !number || !attachment || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_void(service.confirm_screen_retired(sender, incarnation.value(), number.value(),
+                                                        attachment.value()));
+    }
     default: return error_reply("org.freedesktop.DBus.Error.UnknownMethod", "unknown member");
     }
 }

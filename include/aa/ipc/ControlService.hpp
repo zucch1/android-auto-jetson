@@ -286,6 +286,8 @@ public:
         if (config_.resource_mode.mode == ResourceMode::managed) {
             grants_.emplace(config_.resource_incarnation, deps.resource_proof_hooks,
                             [this](const ResourceChangedEvent& event) { resource_changed(event); });
+            // Managed mode always starts with the local screen gate closed (§4.4).
+            screen_generation_.store(1);
         }
     }
 
@@ -380,6 +382,19 @@ public:
         std::string_view reason);
     [[nodiscard]] core::Result<void> resume_grants(
         const BusName& caller, std::uint64_t incarnation, std::uint64_t barrier);
+    // 1.18.0 (#269, §4.4): confirm decoder/GPU retirement for an ended or
+    // revoked screen attachment generation. Standalone refuses with IllegalTransition.
+    [[nodiscard]] core::Result<void> confirm_screen_retired(
+        const BusName& caller, std::uint64_t incarnation, std::uint64_t number,
+        std::uint64_t attachment);
+    // Receiver-side managed screen attachment and gate lifecycle (§4.4).
+    [[nodiscard]] std::uint64_t on_screen_attached(std::uint64_t attachment = 0);
+    void on_screen_detached(std::uint64_t attachment);
+    [[nodiscard]] bool try_activate_screen();
+    void on_screen_session_ended();
+    void report_screen_receiver_retired();
+    [[nodiscard]] bool screen_gate_open() const noexcept;
+    [[nodiscard]] std::uint64_t screen_retiring_attachment() const noexcept;
     [[nodiscard]] ResourceGrantCore* resource_grants() noexcept {
         return grants_.has_value() ? &*grants_ : nullptr;
     }
@@ -548,10 +563,12 @@ private:
     LocationSource location_;
     DayNightSettings* day_night_{};
     void resource_changed(const ResourceChangedEvent& event);
+    void sync_managed_screen_generation();
     std::optional<SessionSelection> selection_{};
     std::uint64_t selection_generation_{};
     std::map<ProjectionTransport, std::vector<core::PhoneId>> attached_{};
     std::optional<ResourceGrantCore> grants_{};
+    bool managed_screen_visible_{true};
     void publish_projection_stop(core::ConsumerId consumer);
     std::vector<PendingRevocation> revocations_;
     std::vector<CompletedRevocation> completed_revocations_;

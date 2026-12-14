@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.17.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.18.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -419,6 +419,17 @@
       <arg name="phones" type="aa{ss}" direction="out"/>
     </method>
     <signal name="PhonesChanged"/>
+
+    <!-- 1.18.0 (#269, §4.4). Managed, active consumer only. Confirms that
+         infotainment has retired decoder and GPU work for an ended or revoked
+         screen attachment generation before the next attachment may open the
+         screen gate. Feature-detect resources.screen_gate via
+         GetExtendedCapabilities. -->
+    <method name="ConfirmScreenRetired">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="number" type="t" direction="in"/>
+      <arg name="attachment" type="t" direction="in"/>
+    </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->
     <property name="ContractSemVer" type="s" access="read"/>
