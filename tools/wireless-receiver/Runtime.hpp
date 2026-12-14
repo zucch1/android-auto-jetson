@@ -46,7 +46,7 @@ struct Runtime final {
     bool in_audio_completions{};
     bool sending_location{};
     bool in_poll_{};
-    std::optional<Error> pending_ack_error_{};
+    std::optional<Error> pending_link_error_{};
     app::WiredSession* configured{};
     // The DayNightSettings generation the sensor sink holds.
     std::uint64_t day_night_seen{};
@@ -120,6 +120,23 @@ struct Runtime final {
         return true;
     }
 
+    void retire_failed_write(app::WiredSession& session, Error error) {
+        if (error.code() == ErrorCode::cancelled &&
+            (!running.load() || Clock::now() >= deadline || stopping)) {
+            stop_runtime();
+            return;
+        }
+        if (in_poll_) {
+            // A TCP checkpoint can run inside the session's own receive.
+            // Unwind that poll before destroying the session or its transport.
+            if (!pending_link_error_) pending_link_error_ = error;
+            session.request_stop();
+            return;
+        }
+        report("wireless link retired", error.code());
+        defer();
+    }
+
     void service_audio_completions_if_ready() {
         if (service_audio_failure() || in_audio_completions) return;
         auto* audio_session = receiver.session();
@@ -139,22 +156,8 @@ struct Runtime final {
         if (on_after_audio_completions_for_test) {
             on_after_audio_completions_for_test(*audio_session, in_poll_, serviced);
         }
-        if (!serviced) {
-            if (!service_audio_failure()) {
-                const auto& error = serviced.error();
-                if (error.code() == ErrorCode::cancelled &&
-                    (!running.load() || Clock::now() >= deadline || stopping)) {
-                    stop_runtime();
-                    return;
-                }
-                if (in_poll_) {
-                    if (!pending_ack_error_) pending_ack_error_ = error;
-                    audio_session->request_stop();
-                } else {
-                    report("wireless link retired", error.code());
-                    defer();
-                }
-            }
+        if (!serviced && !service_audio_failure()) {
+            retire_failed_write(*audio_session, serviced.error());
         }
     }
 
@@ -166,7 +169,7 @@ struct Runtime final {
         }
         // TCP send can re-enter this single-threaded checkpoint. Finish
         // writing the batch before dispatching a clear/withdrawal on D-Bus.
-        if (sending_location) return;
+        if (sending_location || pending_link_error_) return;
         if (!receiver.session() || receiver.session() != configured) {
             bus.service().report_navigation_request(std::nullopt);
         }
@@ -216,9 +219,7 @@ struct Runtime final {
         auto* recovery_session = receiver.session();
         if (recovery_session) {
             if (auto focus = recovery_session->sync_navigation_focus(bus.service().phone_navigation_focus()); !focus) {
-                report("navigation focus", focus.error().code());
-                failed = true;
-                stop_runtime();
+                retire_failed_write(*recovery_session, focus.error());
                 return;
             }
             const auto set_input = [&](bool visible) {
@@ -361,7 +362,8 @@ struct Runtime final {
         if (on_turn_for_test) { on_turn_for_test(receiver.session() != nullptr); }
     }
     void defer() {
-        pending_ack_error_.reset();
+        pending_link_error_.reset();
+        bus.service().report_navigation_request(std::nullopt);
         if (auto* settings = bus.service().video_policy()) settings->retire_phone();
         selection_watchdog.reset();
         receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(true);
@@ -441,7 +443,7 @@ struct Runtime final {
                     if (!begun) { report("AP handoff begin", begun.error().code()); defer(); }
                 } else retry = Clock::now() + std::chrono::milliseconds{250};
             }
-            pending_ack_error_.reset();
+            pending_link_error_.reset();
             const auto polled = [&] {
                 in_poll_ = true;
                 struct Guard {
@@ -450,9 +452,9 @@ struct Runtime final {
                 } guard{in_poll_};
                 return receiver.poll(bus.service(), [this] { checkpoint(); });
             }();
-            if (!polled) {
+            if (!polled || pending_link_error_) {
                 if (!service_audio_failure()) {
-                    const auto code = pending_ack_error_ ? pending_ack_error_->code()
+                    const auto code = pending_link_error_ ? pending_link_error_->code()
                                                          : polled.error().code();
                     if (code == ErrorCode::ipc_queue_full ||
                         code == ErrorCode::channel_not_registered) {

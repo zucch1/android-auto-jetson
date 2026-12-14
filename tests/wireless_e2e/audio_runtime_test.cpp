@@ -317,7 +317,8 @@ struct PhonePeer final {
         }
     }
 
-    void handshake_and_open_av(std::int32_t audio_session_id = -7, bool start_video = true) {
+    void handshake_and_open_av(std::int32_t audio_session_id = -7, bool start_video = true,
+                               bool expect_native_navigation = false) {
         tr::MessageReassembler plain_reassembler{nullptr, tr::PlaintextAfterHandshake::allow};
         auto recv_plain = [&]() -> aa::core::Result<tr::Message> {
             tcp->set_io_deadline(Clock::now() + 5s);
@@ -356,6 +357,13 @@ struct PhonePeer final {
             }
         }
         ASSERT_TRUE(authenticated);
+        if (expect_native_navigation) {
+            const auto focus = recv_msg();
+            ASSERT_TRUE(focus);
+            EXPECT_EQ(focus.value().channel, 0U);
+            EXPECT_EQ(focus.value().payload, (std::vector<std::byte>{
+                std::byte{0}, std::byte{14}, std::byte{8}, std::byte{1}}));
+        }
 
         ASSERT_TRUE(send_msg(0, {std::byte{0x00}, std::byte{0x05}}));
         auto discovery = recv_msg();
@@ -725,6 +733,69 @@ TEST(WirelessAudioRuntime, QuietTcpLinkDefersAudioCompletionAtFiveMsCadence) {
     EXPECT_NE(output.find("\"event\":\"audio_write_completed\""), std::string::npos) << output;
     EXPECT_NE(output.find("\"event\":\"media_timing\""), std::string::npos) << output;
     EXPECT_EQ(output.find("\"event\":\"err\""), std::string::npos) << output;
+}
+
+TEST(WirelessAudioRuntime, NavigationWriteFailureRetiresOnlyTheWirelessLink) {
+    std::atomic<bool> inject{false};
+    std::atomic<bool> armed{false};
+    RuntimeFixture f;
+    ASSERT_NO_FATAL_FAILURE(f.start(Clock::now() + 20s, [&](app::WiredSession& session, bool in_poll) {
+        if (in_poll && inject.exchange(false)) {
+            session.fail_next_send_for_test(aa::Error{aa::ErrorCode::transport_io});
+            armed.store(true);
+        }
+    }));
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    auto first = PhonePeer::connect(f.port);
+    ASSERT_TRUE(first);
+    ASSERT_NO_FATAL_FAILURE(first.value()->handshake_and_open_av());
+    const auto wait_active = [&](PhonePeer& peer) {
+        std::int64_t ping = 100;
+        const auto until = Clock::now() + 2s;
+        while (Clock::now() < until && !f.wait_session_active(20ms)) {
+            ASSERT_TRUE(peer.send_msg(0, proto::encode(proto::PingRequest{++ping, false, {}}).value()));
+            ASSERT_TRUE(peer.recv_msg());
+        }
+        ASSERT_TRUE(f.wait_session_active(100ms));
+    };
+    ASSERT_NO_FATAL_FAILURE(wait_active(*first.value()));
+    const std::vector<std::byte> request{std::byte{0}, std::byte{13}, std::byte{8}, std::byte{2}};
+    ASSERT_TRUE(first.value()->send_msg(0, request));
+    const auto granted = first.value()->recv_msg();
+    ASSERT_TRUE(granted);
+    EXPECT_EQ(granted.value().payload, (std::vector<std::byte>{
+        std::byte{0}, std::byte{14}, std::byte{8}, std::byte{2}}));
+    const auto before = f.consumer_client->get_navigation_focus();
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before.value().at("phone_request"), "request");
+
+    // Keep TCP open and quiet. Only the live policy write fails during
+    // the receive checkpoint, so a peer disconnect cannot cause the retry.
+    inject.store(true);
+    const auto until = Clock::now() + 2s;
+    while (!armed.load() && Clock::now() < until) std::this_thread::sleep_for(2ms);
+    ASSERT_TRUE(armed.load());
+    ASSERT_TRUE(f.consumer_client->set_navigation_focus("head_unit"));
+    ASSERT_TRUE(f.backend->wait_authorized(2));
+    ASSERT_TRUE(wr::running.load());
+    const auto retired = f.consumer_client->get_navigation_focus();
+    ASSERT_TRUE(retired);
+    EXPECT_EQ(retired.value().at("phone_request"), "none");
+    EXPECT_NE(retired.value().at("sequence"), before.value().at("sequence"));
+    EXPECT_EQ(retired.value().at("holder"), "head_unit");
+    first.value()->close();
+
+    auto second = PhonePeer::connect(f.port);
+    ASSERT_TRUE(second);
+    ASSERT_NO_FATAL_FAILURE(second.value()->handshake_and_open_av(-8, true, true));
+    ASSERT_NO_FATAL_FAILURE(wait_active(*second.value()));
+    ASSERT_TRUE(f.consumer_client->set_navigation_focus("phone"));
+    const auto restored = second.value()->recv_msg();
+    ASSERT_TRUE(restored);
+    EXPECT_EQ(restored.value().payload, granted.value().payload);
+    ASSERT_TRUE(f.consumer_client->stop_projection());
+    second.value()->close();
+    EXPECT_EQ(f.stop_and_join(), 0);
 }
 
 TEST(WirelessAudioRuntime, VideoSelectionClearsBetweenWirelessSessions) {
