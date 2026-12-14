@@ -598,6 +598,16 @@ struct AudioRouter::Impl final {
     [[nodiscard]] std::int64_t now_ns() const {
         return config.clock ? config.clock().count : steady_now_ns();
     }
+    // Refresh at every write and at close, even if media has stopped.
+    // A replay with a separate dispatch epoch advances only by its stamps.
+    bool media_on_receipt_clock{};
+    void refresh_playout_target(std::int64_t now) noexcept {
+        auto& target = report.stats.playout_target;
+        if (!target) { return; }
+        const auto at = config.clock || media_on_receipt_clock ? std::max(now, newest_arrival) : newest_arrival;
+        target = core::Nanoseconds{media_reserve.target(at)};
+    }
+
     // now_ns() when the render_step() in progress began: one clock for all of
     // its placements.
     std::int64_t step_ns{};
@@ -1351,6 +1361,7 @@ struct AudioRouter::Impl final {
             // both the origin and reserve because the timeline continues.
             if (plan.mode == PlayoutPlan::Mode::anchor && !plan.decoder_held) { media_lag = {}; }
             const auto at = run.timestamp.count;
+            media_on_receipt_clock = on_receipt_clock(run);
             media_reserve.observe(at, media_lag.observe(at, frames_to_ns(run.content_frames).count));
             const core::Nanoseconds target{media_reserve.target(at)};
             stats.playout_target = target;
@@ -3132,7 +3143,9 @@ core::Result<RenderStep> AudioRouter::render_step() {
     } else { stats.frames_silence += frames; }
     lock.lock();
     if (impl_->lossless()) {
-        impl_->last_write = Impl::LastWrite{end_ns, impl_->config.clock ? impl_->now_ns() : done, entered};
+        const auto finished = impl_->config.clock ? impl_->now_ns() : done;
+        impl_->last_write = Impl::LastWrite{end_ns, finished, entered};
+        impl_->refresh_playout_target(finished);
         impl_->skipped_at_ns.reset();
     }
     std::erase_if(result.completed, [&](const auto& header) {
@@ -3224,6 +3237,7 @@ void AudioRouter::close(core::Milliseconds drain_timeout) noexcept {
     }
     impl_->sink.reset();
     std::lock_guard lock(impl_->pending_mutex);
+    if (impl_->report.stats.playout_target) { impl_->refresh_playout_target(impl_->now_ns()); }
     for (auto& queue : impl_->pending) {
         queue.clear();
     }

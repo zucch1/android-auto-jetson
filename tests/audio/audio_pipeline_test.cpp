@@ -6711,6 +6711,40 @@ TEST_F(AudioPipelineRoute, WirelessSplitDroughtSurvivesStreamRestartButAgesOut) 
     expect_nothing_lost(route);
 }
 
+TEST_F(AudioPipelineRoute, WirelessTargetAgesDuringGuidanceAndAtClose) {
+    for (const bool guidance_after_expiry : {false, true}) {
+        SCOPED_TRACE(guidance_after_expiry);
+        std::int64_t clock = 0;
+        WiredRoute route{{}, [&](auto& config) {
+            adaptive_wireless(config);
+            config.clock = [&clock] { return aa::core::Nanoseconds{clock}; };
+        }};
+        ASSERT_TRUE(route.router);
+        clock = route.start;
+        ASSERT_TRUE(route.media(0));
+        ASSERT_TRUE(route.media(260 * kMs));
+        ASSERT_EQ(route.stats().playout_target, aa::audio::kMaxPlayoutDepth);
+        (void)route.router->end_stream(aa::protocol::ChannelRole::media_audio);
+        route.sink->writes.clear();
+        ASSERT_TRUE(route.submit_guidance((guidance_after_expiry ? 61'000 : 1'000) * kMs));
+        ASSERT_TRUE(route.drain());
+        ASSERT_FALSE(route.sink->writes.empty());
+        EXPECT_EQ(route.stats().playout_target, guidance_after_expiry
+            ? aa::audio::kWirelessPlayoutDepth : aa::audio::kMaxPlayoutDepth);
+
+        // Closing after a silent pause must age the final report too.
+        clock += 62'000 * kMs;
+        route.router->close();
+        EXPECT_EQ(route.stats().playout_target, aa::audio::kWirelessPlayoutDepth);
+        EXPECT_EQ(route.stats().playout_target_min, aa::audio::kWirelessPlayoutDepth);
+        EXPECT_EQ(route.stats().playout_target_max, aa::audio::kMaxPlayoutDepth);
+        aa::audio::MediaTimingContext context;
+        context.playout_target = aa::audio::kWirelessPlayoutDepth;
+        const auto timing = aa::audio::media_timing_json(route.stats(), context);
+        EXPECT_NE(timing.find("\"playout_target_ms\":120,"), std::string::npos) << timing;
+    }
+}
+
 TEST_F(AudioPipelineRoute, WirelessSessionResetReportsFloorBeforeMediaAndKeepsRange) {
     WiredRoute route{{}, adaptive_wireless};
     ASSERT_TRUE(route.router);
