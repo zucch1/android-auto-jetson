@@ -131,6 +131,7 @@ Keys marked *extended* are only in `GetExtendedCapabilities`.
 | `display.live_margins` | `true` when the content margin methods are available. |
 | `display.live_margins.wired` | `next_session` on the packaged supervisor. Its wired worker applies margins at launch. |
 | `display.description` | *Extended.* `true` when the display description methods are available. |
+| `resources.mode` | *Extended.* `standalone` since `1.15.0`. Managed test starts exit before opening D-Bus. |
 | `navigation.focus` | *Extended.* `true` supports navigation focus on wired and wireless. |
 | `sensor.location` | *Extended.* `true` supports `SetLocationProvider` and `PushLocation` on wired and wireless. Does not reveal sharing state. |
 | `display.day_night` | *Extended.* `true` when `SetDayNight` and `GetDayNight` are available (packaged supervisor and standalone wired receiver with the bus). |

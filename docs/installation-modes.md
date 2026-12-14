@@ -47,7 +47,12 @@ With AA stopped on the test image, provision once as root from the installed
 package. The package pins SHA-256 for the final helper and both receiver
 executables. The following command verifies the set, copies the launcher
 into the configuration directory and writes persistent ExecStart overrides
-under /etc/systemd for the system helper and user receiver.
+under /etc/systemd for the system helper and user receiver. Provisioning sets
+both drop-in directories to 0755 and the files to 0644 regardless of umask.
+Provisioning and switching require all directories on the user override path
+to be readable and searchable by every permission class. They reject extended
+POSIX access ACLs on that path because a named entry could deny the session
+user access even when the mode bits look correct.
 
 ```sh
 /usr/bin/python3 -I /usr/lib/android-auto-receiver/mode.py provision --test-managed-mode

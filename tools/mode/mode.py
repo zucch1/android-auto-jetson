@@ -44,16 +44,29 @@ def trusted(path, directory=False):
     return st
 
 
-def directory(path):
+def session_access(path, st, permissions):
+    # Root can read through 0700 and access(2) as root proves nothing about
+    # the user manager. Require access for every class and reject named ACLs
+    # that could deny the session UID despite the displayed mode bits.
+    require(st.st_mode & permissions == permissions and
+            "system.posix_acl_access" not in os.listxattr(path, follow_symlinks=False),
+            f"session manager cannot safely read {path}")
+
+
+def directory(path, *, session=False):
     here = ROOT
     for part in path.relative_to(ROOT).parts:
         here /= part
-        trusted(here, True)
+        st = trusted(here, True)
+        if session:
+            session_access(here, st, 0o555)
 
 
-def read(path):
-    directory(path.parent)
+def read(path, *, session=False):
+    directory(path.parent, session=session)
     st = trusted(path)
+    if session:
+        session_access(path, st, 0o444)
     require(stat.S_IMODE(st.st_mode) == 0o644 and st.st_size <= 512, f"invalid {path}")
     return path.read_bytes().decode("ascii")
 
@@ -135,6 +148,11 @@ def overrides():
                      f"/etc/android-auto-receiver/mode.py launch {TEST} {args}\n")
 
 
+def check_override(path, expected):
+    user_unit = path.is_relative_to(ROOT / "etc/systemd/user")
+    require(read(path, session=user_unit) == expected, "missing persistent unit boundary")
+
+
 def provision(flag):
     require(os.geteuid() == OWNER and flag == TEST, "test installation only")
     with lease(True), checked_images():
@@ -147,7 +165,11 @@ def provision(flag):
         for path, content in overrides():
             directory(path.parent.parent)
             path.parent.mkdir(mode=0o755, exist_ok=True)
-            publish(path, content)
+            # Validate an existing directory before chmod, especially symlinks.
+            trusted(path.parent, True)
+            path.parent.chmod(0o755)
+            publish(path, content)  # fchmod 0644 before rename
+            check_override(path, content)
 
 
 def boundary():
@@ -156,7 +178,7 @@ def boundary():
     trusted(installed)
     require(installed.read_bytes() == Path(__file__).read_bytes(), "use the provisioned launcher")
     for path, expected in overrides():
-        require(read(path) == expected, "missing persistent unit boundary")
+        check_override(path, expected)
     # Managers must have loaded the persistent overrides, including after a
     # downgrade. Provision once, then boot before the first transition.
     previous = read(ROOT / CONFIG / "provisioned-boot")
@@ -188,11 +210,11 @@ def verify(role, image):
         print(f"{role}: managed test passed (no hardware)")
 
 
-def proof(owner, nonce, target, lock):
+def proof(owner, nonce, target):
     path = ROOT / CONFIG / ("retire-" + owner)
     trusted(path)
     result = subprocess.run([path, nonce, target], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            timeout=30, check=True, pass_fds=(lock,), env={"PATH": "/usr/bin:/bin"})
+                            timeout=30, check=True, env={"PATH": "/usr/bin:/bin"})
     require(result.stdout == f"{nonce} {owner} {PROOFS[owner]}\n".encode(), f"unproven {owner}")
 
 
@@ -203,7 +225,7 @@ def switch(flag, target, *args):
     else:
         require(target == "standalone" and not args, "invalid target")
         desired = "standalone\n"
-    with lease(True) as lock:
+    with lease(True):
         boundary()
         if current() == desired:
             return
@@ -212,7 +234,7 @@ def switch(flag, target, *args):
         # A retry (also after boot) always obtains a complete fresh set.
         nonce = secrets.token_hex(32)
         for owner in PROOFS:
-            proof(owner, nonce, target, lock)
+            proof(owner, nonce, target)
         boundary()
         if target == "managed":
             with checked_images():
