@@ -20,7 +20,7 @@ struct WorkerStatusSinks final {
     ipc::VideoSettings& video;
     config::ContentMargins& margins;
     std::function<void(std::optional<bool>)> navigation{};
-    std::function<void()> screen_paused{};
+    std::function<void(std::uint64_t)> screen_paused{};
 };
 
 // Reads what the wired worker reported (insets answers, link resets, phone
@@ -38,8 +38,8 @@ inline bool drain_worker_status(const std::function<std::string()>& receive, Wor
             if (sinks.navigation) sinks.navigation(status == tools::kNavigationRequestToken);
         } else if (status == tools::kNavigationResetToken) {
             if (sinks.navigation) sinks.navigation(std::nullopt);
-        } else if (status == tools::kScreenPausedToken) {
-            if (sinks.screen_paused) sinks.screen_paused();
+        } else if (const auto paused_gen = tools::parse_screen_paused_status(status)) {
+            if (sinks.screen_paused) sinks.screen_paused(*paused_gen);
         } else if (status == tools::kLinkResetToken) {
             if (sinks.navigation) sinks.navigation(std::nullopt);
             // The old link's stream selection is gone with it (#367 round 9):

@@ -252,16 +252,16 @@ struct Runtime final {
                 log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
                                      std::to_string(input_dropped) + "}");
             };
-            if (auto focus = screen.service(bus.service().screen_generation(), *recovery_session,
+            const auto screen_gen = bus.service().screen_generation();
+            if (auto focus = screen.service(screen_gen, *recovery_session,
                                             media.video, set_input); !focus) {
                 report("screen focus", focus.error().code());
             }
-            if (bus.service().resource_grants() && bus.service().screen_retiring_attachment() != 0 &&
-                !screen.visible() && !media.video.attached()) {
-                bus.service().report_screen_receiver_retired();
+            if (bus.service().resource_grants() && screen.closed_at(screen_gen) &&
+                !media.video.attached()) {
+                bus.service().report_screen_receiver_retired(screen_gen);
             }
-        } else if (bus.service().resource_grants() && bus.service().screen_retiring_attachment() != 0 &&
-                   !media.video.attached()) {
+        } else if (bus.service().resource_grants() && !media.video.attached()) {
             bus.service().report_screen_receiver_retired();
         }
         if (recovery_session && media.sensors.location_requested() && !recovery_session->outbound_in_progress()) {

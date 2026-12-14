@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,6 +37,29 @@ inline constexpr std::string_view kLinkAdvertisedToken = "link_advertised";
 
 inline std::string live_insets_status(std::uint32_t id, bool applied) {
     return std::string{applied ? kLiveInsetsAppliedToken : kLiveInsetsFailedToken} + " " + std::to_string(id);
+}
+
+// Fenced gate-close acknowledgement from the managed wired child (#269, §4.4):
+// "screen_paused <odd_generation>". Bare or non-odd tokens are rejected.
+inline std::string screen_paused_status(std::uint64_t generation) {
+    return std::string{kScreenPausedToken} + " " + std::to_string(generation);
+}
+
+inline std::optional<std::uint64_t> parse_screen_paused_status(std::string_view token) {
+    if (!token.starts_with(kScreenPausedToken)) return std::nullopt;
+    token.remove_prefix(kScreenPausedToken.size());
+    if (token.size() < 2 || token.front() != ' ' || token.size() > 21) return std::nullopt;
+    token.remove_prefix(1);
+    if (token.size() > 1 && token.front() == '0') return std::nullopt;
+    std::uint64_t generation = 0;
+    for (const char c : token) {
+        if (c < '0' || c > '9') return std::nullopt;
+        const auto digit = static_cast<std::uint64_t>(c - '0');
+        if (generation > (std::numeric_limits<std::uint64_t>::max() - digit) / 10ULL) return std::nullopt;
+        generation = generation * 10ULL + digit;
+    }
+    if (generation == 0 || (generation % 2 == 0)) return std::nullopt;
+    return generation;
 }
 
 // The largest status a worker sends.

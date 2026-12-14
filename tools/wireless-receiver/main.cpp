@@ -588,8 +588,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             return drain_worker_status([&] { return wired.receive_profile_status(); },
                                        {live_apply, video_settings, margins, [&](std::optional<bool> request) {
                                            bus.value().service().report_navigation_request(request);
-                                       }, [&] {
-                                           bus.value().service().report_screen_receiver_retired();
+                                       }, [&](std::uint64_t paused_generation) {
+                                           bus.value().service().report_screen_receiver_retired(paused_generation);
                                        }}, Supervisor::Clock::now());
         },
     }};

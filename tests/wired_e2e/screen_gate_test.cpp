@@ -465,10 +465,11 @@ TEST_P(ScreenGateReplay, ManagedKillUiTenTimesKeepsSessionAndAudioAndSerializesA
             outlet.install(std::move(borrowed.value()));
             broker_gen_installed = broker.generation();
         }
-        ASSERT_TRUE(gate.service(control.screen_generation(), session, outlet,
+        const auto gen = control.screen_generation();
+        ASSERT_TRUE(gate.service(gen, session, outlet,
                                  [&](bool visible) { (void)input.set_visible(visible); }));
-        if (control.screen_retiring_attachment() != 0 && !gate.visible() && !outlet.attached()) {
-            control.report_screen_receiver_retired();
+        if (gate.closed_at(gen) && !outlet.attached()) {
+            control.report_screen_receiver_retired(gen);
         }
     };
 
@@ -672,10 +673,11 @@ TEST_P(ScreenGateReplay, ManagedCrashWithGpuWorkPendingAndDisconnectedAliveUiAnd
             outlet.install(std::move(borrowed.value()));
             broker_gen_installed = broker.generation();
         }
-        ASSERT_TRUE(gate.service(control.screen_generation(), session, outlet,
+        const auto gen = control.screen_generation();
+        ASSERT_TRUE(gate.service(gen, session, outlet,
                                  [&](bool visible) { (void)input.set_visible(visible); }));
-        if (control.screen_retiring_attachment() != 0 && !gate.visible() && !outlet.attached()) {
-            control.report_screen_receiver_retired();
+        if (gate.closed_at(gen) && !outlet.attached()) {
+            control.report_screen_receiver_retired(gen);
         }
     };
 

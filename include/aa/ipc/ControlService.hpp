@@ -392,6 +392,11 @@ public:
     void on_screen_detached(std::uint64_t attachment);
     [[nodiscard]] bool try_activate_screen();
     void on_screen_session_ended();
+    // Fenced receiver gate-close proof: only a proof matching the current odd
+    // screen_generation is accepted. Retained while the gate stays closed at
+    // that generation so a subsequent detach/revoke while hidden still has
+    // receiver proof; invalidated whenever the gate reopens.
+    void report_screen_receiver_retired(std::uint64_t closed_generation);
     void report_screen_receiver_retired();
     [[nodiscard]] bool screen_gate_open() const noexcept;
     [[nodiscard]] std::uint64_t screen_retiring_attachment() const noexcept;
@@ -568,7 +573,7 @@ private:
     std::uint64_t selection_generation_{};
     std::map<ProjectionTransport, std::vector<core::PhoneId>> attached_{};
     std::optional<ResourceGrantCore> grants_{};
-    bool managed_screen_visible_{true};
+    std::uint64_t verified_paused_generation_{0};
     void publish_projection_stop(core::ConsumerId consumer);
     std::vector<PendingRevocation> revocations_;
     std::vector<CompletedRevocation> completed_revocations_;

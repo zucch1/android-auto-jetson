@@ -1371,13 +1371,22 @@ TEST(ResourceGrants, ManagedScreenGateRequiresActiveGrantAndSerializedRetirement
     EXPECT_EQ(res.value().at("screen.retiring_attachment"), "0");
     EXPECT_EQ(res.value().at("screen.gate"), "open");
 
-    // Hide/show via SetScreenVisible keeps the same attachment without requiring ConfirmScreenRetired.
+    // Hide/show via SetScreenVisible keeps the same attachment without requiring ConfirmScreenRetired,
+    // and GetResources reflects the effective gate state while hidden and shown.
     ASSERT_TRUE(service.set_screen_visible(owner, false).has_value());
     EXPECT_FALSE(service.screen_gate_open());
     EXPECT_EQ(service.screen_generation() % 2, 1U);
+    res = service.get_resources(owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.state"), "active");
+    EXPECT_EQ(res.value().at("screen.attachment"), "1");
+    EXPECT_EQ(res.value().at("screen.gate"), "closed");
     ASSERT_TRUE(service.set_screen_visible(owner, true).has_value());
     EXPECT_TRUE(service.screen_gate_open());
     EXPECT_EQ(service.screen_generation() % 2, 0U);
+    res = service.get_resources(owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.gate"), "open");
 
     // Detach generation 1 (UI crash) and immediately attach generation 2: waits for ConfirmScreenRetired.
     service.on_screen_detached(att1);

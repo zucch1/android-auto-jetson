@@ -260,6 +260,8 @@ public:
     [[nodiscard]] bool try_activate_screen(core::ConsumerId registration, Clock::time_point now);
     void end_screen_session(Clock::time_point now);
     void report_screen_receiver_retired(Clock::time_point now);
+    void set_screen_visible(bool visible) noexcept { screen_.visible = visible; }
+    [[nodiscard]] bool screen_visible() const noexcept { return screen_.visible; }
 
     [[nodiscard]] bool screen_gate_open() const noexcept;
     [[nodiscard]] std::uint64_t screen_attached() const noexcept { return screen_.attached; }
@@ -363,6 +365,7 @@ private:
         OperationFence active_fence{};
         std::uint64_t retiring_attachment{};
         std::uint64_t retiring_grant{};
+        bool visible{true};
         bool receiver_retired{false};
         bool infotainment_retired{false};
         std::optional<OperationFence> retiring_fence{};

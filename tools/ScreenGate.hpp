@@ -57,6 +57,13 @@ public:
           native_pending_(initially_closed) {}
 
     [[nodiscard]] bool visible() const noexcept { return visible_; }
+    [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
+    // True once the gate has locally closed AND sent native focus on the wire
+    // for this exact odd close generation.
+    [[nodiscard]] bool closed_at(std::uint64_t generation) const noexcept {
+        return !visible_ && !native_pending_ && generation != 0 && (generation % 2 == 1) &&
+               generation_ == generation;
+    }
 
     template<class SetInput>
     core::Result<void> service(std::uint64_t generation, app::WiredSession& session,

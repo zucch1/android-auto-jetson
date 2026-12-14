@@ -1313,9 +1313,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             log_line_nonblocking(poll_error_json(focus.error().code(), session, audio_sink));
         }
         if (video_handoff_fd >= 0 && (generation % 2 == 1) && generation != reported_paused_screen &&
-            !screen_gate.visible() && !video_outlet.attached()) {
+            screen_gate.closed_at(generation) && !video_outlet.attached()) {
             reported_paused_screen = generation;
-            pending_status.push_back(std::string{aa::tools::kScreenPausedToken});
+            pending_status.push_back(aa::tools::screen_paused_status(generation));
         }
         // Held video leaves on time even while the session is mid-send:
         // release_held() needs no session I/O (IDR requests wait for service_pending).

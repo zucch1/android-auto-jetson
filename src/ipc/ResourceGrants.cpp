@@ -737,6 +737,7 @@ void ResourceGrantCore::on_registration_ended(core::ConsumerId registration,
     // GetResources and explicitly lower the new barrier before granting.
     barrier_raised_ = true;
     ++barrier_generation_;
+    screen_.visible = true;
     const auto deadline = add_ms(now, kDefaultRetireDeadlineMs);
     barrier_deadline_ = deadline;
 
@@ -1016,7 +1017,7 @@ core::Result<void> ResourceGrantCore::report_proof(const OperationFence& fence,
 bool ResourceGrantCore::screen_gate_open() const noexcept {
     const auto& s = slot(ResourceKind::screen);
     return !barrier_raised_ && s.state == ResourceState::active && !s.use_cleanup_pending &&
-           screen_.active_attachment != 0 && screen_.retiring_attachment == 0;
+           screen_.visible && screen_.active_attachment != 0 && screen_.retiring_attachment == 0;
 }
 
 void ResourceGrantCore::begin_screen_use_retire(Clock::time_point now) {
@@ -1080,7 +1081,7 @@ void ResourceGrantCore::detach_screen(std::uint64_t attachment, Clock::time_poin
 
 bool ResourceGrantCore::try_activate_screen(core::ConsumerId registration, Clock::time_point now) {
     poll_deadlines(now);
-    if (screen_.attached == 0 || screen_.retiring_attachment != 0) {
+    if (!screen_.visible || screen_.attached == 0 || screen_.retiring_attachment != 0) {
         return false;
     }
     if (screen_.active_attachment != 0) {
