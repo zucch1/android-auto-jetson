@@ -51,7 +51,7 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
         finalize_pairing_outcome(request, "cancelled");
     }
     screen_generation_.store(0);
-    location_.clear();
+    location_.set_provider(false);
     registered_.reset();
     open_pairing_.reset();
     viewport_.reset();
@@ -353,11 +353,20 @@ core::Result<void> ControlService::set_display_description(const BusName& caller
     return display->set(fields, viewport_);
 }
 
+core::Result<void> ControlService::set_location_provider(const BusName& caller, bool enabled) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    location_.set_provider(enabled);
+    return {};
+}
+
 core::Result<void> ControlService::push_location(const BusName& caller,
                                                 std::map<std::string, std::string> fields) {
     const auto active = require_consumer();
     if (!active) return active.error();
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!location_.declared()) return Error{ErrorCode::session_illegal_transition};
     if (fields.empty()) {
         location_.clear();
         return {};

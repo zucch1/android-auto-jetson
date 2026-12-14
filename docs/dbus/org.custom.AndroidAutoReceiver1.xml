@@ -329,10 +329,15 @@
       <arg name="visible" type="b" direction="in"/>
     </method>
 
+    <!-- 1.13.0. Active consumer only. Declare before StartProjection, even
+         without a fix. False or owner loss withdraws and clears the fix. -->
+    <method name="SetLocationProvider">
+      <arg name="enabled" type="b" direction="in"/>
+    </method>
     <!-- 1.13.0. Active consumer only. Sensitive GNSS fix, never logged.
          Decimal integer strings latitude_e7, longitude_e7, accuracy_mm,
          monotonic_ms and optional speed_mm_s, bearing_e6, altitude_cm.
-         Empty map withdraws sharing. See INTEGRATION-CONTRACT.md. -->
+         Requires a declared provider. Empty map clears only the fix. See INTEGRATION-CONTRACT.md. -->
     <method name="PushLocation">
       <arg name="fix" type="a{ss}" direction="in"/>
     </method>

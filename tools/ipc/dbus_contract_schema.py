@@ -63,6 +63,7 @@ METHODS: Final[dict[str, tuple[str, str]]] = {
     "SetRuntimeSetting": ("ss", ""),
     "ResetRuntimeSetting": ("s", ""),
     "SetScreenVisible": ("b", ""),
+    "SetLocationProvider": ("b", ""),
     "PushLocation": ("a{ss}", ""),
 }
 # name -> full signal argument signature

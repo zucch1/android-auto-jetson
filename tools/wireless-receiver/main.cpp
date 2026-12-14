@@ -301,6 +301,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         report("day/night load", loaded.error().code());
     }
     std::uint64_t wired_day_night{};
+    bool wired_provider{};
     std::int64_t wired_fix_time{};
     // Runtime settings (#221, 1.11.0): the operator flags are the defaults;
     // the consumer's choices persist in runtime-settings. The wired worker
@@ -395,9 +396,14 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     const auto store_path = options.store_dir / "approved-phones.json";
     app::WirelessReceiver* const live_receiver = &receiver;
     const auto sync_wired_location = [&] {
-        const auto fix = bus.value().service().location().current();
+        auto& source = bus.value().service().location();
+        const bool provider = source.declared();
+        const auto fix = source.current();
         const auto time = fix ? fix->monotonic_ms : 0;
-        if (time != wired_fix_time && wired.send_location(fix)) wired_fix_time = time;
+        if ((provider != wired_provider || time != wired_fix_time) && wired.send_location(provider, fix)) {
+            wired_provider = provider;
+            wired_fix_time = time;
+        }
     };
     const auto sync_wired_video = [&] {
         if (!sockets || !wired.running()) return;
@@ -432,6 +438,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (profiles.empty()) return false;
             display.begin_phone(bus.value().service().viewport());
             const auto screen = margins.begin(config::offer_extents(profiles), false);
+            wired_provider = false;
             wired_fix_time = 0;
             wired_day_night = day_night.generation();
             wired_idr = runtime_settings.idr_recovery(ipc::RuntimeSettings::Transport::wired);

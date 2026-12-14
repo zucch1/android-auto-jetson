@@ -43,7 +43,7 @@ METHOD_NAMES: Final[tuple[str, ...]] = (
     "GetDisplayDescription", "SetDisplayDescription", "GetExtendedCapabilities",
     "SetDayNight", "GetDayNight",
     "ApplySettingsNow", "GetApplyStatus",
-    "GetRuntimeSettings", "SetRuntimeSetting", "ResetRuntimeSetting", "SetScreenVisible", "PushLocation",
+    "GetRuntimeSettings", "SetRuntimeSetting", "ResetRuntimeSetting", "SetScreenVisible", "SetLocationProvider", "PushLocation",
 )
 PROBE_SOURCE: Final[str] = """#include <aa/ipc/dbus_contract.generated.hpp>
 #include <cstdio>

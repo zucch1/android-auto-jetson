@@ -238,6 +238,8 @@ struct TestOnlyAutostart final {
     static constexpr std::string_view kMarker{"test-only"};
     std::string_view marker{};
     ipc::VideoSocketPath video_socket{};
+    // Bench setup after registration, before the receiver can start a link.
+    std::function<core::Result<void>(ipc::ControlBusClient&)> before_start{};
 };
 
 [[nodiscard]] inline bool is_test_only(const TestOnlyAutostart& gate) noexcept {

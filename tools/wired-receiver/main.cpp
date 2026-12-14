@@ -1022,7 +1022,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     std::uint64_t day_night_seen = resumable.day_night.generation();
     aa::ipc::LocationSource managed_location;
     auto& location = bus ? bus->service().location() : managed_location;
-    session.set_location_offer([&] { return sensor_sink.offer_location(location.current().has_value()); });
+    session.set_location_offer([&] { return sensor_sink.offer_location(location.declared()); });
     std::atomic<int> managed_night{-1};
     // Runtime settings (#221, 1.11.0): the supervisor's live IDR recovery
     // strategy for this worker, applied on the session thread.
@@ -1190,6 +1190,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 continue;
             }
             if (event.value().kind == aa::tools::VideoHandoffKind::location) {
+                managed_location.set_provider(event.value().location_provider);
                 if (event.value().location) managed_location.update(*event.value().location);
                 else managed_location.clear();
                 continue;

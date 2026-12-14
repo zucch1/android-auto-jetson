@@ -237,8 +237,8 @@ public:
         return tools::send_video_handoff_install(video_handoff_fd_, client_fd, state_fd, limits);
     }
 
-    [[nodiscard]] bool send_location(const std::optional<core::Location>& fix) const noexcept {
-        return pid_ > 0 && tools::send_location(video_handoff_fd_, fix);
+    [[nodiscard]] bool send_location(bool provider, const std::optional<core::Location>& fix) const noexcept {
+        return pid_ > 0 && tools::send_location(video_handoff_fd_, provider, fix);
     }
 
     // Live day/night for the running worker's phone session (#221).

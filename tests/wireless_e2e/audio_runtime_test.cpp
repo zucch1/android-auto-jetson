@@ -906,7 +906,7 @@ TEST(WirelessAudioRuntime, ObservedAdmissionRefusesAnUnapprovedPhone) {
     EXPECT_NE(output.find("approved wireless admission"), std::string::npos) << output;
 }
 
-TEST(WirelessAudioRuntime, ConsumerFixReachesTheSubscribedPhoneOverTls) {
+TEST(WirelessAudioRuntime, DeclaredProviderStartsSilentAndDeliversALateFixOverTls) {
     RuntimeFixture f;
     ASSERT_NO_FATAL_FAILURE(f.start());
     ASSERT_TRUE(f.backend->wait_authorized(1));
@@ -916,7 +916,7 @@ TEST(WirelessAudioRuntime, ConsumerFixReachesTheSubscribedPhoneOverTls) {
             {"longitude_e7", std::to_string(fix.longitude_e7)}, {"accuracy_mm", "1234"},
             {"monotonic_ms", std::to_string(fix.monotonic_ms)}});
     };
-    ASSERT_TRUE(push());
+    ASSERT_TRUE(f.consumer_client->set_location_provider(true));
     auto phone = PhonePeer::connect(f.port);
     ASSERT_TRUE(phone);
     ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
@@ -937,6 +937,21 @@ TEST(WirelessAudioRuntime, ConsumerFixReachesTheSubscribedPhoneOverTls) {
         FAIL() << "Missing sensor message";
     };
     ASSERT_NO_FATAL_FAILURE(expect_sensor(proto::encode_sensor_response(true).value()));
+    // A ping round trip fences the subscription without a receive timeout.
+    ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::PingRequest{123, false, {}}).value()));
+    bool pong = false;
+    for (int i = 0; i < 64 && !pong; ++i) {
+        const auto message = phone.value()->recv_msg(3s);
+        ASSERT_TRUE(message);
+        ASSERT_NE(message.value().channel, 105);
+        if (message.value().channel == 0) {
+            const auto reply = proto::decode_ping_response(message.value().payload);
+            pong = reply && reply.value().timestamp == 123;
+        }
+    }
+    ASSERT_TRUE(pong);
+    fix.monotonic_ms = aa::core::Location::now_ms() - 1;  // Leave room for the next fix in the same tick.
+    ASSERT_TRUE(push());
     ASSERT_NO_FATAL_FAILURE(expect_sensor(proto::encode_location_batch(fix).value()));
     fix.latitude_e7++;
     fix.monotonic_ms = aa::core::Location::now_ms();

@@ -33,6 +33,7 @@
 #include "qt_adapter/UploadNode.hpp"
 #include "../../tools/dummy-display/shutdown_outcome.hpp"
 #include "../../tools/dummy-display/test_control.hpp"
+#include "../../tools/dummy-display/test_location.hpp"
 #include "../../tools/dummy-display/update_pickup.hpp"
 #include "../../tools/dummy-display/video_path_report.hpp"
 #include "../../tools/dummy-display/choice_dialog.hpp"
@@ -3174,8 +3175,18 @@ TEST(DummyDisplayContractAutostart, TestOnlyGateRunsAndRefusesWithoutMarker) {
     });
     ThreadGuard holder_guard(holder);
     int helper_opens = 0;
+    bool seeded_before_start = false;
+    TestOnlyAutostart gate{TestOnlyAutostart::kMarker, socket};
+    gate.before_start = [&](ControlBusClient& registered) -> aa::core::Result<void> {
+        auto seeded = aa::display::testcontrol::start_fixed_location(registered);
+        const auto state = registered.get_state();
+        auto& source = service->service->service().location();
+        seeded_before_start = seeded && state && state.value().projection == ProjectionState::stopped &&
+                              source.declared() && source.current().has_value();
+        return seeded;
+    };
     auto started = attach_test_only_autostart(
-        TestOnlyAutostart{TestOnlyAutostart::kMarker, socket},
+        gate,
         DisplayController::Deps{client.value(), counting_factory(&helper_opens,
                                                                  helper_decode_sessions()),
                                 widget},
@@ -3184,6 +3195,7 @@ TEST(DummyDisplayContractAutostart, TestOnlyGateRunsAndRefusesWithoutMarker) {
     // Then: the display comes up end-to-end (registered, projecting, helper
     // started) - and only through this explicitly test-only gate.
     ASSERT_TRUE(started.has_value()) << "test-only autostart failed";
+    EXPECT_TRUE(seeded_before_start);
     EXPECT_EQ(started.value().state(), DisplayState::projecting);
     EXPECT_TRUE(started.value().helper_started());
     EXPECT_EQ(helper_opens, 1);

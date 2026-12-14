@@ -60,6 +60,7 @@ enum class ControlMethod {
     set_runtime_setting,
     reset_runtime_setting,
     set_screen_visible,
+    set_location_provider,
     push_location,
 };
 
@@ -103,6 +104,7 @@ enum class ControlMethod {
     case ControlMethod::get_runtime_settings: return "GetRuntimeSettings";
     case ControlMethod::set_runtime_setting: return "SetRuntimeSetting";
     case ControlMethod::set_screen_visible: return "SetScreenVisible";
+    case ControlMethod::set_location_provider: return "SetLocationProvider";
     case ControlMethod::push_location: return "PushLocation";
     case ControlMethod::reset_runtime_setting: return "ResetRuntimeSetting";
     }

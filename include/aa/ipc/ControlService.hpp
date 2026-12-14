@@ -320,7 +320,8 @@ public:
     [[nodiscard]] core::Result<void> set_day_night(const BusName&, std::string_view mode);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> day_night_status(const BusName&);
     [[nodiscard]] DayNightSettings* day_night() const noexcept { return day_night_; }
-    // 1.13.0 (sensor.location). Empty map withdraws sharing. Never log these fields.
+    // 1.13.0 (sensor.location). Empty map clears the fix. Never log these fields.
+    [[nodiscard]] core::Result<void> set_location_provider(const BusName&, bool enabled);
     [[nodiscard]] core::Result<void> push_location(const BusName&, std::map<std::string, std::string> fields);
     [[nodiscard]] LocationSource& location() noexcept { return location_; }
     [[nodiscard]] bool consume_idr_recovery_request() noexcept {

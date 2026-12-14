@@ -177,7 +177,7 @@ struct Runtime final {
             }
             media.sensors.link_reset();
             session->set_location_offer([this] {
-                return media.sensors.offer_location(bus.service().location().current().has_value());
+                return media.sensors.offer_location(bus.service().location().declared());
             });
             log_line_nonblocking(tools::day_night_session_start_json(media.sensors.night_mode()));
         }

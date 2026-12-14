@@ -1416,6 +1416,7 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
 
 TEST(BusBoundary, EarlierReaderTimestampCannotEraseANewlyPublishedFix) {
     aa::ipc::LocationSource source;
+    source.set_provider(true);
     // Model a reader paused after sampling time, while a writer publishes.
     constexpr std::int64_t sampled = 10000;
     constexpr std::int64_t published = sampled + 1;
@@ -1441,7 +1442,15 @@ TEST(BusBoundary, LocationIsConsumerOnlyAndCanBeWithdrawn) {
     EXPECT_EQ(client.value().get_extended_capabilities().value().at("sensor.location"), "true");
     EXPECT_FALSE(client.value().get_capabilities().value().contains("sensor.location"));
     EXPECT_EQ(client.value().push_location({}).error().code(), ErrorCode::ipc_consumer_rejected);
+    EXPECT_EQ(client.value().set_location_provider(true).error().code(), ErrorCode::ipc_consumer_rejected);
     ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    auto& source = service.value().service().location();
+    EXPECT_FALSE(source.declared());
+    EXPECT_EQ(client.value().push_location({}).error().code(), ErrorCode::session_illegal_transition);
+    EXPECT_EQ(outsider.value().set_location_provider(true).error().code(), ErrorCode::ipc_peer_unauthorized);
+    ASSERT_TRUE(client.value().set_location_provider(true));
+    EXPECT_TRUE(source.declared());
+    EXPECT_FALSE(source.current());
     const auto now = aa::core::Location::now_ms();
     std::map<std::string, std::string> fix{{"latitude_e7", "-900000000"}, {"longitude_e7", "1800000000"},
         {"accuracy_mm", "1000"}, {"monotonic_ms", std::to_string(now)}, {"speed_mm_s", "0"},
@@ -1457,12 +1466,18 @@ TEST(BusBoundary, LocationIsConsumerOnlyAndCanBeWithdrawn) {
     ASSERT_TRUE(client.value().push_location(fix));
     EXPECT_EQ(client.value().push_location(fix).error().code(), ErrorCode::invalid_argument);
     EXPECT_EQ(outsider.value().push_location({}).error().code(), ErrorCode::ipc_peer_unauthorized);
-    auto& source = service.value().service().location();
     EXPECT_TRUE(source.current(now + 4999));
     EXPECT_FALSE(source.current(now + 5000));
+    EXPECT_TRUE(source.declared());
     ASSERT_TRUE(client.value().push_location(fix));
     ASSERT_TRUE(client.value().push_location({}));
     EXPECT_FALSE(source.current());
+    EXPECT_TRUE(source.declared());
+    ASSERT_TRUE(client.value().push_location(fix));
+    ASSERT_TRUE(client.value().set_location_provider(false));
+    EXPECT_FALSE(source.declared());
+    EXPECT_FALSE(source.current());
+    EXPECT_EQ(client.value().push_location(fix).error().code(), ErrorCode::session_illegal_transition);
 }
 
 TEST(BusBoundary, DayNightRoundTripsOverTheBusAndPersists) {

@@ -93,6 +93,7 @@ struct VideoHandoffPacket final {
 // Private same-host packet. No pointers, optional object representations
 // or padding. A zero timestamp withdraws the previous sample.
 struct LocationPacket final {
+    static constexpr std::uint32_t kProvider = 8U;
     std::uint32_t kind{static_cast<std::uint32_t>(VideoHandoffKind::location)};
     std::uint32_t mask{};
     std::int64_t time{};
@@ -110,6 +111,7 @@ struct VideoHandoffEvent final {
     ipc::IdrRecoveryStrategy idr_recovery{ipc::IdrRecoveryStrategy::auto_escalate};  // idr_recovery only
     std::uint64_t screen_generation{};
     std::optional<core::Location> location{};
+    bool location_provider{};
 };
 
 [[nodiscard]] inline bool send_video_handoff_bytes(int channel_fd, const void* data, std::size_t size) noexcept {
@@ -223,14 +225,15 @@ struct VideoHandoffEvent final {
     return sent == static_cast<ssize_t>(sizeof(packet));
 }
 
-[[nodiscard]] inline bool send_location(int fd, const std::optional<core::Location>& fix) noexcept {
+[[nodiscard]] inline bool send_location(int fd, bool provider, const std::optional<core::Location>& fix) noexcept {
     LocationPacket packet;
-    if (fix) {
+    if (provider) packet.mask = LocationPacket::kProvider;
+    if (provider && fix) {
         packet.time = fix->monotonic_ms;
         packet.latitude = fix->latitude_e7;
         packet.longitude = fix->longitude_e7;
         packet.accuracy = fix->accuracy_mm;
-        packet.mask = (fix->speed_mm_s ? 1U : 0U) | (fix->bearing_e6 ? 2U : 0U) | (fix->altitude_cm ? 4U : 0U);
+        packet.mask |= (fix->speed_mm_s ? 1U : 0U) | (fix->bearing_e6 ? 2U : 0U) | (fix->altitude_cm ? 4U : 0U);
         packet.speed = fix->speed_mm_s.value_or(0);
         packet.bearing = fix->bearing_e6.value_or(0);
         packet.altitude = fix->altitude_cm.value_or(0);
@@ -358,8 +361,10 @@ struct VideoHandoffEvent final {
     if (received == static_cast<ssize_t>(sizeof(LocationPacket)) && fd_count == 0 &&
         buffer.location.kind == static_cast<std::uint32_t>(VideoHandoffKind::location)) {
         const auto& value = buffer.location;
-        if (value.mask > 7) return Error{ErrorCode::transport_io};
+        if (value.mask > 15) return Error{ErrorCode::transport_io};
         VideoHandoffEvent event{VideoHandoffKind::location};
+        event.location_provider = (value.mask & LocationPacket::kProvider) != 0;
+        if (!event.location_provider && (value.time || value.mask)) return Error{ErrorCode::transport_io};
         if (value.time) {
             core::Location fix{value.time, value.latitude, value.longitude, value.accuracy};
             if (value.mask & 1U) fix.speed_mm_s = value.speed;

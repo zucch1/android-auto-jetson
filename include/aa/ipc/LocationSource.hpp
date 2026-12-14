@@ -10,9 +10,19 @@ namespace aa::ipc {
 // One slot between the control and session threads. Never queue a trail.
 class LocationSource final {
 public:
+    // Declaration lasts through loss of GNSS lock, but never owner loss.
+    void set_provider(bool enabled) {
+        std::lock_guard lock{mutex_};
+        provider_ = enabled;
+        if (!enabled) fix_.reset();
+    }
+    bool declared() const {
+        std::lock_guard lock{mutex_};
+        return provider_;
+    }
     bool update(core::Location fix, std::int64_t now = core::Location::now_ms()) {
         std::lock_guard lock{mutex_};
-        if (!fix.valid(now) || (fix_ && fix.monotonic_ms <= fix_->monotonic_ms)) return false;
+        if (!provider_ || !fix.valid(now) || (fix_ && fix.monotonic_ms <= fix_->monotonic_ms)) return false;
         fix_ = fix;
         return true;
     }
@@ -38,7 +48,8 @@ private:
         return fix_;
     }
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
+    bool provider_{};
     std::optional<core::Location> fix_;
 };
 

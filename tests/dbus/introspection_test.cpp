@@ -66,7 +66,8 @@ using aa::ipc::ControlMethod;
                                        ControlMethod::get_runtime_settings,
                                        ControlMethod::set_runtime_setting,
                                        ControlMethod::reset_runtime_setting,
-                                       ControlMethod::set_screen_visible, ControlMethod::push_location}) {
+                                       ControlMethod::set_screen_visible, ControlMethod::set_location_provider,
+                                       ControlMethod::push_location}) {
         names.insert(aa::ipc::wire_name(method));
     }
     return names;

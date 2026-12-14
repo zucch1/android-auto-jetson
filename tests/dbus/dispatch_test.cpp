@@ -692,6 +692,10 @@ TEST(CallBoundary, LocationNeverEchoesOrEmitsCoordinatesAndOwnerLossClearsTheFix
     fixture.credentials.set_owner(name, sender);
     ASSERT_TRUE(fixture.service.register_consumer(sender, name));
     fixture.events.events.clear();
+    const auto bad = fixture.dispatcher.handle(call_from(sender.value, "SetLocationProvider", "b", {2, 0, 0, 0}));
+    ASSERT_TRUE(bad && bad->is_error);
+    EXPECT_FALSE(fixture.service.location().declared());
+    ASSERT_TRUE(fixture.service.set_location_provider(sender, true));
     const auto push = [&](std::string latitude) {
         return fixture.dispatcher.handle(call_from(sender.value, "PushLocation", "a{ss}", marshal_string_map({
             {"monotonic_ms", std::to_string(aa::core::Location::now_ms())},
@@ -713,6 +717,7 @@ TEST(CallBoundary, LocationNeverEchoesOrEmitsCoordinatesAndOwnerLossClearsTheFix
     fixture.credentials.remove_owner(name);
     fixture.service.refresh_consumer_owner();
     EXPECT_FALSE(fixture.service.location().current());
+    EXPECT_FALSE(fixture.service.location().declared());
 }
 
 TEST(CallBoundary, DecodesDisplayDescriptionMapsStrictly) {

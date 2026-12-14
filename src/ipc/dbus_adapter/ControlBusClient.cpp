@@ -779,6 +779,13 @@ core::Result<std::map<std::string, std::string>> ControlBusClient::get_day_night
     return parse_map_reply(reply.value().body, 16, 1024);
 }
 
+core::Result<void> ControlBusClient::set_location_provider(bool enabled) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u32(enabled ? 1U : 0U);
+    return impl_->exchange_void("SetLocationProvider", "b", body);
+}
+
 core::Result<void> ControlBusClient::push_location(const std::map<std::string, std::string>& fields) {
     if (!impl_) return Error{ErrorCode::transport_closed};
     MessageWriter body;

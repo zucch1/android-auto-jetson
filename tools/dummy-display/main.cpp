@@ -14,7 +14,6 @@
 // (task 24 F3, execution-input-transport-decision.json) to the receiver's
 // endpoint; the D-Bus contract stays control-only.
 #include <aa/display/Display.hpp>
-#include <aa/core/Location.hpp>
 #include <aa/display/TelemetryWriter.hpp>
 #include <aa/ipc/InputChannel.hpp>
 #include <aa/ipc/TestVideoUiConfig.hpp>
@@ -28,6 +27,7 @@
 #include "shutdown_outcome.hpp"
 #include "signal_quit.hpp"
 #include "test_control.hpp"
+#include "test_location.hpp"
 #include "update_pickup.hpp"
 #include "video_path_report.hpp"
 #include "choice_dialog.hpp"
@@ -768,20 +768,17 @@ int display_main(int argc, char** argv) {
     };
 
     const aa::ipc::VideoSocketPath video_path{video_socket};
-    const aa::display::TestOnlyAutostart gate{aa::display::TestOnlyAutostart::kMarker, video_path};
+    aa::display::TestOnlyAutostart gate{aa::display::TestOnlyAutostart::kMarker, video_path};
+    if (test_fixed_location) gate.before_start = aa::display::testcontrol::start_fixed_location;
     std::optional<ControlBusClient> watcher;
     std::optional<aa::display::DisplayController> controller;
     // #272 bench only. Never synthesize a position in the receiver.
     QTimer location_timer;
-    const auto push_test_fix = [&] {
+    QObject::connect(&location_timer, &QTimer::timeout, [&] {
         if (!client) return;
-        const auto sent = client->push_location({
-            {"monotonic_ms", std::to_string(aa::core::Location::now_ms())},
-            {"latitude_e7", "400000000"}, {"longitude_e7", "-750000000"},
-            {"accuracy_mm", "5000"}, {"speed_mm_s", "0"}});
+        const auto sent = aa::display::testcontrol::push_fixed_location(*client);
         if (!sent) errors->report("test_location", sent.error().code());
-    };
-    QObject::connect(&location_timer, &QTimer::timeout, push_test_fix);
+    });
     QTimer pump_timer;
     QTimer margins_timer;
     margins_timer.setInterval(250);
@@ -890,12 +887,15 @@ int display_main(int argc, char** argv) {
             // The receiver vanished between the poll and the attach lookup.
             return;
         }
+        if (!test_autostart && test_fixed_location) {
+            if (auto ready = aa::display::testcontrol::start_fixed_location(*candidate); !ready) {
+                errors->report("test_location", ready.error().code());
+                return;
+            }
+        }
         client = std::move(candidate);
         controller.emplace(std::move(attached.value()));
-        if (test_fixed_location) {
-            push_test_fix();
-            location_timer.start(1000);
-        }
+        if (test_fixed_location) location_timer.start(1000);
         // Feature-detect contract 1.2.0 capabilities; fall back cleanly to 1.1.0 when absent.
         contract_phones_list = false;
         contract_pairing_outcomes = false;

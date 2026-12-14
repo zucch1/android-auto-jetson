@@ -224,21 +224,24 @@ TEST(ManagedWiredWorker, PrivateLocationHandoffDropsExpiredFixAndCarriesWithdraw
     int pair[2]{-1, -1};
     ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
     aa::core::Location fix{aa::core::Location::now_ms(), 123, -456, 100, 0, {}, -7};
-    ASSERT_TRUE(aa::tools::send_location(pair[0], fix));
+    ASSERT_TRUE(aa::tools::send_location(pair[0], true, fix));
     const auto event = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000});
-    ASSERT_TRUE(event && event.value().location);
+    ASSERT_TRUE(event && event.value().location_provider && event.value().location);
     EXPECT_EQ(event.value().location->longitude_e7, -456);
     EXPECT_EQ(event.value().location->speed_mm_s, 0);
     EXPECT_FALSE(event.value().location->bearing_e6);
     EXPECT_EQ(event.value().location->altitude_cm, -7);
     fix.monotonic_ms -= 5000;
-    ASSERT_TRUE(aa::tools::send_location(pair[0], fix));
-    ASSERT_TRUE(aa::tools::send_location(pair[0], std::nullopt));
-    for (int i = 0; i < 2; ++i) {
+    ASSERT_TRUE(aa::tools::send_location(pair[0], true, fix));
+    ASSERT_TRUE(aa::tools::send_location(pair[0], true, std::nullopt));
+    ASSERT_TRUE(aa::tools::send_location(pair[0], false, std::nullopt));
+    // An expired or missing sample preserves the declaration. Only withdrawal clears it.
+    for (bool declared : {true, true, false}) {
         const auto clear = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000});
         ASSERT_TRUE(clear);
         EXPECT_EQ(clear.value().kind, aa::tools::VideoHandoffKind::location);
         EXPECT_FALSE(clear.value().location);
+        EXPECT_EQ(clear.value().location_provider, declared);
     }
     ::close(pair[0]);
     ::close(pair[1]);
