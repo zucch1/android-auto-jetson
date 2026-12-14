@@ -48,7 +48,7 @@ inline constexpr const char *usage =
     "                                         needs --audio-playout-ms 0)\n"
     "  --audio-playout-ms N   wireless audio playout buffer in ms: chunks play back to\n"
     "                       back N ms after the arrival that anchored the stream\n"
-    "                       (default 120, max 180; 0 = arrival-time model)\n"
+    "                       (default 150, max 180; 0 = arrival-time model)\n"
     "  --audio-max-unacked N  audio credit window advertised to the phone (1..8,\n"
     "                       default 4; 1 = stop-and-wait)\n"
     "  --video-max-unacked N  video credit window advertised to the phone (1..8,\n"
@@ -92,7 +92,7 @@ struct Options final {
     ipc::IdrRecoveryStrategy idr_recovery{ipc::IdrRecoveryStrategy::auto_escalate};
     audio::SinkBackend audio_backend{audio::SinkBackend::pulse};
     std::int64_t audio_catch_up_watermark_ms{0};
-    std::int64_t audio_playout_ms{120};
+    std::int64_t audio_playout_ms{audio::kWirelessPlayoutDepth.count / 1'000'000};
     std::uint32_t audio_max_unacked{audio::kWirelessCreditWindow};
     std::uint32_t video_max_unacked{aa::tools::kWirelessVideoCreditWindow};
     std::optional<std::int64_t> video_delay_ms{}; // absent: match the audio playout

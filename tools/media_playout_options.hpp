@@ -32,8 +32,8 @@ inline constexpr std::uint32_t kMaxVideoCreditWindow = 8;
 // the phone's 341 ms capture buffer) and a sink stall of up to about 600 ms.
 // Wireless: the most one Wi-Fi burst can bring after a drought is what the phone
 // held back, its 4-chunk credit window (170 ms) plus its capture buffer (341 ms),
-// 12 chunks: 120 ms + 11 x 42.67 ms = 589 ms, under the cap with 111 ms to spare
-// (it also covers a sink stall of up to about 580 ms). Either way 300 ms of the
+// 12 chunks: 150 ms + 11 x 42.67 ms = 619 ms, under the cap with 81 ms to spare
+// (it also covers a sink stall of up to about 550 ms). Either way 300 ms of the
 // drive smoke's 1.0 s waiting_idr budget is left for the keyframe itself
 // (requests are at most 250 ms apart). Deeper than that a lagging touch screen
 // is judged worse than lip sync: the hold is clipped, video_hold_capped says so,

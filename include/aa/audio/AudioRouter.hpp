@@ -366,7 +366,7 @@ private:
 //   phone bursting its 341 ms capture buffer does not reach it.
 struct PlayoutPolicy final {
     bool enabled{false};
-    core::Nanoseconds depth{core::Nanoseconds{120'000'000}};
+    core::Nanoseconds depth{core::Nanoseconds{150'000'000}};
     core::Nanoseconds window{core::Nanoseconds{4'000'000'000LL}};
     bool lossless{false};
     core::Nanoseconds emergency_backlog{core::Nanoseconds{2'000'000'000LL}};
@@ -377,16 +377,16 @@ struct PlayoutPolicy final {
 
 // Playout defaults, with the reasoning in docs/qualification/wireless-recovery-qa.md
 // and docs/qualification/wired-perf-runbook.md.
-// Wireless: 120 ms of playout buffer rides out a one-way delay excursion of
-// 120 ms (a round trip spike to ~250 ms) and keeps the pulsesink ring (200 ms)
-// able to take a whole 42.67 ms chunk ahead of it without blocking the worker.
-// Re-checked for lossless playout (#230): the depth is now the floor the rate
-// correction drains back to, not a bound on the offset (bursts deepen the buffer
-// instead of being shed). It stays 120 ms: it is still the underrun margin on
-// Wi-Fi (wired's 60 ms would underrun on every one-way excursion over 60 ms),
-// and the deepest burst the phone can deliver (12 chunks, 589 ms) stays under
-// the 700 ms video hold cap from any depth up to kMaxPlayoutDepth.
-inline constexpr core::Nanoseconds kWirelessPlayoutDepth{120'000'000};
+// Wireless (#186, owner decision 2026-12-14: raised from 120 ms to 150 ms to
+// absorb Wi-Fi location-scan delivery gaps during projected navigation):
+// 150 ms of playout buffer rides out a one-way delay excursion of 150 ms and
+// still leaves room in the pulsesink ring (200 ms) for a whole 42.67 ms chunk
+// (150 + 42.67 = 192.67 ms) without blocking the worker. Under lossless playout
+// (#230) the depth is the floor the rate correction drains back to, not a bound
+// on the offset (bursts deepen the buffer instead of being shed), and the
+// deepest burst the phone can deliver (12 chunks: 150 + 11 x 42.67 = 619 ms)
+// stays under the 700 ms video hold cap with 81 ms to spare.
+inline constexpr core::Nanoseconds kWirelessPlayoutDepth{150'000'000};
 // Wired (#228): measured on 47 wired A26 runs (5.8 h, 488,000 media chunks,
 // 2026-11-15..17). Lateness accumulated within 2 s while the receiver's own sink
 // kept up: p99 43 ms over 397 episodes, above 60 ms in 3 (60.6, 61.3 and
@@ -452,7 +452,7 @@ struct RouterConfig final {
     core::Nanoseconds render_quantum{core::Nanoseconds{50'000'000}};
     // Playout clock. Off (the arrival model) in a bare RouterConfig;
     // pcm_router_config() turns it on, lossless, for both receivers: wired
-    // 60 ms, wireless 120 ms (#230).
+    // 60 ms, wireless 150 ms (#230, #186).
     PlayoutPolicy playout{};
     // Clock of the arrival stamps (empty: the steady clock). Tests inject it.
     std::function<core::Nanoseconds()> clock{};

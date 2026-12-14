@@ -120,7 +120,7 @@ private:
 // only on the legacy arrival model (--audio-playout-ms 0).
 //
 // Credit window + playout (owner decision 2026-11-20): wireless audio plays on
-// a steady playout clock `playout_depth` (default 120 ms) behind the arrival
+// a steady playout clock `playout_depth` (default 150 ms) behind the arrival
 // that anchored each stream, with chunks back to back (audio::PlayoutPolicy),
 // and the phone may keep audio::kWirelessCreditWindow chunks unacknowledged.
 // Zero restores the arrival model.

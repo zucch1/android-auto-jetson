@@ -235,7 +235,8 @@ catch-up part), `frames_silence` (synthesized gap frames), `frames_skipped`
 (elapsed time advanced without a write: withheld credit or a playout
 underrun's hole) and `frames_idle_skipped` (settled all-role idle), all in
 48 kHz output frames. When the playout clock is enabled (default on both
-wireless, `120` ms, owner decision 2026-11-20, and wired, `60` ms, owner
+wireless, `150` ms, owner decision 2026-12-14 / #186, raised from `120` ms of
+2026-11-20, and wired, `60` ms, owner
 decision 2026-11-23 / #228), `media_timing` adds the playout buffer and
 credit window fields: `playout_target_ms` (the configured depth),
 `playout_depth_ms` (the latest chunk's slot minus its arrival),

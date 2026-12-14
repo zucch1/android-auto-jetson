@@ -447,7 +447,7 @@ RouterConfig pcm_router_config(AudioTelemetryCallbacks telemetry, SinkBackend ba
     // backlog grows without bound.
     config.live_pcm_drift.enabled = true;
     // #228 / #230: both receivers use the lossless playout clock by default
-    // (wired 60 ms, wireless 120 ms), with
+    // (wired 60 ms, wireless 150 ms), with
     // catch-up off (0). Passing playout_depth = 0 restores the legacy arrival
     // model, where an explicit catch_up_watermark (e.g. 90 ms) remains
     // available behind its flag.

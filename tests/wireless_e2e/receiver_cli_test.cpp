@@ -50,12 +50,13 @@ TEST(WirelessReceiverCli, CatchUpWatermarkAcceptsOnlyEffectiveValues) {
     for (const auto *text : {"1", "19", "201", "1000", "-5", "abc", "90ms", "18446744073709551616"}) {
         EXPECT_FALSE(parse(text, "0").has_value()) << text;
     }
-    EXPECT_TRUE(parse("0", "120").has_value());
-    EXPECT_FALSE(parse("90", "120").has_value());
+    EXPECT_TRUE(parse("0", "150").has_value());
+    EXPECT_FALSE(parse("90", "150").has_value());
 
     const std::array defaults{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1"};
     const auto options = wr::parse_options(static_cast<int>(defaults.size()), defaults.data());
     ASSERT_TRUE(options.has_value());
+    EXPECT_EQ(options->audio_playout_ms, 150);
     EXPECT_EQ(options->audio_catch_up_watermark_ms, 0);
 }
 
@@ -72,11 +73,11 @@ TEST(WirelessReceiverCli, VideoPacingIsOnByDefaultAndReportedByThePolicy) {
     EXPECT_FALSE(parse("--video-pacing", "1"));
     EXPECT_FALSE(parse("--video-pacing"));
     const auto policy = [](bool pacing, bool follow, int hold) {
-        return aa::tools::media_policy_json("wireless_media_policy", {120, 0, std::nullopt, pacing}, 4,
+        return aa::tools::media_policy_json("wireless_media_policy", {150, 0, std::nullopt, pacing}, 4,
                                             follow, std::chrono::milliseconds{hold});
     };
-    EXPECT_NE(policy(true, true, 120).find("\"video_pacing\":\"phone\"}"), std::string::npos);
-    EXPECT_NE(policy(false, true, 120).find("\"video_pacing\":\"arrival\"}"), std::string::npos);
+    EXPECT_NE(policy(true, true, 150).find("\"video_pacing\":\"phone\"}"), std::string::npos);
+    EXPECT_NE(policy(false, true, 150).find("\"video_pacing\":\"arrival\"}"), std::string::npos);
     EXPECT_NE(policy(true, false, 0).find("\"video_pacing\":\"arrival\"}"), std::string::npos);
     EXPECT_FALSE(aa::tools::PlayoutOptions{}.video_pacing); // the wired default
 }
@@ -161,8 +162,8 @@ TEST(WirelessReceiverCli, VideoMaxUnackedDefaultsToFourAndLogsInPolicy) {
     }
     EXPECT_FALSE(parse("--video-max-unacked"));
     const auto wireless = aa::tools::media_policy_json(
-        "wireless_media_policy", {120, 0, std::nullopt, true}, 4, true,
-        std::chrono::milliseconds{120}, 4);
+        "wireless_media_policy", {150, 0, std::nullopt, true}, 4, true,
+        std::chrono::milliseconds{150}, 4);
     EXPECT_NE(wireless.find("\"audio_max_unacked\":4,\"video_max_unacked\":4,"), std::string::npos);
     const auto wired = aa::tools::media_policy_json(
         "wired_media_policy", {60, 0, std::nullopt, false}, 1, true,

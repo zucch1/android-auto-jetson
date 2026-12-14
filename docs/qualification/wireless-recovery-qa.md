@@ -86,20 +86,21 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   4 s a stall the sink recovers from can queue (before, credits went out on
   receipt for only 4.0 s of 100 ms media packets and 3.6 s of guidance,
   against wired's 4.3 and 4.2 s).
-- **Playout clock** (`--audio-playout-ms`, default 120, max 180): each role's
-  stream is anchored 120 ms after the arrival of its first chunk, and every
+- **Playout clock** (`--audio-playout-ms`, default 150, max 180; raised from 120 ms
+  on 2026-12-14 for #186 to absorb Wi-Fi location-scan delivery gaps): each role's
+  stream is anchored 150 ms after the arrival of its first chunk, and every
   later chunk plays back to back after the previous one. Bursts and droughts
-  inside the buffer therefore cost no trim and no silence. 120 ms covers a
-  one-way delay excursion of 120 ms (a round trip near 250 ms on a 10 ms link)
-  and leaves room for a 42.67 ms chunk in the 200 ms PulseAudio ring when
-  deliveries are evenly spaced. At 180 ms, even one full chunk can exceed the
-  ring. Grouped deliveries can exceed it at 120 ms too (the offset reached
-  308 ms in window 11). A full ring can block the worker and, once the
-  reserved worker queue fills, withhold credits from the phone. The block
-  duration was not measured in that window.
-- **Underrun**: a chunk arriving after its slot re-anchors the role 120 ms
+  inside the buffer therefore cost no trim and no silence. 150 ms covers a
+  one-way delay excursion of 150 ms (a round trip near 310 ms on a 10 ms link)
+  and still leaves room for a 42.67 ms chunk in the 200 ms PulseAudio ring
+  (150 + 42.67 = 192.67 ms) when deliveries are evenly spaced. At 180 ms, even
+  one full chunk can exceed the ring. Grouped deliveries can exceed it at 120 ms
+  and 150 ms too (the offset reached 308 ms in window 11). A full ring can block
+  the worker and, once the reserved worker queue fills, withhold credits from
+  the phone. The block duration was not measured in that window.
+- **Underrun**: a chunk arriving after its slot re-anchors the role 150 ms
   after that arrival. The elapsed hole is skipped without a write
-  (`frames_skipped`), the refill is at most 120 ms of silence
+  (`frames_skipped`), the refill is at most 150 ms of silence
   (`frames_silence`), `audio_playout_underrun` is logged, and the session
   continues. Playout never fails `late`. A stream silent more than 1 s past
   its slot (a pause without a stop message) re-anchors the same way but counts
@@ -129,15 +130,17 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   `audio_playout_overflow`), however it got there. A stopped stream plays out
   what was accepted. How deep a burst gets: the most one burst can bring after
   a drought is what the phone held back, its credit window (4 chunks) plus its
-  341 ms capture buffer (8 chunks), 12 chunks at once: 120 ms + 11 x 42.67 ms
-  = **589 ms**, back near 120 ms in about a minute. The depth stays **120 ms**
-  (re-checked for #230): it is now the floor the correction drains back to,
-  not a bound on the offset, and it is still the underrun margin on Wi-Fi
-  (wired's 60 ms would underrun on every one-way excursion over 60 ms;
-  windows 11-12 had 4-5 underruns in 8 min at 120 ms). 120 + 42.67 ms still
-  fits the 200 ms PulseAudio ring; a deeper buffer after a burst blocks writes
-  until the ring has room, before their slots. The drift rules below are what
-  wireless ran from #182 to #230; no receiver flag selects them any more.
+  341 ms capture buffer (8 chunks), 12 chunks at once: 150 ms + 11 x 42.67 ms
+  = **619 ms**, back near 150 ms in about a minute. The depth was **120 ms**
+  through #230 and raised to **150 ms** on 2026-12-14 (#186) to absorb 150–230 ms
+  Wi-Fi location-scan delivery gaps during projected navigation: it is the floor
+  the correction drains back to, not a bound on the offset, and it is still the
+  underrun margin on Wi-Fi (wired's 60 ms would underrun on every one-way
+  excursion over 60 ms; windows 11-12 had 4-5 underruns in 8 min at 120 ms).
+  150 + 42.67 ms still fits the 200 ms PulseAudio ring; a deeper buffer after a
+  burst blocks writes until the ring has room, before their slots. The drift
+  rules below are what wireless ran from #182 to #230; no receiver flag selects
+  them any more.
 - **Drift (#182, superseded by lossless in #230)**: the buffer depth of a chunk is its slot minus its arrival. The
   A26 delivers in groups (windows 10-12: `max_arrival_burst` 5). It captures
   in real time (`Start capturing system audio with sampling rate: 48000,
@@ -235,10 +238,10 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   playout audio write, and after a second without audio (a pause without a
   stop message, including one already recorded: video latency then drops to
   the depth and climbs back on resume, with no audio to pair), it holds for
-  the 120 ms depth. Above **700 ms** (`kLosslessVideoHoldCap`, 400 ms under the
+  the 150 ms depth. Above **700 ms** (`kLosslessVideoHoldCap`, 400 ms under the
   drift rules) it is capped, and every capped frame is counted and logged
-  (`video_hold_capped`). The deepest phone burst (589 ms) stays 111 ms under
-  it, and a sink stall of up to about 580 ms does too; beyond, video leads
+  (`video_hold_capped`). The deepest phone burst (619 ms) stays 81 ms under
+  it, and a sink stall of up to about 550 ms does too; beyond, video leads
   audio by the rest until the buffer drains back under the cap (#232). Held frames are released at their due
   by a timer thread of the outlet's own (it sleeps until the front frame's
   due, re-checking every 5 ms since a new audio write can move a due
@@ -335,21 +338,22 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
 
 Latency this adds over the wired arrival model: the playout offset, for audio
 and for video alike (the hold follows it), which includes touch-to-photon on
-the projected UI and every IDR recovery. It is the 120 ms buffer plus however
-late this phone's groups and opening backlog make the anchor chunk: windows
-11-12 settled at about 150-220 ms (window 12 ended at 217 ms). Since #230 a
-drought's backlog is kept rather than shed: up to 589 ms right after the
-deepest burst, draining back by the rate correction in about a minute. **The owner accepted the
-cost** when choosing "Credit window + playout, ~100-150 ms buffer, video
-matched" on 2026-11-20. The buffer is still 120 ms; the rest is the A26's
-grouped delivery, which a fixed 120 ms delay cannot ride out without frequent
-underruns. Lip sync stays where it was.
+the projected UI and every IDR recovery. It is the 150 ms buffer plus however
+late this phone's groups and opening backlog make the anchor chunk (windows
+11-12, at the earlier 120 ms depth, settled at about 150-220 ms; window 12 ended
+at 217 ms). Since #230 a drought's backlog is kept rather than shed: up to
+619 ms right after the deepest burst, draining back by the rate correction in
+about a minute. **The owner accepted the cost** when choosing "Credit window +
+playout, ~100-150 ms buffer, video matched" on 2026-11-20 and raising the
+wireless depth from 120 ms to 150 ms on 2026-12-14 (#186). The buffer is 150 ms;
+the rest is the A26's grouped delivery, which a fixed delay cannot ride out
+without frequent underruns. Lip sync stays where it was.
 
 IDR and recovery budgets with the hold: a recovery IDR reaches the display
 one hold later, so each waiting_idr episode is that much longer. Against the
-drive smoke's `waiting_idr_max` (1.0 s per episode) that leaves 880 ms at the
-120 ms depth, ~780-830 ms at windows 11-12's 170-220 ms, ~410 ms right after
-the deepest phone burst (589 ms) and 300 ms at the 700 ms cap. The producer's IDR re-request interval (250 ms) may send one or
+drive smoke's `waiting_idr_max` (1.0 s per episode) that leaves 850 ms at the
+150 ms depth, ~780-830 ms at windows 11-12's 170-220 ms, ~380 ms right after
+the deepest phone burst (619 ms) and 300 ms at the 700 ms cap. The producer's IDR re-request interval (250 ms) may send one or
 two extra requests while a recovery IDR is held, and the focus-transition
 escalation (after three nudges or 1.0 s) has one hold less margin. Windows 10-12 had no
 mid-session recovery episode to measure this (only startup episodes). The
@@ -461,11 +465,11 @@ What a live window should check:
    sustained-error rule; window 11: 0.14% and 0.10%; window 12: 0.25% and
    0.22%). `frames_compressed` / `frames_stretched` stay at a few hundred ppm
    of `frames_decoded` in steady state, more while a burst drains;
-   `playout_reported_offset_ms` rises after a burst (at most ~590 ms) and
-   comes back toward 120-220 ms within about a minute. `playout_underruns` is 0 or rare
-   (windows 11-12: 4-5 in 8 min), every `audio_playout_underrun` has
+   `playout_reported_offset_ms` rises after a burst (at most ~620 ms) and
+   comes back toward 150-250 ms within about a minute. `playout_underruns` is 0 or rare
+   (windows 11-12 at 120 ms: 4-5 in 8 min), every `audio_playout_underrun` has
    `late_ms` matching a Wi-Fi spike, and `playout_depth_min_ms` stays well
-   above 0. `playout_offset_ms` sits above 120 ms by about the phone's group
+   above 0. `playout_offset_ms` sits above 150 ms by about the phone's group
    span; that is the real delay, and the video hold follows
    `playout_reported_offset_ms`. No `video_hold_capped` (the cap is 700 ms)
    and no `audio_stall_bypass`. `video_pacing` is "phone", `missed_slots` stays

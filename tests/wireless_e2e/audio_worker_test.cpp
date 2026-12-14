@@ -293,7 +293,7 @@ std::vector<std::string> split_lines(const std::string& text) {
 }
 
 // #230 (owner rule 2026-11-23: audio must not drop sound on either transport):
-// wireless plays lossless like wired, at its own 120 ms depth, with the drift
+// wireless plays lossless like wired, at its own 150 ms depth, with the drift
 // policy enabled (playout requires it) but never trimming, and catch-up off.
 TEST(WirelessAudioWorker, WirelessConfigIsLossless) {
     const auto config = wr::audio_config(audio::SinkBackend::pulse);
@@ -1142,7 +1142,7 @@ struct CollectedTelemetry final {
     }
 };
 
-// The production wireless policy (wr::audio_config(): playout, 120 ms) and
+// The production wireless policy (wr::audio_config(): playout, 150 ms) and
 // credit window, with write completions kept in the test instead of stdout.
 [[nodiscard]] audio::RouterConfig quiet_wireless_config() {
     auto config = wr::audio_config(audio::SinkBackend::pulse);
@@ -1570,7 +1570,7 @@ TEST(WirelessAudioWorker, PlayoutReplaysWindow9AndASpikeLosslesslyThroughTheWork
     EXPECT_NE(timing.find("\"frames_trimmed\":0,"), std::string::npos) << timing;
     EXPECT_NE(timing.find("\"frames_silence\":0,"), std::string::npos) << timing;
     EXPECT_NE(timing.find("\"frames_skipped\":0,"), std::string::npos) << timing;
-    EXPECT_NE(timing.find("\"playout_target_ms\":120,"), std::string::npos) << timing;
+    EXPECT_NE(timing.find("\"playout_target_ms\":150,"), std::string::npos) << timing;
     EXPECT_NE(timing.find("\"playout_underruns\":0,"), std::string::npos) << timing;
     EXPECT_NE(timing.find("\"credit_window\":4,"), std::string::npos) << timing;
     EXPECT_NE(timing.find("\"max_arrival_burst\":"), std::string::npos) << timing;
@@ -1606,14 +1606,14 @@ TEST(WirelessAudioWorker, PlayoutDroughtBeyondTheBufferUnderrunsAndContinues) {
 TEST(WirelessAudioWorker, VideoDelayMatchesTheAudioPlayoutDepthByDefault) {
     // Before audio anchors, "match" holds video for the configured depth; the
     // runtime then follows the audio's playout offset (see the burst test).
-    EXPECT_EQ(wr::video_delay(std::nullopt, 120), std::chrono::milliseconds{120});
-    EXPECT_EQ(wr::video_delay(std::int64_t{0}, 120), std::chrono::milliseconds{0});
+    EXPECT_EQ(wr::video_delay(std::nullopt, 150), std::chrono::milliseconds{150});
+    EXPECT_EQ(wr::video_delay(std::int64_t{0}, 150), std::chrono::milliseconds{0});
     EXPECT_EQ(wr::video_delay(std::nullopt, 0), std::chrono::milliseconds{0});
     const auto config = wr::audio_config();
     EXPECT_TRUE(config.playout.enabled);
     EXPECT_EQ(config.playout.depth, audio::kWirelessPlayoutDepth);
     EXPECT_EQ(wr::video_delay(std::nullopt, audio::kWirelessPlayoutDepth.count / 1'000'000),
-              std::chrono::milliseconds{120});
+              std::chrono::milliseconds{150});
     // Zero restores the arrival model.
     EXPECT_FALSE(wr::audio_config(audio::SinkBackend::pulse, aa::core::Nanoseconds{0},
                                   aa::core::Nanoseconds{0}).playout.enabled);
@@ -1628,12 +1628,12 @@ TEST(WirelessAudioWorker, PlayoutCoalescedBurstsThroughTheWorkerAreNotTrimmed) {
         return second >= 8 && second < 10 ? std::int64_t{120} : std::int64_t{20};
     }, 3);
     ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
-    // N1: the audio really plays two chunk periods later than the 120 ms
+    // N1: the audio really plays two chunk periods later than the 150 ms
     // buffer (the anchor was a group's late first chunk), and the wireless
-    // video hold follows that delay instead of staying at 120 ms.
-    EXPECT_NEAR(static_cast<double>(replay.playout_offset), 120e6 + 2 * static_cast<double>(kChunkNs), 2e6);
+    // video hold follows that delay instead of staying at 150 ms.
+    EXPECT_NEAR(static_cast<double>(replay.playout_offset), 150e6 + 2 * static_cast<double>(kChunkNs), 2e6);
     EXPECT_EQ(replay.offset_after_reset.count(), 0);
-    EXPECT_EQ(replay.hold_after_reset, std::chrono::milliseconds{120});
+    EXPECT_EQ(replay.hold_after_reset, std::chrono::milliseconds{150});
     EXPECT_GE(replay.max_unacked_held, 3U);
     EXPECT_GE(replay.stats.max_arrival_burst, 3U);
     EXPECT_EQ(replay.stats.frames_trimmed, 0U);
@@ -1912,7 +1912,7 @@ TEST(WirelessAudioWorker, LosslessPlayoutKeepsEveryFrameOfABurstAfterADrought) {
 // #230: the emergency bound is wireless's too. A burst whose last frames would
 // play more than 2 s after their content time loses exactly those, counted as
 // overflow and nothing else; up to the bound nothing is lost. The router with the
-// production wireless policy; chunk n of a burst is 120 ms + n x 42.67 ms deep.
+// production wireless policy; chunk n of a burst is 150 ms + n x 42.67 ms deep.
 TEST(WirelessAudioWorker, LosslessPlayoutCutsOnlyBeyondTheEmergencyBound) {
     auto config = quiet_wireless_config();
     ASSERT_EQ(config.playout.emergency_backlog, aa::core::Nanoseconds{2'000'000'000LL});
@@ -1934,8 +1934,8 @@ TEST(WirelessAudioWorker, LosslessPlayoutCutsOnlyBeyondTheEmergencyBound) {
         }
         return false;
     };
-    // 120 + 43 x 42.67 = 1,955 ms: the 44th chunk still ends within 2 s.
-    for (int k = 0; k < 44; ++k) { ASSERT_TRUE(media()) << k; }
+    // 150 + 42 x 42.67 = 1,942 ms: the 43rd chunk still ends within 2 s (1,985 ms).
+    for (int k = 0; k < 43; ++k) { ASSERT_TRUE(media()) << k; }
     EXPECT_EQ(router.report().stats.playout_overflows, 0U);
     EXPECT_EQ(router.report().stats.frames_trimmed, 0U);
     EXPECT_EQ(router.report().stats.frames_shed, 0U);
@@ -1949,8 +1949,8 @@ TEST(WirelessAudioWorker, LosslessPlayoutCutsOnlyBeyondTheEmergencyBound) {
     EXPECT_EQ(stats.frames_caught_up, 0U);
     EXPECT_EQ(stats.frames_decoded, stats.frames_retained + stats.frames_trimmed);
     // What is kept is two seconds deep at most.
-    // (2 s less the 120 ms depth the burst started from, at 48 kHz).
-    EXPECT_GT(stats.frames_output, 90'000U);
+    // (2 s less the 150 ms depth the burst started from, at 48 kHz = 88,800).
+    EXPECT_GT(stats.frames_output, 88'000U);
     EXPECT_LE(*stats.playout_depth_max, aa::core::Nanoseconds{2'000'000'000LL + kChunkNs});
 }
 
@@ -1991,7 +1991,7 @@ TEST(WirelessAudioWorker, CoveredSlotOfTheWriteInFlightIsItsPlannedSlot) {
 
 // #230, A/V: the deepest burst the phone can deliver over Wi-Fi is what it held
 // back, its credit window (4 chunks) and its 341 ms capture buffer (8): 12 chunks
-// at once, 120 ms + 11 x 42.67 ms = 589 ms deep. Lossless audio keeps them all,
+// at once, 150 ms + 11 x 42.67 ms = 619 ms deep. Lossless audio keeps them all,
 // so the hold follows to that depth under the 700 ms cap and a frame waits for
 // its audio. The production wireless worker, outlet and video hold wiring. The
 // drift rules shed it toward 350 ms and capped the hold at 400 ms.
@@ -2015,7 +2015,7 @@ TEST(WirelessAudioWorker, LosslessVideoHoldFollowsTheDeepestPhoneBurst) {
     aa::tools::configure_video_hold(media.video, audio,
         {audio::kWirelessPlayoutDepth.count / 1'000'000, 0, std::nullopt}, follow, fallback);
     ASSERT_TRUE(follow);
-    EXPECT_EQ(fallback, std::chrono::milliseconds{120});
+    EXPECT_EQ(fallback, std::chrono::milliseconds{150});
     const auto chunk = pcm_chunk_2048();
     const auto role = proto::ChannelRole::media_audio;
     const auto arrival = audio::AudioRenderWorker::monotonic_now().count;
@@ -2030,12 +2030,12 @@ TEST(WirelessAudioWorker, LosslessVideoHoldFollowsTheDeepestPhoneBurst) {
         content = arrival + 12'000'000 + static_cast<std::int64_t>(seq - 12) * kChunkNs;
         ASSERT_TRUE(audio.submit({{role, seq, {content}}, chunk}, {role, 0, seq, 7}));
         ASSERT_TRUE(audio.wait_idle(std::chrono::steady_clock::now() + std::chrono::seconds{2}));
-        if (audio.playout_offset_at({content}) > std::chrono::milliseconds{560}) { break; }
+        if (audio.playout_offset_at({content}) > std::chrono::milliseconds{590}) { break; }
     }
-    ASSERT_GT(audio.playout_offset_at({content}), std::chrono::milliseconds{560});
-    ASSERT_LT(audio.playout_offset_at({content}), std::chrono::milliseconds{600});
+    ASSERT_GT(audio.playout_offset_at({content}), std::chrono::milliseconds{590});
+    ASSERT_LT(audio.playout_offset_at({content}), std::chrono::milliseconds{630});
     ASSERT_TRUE(media.video.on_message({{proto::ChannelRole::video, 1, {content}}, wiredtest::kVideoIdr}));
-    now += std::chrono::milliseconds{540};
+    now += std::chrono::milliseconds{570};
     ASSERT_TRUE(media.video.release_held());
     EXPECT_EQ(media.video.delayed_units(), 1U); // still held: its audio plays later
     now += std::chrono::milliseconds{60};
@@ -2055,7 +2055,13 @@ TEST(WirelessAudioWorker, LosslessVideoHoldFollowsTheDeepestPhoneBurst) {
 // mid-run, so the offset climbs by three chunk periods and is absorbed at half
 // rate. Sampling the newest write instead held frames for later audio.
 TEST(WirelessAudioWorker, VideoHoldIsTheOffsetOfTheAudioItPairsWithWhileTheOffsetMoves) {
-    const auto replay = replay_through_worker(16, [](std::int64_t) { return std::int64_t{20}; }, 1, 4, 6);
+    // At 150 ms depth, a 3-chunk group delay (128 ms) stays inside the buffer;
+    // a brief RTT bump at second 6 triggers the re-anchor on the group of 4 so
+    // the offset climbs by three chunk periods (> 100 ms) and is absorbed at
+    // half rate.
+    const auto replay = replay_through_worker(16, [](std::int64_t second) {
+        return second == 6 ? std::int64_t{100} : std::int64_t{20};
+    }, 1, 4, 6);
     ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
     std::size_t compared = 0;
     std::int64_t worst = 0;
@@ -2704,14 +2710,14 @@ TEST(WirelessAudioWorker, VideoClockStepsFenceTheOffsetWithoutChangingPcm) {
 // one 200 ms back, and a new video session. Each window is either withheld or
 // the skew at equal phone times.
 //
-// #259: the burst's frames come 400 ms after their phone times, after their
+// #259: the burst's frames come 450 ms after their phone times, after their
 // audio has played. They and the bare (not self-configuring) slices behind
 // them are dropped until the phone's fresh SPS + PPS + IDR, its answer to the
 // late-video IDR request (this replay has no request hook, so it comes on a
-// schedule, at 26.6 s). Every other frame is shown.
+// schedule, at 26.65 s). Every other frame is shown.
 TEST(WirelessAudioWorker, VideoOnlyReanchorsAreWithheldOrTrue) {
     constexpr std::int64_t kResume = 26'000'000'000;
-    constexpr std::int64_t kFreshKeyAt = 26'600'000'000;
+    constexpr std::int64_t kFreshKeyAt = 26'650'000'000;
     std::uint64_t previous = 0;
     std::array<bool, 5> done{};
     std::size_t before_gap = 0, skipped = 0, after_key = 0;
@@ -2719,7 +2725,7 @@ TEST(WirelessAudioWorker, VideoOnlyReanchorsAreWithheldOrTrue) {
                                        [&](std::int64_t at, std::uint64_t phone) {
         VideoHop hop;
         hop.arrives = at < 20'000'000'000 || at >= kResume;
-        if (at >= kResume && at < 26'400'000'000) { hop.late = 26'400'000'000 - at; }
+        if (at >= kResume && at < 26'450'000'000) { hop.late = 26'450'000'000 - at; }
         // The first frame from `when` on.
         const auto once = [&](std::size_t event, std::int64_t when) {
             return at >= when && !std::exchange(done[event], true);

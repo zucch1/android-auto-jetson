@@ -5,8 +5,8 @@
 # ///
 """Wireless playout keeps the signed A/V contract honest (credit window + playout, 2026-11-20).
 
-The receiver plays wireless audio on a playout clock 120 ms behind arrival and
-holds video for the same 120 ms. audio_write_completed reports the content's
+The receiver plays wireless audio on a playout clock 150 ms behind arrival and
+holds video for the same 150 ms. audio_write_completed reports the content's
 arrival-clock schedule (scheduled_ns) plus playout_offset_ns, so its
 presented - scheduled latency includes the buffer, exactly as the display's
 paint latency includes the video hold. This drives the real A/V pairing
@@ -20,10 +20,10 @@ with that model:
   by it (F9);
 - a phone delivering audio in groups of B (window 11: max_arrival_burst 5;
   it captures in real time, so a group's chunks are late, its last on time)
-  makes audio play (B - 1) chunk periods after the 120 ms buffer. The
+  makes audio play (B - 1) chunk periods after the 150 ms buffer. The
   receiver reports that as the offset and holds video for it (N1): the gates
-  hold for B = 2..5, while a fixed 120 ms hold fails them from B = 3;
-- video not held: the contract sees the 120 ms audio lag and fails, so the
+  hold for B = 2..5, while a fixed 150 ms hold fails them from B = 3;
+- video not held: the contract sees the 150 ms audio lag and fails, so the
   offset is never hidden;
 - the record without playout_offset_ns (wired) is judged exactly as before.
 """
@@ -37,7 +37,7 @@ from pathlib import Path
 
 CHUNK_NS = 2048 * 1_000_000_000 // 48000  # one A26 media chunk, 42.67 ms
 FRAME_NS = 1_000_000_000 // 30
-DEPTH_NS = 120_000_000
+DEPTH_NS = 150_000_000
 SINK_NS = 2_000_000    # sink handoff to playback slot
 PAINT_NS = 9_000_000   # decode + paint after release
 START_NS = 1_000_000_000
@@ -293,7 +293,7 @@ def main() -> int:
         assert result["signed_p50_ms"] < -100, result
 
     # N1: grouped delivery, video held for the reported offset versus a fixed
-    # 120 ms.
+    # 150 ms.
     for burst in (2, 3, 4, 5):
         audio, offset = burst_audio_events(70, burst)
         followed = video_events(66, False, offset, random.Random(burst))
@@ -415,16 +415,17 @@ def main() -> int:
     clipped = judge(smoke, contract, burst_audio, outlet_video(66, burst_audio, new_outlet=True), "drive_episode")
     assert not clipped["passed"] and clipped["abs_max_ms"] > 150.0, clipped
 
-    # Wireless lossless playout (#230): the deepest burst the phone can deliver
-    # after a Wi-Fi drought is its credit window (4 chunks) plus its 341 ms
-    # capture buffer (8 chunks), 12 chunks at once: 120 ms + 11 chunks = 589 ms.
-    # The drift rules shed it under a 400 ms hold cap; lossless keeps it and the
-    # hold follows it under the lossless cap, in sync all the while it drains.
+    # Wireless lossless playout (#230, #186): the deepest burst the phone can
+    # deliver after a Wi-Fi drought is its credit window (4 chunks) plus its
+    # 341 ms capture buffer (8 chunks), 12 chunks at once: 150 ms + 11 chunks =
+    # 619 ms. The drift rules shed it under a 400 ms hold cap; lossless keeps it
+    # and the hold follows it under the lossless cap, in sync all the while it
+    # drains.
     wireless_depth = default_depth(root, "kWirelessPlayoutDepth")
     assert wireless_depth == DEPTH_NS, wireless_depth
     wifi_audio = lossless_backlog_audio_events(70, wireless_depth, burst=12)
     wifi_peak = max(a["playout_offset_ns"] for a in wifi_audio)
-    assert HOLD_CAP_NS < wifi_peak <= wired_cap - 100_000_000, wifi_peak
+    assert HOLD_CAP_NS < wifi_peak <= wired_cap - 80_000_000, wifi_peak
     for clause in ("drive_episode", "soak_rate"):
         res = judge(smoke, contract, wifi_audio,
                     outlet_video(66, wifi_audio, new_outlet=True, cap=wired_cap), clause)

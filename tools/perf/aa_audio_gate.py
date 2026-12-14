@@ -4,8 +4,8 @@
 Wired keeps the lifetime max write lateness (``audio_latency_ms``) at or under
 200 ms. Wireless gets its own gate:
 
-* ``audio_latency_ms`` at or under 300 ms (the 120 ms Wi-Fi playout depth puts
-  the lifetime peak near 170-205 ms within the first seconds of a session);
+* ``audio_latency_ms`` at or under 300 ms (the 150 ms Wi-Fi playout depth puts
+  the lifetime peak near 200-235 ms within the first seconds of a session);
 * zero lost audio: no sink-stall dropout or unrecovered stall, no catch-up, no
   playout overflow, no stop discard and no trimmed frame
   (``audio_loss_sources`` == 0, every component known; a proven loss fails

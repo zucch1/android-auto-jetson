@@ -55,8 +55,8 @@ constexpr std::int64_t kPlayoutSustainNs = 2'000'000'000;
 constexpr std::int64_t kPlayoutRecoverySustainNs = 250'000'000;
 constexpr std::int64_t kPlayoutRecoveryNs = 4'000'000'000;
 constexpr std::int64_t kPlayoutRecoveryWindowNs = 500'000'000;
-// Shed a backlog whose shallowest chunk is this far above the depth (350 ms
-// at the 120 ms default), so the offset stays under the 400 ms video hold cap.
+// Shed a backlog whose shallowest chunk is this far above the depth, capped at
+// 350 ms below so the offset stays under the 400 ms video hold cap.
 constexpr std::int64_t kPlayoutShedAboveNs = 230'000'000;
 // ... but never above 350 ms (a 180 ms depth would put 410 ms above the cap).
 constexpr std::int64_t kPlayoutShedCeilingNs = 350'000'000;

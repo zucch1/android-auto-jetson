@@ -57,7 +57,7 @@ public:
         std::optional<std::int64_t> wireless_video_delay_ms{};  // absent: match
         std::uint32_t wireless_video_max_unacked{4};
         // For validation only: a fixed video hold > 0 needs a playout buffer.
-        std::int64_t wireless_audio_playout_ms{120};
+        std::int64_t wireless_audio_playout_ms{150};
         IdrRecoveryStrategy wired_idr_recovery{IdrRecoveryStrategy::auto_escalate};
         bool wired_video_pacing{false};
         std::optional<std::int64_t> wired_video_delay_ms{};

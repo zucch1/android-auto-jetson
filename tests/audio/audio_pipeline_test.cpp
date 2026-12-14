@@ -4879,7 +4879,7 @@ TEST_F(AudioPipelineRoute, Window9RoundTripsCostTheStopAndWaitArrivalModelTrimsA
 // Credit window + playout (owner decision 2026-11-20). With the wireless
 // credit window the phone never waits for a round trip under 4 x 42.67 ms, so
 // a spike delays arrivals by its one-way time instead of stalling the phone,
-// and the 120 ms playout buffer absorbs that. Windows 8 and 9's recorded round
+// and the 150 ms playout buffer absorbs that. Windows 8 and 9's recorded round
 // trips then play every decoded frame: nothing trimmed, no gap silence, no
 // underrun, one anchor.
 TEST_F(AudioPipelineRoute, PlayoutWithCreditWindowPlaysWindow8And9Losslessly) {
@@ -4902,7 +4902,7 @@ TEST_F(AudioPipelineRoute, PlayoutWithCreditWindowPlaysWindow8And9Losslessly) {
 }
 
 // Synthetic Wi-Fi spikes inside the buffer: round trips of 83-150 ms for 1-2 s
-// on a 20 ms link (one-way excursion <= 65 ms < 120 ms) cost nothing.
+// on a 20 ms link (one-way excursion <= 65 ms < 150 ms) cost nothing.
 TEST_F(AudioPipelineRoute, PlayoutAbsorbsRoundTripSpikesInsideTheBuffer) {
     for (const auto& [spike_ms, spike_s] : std::vector<std::pair<std::int64_t, std::int64_t>>{
              {83, 1}, {83, 2}, {120, 1}, {150, 1}, {150, 2}}) {
@@ -4989,16 +4989,17 @@ TEST_F(AudioPipelineRoute, PlayoutCoalescedBurstsAreNotTrimmed) {
 // padded run must then play: a cached pad re-applied to the advancing cursor
 // wrote pad silence forever.
 TEST_F(AudioPipelineRoute, PlayoutPadForASustainedSlowerPathPlaysTheRun) {
+    // One-way +135 ms for good leaves 15 ms of buffer at the 150 ms depth.
     const auto run = run_playout_loop(30, [](std::int64_t second) {
-        return second >= 5 ? std::int64_t{230} : std::int64_t{20};
+        return second >= 5 ? std::int64_t{290} : std::int64_t{20};
     }, 8U /* AudioCreditPolicy::kMaxWindow */);
     ASSERT_FALSE(run.failure);
     EXPECT_GT(run.stats.frames_padded, 0U);
     EXPECT_EQ(run.stats.playout_underruns, 0U);
     EXPECT_EQ(run.stats.frames_trimmed, 0U);
     EXPECT_EQ(run.stats.frames_retained, run.stats.frames_decoded);
-    // Padding is bounded: it restores the buffer, then stops.
-    EXPECT_LE(run.stats.frames_padded, 48U * 50U);
+    // Padding is bounded: it restores the buffer toward half depth (75 ms), then stops.
+    EXPECT_LE(run.stats.frames_padded, 48U * 65U);
     expect_monotonic_content_schedule(run, "pad");
 }
 
@@ -5134,9 +5135,9 @@ TEST_F(AudioPipelineRoute, PlayoutOffsetIsTheDelayFromOnTimeContentUnderBursts) 
 // path then thins the buffer to an underrun.
 TEST_F(AudioPipelineRoute, PlayoutPadForASustainedSlowerPathWorksWhileThePhoneBursts) {
     for (const std::uint64_t burst : {3U, 4U}) {
-        // One-way +105 ms for good leaves the latest chunk 15 ms of buffer.
+        // One-way +135 ms for good leaves the latest chunk 15 ms of buffer.
         const auto run = run_playout_loop(40, [](std::int64_t second) {
-            return second >= 5 ? std::int64_t{230} : std::int64_t{20};
+            return second >= 5 ? std::int64_t{290} : std::int64_t{20};
         }, 8U /* AudioCreditPolicy::kMaxWindow */, aa::audio::kWirelessPlayoutDepth, burst);
         const auto label = "burst " + std::to_string(burst);
         ASSERT_FALSE(run.failure) << label;
@@ -5275,7 +5276,7 @@ TEST_F(AudioPipelineRoute, PlayoutShedKeepsTheOffsetUnderTheCapWhileThePhoneBurs
                 above += completion.scheduled_end.count - completion.scheduled.count;
             }
         }
-        EXPECT_LE(excess, 60'000'000) << label;
+        EXPECT_LE(excess, 70'000'000) << label;
         EXPECT_LE(above, 900'000'000) << label;
         expect_monotonic_content_schedule(run, label.c_str());
     }
@@ -5531,7 +5532,7 @@ TEST_F(AudioPipelineRoute, PlayoutResumeAfterAPauseReanchorsWithoutUnderrun) {
     const auto& stats = route.report().stats;
     EXPECT_EQ(stats.playout_underruns, 0U);
     EXPECT_EQ(stats.playout_anchors, 2U);
-    // The hole is the pause less the buffer that was still queued: 3 s - 120 ms.
+    // The hole is the pause less the buffer that was still queued: 3 s - 150 ms.
     EXPECT_GT(stats.frames_skipped, 48000U * 28 / 10);
     const auto depth_frames = static_cast<std::uint64_t>(aa::audio::kWirelessPlayoutDepth.count) * 48 / 1'000'000;
     EXPECT_LE(stats.frames_silence, depth_frames + 1);
