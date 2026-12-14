@@ -254,6 +254,10 @@ core::Result<void> ControlService::revoke_phone(const Registered& active, core::
     const auto forgotten = phones_.forget(phone);
     const bool landed = forgotten || forgotten.error().code() == ErrorCode::trust_store_not_durable;
     if (!landed) return forgotten.error();
+    if (selection_ && selection_->phone == phone) publish_projection_stop(active.consumer);
+    for (auto& [transport, phones] : attached_) {
+        if (std::erase(phones, phone)) events_.emit(PhonesChanged{});
+    }
     if (store_retraction) {
         *store_retraction = forgotten.has_value() ? StoreRetraction::durable : StoreRetraction::not_durable;
     }

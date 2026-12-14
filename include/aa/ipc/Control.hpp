@@ -71,6 +71,8 @@ enum class ControlMethod {
     get_grant,
     release_all,
     resume_grants,
+    start_session,
+    list_attached_phones,
 };
 
 // Stable wire names (the D-Bus introspection contract).
@@ -125,6 +127,8 @@ enum class ControlMethod {
     case ControlMethod::get_grant: return "GetGrant";
     case ControlMethod::release_all: return "ReleaseAll";
     case ControlMethod::resume_grants: return "ResumeGrants";
+    case ControlMethod::start_session: return "StartSession";
+    case ControlMethod::list_attached_phones: return "ListAttachedPhones";
     }
     return {};
 }

@@ -410,6 +410,24 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         }
         return from_durable_write(service.reset_runtime_setting(sender, name.value()));
     }
+    case dbus_contract::kStartSessionIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto transport = cursor.read_string();
+        const auto phone = cursor.read_u64();
+        if (!incarnation || !transport || !phone || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_void(service.start_session(sender, incarnation.value(), transport.value(),
+                                               core::PhoneId{phone.value()}));
+    }
+    case dbus_contract::kListAttachedPhonesIndex: {
+        if (!body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto listed = service.list_attached_phones(sender);
+        return listed ? ok(listed.value())
+                      : error_reply(error_name_for(listed.error().code()), listed.error().message());
+    }
     case dbus_contract::kGetResourcesIndex: {
         if (!body_consumed(cursor)) {
             return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");

@@ -182,7 +182,7 @@ struct SupervisorPorts final {
     std::function<void()> stop_wired;
     std::function<void()> wired_idr;
     // Blocking wireless projection. Returns its exit status.
-    std::function<int(const WirelessKeep&)> run_wireless;
+    std::function<int(const WirelessKeep&, const std::optional<trust::TransportIdentity>&)> run_wireless;
     // True while a wireless run waits with no session and no bootstrap.
     std::function<bool()> wireless_idle;
     std::function<void()> release_media;
@@ -223,10 +223,16 @@ public:
             ports_.report("session bus dispatch", cycled.error().code());
             return 1;
         }
-        auto& policy = ports_.policy;
+        // Both modes read the answers this turn's bus calls produced and
+        // settle live settings before dispatching (review of #439 round 2).
         if (ports_.worker_status) (void)ports_.worker_status();
-        const auto state = ports_.service().state();
         if (auto* apply = ports_.service().live_apply()) apply->tick(ports_.service().viewport(), now());
+        // Installation-managed requests never enter standalone arbitration.
+        if (ports_.service().resource_grants()) {
+            return step_managed();
+        }
+        auto& policy = ports_.policy;
+        const auto state = ports_.service().state();
         const bool wants = state.consumer.value && policy.ready &&
                            state.projection == ipc::ProjectionState::projecting;
         if (!wants) {
@@ -289,7 +295,7 @@ public:
                 [this, consumer](ipc::StateSnapshot current,
                                  const std::optional<trust::TransportIdentity>& admitted) {
                     return keep_wireless(consumer, current, admitted);
-                });
+                }, std::nullopt);
             policy.active_transport.reset();
             arbiter_.wireless_finished(result != 0, now());
             const auto after = ports_.service().state();
@@ -318,6 +324,91 @@ public:
     [[nodiscard]] const std::optional<WiredCandidate>& wired() const noexcept { return wired_; }
 
 private:
+    void scan_managed_usb() {
+        const auto time = now();
+        if (time < next_scan_) return;
+        next_scan_ = time + arbiter_.policy().scan_interval;
+        attached_ = ports_.scan_wired(std::nullopt);
+        std::vector<core::PhoneId> phones;
+        for (const auto& candidate : attached_) phones.push_back(candidate.phone);
+        ports_.service().observe_phones(ipc::ProjectionTransport::wired, std::move(phones));
+    }
+
+    std::optional<int> step_managed() {
+        auto& service = ports_.service();
+        auto& active = ports_.policy.active_transport;
+        scan_managed_usb();
+        const auto selected = service.selected_session();
+        const auto& approved = ports_.approved();
+        if (wired_) {
+            if (selected != worker_selection_ || !approved_phone(approved, wired_->phone)) {
+                ports_.stop_wired();
+            } else if (ports_.wired_running()) {
+                if (service.consume_idr_recovery_request()) ports_.wired_idr();
+                return std::nullopt;
+            }
+            service.end_session(*worker_selection_);
+            worker_selection_.reset();
+            wired_.reset();
+            active.reset();
+            return std::nullopt;
+        }
+        if (!selected) return std::nullopt;
+        const auto entry = std::find_if(approved.begin(), approved.end(), [&](const auto& row) {
+            return row.phone_id == selected->phone;
+        });
+        if (entry == approved.end()) {
+            service.end_session(*selected);
+            return std::nullopt;
+        }
+        if (selected->transport == ipc::ProjectionTransport::wired) {
+            const auto candidate = std::find_if(attached_.begin(), attached_.end(), [&](const auto& row) {
+                return row.phone == selected->phone;
+            });
+            if (candidate == attached_.end()) return std::nullopt;
+            if (!ports_.start_wired(*candidate)) {
+                service.end_session(*selected);
+                ports_.report("wired projection worker", ErrorCode::transport_unavailable);
+                return std::nullopt;
+            }
+            wired_ = *candidate;
+            worker_selection_ = selected;
+            active = selected->transport;
+            return std::nullopt;
+        }
+
+        // Copy before dispatching bus calls that can invalidate the store.
+        const auto identity = entry->identity;
+        if (!std::holds_alternative<trust::WirelessIdentity>(identity)) {
+            service.end_session(*selected);
+            return std::nullopt;
+        }
+        const auto key = trust::identity_key(identity);
+        bool observed = false;
+        active = selected->transport;
+        const auto result = ports_.run_wireless(
+            [&](ipc::StateSnapshot, const std::optional<trust::TransportIdentity>& admitted) {
+                if (service.selected_session() != selected) return false;
+                scan_managed_usb();
+                const auto& current = ports_.approved();
+                const bool still_approved = std::any_of(current.begin(), current.end(), [&](const auto& row) {
+                    return row.phone_id == selected->phone && trust::identity_key(row.identity) == key;
+                });
+                if (!still_approved || (admitted && trust::identity_key(*admitted) != key)) return false;
+                if (observed != admitted.has_value()) {
+                    observed = admitted.has_value();
+                    if (observed) service.observe_phones(selected->transport, {selected->phone});
+                    else service.observe_phones(selected->transport, {});
+                }
+                return true;
+            }, identity);
+        service.observe_phones(selected->transport, {});
+        active.reset();
+        service.end_session(*selected);
+        if (result != 0 && !ports_.process_running()) return result;
+        return std::nullopt;
+    }
+
     [[nodiscard]] Clock::time_point now() const {
         return ports_.now ? ports_.now() : Clock::now();
     }
@@ -397,6 +488,8 @@ private:
     TransportArbiter arbiter_;
     std::optional<core::ConsumerId> request_{};
     std::optional<WiredCandidate> wired_{};
+    std::optional<ipc::SessionSelection> worker_selection_{};
+    std::vector<WiredCandidate> attached_{};
     std::optional<WiredCandidate> last_wired_{};
     Clock::time_point next_scan_{};
     bool restart_requested_{};

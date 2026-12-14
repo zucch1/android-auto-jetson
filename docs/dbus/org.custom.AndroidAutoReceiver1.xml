@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.16.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.17.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -407,6 +407,18 @@
       <arg name="state" type="s"/>
       <arg name="reason" type="s"/>
     </signal>
+
+    <!-- 1.17.0 (#269). Managed, active consumer only. Zero clears selection.
+         Attached rows contain only phone_id and transport. -->
+    <method name="StartSession">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="transport" type="s" direction="in"/>
+      <arg name="phone_id" type="t" direction="in"/>
+    </method>
+    <method name="ListAttachedPhones">
+      <arg name="phones" type="aa{ss}" direction="out"/>
+    </method>
+    <signal name="PhonesChanged"/>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->
     <property name="ContractSemVer" type="s" access="read"/>

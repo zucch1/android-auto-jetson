@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.10.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.16.0`)
+- **Contract version:** `1.11.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.17.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.7.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.10.0` covers receiver `1.16.0` and helper `1.7.0`, including the test-only installation boundary and the [resource grant core](#resource-grants) (#269).
+Document version `1.11.0` covers receiver `1.17.0` and helper `1.7.0`, including [managed session selection](#managed-session-selection) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.16.0` |
+| Contract SemVer | `1.17.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -107,6 +107,8 @@ Receiver `1.16.0` (#269, row 3) adds the [resource grant core](#resource-grants)
 | `SetDisplayDescription` | `a{ss}` | `` | Replaces the consumer's screen description fields. Applies at the next phone session. |
 | `SetNavigationFocus` | `s` | `` | `1.14.0`. Choose `phone` or `head_unit` for spoken guidance. |
 | `GetNavigationFocus` | `` | `a{ss}` | `1.14.0`. Read [navigation focus](#navigation-focus) policy and latest phone intent. |
+| `StartSession` | `tst` | `` | `1.17.0` (#269). Select an approved phone by receiver incarnation, transport and phone ID. Zero clears selection. |
+| `ListAttachedPhones` | `` | `aa{ss}` | `1.17.0` (#269). Return currently observed approved phones. Each row contains only `phone_id` (decimal) and `transport`. |
 | `GetResources` | `` | `a{ss}` | `1.16.0` (#269). Read per-resource grant state, `want_id`, remaining deadline, and raised barrier generation tied to `incarnation` and `registration`. |
 | `GrantResource` | `tstta{ss}` | `t` | `1.16.0` (#269). Conditionally grant `(incarnation, resource, want_id, replaces, terms)` and return the strictly increasing per-resource grant number. |
 | `RefuseResource` | `tsts` | `` | `1.16.0` (#269). Refuse a pending `want_id` with a closed-set refusal reason (`busy`, `user_declined`, `not_now`, `sleeping`, `policy`). |
@@ -142,6 +144,7 @@ Keys marked *extended* are only in `GetExtendedCapabilities`.
 | `display.description` | *Extended.* `true` when the display description methods are available. |
 | `navigation.focus` | *Extended.* `true` supports navigation focus on wired and wireless. |
 | `resources.mode` | *Extended.* `standalone` (since `1.15.0`; default) or `managed` (row-2 test admission only until row 10). |
+| `resources.start_session` | *Extended.* `true` when managed session selection and attachment reporting are available (`1.17.0`). |
 | `resources.control` | *Extended.* `true` when the managed resource grant core is active (`1.16.0`). |
 | `resources.incarnation` | *Extended.* Random non-zero 64-bit decimal receiver incarnation for managed grant calls (G1). |
 | `resources.wifi` | *Extended.* `true` when the `wifi` resource slot is exposed in managed mode. |
@@ -272,6 +275,8 @@ The `*` fields are `density`, `real_density`, `pixel_aspect_ratio_e4`, `width_ma
 
 ### Resource grants
 
+Receiver `1.17.0` adds [managed session selection](#managed-session-selection) to the grant model.
+
 Since `1.16.0` (#269, `docs/resource-handoff.md` §2, row 3), `ResourceModePolicy` (`include/aa/ipc/ResourceGrants.hpp`) is filled from the row-2 installation mode source (`include/aa/config/InstallationMode.hpp`, `tools/mode/mode.py`). Production builds stay in `standalone`, where `GetExtendedCapabilities` reports `resources.mode=standalone`, every grant method fails with `Error.IllegalTransition`, and standalone behaviour is unchanged. Managed mode requires row-2 test admission (exercised with `tools/test-grantor/main.cpp`) until row 10, and refuses legacy `SetProjectionMode("projection_ready")` / `StartProjection` with `Error.IllegalTransition`.
 
 - **Identity and fencing (G1–G2):** Each managed receiver draws a random non-zero 64-bit `resources.incarnation`. Every grant call carries `incarnation`; a mismatch fails `Error.StaleIncarnation` without changing state. Grant numbers are strictly increasing per resource (`wifi`, `bluetooth`, `audio`, `screen`). Revocation closes admission at once; in-flight backend operations stay fenced by `(incarnation, registration, resource, grant, operation)` and late completions change no state and trigger cleanup hooks.
@@ -284,6 +289,34 @@ Since `1.16.0` (#269, `docs/resource-handoff.md` §2, row 3), `ResourceModePolic
 - **Conditional grants and replacement in progress (G7):** `GrantResource` requires exact `(want_id, replaces)` matching (0 when absent) and fails `Error.StaleState` otherwise. Replacing an active/acquiring hold puts the old hold into `revoking` with a pending replacement (`<r>.pending_grant` in `GetResources`, `state=pending_replacement` in `GetGrant`); the new grant's terms take effect only after the old hold is proven released. Explicit revocation, `ReleaseAll`, deadline expiry, or registration end cancels a pending replacement.
 - **Outcomes, owner loss, and same-connection re-registration (G8):** Owner loss or `UnregisterConsumer` retires all live grants with `registration_ended` and raises a fresh barrier generation. Re-registering — even from the same D-Bus connection — creates a new `registration` (`consumer_id`): retries naming an earlier registration's grant fail `Error.PeerUnauthorized`, unknown or zero grant numbers fail `Error.MalformedRequest`, and stale barriers fail `Error.StaleState`. The last 64 retired grants per registration remain queryable via `GetGrant`.
 - **Signals:** `ResourceChanged(incarnation, registration, resource, number, state, reason)` carries only closed-set state/reason tokens and numeric ids (no identifiers).
+
+#### Managed session selection
+
+In managed mode the active registered consumer alone calls `StartSession` and
+`ListAttachedPhones`. Feature-detect `resources.start_session` with
+`GetExtendedCapabilities`. Standalone refuses both calls with `Error.IllegalTransition`
+and retains its existing start and takeover behaviour.
+
+1. Subscribe to the empty `PhonesChanged` signal and read `ListAttachedPhones`.
+   Refresh after each change. Observations are redacted, deduplicated and separate
+   from the approval cache in `ListPhones`. A USB attachment or observed Bluetooth
+   peer never selects a phone, switches transports or interrupts a wireless wait.
+2. Lower the barrier and call `StartSession(incarnation, transport, phone_id)`
+   with `wired` or `wireless`. Wireless requires live `wifi` and `bluetooth` grants.
+   A stale incarnation returns `Error.StaleIncarnation`. A raised barrier or
+   missing grant returns `Error.StaleState`. An unknown transport, unapproved
+   phone or transport mismatch returns `Error.MalformedRequest`. Rejection
+   preserves the previous selection.
+3. Success acknowledges a request, including a wait for the named phone.
+   `projecting` indicates that request, without promising an established link.
+   Each new request replaces the previous one. Pass phone ID `0` with either
+   transport to clear it and wait without choosing a fallback. `StopProjection`,
+   forgetting the selected phone, registration loss, `ReleaseAll` or loss of a
+   required grant also fences pending work. A late completion cannot retire a
+   newer request. After a run ends a fresh start is required.
+
+Row 4 uses host simulations. Production managed startup stays disabled. Later
+rows supply hardware acquisition, named Bluetooth observation and media gates.
 
 ### Navigation focus
 
@@ -544,6 +577,7 @@ Both enrolment flows keep all user-facing prompts in infotainment. Neither flow 
 | `PairingCompleted` | `ts` | Terminal outcome for `request_id` (`1.2.0`, `pairing.outcomes`): `"approved"`, `"approved_commit_failed"`, `"not_durable"`, `"retracted"`, `"retraction_failed"`, `"rejected"`, `"cancelled"`, `"expired"`, or `"failed"`. Never carries identifiers or secrets. |
 | `StateChanged` | `st` | Mirrors `GetState`: `projection_state`, `consumer_id`. |
 | `DiagnosticEvent` | `sst` | Low-rate structured diagnostic: `severity` (`"info"`, `"warning"`, `"error"`), `event`, numeric `subject_id`. Never carries identifiers or secrets. |
+| `PhonesChanged` | `` | The attached set changed (`1.17.0`, #269). No arguments. The active consumer refreshes with `ListAttachedPhones`. |
 | `ResourceChanged` | `ttstss` | Resource grant state transition (`1.16.0`, `#269`): `incarnation`, `registration`, `resource`, `number`, `state`, `reason`. Never carries identifiers or secrets. |
 
 The wired receiver allows 30 seconds by default from link loss to active projection.
@@ -559,7 +593,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.16.0` |
+| `ContractSemVer` | `s` | `read` | `1.17.0` |
 
 ### Receiver Errors
 
@@ -570,13 +604,13 @@ Custom contract errors defined in `src/ipc/dbus_adapter/DispatchReply.hpp`:
 | `org.custom.AndroidAutoReceiver1.Error.UnsupportedContractMajor` | Caller addressed an unsupported `org.custom.AndroidAutoReceiverN` major version. |
 | `org.custom.AndroidAutoReceiver1.Error.PeerUnauthorized` | Caller UID mismatch, unowned consumer name, not the active consumer, or `GetPairingOutcome` queried with a `request_id` issued to a different registration. |
 | `org.custom.AndroidAutoReceiver1.Error.ConsumerRejected` | Another consumer is already registered, no consumer is registered, or pairing request/window already open or spent. |
-| `org.custom.AndroidAutoReceiver1.Error.MalformedRequest` | Zero or unknown `request_id` in `PairingGate` (`src/ipc/PairingGate.cpp`) or `GetPairingOutcome`. Not used for D-Bus signature or viewport-bounds errors. |
+| `org.custom.AndroidAutoReceiver1.Error.MalformedRequest` | Zero or unknown `request_id` in `PairingGate` (`src/ipc/PairingGate.cpp`) or `GetPairingOutcome`. Also returned for an invalid `StartSession` transport or a phone outside its approved transport. Not used for D-Bus signature or viewport-bounds errors. |
 | `org.custom.AndroidAutoReceiver1.Error.QueueFull` | Pending pairing table full (`8`), tracked revocation queue full (`256`), or gate-lifetime request budget spent (`64`; restart required). |
 | `org.custom.AndroidAutoReceiver1.Error.IllegalTransition` | Invalid state transition (e.g., `StartProjection` while projecting, `RequestIdrRecovery` while stopped or while no phone session is projecting video, including an active or degraded session whose video is not projecting). |
 | `org.custom.AndroidAutoReceiver1.Error.NotWiredCandidate` | `GetPairingCandidate` called on a request with no wired candidate (e.g., wireless request). Request stays pending. |
 | `org.custom.AndroidAutoReceiver1.Error.NotDurable` | A record was written and directory `fsync` failed. For wired `ConfirmPhonePairing`, the request is spent and approval is unconfirmed. For a video setter, re-read the choice. |
-| `org.custom.AndroidAutoReceiver1.Error.StaleIncarnation` | Grant call supplied an `incarnation` that does not match the current receiver incarnation (`1.16.0`, G1/G8). Changes nothing. |
-| `org.custom.AndroidAutoReceiver1.Error.StaleState` | Grant call did not match current state: raised barrier, mismatched barrier generation, mismatched `want_id` or `replaces`, or resource currently `revoking` or `unproven` (`1.16.0`, G3/G6/G7). |
+| `org.custom.AndroidAutoReceiver1.Error.StaleIncarnation` | A grant call or `StartSession` supplied an `incarnation` that does not match the current receiver incarnation (`1.16.0`, G1/G8). Changes nothing. |
+| `org.custom.AndroidAutoReceiver1.Error.StaleState` | A grant call or `StartSession` failed because of a raised barrier, missing wireless grant, mismatched barrier generation, mismatched `want_id` or `replaces`, or resource currently `revoking` or `unproven` (`1.16.0`, G3/G6/G7). |
 
 ### Wire Dispatch Errors
 

@@ -256,6 +256,8 @@ struct ControlBusClient::Impl final {
             }
             signal.event = std::move(event.value());
             signal.subject = subject.value();
+        } else if (message.member == "PhonesChanged") {
+            if (!cursor.done() || !message.signature.empty()) return;
         } else if (message.member == "ResourceChanged") {
             auto incarnation = cursor.read_u64();
             auto registration = cursor.read_u64();
@@ -1013,6 +1015,25 @@ core::Result<void> ControlBusClient::forget_phone(core::PhoneId phone) {
     MessageWriter body;
     body.put_u64(phone.value);
     return impl_->exchange_void("ForgetPhone", "t", body);
+}
+
+core::Result<void> ControlBusClient::start_session(
+    std::uint64_t incarnation, std::string_view transport, core::PhoneId phone) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation).put_string(transport).put_u64(phone.value);
+    return impl_->exchange_void("StartSession", "tst", body);
+}
+
+core::Result<std::vector<std::map<std::string, std::string>>> ControlBusClient::list_attached_phones() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("ListAttachedPhones", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    return parse_map_array_reply(reply.value().body);
 }
 
 core::Result<std::map<std::string, std::string>> ControlBusClient::get_resources() {

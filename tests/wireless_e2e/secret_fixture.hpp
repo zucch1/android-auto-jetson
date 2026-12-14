@@ -89,6 +89,8 @@ protected:
                     status << ipc::to_string(value.severity) << value.event << value.subject;
                 else if constexpr (std::is_same_v<T, ipc::StateChanged>)
                     status << ipc::to_string(value.projection) << value.consumer.value;
+                else if constexpr (std::is_same_v<T, ipc::PhonesChanged>)
+                    status << "PhonesChanged";
                 else if constexpr (std::is_same_v<T, ipc::ResourceChangedEvent>)
                     status << value.incarnation << value.registration.value
                            << ipc::to_string(value.resource) << value.number

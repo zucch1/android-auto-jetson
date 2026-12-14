@@ -201,6 +201,12 @@ public:
     [[nodiscard]] std::uint64_t barrier_generation() const noexcept { return barrier_generation_; }
     [[nodiscard]] bool barrier_raised() const noexcept { return barrier_raised_; }
     [[nodiscard]] ResourceState state_of(ResourceKind kind) const noexcept;
+    [[nodiscard]] bool permits_session(ResourceKind kind, core::ConsumerId owner) const noexcept {
+        const auto& s = slot(kind);
+        return !barrier_raised_ && s.owner == owner && !s.use_cleanup_pending &&
+               (s.state == ResourceState::granted || s.state == ResourceState::acquiring ||
+                s.state == ResourceState::active);
+    }
 
     void set_hooks(ResourceProofHooks* hooks) noexcept { hooks_ = hooks; }
     void set_emitter(EmitFn on_change) { on_change_ = std::move(on_change); }

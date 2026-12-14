@@ -4,6 +4,8 @@
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/ResourceGrants.hpp>
 
+#include "fakes.hpp"
+
 #include <gtest/gtest.h>
 
 #include <atomic>
@@ -915,13 +917,56 @@ TEST(ResourceGrants, StandaloneRefusesAllGrantMethodsAndKeepsLegacyCaps) {
               ErrorCode::session_illegal_transition);
     EXPECT_EQ(service.release_all(BusName{":1.10"}, 1, 1000, "sleep").error().code(),
               ErrorCode::session_illegal_transition);
+    EXPECT_EQ(service.start_session(BusName{":1.10"}, 1, "wired", {7}).error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(service.list_attached_phones(BusName{":1.10"}).error().code(),
+              ErrorCode::session_illegal_transition);
     EXPECT_EQ(service.resume_grants(BusName{":1.10"}, 1, 1).error().code(),
               ErrorCode::session_illegal_transition);
 }
 
+TEST(ResourceGrants, SessionRequiresOwnerBarrierApprovalAndBothWirelessGrants) {
+    StubCredentials creds;
+    RecordingEvents events;
+    SeqPairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    phones.listed_phones = std::vector<std::map<std::string, std::string>>{
+        {{"phone_id", "8"}, {"transport", "wireless"}}};
+    const BusName owner{":1.10"};
+    const BusName foreign{":1.11"};
+    creds.uids[owner.value] = creds.uids[foreign.value] = 1000;
+    creds.owners["org.infotainment.Control"] = owner.value;
+    ControlService service({1000, true, {ResourceMode::managed, "org.infotainment.Control"}, 555},
+                           {creds, events, ids, phones});
+    ASSERT_TRUE(service.register_consumer(owner, BusName{"org.infotainment.Control"}));
+    clear_all_baselines(*service.resource_grants());
+    EXPECT_EQ(service.list_attached_phones(foreign).error().code(), ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(service.start_session(foreign, 555, "wired", {8}).error().code(), ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(service.start_session(owner, 554, "wired", {8}).error().code(), ErrorCode::ipc_stale_incarnation);
+    EXPECT_EQ(service.start_session(owner, 555, "wired", {8}).error().code(), ErrorCode::ipc_stale_state);
+    ASSERT_TRUE(service.resume_grants(owner, 555, 1));
+    EXPECT_EQ(service.start_session(owner, 555, "wired", {8}).error().code(), ErrorCode::ipc_malformed_request);
+    EXPECT_EQ(service.start_session(owner, 555, "auto", {8}).error().code(), ErrorCode::ipc_malformed_request);
+    ASSERT_TRUE(service.grant_resource(owner, 555, "wifi", 0, 0, {}));
+    EXPECT_EQ(service.start_session(owner, 555, "wireless", {8}).error().code(), ErrorCode::ipc_stale_state);
+    ASSERT_TRUE(service.grant_resource(owner, 555, "bluetooth", 0, 0, {}));
+    ASSERT_TRUE(service.start_session(owner, 555, "wireless", {8}));
+    const auto original = service.selected_session();
+    EXPECT_EQ(service.start_session(owner, 555, "wireless", {42}).error().code(), ErrorCode::ipc_malformed_request);
+    EXPECT_EQ(service.selected_session(), original);
+    ASSERT_TRUE(service.grant_resource(owner, 555, "bluetooth", 0, 1, {}));
+    EXPECT_FALSE(service.selected_session());
+    ASSERT_TRUE(service.start_session(owner, 555, "wireless", {8}));
+    creds.owners.clear();
+    service.refresh_consumer_owner();
+    EXPECT_FALSE(service.selected_session());
+}
+
 TEST(BusFlow, ManagedResourceGrantsRoundTripAndSignals) {
     SeqPairingIds ids;
-    EmptyPhones phones;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    phones.listed_phones = std::vector<std::map<std::string, std::string>>{
+        {{"phone_id", "7"}, {"transport", "wired"}}};
     StubProofHooks hooks;
     hooks.next_outcome = RetireOutcome::released;
 
@@ -932,11 +977,15 @@ TEST(BusFlow, ManagedResourceGrantsRoundTripAndSignals) {
     ASSERT_TRUE(started.has_value());
     auto& bus_service = started.value();
     clear_all_baselines(*bus_service.service().resource_grants());
+    bus_service.service().observe_phones(aa::ipc::ProjectionTransport::wired, {{7}});
 
     std::atomic<bool> stop{false};
     std::thread pump([&] {
         while (!stop.load()) {
             static_cast<void>(bus_service.cycle(aa::core::Milliseconds{20}));
+            if (bus_service.service().selected_session()) {
+                bus_service.service().observe_phones(aa::ipc::ProjectionTransport::wired, {});
+            }
         }
     });
 
@@ -961,6 +1010,20 @@ TEST(BusFlow, ManagedResourceGrantsRoundTripAndSignals) {
     // Stale incarnation over the wire maps to ipc_stale_incarnation.
     EXPECT_EQ(client.resume_grants(1234, 1).error().code(), ErrorCode::ipc_stale_incarnation);
     ASSERT_TRUE(client.resume_grants(9001, 1).has_value());
+    EXPECT_EQ(caps.value().at("resources.start_session"), "true");
+    const auto attached = client.list_attached_phones();
+    EXPECT_TRUE(attached && attached.value() == phones.listed_phones.value());
+    EXPECT_TRUE(client.start_session(9001, "wired", {7}));
+    EXPECT_TRUE(client.start_session(9001, "wired", {}));
+    bool changed = false;
+    for (int i = 0; i < 8 && !changed; ++i) {
+        const auto signal = client.wait_signal(aa::core::Milliseconds{200});
+        if (!signal) break;
+        changed = signal.value().member == "PhonesChanged";
+    }
+    EXPECT_TRUE(changed);
+    const auto empty = client.list_attached_phones();
+    EXPECT_TRUE(empty && empty.value().empty());
 
     const auto g = client.grant_resource(9001, "wifi", 0, 0, {{"channel", "36"}});
     ASSERT_TRUE(g.has_value());
@@ -1046,6 +1109,8 @@ TEST(BusFlow, TestGrantorBinaryDrivesManagedGrants) {
     const std::string script =
         "resources\n"
         "resume\n"
+        "attached\n"
+        "start wired 0\n"
         "grant wifi 0 0\n"
         "revoke wifi 1 2000 user\n"
         "get-grant wifi 1\n"
@@ -1069,6 +1134,8 @@ TEST(BusFlow, TestGrantorBinaryDrivesManagedGrants) {
     EXPECT_EQ(WEXITSTATUS(status), 0) << output;
 
     EXPECT_NE(output.find("ok registered consumer_id=1 incarnation=7777"), std::string::npos) << output;
+    EXPECT_NE(output.find("ok attached count=0"), std::string::npos) << output;
+    EXPECT_NE(output.find("ok start\n"), std::string::npos) << output;
     EXPECT_NE(output.find("ok resume barrier=1"), std::string::npos) << output;
     EXPECT_NE(output.find("ok grant resource=wifi grant=1"), std::string::npos) << output;
     EXPECT_NE(output.find("ok revoke"), std::string::npos) << output;
