@@ -4,23 +4,80 @@
 // session D-Bus without installing into production packaging.
 #include <aa/ipc/ControlBusClient.hpp>
 
+#include <cerrno>
 #include <charconv>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <map>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unistd.h>
 #include <vector>
 
 namespace {
 
 volatile std::sig_atomic_t g_stop = 0;
+int g_signal_write_fd = -1;
 
-void on_signal(int) { g_stop = 1; }
+void on_signal(int) {
+    g_stop = 1;
+    if (g_signal_write_fd >= 0) {
+        const char byte = 1;
+        const ssize_t ignored = ::write(g_signal_write_fd, &byte, 1);
+        (void)ignored;
+    }
+}
+
+bool read_line_interruptible(int stdin_fd, int sig_read_fd, std::string& buffer,
+                             std::string& line_out) {
+    for (;;) {
+        const auto nl = buffer.find('\n');
+        if (nl != std::string::npos) {
+            line_out = buffer.substr(0, nl);
+            if (!line_out.empty() && line_out.back() == '\r') {
+                line_out.pop_back();
+            }
+            buffer.erase(0, nl + 1);
+            return true;
+        }
+        if (g_stop) {
+            return false;
+        }
+        ::pollfd fds[2]{
+            {stdin_fd, POLLIN, 0},
+            {sig_read_fd, POLLIN, 0},
+        };
+        const int ready = ::poll(fds, 2, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (g_stop || (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            return false;
+        }
+        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char chunk[512];
+            const ssize_t n = ::read(stdin_fd, chunk, sizeof(chunk));
+            if (n > 0) {
+                buffer.append(chunk, static_cast<std::size_t>(n));
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (!buffer.empty()) {
+                line_out = std::move(buffer);
+                buffer.clear();
+                return true;
+            }
+            return false;
+        }
+    }
+}
 
 constexpr const char* kUsage =
     "usage: aa-test-grantor [--consumer-name NAME] [--stdin] [--help]\n"
@@ -104,8 +161,18 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
+    int sig_pipe[2]{-1, -1};
+    if (::pipe2(sig_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        std::fputs("aa-test-grantor: failed to create signal pipe\n", stderr);
+        return 1;
+    }
+    g_signal_write_fd = sig_pipe[1];
+    struct sigaction sa {};
+    sa.sa_handler = on_signal;
+    ::sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // no SA_RESTART so poll/read wake immediately
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
 
     auto connected = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
     if (!connected) {
@@ -143,8 +210,9 @@ int main(int argc, char** argv) {
     std::cout << "ok registered consumer_id=" << reg.value().value << " incarnation=" << incarnation
               << '\n' << std::flush;
 
+    std::string input_buffer;
     std::string line;
-    while (!g_stop && std::getline(std::cin, line)) {
+    while (!g_stop && read_line_interruptible(STDIN_FILENO, sig_pipe[0], input_buffer, line)) {
         const auto tokens = split_tokens(line);
         if (tokens.empty() || tokens.front().starts_with('#')) {
             continue;
@@ -318,5 +386,8 @@ int main(int argc, char** argv) {
     if (registered) {
         static_cast<void>(client.unregister_consumer());
     }
+    g_signal_write_fd = -1;
+    ::close(sig_pipe[0]);
+    ::close(sig_pipe[1]);
     return 0;
 }

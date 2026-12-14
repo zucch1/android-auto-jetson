@@ -246,10 +246,11 @@ public:
     // with reason "registration_ended" and raise a fresh barrier generation.
     void on_registration_ended(core::ConsumerId registration, Clock::time_point now);
 
-    // Startup baseline reconciliation (§2.3): moves startup unproven -> idle
-    // (or sets unproven:quarantine).
-    [[nodiscard]] core::Result<void> report_baseline_clean(ResourceKind kind);
-    [[nodiscard]] core::Result<void> report_baseline_quarantine(ResourceKind kind);
+    // Startup/quarantine baseline reconciliation (§2.3): fenced by the slot's
+    // current baseline OperationFence (from pending_retire_fence() or
+    // report_baseline_quarantine()).
+    [[nodiscard]] core::Result<void> report_baseline_clean(const OperationFence& fence);
+    [[nodiscard]] core::Result<OperationFence> report_baseline_quarantine(ResourceKind kind);
 
     // Receiver needs a resource (idle|refused -> wanted with new want_id).
     [[nodiscard]] core::Result<std::uint64_t> request_resource(
@@ -268,16 +269,18 @@ public:
     [[nodiscard]] core::Result<OperationFence> end_use(const OperationFence& fence,
                                                        Clock::time_point now);
 
-    // The currently awaited retirement OperationFence for a resource in
-    // revoking, unproven (with a grant), or use-cleanup-pending state.
+    // The currently awaited retirement or baseline-reconciliation OperationFence
+    // for a resource in revoking, unproven, or use-cleanup-pending state.
     [[nodiscard]] std::optional<OperationFence> pending_retire_fence(
         ResourceKind kind) const noexcept;
 
     // Backend reports hardware lost / busy while holding a grant.
+    // A "hardware_busy" failure during acquiring preserves the live grant and
+    // returns to granted after correlated cleanup proof (§5).
     void report_hardware_lost(ResourceKind kind, std::string_view reason, Clock::time_point now);
 
     // Backend reports proof of cleanup (or proof source loss) correlated by the
-    // exact retirement OperationFence (or zero grant/op for startup baseline).
+    // exact retirement or baseline OperationFence.
     [[nodiscard]] core::Result<void> report_proof(
         const OperationFence& fence, bool clean,
         std::string_view reason, Clock::time_point now);

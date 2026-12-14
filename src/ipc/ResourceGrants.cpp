@@ -99,8 +99,11 @@ ResourceGrantCore::ResourceGrantCore(std::uint64_t incarnation, ResourceProofHoo
       hooks_(hooks),
       on_change_(std::move(on_change)) {
     for (const auto kind : kAllResources) {
-        slot(kind).kind = kind;
-        slot(kind).state = ResourceState::unproven;
+        auto& s = slot(kind);
+        s.kind = kind;
+        s.state = ResourceState::unproven;
+        // Allocate a unique initial baseline reconciliation operation fence (§2.3).
+        s.pending_retire_operation = s.next_operation++;
     }
 }
 
@@ -715,27 +718,37 @@ void ResourceGrantCore::on_registration_ended(core::ConsumerId registration,
     }
 }
 
-core::Result<void> ResourceGrantCore::report_baseline_clean(ResourceKind kind) {
-    auto& s = slot(kind);
-    if (s.state != ResourceState::unproven || s.grant != 0) {
-        return Error{ErrorCode::session_illegal_transition};
+core::Result<void> ResourceGrantCore::report_baseline_clean(const OperationFence& fence) {
+    if (fence.grant.incarnation != incarnation_) {
+        return Error{ErrorCode::ipc_stale_incarnation};
+    }
+    if (fence.grant.grant != 0 || fence.grant.registration || fence.operation == 0) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
+    auto& s = slot(fence.grant.resource);
+    if (s.state != ResourceState::unproven || s.grant != 0 ||
+        s.pending_retire_operation != fence.operation) {
+        return Error{ErrorCode::ipc_stale_state};
     }
     s.state = ResourceState::idle;
+    s.pending_retire_operation = 0;
     s.reason.clear();
-    emit(core::ConsumerId{}, kind, 0, ResourceState::released, "revoked");
-    emit(core::ConsumerId{}, kind, 0, ResourceState::idle, "");
+    emit(core::ConsumerId{}, fence.grant.resource, 0, ResourceState::released, "revoked");
+    emit(core::ConsumerId{}, fence.grant.resource, 0, ResourceState::idle, "");
     return {};
 }
 
-core::Result<void> ResourceGrantCore::report_baseline_quarantine(ResourceKind kind) {
+core::Result<OperationFence> ResourceGrantCore::report_baseline_quarantine(ResourceKind kind) {
     auto& s = slot(kind);
     if (s.state != ResourceState::unproven && s.state != ResourceState::idle) {
         return Error{ErrorCode::session_illegal_transition};
     }
     s.state = ResourceState::unproven;
+    s.pending_retire_operation = s.next_operation++;
     s.reason = "quarantine";
     emit(core::ConsumerId{}, kind, s.grant, ResourceState::unproven, "quarantine");
-    return {};
+    return OperationFence{GrantFence{incarnation_, core::ConsumerId{}, kind, s.grant},
+                          s.pending_retire_operation};
 }
 
 core::Result<std::uint64_t> ResourceGrantCore::request_resource(ResourceKind kind,
@@ -836,11 +849,11 @@ core::Result<OperationFence> ResourceGrantCore::end_use(const OperationFence& fe
 std::optional<OperationFence> ResourceGrantCore::pending_retire_fence(
     ResourceKind kind) const noexcept {
     const auto& s = slot(kind);
-    if (s.pending_retire_operation == 0 || s.grant == 0) {
+    if (s.pending_retire_operation == 0) {
         return std::nullopt;
     }
-    if (s.state == ResourceState::revoking || s.state == ResourceState::unproven ||
-        s.use_cleanup_pending) {
+    if (s.state == ResourceState::unproven ||
+        (s.grant != 0 && (s.state == ResourceState::revoking || s.use_cleanup_pending))) {
         return OperationFence{GrantFence{incarnation_, s.owner, s.kind, s.grant},
                               s.pending_retire_operation};
     }
@@ -852,6 +865,32 @@ void ResourceGrantCore::report_hardware_lost(ResourceKind kind, std::string_view
     poll_deadlines(now);
     auto& s = slot(kind);
     const auto effective = is_release_or_unproven_reason(reason) ? reason : std::string_view{"hardware_lost"};
+    // §5 failure table: interface busy at acquire returns to granted after proof,
+    // preserving infotainment's live grant for retry.
+    if (effective == "hardware_busy" && s.state == ResourceState::acquiring &&
+        !s.use_cleanup_pending && s.grant != 0) {
+        s.active_operation = 0;
+        s.use_cleanup_pending = true;
+        s.pending_retire_operation = s.next_operation++;
+        s.reason = "hardware_busy";
+        const OperationFence retire_fence{
+            GrantFence{incarnation_, s.owner, s.kind, s.grant}, s.pending_retire_operation};
+        RetireOutcome outcome = RetireOutcome::pending;
+        if (hooks_ != nullptr) {
+            outcome = hooks_->begin_retire(retire_fence, "hardware_busy");
+        }
+        if (outcome == RetireOutcome::released) {
+            s.state = ResourceState::granted;
+            s.held_hardware = false;
+            s.use_cleanup_pending = false;
+            s.pending_retire_operation = 0;
+            s.reason.clear();
+            emit(s.owner, s.kind, s.grant, ResourceState::granted, "hardware_busy");
+        } else if (outcome == RetireOutcome::unproven) {
+            mark_unproven(s, "hardware_busy");
+        }
+        return;
+    }
     if (s.state == ResourceState::granted || s.state == ResourceState::acquiring ||
         s.state == ResourceState::active) {
         start_revoke(s, add_ms(now, kDefaultRetireDeadlineMs), effective, effective, now);
@@ -866,23 +905,31 @@ core::Result<void> ResourceGrantCore::report_proof(const OperationFence& fence,
     if (fence.grant.incarnation != incarnation_) {
         return Error{ErrorCode::ipc_stale_incarnation};
     }
+    if (fence.operation == 0) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
     poll_deadlines(now);
     auto& s = slot(fence.grant.resource);
 
-    // Startup baseline reconciliation (zero grant and operation).
-    if (fence.grant.grant == 0 && fence.operation == 0 && !fence.grant.registration) {
-        if (s.state != ResourceState::unproven || s.grant != 0) {
+    // Baseline reconciliation proof (grant == 0, no registration, unique baseline op).
+    if (fence.grant.grant == 0 && !fence.grant.registration) {
+        if (s.state != ResourceState::unproven || s.grant != 0 ||
+            s.pending_retire_operation != fence.operation) {
             return Error{ErrorCode::ipc_stale_state};
         }
-        return clean ? report_baseline_clean(fence.grant.resource)
-                     : report_baseline_quarantine(fence.grant.resource);
+        if (clean) {
+            return report_baseline_clean(fence);
+        }
+        return report_baseline_quarantine(fence.grant.resource).has_value()
+                   ? core::Result<void>{}
+                   : core::Result<void>{Error{ErrorCode::session_illegal_transition}};
     }
 
-    if (fence.grant.grant == 0 || fence.operation == 0) {
+    if (fence.grant.grant == 0) {
         return Error{ErrorCode::ipc_malformed_request};
     }
 
-    // Proof of session-end cleanup returning active -> granted (§2.2).
+    // Proof of grant-preserving cleanup (session end or hardware_busy) returning to granted (§2.2, §5).
     if (s.use_cleanup_pending &&
         (s.state == ResourceState::active || s.state == ResourceState::acquiring)) {
         if (s.owner != fence.grant.registration || s.grant != fence.grant.grant ||
@@ -893,12 +940,15 @@ core::Result<void> ResourceGrantCore::report_proof(const OperationFence& fence,
             mark_unproven(s, reason.empty() ? "hardware_lost" : reason);
             return {};
         }
+        const std::string emit_reason =
+            !reason.empty() ? std::string{reason}
+                            : (s.reason.empty() ? std::string{"session_ended"} : s.reason);
         s.state = ResourceState::granted;
         s.held_hardware = false;
         s.use_cleanup_pending = false;
         s.pending_retire_operation = 0;
-        emit(s.owner, s.kind, s.grant, ResourceState::granted,
-             reason.empty() ? "session_ended" : reason);
+        s.reason.clear();
+        emit(s.owner, s.kind, s.grant, ResourceState::granted, emit_reason);
         return {};
     }
 

@@ -8,11 +8,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <poll.h>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -109,7 +111,9 @@ public:
 
 void clear_all_baselines(ResourceGrantCore& core) {
     for (const auto kind : aa::ipc::kAllResources) {
-        ASSERT_TRUE(core.report_baseline_clean(kind).has_value());
+        const auto fence = core.pending_retire_fence(kind);
+        ASSERT_TRUE(fence.has_value());
+        ASSERT_TRUE(core.report_baseline_clean(*fence).has_value());
     }
 }
 
@@ -144,12 +148,16 @@ TEST(ResourceGrants, StartupBeginsWithBarrierAndUnprovenBaseline) {
     ASSERT_FALSE(blocked.has_value());
     EXPECT_EQ(blocked.error().code(), ErrorCode::ipc_stale_state);
 
-    // Quarantine stays unproven with reason quarantine.
-    ASSERT_TRUE(core.report_baseline_quarantine(ResourceKind::wifi).has_value());
+    // Quarantine stays unproven with reason quarantine and advances the baseline fence.
+    const auto startup_fence = core.pending_retire_fence(ResourceKind::wifi);
+    ASSERT_TRUE(startup_fence.has_value());
+    const auto quarantine_fence = core.report_baseline_quarantine(ResourceKind::wifi);
+    ASSERT_TRUE(quarantine_fence.has_value());
+    EXPECT_NE(quarantine_fence.value().operation, startup_fence->operation);
     EXPECT_EQ(core.get_resources(ConsumerId{1}, t0).at("wifi.reason"), "quarantine");
 
-    // Clean baseline moves resource to idle and permits granting.
-    ASSERT_TRUE(core.report_baseline_clean(ResourceKind::wifi).has_value());
+    // Clean baseline with the current fence moves resource to idle and permits granting.
+    ASSERT_TRUE(core.report_baseline_clean(quarantine_fence.value()).has_value());
     EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::idle);
     const auto granted = core.grant_resource(ConsumerId{1}, 42, "wifi", 0, 0, {}, t0);
     ASSERT_TRUE(granted.has_value());
@@ -763,6 +771,79 @@ TEST(ResourceGrants, LoadsPolicyFromRow2InstallationModeFile) {
     fs::remove_all(etc_dir, ec);
 }
 
+TEST(ResourceGrants, BaselineReconciliationProofsAreFencedAcrossQuarantine) {
+    ResourceGrantCore core(505, nullptr);
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    const auto startup_fence = core.pending_retire_fence(ResourceKind::wifi);
+    ASSERT_TRUE(startup_fence.has_value());
+    ASSERT_TRUE(core.report_proof(*startup_fence, true, "revoked", t0).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::idle);
+    ASSERT_TRUE(core.resume_grants(505, 1, t0).has_value());
+
+    // Subsequent quarantine invalidates the startup baseline proof and blocks grants.
+    const auto quarantine_fence = core.report_baseline_quarantine(ResourceKind::wifi);
+    ASSERT_TRUE(quarantine_fence.has_value());
+    EXPECT_NE(quarantine_fence.value().operation, startup_fence->operation);
+    EXPECT_EQ(core.grant_resource(ConsumerId{1}, 505, "wifi", 0, 0, {}, t0).error().code(),
+              ErrorCode::ipc_stale_state);
+
+    // Replaying the original startup proof (or an unfenced zero-op proof) MUST fail.
+    EXPECT_EQ(core.report_proof(*startup_fence, true, "revoked", t0).error().code(),
+              ErrorCode::ipc_stale_state);
+    EXPECT_EQ(core.report_baseline_clean(*startup_fence).error().code(),
+              ErrorCode::ipc_stale_state);
+    const OperationFence zero_op{GrantFence{505, ConsumerId{}, ResourceKind::wifi, 0}, 0};
+    EXPECT_EQ(core.report_proof(zero_op, true, "revoked", t0).error().code(),
+              ErrorCode::ipc_malformed_request);
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::unproven);
+    EXPECT_EQ(core.grant_resource(ConsumerId{1}, 505, "wifi", 0, 0, {}, t0).error().code(),
+              ErrorCode::ipc_stale_state);
+
+    // Fresh correlated proof clears quarantine and permits granting; duplicate fails.
+    ASSERT_TRUE(core.report_proof(quarantine_fence.value(), true, "revoked", t0).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::idle);
+    EXPECT_EQ(core.report_proof(quarantine_fence.value(), true, "revoked", t0).error().code(),
+              ErrorCode::ipc_stale_state);
+    ASSERT_TRUE(core.grant_resource(ConsumerId{1}, 505, "wifi", 0, 0, {}, t0).has_value());
+}
+
+TEST(ResourceGrants, HardwareBusyAtAcquireReturnsToGrantedAfterProof) {
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::pending;
+    ResourceGrantCore core(506, &hooks);
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(506, 1, t0).has_value());
+
+    const auto g1 = core.grant_resource(ConsumerId{1}, 506, "wifi", 0, 0, {}, t0);
+    ASSERT_TRUE(g1.has_value());
+    const auto op1 = core.begin_acquire(ResourceKind::wifi, t0);
+    ASSERT_TRUE(op1.has_value());
+
+    // Interface busy at acquire: preserve live grant, wait for cleanup proof, then return to granted (§5).
+    core.report_hardware_lost(ResourceKind::wifi, "hardware_busy", t0);
+    EXPECT_FALSE(core.begin_acquire(ResourceKind::wifi, t0).has_value());
+
+    const auto busy_retire = core.pending_retire_fence(ResourceKind::wifi);
+    ASSERT_TRUE(busy_retire.has_value());
+    EXPECT_EQ(busy_retire->grant.grant, g1.value());
+
+    ASSERT_TRUE(core.report_proof(*busy_retire, true, "", t0).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::granted);
+    const auto info = core.get_grant(ConsumerId{1}, 506, "wifi", g1.value(), t0);
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info.value().at("state"), "granted");
+
+    // Retry acquisition under the SAME preserved grant succeeds.
+    const auto op2 = core.begin_acquire(ResourceKind::wifi, t0);
+    ASSERT_TRUE(op2.has_value());
+    EXPECT_NE(op2.value().operation, op1.value().operation);
+    EXPECT_TRUE(core.confirm_acquired(op2.value(), t0));
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::active);
+}
+
 TEST(ResourceGrants, StandaloneRefusesAllGrantMethodsAndKeepsLegacyCaps) {
     StubCredentials creds;
     RecordingEvents events;
@@ -959,6 +1040,85 @@ TEST(BusFlow, TestGrantorBinaryDrivesManagedGrants) {
 
     stop.store(true);
     pump.join();
+}
+
+TEST(BusFlow, TestGrantorInterruptsIdleStdinOnSigtermAndUnregisters) {
+    SeqPairingIds ids;
+    EmptyPhones phones;
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::released;
+
+    auto started = ControlBusService::start(
+        ControlServiceConfig{static_cast<std::uint32_t>(::getuid()), true,
+                             ResourceModePolicy{ResourceMode::managed, {}}, 7778},
+        ControlBusService::Deps{ids, phones, nullptr, {}, {}, {}, {}, false, {}, &hooks});
+    ASSERT_TRUE(started.has_value());
+    auto& bus_service = started.value();
+    clear_all_baselines(*bus_service.service().resource_grants());
+
+    std::atomic<bool> stop{false};
+    std::thread pump([&] {
+        while (!stop.load()) {
+            static_cast<void>(bus_service.cycle(aa::core::Milliseconds{20}));
+        }
+    });
+
+    int in_pipe[2]{-1, -1};
+    int out_pipe[2]{-1, -1};
+    ASSERT_EQ(::pipe(in_pipe), 0);
+    ASSERT_EQ(::pipe(out_pipe), 0);
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        ::dup2(in_pipe[0], STDIN_FILENO);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        ::execl(AA_TEST_GRANTOR_PATH, AA_TEST_GRANTOR_PATH, "--stdin", nullptr);
+        ::_exit(127);
+    }
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+
+    // Wait until the idle grantor prints its registration line, keeping stdin open.
+    std::string output;
+    const auto reg_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (output.find("ok registered") == std::string::npos &&
+           std::chrono::steady_clock::now() < reg_deadline) {
+        ::pollfd pfd{out_pipe[0], POLLIN, 0};
+        if (::poll(&pfd, 1, 100) > 0) {
+            char buf[256];
+            const ssize_t n = ::read(out_pipe[0], buf, sizeof(buf));
+            if (n > 0) output.append(buf, static_cast<std::size_t>(n));
+        }
+    }
+    ASSERT_NE(output.find("ok registered consumer_id=1 incarnation=7778"), std::string::npos) << output;
+
+    // Send SIGTERM while stdin stays open with no input; grantor must exit cleanly and unregister.
+    ASSERT_EQ(::kill(pid, SIGTERM), 0);
+    int status = 0;
+    pid_t waited = 0;
+    const auto exit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (waited == 0 && std::chrono::steady_clock::now() < exit_deadline) {
+        waited = ::waitpid(pid, &status, WNOHANG);
+        if (waited == 0) std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    if (waited == 0) {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, 0);
+    }
+    ::close(in_pipe[1]);
+    ::close(out_pipe[0]);
+
+    ASSERT_EQ(waited, pid) << "idle grantor did not exit on SIGTERM";
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    stop.store(true);
+    pump.join();
+    EXPECT_EQ(bus_service.service().registered_consumer().value, 0ULL);
 }
 #endif
 
