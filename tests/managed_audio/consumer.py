@@ -69,6 +69,7 @@ def exercise(destination, link):
     caps = call("GetExtendedCapabilities")
     assert caps["resources.mode"] == "managed" and caps["resources.audio"] == "true"
     assert caps["audio.experimental.pcm"] == "1"
+    assert caps["audio.experimental.retirement"] == "1"
     inc = int(caps["resources.incarnation"])
     call("GetResources", error="PeerUnauthorized")
     call("RegisterConsumer", "s", other.get_unique_name(), error="PeerUnauthorized")
@@ -91,7 +92,16 @@ def exercise(destination, link):
                       dict(retire_ms="0"), dict(max_frames="2049"), dict(drop="true")):
         call("GrantResource", "tstta{ss}", inc, "audio", 0, 0, terms | overrides,
              error="MalformedRequest")
-    grant = call("GrantResource", "tstt", inc, "audio", 0, 0)
+    # Fail AAP READY before the fd handoff. No output confirmation is due.
+    failed = call("GrantResource", "tstt", inc, "audio", 0, 0)
+    call("TestFailNextSend")
+    call("OpenAudio", "tttuu", inc, failed, session, 1, 64, error="Transport")
+    result = call("GetGrant", "tst", inc, "audio", failed)
+    assert result["state"] == "released" and result["reason"] == "hardware_lost", result
+    assert result["aa_clean"] == "true" and result["submitted"] == "0"
+    state = call("GetResources")
+    assert state["audio.state"] == "wanted" and int(state["session"]) == session
+    grant = call("GrantResource", "tstt", inc, "audio", int(state["audio.want_id"]), 0)
     args = inc, grant, session
     call("OpenAudio", "tttuu", *args, 1, 64, peer=other, error="PeerUnauthorized")
     call("OpenAudio", "tttuu", inc, grant, session + 1, 1, 64, error="StaleState")

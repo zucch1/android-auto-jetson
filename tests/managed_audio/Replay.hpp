@@ -97,7 +97,9 @@ public:
             transport_.sent_count() == 0;
     }
 
-    void fail_next_send() { transport_.fail_send_at(transport_.sent_count()); }
+    void fail_next_send() {
+        session_.fail_next_send_for_test(aa::Error{aa::ErrorCode::transport_io});
+    }
 
     bool decide(p::AudioFocusState state, bool unsolicited) {
         const p::AudioFocusNotification reply{state, unsolicited};

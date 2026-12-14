@@ -232,11 +232,12 @@ public:
                 {"audio.want_id", std::to_string(want_)}}));
         }
         if (method.starts_with("Test")) {
-            if (!grant_ || !replay_ || !playback_.active()) return fail();
+            if (!grant_ || !replay_) return fail();
             if (method == "TestFailNextSend") {
                 replay_->fail_next_send();
                 return reply();
             }
+            if (!playback_.active()) return fail();
             if (method == "TestPump") {
                 replay_->pump();
                 return reply(g_variant_new("(b)", playback_.available(0)));
@@ -311,9 +312,10 @@ public:
             const auto block = std::min(8192u, maximum) & ~3u;
             if (version != 1 || block < 64) return fail("MalformedRequest");
             const int fd = playback_.open(block);
-            if (fd < 0) return fail("Transport");
-            if (!replay_->setup()) {
-                close(fd);
+            if (fd < 0 || !replay_->setup()) {
+                // Neither endpoint left the fixture. Only AA owes cleanup proof.
+                if (fd >= 0) close(fd);
+                playback_.disconnect();
                 revoke("hardware_lost");
                 return fail("Transport");
             }
