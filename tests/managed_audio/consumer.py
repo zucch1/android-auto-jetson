@@ -534,6 +534,25 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
     revoke()
     assert retire()["video.failures"] == "2"
     sock.close()
+    # A 48 kHz sample spans 20 + 5/6 us. Both preannounced and
+    # subsequent calibration must respect its entire half-open range.
+    for preannounce in (True, False):
+        reopen(version=2)
+        step(5, 1000, 1000000)
+        if preannounce:
+            step(5, 1020, 1000100)
+        step(1, 1000, 1)
+        h, _ = speaker.block(sock, 1, 1000, 1)
+        assert h[-1] == 20833
+        assert bool(h[11]) == (not preannounce), h
+        report(h[7], 1, 1)
+        if not preannounce:
+            step(5, 1020, 1000100, error="MalformedRequest")
+            step(5, 1021, 1000100)
+        revoke()
+        assert retire()["presented"] == "1"
+        sock.close()
+
     # A lagging role still uses the segment covering its phone timestamp.
     # Losing the mixer invalidates even a fresh, previously usable schedule.
     reopen(version=2)

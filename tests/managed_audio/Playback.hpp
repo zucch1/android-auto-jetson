@@ -337,7 +337,13 @@ public:
             stream.mapping = {};
             record(i, stream, discontinuity);
         }
-        if (timed()) stream.mapping = timeline.stamp(i, timestamp, frames * 1000000 / (i ? 16000 : 48000));
+        if (timed()) {
+            // Knots are integer microseconds. Ceil only for their comparisons:
+            // a fractional tail covers the entire last integer knot.
+            const Id rate = i ? 16000 : 48000;
+            const auto coverage_us = (frames * 1000000 + rate - 1) / rate;
+            stream.mapping = timeline.stamp(i, timestamp, coverage_us);
+        }
         stream.base = reset ? 0 : stream.next;
         if (reset || !stream.epoch) {
             stream.epoch = ++epoch_;
