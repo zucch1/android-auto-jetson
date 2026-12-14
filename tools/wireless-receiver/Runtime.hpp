@@ -44,6 +44,7 @@ struct Runtime final {
     bool attempting{}, failed{}, stopping{};
     bool audio_failure_reported{};
     bool in_audio_completions{};
+    bool sending_location{};
     bool in_poll_{};
     std::optional<Error> pending_ack_error_{};
     app::WiredSession* configured{};
@@ -163,6 +164,9 @@ struct Runtime final {
             if (auto* session = receiver.session()) session->request_stop();
             return;
         }
+        // TCP send can re-enter this single-threaded checkpoint. Finish
+        // writing the batch before dispatching a clear/withdrawal on D-Bus.
+        if (sending_location) return;
         if (auto* session = receiver.session(); session && session != configured) {
             screen = {};
             queued_input.set_visible(true);
@@ -213,7 +217,10 @@ struct Runtime final {
             }
         }
         if (recovery_session && media.sensors.location_requested() && !recovery_session->outbound_in_progress()) {
-            if (auto sent = media.sensors.poll_location(bus.service().location().current()); !sent) {
+            sending_location = true;
+            const auto sent = media.sensors.poll_location(bus.service().location().current());
+            sending_location = false;
+            if (!sent) {
                 report("location batch", sent.error().code());
             } else if (sent.value()) {
                 log_line_nonblocking("{\"event\":\"location_first_batch\"}");

@@ -10,7 +10,7 @@
 
 #include <aa/config/ContentMargins.hpp>
 #include <aa/core/Result.hpp>
-#include <aa/core/Location.hpp>
+#include <aa/ipc/LocationSource.hpp>
 #include <aa/core/Time.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
 #include <aa/ipc/VideoChannel.hpp>
@@ -47,6 +47,7 @@ enum class VideoHandoffKind : std::uint32_t {
     idr_recovery = 6,
     screen = 7,
     location = 8,
+    location_clear = 9,
 };
 
 // kind = insets: the request id, the stream width and height it was checked
@@ -114,10 +115,21 @@ struct VideoHandoffEvent final {
     bool location_provider{};
 };
 
-[[nodiscard]] inline bool send_video_handoff_bytes(int channel_fd, const void* data, std::size_t size) noexcept {
+[[nodiscard]] inline bool send_video_handoff_bytes(int channel_fd, const void* data, std::size_t size,
+                                                   int reply_fd = -1) noexcept {
     if (channel_fd < 0) return false;
     iovec iov{const_cast<void*>(data), size};
     msghdr msg{};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+    if (reply_fd >= 0) {
+        msg.msg_control = control.data();
+        msg.msg_controllen = control.size();
+        auto* cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_level = SOL_SOCKET;
+        cmsg->cmsg_type = SCM_RIGHTS;
+        cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(cmsg), &reply_fd, sizeof(reply_fd));
+    }
     msg.msg_iov = &iov;
     msg.msg_iovlen = 1;
     ssize_t sent;
@@ -241,6 +253,23 @@ struct VideoHandoffEvent final {
     return send_video_handoff_bytes(fd, &packet, sizeof(packet));
 }
 
+// Ordered after all prior location packets. A one-shot reply socket keeps
+// acknowledgements separate from worker video status and from later clears.
+[[nodiscard]] inline bool clear_worker_location(int fd, bool withdraw) noexcept {
+    int reply[2];
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, reply) != 0) return false;
+    const VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::location_clear),
+                                    withdraw ? 1U : 0U, 0, 0};
+    const bool queued = send_video_handoff_bytes(fd, &packet, sizeof(packet), reply[1]);
+    ::close(reply[1]);
+    pollfd ready{reply[0], POLLIN, 0};
+    char ack{};
+    const bool confirmed = queued && ::poll(&ready, 1, 1000) > 0 &&
+        ::recv(reply[0], &ack, sizeof(ack), MSG_TRUNC) == 1 && ack == 1;
+    ::close(reply[0]);
+    return confirmed;
+}
+
 [[nodiscard]] inline bool send_video_handoff_night_mode(int channel_fd, bool night) noexcept {
     if (channel_fd < 0) {
         return false;
@@ -258,7 +287,7 @@ struct VideoHandoffEvent final {
 }
 
 [[nodiscard]] inline core::Result<VideoHandoffEvent> receive_video_handoff(
-    int channel_fd, core::Milliseconds timeout) {
+    int channel_fd, core::Milliseconds timeout, ipc::LocationSource* location = nullptr) {
     if (channel_fd < 0) {
         return Error{ErrorCode::transport_closed};
     }
@@ -377,6 +406,22 @@ struct VideoHandoffEvent final {
     if (received != static_cast<ssize_t>(sizeof(packet))) {
         close_all();
         return Error{ErrorCode::transport_io};
+    }
+    if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::location_clear)) {
+        if (!location || fd_count != 1 || packet.max_datagram_payload > 1 ||
+            packet.max_access_unit_bytes || packet.socket_budget_bytes) {
+            close_all();
+            return Error{ErrorCode::transport_io};
+        }
+        // Synchronizes with with_current() on the session thread. Do not
+        // acknowledge until even a batch already being written has finished.
+        if (packet.max_datagram_payload) location->set_provider(false);
+        else location->clear();
+        constexpr char ack = 1;
+        const auto sent = ::send(received_fds[0], &ack, sizeof(ack), MSG_NOSIGNAL | MSG_DONTWAIT);
+        close_all();
+        if (sent != 1) return Error{ErrorCode::transport_io};
+        return VideoHandoffEvent{VideoHandoffKind::location_clear};
     }
     if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::keyframe) && fd_count == 0) {
         return VideoHandoffEvent{VideoHandoffKind::keyframe, std::nullopt, {}};

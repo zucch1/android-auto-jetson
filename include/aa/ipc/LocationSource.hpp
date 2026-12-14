@@ -30,6 +30,13 @@ public:
         std::lock_guard lock{mutex_};
         fix_.reset();
     }
+    // Threaded senders must finish the synchronous send before a clear can
+    // return. The callback must not re-enter this source or retain the sample.
+    template<class Send>
+    auto with_current(Send send) {
+        std::lock_guard lock{mutex_};
+        return send(current_locked(core::Location::now_ms()));
+    }
     std::optional<core::Location> current() {
         std::lock_guard lock{mutex_};
         // Sample after locking so the clock cannot predate a concurrent publication.

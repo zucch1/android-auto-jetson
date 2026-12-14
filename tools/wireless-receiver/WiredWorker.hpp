@@ -241,6 +241,13 @@ public:
         return pid_ > 0 && tools::send_location(video_handoff_fd_, provider, fix);
     }
 
+    void clear_location(bool withdraw) {
+        if (running() && !tools::clear_worker_location(video_handoff_fd_, withdraw)) {
+            // No proof of withdrawal. Reap the worker before replying.
+            stop();
+        }
+    }
+
     // Live day/night for the running worker's phone session (#221).
     [[nodiscard]] bool sync_screen(std::uint64_t generation) noexcept {
         return pid_ > 0 && tools::sync_wired_screen(video_handoff_fd_, generation, screen_sent_);

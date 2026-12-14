@@ -215,6 +215,8 @@ struct ProjectionPolicy final {
     // GetRuntimeSettings / SetRuntimeSetting / ResetRuntimeSetting (1.11.0,
     // settings.runtime).
     RuntimeSettings* runtime{};
+    // Return only once the managed worker has cleared its copy or exited.
+    std::function<void(bool withdraw)> clear_worker_location{};
 };
 
 struct ControlServiceDeps final {
@@ -399,6 +401,7 @@ public:
     std::optional<helper::RevocationProgress> revocation_progress(core::PhoneId phone) const;
 
 private:
+    void clear_location(bool withdraw);
     struct Registered final {
         core::ConsumerId consumer{};
         BusName name{};

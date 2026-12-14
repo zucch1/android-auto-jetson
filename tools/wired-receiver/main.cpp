@@ -1167,7 +1167,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         std::optional<aa::tools::VideoHandoffEvent> latest;
         Milliseconds wait = first_timeout;
         for (;;) {
-            auto event = aa::tools::receive_video_handoff(video_handoff_fd, wait);
+            auto event = aa::tools::receive_video_handoff(video_handoff_fd, wait, &managed_location);
             wait = Milliseconds{0};
             if (!event.has_value()) {
                 const auto code = event.error().code();
@@ -1189,6 +1189,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 gate_cv.notify_all();
                 continue;
             }
+            if (event.value().kind == aa::tools::VideoHandoffKind::location_clear) continue;
             if (event.value().kind == aa::tools::VideoHandoffKind::location) {
                 managed_location.set_provider(event.value().location_provider);
                 if (event.value().location) managed_location.update(*event.value().location);
@@ -1368,7 +1369,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                                  std::string{aa::ipc::idr_recovery_strategy_name(strategy)} + "\"}");
         }
         if (sensor_sink.location_requested()) {
-            if (auto sent = sensor_sink.poll_location(location.current()); !sent) {
+            const auto sent = location.with_current([&](const auto& fix) {
+                return sensor_sink.poll_location(fix);
+            });
+            if (!sent) {
                 log_line_nonblocking("{\"event\":\"location_send_failed\"}");
             } else if (sent.value()) {
                 log_line_nonblocking("{\"event\":\"location_first_batch\"}");

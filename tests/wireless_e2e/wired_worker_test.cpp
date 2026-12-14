@@ -4,12 +4,15 @@
 #include "../../tools/wireless-receiver/WiredWorker.hpp"
 
 #include "../../tools/media_playout_options.hpp"
+#include "../dbus/fakes.hpp"
+#include <aa/channels/SensorSink.hpp>
 #include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/ipc/InputChannel.hpp>
 #include <aa/ipc/VideoChannel.hpp>
 
 #include <array>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <atomic>
 #include <cerrno>
@@ -245,6 +248,82 @@ TEST(ManagedWiredWorker, PrivateLocationHandoffDropsExpiredFixAndCarriesWithdraw
     }
     ::close(pair[0]);
     ::close(pair[1]);
+}
+
+TEST(ManagedWiredWorker, ClearAndWithdrawalWaitForWorkerAndDiscardPeriodLimitedFix) {
+    for (const bool withdraw : {false, true}) {
+        int pair[2];
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
+        aa::ipc::test::FakePeerCredentials credentials;
+        aa::ipc::test::RecordingEventSink events;
+        aa::ipc::test::SequencePairingIds ids;
+        aa::ipc::test::RecordingPhoneDirectory phones;
+        aa::ipc::ProjectionPolicy policy;
+        policy.clear_worker_location = [&](bool disable) {
+            EXPECT_TRUE(aa::tools::clear_worker_location(pair[0], disable));
+        };
+        aa::ipc::ControlService service{{1000}, {credentials, events, ids, phones, nullptr, {}, {}, &policy}};
+        const aa::ipc::BusName sender{":1.10"}, name{"org.custom.ConsumerA"};
+        credentials.add_connection(sender, 1000);
+        credentials.set_owner(name, sender);
+        ASSERT_TRUE(service.register_consumer(sender, name));
+        ASSERT_TRUE(service.set_location_provider(sender, true));
+
+        aa::ipc::LocationSource worker;
+        worker.set_provider(true);
+        unsigned sent{};
+        aa::channels::SensorSink sink{aa::input::CapabilityDescriptor::bench_defaults(),
+            [&](std::vector<std::byte>) -> aa::core::Result<void> { ++sent; return {}; }};
+        ASSERT_TRUE(sink.offer_location(worker.declared()));
+        // Subscribe to location with a 1000 ms minimum interval.
+        const auto request = to_bytes({0x80, 1, 8, 1, 16, 0xe8, 7});
+        ASSERT_TRUE(sink.on_message({{aa::protocol::ChannelRole::sensors, 1, {}}, request}));
+        const auto now = aa::core::Location::now_ms();
+        ASSERT_TRUE(sink.poll_location(aa::core::Location{now - 1, 1, 2, 3}, now));
+        ASSERT_TRUE(worker.update({now, 4, 5, 6}));
+        ASSERT_TRUE(sink.poll_location(worker.current(), now));
+        ASSERT_EQ(sent, 2U);  // subscription reply and first fix
+
+        // Hold the handoff reader back until the clear is queued. The
+        // supervisor cannot yet promise that the second fix is gone.
+        auto call = std::async(std::launch::async, [&] {
+            return withdraw ? service.set_location_provider(sender, false) : service.push_location(sender, {});
+        });
+        pollfd queued{pair[1], POLLIN, 0};
+        ASSERT_EQ(::poll(&queued, 1, 1000), 1);
+        EXPECT_EQ(call.wait_for(10ms), std::future_status::timeout);
+        // Even after dequeue, an in-progress session send must finish first.
+        std::future<bool> processed;
+        worker.with_current([&](const auto& pending) {
+            EXPECT_TRUE(pending);
+            processed = std::async(std::launch::async, [&] {
+                const auto event = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{500}, &worker);
+                return event && event.value().kind == aa::tools::VideoHandoffKind::location_clear;
+            });
+            EXPECT_EQ(call.wait_for(10ms), std::future_status::timeout);
+        });
+        ASSERT_TRUE(processed.get());
+        ASSERT_TRUE(call.get());
+        EXPECT_EQ(worker.declared(), !withdraw);
+        ASSERT_TRUE(worker.with_current([&](const auto& fix) { return sink.poll_location(fix, now + 1000); }));
+        EXPECT_EQ(sent, 2U);
+        ::close(pair[0]);
+        ::close(pair[1]);
+    }
+}
+
+TEST(ManagedWiredWorker, UnacknowledgedWithdrawalReapsTheWorker) {
+    Scratch scratch;
+    ASSERT_FALSE(scratch.path.empty());
+    auto input = aa::ipc::InputServer::listen({(scratch.path / "input.sock").string()}, {aa::ipc::current_uid()});
+    ASSERT_TRUE(input);
+    const auto script = scratch.path / "stalled-worker";
+    std::ofstream{script} << "#!/bin/sh\nexec sleep 30\n";
+    ASSERT_EQ(::chmod(script.c_str(), 0700), 0);
+    wr::WiredWorker worker;
+    ASSERT_TRUE(worker.start(script, {{17}, "1-2.3"}, scratch.path / "store", input.value().native_handle()));
+    worker.clear_location(true);
+    EXPECT_FALSE(worker.running());
 }
 
 TEST(ManagedWiredWorker, NightModeHandoffCarriesOnlyTheDayNightValue) {

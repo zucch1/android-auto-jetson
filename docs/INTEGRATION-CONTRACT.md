@@ -260,9 +260,17 @@ waiting for the first fix. This declaration lasts for the registration.
 Send real fixes at about 1 Hz with `PushLocation`. An empty map clears the fix
 without withdrawing the declaration. `SetLocationProvider(false)`, unregistering
 or losing the consumer withdraws sharing and clears the fix. `PushLocation`
-without a declaration returns `Error.IllegalTransition`. The receiver never
-accesses GNSS hardware or persists fixes. Coordinates never appear in status,
-signals, diagnostics or logs.
+without a declaration returns `Error.IllegalTransition`.
+
+A successful clear or withdrawal waits for any location send in progress to
+finish. No earlier fix can be sent after the reply, including one held for
+the phone's minimum interval. The supervised USB worker must acknowledge the
+clear. If acknowledgement fails or times out after one second, the supervisor
+stops and reaps the worker before replying. Bytes already written to the
+transport can still arrive later.
+
+The receiver never accesses GNSS hardware or persists fixes. Coordinates
+never appear in status, signals, diagnostics or logs.
 Treat the private session bus and any traces of method arguments as sensitive.
 
 Each nonempty map replaces the whole fix. Values are base-10 integer strings.

@@ -340,6 +340,12 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     // The wired IDR strategy the running worker last received.
     std::optional<ipc::IdrRecoveryStrategy> wired_idr;
     WiredWorker wired;
+    policy.clear_worker_location = [&](bool withdraw) {
+        if (!wired_provider) return;  // This worker has never received a provider, or already withdrew.
+        wired.clear_location(withdraw);
+        wired_fix_time = 0;
+        if (withdraw) wired_provider = false;
+    };
     Supervisor* supervisor_ptr = nullptr;
     // Apply now (#221): live insets through the running transport, one
     // controlled restart for reconnect-class settings, outcome as a signal.
