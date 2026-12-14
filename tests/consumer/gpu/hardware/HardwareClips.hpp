@@ -7,15 +7,22 @@
 
 #include "probe_core.hpp"
 
+#include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
 #include <functional>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <spawn.h>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
+
+extern char** environ;
 
 namespace aa::consumer::gpu::hardware {
 
@@ -26,9 +33,55 @@ struct Clip {
     std::vector<std::vector<std::uint8_t>> references;
 };
 
-inline bool shell(const std::string& command) {
-    const int status = std::system((command + " >/dev/null 2>&1").c_str());
-    return status == 0;
+inline void append_tokens(std::vector<std::string>& out, std::string_view text) {
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        while (pos < text.size() && text[pos] == ' ') {
+            ++pos;
+        }
+        const std::size_t start = pos;
+        while (pos < text.size() && text[pos] != ' ') {
+            ++pos;
+        }
+        if (pos > start) {
+            out.emplace_back(text.substr(start, pos - start));
+        }
+    }
+}
+
+inline bool run_gst_launch(const std::vector<std::string>& args) {
+    std::string program = "gst-launch-1.0";
+    std::vector<std::string> owned = args;
+    std::vector<char*> argv;
+    argv.reserve(owned.size() + 2);
+    argv.push_back(program.data());
+    for (auto& arg : owned) {
+        argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        return false;
+    }
+    const bool actions_ok =
+        posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0
+        && posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0;
+    pid_t pid = -1;
+    const int spawned = actions_ok
+        ? posix_spawnp(&pid, program.c_str(), &actions, nullptr, argv.data(), environ)
+        : -1;
+    posix_spawn_file_actions_destroy(&actions);
+    if (spawned != 0) {
+        return false;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 inline std::vector<std::uint8_t> read(const std::filesystem::path& path) {
@@ -58,15 +111,54 @@ inline std::unique_ptr<Clip> clip(protocol::VideoCodec codec, unsigned width, un
         : std::string{"x265enc speed-preset=ultrafast tune=zerolatency key-int-max=60 option-string=bframes=0:"}
             + (variant == 'a' ? "qp=22" : "qp=34:sao=0:cbqpoffs=2") + " ! h265parse";
     const std::string caps = std::string{"video/x-"} + (h264 ? "h264" : "h265") + ",stream-format=byte-stream,alignment=au";
-    const std::string source = "gst-launch-1.0 -q videotestsrc num-buffers=" + std::to_string(frames)
-        + " pattern=" + pattern + " horizontal-speed=4 ! "
-        + (filter.empty() ? std::string{} : std::string{filter} + " ! ") + "video/x-raw,format=I420,width=" + std::to_string(width)
-        + ",height=" + std::to_string(height) + ",framerate=30/1,colorimetry=bt709 ! " + encoder + " ! " + caps
-        + " ! filesink location=" + stream.string();
-    const std::string decode = "gst-launch-1.0 -q filesrc location=" + stream.string() + " ! "
-        + (h264 ? "h264parse ! avdec_h264" : "h265parse ! avdec_h265")
-        + " ! videoconvert ! video/x-raw,format=I420 ! filesink location=" + raw.string();
-    if (!shell(source) || !shell(decode)) {
+    std::vector<std::string> source = {
+        "-q",
+        "videotestsrc",
+        "num-buffers=" + std::to_string(frames),
+    };
+    {
+        std::vector<std::string> pattern_tokens;
+        append_tokens(pattern_tokens, pattern);
+        if (!pattern_tokens.empty()) {
+            source.push_back("pattern=" + pattern_tokens.front());
+            for (std::size_t i = 1; i < pattern_tokens.size(); ++i) {
+                source.push_back(pattern_tokens[i]);
+            }
+        }
+    }
+    source.push_back("horizontal-speed=4");
+    source.push_back("!");
+    if (!filter.empty()) {
+        append_tokens(source, filter);
+        source.push_back("!");
+    }
+    source.push_back("video/x-raw,format=I420,width=" + std::to_string(width)
+                     + ",height=" + std::to_string(height) + ",framerate=30/1,colorimetry=bt709");
+    source.push_back("!");
+    append_tokens(source, encoder);
+    source.push_back("!");
+    source.push_back(caps);
+    source.push_back("!");
+    source.push_back("filesink");
+    source.push_back("location=" + stream.string());
+
+    const std::vector<std::string> decode = {
+        "-q",
+        "filesrc",
+        "location=" + stream.string(),
+        "!",
+        h264 ? "h264parse" : "h265parse",
+        "!",
+        h264 ? "avdec_h264" : "avdec_h265",
+        "!",
+        "videoconvert",
+        "!",
+        "video/x-raw,format=I420",
+        "!",
+        "filesink",
+        "location=" + raw.string(),
+    };
+    if (!run_gst_launch(source) || !run_gst_launch(decode)) {
         return nullptr;
     }
     const auto bytes = read(stream);
@@ -96,9 +188,23 @@ inline std::unique_ptr<Clip> clip_from_file(const std::string& path, unsigned wi
     const std::filesystem::path directory = std::filesystem::path{tmp != nullptr ? tmp : "/tmp"} / "aa-gpu-hw";
     std::filesystem::create_directories(directory);
     const auto raw = directory / "fixture.i420";
-    if (!shell("gst-launch-1.0 -q filesrc location=" + path
-               + " ! h264parse ! avdec_h264 ! videoconvert ! video/x-raw,format=I420 ! filesink location="
-               + raw.string())) {
+    const std::vector<std::string> decode = {
+        "-q",
+        "filesrc",
+        "location=" + path,
+        "!",
+        "h264parse",
+        "!",
+        "avdec_h264",
+        "!",
+        "videoconvert",
+        "!",
+        "video/x-raw,format=I420",
+        "!",
+        "filesink",
+        "location=" + raw.string(),
+    };
+    if (!run_gst_launch(decode)) {
         return nullptr;
     }
     const auto bytes = read(path);
