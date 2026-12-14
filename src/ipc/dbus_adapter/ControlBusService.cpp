@@ -80,6 +80,20 @@ public:
             writer.put_u64(diagnostic->subject);
             static_cast<void>(connection_->send_message(MessageType::signal, writer));
             return;
+        } else if (const auto* resource = std::get_if<ResourceChangedEvent>(&event)) {
+            MessageWriter writer;
+            writer.path(kContractObjectPath)
+                .interface_name(kContractInterface)
+                .member("ResourceChanged")
+                .body_signature("ttstss");
+            writer.put_u64(resource->incarnation);
+            writer.put_u64(resource->registration.value);
+            writer.put_string(to_string(resource->resource));
+            writer.put_u64(resource->number);
+            writer.put_string(to_string(resource->state));
+            writer.put_string(resource->reason);
+            static_cast<void>(connection_->send_message(MessageType::signal, writer));
+            return;
         } else {
             return;
         }
@@ -113,10 +127,11 @@ struct ControlBusService::Impl final {
 
     Impl(ControlServiceConfig config, Deps deps)
         : pairing_ids(deps.pairing_ids), phones(deps.phones),
-          service(config, ControlServiceDeps{credentials, emitter, pairing_ids, phones, deps.confirmation,
+          service(std::move(config), ControlServiceDeps{credentials, emitter, pairing_ids, phones, deps.confirmation,
                                              {}, std::move(deps.session_active), deps.projection_policy,
                                              std::move(deps.stop_legacy_projection), deps.content_margins,
-                                             deps.wired_margins_next_session, deps.day_night}),
+                                             deps.wired_margins_next_session, deps.day_night,
+                                             deps.resource_proof_hooks}),
           dispatcher(service) {}
 };
 

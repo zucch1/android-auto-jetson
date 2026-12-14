@@ -10,6 +10,7 @@
 #include <aa/ipc/LocationSource.hpp>
 #include <aa/ipc/PairingGate.hpp>
 #include <aa/ipc/PeerCredentials.hpp>
+#include <aa/ipc/ResourceGrants.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -85,7 +86,7 @@ struct DiagnosticEmitted final {
 
 using ControlEvent =
     std::variant<StateChanged, PairingRequested, PairingOpened, PairingClosed, PairingCompleted,
-                 DiagnosticEmitted>;
+                 DiagnosticEmitted, ResourceChangedEvent>;
 
 class ControlEventSink {
 public:
@@ -186,6 +187,11 @@ public:
 struct ControlServiceConfig final {
     std::uint32_t session_unix_uid{};
     bool screen_gate{};
+    // Row 3 grant core (docs/resource-handoff.md §2, §3.3). Defaults to
+    // standalone; managed mode requires explicit opt-in (test flag / row 2).
+    ResourceModePolicy resource_mode{};
+    // Optional fixed incarnation for deterministic host tests (0 = random).
+    std::uint64_t resource_incarnation{0};
 };
 
 enum class ProjectionTransport { wired, wireless };
@@ -236,6 +242,8 @@ struct ControlServiceDeps final {
     // SetDayNight / GetDayNight (1.9.0, display.day_night). Owned by the
     // receiver; the session applies it through the night-mode sensor.
     DayNightSettings* day_night{};
+    // Row 3 proof hooks for managed resource grants (optional).
+    ResourceProofHooks* resource_proof_hooks{nullptr};
 };
 
 // Session D-Bus control dispatcher (task 21) for
@@ -258,13 +266,18 @@ public:
     static constexpr std::chrono::milliseconds kSourceRetirementTimeBudget{500};
 
     ControlService(ControlServiceConfig config, ControlServiceDeps deps)
-        : config_(config), credentials_(deps.credentials), events_(deps.events),
+        : config_(std::move(config)), credentials_(deps.credentials), events_(deps.events),
           phones_(deps.phones), gate_(deps.pairing_ids), confirmation_(deps.confirmation),
           clock_(std::move(deps.clock)), session_active_(std::move(deps.session_active)),
           projection_policy_(deps.projection_policy),
           stop_legacy_projection_(std::move(deps.stop_legacy_projection)),
           content_margins_(deps.content_margins), wired_margins_next_session_(deps.wired_margins_next_session),
-          day_night_(deps.day_night) {}
+          day_night_(deps.day_night) {
+        if (config_.resource_mode.mode == ResourceMode::managed) {
+            grants_.emplace(config_.resource_incarnation, deps.resource_proof_hooks,
+                            [this](const ResourceChangedEvent& event) { events_.emit(event); });
+        }
+    }
 
     // RegisterConsumer / UnregisterConsumer.
     [[nodiscard]] core::Result<core::ConsumerId> register_consumer(const BusName& caller,
@@ -326,6 +339,34 @@ public:
     [[nodiscard]] core::Result<std::map<std::string, std::string>> navigation_focus_status(const BusName&);
     [[nodiscard]] bool phone_navigation_focus() const noexcept { return phone_navigation_focus_.load(); }
     void report_navigation_request(std::optional<bool> requested) noexcept;
+
+    // 1.15.0 (#269): resource grant core (rules G1-G8). Standalone receivers
+    // refuse all grant methods with session_illegal_transition.
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_resources(const BusName& caller);
+    [[nodiscard]] core::Result<std::uint64_t> grant_resource(
+        const BusName& caller, std::uint64_t incarnation, std::string_view resource,
+        std::uint64_t want_id, std::uint64_t replaces,
+        const std::map<std::string, std::string>& terms);
+    [[nodiscard]] core::Result<void> refuse_resource(
+        const BusName& caller, std::uint64_t incarnation, std::string_view resource,
+        std::uint64_t want_id, std::string_view reason);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> revoke_resource(
+        const BusName& caller, std::uint64_t incarnation, std::string_view resource,
+        std::uint64_t number, std::uint32_t deadline_ms, std::string_view reason);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_grant(
+        const BusName& caller, std::uint64_t incarnation, std::string_view resource,
+        std::uint64_t number);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> release_all(
+        const BusName& caller, std::uint64_t incarnation, std::uint32_t deadline_ms,
+        std::string_view reason);
+    [[nodiscard]] core::Result<void> resume_grants(
+        const BusName& caller, std::uint64_t incarnation, std::uint64_t barrier);
+    [[nodiscard]] ResourceGrantCore* resource_grants() noexcept {
+        return grants_.has_value() ? &*grants_ : nullptr;
+    }
+    [[nodiscard]] const ResourceGrantCore* resource_grants() const noexcept {
+        return grants_.has_value() ? &*grants_ : nullptr;
+    }
 
     // 1.13.0 (sensor.location). Empty map clears the fix. Never log these fields.
     [[nodiscard]] core::Result<void> set_location_provider(const BusName&, bool enabled);
@@ -487,6 +528,7 @@ private:
     bool wired_margins_next_session_;
     LocationSource location_;
     DayNightSettings* day_night_{};
+    std::optional<ResourceGrantCore> grants_{};
     void publish_projection_stop(core::ConsumerId consumer);
     std::vector<PendingRevocation> revocations_;
     std::vector<CompletedRevocation> completed_revocations_;

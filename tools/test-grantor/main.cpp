@@ -1,0 +1,393 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Test-only resource grantor tool (docs/resource-handoff.md §7, row 3, #269).
+// Exercises org.custom.AndroidAutoReceiver1 1.16.0 grant methods over the
+// session D-Bus without installing into production packaging.
+#include <aa/ipc/ControlBusClient.hpp>
+
+#include <cerrno>
+#include <charconv>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <iostream>
+#include <map>
+#include <poll.h>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+volatile std::sig_atomic_t g_stop = 0;
+int g_signal_write_fd = -1;
+
+void on_signal(int) {
+    g_stop = 1;
+    if (g_signal_write_fd >= 0) {
+        const char byte = 1;
+        const ssize_t ignored = ::write(g_signal_write_fd, &byte, 1);
+        (void)ignored;
+    }
+}
+
+bool read_line_interruptible(int stdin_fd, int sig_read_fd, std::string& buffer,
+                             std::string& line_out) {
+    for (;;) {
+        const auto nl = buffer.find('\n');
+        if (nl != std::string::npos) {
+            line_out = buffer.substr(0, nl);
+            if (!line_out.empty() && line_out.back() == '\r') {
+                line_out.pop_back();
+            }
+            buffer.erase(0, nl + 1);
+            return true;
+        }
+        if (g_stop) {
+            return false;
+        }
+        ::pollfd fds[2]{
+            {stdin_fd, POLLIN, 0},
+            {sig_read_fd, POLLIN, 0},
+        };
+        const int ready = ::poll(fds, 2, -1);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (g_stop || (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+            return false;
+        }
+        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            char chunk[512];
+            const ssize_t n = ::read(stdin_fd, chunk, sizeof(chunk));
+            if (n > 0) {
+                buffer.append(chunk, static_cast<std::size_t>(n));
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (!buffer.empty()) {
+                line_out = std::move(buffer);
+                buffer.clear();
+                return true;
+            }
+            return false;
+        }
+    }
+}
+
+constexpr const char* kUsage =
+    "usage: aa-test-grantor [--consumer-name NAME] [--stdin] [--help]\n"
+    "  Test-only resource grantor for org.custom.AndroidAutoReceiver1 (1.16.0, #269).\n"
+    "  Reads commands from stdin (one per line) and writes ok/err lines to stdout:\n"
+    "    caps\n"
+    "    resources\n"
+    "    resume [barrier]\n"
+    "    grant <resource> [want_id=0] [replaces=0] [key=val ...]\n"
+    "    refuse <resource> <want_id> <reason>\n"
+    "    revoke <resource> <grant> <deadline_ms> <reason>\n"
+    "    get-grant <resource> <grant>\n"
+    "    release-all <deadline_ms> <reason>\n"
+    "    wait-signal [timeout_ms=1000]\n"
+    "    unregister\n"
+    "    register\n"
+    "    quit\n";
+
+bool parse_u64(std::string_view text, std::uint64_t& out) {
+    if (text.empty()) return false;
+    std::uint64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size()) return false;
+    out = value;
+    return true;
+}
+
+bool parse_u32(std::string_view text, std::uint32_t& out) {
+    if (text.empty()) return false;
+    std::uint32_t value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size()) return false;
+    out = value;
+    return true;
+}
+
+void print_map(std::string_view prefix, const std::map<std::string, std::string>& entries) {
+    std::cout << prefix;
+    for (const auto& [key, value] : entries) {
+        std::cout << ' ' << key << '=' << value;
+    }
+    std::cout << '\n' << std::flush;
+}
+
+void print_error(std::string_view tag, const aa::Error& error) {
+    std::cout << "err " << tag << ' ' << aa::to_string(error.code()) << '\n' << std::flush;
+}
+
+std::vector<std::string> split_tokens(const std::string& line) {
+    std::istringstream input(line);
+    std::vector<std::string> tokens;
+    std::string token;
+    while (input >> token) {
+        tokens.push_back(std::move(token));
+    }
+    return tokens;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string consumer_name;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg{argv[i]};
+        if (arg == "--help" || arg == "-h") {
+            std::fputs(kUsage, stdout);
+            return 0;
+        }
+        if (arg == "--stdin") {
+            continue;
+        }
+        if (arg == "--consumer-name") {
+            if (i + 1 >= argc) {
+                std::fputs("aa-test-grantor: --consumer-name requires a value\n", stderr);
+                return 2;
+            }
+            consumer_name = argv[++i];
+            continue;
+        }
+        std::fprintf(stderr, "aa-test-grantor: unknown option: %s\n", argv[i]);
+        return 2;
+    }
+
+    int sig_pipe[2]{-1, -1};
+    if (::pipe2(sig_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+        std::fputs("aa-test-grantor: failed to create signal pipe\n", stderr);
+        return 1;
+    }
+    g_signal_write_fd = sig_pipe[1];
+    struct sigaction sa {};
+    sa.sa_handler = on_signal;
+    ::sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; // no SA_RESTART so poll/read wake immediately
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
+
+    auto connected = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
+    if (!connected) {
+        print_error("connect", connected.error());
+        return 1;
+    }
+    auto& client = connected.value();
+
+    const aa::ipc::BusName reg_name{
+        consumer_name.empty() ? std::string{"org.custom.AndroidAutoTestGrantor"} : consumer_name};
+
+    auto caps = client.get_extended_capabilities();
+    if (!caps) {
+        print_error("capabilities", caps.error());
+        return 1;
+    }
+    const auto mode_it = caps.value().find("resources.mode");
+    const auto inc_it = caps.value().find("resources.incarnation");
+    if (mode_it == caps.value().end() || mode_it->second != "managed" || inc_it == caps.value().end()) {
+        std::cout << "err startup not_managed\n" << std::flush;
+        return 1;
+    }
+    std::uint64_t incarnation = 0;
+    if (!parse_u64(inc_it->second, incarnation) || incarnation == 0) {
+        std::cout << "err startup invalid_incarnation\n" << std::flush;
+        return 1;
+    }
+
+    auto reg = client.register_consumer(reg_name);
+    if (!reg) {
+        print_error("register", reg.error());
+        return 1;
+    }
+    bool registered = true;
+    std::cout << "ok registered consumer_id=" << reg.value().value << " incarnation=" << incarnation
+              << '\n' << std::flush;
+
+    std::string input_buffer;
+    std::string line;
+    while (!g_stop && read_line_interruptible(STDIN_FILENO, sig_pipe[0], input_buffer, line)) {
+        const auto tokens = split_tokens(line);
+        if (tokens.empty() || tokens.front().starts_with('#')) {
+            continue;
+        }
+        const std::string_view cmd = tokens[0];
+        if (cmd == "quit") {
+            break;
+        }
+        if (cmd == "caps") {
+            auto extended = client.get_extended_capabilities();
+            if (!extended) print_error("caps", extended.error());
+            else print_map("ok caps", extended.value());
+            continue;
+        }
+        if (cmd == "resources") {
+            auto res = client.get_resources();
+            if (!res) print_error("resources", res.error());
+            else print_map("ok resources", res.value());
+            continue;
+        }
+        if (cmd == "resume") {
+            std::uint64_t barrier = 0;
+            if (tokens.size() >= 2) {
+                if (!parse_u64(tokens[1], barrier)) {
+                    std::cout << "err resume invalid_args\n" << std::flush;
+                    continue;
+                }
+            } else {
+                auto res = client.get_resources();
+                if (!res) {
+                    print_error("resume", res.error());
+                    continue;
+                }
+                const auto it = res.value().find("barrier");
+                if (it == res.value().end() || !parse_u64(it->second, barrier)) {
+                    std::cout << "err resume missing_barrier\n" << std::flush;
+                    continue;
+                }
+            }
+            auto ok = client.resume_grants(incarnation, barrier);
+            if (!ok) print_error("resume", ok.error());
+            else std::cout << "ok resume barrier=" << barrier << '\n' << std::flush;
+            continue;
+        }
+        if (cmd == "grant") {
+            if (tokens.size() < 2) {
+                std::cout << "err grant invalid_args\n" << std::flush;
+                continue;
+            }
+            const std::string& resource = tokens[1];
+            std::uint64_t want_id = 0;
+            std::uint64_t replaces = 0;
+            if (tokens.size() >= 3 && !parse_u64(tokens[2], want_id)) {
+                std::cout << "err grant invalid_args\n" << std::flush;
+                continue;
+            }
+            if (tokens.size() >= 4 && !parse_u64(tokens[3], replaces)) {
+                std::cout << "err grant invalid_args\n" << std::flush;
+                continue;
+            }
+            std::map<std::string, std::string> terms;
+            bool bad_term = false;
+            for (std::size_t idx = 4; idx < tokens.size(); ++idx) {
+                const auto eq = tokens[idx].find('=');
+                if (eq == std::string::npos || eq == 0) {
+                    bad_term = true;
+                    break;
+                }
+                terms.emplace(tokens[idx].substr(0, eq), tokens[idx].substr(eq + 1));
+            }
+            if (bad_term) {
+                std::cout << "err grant invalid_args\n" << std::flush;
+                continue;
+            }
+            auto number = client.grant_resource(incarnation, resource, want_id, replaces, terms);
+            if (!number) print_error("grant", number.error());
+            else std::cout << "ok grant resource=" << resource << " grant=" << number.value() << '\n' << std::flush;
+            continue;
+        }
+        if (cmd == "refuse") {
+            std::uint64_t want_id = 0;
+            if (tokens.size() != 4 || !parse_u64(tokens[2], want_id)) {
+                std::cout << "err refuse invalid_args\n" << std::flush;
+                continue;
+            }
+            auto ok = client.refuse_resource(incarnation, tokens[1], want_id, tokens[3]);
+            if (!ok) print_error("refuse", ok.error());
+            else std::cout << "ok refuse resource=" << tokens[1] << '\n' << std::flush;
+            continue;
+        }
+        if (cmd == "revoke") {
+            std::uint64_t number = 0;
+            std::uint32_t deadline_ms = 0;
+            if (tokens.size() != 5 || !parse_u64(tokens[2], number) ||
+                !parse_u32(tokens[3], deadline_ms)) {
+                std::cout << "err revoke invalid_args\n" << std::flush;
+                continue;
+            }
+            auto status = client.revoke_resource(incarnation, tokens[1], number, deadline_ms,
+                                                 tokens[4]);
+            if (!status) print_error("revoke", status.error());
+            else print_map("ok revoke", status.value());
+            continue;
+        }
+        if (cmd == "get-grant") {
+            std::uint64_t number = 0;
+            if (tokens.size() != 3 || !parse_u64(tokens[2], number)) {
+                std::cout << "err get-grant invalid_args\n" << std::flush;
+                continue;
+            }
+            auto status = client.get_grant(incarnation, tokens[1], number);
+            if (!status) print_error("get-grant", status.error());
+            else print_map("ok get-grant", status.value());
+            continue;
+        }
+        if (cmd == "release-all") {
+            std::uint32_t deadline_ms = 0;
+            if (tokens.size() != 3 || !parse_u32(tokens[1], deadline_ms)) {
+                std::cout << "err release-all invalid_args\n" << std::flush;
+                continue;
+            }
+            auto status = client.release_all(incarnation, deadline_ms, tokens[2]);
+            if (!status) print_error("release-all", status.error());
+            else print_map("ok release-all", status.value());
+            continue;
+        }
+        if (cmd == "wait-signal") {
+            std::uint32_t timeout_ms = 1000;
+            if (tokens.size() >= 2 && !parse_u32(tokens[1], timeout_ms)) {
+                std::cout << "err wait-signal invalid_args\n" << std::flush;
+                continue;
+            }
+            auto sig = client.wait_signal(aa::core::Milliseconds{timeout_ms});
+            if (!sig) {
+                print_error("wait-signal", sig.error());
+            } else if (sig.value().member == "ResourceChanged") {
+                std::cout << "ok signal member=ResourceChanged incarnation=" << sig.value().incarnation
+                          << " registration=" << sig.value().registration.value
+                          << " resource=" << sig.value().resource
+                          << " grant=" << sig.value().grant_number
+                          << " state=" << sig.value().resource_state
+                          << " reason=" << sig.value().reason << '\n' << std::flush;
+            } else {
+                std::cout << "ok signal member=" << sig.value().member << '\n' << std::flush;
+            }
+            continue;
+        }
+        if (cmd == "unregister") {
+            auto ok = client.unregister_consumer();
+            if (!ok) {
+                print_error("unregister", ok.error());
+            } else {
+                registered = false;
+                std::cout << "ok unregister\n" << std::flush;
+            }
+            continue;
+        }
+        if (cmd == "register") {
+            auto again = client.register_consumer(reg_name);
+            if (!again) {
+                print_error("register", again.error());
+            } else {
+                registered = true;
+                std::cout << "ok register consumer_id=" << again.value().value << '\n' << std::flush;
+            }
+            continue;
+        }
+        std::cout << "err unknown_command " << cmd << '\n' << std::flush;
+    }
+
+    if (registered) {
+        static_cast<void>(client.unregister_consumer());
+    }
+    g_signal_write_fd = -1;
+    ::close(sig_pipe[0]);
+    ::close(sig_pipe[1]);
+    return 0;
+}

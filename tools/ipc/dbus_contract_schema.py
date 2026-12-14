@@ -19,7 +19,7 @@ from typing import Final
 
 INTERFACE: Final[str] = "org.custom.AndroidAutoReceiver1"
 OBJECT_PATH: Final[str] = "/org/custom/AndroidAutoReceiver"
-SEMVER: Final[str] = "1.15.0"
+SEMVER: Final[str] = "1.16.0"
 SEMVER_ANNOTATION: Final[str] = "org.custom.AndroidAutoReceiver1.ContractSemVer"
 INTERFACE_PREFIX: Final[str] = "org.custom.AndroidAutoReceiver"
 
@@ -67,6 +67,13 @@ METHODS: Final[dict[str, tuple[str, str]]] = {
     "PushLocation": ("a{ss}", ""),
     "SetNavigationFocus": ("s", ""),
     "GetNavigationFocus": ("", "a{ss}"),
+    "GetResources": ("", "a{ss}"),
+    "GrantResource": ("tstta{ss}", "t"),
+    "RefuseResource": ("tsts", ""),
+    "RevokeResource": ("tstus", "a{ss}"),
+    "GetGrant": ("tst", "a{ss}"),
+    "ReleaseAll": ("tus", "a{ss}"),
+    "ResumeGrants": ("tt", ""),
 }
 # name -> full signal argument signature
 SIGNALS: Final[dict[str, str]] = {
@@ -76,6 +83,7 @@ SIGNALS: Final[dict[str, str]] = {
     "StateChanged": "st",
     "DiagnosticEvent": "sst",
     "PairingCompleted": "ts",
+    "ResourceChanged": "ttstss",
 }
 PROPERTIES: Final[dict[str, str]] = {"ContractSemVer": "s"}
 ALLOWED_SCALAR_TYPES: Final[frozenset[str]] = frozenset({"s", "b", "u", "t"})

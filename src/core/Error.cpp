@@ -49,6 +49,8 @@ std::string_view Error::message() const noexcept {
     case ErrorCode::ipc_peer_unauthorized: return "ipc peer unauthorized";
     case ErrorCode::ipc_queue_full: return "ipc queue full";
     case ErrorCode::ipc_malformed_request: return "malformed ipc request";
+    case ErrorCode::ipc_stale_incarnation: return "stale receiver incarnation";
+    case ErrorCode::ipc_stale_state: return "stale resource grant state";
 
     case ErrorCode::audio_sink_unavailable: return "audio sink unavailable";
     case ErrorCode::audio_format_unsupported: return "unsupported audio format";
@@ -123,6 +125,8 @@ std::string_view to_string(ErrorCode code) noexcept {
     case ErrorCode::ipc_peer_unauthorized: return "ipc_peer_unauthorized";
     case ErrorCode::ipc_queue_full: return "ipc_queue_full";
     case ErrorCode::ipc_malformed_request: return "ipc_malformed_request";
+    case ErrorCode::ipc_stale_incarnation: return "ipc_stale_incarnation";
+    case ErrorCode::ipc_stale_state: return "ipc_stale_state";
 
     case ErrorCode::audio_sink_unavailable: return "audio_sink_unavailable";
     case ErrorCode::audio_format_unsupported: return "audio_format_unsupported";

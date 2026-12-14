@@ -53,6 +53,9 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
     phone_navigation_focus_.store(true);
     screen_generation_.store(0);
     clear_location(true);
+    if (grants_) {
+        grants_->on_registration_ended(consumer, now());
+    }
     registered_.reset();
     open_pairing_.reset();
     viewport_.reset();
@@ -68,6 +71,9 @@ std::chrono::steady_clock::time_point ControlService::now() const {
 
 void ControlService::refresh_consumer_owner(core::PhoneId skip_phone) {
     completed_revocations_.clear();
+    if (grants_) {
+        grants_->poll_deadlines(now());
+    }
     // Reconcile first: a success resolves bond legs, so those records never reach the retry loop.
     if (confirmation_ != nullptr && confirmation_->reconciles() && now() >= next_reconcile_) reconcile_bonds();
     if (!revocations_.empty() && confirmation_ != nullptr) {
@@ -193,6 +199,12 @@ core::Result<core::ConsumerId> ControlService::register_consumer(const BusName& 
         events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "access_denied", 0});
         return Error{ErrorCode::ipc_peer_unauthorized};
     }
+    if (config_.resource_mode.mode == ResourceMode::managed &&
+        !config_.resource_mode.allowed_consumer_name.empty() &&
+        consumer_name.value != config_.resource_mode.allowed_consumer_name) {
+        events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "access_denied", 0});
+        return Error{ErrorCode::ipc_peer_unauthorized};
+    }
     refresh_consumer_owner();
     if (registered_.has_value()) {
         events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "consumer_rejected", 0});
@@ -226,6 +238,11 @@ core::Result<void> ControlService::start_projection(const BusName& caller) {
     const auto admitted = admit(caller, active.value());
     if (!admitted.has_value()) {
         return admitted.error();
+    }
+    if (grants_) {
+        // Managed mode (row 3) rejects legacy StartProjection so it cannot
+        // bypass the grant barrier before rows 4-9 wire managed admission.
+        return Error{ErrorCode::session_illegal_transition};
     }
     if (projection_ == ProjectionState::projecting ||
         (projection_policy_ && (!projection_policy_->ready ||
@@ -283,6 +300,11 @@ core::Result<void> ControlService::set_projection_mode(const BusName& caller, st
         return Error{ErrorCode::invalid_argument};
     }
     const bool ready = mode == "projection_ready";
+    if (ready && grants_) {
+        // Managed mode (row 3) refuses legacy projection-ready so the
+        // supervisor cannot start wired/wireless work outside the grant barrier.
+        return Error{ErrorCode::session_illegal_transition};
+    }
     if (ready && !projection_policy_->ready && projection_policy_->check_ready) {
         if (auto checked = projection_policy_->check_ready(); !checked) return checked.error();
     }
@@ -641,7 +663,16 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     result.emplace("sensor.location", "true");
     // 1.14.0: expose support only. Policy and phone intent are consumer-only.
     result.emplace("navigation.focus", "true");
-    result.emplace("resources.mode", "standalone");
+    // 1.15.0/1.16.0 (#269): installation mode and resource grant capabilities.
+    result.emplace("resources.mode", std::string{to_string(config_.resource_mode.mode)});
+    if (grants_) {
+        result.emplace("resources.control", "true");
+        result.emplace("resources.incarnation", std::to_string(grants_->incarnation()));
+        result.emplace("resources.wifi", "true");
+        result.emplace("resources.bluetooth", "true");
+        result.emplace("resources.audio", "true");
+        result.emplace("resources.screen", "true");
+    }
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");
@@ -755,6 +786,78 @@ core::Result<void> ControlService::set_display_viewport(const BusName& caller, V
     viewport_ = viewport;
     events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "viewport_set", 0});
     return {};
+}
+
+core::Result<std::map<std::string, std::string>> ControlService::get_resources(
+    const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    return grants_->get_resources(active.value().consumer, now());
+}
+
+core::Result<std::uint64_t> ControlService::grant_resource(
+    const BusName& caller, std::uint64_t incarnation, std::string_view resource,
+    std::uint64_t want_id, std::uint64_t replaces,
+    const std::map<std::string, std::string>& terms) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    return grants_->grant_resource(active.value().consumer, incarnation, resource, want_id,
+                                   replaces, terms, now());
+}
+
+core::Result<void> ControlService::refuse_resource(
+    const BusName& caller, std::uint64_t incarnation, std::string_view resource,
+    std::uint64_t want_id, std::string_view reason) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    return grants_->refuse_resource(active.value().consumer, incarnation, resource, want_id,
+                                    reason, now());
+}
+
+core::Result<std::map<std::string, std::string>> ControlService::revoke_resource(
+    const BusName& caller, std::uint64_t incarnation, std::string_view resource,
+    std::uint64_t number, std::uint32_t deadline_ms, std::string_view reason) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    return grants_->revoke_resource(active.value().consumer, incarnation, resource, number,
+                                    deadline_ms, reason, now());
+}
+
+core::Result<std::map<std::string, std::string>> ControlService::get_grant(
+    const BusName& caller, std::uint64_t incarnation, std::string_view resource,
+    std::uint64_t number) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    return grants_->get_grant(active.value().consumer, incarnation, resource, number, now());
+}
+
+core::Result<std::map<std::string, std::string>> ControlService::release_all(
+    const BusName& caller, std::uint64_t incarnation, std::uint32_t deadline_ms,
+    std::string_view reason) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    return grants_->release_all(active.value().consumer, incarnation, deadline_ms, reason, now());
+}
+
+core::Result<void> ControlService::resume_grants(
+    const BusName& caller, std::uint64_t incarnation, std::uint64_t barrier) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    return grants_->resume_grants(incarnation, barrier, now());
 }
 
 } // namespace aa::ipc

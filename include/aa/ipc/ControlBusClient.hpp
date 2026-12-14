@@ -40,6 +40,13 @@ public:
         std::string event{};
         std::uint64_t subject{};
         std::string outcome{};
+        // ResourceChanged (1.15.0, #269).
+        std::uint64_t incarnation{};
+        core::ConsumerId registration{};
+        std::string resource{};
+        std::uint64_t grant_number{};
+        std::string resource_state{};
+        std::string reason{};
     };
 
     // subscribe: every contract signal. pairing_results: only PairingClosed and
@@ -83,6 +90,25 @@ public:
     [[nodiscard]] core::Result<void> set_day_night(std::string_view mode);
     [[nodiscard]] core::Result<void> set_navigation_focus(std::string_view holder);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_navigation_focus();
+
+    // 1.15.0 (#269): resource grant core (rules G1-G8).
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_resources();
+    [[nodiscard]] core::Result<std::uint64_t> grant_resource(
+        std::uint64_t incarnation, std::string_view resource, std::uint64_t want_id,
+        std::uint64_t replaces, const std::map<std::string, std::string>& terms);
+    [[nodiscard]] core::Result<void> refuse_resource(
+        std::uint64_t incarnation, std::string_view resource, std::uint64_t want_id,
+        std::string_view reason);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> revoke_resource(
+        std::uint64_t incarnation, std::string_view resource, std::uint64_t number,
+        std::uint32_t deadline_ms, std::string_view reason);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> get_grant(
+        std::uint64_t incarnation, std::string_view resource, std::uint64_t number);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> release_all(
+        std::uint64_t incarnation, std::uint32_t deadline_ms, std::string_view reason);
+    [[nodiscard]] core::Result<void> resume_grants(
+        std::uint64_t incarnation, std::uint64_t barrier);
+    [[nodiscard]] core::Result<void> request_bus_name(const BusName& name);
 
     // 1.13.0 (sensor.location). Empty map clears the fix. Never log these fields.
     [[nodiscard]] core::Result<void> set_location_provider(bool enabled);
