@@ -167,23 +167,15 @@ def exercise(destination, link):
             gaps = [0] + list(map(int, path.read_text().split()))
             assert len(gaps) == {"r1": 42667, "r4": 42579, "r6": 42581}[name]
         terms["stall_ms"] = "1000"
-        results = []
-        for adaptive in (False, True):
-            reopen(version=2)
-            step(5, 1, 1000000)
-            result = speaker.replay(sock, step, stats, report, gaps, marker, adaptive)
-            assert call("TestPump") and int(stats()["acks"]) == len(gaps)
-            revoke()
-            assert int(retire()["presented"]) == len(gaps) * 2048
-            sock.close()
-            results.append(result)
-            print(name, "adaptive" if adaptive else "fixed", "underruns, waits, peak hold ns, peak wait ns, output frames", result)
-        assert results[0][-1] == len(gaps) * 2048
-        if name == "steady":
-            assert results[0] == results[1] and results[0][:2] == (0, 0)
-        else:
-            assert results[0] != results[1]
-            assert results[1][3] <= results[0][3], "adaptive credit backlog grew"
+        reopen(version=2)
+        step(5, 1, 1000000)
+        result = speaker.replay(sock, step, stats, report, gaps, marker)
+        assert call("TestPump") and int(stats()["acks"]) == len(gaps)
+        revoke()
+        assert int(retire()["presented"]) == len(gaps) * 2048
+        sock.close()
+        print(name, result)
+        assert (result["credit_waits"] == 0) == (name == "steady")
         return
 
     # Guidance alone, split without scaling samples or changing delivery ID.
@@ -534,6 +526,12 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
     revoke()
     assert retire()["video.failures"] == "2"
     sock.close()
+    reopen(version=2)
+    speaker.exercise_deadlines(sock, step, stats)
+    revoke()
+    assert retire()["video.failures"] == "2"
+    sock.close()
+
     # A 48 kHz sample spans 20 + 5/6 us. Both preannounced and
     # subsequent calibration must respect its entire half-open range.
     for preannounce in (True, False):

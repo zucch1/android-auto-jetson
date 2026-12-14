@@ -903,7 +903,7 @@ little-endian uint64 packets on the return path. In order these carry
 
 1. kind (1 schedule, 2 observation, 3 discontinuity), route (1 or 2),
    output generation, content epoch,
-2. sample time and exclusive expiry on the manual clock, at most 100 ms apart,
+2. sample time and exclusive expiry on the manual clock,
 3. content start and end in ns, cumulative output frame start and end,
 4. output start and end in manual ns before device delay, then device delay in ns.
 
@@ -914,7 +914,11 @@ requires fresh reports. Old generations and old content epochs are ignored.
 A route may run at a different rate from its peer. Each snapshot covers
 one half-open interval after mixing and resampling, with increasing
 cumulative end positions tracked separately for schedules and observations.
-Report new ranges at slope changes. The fixture bounds each interval
+Report new ranges at slope changes. Set each schedule expiry from the
+consumer's own reporting cadence. Refresh an earlier queued range with
+a newer sample matching its content and output frame endpoints. This
+updates that interval in place without rolling back the cumulative end.
+Each range expires independently. Observation validity is at most 100 ms. The fixture bounds each interval
 and device delay to two seconds. Observations must already have reached
 the speaker at sample time. They cannot move a video deadline or return credit.
 
@@ -929,7 +933,9 @@ the absolute speaker deadline. `video.hold_ns` gives the remaining wait
 for the latest frame. The simulated display records `video.paints` and
 `video.last_paint_ns`. It caps the wait at 700 ms from frame arrival and
 increments `video.failures` once per frame requiring more, even if the
-schedule subsequently recovers. Refresh validity through the paint deadline.
+schedule subsequently recovers. If a frame is still waiting past the cap
+with missing or expired timing, count the failure once and retire the
+frame without painting it. A later schedule cannot revive it.
 
 #### Capacity and credit
 
@@ -1009,14 +1015,15 @@ process exercises death and restart. Simulated presentation tests bookkeeping
 only.
 
 The timeline tests replay r1, r4 and r6 plus steady 2048-frame deliveries.
-The fake consumer compares a fixed 120 ms target with a 120–180 ms target
-based on the largest of the last 64 dispatch gaps. It models resampling
-by adjusting each output length by up to 20 frames. Its queue estimate
-includes simulated credit waits to avoid stretching indefinitely against
-a full window. Both runs include
-5 ms device delay and wait for simulated presentation before returning
-credit. Recorded arrivals stay fixed when the four-credit window delays
-admission. These are consumer simulations. Standalone buffering is unchanged.
+The fake consumer uses a fixed 120 ms initial depth and 5 ms device
+delay. It refreshes queued ranges every two output periods with one
+additional period of validity. Each injected video probe must paint
+at the scheduled speaker time on the manual clock. The tests report
+maximum absolute paint error and keep credit wait separate from output
+depth. The four-credit window can queue arrivals before admission and
+mask droughts, so these runs cannot qualify buffering or audio latency.
+Infotainment owns consumer buffering policy and must validate it with
+the real mixer. Standalone buffering is unchanged.
 Real audiod, physical latency, lighting and paint alignment, output loss
 and the choice of transport still require qualification.
 

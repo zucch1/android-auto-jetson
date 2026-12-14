@@ -183,28 +183,100 @@ def audio_after_reset(sock, step):
     return block(sock, 3, 500, 16)
 
 
-def replay(sock, step, stats, report, gaps, marker, adaptive):
-    """Run one dispatch trace against a simulated 48 kHz device.
+def exercise_deadlines(sock, step, stats):
+    step(5, 1000, 1000000)
+    epoch = int(stats()["clock.epoch"])
 
-    Waiting for a credit delays delivery, never the next recorded arrival.
-    Model a continuous device counter with one position per rendered PCM
-    frame. The adaptive consumer slews output length by at most 1%.
+    def tick(ms):
+        step(6, 0, 0, ms * MS)
+
+    def select(generation):
+        sock.sendall(POSITION.pack(3, 1, generation, epoch, *([0] * 9)))
+
+    def schedule(generation, sampled, expiry, start, index=0):
+        first = 1 + index * 10 * MS
+        sock.sendall(POSITION.pack(1, 1, generation, epoch, sampled * MS, expiry * MS,
+                                   first, first + 10 * MS, index * 480, (index + 1) * 480,
+                                   start * MS, (start + 10 + index) * MS, 5 * MS))
+
+    # A later output interval with a different slope cannot replace
+    # the queued one. Refresh only the first, then let the second expire.
+    select(1)
+    schedule(1, 0, 100, 120)
+    step(4, 1000, 0)
+    tick(40)
+    schedule(1, 40, 110, 130, 1)
+    tick(40)
+    schedule(1, 80, 220, 120)
+    schedule(1, 70, 200, 150)  # delayed refresh cannot move the paint
+    assert stats()["route.1.scheduled"] == "960"
+    tick(50)
+    result = stats()
+    assert result["video.paints"] == "1" and result["video.last_paint_ns"] == str(125 * MS)
+    assert result["route.1.scheduled"] == "unknown"
+
+    # Both a missing schedule and one expiring before the paint must
+    # fail once past the cap. A late report cannot rescue the missed frame.
+    for generation, now in ((2, 130), (3, 930)):
+        select(generation)
+        if generation == 3:
+            schedule(generation, now, now + 10, now + 20)
+        step(4, 1000, 0)
+        tick(700)
+        assert int(stats()["video.failures"]) == generation - 2
+        tick(1)
+        assert int(stats()["video.failures"]) == generation - 1
+        schedule(generation, now + 701, now + 850, now + 690)
+        tick(99)
+        result = stats()
+        assert result["video.paints"] == "1" and result["video.hold_ns"] == "unknown"
+        assert int(result["video.failures"]) == generation - 1
+
+
+def replay(sock, step, stats, report, gaps, marker):
+    """Exercise the timeline, including time queued before admission.
+
+    The fixed device has no rate correction. The four-credit window can
+    queue arrivals upstream and mask droughts at the simulated speaker.
     """
     from collections import deque
 
     pending = deque()
-    now = arrival = through = end_time = underruns = waits = 0
+    now = arrival = through = waits = peak_wait = peak_latency = 0
+    end_time = 120 * MS
     delay = 5 * MS
-    peak = peak_wait = 0
-    target = 120 * MS
-    recent = deque(maxlen=64)
+    # Refresh queued ranges every two output periods. Allow one more
+    # period for delivery, independent of the scheduled speaker depth.
+    period = 2048 * 10**9 // 48000
+    cadence = 2 * period
+    next_refresh = cadence
+    expected = None
+    probes = max_error = 0
 
-    def retire():
-        while pending and pending[0][0] <= now:
-            _, epoch, accepted, observation = pending.popleft()
-            report(epoch, submitted, accepted)
-            # At a stall, publish the original sample time, never now.
-            sock.sendall(observation)
+    def schedule(span):
+        sock.sendall(POSITION.pack(1, 1, 1, epoch, now, now + cadence + period, *span))
+
+    def advance(ready):
+        nonlocal now, next_refresh, expected, max_error
+        while now < ready:
+            at = min(ready, next_refresh)
+            step(6, 0, 0, at - now)
+            now = at
+            while pending and pending[0][0] <= now:
+                due, stream, presented, span = pending.popleft()
+                report(stream, submitted, presented)
+                sock.sendall(POSITION.pack(2, 1, 1, epoch, due, due + 2 * period, *span))
+            if now == next_refresh:
+                for _, _, _, span in pending:
+                    schedule(span)
+                next_refresh += cadence
+            if expected is not None and now >= expected:
+                result = stats()
+                assert int(result["video.paints"]) == probes, result
+                error = abs(int(result["video.last_paint_ns"]) - expected)
+                max_error = max(max_error, error)
+                assert error == 0, (expected, result)
+                expected = None
 
     for i, gap in enumerate(gaps):
         arrival += gap
@@ -213,53 +285,37 @@ def replay(sock, step, stats, report, gaps, marker, adaptive):
             ready = pending[0][0]
             waits += 1
         peak_wait = max(peak_wait, ready - arrival)
-        if ready > now:
-            step(6, 0, 0, ready - now)
-            now = ready
-        retire()
+        advance(ready)
         us = 1 + i * 2048 * 1000000 // 48000
         step(1, us, 2048)
         h, data = block(sock, 1, us, 2048)
         assert data == marker(1, us, 8192)
-        assert h[9] == i * 2048 and h[12:] == (1, 1, 1000000, 1 + (us - 1) * 1000, 42666666)
+        assert h[9] == i * 2048 and h[12:] == (1, 1, 1000000, 1 + (us - 1) * 1000, period)
         submitted = h[9] + h[6]
         if not i:
-            sock.sendall(POSITION.pack(3, 1, 1, h[11], *([0] * 9)))
-            end_time = now + target
-        recent.append(gap)
-        if adaptive:
-            target = min(180 * MS, max(120 * MS, max(recent)))
-        if end_time < now:
-            underruns += 1
-            end_time = now
-        depth = end_time - now
-        frames = 2048
-        if adaptive:
-            # Include time spent waiting for a credit. Looking only at
-            # device depth would stretch forever at a full four-slot window.
-            queued = depth + now - arrival
-            frames += max(-20, min(20, (target - queued) // MS))
-        # Use differences of cumulative positions to avoid rounding drift.
-        stop = end_time + (through + frames) * 10**9 // 48000 - through * 10**9 // 48000
-        span = (h[-2], h[-2] + h[-1], through, through + frames, end_time, stop, delay)
-        sock.sendall(POSITION.pack(1, 1, 1, h[11], now, now + 100 * MS, *span))
-        due = stop + delay
-        observation = POSITION.pack(2, 1, 1, h[11], due, due + 100 * MS, *span)
-        pending.append((due, h[7], submitted, observation))
-        through += frames
-        peak = max(peak, depth + delay)
-        if i % 256 == 0 or gap > 180 * MS:
+            epoch = h[11]
+            sock.sendall(POSITION.pack(3, 1, 1, epoch, *([0] * 9)))
+        assert h[11] == epoch
+        start = max(end_time, now)
+        end_time = start + submitted * 10**9 // 48000 - through * 10**9 // 48000
+        span = (h[-2], h[-2] + h[-1], through, submitted, start, end_time, delay)
+        schedule(span)
+        pending.append((end_time + delay, h[7], submitted, span))
+        through = submitted
+        peak_latency = max(peak_latency, start + delay - arrival)
+        if expected is None and (i % 256 == 0 or gap > 180 * MS):
+            probes += 1
+            expected = start + delay
             step(4, us, 0)
             result = stats()
-            assert int(result["video.hold_ns"]) == depth + delay
-            assert int(result["lighting.due_ns"]) == end_time + delay
+            assert int(result["video.hold_ns"]) == expected - now
+            assert int(result["lighting.due_ns"]) == expected
             assert int(result["route.1.scheduled"]) == through
-        end_time = stop
 
-    step(6, 0, 0, pending[-1][0] - now)
-    now = pending[-1][0]
-    retire()
+    advance(pending[-1][0])
     result = stats()
     assert result["video.failures"] == "0" and int(result["presented"]) == submitted
-    assert int(result["route.1.observed"]) == through
-    return underruns, waits, peak, peak_wait, through
+    assert int(result["route.1.observed"]) == through == len(gaps) * 2048
+    assert expected is None and int(result["video.paints"]) == probes > 0
+    return dict(paints=probes, max_av_error_ns=max_error, credit_waits=waits,
+                peak_wait_ns=peak_wait, peak_dispatch_to_speaker_ns=peak_latency)

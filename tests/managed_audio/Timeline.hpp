@@ -87,20 +87,20 @@ class Timeline final : public aa::protocol::MessageSink {
     Id generation_{}, selected_{}, now_{}, failures_{};
     Mapping video_{};
     Id source_{}, arrived_{}, cue_{};
-    bool counted_{}, painted_{};
+    bool counted_{}, painted_{}, pending_{};
     Id paints_{}, last_paint_{};
 
     void clear() {
         routes_ = {};
         selected_ = 0;
         video_ = {};
+        pending_ = painted_ = false;
         cue_ = 0;
     }
 
     std::optional<Id> target(Id content, Id at) const {
         if (!selected_ || !content) return {};
         const auto& ranges = routes_[selected_ - 1].schedules;
-        if (ranges.empty() || !ranges.back().valid(at)) return {};
         for (auto it = ranges.rbegin(); it != ranges.rend(); ++it) {
             if (it->first <= content && content < it->end) {
                 if (!it->valid(at)) return {};
@@ -115,18 +115,29 @@ class Timeline final : public aa::protocol::MessageSink {
     // The fixture displays the latest frame. When advancing over its
     // deadline, recheck validity at that instant, even on a large tick.
     void present(Id until) {
-        if (!refresh() || painted_) return;
-        const auto due = target(video_content(), now_);
-        if (!due) return;
-        if (*due > arrived_ + cap && !counted_) {
-            ++failures_;
-            counted_ = true;
+        const bool live = refresh();
+        if (!pending_) return;
+        const auto deadline = arrived_ + cap;
+        const auto due = live ? target(video_content(), now_) : std::nullopt;
+        if (due) {
+            if (*due > deadline && !counted_) {
+                ++failures_;
+                counted_ = true;
+            }
+            const auto paint = std::max(now_, std::min(*due, deadline));
+            if (paint <= until && target(video_content(), paint)) {
+                last_paint_ = paint;
+                ++paints_;
+                painted_ = true;
+                pending_ = false;
+                return;
+            }
         }
-        const auto paint = std::max(now_, std::min(*due, arrived_ + cap));
-        if (paint <= until && target(video_content(), paint)) {
-            last_paint_ = paint;
-            ++paints_;
-            painted_ = true;
+        // Never invent a deadline from stale data. Retire a missed frame
+        // even if the consumer never sends another schedule.
+        if (until > deadline) {
+            if (!counted_) ++failures_;
+            pending_ = false;
         }
     }
 
@@ -170,6 +181,7 @@ public:
         video_ = stamp(3, source_, 0);
         arrived_ = now_;
         counted_ = painted_ = false;
+        pending_ = true;
         present(now_);
         return {};
     }
@@ -189,7 +201,7 @@ public:
             return true;
         }
         if (!route || generation != generation_ || !selected_ || sampled > now_ ||
-            until <= sampled || until - sampled > 100'000'000 ||
+            until <= sampled || (kind == 2 && until - sampled > 100'000'000) ||
             first >= end || end - first > 2'000'000'000 ||
             output >= through || start >= stop || stop - start > 2'000'000'000 ||
             delay > 2'000'000'000 || stop > UINT64_MAX - delay ||
@@ -197,17 +209,28 @@ public:
         if (!refresh()) return true;
         auto& state = routes_[route - 1];
         const Range range{sampled, until, first, end, output, through, start, stop, delay};
+        if (!range.valid(now_)) return true;
+        if (kind == 2) {
+            if (sampled >= state.observed.sampled && through >= state.observed.through)
+                state.observed = range;
+            return true;
+        }
+
+        // Keep output order and the cumulative end when refreshing a
+        // queued interval. Its expiry is independent of later intervals.
         auto& history = state.schedules;
-        const auto previous = kind == 2 ? state.observed :
-            history.empty() ? Range{} : history.back();
-        if (!range.valid(now_) || sampled < previous.sampled || through < previous.through)
-            return true; // Late samples cannot extend the validity of newer data.
-        if (kind == 2) state.observed = range;
-        else {
+        if (history.empty() || through > history.back().through) {
             history.push_back(range);
             if (history.size() > 64) history.pop_front();
-            present(now_);
+        } else {
+            auto match = std::find_if(history.begin(), history.end(), [&](const Range& old) {
+                return old.output == output && old.through == through &&
+                       old.first == first && old.end == end;
+            });
+            if (match == history.end() || sampled <= match->sampled) return true;
+            *match = range;
         }
+        present(now_);
         return true;
     }
 
@@ -239,6 +262,7 @@ public:
         }
         if (!live) return;
         if (auto cue = target(cue_ ? cue_ : video_content(), now_)) add("lighting.due_ns", *cue);
+        if (!pending_ && !painted_) return;
         if (auto due = target(video_content(), now_)) {
             const auto paint = std::min(*due, arrived_ + cap);
             add("video.hold_ns", !painted_ && paint > now_ ? paint - now_ : 0);
