@@ -48,6 +48,7 @@ enum class VideoHandoffKind : std::uint32_t {
     screen = 7,
     location = 8,
     location_clear = 9,
+    navigation_focus = 10,
 };
 
 // kind = insets: the request id, the stream width and height it was checked
@@ -112,6 +113,7 @@ struct VideoHandoffEvent final {
     ipc::IdrRecoveryStrategy idr_recovery{ipc::IdrRecoveryStrategy::auto_escalate};  // idr_recovery only
     std::uint64_t screen_generation{};
     std::optional<core::Location> location{};
+    bool phone_navigation_focus{true};
     bool location_provider{};
 };
 
@@ -148,6 +150,12 @@ struct VideoHandoffEvent final {
     const VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::idr_recovery),
                                     static_cast<std::uint32_t>(strategy), 0, 0};
     return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));
+}
+
+[[nodiscard]] inline bool send_navigation_focus(int fd, bool phone) noexcept {
+    const VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::navigation_focus),
+                                    phone ? 1U : 0U, 0, 0};
+    return send_video_handoff_bytes(fd, &packet, sizeof(packet));
 }
 
 [[nodiscard]] inline bool send_video_handoff_screen(int channel_fd, std::uint64_t generation) noexcept {
@@ -436,6 +444,14 @@ struct VideoHandoffEvent final {
         VideoHandoffEvent event{VideoHandoffKind::screen};
         event.screen_generation = packet.max_datagram_payload |
                                   (std::uint64_t{packet.max_access_unit_bytes} << 32);
+        return event;
+    }
+    if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::navigation_focus)) {
+        close_all();
+        if (fd_count || packet.max_datagram_payload > 1 || packet.max_access_unit_bytes ||
+            packet.socket_budget_bytes) return Error{ErrorCode::transport_io};
+        VideoHandoffEvent event{VideoHandoffKind::navigation_focus};
+        event.phone_navigation_focus = packet.max_datagram_payload == 1;
         return event;
     }
     if (packet.kind == static_cast<std::uint32_t>(VideoHandoffKind::night_mode)) {

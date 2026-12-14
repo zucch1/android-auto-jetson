@@ -50,6 +50,7 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
         events_.emit(PairingClosed{request});
         finalize_pairing_outcome(request, "cancelled");
     }
+    phone_navigation_focus_.store(true);
     screen_generation_.store(0);
     clear_location(true);
     registered_.reset();
@@ -361,6 +362,36 @@ void ControlService::clear_location(bool withdraw) {
     }
 }
 
+core::Result<void> ControlService::set_navigation_focus(const BusName& caller, std::string_view holder) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (holder != "phone" && holder != "head_unit") return Error{ErrorCode::invalid_argument};
+    phone_navigation_focus_.store(holder == "phone");
+    return {};
+}
+
+void ControlService::report_navigation_request(std::optional<bool> requested) noexcept {
+    // Single writer per active transport. Clearing an already idle link is a no-op.
+    const auto sequence = navigation_request_.load();
+    if (!requested && !(sequence & 3U)) return;
+    const auto state = !requested ? 0U : (*requested ? 1U : 2U);
+    navigation_request_.store(((sequence >> 2) + 1) * 4 + state);
+}
+
+core::Result<std::map<std::string, std::string>>
+ControlService::navigation_focus_status(const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    const auto snapshot = navigation_request_.load();
+    const auto state = snapshot & 3U;
+    return std::map<std::string, std::string>{
+        {"holder", phone_navigation_focus() ? "phone" : "head_unit"},
+        {"phone_request", state == 1 ? "request" : state == 2 ? "release" : "none"},
+        {"sequence", std::to_string(snapshot >> 2)}};
+}
+
 core::Result<void> ControlService::set_location_provider(const BusName& caller, bool enabled) {
     const auto active = require_consumer();
     if (!active) return active.error();
@@ -608,6 +639,8 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     if (config_.screen_gate) result.emplace("display.screen_visible", screen_generation() % 2 ? "false" : "true");
     // 1.13.0: capability only, independent of current sharing consent.
     result.emplace("sensor.location", "true");
+    // 1.14.0: expose support only. Policy and phone intent are consumer-only.
+    result.emplace("navigation.focus", "true");
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");

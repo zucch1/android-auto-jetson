@@ -54,6 +54,7 @@ class DeadlineCancellation final {
             });
         }
     }
+    void request_stop() noexcept { source_.request_stop(); }
     [[nodiscard]] CancellationToken token() const noexcept { return source_.get_token(); }
 
   private:

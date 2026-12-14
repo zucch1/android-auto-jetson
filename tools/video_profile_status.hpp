@@ -27,6 +27,9 @@ inline constexpr std::string_view kVideoSelectionResetToken = "selection_reset";
 // screen carried none; #361).
 inline constexpr std::string_view kLiveInsetsAppliedToken = "insets_applied";
 inline constexpr std::string_view kLiveInsetsFailedToken = "insets_failed";
+inline constexpr std::string_view kNavigationResetToken = "navigation_reset";
+inline constexpr std::string_view kNavigationRequestToken = "navigation_request";
+inline constexpr std::string_view kNavigationReleaseToken = "navigation_release";
 inline constexpr std::string_view kLinkResetToken = "link_reset";
 inline constexpr std::string_view kLinkAdvertisedToken = "link_advertised";
 

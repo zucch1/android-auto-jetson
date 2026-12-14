@@ -326,6 +326,24 @@ TEST(ManagedWiredWorker, UnacknowledgedWithdrawalReapsTheWorker) {
     EXPECT_FALSE(worker.running());
 }
 
+TEST(ManagedWiredWorker, NavigationFocusHandoffValidatesHolder) {
+    int handoff[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff), 0);
+    for (const bool phone : {false, true}) {
+        ASSERT_TRUE(aa::tools::send_navigation_focus(handoff[0], phone));
+        const auto event = aa::tools::receive_video_handoff(handoff[1], aa::core::Milliseconds{1000});
+        ASSERT_TRUE(event);
+        EXPECT_EQ(event.value().kind, aa::tools::VideoHandoffKind::navigation_focus);
+        EXPECT_EQ(event.value().phone_navigation_focus, phone);
+    }
+    const auto kind = static_cast<std::uint32_t>(aa::tools::VideoHandoffKind::navigation_focus);
+    const aa::tools::VideoHandoffPacket packet{kind, 2, 0, 0};
+    ASSERT_TRUE(aa::tools::send_video_handoff_bytes(handoff[0], &packet, sizeof(packet)));
+    EXPECT_FALSE(aa::tools::receive_video_handoff(handoff[1], aa::core::Milliseconds{1000}));
+    ::close(handoff[0]);
+    ::close(handoff[1]);
+}
+
 TEST(ManagedWiredWorker, NightModeHandoffCarriesOnlyTheDayNightValue) {
     // Live day/night (#221): supervisor -> worker packets, no descriptors.
     int handoff[2]{-1, -1};

@@ -173,6 +173,7 @@ void WiredSession::reset_link() noexcept {
     cipher_.reset();
     sequence_ = 0;
     channel_opens_ = 0;
+    reset_navigation_link();
     unhandled_controls_ = 0;
     channel_closes_ = 0;
     last_reject_.reset();
@@ -492,6 +493,12 @@ core::Result<std::size_t> WiredSession::send_version_request(std::uint16_t major
 // Media pump.
 // ---------------------------------------------------------------------------
 
+void WiredSession::interrupt_receive(Error error) noexcept {
+    if (!active_receive_ || receive_error_) return;
+    receive_error_ = error;
+    active_receive_->request_stop();
+}
+
 core::Result<bool> WiredSession::poll_transport() {
     return poll_transport_impl(std::nullopt);
 }
@@ -519,12 +526,20 @@ core::Result<bool> WiredSession::poll_transport_impl(
     }
     for (const auto& [role, sink] : av_sinks_) { (void)role; sink->observe_receive(true); }
     auto frame = [&]() -> core::Result<std::optional<std::vector<std::byte>>> {
+        active_receive_ = &bounded;
+        struct Reset {
+            core::DeadlineCancellation*& active;
+            ~Reset() { active = nullptr; }
+        } reset{active_receive_};
         if (until) { return transport_->poll_receive(std::min(*until, deadline.until)); }
         auto received = transport_->receive();
         if (!received) { return received.error(); }
         return std::optional{std::move(received).value()};
     }();
     for (const auto& [role, sink] : av_sinks_) { (void)role; sink->observe_receive(false); }
+    if (const auto error = std::exchange(receive_error_, std::nullopt)) {
+        return io_error(*error, deadline);
+    }
     if (!frame) {
         return io_error(frame.error(), deadline);
     }
@@ -742,14 +757,11 @@ core::Result<void> WiredSession::handle_control(std::span<const std::byte> paylo
         }
         const auto request = protocol::decode_nav_focus_request(payload);
         if (!request) { return request.error(); }
-        // An absent optional selection defaults to projected; native releases focus.
-        auto encoded = protocol::encode(
-            protocol::NavFocusNotification{request.value().type.value_or(protocol::NavFocusType::projected)});
-        if (!encoded) { return encoded.error(); }
-        if (auto sent = send_frames(std::move(encoded).value(), true); !sent) {
-            return sent.error();
-        }
-        return {};
+        // A release is always acknowledged as native. It does not change
+        // the consumer's policy for the next request.
+        const bool projected = request.value().type != protocol::NavFocusType::native;
+        navigation_request_ = projected;
+        return notify_navigation_focus(projected ? NavigationUpdate::policy : NavigationUpdate::release);
     }
     case protocol::ControlMessageId::byebye_request: {
         if (!authenticated()) {
@@ -1062,6 +1074,7 @@ void WiredSession::note_state(std::string_view identity_key) {
     case session::State::stopping:
     case session::State::disconnected:
         if (config_.content_margins) config_.content_margins->end();
+        reset_navigation_link();
         reset_owned_av();
         break;
     default: break;
@@ -1190,6 +1203,33 @@ std::optional<protocol::VideoProfile> WiredSession::selected_video_profile() con
         return std::nullopt;
     }
     return video->second->selected_profile();
+}
+
+void WiredSession::reset_navigation_link() noexcept {
+    navigation_request_.reset();
+    navigation_policy_sent_ = true; // Standalone needs no unsolicited grant.
+}
+
+core::Result<void> WiredSession::notify_navigation_focus(NavigationUpdate update) {
+    const bool phone = update == NavigationUpdate::policy && phone_navigation_focus_;
+    const auto type = phone ? protocol::NavFocusType::projected : protocol::NavFocusType::native;
+    auto encoded = protocol::encode(protocol::NavFocusNotification{type});
+    if (!encoded) return encoded.error();
+    if (auto sent = send_frames(std::move(encoded).value(), true); !sent) return sent.error();
+    // Cache exactly what reached this link. A release only acknowledges
+    // the phone's intent and says nothing about the next grant.
+    if (update == NavigationUpdate::policy) navigation_policy_sent_ = phone;
+    return {};
+}
+
+core::Result<void> WiredSession::sync_navigation_focus(bool phone) {
+    phone_navigation_focus_ = phone;
+    // A transport may checkpoint again as the interrupted read unwinds.
+    if (receive_error_) return *receive_error_;
+    if (navigation_policy_sent_ == phone || !authenticated() || outbound_in_progress() ||
+        (state() != session::State::negotiating && state() != session::State::active &&
+         state() != session::State::degraded)) return {};
+    return notify_navigation_focus(NavigationUpdate::policy);
 }
 
 core::Result<void> WiredSession::set_screen_visible(bool visible) {

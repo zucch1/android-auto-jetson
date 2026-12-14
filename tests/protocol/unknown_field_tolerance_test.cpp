@@ -182,6 +182,22 @@ TEST(ConformanceTolerance, ChannelOpenResponseToleratesExtensionTag) {
     EXPECT_EQ(decoded.value().status, proto::ChannelOpenStatus::success);
 }
 
+TEST(ConformanceTolerance, NavigationFocusControlWireValues) {
+    // OAA NavigationFocus{Request,Response}Message: control 13/14,
+    // field 1 varint. Always include the AASDK-required response field.
+    for (const int value : {1, 2}) {
+        const auto type = value == 1 ? proto::NavFocusType::native : proto::NavFocusType::projected;
+        const auto request = proto::decode_nav_focus_request(bytes_of({0, 13, 8, value}));
+        ASSERT_TRUE(request);
+        EXPECT_EQ(request.value().type, type);
+        const auto reply = proto::encode(proto::NavFocusNotification{type});
+        ASSERT_TRUE(reply);
+        EXPECT_EQ(reply.value(), bytes_of({0, 14, 8, value}));
+    }
+    EXPECT_FALSE(proto::decode_nav_focus_request(bytes_of({0, 13, 8, 3})));
+    EXPECT_FALSE(proto::decode_nav_focus_request(bytes_of({0, 14, 8, 2})));
+}
+
 TEST(ConformanceTolerance, FocusRequestsToleratesExtensionTag) {
     // audio_focus_request (0x12): audio_focus_type = GAIN (1); nav_focus_request (0x0D):
     // focus_type = NATIVE (1).

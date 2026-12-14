@@ -19,6 +19,7 @@ struct WorkerStatusSinks final {
     ipc::LiveApply& apply;
     ipc::VideoSettings& video;
     config::ContentMargins& margins;
+    std::function<void(std::optional<bool>)> navigation{};
 };
 
 // Reads what the wired worker reported (insets answers, link resets, phone
@@ -32,7 +33,12 @@ inline bool drain_worker_status(const std::function<std::string()>& receive, Wor
         if (status.empty()) return true;
         if (const auto insets = tools::parse_live_insets_status(status)) {
             sinks.apply.insets_result(insets->id, insets->applied, now);
+        } else if (status == tools::kNavigationRequestToken || status == tools::kNavigationReleaseToken) {
+            if (sinks.navigation) sinks.navigation(status == tools::kNavigationRequestToken);
+        } else if (status == tools::kNavigationResetToken) {
+            if (sinks.navigation) sinks.navigation(std::nullopt);
         } else if (status == tools::kLinkResetToken) {
+            if (sinks.navigation) sinks.navigation(std::nullopt);
             // The old link's stream selection is gone with it (#367 round 9):
             // only a selection the worker reports after this reset counts.
             sinks.margins.select(std::nullopt);

@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.13.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.14.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -340,6 +340,14 @@
          Requires a declared provider. Empty map clears only the fix. See INTEGRATION-CONTRACT.md. -->
     <method name="PushLocation">
       <arg name="fix" type="a{ss}" direction="in"/>
+    </method>
+
+    <!-- 1.14.0. Active consumer only. Guidance policy and latest phone intent. -->
+    <method name="SetNavigationFocus">
+      <arg name="holder" type="s" direction="in"/>
+    </method>
+    <method name="GetNavigationFocus">
+      <arg name="status" type="a{ss}" direction="out"/>
     </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->

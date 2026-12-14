@@ -413,6 +413,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     };
     const auto sync_wired_video = [&] {
         if (!sockets || !wired.running()) return;
+        if (!wired.sync_navigation_focus(bus.value().service().phone_navigation_focus())) return;
         if (!wired.sync_screen(bus.value().service().screen_generation())) return;
         const auto gen = sockets->video_broker.generation();
         if (gen == sockets->wired_video_generation) return;
@@ -466,12 +467,19 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         },
         [&] {
             if (wired.running()) return true;
+            bus.value().service().report_navigation_request(std::nullopt);
             margins.end();
             video_settings.end_phone();
             runtime_settings.end_session();
             return false;
         },
-        [&] { wired.stop(); margins.end(); video_settings.end_phone(); runtime_settings.end_session(); },
+        [&] {
+            wired.stop();
+            bus.value().service().report_navigation_request(std::nullopt);
+            margins.end();
+            video_settings.end_phone();
+            runtime_settings.end_session();
+        },
         [&] { wired.request_idr(); },
         [&](const WirelessKeep& keep) {
             if (!sockets) return 3;
@@ -542,7 +550,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         [&] {
             if (!sockets || !wired.running()) return true;
             return drain_worker_status([&] { return wired.receive_profile_status(); },
-                                       {live_apply, video_settings, margins}, Supervisor::Clock::now());
+                                       {live_apply, video_settings, margins, [&](std::optional<bool> request) {
+                                           bus.value().service().report_navigation_request(request);
+                                       }}, Supervisor::Clock::now());
         },
     }};
     supervisor_ptr = &supervisor;
