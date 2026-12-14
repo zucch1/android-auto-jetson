@@ -59,6 +59,7 @@ struct Runtime final {
     std::optional<protocol::VideoProfile> logged_selection{};
     ipc::VideoSelectionWatchdog selection_watchdog{};
     std::function<void(bool session_live)> on_turn_for_test{};
+    std::function<void()> on_mid_checkpoint_for_test{};
     std::function<void(app::WiredSession&, bool in_poll)> on_before_audio_completions_for_test{};
     std::function<void(app::WiredSession&, bool in_poll, const core::Result<void>& serviced)>
         on_after_audio_completions_for_test{};
@@ -75,9 +76,71 @@ struct Runtime final {
 
     tools::ScreenGate screen{};
 
+    void close_input_endpoint() noexcept {
+        if (input) {
+            input->close();
+            input.reset();
+        }
+        if (bus.service().resource_grants()) {
+            tools::drain_input_backlog(input_server);
+        }
+    }
+
+    // Managed mode (§4.4): poll the serialized video broker and immediately
+    // service the local screen gate and input endpoint in the same turn so no
+    // gate close can ever be discovered after the last local gate service.
+    void service_managed_screen_gate(app::WiredSession* recovery_session) {
+        if (!bus.service().resource_grants()) return;
+        service_video_consumer(!recovery_session || !recovery_session->outbound_in_progress());
+        const auto set_input = [&](bool visible) {
+            // Drain any pending input connections queued while closed BEFORE
+            // admitting the new open epoch (and on close, retire the active
+            // endpoint and backlog immediately).
+            close_input_endpoint();
+            const auto input_dropped = queued_input.set_visible(visible);
+            log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
+                                 std::to_string(input_dropped) + "}");
+        };
+        if (recovery_session) {
+            const auto screen_gen = bus.service().screen_generation();
+            if (auto focus = screen.service(screen_gen, *recovery_session,
+                                            media.video, set_input); !focus) {
+                report("screen focus", focus.error().code());
+            }
+            if (!screen.visible() || !bus.service().screen_gate_open()) {
+                close_input_endpoint();
+            }
+            if (screen.closed_at(screen_gen) && !media.video.attached() && !input.has_value()) {
+                bus.service().report_screen_receiver_retired(screen_gen);
+            }
+        } else {
+            close_input_endpoint();
+            if (!media.video.attached()) {
+                bus.service().report_screen_receiver_retired();
+            }
+        }
+    }
+
     void service_video_consumer(bool may_install) {
         if (managed_video != nullptr) {
             (void)managed_video->poll(video_server);
+            if (bus.service().resource_grants()) {
+                sync_managed_video_broker(*managed_video, bus.service(), receiver.session() != nullptr);
+                if (!may_install) return;
+                if (!bus.service().screen_gate_open() || !managed_video->has_connection()) {
+                    if (media.video.attached()) media.video.clear_producer();
+                    managed_video_generation_ = 0;
+                    return;
+                }
+                const auto gen = managed_video->generation();
+                if (gen != managed_video_generation_ || !media.video.attached()) {
+                    if (auto borrowed = managed_video->borrow()) {
+                        media.video.install(std::move(borrowed.value()));
+                        managed_video_generation_ = gen;
+                    }
+                }
+                return;
+            }
             if (!may_install) return;
             const auto gen = managed_video->generation();
             if (gen != managed_video_generation_) {
@@ -94,6 +157,7 @@ struct Runtime final {
             return;
         }
         if (!may_install) return;
+        if (bus.service().resource_grants()) return;
         auto producer = video_server.accept_consumer(core::Milliseconds{0});
         if (producer) media.video.install(std::move(producer.value()));
     }
@@ -176,12 +240,14 @@ struct Runtime final {
             bus.service().report_navigation_request(std::nullopt);
         }
         if (auto* session = receiver.session(); session && session != configured) {
-            screen = {};
-            queued_input.set_visible(true);
+            const bool managed = bus.service().resource_grants() != nullptr;
+            screen = tools::ScreenGate{managed};
+            queued_input.set_visible(!managed);
             configured = session;
             if (auto bound = media.bind(*session); !bound) {
                 report("session media sinks", bound.error().code()); failed = true; stop_runtime();
             }
+            if (managed) (void)session->set_screen_visible(false);
             // Day/night (#221): the newest choice is this session's first
             // night-mode report; nothing is sent before the phone asks for it.
             if (const auto* day_night = bus.service().day_night()) {
@@ -224,6 +290,10 @@ struct Runtime final {
                 retire_failed_write(*recovery_session, focus.error());
                 return;
             }
+        }
+        if (bus.service().resource_grants()) {
+            service_managed_screen_gate(recovery_session);
+        } else if (recovery_session) {
             const auto set_input = [&](bool visible) {
                 const auto input_dropped = queued_input.set_visible(visible);
                 log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
@@ -345,21 +415,32 @@ struct Runtime final {
         if (stopping || (state.consumer.value && state.projection == ipc::ProjectionState::stopped)) {
             if (auto* session = receiver.session()) session->request_stop();
         }
-        service_video_consumer(!recovery_session || !recovery_session->outbound_in_progress());
-        if (!input) {
-            auto accepted = input_server.accept_sender(core::Milliseconds{0});
-            if (accepted) input.emplace(std::move(accepted.value()));
+        if (on_mid_checkpoint_for_test) { on_mid_checkpoint_for_test(); }
+        if (bus.service().resource_grants()) {
+            service_managed_screen_gate(receiver.session());
+        } else {
+            service_video_consumer(!recovery_session || !recovery_session->outbound_in_progress());
         }
-        // Bound input work even if a consumer continuously floods its socket.
-        for (unsigned i = 0; input && i < 8; ++i) {
-            auto event = input->receive(core::Milliseconds{0});
-            if (!event) {
-                if (event.error().code() != ErrorCode::timeout) input.reset();
-                break;
+        const bool input_open = !bus.service().resource_grants() ||
+                                (screen.visible() && bus.service().screen_gate_open());
+        if (input_open) {
+            if (!input) {
+                auto accepted = input_server.accept_sender(core::Milliseconds{0});
+                if (accepted) input.emplace(std::move(accepted.value()));
             }
-            if (receiver.active() &&
-                state.projection == ipc::ProjectionState::projecting)
-                queued_input.push(event.value());
+            // Bound input work even if a consumer continuously floods its socket.
+            for (unsigned i = 0; input && i < 8; ++i) {
+                auto event = input->receive(core::Milliseconds{0});
+                if (!event) {
+                    if (event.error().code() != ErrorCode::timeout) input.reset();
+                    break;
+                }
+                if (receiver.active() &&
+                    state.projection == ipc::ProjectionState::projecting)
+                    queued_input.push(event.value());
+            }
+        } else {
+            close_input_endpoint();
         }
         if (on_turn_for_test) { on_turn_for_test(receiver.session() != nullptr); }
     }
@@ -368,7 +449,17 @@ struct Runtime final {
         bus.service().report_navigation_request(std::nullopt);
         if (auto* settings = bus.service().video_policy()) settings->retire_phone();
         selection_watchdog.reset();
-        receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(true);
+        receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset();
+        const bool managed = bus.service().resource_grants() != nullptr;
+        queued_input.set_visible(!managed);
+        if (managed) {
+            if (managed_video) managed_video->retire_active();
+            close_input_endpoint();
+            media.video.clear_producer();
+            managed_video_generation_ = 0;
+            bus.service().on_screen_session_ended();
+            bus.service().report_screen_receiver_retired();
+        }
         if (!identity || bus.service().resource_grants()) admitted.reset();
         // Only the initial wait may retry under this StartSession. The
         // supervisor retires this generation when the runtime returns.
@@ -419,13 +510,13 @@ struct Runtime final {
             const bool wants = state.consumer.value && state.projection == ipc::ProjectionState::projecting;
             if (wants && owner != state.consumer) {
                 receiver.stop(); media.video.reset(); configured = nullptr; owner = state.consumer; attempting = false;
-                acquisition.reset(); queued_input.set_visible(true);
+                acquisition.reset(); queued_input.set_visible(!bus.service().resource_grants());
                 retry = turn; backoff = std::chrono::milliseconds{250};
             }
             if (!wants && state.consumer.value) {
                 receiver.stop();
                 if (configured || media.video.has_pending()) media.video.reset();
-                configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(true);
+                configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(!bus.service().resource_grants());
             }
             // A bootstrap observed late in the attempt runs to its own bounded deadline: deferring
             // would deny it and leave the phone retrying against a fresh window (#161).
@@ -480,6 +571,10 @@ struct Runtime final {
             if (on_turn_for_test) { on_turn_for_test(receiver.session() != nullptr); }
             if (receiver.active()) backoff = std::chrono::milliseconds{250};
             for (unsigned i = 0; i < 8; ++i) {
+                if (bus.service().resource_grants() &&
+                    (!screen.visible() || !bus.service().screen_gate_open())) {
+                    break;
+                }
                 const auto event = queued_input.pop();
                 if (!event) break;
                 const auto live = bus.service().state();
@@ -507,6 +602,14 @@ struct Runtime final {
         }
         media.audio.stop();
         receiver.stop();
+        if (bus.service().resource_grants()) {
+            if (managed_video) managed_video->retire_active();
+            close_input_endpoint();
+            media.video.clear_producer();
+            managed_video_generation_ = 0;
+            bus.service().on_screen_session_ended();
+            bus.service().report_screen_receiver_retired();
+        }
         if (on_turn_for_test) { on_turn_for_test(false); }
         media.video.close();
         if (auto finished = media.audio.finish(); !finished) {

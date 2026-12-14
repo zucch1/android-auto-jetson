@@ -1129,6 +1129,15 @@ core::Result<void> ControlBusClient::resume_grants(std::uint64_t incarnation,
     return impl_->exchange_void("ResumeGrants", "tt", body);
 }
 
+core::Result<void> ControlBusClient::confirm_screen_retired(std::uint64_t incarnation,
+                                                            std::uint64_t number,
+                                                            std::uint64_t attachment) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation).put_u64(number).put_u64(attachment);
+    return impl_->exchange_void("ConfirmScreenRetired", "ttt", body);
+}
+
 core::Result<void> ControlBusClient::request_bus_name(const BusName& name) {
     if (!impl_) return Error{ErrorCode::transport_closed};
     return impl_->connection->request_name(name);

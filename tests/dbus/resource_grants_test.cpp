@@ -97,7 +97,7 @@ private:
     std::uint64_t id_{1};
 };
 
-class EmptyPhones final : public PhoneDirectory {
+class EmptyPhones : public PhoneDirectory {
 public:
     aa::core::Result<void> forget(aa::core::PhoneId) override { return aa::Error{ErrorCode::invalid_argument}; }
     aa::core::Result<void> pairing_requested(aa::core::PairingRequestId) override {
@@ -1225,6 +1225,231 @@ TEST(BusFlow, TestGrantorInterruptsIdleStdinOnSigtermAndUnregisters) {
     pump.join();
     EXPECT_EQ(bus_service.service().registered_consumer().value, 0ULL);
 }
+
+TEST(BusFlow, ConfirmScreenRetiredOverRealSessionBus) {
+    SeqPairingIds ids;
+    EmptyPhones phones;
+    auto started = ControlBusService::start(
+        ControlServiceConfig{static_cast<std::uint32_t>(::getuid()), true,
+                             ResourceModePolicy{ResourceMode::managed, {}}, 8888},
+        ControlBusService::Deps{ids, phones});
+    ASSERT_TRUE(started.has_value());
+    auto& bus_service = started.value();
+    clear_all_baselines(*bus_service.service().resource_grants());
+
+    std::atomic<bool> stop{false};
+    std::thread pump([&] {
+        while (!stop.load()) {
+            static_cast<void>(bus_service.cycle(aa::core::Milliseconds{10}));
+        }
+    });
+    struct JoinGuard {
+        std::atomic<bool>& stop;
+        std::thread& t;
+        ~JoinGuard() {
+            stop.store(true);
+            if (t.joinable()) t.join();
+        }
+    } guard{stop, pump};
+
+    auto client_res = ControlBusClient::connect();
+    ASSERT_TRUE(client_res.has_value());
+    auto& client = client_res.value();
+    const auto caps = client.get_extended_capabilities();
+    ASSERT_TRUE(caps.has_value());
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.18.0");
+    EXPECT_EQ(caps.value().at("resources.screen_gate"), "true");
+    const BusName consumer_name{"org.custom.TestScreenConfirm"};
+    ASSERT_TRUE(client.request_bus_name(consumer_name).has_value());
+    ASSERT_TRUE(client.register_consumer(consumer_name).has_value());
+    ASSERT_TRUE(client.resume_grants(8888, 1).has_value());
+    const auto grant = client.grant_resource(8888, "screen", 0, 0, {});
+    ASSERT_TRUE(grant.has_value());
+    EXPECT_EQ(grant.value(), 1ULL);
+
+    // Wrong incarnation and non-retiring attachment fail closed over D-Bus.
+    EXPECT_EQ(client.confirm_screen_retired(9999, 1, 1).error().code(),
+              ErrorCode::ipc_stale_incarnation);
+    EXPECT_EQ(client.confirm_screen_retired(8888, 1, 1).error().code(),
+              ErrorCode::ipc_stale_state);
+    EXPECT_EQ(client.confirm_screen_retired(8888, 0, 1).error().code(),
+              ErrorCode::ipc_malformed_request);
+
+    stop.store(true);
+    pump.join();
+
+    // Activate attachment 1 and detach it while pump is stopped, then confirm over D-Bus.
+    auto& svc = bus_service.service();
+    auto& grants = *svc.resource_grants();
+    const auto now = ResourceGrantCore::Clock::now();
+    const auto att1 = grants.attach_screen(now);
+    ASSERT_EQ(att1, 1ULL);
+    ASSERT_TRUE(grants.try_activate_screen(svc.registered_consumer(), now));
+    grants.detach_screen(att1, now);
+    grants.report_screen_receiver_retired(now);
+
+    stop.store(false);
+    pump = std::thread([&] {
+        while (!stop.load()) {
+            static_cast<void>(bus_service.cycle(aa::core::Milliseconds{10}));
+        }
+    });
+    const auto before = client.get_resources();
+    ASSERT_TRUE(before.has_value());
+    EXPECT_EQ(before.value().at("screen.retiring_attachment"), "1");
+    EXPECT_EQ(before.value().at("screen.gate"), "closed");
+    ASSERT_TRUE(client.confirm_screen_retired(8888, 1, 1).has_value());
+    const auto after = client.get_resources();
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after.value().at("screen.retiring_attachment"), "0");
+    EXPECT_EQ(after.value().at("screen.state"), "granted");
+}
 #endif
+
+TEST(ResourceGrants, ManagedScreenGateRequiresActiveGrantAndSerializedRetirement) {
+    using namespace std::chrono_literals;
+    StubCredentials creds;
+    RecordingEvents events;
+    SeqPairingIds ids;
+    struct WiredPhone final : EmptyPhones {
+        aa::core::Result<std::vector<std::map<std::string, std::string>>> list_phones() const override {
+            return std::vector<std::map<std::string, std::string>>{
+                {{"phone_id", "7"}, {"transport", "wired"}}};
+        }
+    } phones;
+    const BusName owner{":1.10"};
+    const BusName name{"org.custom.Consumer"};
+    creds.uids[owner.value] = 1000;
+    creds.owners[name.value] = owner.value;
+
+    // Standalone refuses ConfirmScreenRetired and omits resources.screen_gate.
+    {
+        ControlService standalone{{1000, true}, {creds, events, ids, phones}};
+        ASSERT_TRUE(standalone.register_consumer(owner, name).has_value());
+        EXPECT_FALSE(standalone.capabilities().contains("resources.screen_gate"));
+        EXPECT_EQ(standalone.confirm_screen_retired(owner, 1, 1, 1).error().code(),
+                  ErrorCode::session_illegal_transition);
+    }
+
+    auto now = ResourceGrantCore::Clock::time_point{100s};
+    ControlService service{
+        {1000, true, ResourceModePolicy{ResourceMode::managed, name.value}, 42},
+        {creds, events, ids, phones, nullptr, [&] { return now; }}};
+    clear_all_baselines(*service.resource_grants());
+    EXPECT_EQ(service.capabilities().at("resources.screen_gate"), "true");
+    EXPECT_EQ(service.capabilities().at("display.screen_visible"), "false");
+    EXPECT_EQ(service.screen_generation() % 2, 1U);
+    EXPECT_FALSE(service.screen_gate_open());
+
+    ASSERT_TRUE(service.register_consumer(owner, name).has_value());
+    ASSERT_TRUE(service.resume_grants(owner, 42, 1).has_value());
+    ASSERT_TRUE(service.start_session(owner, 42, "wired", {7}).has_value());
+
+    // SetScreenVisible(true) alone never opens the managed gate without a screen grant and attachment.
+    ASSERT_TRUE(service.set_screen_visible(owner, true).has_value());
+    EXPECT_FALSE(service.try_activate_screen());
+    EXPECT_FALSE(service.screen_gate_open());
+    EXPECT_EQ(service.screen_generation() % 2, 1U);
+
+    // Grant screen without attachment: gate stays closed.
+    const auto screen_grant = service.grant_resource(owner, 42, "screen", 0, 0, {});
+    ASSERT_TRUE(screen_grant.has_value());
+    EXPECT_EQ(screen_grant.value(), 1ULL);
+    EXPECT_FALSE(service.try_activate_screen());
+    EXPECT_FALSE(service.screen_gate_open());
+
+    // Attach generation 1 and activate: gate opens.
+    const auto att1 = service.on_screen_attached();
+    EXPECT_EQ(att1, 1ULL);
+    EXPECT_TRUE(service.try_activate_screen());
+    EXPECT_TRUE(service.screen_gate_open());
+    EXPECT_EQ(service.screen_generation() % 2, 0U);
+    auto res = service.get_resources(owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.state"), "active");
+    EXPECT_EQ(res.value().at("screen.attachment"), "1");
+    EXPECT_EQ(res.value().at("screen.retiring_attachment"), "0");
+    EXPECT_EQ(res.value().at("screen.gate"), "open");
+
+    // Hide/show via SetScreenVisible keeps the same attachment without requiring ConfirmScreenRetired,
+    // and GetResources reflects the effective gate state while hidden and shown.
+    ASSERT_TRUE(service.set_screen_visible(owner, false).has_value());
+    EXPECT_FALSE(service.screen_gate_open());
+    EXPECT_EQ(service.screen_generation() % 2, 1U);
+    res = service.get_resources(owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.state"), "active");
+    EXPECT_EQ(res.value().at("screen.attachment"), "1");
+    EXPECT_EQ(res.value().at("screen.gate"), "closed");
+    ASSERT_TRUE(service.set_screen_visible(owner, true).has_value());
+    EXPECT_TRUE(service.screen_gate_open());
+    EXPECT_EQ(service.screen_generation() % 2, 0U);
+    res = service.get_resources(owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.gate"), "open");
+
+    // Detach generation 1 (UI crash) and immediately attach generation 2: waits for ConfirmScreenRetired.
+    service.on_screen_detached(att1);
+    EXPECT_FALSE(service.screen_gate_open());
+    EXPECT_EQ(service.screen_generation() % 2, 1U);
+    const auto att2 = service.on_screen_attached();
+    EXPECT_EQ(att2, 2ULL);
+    EXPECT_FALSE(service.try_activate_screen());
+    EXPECT_EQ(service.screen_retiring_attachment(), 1ULL);
+
+    // Stale/malformed ConfirmScreenRetired calls fail closed and keep generation 2 waiting.
+    EXPECT_EQ(service.confirm_screen_retired(owner, 99, 1, 1).error().code(),
+              ErrorCode::ipc_stale_incarnation);
+    EXPECT_EQ(service.confirm_screen_retired(owner, 42, 0, 1).error().code(),
+              ErrorCode::ipc_malformed_request);
+    EXPECT_EQ(service.confirm_screen_retired(owner, 42, 1, 0).error().code(),
+              ErrorCode::ipc_malformed_request);
+    EXPECT_EQ(service.confirm_screen_retired(owner, 42, 99, 1).error().code(),
+              ErrorCode::ipc_malformed_request);
+    EXPECT_EQ(service.confirm_screen_retired(owner, 42, 1, 2).error().code(),
+              ErrorCode::ipc_stale_state);
+    EXPECT_FALSE(service.try_activate_screen());
+
+    // Receiver proof alone is not enough (G4).
+    service.report_screen_receiver_retired();
+    EXPECT_FALSE(service.try_activate_screen());
+    EXPECT_EQ(service.screen_retiring_attachment(), 1ULL);
+
+    // Infotainment confirmation completes retirement and lets generation 2 open the gate.
+    ASSERT_TRUE(service.confirm_screen_retired(owner, 42, 1, 1).has_value());
+    EXPECT_EQ(service.screen_retiring_attachment(), 0ULL);
+    EXPECT_TRUE(service.try_activate_screen());
+    EXPECT_TRUE(service.screen_gate_open());
+    EXPECT_EQ(service.screen_generation() % 2, 0U);
+
+    // Revoke screen removes use at once without ending the managed session; stays revoking until both proofs.
+    const auto revoked = service.revoke_resource(owner, 42, "screen", 1, 500, "user");
+    ASSERT_TRUE(revoked.has_value());
+    EXPECT_EQ(revoked.value().at("state"), "revoking");
+    EXPECT_FALSE(service.screen_gate_open());
+    EXPECT_EQ(service.screen_generation() % 2, 1U);
+    EXPECT_TRUE(service.selected_session().has_value());
+    EXPECT_EQ(service.grant_resource(owner, 42, "screen", 0, 0, {}).error().code(),
+              ErrorCode::ipc_stale_state);
+
+    // Deadline expiry moves screen to unproven; late ConfirmScreenRetired + receiver proof settles it.
+    now += 1s;
+    res = service.get_resources(owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.state"), "unproven");
+    EXPECT_EQ(res.value().at("screen.reason"), "deadline_missed");
+    service.report_screen_receiver_retired();
+    ASSERT_TRUE(service.confirm_screen_retired(owner, 42, 1, 2).has_value());
+    res = service.get_resources(owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.state"), "idle");
+    EXPECT_EQ(res.value().at("screen.retiring_attachment"), "0");
+
+    // Re-registration gets a new registration id: confirming old registration's grant fails PeerUnauthorized.
+    ASSERT_TRUE(service.unregister_consumer(owner).has_value());
+    ASSERT_TRUE(service.register_consumer(owner, name).has_value());
+    EXPECT_EQ(service.confirm_screen_retired(owner, 42, 1, 2).error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+}
 
 } // namespace

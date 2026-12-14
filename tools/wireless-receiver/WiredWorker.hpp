@@ -164,7 +164,8 @@ public:
                              const std::vector<protocol::VideoProfile>& profiles = config::default_video_profiles(),
                              const config::Screen& screen = {},
                              bool night = false,
-                             const std::vector<std::string>& runtime_arguments = {}) {
+                             const std::vector<std::string>& runtime_arguments = {},
+                             bool managed_screen_gate = false) {
         if (pid_ > 0) return false;
         int handoff[2]{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) {
@@ -175,6 +176,7 @@ public:
             "--port", candidate.port, "--managed-phone-id", std::to_string(candidate.phone.value),
             "--store", store.string(), "--require-video-consumer",
             "--reconnect-ms", std::to_string(kManagedWiredReconnect.count())};
+        if (managed_screen_gate) arguments.emplace_back("--managed-screen-gate");
         std::string offer;
         for (const auto& profile : profiles) {
             if (!offer.empty()) offer += ',';
@@ -224,7 +226,7 @@ public:
         if (started) {
             pid_ = child;
             phone_focus_sent_ = true;
-            screen_sent_ = 0;
+            screen_sent_ = managed_screen_gate ? 1 : 0;
             video_handoff_fd_ = handoff[0];
         } else {
             ::close(handoff[0]);

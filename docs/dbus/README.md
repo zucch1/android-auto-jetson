@@ -92,7 +92,9 @@ Typed errors added with the method:
 
 `1.17.0` (#269) adds consumer-only `StartSession` and `ListAttachedPhones`, the empty `PhonesChanged` signal and extended capability `resources.start_session`. See [Managed session selection](../INTEGRATION-CONTRACT.md#managed-session-selection).
 
-`ContractSemVer` is `1.17.0`. The major version is carried in the interface
+`1.18.0` (#269) adds consumer-only `ConfirmScreenRetired(ttt)`, `screen.attachment`, `screen.retiring_attachment` and `screen.gate` in `GetResources`, and extended capability `resources.screen_gate`. See [Managed screen gate and two consumers](../INTEGRATION-CONTRACT.md#managed-screen-gate-and-two-consumers).
+
+`ContractSemVer` is `1.18.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
@@ -150,7 +152,7 @@ unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
 
 - `tools/ipc/dbus_contract.py` runs in `check` (validate the checked XML) and
   `generate` (validate, then emit the introspection header) modes.
-- Validation permits exactly 51 methods, 8 signals and
+- Validation permits exactly 52 methods, 8 signals and
   one read-only property, with argument types restricted to scalars, the string
   map (`a{ss}`), and the bounded string-map array (`aa{ss}`) so bulk or
   high-rate payload shapes are rejected.

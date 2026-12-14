@@ -111,6 +111,8 @@ public:
         std::uint64_t incarnation, std::uint32_t deadline_ms, std::string_view reason);
     [[nodiscard]] core::Result<void> resume_grants(
         std::uint64_t incarnation, std::uint64_t barrier);
+    [[nodiscard]] core::Result<void> confirm_screen_retired(
+        std::uint64_t incarnation, std::uint64_t number, std::uint64_t attachment);
     [[nodiscard]] core::Result<void> request_bus_name(const BusName& name);
 
     // 1.13.0 (sensor.location). Empty map clears the fix. Never log these fields.

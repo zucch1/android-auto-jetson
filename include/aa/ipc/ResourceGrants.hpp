@@ -245,6 +245,30 @@ public:
     [[nodiscard]] core::Result<void> resume_grants(
         std::uint64_t incarnation, std::uint64_t barrier, Clock::time_point now);
 
+    // 1.18.0 (#269, §4.4): confirm infotainment has retired decoder/GPU work
+    // for an ended or revoked screen attachment generation.
+    [[nodiscard]] core::Result<void> confirm_screen_retired(
+        core::ConsumerId registration, std::uint64_t incarnation, std::uint64_t number,
+        std::uint64_t attachment, Clock::time_point now);
+
+    // Managed screen attachment lifecycle (§4.4). Attachments are serialized
+    // with strictly increasing generations; a new attachment waits with the
+    // gate closed until the retiring generation is proven retired by both the
+    // receiver and infotainment (ConfirmScreenRetired).
+    [[nodiscard]] std::uint64_t attach_screen(Clock::time_point now, std::uint64_t attachment = 0);
+    void detach_screen(std::uint64_t attachment, Clock::time_point now);
+    [[nodiscard]] bool try_activate_screen(core::ConsumerId registration, Clock::time_point now);
+    void end_screen_session(Clock::time_point now);
+    void report_screen_receiver_retired(Clock::time_point now);
+    void set_screen_visible(bool visible) noexcept { screen_.visible = visible; }
+    [[nodiscard]] bool screen_visible() const noexcept { return screen_.visible; }
+
+    [[nodiscard]] bool screen_gate_open() const noexcept;
+    [[nodiscard]] std::uint64_t screen_attached() const noexcept { return screen_.attached; }
+    [[nodiscard]] std::uint64_t screen_active_attachment() const noexcept { return screen_.active_attachment; }
+    [[nodiscard]] std::uint64_t screen_retiring_attachment() const noexcept { return screen_.retiring_attachment; }
+    [[nodiscard]] std::uint64_t screen_retiring_grant() const noexcept { return screen_.retiring_grant; }
+
     // Lifecycle & proof hooks for receiver/backends and host tests.
     void poll_deadlines(Clock::time_point now);
 
@@ -333,8 +357,25 @@ private:
         std::deque<RetiredGrant> entries{};
     };
 
+    struct ScreenAttachmentState final {
+        std::uint64_t next_attachment{1};
+        std::uint64_t attached{};
+        std::uint64_t active_attachment{};
+        std::uint64_t active_grant{};
+        OperationFence active_fence{};
+        std::uint64_t retiring_attachment{};
+        std::uint64_t retiring_grant{};
+        bool visible{true};
+        bool receiver_retired{false};
+        bool infotainment_retired{false};
+        std::optional<OperationFence> retiring_fence{};
+    };
+
     Slot& slot(ResourceKind kind) noexcept { return slots_[static_cast<std::size_t>(kind)]; }
     const Slot& slot(ResourceKind kind) const noexcept { return slots_[static_cast<std::size_t>(kind)]; }
+
+    void begin_screen_use_retire(Clock::time_point now);
+    void maybe_complete_screen_retirement(Clock::time_point now);
 
     void emit(core::ConsumerId registration, ResourceKind kind, std::uint64_t number,
               ResourceState state, std::string_view reason);
@@ -366,6 +407,7 @@ private:
     Clock::time_point barrier_deadline_{Clock::time_point::max()};
     std::array<Slot, 4> slots_{};
     std::deque<RegistrationHistory> history_{};
+    ScreenAttachmentState screen_{};
 };
 
 } // namespace aa::ipc

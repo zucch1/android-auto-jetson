@@ -97,13 +97,14 @@ struct Harness final {
     // Bus calls dispatched in a turn, and what the wired worker reported.
     std::function<void()> on_cycle{};
     std::function<bool()> on_worker_status{};
+    std::function<void()> on_service_video{};
 
     wr::Supervisor supervisor;
 
     std::optional<aa::trust::TransportIdentity> named{};
     explicit Harness(wr::ArbitrationPolicy arbitration = fast_policy(), bool fake_clock = false,
                      ipc::ResourceModePolicy mode = {})
-        : service({kUid, false, mode, 42}, {credentials, events, ids, phones, nullptr, {},
+        : service({kUid, mode.mode == ipc::ResourceMode::managed, mode, 42}, {credentials, events, ids, phones, nullptr, {},
                                           [this] { return worker_running; }, &policy}),
           use_fake_clock(fake_clock),
           supervisor(wr::SupervisorPorts{
@@ -137,7 +138,10 @@ struct Harness final {
               [this] { return process_running; },
               [this](const char* what, ErrorCode) { reports.emplace_back(what); },
               [this] { return use_fake_clock ? fake_now : wr::Supervisor::Clock::now(); },
-              [this] { ++video_accepts; },
+              [this] {
+                  ++video_accepts;
+                  if (on_service_video) on_service_video();
+              },
               [this] { ++video_releases; },
               {},
               [this] {
@@ -320,6 +324,210 @@ TEST(ManagedSupervisor, RevokeForgetAndReleaseFenceWaitsAndPreventRetries) {
     EXPECT_FALSE(h.service.selected_session());
     h.step();
     EXPECT_EQ(h.worker_starts, 0U);
+}
+
+TEST(ManagedSupervisor, ManagedWiredStartsClosedWithoutConsumerAndSyncsExplicitPauseResume) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    h.attach();
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+
+    // Track explicit pause/resume generations synced to the supervised wired worker.
+    std::vector<std::uint64_t> synced_screen_generations;
+    std::uint64_t last_sent = 0;
+    h.on_service_video = [&] {
+        if (!h.worker_running) return;
+        const auto gen = h.service.screen_generation();
+        if (gen != last_sent) {
+            last_sent = gen;
+            synced_screen_generations.push_back(gen);
+        }
+        if (h.service.screen_retiring_attachment() != 0 && (gen % 2 == 1)) {
+            h.service.report_screen_receiver_retired();
+        }
+    };
+
+    // Session starts with gate closed and NO video consumer.
+    h.step();
+    EXPECT_EQ(h.worker_starts, 1U);
+    EXPECT_TRUE(h.worker_running);
+    EXPECT_FALSE(h.service.screen_gate_open());
+    EXPECT_EQ(h.service.screen_generation() % 2, 1U);
+    EXPECT_GE(h.video_accepts, 1U);
+
+    // Grant screen and attach consumer 1: supervisor resumes (even generation).
+    const auto screen_grant = h.service.grant_resource(h.owner, 42, "screen", 0, 0, {});
+    ASSERT_TRUE(screen_grant.has_value());
+    const auto att1 = h.service.on_screen_attached();
+    ASSERT_TRUE(h.service.try_activate_screen());
+    h.step();
+    EXPECT_TRUE(h.service.screen_gate_open());
+    ASSERT_FALSE(synced_screen_generations.empty());
+    EXPECT_EQ(synced_screen_generations.back() % 2, 0U);
+
+    // UI crashes (detach 1), UI 2 connects: supervisor pauses (odd generation),
+    // worker remains running, and UI 2 waits until ConfirmScreenRetired.
+    h.service.on_screen_detached(att1);
+    const auto att2 = h.service.on_screen_attached();
+    EXPECT_EQ(att2, 2ULL);
+    h.step();
+    EXPECT_TRUE(h.worker_running);
+    EXPECT_FALSE(h.service.screen_gate_open());
+    EXPECT_EQ(synced_screen_generations.back() % 2, 1U);
+    EXPECT_FALSE(h.service.try_activate_screen());
+
+    ASSERT_TRUE(h.service.confirm_screen_retired(h.owner, 42, screen_grant.value(), att1));
+    ASSERT_TRUE(h.service.try_activate_screen());
+    h.step();
+    EXPECT_TRUE(h.service.screen_gate_open());
+    EXPECT_EQ(synced_screen_generations.back() % 2, 0U);
+
+    // Revoking screen removes use at once and pauses the worker without stopping it.
+    ASSERT_TRUE(h.service.revoke_resource(h.owner, 42, "screen", screen_grant.value(), 500, "user"));
+    h.step();
+    EXPECT_TRUE(h.worker_running);
+    EXPECT_FALSE(h.service.screen_gate_open());
+    EXPECT_EQ(synced_screen_generations.back() % 2, 1U);
+    ASSERT_TRUE(h.service.confirm_screen_retired(h.owner, 42, screen_grant.value(), att2));
+    const auto res = h.service.get_resources(h.owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.state"), "idle");
+}
+
+TEST(ManagedSupervisor, HideThenDisconnectOrRevokeRetainsFencedPauseProofViaWorkerStatus) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    h.attach();
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    ASSERT_TRUE(h.worker_running);
+
+    ipc::VideoSettings video({}, aa::config::default_video_profiles(), false);
+    aa::config::ContentMargins margins{{}, video.margin_offers()};
+    ipc::DisplaySettings display({}, {}, false, margins);
+    ipc::LiveApply apply{video, display, margins, {}};
+    std::deque<std::string> worker_tokens;
+    const auto drain_status = [&] {
+        ASSERT_TRUE(wr::drain_worker_status(
+            [&] {
+                if (worker_tokens.empty()) return std::string{};
+                auto next = std::move(worker_tokens.front());
+                worker_tokens.pop_front();
+                return next;
+            },
+            {apply, video, margins, {}, [&](std::uint64_t paused_gen) {
+                h.service.report_screen_receiver_retired(paused_gen);
+            }},
+            h.fake_now));
+    };
+
+    const auto screen_grant = h.service.grant_resource(h.owner, 42, "screen", 0, 0, {});
+    ASSERT_TRUE(screen_grant.has_value());
+    const auto att1 = h.service.on_screen_attached();
+    ASSERT_TRUE(h.service.try_activate_screen());
+    ASSERT_EQ(h.service.screen_generation(), 2ULL);
+
+    // Path A: SetScreenVisible(false) -> child acknowledges gen 3 -> UI 1 disconnects while hidden.
+    // No second screen_paused token is emitted, yet ConfirmScreenRetired must unblock UI 2.
+    ASSERT_TRUE(h.service.set_screen_visible(h.owner, false).has_value());
+    ASSERT_EQ(h.service.screen_generation(), 3ULL);
+    worker_tokens.push_back(aa::tools::screen_paused_status(3));
+    drain_status();
+
+    h.service.on_screen_detached(att1);
+    const auto att2 = h.service.on_screen_attached();
+    ASSERT_EQ(att2, 2ULL);
+    ASSERT_EQ(h.service.screen_generation(), 3ULL);
+    ASSERT_TRUE(h.service.confirm_screen_retired(h.owner, 42, screen_grant.value(), att1).has_value());
+    EXPECT_EQ(h.service.screen_retiring_attachment(), 0ULL);
+
+    // Still hidden until SetScreenVisible(true), then attachment 2 activates at generation 4.
+    EXPECT_FALSE(h.service.try_activate_screen());
+    ASSERT_TRUE(h.service.set_screen_visible(h.owner, true).has_value());
+    ASSERT_TRUE(h.service.try_activate_screen());
+    EXPECT_TRUE(h.service.screen_gate_open());
+    EXPECT_EQ(h.service.screen_generation(), 4ULL);
+
+    // Path B: SetScreenVisible(false) -> child acknowledges gen 5 -> RevokeResource while hidden.
+    // No second screen_paused token is emitted, yet ConfirmScreenRetired must release to idle.
+    ASSERT_TRUE(h.service.set_screen_visible(h.owner, false).has_value());
+    ASSERT_EQ(h.service.screen_generation(), 5ULL);
+    worker_tokens.push_back(aa::tools::screen_paused_status(5));
+    drain_status();
+
+    const auto revoked = h.service.revoke_resource(h.owner, 42, "screen", screen_grant.value(), 500, "user");
+    ASSERT_TRUE(revoked.has_value());
+    EXPECT_EQ(revoked.value().at("state"), "revoking");
+    ASSERT_TRUE(h.service.confirm_screen_retired(h.owner, 42, screen_grant.value(), att2).has_value());
+    const auto res = h.service.get_resources(h.owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.state"), "idle");
+    EXPECT_EQ(res.value().at("screen.retiring_attachment"), "0");
+    EXPECT_EQ(res.value().at("screen.gate"), "closed");
+}
+
+TEST(ManagedSupervisor, DelayedOldPauseAckAfterReopenCannotProveNewRetirement) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    h.attach();
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    ASSERT_TRUE(h.worker_running);
+
+    ipc::VideoSettings video({}, aa::config::default_video_profiles(), false);
+    aa::config::ContentMargins margins{{}, video.margin_offers()};
+    ipc::DisplaySettings display({}, {}, false, margins);
+    ipc::LiveApply apply{video, display, margins, {}};
+    std::deque<std::string> worker_tokens;
+    const auto drain_status = [&] {
+        ASSERT_TRUE(wr::drain_worker_status(
+            [&] {
+                if (worker_tokens.empty()) return std::string{};
+                auto next = std::move(worker_tokens.front());
+                worker_tokens.pop_front();
+                return next;
+            },
+            {apply, video, margins, {}, [&](std::uint64_t paused_gen) {
+                h.service.report_screen_receiver_retired(paused_gen);
+            }},
+            h.fake_now));
+    };
+
+    const auto screen_grant = h.service.grant_resource(h.owner, 42, "screen", 0, 0, {});
+    ASSERT_TRUE(screen_grant.has_value());
+    const auto att1 = h.service.on_screen_attached();
+    ASSERT_TRUE(h.service.try_activate_screen());
+    ASSERT_EQ(h.service.screen_generation(), 2ULL);
+
+    // Hide at gen 3, queue its pause ack (delayed), then reopen at gen 4.
+    ASSERT_TRUE(h.service.set_screen_visible(h.owner, false).has_value());
+    ASSERT_EQ(h.service.screen_generation(), 3ULL);
+    worker_tokens.push_back(aa::tools::screen_paused_status(3));
+    ASSERT_TRUE(h.service.set_screen_visible(h.owner, true).has_value());
+    ASSERT_EQ(h.service.screen_generation(), 4ULL);
+
+    // Revoke starts retirement at gen 5; ConfirmScreenRetired arrives before child processes gen 5.
+    const auto revoked = h.service.revoke_resource(h.owner, 42, "screen", screen_grant.value(), 500, "user");
+    ASSERT_TRUE(revoked.has_value());
+    ASSERT_EQ(h.service.screen_generation(), 5ULL);
+    ASSERT_TRUE(h.service.confirm_screen_retired(h.owner, 42, screen_grant.value(), att1).has_value());
+
+    // Delayed gen-3 ack, bare legacy token, and even gen-4 token must all be rejected.
+    worker_tokens.push_back(std::string{aa::tools::kScreenPausedToken});
+    worker_tokens.push_back(aa::tools::screen_paused_status(4));
+    drain_status();
+    auto res = h.service.get_resources(h.owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.state"), "revoking");
+    EXPECT_EQ(res.value().at("screen.retiring_attachment"), "1");
+
+    // Only the matching gen-5 ack proves retirement and releases the grant.
+    worker_tokens.push_back(aa::tools::screen_paused_status(5));
+    drain_status();
+    res = h.service.get_resources(h.owner);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.state"), "idle");
+    EXPECT_EQ(res.value().at("screen.retiring_attachment"), "0");
 }
 
 TEST(ManagedSupervisor, ModeAndTransportChangesStartAndReapTheWiredWorker) {

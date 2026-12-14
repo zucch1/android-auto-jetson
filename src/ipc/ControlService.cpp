@@ -53,10 +53,12 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
         finalize_pairing_outcome(request, "cancelled");
     }
     phone_navigation_focus_.store(true);
-    screen_generation_.store(0);
+    verified_paused_generation_ = 0;
+    screen_generation_.store(grants_ ? 1 : 0);
     clear_location(true);
     if (grants_) {
         grants_->on_registration_ended(consumer, now());
+        sync_managed_screen_generation();
     }
     registered_.reset();
     open_pairing_.reset();
@@ -289,7 +291,36 @@ void ControlService::resource_changed(const ResourceChangedEvent& event) {
          event.state == ResourceState::unproven)) {
         publish_projection_stop(registered_consumer());
     }
+    if (event.resource == ResourceKind::screen) {
+        sync_managed_screen_generation();
+    }
     events_.emit(event);
+}
+
+void ControlService::sync_managed_screen_generation() {
+    if (!grants_) return;
+    const bool open = screen_gate_open();
+    auto generation = screen_generation();
+    const bool currently_open = generation != 0 && (generation % 2 == 0);
+    if (open != currently_open || generation == 0) {
+        if (open) {
+            // Reopening invalidates any earlier gate-close proof.
+            verified_paused_generation_ = 0;
+        } else {
+            idr_recovery_requested_.store(false);
+            forced_keyframe_requested_.store(false);
+        }
+        generation = generation == 0 ? (open ? 2 : 1) : (generation + 1);
+        screen_generation_.store(generation);
+    }
+    // If retirement started while the gate was already proven closed at this
+    // exact odd generation (e.g. SetScreenVisible(false) followed by detach or
+    // revoke), satisfy the receiver half immediately without waiting for a
+    // duplicate pause acknowledgement that will never be emitted.
+    if (!open && (generation % 2 == 1) && verified_paused_generation_ == generation &&
+        grants_->screen_retiring_attachment() != 0) {
+        grants_->report_screen_receiver_retired(now());
+    }
 }
 
 void ControlService::observe_phones(ProjectionTransport transport, std::vector<core::PhoneId> phones) {
@@ -377,6 +408,10 @@ core::Result<void> ControlService::stop_projection(const BusName& caller) {
 
 void ControlService::publish_projection_stop(core::ConsumerId consumer) {
     selection_.reset();
+    if (grants_) {
+        grants_->end_screen_session(now());
+        sync_managed_screen_generation();
+    }
     if (auto* video = video_policy()) video->end_projection();
     if (auto* apply = live_apply()) apply->end_projection();
     projection_ = ProjectionState::stopped;
@@ -679,6 +714,11 @@ core::Result<void> ControlService::set_screen_visible(const BusName& caller, boo
     if (!active) return active.error();
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!config_.screen_gate) return Error{ErrorCode::session_illegal_transition};
+    if (grants_) {
+        grants_->set_screen_visible(visible);
+        sync_managed_screen_generation();
+        return {};
+    }
     const auto generation = screen_generation();
     if (generation && visible == (generation % 2 == 0)) return {};
     if (!visible) {
@@ -763,6 +803,7 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     if (grants_) {
         result.emplace("resources.control", "true");
         result.emplace("resources.start_session", "true");
+        result.emplace("resources.screen_gate", "true");
         result.emplace("resources.incarnation", std::to_string(grants_->incarnation()));
         result.emplace("resources.wifi", "true");
         result.emplace("resources.bluetooth", "true");
@@ -956,6 +997,80 @@ core::Result<void> ControlService::resume_grants(
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!grants_) return Error{ErrorCode::session_illegal_transition};
     return grants_->resume_grants(incarnation, barrier, now());
+}
+
+core::Result<void> ControlService::confirm_screen_retired(
+    const BusName& caller, std::uint64_t incarnation, std::uint64_t number,
+    std::uint64_t attachment) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    auto result = grants_->confirm_screen_retired(active.value().consumer, incarnation, number,
+                                                  attachment, now());
+    if (result) sync_managed_screen_generation();
+    return result;
+}
+
+std::uint64_t ControlService::on_screen_attached(std::uint64_t attachment) {
+    if (!grants_) return 0;
+    const auto id = grants_->attach_screen(now(), attachment);
+    sync_managed_screen_generation();
+    return id;
+}
+
+void ControlService::on_screen_detached(std::uint64_t attachment) {
+    if (!grants_) return;
+    grants_->detach_screen(attachment, now());
+    sync_managed_screen_generation();
+}
+
+bool ControlService::try_activate_screen() {
+    if (!grants_ || !registered_ || !selection_) {
+        sync_managed_screen_generation();
+        return false;
+    }
+    const bool open = grants_->try_activate_screen(registered_->consumer, now());
+    sync_managed_screen_generation();
+    return open && grants_->screen_gate_open();
+}
+
+void ControlService::on_screen_session_ended() {
+    if (!grants_) return;
+    grants_->end_screen_session(now());
+    sync_managed_screen_generation();
+}
+
+void ControlService::report_screen_receiver_retired(std::uint64_t closed_generation) {
+    if (!grants_) return;
+    const auto current = screen_generation();
+    if (closed_generation == 0 || (closed_generation % 2 == 0) || closed_generation != current) {
+        return;
+    }
+    verified_paused_generation_ = closed_generation;
+    if (grants_->screen_retiring_attachment() != 0) {
+        grants_->report_screen_receiver_retired(now());
+        sync_managed_screen_generation();
+    }
+}
+
+void ControlService::report_screen_receiver_retired() {
+    if (!grants_) return;
+    const auto current = screen_generation();
+    if (current % 2 == 1) {
+        report_screen_receiver_retired(current);
+    }
+}
+
+bool ControlService::screen_gate_open() const noexcept {
+    if (grants_) {
+        return grants_->screen_gate_open();
+    }
+    return screen_generation() % 2 == 0;
+}
+
+std::uint64_t ControlService::screen_retiring_attachment() const noexcept {
+    return grants_ ? grants_->screen_retiring_attachment() : 0;
 }
 
 } // namespace aa::ipc

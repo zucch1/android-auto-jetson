@@ -3,12 +3,27 @@
 
 #include "wired-receiver/VideoOutlet.hpp"
 #include <aa/app/WiredSession.hpp>
+#include <aa/ipc/InputChannel.hpp>
 #include <deque>
 #include <mutex>
 #include <optional>
 #include <utility>
 
 namespace aa::tools {
+
+// Accepts and immediately closes any pending connections queued in the input
+// listener's kernel backlog (non-blocking), discarding any records queued on
+// them. Bounded so a local connect flood cannot starve the session loop.
+inline void drain_input_backlog(ipc::InputServer& server, std::size_t limit = 64) noexcept {
+    for (std::size_t i = 0; i < limit; ++i) {
+        auto pending = server.accept_sender(core::Milliseconds{0});
+        if (!pending) {
+            if (pending.error().code() == ErrorCode::timeout) break;
+            continue;
+        }
+        pending.value().close();
+    }
+}
 
 // Wired input arrives on a different thread. Changing admission and
 // retiring the queue must be one operation relative to a concurrent push.
@@ -17,13 +32,29 @@ class ScreenInputQueue final {
     std::uint64_t set_visible(bool visible) {
         std::lock_guard lock(mutex_);
         visible_ = visible;
+        if (!visible) ++epoch_;
         dropped_ += queue_.size();
         queue_.clear();
         return dropped_;
     }
+    [[nodiscard]] bool visible() const {
+        std::lock_guard lock(mutex_);
+        return visible_;
+    }
+    [[nodiscard]] std::uint64_t epoch() const {
+        std::lock_guard lock(mutex_);
+        return epoch_;
+    }
     void push(const ipc::InputEvent &event) {
         std::lock_guard lock(mutex_);
         if (!visible_) { ++dropped_; return; }
+        if (queue_.size() < kMaxQueued) {
+            queue_.push_back(event);
+        }
+    }
+    void push_for_epoch(const ipc::InputEvent &event, std::uint64_t expected_epoch) {
+        std::lock_guard lock(mutex_);
+        if (!visible_ || epoch_ != expected_epoch) { ++dropped_; return; }
         if (queue_.size() < kMaxQueued) {
             queue_.push_back(event);
         }
@@ -40,8 +71,9 @@ class ScreenInputQueue final {
 
   private:
     static constexpr std::size_t kMaxQueued = 64;
-    std::mutex mutex_{};
+    mutable std::mutex mutex_{};
     bool visible_{true};
+    std::uint64_t epoch_{0};
     std::uint64_t dropped_{};
     std::deque<ipc::InputEvent> queue_{};
 };
@@ -50,7 +82,20 @@ class ScreenInputQueue final {
 // Generation zero leaves legacy consumers independent of socket attachment.
 class ScreenGate final {
 public:
+    ScreenGate() = default;
+    explicit ScreenGate(bool initially_closed) noexcept
+        : generation_(initially_closed ? 1 : 0),
+          visible_(!initially_closed),
+          native_pending_(initially_closed) {}
+
     [[nodiscard]] bool visible() const noexcept { return visible_; }
+    [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
+    // True once the gate has locally closed AND sent native focus on the wire
+    // for this exact odd close generation.
+    [[nodiscard]] bool closed_at(std::uint64_t generation) const noexcept {
+        return !visible_ && !native_pending_ && generation != 0 && (generation % 2 == 1) &&
+               generation_ == generation;
+    }
 
     template<class SetInput>
     core::Result<void> service(std::uint64_t generation, app::WiredSession& session,

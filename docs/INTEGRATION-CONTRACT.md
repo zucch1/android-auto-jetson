@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.11.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.17.0`)
+- **Contract version:** `1.12.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.18.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.7.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.11.0` covers receiver `1.17.0` and helper `1.7.0`, including [managed session selection](#managed-session-selection) (#269).
+Document version `1.12.0` covers receiver `1.18.0` and helper `1.7.0`, including [managed screen gate and two consumers](#managed-screen-gate-and-two-consumers) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.17.0` |
+| Contract SemVer | `1.18.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -109,6 +109,7 @@ Receiver `1.16.0` (#269, row 3) adds the [resource grant core](#resource-grants)
 | `GetNavigationFocus` | `` | `a{ss}` | `1.14.0`. Read [navigation focus](#navigation-focus) policy and latest phone intent. |
 | `StartSession` | `tst` | `` | `1.17.0` (#269). Select an approved phone by receiver incarnation, transport and phone ID. Zero clears selection. |
 | `ListAttachedPhones` | `` | `aa{ss}` | `1.17.0` (#269). Return currently observed approved phones. Each row contains only `phone_id` (decimal) and `transport`. |
+| `ConfirmScreenRetired` | `ttt` | `` | `1.18.0` (#269, §4.4). Confirm decoder and GPU retirement for `(incarnation, number, attachment)` before the next video attachment opens the managed screen gate. |
 | `GetResources` | `` | `a{ss}` | `1.16.0` (#269). Read per-resource grant state, `want_id`, remaining deadline, and raised barrier generation tied to `incarnation` and `registration`. |
 | `GrantResource` | `tstta{ss}` | `t` | `1.16.0` (#269). Conditionally grant `(incarnation, resource, want_id, replaces, terms)` and return the strictly increasing per-resource grant number. |
 | `RefuseResource` | `tsts` | `` | `1.16.0` (#269). Refuse a pending `want_id` with a closed-set refusal reason (`busy`, `user_declined`, `not_now`, `sleeping`, `policy`). |
@@ -145,6 +146,7 @@ Keys marked *extended* are only in `GetExtendedCapabilities`.
 | `navigation.focus` | *Extended.* `true` supports navigation focus on wired and wireless. |
 | `resources.mode` | *Extended.* `standalone` (since `1.15.0`; default) or `managed` (row-2 test admission only until row 10). |
 | `resources.start_session` | *Extended.* `true` when managed session selection and attachment reporting are available (`1.17.0`). |
+| `resources.screen_gate` | *Extended.* `true` when the managed screen gate, serialized video attachments and `ConfirmScreenRetired` are available (`1.18.0`). |
 | `resources.control` | *Extended.* `true` when the managed resource grant core is active (`1.16.0`). |
 | `resources.incarnation` | *Extended.* Random non-zero 64-bit decimal receiver incarnation for managed grant calls (G1). |
 | `resources.wifi` | *Extended.* `true` when the `wifi` resource slot is exposed in managed mode. |
@@ -275,7 +277,7 @@ The `*` fields are `density`, `real_density`, `pixel_aspect_ratio_e4`, `width_ma
 
 ### Resource grants
 
-Receiver `1.17.0` adds [managed session selection](#managed-session-selection) to the grant model.
+Receiver `1.17.0` adds [managed session selection](#managed-session-selection) and `1.18.0` adds [managed screen gate and two consumers](#managed-screen-gate-and-two-consumers) to the grant model.
 
 Since `1.16.0` (#269, `docs/resource-handoff.md` §2, row 3), `ResourceModePolicy` (`include/aa/ipc/ResourceGrants.hpp`) is filled from the row-2 installation mode source (`include/aa/config/InstallationMode.hpp`, `tools/mode/mode.py`). Production builds stay in `standalone`, where `GetExtendedCapabilities` reports `resources.mode=standalone`, every grant method fails with `Error.IllegalTransition`, and standalone behaviour is unchanged. Managed mode requires row-2 test admission (exercised with `tools/test-grantor/main.cpp`) until row 10, and refuses legacy `SetProjectionMode("projection_ready")` / `StartProjection` with `Error.IllegalTransition`.
 
@@ -317,6 +319,39 @@ and retains its existing start and takeover behaviour.
 
 Row 4 uses host simulations. Production managed startup stays disabled. Later
 rows supply hardware acquisition, named Bluetooth observation and media gates.
+
+#### Managed screen gate and two consumers
+
+In managed mode, control (`infotainmentd`) and screen/video (`infotainment-ui`)
+are separate processes (`docs/resource-handoff.md` §3.2, §4.4). Feature-detect
+`resources.screen_gate` with `GetExtendedCapabilities` (`1.18.0`). Standalone
+refuses `ConfirmScreenRetired` with `Error.IllegalTransition` and keeps its
+existing single-consumer and `SetScreenVisible` behaviour unchanged.
+
+1. A managed session starts with the screen gate closed and no video consumer on
+   either transport. The supervised wired child receives explicit pause/resume
+   over the handoff channel and negotiates without waiting for a video client.
+2. The gate opens only while the `screen` grant is `active`, `SetScreenVisible`
+   is not `false`, and a video consumer is attached with no unretired prior
+   attachment. While closed, no video unit or input is forwarded, queued units
+   and input are dropped and counted, native focus is sent, phone requests for
+   projected focus are answered with native, and IDR toggle escalation does not
+   run (a failed restore while closed does not end the session).
+3. Video attachments are serialized with strictly increasing generations,
+   reported in `GetResources` as `screen.attachment`, `screen.retiring_attachment`
+   and `screen.gate` (`open` or `closed`). After an active attachment ends (EOF,
+   UI crash, replacement by a new socket while disconnected but alive, or
+   `screen` revoke), the next attachment stays inactive with the gate closed
+   while the AAP session and audio continue, until the receiver closes its gate
+   and `infotainmentd` calls `ConfirmScreenRetired(incarnation, number, attachment)`.
+4. `RevokeResource("screen", ...)` closes the gate and removes video use at once
+   without ending the AAP session or audio; `screen` remains `revoking` (or
+   `unproven` after the deadline) until both receiver gate-close proof and
+   `ConfirmScreenRetired` arrive. `ConfirmScreenRetired` fails
+   `Error.StaleIncarnation` on a mismatched incarnation, `Error.PeerUnauthorized`
+   for another registration's grant, `Error.MalformedRequest` for zero or unknown
+   grant/attachment, and `Error.StaleState` when `(number, attachment)` is not
+   the currently retiring attachment.
 
 ### Navigation focus
 
@@ -593,7 +628,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.17.0` |
+| `ContractSemVer` | `s` | `read` | `1.18.0` |
 
 ### Receiver Errors
 
