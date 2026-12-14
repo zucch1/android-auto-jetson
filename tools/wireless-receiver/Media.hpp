@@ -133,8 +133,11 @@ private:
 [[nodiscard]] inline audio::RouterConfig audio_config(
     audio::SinkBackend backend = audio::SinkBackend::pulse,
     core::Nanoseconds catch_up_watermark = core::Nanoseconds{0},
-    core::Nanoseconds playout_depth = audio::kWirelessPlayoutDepth) {
-    return audio::pcm_router_config(backend, audio_telemetry(), playout_depth, catch_up_watermark);
+    core::Nanoseconds playout_depth = audio::kWirelessPlayoutDepth,
+    bool adaptive = true) {
+    auto config = audio::pcm_router_config(backend, audio_telemetry(), playout_depth, catch_up_watermark);
+    config.playout.adaptive_media = adaptive && playout_depth == audio::kWirelessPlayoutDepth;
+    return config;
 }
 
 // Video presentation delay (credit window + playout, 2026-11-20): with a fixed

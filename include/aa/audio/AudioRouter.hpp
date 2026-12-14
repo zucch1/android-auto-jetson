@@ -371,6 +371,9 @@ struct PlayoutPolicy final {
     bool lossless{false};
     core::Nanoseconds emergency_backlog{core::Nanoseconds{2'000'000'000LL}};
 
+    // Only the default wireless media stream learns a deeper lossless reserve.
+    bool adaptive_media{false};
+
     [[nodiscard]] friend constexpr bool operator==(const PlayoutPolicy&,
                                                    const PlayoutPolicy&) noexcept = default;
 };
@@ -382,9 +385,9 @@ struct PlayoutPolicy final {
 // able to take a whole 42.67 ms chunk ahead of it without blocking the worker.
 // Re-checked for lossless playout (#230): the depth is now the floor the rate
 // correction drains back to, not a bound on the offset (bursts deepen the buffer
-// instead of being shed). It stays 120 ms: it is still the underrun margin on
+// instead of being shed). Start at 120 ms and adapt up to 180 ms on
 // Wi-Fi (wired's 60 ms would underrun on every one-way excursion over 60 ms),
-// and the deepest burst the phone can deliver (12 chunks, 589 ms) stays under
+// and the deepest burst the phone can deliver (12 chunks, up to 649 ms) stays under
 // the 700 ms video hold cap from any depth up to kMaxPlayoutDepth.
 inline constexpr core::Nanoseconds kWirelessPlayoutDepth{120'000'000};
 // Wired (#228): measured on 47 wired A26 runs (5.8 h, 488,000 media chunks,
@@ -513,6 +516,10 @@ struct RouterStats final {
     std::uint64_t playout_underruns{};
     std::uint64_t playout_anchors{};
     std::uint64_t frames_padded{};
+    // Adaptive media target, distinct from observed slot-minus-arrival depth.
+    std::optional<core::Nanoseconds> playout_target{};
+    std::optional<core::Nanoseconds> playout_target_min{};
+    std::optional<core::Nanoseconds> playout_target_max{};
     core::Nanoseconds playout_depth{};
     std::optional<core::Nanoseconds> playout_depth_min{};
     std::optional<core::Nanoseconds> playout_depth_max{};

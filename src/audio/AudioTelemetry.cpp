@@ -138,6 +138,8 @@ RouterStats accumulate_router_stats(const RouterStats& lifetime, const RouterSta
         if (!b) { return a; }
         return lower ? std::min(*a, *b) : std::max(*a, *b);
     };
+    out.playout_target_min = fold(route.playout_target_min, lifetime.playout_target_min, true);
+    out.playout_target_max = fold(route.playout_target_max, lifetime.playout_target_max, false);
     out.playout_depth_min = fold(route.playout_depth_min, lifetime.playout_depth_min, true);
     out.playout_depth_max = fold(route.playout_depth_max, lifetime.playout_depth_max, false);
     return out;
@@ -166,7 +168,7 @@ std::string media_timing_json(const RouterStats& stats, const MediaTimingContext
         // Playout buffer: depth is slot minus arrival of the latest
         // chunk, min/max its range (anchors excluded), offset the depth of the
         // least-delayed arrivals that audio_write_completed reports.
-        json += ",\"playout_target_ms\":" + format_ms(*context.playout_target) +
+        json += ",\"playout_target_ms\":" + format_ms(stats.playout_target.value_or(*context.playout_target)) +
             ",\"playout_depth_ms\":" + format_ms(stats.playout_depth) +
             ",\"playout_depth_min_ms\":" + optional_ms(stats.playout_depth_min) +
             ",\"playout_depth_max_ms\":" + optional_ms(stats.playout_depth_max) +
@@ -178,6 +180,10 @@ std::string media_timing_json(const RouterStats& stats, const MediaTimingContext
             ",\"playout_resumes\":" + std::to_string(stats.playout_resumes) +
             ",\"frames_padded\":" + std::to_string(stats.frames_padded) +
             ",\"frames_shed\":" + std::to_string(stats.frames_shed);
+    }
+    if (context.playout_target && stats.playout_target_max) {
+        json += ",\"playout_target_min_ms\":" + optional_ms(stats.playout_target_min) +
+            ",\"playout_target_max_ms\":" + optional_ms(stats.playout_target_max);
     }
     if (context.playout_target || context.credit_window > 1) {
         // Credit window advertised as max_unacked; the most chunks one

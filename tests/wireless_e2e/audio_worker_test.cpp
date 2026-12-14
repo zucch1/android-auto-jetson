@@ -299,6 +299,10 @@ TEST(WirelessAudioWorker, WirelessConfigIsLossless) {
     const auto config = wr::audio_config(audio::SinkBackend::pulse);
     EXPECT_TRUE(config.playout.enabled);
     EXPECT_TRUE(config.playout.lossless);
+    EXPECT_TRUE(config.playout.adaptive_media);
+    EXPECT_FALSE(wr::audio_config(audio::SinkBackend::pulse, {}, audio::kWirelessPlayoutDepth,
+                                  false).playout.adaptive_media);
+    EXPECT_FALSE(audio::pcm_router_config().playout.adaptive_media);
     EXPECT_EQ(config.playout.depth, audio::kWirelessPlayoutDepth);
     EXPECT_EQ(config.playout.emergency_backlog, aa::core::Nanoseconds{2'000'000'000LL});
     EXPECT_TRUE(config.live_pcm_drift.enabled);
@@ -680,7 +684,13 @@ TEST(WirelessAudioWorker, TelemetryEventParityWithCollectorAndSmokeContracts) {
     earlier.playout_shed_residual_peak = aa::core::Nanoseconds{80'000'000};
     earlier.max_path_latency = aa::core::Nanoseconds{9'000'000};
     earlier.playout_depth_min = aa::core::Nanoseconds{40'000'000};
+    earlier.playout_target_max = audio::kMaxPlayoutDepth;
+    timing.playout_target_min = audio::kWirelessPlayoutDepth;
+    timing.playout_target = timing.playout_target_max = aa::core::Nanoseconds{150'000'000};
     const auto total = audio::accumulate_router_stats(earlier, timing);
+    const auto adaptive = audio::media_timing_json(total, context);
+    EXPECT_NE(adaptive.find("\"playout_target_ms\":150,"), std::string::npos);
+    EXPECT_NE(adaptive.find("\"playout_target_min_ms\":120,\"playout_target_max_ms\":180"), std::string::npos);
     EXPECT_EQ(total.frames_decoded, 11'534'436U);
     EXPECT_EQ(total.frames_trimmed, 1'526'743U);
     EXPECT_EQ(total.playout_underruns, 3U);
@@ -1409,13 +1419,14 @@ struct WorkerReplay final {
 template <typename RoundTrip>
 [[nodiscard]] WorkerReplay replay_through_worker(std::int64_t seconds, RoundTrip round_trip_ms,
                                                  std::uint64_t burst = 1, std::uint64_t later_burst = 0,
-                                                 std::int64_t burst_change_s = 0) {
+                                                 std::int64_t burst_change_s = 0, bool adaptive = true) {
     constexpr std::int64_t kStart = 1'000'000'000;
     WorkerReplay replay;
     auto gate = std::make_shared<SinkGate>();
     CollectedTelemetry telemetry;
     auto completions = std::make_shared<std::vector<audio::WriteCompletion>>();
     auto config = quiet_wireless_config();
+    if (!adaptive) { config.playout.adaptive_media = false; }
     config.on_write_completed = [completions](const audio::WriteCompletion& c) { completions->push_back(c); };
     audio::AudioRenderWorker audio{config, telemetry.callbacks(), fake_router(gate),
                                    audio::AudioRenderWorker::monotonic_now,
@@ -1624,14 +1635,26 @@ TEST(WirelessAudioWorker, VideoDelayMatchesTheAudioPlayoutDepthByDefault) {
 // (groups of 3 arrive together and are held unacknowledged at once), and the
 // production wireless policy still trims nothing and underruns never.
 TEST(WirelessAudioWorker, PlayoutCoalescedBurstsThroughTheWorkerAreNotTrimmed) {
-    const auto replay = replay_through_worker(20, [](std::int64_t second) {
+    const auto rtt = [](std::int64_t second) {
         return second >= 8 && second < 10 ? std::int64_t{120} : std::int64_t{20};
-    }, 3);
+    };
+    // Explicit 120 ms still places a three-chunk group two periods deeper.
+    const auto fixed = replay_through_worker(20, rtt, 3, 0, 0, false);
+    ASSERT_FALSE(fixed.failure) << aa::to_string(*fixed.failure);
+    const double grouped = 120e6 + 2 * static_cast<double>(kChunkNs);
+    EXPECT_NEAR(static_cast<double>(fixed.playout_offset), grouped, 2e6);
+
+    // The extra 50 ms one-way delay makes the held interval 135 ms.
+    // Only the PCM rate correction may move the audio clock beyond the group.
+    const auto replay = replay_through_worker(20, rtt, 3);
     ASSERT_FALSE(replay.failure) << aa::to_string(*replay.failure);
-    // N1: the audio really plays two chunk periods later than the 120 ms
-    // buffer (the anchor was a group's late first chunk), and the wireless
-    // video hold follows that delay instead of staying at 120 ms.
-    EXPECT_NEAR(static_cast<double>(replay.playout_offset), 120e6 + 2 * static_cast<double>(kChunkNs), 2e6);
+    EXPECT_EQ(replay.stats.playout_target_max, aa::core::Nanoseconds{160'000'000});
+    const double added = (static_cast<double>(replay.stats.frames_stretched)
+                          - static_cast<double>(replay.stats.frames_compressed)) * 1e9 / 48000.0;
+    EXPECT_GT(added, 0.0);
+    EXPECT_NEAR(static_cast<double>(replay.playout_offset), grouped + added, 2e6);
+    ASSERT_FALSE(replay.holds.empty());
+    EXPECT_NEAR(static_cast<double>(replay.holds.back().second.count()), grouped + added, 2e6);
     EXPECT_EQ(replay.offset_after_reset.count(), 0);
     EXPECT_EQ(replay.hold_after_reset, std::chrono::milliseconds{120});
     EXPECT_GE(replay.max_unacked_held, 3U);

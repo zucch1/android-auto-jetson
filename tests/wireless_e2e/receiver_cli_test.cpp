@@ -50,12 +50,14 @@ TEST(WirelessReceiverCli, CatchUpWatermarkAcceptsOnlyEffectiveValues) {
     for (const auto *text : {"1", "19", "201", "1000", "-5", "abc", "90ms", "18446744073709551616"}) {
         EXPECT_FALSE(parse(text, "0").has_value()) << text;
     }
-    EXPECT_TRUE(parse("0", "120").has_value());
+    ASSERT_TRUE(parse("0", "120").has_value());
+    EXPECT_FALSE(parse("0", "120")->adaptive_audio);
     EXPECT_FALSE(parse("90", "120").has_value());
 
     const std::array defaults{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1"};
     const auto options = wr::parse_options(static_cast<int>(defaults.size()), defaults.data());
     ASSERT_TRUE(options.has_value());
+    EXPECT_TRUE(options->adaptive_audio);
     EXPECT_EQ(options->audio_catch_up_watermark_ms, 0);
 }
 
