@@ -854,8 +854,10 @@ first frame, source microseconds). Kind 1 starts an epoch at its first delivery,
 epoch, and 4 ends the stream. Only PCM has a nonzero count and payload.
 Ranges are half-open and start at zero per epoch. Blocks of a delivery share
 its ID and original phone time. Zero time is unknown. Compare the next valid
-time with the last valid time for that role across any unknowns. End repeats the last
-delivery and time at the next frame index. Role 1 is 48 kHz stereo media,
+time with the last valid time for that role across any unknowns. A discontinuity
+closes the previous epoch. END is only due for a START accepted by the kernel.
+It repeats the last accepted delivery and time at the next sent frame index,
+excluding any cancelled suffix. Role 1 is 48 kHz stereo media,
 2 and 3 are 16 kHz mono guidance and system. No speech, calls or capture.
 
 The fake phone accepts `TestStep(utut)` with role, source microseconds, frames
@@ -871,7 +873,11 @@ after a stall. The fixture reserves one bounded delivery plus control records.
 A busy step admits nothing. `GetGrant(incarnation, "audio", grant) → a{ss}`
 retains the current and last 64 retired results for this registration. Check
 `submitted = sent + cancelled` in frames at teardown and `unsent_records`
-for any incomplete close. Sent means kernel acceptance only. Released covers
+for any incomplete close. The single pending delivery can leave one cancelled
+range. When `cancelled` is nonzero, `cancelled.role`, `cancelled.epoch` and
+`cancelled.delivery` identify it, starting at `cancelled.first` for `cancelled`
+frames. IDs are reserved even if the START never reached the socket.
+Sent means kernel acceptance only. Released covers
 only simulated receiver cleanup. Real output retirement proof, live credits,
 terms and deadlines, crash recovery, general grants, shared presentation time,
 mixing policy and bench qualification remain open. This experiment makes

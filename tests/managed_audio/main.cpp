@@ -91,6 +91,10 @@ class Service {
         return {{"state", playback_.active() ? "active" : "granted"},
                 {"submitted", std::to_string(t.submitted)}, {"sent", std::to_string(t.sent)},
                 {"cancelled", std::to_string(t.cancelled)},
+                {"cancelled.role", std::to_string(t.cancelled_role)},
+                {"cancelled.epoch", std::to_string(t.cancelled_epoch)},
+                {"cancelled.delivery", std::to_string(t.cancelled_delivery)},
+                {"cancelled.first", std::to_string(t.cancelled_first)},
                 {"unsent_records", std::to_string(t.unsent_records)}};
     }
 

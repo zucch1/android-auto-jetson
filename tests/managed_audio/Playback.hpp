@@ -19,6 +19,8 @@ constexpr std::array roles{p::ChannelRole::media_audio, p::ChannelRole::guidance
 
 struct Totals {
     Id submitted{}, sent{}, cancelled{}, unsent_records{};
+    // At most one delivery is pending, so cancellation is one contiguous suffix.
+    Id cancelled_role{}, cancelled_epoch{}, cancelled_delivery{}, cancelled_first{};
 };
 
 // Single owner thread. The fixture admits one complete delivery at a time,
@@ -32,7 +34,12 @@ class Playback final : public p::MessageSink {
     struct Packet {
         Bytes bytes;
         Id frames;
+        unsigned index;
+        Kind kind;
+        Stream after;
     };
+    // Only successful sends commit these cursors. IDs, in contrast, are
+    // reserved at admission so cancelled ranges can never be reused.
     std::array<Stream, 3> streams_{};
     std::deque<Packet> queue_;
     Id epoch_{}, delivery_{};
@@ -47,8 +54,7 @@ class Playback final : public p::MessageSink {
         }
     }
 
-    void record(unsigned index, Kind kind, std::span<const std::byte> samples = {}) {
-        auto& stream = streams_[index];
+    void record(unsigned index, Stream& stream, Kind kind, std::span<const std::byte> samples = {}) {
         const unsigned channels = index == 0 ? 2 : 1;
         const auto frames = samples.size() / (2 * channels);
         Bytes bytes;
@@ -65,8 +71,11 @@ class Playback final : public p::MessageSink {
         put(bytes, stream.next, 8);
         put(bytes, stream.last_time, 8);
         bytes.insert(bytes.end(), samples.begin(), samples.end());
-        queue_.push_back({std::move(bytes), frames});
         stream.next += frames;
+        // A discontinuity closes the old epoch even if its successor's
+        // START stalls. No END is due until that START has been sent.
+        const auto after = kind == end || kind == discontinuity ? Stream{} : stream;
+        queue_.push_back({std::move(bytes), frames, index, kind, after});
     }
 
 public:
@@ -94,6 +103,7 @@ public:
             if (n < 0 && errno == EINTR) continue;
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
             if (n != static_cast<ssize_t>(packet.bytes.size())) return false;
+            streams_[packet.index] = packet.after;
             totals_.sent += packet.frames;
             queue_.pop_front();
         }
@@ -101,21 +111,33 @@ public:
     }
 
     void finish(unsigned index) {
-        if (streams_[index].epoch) record(index, end);
-        streams_[index] = {};
+        auto stream = streams_[index];
+        if (stream.epoch) record(index, stream, end);
     }
 
     void close_streams() {
         if (!active()) return;
         // Fence PCM before sending terminal markers. After revoke, even
         // newly available kernel space cannot admit pending samples.
-        for (const auto& packet : queue_) totals_.cancelled += packet.frames;
-        totals_.unsent_records += queue_.size();
+        for (const auto& packet : queue_) {
+            // A blocked END will be rebuilt below from the same cursor.
+            if (packet.kind == end) continue;
+            ++totals_.unsent_records;
+            if (!packet.frames) continue;
+            if (!totals_.cancelled) {
+                totals_.cancelled_role = packet.index + 1;
+                totals_.cancelled_epoch = packet.after.epoch;
+                totals_.cancelled_delivery = packet.after.delivery;
+                totals_.cancelled_first = packet.after.next - packet.frames;
+            }
+            totals_.cancelled += packet.frames;
+        }
         queue_.clear();
         for (unsigned i = 0; i < streams_.size(); ++i) finish(i);
         (void)pump();
         totals_.unsent_records += queue_.size();
         queue_.clear();
+        streams_ = {};
         close(fd_);
         fd_ = -1;
     }
@@ -128,22 +150,22 @@ public:
         if (i == roles.size() || samples.empty() || samples.size() > 8192 ||
             samples.size() % (i == 0 ? 4 : 2)) return aa::Error{aa::ErrorCode::invalid_argument};
 
-        auto& stream = streams_[i];
+        auto stream = streams_[i];
         const auto timestamp = message.header.peer_timestamp_us;
         const bool reset = timestamp && timestamp < stream.last_valid_time;
         if (timestamp) stream.last_valid_time = timestamp;
         stream.delivery = ++delivery_;
         stream.last_time = timestamp;
-        if (reset) record(i, discontinuity);
+        if (reset) record(i, stream, discontinuity);
         if (reset || !stream.epoch) {
             stream.epoch = ++epoch_;
             stream.next = 0;
-            record(i, start);
+            record(i, stream, start);
         }
         totals_.submitted += samples.size() / (i == 0 ? 4 : 2);
         while (!samples.empty()) {
             const auto count = std::min<std::size_t>(block_, samples.size());
-            record(i, pcm, samples.first(count));
+            record(i, stream, pcm, samples.first(count));
             samples = samples.subspan(count);
         }
         if (!pump()) return aa::Error{aa::ErrorCode::transport_io};

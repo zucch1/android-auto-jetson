@@ -169,31 +169,47 @@ def exercise(destination, link):
 
     # Force EAGAIN twice. First recover all frames, then explicitly cancel.
     for recover in (True, False):
+        base = count
         for _ in range(256):
-            step(1, timestamp, 2048)
+            step(1, timestamp + count - base + 1, 2048)
             count += 1
             if not call("TestPump"):
                 break
         else:
             raise AssertionError("socket did not exert backpressure")
         step(1, timestamp, 2048, error="Busy")
-        if recover:
-            while i + 1 < count:
-                i += 1
-                assert read(PCM, 1, 5, 5 + i, i * 2048, 2048, timestamp) == marker(1, timestamp, 8192)
+        # Free a slot even on the revoke path. END must fit, but the
+        # blocked delivery must never become part of its watermark.
+        while i + 1 < (count if recover else base + 1):
+            i += 1
+            source = timestamp + i - base + 1
+            assert read(PCM, 1, 5, 5 + i, i * 2048, 2048, source) == marker(1, source, 8192)
+            if recover:
                 call("TestPump")
+        timestamp += count - base
     stale = request(2)
     call("RevokeResource", "tst", inc, "audio", grant)
     call("ReplyAudioFocus", "tttttu", *stale, 1, error="StaleState")
     status = call("GetGrant", "tst", inc, "audio", grant)
     assert int(status["submitted"]) == count * 2048
-    assert int(status["cancelled"]) == 2048 and int(status["unsent_records"]) >= 1
+    assert int(status["cancelled"]) == 2048 and int(status["unsent_records"]) == 1
     assert int(status["sent"]) + 2048 == count * 2048
-    while record := sock.recv(9000):
-        if HEADER.unpack_from(record)[1] == PCM:
-            i += 1
-            assert check(record, PCM, 1, 5, 5 + i, i * 2048, 2048, timestamp) == marker(1, timestamp, 8192)
-    assert i + 1 == count - 1
+    while i + 1 < count - 1:
+        i += 1
+        source = timestamp - (count - 1 - i)
+        assert read(PCM, 1, 5, 5 + i, i * 2048, 2048, source) == marker(1, source, 8192)
+    read(END, 1, 5, 5 + i, (i + 1) * 2048, 0, timestamp - 1)
+    assert sock.recv(1) == b""
+
+    def cancelled(summary, role, epoch, delivery, first, frames):
+        assert int(summary["cancelled"]) == frames
+        assert int(summary["cancelled.role"]) == role
+        assert int(summary["cancelled.epoch"]) == epoch
+        assert int(summary["cancelled.delivery"]) == delivery
+        assert int(summary["cancelled.first"]) == first
+        assert int(summary["submitted"]) == int(summary["sent"]) + frames
+
+    cancelled(status, 1, 5, 5 + count - 1, (count - 1) * 2048, 2048)
     sock.close()
     raised = call("ReleaseAll", "t", inc)
     assert raised > barrier and raised == call("ReleaseAll", "t", inc)
@@ -224,6 +240,54 @@ def exercise(destination, link):
         step(2, 0, 0)
         read(END, 2, epoch, delivery + 2, first + 1, 0, final)
         delivery += 3
+    grant = call("GrantResource", "tstt", inc, "audio", 0, grant)
+    assert sock.recv(1) == b""
+    sock.close()
+    sock = call("OpenAudio", "tttuu", inc, grant, session, 1, 64)
+
+    # Fill with identical 64-byte blocks, then free exactly as many
+    # slots as needed for the pending block and a chosen PCM prefix.
+    for prefix in (0, 1):
+        epoch_id = 9 + 2 * prefix
+        step(1, 700, 16)
+        read(START, 1, epoch_id, delivery, 0, 0, 700)
+        read(PCM, 1, epoch_id, delivery, 0, 16, 700)
+        for n in range(1, 4097):
+            step(1, 700, 16)
+            if not call("TestPump"):
+                break
+        else:
+            raise AssertionError("socket did not exert backpressure")
+
+        def media_block(index):
+            assert read(PCM, 1, epoch_id, delivery + index, index * 16, 16, 700) == marker(1, 700, 64)
+
+        for index in range(1, 2 + prefix):
+            media_block(index)
+        assert call("TestPump")
+        # No room for guidance START, or room for only half a media delivery.
+        step(1 if prefix else 2, 800, 32)
+        assert not call("TestPump")
+        for index in range(2 + prefix, n + 1):
+            media_block(index)
+        delivery += n + 1
+        if prefix:
+            assert read(PCM, 1, epoch_id, delivery, (n + 1) * 16, 16, 800) == marker(1, 800, 64)
+        call("RevokeResource", "tst", inc, "audio", grant)
+        first = (n + 1 + prefix) * 16
+        read(END, 1, epoch_id, delivery - 1 + prefix, first, 0, 800 if prefix else 700)
+        assert sock.recv(1) == b""
+        sock.close()
+        status = call("GetGrant", "tst", inc, "audio", grant)
+        assert int(status["sent"]) == first
+        if prefix:
+            cancelled(status, 1, epoch_id, delivery, first, 16)
+        else:
+            cancelled(status, 2, epoch_id + 1, delivery, 0, 32)
+        delivery += 1
+        want = int(call("GetResources")["audio.want_id"])
+        grant = call("GrantResource", "tstt", inc, "audio", want, 0)
+        sock = call("OpenAudio", "tttuu", inc, grant, session, 1, 64)
     stale = request(1)
     bus.close_sync()
     assert sock.recv(1) == b""
