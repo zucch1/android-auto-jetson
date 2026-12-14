@@ -1414,6 +1414,19 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     EXPECT_EQ(removed.status({}, true).at("profile.status"), "profile_unavailable");
 }
 
+TEST(BusBoundary, EarlierReaderTimestampCannotEraseANewlyPublishedFix) {
+    aa::ipc::LocationSource source;
+    // Model a reader paused after sampling time, while a writer publishes.
+    constexpr std::int64_t sampled = 10000;
+    constexpr std::int64_t published = sampled + 1;
+    ASSERT_TRUE(source.update(aa::core::Location{published, 0, 0, 1000}, published));
+    EXPECT_FALSE(source.current(sampled));
+    const auto fresh = source.current(published);
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh->monotonic_ms, published);
+    EXPECT_FALSE(source.current(published + 5000));
+}
+
 TEST(BusBoundary, LocationIsConsumerOnlyAndCanBeWithdrawn) {
     aa::ipc::test::SequencePairingIds ids;
     aa::ipc::test::RecordingPhoneDirectory phones;

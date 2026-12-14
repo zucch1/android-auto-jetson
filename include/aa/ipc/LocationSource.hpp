@@ -20,13 +20,24 @@ public:
         std::lock_guard lock{mutex_};
         fix_.reset();
     }
-    std::optional<core::Location> current(std::int64_t now = core::Location::now_ms()) {
+    std::optional<core::Location> current() {
         std::lock_guard lock{mutex_};
+        // Sample after locking so the clock cannot predate a concurrent publication.
+        return current_locked(core::Location::now_ms());
+    }
+    std::optional<core::Location> current(std::int64_t now) {
+        std::lock_guard lock{mutex_};
+        return current_locked(now);
+    }
+
+private:
+    std::optional<core::Location> current_locked(std::int64_t now) {
+        // An earlier sample (including a failed clock read) cannot prove expiry.
+        if (fix_ && now < fix_->monotonic_ms) return std::nullopt;
         if (fix_ && !fix_->valid(now)) fix_.reset();
         return fix_;
     }
 
-private:
     std::mutex mutex_;
     std::optional<core::Location> fix_;
 };
