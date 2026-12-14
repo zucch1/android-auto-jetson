@@ -48,7 +48,7 @@ inline constexpr const char *usage =
     "                                         needs --audio-playout-ms 0)\n"
     "  --audio-playout-ms N   wireless audio playout buffer in ms: chunks play back to\n"
     "                       back N ms after the arrival that anchored the stream\n"
-    "                       (default 120, max 180; 0 = arrival-time model)\n"
+    "                       (default adaptive 120..180, explicit N fixed, 0 = arrival-time model)\n"
     "  --audio-max-unacked N  audio credit window advertised to the phone (1..8,\n"
     "                       default 4; 1 = stop-and-wait)\n"
     "  --video-max-unacked N  video credit window advertised to the phone (1..8,\n"
@@ -93,6 +93,7 @@ struct Options final {
     audio::SinkBackend audio_backend{audio::SinkBackend::pulse};
     std::int64_t audio_catch_up_watermark_ms{0};
     std::int64_t audio_playout_ms{120};
+    bool adaptive_audio{true};
     std::uint32_t audio_max_unacked{audio::kWirelessCreditWindow};
     std::uint32_t video_max_unacked{aa::tools::kWirelessVideoCreditWindow};
     std::optional<std::int64_t> video_delay_ms{}; // absent: match the audio playout
@@ -188,6 +189,7 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
                     value, options.audio_catch_up_watermark_ms))
                 return std::nullopt;
         } else if (arg == "--audio-playout-ms") {
+            options.adaptive_audio = false;
             if (!aa::tools::parse_audio_playout_ms(value, options.audio_playout_ms))
                 return std::nullopt;
         } else if (arg == "--audio-max-unacked") {

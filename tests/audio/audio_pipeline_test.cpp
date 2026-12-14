@@ -6646,6 +6646,98 @@ TEST_F(AudioPipelineRoute, WiredDefaultsSurviveADecoderHoldingSeveralParents) {
     }
 }
 
+void adaptive_wireless(aa::audio::RouterConfig& config) {
+    config.playout.depth = aa::audio::kWirelessPlayoutDepth;
+    config.playout.adaptive_media = true;
+}
+
+TEST_F(AudioPipelineRoute, WirelessReserveGrowsBeforeStarvationAndExpiresLosslessly) {
+    WiredRoute route{{}, adaptive_wireless};
+    ASSERT_TRUE(route.router);
+    for (int i = 0; i < 100; ++i) { ASSERT_TRUE(route.media(i * kA26ChunkNs)); }
+    EXPECT_EQ(route.stats().playout_target, aa::audio::kWirelessPlayoutDepth);
+    // 109 ms held, 11 ms slack. The next two chunks arrive together.
+    ASSERT_TRUE(route.media(100 * kA26ChunkNs + 109 * kMs));
+    EXPECT_EQ(route.stats().playout_target, aa::core::Nanoseconds{130 * kMs});
+    ASSERT_TRUE(route.media(100 * kA26ChunkNs + 110 * kMs));
+    ASSERT_TRUE(route.media(100 * kA26ChunkNs + 111 * kMs));
+    for (int i = 103; i < 1500; ++i) { ASSERT_TRUE(route.media(i * kA26ChunkNs)); }
+    EXPECT_EQ(route.stats().playout_target, aa::core::Nanoseconds{130 * kMs});
+    for (int i = 1500; i < 2000; ++i) { ASSERT_TRUE(route.media(i * kA26ChunkNs)); }
+    EXPECT_EQ(route.stats().playout_target, aa::audio::kWirelessPlayoutDepth);
+    EXPECT_EQ(route.stats().playout_underruns, 0U);
+    EXPECT_EQ(route.stats().frames_silence, 0U);
+    expect_nothing_lost(route);
+    expect_whole_tone(route, 0);
+}
+
+TEST_F(AudioPipelineRoute, WirelessStarvationRefillsOnceAndResumeStartsFresh) {
+    WiredRoute route{{}, adaptive_wireless};
+    ASSERT_TRUE(route.router);
+    ASSERT_TRUE(route.media(0));
+    ASSERT_TRUE(route.media(260 * kMs));
+    EXPECT_EQ(route.stats().playout_underruns, 1U);
+    EXPECT_EQ(route.stats().playout_target, aa::audio::kMaxPlayoutDepth);
+    EXPECT_EQ(route.stats().playout_depth, aa::audio::kMaxPlayoutDepth);
+    ASSERT_TRUE(route.media(2'000 * kMs));
+    EXPECT_EQ(route.stats().playout_target, aa::audio::kWirelessPlayoutDepth);
+    EXPECT_EQ(route.stats().playout_resumes, 1U);
+    EXPECT_EQ(route.stats().playout_underruns, 1U);
+    expect_nothing_lost(route);
+}
+
+// #186, 2026-12-13/14. For each result-receiver.log select audio_ingress
+// role 1 in log order, subtract the first receiver_input_at_ns, round to
+// milliseconds, then difference adjacent values. No PCM or absolute times.
+// Replay the complete stage, including startup, with synthetic 2048-frame
+// media. Bound memory by releasing each batch of already rendered writes.
+TEST(WirelessArrivalReplay, RecordedStagesAndSteadyControl) {
+    for (const auto& [name, count] : std::array<std::pair<const char*, int>, 4>{{
+             {"r1.txt", 42667}, {"r4.txt", 42579}, {"r6.txt", 42581}, {"", 42581}}}) {
+        SCOPED_TRACE(name);
+        const bool steady = *name == '\0';
+        std::ifstream gaps;
+        if (!steady) { gaps.open(fixture_path(name)); }
+        WiredRoute route{{}, adaptive_wireless};
+        ASSERT_TRUE(route.router);
+        std::int64_t at = 0;
+        const auto pcm = tone_pcm(0, kA26Frames);
+        for (int i = 0; i < count; ++i) {
+            if (steady) {
+                at = i * kA26ChunkNs;
+            } else if (i != 0) {
+                int gap{};
+                ASSERT_TRUE(gaps >> gap);
+                at += gap * kMs;
+            }
+            ASSERT_TRUE(route.router->submit(make_message(aa::protocol::ChannelRole::media_audio,
+                ++route.media_chunks, {route.start + at}, pcm)));
+            ASSERT_TRUE(route.drain());
+            route.sink->writes.clear();
+            route.sink->write_ns.clear();
+            route.writes.clear();
+        }
+        ASSERT_GE(at, 1'800'000 * kMs);
+        if (!steady) { int extra{}; EXPECT_FALSE(gaps >> extra); }
+        const auto& stats = route.stats();
+        EXPECT_EQ(stats.playout_target_min, aa::audio::kWirelessPlayoutDepth);
+        EXPECT_EQ(stats.playout_target_max, steady ? aa::audio::kWirelessPlayoutDepth
+                                                   : aa::audio::kMaxPlayoutDepth);
+        EXPECT_EQ(stats.playout_underruns, 0U);
+        EXPECT_EQ(stats.playout_resumes, 0U);
+        EXPECT_EQ(stats.frames_overflowed, 0U);
+        EXPECT_EQ(stats.frames_decoded, route.media_chunks * kA26Frames);
+        EXPECT_EQ(stats.frames_decoded + stats.frames_stretched,
+                  stats.frames_retained + stats.frames_compressed);
+        if (steady) {
+            EXPECT_LE(stats.playout_offset.count, 121 * kMs);
+        } else {
+            EXPECT_GT(stats.frames_stretched, 0U);
+        }
+        expect_nothing_lost(route);
+    }
+}
+
 // Stall shapes of the wired A26 logs (2026-11-17, 1800 s drive): 283.6 ms sink
 // stall, the next chunk 204.7 ms late, its backlog at once; and the largest
 // lateness without a stall, 43.3 ms, which must cost nothing at all.

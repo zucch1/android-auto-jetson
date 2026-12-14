@@ -15,6 +15,7 @@
 #include "RateCorrection.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -495,7 +496,30 @@ struct AudioRouter::Impl final {
         std::int64_t low;
         std::int64_t high;
     };
+    // Keep the last crossing of each 10 ms step. This gives a one-minute
+    // rolling maximum without allocating storage per packet. Planning can
+    // preview an underrun refill, but only committed media advances history.
+    struct Reserve final {
+        static constexpr std::int64_t step = 10'000'000;
+        static constexpr std::int64_t window = 60'000'000'000;
+        static constexpr auto base = kWirelessPlayoutDepth.count;
+        std::array<std::optional<std::int64_t>, (kMaxPlayoutDepth.count - base) / step> seen{};
+        std::int64_t duration{};
+        std::int64_t target{base};
+
+        void observe(std::int64_t arrival, std::int64_t previous) noexcept {
+            const auto held = arrival - previous - duration;
+            target = base;
+            std::int64_t lower = base;
+            for (auto& at : seen) {
+                if (held > lower - 20'000'000) { at = arrival; }
+                lower += step;
+                if (at && arrival - *at <= window) { target = lower; }
+            }
+        }
+    };
     struct PlayoutRole final {
+        Reserve reserve{};
         bool anchored{false};
         std::deque<DepthEntry> depths{};
         // Current playout offset of the role (see commit_playout).
@@ -577,6 +601,11 @@ struct AudioRouter::Impl final {
         return due > run.decoded_frames ? due - run.decoded_frames : 0;
     }
 
+    [[nodiscard]] bool adaptive(std::size_t role) const noexcept {
+        return lossless() && config.playout.adaptive_media && role == role_index(Role::media)
+            && config.playout.depth == kWirelessPlayoutDepth;
+    }
+
     // Wanted playback-rate correction (ppm; positive drains, negative
     // refills) for a role whose window floor is `floor_ns` deep.
     [[nodiscard]] double wanted_rate_ppm(std::int64_t floor_ns) const noexcept {
@@ -597,7 +626,10 @@ struct AudioRouter::Impl final {
     void apply_rate(std::size_t role, Run& run, PlayoutPlan& plan) {
         auto& state = playout[role];
         const auto floor = window_floor(role, run.timestamp.count, plan.depth_ns);
-        const double wanted = floor.sustained ? wanted_rate_ppm(floor.low) : 0.0;
+        // Translate both sides of the dead band by the reserve. Merely
+        // changing depth would move the refill threshold by only half as much.
+        const auto extra = adaptive(role) ? state.reserve.target - config.playout.depth.count : 0;
+        const double wanted = floor.sustained ? wanted_rate_ppm(floor.low - extra) : 0.0;
         const double slew = kRateSlewPpmPerSecond * static_cast<double>(run.frames)
             / static_cast<double>(config.output_format.sample_rate_hz);
         state.rate_ppm += std::clamp(wanted - state.rate_ppm, -slew, slew);
@@ -737,8 +769,14 @@ struct AudioRouter::Impl final {
             plan.mode = underrun ? PlayoutPlan::Mode::underrun : PlayoutPlan::Mode::anchor;
             plan.resume = anchored && !underrun;
             plan.late_ns = std::max<std::int64_t>(0, arrival - due_ns);
-            if (arrival > INT64_MAX - depth) { return false; }
-            plan.target_ns = arrival + depth;
+            auto refill = depth;
+            if (underrun && adaptive(role) && state.last_arrival) {
+                auto reserve = state.reserve;
+                reserve.observe(arrival, *state.last_arrival);
+                refill = reserve.target;
+            }
+            if (arrival > INT64_MAX - refill) { return false; }
+            plan.target_ns = arrival + refill;
             if (const auto overdue = overdue_start(run, stale); overdue && slot_ns < step_ns) {
                 plan.target_ns = *overdue;
                 plan.elapsed_ns = step_ns;
@@ -1275,6 +1313,19 @@ struct AudioRouter::Impl final {
         constexpr std::size_t kMaxPlayoutDepths = 512;
         while (state.depths.size() > kMaxPlayoutDepths) { state.depths.pop_front(); }
         state.anchored = true;
+        if (adaptive(role)) {
+            auto& reserve = state.reserve;
+            if (plan.mode == PlayoutPlan::Mode::anchor || !state.last_arrival) {
+                reserve = {};
+            } else {
+                reserve.observe(run.timestamp.count, *state.last_arrival);
+            }
+            reserve.duration = frames_to_ns(run.content_frames).count;
+            const core::Nanoseconds target{reserve.target};
+            stats.playout_target = target;
+            stats.playout_target_min = std::min(stats.playout_target_min.value_or(target), target);
+            stats.playout_target_max = std::max(stats.playout_target_max.value_or(target), target);
+        }
         state.last_arrival = std::max(run.timestamp.count, state.last_arrival.value_or(run.timestamp.count));
         stats.playout_depth = core::Nanoseconds{plan.depth_ns};
         // The receiver's offset: the largest over its playing roles (a write
@@ -2387,7 +2438,9 @@ core::Result<RenderStep> AudioRouter::render_step() {
                 entry.skip_first = slot_frame;
                 entry.skip_last = std::min(entry.start_frame, static_cast<std::uint64_t>(arrived));
             }
-            entry.refill_allowance = impl_->ns_to_frames(impl_->config.playout.depth) + 1;
+            const auto allowance = impl_->adaptive(role) && plan.mode == PlayoutPlan::Mode::underrun
+                ? core::Nanoseconds{plan.target_ns - plan.elapsed_ns} : impl_->config.playout.depth;
+            entry.refill_allowance = impl_->ns_to_frames(allowance) + 1;
         }
         if (impl_->lossless()) {
             if (!impl_->overflow_beyond(run, entry.start_frame, base->count, 0, run.frames,

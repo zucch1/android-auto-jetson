@@ -86,7 +86,7 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   4 s a stall the sink recovers from can queue (before, credits went out on
   receipt for only 4.0 s of 100 ms media packets and 3.6 s of guidance,
   against wired's 4.3 and 4.2 s).
-- **Playout clock** (`--audio-playout-ms`, default 120, max 180): each role's
+- **Playout clock** (default adaptive, explicit `--audio-playout-ms N` fixed): each role's
   stream is anchored 120 ms after the arrival of its first chunk, and every
   later chunk plays back to back after the previous one. Bursts and droughts
   inside the buffer therefore cost no trim and no silence. 120 ms covers a
@@ -97,9 +97,17 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   308 ms in window 11). A full ring can block the worker and, once the
   reserved worker queue fills, withhold credits from the phone. The block
   duration was not measured in that window.
-- **Underrun**: a chunk arriving after its slot re-anchors the role 120 ms
+- **Adaptive media reserve (#413)**. Subtract the preceding chunk's PCM
+  duration from each inter-arrival gap. Add 20 ms to the largest excess
+  seen in the last minute, round up to 10 ms and clamp to 120–180 ms.
+  Move the lossless refill and drain thresholds together by the extra
+  reserve. Only the existing rate correction changes steady playback, so
+  building 60 ms at 0.5% takes at least 12 s. A first unexpected outage
+  can still underrun. Fresh anchors, including resumes, start at 120 ms.
+  Other roles keep their configured depth. Video follows actual writes.
+- **Underrun**: a chunk arriving after its slot re-anchors the role at its target
   after that arrival. The elapsed hole is skipped without a write
-  (`frames_skipped`), the refill is at most 120 ms of silence
+  (`frames_skipped`), the refill is at most 180 ms of silence
   (`frames_silence`), `audio_playout_underrun` is logged, and the session
   continues. Playout never fails `late`. A stream silent more than 1 s past
   its slot (a pause without a stop message) re-anchors the same way but counts
@@ -117,7 +125,7 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   caught up. A Wi-Fi burst deepens the buffer instead, the writes report the
   deeper offset, and the excess drains by resampling at most 0.5% fast (1%
   while more than 100 ms over, moving by at most 0.1% per chunk); a floor
-  under half the depth plays at most 0.5% slow. Silence is written only on an
+  below the refill threshold (60 ms plus the extra reserve) plays at most 0.5% slow. Silence is written only on an
   anchor, a resume or an underrun. Overdue audio (its slot passed when it is
   about to be written: a blocked write, a held render thread) moves the whole
   timeline to 20 ms from now on the current clock, one `audio_playout_retime`
@@ -129,14 +137,9 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   `audio_playout_overflow`), however it got there. A stopped stream plays out
   what was accepted. How deep a burst gets: the most one burst can bring after
   a drought is what the phone held back, its credit window (4 chunks) plus its
-  341 ms capture buffer (8 chunks), 12 chunks at once: 120 ms + 11 x 42.67 ms
-  = **589 ms**, back near 120 ms in about a minute. The depth stays **120 ms**
-  (re-checked for #230): it is now the floor the correction drains back to,
-  not a bound on the offset, and it is still the underrun margin on Wi-Fi
-  (wired's 60 ms would underrun on every one-way excursion over 60 ms;
-  windows 11-12 had 4-5 underruns in 8 min at 120 ms). 120 + 42.67 ms still
-  fits the 200 ms PulseAudio ring; a deeper buffer after a burst blocks writes
-  until the ring has room, before their slots. The drift rules below are what
+  341 ms capture buffer (8 chunks), 12 chunks at once.
+  At the ceiling this gives 180 ms + 11 x 42.67 ms = **649 ms**. A full
+  PulseAudio ring blocks writes until it has room. The drift rules below are what
   wireless ran from #182 to #230; no receiver flag selects them any more.
 - **Drift (#182, superseded by lossless in #230)**: the buffer depth of a chunk is its slot minus its arrival. The
   A26 delivers in groups (windows 10-12: `max_arrival_burst` 5). It captures
@@ -237,8 +240,8 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   the depth and climbs back on resume, with no audio to pair), it holds for
   the 120 ms depth. Above **700 ms** (`kLosslessVideoHoldCap`, 400 ms under the
   drift rules) it is capped, and every capped frame is counted and logged
-  (`video_hold_capped`). The deepest phone burst (589 ms) stays 111 ms under
-  it, and a sink stall of up to about 580 ms does too; beyond, video leads
+  (`video_hold_capped`). The deepest phone burst (649 ms) stays 51 ms under
+  it, and a sink stall of up to about 520 ms does too; beyond, video leads
   audio by the rest until the buffer drains back under the cap (#232). Held frames are released at their due
   by a timer thread of the outlet's own (it sleeps until the front frame's
   due, re-checking every 5 ms since a new audio write can move a due

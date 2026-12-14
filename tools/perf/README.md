@@ -237,7 +237,9 @@ underrun's hole) and `frames_idle_skipped` (settled all-role idle), all in
 48 kHz output frames. When the playout clock is enabled (default on both
 wireless, `120` ms, owner decision 2026-11-20, and wired, `60` ms, owner
 decision 2026-11-23 / #228), `media_timing` adds the playout buffer and
-credit window fields: `playout_target_ms` (the configured depth),
+credit window fields: `playout_target_ms` (current target, configured depth before media),
+`playout_target_min_ms` and `playout_target_max_ms` (adaptive media target
+range across sink routes),
 `playout_depth_ms` (the latest chunk's slot minus its arrival),
 `playout_depth_min_ms` / `playout_depth_max_ms` (that depth's range, anchors
 excluded; `null` before the first steady chunk), `playout_offset_ms` (the

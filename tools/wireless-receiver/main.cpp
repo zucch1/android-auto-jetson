@@ -44,7 +44,8 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
             return std::make_unique<aa::audio::AudioRenderWorker>(
                 audio_config(options.audio_backend,
                              aa::core::Nanoseconds{options.audio_catch_up_watermark_ms * 1'000'000LL},
-                             aa::core::Nanoseconds{options.audio_playout_ms * 1'000'000LL}),
+                             aa::core::Nanoseconds{options.audio_playout_ms * 1'000'000LL},
+                             options.adaptive_audio),
                 audio_telemetry(options.diagnostic_timing),
                 aa::audio::AudioRouter::open,
                 aa::audio::AudioRenderWorker::monotonic_now,
