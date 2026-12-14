@@ -6708,8 +6708,9 @@ TEST_F(AudioPipelineRoute, WirelessSessionResetReportsFloorBeforeMediaAndKeepsRa
 }
 
 // #186, 2026-12-13/14. For each result-receiver.log select audio_ingress
-// role 1 in log order, subtract the first receiver_input_at_ns, round to
-// milliseconds, then difference adjacent values. No PCM or absolute times.
+// role 1 in log order. Store consecutive dispatch_ns differences exactly.
+// This is MessageHeader::timestamp, used for both the slot and the reserve.
+// No PCM, absolute times or separately sampled worker receipt times.
 // Replay the complete stage, including startup, with synthetic 2048-frame
 // media. Bound memory by releasing each batch of already rendered writes.
 TEST(WirelessArrivalReplay, RecordedStagesAndSteadyControl) {
@@ -6727,9 +6728,10 @@ TEST(WirelessArrivalReplay, RecordedStagesAndSteadyControl) {
             if (steady) {
                 at = i * kA26ChunkNs;
             } else if (i != 0) {
-                int gap{};
-                ASSERT_TRUE(gaps >> gap);
-                at += gap * kMs;
+                std::int64_t gap_ns{};
+                ASSERT_TRUE(gaps >> gap_ns);
+                ASSERT_GE(gap_ns, 0);
+                at += gap_ns;
             }
             ASSERT_TRUE(route.router->submit(make_message(aa::protocol::ChannelRole::media_audio,
                 ++route.media_chunks, {route.start + at}, pcm)));
@@ -6739,8 +6741,12 @@ TEST(WirelessArrivalReplay, RecordedStagesAndSteadyControl) {
             route.writes.clear();
         }
         ASSERT_GE(at, 1'800'000 * kMs);
-        if (!steady) { int extra{}; EXPECT_FALSE(gaps >> extra); }
+        if (!steady) { EXPECT_TRUE((gaps >> std::ws).eof()); }
         const auto& stats = route.stats();
+        aa::audio::MediaTimingContext context;
+        context.playout_target = aa::audio::kWirelessPlayoutDepth;
+        context.lossless = true;
+        RecordProperty(steady ? "steady" : name, aa::audio::media_timing_json(stats, context));
         EXPECT_EQ(stats.playout_target_min, aa::audio::kWirelessPlayoutDepth);
         EXPECT_EQ(stats.playout_target_max, steady ? aa::audio::kWirelessPlayoutDepth
                                                    : aa::audio::kMaxPlayoutDepth);
