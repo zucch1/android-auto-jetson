@@ -178,6 +178,11 @@ public:
     // Ordinary calls yield after one batch. Confirmation must observe an
     // empty return path, even if sending END failed in the other direction.
     bool reports(std::optional<Clock::time_point> until = {}) {
+        return drain_reports(closing_, until);
+    }
+
+private:
+    bool drain_reports(bool allow_drop, std::optional<Clock::time_point> until = {}) {
         // Fence old ranges before a late watermark can retire a stalled credit.
         if (timed()) timeline.refresh();
         backlog_ = false;
@@ -219,7 +224,7 @@ public:
             }
             auto it = ledger_.epochs.find(v[0]);
             if (size != 48 || it == ledger_.epochs.end() ||
-                !it->second.report(v[1], v[2], v[3], v[4], v[5], closing_)) {
+                !it->second.report(v[1], v[2], v[3], v[4], v[5], allow_drop)) {
                 ledger_.fault.emplace("fault", "invalid_report");
             }
         }
@@ -227,6 +232,7 @@ public:
         return false;
     }
 
+public:
     void pump() {
         if (!healthy() && !closing_) return;
         if (decoding_) {
@@ -284,8 +290,10 @@ public:
     bool drained(unsigned i) const { return pending_[i].empty(); }
 
     bool close_streams() {
-        reports();
         closing_ = true;
+        // Ignore queued schedules immediately. Watermarks already waiting
+        // on the socket still belong to live playback, where drops are illegal.
+        drain_reports(false);
         // Never flush unsent PCM during revoke. Rebuild END only for STARTs
         // the kernel saw, at the exact boundary of the sent prefix.
         ledger_.unsent_records = queue_.size() + (decoding_ ? 1u : 0u);

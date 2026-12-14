@@ -532,6 +532,34 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
     assert retire()["video.failures"] == "2"
     sock.close()
 
+    # Revoke is the first drain after the due-now schedule arrives.
+    # Its trailing presentation watermark must still reach the ledger.
+    reopen(version=2)
+    step(5, 1000, 1000000)
+    step(2, 1000, 16)
+    h, _ = speaker.block(sock, 2, 1000, 16)
+    sock.sendall(speaker.POSITION.pack(3, 1, 1, h[11], *([0] * 9)))
+    step(4, 1000, 0)
+    assert stats()["video.hold_ns"] == "unknown"
+    sock.sendall(speaker.POSITION.pack(1, 1, 1, h[11], 0, speaker.MS, 1, 1 + speaker.MS,
+                                      0, 48, 0, speaker.MS, 0))
+    report(h[7], 16, 16)
+    revoke()
+    result = retire()
+    assert result["video.paints"] == "0", result
+    assert result["presented"] == "16" and "fault" not in result
+    sock.close()
+
+    # The initial drain still checks pre-revoke watermarks as live.
+    reopen(version=2)
+    step(2, 1000, 16)
+    h, _ = speaker.block(sock, 2, 1000, 16)
+    report(h[7], 16, 0, 16)
+    revoke()
+    result = retire("cancelled")
+    assert result["fault"] == "invalid_report" and result["unknown"] == "16"
+    sock.close()
+
     # A 48 kHz sample spans 20 + 5/6 us. Both preannounced and
     # subsequent calibration must respect its entire half-open range.
     for preannounce in (True, False):
