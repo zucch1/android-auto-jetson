@@ -225,8 +225,7 @@ public:
         }
         // Installation-managed requests never enter standalone arbitration.
         if (ports_.service().resource_grants()) {
-            step_managed();
-            return std::nullopt;
+            return step_managed();
         }
         auto& policy = ports_.policy;
         if (ports_.worker_status) (void)ports_.worker_status();
@@ -333,7 +332,7 @@ private:
         ports_.service().observe_phones(ipc::ProjectionTransport::wired, std::move(phones));
     }
 
-    void step_managed() {
+    std::optional<int> step_managed() {
         auto& service = ports_.service();
         auto& active = ports_.policy.active_transport;
         scan_managed_usb();
@@ -344,48 +343,48 @@ private:
                 ports_.stop_wired();
             } else if (ports_.wired_running()) {
                 if (service.consume_idr_recovery_request()) ports_.wired_idr();
-                return;
+                return std::nullopt;
             }
             service.end_session(*worker_selection_);
             worker_selection_.reset();
             wired_.reset();
             active.reset();
-            return;
+            return std::nullopt;
         }
-        if (!selected) return;
+        if (!selected) return std::nullopt;
         const auto entry = std::find_if(approved.begin(), approved.end(), [&](const auto& row) {
             return row.phone_id == selected->phone;
         });
         if (entry == approved.end()) {
             service.end_session(*selected);
-            return;
+            return std::nullopt;
         }
         if (selected->transport == ipc::ProjectionTransport::wired) {
             const auto candidate = std::find_if(attached_.begin(), attached_.end(), [&](const auto& row) {
                 return row.phone == selected->phone;
             });
-            if (candidate == attached_.end()) return;
+            if (candidate == attached_.end()) return std::nullopt;
             if (!ports_.start_wired(*candidate)) {
                 service.end_session(*selected);
                 ports_.report("wired projection worker", ErrorCode::transport_unavailable);
-                return;
+                return std::nullopt;
             }
             wired_ = *candidate;
             worker_selection_ = selected;
             active = selected->transport;
-            return;
+            return std::nullopt;
         }
 
         // Copy before dispatching bus calls that can invalidate the store.
         const auto identity = entry->identity;
         if (!std::holds_alternative<trust::WirelessIdentity>(identity)) {
             service.end_session(*selected);
-            return;
+            return std::nullopt;
         }
         const auto key = trust::identity_key(identity);
         bool observed = false;
         active = selected->transport;
-        (void)ports_.run_wireless(
+        const auto result = ports_.run_wireless(
             [&](ipc::StateSnapshot, const std::optional<trust::TransportIdentity>& admitted) {
                 if (service.selected_session() != selected) return false;
                 scan_managed_usb();
@@ -404,6 +403,8 @@ private:
         service.observe_phones(selected->transport, {});
         active.reset();
         service.end_session(*selected);
+        if (result != 0 && !ports_.process_running()) return result;
+        return std::nullopt;
     }
 
     [[nodiscard]] Clock::time_point now() const {

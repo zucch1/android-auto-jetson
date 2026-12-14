@@ -224,6 +224,22 @@ TEST(ManagedSupervisor, ManagedStartInitializesAndReplacesVideoProjection) {
     EXPECT_TRUE(h.service.report_video_path(h.owner, 2, "software", "", false));
 }
 
+TEST(ManagedSupervisor, ManagedWirelessPropagatesFatalExitAfterRetiringSelection) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+    h.wireless = [&](const wr::WirelessKeep& keep) {
+        EXPECT_TRUE(keep(h.service.state(), kWirelessA));
+        h.process_running = false;
+        return 1;
+    };
+    EXPECT_EQ(h.supervisor.step(aa::core::Milliseconds{0}), 1);
+    EXPECT_FALSE(h.service.selected_session());
+    EXPECT_FALSE(h.policy.active_transport);
+    const auto phones = h.service.list_attached_phones(h.owner);
+    EXPECT_TRUE(phones && phones.value().empty());
+}
+
 TEST(ManagedSupervisor, KnownUsbDuringNamedWirelessWaitOnlyChangesAttachedPhones) {
     Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
     prepare_managed(h);
