@@ -740,14 +740,14 @@ core::Result<void> ResourceGrantCore::report_baseline_clean(const OperationFence
 
 core::Result<OperationFence> ResourceGrantCore::report_baseline_quarantine(ResourceKind kind) {
     auto& s = slot(kind);
-    if (s.state != ResourceState::unproven && s.state != ResourceState::idle) {
+    if ((s.state != ResourceState::unproven && s.state != ResourceState::idle) || s.grant != 0) {
         return Error{ErrorCode::session_illegal_transition};
     }
     s.state = ResourceState::unproven;
     s.pending_retire_operation = s.next_operation++;
     s.reason = "quarantine";
-    emit(core::ConsumerId{}, kind, s.grant, ResourceState::unproven, "quarantine");
-    return OperationFence{GrantFence{incarnation_, core::ConsumerId{}, kind, s.grant},
+    emit(core::ConsumerId{}, kind, 0, ResourceState::unproven, "quarantine");
+    return OperationFence{GrantFence{incarnation_, core::ConsumerId{}, kind, 0},
                           s.pending_retire_operation};
 }
 

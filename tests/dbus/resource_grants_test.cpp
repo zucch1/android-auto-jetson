@@ -808,6 +808,44 @@ TEST(ResourceGrants, BaselineReconciliationProofsAreFencedAcrossQuarantine) {
     ASSERT_TRUE(core.grant_resource(ConsumerId{1}, 505, "wifi", 0, 0, {}, t0).has_value());
 }
 
+TEST(ResourceGrants, BaselineQuarantineRejectsGrantBearingUnprovenSlotWithoutMutation) {
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::pending;
+    ResourceGrantCore core(507, &hooks);
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(507, 1, t0).has_value());
+
+    const auto g1 = core.grant_resource(ConsumerId{1}, 507, "wifi", 0, 0, {}, t0);
+    ASSERT_TRUE(g1.has_value());
+    const auto op = core.begin_acquire(ResourceKind::wifi, t0);
+    ASSERT_TRUE(op.has_value());
+    EXPECT_TRUE(core.confirm_acquired(op.value(), t0));
+
+    // Deadline 0 immediately enters unproven(deadline_missed) while retaining g1's retirement fence.
+    const auto rev = core.revoke_resource(ConsumerId{1}, 507, "wifi", g1.value(), 0, "user", t0);
+    ASSERT_TRUE(rev.has_value());
+    EXPECT_EQ(rev.value().at("state"), "unproven");
+    EXPECT_EQ(rev.value().at("reason"), "deadline_missed");
+    const auto retire_fence = core.pending_retire_fence(ResourceKind::wifi);
+    ASSERT_TRUE(retire_fence.has_value());
+    EXPECT_EQ(retire_fence->grant.grant, g1.value());
+    EXPECT_EQ(retire_fence->grant.registration, ConsumerId{1});
+
+    // Baseline quarantine MUST reject a grant-bearing unproven slot without mutating its fence or reason.
+    const auto rejected = core.report_baseline_quarantine(ResourceKind::wifi);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error().code(), ErrorCode::session_illegal_transition);
+    EXPECT_EQ(core.pending_retire_fence(ResourceKind::wifi), retire_fence);
+    EXPECT_EQ(core.get_grant(ConsumerId{1}, 507, "wifi", g1.value(), t0).value().at("reason"),
+              "deadline_missed");
+
+    // Original retirement fence still resolves the unproven grant cleanly.
+    ASSERT_TRUE(core.report_proof(*retire_fence, true, "revoked", t0).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::idle);
+}
+
 TEST(ResourceGrants, HardwareBusyAtAcquireReturnsToGrantedAfterProof) {
     StubProofHooks hooks;
     hooks.next_outcome = RetireOutcome::pending;
