@@ -340,4 +340,10 @@ if(AA_TEST_MANAGED_AUDIO AND NOT CMAKE_CROSSCOMPILING)
             $<TARGET_FILE:aa-managed-audio-replay> ${link})
         set_tests_properties(managed_audio_${link} PROPERTIES TIMEOUT 180)
     endforeach()
+    foreach(trace r1 r4 r6 steady)
+        add_test(NAME managed_audio_timeline_${trace} COMMAND dbus-run-session --
+            "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tests/managed_audio/consumer.py"
+            $<TARGET_FILE:aa-managed-audio-replay> wireless ${trace})
+        set_tests_properties(managed_audio_timeline_${trace} PROPERTIES TIMEOUT 600)
+    endforeach()
 endif()

@@ -17,6 +17,7 @@ class Replay {
     wiredtest::ScriptedTransport transport_;
     wiredtest::FakeHandshakeCipher* cipher_{};
     std::array<bool, 3> started_{};
+    bool video_started_{};
     Playback& playback_;
     aa::app::WiredSession session_;
 
@@ -54,6 +55,7 @@ public:
             };
             if (!session_.register_deferred_av_sink(role, std::move(delivery))) return false;
         }
+        if (!session_.register_av_sink(p::ChannelRole::video, playback_.timeline)) return false;
         session_.attach_transport(&transport_);
         auto cipher = std::make_unique<wiredtest::FakeHandshakeCipher>();
         cipher_ = cipher.get();
@@ -110,10 +112,31 @@ public:
         return opened && opened.value() == p::encode(reply).value();
     }
 
+    bool timing(unsigned role, Id timestamp, unsigned value, Id gap) {
+        if (!playback_.timed() || gap > 1'000'000'000 || role < 4 || role > 7) return false;
+        if (role == 5 && !playback_.timeline.calibrate(timestamp, value)) return false;
+        if (role != 5 && value) return false;
+        if (role == 7) playback_.timeline.lighting(timestamp);
+        playback_.timeline.advance(gap);
+        clock_.set({clock_.now().count + static_cast<std::int64_t>(gap)});
+        if (role != 4) return true;
+        if (!video_started_) {
+            if (!receive(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()) ||
+                !receive(99, p::encode(p::AvSinkStart{1, 0}).value())) return false;
+            video_started_ = true;
+        }
+        Bytes bytes(10);
+        for (unsigned i = 0; i < 8; ++i)
+            bytes[9 - i] = static_cast<std::byte>((timestamp >> (8 * i)) & 255);
+        bytes.insert(bytes.end(), wiredtest::kVideoIdr.begin(), wiredtest::kVideoIdr.end());
+        return receive(99, std::move(bytes));
+    }
+
     bool step(unsigned role, Id timestamp, unsigned frames, Id gap_ns) {
         if (role < 1 || role > 3 || frames > 2049 ||
             gap_ns > 1'000'000'000) return false;
         clock_.set({clock_.now().count + static_cast<std::int64_t>(gap_ns)});
+        playback_.timeline.advance(gap_ns);
         const auto channel = static_cast<std::uint8_t>(99 + role);
         auto& started = started_[role - 1];
         if (!frames) {

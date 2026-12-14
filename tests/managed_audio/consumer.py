@@ -10,6 +10,8 @@ import time
 
 from gi.repository import Gio, GLib
 
+import speaker
+
 PATH = "/org/custom/AndroidAutoReceiver"
 INTERFACE = "org.custom.AndroidAutoReceiver1"
 HEADER = struct.Struct("<BBBBIIIQQQQ")
@@ -59,7 +61,7 @@ def exercise(destination, link):
         assert not error, f"{method} accepted {error}"
         if method == "OpenAudio":
             handle, version, maximum = result.unpack()
-            assert version == 1 and maximum == min(values[-1], 8192) // 4 * 4
+            assert version == values[-2] and maximum == min(values[-1], 8192) // 4 * 4
             sock = socket.socket(fileno=fds.get(handle))
             assert sock.type == socket.SOCK_SEQPACKET
             sock.settimeout(2)
@@ -105,7 +107,7 @@ def exercise(destination, link):
     args = inc, grant, session
     call("OpenAudio", "tttuu", *args, 1, 64, peer=other, error="PeerUnauthorized")
     call("OpenAudio", "tttuu", inc, grant, session + 1, 1, 64, error="StaleState")
-    for version, block in ((2, 64), (1, 63)):
+    for version, block in ((3, 64), (1, 63)):
         call("OpenAudio", "tttuu", *args, version, block, error="MalformedRequest")
     sock = call("OpenAudio", "tttuu", *args, 1, 67)
     active = call("GetResources")
@@ -141,16 +143,48 @@ def exercise(destination, link):
                                                for field in ("presented", "discarded", "unknown"))
         return result
 
-    def reopen(block=8192):
+    def reopen(block=8192, version=1):
         nonlocal grant, sock
         want = int(call("GetResources")["audio.want_id"])
         grant = call("GrantResource", "tstt", inc, "audio", want, 0)
-        sock = call("OpenAudio", "tttuu", inc, grant, session, 1, block)
+        sock = call("OpenAudio", "tttuu", inc, grant, session, version, block)
 
     def revoke():
         call("RevokeResource", "tst", inc, "audio", grant)
         assert int(call("GetResources")["session"]) == session
         call("GrantResource", "tstt", inc, "audio", 0, 0, error="StaleState")
+
+    if len(sys.argv) == 4:
+        revoke()
+        retire()
+        sock.close()
+        name = sys.argv[3]
+        if name == "steady":
+            gaps = [0] + [i * 2048 * 10**9 // 48000 - (i - 1) * 2048 * 10**9 // 48000
+                          for i in range(1, 1024)]
+        else:
+            path = Path(__file__).parents[1] / f"fixtures/audio/{name}.txt"
+            gaps = [0] + list(map(int, path.read_text().split()))
+            assert len(gaps) == {"r1": 42667, "r4": 42579, "r6": 42581}[name]
+        terms["stall_ms"] = "1000"
+        results = []
+        for adaptive in (False, True):
+            reopen(version=2)
+            step(5, 1, 1000000)
+            result = speaker.replay(sock, step, stats, report, gaps, marker, adaptive)
+            assert call("TestPump") and int(stats()["acks"]) == len(gaps)
+            revoke()
+            assert int(retire()["presented"]) == len(gaps) * 2048
+            sock.close()
+            results.append(result)
+            print(name, "adaptive" if adaptive else "fixed", "underruns, waits, peak hold ns, peak wait ns, output frames", result)
+        assert results[0][-1] == len(gaps) * 2048
+        if name == "steady":
+            assert results[0] == results[1] and results[0][:2] == (0, 0)
+        else:
+            assert results[0] != results[1]
+            assert results[1][3] <= results[0][3], "adaptive credit backlog grew"
+        return
 
     # Guidance alone, split without scaling samples or changing delivery ID.
     step(2, 500, 37)
@@ -493,6 +527,64 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
     assert retire()["unknown"] == "0"
     sock.close()
 
+    assert caps["audio.experimental.timeline"] == "2"
+    terms["stall_ms"] = "1000"
+    reopen(version=2)
+    speaker.exercise_clock(sock, step, stats, report)
+    revoke()
+    assert retire()["video.failures"] == "2"
+    sock.close()
+    # A lagging role still uses the segment covering its phone timestamp.
+    # Losing the mixer invalidates even a fresh, previously usable schedule.
+    reopen(version=2)
+    assert stats()["video.hold_ns"] == "unknown"
+    step(5, 1000, 1000000)
+    step(5, 3000, 1000100)
+    step(4, 4000, 0)
+    assert stats()["video.ppm"] == "1000100"
+    step(3, 1000, 16)
+    h, _ = speaker.block(sock, 3, 1000, 16)
+    assert h[14] == 1000000 and h[-2:] == (1, speaker.MS)
+    report(h[7], 16, 16)
+    step(4, 500, 0)
+    assert int(stats()["clock.epoch"]) == h[11] + 1
+    assert stats()["video.epoch"] == "0"
+    step(5, 500, 1000000)
+    step(2, 500, 16)
+    h, _ = speaker.block(sock, 2, 500, 16)
+    report(h[7], 16, 16)
+    sock.sendall(speaker.POSITION.pack(3, 1, 1, h[11], *([0] * 9)))
+    sock.sendall(speaker.POSITION.pack(1, 1, 1, h[11], 0, speaker.MS, 1, 1 + speaker.MS,
+                                      0, 48, speaker.MS, 2 * speaker.MS, 0))
+    step(4, 500, 0)
+    assert stats()["video.hold_ns"] == str(speaker.MS)
+    sock.shutdown(socket.SHUT_WR)
+    result = stats()
+    assert result["pressure"] == "eof" and result["video.hold_ns"] == "unknown"
+    assert result["lighting.due_ns"] == result["route.1.scheduled"] == "unknown"
+    revoke()
+    assert retire()["presented"] == "32"
+    sock.close()
+
+    # Fractional frame duration must telescope over split packets.
+    reopen(64, version=2)
+    step(5, 100, 999900)
+    step(1, 100, 37)
+    cursor = 1
+    for frames in (16, 16, 5):
+        h, _ = speaker.block(sock, 1, 100, frames)
+        assert h[-2] == cursor
+        cursor += h[-1]
+    assert cursor == 1 + 37 * 999900 * 1000 // 48000
+    step(5, 110, 1000000, error="MalformedRequest")
+    # A position with no route barrier cannot mint a credit.
+    sock.sendall(speaker.POSITION.pack(1, 1, 1, h[11], 0, 1, 1, 2, 0, 1, 0, 1, 0))
+    report(h[7], 37, 37)
+    assert not call("TestPump")
+    assert stats()["fault"] == "invalid_timeline" and stats()["acks"] == "0"
+    revoke()
+    assert retire()["presented"] == "37"
+    sock.close()
     reopen()
     stale = request(1)
     if link == "wired":
@@ -518,7 +610,7 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
 
 
 if __name__ == "__main__":
-    with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, text=True) as receiver:
+    with subprocess.Popen(sys.argv[1:3], stdout=subprocess.PIPE, text=True) as receiver:
         try:
             exercise(receiver.stdout.readline().strip(), sys.argv[2])
         finally:

@@ -816,7 +816,7 @@ no production name. Its introspection describes only this provisional subset.
 
 1. Read `GetExtendedCapabilities` for `resources.mode=managed`, decimal
    `resources.incarnation`, `resources.audio=true`, `audio.experimental.pcm=1`
-   and `audio.experimental.retirement=1`.
+   `audio.experimental.retirement=1` and `audio.experimental.timeline=2`.
    Register once with `RegisterConsumer(s)` using the caller's unique bus name.
    The same-UID owner alone can use subsequent calls. Keep that connection
    alive independently of the UI. Unregister or disconnect closes the streams,
@@ -837,7 +837,7 @@ no production name. Its introspection describes only this provisional subset.
    "audio", grant)` fences delivery and pending focus replies, sends unsolicited
    loss on the simulated link, stops the audio channels and keeps AAP up.
 4. `OpenAudio(incarnation, grant, session, version, max_bytes) → (h,u,u)` accepts
-   version 1 and a payload limit of at least 64 bytes (both uint32). The reply
+   version 1 or 2 and a payload limit of at least 64 bytes (both uint32). The reply
    carries one connected nonblocking AF_UNIX SOCK_SEQPACKET fd by SCM_RIGHTS,
    version and accepted bytes (rounded down to four, capped at 8192). One open
    per grant. Only the controller may transfer this endpoint privately to the mixer.
@@ -849,7 +849,7 @@ no production name. Its introspection describes only this provisional subset.
    (1–7). A new request supersedes the previous one. Navigation focus stays
    independent.
 
-Each packet has a 48-byte little-endian header. The fields in order are
+Version 1 has a 48-byte little-endian header. The fields in order are
 four uint8 values (version, kind, role, timestamp valid), three uint32 values
 (rate in Hz, channels, frame count), then four uint64 values (epoch, delivery ID,
 first frame, source microseconds). Kind 1 starts an epoch at its first delivery,
@@ -862,6 +862,74 @@ closes the previous epoch. END is only due for a START accepted by the kernel.
 It repeats the last accepted delivery and time at the next sent frame index,
 excluding any cancelled suffix. Role 1 is 48 kHz stereo media,
 2 and 3 are 16 kHz mono guidance and system. No speech, calls or capture.
+
+#### Speaker timeline (experimental version 2)
+
+The same grant and socket carry the timeline. Version 2 keeps the first
+48 bytes with version set to 2, then appends six little-endian uint64
+values before the payload. These are the content epoch, segment start in
+phone µs, segment origin in content ns, slope in parts per million, block
+start in content ns and block duration in ns. The payload limit excludes
+the header. For PCM, divide the duration by the frame count for the
+average sample period. Split blocks use differences of rounded endpoints.
+Zero content epoch means unknown, even with a valid phone timestamp.
+The duration then uses the nominal sample rate. Stream epochs and
+delivery accounting remain independent of calibration.
+
+Use the existing `TestStep(utut)` to script the fake clock. The final
+argument advances manual time by up to one second in ns. Time starts at
+zero on each grant and only advances on steps. The existing credit stall
+and retirement deadlines still run on the host monotonic clock.
+
+| Role | Second and third arguments |
+|---|---|
+| 4 | Video phone µs and zero. Send a synthetic IDR through channel 99. |
+| 5 | Calibration phone µs and slope (900000–1100000, nominal 1000000). |
+| 6 | Two zeros. Advance without a frame. |
+| 7 | Lighting cue in content ns and zero. Zero cue follows the latest video frame. |
+
+One clock covers all four channels. The first anchor maps to content ns 1.
+Each later segment starts at the previous mapping's value for its phone
+time. Within a segment add `(phone_us - segment_us) × slope / 1000` ns.
+Calibrate between deliveries, in increasing phone order, without revising
+published PCM. The fixture keeps 32 segments for lagging channels. Times
+outside that history, zero, phone times above 10¹³ µs and a delivery
+straddling a preannounced rate change are unknown. A backwards timestamp
+within any channel clears all segments and route state and increments
+the content epoch. Re-anchor before using the new timeline.
+
+Alongside the six-word credit reports below, send separate 13-word
+little-endian uint64 packets on the return path. In order these carry
+
+1. kind (1 schedule, 2 observation, 3 discontinuity), route (1 or 2),
+   output generation, content epoch,
+2. sample time and exclusive expiry on the manual clock, at most 100 ms apart,
+3. content start and end in ns, cumulative output frame start and end,
+4. output start and end in manual ns before device delay, then device delay in ns.
+
+Begin with a discontinuity selecting the speaker route. Increase the
+generation on switch, suspend (route zero), restart or output discontinuity.
+Zero the last nine words on this record. This clears both routes and
+requires fresh reports. Old generations and old content epochs are ignored.
+A route may run at a different rate from its peer. Each snapshot covers
+one half-open interval after mixing and resampling, with increasing
+cumulative end positions tracked separately for schedules and observations.
+Report new ranges at slope changes. The fixture bounds each interval
+and device delay to two seconds. Observations must already have reached
+the speaker at sample time. They cannot move a video deadline or return credit.
+
+`GetGrant` exposes `clock.epoch`, `route`, `route.generation`,
+`route.N.scheduled` and `route.N.observed` (output frame ends).
+The simulated display carries `video.epoch`, `video.phone_us` (segment start),
+`video.origin_ns`, `video.ppm` and `video.content_ns`. Interpolate only
+within a fresh covering range on the selected route, adding device delay.
+Keep at most 64 schedule ranges per route. Gaps, expiry, stall, EOF and
+revocation yield `unknown` for timing decisions. `lighting.due_ns` gives
+the absolute speaker deadline. `video.hold_ns` gives the remaining wait
+for the latest frame. The simulated display records `video.paints` and
+`video.last_paint_ns`. It caps the wait at 700 ms from frame arrival and
+increments `video.failures` once per frame requiring more, even if the
+schedule subsequently recovers. Refresh validity through the paint deadline.
 
 #### Capacity and credit
 
@@ -938,8 +1006,19 @@ injects a scripted transport failure. The wireless test replays all 42,667
 dispatches from `tests/fixtures/audio/r1.txt` on a manual clock. The recording
 contains timing only. The wired test uses a short prefix. A separate mixer
 process exercises death and restart. Simulated presentation tests bookkeeping
-only. Real output, shared content time, latency, physical loss and the choice
-of transport still require qualification.
+only.
+
+The timeline tests replay r1, r4 and r6 plus steady 2048-frame deliveries.
+The fake consumer compares a fixed 120 ms target with a 120–180 ms target
+based on the largest of the last 64 dispatch gaps. It models resampling
+by adjusting each output length by up to 20 frames. Its queue estimate
+includes simulated credit waits to avoid stretching indefinitely against
+a full window. Both runs include
+5 ms device delay and wait for simulated presentation before returning
+credit. Recorded arrivals stay fixed when the four-credit window delays
+admission. These are consumer simulations. Standalone buffering is unchanged.
+Real audiod, physical latency, lighting and paint alignment, output loss
+and the choice of transport still require qualification.
 
 ---
 
