@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <deque>
 #include <algorithm>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
@@ -133,7 +134,10 @@ public:
         // Make pressure reproducible even with a single wired delivery
         // split into small blocks. Allow one maximum packet plus overhead.
         const int size = 16384;
-        if (setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size)) {
+        // Mark every inbound record, including empty packets, with ancillary data.
+        const int enabled = 1;
+        if (setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size) ||
+            setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enabled, sizeof enabled)) {
             close(pair[0]);
             close(pair[1]);
             return -1;
@@ -149,12 +153,30 @@ public:
         if (fd_ < 0) return true;
         for (unsigned n = 0; until ? Clock::now() < *until : n < 64; ++n) {
             std::array<unsigned char, 48> bytes{};
-            const auto size = recv(fd_, bytes.data(), bytes.size(), MSG_TRUNC);
+            // Deliberately omit the control buffer. Linux sets MSG_CTRUNC for
+            // the per-record credentials, never for EOF. Hangup alone can be
+            // visible while empty and nonempty packets are still queued.
+            iovec payload{bytes.data(), bytes.size()};
+            msghdr message{};
+            message.msg_iov = &payload;
+            message.msg_iovlen = 1;
+            const auto size = recvmsg(fd_, &message, MSG_TRUNC);
             if (size < 0 && errno == EINTR) continue;
             if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
-            if (size <= 0) {
-                ledger_.eof = true;
-                return size == 0;
+            if (size < 0) {
+                ledger_.fault.emplace("fault", "report_io");
+                return false;
+            }
+            if (size == 0 && !(message.msg_flags & MSG_CTRUNC)) {
+                pollfd peer{fd_, POLLRDHUP, 0};
+                if (poll(&peer, 1, 0) < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (peer.revents & (POLLHUP | POLLRDHUP)) {
+                    ledger_.eof = true;
+                    return true;
+                }
             }
             std::array<Id, 6> v{};
             for (unsigned i = 0; i < bytes.size(); ++i)

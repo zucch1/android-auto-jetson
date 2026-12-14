@@ -457,6 +457,42 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
             assert result[f"epoch.{epoch}.output_cancel"] == "128-256"
         sock.close()
 
+    # Hangup may already be visible while both records are still queued.
+    for half_close in (False, True):
+        reopen()
+        step(1, 8000, 256)
+        epoch = HEADER.unpack(sock.recv(9000))[7]
+        assert HEADER.unpack_from(sock.recv(9000))[6] == 256
+        revoke()
+        assert HEADER.unpack(sock.recv(9000))[1] == END
+        assert sock.recv(1) == b""
+        assert sock.send(b"") == 0
+        report(epoch, 256, 128, 128)
+        if half_close:
+            sock.shutdown(socket.SHUT_WR)
+        result = retire("cancelled")
+        assert result.get("fault") == "invalid_report", result
+        assert result["pressure"] == ("eof" if half_close else "none")
+        assert result["presented"] == result["discarded"] == "128"
+        assert result["unknown"] == "0" and result[f"epoch.{epoch}.output_cancel"] == "128-256"
+        sock.close()
+
+    # A malformed live report stops credit without inventing an EOF or loss.
+    reopen()
+    step(1, 9000, 10)
+    epoch = HEADER.unpack(sock.recv(9000))[7]
+    assert HEADER.unpack_from(sock.recv(9000))[6] == 10
+    assert sock.send(b"") == 0
+    report(epoch, 10, 10)
+    assert not call("TestPump")
+    result = stats()
+    assert result["fault"] == "invalid_report" and result["pressure"] != "eof"
+    assert result["acks"] == "0" and result["presented"] == "10"
+    step(1, 9001, 1, error="Busy")
+    revoke()
+    assert retire()["unknown"] == "0"
+    sock.close()
+
     reopen()
     stale = request(1)
     if link == "wired":
