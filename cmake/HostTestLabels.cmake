@@ -34,7 +34,7 @@ function(aa_label_host_tests)
         get_property(_aa_is_serial TEST "${_aa_test}" PROPERTY RUN_SERIAL)
         if(_aa_is_serial OR
            _aa_test IN_LIST _aa_slow_parallel_tests OR
-           _aa_test MATCHES "^(wired_drive_smoke|wireless_qa_transport|wired_qualification)(_|$)" OR
+           _aa_test MATCHES "^(managed_audio_timeline|wired_drive_smoke|wireless_qa_transport|wired_qualification)(_|$)" OR
            _aa_test MATCHES "_qa_gates(_|$)")
             set_property(TEST "${_aa_test}" APPEND PROPERTY LABELS slow)
         else()

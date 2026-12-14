@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "Ledger.hpp"
+#include "Timeline.hpp"
 #include <aa/protocol/Protocol.hpp>
 #include <array>
 #include <cerrno>
@@ -28,6 +28,8 @@ class Playback final {
     enum Kind : unsigned { start = 1, pcm, discontinuity, end };
     struct Stream {
         Id epoch{}, next{}, last_time{}, last_valid_time{}, delivery{}, valid_first{};
+        Id base{};
+        Mapping mapping{};
     };
     struct Packet {
         Bytes bytes;
@@ -42,13 +44,14 @@ class Playback final {
     std::deque<Packet> queue_;
     Id epoch_{}, delivery_{};
     int fd_{-1};
-    unsigned block_{};
+    unsigned block_{}, version_{};
+    unsigned header() const { return version_ == 2 ? 96u : 48u; }
     std::array<Stream, 3> admitted_{};
     std::array<std::deque<Pending>, 3> pending_;
     Terms terms_{};
     Ledger ledger_;
     unsigned window_;
-    bool closing_{}, pause_decode_{};
+    bool closing_{}, pause_decode_{}, backlog_{};
     struct Decode {
         unsigned index;
         Stream stream;
@@ -75,8 +78,8 @@ class Playback final {
         const unsigned channels = index == 0 ? 2 : 1;
         const auto frames = samples.size() / (2 * channels);
         Bytes bytes;
-        bytes.reserve(48 + samples.size());
-        put(bytes, 1, 1);
+        bytes.reserve(header() + samples.size());
+        put(bytes, version_, 1);
         put(bytes, kind, 1);
         put(bytes, index + 1, 1);
         put(bytes, stream.last_time != 0, 1);
@@ -87,6 +90,20 @@ class Playback final {
         put(bytes, stream.delivery, 8);
         put(bytes, stream.next, 8);
         put(bytes, stream.last_time, 8);
+        if (version_ == 2) {
+            const auto& map = stream.mapping;
+            // Round endpoints, never repeatedly add rounded block lengths.
+            const auto offset = [&](Id n) {
+                return n * (map.epoch ? map.ppm : 1000000) * 1000 / (index ? 16000 : 48000);
+            };
+            const auto first = stream.next - stream.base;
+            put(bytes, map.epoch, 8);
+            put(bytes, map.phone, 8);
+            put(bytes, map.content, 8);
+            put(bytes, map.ppm, 8);
+            put(bytes, map.epoch ? map.at(stream.last_time) + offset(first) : 0, 8);
+            put(bytes, offset(first + frames) - offset(first), 8);
+        }
         bytes.insert(bytes.end(), samples.begin(), samples.end());
         stream.next += frames;
         // A discontinuity closes the old epoch even if its successor's
@@ -96,6 +113,8 @@ class Playback final {
     }
 
 public:
+    Timeline timeline{[this] { return timing_live(); }};
+    bool timed() const { return version_ == 2; }
     explicit Playback(unsigned window) : window_(window) {}
     ~Playback() { disconnect(); }
     unsigned window() const { return window_; }
@@ -106,19 +125,27 @@ public:
     }
     void pause_decode(bool pause) { pause_decode_ = pause; }
     bool faulted() const { return !ledger_.fault.empty(); }
-    Fields status() {
+    bool timing_live() {
+        const auto now = Clock::now();
         ledger_.stalled = std::any_of(pending_.begin(), pending_.end(), [&](const auto& q) {
-            return !q.empty() && Clock::now() - q.front().since >= std::chrono::milliseconds(terms_.stall_ms);
+            return !q.empty() && now - q.front().since >= std::chrono::milliseconds(terms_.stall_ms);
         });
+        return active() && healthy() && !ledger_.stalled && !backlog_;
+    }
+    Fields status() {
+        const bool live = timeline.refresh();
         auto fields = ledger_.describe(closing_);
         fields["decoding_bytes"] = std::to_string(decoding_ ? decoding_->samples.size() : 0);
         fields["reserved_bytes"] = std::to_string(closing_ ? 0 : window_ * terms_.frames * 8);
+        if (timed()) timeline.describe(fields, live);
         return fields;
     }
 
     void begin_grant(Terms terms) {
         terms_ = terms;
         ledger_ = {};
+        version_ = 0;
+        timeline.begin();
         closing_ = false;
     }
 
@@ -126,7 +153,7 @@ public:
         if (fd_ >= 0) close(std::exchange(fd_, -1));
     }
 
-    int open(unsigned block) {
+    int open(unsigned block, unsigned version) {
         int pair[2];
         if (active() || block < 64 || block > 8192 || block % 4 ||
             socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair))
@@ -144,15 +171,24 @@ public:
         }
         fd_ = pair[0];
         block_ = block;
+        version_ = version;
         return pair[1];
     }
 
     // Ordinary calls yield after one batch. Confirmation must observe an
     // empty return path, even if sending END failed in the other direction.
     bool reports(std::optional<Clock::time_point> until = {}) {
+        return drain_reports(closing_, until);
+    }
+
+private:
+    bool drain_reports(bool allow_drop, std::optional<Clock::time_point> until = {}) {
+        // Fence old ranges before a late watermark can retire a stalled credit.
+        if (timed()) timeline.refresh();
+        backlog_ = false;
         if (fd_ < 0) return true;
         for (unsigned n = 0; until ? Clock::now() < *until : n < 64; ++n) {
-            std::array<unsigned char, 48> bytes{};
+            std::array<unsigned char, sizeof(Timeline::Report)> bytes{};
             // Deliberately omit the control buffer. Linux sets MSG_CTRUNC for
             // the per-record credentials, never for EOF. Hangup alone can be
             // visible while empty and nonempty packets are still queued.
@@ -178,18 +214,25 @@ public:
                     return true;
                 }
             }
-            std::array<Id, 6> v{};
+            Timeline::Report v{};
             for (unsigned i = 0; i < bytes.size(); ++i)
                 v[i / 8] |= Id{bytes[i]} << (8 * (i % 8));
+            if (timed() && size == static_cast<ssize_t>(sizeof v)) {
+                if (!closing_ && !timeline.receive(v))
+                    ledger_.fault.emplace("fault", "invalid_timeline");
+                continue;
+            }
             auto it = ledger_.epochs.find(v[0]);
             if (size != 48 || it == ledger_.epochs.end() ||
-                !it->second.report(v[1], v[2], v[3], v[4], v[5], closing_)) {
+                !it->second.report(v[1], v[2], v[3], v[4], v[5], allow_drop)) {
                 ledger_.fault.emplace("fault", "invalid_report");
             }
         }
+        backlog_ = true;
         return false;
     }
 
+public:
     void pump() {
         if (!healthy() && !closing_) return;
         if (decoding_) {
@@ -209,7 +252,7 @@ public:
             streams_[packet.index] = packet.after;
             if (packet.frames) {
                 ledger_.epochs.at(packet.after.epoch).sent += packet.frames;
-                ledger_.queued -= packet.bytes.size() - 48;
+                ledger_.queued -= packet.bytes.size() - header();
             }
             queue_.pop_front();
         }
@@ -247,8 +290,10 @@ public:
     bool drained(unsigned i) const { return pending_[i].empty(); }
 
     bool close_streams() {
-        reports();
         closing_ = true;
+        // Ignore queued schedules immediately. Watermarks already waiting
+        // on the socket still belong to live playback, where drops are illegal.
+        drain_reports(false);
         // Never flush unsent PCM during revoke. Rebuild END only for STARTs
         // the kernel saw, at the exact boundary of the sent prefix.
         ledger_.unsent_records = queue_.size() + (decoding_ ? 1u : 0u);
@@ -300,7 +345,18 @@ public:
         }
         stream.delivery = ++delivery_;
         stream.last_time = timestamp;
-        if (reset) record(i, stream, discontinuity);
+        if (reset) {
+            stream.mapping = {};
+            record(i, stream, discontinuity);
+        }
+        if (timed()) {
+            // Knots are integer microseconds. Ceil only for their comparisons:
+            // a fractional tail covers the entire last integer knot.
+            const Id rate = i ? 16000 : 48000;
+            const auto coverage_us = (frames * 1000000 + rate - 1) / rate;
+            stream.mapping = timeline.stamp(i, timestamp, coverage_us);
+        }
+        stream.base = reset ? 0 : stream.next;
         if (reset || !stream.epoch) {
             stream.epoch = ++epoch_;
             stream.next = 0;

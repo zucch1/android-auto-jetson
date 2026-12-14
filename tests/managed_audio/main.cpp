@@ -202,7 +202,8 @@ public:
         if (method == "GetExtendedCapabilities")
             return reply(dictionary({{"resources.mode", "managed"},
                 {"resources.incarnation", std::to_string(incarnation_)},
-                {"resources.audio", "true"}, {"audio.experimental.pcm", "1"}, {"audio.experimental.retirement", "1"}}));
+                {"resources.audio", "true"}, {"audio.experimental.pcm", "1"}, {"audio.experimental.retirement", "1"},
+                {"audio.experimental.timeline", "2"}}));
         if (method == "RegisterConsumer") {
             const char* name;
             g_variant_get(args, "(&s)", &name);
@@ -250,6 +251,12 @@ public:
                 unsigned role, frames;
                 Id timestamp, gap;
                 g_variant_get(args, "(utut)", &role, &timestamp, &frames, &gap);
+                if (role >= 4 && method == "TestStep") {
+                    replay_->pump();
+                    if (!playback_.healthy() || !replay_->timing(role, timestamp, frames, gap))
+                        return fail("MalformedRequest");
+                    return reply();
+                }
                 if (!role || role > 3) return fail("MalformedRequest");
                 replay_->pump();
                 const auto i = role - 1;
@@ -310,8 +317,8 @@ public:
             g_variant_get(args, "(tttuu)", &incarnation, &grant, &session, &version, &maximum);
             if (!grant_ || grant != grant_ || session != session_ || playback_.active()) return fail();
             const auto block = std::min(8192u, maximum) & ~3u;
-            if (version != 1 || block < 64) return fail("MalformedRequest");
-            const int fd = playback_.open(block);
+            if ((version != 1 && version != 2) || block < 64) return fail("MalformedRequest");
+            const int fd = playback_.open(block, version);
             if (fd < 0 || !replay_->setup()) {
                 // Neither endpoint left the fixture. Only AA owes cleanup proof.
                 if (fd >= 0) close(fd);
@@ -321,7 +328,7 @@ public:
             }
             auto* list = g_unix_fd_list_new_from_array(&fd, 1);
             g_dbus_method_invocation_return_value_with_unix_fd_list(
-                inv, g_variant_new("(huu)", 0, 1u, block), list);
+                inv, g_variant_new("(huu)", 0, version, block), list);
             g_object_unref(list);
             return;
         }
