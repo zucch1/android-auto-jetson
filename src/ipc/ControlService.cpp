@@ -272,6 +272,7 @@ core::Result<void> ControlService::start_session(const BusName& caller, std::uin
 
     if (selection_) publish_projection_stop(owner);
     selection_ = SessionSelection{kind, phone, ++selection_generation_};
+    if (auto* video = video_policy()) video->begin_projection();
     projection_ = ProjectionState::projecting;
     events_.emit(StateChanged{projection_, owner});
     return {};

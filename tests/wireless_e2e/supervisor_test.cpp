@@ -199,6 +199,31 @@ void prepare_managed(Harness& h) {
     ASSERT_TRUE(h.service.grant_resource(h.owner, 42, "bluetooth", 0, 0, {}));
 }
 
+TEST(ManagedSupervisor, ManagedStartInitializesAndReplacesVideoProjection) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    ipc::VideoSettings video({}, aa::config::default_video_profiles(), false);
+    h.policy.video = &video;
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    const auto first = h.service.video_settings(h.owner);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first.value().at("projection"), "1");
+    EXPECT_EQ(first.value().at("projection.path"), "automatic");
+    EXPECT_EQ(first.value().at("planned.path"), "software");
+    ASSERT_TRUE(h.service.report_video_path(h.owner, 1, "software", "", false));
+    const auto attempt = video.path_attempt();
+    video.switch_path_now(false);
+    EXPECT_EQ(video.path_attempt(), attempt + 1);
+
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+    const auto second = h.service.video_settings(h.owner);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second.value().at("projection"), "2");
+    EXPECT_EQ(second.value().at("planned.path"), "software");
+    EXPECT_FALSE(h.service.report_video_path(h.owner, 1, "software", "", false));
+    EXPECT_TRUE(h.service.report_video_path(h.owner, 2, "software", "", false));
+}
+
 TEST(ManagedSupervisor, KnownUsbDuringNamedWirelessWaitOnlyChangesAttachedPhones) {
     Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
     prepare_managed(h);
