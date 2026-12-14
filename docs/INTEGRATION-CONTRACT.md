@@ -256,8 +256,16 @@ The `*` fields are `density`, `real_density`, `pixel_aspect_ratio_e4`, `width_ma
 
 Since `1.14.0` (#430), check `navigation.focus=true` in `GetExtendedCapabilities`.
 Only the registered consumer can call either method. Infotainment decides
-which route may speak. Both routes may keep running. This control leaves
-media, calls, audio focus, screen visibility and route selection alone.
+whether Android Auto's navigation may run. This control leaves media, calls,
+audio focus, screen visibility and route selection alone.
+
+**Live behaviour (A26, 2026-12-14):** taking focus from the phone does not
+just silence Android Auto. Maps stops speaking and removes its route line,
+and giving focus back does not reliably resume it: the user had to tap Start
+again. So `head_unit` means "Android Auto's navigation stops", not "it keeps
+routing silently". To silence Android Auto's directions while its route keeps
+running, leave focus with the phone and mute Android Auto's guidance audio
+instead, which is infotainment's audio role (see #235).
 
 - Call `SetNavigationFocus("head_unit")` when local guidance starts, including
   before `StartProjection` if it is already running. Call
@@ -290,8 +298,8 @@ holder also send `0x000E` without waiting for another request. Field 1 is
 An omitted request field keeps the existing projected default. AASDK
 `NavFocusNotification` requires field 1, so the receiver always includes it
 even though OAA marks it optional (audit D13). The getter reports no phone
-acknowledgement. Whether Maps keeps following a route silently after denial
-or revocation and resumes speech on regrant still needs a live check.
+acknowledgement. The live result above (#430) shows that revocation ends
+Maps' guidance session rather than muting it.
 
 ### GNSS sharing
 
