@@ -147,7 +147,8 @@ correlation. Do not publish raw logs, captures,
 trust/helper state, AP credentials, Bluetooth link keys or the HU PEM.
 Media telemetry has bounded queues and rate limits. The receiver does not
 manage cumulative log retention. Configure and verify size and retention caps
-in the deployment's journal or rotating log sink (#89 L13).
+in the deployment's journal or rotating log sink (#89 L13; see
+[host log retention](docs/deploy.md#host-log-retention-journald)).
 
 Optional GNSS location forwarding (`SetLocationProvider` / `PushLocation`,
 contract `1.13.0`) shares consumer-supplied fixes with the connected approved
