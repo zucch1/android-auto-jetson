@@ -56,6 +56,22 @@ TEST(ControlMessages, NightModeSensorConfigurationRoundTripsThroughPinnedFields)
     EXPECT_EQ(response.value(), original);
 }
 
+TEST(ControlMessages, LocationFollowsNightModeOnTheSameSensorService) {
+    const proto::ServiceDescriptor descriptor{proto::ServiceKey{105}, proto::ChannelRole::sensors,
+        proto::SensorConfiguration{{proto::SensorKind::night_mode, proto::SensorKind::location}}};
+    const proto::ServiceDiscoveryResponse offer{{descriptor}};
+    const auto encoded = proto::encode(offer);
+    ASSERT_TRUE(encoded);
+    aap_protobuf::service::control::message::ServiceDiscoveryResponse wire;
+    ASSERT_TRUE(wire.ParseFromArray(encoded.value().data() + 2, static_cast<int>(encoded.value().size() - 2)));
+    const auto& service = wire.channels(0).sensor_source_service();
+    ASSERT_EQ(service.sensors_size(), 2);
+    EXPECT_EQ(service.sensors(1).sensor_type(), sensor::SENSOR_LOCATION);
+    const auto decoded = proto::decode_service_discovery_response(encoded.value());
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(decoded.value(), offer);
+}
+
 TEST(MessageReject, SensorConfigurationRejectsEmptyUnknownDuplicateAndWrongAlternative) {
     for (const proto::ServiceConfiguration& configuration : {
         proto::ServiceConfiguration{proto::SensorConfiguration{}},

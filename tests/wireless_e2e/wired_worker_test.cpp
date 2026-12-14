@@ -220,6 +220,30 @@ TEST(ManagedWiredWorker, ScreenArgumentsCarryTheAdvertisedDescription) {
         "--screen-margins-left", "640", "--screen-margins-right", "0"}));
 }
 
+TEST(ManagedWiredWorker, PrivateLocationHandoffDropsExpiredFixAndCarriesWithdrawal) {
+    int pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
+    aa::core::Location fix{aa::core::Location::now_ms(), 123, -456, 100, 0, {}, -7};
+    ASSERT_TRUE(aa::tools::send_location(pair[0], fix));
+    const auto event = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000});
+    ASSERT_TRUE(event && event.value().location);
+    EXPECT_EQ(event.value().location->longitude_e7, -456);
+    EXPECT_EQ(event.value().location->speed_mm_s, 0);
+    EXPECT_FALSE(event.value().location->bearing_e6);
+    EXPECT_EQ(event.value().location->altitude_cm, -7);
+    fix.monotonic_ms -= 5000;
+    ASSERT_TRUE(aa::tools::send_location(pair[0], fix));
+    ASSERT_TRUE(aa::tools::send_location(pair[0], std::nullopt));
+    for (int i = 0; i < 2; ++i) {
+        const auto clear = aa::tools::receive_video_handoff(pair[1], aa::core::Milliseconds{1000});
+        ASSERT_TRUE(clear);
+        EXPECT_EQ(clear.value().kind, aa::tools::VideoHandoffKind::location);
+        EXPECT_FALSE(clear.value().location);
+    }
+    ::close(pair[0]);
+    ::close(pair[1]);
+}
+
 TEST(ManagedWiredWorker, NightModeHandoffCarriesOnlyTheDayNightValue) {
     // Live day/night (#221): supervisor -> worker packets, no descriptors.
     int handoff[2]{-1, -1};

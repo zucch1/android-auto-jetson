@@ -173,7 +173,7 @@ struct ButtonConfiguration final {
     [[nodiscard]] friend bool operator==(const ButtonConfiguration &,
                                          const ButtonConfiguration &) = default;
 };
-enum class SensorKind : std::int32_t { night_mode = 10 };
+enum class SensorKind : std::int32_t { location = 1, night_mode = 10 };
 struct SensorConfiguration final {
     std::vector<SensorKind> kinds{};
     [[nodiscard]] friend bool operator==(const SensorConfiguration &,

@@ -237,6 +237,10 @@ public:
         return tools::send_video_handoff_install(video_handoff_fd_, client_fd, state_fd, limits);
     }
 
+    [[nodiscard]] bool send_location(const std::optional<core::Location>& fix) const noexcept {
+        return pid_ > 0 && tools::send_location(video_handoff_fd_, fix);
+    }
+
     // Live day/night for the running worker's phone session (#221).
     [[nodiscard]] bool sync_screen(std::uint64_t generation) noexcept {
         return pid_ > 0 && tools::sync_wired_screen(video_handoff_fd_, generation, screen_sent_);

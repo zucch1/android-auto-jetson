@@ -2,6 +2,7 @@
 #pragma once
 
 #include <aa/core/Result.hpp>
+#include <aa/core/Location.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -21,5 +22,7 @@ struct SensorStartRequest final {
 decode_sensor_request(std::span<const std::byte> payload);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode_sensor_response(bool accepted);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode_night_mode_batch(bool night);
+
+[[nodiscard]] core::Result<std::vector<std::byte>> encode_location_batch(const core::Location& fix);
 
 } // namespace aa::protocol

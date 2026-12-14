@@ -423,6 +423,12 @@ core::Result<std::size_t> WiredSession::announce_services() {
     reset_owned_av();
     if (!config_.content_margins && !link_advertised_ && before_discovery_) before_discovery_();
     auto discovery = negotiator_->start();
+    for (auto& service : discovery.services) {
+        if (auto* sensors = std::get_if<protocol::SensorConfiguration>(&service.configuration);
+            sensors && location_offer_ && location_offer_()) {
+            sensors->kinds.push_back(protocol::SensorKind::location);
+        }
+    }
     if (config_.content_margins) {
         for (auto& service : discovery.services) {
             if (auto* video = std::get_if<protocol::VideoConfiguration>(&service.configuration)) {

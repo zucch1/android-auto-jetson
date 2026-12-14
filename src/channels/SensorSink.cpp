@@ -16,8 +16,15 @@ core::Result<void> SensorSink::on_message(const protocol::MessageView& message) 
     }
     const auto request = protocol::decode_sensor_request(message.payload);
     if (!request) { return request.error(); }
-    // All non-night types map to an unsupported policy channel, never to a
-    // vehicle provider (none is installed). Unknown wire enums follow suit.
+    if (request.value().type == static_cast<std::int32_t>(protocol::SensorKind::location)) {
+        const bool accepted = location_offered_.value_or(false);
+        auto reply = protocol::encode_sensor_response(accepted);
+        if (!reply) return reply.error();
+        if (auto sent = send_(std::move(reply).value()); !sent) return sent.error();
+        if (accepted) location_period_ = request.value().min_update_period_ms;
+        return {};
+    }
+    // Remaining non-night types have no provider.
     const auto channel = request.value().type == static_cast<std::int32_t>(protocol::SensorKind::night_mode)
         ? input::SensorChannel::night_mode : input::SensorChannel::location;
     const auto response = service_.submit_request({channel, request.value().min_update_period_ms});
@@ -31,6 +38,18 @@ core::Result<void> SensorSink::on_message(const protocol::MessageView& message) 
     if (auto sent = send_(std::move(batch).value()); !sent) { return sent.error(); }
     night_mode_requested_ = true;
     return {};
+}
+
+core::Result<bool> SensorSink::poll_location(const std::optional<core::Location>& fix, std::int64_t now) {
+    if (!location_period_ || !fix || !fix->valid(now) || fix->monotonic_ms <= last_fix_ ||
+        (last_send_ && static_cast<std::uint64_t>(now - last_send_) < *location_period_)) return false;
+    auto batch = protocol::encode_location_batch(*fix);
+    if (!batch) return batch.error();
+    last_fix_ = fix->monotonic_ms;
+    if (auto sent = send_(std::move(batch).value()); !sent) return sent.error();
+    const bool first = last_send_ == 0;
+    last_send_ = now;
+    return first;
 }
 
 void SensorSink::on_sensor_event(const input::SensorEvent& event) {

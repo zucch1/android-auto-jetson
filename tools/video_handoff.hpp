@@ -10,6 +10,7 @@
 
 #include <aa/config/ContentMargins.hpp>
 #include <aa/core/Result.hpp>
+#include <aa/core/Location.hpp>
 #include <aa/core/Time.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
 #include <aa/ipc/VideoChannel.hpp>
@@ -45,6 +46,7 @@ enum class VideoHandoffKind : std::uint32_t {
     // 2 transition), no descriptors.
     idr_recovery = 6,
     screen = 7,
+    location = 8,
 };
 
 // kind = insets: the request id, the stream width and height it was checked
@@ -88,6 +90,18 @@ struct VideoHandoffPacket final {
     std::uint32_t socket_budget_bytes{};
 };
 
+// Private same-host packet. No pointers, optional object representations
+// or padding. A zero timestamp withdraws the previous sample.
+struct LocationPacket final {
+    std::uint32_t kind{static_cast<std::uint32_t>(VideoHandoffKind::location)};
+    std::uint32_t mask{};
+    std::int64_t time{};
+    std::int32_t latitude{}, longitude{};
+    std::uint32_t accuracy{};
+    std::int32_t speed{}, bearing{}, altitude{};
+};
+static_assert(sizeof(LocationPacket) == 40);
+
 struct VideoHandoffEvent final {
     VideoHandoffKind kind{VideoHandoffKind::clear};
     std::optional<ipc::VideoProducer> producer{};
@@ -95,6 +109,7 @@ struct VideoHandoffEvent final {
     bool night{};  // night_mode only
     ipc::IdrRecoveryStrategy idr_recovery{ipc::IdrRecoveryStrategy::auto_escalate};  // idr_recovery only
     std::uint64_t screen_generation{};
+    std::optional<core::Location> location{};
 };
 
 [[nodiscard]] inline bool send_video_handoff_bytes(int channel_fd, const void* data, std::size_t size) noexcept {
@@ -208,6 +223,21 @@ struct VideoHandoffEvent final {
     return sent == static_cast<ssize_t>(sizeof(packet));
 }
 
+[[nodiscard]] inline bool send_location(int fd, const std::optional<core::Location>& fix) noexcept {
+    LocationPacket packet;
+    if (fix) {
+        packet.time = fix->monotonic_ms;
+        packet.latitude = fix->latitude_e7;
+        packet.longitude = fix->longitude_e7;
+        packet.accuracy = fix->accuracy_mm;
+        packet.mask = (fix->speed_mm_s ? 1U : 0U) | (fix->bearing_e6 ? 2U : 0U) | (fix->altitude_cm ? 4U : 0U);
+        packet.speed = fix->speed_mm_s.value_or(0);
+        packet.bearing = fix->bearing_e6.value_or(0);
+        packet.altitude = fix->altitude_cm.value_or(0);
+    }
+    return send_video_handoff_bytes(fd, &packet, sizeof(packet));
+}
+
 [[nodiscard]] inline bool send_video_handoff_night_mode(int channel_fd, bool night) noexcept {
     if (channel_fd < 0) {
         return false;
@@ -264,6 +294,7 @@ struct VideoHandoffEvent final {
     union {
         VideoHandoffPacket packet;
         VideoHandoffInsetsPacket insets;
+        LocationPacket location;
     } buffer{};
     auto& packet = buffer.packet;
     iovec iov{&buffer, sizeof(buffer)};
@@ -323,6 +354,20 @@ struct VideoHandoffEvent final {
     if (received == static_cast<ssize_t>(sizeof(VideoHandoffInsetsPacket)) &&
         buffer.insets.kind == static_cast<std::uint32_t>(VideoHandoffKind::insets) && fd_count == 0) {
         return VideoHandoffEvent{VideoHandoffKind::insets, std::nullopt, buffer.insets.values};
+    }
+    if (received == static_cast<ssize_t>(sizeof(LocationPacket)) && fd_count == 0 &&
+        buffer.location.kind == static_cast<std::uint32_t>(VideoHandoffKind::location)) {
+        const auto& value = buffer.location;
+        if (value.mask > 7) return Error{ErrorCode::transport_io};
+        VideoHandoffEvent event{VideoHandoffKind::location};
+        if (value.time) {
+            core::Location fix{value.time, value.latitude, value.longitude, value.accuracy};
+            if (value.mask & 1U) fix.speed_mm_s = value.speed;
+            if (value.mask & 2U) fix.bearing_e6 = value.bearing;
+            if (value.mask & 4U) fix.altitude_cm = value.altitude;
+            if (fix.valid(core::Location::now_ms())) event.location = fix;
+        }
+        return event;
     }
     if (received != static_cast<ssize_t>(sizeof(packet))) {
         close_all();

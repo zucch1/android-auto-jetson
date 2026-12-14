@@ -436,6 +436,10 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
 
 ## 6. Security and privacy
 
+- Infotainment owns GNSS and sharing consent. The receiver only accepts
+  short-lived fixes from the registered consumer over [PushLocation](INTEGRATION-CONTRACT.md#gnss-sharing).
+  It never acquires a GNSS device or logs a position. No new hardware grant is needed.
+
 - Infotainment gets no new privileged surface. Proof of cleanup comes from the helper, never from process death.
 - In managed mode, raw Bluetooth addresses cross the session bus only as arguments of the consumer-only
   `AdoptBondedPhone` and `LookupPhone`, never in signals or logs. Standalone keeps today's `GetPairingComparison`,

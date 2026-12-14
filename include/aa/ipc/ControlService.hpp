@@ -7,6 +7,7 @@
 #include <aa/helper/Confirmation.hpp>
 #include <aa/core/Result.hpp>
 #include <aa/ipc/Control.hpp>
+#include <aa/ipc/LocationSource.hpp>
 #include <aa/ipc/PairingGate.hpp>
 #include <aa/ipc/PeerCredentials.hpp>
 
@@ -319,6 +320,9 @@ public:
     [[nodiscard]] core::Result<void> set_day_night(const BusName&, std::string_view mode);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> day_night_status(const BusName&);
     [[nodiscard]] DayNightSettings* day_night() const noexcept { return day_night_; }
+    // 1.13.0 (sensor.location). Empty map withdraws sharing. Never log these fields.
+    [[nodiscard]] core::Result<void> push_location(const BusName&, std::map<std::string, std::string> fields);
+    [[nodiscard]] LocationSource& location() noexcept { return location_; }
     [[nodiscard]] bool consume_idr_recovery_request() noexcept {
         return idr_recovery_requested_.exchange(false);
     }
@@ -472,6 +476,7 @@ private:
     std::function<bool()> stop_legacy_projection_{};
     config::ContentMargins* content_margins_;
     bool wired_margins_next_session_;
+    LocationSource location_;
     DayNightSettings* day_night_{};
     void publish_projection_stop(core::ConsumerId consumer);
     std::vector<PendingRevocation> revocations_;

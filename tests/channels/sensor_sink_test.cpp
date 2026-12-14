@@ -73,6 +73,48 @@ TEST_F(SensorWire, NightModeRequestAnswersSuccessThenOneCurrentManualStateBatch)
     expect_batch(1, false);
 }
 
+TEST_F(SensorWire, LocationRequiresOfferAndSubscriptionAndCoalescesFreshFixes) {
+    aa::core::Location fix{10000, -123456789, 1234567890, 1234, 0, 359999999, -120};
+    EXPECT_FALSE(sink.offer_location(false));
+    EXPECT_FALSE(sink.offer_location(true));
+    ASSERT_TRUE(submit(request(sensor::SENSOR_LOCATION)));
+    expect_response(false);
+    sent.clear();
+    sink.link_reset();
+    ASSERT_TRUE(sink.offer_location(true));
+    ASSERT_TRUE(sink.poll_location(fix, 10000));
+    EXPECT_TRUE(sent.empty());
+    ASSERT_TRUE(submit(request(sensor::SENSOR_LOCATION, 1000)));
+    expect_response(true);
+    ASSERT_TRUE(sink.poll_location(fix, 10000).value());
+    ASSERT_EQ(sent.size(), 2U);
+    sensor::SensorBatch batch;
+    ASSERT_TRUE(batch.ParseFromArray(sent.back().data() + 2, static_cast<int>(sent.back().size() - 2)));
+    ASSERT_EQ(batch.location_data_size(), 1);
+    const auto& data = batch.location_data(0);
+    EXPECT_EQ(data.latitude_e7(), fix.latitude_e7);
+    EXPECT_EQ(data.longitude_e7(), fix.longitude_e7);
+    EXPECT_EQ(data.accuracy_e3(), fix.accuracy_mm);
+    EXPECT_TRUE(data.has_speed_e3());
+    EXPECT_EQ(data.speed_e3(), 0);
+    EXPECT_EQ(data.bearing_e6(), 359999999);
+    EXPECT_EQ(data.altitude_e2(), -120);
+    ASSERT_TRUE(sink.poll_location(fix, 11000));
+    fix = {11001, 10, 20, 300};
+    EXPECT_FALSE(sink.poll_location(fix, 11001).value());
+    ASSERT_EQ(sent.size(), 3U);
+    ASSERT_TRUE(batch.ParseFromArray(sent.back().data() + 2, static_cast<int>(sent.back().size() - 2)));
+    EXPECT_FALSE(batch.location_data(0).has_speed_e3());
+    EXPECT_FALSE(batch.location_data(0).has_bearing_e6());
+    EXPECT_FALSE(batch.location_data(0).has_altitude_e2());
+    fix.monotonic_ms++;
+    ASSERT_TRUE(sink.poll_location(fix, 11002));
+    ASSERT_TRUE(sink.poll_location(fix, 16002));
+    sink.link_reset();
+    ASSERT_TRUE(sink.poll_location(aa::core::Location{17000, 10, 20, 300}, 17000));
+    EXPECT_EQ(sent.size(), 3U);
+}
+
 TEST_F(SensorWire, EveryOtherPinnedSensorAnswersInvalidSensorWithoutBatch) {
     for (int type = 1; type <= 22; ++type) {
         if (type == 10) { continue; }

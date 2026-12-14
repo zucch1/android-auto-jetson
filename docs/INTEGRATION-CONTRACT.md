@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.6.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.12.0`)
+- **Contract version:** `1.7.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.13.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.6.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.6.0` records the receiver D-Bus additions through `1.12.0`, including live content margins, the `1.6.0` content-margin floor and status reason, the `1.7.0` unavailable video profile reporting, the `1.8.0` consumer display description, the `1.9.0` live day/night control, the `1.10.0` apply now, the `1.11.0` runtime settings and the `1.12.0` screen gate.
+Document version `1.7.0` covers the receiver D-Bus contract through `1.13.0`, which adds optional [GNSS sharing](#gnss-sharing).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.12.0` |
+| Contract SemVer | `1.13.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -101,6 +101,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | `GetContentMarginsStatus` | `` | `a{ss}` | Reads the last outcome and the current stream geometry. |
 | `GetDisplayDescription` | `` | `a{ss}` | Reads the saved request, the operator defaults, the plan for the next session and what the current session advertised. |
 | `SetDisplayDescription` | `a{ss}` | `` | Replaces the consumer's screen description fields. Applies at the next phone session. |
+| `PushLocation` | `a{ss}` | `` | `1.13.0`. Submit one [GNSS fix](#gnss-sharing) or withdraw sharing with an empty map. |
 | `SetDayNight` | `s` | `` | `1.9.0`. Sets `day` or `night` through the night-mode sensor. Applies live and at every session start. |
 | `GetDayNight` | `` | `a{ss}` | `1.9.0`. Reads `mode`, `takes_effect` (`live`) and `source` (`default` or `consumer`). |
 | `GetExtendedCapabilities` | `` | `a{ss}` | `1.8.0`. Available before registration. Every capability key: the `GetCapabilities` keys plus those added from `1.8.0` on. At most 64 entries and 16 KiB. Call it when `contract.semver` is `1.8.0` or later; older receivers return `org.freedesktop.DBus.Error.UnknownMethod`. |
@@ -125,6 +126,7 @@ Keys marked *extended* are only in `GetExtendedCapabilities`.
 | `display.live_margins` | `true` when the content margin methods are available. |
 | `display.live_margins.wired` | `next_session` on the packaged supervisor. Its wired worker applies margins at launch. |
 | `display.description` | *Extended.* `true` when the display description methods are available. |
+| `sensor.location` | *Extended.* `true` supports `PushLocation` on wired and wireless. Does not reveal sharing state. |
 | `display.day_night` | *Extended.* `true` when `SetDayNight` and `GetDayNight` are available (packaged supervisor and standalone wired receiver with the bus). |
 | `display.description.experimental_geometry` | *Extended.* `true` when the operator allows stream margins and non-square pixels (`--screen-experimental-geometry`), otherwise `false`. |
 | `settings.apply_now` | *Extended.* `true` when `ApplySettingsNow` and `GetApplyStatus` are available (`1.10.0`, packaged supervisor). |
@@ -245,6 +247,46 @@ The supervisor saves the request in `display-description` in its state directory
 | `advertised.width`, `advertised.height`, `advertised.*` | What the current session advertised, in the pixels of that session's first offered stream, which can differ from the reference profile (another offer order, or an offer the receiver did not declare). Absent between sessions. |
 
 The `*` fields are `density`, `real_density`, `pixel_aspect_ratio_e4`, `width_margin`, `height_margin` and the eight inset keys. A field the description does not send is absent. The receiver logs a `screen_description` event with the numbers it advertised at each session start, and no identifiers. The reference display has a test-only `description key=value ...` command on `--test-only-control-stdin`.
+
+### GNSS sharing
+
+Infotainment owns GNSS and consent. Sharing defaults off. Since `1.13.0`, check
+`sensor.location` in `GetExtendedCapabilities`. Only the registered consumer
+may call `PushLocation`. Send a real fix before starting projection, then
+update at about 1 Hz. Send an empty map to withdraw sharing. Unregistering or
+losing the consumer clears the fix. No grant, receiver GNSS access or storage
+is involved. Coordinates never appear in status, signals, diagnostics or logs.
+Treat the private session bus and any traces of method arguments as sensitive.
+
+Each nonempty map replaces the whole fix. Values are base-10 integer strings.
+
+| Key | Units and bounds |
+| --- | --- |
+| `latitude_e7`, `longitude_e7` | WGS84 degrees × 10⁷, inclusive ±90 and ±180 degrees respectively |
+| `accuracy_mm` | Positive uint32 horizontal accuracy in millimetres |
+| `monotonic_ms` | Fix acquisition time in milliseconds on the receiver host's Linux CLOCK_BOOTTIME clock, including suspend |
+| `speed_mm_s` | Optional nonnegative int32 millimetres per second |
+| `bearing_e6` | Optional degrees clockwise from true north × 10⁶, from 0 to 359999999 |
+| `altitude_cm` | Optional signed int32 centimetres above the WGS84 ellipsoid |
+
+Missing required fields, unknown keys, bad values, future times, fixes at
+least five seconds old and non-increasing timestamps against the retained fix
+return `InvalidArgs`. A rejected call leaves the previous fix unchanged.
+
+At first service discovery on each link, a fresh fix enables sensor type 1
+alongside night mode. A late opt-in waits for a new link. After the phone
+requests location, the receiver sends the newest fresh sample once, observing
+the requested minimum period. The timestamp controls freshness locally.
+The deprecated AA timestamp field is omitted. When updates stop or sharing
+is withdrawn, the receiver sends no more batches until a fresh fix arrives.
+The advertised list stays fixed for that link. Phone fallback is unverified.
+
+**Bench only, never for normal use.** Run the reference display with
+`--test-only-fixed-location` before connecting the test phone. It submits a
+synthetic, stationary fix once per second over the same D-Bus method. Omit
+the flag for the control run. Reconnect between runs. The receiver emits
+`location_first_batch` once per link after sending the first fix. This
+confirms a phone subscription and a successful send, not phone use of the fix.
 
 ### Day/night
 
@@ -409,7 +451,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.12.0` |
+| `ContractSemVer` | `s` | `read` | `1.13.0` |
 
 ### Receiver Errors
 
@@ -670,7 +712,7 @@ Normative replacement rules live in `docs/system-helper.md` (Section "System bus
   - **Internal mixer capabilities (`include/aa/audio/Audio.hpp`, `include/aa/audio/AudioMix.hpp`, `include/aa/audio/AudioRouter.hpp`):** The audio router can decode four AAP roles (`media`, `guidance`, `system`, `speech`; PCM or AAC-LC ADTS), duck and mix them internally (`media` `1.0` / `0.25` (-12 dB) ducked by `guidance`/`speech` within a `200 ms` window; `guidance` `1.0`; `system` `0.5` (-6 dB); `speech` `1.0`), and emit one mixed `48000 Hz`, 2-channel, 16-bit PCM stream.
 - **Audio backend:** AA routes through GStreamer `pulsesink` (`pipewire-pulse`) to the current default PipeWire output. Native `pipewiresink` is refused on PipeWire 1.0.5 / Ubuntu noble (`#80`).
 - **Playout buffer and added latency (`#182`, `#228`):** Both receivers use the playout clock by default (`--audio-playout-ms`, default `60` ms on `aa-wired-receiver` and `120` ms on `aa-wireless-receiver`, max `180` ms) with video held to match (`--video-delay-ms match`, following the audio playout offset, at most `700` ms on either). On wireless, both audio (`--audio-max-unacked`, default `4`) and video (`--video-max-unacked`, default `4`) advertise a 4-frame credit window; wired stays stop-and-wait (`1`) on both. This adds the playout offset (starting at `60` ms on wired and `120` ms on wireless) to audio, video, touch-to-photon, and IDR recovery latency while keeping A/V lip-sync unchanged. Neither receiver drops audio to correct the offset (wired `#228`, wireless `#230`): a burst after a stall deepens the buffer (on wired to about `360` ms for the phone's `341` ms capture buffer; on wireless to at most about `590` ms, the `4`-chunk credit window plus that buffer arriving at once after a Wi-Fi drought) and it drains by playing at most `0.5`% fast (`1`% while more than `100` ms over), back within `15` ms of the depth in about `45` s on wired and about a minute after the deepest wireless burst; a sink stall moves everything after it later by the stall (one `audio_playout_retime`; a sink that stood still keeps playing contiguously from where it stopped) and drains the same way; a stopped stream plays out what was accepted. Known limits (`#232`): a sink stall that recovers can still lose up to ~`50` ms inside the sink (the write in progress, which no counter shows), and A/V stays within its gates only for stalls up to the `700` ms hold cap less the normal depth (~`640` ms on wired, ~`580` ms on wireless); beyond that video leads audio by the rest until the buffer drains back under the cap. Audio that would play more than `2` s after its content time is cut (`audio_playout_overflow`), however it got there, a shutdown plays out for at most `2` s including the sink's end of stream (the rest is reported, `audio_stop_discarded`), and a sink that fails its write (`2` s) drops and reopens (`audio_stall_bypass`, `#60`). Wireless no longer uses the bounded drift trim, pad and shed of `#182` (`#230`). Passing `--audio-playout-ms 0` restores the legacy arrival-time model (where `--audio-catch-up-watermark-ms` is available).
-- **Focus requests:** Inside the AAP protocol (`include/aa/protocol/Messages.hpp`), the phone sends `AudioFocusRequest` (`ControlMessageId::audio_focus_request = 18`: `gain`, `gain_transient`, `gain_transient_may_duck`, `release`) and AA replies with `AudioFocusNotification` (`ControlMessageId::audio_focus_notification = 19`). Currently `src/app/WiredSession.cpp` answers focus requests locally (`release -> loss`, otherwise `gain`), and `AudioRouter::set_muted()` provides global mute. No receiver contract up to `1.12.0` has an external focus forwarding RPC.
+- **Focus requests:** Inside the AAP protocol (`include/aa/protocol/Messages.hpp`), the phone sends `AudioFocusRequest` (`ControlMessageId::audio_focus_request = 18`: `gain`, `gain_transient`, `gain_transient_may_duck`, `release`) and AA replies with `AudioFocusNotification` (`ControlMessageId::audio_focus_notification = 19`). Currently `src/app/WiredSession.cpp` answers focus requests locally (`release -> loss`, otherwise `gain`), and `AudioRouter::set_muted()` provides global mute. No receiver contract up to `1.13.0` has an external focus forwarding RPC.
 - **Infotainment arbitration and `StopProjection`:**
   - Infotainment owns system-wide audio focus, volume, and output routing, and arbitrates AA audio at the PipeWire/WirePlumber layer (mute, duck, cork, or route AA's `pulsesink` stream).
   - Contract `1.3.0` stops the projection session on either transport, including standalone wired projection with the control bus enabled. The control reply accepts the stop request. Session teardown closes media asynchronously. Standalone wired with the control bus ends the session but keeps running: the bus name and the registration stay, `ListPhones` and `ForgetPhone` keep working, and the next `StartProjection` opens a new session with the attached phone. `UnregisterConsumer` or loss of the consumer's name after a `StartProjection` ends the session the same way; a consumer that never called `StartProjection` keeps the pre-`1.3.0` behaviour of projecting while the phone is attached. The packaged supervisor also stays available for another start. Use infotainment's PipeWire mute or routing policy for immediate focus changes.

@@ -67,4 +67,18 @@ core::Result<std::vector<std::byte>> encode_night_mode_batch(bool night) {
     return aasdk_adapter::framed_id(source::SENSOR_MESSAGE_BATCH, wire);
 }
 
+core::Result<std::vector<std::byte>> encode_location_batch(const core::Location& fix) {
+    sensor::SensorBatch wire;
+    auto* data = wire.add_location_data();
+    // LocationData.timestamp is deprecated. The host monotonic sample time
+    // is for freshness only and has no meaning on the phone.
+    data->set_latitude_e7(fix.latitude_e7);
+    data->set_longitude_e7(fix.longitude_e7);
+    data->set_accuracy_e3(fix.accuracy_mm);
+    if (fix.speed_mm_s) data->set_speed_e3(*fix.speed_mm_s);
+    if (fix.bearing_e6) data->set_bearing_e6(*fix.bearing_e6);
+    if (fix.altitude_cm) data->set_altitude_e2(*fix.altitude_cm);
+    return aasdk_adapter::framed_id(source::SENSOR_MESSAGE_BATCH, wire);
+}
+
 } // namespace aa::protocol

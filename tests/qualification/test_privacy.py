@@ -107,6 +107,7 @@ class PrivacyTests(PackageTest):
                     'access_token=TESTONLY_CREDENTIAL',
                     '{"iSerial":"TESTONLY12345"}', 'mac=02:11:22:33:44:55',
                     'latitude=12.345678', 'longitude=-123.456789',
+                    'latitude_e7=123456780', '{"longitude_e7":"-1234567890"}',
                     'location=TEST_ONLY_PLACE', 'password=TESTONLY_CREDENTIAL',
                     'Authorization: Bearer TESTONLY_CREDENTIAL',
                     '-----BEGIN ' + 'PRIVATE KEY-----',

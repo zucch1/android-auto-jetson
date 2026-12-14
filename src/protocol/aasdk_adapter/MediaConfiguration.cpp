@@ -60,16 +60,17 @@ read_configuration(const aap_protobuf::service::Service& entry, ChannelRole role
         const auto& wire = entry.sensor_source_service();
         constexpr int service_tags[] = {1, 2, 3, 4};
         constexpr int sensor_tags[] = {1};
-        if (rejects_unknown(wire, service_tags) || wire.sensors_size() != 1
+        if (rejects_unknown(wire, service_tags) || wire.sensors_size() < 1 || wire.sensors_size() > 2
             || wire.has_location_characterization() || wire.supported_fuel_types_size() != 0
             || wire.supported_ev_connector_types_size() != 0) {
             return malformed();
         }
         SensorConfiguration config;
         for (const auto& item : wire.sensors()) {
+            const auto expected = config.kinds.empty() ? sensor::SENSOR_NIGHT_MODE : sensor::SENSOR_LOCATION;
             if (rejects_unknown(item, sensor_tags) || !item.has_sensor_type()
-                || item.sensor_type() != sensor::SENSOR_NIGHT_MODE) { return malformed(); }
-            config.kinds.push_back(SensorKind::night_mode);
+                || item.sensor_type() != expected) { return malformed(); }
+            config.kinds.push_back(static_cast<SensorKind>(expected));
         }
         return ServiceConfiguration{std::move(config)};
     }
@@ -203,9 +204,9 @@ core::Result<void> put_configuration(aap_protobuf::service::Service& entry,
     switch (descriptor.role) {
     case ChannelRole::sensors:
         for (const auto kind : std::get<SensorConfiguration>(descriptor.configuration).kinds) {
-            if (kind != SensorKind::night_mode) { return malformed(); }
+            if (kind != SensorKind::night_mode && kind != SensorKind::location) { return malformed(); }
             entry.mutable_sensor_source_service()->add_sensors()->set_sensor_type(
-                sensor::SENSOR_NIGHT_MODE);
+                static_cast<sensor::SensorType>(kind));
         }
         return {};
     case ChannelRole::video: {

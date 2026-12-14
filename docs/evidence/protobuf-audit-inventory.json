@@ -17730,9 +17730,11 @@
    "classification": "naming-only",
    "covering_findings": [],
    "detail": "names equal after case/underscore/_eN-suffix normalisation",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-06fe991ac877",
    "key": "field 4",
    "kind": "field-rename-normalized",
@@ -17742,7 +17744,9 @@
    },
    "oaa": "oaa.proto.data.GPSLocation",
    "oaa_value": "accuracy",
-   "receiver_citations": [],
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "severity": "low",
    "source": {
     "aasdk_file": "service/sensorsource/message/LocationData.proto",
@@ -17763,8 +17767,8 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-field",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -33651,10 +33655,10 @@
     "confidence": "high",
     "disposition": "follow-up-issue-needed",
     "evidence_tier": "code-verified",
-    "impact": "Deferred schema/feature item (medium): None: the receiver sends only night-mode sensor data; EV telemetry has no source on this receiver.",
+    "impact": "Deferred schema/feature item (medium): None: the receiver sends night mode and optional location; EV telemetry has no source on this receiver.",
     "owner": "child-4-input-nav-sensors",
     "phone_evidence_status": "deferred-with-feature",
-    "rationale": "Covered by D26-SEN-EV-ENERGY (child-4-input-nav-sensors): Fields 23-26 exist only in OAA (mechanical). Previous text 'receiver supports tags up to 22' was inaccurate: the receiver supports night mode only.",
+    "rationale": "Covered by D26-SEN-EV-ENERGY (child-4-input-nav-sensors): Fields 23-26 exist only in OAA (mechanical). The receiver emits night mode and optional location.",
     "severity": "medium",
     "status": "deferred",
     "version_applicability": "AA 17.3 per OAA"
@@ -35640,9 +35644,11 @@
    "classification": "naming-only",
    "covering_findings": [],
    "detail": "names equal after case/underscore/_eN-suffix normalisation",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-699a75acb250",
    "key": "field 6",
    "kind": "field-rename-normalized",
@@ -35652,7 +35658,9 @@
    },
    "oaa": "oaa.proto.data.GPSLocation",
    "oaa_value": "speed",
-   "receiver_citations": [],
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "severity": "low",
    "source": {
     "aasdk_file": "service/sensorsource/message/LocationData.proto",
@@ -35673,8 +35681,8 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-field",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -36274,9 +36282,11 @@
    "classification": "naming-only",
    "covering_findings": [],
    "detail": "names equal after case/underscore/_eN-suffix normalisation",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-6d368b4ba00c",
    "key": "field 2",
    "kind": "field-rename-normalized",
@@ -36286,7 +36296,9 @@
    },
    "oaa": "oaa.proto.data.GPSLocation",
    "oaa_value": "latitude",
-   "receiver_citations": [],
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "severity": "low",
    "source": {
     "aasdk_file": "service/sensorsource/message/LocationData.proto",
@@ -36307,8 +36319,8 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-field",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -39929,9 +39941,11 @@
    "classification": "field-added-one-side",
    "covering_findings": [],
    "detail": "field 1 'timestamp' exists only in AASDK",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-83b50c79ca07",
    "key": "field 1",
    "kind": "field-only-aasdk",
@@ -39962,7 +39976,7 @@
     "status": "deferred",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "unused",
+   "usage_mode": "entity-active-field-unused",
    "used_by_receiver": false,
    "wire_affecting": true
   },
@@ -44654,9 +44668,11 @@
    "classification": "naming-only",
    "covering_findings": [],
    "detail": "names equal after case/underscore/_eN-suffix normalisation",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-9ac8b21be736",
    "key": "field 7",
    "kind": "field-rename-normalized",
@@ -44666,7 +44682,9 @@
    },
    "oaa": "oaa.proto.data.GPSLocation",
    "oaa_value": "bearing",
-   "receiver_citations": [],
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "severity": "low",
    "source": {
     "aasdk_file": "service/sensorsource/message/LocationData.proto",
@@ -44687,8 +44705,8 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-field",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -55268,10 +55286,10 @@
     "confidence": "high",
     "disposition": "follow-up-issue-needed",
     "evidence_tier": "code-verified",
-    "impact": "Deferred schema/feature item (medium): None: the receiver sends only night-mode sensor data; EV telemetry has no source on this receiver.",
+    "impact": "Deferred schema/feature item (medium): None: the receiver sends night mode and optional location; EV telemetry has no source on this receiver.",
     "owner": "child-4-input-nav-sensors",
     "phone_evidence_status": "deferred-with-feature",
-    "rationale": "Covered by D26-SEN-EV-ENERGY (child-4-input-nav-sensors): Fields 23-26 exist only in OAA (mechanical). Previous text 'receiver supports tags up to 22' was inaccurate: the receiver supports night mode only.",
+    "rationale": "Covered by D26-SEN-EV-ENERGY (child-4-input-nav-sensors): Fields 23-26 exist only in OAA (mechanical). The receiver emits night mode and optional location.",
     "severity": "medium",
     "status": "deferred",
     "version_applicability": "AA 17.3 per OAA"
@@ -57438,9 +57456,11 @@
    "classification": "naming-only",
    "covering_findings": [],
    "detail": "names equal after case/underscore/_eN-suffix normalisation",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-d59e460b656b",
    "key": "field 3",
    "kind": "field-rename-normalized",
@@ -57450,7 +57470,9 @@
    },
    "oaa": "oaa.proto.data.GPSLocation",
    "oaa_value": "longitude",
-   "receiver_citations": [],
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "severity": "low",
    "source": {
     "aasdk_file": "service/sensorsource/message/LocationData.proto",
@@ -57471,8 +57493,8 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-field",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -57520,8 +57542,10 @@
    },
    "oaa": "oaa.proto.messages.SensorEventIndication",
    "oaa_value": "gps_location",
-   "receiver_citations": [],
-   "severity": "low",
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
+   "severity": "low-medium",
    "source": {
     "aasdk_file": "service/sensorsource/message/SensorBatch.proto",
     "aasdk_line": 30,
@@ -57537,12 +57561,12 @@
     "owner": "triage:phase0-closed",
     "phone_evidence_status": "not-needed",
     "rationale": "Non-wire field-name-difference (field-rename) nested inside deferred finding D26-SEN-EV-ENERGY.",
-    "severity": "low",
+    "severity": "low-medium",
     "status": "resolved",
     "version_applicability": "AA 17.3 per OAA"
    },
-   "usage_mode": "entity-active-field-unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-field",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -58221,9 +58245,11 @@
    "classification": "naming-only",
    "covering_findings": [],
    "detail": "names equal after case/underscore/_eN-suffix normalisation",
-   "entity_citations": [],
+   "entity_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "entity_kind": "message",
-   "entity_used_by_receiver": false,
+   "entity_used_by_receiver": true,
    "id": "W-d964c8611d48",
    "key": "field 5",
    "kind": "field-rename-normalized",
@@ -58233,7 +58259,9 @@
    },
    "oaa": "oaa.proto.data.GPSLocation",
    "oaa_value": "altitude",
-   "receiver_citations": [],
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+   ],
    "severity": "low",
    "source": {
     "aasdk_file": "service/sensorsource/message/LocationData.proto",
@@ -58254,8 +58282,8 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-field",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -61894,10 +61922,10 @@
     "confidence": "high",
     "disposition": "follow-up-issue-needed",
     "evidence_tier": "code-verified",
-    "impact": "Deferred schema/feature item (medium): None: the receiver sends only night-mode sensor data; EV telemetry has no source on this receiver.",
+    "impact": "Deferred schema/feature item (medium): None: the receiver sends night mode and optional location; EV telemetry has no source on this receiver.",
     "owner": "child-4-input-nav-sensors",
     "phone_evidence_status": "deferred-with-feature",
-    "rationale": "Covered by D26-SEN-EV-ENERGY (child-4-input-nav-sensors): Fields 23-26 exist only in OAA (mechanical). Previous text 'receiver supports tags up to 22' was inaccurate: the receiver supports night mode only.",
+    "rationale": "Covered by D26-SEN-EV-ENERGY (child-4-input-nav-sensors): Fields 23-26 exist only in OAA (mechanical). The receiver emits night mode and optional location.",
     "severity": "medium",
     "status": "deferred",
     "version_applicability": "AA 17.3 per OAA"
@@ -63034,10 +63062,10 @@
     "confidence": "high",
     "disposition": "follow-up-issue-needed",
     "evidence_tier": "code-verified",
-    "impact": "Deferred schema/feature item (medium): None: the receiver sends only night-mode sensor data; EV telemetry has no source on this receiver.",
+    "impact": "Deferred schema/feature item (medium): None: the receiver sends night mode and optional location; EV telemetry has no source on this receiver.",
     "owner": "child-4-input-nav-sensors",
     "phone_evidence_status": "deferred-with-feature",
-    "rationale": "Covered by D26-SEN-EV-ENERGY (child-4-input-nav-sensors): Fields 23-26 exist only in OAA (mechanical). Previous text 'receiver supports tags up to 22' was inaccurate: the receiver supports night mode only.",
+    "rationale": "Covered by D26-SEN-EV-ENERGY (child-4-input-nav-sensors): Fields 23-26 exist only in OAA (mechanical). The receiver emits night mode and optional location.",
     "severity": "medium",
     "status": "deferred",
     "version_applicability": "AA 17.3 per OAA"
@@ -63687,7 +63715,9 @@
    "oaa_value": [
     "LOCATION"
    ],
-   "receiver_citations": [],
+   "receiver_citations": [
+    "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
+   ],
    "severity": "low",
    "source": {
     "aasdk_file": "service/sensorsource/message/SensorType.proto",
@@ -63708,8 +63738,8 @@
     "status": "resolved",
     "version_applicability": "AA 16.1, AA 16.2"
    },
-   "usage_mode": "entity-active-value-unused",
-   "used_by_receiver": false,
+   "usage_mode": "direct-enum-value",
+   "used_by_receiver": true,
    "wire_affecting": false
   },
   {
@@ -66420,12 +66450,12 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "685",
+      "lines": "691",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "if (auto sent = announce_services(); !sent) {",
-      "lines": "692",
+      "lines": "698",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -66670,12 +66700,12 @@
     "citations": [
      {
       "contains": "case ChannelRole::guidance_audio: wire->set_audio_type(sink::AUDIO_STREAM_GUIDANCE); break;",
-      "lines": "248",
+      "lines": "249",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      },
      {
       "contains": "case ChannelRole::speech_audio: wire->set_audio_type(sink::AUDIO_STREAM_TELEPHONY); break;",
-      "lines": "250",
+      "lines": "251",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      }
     ],
@@ -67003,7 +67033,7 @@
      "evidence": [
       {
        "contains": "if (auto sent = announce_services(); !sent) {",
-       "lines": "692",
+       "lines": "698",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67022,7 +67052,7 @@
     "citations": [
      {
       "contains": "case protocol::ControlMessageId::service_discovery_request: {",
-      "lines": "685",
+      "lines": "691",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -67061,7 +67091,7 @@
      "evidence": [
       {
        "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-       "lines": "578",
+       "lines": "584",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67082,12 +67112,12 @@
     "citations": [
      {
       "contains": "auto request = protocol::decode_channel_open_request(message.payload);",
-      "lines": "578",
+      "lines": "584",
       "path": "src/app/WiredSession.cpp"
      },
      {
       "contains": "request = protocol::decode_in_band_channel_open_request(message.payload);",
-      "lines": "580",
+      "lines": "586",
       "path": "src/app/WiredSession.cpp"
      }
     ],
@@ -67581,7 +67611,7 @@
     "citations": [
      {
       "contains": "wire->set_available_type(shared::MEDIA_CODEC_VIDEO_H264_BP);",
-      "lines": "215",
+      "lines": "216",
       "path": "src/protocol/aasdk_adapter/MediaConfiguration.cpp"
      }
     ],
@@ -67625,13 +67655,18 @@
     {
      "evidence": [
       {
+       "contains": "auto* data = wire.add_location_data();",
+       "lines": "72",
+       "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+      },
+      {
        "contains": "wire.add_night_mode_data()->set_night_mode(night);",
        "lines": "66",
        "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
       }
      ],
      "result": "verified",
-     "text": "The receiver emits night mode only."
+     "text": "The receiver emits night mode and optional location."
     }
    ],
    "confidence": "high",
@@ -67666,12 +67701,17 @@
    "current_behavior": {
     "citations": [
      {
+      "contains": "auto* data = wire.add_location_data();",
+      "lines": "72",
+      "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
+     },
+     {
       "contains": "wire.add_night_mode_data()->set_night_mode(night);",
       "lines": "66",
       "path": "src/protocol/aasdk_adapter/SensorAdapter.cpp"
      }
     ],
-    "text": "encode_sensor_batch fills night_mode_data only."
+    "text": "The sensor adapter fills night_mode_data or location_data."
    },
    "disposition": "deferred",
    "domain": "sensors",
@@ -67679,8 +67719,8 @@
    "id": "D26-SEN-EV-ENERGY",
    "legacy": false,
    "owner": "child-4-input-nav-sensors",
-   "rationale": "Fields 23-26 exist only in OAA (mechanical). Previous text 'receiver supports tags up to 22' was inaccurate: the receiver supports night mode only.",
-   "receiver_impact": "None: the receiver sends only night-mode sensor data; EV telemetry has no source on this receiver.",
+   "rationale": "Fields 23-26 exist only in OAA (mechanical). The receiver emits night mode and optional location.",
+   "receiver_impact": "None: the receiver sends night mode and optional location; EV telemetry has no source on this receiver.",
    "severity": "medium",
    "status": "deferred",
    "version_gates": "AA 17.3 per OAA"
@@ -67781,7 +67821,7 @@
      "evidence": [
       {
        "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-       "lines": "996",
+       "lines": "1002",
        "path": "src/app/WiredSession.cpp"
       }
      ],
@@ -67811,7 +67851,7 @@
     "citations": [
      {
       "contains": "protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));",
-      "lines": "996",
+      "lines": "1002",
       "path": "src/app/WiredSession.cpp"
      },
      {
@@ -160250,8 +160290,8 @@
   },
   "by_severity": {
    "high": 28,
-   "low": 569,
-   "low-medium": 188,
+   "low": 568,
+   "low-medium": 189,
    "medium": 196,
    "medium-high": 34
   },
@@ -161394,7 +161434,7 @@
      "src/protocol/aasdk_adapter/SensorAdapter.cpp"
     ],
     "total": 176,
-    "used_by_receiver": 20,
+    "used_by_receiver": 28,
     "version_gates": [
      "AA 16.1",
      "AA 16.2",
@@ -161963,7 +162003,7 @@
   "total_differences": 1015,
   "triaged": 1015,
   "untriaged": 0,
-  "used_by_receiver": 197,
+  "used_by_receiver": 205,
   "wire_affecting": 238,
   "wire_and_used": 62,
   "wireless_modes": {

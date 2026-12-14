@@ -82,7 +82,9 @@ Typed errors added with the method:
 
 ## Contract versioning
 
-`ContractSemVer` is `1.12.0`. The major version is carried in the interface
+`1.13.0` adds consumer-only `PushLocation` (extended key `sensor.location`). See [GNSS sharing](../INTEGRATION-CONTRACT.md#gnss-sharing).
+
+`ContractSemVer` is `1.13.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,

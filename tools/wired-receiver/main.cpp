@@ -1020,6 +1020,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     // worker), else day. Later changes go from the session thread
     // (service_video_recovery), live once the phone has requested night mode.
     std::uint64_t day_night_seen = resumable.day_night.generation();
+    aa::ipc::LocationSource managed_location;
+    auto& location = bus ? bus->service().location() : managed_location;
+    session.set_location_offer([&] { return sensor_sink.offer_location(location.current().has_value()); });
     std::atomic<int> managed_night{-1};
     // Runtime settings (#221, 1.11.0): the supervisor's live IDR recovery
     // strategy for this worker, applied on the session thread.
@@ -1184,6 +1187,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 // A screen-aware worker can negotiate without a video client.
                 admitted.store(true);
                 gate_cv.notify_all();
+                continue;
+            }
+            if (event.value().kind == aa::tools::VideoHandoffKind::location) {
+                if (event.value().location) managed_location.update(*event.value().location);
+                else managed_location.clear();
                 continue;
             }
             if (event.value().kind == aa::tools::VideoHandoffKind::night_mode) {
@@ -1357,6 +1365,13 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             video_outlet.set_idr_strategy(strategy);
             log_line_nonblocking(std::string{"{\"event\":\"idr_recovery_strategy\",\"strategy\":\""} +
                                  std::string{aa::ipc::idr_recovery_strategy_name(strategy)} + "\"}");
+        }
+        if (sensor_sink.location_requested()) {
+            if (auto sent = sensor_sink.poll_location(location.current()); !sent) {
+                log_line_nonblocking("{\"event\":\"location_send_failed\"}");
+            } else if (sent.value()) {
+                log_line_nonblocking("{\"event\":\"location_first_batch\"}");
+            }
         }
         {
             std::optional<bool> night;

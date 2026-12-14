@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.12.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.13.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -327,6 +327,14 @@
          GetExtendedCapabilities reports display.screen_visible. -->
     <method name="SetScreenVisible">
       <arg name="visible" type="b" direction="in"/>
+    </method>
+
+    <!-- 1.13.0. Active consumer only. Sensitive GNSS fix, never logged.
+         Decimal integer strings latitude_e7, longitude_e7, accuracy_mm,
+         monotonic_ms and optional speed_mm_s, bearing_e6, altitude_cm.
+         Empty map withdraws sharing. See INTEGRATION-CONTRACT.md. -->
+    <method name="PushLocation">
+      <arg name="fix" type="a{ss}" direction="in"/>
     </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->

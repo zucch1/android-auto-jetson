@@ -301,6 +301,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         report("day/night load", loaded.error().code());
     }
     std::uint64_t wired_day_night{};
+    std::int64_t wired_fix_time{};
     // Runtime settings (#221, 1.11.0): the operator flags are the defaults;
     // the consumer's choices persist in runtime-settings. The wired worker
     // gets none of the supervisor's media flags, so its defaults are its own.
@@ -393,6 +394,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     }
     const auto store_path = options.store_dir / "approved-phones.json";
     app::WirelessReceiver* const live_receiver = &receiver;
+    const auto sync_wired_location = [&] {
+        const auto fix = bus.value().service().location().current();
+        const auto time = fix ? fix->monotonic_ms : 0;
+        if (time != wired_fix_time && wired.send_location(fix)) wired_fix_time = time;
+    };
     const auto sync_wired_video = [&] {
         if (!sockets || !wired.running()) return;
         if (!wired.sync_screen(bus.value().service().screen_generation())) return;
@@ -426,6 +432,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (profiles.empty()) return false;
             display.begin_phone(bus.value().service().viewport());
             const auto screen = margins.begin(config::offer_extents(profiles), false);
+            wired_fix_time = 0;
             wired_day_night = day_night.generation();
             wired_idr = runtime_settings.idr_recovery(ipc::RuntimeSettings::Transport::wired);
             // The worker logs the screen_description it advertises. A screen
@@ -437,6 +444,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                 video_settings.end_phone();
                 return false;
             }
+            // Seed the worker before discovery. Retry a full socket on the next step.
+            sync_wired_location();
             runtime_settings.begin_session(ipc::RuntimeSettings::Transport::wired);
             sockets->wired_video_generation = 0;
             sync_wired_video();
@@ -467,6 +476,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             (void)sockets->video_broker.poll(sockets->video);
             sync_wired_video();
             if (!wired.running()) return;
+            sync_wired_location();
             // Live day/night (#221): forward a newer choice to the worker,
             // which sends it to the phone. A full channel retries next step.
             if (const auto generation = day_night.generation(); generation != wired_day_night) {

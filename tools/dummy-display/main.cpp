@@ -14,6 +14,7 @@
 // (task 24 F3, execution-input-transport-decision.json) to the receiver's
 // endpoint; the D-Bus contract stays control-only.
 #include <aa/display/Display.hpp>
+#include <aa/core/Location.hpp>
 #include <aa/display/TelemetryWriter.hpp>
 #include <aa/ipc/InputChannel.hpp>
 #include <aa/ipc/TestVideoUiConfig.hpp>
@@ -246,6 +247,7 @@ constexpr const char* kUsage =
                "                        [--media-thread gui|worker] [--check-pipeline] [--list-video-capabilities]\n"
                "                        [--decoder-backend software|nvidia|automatic (legacy flag)]\n"
                "                        [--video-profiles WxH@FPS:CODEC,...]\n"
+               "                        [--test-only-fixed-location] (synthetic GNSS, bench only, never for normal use)\n"
                "                        [--test-only-autostart] [--test-only-control-stdin]\n"
                "                        [--test-only-live-ui-config]\n"
                "\n"
@@ -267,6 +269,7 @@ int display_main(int argc, char** argv) {
     auto errors = std::make_shared<ErrorReporter>();
 
     bool test_autostart = false;
+    bool test_fixed_location = false;
     bool test_control_stdin = false;
     bool test_live_ui_config = false;
     std::string video_socket =
@@ -280,6 +283,8 @@ int display_main(int argc, char** argv) {
     for (int index = 1; index < argc; ++index) {
         if (std::strcmp(argv[index], "--test-only-autostart") == 0) {
             test_autostart = true;
+        } else if (std::strcmp(argv[index], "--test-only-fixed-location") == 0) {
+            test_fixed_location = true;
         } else if (std::strcmp(argv[index], "--test-only-control-stdin") == 0) {
             test_control_stdin = true;
         } else if (std::strcmp(argv[index], "--test-only-live-ui-config") == 0) {
@@ -766,6 +771,17 @@ int display_main(int argc, char** argv) {
     const aa::display::TestOnlyAutostart gate{aa::display::TestOnlyAutostart::kMarker, video_path};
     std::optional<ControlBusClient> watcher;
     std::optional<aa::display::DisplayController> controller;
+    // #272 bench only. Never synthesize a position in the receiver.
+    QTimer location_timer;
+    const auto push_test_fix = [&] {
+        if (!client) return;
+        const auto sent = client->push_location({
+            {"monotonic_ms", std::to_string(aa::core::Location::now_ms())},
+            {"latitude_e7", "400000000"}, {"longitude_e7", "-750000000"},
+            {"accuracy_mm", "5000"}, {"speed_mm_s", "0"}});
+        if (!sent) errors->report("test_location", sent.error().code());
+    };
+    QObject::connect(&location_timer, &QTimer::timeout, push_test_fix);
     QTimer pump_timer;
     QTimer margins_timer;
     margins_timer.setInterval(250);
@@ -805,6 +821,7 @@ int display_main(int argc, char** argv) {
         previous_frames += controller->frames_presented();
         controller->receiver_lost();
         controller.reset();
+        location_timer.stop();
         client.reset();
         contract_video_settings = false;
         contract_display_description = false;
@@ -875,6 +892,10 @@ int display_main(int argc, char** argv) {
         }
         client = std::move(candidate);
         controller.emplace(std::move(attached.value()));
+        if (test_fixed_location) {
+            push_test_fix();
+            location_timer.start(1000);
+        }
         // Feature-detect contract 1.2.0 capabilities; fall back cleanly to 1.1.0 when absent.
         contract_phones_list = false;
         contract_pairing_outcomes = false;
