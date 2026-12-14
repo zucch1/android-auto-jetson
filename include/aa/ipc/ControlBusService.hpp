@@ -50,6 +50,7 @@ public:
         config::ContentMargins* content_margins{};
         bool wired_margins_next_session{};
         DayNightSettings* day_night{};
+        ResourceProofHooks* resource_proof_hooks{nullptr};
     };
 
     // Connects to the session bus (DBUS_SESSION_BUS_ADDRESS), owns the

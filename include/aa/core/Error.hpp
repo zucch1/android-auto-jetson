@@ -69,6 +69,8 @@ enum class ErrorCode : std::uint16_t {
     ipc_peer_unauthorized = 501,
     ipc_queue_full = 502,
     ipc_malformed_request = 503,
+    ipc_stale_incarnation = 504,
+    ipc_stale_state = 505,
 
     // audio
     audio_sink_unavailable = 600,

@@ -382,7 +382,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         [&] { return runtime_settings.restart_pending(); },
         [&] { return runtime_settings.session_generation(); }}};
     policy.apply = &live_apply;
-    auto bus = ipc::ControlBusService::start({ipc::current_uid(), true},
+    const ipc::ResourceModePolicy mode_policy{
+        options.test_only_managed_mode ? ipc::ResourceMode::managed : ipc::ResourceMode::standalone,
+        {}};
+    auto bus = ipc::ControlBusService::start({ipc::current_uid(), true, mode_policy},
         {ids, phones, &receiver.confirmation(),
          projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night});
     if (!bus) {

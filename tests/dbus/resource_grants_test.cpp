@@ -1,0 +1,707 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include <aa/ipc/ControlBusClient.hpp>
+#include <aa/ipc/ControlBusService.hpp>
+#include <aa/ipc/ControlService.hpp>
+#include <aa/ipc/ResourceGrants.hpp>
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using Clock = aa::ipc::ResourceGrantCore::Clock;
+using aa::ErrorCode;
+using aa::core::ConsumerId;
+using aa::ipc::BusName;
+using aa::ipc::ControlBusClient;
+using aa::ipc::ControlBusService;
+using aa::ipc::ControlEvent;
+using aa::ipc::ControlEventSink;
+using aa::ipc::ControlService;
+using aa::ipc::ControlServiceConfig;
+using aa::ipc::ControlServiceDeps;
+using aa::ipc::GrantFence;
+using aa::ipc::OperationFence;
+using aa::ipc::PairingIdSource;
+using aa::ipc::PeerCredentialLookup;
+using aa::ipc::PhoneDirectory;
+using aa::ipc::ResourceChangedEvent;
+using aa::ipc::ResourceGrantCore;
+using aa::ipc::ResourceKind;
+using aa::ipc::ResourceMode;
+using aa::ipc::ResourceModePolicy;
+using aa::ipc::ResourceProofHooks;
+using aa::ipc::ResourceState;
+using aa::ipc::RetireOutcome;
+
+class StubProofHooks final : public ResourceProofHooks {
+public:
+    RetireOutcome next_outcome{RetireOutcome::pending};
+    std::vector<std::pair<GrantFence, std::string>> retired{};
+    std::vector<OperationFence> late_effects{};
+
+    RetireOutcome begin_retire(const GrantFence& fence, std::string_view reason) override {
+        retired.emplace_back(fence, std::string{reason});
+        return next_outcome;
+    }
+
+    void retire_late_effect(const OperationFence& fence) override {
+        late_effects.push_back(fence);
+    }
+};
+
+class StubCredentials final : public PeerCredentialLookup {
+public:
+    std::map<std::string, std::uint32_t> uids{};
+    std::map<std::string, std::string> owners{};
+
+    aa::core::Result<std::uint32_t> unix_uid(const BusName& connection) const override {
+        if (const auto it = uids.find(connection.value); it != uids.end()) return it->second;
+        return aa::Error{ErrorCode::ipc_peer_unauthorized};
+    }
+
+    aa::core::Result<BusName> name_owner(const BusName& name) const override {
+        if (const auto it = owners.find(name.value); it != owners.end()) return BusName{it->second};
+        return aa::Error{ErrorCode::ipc_peer_unauthorized};
+    }
+};
+
+class RecordingEvents final : public ControlEventSink {
+public:
+    std::vector<ControlEvent> events{};
+    void emit(const ControlEvent& event) override { events.push_back(event); }
+};
+
+class SeqPairingIds final : public PairingIdSource {
+public:
+    aa::core::PairingRequestId next() override { return aa::core::PairingRequestId{id_++}; }
+private:
+    std::uint64_t id_{1};
+};
+
+class EmptyPhones final : public PhoneDirectory {
+public:
+    aa::core::Result<void> forget(aa::core::PhoneId) override { return aa::Error{ErrorCode::invalid_argument}; }
+    aa::core::Result<void> pairing_requested(aa::core::PairingRequestId) override {
+        return aa::Error{ErrorCode::invalid_argument};
+    }
+    aa::core::Result<aa::core::PhoneId> pairing_confirmed(aa::core::PairingRequestId) override {
+        return aa::Error{ErrorCode::invalid_argument};
+    }
+    void pairing_cancelled(aa::core::PairingRequestId) override {}
+    std::vector<aa::core::PairingRequestId> reap_expired() override { return {}; }
+    std::vector<aa::core::PairingRequestId> take_invalidated_pairings() override { return {}; }
+};
+
+void clear_all_baselines(ResourceGrantCore& core) {
+    for (const auto kind : aa::ipc::kAllResources) {
+        ASSERT_TRUE(core.report_baseline_clean(kind).has_value());
+    }
+}
+
+TEST(ResourceGrants, StartupBeginsWithBarrierAndUnprovenBaseline) {
+    std::vector<ResourceChangedEvent> changes;
+    ResourceGrantCore core(42, nullptr, [&](const ResourceChangedEvent& e) { changes.push_back(e); });
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    EXPECT_EQ(core.incarnation(), 42ULL);
+    EXPECT_TRUE(core.barrier_raised());
+    EXPECT_EQ(core.barrier_generation(), 1ULL);
+
+    const auto res = core.get_resources(ConsumerId{1}, t0);
+    EXPECT_EQ(res.at("incarnation"), "42");
+    EXPECT_EQ(res.at("registration"), "1");
+    EXPECT_EQ(res.at("barrier"), "1");
+    EXPECT_EQ(res.at("barrier.outcome"), "unproven");
+    EXPECT_EQ(res.at("wifi.state"), "unproven");
+    EXPECT_EQ(res.at("bluetooth.state"), "unproven");
+    EXPECT_EQ(res.at("audio.state"), "unproven");
+    EXPECT_EQ(res.at("screen.state"), "unproven");
+
+    // Cannot grant while barrier is raised.
+    auto blocked = core.grant_resource(ConsumerId{1}, 42, "wifi", 0, 0, {}, t0);
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(blocked.error().code(), ErrorCode::ipc_stale_state);
+
+    // Lowering barrier still blocks grant while baseline is unproven (G3).
+    ASSERT_TRUE(core.resume_grants(42, 1, t0).has_value());
+    EXPECT_FALSE(core.barrier_raised());
+    blocked = core.grant_resource(ConsumerId{1}, 42, "wifi", 0, 0, {}, t0);
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(blocked.error().code(), ErrorCode::ipc_stale_state);
+
+    // Quarantine stays unproven with reason quarantine.
+    ASSERT_TRUE(core.report_baseline_quarantine(ResourceKind::wifi).has_value());
+    EXPECT_EQ(core.get_resources(ConsumerId{1}, t0).at("wifi.reason"), "quarantine");
+
+    // Clean baseline moves resource to idle and permits granting.
+    ASSERT_TRUE(core.report_baseline_clean(ResourceKind::wifi).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::idle);
+    const auto granted = core.grant_resource(ConsumerId{1}, 42, "wifi", 0, 0, {}, t0);
+    ASSERT_TRUE(granted.has_value());
+    EXPECT_EQ(granted.value(), 1ULL);
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::granted);
+}
+
+TEST(ResourceGrants, FullLifecycleAndLateCompletionFence) {
+    StubProofHooks hooks;
+    std::vector<ResourceChangedEvent> changes;
+    ResourceGrantCore core(77, &hooks, [&](const ResourceChangedEvent& e) { changes.push_back(e); });
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(77, 1, t0).has_value());
+
+    // idle -> wanted -> refused -> wanted -> granted -> acquiring -> active -> end_use -> granted
+    const auto want1 = core.request_resource(ResourceKind::audio, ConsumerId{1}, t0);
+    ASSERT_TRUE(want1.has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::wanted);
+
+    // Invalid refusal reason rejected.
+    auto bad_refuse = core.refuse_resource(ConsumerId{1}, 77, "audio", want1.value(), "bogus", t0);
+    ASSERT_FALSE(bad_refuse.has_value());
+    EXPECT_EQ(bad_refuse.error().code(), ErrorCode::ipc_malformed_request);
+
+    ASSERT_TRUE(core.refuse_resource(ConsumerId{1}, 77, "audio", want1.value(), "busy", t0).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::refused);
+
+    // Second refuse on spent want_id fails StaleState.
+    auto dup_refuse = core.refuse_resource(ConsumerId{1}, 77, "audio", want1.value(), "busy", t0);
+    ASSERT_FALSE(dup_refuse.has_value());
+    EXPECT_EQ(dup_refuse.error().code(), ErrorCode::ipc_stale_state);
+
+    const auto want2 = core.request_resource(ResourceKind::audio, ConsumerId{1}, t0);
+    ASSERT_TRUE(want2.has_value());
+    EXPECT_GT(want2.value(), want1.value());
+
+    // Wrong want_id fails StaleState.
+    auto bad_grant = core.grant_resource(ConsumerId{1}, 77, "audio", want1.value(), 0, {}, t0);
+    ASSERT_FALSE(bad_grant.has_value());
+    EXPECT_EQ(bad_grant.error().code(), ErrorCode::ipc_stale_state);
+
+    const auto grant1 = core.grant_resource(ConsumerId{1}, 77, "audio", want2.value(), 0, {}, t0);
+    ASSERT_TRUE(grant1.has_value());
+    EXPECT_EQ(grant1.value(), 1ULL);
+
+    const auto op1 = core.begin_acquire(ResourceKind::audio, t0);
+    ASSERT_TRUE(op1.has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::acquiring);
+    EXPECT_TRUE(core.confirm_acquired(op1.value(), t0));
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::active);
+
+    // Session end returning active -> granted waits for cleanup proof before next acquiring (§2.2).
+    hooks.next_outcome = RetireOutcome::pending;
+    ASSERT_TRUE(core.end_use(op1.value(), t0).has_value());
+    EXPECT_FALSE(core.begin_acquire(ResourceKind::audio, t0).has_value());
+
+    ASSERT_TRUE(core.report_proof(ResourceKind::audio, grant1.value(), true, "session_ended", t0).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::granted);
+
+    // Start second acquire, revoke mid-acquire, then deliver late completion (G2).
+    const auto op2 = core.begin_acquire(ResourceKind::audio, t0);
+    ASSERT_TRUE(op2.has_value());
+    const auto rev = core.revoke_resource(ConsumerId{1}, 77, "audio", grant1.value(), 2000, "user", t0);
+    ASSERT_TRUE(rev.has_value());
+    EXPECT_EQ(rev.value().at("state"), "revoking");
+
+    EXPECT_FALSE(core.confirm_acquired(op2.value(), t0));
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::revoking);
+    ASSERT_EQ(hooks.late_effects.size(), 1U);
+    EXPECT_EQ(hooks.late_effects.front(), op2.value());
+}
+
+TEST(ResourceGrants, StaleForeignDuplicateAndHistory64) {
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::released;
+    ResourceGrantCore core(99, &hooks);
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(99, 1, t0).has_value());
+
+    // Wrong incarnation -> StaleIncarnation (G1, G8).
+    auto stale_inc = core.grant_resource(ConsumerId{1}, 98, "wifi", 0, 0, {}, t0);
+    ASSERT_FALSE(stale_inc.has_value());
+    EXPECT_EQ(stale_inc.error().code(), ErrorCode::ipc_stale_incarnation);
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::idle);
+
+    // Unknown resource / zero grant -> MalformedRequest (G8).
+    EXPECT_EQ(core.grant_resource(ConsumerId{1}, 99, "gps", 0, 0, {}, t0).error().code(),
+              ErrorCode::ipc_malformed_request);
+    EXPECT_EQ(core.get_grant(ConsumerId{1}, 99, "wifi", 0, t0).error().code(),
+              ErrorCode::ipc_malformed_request);
+    EXPECT_EQ(core.get_grant(ConsumerId{1}, 99, "wifi", 999, t0).error().code(),
+              ErrorCode::ipc_malformed_request);
+
+    // Grant under registration 1, then query/revoke from foreign registration 2 -> PeerUnauthorized (G8).
+    const auto g1 = core.grant_resource(ConsumerId{1}, 99, "wifi", 0, 0, {}, t0);
+    ASSERT_TRUE(g1.has_value());
+    EXPECT_EQ(core.get_grant(ConsumerId{2}, 99, "wifi", g1.value(), t0).error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(core.revoke_resource(ConsumerId{2}, 99, "wifi", g1.value(), 1000, "user", t0).error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(core.grant_resource(ConsumerId{2}, 99, "wifi", 0, g1.value(), {}, t0).error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+
+    // Exact duplicate grant fails StaleState.
+    EXPECT_EQ(core.grant_resource(ConsumerId{1}, 99, "wifi", 0, 0, {}, t0).error().code(),
+              ErrorCode::ipc_stale_state);
+
+    // Revoke synchronously -> released; repeated identical revoke returns released (G5).
+    const auto r1 = core.revoke_resource(ConsumerId{1}, 99, "wifi", g1.value(), 1000, "user", t0);
+    ASSERT_TRUE(r1.has_value());
+    EXPECT_EQ(r1.value().at("state"), "released");
+    const auto r2 = core.revoke_resource(ConsumerId{1}, 99, "wifi", g1.value(), 5000, "user",
+                                         t0 + std::chrono::milliseconds{500});
+    ASSERT_TRUE(r2.has_value());
+    EXPECT_EQ(r2.value().at("state"), "released");
+    EXPECT_EQ(r2.value().at("deadline_ms_left"), "0");
+
+    // Last 64 retired grants per registration remain queryable (G8).
+    for (int i = 0; i < 70; ++i) {
+        const auto g = core.grant_resource(ConsumerId{1}, 99, "wifi", 0, 0, {}, t0);
+        ASSERT_TRUE(g.has_value());
+        ASSERT_TRUE(core.revoke_resource(ConsumerId{1}, 99, "wifi", g.value(), 1000, "user", t0).has_value());
+    }
+    // Total 71 retired grants (1..71): grant 1..7 evicted, 8..71 retained.
+    EXPECT_EQ(core.get_grant(ConsumerId{1}, 99, "wifi", 1, t0).error().code(),
+              ErrorCode::ipc_malformed_request);
+    const auto kept = core.get_grant(ConsumerId{1}, 99, "wifi", 71, t0);
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_EQ(kept.value().at("state"), "released");
+    EXPECT_EQ(kept.value().at("reason"), "revoked");
+}
+
+TEST(ResourceGrants, DeadlineShorteningAndMonotonicExpiry) {
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::pending;
+    ResourceGrantCore core(101, &hooks);
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(101, 1, t0).has_value());
+
+    const auto g1 = core.grant_resource(ConsumerId{1}, 101, "wifi", 0, 0, {}, t0);
+    ASSERT_TRUE(g1.has_value());
+    ASSERT_TRUE(core.begin_acquire(ResourceKind::wifi, t0).has_value());
+
+    // First revoke fixes monotonic deadline at t0 + 5000ms.
+    const auto ack = core.revoke_resource(ConsumerId{1}, 101, "wifi", g1.value(), 5000, "user", t0);
+    ASSERT_TRUE(ack.has_value());
+    EXPECT_EQ(ack.value().at("state"), "revoking");
+    EXPECT_EQ(ack.value().at("deadline_ms_left"), "5000");
+
+    // Duplicate retry at t0 + 2000ms with wire duration 5000ms MUST NOT extend (remains 3000ms).
+    const auto t1 = t0 + std::chrono::milliseconds{2000};
+    const auto retry = core.revoke_resource(ConsumerId{1}, 101, "wifi", g1.value(), 5000, "user", t1);
+    ASSERT_TRUE(retry.has_value());
+    EXPECT_EQ(retry.value().at("state"), "revoking");
+    EXPECT_EQ(retry.value().at("deadline_ms_left"), "3000");
+
+    // Shorter wire duration (1000ms at t0 + 2500ms -> t0 + 3500ms) DOES shorten deadline.
+    const auto t2 = t0 + std::chrono::milliseconds{2500};
+    const auto shortened = core.revoke_resource(ConsumerId{1}, 101, "wifi", g1.value(), 1000, "sleep", t2);
+    ASSERT_TRUE(shortened.has_value());
+    EXPECT_EQ(shortened.value().at("state"), "revoking");
+    EXPECT_EQ(shortened.value().at("deadline_ms_left"), "1000");
+
+    // Past t0 + 3500ms -> unproven(deadline_missed).
+    const auto t3 = t0 + std::chrono::milliseconds{3500};
+    const auto after = core.get_grant(ConsumerId{1}, 101, "wifi", g1.value(), t3);
+    ASSERT_TRUE(after.has_value());
+    EXPECT_EQ(after.value().at("state"), "unproven");
+    EXPECT_EQ(after.value().at("reason"), "deadline_missed");
+    EXPECT_EQ(after.value().at("deadline_ms_left"), "0");
+
+    // No new grant while unproven (G3).
+    EXPECT_EQ(core.grant_resource(ConsumerId{1}, 101, "wifi", 0, 0, {}, t3).error().code(),
+              ErrorCode::ipc_stale_state);
+
+    // Late proof resolves unproven -> released -> idle.
+    ASSERT_TRUE(core.report_proof(ResourceKind::wifi, g1.value(), true, "revoked", t3).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::idle);
+    const auto resolved = core.get_grant(ConsumerId{1}, 101, "wifi", g1.value(), t3);
+    ASSERT_TRUE(resolved.has_value());
+    EXPECT_EQ(resolved.value().at("state"), "released");
+}
+
+TEST(ResourceGrants, BarrierReleaseAllAndResume) {
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::pending;
+    ResourceGrantCore core(202, &hooks);
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(202, 1, t0).has_value());
+    // Idempotent resume on lowered current generation (G6).
+    ASSERT_TRUE(core.resume_grants(202, 1, t0).has_value());
+    // Wrong generation fails StaleState.
+    EXPECT_EQ(core.resume_grants(202, 0, t0).error().code(), ErrorCode::ipc_stale_state);
+    EXPECT_EQ(core.resume_grants(202, 2, t0).error().code(), ErrorCode::ipc_stale_state);
+
+    const auto gw = core.grant_resource(ConsumerId{1}, 202, "wifi", 0, 0, {}, t0);
+    const auto ga = core.grant_resource(ConsumerId{1}, 202, "audio", 0, 0, {}, t0);
+    ASSERT_TRUE(gw.has_value());
+    ASSERT_TRUE(ga.has_value());
+    ASSERT_TRUE(core.begin_acquire(ResourceKind::wifi, t0).has_value());
+    ASSERT_TRUE(core.begin_acquire(ResourceKind::audio, t0).has_value());
+
+    // ReleaseAll raises generation 2 and reports revoking list (acknowledgment != completion).
+    const auto rel1 = core.release_all(ConsumerId{1}, 202, 4000, "sleep", t0);
+    ASSERT_TRUE(rel1.has_value());
+    EXPECT_EQ(rel1.value().at("barrier"), "2");
+    EXPECT_EQ(rel1.value().at("outcome"), "revoking");
+    EXPECT_EQ(rel1.value().at("revoking"), "wifi,audio");
+    EXPECT_EQ(rel1.value().at("unproven"), "");
+    EXPECT_EQ(rel1.value().at("deadline_ms_left"), "4000");
+
+    // Repeated ReleaseAll under raised barrier returns SAME generation 2 and shortens deadline.
+    const auto t1 = t0 + std::chrono::milliseconds{1000};
+    const auto rel2 = core.release_all(ConsumerId{1}, 202, 1500, "sleep", t1);
+    ASSERT_TRUE(rel2.has_value());
+    EXPECT_EQ(rel2.value().at("barrier"), "2");
+    EXPECT_EQ(rel2.value().at("deadline_ms_left"), "1500");
+
+    // Proof arrives for wifi, then audio -> aggregate becomes released.
+    ASSERT_TRUE(core.report_proof(ResourceKind::wifi, gw.value(), true, "revoked", t1).has_value());
+    EXPECT_EQ(core.get_resources(ConsumerId{1}, t1).at("barrier.revoking"), "audio");
+    ASSERT_TRUE(core.report_proof(ResourceKind::audio, ga.value(), true, "revoked", t1).has_value());
+    const auto rel3 = core.release_all(ConsumerId{1}, 202, 1500, "sleep", t1);
+    ASSERT_TRUE(rel3.has_value());
+    EXPECT_EQ(rel3.value().at("barrier"), "2");
+    EXPECT_EQ(rel3.value().at("outcome"), "released");
+    EXPECT_EQ(rel3.value().at("revoking"), "");
+
+    // Old barrier generation fails StaleState; exact generation lowers barrier.
+    EXPECT_EQ(core.resume_grants(202, 1, t1).error().code(), ErrorCode::ipc_stale_state);
+    ASSERT_TRUE(core.resume_grants(202, 2, t1).has_value());
+    EXPECT_FALSE(core.barrier_raised());
+}
+
+TEST(ResourceGrants, ReplacementInProgressWaitsForOldHoldProof) {
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::pending;
+    ResourceGrantCore core(303, &hooks);
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(303, 1, t0).has_value());
+
+    const auto g1 = core.grant_resource(ConsumerId{1}, 303, "screen", 0, 0, {}, t0);
+    ASSERT_TRUE(g1.has_value());
+    const auto op = core.begin_acquire(ResourceKind::screen, t0);
+    ASSERT_TRUE(op.has_value());
+    EXPECT_TRUE(core.confirm_acquired(op.value(), t0));
+
+    // Replace active grant G1 -> G1 revokes, G2 stays pending_replacement until G1 is proven released.
+    const auto g2 = core.grant_resource(ConsumerId{1}, 303, "screen", 0, g1.value(), {{"retire_ms", "2000"}}, t0);
+    ASSERT_TRUE(g2.has_value());
+    EXPECT_EQ(g2.value(), 2ULL);
+    EXPECT_EQ(core.state_of(ResourceKind::screen), ResourceState::revoking);
+
+    const auto snap = core.get_resources(ConsumerId{1}, t0);
+    EXPECT_EQ(snap.at("screen.state"), "revoking");
+    EXPECT_EQ(snap.at("screen.grant"), "1");
+    EXPECT_EQ(snap.at("screen.pending_grant"), "2");
+
+    const auto g2_info = core.get_grant(ConsumerId{1}, 303, "screen", g2.value(), t0);
+    ASSERT_TRUE(g2_info.has_value());
+    EXPECT_EQ(g2_info.value().at("state"), "pending_replacement");
+    EXPECT_EQ(g2_info.value().at("replacing"), "1");
+
+    // Cannot issue a third grant while replacement is in progress (G3).
+    EXPECT_EQ(core.grant_resource(ConsumerId{1}, 303, "screen", 0, g2.value(), {}, t0).error().code(),
+              ErrorCode::ipc_stale_state);
+
+    // Once G1 is proven released, G2 activates as granted!
+    ASSERT_TRUE(core.report_proof(ResourceKind::screen, g1.value(), true, "revoked", t0).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::screen), ResourceState::granted);
+    const auto g1_done = core.get_grant(ConsumerId{1}, 303, "screen", g1.value(), t0);
+    const auto g2_done = core.get_grant(ConsumerId{1}, 303, "screen", g2.value(), t0);
+    ASSERT_TRUE(g1_done.has_value());
+    ASSERT_TRUE(g2_done.has_value());
+    EXPECT_EQ(g1_done.value().at("state"), "released");
+    EXPECT_EQ(g2_done.value().at("state"), "granted");
+}
+
+TEST(ResourceGrants, OwnerLossAndSameConnectionReregistration) {
+    StubCredentials creds;
+    RecordingEvents events;
+    SeqPairingIds ids;
+    EmptyPhones phones;
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::pending;
+
+    auto now = Clock::time_point{std::chrono::seconds{500}};
+    creds.uids[":1.10"] = 1000;
+    creds.owners["org.infotainment.Control"] = ":1.10";
+
+    ControlService service(
+        ControlServiceConfig{1000, true, ResourceModePolicy{ResourceMode::managed, "org.infotainment.Control"}, 555},
+        ControlServiceDeps{creds, events, ids, phones, nullptr, [&] { return now; }, {}, {}, {}, {}, false, {}, &hooks});
+
+    // Wrong consumer name refused under managed policy seam (row 2).
+    creds.owners["org.other.App"] = ":1.10";
+    EXPECT_EQ(service.register_consumer(BusName{":1.10"}, BusName{"org.other.App"}).error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+
+    // Allowed consumer registers (registration 1).
+    const auto reg1 = service.register_consumer(BusName{":1.10"}, BusName{"org.infotainment.Control"});
+    ASSERT_TRUE(reg1.has_value());
+    EXPECT_EQ(reg1.value().value, 1ULL);
+
+    clear_all_baselines(*service.resource_grants());
+    ASSERT_TRUE(service.resume_grants(BusName{":1.10"}, 555, 1).has_value());
+    const auto g1 = service.grant_resource(BusName{":1.10"}, 555, "wifi", 0, 0, {});
+    ASSERT_TRUE(g1.has_value());
+    ASSERT_TRUE(service.resource_grants()->begin_acquire(ResourceKind::wifi, now).has_value());
+
+    // Simulate owner loss of org.infotainment.Control.
+    creds.owners.erase("org.infotainment.Control");
+    service.refresh_consumer_owner();
+    EXPECT_EQ(service.registered_consumer().value, 0ULL);
+    EXPECT_TRUE(service.resource_grants()->barrier_raised());
+    EXPECT_EQ(service.resource_grants()->barrier_generation(), 2ULL);
+    EXPECT_EQ(service.resource_grants()->state_of(ResourceKind::wifi), ResourceState::revoking);
+
+    // Same D-Bus connection (:1.10) reclaims the name and re-registers -> registration 2.
+    creds.owners["org.infotainment.Control"] = ":1.10";
+    const auto reg2 = service.register_consumer(BusName{":1.10"}, BusName{"org.infotainment.Control"});
+    ASSERT_TRUE(reg2.has_value());
+    EXPECT_EQ(reg2.value().value, 2ULL);
+
+    // Retries from registration 1's state fail cleanly:
+    // - old grant -> PeerUnauthorized (G8) even on the SAME connection;
+    // - old barrier -> StaleState (G6).
+    EXPECT_EQ(service.get_grant(BusName{":1.10"}, 555, "wifi", g1.value()).error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(service.revoke_resource(BusName{":1.10"}, 555, "wifi", g1.value(), 1000, "user").error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+    EXPECT_EQ(service.resume_grants(BusName{":1.10"}, 555, 1).error().code(),
+              ErrorCode::ipc_stale_state);
+
+    // Lower barrier 2; wifi is still revoking from reg 1 -> cannot regrant yet (G3).
+    ASSERT_TRUE(service.resume_grants(BusName{":1.10"}, 555, 2).has_value());
+    EXPECT_EQ(service.grant_resource(BusName{":1.10"}, 555, "wifi", 0, 0, {}).error().code(),
+              ErrorCode::ipc_stale_state);
+
+    // Once proof lands for reg 1's grant, reg 2 can grant wifi and reg 1's retired grant stays foreign.
+    ASSERT_TRUE(service.resource_grants()->report_proof(ResourceKind::wifi, g1.value(), true, "registration_ended", now).has_value());
+    EXPECT_EQ(service.get_grant(BusName{":1.10"}, 555, "wifi", g1.value()).error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+    const auto g2 = service.grant_resource(BusName{":1.10"}, 555, "wifi", 0, 0, {});
+    ASSERT_TRUE(g2.has_value());
+    EXPECT_GT(g2.value(), g1.value());
+}
+
+TEST(ResourceGrants, StandaloneRefusesAllGrantMethodsAndKeepsLegacyCaps) {
+    StubCredentials creds;
+    RecordingEvents events;
+    SeqPairingIds ids;
+    EmptyPhones phones;
+    creds.uids[":1.10"] = 1000;
+    creds.owners[":1.10"] = ":1.10";
+
+    ControlService service(ControlServiceConfig{1000, true},
+                           ControlServiceDeps{creds, events, ids, phones});
+
+    const auto caps = service.capabilities();
+    EXPECT_EQ(caps.at("resources.mode"), "standalone");
+    EXPECT_FALSE(caps.contains("resources.control"));
+    EXPECT_FALSE(caps.contains("resources.incarnation"));
+
+    const auto legacy = service.legacy_capabilities();
+    EXPECT_FALSE(legacy.contains("resources.mode"));
+    EXPECT_LE(legacy.size(), 16U);
+
+    ASSERT_TRUE(service.register_consumer(BusName{":1.10"}, BusName{":1.10"}).has_value());
+    EXPECT_EQ(service.get_resources(BusName{":1.10"}).error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(service.grant_resource(BusName{":1.10"}, 1, "wifi", 0, 0, {}).error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(service.refuse_resource(BusName{":1.10"}, 1, "wifi", 1, "busy").error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(service.revoke_resource(BusName{":1.10"}, 1, "wifi", 1, 1000, "user").error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(service.get_grant(BusName{":1.10"}, 1, "wifi", 1).error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(service.release_all(BusName{":1.10"}, 1, 1000, "sleep").error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(service.resume_grants(BusName{":1.10"}, 1, 1).error().code(),
+              ErrorCode::session_illegal_transition);
+}
+
+TEST(BusFlow, ManagedResourceGrantsRoundTripAndSignals) {
+    SeqPairingIds ids;
+    EmptyPhones phones;
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::released;
+
+    auto started = ControlBusService::start(
+        ControlServiceConfig{static_cast<std::uint32_t>(::getuid()), true,
+                             ResourceModePolicy{ResourceMode::managed, {}}, 9001},
+        ControlBusService::Deps{ids, phones, nullptr, {}, {}, {}, {}, false, {}, &hooks});
+    ASSERT_TRUE(started.has_value());
+    auto& bus_service = started.value();
+    clear_all_baselines(*bus_service.service().resource_grants());
+
+    std::atomic<bool> stop{false};
+    std::thread pump([&] {
+        while (!stop.load()) {
+            static_cast<void>(bus_service.cycle(aa::core::Milliseconds{20}));
+        }
+    });
+
+    auto connected = ControlBusClient::connect(ControlBusClient::Signals::subscribe);
+    ASSERT_TRUE(connected.has_value());
+    auto& client = connected.value();
+    const auto caps = client.get_extended_capabilities();
+    ASSERT_TRUE(caps.has_value());
+    EXPECT_EQ(caps.value().at("resources.mode"), "managed");
+    EXPECT_EQ(caps.value().at("resources.control"), "true");
+    EXPECT_EQ(caps.value().at("resources.incarnation"), "9001");
+
+    const auto reg = client.register_consumer(BusName{"org.custom.TestGrantor"});
+    ASSERT_TRUE(reg.has_value());
+
+    const auto initial = client.get_resources();
+    ASSERT_TRUE(initial.has_value());
+    EXPECT_EQ(initial.value().at("barrier"), "1");
+    EXPECT_EQ(initial.value().at("incarnation"), "9001");
+    EXPECT_EQ(initial.value().at("registration"), std::to_string(reg.value().value));
+
+    // Stale incarnation over the wire maps to ipc_stale_incarnation.
+    EXPECT_EQ(client.resume_grants(1234, 1).error().code(), ErrorCode::ipc_stale_incarnation);
+    ASSERT_TRUE(client.resume_grants(9001, 1).has_value());
+
+    const auto g = client.grant_resource(9001, "wifi", 0, 0, {{"channel", "36"}});
+    ASSERT_TRUE(g.has_value());
+    EXPECT_EQ(g.value(), 1ULL);
+
+    const auto rev = client.revoke_resource(9001, "wifi", g.value(), 2000, "user");
+    ASSERT_TRUE(rev.has_value());
+    EXPECT_EQ(rev.value().at("state"), "released");
+
+    const auto info = client.get_grant(9001, "wifi", g.value());
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info.value().at("state"), "released");
+    EXPECT_EQ(info.value().at("reason"), "revoked");
+
+    const auto rel = client.release_all(9001, 1000, "sleep");
+    ASSERT_TRUE(rel.has_value());
+    EXPECT_EQ(rel.value().at("barrier"), "2");
+    EXPECT_EQ(rel.value().at("outcome"), "released");
+
+    // Verify ResourceChanged signal carried incarnation + registration over D-Bus.
+    bool saw_granted = false;
+    bool saw_released = false;
+    for (int i = 0; i < 16; ++i) {
+        const auto sig = client.wait_signal(aa::core::Milliseconds{200});
+        if (!sig) break;
+        if (sig.value().member == "ResourceChanged" && sig.value().resource == "wifi") {
+            EXPECT_EQ(sig.value().incarnation, 9001ULL);
+            EXPECT_EQ(sig.value().registration, reg.value());
+            if (sig.value().resource_state == "granted" && sig.value().grant_number == 1ULL) saw_granted = true;
+            if (sig.value().resource_state == "released" && sig.value().grant_number == 1ULL) saw_released = true;
+        }
+        if (saw_granted && saw_released) break;
+    }
+    EXPECT_TRUE(saw_granted);
+    EXPECT_TRUE(saw_released);
+
+    ASSERT_TRUE(client.unregister_consumer().has_value());
+    stop.store(true);
+    pump.join();
+}
+
+#ifdef AA_TEST_GRANTOR_PATH
+TEST(BusFlow, TestGrantorBinaryDrivesManagedGrants) {
+    SeqPairingIds ids;
+    EmptyPhones phones;
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::released;
+
+    auto started = ControlBusService::start(
+        ControlServiceConfig{static_cast<std::uint32_t>(::getuid()), true,
+                             ResourceModePolicy{ResourceMode::managed, {}}, 7777},
+        ControlBusService::Deps{ids, phones, nullptr, {}, {}, {}, {}, false, {}, &hooks});
+    ASSERT_TRUE(started.has_value());
+    auto& bus_service = started.value();
+    clear_all_baselines(*bus_service.service().resource_grants());
+
+    std::atomic<bool> stop{false};
+    std::thread pump([&] {
+        while (!stop.load()) {
+            static_cast<void>(bus_service.cycle(aa::core::Milliseconds{20}));
+        }
+    });
+
+    int in_pipe[2]{-1, -1};
+    int out_pipe[2]{-1, -1};
+    ASSERT_EQ(::pipe(in_pipe), 0);
+    ASSERT_EQ(::pipe(out_pipe), 0);
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        ::dup2(in_pipe[0], STDIN_FILENO);
+        ::dup2(out_pipe[1], STDOUT_FILENO);
+        ::close(in_pipe[0]);
+        ::close(in_pipe[1]);
+        ::close(out_pipe[0]);
+        ::close(out_pipe[1]);
+        ::execl(AA_TEST_GRANTOR_PATH, AA_TEST_GRANTOR_PATH, "--stdin", nullptr);
+        ::_exit(127);
+    }
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+
+    const std::string script =
+        "resources\n"
+        "resume\n"
+        "grant wifi 0 0\n"
+        "revoke wifi 1 2000 user\n"
+        "get-grant wifi 1\n"
+        "release-all 1000 sleep\n"
+        "quit\n";
+    ASSERT_EQ(::write(in_pipe[1], script.data(), script.size()),
+              static_cast<ssize_t>(script.size()));
+    ::close(in_pipe[1]);
+
+    std::string output;
+    char buf[512];
+    ssize_t n = 0;
+    while ((n = ::read(out_pipe[0], buf, sizeof(buf))) > 0) {
+        output.append(buf, static_cast<std::size_t>(n));
+    }
+    ::close(out_pipe[0]);
+
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0) << output;
+
+    EXPECT_NE(output.find("ok registered consumer_id=1 incarnation=7777"), std::string::npos) << output;
+    EXPECT_NE(output.find("ok resume barrier=1"), std::string::npos) << output;
+    EXPECT_NE(output.find("ok grant resource=wifi grant=1"), std::string::npos) << output;
+    EXPECT_NE(output.find("ok revoke"), std::string::npos) << output;
+    EXPECT_NE(output.find("state=released"), std::string::npos) << output;
+    EXPECT_NE(output.find("ok release-all"), std::string::npos) << output;
+    EXPECT_NE(output.find("barrier=2"), std::string::npos) << output;
+
+    stop.store(true);
+    pump.join();
+}
+#endif
+
+} // namespace

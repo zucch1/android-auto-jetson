@@ -64,6 +64,13 @@ enum class ControlMethod {
     push_location,
     set_navigation_focus,
     get_navigation_focus,
+    get_resources,
+    grant_resource,
+    refuse_resource,
+    revoke_resource,
+    get_grant,
+    release_all,
+    resume_grants,
 };
 
 // Stable wire names (the D-Bus introspection contract).
@@ -111,6 +118,13 @@ enum class ControlMethod {
     case ControlMethod::get_navigation_focus: return "GetNavigationFocus";
     case ControlMethod::push_location: return "PushLocation";
     case ControlMethod::reset_runtime_setting: return "ResetRuntimeSetting";
+    case ControlMethod::get_resources: return "GetResources";
+    case ControlMethod::grant_resource: return "GrantResource";
+    case ControlMethod::refuse_resource: return "RefuseResource";
+    case ControlMethod::revoke_resource: return "RevokeResource";
+    case ControlMethod::get_grant: return "GetGrant";
+    case ControlMethod::release_all: return "ReleaseAll";
+    case ControlMethod::resume_grants: return "ResumeGrants";
     }
     return {};
 }

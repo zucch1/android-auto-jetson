@@ -86,7 +86,9 @@ Typed errors added with the method:
 
 `1.14.0` adds consumer-only `SetNavigationFocus` and `GetNavigationFocus` (extended key `navigation.focus`). See [Navigation focus](../INTEGRATION-CONTRACT.md#navigation-focus).
 
-`ContractSemVer` is `1.14.0`. The major version is carried in the interface
+`1.15.0` (#269) adds the consumer-only resource grant core (`GetResources`, `GrantResource`, `RefuseResource`, `RevokeResource`, `GetGrant`, `ReleaseAll`, `ResumeGrants`, signal `ResourceChanged`, errors `Error.StaleIncarnation` and `Error.StaleState`, and extended keys `resources.*`). See [Resource grants](../INTEGRATION-CONTRACT.md#resource-grants).
+
+`ContractSemVer` is `1.15.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,

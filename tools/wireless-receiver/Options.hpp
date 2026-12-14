@@ -72,6 +72,8 @@ inline constexpr const char *usage =
     "                       the consumer's SetDisplayDescription fields replace.\n"
     "  --screen-experimental-geometry  allow stream margins, ui margins and non-square\n"
     "                       pixels (flags and consumer); touch through them is unverified\n"
+    "  --test-only-managed-mode  test-only opt-in to enable the managed resource grant\n"
+    "                       core with --pairing-only (production managed mode stays off)\n"
     "  --help               show this help, exit 0\n"
     "  Env: DBUS_SESSION_BUS_ADDRESS selects the session control bus.\n"
     "       HU_KEY_PATH must name an owner-only certificate/private-key PEM bundle.\n"
@@ -108,6 +110,7 @@ struct Options final {
     bool diagnostics{};
     bool diagnostic_timing{};
     bool pairing_only{};
+    bool test_only_managed_mode{};
     aa::config::Screen screen{};
     bool screen_experimental_geometry{};
 };
@@ -129,6 +132,10 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
         }
         if (arg == "--pairing-only") {
             options.pairing_only = true;
+            continue;
+        }
+        if (arg == "--test-only-managed-mode") {
+            options.test_only_managed_mode = true;
             continue;
         }
         if (arg == "--screen-experimental-geometry") {
@@ -243,6 +250,7 @@ inline std::optional<Options> parse_options(int argc, const char *const *argv,
     }
     if (options.store_dir.empty() ||
         (options.pairing_only ? options.phone.value != 0 : options.phone.value == 0) ||
+        (options.test_only_managed_mode && !options.pairing_only) ||
         !options.store_dir.is_absolute() ||
         !std::filesystem::path{options.video_socket}.is_absolute() ||
         !std::filesystem::path{options.input_socket}.is_absolute() ||

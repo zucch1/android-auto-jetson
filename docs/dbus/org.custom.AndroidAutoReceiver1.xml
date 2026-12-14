@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.14.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.15.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -349,6 +349,64 @@
     <method name="GetNavigationFocus">
       <arg name="status" type="a{ss}" direction="out"/>
     </method>
+
+    <!-- 1.15.0 (#269). Resource grant core (rules G1-G8). Active consumer only.
+         Standalone receivers report resources.mode=standalone in
+         GetExtendedCapabilities and refuse these methods with
+         Error.IllegalTransition. Managed mode requires explicit test opt-in
+         until production enablement (row 10). -->
+    <method name="GetResources">
+      <arg name="resources" type="a{ss}" direction="out"/>
+    </method>
+    <method name="GrantResource">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="resource" type="s" direction="in"/>
+      <arg name="want_id" type="t" direction="in"/>
+      <arg name="replaces" type="t" direction="in"/>
+      <arg name="terms" type="a{ss}" direction="in"/>
+      <arg name="number" type="t" direction="out"/>
+    </method>
+    <method name="RefuseResource">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="resource" type="s" direction="in"/>
+      <arg name="want_id" type="t" direction="in"/>
+      <arg name="reason" type="s" direction="in"/>
+    </method>
+    <method name="RevokeResource">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="resource" type="s" direction="in"/>
+      <arg name="number" type="t" direction="in"/>
+      <arg name="deadline_ms" type="u" direction="in"/>
+      <arg name="reason" type="s" direction="in"/>
+      <arg name="status" type="a{ss}" direction="out"/>
+    </method>
+    <method name="GetGrant">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="resource" type="s" direction="in"/>
+      <arg name="number" type="t" direction="in"/>
+      <arg name="grant" type="a{ss}" direction="out"/>
+    </method>
+    <method name="ReleaseAll">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="deadline_ms" type="u" direction="in"/>
+      <arg name="reason" type="s" direction="in"/>
+      <arg name="status" type="a{ss}" direction="out"/>
+    </method>
+    <method name="ResumeGrants">
+      <arg name="incarnation" type="t" direction="in"/>
+      <arg name="barrier" type="t" direction="in"/>
+    </method>
+
+    <!-- Resource grant state transition tied to receiver incarnation and
+         registration (since contract 1.15.0, #269). No identifiers. -->
+    <signal name="ResourceChanged">
+      <arg name="incarnation" type="t"/>
+      <arg name="registration" type="t"/>
+      <arg name="resource" type="s"/>
+      <arg name="number" type="t"/>
+      <arg name="state" type="s"/>
+      <arg name="reason" type="s"/>
+    </signal>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->
     <property name="ContractSemVer" type="s" access="read"/>

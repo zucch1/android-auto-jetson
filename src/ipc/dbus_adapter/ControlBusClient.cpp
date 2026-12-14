@@ -58,6 +58,12 @@ constexpr std::string_view kMarginsStatus = "GetContentMarginsStatus";
     if (error_name == "org.custom.AndroidAutoReceiver1.Error.NotDurable") {
         return ErrorCode::trust_store_not_durable;
     }
+    if (error_name == "org.custom.AndroidAutoReceiver1.Error.StaleIncarnation") {
+        return ErrorCode::ipc_stale_incarnation;
+    }
+    if (error_name == "org.custom.AndroidAutoReceiver1.Error.StaleState") {
+        return ErrorCode::ipc_stale_state;
+    }
     if (error_name == "org.freedesktop.DBus.Error.Failed") {
         return ErrorCode::transport_io;
     }
@@ -250,6 +256,23 @@ struct ControlBusClient::Impl final {
             }
             signal.event = std::move(event.value());
             signal.subject = subject.value();
+        } else if (message.member == "ResourceChanged") {
+            auto incarnation = cursor.read_u64();
+            auto registration = cursor.read_u64();
+            auto resource = cursor.read_string();
+            auto number = cursor.read_u64();
+            auto state = cursor.read_string();
+            auto reason = cursor.read_string();
+            if (!incarnation || !registration || !resource || !number || !state || !reason ||
+                !cursor.done()) {
+                return;
+            }
+            signal.incarnation = incarnation.value();
+            signal.registration = core::ConsumerId{registration.value()};
+            signal.resource = std::move(resource.value());
+            signal.grant_number = number.value();
+            signal.resource_state = std::move(state.value());
+            signal.reason = std::move(reason.value());
         } else {
             return;
         }
@@ -990,6 +1013,104 @@ core::Result<void> ControlBusClient::forget_phone(core::PhoneId phone) {
     MessageWriter body;
     body.put_u64(phone.value);
     return impl_->exchange_void("ForgetPhone", "t", body);
+}
+
+core::Result<std::map<std::string, std::string>> ControlBusClient::get_resources() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("GetResources", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    return parse_map_reply(reply.value().body, 64, 16384);
+}
+
+core::Result<std::uint64_t> ControlBusClient::grant_resource(
+    std::uint64_t incarnation, std::string_view resource, std::uint64_t want_id,
+    std::uint64_t replaces, const std::map<std::string, std::string>& terms) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation)
+        .put_string(resource)
+        .put_u64(want_id)
+        .put_u64(replaces)
+        .put_string_map(terms);
+    const auto reply = impl_->exchange("GrantResource", "tstta{ss}", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    Cursor cursor(reply.value().body);
+    const auto number = cursor.read_u64();
+    if (!number || !cursor.done()) return Error{ErrorCode::ipc_malformed_request};
+    return number.value();
+}
+
+core::Result<void> ControlBusClient::refuse_resource(
+    std::uint64_t incarnation, std::string_view resource, std::uint64_t want_id,
+    std::string_view reason) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation).put_string(resource).put_u64(want_id).put_string(reason);
+    return impl_->exchange_void("RefuseResource", "tsts", body);
+}
+
+core::Result<std::map<std::string, std::string>> ControlBusClient::revoke_resource(
+    std::uint64_t incarnation, std::string_view resource, std::uint64_t number,
+    std::uint32_t deadline_ms, std::string_view reason) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation)
+        .put_string(resource)
+        .put_u64(number)
+        .put_u32(deadline_ms)
+        .put_string(reason);
+    const auto reply = impl_->exchange("RevokeResource", "tstus", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    return parse_map_reply(reply.value().body, 32, 8192);
+}
+
+core::Result<std::map<std::string, std::string>> ControlBusClient::get_grant(
+    std::uint64_t incarnation, std::string_view resource, std::uint64_t number) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation).put_string(resource).put_u64(number);
+    const auto reply = impl_->exchange("GetGrant", "tst", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    return parse_map_reply(reply.value().body, 32, 8192);
+}
+
+core::Result<std::map<std::string, std::string>> ControlBusClient::release_all(
+    std::uint64_t incarnation, std::uint32_t deadline_ms, std::string_view reason) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation).put_u32(deadline_ms).put_string(reason);
+    const auto reply = impl_->exchange("ReleaseAll", "tus", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    return parse_map_reply(reply.value().body, 32, 8192);
+}
+
+core::Result<void> ControlBusClient::resume_grants(std::uint64_t incarnation,
+                                                   std::uint64_t barrier) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_u64(incarnation).put_u64(barrier);
+    return impl_->exchange_void("ResumeGrants", "tt", body);
+}
+
+core::Result<void> ControlBusClient::request_bus_name(const BusName& name) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    return impl_->connection->request_name(name);
 }
 
 core::Result<ControlBusClient::ContractSignal> ControlBusClient::wait_signal(

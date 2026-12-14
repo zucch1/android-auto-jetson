@@ -25,6 +25,8 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
     case ErrorCode::ipc_consumer_rejected: return kConsumerRejectedError;
     case ErrorCode::ipc_malformed_request: return kMalformedRequestError;
     case ErrorCode::ipc_queue_full: return kQueueFullError;
+    case ErrorCode::ipc_stale_incarnation: return kStaleIncarnationError;
+    case ErrorCode::ipc_stale_state: return kStaleStateError;
     case ErrorCode::session_illegal_transition: return kIllegalTransitionError;
     case ErrorCode::trust_not_wired_candidate: return kNotWiredCandidateError;
     case ErrorCode::invalid_argument: return "org.freedesktop.DBus.Error.InvalidArgs";
@@ -407,6 +409,90 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
             return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
         }
         return from_durable_write(service.reset_runtime_setting(sender, name.value()));
+    }
+    case dbus_contract::kGetResourcesIndex: {
+        if (!body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto resources = service.get_resources(sender);
+        return resources ? ok(resources.value())
+                         : error_reply(error_name_for(resources.error().code()),
+                                       resources.error().message());
+    }
+    case dbus_contract::kGrantResourceIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto resource = cursor.read_string();
+        const auto want_id = cursor.read_u64();
+        const auto replaces = cursor.read_u64();
+        const auto terms = read_string_map(cursor);
+        if (!incarnation || !resource || !want_id || !replaces || !terms || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto granted = service.grant_resource(sender, incarnation.value(), resource.value(),
+                                                    want_id.value(), replaces.value(), terms.value());
+        return granted ? ok(granted.value())
+                       : error_reply(error_name_for(granted.error().code()),
+                                     granted.error().message());
+    }
+    case dbus_contract::kRefuseResourceIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto resource = cursor.read_string();
+        const auto want_id = cursor.read_u64();
+        const auto reason = cursor.read_string();
+        if (!incarnation || !resource || !want_id || !reason || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_void(service.refuse_resource(sender, incarnation.value(), resource.value(),
+                                                 want_id.value(), reason.value()));
+    }
+    case dbus_contract::kRevokeResourceIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto resource = cursor.read_string();
+        const auto number = cursor.read_u64();
+        const auto deadline_ms = cursor.read_u32();
+        const auto reason = cursor.read_string();
+        if (!incarnation || !resource || !number || !deadline_ms || !reason || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto status = service.revoke_resource(sender, incarnation.value(), resource.value(),
+                                                    number.value(), deadline_ms.value(),
+                                                    reason.value());
+        return status ? ok(status.value())
+                      : error_reply(error_name_for(status.error().code()),
+                                    status.error().message());
+    }
+    case dbus_contract::kGetGrantIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto resource = cursor.read_string();
+        const auto number = cursor.read_u64();
+        if (!incarnation || !resource || !number || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto grant = service.get_grant(sender, incarnation.value(), resource.value(),
+                                             number.value());
+        return grant ? ok(grant.value())
+                     : error_reply(error_name_for(grant.error().code()), grant.error().message());
+    }
+    case dbus_contract::kReleaseAllIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto deadline_ms = cursor.read_u32();
+        const auto reason = cursor.read_string();
+        if (!incarnation || !deadline_ms || !reason || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto status = service.release_all(sender, incarnation.value(), deadline_ms.value(),
+                                                reason.value());
+        return status ? ok(status.value())
+                      : error_reply(error_name_for(status.error().code()),
+                                    status.error().message());
+    }
+    case dbus_contract::kResumeGrantsIndex: {
+        const auto incarnation = cursor.read_u64();
+        const auto barrier = cursor.read_u64();
+        if (!incarnation || !barrier || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_void(service.resume_grants(sender, incarnation.value(), barrier.value()));
     }
     default: return error_reply("org.freedesktop.DBus.Error.UnknownMethod", "unknown member");
     }

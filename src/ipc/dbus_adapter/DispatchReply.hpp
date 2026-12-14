@@ -32,6 +32,11 @@ inline constexpr std::string_view kIllegalTransitionError =
 inline constexpr std::string_view kNotWiredCandidateError =
     "org.custom.AndroidAutoReceiver1.Error.NotWiredCandidate";
 inline constexpr std::string_view kNotDurableError = "org.custom.AndroidAutoReceiver1.Error.NotDurable";
+// Contract 1.15.0 (#269): typed resource-grant errors.
+inline constexpr std::string_view kStaleIncarnationError =
+    "org.custom.AndroidAutoReceiver1.Error.StaleIncarnation";
+inline constexpr std::string_view kStaleStateError =
+    "org.custom.AndroidAutoReceiver1.Error.StaleState";
 
 [[nodiscard]] inline OutboundReply error_reply(std::string_view name, std::string_view message) {
     return OutboundReply{true, std::string{name}, std::string{message}};

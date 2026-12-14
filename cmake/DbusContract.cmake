@@ -36,7 +36,8 @@ set(AA_IPC_CONTROL_SOURCES
     src/ipc/DisplaySettings.cpp
     src/ipc/DayNightSettings.cpp
     src/ipc/RuntimeSettings.cpp
-    src/ipc/LiveApply.cpp)
+    src/ipc/LiveApply.cpp
+    src/ipc/ResourceGrants.cpp)
 set(AA_IPC_DBUS_SOURCES
     src/ipc/dbus_adapter/BusWire.cpp
     src/ipc/dbus_adapter/BusParse.cpp
@@ -61,6 +62,7 @@ set(AA_DBUS_TEST_SOURCES
     tests/dbus/bus_boundary_test.cpp
     tests/dbus/bus_spoof_test.cpp
     tests/dbus/bus_socket_auth_test.cpp
+    tests/dbus/resource_grants_test.cpp
     tests/trust/syscall_faults.cpp)
 foreach(source IN LISTS AA_IPC_CONTROL_SOURCES AA_IPC_DBUS_SOURCES AA_DBUS_TEST_SOURCES)
     if(NOT EXISTS "${CMAKE_SOURCE_DIR}/${source}")
@@ -114,8 +116,16 @@ if(NOT CMAKE_CROSSCOMPILING)
     set_target_properties(aa_dbus_contract_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     target_compile_definitions(aa_dbus_contract_test PRIVATE
-        AA_DBUS_CONTRACT_XML="${AA_DBUS_CONTRACT_XML}")
+        AA_DBUS_CONTRACT_XML="${AA_DBUS_CONTRACT_XML}"
+        AA_TEST_GRANTOR_PATH="$<TARGET_FILE:aa-test-grantor>")
+    add_dependencies(aa_dbus_contract_test aa-test-grantor)
     list(APPEND AA_DBUS_WARN_TARGETS aa_dbus_contract_test)
+
+    add_executable(aa-test-grantor tools/test-grantor/main.cpp)
+    target_link_libraries(aa-test-grantor PRIVATE aa_ipc_dbus aa_core)
+    set_target_properties(aa-test-grantor PROPERTIES
+        CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+    list(APPEND AA_DBUS_WARN_TARGETS aa-test-grantor)
 endif()
 
 foreach(target IN LISTS AA_DBUS_WARN_TARGETS)
@@ -143,6 +153,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME dbus_contract_day_night COMMAND aa_dbus_contract_test --gtest_filter=DayNightSettings.*)
     add_test(NAME dbus_contract_runtime_settings COMMAND aa_dbus_contract_test --gtest_filter=RuntimeSettings.*)
     add_test(NAME dbus_contract_apply COMMAND aa_dbus_contract_test --gtest_filter=LiveApply.*)
+    add_test(NAME dbus_contract_grants COMMAND aa_dbus_contract_test --gtest_filter=ResourceGrants.*)
     add_test(NAME dbus_contract_access COMMAND aa_dbus_contract_test --gtest_filter=AccessControl.*)
     add_test(NAME dbus_contract_pairing COMMAND aa_dbus_contract_test
         --gtest_filter=PairingGate.*:PairingFlow.*)
@@ -154,7 +165,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         "$<TARGET_FILE:aa_dbus_contract_test>" --gtest_filter=BusBoundary.*:SignalWait.*:SocketBoundary.*)
     add_test(NAME dbus_contract_spoof COMMAND "${AA_DBUS_RUN_SESSION}" --
         "$<TARGET_FILE:aa_dbus_contract_test>" --gtest_filter=BusSpoof.*:BusSocketAuth.*)
-    set_tests_properties(dbus_contract_control dbus_contract_display dbus_contract_day_night dbus_contract_runtime_settings dbus_contract_apply dbus_contract_access dbus_contract_pairing
+    set_tests_properties(dbus_contract_control dbus_contract_display dbus_contract_day_night dbus_contract_runtime_settings dbus_contract_apply dbus_contract_grants dbus_contract_access dbus_contract_pairing
         dbus_contract_introspection dbus_contract_dispatch dbus_contract_bus dbus_contract_boundary
         dbus_contract_spoof PROPERTIES TIMEOUT 60)
 endif()

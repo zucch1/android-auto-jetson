@@ -147,6 +147,23 @@ TEST(WirelessReceiverCli, DiagnosticTimingIsOptIn) {
     EXPECT_TRUE(enabled->diagnostic_timing);
 }
 
+TEST(WirelessReceiverCli, ManagedModeRequiresExplicitTestFlagAndPairingOnly) {
+    const std::array pairing_default{"aa-wireless-receiver", "--store-dir", "/tmp", "--pairing-only"};
+    const auto def = wr::parse_options(static_cast<int>(pairing_default.size()), pairing_default.data());
+    ASSERT_TRUE(def);
+    EXPECT_FALSE(def->test_only_managed_mode);
+
+    const std::array pairing_managed{"aa-wireless-receiver", "--store-dir", "/tmp", "--pairing-only",
+                                     "--test-only-managed-mode"};
+    const auto managed = wr::parse_options(static_cast<int>(pairing_managed.size()), pairing_managed.data());
+    ASSERT_TRUE(managed);
+    EXPECT_TRUE(managed->test_only_managed_mode);
+
+    const std::array phone_managed{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1",
+                                   "--test-only-managed-mode"};
+    EXPECT_FALSE(wr::parse_options(static_cast<int>(phone_managed.size()), phone_managed.data()));
+}
+
 TEST(WirelessReceiverCli, VideoMaxUnackedDefaultsToFourAndLogsInPolicy) {
     const auto parse = [](auto... extra) {
         const std::array argv{"aa-wireless-receiver", "--store-dir", "/tmp", "--phone-id", "1", extra...};
