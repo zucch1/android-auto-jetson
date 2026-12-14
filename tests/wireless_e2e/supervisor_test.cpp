@@ -333,7 +333,7 @@ struct ApplyRig final {
 TEST(ManagedSupervisor, NavigationIntentFollowsWorkerStatusAndResetsWithLink) {
     ApplyRig rig;
     std::vector<std::optional<bool>> seen;
-    std::deque<std::string> queue{"navigation_request", "navigation_release", "link_reset", ""};
+    std::deque<std::string> queue{"navigation_request", "navigation_reset", "link_reset", "navigation_release", ""};
     ASSERT_TRUE(wr::drain_worker_status([&] {
         auto front = queue.front();
         queue.pop_front();
@@ -341,7 +341,7 @@ TEST(ManagedSupervisor, NavigationIntentFollowsWorkerStatusAndResetsWithLink) {
     }, {rig.apply, rig.video, rig.margins, [&](std::optional<bool> request) {
         seen.push_back(request);
     }}, rig.h.fake_now));
-    EXPECT_EQ(seen, (std::vector<std::optional<bool>>{true, false, std::nullopt}));
+    EXPECT_EQ(seen, (std::vector<std::optional<bool>>{true, std::nullopt, std::nullopt, false}));
 }
 
 TEST(ManagedSupervisor, WorkerLinkResetIsReadBeforeApplyNowSettlesTheTurn) {

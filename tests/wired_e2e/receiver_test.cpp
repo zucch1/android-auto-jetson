@@ -1723,6 +1723,7 @@ struct AdmissionState final {
     // False: the owner thread stays inside the wait for input (no checkpoint,
     // no poll return), so held video can leave only through the outlet's timer.
     bool checkpoints = true;
+    bool fail_next_send = false;
 };
 
 class AdmissionTransport final : public aa::transport::Transport {
@@ -1735,6 +1736,10 @@ class AdmissionTransport final : public aa::transport::Transport {
     }
     aa::core::Result<void> send(std::span<const std::byte> bytes) override {
         std::lock_guard lock(state_->mutex);
+        if (std::exchange(state_->fail_next_send, false)) {
+            // A write timeout need not wake an idle read by itself.
+            return aa::Error{aa::ErrorCode::timeout};
+        }
         state_->sent.emplace_back(bytes.begin(), bytes.end());
         state_->cv.notify_all();
         return {};
@@ -3582,6 +3587,78 @@ struct StdoutCaptureGuard {
     StdoutCaptureGuard(const StdoutCaptureGuard &) = delete;
     StdoutCaptureGuard &operator=(const StdoutCaptureGuard &) = delete;
 };
+
+TEST(WiredReceiver, StandaloneNavigationClearsOnUnplugWhileStillReconnecting) {
+    namespace p = aa::protocol;
+    char directory[] = "/tmp/wired-focus-XXXXXX";
+    ASSERT_NE(::mkdtemp(directory), nullptr);
+    const std::filesystem::path root{directory};
+    struct Cleanup {
+        std::filesystem::path root;
+        ~Cleanup() {
+            admission_link_state.reset();
+            std::filesystem::remove_all(root);
+        }
+    } cleanup{root};
+    const auto path = root / "approved.json";
+    aa::trust::ApprovedPhoneStore store{path};
+    ASSERT_TRUE(store.load());
+    const aa::trust::WiredIdentity identity{
+        "04e8", "6860", "SYNTHETIC", "TEST", "TEST", "SYNTHETIC", "1-2.1"};
+    ASSERT_TRUE(store.approve(aa::trust::TransportIdentity{identity}));
+    runtime_phone = aa::app::wired_phone_identity(identity).value();
+    runtime_connects.store(0);
+    runtime_ciphers.store(0);
+    g_running.store(true);
+    auto state = std::make_shared<AdmissionState>();
+    admission_link_state = state;
+    state->inbound = {
+        wiredtest::control_frame(p::encode(p::VersionResponse{1, 6, 0}).value()),
+        wiredtest::control_frame(p::encode(p::EncapsulatedSsl{{std::byte{1}}}).value()),
+        wiredtest::discovery_request_frame(), wiredtest::open_request_frame(99),
+        wiredtest::encrypted_control_frame({std::byte{0}, std::byte{13}, std::byte{8}, std::byte{2}})};
+    std::vector<std::string> args{"receiver", "--port", "1-2.1", "--store", path.string(),
+        "--video-socket", (root / "video").string(), "--input-socket", (root / "input").string(),
+        "--duration-ms", "8000"};
+    std::vector<char*> argv;
+    for (auto& arg : args) argv.push_back(arg.data());
+    StdoutCaptureGuard capture;
+    ReceiverRunGuard guard;
+    guard.worker = std::thread([&] { (void)wired_receiver_main(static_cast<int>(argv.size()), argv.data()); });
+    {
+        std::unique_lock lock(state->mutex);
+        ASSERT_TRUE(state->cv.wait_for(lock, std::chrono::seconds{3}, [&] {
+            return state->served == state->inbound.size();
+        }));
+    }
+    auto client = aa::ipc::ControlBusClient::connect();
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(aa::ipc::BusName{"org.custom.NavigationTest"}));
+    const auto observed_by = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    auto before = client.value().get_navigation_focus();
+    while (before && before.value().at("phone_request") == "none" &&
+           std::chrono::steady_clock::now() < observed_by) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        before = client.value().get_navigation_focus();
+    }
+    ASSERT_TRUE(before);
+    ASSERT_EQ(before.value().at("phone_request"), "request");
+    ASSERT_TRUE(client.value().set_navigation_focus("head_unit"));
+    {
+        std::lock_guard lock(state->mutex);
+        state->closed = true;
+        state->cv.notify_all();
+    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    while (runtime_connects.load() < 2 && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    ASSERT_GE(runtime_connects.load(), 2);
+    const auto retired = client.value().get_navigation_focus();
+    ASSERT_TRUE(retired);
+    EXPECT_EQ(retired.value().at("holder"), "head_unit");
+    EXPECT_EQ(retired.value().at("phone_request"), "none");
+    EXPECT_NE(retired.value().at("sequence"), before.value().at("sequence"));
+}
 
 TEST(WiredReceiver, RequiredVideoConsumerAdmissionDeliversSoleInitialConfigIdr) {
     namespace p = aa::protocol;
@@ -11656,7 +11733,7 @@ TEST(WiredReceiver, StdoutLogFinishAbandonsStalledSinkWithParkedRecords) {
 }
 
 static void verify_managed_wired_video(const char* test_name, bool truncate_handoff,
-                                      bool start_hidden = false) {
+                                      bool start_hidden = false, bool navigation_failure = false) {
     // Exercise the REAL production wired_receiver_main managed dispatch path
     // (fd 3 video handoff + fd 4 input listener + --managed-by + fake USB):
     // 1. Deliver a 32 KiB+ fragmented IDR under unequal negotiated limits.
@@ -12069,6 +12146,31 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
         }
         if (runtime_connects.load() != 1) { fail_child(36); }
 
+        if (navigation_failure) {
+            // The admission seam refuses every replacement. Observe retirement
+            // on the worker socket while the owner is still trying to reopen.
+            const auto wait_status = [&](std::string_view expected) {
+                const auto until = LogClock::now() + std::chrono::seconds{3};
+                do {
+                    if (aa::tools::receive_video_profile_status(handoff_parent) == expected) return true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                } while (g_running.load() && LogClock::now() < until);
+                return false;
+            };
+            push_channel(0, {std::byte{0}, std::byte{13}, std::byte{8}, std::byte{2}});
+            if (!wait_status("navigation_request")) fail_child(66);
+            {
+                std::lock_guard lock(state->mutex);
+                state->fail_next_send = true;
+            }
+            if (!aa::tools::send_navigation_focus(handoff_parent, false)) fail_child(67);
+            if (!wait_status("navigation_reset")) fail_child(68);
+            const auto until = LogClock::now() + std::chrono::seconds{3};
+            while (runtime_connects.load() < 2 && LogClock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            if (runtime_connects.load() < 2 || !g_running.load()) fail_child(69);
+        }
+
         // Closing the supervisor side of the handoff channel cleanly ends the
         // managed wired worker with exit code 0.
         ::close(handoff_parent);
@@ -12124,6 +12226,10 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
     }
     ASSERT_TRUE(WIFEXITED(status)) << "child terminated abnormally, status=" << status;
     EXPECT_EQ(WEXITSTATUS(status), 0) << "child failed at checkpoint " << WEXITSTATUS(status);
+}
+
+TEST(WiredReceiver, ManagedNavigationSendTimeoutRetiresIntentBeforeReopen) {
+    verify_managed_wired_video("ManagedNavigationSendTimeoutRetiresIntentBeforeReopen", false, false, true);
 }
 
 TEST(WiredReceiver, ManagedWiredStartsHiddenAndShowsOnTheSameUsbLink) {

@@ -190,6 +190,9 @@ class WiredSession final {
     // Returns true when a complete message was routed. A transport/reassembly
     // failure is returned typed (and the underlying channel is terminal).
     [[nodiscard]] core::Result<bool> poll_transport();
+    // From a receive checkpoint only. Wake this read with the original
+    // write error, leaving the session cancellation token usable for recovery.
+    void interrupt_receive(Error error) noexcept;
     // Service budget only: idle/incomplete input yields false, not a timeout.
     [[nodiscard]] core::Result<bool> poll_transport(core::Deadline::Clock::time_point until);
 
@@ -306,7 +309,9 @@ class WiredSession final {
     }
 
   private:
-    [[nodiscard]] core::Result<void> notify_navigation_focus(bool phone);
+    void reset_navigation_link() noexcept;
+    enum class NavigationUpdate { policy, release };
+    [[nodiscard]] core::Result<void> notify_navigation_focus(NavigationUpdate update);
     class InputForwarder;
     // Covers encoding and every frame of a message, including write checkpoints.
     struct OutboundScope {
@@ -416,6 +421,8 @@ class WiredSession final {
     std::uint64_t input_sends_{0};
     std::uint64_t input_send_failures_{0};
     std::uint64_t channel_opens_{0};
+    core::DeadlineCancellation* active_receive_{};
+    std::optional<Error> receive_error_;
     bool phone_navigation_focus_{true};
     bool navigation_policy_sent_{true};
     std::optional<bool> navigation_request_;

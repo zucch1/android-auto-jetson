@@ -35,6 +35,8 @@ inline bool drain_worker_status(const std::function<std::string()>& receive, Wor
             sinks.apply.insets_result(insets->id, insets->applied, now);
         } else if (status == tools::kNavigationRequestToken || status == tools::kNavigationReleaseToken) {
             if (sinks.navigation) sinks.navigation(status == tools::kNavigationRequestToken);
+        } else if (status == tools::kNavigationResetToken) {
+            if (sinks.navigation) sinks.navigation(std::nullopt);
         } else if (status == tools::kLinkResetToken) {
             if (sinks.navigation) sinks.navigation(std::nullopt);
             // The old link's stream selection is gone with it (#367 round 9):
