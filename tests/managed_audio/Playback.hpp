@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "Ledger.hpp"
 #include <aa/protocol/Protocol.hpp>
 #include <array>
 #include <cerrno>
@@ -12,24 +13,20 @@
 
 namespace managed {
 namespace p = aa::protocol;
-using Id = std::uint64_t;
 using Bytes = std::vector<std::byte>;
 constexpr std::array roles{p::ChannelRole::media_audio, p::ChannelRole::guidance_audio,
                            p::ChannelRole::system_audio};
 
-struct Totals {
-    Id submitted{}, sent{}, cancelled{}, unsent_records{};
-    // At most one delivery is pending, so cancellation is one contiguous suffix.
-    Id cancelled_role{}, cancelled_epoch{}, cancelled_delivery{}, cancelled_first{};
-};
-
-// Single owner thread. The fixture admits one complete delivery at a time,
-// with space for its start/reset and three terminal records. A blocked
-// consumer must drain and pump before the replay driver can advance.
-class Playback final : public p::MessageSink {
+class Playback final {
+    using Credit = aa::channels::AvDeliveryId;
+    struct Pending {
+        Credit credit;
+        Id epoch, through;
+        Clock::time_point since;
+    };
     enum Kind : unsigned { start = 1, pcm, discontinuity, end };
     struct Stream {
-        Id epoch{}, next{}, last_time{}, last_valid_time{}, delivery{};
+        Id epoch{}, next{}, last_time{}, last_valid_time{}, delivery{}, valid_first{};
     };
     struct Packet {
         Bytes bytes;
@@ -45,7 +42,26 @@ class Playback final : public p::MessageSink {
     Id epoch_{}, delivery_{};
     int fd_{-1};
     unsigned block_{};
-    Totals totals_{};
+    std::array<Stream, 3> admitted_{};
+    std::array<std::deque<Pending>, 3> pending_;
+    Terms terms_{};
+    Ledger ledger_;
+    unsigned window_;
+    bool closing_{}, pause_decode_{};
+    struct Decode {
+        unsigned index;
+        Stream stream;
+        Bytes samples;
+    };
+    std::optional<Decode> decoding_;
+
+    void split(unsigned i, Stream stream, std::span<const std::byte> samples) {
+        while (!samples.empty()) {
+            const auto count = std::min<std::size_t>(block_, samples.size());
+            record(i, stream, pcm, samples.first(count));
+            samples = samples.subspan(count);
+        }
+    }
 
     static void put(Bytes& bytes, Id value, unsigned width) {
         for (unsigned i = 0; i < width; ++i) {
@@ -79,81 +95,185 @@ class Playback final : public p::MessageSink {
     }
 
 public:
-    ~Playback() override { close_streams(); }
-    [[nodiscard]] bool active() const { return fd_ >= 0; }
-    [[nodiscard]] bool ready() const { return active() && queue_.empty(); }
-    [[nodiscard]] Totals totals() const { return totals_; }
+    explicit Playback(unsigned window) : window_(window) {}
+    ~Playback() { disconnect(); }
+    unsigned window() const { return window_; }
+    bool active() const { return fd_ >= 0 && !closing_; }
+    bool healthy() const { return ledger_.fault.empty() && !ledger_.eof; }
+    bool available(unsigned i) const {
+        return active() && healthy() && !decoding_ && pending_[i].size() < window_;
+    }
+    void pause_decode(bool pause) { pause_decode_ = pause; }
+    bool faulted() const { return !ledger_.fault.empty(); }
+    Fields status() {
+        ledger_.stalled = std::any_of(pending_.begin(), pending_.end(), [&](const auto& q) {
+            return !q.empty() && Clock::now() - q.front().since >= std::chrono::milliseconds(terms_.stall_ms);
+        });
+        auto fields = ledger_.describe(closing_);
+        fields["decoding_bytes"] = std::to_string(decoding_ ? decoding_->samples.size() : 0);
+        fields["reserved_bytes"] = std::to_string(closing_ ? 0 : window_ * terms_.frames * 8);
+        return fields;
+    }
 
-    void begin_grant() { totals_ = {}; }
+    void begin_grant(Terms terms) {
+        terms_ = terms;
+        ledger_ = {};
+        closing_ = false;
+    }
+
+    void disconnect() {
+        if (fd_ >= 0) close(std::exchange(fd_, -1));
+    }
 
     int open(unsigned block) {
         int pair[2];
         if (active() || block < 64 || block > 8192 || block % 4 ||
             socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair))
             return -1;
+        // Make pressure reproducible even with a single wired delivery
+        // split into small blocks. Allow one maximum packet plus overhead.
+        const int size = 16384;
+        if (setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size)) {
+            close(pair[0]);
+            close(pair[1]);
+            return -1;
+        }
         fd_ = pair[0];
         block_ = block;
         return pair[1];
     }
 
-    bool pump() {
+    // Drain a bounded batch so a noisy peer cannot starve control calls.
+    void reports() {
+        if (fd_ < 0 || ledger_.eof) return;
+        for (unsigned n = 0; n < 64; ++n) {
+            std::array<unsigned char, 48> bytes{};
+            const auto size = recv(fd_, bytes.data(), bytes.size(), MSG_TRUNC);
+            if (size < 0 && (errno == EAGAIN || errno == EINTR)) return;
+            if (size <= 0) {
+                ledger_.eof = true;
+                return;
+            }
+            std::array<Id, 6> v{};
+            for (unsigned i = 0; i < bytes.size(); ++i)
+                v[i / 8] |= Id{bytes[i]} << (8 * (i % 8));
+            auto it = ledger_.epochs.find(v[0]);
+            if (size != 48 || it == ledger_.epochs.end() ||
+                !it->second.report(v[1], v[2], v[3], v[4], v[5], closing_)) {
+                ledger_.fault.emplace("fault", "invalid_report");
+                return;
+            }
+        }
+    }
+
+    void pump() {
+        if (!healthy() && !closing_) return;
+        if (decoding_) {
+            split(decoding_->index, decoding_->stream, decoding_->samples);
+            decoding_.reset();
+        }
         while (!queue_.empty()) {
             const auto& packet = queue_.front();
             const auto n = send(fd_, packet.bytes.data(), packet.bytes.size(), MSG_NOSIGNAL);
             if (n < 0 && errno == EINTR) continue;
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
-            if (n != static_cast<ssize_t>(packet.bytes.size())) return false;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+            if (n != static_cast<ssize_t>(packet.bytes.size())) {
+                reports();
+                ledger_.eof = true;
+                return;
+            }
             streams_[packet.index] = packet.after;
-            totals_.sent += packet.frames;
+            if (packet.frames) {
+                ledger_.epochs.at(packet.after.epoch).sent += packet.frames;
+                ledger_.queued -= packet.bytes.size() - 48;
+            }
             queue_.pop_front();
         }
-        return true;
     }
 
-    void finish(unsigned index) {
-        auto stream = streams_[index];
-        if (stream.epoch) record(index, stream, end);
-    }
-
-    void close_streams() {
-        if (!active()) return;
-        // Fence PCM before sending terminal markers. After revoke, even
-        // newly available kernel space cannot admit pending samples.
-        for (const auto& packet : queue_) {
-            // A blocked END will be rebuilt below from the same cursor.
-            if (packet.kind == end) continue;
-            ++totals_.unsent_records;
-            if (!packet.frames) continue;
-            if (!totals_.cancelled) {
-                totals_.cancelled_role = packet.index + 1;
-                totals_.cancelled_epoch = packet.after.epoch;
-                totals_.cancelled_delivery = packet.after.delivery;
-                totals_.cancelled_first = packet.after.next - packet.frames;
+    template<class Complete>
+    void replenish(Complete complete) {
+        if (!active() || !healthy()) return;
+        for (auto& q : pending_) {
+            while (!q.empty()) {
+                const auto& item = q.front();
+                if (ledger_.epochs.at(item.epoch).presented < item.through) break;
+                // Every newly issued credit can also need a fresh epoch.
+                const auto unused = roles.size() * window_ - ledger_.outstanding;
+                if (ledger_.epochs.size() + unused >= Ledger::limit) return;
+                // Retire the entire delivery before returning its reserved slot.
+                const auto id = item.credit;
+                q.pop_front();
+                --ledger_.outstanding;
+                if (!complete(id)) {
+                    ledger_.fault.emplace("fault", "ack_failed");
+                    return;
+                }
+                ++ledger_.acks;
             }
-            totals_.cancelled += packet.frames;
         }
+    }
+
+    void finish(unsigned i) {
+        auto& stream = admitted_[i];
+        if (stream.epoch) record(i, stream, end);
+        stream = {};
+    }
+
+    bool drained(unsigned i) const { return pending_[i].empty(); }
+
+    bool close_streams() {
+        reports();
+        closing_ = true;
+        // Never flush unsent PCM during revoke. Rebuild END only for STARTs
+        // the kernel saw, at the exact boundary of the sent prefix.
+        ledger_.unsent_records = queue_.size() + (decoding_ ? 1u : 0u);
+        decoding_.reset();
         queue_.clear();
-        for (unsigned i = 0; i < streams_.size(); ++i) finish(i);
-        (void)pump();
-        totals_.unsent_records += queue_.size();
+        for (unsigned i = 0; i < streams_.size(); ++i) {
+            if (streams_[i].epoch) record(i, streams_[i], end);
+            pending_[i].clear();
+        }
+        pump();
+        ledger_.unsent_records += queue_.size();
         queue_.clear();
         streams_ = {};
-        close(fd_);
-        fd_ = -1;
+        admitted_ = {};
+        ledger_.queued = ledger_.outstanding = 0;
+        // Half-close so the mixer can still return its final watermarks.
+        return fd_ < 0 || shutdown(fd_, SHUT_WR) == 0 || errno == ENOTCONN;
     }
 
-    aa::core::Result<void> on_message(const p::MessageView& message) override {
-        if (!ready()) return aa::Error{aa::ErrorCode::ipc_queue_full};
+    bool can_start(unsigned i, Id timestamp) const {
+        const auto& s = admitted_[i];
+        return ledger_.epochs.size() < Ledger::limit ||
+               (s.epoch && (!timestamp || timestamp >= s.last_valid_time));
+    }
+
+    void oversize(unsigned i, Id timestamp, unsigned frames) {
+        const auto& stream = admitted_[i];
+        const bool reset = timestamp && timestamp < stream.last_valid_time;
+        ledger_.fault = {{"fault", "oversize"}, {"fault.role", std::to_string(i + 1)},
+            {"fault.delivery", std::to_string(++delivery_)},
+            {"fault.epoch", std::to_string(reset || !stream.epoch ? ++epoch_ : stream.epoch)},
+            {"fault.first", std::to_string(reset ? 0 : stream.next)},
+            {"fault.frames", std::to_string(frames)}};
+    }
+
+    aa::core::Result<void> submit(const p::MessageView& message, Credit credit) {
         unsigned i = 0;
         while (i < roles.size() && roles[i] != message.header.channel) ++i;
-        auto samples = message.payload;
-        if (i == roles.size() || samples.empty() || samples.size() > 8192 ||
-            samples.size() % (i == 0 ? 4 : 2)) return aa::Error{aa::ErrorCode::invalid_argument};
-
-        auto stream = streams_[i];
+        const auto samples = message.payload;
         const auto timestamp = message.header.peer_timestamp_us;
+        if (i == roles.size() || !available(i) || !can_start(i, timestamp))
+            return aa::Error{aa::ErrorCode::ipc_queue_full};
+        auto& stream = admitted_[i];
         const bool reset = timestamp && timestamp < stream.last_valid_time;
-        if (timestamp) stream.last_valid_time = timestamp;
+        const auto frames = samples.size() / (i == 0 ? 4 : 2);
+        if (frames > terms_.frames) {
+            oversize(i, timestamp, static_cast<unsigned>(frames));
+            return {}; // Keep the AAP credit pending. No part entered playback.
+        }
         stream.delivery = ++delivery_;
         stream.last_time = timestamp;
         if (reset) record(i, stream, discontinuity);
@@ -162,13 +282,33 @@ public:
             stream.next = 0;
             record(i, stream, start);
         }
-        totals_.submitted += samples.size() / (i == 0 ? 4 : 2);
-        while (!samples.empty()) {
-            const auto count = std::min<std::size_t>(block_, samples.size());
-            record(i, stream, pcm, samples.first(count));
-            samples = samples.subspan(count);
+        auto& e = ledger_.epochs[stream.epoch];
+        e.role = i + 1;
+        if (timestamp) {
+            if (reset) ++e.suspected;
+            else if (stream.last_valid_time) {
+                const auto elapsed = timestamp - stream.last_valid_time;
+                const auto expected = (stream.next - stream.valid_first) * 1000000 / (i ? 16000 : 48000);
+                if (elapsed > expected + 1 || elapsed + 1 < expected) ++e.suspected;
+            }
+            stream.last_valid_time = timestamp;
+            stream.valid_first = stream.next;
         }
-        if (!pump()) return aa::Error{aa::ErrorCode::transport_io};
+        e.submitted += frames;
+        // PCM is already decoded. The fault hook interrupts frame processing
+        // after the first block, retaining the borrowed suffix for the next turn.
+        if (pause_decode_) {
+            auto cursor = stream;
+            const auto count = samples.size() > block_ ? block_ : 0u;
+            if (count) record(i, cursor, pcm, samples.first(count));
+            const auto tail = samples.subspan(count);
+            decoding_.emplace(Decode{i, cursor, Bytes(tail.begin(), tail.end())});
+        } else split(i, stream, samples);
+        stream.next += frames;
+        pending_[i].push_back({credit, stream.epoch, stream.next, Clock::now()});
+        ++ledger_.outstanding;
+        ledger_.queued += samples.size();
+        ledger_.peak = std::max(ledger_.peak, ledger_.queued);
         return {};
     }
 };

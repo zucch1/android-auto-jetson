@@ -40,7 +40,14 @@ def marker(role, timestamp, size):
 def exercise(destination, link):
     bus, other = connection(), connection()
 
+    window = 4 if link == "wireless" else 1
+    capacity = window * 2048 * 8
+    terms = dict(max_frames="2048", capacity_bytes=str(capacity), stall_ms="5", retire_ms="25")
+
     def call(method, signature="", *values, peer=bus, error=None):
+        if method == "GrantResource" and signature == "tstt":
+            signature += "a{ss}"
+            values += (terms,)
         try:
             result, fds = peer.call_with_unix_fd_list_sync(
                 destination, PATH, INTERFACE, method, GLib.Variant(f"({signature})", values),
@@ -80,6 +87,10 @@ def exercise(destination, link):
     call("RefuseResource", "tsts", inc, "audio", want, "busy")
     assert call("GetResources")["audio.state"] == "refused"
     call("GrantResource", "tstt", inc, "audio", want, 0, error="StaleState")
+    for overrides in (dict(capacity_bytes=str(capacity - 1)), dict(stall_ms="0"),
+                      dict(retire_ms="0"), dict(max_frames="2049"), dict(drop="true")):
+        call("GrantResource", "tstta{ss}", inc, "audio", 0, 0, terms | overrides,
+             error="MalformedRequest")
     grant = call("GrantResource", "tstt", inc, "audio", 0, 0)
     args = inc, grant, session
     call("OpenAudio", "tttuu", *args, 1, 64, peer=other, error="PeerUnauthorized")
@@ -95,8 +106,41 @@ def exercise(destination, link):
     def step(role, timestamp, frames, gap=0, **kwargs):
         call("TestStep", "utut", role, timestamp, frames, gap, **kwargs)
 
+    def report(epoch, accepted, presented, dropped=0):
+        sock.sendall(struct.pack("<6Q", epoch, accepted, presented, dropped,
+                                 presented if dropped else 0, presented + dropped if dropped else 0))
+
     def read(*expected):
-        return check(sock.recv(9000), *expected)
+        data = check(sock.recv(9000), *expected)
+        kind, _, epoch, _, first, count, _ = expected
+        if kind == PCM:
+            report(epoch, first + count, first + count)
+        return data
+
+    def stats(number=None):
+        return call("GetGrant", "tst", inc, "audio", grant if number is None else number)
+
+    def retire(proof="drained"):
+        call("ConfirmAudioRetired", "ttts", inc, grant, session, proof)
+        result = stats()
+        assert result["state"] == "released" and result["aa_clean"] == "true"
+        for key in result:
+            if key == "submitted" or key.endswith(".submitted"):
+                prefix = key[:-len("submitted")]
+                assert int(result[key]) == sum(int(result[prefix + field])
+                                               for field in ("presented", "discarded", "unknown"))
+        return result
+
+    def reopen(block=8192):
+        nonlocal grant, sock
+        want = int(call("GetResources")["audio.want_id"])
+        grant = call("GrantResource", "tstt", inc, "audio", want, 0)
+        sock = call("OpenAudio", "tttuu", inc, grant, session, 1, block)
+
+    def revoke():
+        call("RevokeResource", "tst", inc, "audio", grant)
+        assert int(call("GetResources")["session"]) == session
+        call("GrantResource", "tstt", inc, "audio", 0, 0, error="StaleState")
 
     # Guidance alone, split without scaling samples or changing delivery ID.
     step(2, 500, 37)
@@ -141,20 +185,27 @@ def exercise(destination, link):
     call("ReplyAudioFocus", "tttttu", *current, 2)
     call("ReplyAudioFocus", "tttttu", *current, 2, error="StaleState")
     stale = request(4)
-    replacement = call("GrantResource", "tstt", inc, "audio", 0, grant)
+    call("GrantResource", "tstt", inc, "audio", 0, grant, error="StaleState")
+    revoke()
+    call("ConfirmAudioRetired", "ttts", inc, grant, session + 1, "drained", error="StaleState")
+    call("ConfirmAudioRetired", "ttts", inc, grant, session, "drained", peer=other,
+         error="PeerUnauthorized")
+    retire()
     read(END, 1, 3, 3, 4, 0, 0)
     read(END, 2, 2, 2, 1, 0, 200)
     assert sock.recv(1) == b""
     sock.close()
     call("ReplyAudioFocus", "tttttu", *stale, 1, error="StaleState")
     call("OpenAudio", "tttuu", *args, 1, 64, error="StaleState")
-    call("RevokeResource", "tst", inc, "audio", grant, error="StaleState")
+
     status = call("GetGrant", "tst", inc, "audio", grant)
     assert status["state"] == "released" and status["sent"] == status["submitted"] == "44"
     assert status["cancelled"] == status["unsent_records"] == "0"
 
-    grant = replacement
-    sock = call("OpenAudio", "tttuu", inc, grant, session, 1, 9999)
+    reopen(9999)
+    current = request(1)
+    call("ReplyAudioFocus", "tttttu", *stale, 1, error="StaleState")
+    call("ReplyAudioFocus", "tttttu", *current, 1)
     # Recorded A26 arrival intervals, synthetic content time and markers.
     trace = Path(__file__).parents[1] / "fixtures/audio/r1.txt"
     gaps = [0] + list(map(int, trace.read_text().split()))
@@ -167,49 +218,12 @@ def exercise(destination, link):
             read(START, 1, 5, 5, 0, 0, timestamp)
         assert read(PCM, 1, 5, 5 + i, i * 2048, 2048, timestamp) == marker(1, timestamp, 8192)
 
-    # Force EAGAIN twice. First recover all frames, then explicitly cancel.
-    for recover in (True, False):
-        base = count
-        for _ in range(256):
-            step(1, timestamp + count - base + 1, 2048)
-            count += 1
-            if not call("TestPump"):
-                break
-        else:
-            raise AssertionError("socket did not exert backpressure")
-        step(1, timestamp, 2048, error="Busy")
-        # Free a slot even on the revoke path. END must fit, but the
-        # blocked delivery must never become part of its watermark.
-        while i + 1 < (count if recover else base + 1):
-            i += 1
-            source = timestamp + i - base + 1
-            assert read(PCM, 1, 5, 5 + i, i * 2048, 2048, source) == marker(1, source, 8192)
-            if recover:
-                call("TestPump")
-        timestamp += count - base
-    stale = request(2)
-    call("RevokeResource", "tst", inc, "audio", grant)
-    call("ReplyAudioFocus", "tttttu", *stale, 1, error="StaleState")
-    status = call("GetGrant", "tst", inc, "audio", grant)
-    assert int(status["submitted"]) == count * 2048
-    assert int(status["cancelled"]) == 2048 and int(status["unsent_records"]) == 1
-    assert int(status["sent"]) + 2048 == count * 2048
-    while i + 1 < count - 1:
-        i += 1
-        source = timestamp - (count - 1 - i)
-        assert read(PCM, 1, 5, 5 + i, i * 2048, 2048, source) == marker(1, source, 8192)
-    read(END, 1, 5, 5 + i, (i + 1) * 2048, 0, timestamp - 1)
+    assert call("TestPump")
+    assert int(stats()["acks"]) == count
+    revoke()
+    read(END, 1, 5, 4 + count, count * 2048, 0, timestamp)
     assert sock.recv(1) == b""
-
-    def cancelled(summary, role, epoch, delivery, first, frames):
-        assert int(summary["cancelled"]) == frames
-        assert int(summary["cancelled.role"]) == role
-        assert int(summary["cancelled.epoch"]) == epoch
-        assert int(summary["cancelled.delivery"]) == delivery
-        assert int(summary["cancelled.first"]) == first
-        assert int(summary["submitted"]) == int(summary["sent"]) + frames
-
-    cancelled(status, 1, 5, 5 + count - 1, (count - 1) * 2048, 2048)
+    assert int(retire()["presented"]) == count * 2048
     sock.close()
     raised = call("ReleaseAll", "t", inc)
     assert raised > barrier and raised == call("ReleaseAll", "t", inc)
@@ -240,61 +254,196 @@ def exercise(destination, link):
         step(2, 0, 0)
         read(END, 2, epoch, delivery + 2, first + 1, 0, final)
         delivery += 3
-    grant = call("GrantResource", "tstt", inc, "audio", 0, grant)
+    revoke()
     assert sock.recv(1) == b""
+    assert retire()["presented"] == "6"
     sock.close()
-    sock = call("OpenAudio", "tttuu", inc, grant, session, 1, 64)
 
-    # Fill with identical 64-byte blocks, then free exactly as many
-    # slots as needed for the pending block and a chosen PCM prefix.
-    for prefix in (0, 1):
-        epoch_id = 9 + 2 * prefix
-        step(1, 700, 16)
-        read(START, 1, epoch_id, delivery, 0, 0, 700)
-        read(PCM, 1, epoch_id, delivery, 0, 16, 700)
-        for n in range(1, 4097):
-            step(1, 700, 16)
-            if not call("TestPump"):
-                break
-        else:
-            raise AssertionError("socket did not exert backpressure")
+    # Fill each per-role window, kernel and AA queue. One partial output
+    # report or a fully accepted delivery cannot release a delivery credit.
+    reopen(64)
+    for role in (1, 2, 3):
+        for n in range(window):
+            step(role, 900 + n, 2048)
+        step(role, 1000, 1, error="Busy")
+    time.sleep(.01)
+    before = stats()
+    assert int(before["outstanding"]) == 3 * window and before["pressure"] == "stall"
+    assert 0 < int(before["queued_bytes"]) <= int(before["peak_bytes"]) <= capacity
+    assert before["acks"] == "0" and before["cancelled"] == "0"
+    assert int(before["reserved_bytes"]) == capacity
+    start = time.monotonic()
+    stale = request(2)
+    assert time.monotonic() - start < 1
+    for role in (1, 2, 3):
+        epoch = 8 + role
+        width = 4 if role == 1 else 2
+        for n in range(window):
+            if not n:
+                read(START, role, epoch, delivery, 0, 0, 900)
+            data = bytearray()
+            for offset in range(0, 2048, 64 // width):
+                call("TestPump")
+                data.extend(check(sock.recv(9000), PCM, role, epoch, delivery,
+                                  n * 2048 + offset, 64 // width, 900 + n))
+            assert data == marker(role, 900 + n, 2048 * width)
+            through = (n + 1) * 2048
+            report(epoch, through, through - 1)
+            call("TestPump")
+            assert int(stats()["acks"]) == (role - 1) * window + n
+            report(epoch, through, through)
+            call("TestPump")
+            assert int(stats()["acks"]) == (role - 1) * window + n + 1
+            delivery += 1
+    assert stats()["queued_bytes"] == "0"
+    revoke()
+    assert int(retire()["presented"]) == 3 * window * 2048
+    sock.close()
 
-        def media_block(index):
-            assert read(PCM, 1, epoch_id, delivery + index, index * 16, 16, 700) == marker(1, 700, 64)
+    # Revoke with a split delivery blocked in the socket. No suffix flush.
+    reopen(64)
+    step(1, 1000, 2048)
+    sent = int(stats()["sent"])
+    assert 0 < sent < 2048
+    read(START, 1, 12, delivery, 0, 0, 1000)
+    for offset in range(0, sent, 16):
+        check(sock.recv(9000), PCM, 1, 12, delivery, offset, 16, 1000)
+    report(12, sent, 5)
+    revoke()
+    read(END, 1, 12, delivery, sent, 0, 1000)
+    assert sock.recv(1) == b""
+    report(12, sent, 5, sent - 5)
+    result = retire("cancelled")
+    assert result["epoch.12.output_cancel"] == f"5-{sent}"
+    assert result["epoch.12.aa_cancel"] == f"{sent}-2048"
+    assert result["discarded"] == "2043" and result["unknown"] == "0"
+    sock.close()
 
-        for index in range(1, 2 + prefix):
-            media_block(index)
-        assert call("TestPump")
-        # No room for guidance START, or room for only half a media delivery.
-        step(1 if prefix else 2, 800, 32)
-        assert not call("TestPump")
-        for index in range(2 + prefix, n + 1):
-            media_block(index)
-        delivery += n + 1
-        if prefix:
-            assert read(PCM, 1, epoch_id, delivery, (n + 1) * 16, 16, 800) == marker(1, 800, 64)
-        call("RevokeResource", "tst", inc, "audio", grant)
-        first = (n + 1 + prefix) * 16
-        read(END, 1, epoch_id, delivery - 1 + prefix, first, 0, 800 if prefix else 700)
-        assert sock.recv(1) == b""
+    reopen(64)
+    call("TestBeginDecode", "utut", 2, 2000, 777, 0)
+    assert stats()["queued_bytes"] == "1554" and stats()["decoding_bytes"] == "1490"
+    revoke()
+    assert sock.recv(1) == b""
+    time.sleep(.04)
+    assert stats()["state"] == "unproven"
+    call("GrantResource", "tstt", inc, "audio", 0, 0, error="StaleState")
+    assert retire("cancelled")["epoch.13.aa_cancel"] == "0-777"
+    sock.close()
+
+    reopen()
+    step(1, 3000, 2049, error="ProtocolFault")
+    step(1, 3001, 1, error="Busy")
+    fault = stats()
+    assert fault["fault"] == "oversize" and fault["fault.frames"] == "2049"
+    assert fault["fault.first"] == fault["sent"] == fault["submitted"] == fault["acks"] == "0"
+    revoke()
+    assert sock.recv(1) == b""
+    retire()
+    sock.close()
+
+    # Transfer the endpoint to a separate mixer. Kill it after receipt and
+    # before reporting. Even a subsequent cancellation proof cannot reclassify it.
+    reopen()
+    child = """
+import socket, sys, time
+s = socket.socket(fileno=int(sys.argv[1]))
+s.settimeout(2)
+assert len(s.recv(9000)) == 48
+assert len(s.recv(9000)) == 48 + 400
+print("received", flush=True)
+time.sleep(5)
+"""
+    with subprocess.Popen([sys.executable, "-c", child, str(sock.fileno())],
+                          pass_fds=[sock.fileno()], stdout=subprocess.PIPE) as mixer:
         sock.close()
-        status = call("GetGrant", "tst", inc, "audio", grant)
-        assert int(status["sent"]) == first
-        if prefix:
-            cancelled(status, 1, epoch_id, delivery, first, 16)
-        else:
-            cancelled(status, 2, epoch_id + 1, delivery, 0, 32)
-        delivery += 1
-        want = int(call("GetResources")["audio.want_id"])
-        grant = call("GrantResource", "tstt", inc, "audio", want, 0)
-        sock = call("OpenAudio", "tttuu", inc, grant, session, 1, 64)
+        try:
+            step(1, 4000, 100)
+            assert mixer.stdout.readline() == b"received\n"
+        finally:
+            mixer.kill()
+    assert not call("TestPump")
+    assert stats()["pressure"] == "eof"
+    step(1, 4001, 1, error="Busy")
+    revoke()
+    assert stats()["state"] == "unproven"
+    call("ConfirmAudioRetired", "ttts", inc, grant, session, "drained", error="StaleState")
+    lost = retire("cancelled")
+    assert lost["unknown"] == "100" and lost["epoch.15.unreported"] == "0-100"
+    old = grant
+    reopen()
+    call("ConfirmAudioRetired", "ttts", inc, old, session, "cancelled", error="StaleState")
+    restarted = """
+import socket, struct, sys
+s = socket.socket(fileno=int(sys.argv[1]))
+s.settimeout(2)
+assert struct.unpack("<BBBBIIIQQQQ", s.recv(9000))[7] == 16
+assert s.recv(9000)[48:] == bytes((i + 5001) % 256 for i in range(40))
+s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
+"""
+    with subprocess.Popen([sys.executable, "-c", restarted, str(sock.fileno())],
+                          pass_fds=[sock.fileno()]) as mixer:
+        step(1, 5000, 10)
+        assert mixer.wait(timeout=4) == 0
+    assert call("TestPump") and stats()["acks"] == "1" and stats(old) == lost
+    revoke()
+    assert retire()["presented"] == "10"
+    sock.close()
+    # A live discard or overclaim is a protocol fault and cannot buy credit.
+    for epoch, invalid in ((17, (10, 9, 1)), (18, (11, 11, 0))):
+        reopen()
+        step(1, 6000, 10)
+        sock.recv(9000)
+        sock.recv(9000)
+        report(epoch, *invalid)
+        assert not call("TestPump")
+        result = stats()
+        assert result["fault"] == "invalid_report" and result["acks"] == "0"
+        assert result["presented"] == result["dropped"] == "0"
+        revoke()
+        assert retire("cancelled")["unknown"] == "10"
+        sock.close()
+
+    # Stop before epoch metadata would exceed the grant's fixed bound.
+    reopen()
+    for n in range(64):
+        try:
+            step(1, 1000 - n, 1)
+        except GLib.Error as exc:
+            assert Gio.DBusError.get_remote_error(exc) == INTERFACE + ".Error.Busy"
+            break
+        if n:
+            assert HEADER.unpack(sock.recv(9000))[1] == RESET
+        assert HEADER.unpack(sock.recv(9000))[1] == START
+        assert HEADER.unpack_from(sock.recv(9000))[1] == PCM
+        report(19 + n, 1, 1)
+    else:
+        raise AssertionError("epoch reservation exhausted")
+    assert n == 64 - 2 * window
+    revoke()
+    assert int(retire()["presented"]) == n
+    sock.close()
+
+    reopen()
     stale = request(1)
+    if link == "wired":
+        # A successful controller confirmation alone cannot prove AA cleanup.
+        call("TestFailNextSend")
+        revoke()
+        call("ConfirmAudioRetired", "ttts", inc, grant, session, "cancelled")
+        assert stats()["state"] == "unproven" and stats()["aa_clean"] == "false"
+        call("GrantResource", "tstt", inc, "audio", 0, 0, error="StaleState")
     bus.close_sync()
     assert sock.recv(1) == b""
     sock.close()
     assert call("RegisterConsumer", "s", other.get_unique_name(), peer=other) > registration
     call("ReplyAudioFocus", "tttttu", *stale, 1, peer=other, error="StaleState")
-    assert int(call("GetResources", peer=other)["barrier"]) > raised
+    state = call("GetResources", peer=other)
+    assert int(state["barrier"]) > raised and state["audio.state"] == "unproven"
+    call("ConfirmAudioRetired", "ttts", inc, grant, session, "cancelled",
+         peer=other, error="StaleState")
+    call("ResumeGrants", "tt", inc, int(state["barrier"]), peer=other)
+    want = int(call("GetResources", peer=other)["audio.want_id"])
+    call("GrantResource", "tstt", inc, "audio", want, 0, peer=other, error="StaleState")
     call("UnregisterConsumer", peer=other)
 
 

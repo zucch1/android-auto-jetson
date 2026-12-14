@@ -815,7 +815,8 @@ name printed on stdout at the receiver path and interface. The fixture claims
 no production name. Its introspection describes only this provisional subset.
 
 1. Read `GetExtendedCapabilities` for `resources.mode=managed`, decimal
-   `resources.incarnation`, `resources.audio=true` and `audio.experimental.pcm=1`.
+   `resources.incarnation`, `resources.audio=true`, `audio.experimental.pcm=1`
+   and `audio.experimental.retirement=1`.
    Register once with `RegisterConsumer(s)` using the caller's unique bus name.
    The same-UID owner alone can use subsequent calls. Keep that connection
    alive independently of the UI. Unregister or disconnect closes the streams,
@@ -827,18 +828,20 @@ no production name. Its introspection describes only this provisional subset.
    without changing the session, want or grant. Older generations fail.
    `ReleaseAll(incarnation) → barrier` fences
    audio and returns the same generation until resumed.
-3. Use `GrantResource(incarnation, "audio", want_id, replaces) → grant`.
+3. Use `GrantResource(incarnation, "audio", want_id, replaces, terms) → grant`.
    Numbers are unsigned 64-bit. Match both current numbers, using zero for
    absent values. `RefuseResource(incarnation, "audio", want_id, reason)` consumes
-   a nonzero want with a §2.6 refusal reason. Replacement retires the old fd
-   and pending focus request first. `RevokeResource(incarnation, "audio", grant)`
-   sends unsolicited loss, closes delivery and leaves the simulated link up.
+   a nonzero want with a §2.6 refusal reason. Only an unopened grant can be
+   replaced directly. For an open endpoint, explicitly revoke and prove
+   retirement before requesting a fresh grant. `RevokeResource(incarnation,
+   "audio", grant)` fences delivery and pending focus replies, sends unsolicited
+   loss on the simulated link, stops the audio channels and keeps AAP up.
 4. `OpenAudio(incarnation, grant, session, version, max_bytes) → (h,u,u)` accepts
    version 1 and a payload limit of at least 64 bytes (both uint32). The reply
    carries one connected nonblocking AF_UNIX SOCK_SEQPACKET fd by SCM_RIGHTS,
    version and accepted bytes (rounded down to four, capped at 8192). One open
    per grant. Only the controller may transfer this endpoint privately to the mixer.
-   Discard old endpoints on replacement, including bytes already in the kernel.
+   Never transfer an old endpoint into the next grant.
 5. Subscribe before driving focus. The unicast `AudioFocusRequested(tttttus)`
    carries incarnation, registration, session, grant, request ID, AAP request
    type and stream `unknown`. Answer the latest request once with
@@ -860,28 +863,80 @@ It repeats the last accepted delivery and time at the next sent frame index,
 excluding any cancelled suffix. Role 1 is 48 kHz stereo media,
 2 and 3 are 16 kHz mono guidance and system. No speech, calls or capture.
 
-The fake phone accepts `TestStep(utut)` with role, source microseconds, frames
-(1–2048, zero stops the role) and dispatch gap in nanoseconds. It generates
-byte i as (i + role + source microseconds) modulo 256. `TestFocus(u)` injects
-a phone request. Both use the shared receiver session with scripted transport
-and cipher. The wireless test replays all 42,667 dispatches from
-`tests/fixtures/audio/r1.txt` on a manual clock. The recording contains timing
-only. The wired test uses a short prefix.
+#### Capacity and credit
 
-Drain concurrently and call `TestPump() → b` until ready before advancing
-after a stall. The fixture reserves one bounded delivery plus control records.
-A busy step admits nothing. `GetGrant(incarnation, "audio", grant) → a{ss}`
-retains the current and last 64 retired results for this registration. Check
-`submitted = sent + cancelled` in frames at teardown and `unsent_records`
-for any incomplete close. The single pending delivery can leave one cancelled
-range. When `cancelled` is nonzero, `cancelled.role`, `cancelled.epoch` and
-`cancelled.delivery` identify it, starting at `cancelled.first` for `cancelled`
-frames. IDs are reserved even if the START never reached the socket.
-Sent means kernel acceptance only. Released covers
-only simulated receiver cleanup. Real output retirement proof, live credits,
-terms and deadlines, crash recovery, general grants, shared presentation time,
-mixing policy and bench qualification remain open. This experiment makes
-no presentation, latency or lossless playback claim.
+The controller supplies exactly four positive decimal uint32 values in
+`terms` (`a{ss}`). Unknown, missing or duplicate terms fail the grant.
+
+| Term | Fixture meaning |
+|---|---|
+| `max_frames` | Maximum frames per AAP delivery, up to 2048. Independent of socket block size. |
+| `capacity_bytes` | Decoded PCM budget. Must cover `max_frames × (4 + 2 + 2) × window`. |
+| `stall_ms` | Age of an outstanding delivery at which to report a stall. Never authorizes loss. |
+| `retire_ms` | Monotonic time from first revoke to missing-proof state. Retries never extend it. |
+
+Before AAP READY, reserve one full window for each role (wired 1, wireless
+4). Each slot holds one delivery through PCM handling, block splitting,
+socket, consumer and output. A send advances only `sent`. Only presentation
+through the last frame of that delivery can return its slot via an AAP ACK.
+The fixture reserves metadata for a possible timestamp reset on every credit
+and stops replenishing before exceeding 64 epochs per grant. Socket buffers,
+framing and script transport scratch are separate from the PCM budget. No
+live grant permits expiry, catch-up discard or cancellation. On stall drain
+the consumer and pump. On EOF admission stays fenced until explicit revoke
+or session end. Oversize input stops credit with `ProtocolFault`. The rejected
+range is outside submitted PCM and recorded whole in `fault.role`,
+`fault.epoch`, `fault.delivery`, `fault.first` and `fault.frames`.
+
+#### Reports and retirement
+
+Send cumulative reports on the same socket, one packet of six little-endian
+uint64 values in order — epoch, accepted, presented, dropped, gap first,
+gap end. Accepted counts the contiguous prefix received by the consumer,
+presented counts the prefix rendered (including zero gain), dropped counts
+an explicitly cancelled output suffix. Counts never decrease. Accepted cannot
+exceed sent. Both gap values are zero until a drop. Only after revoke or
+session end can output cancellation extend the single half-open gap
+`[presented, presented + dropped)` within accepted frames. A bad report
+stops credit. Timestamp jumps count only as suspected gaps.
+
+Read until EOF on revoke. END is best effort under pressure. The receiver
+shuts down its write direction and retains the return path for final reports.
+After sending those reports, the registered controller calls
+`ConfirmAudioRetired(incarnation, grant, session, "drained" | "cancelled")`.
+Drained requires every sent frame presented. Cancellation proves quiescence
+only. It cannot convert a lost report into a known discard. The receiver also
+requires successful focus loss, channel stops and stream closure. Until both
+sides prove retirement, the hold blocks grants. It is `revoking` while waiting
+and `unproven` on deadline, proof loss or failed AA cleanup. Late matching
+confirmation is allowed. Losing the registration with an unresolved hold
+leaves this fixture blocked. Cross-registration baseline recovery is deferred.
+
+`GetGrant(incarnation, "audio", grant) → a{ss}` keeps the current or closing
+hold and last 64 released summaries for the registration, including after EOF.
+Read `submitted`, `sent`, `accepted`, `presented`, `dropped` in frames, also
+under `epoch.<id>.` with role and suspected gap count. At retirement each
+epoch and the total reconcile `submitted = presented + discarded + unknown`.
+Nonempty half-open ranges use `first-end` with causes `output_cancel`,
+`unreported` (unknown, including process loss) and `aa_cancel` (unsent).
+`cancelled` counts AA cancellations only. `unsent_records` includes control
+records. `pressure`, `outstanding`, `acks`, `reserved_bytes`, `queued_bytes`
+and `peak_bytes` expose backpressure and memory bounds.
+
+#### Replay controls
+
+The fake phone accepts `TestStep(utut)` with role, source microseconds, frames
+(zero stops a drained role) and dispatch gap in nanoseconds. It generates
+byte i as (i + role + source microseconds) modulo 256. A busy step admits
+nothing. `TestPump() → b` processes reports and pending writes and indicates
+media credit availability. `TestBeginDecode(utut)` pauses PCM processing
+before sending, `TestFocus(u)` injects a phone request and `TestFailNextSend()`
+injects a scripted transport failure. The wireless test replays all 42,667
+dispatches from `tests/fixtures/audio/r1.txt` on a manual clock. The recording
+contains timing only. The wired test uses a short prefix. A separate mixer
+process exercises death and restart. Simulated presentation tests bookkeeping
+only. Real output, shared content time, latency, physical loss and the choice
+of transport still require qualification.
 
 ---
 
