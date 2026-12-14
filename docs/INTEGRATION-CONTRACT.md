@@ -791,6 +791,98 @@ Normative replacement rules live in `docs/system-helper.md` (Section "System bus
   - Infotainment owns system-wide audio focus, volume, and output routing, and arbitrates AA audio at the PipeWire/WirePlumber layer (mute, duck, cork, or route AA's `pulsesink` stream).
   - Contract `1.3.0` stops the projection session on either transport, including standalone wired projection with the control bus enabled. The control reply accepts the stop request. Session teardown closes media asynchronously. Standalone wired with the control bus ends the session but keeps running: the bus name and the registration stay, `ListPhones` and `ForgetPhone` keep working, and the next `StartProjection` opens a new session with the attached phone. `UnregisterConsumer` or loss of the consumer's name after a `StartProjection` ends the session the same way; a consumer that never called `StartProjection` keeps the pre-`1.3.0` behaviour of projecting while the phone is attached. The packaged supervisor also stays available for another start. Use infotainment's PipeWire mute or routing policy for immediate focus changes.
 
+### Experimental managed audio replay (#235, #269)
+
+Only the uninstalled host fixture in `tests/managed_audio/main.cpp` implements this
+experiment. The production gate in [resource handoff §7](resource-handoff.md#7-migration-in-small-prs-p)
+still requires rows 2–9. The packaged receivers, their local focus policy, mixed
+Pulse output, frozen capability map and receiver 1.14 XML remain unchanged.
+The replay target has no audio router or output backend. It never falls back
+to Pulse, including on denial, socket failure or registration loss.
+
+With the usual host dependencies, staged GoogleTest archive and Python GI
+bindings for Gio, run the following on a laptop.
+
+```sh
+cmake --preset host-dev -DAA_TEST_MANAGED_AUDIO=ON
+cmake --build --preset host-dev --target aa-managed-audio-replay
+ctest --preset host-dev -R '^managed_audio_'
+```
+
+For another test grantor, run `aa-managed-audio-replay wired` or
+`aa-managed-audio-replay wireless` on a private session bus. Address the unique
+name printed on stdout at the receiver path and interface. The fixture claims
+no production name. Its introspection describes only this provisional subset.
+
+1. Read `GetExtendedCapabilities` for `resources.mode=managed`, decimal
+   `resources.incarnation`, `resources.audio=true` and `audio.experimental.pcm=1`.
+   Register once with `RegisterConsumer(s)` using the caller's unique bus name.
+   The same-UID owner alone can use subsequent calls. Keep that connection
+   alive independently of the UI. Unregister or disconnect closes the streams,
+   retires the session and raises a fresh barrier.
+2. Read `GetResources() → a{ss}` for `barrier`, `session`, `audio.state`,
+   `audio.want_id`, `audio.grant` and `audio.reason`. Call
+   `ResumeGrants(incarnation, barrier)` with the raised generation and read again.
+   This starts the simulated link. Retrying the current generation succeeds
+   without changing the session, want or grant. Older generations fail.
+   `ReleaseAll(incarnation) → barrier` fences
+   audio and returns the same generation until resumed.
+3. Use `GrantResource(incarnation, "audio", want_id, replaces) → grant`.
+   Numbers are unsigned 64-bit. Match both current numbers, using zero for
+   absent values. `RefuseResource(incarnation, "audio", want_id, reason)` consumes
+   a nonzero want with a §2.6 refusal reason. Replacement retires the old fd
+   and pending focus request first. `RevokeResource(incarnation, "audio", grant)`
+   sends unsolicited loss, closes delivery and leaves the simulated link up.
+4. `OpenAudio(incarnation, grant, session, version, max_bytes) → (h,u,u)` accepts
+   version 1 and a payload limit of at least 64 bytes (both uint32). The reply
+   carries one connected nonblocking AF_UNIX SOCK_SEQPACKET fd by SCM_RIGHTS,
+   version and accepted bytes (rounded down to four, capped at 8192). One open
+   per grant. Only the controller may transfer this endpoint privately to the mixer.
+   Discard old endpoints on replacement, including bytes already in the kernel.
+5. Subscribe before driving focus. The unicast `AudioFocusRequested(tttttus)`
+   carries incarnation, registration, session, grant, request ID, AAP request
+   type and stream `unknown`. Answer the latest request once with
+   `ReplyAudioFocus(tttttu)` using the same five IDs and an AAP focus state
+   (1–7). A new request supersedes the previous one. Navigation focus stays
+   independent.
+
+Each packet has a 48-byte little-endian header. The fields in order are
+four uint8 values (version, kind, role, timestamp valid), three uint32 values
+(rate in Hz, channels, frame count), then four uint64 values (epoch, delivery ID,
+first frame, source microseconds). Kind 1 starts an epoch at its first delivery,
+2 carries interleaved S16LE, 3 marks a backwards timestamp before a fresh
+epoch, and 4 ends the stream. Only PCM has a nonzero count and payload.
+Ranges are half-open and start at zero per epoch. Blocks of a delivery share
+its ID and original phone time. Zero time is unknown. Compare the next valid
+time with the last valid time for that role across any unknowns. A discontinuity
+closes the previous epoch. END is only due for a START accepted by the kernel.
+It repeats the last accepted delivery and time at the next sent frame index,
+excluding any cancelled suffix. Role 1 is 48 kHz stereo media,
+2 and 3 are 16 kHz mono guidance and system. No speech, calls or capture.
+
+The fake phone accepts `TestStep(utut)` with role, source microseconds, frames
+(1–2048, zero stops the role) and dispatch gap in nanoseconds. It generates
+byte i as (i + role + source microseconds) modulo 256. `TestFocus(u)` injects
+a phone request. Both use the shared receiver session with scripted transport
+and cipher. The wireless test replays all 42,667 dispatches from
+`tests/fixtures/audio/r1.txt` on a manual clock. The recording contains timing
+only. The wired test uses a short prefix.
+
+Drain concurrently and call `TestPump() → b` until ready before advancing
+after a stall. The fixture reserves one bounded delivery plus control records.
+A busy step admits nothing. `GetGrant(incarnation, "audio", grant) → a{ss}`
+retains the current and last 64 retired results for this registration. Check
+`submitted = sent + cancelled` in frames at teardown and `unsent_records`
+for any incomplete close. The single pending delivery can leave one cancelled
+range. When `cancelled` is nonzero, `cancelled.role`, `cancelled.epoch` and
+`cancelled.delivery` identify it, starting at `cancelled.first` for `cancelled`
+frames. IDs are reserved even if the START never reached the socket.
+Sent means kernel acceptance only. Released covers
+only simulated receiver cleanup. Real output retirement proof, live credits,
+terms and deadlines, crash recovery, general grants, shared presentation time,
+mixing policy and bench qualification remain open. This experiment makes
+no presentation, latency or lossless playback claim.
+
 ---
 
 ## 8. HFP Precondition

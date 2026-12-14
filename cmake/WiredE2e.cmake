@@ -327,3 +327,17 @@ unset(AA_WIRED_SOURCES)
 unset(AA_WIRED_TEST_SOURCES)
 unset(AA_WIRED_LINK)
 unset(AA_WIRED_WARN_TARGETS)
+
+option(AA_TEST_MANAGED_AUDIO "Build the private-bus managed audio replay fixture" OFF)
+if(AA_TEST_MANAGED_AUDIO AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(aa-managed-audio-replay tests/managed_audio/main.cpp)
+    target_compile_features(aa-managed-audio-replay PRIVATE cxx_std_20)
+    target_compile_options(aa-managed-audio-replay PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Werror)
+    target_link_libraries(aa-managed-audio-replay PRIVATE aa_wired PkgConfig::AA_GIO)
+    foreach(link wired wireless)
+        add_test(NAME managed_audio_${link} COMMAND dbus-run-session --
+            "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/managed_audio/consumer.py"
+            $<TARGET_FILE:aa-managed-audio-replay> ${link})
+        set_tests_properties(managed_audio_${link} PROPERTIES TIMEOUT 180)
+    endforeach()
+endif()

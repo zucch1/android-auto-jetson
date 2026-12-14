@@ -742,14 +742,14 @@ core::Result<void> WiredSession::handle_control(std::span<const std::byte> paylo
         }
         const auto request = protocol::decode_audio_focus_request(payload);
         if (!request) { return request.error(); }
+        if (config_.on_audio_focus) {
+            // The owner will answer on this thread after checking the grant.
+            // A failed relay must never fall through to a local gain.
+            return config_.on_audio_focus(request.value().type);
+        }
         const auto state = request.value().type == protocol::AudioFocusRequestType::release
             ? protocol::AudioFocusState::loss : protocol::AudioFocusState::gain;
-        auto encoded = protocol::encode(protocol::AudioFocusNotification{state, false});
-        if (!encoded) { return encoded.error(); }
-        if (auto sent = send_frames(std::move(encoded).value(), true); !sent) {
-            return sent.error();
-        }
-        return {};
+        return send_audio_focus({state, false});
     }
     case protocol::ControlMessageId::nav_focus_request: {
         if (!authenticated()) {
@@ -1219,6 +1219,14 @@ core::Result<void> WiredSession::notify_navigation_focus(NavigationUpdate update
     // Cache exactly what reached this link. A release only acknowledges
     // the phone's intent and says nothing about the next grant.
     if (update == NavigationUpdate::policy) navigation_policy_sent_ = phone;
+    return {};
+}
+
+core::Result<void> WiredSession::send_audio_focus(protocol::AudioFocusNotification notification) {
+    if (!authenticated()) return Error{ErrorCode::transport_unauthorized_peer};
+    auto encoded = protocol::encode(notification);
+    if (!encoded) return encoded.error();
+    if (auto sent = send_frames(std::move(encoded).value(), true); !sent) return sent.error();
     return {};
 }
 

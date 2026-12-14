@@ -74,6 +74,7 @@ class ScriptedTransport final : public aa::transport::Transport {
     }
 
     void push_inbound(std::vector<std::byte> frame) { inbound_.push_back(std::move(frame)); }
+    void clear_sent() { sent_.clear(); }
     void fail_send_at(std::optional<std::size_t> index) { fail_send_at_ = index; }
 
     [[nodiscard]] std::size_t sent_count() const noexcept { return sent_.size(); }
