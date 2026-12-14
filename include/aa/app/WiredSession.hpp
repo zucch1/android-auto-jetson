@@ -90,6 +90,8 @@ struct WiredSessionConfig final {
     // this session's service discovery, in its primary stream's pixels (#221).
     std::function<void(const config::Screen&)> on_screen_advertised{};
     channels::AvSink::AckObserver on_av_ack{};
+    // Owner-thread policy seam. Empty preserves the local standalone policy.
+    std::function<core::Result<void>(protocol::AudioFocusRequestType)> on_audio_focus{};
 };
 
 class WiredSession final {
@@ -253,6 +255,7 @@ class WiredSession final {
     [[nodiscard]] bool video_projecting() const noexcept;
     [[nodiscard]] std::optional<protocol::VideoProfile> selected_video_profile() const noexcept;
     [[nodiscard]] bool has_video_start_hook() const noexcept { return static_cast<bool>(config_.on_video_start); }
+    [[nodiscard]] core::Result<void> send_audio_focus(protocol::AudioFocusNotification notification);
     // Session thread only. Call each turn to flush a pre-auth or deferred change.
     [[nodiscard]] core::Result<void> sync_navigation_focus(bool phone);
     [[nodiscard]] std::optional<bool> take_navigation_request() noexcept {

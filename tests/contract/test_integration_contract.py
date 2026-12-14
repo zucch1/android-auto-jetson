@@ -68,6 +68,8 @@ COPIED_FILES = (
     "src/display/qt_adapter/ProjectionWidget.cpp",
     "src/helper/SystemHelper.cpp",
     "src/app/WiredSession.cpp",
+    "tests/managed_audio/main.cpp",
+    "tests/fixtures/audio/r1.txt",
     "packaging/systemd/aa-system-helper.service",
     "packaging/systemd/aa-receiver.service",
     "packaging/dbus/org.custom.AndroidAutoSystemHelper.conf",
