@@ -113,7 +113,7 @@ class Playback final {
     }
 
 public:
-    Timeline timeline;
+    Timeline timeline{[this] { return timing_live(); }};
     bool timed() const { return version_ == 2; }
     explicit Playback(unsigned window) : window_(window) {}
     ~Playback() { disconnect(); }
@@ -125,17 +125,19 @@ public:
     }
     void pause_decode(bool pause) { pause_decode_ = pause; }
     bool faulted() const { return !ledger_.fault.empty(); }
-    Fields status() {
+    bool timing_live() {
+        const auto now = Clock::now();
         ledger_.stalled = std::any_of(pending_.begin(), pending_.end(), [&](const auto& q) {
-            return !q.empty() && Clock::now() - q.front().since >= std::chrono::milliseconds(terms_.stall_ms);
+            return !q.empty() && now - q.front().since >= std::chrono::milliseconds(terms_.stall_ms);
         });
+        return active() && healthy() && !ledger_.stalled && !backlog_;
+    }
+    Fields status() {
+        const bool live = timeline.refresh();
         auto fields = ledger_.describe(closing_);
         fields["decoding_bytes"] = std::to_string(decoding_ ? decoding_->samples.size() : 0);
         fields["reserved_bytes"] = std::to_string(closing_ ? 0 : window_ * terms_.frames * 8);
-        if (timed()) {
-            if (ledger_.stalled) timeline.stall();
-            timeline.describe(fields, active() && healthy() && !backlog_);
-        }
+        if (timed()) timeline.describe(fields, live);
         return fields;
     }
 
@@ -176,6 +178,8 @@ public:
     // Ordinary calls yield after one batch. Confirmation must observe an
     // empty return path, even if sending END failed in the other direction.
     bool reports(std::optional<Clock::time_point> until = {}) {
+        // Fence old ranges before a late watermark can retire a stalled credit.
+        if (timed()) timeline.refresh();
         backlog_ = false;
         if (fd_ < 0) return true;
         for (unsigned n = 0; until ? Clock::now() < *until : n < 64; ++n) {

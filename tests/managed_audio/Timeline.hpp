@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
+#include <functional>
 #include <optional>
 
 namespace managed {
@@ -77,6 +78,7 @@ struct Range {
 };
 
 class Timeline final : public aa::protocol::MessageSink {
+    std::function<bool()> live_;
     struct Route {
         std::deque<Range> schedules;
         Range observed{};
@@ -113,7 +115,7 @@ class Timeline final : public aa::protocol::MessageSink {
     // The fixture displays the latest frame. When advancing over its
     // deadline, recheck validity at that instant, even on a large tick.
     void present(Id until) {
-        if (painted_) return;
+        if (!refresh() || painted_) return;
         const auto due = target(video_content(), now_);
         if (!due) return;
         if (*due > arrived_ + cap && !counted_) {
@@ -140,7 +142,15 @@ public:
         clock_.reset();
     }
     void lighting(Id content) { cue_ = content; }
-    void stall() { routes_ = {}; }
+    explicit Timeline(std::function<bool()> live) : live_(std::move(live)) {}
+
+    // Host pressure can expire a schedule even while manual time stands
+    // still. Keep generation fences, but never revive pre-stall ranges.
+    bool refresh() {
+        if (live_()) return true;
+        routes_ = {};
+        return false;
+    }
     void advance(Id gap) {
         present(now_ + gap);
         now_ += gap;
@@ -184,6 +194,7 @@ public:
             output >= through || start >= stop || stop - start > 2'000'000'000 ||
             delay > 2'000'000'000 || stop > UINT64_MAX - delay ||
             (kind == 2 && stop + delay > sampled)) return false;
+        if (!refresh()) return true;
         auto& state = routes_[route - 1];
         const Range range{sampled, until, first, end, output, through, start, stop, delay};
         auto& history = state.schedules;

@@ -553,6 +553,39 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
         assert retire()["presented"] == "1"
         sock.close()
 
+    # Leave the manual clock frozen while a host credit stalls. No
+    # GetGrant between the stall and the paint or the late schedule.
+    for late in (False, True):
+        terms["stall_ms"] = "50"
+        reopen(version=2)
+        step(5, 1000, 1000000)
+        step(2, 1000, 16)
+        h, _ = speaker.block(sock, 2, 1000, 16)
+        sock.sendall(speaker.POSITION.pack(3, 1, 1, h[11], *([0] * 9)))
+        start = (800 if late else 10) * speaker.MS
+        schedule = speaker.POSITION.pack(1, 1, 1, h[11], 0, 100 * speaker.MS,
+                                         1, 1 + speaker.MS, 0, 48, start, start + speaker.MS, 0)
+        if not late:
+            sock.sendall(schedule)
+        step(4, 1000, 0)
+        if not late:
+            assert stats()["video.hold_ns"] == str(start)
+        time.sleep(.075)
+        if late:
+            sock.sendall(schedule)
+        step(6, 0, 0, 20 * speaker.MS)
+        result = stats()
+        assert result["pressure"] == "stall"
+        assert result["video.paints"] == result["video.failures"] == "0", result
+        assert result["video.hold_ns"] == result["lighting.due_ns"] == "unknown"
+        report(h[7], 16, 16)
+        assert call("TestPump")
+        assert stats()["route.1.scheduled"] == "unknown"
+        revoke()
+        assert retire()["presented"] == "16"
+        sock.close()
+    terms["stall_ms"] = "1000"
+
     # A lagging role still uses the segment covering its phone timestamp.
     # Losing the mixer invalidates even a fresh, previously usable schedule.
     reopen(version=2)
