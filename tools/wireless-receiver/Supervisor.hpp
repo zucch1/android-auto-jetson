@@ -223,14 +223,16 @@ public:
             ports_.report("session bus dispatch", cycled.error().code());
             return 1;
         }
+        // Both modes read the answers this turn's bus calls produced and
+        // settle live settings before dispatching (review of #439 round 2).
+        if (ports_.worker_status) (void)ports_.worker_status();
+        if (auto* apply = ports_.service().live_apply()) apply->tick(ports_.service().viewport(), now());
         // Installation-managed requests never enter standalone arbitration.
         if (ports_.service().resource_grants()) {
             return step_managed();
         }
         auto& policy = ports_.policy;
-        if (ports_.worker_status) (void)ports_.worker_status();
         const auto state = ports_.service().state();
-        if (auto* apply = ports_.service().live_apply()) apply->tick(ports_.service().viewport(), now());
         const bool wants = state.consumer.value && policy.ready &&
                            state.projection == ipc::ProjectionState::projecting;
         if (!wants) {

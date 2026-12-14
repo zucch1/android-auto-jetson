@@ -421,9 +421,9 @@ struct ApplyRig final {
                           [this](std::string_view outcome) { finished.emplace_back(outcome); }}};
     std::deque<std::string> queue{};  // the worker's statuses, oldest first
     unsigned limit{wr::kWorkerStatusLimit};
-    Harness h{fast_policy(), true};
+    Harness h;
 
-    ApplyRig() {
+    explicit ApplyRig(ipc::ResourceModePolicy mode = {}) : h{fast_policy(), true, mode} {
         h.policy.video = &video;
         h.policy.display = &display;
         h.policy.apply = &apply;
@@ -474,6 +474,36 @@ struct ApplyRig final {
         return found == all.end() ? std::string{} : found->second;
     }
 };
+
+// Review of #439 round 2: a managed session settles live settings like a
+// standalone one; a path report or the path timeout ends the batch.
+TEST(ManagedSupervisor, ManagedApplySettlesByPathReportOrTimeout) {
+    for (const bool report : {true, false}) {
+        ApplyRig rig{{ipc::ResourceMode::managed, "org.custom.Consumer"}};
+        prepare_managed(rig.h);
+        rig.h.attach();
+        ASSERT_TRUE(rig.h.service.start_session(rig.h.owner, 42, "wired", {7}));
+        rig.h.step();
+        ASSERT_TRUE(rig.h.worker_running);
+        (void)rig.video.begin_phone(std::nullopt);
+        rig.queue.push_back("1280x720@30:h264");
+        rig.h.step();
+        ASSERT_TRUE(rig.video.selected_profile());
+        ASSERT_TRUE(rig.video.set_path(ipc::kCopyVideo));
+        ASSERT_EQ(rig.call(), ipc::LiveApply::Reply::applying);
+        if (report) {
+            const auto settings = rig.h.service.video_settings(rig.h.owner);
+            ASSERT_TRUE(settings);
+            const auto projection = std::stoull(settings.value().at("projection"));
+            ASSERT_TRUE(rig.video.report_path(projection, "nvdec_cpu", "", false));
+        } else {
+            rig.h.fake_now += ipc::LiveApply::kPathTimeout + 1s;
+        }
+        rig.h.step();
+        EXPECT_NE(rig.status("outcome"), "applying") << (report ? "report" : "timeout");
+        EXPECT_EQ(rig.finished.size(), 1U);
+    }
+}
 
 TEST(ManagedSupervisor, NavigationIntentFollowsWorkerStatusAndResetsWithLink) {
     ApplyRig rig;
