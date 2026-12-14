@@ -904,7 +904,10 @@ Read until EOF on revoke. END is best effort under pressure. The receiver
 shuts down its write direction and retains the return path for final reports.
 After sending those reports, the registered controller calls
 `ConfirmAudioRetired(incarnation, grant, session, "drained" | "cancelled")`.
-Drained requires every sent frame presented. Cancellation proves quiescence
+Confirmation consumes queued reports through EAGAIN or EOF before checking
+proof and freezing the summary. A drain attempt that exceeds `retire_ms`
+returns `Busy` and leaves the hold fenced for retry without extending the
+original revoke deadline. Drained requires every sent frame presented. Cancellation proves quiescence
 only. It cannot convert a lost report into a known discard. The receiver also
 requires successful focus loss, channel stops and stream closure. Until both
 sides prove retirement, the hold blocks grants. It is `revoking` while waiting

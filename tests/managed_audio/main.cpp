@@ -116,6 +116,10 @@ class Service {
 
     Fields status() {
         playback_.reports();
+        return snapshot();
+    }
+
+    Fields snapshot() {
         auto fields = playback_.status();
         if (closing_) {
             fields["reason"] = reason_;
@@ -128,8 +132,8 @@ class Service {
     }
 
     void finalize() {
-        auto fields = status();
-        if (fields.at("state") != "released") return;
+        if (!aa_clean_ || !output_clean_) return;
+        auto fields = snapshot();
         playback_.disconnect();
         history_[closing_] = std::move(fields);
         if (history_.size() > 64) history_.erase(history_.begin());
@@ -288,7 +292,11 @@ public:
                 closing_registration_ != registration_) return fail();
             const std::string_view proof{result};
             if (proof != "drained" && proof != "cancelled") return fail("MalformedRequest");
-            const auto fields = status();
+            // Bound this attempt without moving the original revoke deadline.
+            // A late proof may retry, but a partial drain cannot release the hold.
+            const auto until = Clock::now() + std::chrono::milliseconds(terms_.retire_ms);
+            if (!playback_.reports(until)) return fail("Busy");
+            const auto fields = playback_.status();
             if (proof == "drained" && (fields.at("unknown") != "0" || fields.at("dropped") != "0"))
                 return fail();
             output_clean_ = true;

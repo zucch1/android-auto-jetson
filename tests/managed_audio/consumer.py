@@ -423,6 +423,30 @@ s.sendall(struct.pack("<6Q", 16, 10, 10, 0, 0, 0))
     assert int(retire()["presented"]) == n
     sock.close()
 
+    # No intervening status query may help the receiver drain the burst.
+    # Packet 129 supplies the only evidence for the terminal suffix.
+    for proof in ("cancelled", "drained"):
+        reopen()
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+        step(1, 7000, 256)
+        epoch = HEADER.unpack(sock.recv(9000))[7]
+        assert HEADER.unpack_from(sock.recv(9000))[6] == 256
+        revoke()
+        assert HEADER.unpack(sock.recv(9000))[1] == END
+        assert sock.recv(1) == b""
+        for presented in range(1, 129):
+            report(epoch, 256, presented)
+        dropped = 128 if proof == "cancelled" else 0
+        report(epoch, 256, 256 - dropped, dropped)
+        if not dropped:
+            sock.shutdown(socket.SHUT_WR)
+        result = retire(proof)
+        assert result["unknown"] == "0" and int(result["dropped"]) == dropped
+        assert int(result["presented"]) == 256 - dropped
+        if dropped:
+            assert result[f"epoch.{epoch}.output_cancel"] == "128-256"
+        sock.close()
+
     reopen()
     stale = request(1)
     if link == "wired":

@@ -143,16 +143,18 @@ public:
         return pair[1];
     }
 
-    // Drain a bounded batch so a noisy peer cannot starve control calls.
-    void reports() {
-        if (fd_ < 0 || ledger_.eof) return;
-        for (unsigned n = 0; n < 64; ++n) {
+    // Ordinary calls yield after one batch. Confirmation must observe an
+    // empty return path, even if sending END failed in the other direction.
+    bool reports(std::optional<Clock::time_point> until = {}) {
+        if (fd_ < 0) return true;
+        for (unsigned n = 0; until ? Clock::now() < *until : n < 64; ++n) {
             std::array<unsigned char, 48> bytes{};
             const auto size = recv(fd_, bytes.data(), bytes.size(), MSG_TRUNC);
-            if (size < 0 && (errno == EAGAIN || errno == EINTR)) return;
+            if (size < 0 && errno == EINTR) continue;
+            if (size < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return true;
             if (size <= 0) {
                 ledger_.eof = true;
-                return;
+                return size == 0;
             }
             std::array<Id, 6> v{};
             for (unsigned i = 0; i < bytes.size(); ++i)
@@ -161,9 +163,9 @@ public:
             if (size != 48 || it == ledger_.epochs.end() ||
                 !it->second.report(v[1], v[2], v[3], v[4], v[5], closing_)) {
                 ledger_.fault.emplace("fault", "invalid_report");
-                return;
             }
         }
+        return false;
     }
 
     void pump() {
