@@ -330,6 +330,20 @@ struct ApplyRig final {
     }
 };
 
+TEST(ManagedSupervisor, NavigationIntentFollowsWorkerStatusAndResetsWithLink) {
+    ApplyRig rig;
+    std::vector<std::optional<bool>> seen;
+    std::deque<std::string> queue{"navigation_request", "navigation_release", "link_reset", ""};
+    ASSERT_TRUE(wr::drain_worker_status([&] {
+        auto front = queue.front();
+        queue.pop_front();
+        return front;
+    }, {rig.apply, rig.video, rig.margins, [&](std::optional<bool> request) {
+        seen.push_back(request);
+    }}, rig.h.fake_now));
+    EXPECT_EQ(seen, (std::vector<std::optional<bool>>{true, false, std::nullopt}));
+}
+
 TEST(ManagedSupervisor, WorkerLinkResetIsReadBeforeApplyNowSettlesTheTurn) {
     // Review of #356 round 7: a ReportVideoPath and the worker's link_reset in
     // one turn never settle the batch as applied when the new link came up

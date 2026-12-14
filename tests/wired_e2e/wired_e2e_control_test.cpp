@@ -277,6 +277,48 @@ TEST_F(WiredControl, UnknownDiagnosticsContainMetadataAndAreBoundedPerLink) {
     EXPECT_EQ(session.unhandled_controls(), 16u);
 }
 
+TEST_F(WiredControl, NavigationPolicyRevokesDeniesAndRestoresWithoutAnotherRequest) {
+    ctl::NavFocusNotification reply;
+    ASSERT_TRUE(receive({std::byte{0}, std::byte{13}, std::byte{8}, std::byte{2}}));
+    EXPECT_EQ(session.take_navigation_request(), true);
+    EXPECT_FALSE(session.take_navigation_request());
+    const auto before = transport.sent_count();
+    ASSERT_TRUE(session.sync_navigation_focus(false));
+    ASSERT_TRUE(session.sync_navigation_focus(false));
+    EXPECT_EQ(transport.sent_count(), before + 1);
+    expect_encrypted_reply(14, reply);
+    EXPECT_EQ(reply.focus_type(), ctl::NAV_FOCUS_NATIVE);
+    ASSERT_TRUE(receive({std::byte{0}, std::byte{13}}));
+    EXPECT_EQ(session.take_navigation_request(), true);
+    expect_encrypted_reply(14, reply);
+    EXPECT_EQ(reply.focus_type(), ctl::NAV_FOCUS_NATIVE);
+    ASSERT_TRUE(session.sync_navigation_focus(true));
+    expect_encrypted_reply(14, reply);
+    EXPECT_EQ(reply.focus_type(), ctl::NAV_FOCUS_PROJECTED);
+    ASSERT_TRUE(receive({std::byte{0}, std::byte{13}, std::byte{8}, std::byte{1}}));
+    EXPECT_EQ(session.take_navigation_request(), false);
+    EXPECT_EQ(transport.sent_count(), before + 4);
+    expect_ping();
+}
+
+TEST_F(WiredControl, NavigationReconnectClearsIntentAndDefersPolicyUntilAuthenticated) {
+    ASSERT_TRUE(receive({std::byte{0}, std::byte{13}}));
+    session.attach_transport(&transport);
+    EXPECT_FALSE(session.take_navigation_request());
+    const auto before = transport.sent_count();
+    ASSERT_TRUE(session.sync_navigation_focus(false));
+    EXPECT_EQ(transport.sent_count(), before);
+    auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
+    cipher = owned.get();
+    session.attach_cipher(std::move(owned));
+    wiredtest::walk_auth(session, transport);
+    ASSERT_TRUE(session.authenticated());
+    ASSERT_TRUE(session.sync_navigation_focus(false));
+    ctl::NavFocusNotification reply;
+    expect_encrypted_reply(14, reply);
+    EXPECT_EQ(reply.focus_type(), ctl::NAV_FOCUS_NATIVE);
+}
+
 TEST_F(WiredControl, NativeNavigationReleaseIsAcknowledgedAsNative) {
     ASSERT_TRUE(receive({std::byte{0}, std::byte{13}, std::byte{8}, std::byte{1}}));
     ctl::NavFocusNotification reply;

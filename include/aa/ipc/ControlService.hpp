@@ -322,6 +322,11 @@ public:
     [[nodiscard]] core::Result<void> set_day_night(const BusName&, std::string_view mode);
     [[nodiscard]] core::Result<std::map<std::string, std::string>> day_night_status(const BusName&);
     [[nodiscard]] DayNightSettings* day_night() const noexcept { return day_night_; }
+    [[nodiscard]] core::Result<void> set_navigation_focus(const BusName&, std::string_view holder);
+    [[nodiscard]] core::Result<std::map<std::string, std::string>> navigation_focus_status(const BusName&);
+    [[nodiscard]] bool phone_navigation_focus() const noexcept { return phone_navigation_focus_.load(); }
+    void report_navigation_request(std::optional<bool> requested) noexcept;
+
     // 1.13.0 (sensor.location). Empty map clears the fix. Never log these fields.
     [[nodiscard]] core::Result<void> set_location_provider(const BusName&, bool enabled);
     [[nodiscard]] core::Result<void> push_location(const BusName&, std::map<std::string, std::string> fields);
@@ -494,6 +499,10 @@ private:
     std::optional<Registered> registered_{};
     ProjectionState projection_{ProjectionState::stopped};
     std::optional<Viewport> viewport_{};
+    std::atomic<bool> phone_navigation_focus_{true};
+    // One snapshot across the standalone session and bus threads. Low two
+    // bits encode none/request/release, upper bits count observations.
+    std::atomic<std::uint64_t> navigation_request_{};
     std::atomic<std::uint64_t> screen_generation_{};
     std::atomic<bool> idr_recovery_requested_{false};
     std::atomic<bool> forced_keyframe_requested_{false};

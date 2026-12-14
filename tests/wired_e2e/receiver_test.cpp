@@ -11807,6 +11807,8 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
 
         std::uint64_t screen_sent{};
         if (start_hidden) {
+            // The supervisor seeds guidance policy before admitting the worker.
+            if (!aa::tools::send_navigation_focus(handoff_parent, false)) fail_child(61);
             // No video descriptor yet. The supervisor's screen handoff alone
             // must admit this already-started projection and send VERSION.
             if (!aa::tools::sync_wired_screen(handoff_parent, 3, screen_sent)) fail_child(54);
@@ -11914,12 +11916,12 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
             return body;
         };
         if (start_hidden) {
-            const auto wait_for = [&](const std::vector<std::byte>& expected) {
+            const auto wait_for = [&](const std::vector<std::byte>& expected, std::uint8_t channel = 99) {
                 std::unique_lock lock(state->mutex);
                 return state->cv.wait_for(lock, std::chrono::seconds{3}, [&] {
                     return std::any_of(state->sent.begin(), state->sent.end(), [&](const auto& bytes) {
                         auto frame = aa::transport::decode_frame(bytes);
-                        if (!frame || frame.value().header.channel != 99) return false;
+                        if (!frame || frame.value().header.channel != channel) return false;
                         auto plain = cipher->open(frame.value().payload);
                         return plain && plain.value() == expected;
                     });
@@ -11927,6 +11929,19 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
             };
             if (!wait_for(p::encode(p::VideoFocusNotification{p::VideoFocusMode::native, true}).value()))
                 fail_child(56);
+            // Navigation still works while hidden. Check both directions of
+            // the worker socket and a regrant without a second phone request.
+            if (!wait_for(p::encode(p::NavFocusNotification{p::NavFocusType::native}).value(), 0))
+                fail_child(62);
+            push_channel(0, {std::byte{0}, std::byte{13}, std::byte{8}, std::byte{2}});
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+            while (aa::tools::receive_video_profile_status(handoff_parent) != aa::tools::kNavigationRequestToken) {
+                if (std::chrono::steady_clock::now() >= until) fail_child(63);
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            }
+            if (!aa::tools::send_navigation_focus(handoff_parent, true)) fail_child(64);
+            if (!wait_for(p::encode(p::NavFocusNotification{p::NavFocusType::projected}).value(), 0))
+                fail_child(65);
             push_channel(99, av_data_message(0x900, make_idr(512, 0x11)));
             if (!wait_for(p::encode_av_sink_ack(-7).value())) fail_child(57);
             const auto hidden = consumer1.value().receive(Milliseconds{100});

@@ -62,6 +62,8 @@ enum class ControlMethod {
     set_screen_visible,
     set_location_provider,
     push_location,
+    set_navigation_focus,
+    get_navigation_focus,
 };
 
 // Stable wire names (the D-Bus introspection contract).
@@ -105,6 +107,8 @@ enum class ControlMethod {
     case ControlMethod::set_runtime_setting: return "SetRuntimeSetting";
     case ControlMethod::set_screen_visible: return "SetScreenVisible";
     case ControlMethod::set_location_provider: return "SetLocationProvider";
+    case ControlMethod::set_navigation_focus: return "SetNavigationFocus";
+    case ControlMethod::get_navigation_focus: return "GetNavigationFocus";
     case ControlMethod::push_location: return "PushLocation";
     case ControlMethod::reset_runtime_setting: return "ResetRuntimeSetting";
     }

@@ -167,6 +167,9 @@ struct Runtime final {
         // TCP send can re-enter this single-threaded checkpoint. Finish
         // writing the batch before dispatching a clear/withdrawal on D-Bus.
         if (sending_location) return;
+        if (!receiver.session() || receiver.session() != configured) {
+            bus.service().report_navigation_request(std::nullopt);
+        }
         if (auto* session = receiver.session(); session && session != configured) {
             screen = {};
             queued_input.set_visible(true);
@@ -195,6 +198,12 @@ struct Runtime final {
             (media.video.has_pending() || media.audio.outstanding())
                 ? std::chrono::milliseconds{5}
                 : std::chrono::milliseconds{25});
+        // Make a just-received request visible to this turn's D-Bus reads.
+        if (auto* session = receiver.session()) {
+            if (const auto request = session->take_navigation_request()) {
+                bus.service().report_navigation_request(request);
+            }
+        }
         if (auto step = bus.cycle(core::Milliseconds{0}); !step) {
             report("session bus dispatch", step.error().code()); failed = true; stop_runtime(true);
         }
@@ -206,6 +215,12 @@ struct Runtime final {
         }
         auto* recovery_session = receiver.session();
         if (recovery_session) {
+            if (auto focus = recovery_session->sync_navigation_focus(bus.service().phone_navigation_focus()); !focus) {
+                report("navigation focus", focus.error().code());
+                failed = true;
+                stop_runtime();
+                return;
+            }
             const auto set_input = [&](bool visible) {
                 const auto input_dropped = queued_input.set_visible(visible);
                 log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
@@ -474,6 +489,7 @@ struct Runtime final {
                 std::this_thread::sleep_until(std::min(deadline, turn + poll_step));
             }
         }
+        bus.service().report_navigation_request(std::nullopt);
         if (!keep_running) {
             running.store(false);
             bus.service().shutdown();

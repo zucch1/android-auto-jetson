@@ -223,6 +223,7 @@ public:
         ::posix_spawnattr_destroy(&attributes);
         if (started) {
             pid_ = child;
+            phone_focus_sent_ = true;
             screen_sent_ = 0;
             video_handoff_fd_ = handoff[0];
         } else {
@@ -249,6 +250,13 @@ public:
     }
 
     // Live day/night for the running worker's phone session (#221).
+    [[nodiscard]] bool sync_navigation_focus(bool phone) noexcept {
+        if (phone_focus_sent_ == phone) return true;
+        if (!tools::send_navigation_focus(video_handoff_fd_, phone)) return false;
+        phone_focus_sent_ = phone;
+        return true;
+    }
+
     [[nodiscard]] bool sync_screen(std::uint64_t generation) noexcept {
         return pid_ > 0 && tools::sync_wired_screen(video_handoff_fd_, generation, screen_sent_);
     }
@@ -350,6 +358,7 @@ private:
     }
 
     pid_t pid_{};
+    bool phone_focus_sent_{true};
     std::uint64_t screen_sent_{};
     int video_handoff_fd_{-1};
 };

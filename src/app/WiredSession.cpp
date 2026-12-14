@@ -173,6 +173,8 @@ void WiredSession::reset_link() noexcept {
     cipher_.reset();
     sequence_ = 0;
     channel_opens_ = 0;
+    navigation_request_.reset();
+    navigation_policy_sent_ = true; // Standalone needs no unsolicited grant.
     unhandled_controls_ = 0;
     channel_closes_ = 0;
     last_reject_.reset();
@@ -742,14 +744,11 @@ core::Result<void> WiredSession::handle_control(std::span<const std::byte> paylo
         }
         const auto request = protocol::decode_nav_focus_request(payload);
         if (!request) { return request.error(); }
-        // An absent optional selection defaults to projected; native releases focus.
-        auto encoded = protocol::encode(
-            protocol::NavFocusNotification{request.value().type.value_or(protocol::NavFocusType::projected)});
-        if (!encoded) { return encoded.error(); }
-        if (auto sent = send_frames(std::move(encoded).value(), true); !sent) {
-            return sent.error();
-        }
-        return {};
+        // A release is always acknowledged as native. It does not change
+        // the consumer's policy for the next request.
+        const bool projected = request.value().type != protocol::NavFocusType::native;
+        navigation_request_ = projected;
+        return notify_navigation_focus(projected && phone_navigation_focus_);
     }
     case protocol::ControlMessageId::byebye_request: {
         if (!authenticated()) {
@@ -1190,6 +1189,22 @@ std::optional<protocol::VideoProfile> WiredSession::selected_video_profile() con
         return std::nullopt;
     }
     return video->second->selected_profile();
+}
+
+core::Result<void> WiredSession::notify_navigation_focus(bool phone) {
+    const auto type = phone ? protocol::NavFocusType::projected : protocol::NavFocusType::native;
+    auto encoded = protocol::encode(protocol::NavFocusNotification{type});
+    if (!encoded) return encoded.error();
+    if (auto sent = send_frames(std::move(encoded).value(), true); !sent) return sent.error();
+    return {};
+}
+
+core::Result<void> WiredSession::sync_navigation_focus(bool phone) {
+    phone_navigation_focus_ = phone;
+    if (navigation_policy_sent_ == phone || !authenticated() || outbound_in_progress()) return {};
+    if (auto sent = notify_navigation_focus(phone); !sent) return sent.error();
+    navigation_policy_sent_ = phone;
+    return {};
 }
 
 core::Result<void> WiredSession::set_screen_visible(bool visible) {

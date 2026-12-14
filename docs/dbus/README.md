@@ -84,7 +84,9 @@ Typed errors added with the method:
 
 `1.13.0` adds consumer-only `SetLocationProvider` and `PushLocation` (extended key `sensor.location`). See [GNSS sharing](../INTEGRATION-CONTRACT.md#gnss-sharing).
 
-`ContractSemVer` is `1.13.0`. The major version is carried in the interface
+`1.14.0` adds consumer-only `SetNavigationFocus` and `GetNavigationFocus` (extended key `navigation.focus`). See [Navigation focus](../INTEGRATION-CONTRACT.md#navigation-focus).
+
+`ContractSemVer` is `1.14.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
@@ -142,7 +144,7 @@ unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
 
 - `tools/ipc/dbus_contract.py` runs in `check` (validate the checked XML) and
   `generate` (validate, then emit the introspection header) modes.
-- Validation is a structural allowlist: exactly 34 methods, 6 signals and
+- Validation is a structural allowlist: exactly 42 methods, 6 signals and
   one read-only property, with argument types restricted to scalars, the string
   map (`a{ss}`), and the bounded string-map array (`aa{ss}`) so bulk or
   high-rate payload shapes are rejected.

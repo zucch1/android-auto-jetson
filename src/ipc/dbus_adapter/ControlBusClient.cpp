@@ -770,6 +770,15 @@ core::Result<void> ControlBusClient::set_display_description(const std::map<std:
     return {};
 }
 
+core::Result<std::map<std::string, std::string>> ControlBusClient::get_navigation_focus() {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    const auto reply = impl_->exchange("GetNavigationFocus", "", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) return Error{error_code_for(reply.value().error_name)};
+    return parse_map_reply(reply.value().body, 16, 1024);
+}
+
 core::Result<std::map<std::string, std::string>> ControlBusClient::get_day_night() {
     if (!impl_) return Error{ErrorCode::transport_closed};
     MessageWriter body;
@@ -791,6 +800,22 @@ core::Result<void> ControlBusClient::push_location(const std::map<std::string, s
     MessageWriter body;
     body.put_string_map(fields);
     const auto reply = impl_->exchange("PushLocation", "a{ss}", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        if (reply.value().error_name == "org.freedesktop.DBus.Error.InvalidArgs") {
+            return Error{ErrorCode::invalid_argument};
+        }
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    if (!reply.value().body.empty()) return Error{ErrorCode::ipc_malformed_request};
+    return {};
+}
+
+core::Result<void> ControlBusClient::set_navigation_focus(std::string_view holder) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_string(holder);
+    const auto reply = impl_->exchange("SetNavigationFocus", "s", body);
     if (!reply) return reply.error();
     if (reply.value().type == MessageType::error_reply) {
         if (reply.value().error_name == "org.freedesktop.DBus.Error.InvalidArgs") {

@@ -89,7 +89,7 @@ TEST(ControlService, StateCapabilitiesAndPingStayOpenToAnyCaller) {
     EXPECT_EQ(snapshot.projection, ProjectionState::stopped);
     EXPECT_EQ(snapshot.consumer, aa::core::ConsumerId{});
     EXPECT_EQ(caps.at("contract.interface"), aa::ipc::kContractInterface);
-    EXPECT_EQ(caps.at("contract.semver"), "1.13.0");
+    EXPECT_EQ(caps.at("contract.semver"), "1.14.0");
     EXPECT_FALSE(caps.contains("display.screen_visible"));
     EXPECT_EQ(caps.at("phones.list"), "true");
     EXPECT_EQ(caps.at("pairing.outcomes"), "true");
@@ -426,10 +426,13 @@ TEST(ControlService, OwnerLossStopsProjectionClosesAllRequestsAndClearsRegistrat
     ASSERT_TRUE(fixture.service.confirm_phone_pairing(connection, confirmed.value()).has_value());
     ASSERT_TRUE(fixture.service.pairing_window_open());
 
+    ASSERT_TRUE(fixture.service.set_navigation_focus(connection, "head_unit"));
+    EXPECT_FALSE(fixture.service.phone_navigation_focus());
     // When: the consumer name loses its owner and lookup-on-use reconciles.
     fixture.credentials.remove_owner(consumer_name);
     fixture.service.refresh_consumer_owner();
 
+    EXPECT_TRUE(fixture.service.phone_navigation_focus());
     // Then: projection stops for the old consumer, registration and viewport
     // clear, the window closes, and each request id closes exactly once.
     const auto snapshot = fixture.service.state();

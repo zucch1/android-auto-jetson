@@ -1150,6 +1150,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     log_line("{\"event\":\"ready\",\"state\":\"negotiating\"}");
 
     aa::tools::ScreenGate screen_gate;
+    std::atomic<bool> managed_phone_focus{true};
+    std::optional<bool> pending_navigation;
     std::atomic<std::uint64_t> managed_screen{};
     aa::tools::ScreenInputQueue input_queue;
 #ifdef AA_WIRED_RECEIVER_SHUTDOWN_TEST
@@ -1181,6 +1183,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 }
                 g_running.store(false);
                 break;
+            }
+            if (event.value().kind == aa::tools::VideoHandoffKind::navigation_focus) {
+                managed_phone_focus.store(event.value().phone_navigation_focus);
+                continue;
             }
             if (event.value().kind == aa::tools::VideoHandoffKind::screen) {
                 managed_screen.store(event.value().screen_generation);
@@ -1311,6 +1317,13 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         if (session.outbound_in_progress()) {
             return true;
         }
+        const bool phone = bus ? bus->service().phone_navigation_focus() : managed_phone_focus.load();
+        if (auto focus = session.sync_navigation_focus(phone); !focus) {
+            log_line_nonblocking(poll_error_json(focus.error().code(), session, audio_sink));
+            session_failed.store(true);
+            g_running.store(false);
+            return false;
+        }
         if (!video_outlet.idr_dispatching()) {
             if (auto flushed = video_outlet.service_pending(); !flushed) {
                 session_failed.store(true);
@@ -1329,11 +1342,17 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         // the supervisor learns which insets it advertised (#361).
         if (session.link_epoch() != reported_link_epoch) {
             if (reported_link_epoch != 0) {
+                pending_navigation.reset();
+                if (bus) bus->service().report_navigation_request(std::nullopt);
                 pending_status.push_back(std::string{aa::tools::kLinkResetToken});
                 ++link_resets;
                 advertisement_owed = true;
             }
             reported_link_epoch = session.link_epoch();
+        }
+        if (const auto request = session.take_navigation_request()) {
+            if (bus) bus->service().report_navigation_request(request);
+            else if (video_handoff_fd >= 0) pending_navigation = request;
         }
         if (advertisement_owed) {
             if (const auto advertised = session.link_advertised_insets()) {
@@ -1398,6 +1417,12 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         while (!pending_status.empty() && video_handoff_fd >= 0 &&
                aa::tools::send_video_profile_status(video_handoff_fd, pending_status.front())) {
             pending_status.pop_front();
+        }
+        // Keep a single latest observation under backpressure, ordered after link reset.
+        if (pending_navigation && pending_status.empty() &&
+            aa::tools::send_video_profile_status(video_handoff_fd, *pending_navigation
+                ? aa::tools::kNavigationRequestToken : aa::tools::kNavigationReleaseToken)) {
+            pending_navigation.reset();
         }
         if (video_handoff_fd < 0) pending_status.clear();
         if (!video_outlet.idr_dispatching() && g_forced_keyframe.exchange(false)) {
@@ -1877,6 +1902,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     }
 #endif
     session_thread.join();
+    if (bus) bus->service().report_navigation_request(std::nullopt);
     input_thread.join();
 
     if (auto finished = audio_sink.finish(); !finished) {
