@@ -490,6 +490,7 @@ struct RuntimeFixture final {
     // Admit whichever approved phone the helper observes (reconnect_observed) instead of
     // naming `identity`, as the supervisor's wireless run does.
     bool admit_observed{false};
+    bool managed_selection{false};
     bool diagnostic_timing{false};
     // The supervisor's keep predicate, set before start(): non-empty makes the run managed.
     std::function<bool(ipc::StateSnapshot, const std::optional<aa::trust::TransportIdentity>&)>
@@ -570,8 +571,13 @@ struct RuntimeFixture final {
             app::WiredSessionDeps{store, clock, *diagnostics}, *helper_client,
             std::move(link_cfg));
 
+        ipc::ControlServiceConfig control{ipc::current_uid(), true};
+        if (managed_selection) {
+            control.resource_mode = {ipc::ResourceMode::managed, "org.custom.TestConsumer"};
+            control.resource_incarnation = 42;
+        }
         auto bus_res = ipc::ControlBusService::start(
-            {ipc::current_uid(), true}, {ids, *phones, &receiver->confirmation(),
+            control, {ids, *phones, &receiver->confirmation(),
                                    wr::projection_idr_gate(*receiver, wired),
                                    video_settings ? &video_policy : nullptr, {}, nullptr, false,
                                    day_night ? &*day_night : nullptr});
@@ -590,6 +596,13 @@ struct RuntimeFixture final {
         ASSERT_TRUE(i_res);
         input_server = std::move(i_res).value();
 
+        if (managed_selection) {
+            auto& grants = *bus->service().resource_grants();
+            for (const auto kind : ipc::kAllResources) {
+                ASSERT_TRUE(grants.report_baseline_clean(*grants.pending_retire_fence(kind)));
+            }
+        }
+
         // Pump ControlBusService briefly so ControlBusClient can register & start projection.
         std::jthread bus_setup_pump([this](const std::stop_token& stop) {
             while (!stop.stop_requested()) {
@@ -600,7 +613,14 @@ struct RuntimeFixture final {
         ASSERT_TRUE(c_res);
         consumer_client = std::move(c_res).value();
         ASSERT_TRUE(consumer_client->register_consumer(ipc::BusName{"org.custom.TestConsumer"}));
-        ASSERT_TRUE(consumer_client->start_projection());
+        if (managed_selection) {
+            ASSERT_TRUE(consumer_client->resume_grants(42, 1));
+            ASSERT_TRUE(consumer_client->grant_resource(42, "wifi", 0, 0, {}));
+            ASSERT_TRUE(consumer_client->grant_resource(42, "bluetooth", 0, 0, {}));
+            ASSERT_TRUE(consumer_client->start_session(42, "wireless", store.phones().front().phone_id));
+        } else {
+            ASSERT_TRUE(consumer_client->start_projection());
+        }
         bus_setup_pump.request_stop();
         bus_setup_pump.join();
 
@@ -630,6 +650,16 @@ struct RuntimeFixture final {
     bool wait_session_active(std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
         std::unique_lock lock(state_mutex);
         return state_cv.wait_for(lock, timeout, [&] { return session_active; });
+    }
+
+    void await_active(PhonePeer& peer) {
+        std::int64_t ping = 100;
+        const auto until = Clock::now() + 2s;
+        while (Clock::now() < until && !wait_session_active(20ms)) {
+            ASSERT_TRUE(peer.send_msg(0, proto::encode(proto::PingRequest{++ping, false, {}}).value()));
+            ASSERT_TRUE(peer.recv_msg());
+        }
+        ASSERT_TRUE(wait_session_active(100ms));
     }
 
     bool wait_session_degraded(std::chrono::milliseconds timeout = std::chrono::seconds{5}) {
@@ -749,16 +779,7 @@ TEST(WirelessAudioRuntime, NavigationWriteFailureRetiresOnlyTheWirelessLink) {
     auto first = PhonePeer::connect(f.port);
     ASSERT_TRUE(first);
     ASSERT_NO_FATAL_FAILURE(first.value()->handshake_and_open_av());
-    const auto wait_active = [&](PhonePeer& peer) {
-        std::int64_t ping = 100;
-        const auto until = Clock::now() + 2s;
-        while (Clock::now() < until && !f.wait_session_active(20ms)) {
-            ASSERT_TRUE(peer.send_msg(0, proto::encode(proto::PingRequest{++ping, false, {}}).value()));
-            ASSERT_TRUE(peer.recv_msg());
-        }
-        ASSERT_TRUE(f.wait_session_active(100ms));
-    };
-    ASSERT_NO_FATAL_FAILURE(wait_active(*first.value()));
+    ASSERT_NO_FATAL_FAILURE(f.await_active(*first.value()));
     const std::vector<std::byte> request{std::byte{0}, std::byte{13}, std::byte{8}, std::byte{2}};
     ASSERT_TRUE(first.value()->send_msg(0, request));
     const auto granted = first.value()->recv_msg();
@@ -788,7 +809,7 @@ TEST(WirelessAudioRuntime, NavigationWriteFailureRetiresOnlyTheWirelessLink) {
     auto second = PhonePeer::connect(f.port);
     ASSERT_TRUE(second);
     ASSERT_NO_FATAL_FAILURE(second.value()->handshake_and_open_av(-8, true, true));
-    ASSERT_NO_FATAL_FAILURE(wait_active(*second.value()));
+    ASSERT_NO_FATAL_FAILURE(f.await_active(*second.value()));
     ASSERT_TRUE(f.consumer_client->set_navigation_focus("phone"));
     const auto restored = second.value()->recv_msg();
     ASSERT_TRUE(restored);
@@ -796,6 +817,28 @@ TEST(WirelessAudioRuntime, NavigationWriteFailureRetiresOnlyTheWirelessLink) {
     ASSERT_TRUE(f.consumer_client->stop_projection());
     second.value()->close();
     EXPECT_EQ(f.stop_and_join(), 0);
+}
+
+TEST(WirelessAudioRuntime, ManagedLinkLossReturnsToSupervisorWithoutReadmission) {
+    RuntimeFixture f;
+    f.managed_selection = true;
+    f.keep_running = [](auto, const auto&) { return true; };
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    ASSERT_NO_FATAL_FAILURE(f.await_active(*phone.value()));
+
+    // Leave the helper and approval intact. A standalone run reconnects here.
+    phone.value()->close();
+    const auto until = Clock::now() + 3s;
+    while (f.runtime_exit.load() < 0 && f.backend->reconnect_calls() == 1 && Clock::now() < until) {
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    ASSERT_EQ(f.runtime_exit.load(), 0);
+    EXPECT_TRUE(wr::running.load());
 }
 
 TEST(WirelessAudioRuntime, VideoSelectionClearsBetweenWirelessSessions) {

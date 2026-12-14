@@ -42,6 +42,8 @@ struct Runtime final {
     Clock::time_point retry{}, attempt_until{};
     std::chrono::milliseconds backoff{250};
     bool attempting{}, failed{}, stopping{};
+    // WirelessLink may destroy the session before returning a poll error.
+    bool managed_session_established{};
     bool audio_failure_reported{};
     bool in_audio_completions{};
     bool sending_location{};
@@ -368,6 +370,12 @@ struct Runtime final {
         selection_watchdog.reset();
         receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(true);
         if (!identity || bus.service().resource_grants()) admitted.reset();
+        // Only the initial wait may retry under this StartSession. The
+        // supervisor retires this generation when the runtime returns.
+        if (managed_session_established) {
+            stop_runtime();
+            return;
+        }
         retry = Clock::now() + backoff;
         backoff = std::min(backoff * 2, std::chrono::milliseconds{5000});
     }
@@ -452,6 +460,7 @@ struct Runtime final {
                 } guard{in_poll_};
                 return receiver.poll(bus.service(), [this] { checkpoint(); });
             }();
+            if (bus.service().resource_grants() && receiver.active()) managed_session_established = true;
             if (!polled || pending_link_error_) {
                 if (!service_audio_failure()) {
                     const auto code = pending_link_error_ ? pending_link_error_->code()
