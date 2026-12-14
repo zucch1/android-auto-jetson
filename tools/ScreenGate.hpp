@@ -17,13 +17,29 @@ class ScreenInputQueue final {
     std::uint64_t set_visible(bool visible) {
         std::lock_guard lock(mutex_);
         visible_ = visible;
+        if (!visible) ++epoch_;
         dropped_ += queue_.size();
         queue_.clear();
         return dropped_;
     }
+    [[nodiscard]] bool visible() const {
+        std::lock_guard lock(mutex_);
+        return visible_;
+    }
+    [[nodiscard]] std::uint64_t epoch() const {
+        std::lock_guard lock(mutex_);
+        return epoch_;
+    }
     void push(const ipc::InputEvent &event) {
         std::lock_guard lock(mutex_);
         if (!visible_) { ++dropped_; return; }
+        if (queue_.size() < kMaxQueued) {
+            queue_.push_back(event);
+        }
+    }
+    void push_for_epoch(const ipc::InputEvent &event, std::uint64_t expected_epoch) {
+        std::lock_guard lock(mutex_);
+        if (!visible_ || epoch_ != expected_epoch) { ++dropped_; return; }
         if (queue_.size() < kMaxQueued) {
             queue_.push_back(event);
         }
@@ -40,8 +56,9 @@ class ScreenInputQueue final {
 
   private:
     static constexpr std::size_t kMaxQueued = 64;
-    std::mutex mutex_{};
+    mutable std::mutex mutex_{};
     bool visible_{true};
+    std::uint64_t epoch_{0};
     std::uint64_t dropped_{};
     std::deque<ipc::InputEvent> queue_{};
 };

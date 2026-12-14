@@ -8,6 +8,7 @@
 #include "../video_socket/pair.hpp"
 #include <aa/consumer/Decode.hpp>
 #include <aa/ipc/ControlService.hpp>
+#include <aa/ipc/InputChannel.hpp>
 #include <gtest/gtest.h>
 #include <filesystem>
 #include <thread>
@@ -844,5 +845,214 @@ TEST_P(ScreenGateReplay, ToggleEscalationRunsOnlyWhileGateOpenAndFailedRestoreWh
     EXPECT_TRUE(toggle.has_value());
     EXPECT_FALSE(session.failure().has_value());
     EXPECT_EQ(session.state(), aa::session::State::active);
+}
+
+TEST_P(ScreenGateReplay, ManagedReplacementRetiresLiveInputSocketAndAcceptsNewSender) {
+    using namespace std::chrono_literals;
+    ShortSocketDir sock_dir;
+    ASSERT_FALSE(sock_dir.dir.empty());
+    const aa::ipc::VideoSocketPath vsock{(sock_dir.dir / "v.sock").string()};
+    const aa::ipc::InputSocketPath isock{(sock_dir.dir / "i.sock").string()};
+    auto vserver_res = aa::ipc::VideoServer::listen(vsock, {{}, aa::ipc::current_uid(), true});
+    ASSERT_TRUE(vserver_res.has_value());
+    auto& vserver = vserver_res.value();
+    auto iserver_res = aa::ipc::InputServer::listen(isock, {aa::ipc::current_uid()});
+    ASSERT_TRUE(iserver_res.has_value());
+    auto& iserver = iserver_res.value();
+
+    aa::wireless_receiver::ManagedVideoBroker broker;
+    broker.set_serialized(true);
+
+    ManagedScreenTestCreds creds;
+    ManagedScreenTestEvents events;
+    ManagedScreenTestIds ids;
+    ManagedScreenTestPhones phones;
+    aa::ipc::ControlService control{
+        {1000, true, {aa::ipc::ResourceMode::managed, creds.name.value}, 303},
+        {creds, events, ids, phones}};
+    clear_screen_baselines(*control.resource_grants());
+    ASSERT_TRUE(control.register_consumer(creds.owner, creds.name).has_value());
+    ASSERT_TRUE(control.resume_grants(creds.owner, 303, 1).has_value());
+    if (GetParam() == aa::session::LinkKind::wireless) {
+        ASSERT_TRUE(control.grant_resource(creds.owner, 303, "wifi", 0, 0, {}).has_value());
+        ASSERT_TRUE(control.grant_resource(creds.owner, 303, "bluetooth", 0, 0, {}).has_value());
+        ASSERT_TRUE(control.start_session(creds.owner, 303, "wireless", {8}).has_value());
+    } else {
+        ASSERT_TRUE(control.start_session(creds.owner, 303, "wired", {7}).has_value());
+    }
+    const auto screen_grant = control.grant_resource(creds.owner, 303, "screen", 0, 0, {});
+    ASSERT_TRUE(screen_grant.has_value());
+
+    aa::session::test::MapTrustStore trust;
+    const aa::trust::PhoneIdentity phone{"managed-input-retire"};
+    trust.set(phone, aa::trust::Decision::approved);
+    aa::session::test::ManualClock clock;
+    wiredtest::CaptureSink capture;
+    aa::diagnostics::Diagnostics diagnostics{capture};
+    wiredtest::ScriptedTransport transport;
+    VideoOutlet outlet{[](const std::string&) {}};
+    aa::app::WiredSessionConfig config;
+    config.lifecycle.link = GetParam();
+    aa::app::WiredSession session{{trust, clock, diagnostics}, config};
+    ASSERT_TRUE(session.configure(wiredtest::golden_services()));
+    ASSERT_TRUE(session.register_av_sink(p::ChannelRole::video, outlet));
+    session.attach_transport(&transport);
+    auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
+    auto* cipher = owned.get();
+    session.attach_cipher(std::move(owned));
+    ASSERT_TRUE(session.apply(aa::session::Event::start_discovery));
+    ASSERT_TRUE(session.phone_discovered(phone));
+    ASSERT_TRUE(session.apply(aa::session::Event::transport_ready));
+    wiredtest::walk_auth(session, transport);
+    ASSERT_TRUE(session.authenticated());
+    ASSERT_TRUE(session.announce_services());
+
+    const auto receive = [&](std::uint8_t channel, std::vector<std::byte> payload) {
+        auto frames = tr::encode_message({channel, tr::MessageKind::specific, std::move(payload)},
+                                         tr::Encryption::encrypted, cipher);
+        ASSERT_TRUE(frames);
+        for (auto& frame : frames.value()) transport.push_inbound(std::move(frame));
+        ASSERT_TRUE(session.poll_transport());
+    };
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    ASSERT_NO_FATAL_FAILURE(receive(99, p::encode(p::AvSinkStart{-7, 0}).value()));
+    ASSERT_TRUE(session.apply(aa::session::Event::negotiation_succeeded));
+
+    aa::tools::ScreenGate gate{true};
+    aa::tools::ScreenInputQueue input_queue;
+    input_queue.set_visible(false);
+    std::atomic<bool> stop_input{false};
+    std::atomic<bool> input_endpoint_live{false};
+    std::atomic<std::uint64_t> input_retired_epoch{0};
+    std::thread input_thread([&] {
+        while (!stop_input.load()) {
+            if (!input_queue.visible()) {
+                input_retired_epoch.store(input_queue.epoch(), std::memory_order_release);
+                std::this_thread::sleep_for(5ms);
+                continue;
+            }
+            const auto accepted_epoch = input_queue.epoch();
+            auto ep = iserver.accept_sender(Milliseconds{20});
+            if (!ep) {
+                if (!input_queue.visible()) {
+                    input_retired_epoch.store(input_queue.epoch(), std::memory_order_release);
+                }
+                continue;
+            }
+            if (!input_queue.visible() || input_queue.epoch() != accepted_epoch) {
+                ep.value().close();
+                input_retired_epoch.store(input_queue.epoch(), std::memory_order_release);
+                continue;
+            }
+            input_endpoint_live.store(true, std::memory_order_release);
+            while (!stop_input.load()) {
+                if (!input_queue.visible() || input_queue.epoch() != accepted_epoch) break;
+                auto ev = ep.value().receive(Milliseconds{20});
+                if (!ev) {
+                    if (ev.error().code() == aa::ErrorCode::timeout) continue;
+                    break;
+                }
+                input_queue.push_for_epoch(ev.value(), accepted_epoch);
+            }
+            ep.value().close();
+            input_endpoint_live.store(false, std::memory_order_release);
+            if (!input_queue.visible()) {
+                input_retired_epoch.store(input_queue.epoch(), std::memory_order_release);
+            }
+        }
+    });
+    struct JoinInput {
+        std::atomic<bool>& stop;
+        std::thread& t;
+        ~JoinInput() {
+            stop.store(true);
+            if (t.joinable()) t.join();
+        }
+    } join_input{stop_input, input_thread};
+
+    std::uint64_t broker_gen_installed{0};
+    const auto pump_gate = [&] {
+        (void)broker.poll(vserver);
+        aa::wireless_receiver::sync_managed_video_broker(broker, control, true);
+        if (!control.screen_gate_open() || !broker.has_connection()) {
+            if (outlet.attached()) outlet.clear_producer();
+            broker_gen_installed = 0;
+        } else if (broker.generation() != broker_gen_installed || !outlet.attached()) {
+            auto borrowed = broker.borrow();
+            ASSERT_TRUE(borrowed.has_value());
+            outlet.install(std::move(borrowed.value()));
+            broker_gen_installed = broker.generation();
+        }
+        const auto gen = control.screen_generation();
+        ASSERT_TRUE(gate.service(gen, session, outlet,
+                                 [&](bool visible) { (void)input_queue.set_visible(visible); }));
+        const bool input_retired = !input_endpoint_live.load(std::memory_order_acquire) &&
+                                   input_retired_epoch.load(std::memory_order_acquire) >= input_queue.epoch();
+        if (gate.closed_at(gen) && !outlet.attached() && input_retired) {
+            control.report_screen_receiver_retired(gen);
+        }
+    };
+
+    // UI 1 connects to both video.sock and input.sock; gate opens and UI 1's input arrives.
+    auto ui1_video = connect_ui_and_poll(vsock, vserver, broker);
+    ASSERT_TRUE(ui1_video.has_value());
+    pump_gate();
+    ASSERT_TRUE(gate.visible());
+
+    aa::ipc::InputSender ui1_input;
+    ui1_input.attach(isock, aa::ipc::current_uid());
+    ASSERT_TRUE(ui1_input.send(aa::ipc::KeyEvent{66, true}).has_value());
+    std::optional<aa::ipc::InputEvent> first_ev;
+    for (int i = 0; i < 100 && !first_ev; ++i) {
+        first_ev = input_queue.pop();
+        if (!first_ev) std::this_thread::sleep_for(5ms);
+    }
+    ASSERT_TRUE(first_ev.has_value());
+    ASSERT_TRUE(session.submit_input(*first_ev).has_value());
+
+    // UI 1 closes ONLY video.sock while keeping ui1_input's socket OPEN!
+    ui1_video.value().close();
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < until) {
+        pump_gate();
+        if (!input_endpoint_live.load(std::memory_order_acquire) &&
+            input_retired_epoch.load(std::memory_order_acquire) >= input_queue.epoch()) {
+            break;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    pump_gate();
+    EXPECT_FALSE(gate.visible());
+    EXPECT_FALSE(input_endpoint_live.load(std::memory_order_acquire));
+    EXPECT_EQ(control.screen_retiring_attachment(), 1ULL);
+
+    // Send on UI 1's still-open input fd directly (without reconnect): must fail EPIPE/ECONNRESET
+    // and never enter input_queue.
+    const int old_fd = ui1_input.native_handle();
+    ASSERT_GE(old_fd, 0);
+    std::array<std::uint8_t, aa::ipc::kInputRecordBytes> raw_record{};
+    aa::ipc::encode_input_record(raw_record, aa::ipc::KeyEvent{66, false});
+    EXPECT_LT(::send(old_fd, raw_record.data(), raw_record.size(), MSG_NOSIGNAL), 0);
+    EXPECT_FALSE(input_queue.pop().has_value());
+
+    // Confirm UI 1 retired and attach UI 2 (video + input): UI 2's input works!
+    ASSERT_TRUE(control.confirm_screen_retired(creds.owner, 303, screen_grant.value(), 1).has_value());
+    auto ui2_video = connect_ui_and_poll(vsock, vserver, broker);
+    ASSERT_TRUE(ui2_video.has_value());
+    pump_gate();
+    ASSERT_TRUE(gate.visible());
+
+    aa::ipc::InputSender ui2_input;
+    ui2_input.attach(isock, aa::ipc::current_uid());
+    ASSERT_TRUE(ui2_input.send(aa::ipc::KeyEvent{67, true}).has_value());
+    std::optional<aa::ipc::InputEvent> second_ev;
+    for (int i = 0; i < 100 && !second_ev; ++i) {
+        second_ev = input_queue.pop();
+        if (!second_ev) std::this_thread::sleep_for(5ms);
+    }
+    ASSERT_TRUE(second_ev.has_value());
+    ASSERT_TRUE(std::holds_alternative<aa::ipc::KeyEvent>(*second_ev));
+    EXPECT_EQ(std::get<aa::ipc::KeyEvent>(*second_ev).keycode, 67U);
+    EXPECT_TRUE(session.submit_input(*second_ev).has_value());
 }
 } // namespace

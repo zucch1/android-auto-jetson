@@ -1290,6 +1290,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     std::uint64_t reported_link_epoch = 0;
     std::uint32_t link_resets = 0;  // link_reset tokens sent this session
     bool advertisement_owed = false;  // link_advertised for the current link
+    std::atomic<bool> input_endpoint_live{false};
+    std::atomic<std::uint64_t> input_retired_epoch{0};
     auto service_video_recovery = [&]() -> bool {
         if (in_video_recovery) {
             return true;
@@ -1312,8 +1314,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         if (auto focus = screen_gate.service(generation, session, video_outlet, set_input); !focus) {
             log_line_nonblocking(poll_error_json(focus.error().code(), session, audio_sink));
         }
+        const bool input_retired = !managed_screen_gate ||
+            (!input_endpoint_live.load(std::memory_order_acquire) &&
+             input_retired_epoch.load(std::memory_order_acquire) >= input_queue.epoch());
         if (video_handoff_fd >= 0 && (generation % 2 == 1) && generation != reported_paused_screen &&
-            screen_gate.closed_at(generation) && !video_outlet.attached()) {
+            screen_gate.closed_at(generation) && !video_outlet.attached() && input_retired) {
             reported_paused_screen = generation;
             pending_status.push_back(aa::tools::screen_paused_status(generation));
         }
@@ -1706,6 +1711,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                     break;
                 }
                 while (auto event = input_queue.pop()) {
+                    if (managed_screen_gate && !screen_gate.visible()) break;
                     const auto outcome = session.submit_input(*event);
                     const bool ui_command = test_live_ui_config && aa::ipc::test_video_ui_command(*event);
                     if (ui_command) {
@@ -1823,22 +1829,48 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
 
     std::thread input_thread([&] {
         while (g_running.load()) {
-            auto endpoint = input_server.value().accept_sender(Milliseconds{200});
-            if (!endpoint) {
+            if (managed_screen_gate && !input_queue.visible()) {
+                input_retired_epoch.store(input_queue.epoch(), std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
                 continue;
             }
+            const auto accepted_epoch = input_queue.epoch();
+            auto endpoint = input_server.value().accept_sender(Milliseconds{managed_screen_gate ? 20 : 200});
+            if (!endpoint) {
+                if (managed_screen_gate && !input_queue.visible()) {
+                    input_retired_epoch.store(input_queue.epoch(), std::memory_order_release);
+                }
+                continue;
+            }
+            if (managed_screen_gate && (!input_queue.visible() || input_queue.epoch() != accepted_epoch)) {
+                endpoint.value().close();
+                input_retired_epoch.store(input_queue.epoch(), std::memory_order_release);
+                continue;
+            }
+            input_endpoint_live.store(true, std::memory_order_release);
             log_line_nonblocking("{\"event\":\"input_accepted\"}");
             while (g_running.load()) {
-                auto event = endpoint.value().receive(Milliseconds{200});
+                if (managed_screen_gate && (!input_queue.visible() || input_queue.epoch() != accepted_epoch)) {
+                    break;
+                }
+                auto event = endpoint.value().receive(Milliseconds{managed_screen_gate ? 20 : 200});
                 if (!event) {
                     if (event.error().code() == aa::ErrorCode::timeout) {
                         continue;
                     }
                     break;
                 }
-                input_queue.push(event.value());
+                if (managed_screen_gate) {
+                    input_queue.push_for_epoch(event.value(), accepted_epoch);
+                } else {
+                    input_queue.push(event.value());
+                }
             }
             endpoint.value().close();
+            input_endpoint_live.store(false, std::memory_order_release);
+            if (managed_screen_gate && !input_queue.visible()) {
+                input_retired_epoch.store(input_queue.epoch(), std::memory_order_release);
+            }
         }
     });
 

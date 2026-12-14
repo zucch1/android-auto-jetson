@@ -491,7 +491,10 @@ struct RuntimeFixture final {
     // naming `identity`, as the supervisor's wireless run does.
     bool admit_observed{false};
     bool managed_selection{false};
+    bool use_managed_video{false};
     bool diagnostic_timing{false};
+    wr::ManagedVideoBroker managed_video_broker{};
+    std::function<void()> on_mid_checkpoint{};
     // The supervisor's keep predicate, set before start(): non-empty makes the run managed.
     std::function<bool(ipc::StateSnapshot, const std::optional<aa::trust::TransportIdentity>&)>
         keep_running{};
@@ -587,7 +590,7 @@ struct RuntimeFixture final {
         const auto vsock = (dir.path / "v.sock").string();
         const auto isock = (dir.path / "i.sock").string();
         auto v_res = ipc::VideoServer::listen(
-            ipc::VideoSocketPath{vsock}, ipc::VideoServerOptions{{}, ipc::current_uid()});
+            ipc::VideoSocketPath{vsock}, ipc::VideoServerOptions{{}, ipc::current_uid(), use_managed_video});
         ASSERT_TRUE(v_res);
         video_server = std::move(v_res).value();
 
@@ -628,6 +631,11 @@ struct RuntimeFixture final {
             *receiver, *helper_client, *bus, *video_server, *input_server,
             *media, admit_observed ? std::nullopt : std::optional{identity}, deadline);
         runtime->keep_running = keep_running;
+        if (use_managed_video) {
+            managed_video_broker.set_serialized(managed_selection);
+            runtime->managed_video = &managed_video_broker;
+        }
+        runtime->on_mid_checkpoint_for_test = on_mid_checkpoint;
         static const std::vector<proto::VideoProfile> offered_profiles{{1280, 720, 30}};
         runtime->offered_video_profiles = &offered_profiles;
         runtime->on_turn_for_test = [this](bool live) {
@@ -921,6 +929,138 @@ TEST(WirelessAudioRuntime, ScreenChoiceReachesThePhoneWithoutInterruptingAudio) 
         ASSERT_NO_FATAL_FAILURE(expect_focus(proto::VideoFocusMode::native, true));
     }
     EXPECT_TRUE(f.consumer_client->stop_projection());
+    phone.value()->close();
+    EXPECT_EQ(f.stop_and_join(), 0);
+}
+
+TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessionAndAudio) {
+    RuntimeFixture f;
+    f.managed_selection = true;
+    f.use_managed_video = true;
+    f.keep_running = [](auto, const auto&) { return true; };
+
+    std::atomic<bool> trigger_mid_eof{false};
+    std::atomic<bool> mid_eof_fired{false};
+    std::optional<ipc::VideoConsumer> ui1_video;
+    ipc::InputSender ui1_input;
+    f.on_mid_checkpoint = [&] {
+        if (!trigger_mid_eof.exchange(false)) return;
+        // Close UI 1's video socket BETWEEN the early and late managed polls of
+        // a single checkpoint(), while leaving UI 1's input socket open and
+        // pushing a key event onto it immediately.
+        if (ui1_video) ui1_video->close();
+        const int fd = ui1_input.native_handle();
+        if (fd >= 0) {
+            std::array<std::uint8_t, ipc::kInputRecordBytes> rec{};
+            ipc::encode_input_record(rec, ipc::KeyEvent{66, false});
+            (void)::send(fd, rec.data(), rec.size(), MSG_NOSIGNAL);
+        }
+        mid_eof_fired.store(true);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    const auto screen_grant = f.consumer_client->grant_resource(42, "screen", 0, 0, {});
+    ASSERT_TRUE(screen_grant.has_value());
+
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    ASSERT_NO_FATAL_FAILURE(f.await_active(*phone.value()));
+    // Open input channel (104) so input events cross the wire.
+    ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::ChannelOpenRequest{0, proto::ServiceKey{104}}).value()));
+    ASSERT_TRUE(phone.value()->recv_msg(3s));
+
+    // UI 1 connects video + input; gate opens (phone receives projected focus) and UI 1 input works.
+    const auto vsock = ipc::VideoSocketPath{(f.dir.path / "v.sock").string()};
+    const auto isock = ipc::InputSocketPath{(f.dir.path / "i.sock").string()};
+    auto c1 = ipc::connect_video_consumer(vsock, {{}, ipc::current_uid(), aa::core::Milliseconds{2000}});
+    ASSERT_TRUE(c1.has_value());
+    ui1_video.emplace(std::move(c1.value()));
+
+    const auto wait_focus = [&](proto::VideoFocusMode expected) {
+        const auto until = Clock::now() + 3s;
+        while (Clock::now() < until) {
+            auto msg = phone.value()->recv_msg(500ms);
+            if (!msg) continue;
+            if (msg.value().channel == 99 &&
+                msg.value().payload == proto::encode(proto::VideoFocusNotification{expected, true}).value()) {
+                return true;
+            }
+        }
+        return false;
+    };
+    ASSERT_TRUE(wait_focus(proto::VideoFocusMode::projected));
+
+    ui1_input.attach(isock, ipc::current_uid());
+    ASSERT_TRUE(ui1_input.send(ipc::KeyEvent{66, true}).has_value());
+    bool got_ui1_input = false;
+    for (int i = 0; i < 20 && !got_ui1_input; ++i) {
+        (void)phone.value()->send_msg(0, proto::encode(proto::PingRequest{10 + static_cast<std::int64_t>(i), false, {}}).value());
+        auto msg = phone.value()->recv_msg(250ms);
+        if (msg && msg.value().channel == 104) got_ui1_input = true;
+    }
+    ASSERT_TRUE(got_ui1_input);
+
+    // Trigger video EOF + old-socket input write mid-checkpoint.
+    trigger_mid_eof.store(true);
+    const auto eof_until = Clock::now() + 3s;
+    while (!mid_eof_fired.load() && Clock::now() < eof_until) {
+        std::this_thread::sleep_for(5ms);
+    }
+    ASSERT_TRUE(mid_eof_fired.load());
+
+    // Wake Runtime::run()'s poll loop so any leaked queued_input would be sent on channel 104
+    // before the PingResponse(99) returns.
+    ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::PingRequest{99, false, {}}).value()));
+    // Gate must close in the same turn (native focus sent), with ZERO input forwarded on channel 104!
+    bool saw_native = false;
+    bool saw_ping99 = false;
+    bool saw_stray_input = false;
+    const auto drain_until = Clock::now() + 3s;
+    while ((!saw_native || !saw_ping99) && Clock::now() < drain_until) {
+        auto msg = phone.value()->recv_msg(3s);
+        ASSERT_TRUE(msg);
+        if (msg.value().channel == 104) saw_stray_input = true;
+        if (msg.value().channel == 0 &&
+            msg.value().payload == proto::encode(proto::PingResponse{99, {}}).value()) {
+            saw_ping99 = true;
+        }
+        if (msg.value().channel == 99 &&
+            msg.value().payload == proto::encode(proto::VideoFocusNotification{proto::VideoFocusMode::native, true}).value()) {
+            saw_native = true;
+        }
+    }
+    EXPECT_TRUE(saw_native);
+    EXPECT_TRUE(saw_ping99);
+    EXPECT_FALSE(saw_stray_input);
+
+    // Same AAP session and audio continue uninterrupted.
+    ASSERT_TRUE(phone.value()->send_msg(100, av_data_msg(2'000'000'000ULL, pcm_50ms())));
+    ASSERT_TRUE(phone.value()->wait_audio_ack(-7));
+    const auto res = f.consumer_client->get_resources();
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(res.value().at("screen.retiring_attachment"), "1");
+    EXPECT_EQ(res.value().at("screen.gate"), "closed");
+
+    // Confirm UI 1 retired, attach UI 2 (video + input): gate reopens and UI 2's input reaches phone.
+    ASSERT_TRUE(f.consumer_client->confirm_screen_retired(42, screen_grant.value(), 1).has_value());
+    auto ui2_video = ipc::connect_video_consumer(vsock, {{}, ipc::current_uid(), aa::core::Milliseconds{2000}});
+    ASSERT_TRUE(ui2_video.has_value());
+    ASSERT_TRUE(wait_focus(proto::VideoFocusMode::projected));
+
+    ipc::InputSender ui2_input;
+    ui2_input.attach(isock, ipc::current_uid());
+    ASSERT_TRUE(ui2_input.send(ipc::KeyEvent{66, true}).has_value());
+    bool got_ui2_input = false;
+    for (int i = 0; i < 20 && !got_ui2_input; ++i) {
+        (void)phone.value()->send_msg(0, proto::encode(proto::PingRequest{200 + static_cast<std::int64_t>(i), false, {}}).value());
+        auto msg = phone.value()->recv_msg(250ms);
+        if (msg && msg.value().channel == 104) got_ui2_input = true;
+    }
+    EXPECT_TRUE(got_ui2_input);
+
+    EXPECT_TRUE(f.consumer_client->start_session(42, "wireless", {}));
     phone.value()->close();
     EXPECT_EQ(f.stop_and_join(), 0);
 }
