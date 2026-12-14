@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test-only resource grantor tool (docs/resource-handoff.md §7, row 3, #269).
-// Exercises org.custom.AndroidAutoReceiver1 1.16.0 grant methods over the
+// Exercises org.custom.AndroidAutoReceiver1 1.17.0 grant methods over the
 // session D-Bus without installing into production packaging.
 #include <aa/ipc/ControlBusClient.hpp>
 
@@ -81,10 +81,12 @@ bool read_line_interruptible(int stdin_fd, int sig_read_fd, std::string& buffer,
 
 constexpr const char* kUsage =
     "usage: aa-test-grantor [--consumer-name NAME] [--stdin] [--help]\n"
-    "  Test-only resource grantor for org.custom.AndroidAutoReceiver1 (1.16.0, #269).\n"
+    "  Test-only resource grantor for org.custom.AndroidAutoReceiver1 (1.17.0, #269).\n"
     "  Reads commands from stdin (one per line) and writes ok/err lines to stdout:\n"
     "    caps\n"
     "    resources\n"
+    "    attached\n"
+    "    start <wired|wireless> <phone_id>\n"
     "    resume [barrier]\n"
     "    grant <resource> [want_id=0] [replaces=0] [key=val ...]\n"
     "    refuse <resource> <want_id> <reason>\n"
@@ -231,6 +233,26 @@ int main(int argc, char** argv) {
             auto res = client.get_resources();
             if (!res) print_error("resources", res.error());
             else print_map("ok resources", res.value());
+            continue;
+        }
+        if (cmd == "attached") {
+            const auto phones = client.list_attached_phones();
+            if (!phones) print_error("attached", phones.error());
+            else {
+                for (const auto& row : phones.value()) print_map("ok phone", row);
+                std::cout << "ok attached count=" << phones.value().size() << '\n' << std::flush;
+            }
+            continue;
+        }
+        if (cmd == "start") {
+            std::uint64_t phone = 0;
+            if (tokens.size() != 3 || !parse_u64(tokens[2], phone)) {
+                std::cout << "err start invalid_args\n" << std::flush;
+                continue;
+            }
+            const auto started = client.start_session(incarnation, tokens[1], {phone});
+            if (!started) print_error("start", started.error());
+            else std::cout << "ok start\n" << std::flush;
             continue;
         }
         if (cmd == "resume") {

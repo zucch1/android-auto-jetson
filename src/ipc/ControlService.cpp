@@ -8,6 +8,7 @@
 
 #include <aa/ipc/Contract.hpp>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <chrono>
@@ -30,6 +31,7 @@ core::Result<ControlService::Registered> ControlService::require_consumer(core::
 }
 
 void ControlService::teardown(std::string_view reason, DiagnosticSeverity severity) {
+    selection_.reset();
     const auto consumer = registered_->consumer;
     if (confirmation_ != nullptr) {
         confirmation_->teardown(consumer);
@@ -230,6 +232,98 @@ core::Result<void> ControlService::unregister_consumer(const BusName& caller) {
     return {};
 }
 
+namespace {
+
+bool approved_for(const std::vector<std::map<std::string, std::string>>& rows,
+                  ProjectionTransport transport, core::PhoneId phone) {
+    const auto id = std::to_string(phone.value);
+    const auto* name = transport == ProjectionTransport::wired ? "wired" : "wireless";
+    return std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.contains("phone_id") && row.at("phone_id") == id &&
+               row.contains("transport") && row.at("transport") == name;
+    });
+}
+
+} // namespace
+
+core::Result<void> ControlService::start_session(const BusName& caller, std::uint64_t incarnation,
+                                                 std::string_view transport, core::PhoneId phone) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    if (incarnation != grants_->incarnation()) return Error{ErrorCode::ipc_stale_incarnation};
+    if (transport != "wired" && transport != "wireless") return Error{ErrorCode::ipc_malformed_request};
+    const auto owner = active.value().consumer;
+    if (!phone) {
+        if (selection_) publish_projection_stop(owner);
+        return {};
+    }
+    const auto kind = transport == "wired" ? ProjectionTransport::wired : ProjectionTransport::wireless;
+    if (grants_->barrier_raised() ||
+        (kind == ProjectionTransport::wireless &&
+         (!grants_->permits_session(ResourceKind::wifi, owner) ||
+          !grants_->permits_session(ResourceKind::bluetooth, owner)))) {
+        return Error{ErrorCode::ipc_stale_state};
+    }
+    const auto approved = phones_.list_phones();
+    if (!approved) return approved.error();
+    if (!approved_for(approved.value(), kind, phone)) return Error{ErrorCode::ipc_malformed_request};
+
+    if (selection_) publish_projection_stop(owner);
+    selection_ = SessionSelection{kind, phone, ++selection_generation_};
+    projection_ = ProjectionState::projecting;
+    events_.emit(StateChanged{projection_, owner});
+    return {};
+}
+
+void ControlService::end_session(SessionSelection completed) {
+    if (selection_ == completed) publish_projection_stop(registered_consumer());
+}
+
+void ControlService::resource_changed(const ResourceChangedEvent& event) {
+    if (selection_ && selection_->transport == ProjectionTransport::wireless &&
+        (event.resource == ResourceKind::wifi || event.resource == ResourceKind::bluetooth) &&
+        (event.state == ResourceState::revoking || event.state == ResourceState::released ||
+         event.state == ResourceState::unproven)) {
+        publish_projection_stop(registered_consumer());
+    }
+    events_.emit(event);
+}
+
+void ControlService::observe_phones(ProjectionTransport transport, std::vector<core::PhoneId> phones) {
+    if (!grants_) return;
+    auto& previous = attached_[transport];
+    if (phones.empty() && previous.empty()) return;
+    if (!phones.empty()) {
+        const auto approved = phones_.list_phones();
+        std::erase_if(phones, [&](auto phone) {
+            return !phone || !approved || !approved_for(approved.value(), transport, phone);
+        });
+        std::sort(phones.begin(), phones.end());
+        phones.erase(std::unique(phones.begin(), phones.end()), phones.end());
+    }
+    if (previous == phones) return;
+    previous = std::move(phones);
+    events_.emit(PhonesChanged{});
+}
+
+core::Result<std::vector<std::map<std::string, std::string>>> ControlService::list_attached_phones(
+    const BusName& caller) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    std::vector<std::map<std::string, std::string>> result;
+    for (const auto& [transport, phones] : attached_) {
+        for (const auto phone : phones) {
+            result.push_back({{"phone_id", std::to_string(phone.value)},
+                              {"transport", transport == ProjectionTransport::wired ? "wired" : "wireless"}});
+        }
+    }
+    return result;
+}
+
 core::Result<void> ControlService::start_projection(const BusName& caller) {
     const auto active = require_consumer();
     if (!active.has_value()) {
@@ -240,8 +334,7 @@ core::Result<void> ControlService::start_projection(const BusName& caller) {
         return admitted.error();
     }
     if (grants_) {
-        // Managed mode (row 3) rejects legacy StartProjection so it cannot
-        // bypass the grant barrier before rows 4-9 wire managed admission.
+        // Only StartSession may authorize a managed start.
         return Error{ErrorCode::session_illegal_transition};
     }
     if (projection_ == ProjectionState::projecting ||
@@ -282,6 +375,7 @@ core::Result<void> ControlService::stop_projection(const BusName& caller) {
 }
 
 void ControlService::publish_projection_stop(core::ConsumerId consumer) {
+    selection_.reset();
     if (auto* video = video_policy()) video->end_projection();
     if (auto* apply = live_apply()) apply->end_projection();
     projection_ = ProjectionState::stopped;
@@ -663,10 +757,11 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     result.emplace("sensor.location", "true");
     // 1.14.0: expose support only. Policy and phone intent are consumer-only.
     result.emplace("navigation.focus", "true");
-    // 1.15.0/1.16.0 (#269): installation mode and resource grant capabilities.
+    // Installation mode, grants and named session control (#269).
     result.emplace("resources.mode", std::string{to_string(config_.resource_mode.mode)});
     if (grants_) {
         result.emplace("resources.control", "true");
+        result.emplace("resources.start_session", "true");
         result.emplace("resources.incarnation", std::to_string(grants_->incarnation()));
         result.emplace("resources.wifi", "true");
         result.emplace("resources.bluetooth", "true");
@@ -848,7 +943,9 @@ core::Result<std::map<std::string, std::string>> ControlService::release_all(
     if (!active) return active.error();
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!grants_) return Error{ErrorCode::session_illegal_transition};
-    return grants_->release_all(active.value().consumer, incarnation, deadline_ms, reason, now());
+    auto result = grants_->release_all(active.value().consumer, incarnation, deadline_ms, reason, now());
+    if (result && selection_) publish_projection_stop(active.value().consumer);
+    return result;
 }
 
 core::Result<void> ControlService::resume_grants(

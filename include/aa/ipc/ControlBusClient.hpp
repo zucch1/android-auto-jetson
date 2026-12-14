@@ -92,6 +92,9 @@ public:
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_navigation_focus();
 
     // 1.15.0 (#269): resource grant core (rules G1-G8).
+    [[nodiscard]] core::Result<void> start_session(
+        std::uint64_t incarnation, std::string_view transport, core::PhoneId phone);
+    [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> list_attached_phones();
     [[nodiscard]] core::Result<std::map<std::string, std::string>> get_resources();
     [[nodiscard]] core::Result<std::uint64_t> grant_resource(
         std::uint64_t incarnation, std::string_view resource, std::uint64_t want_id,

@@ -69,8 +69,7 @@ struct Harness final {
     ipc::test::SequencePairingIds ids{};
     ipc::test::RecordingPhoneDirectory phones{};
     ipc::ProjectionPolicy policy{};
-    ipc::ControlService service{{kUid}, {credentials, events, ids, phones, nullptr, {},
-                                         [this] { return worker_running; }, &policy}};
+    ipc::ControlService service;
     const ipc::BusName owner{":1.40"};
     const ipc::BusName name{"org.custom.Consumer"};
 
@@ -101,8 +100,12 @@ struct Harness final {
 
     wr::Supervisor supervisor;
 
-    explicit Harness(wr::ArbitrationPolicy arbitration = fast_policy(), bool fake_clock = false)
-        : use_fake_clock(fake_clock),
+    std::optional<aa::trust::TransportIdentity> named{};
+    explicit Harness(wr::ArbitrationPolicy arbitration = fast_policy(), bool fake_clock = false,
+                     ipc::ResourceModePolicy mode = {})
+        : service({kUid, false, mode, 42}, {credentials, events, ids, phones, nullptr, {},
+                                          [this] { return worker_running; }, &policy}),
+          use_fake_clock(fake_clock),
           supervisor(wr::SupervisorPorts{
               [this](aa::core::Milliseconds) -> aa::core::Result<void> {
                   if (on_cycle) on_cycle();
@@ -124,7 +127,8 @@ struct Harness final {
                   worker_running = false;
               },
               [this] { ++idr_requests; },
-              [this](const wr::WirelessKeep& keep) {
+              [this](const wr::WirelessKeep& keep, const std::optional<aa::trust::TransportIdentity>& target) {
+                  named = target;
                   ++wireless_runs;
                   return wireless(keep);
               },
@@ -176,6 +180,106 @@ struct Harness final {
         return true;
     }
 };
+
+void prepare_managed(Harness& h) {
+    h.approve_wired();
+    h.approve_wireless(8, kWirelessA);
+    h.approve_wireless(9, kWirelessB);
+    h.phones.listed_phones = std::vector<std::map<std::string, std::string>>{
+        {{"phone_id", "7"}, {"transport", "wired"}, {"label", "private"}},
+        {{"phone_id", "8"}, {"transport", "wireless"}},
+        {{"phone_id", "9"}, {"transport", "wireless"}}};
+    ASSERT_TRUE(h.service.register_consumer(h.owner, h.name));
+    auto& grants = *h.service.resource_grants();
+    for (const auto kind : ipc::kAllResources) {
+        ASSERT_TRUE(grants.report_baseline_clean(*grants.pending_retire_fence(kind)));
+    }
+    ASSERT_TRUE(h.service.resume_grants(h.owner, 42, 1));
+    ASSERT_TRUE(h.service.grant_resource(h.owner, 42, "wifi", 0, 0, {}));
+    ASSERT_TRUE(h.service.grant_resource(h.owner, 42, "bluetooth", 0, 0, {}));
+}
+
+TEST(ManagedSupervisor, KnownUsbDuringNamedWirelessWaitOnlyChangesAttachedPhones) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    h.step();
+    EXPECT_EQ(h.wireless_runs, 0U);
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {9}));
+    h.wireless = [&](const wr::WirelessKeep& keep) {
+        EXPECT_TRUE(h.named && aa::trust::identity_key(*h.named) == aa::trust::identity_key(kWirelessB));
+        h.attach();
+        h.attached.push_back({{7}, "1-3"});
+        h.attached.push_back({{99}, "1-4"});
+        EXPECT_TRUE(keep(h.service.state(), std::nullopt));
+        EXPECT_TRUE(keep(h.service.state(), std::nullopt));
+        const auto listed = h.service.list_attached_phones(h.owner);
+        const std::vector<std::map<std::string, std::string>> expected{
+            {{"phone_id", "7"}, {"transport", "wired"}}};
+        EXPECT_TRUE(listed && listed.value() == expected);
+        EXPECT_EQ(std::count_if(h.events.events.begin(), h.events.events.end(), [](const auto& event) {
+            return std::holds_alternative<ipc::PhonesChanged>(event);
+        }), 1);
+        EXPECT_TRUE(keep(h.service.state(), kWirelessB));
+        const auto both = h.service.list_attached_phones(h.owner);
+        EXPECT_TRUE(both && both.value().size() == 2);
+        EXPECT_TRUE(keep(h.service.state(), std::nullopt));
+        const auto detached = h.service.list_attached_phones(h.owner);
+        EXPECT_TRUE(detached && detached.value() == expected);
+        EXPECT_EQ(h.worker_starts, 0U);
+        EXPECT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+        EXPECT_FALSE(keep(h.service.state(), kWirelessB));
+        return 0;
+    };
+    h.step();
+    EXPECT_EQ(h.worker_starts, 0U);
+    h.step();
+    EXPECT_EQ(h.worker_starts, 1U);
+    EXPECT_EQ(h.wireless_runs, 1U);
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {}));
+    h.step(3);
+    EXPECT_FALSE(h.worker_running);
+    EXPECT_EQ(h.worker_starts, 1U);
+    h.attached.clear();
+    h.step();
+    const auto empty = h.service.list_attached_phones(h.owner);
+    EXPECT_TRUE(empty && empty.value().empty());
+}
+
+TEST(ManagedSupervisor, RevokeForgetAndReleaseFenceWaitsAndPreventRetries) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    h.attach();
+    h.step();
+    EXPECT_EQ(h.worker_starts, 0U);
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+    h.wireless = [&](const wr::WirelessKeep& keep) {
+        EXPECT_FALSE(keep(h.service.state(), kWirelessB));
+        EXPECT_TRUE(h.service.revoke_resource(h.owner, 42, "wifi", 1, 100, "user"));
+        EXPECT_FALSE(keep(h.service.state(), std::nullopt));
+        return 1;
+    };
+    h.step(3);
+    EXPECT_EQ(h.wireless_runs, 1U);
+    EXPECT_EQ(h.worker_starts, 0U);
+    EXPECT_FALSE(h.service.selected_session());
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    const auto old = h.service.selected_session();
+    ASSERT_TRUE(old);
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.service.end_session(*old);
+    ASSERT_TRUE(h.service.selected_session());
+    ASSERT_TRUE(h.service.release_all(h.owner, 42, 100, "sleep"));
+    ASSERT_TRUE(h.service.resume_grants(h.owner, 42, 2));
+    h.step();
+    EXPECT_EQ(h.worker_starts, 0U);
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    // The fake commits the forget without a helper snapshot. Even a failure
+    // in the external leg must fence the committed removal.
+    EXPECT_EQ(h.service.forget_phone(h.owner, {7}).error().code(), ErrorCode::helper_protocol_mismatch);
+    EXPECT_FALSE(h.service.selected_session());
+    h.step();
+    EXPECT_EQ(h.worker_starts, 0U);
+}
 
 TEST(ManagedSupervisor, ModeAndTransportChangesStartAndReapTheWiredWorker) {
     Harness h;
@@ -1045,7 +1149,7 @@ struct RealVideoHarness final {
                   wired_outlet.reset();
               },
               [] {},
-              [this](const wr::WirelessKeep& keep) {
+              [this](const wr::WirelessKeep& keep, const std::optional<aa::trust::TransportIdentity>&) {
                   ++wireless_runs;
                   return wireless_fn ? wireless_fn(keep) : 0;
               },

@@ -485,9 +485,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             runtime_settings.end_session();
         },
         [&] { wired.request_idr(); },
-        [&](const WirelessKeep& keep) {
+        [&](const WirelessKeep& keep, const std::optional<trust::TransportIdentity>& named) {
             if (!sockets) return 3;
-            return run_wireless_projection(options, receiver, helper, bus.value(), std::nullopt,
+            return run_wireless_projection(options, receiver, helper, bus.value(), named,
                                            deadline, sockets->video, sockets->input, keep,
                                            &sockets->video_broker, &wireless_audio);
         },

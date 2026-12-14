@@ -29,7 +29,7 @@ This section is a historical record. Task 21 delivered the checked contract and
 its in-process components, not a running service. Later work delivered the
 service export (bus name `org.custom.AndroidAutoReceiver`, object path
 `/org/custom/AndroidAutoReceiver`) in `aa::ipc::ControlBusService`, used by
-`aa-wired-receiver` and `aa-wireless-receiver`. It emits all six signals of the
+`aa-wired-receiver` and `aa-wireless-receiver`. It supports all eight signals of the
 current contract, and its bus loop refreshes the consumer owner at least once per
 second. The pairing-id budget below still applies. The following limits were the
 acceptance conditions for task 21.
@@ -90,7 +90,9 @@ Typed errors added with the method:
 
 `1.16.0` (#269) adds the consumer-only resource grant core (`GetResources`, `GrantResource`, `RefuseResource`, `RevokeResource`, `GetGrant`, `ReleaseAll`, `ResumeGrants`, signal `ResourceChanged`, errors `Error.StaleIncarnation` and `Error.StaleState`, and extended keys `resources.control`, `resources.incarnation`, `resources.wifi`, `resources.bluetooth`, `resources.audio`, `resources.screen`). See [Resource grants](../INTEGRATION-CONTRACT.md#resource-grants).
 
-`ContractSemVer` is `1.16.0`. The major version is carried in the interface
+`1.17.0` (#269) adds consumer-only `StartSession` and `ListAttachedPhones`, the empty `PhonesChanged` signal and extended capability `resources.start_session`. See [Managed session selection](../INTEGRATION-CONTRACT.md#managed-session-selection).
+
+`ContractSemVer` is `1.17.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
@@ -148,7 +150,7 @@ unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
 
 - `tools/ipc/dbus_contract.py` runs in `check` (validate the checked XML) and
   `generate` (validate, then emit the introspection header) modes.
-- Validation is a structural allowlist: exactly 42 methods, 6 signals and
+- Validation permits exactly 51 methods, 8 signals and
   one read-only property, with argument types restricted to scalars, the string
   map (`a{ss}`), and the bounded string-map array (`aa{ss}`) so bulk or
   high-rate payload shapes are rejected.

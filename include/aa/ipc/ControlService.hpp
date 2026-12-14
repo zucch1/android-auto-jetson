@@ -84,9 +84,11 @@ struct DiagnosticEmitted final {
     std::uint64_t subject{};
 };
 
+struct PhonesChanged final {};
+
 using ControlEvent =
     std::variant<StateChanged, PairingRequested, PairingOpened, PairingClosed, PairingCompleted,
-                 DiagnosticEmitted, ResourceChangedEvent>;
+                 DiagnosticEmitted, ResourceChangedEvent, PhonesChanged>;
 
 class ControlEventSink {
 public:
@@ -196,6 +198,14 @@ struct ControlServiceConfig final {
 
 enum class ProjectionTransport { wired, wireless };
 
+// A new request fences even an earlier run of the same phone.
+struct SessionSelection final {
+    ProjectionTransport transport{};
+    core::PhoneId phone{};
+    std::uint64_t generation{};
+    friend bool operator==(const SessionSelection&, const SessionSelection&) = default;
+};
+
 class VideoSettings;
 class DisplaySettings;
 class DayNightSettings;
@@ -275,7 +285,7 @@ public:
           day_night_(deps.day_night) {
         if (config_.resource_mode.mode == ResourceMode::managed) {
             grants_.emplace(config_.resource_incarnation, deps.resource_proof_hooks,
-                            [this](const ResourceChangedEvent& event) { events_.emit(event); });
+                            [this](const ResourceChangedEvent& event) { resource_changed(event); });
         }
     }
 
@@ -306,6 +316,15 @@ public:
     [[nodiscard]] core::ConsumerId registered_consumer() const noexcept {
         return registered_.has_value() ? registered_->consumer : core::ConsumerId{};
     }
+
+    [[nodiscard]] core::Result<void> start_session(const BusName& caller, std::uint64_t incarnation,
+                                                   std::string_view transport, core::PhoneId phone);
+    [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> list_attached_phones(
+        const BusName& caller);
+    // Receiver loop only. Observations never grant permission to start.
+    void observe_phones(ProjectionTransport transport, std::vector<core::PhoneId> phones);
+    [[nodiscard]] std::optional<SessionSelection> selected_session() const { return selection_; }
+    void end_session(SessionSelection completed);
 
     // StartProjection / StopProjection / RequestIdrRecovery.
     [[nodiscard]] core::Result<void> start_projection(const BusName& caller);
@@ -528,6 +547,10 @@ private:
     bool wired_margins_next_session_;
     LocationSource location_;
     DayNightSettings* day_night_{};
+    void resource_changed(const ResourceChangedEvent& event);
+    std::optional<SessionSelection> selection_{};
+    std::uint64_t selection_generation_{};
+    std::map<ProjectionTransport, std::vector<core::PhoneId>> attached_{};
     std::optional<ResourceGrantCore> grants_{};
     void publish_projection_stop(core::ConsumerId consumer);
     std::vector<PendingRevocation> revocations_;

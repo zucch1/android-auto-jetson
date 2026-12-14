@@ -367,7 +367,7 @@ struct Runtime final {
         if (auto* settings = bus.service().video_policy()) settings->retire_phone();
         selection_watchdog.reset();
         receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(true);
-        if (!identity) admitted.reset();
+        if (!identity || bus.service().resource_grants()) admitted.reset();
         retry = Clock::now() + backoff;
         backoff = std::min(backoff * 2, std::chrono::milliseconds{5000});
     }

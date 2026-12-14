@@ -80,6 +80,11 @@ public:
             writer.put_u64(diagnostic->subject);
             static_cast<void>(connection_->send_message(MessageType::signal, writer));
             return;
+        } else if (std::holds_alternative<PhonesChanged>(event)) {
+            MessageWriter writer;
+            writer.path(kContractObjectPath).interface_name(kContractInterface).member("PhonesChanged");
+            static_cast<void>(connection_->send_message(MessageType::signal, writer));
+            return;
         } else if (const auto* resource = std::get_if<ResourceChangedEvent>(&event)) {
             MessageWriter writer;
             writer.path(kContractObjectPath)
