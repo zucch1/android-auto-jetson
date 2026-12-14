@@ -1,6 +1,6 @@
 # Resource handoff: infotainment lends the Jetson's hardware to Android Auto (#269, #235)
 
-This is a design. Nothing in it is implemented yet. It changes no limit and no existing contract text. Each PR that
+This is a design. See [installation modes](installation-modes.md) for the row 2 implementation. Each PR that
 implements a part edits `docs/INTEGRATION-CONTRACT.md`, the D-Bus XML, the validators, the reference tools and the
 infotainment checklist together.
 
@@ -453,7 +453,7 @@ Today's `pulsesink` fails the per-stream and timing requirements and stays stand
 ## 7. Migration in small PRs [P]
 
 **Managed mode cannot be switched on in production** until rows 2-9 have landed. Before that, the helper accepts
-`managed` only together with a test flag, and every live check uses the test grantor (row 3). Each row that adds
+`managed` only together with a test flag, and projection checks use the test grantor from row 3 onward. Row 2 runs offline without grants. Each row that adds
 receiver methods takes the next receiver minor when it lands. Rows marked "helper" also take the next helper minor
 (after `1.6.0`, which #244 took). #85's settings (`docs/gpu-video.md` §14) took receiver minor `1.4.0` first (#334).
 

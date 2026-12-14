@@ -641,6 +641,7 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     result.emplace("sensor.location", "true");
     // 1.14.0: expose support only. Policy and phone intent are consumer-only.
     result.emplace("navigation.focus", "true");
+    result.emplace("resources.mode", "standalone");
     if (content_margins_) {
         result.emplace("display.live_margins", "true");
         if (wired_margins_next_session_) result.emplace("display.live_margins.wired", "next_session");

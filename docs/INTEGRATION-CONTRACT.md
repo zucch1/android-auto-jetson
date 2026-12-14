@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.8.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.14.0`)
-- **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.6.0`)
+- **Contract version:** `1.9.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.15.0`)
+- **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.7.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.8.0` covers the receiver D-Bus contract through `1.14.0`, which adds [navigation focus](#navigation-focus).
+Document version `1.9.0` covers receiver `1.15.0` and helper `1.7.0`, including the test-only installation boundary (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.14.0` |
+| Contract SemVer | `1.15.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -65,6 +65,8 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 
 - The **major** version is encoded in the interface name (`org.custom.AndroidAutoReceiver1`, `kContractMajor = 1` in `include/aa/ipc/Contract.hpp`). Any unsupported major (e.g., `org.custom.AndroidAutoReceiver2`) fails closed with `org.custom.AndroidAutoReceiver1.Error.UnsupportedContractMajor`.
 - The **minor** version grows for backwards-compatible additions (methods, signals, typed errors, capability keys). `1.1.0` added `GetPairingCandidate`, `Error.NotWiredCandidate`, and `Error.NotDurable`. `1.2.0` added `ListPhones`, `GetPairingOutcome`, `PairingCompleted`, and capability keys `phones.list` / `pairing.outcomes`. Consumers can use the `ContractSemVer` property or `GetCapabilities` to detect those additions. `1.3.0` adds `SetProjectionMode` and `SetTransportEnabled`. Use their respective keys in `GetCapabilities` because standalone receivers may implement only the original projection controls. Release note for `1.3.0`: on the packaged supervisor, which starts in `pairing_only`, a `1.2.0` consumer's `StartProjection` now returns `Error.IllegalTransition` until `SetProjectionMode("projection_ready")`. It used to succeed without starting media, because pairing-only never projected. `1.4.0` adds video preferences and status on the packaged supervisor. Look for `video.settings`. `1.5.0` adds content margins. Look for `display.live_margins`. `1.6.0` (#335) adds the optional `reason` key to `GetContentMarginsStatus` (`offer_unchecked`, see [Content margins](#content-margins)). Release note for `1.6.0`: `SetContentMargins` returns `org.freedesktop.DBus.Error.InvalidArgs` for panes below a quarter of the stream width or a third of its height. `1.5.0` accepted any pane with one drawable pixel. Method, signature and error type are unchanged. `1.7.0` (#347) adds the `available` key to `ListVideoOptions` profile rows, a saved-profile row with `available=false` when the receiver's flags no longer offer the saved profile, and the `video_profile_unavailable` `DiagnosticEvent` (see [Video preferences](#video-preferences)). Release note for `1.7.0`: the packaged supervisor no longer attempts phone sessions while the saved profile is unavailable, and `profile.status` reads `profile_unavailable` from the first refused attempt of the projection request. `1.8.0` (#221, #86) adds `GetDisplayDescription` and `SetDisplayDescription` on the packaged supervisor. Look for `display.description` in the new `GetExtendedCapabilities`. It also adds the optional `width_margin` and `height_margin` keys and the `offer_refused` reason to `GetContentMarginsStatus`, and the `screen_offer_refused` `DiagnosticEvent`. Release note for `1.8.0`: `GetCapabilities` is frozen at its `1.6.0` keys (at most 16 entries, which `1.4.0`–`1.7.0` clients enforce), and every key added from `1.8.0` on is only in `GetExtendedCapabilities`. A consumer that never calls `SetDisplayDescription` sees the same advertised screen as before. The supervisor accepts the same `--screen-*` operator flags as the wired receiver; without them it advertises the old default (`density` 160 and nothing else). `SetContentMargins` now also counts stream margins against the pane floor, which only matters when an operator or consumer has set them. `1.9.0` (#221, #343) adds `SetDayNight` and `GetDayNight`. Look for `display.day_night` in `GetExtendedCapabilities`. Release note for `1.9.0`: the receiver no longer sends `ui_theme` in a live `UpdateUiConfig`, because it stalls the phone's video (#343). Day and night now go through the night-mode sensor (see [Day/night](#daynight)), live and at every session start. A consumer that never calls `SetDayNight` gets day, as before. No `1.8.0` method sent a theme, so no existing call changes. The operator's `--screen-theme` flag still sets `ui_theme` in service discovery at session start; it is deprecated in favour of `SetDayNight`. `1.10.0` (#221) adds `ApplySettingsNow` and `GetApplyStatus` on the packaged supervisor. Look for `settings.apply_now` in `GetExtendedCapabilities` (see [Apply now](#apply-now)). It also adds the `settings_applied`, `settings_apply_partial` and `settings_apply_failed` `DiagnosticEvent`s and a new `apply_class` key: on each `ListVideoOptions` row, `apply_class.path` and `apply_class.profile` in `GetVideoSettings`, and `apply_class` with `apply_class.*` field keys in `GetDisplayDescription`. Release note for `1.10.0`: `apply_class` says how `ApplySettingsNow` applies a setting: `live`, `live_gap` or `reconnect`. The existing `takes_effect` keys keep their `next_session` value, because without `ApplySettingsNow` nothing changes: every setter still applies at the next phone session (the video path at the next `StartProjection`). Method signatures are unchanged. `1.11.0` (#221) adds `GetRuntimeSettings`, `SetRuntimeSetting` and `ResetRuntimeSetting` on the packaged supervisor. Look for `settings.runtime` in `GetExtendedCapabilities` (see [Runtime settings](#runtime-settings)). Release note for `1.11.0`: a consumer that never calls `SetRuntimeSetting` gets exactly the operator flags as before, and the wired worker is launched with the same arguments as before. `ApplySettingsNow` now also restarts the session for a changed non-live runtime setting of the running transport. Apply-now note (#361, same version): the `worker_backlog` reason is gone, and `link_reset` now means the replaced wired link does not advertise the batch's latest insets (a new link advertises them otherwise). `1.12.0` adds `SetScreenVisible` for [screen visibility](#screen-visibility). `1.13.0` adds `SetLocationProvider` and `PushLocation` for optional [GNSS sharing](#gnss-sharing). Feature-detect `sensor.location` with `GetExtendedCapabilities`. `1.14.0` adds `SetNavigationFocus` and `GetNavigationFocus` for [navigation focus](#navigation-focus) under the extended key `navigation.focus`.
+
+Receiver `1.15.0` adds `resources.mode=standalone` to `GetExtendedCapabilities` only. Helper `1.7.0` checks the installation before opening any backend. Neither interface adds a method. A managed test start verifies the installed set and exits before D-Bus. See [installation modes](installation-modes.md).
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -129,6 +131,7 @@ Keys marked *extended* are only in `GetExtendedCapabilities`.
 | `display.live_margins` | `true` when the content margin methods are available. |
 | `display.live_margins.wired` | `next_session` on the packaged supervisor. Its wired worker applies margins at launch. |
 | `display.description` | *Extended.* `true` when the display description methods are available. |
+| `resources.mode` | *Extended.* `standalone` since `1.15.0`. Managed test starts exit before opening D-Bus. |
 | `navigation.focus` | *Extended.* `true` supports navigation focus on wired and wireless. |
 | `sensor.location` | *Extended.* `true` supports `SetLocationProvider` and `PushLocation` on wired and wireless. Does not reveal sharing state. |
 | `display.day_night` | *Extended.* `true` when `SetDayNight` and `GetDayNight` are available (packaged supervisor and standalone wired receiver with the bus). |
@@ -525,7 +528,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.14.0` |
+| `ContractSemVer` | `s` | `read` | `1.15.0` |
 
 ### Receiver Errors
 
@@ -739,7 +742,7 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 | Service name | `org.custom.AndroidAutoSystemHelper` |
 | Object path | `/org/custom/AndroidAutoSystemHelper` |
 | Interface | `org.custom.AndroidAutoSystemHelper1` |
-| Contract SemVer | `1.6.0` |
+| Contract SemVer | `1.7.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoSystemHelper1.xml` (reference metadata only; helper does not expose `Introspectable`) |
 
 ### Helper Methods
@@ -768,7 +771,7 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 
 ### Replacement Requirements
 
-Normative replacement rules live in `docs/system-helper.md` (Section "System bus API 1.6.0") and `src/helper/SystemHelper.cpp`. Any replacement must preserve:
+Normative replacement rules live in `docs/system-helper.md` (Section "System bus API 1.7.0") and `src/helper/SystemHelper.cpp`. Any replacement must preserve:
 
 - **Errors, states, and no `Introspectable`:** Wire error codes `0` (success), `1000` (unavailable), `1001` (rejected), `1002` (protocol mismatch). States: `0` (inactive), `1` (active), `2` (unavailable). Unknown interfaces, paths, members, or signatures fail closed. `docs/dbus/org.custom.AndroidAutoSystemHelper1.xml` is reference metadata only; the helper does not expose `org.freedesktop.DBus.Introspectable`.
 - **Single receiver identity pinning:** Every call authenticates the daemon-stamped unique sender via `GetConnectionUnixUser`, `GetConnectionUnixProcessID`, `/proc/PID/status` UIDs, live starttime, and full SHA-256 of `/proc/PID/exe` against `/etc/android-auto-receiver/session.uid` and `/etc/android-auto-receiver/receiver.sha256`. One verified receiver owns helper authority at a time. A one-second liveness sweep clears a stale binding and its authority. While a binding is still in place, the only request that can transfer ownership is a newly verified receiver’s startup `Execute(ap_status, 0, 0)` probe. The helper asks `org.freedesktop.DBus.NameHasOwner` about the previous unique name and runs full `bus_lost()` cleanup before rebinding only if the daemon confirms the name is unowned. If the name still has an owner or the check fails, the probe returns retryable `helper_unavailable` (1000) and preserves the existing binding and authority. Unverified calls and other calls from a different receiver while bound return `helper_rejected` (1001). Denial logs use fixed reasons without identifiers. The receiver retries only 1000, within a bounded startup window and while its bus connection remains open.
@@ -1063,6 +1066,8 @@ Permitted telemetry: opaque per-process pseudonyms (`label` from `GetPairingCand
 
 Exact amendments required in `zucch1/infotainment` when integrating Android Auto (none are implemented by this repository):
 
+
+- [ ] Read the installation mode before running competing hardware owners. Missing configuration means standalone. Keep the AA agent and uplink out of conflict, fence during `switching`, and never infer cleanup from a stopped service. Treat unavailable or invalid mode data as blocked. Managed projection remains unavailable.
 ### Settings
 
 - [ ] Add an Android Auto settings page behind `AppState` (QML declarative only): show AA availability/degraded state when `org.custom.AndroidAutoReceiver` is absent (read `projection.mode.current` when advertised), and drive explicit enrolment separately for wireless (the precondition of the wireless enrolment sequence, step 1, established *first*, then `RequestAddPhone` -> `ConfirmPhonePairing` to open window / `PairingOpened` -> poll `GetPairingComparison` -> human modal -> `RespondPairingComparison(request_id, challenge_id, accept)` -> observe `PairingCompleted` / `GetPairingOutcome` for `"approved"`, `"approved_commit_failed"` (kept), `"not_durable"`, `"retracted"`, or `"retraction_failed"`) and wired (refused candidate under `--wired-enrolment` -> `RequestAddPhone` -> `GetPairingCandidate` -> human modal -> subscribe to `PairingCompleted` -> `ConfirmPhonePairing` / `CancelPhonePairing` -> take final result from the confirm reply or `PairingCompleted` -> restart receiver; after a durable confirm go straight to receiver restart, never a post-confirm `CancelPhonePairing`).
