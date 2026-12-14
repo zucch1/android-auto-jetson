@@ -927,6 +927,7 @@ TEST_P(ScreenGateReplay, ManagedReplacementRetiresLiveInputSocketAndAcceptsNewSe
     std::thread input_thread([&] {
         while (!stop_input.load()) {
             if (!input_queue.visible()) {
+                aa::tools::drain_input_backlog(iserver);
                 input_retired_epoch.store(input_queue.epoch(), std::memory_order_release);
                 std::this_thread::sleep_for(5ms);
                 continue;
@@ -984,8 +985,11 @@ TEST_P(ScreenGateReplay, ManagedReplacementRetiresLiveInputSocketAndAcceptsNewSe
             broker_gen_installed = broker.generation();
         }
         const auto gen = control.screen_generation();
-        ASSERT_TRUE(gate.service(gen, session, outlet,
-                                 [&](bool visible) { (void)input_queue.set_visible(visible); }));
+        ASSERT_TRUE(gate.service(gen, session, outlet, [&](bool visible) {
+            if (visible) aa::tools::drain_input_backlog(iserver);
+            (void)input_queue.set_visible(visible);
+            if (!visible) aa::tools::drain_input_backlog(iserver);
+        }));
         const bool input_retired = !input_endpoint_live.load(std::memory_order_acquire) &&
                                    input_retired_epoch.load(std::memory_order_acquire) >= input_queue.epoch();
         if (gate.closed_at(gen) && !outlet.attached() && input_retired) {
@@ -1026,21 +1030,23 @@ TEST_P(ScreenGateReplay, ManagedReplacementRetiresLiveInputSocketAndAcceptsNewSe
     EXPECT_FALSE(input_endpoint_live.load(std::memory_order_acquire));
     EXPECT_EQ(control.screen_retiring_attachment(), 1ULL);
 
-    // Send on UI 1's still-open input fd directly (without reconnect): must fail EPIPE/ECONNRESET
-    // and never enter input_queue.
-    const int old_fd = ui1_input.native_handle();
-    ASSERT_GE(old_fd, 0);
-    std::array<std::uint8_t, aa::ipc::kInputRecordBytes> raw_record{};
-    aa::ipc::encode_input_record(raw_record, aa::ipc::KeyEvent{66, false});
-    EXPECT_LT(::send(old_fd, raw_record.data(), raw_record.size(), MSG_NOSIGNAL), 0);
+    // Real InputSender reconnect while closed: ui1_input.send() sees EPIPE on the
+    // retired fd, reconnects to the listening input.sock, and queues records both
+    // while closed and right before reopen. None may survive into the reopened gate.
+    (void)ui1_input.send(aa::ipc::KeyEvent{66, false});
+    std::this_thread::sleep_for(15ms);
+    (void)ui1_input.send(aa::ipc::KeyEvent{68, true});
     EXPECT_FALSE(input_queue.pop().has_value());
 
-    // Confirm UI 1 retired and attach UI 2 (video + input): UI 2's input works!
+    // Confirm UI 1 retired and attach UI 2 (video + input): zero old events
+    // forwarded across reopen, and UI 2's input works!
     ASSERT_TRUE(control.confirm_screen_retired(creds.owner, 303, screen_grant.value(), 1).has_value());
     auto ui2_video = connect_ui_and_poll(vsock, vserver, broker);
     ASSERT_TRUE(ui2_video.has_value());
     pump_gate();
     ASSERT_TRUE(gate.visible());
+    std::this_thread::sleep_for(30ms);
+    EXPECT_FALSE(input_queue.pop().has_value());
 
     aa::ipc::InputSender ui2_input;
     ui2_input.attach(isock, aa::ipc::current_uid());

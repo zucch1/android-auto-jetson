@@ -81,6 +81,9 @@ struct Runtime final {
             input->close();
             input.reset();
         }
+        if (bus.service().resource_grants()) {
+            tools::drain_input_backlog(input_server);
+        }
     }
 
     // Managed mode (§4.4): poll the serialized video broker and immediately
@@ -90,8 +93,11 @@ struct Runtime final {
         if (!bus.service().resource_grants()) return;
         service_video_consumer(!recovery_session || !recovery_session->outbound_in_progress());
         const auto set_input = [&](bool visible) {
+            // Drain any pending input connections queued while closed BEFORE
+            // admitting the new open epoch (and on close, retire the active
+            // endpoint and backlog immediately).
+            close_input_endpoint();
             const auto input_dropped = queued_input.set_visible(visible);
-            if (!visible) close_input_endpoint();
             log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
                                  std::to_string(input_dropped) + "}");
         };

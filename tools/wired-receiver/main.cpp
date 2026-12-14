@@ -1303,8 +1303,14 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         } guard{in_video_recovery};
         const auto generation = bus ? bus->service().screen_generation() : managed_screen.load();
         const auto set_input = [&](bool visible) {
+            if (managed_screen_gate && visible) {
+                // Drain any pending input connections queued while closed BEFORE
+                // opening admission, so nothing queued before reopen survives.
+                aa::tools::drain_input_backlog(input_server.value());
+            }
             const auto dropped = input_queue.set_visible(visible);
             if (!visible) {
+                if (managed_screen_gate) aa::tools::drain_input_backlog(input_server.value());
                 g_managed_idr.store(false);
                 g_forced_keyframe.store(false);
             }
@@ -1830,6 +1836,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     std::thread input_thread([&] {
         while (g_running.load()) {
             if (managed_screen_gate && !input_queue.visible()) {
+                aa::tools::drain_input_backlog(input_server.value());
                 input_retired_epoch.store(input_queue.epoch(), std::memory_order_release);
                 std::this_thread::sleep_for(std::chrono::milliseconds{5});
                 continue;

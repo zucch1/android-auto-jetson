@@ -3,12 +3,27 @@
 
 #include "wired-receiver/VideoOutlet.hpp"
 #include <aa/app/WiredSession.hpp>
+#include <aa/ipc/InputChannel.hpp>
 #include <deque>
 #include <mutex>
 #include <optional>
 #include <utility>
 
 namespace aa::tools {
+
+// Accepts and immediately closes any pending connections queued in the input
+// listener's kernel backlog (non-blocking), discarding any records queued on
+// them. Bounded so a local connect flood cannot starve the session loop.
+inline void drain_input_backlog(ipc::InputServer& server, std::size_t limit = 64) noexcept {
+    for (std::size_t i = 0; i < limit; ++i) {
+        auto pending = server.accept_sender(core::Milliseconds{0});
+        if (!pending) {
+            if (pending.error().code() == ErrorCode::timeout) break;
+            continue;
+        }
+        pending.value().close();
+    }
+}
 
 // Wired input arrives on a different thread. Changing admission and
 // retiring the queue must be one operation relative to a concurrent push.

@@ -1043,11 +1043,34 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     EXPECT_EQ(res.value().at("screen.retiring_attachment"), "1");
     EXPECT_EQ(res.value().at("screen.gate"), "closed");
 
-    // Confirm UI 1 retired, attach UI 2 (video + input): gate reopens and UI 2's input reaches phone.
+    // Real InputSender reconnect while closed: ui1_input sees EPIPE on the
+    // retired fd, reconnects to input.sock, and queues records right before
+    // reopen. None may survive into the reopened gate.
+    (void)ui1_input.send(ipc::KeyEvent{66, false});
+    std::this_thread::sleep_for(20ms);
+    (void)ui1_input.send(ipc::KeyEvent{66, true});
+
+    // Confirm UI 1 retired, attach UI 2 (video): gate reopens with ZERO old
+    // input events forwarded on channel 104 before UI 2 sends its own input.
     ASSERT_TRUE(f.consumer_client->confirm_screen_retired(42, screen_grant.value(), 1).has_value());
     auto ui2_video = ipc::connect_video_consumer(vsock, {{}, ipc::current_uid(), aa::core::Milliseconds{2000}});
     ASSERT_TRUE(ui2_video.has_value());
     ASSERT_TRUE(wait_focus(proto::VideoFocusMode::projected));
+    ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::PingRequest{150, false, {}}).value()));
+    bool saw_ping150 = false;
+    bool saw_stale_reopen_input = false;
+    const auto reopen_until = Clock::now() + 3s;
+    while (!saw_ping150 && Clock::now() < reopen_until) {
+        auto msg = phone.value()->recv_msg(3s);
+        ASSERT_TRUE(msg);
+        if (msg.value().channel == 104) saw_stale_reopen_input = true;
+        if (msg.value().channel == 0 &&
+            msg.value().payload == proto::encode(proto::PingResponse{150, {}}).value()) {
+            saw_ping150 = true;
+        }
+    }
+    EXPECT_TRUE(saw_ping150);
+    EXPECT_FALSE(saw_stale_reopen_input);
 
     ipc::InputSender ui2_input;
     ui2_input.attach(isock, ipc::current_uid());
