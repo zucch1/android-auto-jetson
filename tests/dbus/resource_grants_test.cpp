@@ -10,8 +10,11 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -684,6 +687,80 @@ TEST(ResourceGrants, ManagedModeRejectsLegacyProjectionUnderBarrier) {
     EXPECT_TRUE(standalone_policy.ready);
     ASSERT_TRUE(standalone.start_projection(BusName{":1.10"}).has_value());
     EXPECT_EQ(standalone.state().projection, aa::ipc::ProjectionState::projecting);
+}
+
+TEST(ResourceGrants, LoadsPolicyFromRow2InstallationModeFile) {
+    namespace fs = std::filesystem;
+    std::string tmpl = "/tmp/aa-grant-mode-XXXXXX";
+    char* created = ::mkdtemp(tmpl.data());
+    ASSERT_NE(created, nullptr);
+    const fs::path etc_dir{created};
+    const fs::path cfg_dir = etc_dir / "android-auto-receiver";
+    ASSERT_TRUE(fs::create_directory(cfg_dir));
+    ASSERT_EQ(::chmod(etc_dir.c_str(), 0755), 0);
+    ASSERT_EQ(::chmod(cfg_dir.c_str(), 0755), 0);
+
+    const auto write_mode = [&](std::string_view text) {
+        const fs::path p = cfg_dir / "mode.conf";
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.close();
+        ASSERT_EQ(::chmod(p.c_str(), 0644), 0);
+    };
+
+    const int etc_fd = ::open(etc_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    ASSERT_GE(etc_fd, 0);
+    const uid_t me = ::getuid();
+
+    // 1. Standalone mode.conf -> standalone policy.
+    write_mode("standalone\n");
+    int lease = -1;
+    const auto standalone = aa::ipc::load_resource_mode_policy(etc_fd, me, false, lease);
+    ASSERT_TRUE(standalone.has_value());
+    EXPECT_EQ(standalone->mode, ResourceMode::standalone);
+    EXPECT_TRUE(standalone->allowed_consumer_name.empty());
+    if (lease >= 0) ::close(lease);
+
+    // 2. Managed mode.conf without test flag -> refused.
+    write_mode("managed\nconsumer=org.example.Infotainment\n");
+    lease = -1;
+    EXPECT_FALSE(aa::ipc::load_resource_mode_policy(etc_fd, me, false, lease).has_value());
+    EXPECT_EQ(lease, -1);
+
+    // 3. Managed mode.conf with test flag -> managed policy with provisioned consumer name.
+    const auto managed = aa::ipc::load_resource_mode_policy(etc_fd, me, true, lease);
+    ASSERT_TRUE(managed.has_value());
+    EXPECT_EQ(managed->mode, ResourceMode::managed);
+    EXPECT_EQ(managed->allowed_consumer_name, "org.example.Infotainment");
+    ASSERT_GE(lease, 0);
+    ::close(lease);
+
+    // Feed loaded policy into ControlService: only provisioned consumer name is admitted.
+    StubCredentials creds;
+    RecordingEvents events;
+    SeqPairingIds ids;
+    EmptyPhones phones;
+    creds.uids[":1.10"] = 1000;
+    creds.owners["org.example.Infotainment"] = ":1.10";
+    creds.owners["org.other.Client"] = ":1.10";
+    ControlService service(ControlServiceConfig{1000, true, *managed, 808},
+                           ControlServiceDeps{creds, events, ids, phones});
+    EXPECT_EQ(service.capabilities().at("resources.mode"), "managed");
+    EXPECT_EQ(service.register_consumer(BusName{":1.10"}, BusName{"org.other.Client"}).error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+    ASSERT_TRUE(service.register_consumer(BusName{":1.10"}, BusName{"org.example.Infotainment"}).has_value());
+
+    // 4. Switching or malformed managed mode.conf -> refused.
+    write_mode("switching\n");
+    lease = -1;
+    EXPECT_FALSE(aa::ipc::load_resource_mode_policy(etc_fd, me, true, lease).has_value());
+    write_mode("managed\nconsumer=not_a_bus_name\n");
+    EXPECT_FALSE(aa::ipc::load_resource_mode_policy(etc_fd, me, true, lease).has_value());
+
+    ::close(etc_fd);
+    std::error_code ec;
+    fs::remove_all(etc_dir, ec);
 }
 
 TEST(ResourceGrants, StandaloneRefusesAllGrantMethodsAndKeepsLegacyCaps) {

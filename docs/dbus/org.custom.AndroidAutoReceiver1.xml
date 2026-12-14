@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.15.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.16.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -257,7 +257,7 @@
 
     <!-- 1.8.0. Open to every caller. The complete capability map (at most 64
          entries): the GetCapabilities keys plus every key added from 1.8.0
-         on, such as display.description. -->
+         on, such as display.description and resources.mode (1.15.0). -->
     <method name="GetExtendedCapabilities">
       <arg name="capabilities" type="a{ss}" direction="out"/>
     </method>
@@ -350,10 +350,10 @@
       <arg name="status" type="a{ss}" direction="out"/>
     </method>
 
-    <!-- 1.15.0 (#269). Resource grant core (rules G1-G8). Active consumer only.
+    <!-- 1.16.0 (#269). Resource grant core (rules G1-G8). Active consumer only.
          Standalone receivers report resources.mode=standalone in
-         GetExtendedCapabilities and refuse these methods with
-         Error.IllegalTransition. Managed mode requires explicit test opt-in
+         GetExtendedCapabilities (since 1.15.0) and refuse these methods with
+         Error.IllegalTransition. Managed mode requires row-2 test admission
          until production enablement (row 10). -->
     <method name="GetResources">
       <arg name="resources" type="a{ss}" direction="out"/>
@@ -398,7 +398,7 @@
     </method>
 
     <!-- Resource grant state transition tied to receiver incarnation and
-         registration (since contract 1.15.0, #269). No identifiers. -->
+         registration (since contract 1.16.0, #269). No identifiers. -->
     <signal name="ResourceChanged">
       <arg name="incarnation" type="t"/>
       <arg name="registration" type="t"/>

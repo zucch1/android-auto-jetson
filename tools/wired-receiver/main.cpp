@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <aa/config/InstallationMode.hpp>
 #include "../day_night_event.hpp"
 #include "../json_stdout.hpp"
 #include "../media_playout_options.hpp"
@@ -2018,6 +2019,7 @@ int receiver_main(int argc, char **argv) {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (!aa::config::standalone_start(argc, argv, "AA-mode-v1:wired")) return 2;
     // Before any GStreamer/NVIDIA load: JSON moves to a private descriptor and
     // fd 1 becomes /dev/null (tools/json_stdout.hpp).
     aa::tools::StdoutIsolation isolation;

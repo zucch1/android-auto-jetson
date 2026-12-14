@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <aa/config/InstallationMode.hpp>
 #include "IdrGate.hpp"
 #include "Options.hpp"
 #include "Runtime.hpp"
@@ -382,10 +383,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         [&] { return runtime_settings.restart_pending(); },
         [&] { return runtime_settings.session_generation(); }}};
     policy.apply = &live_apply;
-    const ipc::ResourceModePolicy mode_policy{
-        options.test_only_managed_mode ? ipc::ResourceMode::managed : ipc::ResourceMode::standalone,
-        {}};
-    auto bus = ipc::ControlBusService::start({ipc::current_uid(), true, mode_policy},
+    const auto mode_policy =
+        ipc::resource_mode_from_admission(config::mode::Admission::standalone);
+    auto bus = ipc::ControlBusService::start({ipc::current_uid(), true, *mode_policy},
         {ids, phones, &receiver.confirmation(),
          projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night});
     if (!bus) {
@@ -695,6 +695,7 @@ int receiver_main(int argc, char **argv) {
 } // namespace aa::wireless_receiver
 
 int main(int argc, char **argv) {
+    if (!aa::config::standalone_start(argc, argv, "AA-mode-v1:wireless")) return 2;
     aa::diagnostics::StdoutLogScope logging{aa::wireless_receiver::running};
     const int code = aa::wireless_receiver::receiver_main(argc, argv);
     const auto error = logging.log.finish();

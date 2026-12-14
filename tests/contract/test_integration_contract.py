@@ -40,6 +40,7 @@ COPIED_FILES = (
     "include/aa/helper/BusService.hpp",
     "include/aa/helper/SystemHelper.hpp",
     "include/aa/consumer/Decode.hpp",
+    "include/aa/config/InstallationMode.hpp",
     "include/aa/config/Screen.hpp",
     "include/aa/config/VideoProfiles.hpp",
     "include/aa/protocol/Protocol.hpp",
@@ -82,6 +83,7 @@ COPIED_FILES = (
     "tools/qualification/check_privacy.py",
     "tools/contract/check_integration.py",
     "tools/dummy-display/main.cpp",
+    "tools/mode/mode.py",
     "tools/test-grantor/main.cpp",
     "tools/wired-enrol/main.cpp",
     "tools/wired-receiver/main.cpp",
@@ -260,7 +262,7 @@ class IntegrationContractTests(unittest.TestCase):
             stage_tree(root)
             xml_path = root / "docs/dbus/org.custom.AndroidAutoSystemHelper1.xml"
             xml_path.write_text(
-                xml_path.read_text(encoding="utf-8").replace('value="1.6.0"', 'value="1.7.0"'),
+                xml_path.read_text(encoding="utf-8").replace('value="1.7.0"', 'value="1.8.0"'),
                 encoding="utf-8",
             )
             res = run_checker(root)

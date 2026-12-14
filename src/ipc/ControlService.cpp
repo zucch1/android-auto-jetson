@@ -663,7 +663,7 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     result.emplace("sensor.location", "true");
     // 1.14.0: expose support only. Policy and phone intent are consumer-only.
     result.emplace("navigation.focus", "true");
-    // 1.15.0 (#269): resource grant core mode and capabilities.
+    // 1.15.0/1.16.0 (#269): installation mode and resource grant capabilities.
     result.emplace("resources.mode", std::string{to_string(config_.resource_mode.mode)});
     if (grants_) {
         result.emplace("resources.control", "true");

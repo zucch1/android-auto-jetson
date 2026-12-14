@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <aa/config/InstallationMode.hpp>
 #include <aa/core/Ids.hpp>
 #include <aa/core/Result.hpp>
 
@@ -31,13 +32,36 @@ enum class ResourceMode : std::uint8_t { standalone, managed };
     return "standalone";
 }
 
-// Narrow seam for row 2 (mode file and managed boundary) to plug into ControlService.
+// Resource mode policy populated from the row-2 installation mode source
+// (include/aa/config/InstallationMode.hpp, tools/mode/mode.py).
 struct ResourceModePolicy final {
     ResourceMode mode{ResourceMode::standalone};
-    // Optional managed consumer bus name provisioned in the mode file (§2.4, §3.3).
-    // Empty allows any same-UID consumer name (used by test-only flag before row 2).
+    // Managed consumer well-known bus name provisioned in mode.conf (§2.4, §3.3).
     std::string allowed_consumer_name{};
 };
+
+// Maps a row-2 mode admission result to ResourceModePolicy.
+[[nodiscard]] inline std::optional<ResourceModePolicy> resource_mode_from_admission(
+    config::mode::Admission admission, std::string consumer = {}) {
+    switch (admission) {
+    case config::mode::Admission::standalone:
+        return ResourceModePolicy{ResourceMode::standalone, {}};
+    case config::mode::Admission::test:
+        if (consumer.empty()) return std::nullopt;
+        return ResourceModePolicy{ResourceMode::managed, std::move(consumer)};
+    case config::mode::Admission::refuse:
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+// Loads ResourceModePolicy directly from the row-2 mode.conf admission check.
+[[nodiscard]] inline std::optional<ResourceModePolicy> load_resource_mode_policy(
+    int etc_fd, uid_t owner, bool test, int& lease) {
+    std::string consumer;
+    const auto admission = config::mode::admit(etc_fd, owner, test, lease, &consumer);
+    return resource_mode_from_admission(admission, std::move(consumer));
+}
 
 enum class ResourceKind : std::uint8_t { wifi = 0, bluetooth = 1, audio = 2, screen = 3 };
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <aa/config/InstallationMode.hpp>
 #include "pipeline_options.hpp"
 #include "producer_endpoint.hpp"
 #include "../json_stdout.hpp"
@@ -1427,6 +1428,7 @@ int display_main(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+    if (!aa::config::standalone_start(argc, argv, nullptr)) return 2;
     // Before any GStreamer/NVIDIA probe: JSON moves to a private descriptor and
     // fd 1 becomes /dev/null; the run ends with _Exit (tools/json_stdout.hpp).
     aa::tools::StdoutIsolation isolation;

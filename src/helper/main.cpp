@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <aa/config/InstallationMode.hpp>
 #include "nm/Platform.hpp"
 #include <aa/helper/BackendRouter.hpp>
 #include <aa/helper/BluezBackend.hpp>
@@ -14,6 +15,7 @@ volatile std::sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 } // namespace
 int main(int argc, char **argv) {
+    if (!aa::config::standalone_start(argc, argv, "AA-mode-v1:helper")) return 2;
     // #89 L9: G_DBUS_DEBUG=message/payload makes GDBus print every sent body,
     // including the PSK in AddAndActivateConnection2. Drop it before any GLib
     // or GDBus use; the value is never echoed.
