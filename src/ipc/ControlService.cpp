@@ -239,6 +239,11 @@ core::Result<void> ControlService::start_projection(const BusName& caller) {
     if (!admitted.has_value()) {
         return admitted.error();
     }
+    if (grants_) {
+        // Managed mode (row 3) rejects legacy StartProjection so it cannot
+        // bypass the grant barrier before rows 4-9 wire managed admission.
+        return Error{ErrorCode::session_illegal_transition};
+    }
     if (projection_ == ProjectionState::projecting ||
         (projection_policy_ && (!projection_policy_->ready ||
                                 (!projection_policy_->wired && !projection_policy_->wireless)))) {
@@ -295,6 +300,11 @@ core::Result<void> ControlService::set_projection_mode(const BusName& caller, st
         return Error{ErrorCode::invalid_argument};
     }
     const bool ready = mode == "projection_ready";
+    if (ready && grants_) {
+        // Managed mode (row 3) refuses legacy projection-ready so the
+        // supervisor cannot start wired/wireless work outside the grant barrier.
+        return Error{ErrorCode::session_illegal_transition};
+    }
     if (ready && !projection_policy_->ready && projection_policy_->check_ready) {
         if (auto checked = projection_policy_->check_ready(); !checked) return checked.error();
     }

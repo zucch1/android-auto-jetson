@@ -132,8 +132,10 @@ public:
     ResourceProofHooks(ResourceProofHooks&&) = delete;
     ResourceProofHooks& operator=(ResourceProofHooks&&) = delete;
 
-    // Begin retiring a closing hold (G2). Must not acquire new hardware.
-    [[nodiscard]] virtual RetireOutcome begin_retire(const GrantFence& fence,
+    // Begin retiring a closing hold (G2). Fenced by the specific retirement
+    // OperationFence (incarnation, registration, resource, grant, retire_op).
+    // Must not acquire new hardware.
+    [[nodiscard]] virtual RetireOutcome begin_retire(const OperationFence& fence,
                                                      std::string_view reason) = 0;
 
     // Called when a fenced in-flight operation completes late (G2).
@@ -232,20 +234,28 @@ public:
     // G2 fenced operation lifecycle.
     [[nodiscard]] core::Result<OperationFence> begin_acquire(
         ResourceKind kind, Clock::time_point now);
-    // Returns true if the completion matched the live operation and moved to
-    // active; false if fenced (no state change, hooks_->retire_late_effect called).
+    // Returns true if the completion matched the live acquiring operation (moving
+    // it to active) or is an idempotent duplicate of the currently active
+    // operation; false if fenced (no state change, hooks_->retire_late_effect called).
     [[nodiscard]] bool confirm_acquired(const OperationFence& fence, Clock::time_point now);
-    // Session ended while grant stays live (§2.2): cleans up back to granted
-    // and waits for proof before the next begin_acquire().
-    [[nodiscard]] core::Result<void> end_use(const OperationFence& fence, Clock::time_point now);
+    // Session ended while grant stays live (§2.2): starts retirement fenced by
+    // the returned OperationFence and waits for correlated proof before the
+    // next begin_acquire(). Fail-closed when no proof hooks are attached.
+    [[nodiscard]] core::Result<OperationFence> end_use(const OperationFence& fence,
+                                                       Clock::time_point now);
+
+    // The currently awaited retirement OperationFence for a resource in
+    // revoking, unproven (with a grant), or use-cleanup-pending state.
+    [[nodiscard]] std::optional<OperationFence> pending_retire_fence(
+        ResourceKind kind) const noexcept;
 
     // Backend reports hardware lost / busy while holding a grant.
     void report_hardware_lost(ResourceKind kind, std::string_view reason, Clock::time_point now);
 
-    // Backend reports proof of cleanup (or proof source loss) for a grant
-    // (or grant == 0 for startup baseline / late proof).
+    // Backend reports proof of cleanup (or proof source loss) correlated by the
+    // exact retirement OperationFence (or zero grant/op for startup baseline).
     [[nodiscard]] core::Result<void> report_proof(
-        ResourceKind kind, std::uint64_t grant, bool clean,
+        const OperationFence& fence, bool clean,
         std::string_view reason, Clock::time_point now);
 
 private:
@@ -274,6 +284,7 @@ private:
         std::uint64_t want_id{};
         std::uint64_t next_want_id{1};
         std::uint64_t active_operation{};
+        std::uint64_t pending_retire_operation{};
         std::uint64_t next_operation{1};
         bool held_hardware{false};
         bool use_cleanup_pending{false};

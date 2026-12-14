@@ -216,6 +216,7 @@ void ResourceGrantCore::complete_release(Slot& s, std::string_view reason) {
     s.owner = {};
     s.grant = 0;
     s.active_operation = 0;
+    s.pending_retire_operation = 0;
     s.held_hardware = false;
     s.use_cleanup_pending = false;
     s.terms.clear();
@@ -270,14 +271,16 @@ void ResourceGrantCore::start_revoke(Slot& s, Clock::time_point deadline,
     s.want_id = 0;
     s.active_operation = 0;
     s.use_cleanup_pending = false;
+    s.pending_retire_operation = s.next_operation++;
     s.reason = std::string{revocation_reason};
     s.release_reason = std::string{release_reason};
     s.deadline = deadline;
 
+    const OperationFence retire_fence{
+        GrantFence{incarnation_, s.owner, s.kind, s.grant}, s.pending_retire_operation};
     RetireOutcome outcome = needs_proof ? RetireOutcome::pending : RetireOutcome::released;
     if (hooks_ != nullptr) {
-        outcome = hooks_->begin_retire(GrantFence{incarnation_, s.owner, s.kind, s.grant},
-                                       revocation_reason);
+        outcome = hooks_->begin_retire(retire_fence, revocation_reason);
     }
 
     if (outcome == RetireOutcome::released) {
@@ -773,10 +776,16 @@ core::Result<OperationFence> ResourceGrantCore::begin_acquire(ResourceKind kind,
 bool ResourceGrantCore::confirm_acquired(const OperationFence& fence, Clock::time_point now) {
     poll_deadlines(now);
     auto& s = slot(fence.grant.resource);
-    const bool live_match = !barrier_raised_ && fence.grant.incarnation == incarnation_ &&
-                            s.state == ResourceState::acquiring && s.owner == fence.grant.registration &&
-                            s.grant == fence.grant.grant && s.active_operation == fence.operation;
-    if (!live_match) {
+    const bool same_live_op = !barrier_raised_ && fence.grant.incarnation == incarnation_ &&
+                              s.owner == fence.grant.registration &&
+                              s.grant == fence.grant.grant &&
+                              s.active_operation == fence.operation &&
+                              fence.operation != 0;
+    if (same_live_op && s.state == ResourceState::active && !s.use_cleanup_pending) {
+        // Idempotent duplicate confirmation of the currently active operation.
+        return true;
+    }
+    if (!same_live_op || s.state != ResourceState::acquiring) {
         // G2: late completion changes no state and starts its own effect's cleanup.
         if (hooks_ != nullptr) {
             hooks_->retire_late_effect(fence);
@@ -788,34 +797,54 @@ bool ResourceGrantCore::confirm_acquired(const OperationFence& fence, Clock::tim
     return true;
 }
 
-core::Result<void> ResourceGrantCore::end_use(const OperationFence& fence, Clock::time_point now) {
+core::Result<OperationFence> ResourceGrantCore::end_use(const OperationFence& fence,
+                                                        Clock::time_point now) {
     poll_deadlines(now);
     auto& s = slot(fence.grant.resource);
     if (fence.grant.incarnation != incarnation_ ||
         (s.state != ResourceState::acquiring && s.state != ResourceState::active) ||
+        s.use_cleanup_pending ||
         s.owner != fence.grant.registration || s.grant != fence.grant.grant ||
-        s.active_operation != fence.operation) {
+        s.active_operation != fence.operation || fence.operation == 0) {
         return Error{ErrorCode::ipc_stale_state};
     }
     s.active_operation = 0;
     s.use_cleanup_pending = true;
-    RetireOutcome outcome = RetireOutcome::released;
+    s.pending_retire_operation = s.next_operation++;
+    const OperationFence retire_fence{fence.grant, s.pending_retire_operation};
+    // Fail-closed: an absent proof hook never counts as proven cleanup.
+    RetireOutcome outcome = RetireOutcome::pending;
     if (hooks_ != nullptr) {
-        outcome = hooks_->begin_retire(fence.grant, "session_ended");
+        outcome = hooks_->begin_retire(retire_fence, "session_ended");
     }
     if (outcome == RetireOutcome::released) {
         s.state = ResourceState::granted;
         s.held_hardware = false;
         s.use_cleanup_pending = false;
+        s.pending_retire_operation = 0;
         emit(s.owner, s.kind, s.grant, ResourceState::granted, "session_ended");
-        return {};
+        return retire_fence;
     }
     if (outcome == RetireOutcome::unproven) {
         mark_unproven(s, "hardware_lost");
-        return {};
+        return retire_fence;
     }
-    // Waiting for cleanup proof before the next acquiring (§2.2).
-    return {};
+    // Waiting for correlated cleanup proof before the next acquiring (§2.2).
+    return retire_fence;
+}
+
+std::optional<OperationFence> ResourceGrantCore::pending_retire_fence(
+    ResourceKind kind) const noexcept {
+    const auto& s = slot(kind);
+    if (s.pending_retire_operation == 0 || s.grant == 0) {
+        return std::nullopt;
+    }
+    if (s.state == ResourceState::revoking || s.state == ResourceState::unproven ||
+        s.use_cleanup_pending) {
+        return OperationFence{GrantFence{incarnation_, s.owner, s.kind, s.grant},
+                              s.pending_retire_operation};
+    }
+    return std::nullopt;
 }
 
 void ResourceGrantCore::report_hardware_lost(ResourceKind kind, std::string_view reason,
@@ -831,15 +860,35 @@ void ResourceGrantCore::report_hardware_lost(ResourceKind kind, std::string_view
     }
 }
 
-core::Result<void> ResourceGrantCore::report_proof(ResourceKind kind, std::uint64_t grant,
+core::Result<void> ResourceGrantCore::report_proof(const OperationFence& fence,
                                                    bool clean, std::string_view reason,
                                                    Clock::time_point now) {
+    if (fence.grant.incarnation != incarnation_) {
+        return Error{ErrorCode::ipc_stale_incarnation};
+    }
     poll_deadlines(now);
-    auto& s = slot(kind);
+    auto& s = slot(fence.grant.resource);
+
+    // Startup baseline reconciliation (zero grant and operation).
+    if (fence.grant.grant == 0 && fence.operation == 0 && !fence.grant.registration) {
+        if (s.state != ResourceState::unproven || s.grant != 0) {
+            return Error{ErrorCode::ipc_stale_state};
+        }
+        return clean ? report_baseline_clean(fence.grant.resource)
+                     : report_baseline_quarantine(fence.grant.resource);
+    }
+
+    if (fence.grant.grant == 0 || fence.operation == 0) {
+        return Error{ErrorCode::ipc_malformed_request};
+    }
 
     // Proof of session-end cleanup returning active -> granted (§2.2).
-    if (s.use_cleanup_pending && s.grant == grant && grant != 0 &&
+    if (s.use_cleanup_pending &&
         (s.state == ResourceState::active || s.state == ResourceState::acquiring)) {
+        if (s.owner != fence.grant.registration || s.grant != fence.grant.grant ||
+            s.pending_retire_operation != fence.operation) {
+            return Error{ErrorCode::ipc_stale_state};
+        }
         if (!clean) {
             mark_unproven(s, reason.empty() ? "hardware_lost" : reason);
             return {};
@@ -847,24 +896,22 @@ core::Result<void> ResourceGrantCore::report_proof(ResourceKind kind, std::uint6
         s.state = ResourceState::granted;
         s.held_hardware = false;
         s.use_cleanup_pending = false;
-        emit(s.owner, kind, s.grant, ResourceState::granted,
+        s.pending_retire_operation = 0;
+        emit(s.owner, s.kind, s.grant, ResourceState::granted,
              reason.empty() ? "session_ended" : reason);
         return {};
     }
 
     if (s.state != ResourceState::revoking && s.state != ResourceState::unproven) {
-        return Error{ErrorCode::session_illegal_transition};
+        return Error{ErrorCode::ipc_stale_state};
     }
-    if (s.grant != grant) {
+    if (s.owner != fence.grant.registration || s.grant != fence.grant.grant ||
+        s.pending_retire_operation != fence.operation) {
         return Error{ErrorCode::ipc_stale_state};
     }
     if (!clean) {
         mark_unproven(s, reason.empty() ? "hardware_lost" : reason);
         return {};
-    }
-    if (s.grant == 0) {
-        // Late baseline proof from startup unproven.
-        return report_baseline_clean(kind);
     }
     complete_release(s, reason);
     return {};

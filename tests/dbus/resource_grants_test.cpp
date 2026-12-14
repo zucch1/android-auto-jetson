@@ -48,10 +48,10 @@ using aa::ipc::RetireOutcome;
 class StubProofHooks final : public ResourceProofHooks {
 public:
     RetireOutcome next_outcome{RetireOutcome::pending};
-    std::vector<std::pair<GrantFence, std::string>> retired{};
+    std::vector<std::pair<OperationFence, std::string>> retired{};
     std::vector<OperationFence> late_effects{};
 
-    RetireOutcome begin_retire(const GrantFence& fence, std::string_view reason) override {
+    RetireOutcome begin_retire(const OperationFence& fence, std::string_view reason) override {
         retired.emplace_back(fence, std::string{reason});
         return next_outcome;
     }
@@ -202,10 +202,11 @@ TEST(ResourceGrants, FullLifecycleAndLateCompletionFence) {
 
     // Session end returning active -> granted waits for cleanup proof before next acquiring (§2.2).
     hooks.next_outcome = RetireOutcome::pending;
-    ASSERT_TRUE(core.end_use(op1.value(), t0).has_value());
+    const auto retire1 = core.end_use(op1.value(), t0);
+    ASSERT_TRUE(retire1.has_value());
     EXPECT_FALSE(core.begin_acquire(ResourceKind::audio, t0).has_value());
 
-    ASSERT_TRUE(core.report_proof(ResourceKind::audio, grant1.value(), true, "session_ended", t0).has_value());
+    ASSERT_TRUE(core.report_proof(retire1.value(), true, "session_ended", t0).has_value());
     EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::granted);
 
     // Start second acquire, revoke mid-acquire, then deliver late completion (G2).
@@ -329,7 +330,9 @@ TEST(ResourceGrants, DeadlineShorteningAndMonotonicExpiry) {
               ErrorCode::ipc_stale_state);
 
     // Late proof resolves unproven -> released -> idle.
-    ASSERT_TRUE(core.report_proof(ResourceKind::wifi, g1.value(), true, "revoked", t3).has_value());
+    const auto retire_fence = core.pending_retire_fence(ResourceKind::wifi);
+    ASSERT_TRUE(retire_fence.has_value());
+    ASSERT_TRUE(core.report_proof(*retire_fence, true, "revoked", t3).has_value());
     EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::idle);
     const auto resolved = core.get_grant(ConsumerId{1}, 101, "wifi", g1.value(), t3);
     ASSERT_TRUE(resolved.has_value());
@@ -374,9 +377,13 @@ TEST(ResourceGrants, BarrierReleaseAllAndResume) {
     EXPECT_EQ(rel2.value().at("deadline_ms_left"), "1500");
 
     // Proof arrives for wifi, then audio -> aggregate becomes released.
-    ASSERT_TRUE(core.report_proof(ResourceKind::wifi, gw.value(), true, "revoked", t1).has_value());
+    const auto wifi_retire = core.pending_retire_fence(ResourceKind::wifi);
+    const auto audio_retire = core.pending_retire_fence(ResourceKind::audio);
+    ASSERT_TRUE(wifi_retire.has_value());
+    ASSERT_TRUE(audio_retire.has_value());
+    ASSERT_TRUE(core.report_proof(*wifi_retire, true, "revoked", t1).has_value());
     EXPECT_EQ(core.get_resources(ConsumerId{1}, t1).at("barrier.revoking"), "audio");
-    ASSERT_TRUE(core.report_proof(ResourceKind::audio, ga.value(), true, "revoked", t1).has_value());
+    ASSERT_TRUE(core.report_proof(*audio_retire, true, "revoked", t1).has_value());
     const auto rel3 = core.release_all(ConsumerId{1}, 202, 1500, "sleep", t1);
     ASSERT_TRUE(rel3.has_value());
     EXPECT_EQ(rel3.value().at("barrier"), "2");
@@ -425,7 +432,9 @@ TEST(ResourceGrants, ReplacementInProgressWaitsForOldHoldProof) {
               ErrorCode::ipc_stale_state);
 
     // Once G1 is proven released, G2 activates as granted!
-    ASSERT_TRUE(core.report_proof(ResourceKind::screen, g1.value(), true, "revoked", t0).has_value());
+    const auto screen_retire = core.pending_retire_fence(ResourceKind::screen);
+    ASSERT_TRUE(screen_retire.has_value());
+    ASSERT_TRUE(core.report_proof(*screen_retire, true, "revoked", t0).has_value());
     EXPECT_EQ(core.state_of(ResourceKind::screen), ResourceState::granted);
     const auto g1_done = core.get_grant(ConsumerId{1}, 303, "screen", g1.value(), t0);
     const auto g2_done = core.get_grant(ConsumerId{1}, 303, "screen", g2.value(), t0);
@@ -497,12 +506,184 @@ TEST(ResourceGrants, OwnerLossAndSameConnectionReregistration) {
               ErrorCode::ipc_stale_state);
 
     // Once proof lands for reg 1's grant, reg 2 can grant wifi and reg 1's retired grant stays foreign.
-    ASSERT_TRUE(service.resource_grants()->report_proof(ResourceKind::wifi, g1.value(), true, "registration_ended", now).has_value());
+    const auto reg1_retire = service.resource_grants()->pending_retire_fence(ResourceKind::wifi);
+    ASSERT_TRUE(reg1_retire.has_value());
+    ASSERT_TRUE(service.resource_grants()->report_proof(*reg1_retire, true, "registration_ended", now).has_value());
     EXPECT_EQ(service.get_grant(BusName{":1.10"}, 555, "wifi", g1.value()).error().code(),
               ErrorCode::ipc_peer_unauthorized);
     const auto g2 = service.grant_resource(BusName{":1.10"}, 555, "wifi", 0, 0, {});
     ASSERT_TRUE(g2.has_value());
     EXPECT_GT(g2.value(), g1.value());
+}
+
+TEST(ResourceGrants, CleanupProofsAreFencedBySpecificRetirementOperation) {
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::pending;
+    ResourceGrantCore core(404, &hooks);
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(404, 1, t0).has_value());
+
+    const auto g1 = core.grant_resource(ConsumerId{1}, 404, "wifi", 0, 0, {}, t0);
+    ASSERT_TRUE(g1.has_value());
+
+    // Acquire A under grant 1, end A, accept its cleanup proof.
+    const auto op_a = core.begin_acquire(ResourceKind::wifi, t0);
+    ASSERT_TRUE(op_a.has_value());
+    EXPECT_TRUE(core.confirm_acquired(op_a.value(), t0));
+    const auto retire_a = core.end_use(op_a.value(), t0);
+    ASSERT_TRUE(retire_a.has_value());
+    ASSERT_TRUE(core.report_proof(retire_a.value(), true, "session_ended", t0).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::granted);
+    // Duplicate of retire_a is rejected.
+    EXPECT_EQ(core.report_proof(retire_a.value(), true, "session_ended", t0).error().code(),
+              ErrorCode::ipc_stale_state);
+
+    // Acquire B under the SAME grant 1, end B (pending), then replay A's proof.
+    const auto op_b = core.begin_acquire(ResourceKind::wifi, t0);
+    ASSERT_TRUE(op_b.has_value());
+    EXPECT_TRUE(core.confirm_acquired(op_b.value(), t0));
+    const auto retire_b = core.end_use(op_b.value(), t0);
+    ASSERT_TRUE(retire_b.has_value());
+    EXPECT_NE(retire_b.value().operation, retire_a.value().operation);
+
+    // Stale proof from A MUST NOT satisfy B's cleanup or admit C.
+    EXPECT_EQ(core.report_proof(retire_a.value(), true, "session_ended", t0).error().code(),
+              ErrorCode::ipc_stale_state);
+    EXPECT_FALSE(core.begin_acquire(ResourceKind::wifi, t0).has_value());
+
+    // Revoke grant 1 while B's session-end cleanup is still pending -> allocates new revoke fence.
+    const auto rev = core.revoke_resource(ConsumerId{1}, 404, "wifi", g1.value(), 2000, "user", t0);
+    ASSERT_TRUE(rev.has_value());
+    EXPECT_EQ(rev.value().at("state"), "revoking");
+    const auto retire_revoke = core.pending_retire_fence(ResourceKind::wifi);
+    ASSERT_TRUE(retire_revoke.has_value());
+    EXPECT_NE(retire_revoke->operation, retire_b.value().operation);
+
+    // Stale session-end proof B MUST NOT satisfy the revoke.
+    EXPECT_EQ(core.report_proof(retire_b.value(), true, "revoked", t0).error().code(),
+              ErrorCode::ipc_stale_state);
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::revoking);
+
+    // Wrong incarnation and wrong registration are rejected.
+    OperationFence bad_inc = *retire_revoke;
+    bad_inc.grant.incarnation = 999;
+    EXPECT_EQ(core.report_proof(bad_inc, true, "revoked", t0).error().code(),
+              ErrorCode::ipc_stale_incarnation);
+    OperationFence bad_reg = *retire_revoke;
+    bad_reg.grant.registration = ConsumerId{2};
+    EXPECT_EQ(core.report_proof(bad_reg, true, "revoked", t0).error().code(),
+              ErrorCode::ipc_stale_state);
+
+    // Exact correlated revoke fence completes release; duplicate afterward is rejected.
+    ASSERT_TRUE(core.report_proof(*retire_revoke, true, "revoked", t0).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::wifi), ResourceState::idle);
+    EXPECT_EQ(core.report_proof(*retire_revoke, true, "revoked", t0).error().code(),
+              ErrorCode::ipc_stale_state);
+}
+
+TEST(ResourceGrants, DuplicateConfirmOfActiveOperationIsIdempotent) {
+    StubProofHooks hooks;
+    hooks.next_outcome = RetireOutcome::pending;
+    ResourceGrantCore core(405, &hooks);
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(405, 1, t0).has_value());
+    ASSERT_TRUE(core.grant_resource(ConsumerId{1}, 405, "audio", 0, 0, {}, t0).has_value());
+
+    const auto op1 = core.begin_acquire(ResourceKind::audio, t0);
+    ASSERT_TRUE(op1.has_value());
+    EXPECT_TRUE(core.confirm_acquired(op1.value(), t0));
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::active);
+
+    // Identical duplicate confirm of the live active operation is idempotent (no late teardown).
+    EXPECT_TRUE(core.confirm_acquired(op1.value(), t0));
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::active);
+    EXPECT_TRUE(hooks.late_effects.empty());
+
+    // A genuinely different/stale operation still triggers retire_late_effect.
+    OperationFence stale = op1.value();
+    stale.operation += 99;
+    EXPECT_FALSE(core.confirm_acquired(stale, t0));
+    ASSERT_EQ(hooks.late_effects.size(), 1U);
+    EXPECT_EQ(hooks.late_effects.front(), stale);
+
+    // Once end_use starts cleanup, confirming op1 again IS a late effect.
+    ASSERT_TRUE(core.end_use(op1.value(), t0).has_value());
+    EXPECT_FALSE(core.confirm_acquired(op1.value(), t0));
+    ASSERT_EQ(hooks.late_effects.size(), 2U);
+    EXPECT_EQ(hooks.late_effects.back(), op1.value());
+}
+
+TEST(ResourceGrants, AbsentProofHookFailsClosedOnEndUse) {
+    // No proof hooks attached (nullptr): end_use must stay pending until explicit proof.
+    ResourceGrantCore core(406, nullptr);
+    const auto t0 = Clock::time_point{std::chrono::seconds{100}};
+
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(406, 1, t0).has_value());
+    ASSERT_TRUE(core.grant_resource(ConsumerId{1}, 406, "bluetooth", 0, 0, {}, t0).has_value());
+
+    const auto op1 = core.begin_acquire(ResourceKind::bluetooth, t0);
+    ASSERT_TRUE(op1.has_value());
+    EXPECT_TRUE(core.confirm_acquired(op1.value(), t0));
+
+    const auto retire_fence = core.end_use(op1.value(), t0);
+    ASSERT_TRUE(retire_fence.has_value());
+    // Must not admit a new acquire without explicit correlated cleanup proof.
+    EXPECT_FALSE(core.begin_acquire(ResourceKind::bluetooth, t0).has_value());
+
+    ASSERT_TRUE(core.report_proof(retire_fence.value(), true, "session_ended", t0).has_value());
+    EXPECT_EQ(core.state_of(ResourceKind::bluetooth), ResourceState::granted);
+    EXPECT_TRUE(core.begin_acquire(ResourceKind::bluetooth, t0).has_value());
+}
+
+TEST(ResourceGrants, ManagedModeRejectsLegacyProjectionUnderBarrier) {
+    StubCredentials creds;
+    RecordingEvents events;
+    SeqPairingIds ids;
+    EmptyPhones phones;
+    creds.uids[":1.10"] = 1000;
+    creds.owners[":1.10"] = ":1.10";
+
+    aa::ipc::ProjectionPolicy managed_policy{};
+    ControlService managed(
+        ControlServiceConfig{1000, true, ResourceModePolicy{ResourceMode::managed, {}}, 606},
+        ControlServiceDeps{creds, events, ids, phones, nullptr, {}, {}, &managed_policy});
+    ASSERT_TRUE(managed.register_consumer(BusName{":1.10"}, BusName{":1.10"}).has_value());
+
+    // Startup barrier raised: legacy projection_ready and StartProjection are refused.
+    EXPECT_EQ(managed.set_projection_mode(BusName{":1.10"}, "projection_ready").error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_FALSE(managed_policy.ready);
+    EXPECT_EQ(managed.start_projection(BusName{":1.10"}).error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(managed.state().projection, aa::ipc::ProjectionState::stopped);
+
+    // Even after ResumeGrants or ReleaseAll, legacy projection cannot bypass managed mode.
+    ASSERT_TRUE(managed.resume_grants(BusName{":1.10"}, 606, 1).has_value());
+    EXPECT_EQ(managed.set_projection_mode(BusName{":1.10"}, "projection_ready").error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(managed.start_projection(BusName{":1.10"}).error().code(),
+              ErrorCode::session_illegal_transition);
+    ASSERT_TRUE(managed.release_all(BusName{":1.10"}, 606, 1000, "sleep").has_value());
+    EXPECT_EQ(managed.set_projection_mode(BusName{":1.10"}, "projection_ready").error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(managed.start_projection(BusName{":1.10"}).error().code(),
+              ErrorCode::session_illegal_transition);
+
+    // Standalone behaviour stays unchanged.
+    aa::ipc::ProjectionPolicy standalone_policy{};
+    ControlService standalone(
+        ControlServiceConfig{1000, true},
+        ControlServiceDeps{creds, events, ids, phones, nullptr, {}, {}, &standalone_policy});
+    ASSERT_TRUE(standalone.register_consumer(BusName{":1.10"}, BusName{":1.10"}).has_value());
+    ASSERT_TRUE(standalone.set_projection_mode(BusName{":1.10"}, "projection_ready").has_value());
+    EXPECT_TRUE(standalone_policy.ready);
+    ASSERT_TRUE(standalone.start_projection(BusName{":1.10"}).has_value());
+    EXPECT_EQ(standalone.state().projection, aa::ipc::ProjectionState::projecting);
 }
 
 TEST(ResourceGrants, StandaloneRefusesAllGrantMethodsAndKeepsLegacyCaps) {
