@@ -46,8 +46,14 @@ public:
             return service.role == p::ChannelRole::microphone;
         });
         if (!session_.configure(std::move(services))) return false;
-        for (auto role : roles)
-            if (!session_.register_av_sink(role, playback_)) return false;
+        for (auto role : roles) {
+            aa::channels::DeferredAvDelivery delivery{};
+            delivery.window = playback_.window();
+            delivery.submit = [this](const auto& message, auto id) {
+                return playback_.submit(message, id);
+            };
+            if (!session_.register_deferred_av_sink(role, std::move(delivery))) return false;
+        }
         session_.attach_transport(&transport_);
         auto cipher = std::make_unique<wiredtest::FakeHandshakeCipher>();
         cipher_ = cipher.get();
@@ -56,15 +62,43 @@ public:
             !session_.apply(Event::transport_ready)) return false;
         wiredtest::walk_auth(session_, transport_);
         if (!session_.authenticated() || !session_.announce_services()) return false;
+        return session_.apply(Event::negotiation_succeeded).has_value();
+    }
+
+    // Only advertise READY after OpenAudio has reserved all three windows.
+    bool setup() {
         for (std::uint8_t channel = 100; channel <= 102; ++channel)
             if (!receive(channel, p::encode(p::AvSinkSetup{}).value())) return false;
-        return session_.apply(Event::negotiation_succeeded).has_value();
+        return true;
+    }
+
+    bool stop() {
+        bool ok = true;
+        for (unsigned i = 0; i < started_.size(); ++i) {
+            if (started_[i] && !receive(static_cast<std::uint8_t>(100 + i),
+                                        p::encode(p::AvSinkStop{}).value())) ok = false;
+            started_[i] = false;
+        }
+        return ok;
+    }
+
+    void pump() {
+        playback_.reports();
+        playback_.pump();
+        playback_.replenish([this](auto id) {
+            transport_.clear_sent();
+            return session_.complete_av_delivery(id, {}).has_value() && transport_.sent_count() == 1;
+        });
     }
 
     bool focus(unsigned type) {
         return type >= 1 && type <= 4 &&
             receive(0, {std::byte{0}, std::byte{18}, std::byte{8}, static_cast<std::byte>(type)}) &&
             transport_.sent_count() == 0;
+    }
+
+    void fail_next_send() {
+        session_.fail_next_send_for_test(aa::Error{aa::ErrorCode::transport_io});
     }
 
     bool decide(p::AudioFocusState state, bool unsolicited) {
@@ -77,7 +111,7 @@ public:
     }
 
     bool step(unsigned role, Id timestamp, unsigned frames, Id gap_ns) {
-        if (!playback_.ready() || role < 1 || role > 3 || frames > 2048 ||
+        if (role < 1 || role > 3 || frames > 2049 ||
             gap_ns > 1'000'000'000) return false;
         clock_.set({clock_.now().count + static_cast<std::int64_t>(gap_ns)});
         const auto channel = static_cast<std::uint8_t>(99 + role);
@@ -86,7 +120,7 @@ public:
             if (!started || !receive(channel, p::encode(p::AvSinkStop{}).value())) return false;
             started = false;
             playback_.finish(role - 1);
-            return playback_.pump();
+            return true;
         }
         if (!started && !receive(channel, p::encode(p::AvSinkStart{1, 0}).value())) return false;
         started = true;

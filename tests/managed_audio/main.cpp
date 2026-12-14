@@ -4,6 +4,7 @@
 #include <gio/gio.h>
 #include <sys/random.h>
 #include <iostream>
+#include <charconv>
 
 namespace managed {
 constexpr auto path = "/org/custom/AndroidAutoReceiver";
@@ -17,7 +18,7 @@ constexpr auto xml = R"xml(
   <method name="ResumeGrants"><arg type="t"/><arg type="t"/></method>
   <method name="ReleaseAll"><arg type="t"/><arg type="t" direction="out"/></method>
   <method name="GrantResource">
-    <arg type="t"/><arg type="s"/><arg type="t"/><arg type="t"/><arg type="t" direction="out"/>
+    <arg type="t"/><arg type="s"/><arg type="t"/><arg type="t"/><arg type="a{ss}"/><arg type="t" direction="out"/>
   </method>
   <method name="RefuseResource"><arg type="t"/><arg type="s"/><arg type="t"/><arg type="s"/></method>
   <method name="RevokeResource"><arg type="t"/><arg type="s"/><arg type="t"/></method>
@@ -35,12 +36,34 @@ constexpr auto xml = R"xml(
   <method name="ReplyAudioFocus">
     <arg type="t"/><arg type="t"/><arg type="t"/><arg type="t"/><arg type="t"/><arg type="u"/>
   </method>
+  <method name="TestFailNextSend"/>
   <method name="TestFocus"><arg type="u"/></method>
+  <method name="ConfirmAudioRetired"><arg type="t"/><arg type="t"/><arg type="t"/><arg type="s"/></method>
+  <method name="TestBeginDecode"><arg type="u"/><arg type="t"/><arg type="u"/><arg type="t"/></method>
   <method name="TestStep"><arg type="u"/><arg type="t"/><arg type="u"/><arg type="t"/></method>
   <method name="TestPump"><arg type="b" direction="out"/></method>
 </interface></node>)xml";
 
-using Fields = std::map<std::string, std::string>;
+bool parse_terms(GVariant* args, Terms& terms) {
+    GVariantIter* it;
+    g_variant_get_child(args, 4, "a{ss}", &it);
+    const char *key, *value;
+    std::map<std::string, unsigned*> remaining{
+        {"max_frames", &terms.frames}, {"capacity_bytes", &terms.capacity},
+        {"stall_ms", &terms.stall_ms}, {"retire_ms", &terms.retire_ms}};
+    bool valid = true;
+    while (g_variant_iter_next(it, "{&s&s}", &key, &value)) {
+        auto field = remaining.find(key);
+        if (field == remaining.end()) { valid = false; break; }
+        const auto end = value + std::string_view(value).size();
+        auto result = std::from_chars(value, end, *field->second);
+        if (result.ec != std::errc{} || result.ptr != end) { valid = false; break; }
+        remaining.erase(field);
+    }
+    g_variant_iter_free(it);
+    return valid && remaining.empty();
+}
+
 GVariant* dictionary(const Fields& fields) {
     GVariantBuilder builder;
     g_variant_builder_init(&builder, G_VARIANT_TYPE("a{ss}"));
@@ -59,6 +82,11 @@ class Service {
     Id generation_{1}, barrier_{1}, next_want_{}, next_grant_{};
     std::string refusal_;
     Playback playback_;
+    Terms terms_{};
+    Id closing_{}, closing_session_{}, closing_registration_{};
+    Clock::time_point deadline_;
+    bool aa_clean_{}, output_clean_{};
+    std::string reason_;
     std::unique_ptr<Replay> replay_;
     std::map<Id, Fields> history_;
 
@@ -86,36 +114,52 @@ class Service {
         return {};
     }
 
-    Fields status() const {
-        const auto t = playback_.totals();
-        return {{"state", playback_.active() ? "active" : "granted"},
-                {"submitted", std::to_string(t.submitted)}, {"sent", std::to_string(t.sent)},
-                {"cancelled", std::to_string(t.cancelled)},
-                {"cancelled.role", std::to_string(t.cancelled_role)},
-                {"cancelled.epoch", std::to_string(t.cancelled_epoch)},
-                {"cancelled.delivery", std::to_string(t.cancelled_delivery)},
-                {"cancelled.first", std::to_string(t.cancelled_first)},
-                {"unsent_records", std::to_string(t.unsent_records)}};
+    Fields status() {
+        playback_.reports();
+        return snapshot();
     }
 
-    bool revoke(const char* reason) {
-        pending_ = 0;
-        const auto old = std::exchange(grant_, 0);
-        if (!old) return true;
-        playback_.close_streams();
-        const bool loss = replay_->decide(p::AudioFocusState::loss, true);
-        auto fields = status();
-        fields["state"] = loss ? "released" : "unproven";
-        fields["reason"] = reason;
-        history_[old] = std::move(fields);
+    Fields snapshot() {
+        auto fields = playback_.status();
+        if (closing_) {
+            fields["reason"] = reason_;
+            fields["aa_clean"] = aa_clean_ ? "true" : "false";
+            fields["state"] = aa_clean_ && output_clean_ ? "released" :
+                !aa_clean_ || Clock::now() >= deadline_ || closing_registration_ != registration_ ||
+                fields.at("pressure") == "eof" ? "unproven" : "revoking";
+        } else fields["state"] = playback_.active() ? "active" : "granted";
+        return fields;
+    }
+
+    void finalize() {
+        if (!aa_clean_ || !output_clean_) return;
+        auto fields = snapshot();
+        playback_.disconnect();
+        history_[closing_] = std::move(fields);
         if (history_.size() > 64) history_.erase(history_.begin());
-        if (!loss) replay_.reset();
-        return loss;
+        closing_ = 0;
+        if (!barrier_) want_ = ++next_want_;
+    }
+
+    void revoke(const char* reason) {
+        pending_ = 0;
+        if (!grant_) return;
+        closing_ = std::exchange(grant_, 0);
+        closing_registration_ = registration_;
+        closing_session_ = session_;
+        deadline_ = Clock::now() + std::chrono::milliseconds(terms_.retire_ms);
+        reason_ = reason;
+        output_clean_ = !playback_.active();
+        const bool loss = replay_->decide(p::AudioFocusState::loss, true);
+        const bool stopped = replay_->stop();
+        aa_clean_ = playback_.close_streams() && loss && stopped;
+        finalize();
     }
 
     void release_owner() {
         if (watch_) g_bus_unwatch_name(std::exchange(watch_, 0));
         revoke("registration_ended");
+        playback_.disconnect();
         replay_.reset();
         owner_.clear();
         history_.clear();
@@ -143,7 +187,8 @@ class Service {
 
 public:
     Service(GDBusConnection* bus, Id incarnation, aa::session::LinkKind link)
-        : bus_(bus), incarnation_(incarnation), link_(link) {}
+        : bus_(bus), incarnation_(incarnation), link_(link),
+          playback_(link == aa::session::LinkKind::wired ? 1u : 4u) {}
     ~Service() { release_owner(); }
 
     void call(const char* sender, std::string_view method, GVariant* args, GDBusMethodInvocation* inv) {
@@ -157,7 +202,7 @@ public:
         if (method == "GetExtendedCapabilities")
             return reply(dictionary({{"resources.mode", "managed"},
                 {"resources.incarnation", std::to_string(incarnation_)},
-                {"resources.audio", "true"}, {"audio.experimental.pcm", "1"}}));
+                {"resources.audio", "true"}, {"audio.experimental.pcm", "1"}, {"audio.experimental.retirement", "1"}}));
         if (method == "RegisterConsumer") {
             const char* name;
             g_variant_get(args, "(&s)", &name);
@@ -176,18 +221,26 @@ public:
             return reply();
         }
         if (method == "GetResources") {
-            const auto state = barrier_ ? "idle" : grant_ ? (playback_.active() ? "active" : "granted")
-                : want_ ? "wanted" : refusal_.empty() ? "idle" : "refused";
+            std::string state = "idle";
+            if (closing_) state = status().at("state");
+            else if (grant_) state = playback_.active() ? "active" : "granted";
+            else if (!barrier_ && want_) state = "wanted";
+            else if (!barrier_ && !refusal_.empty()) state = "refused";
             return reply(dictionary({{"barrier", std::to_string(barrier_)},
                 {"session", std::to_string(replay_ ? session_ : 0)}, {"audio.state", state},
-                {"audio.grant", std::to_string(grant_)}, {"audio.reason", refusal_},
+                {"audio.grant", std::to_string(closing_ ? closing_ : grant_)}, {"audio.reason", closing_ ? reason_ : refusal_},
                 {"audio.want_id", std::to_string(want_)}}));
         }
         if (method.starts_with("Test")) {
-            if (!grant_ || !replay_ || !playback_.active()) return fail();
+            if (!grant_ || !replay_) return fail();
+            if (method == "TestFailNextSend") {
+                replay_->fail_next_send();
+                return reply();
+            }
+            if (!playback_.active()) return fail();
             if (method == "TestPump") {
-                if (!playback_.pump()) return fail("Transport");
-                return reply(g_variant_new("(b)", playback_.ready()));
+                replay_->pump();
+                return reply(g_variant_new("(b)", playback_.available(0)));
             }
             if (method == "TestFocus") {
                 unsigned type;
@@ -197,8 +250,20 @@ public:
                 unsigned role, frames;
                 Id timestamp, gap;
                 g_variant_get(args, "(utut)", &role, &timestamp, &frames, &gap);
-                if (!playback_.ready()) return fail("Busy");
+                if (!role || role > 3) return fail("MalformedRequest");
+                replay_->pump();
+                const auto i = role - 1;
+                if (!playback_.available(i) || (!frames && !playback_.drained(i)) ||
+                    (frames && !playback_.can_start(i, timestamp))) return fail("Busy");
+                // Avoid constructing an arbitrarily large synthetic phone packet.
+                if (frames > 2049) {
+                    playback_.oversize(i, timestamp, frames);
+                    return fail("ProtocolFault");
+                }
+                playback_.pause_decode(method == "TestBeginDecode");
                 if (!replay_->step(role, timestamp, frames, gap)) return fail("Replay");
+                if (playback_.faulted()) return fail("ProtocolFault");
+                if (method == "TestStep") playback_.pump();
             }
             return reply();
         }
@@ -210,7 +275,7 @@ public:
             if (!barrier_) barrier_ = ++generation_;
             want_ = 0;
             refusal_.clear();
-            if (!revoke("revoked")) return fail("Transport");
+            revoke("revoked");
             return reply(g_variant_new("(t)", barrier_));
         }
         if (method == "ResumeGrants") {
@@ -218,6 +283,25 @@ public:
             g_variant_get_child(args, 1, "t", &generation);
             if (generation != generation_) return fail();
             if (barrier_ && !resume()) return fail();
+            return reply();
+        }
+        if (method == "ConfirmAudioRetired") {
+            Id grant, session;
+            const char* result;
+            g_variant_get(args, "(ttt&s)", &incarnation, &grant, &session, &result);
+            if (!closing_ || closing_ != grant || closing_session_ != session ||
+                closing_registration_ != registration_) return fail();
+            const std::string_view proof{result};
+            if (proof != "drained" && proof != "cancelled") return fail("MalformedRequest");
+            // Bound this attempt without moving the original revoke deadline.
+            // A late proof may retry, but a partial drain cannot release the hold.
+            const auto until = Clock::now() + std::chrono::milliseconds(terms_.retire_ms);
+            if (!playback_.reports(until)) return fail("Busy");
+            const auto fields = playback_.status();
+            if (proof == "drained" && (fields.at("unknown") != "0" || fields.at("dropped") != "0"))
+                return fail();
+            output_clean_ = true;
+            finalize();
             return reply();
         }
         if (method == "OpenAudio") {
@@ -228,7 +312,13 @@ public:
             const auto block = std::min(8192u, maximum) & ~3u;
             if (version != 1 || block < 64) return fail("MalformedRequest");
             const int fd = playback_.open(block);
-            if (fd < 0) return fail("Transport");
+            if (fd < 0 || !replay_->setup()) {
+                // Neither endpoint left the fixture. Only AA owes cleanup proof.
+                if (fd >= 0) close(fd);
+                playback_.disconnect();
+                revoke("hardware_lost");
+                return fail("Transport");
+            }
             auto* list = g_unix_fd_list_new_from_array(&fd, 1);
             g_dbus_method_invocation_return_value_with_unix_fd_list(
                 inv, g_variant_new("(huu)", 0, 1u, block), list);
@@ -253,15 +343,16 @@ public:
         g_variant_get_child(args, 2, "t", &number);
         if (std::string_view(resource) != "audio") return fail("MalformedRequest");
         if (method == "GetGrant") {
-            if (number && number == grant_) return reply(dictionary(status()));
+            if (number && (number == grant_ || (number == closing_ && closing_registration_ == registration_)))
+                return reply(dictionary(status()));
             if (!history_.contains(number)) return fail("MalformedRequest");
             return reply(dictionary(history_.at(number)));
         }
         if (barrier_ || !replay_) return fail();
         if (method == "RevokeResource") {
+            if (number && number == closing_ && closing_registration_ == registration_) return reply();
             if (!number || number != grant_) return fail();
-            if (!revoke("revoked")) return fail("Transport");
-            want_ = ++next_want_;
+            revoke("revoked");
             return reply();
         }
         if (number != want_) return fail();
@@ -277,10 +368,17 @@ public:
         }
         Id replaces;
         g_variant_get_child(args, 3, "t", &replaces);
-        if (replaces != grant_ || !revoke("revoked")) return fail();
+        if (closing_ || replaces != grant_) return fail();
+        Terms terms;
+        if (!parse_terms(args, terms) || !terms.valid(playback_.window())) return fail("MalformedRequest");
+        // Open endpoints must be explicitly revoked and proven retired first.
+        if (playback_.active()) return fail();
+        revoke("revoked");
+        if (closing_) return fail();
+        terms_ = terms;
         want_ = 0;
         refusal_.clear();
-        playback_.begin_grant();
+        playback_.begin_grant(terms_);
         grant_ = ++next_grant_;
         return reply(g_variant_new("(t)", grant_));
     }
