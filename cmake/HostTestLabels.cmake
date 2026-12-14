@@ -20,6 +20,8 @@ function(aa_label_host_tests)
         ci_relay_sandbox
         wireless_e2e_audio_worker
         audio_pipeline_wireless_arrivals
+        audio_pipeline_wireless_live_depths
+        audio_pipeline_wireless_ceiling
         decode-cross-root-overlay
         deploy_ssh_harness
         usb_policy_rollback

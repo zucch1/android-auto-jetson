@@ -93,8 +93,14 @@ if(AA_ENABLE_ASAN)
 endif()
 
 if(NOT CMAKE_CROSSCOMPILING)
-    add_test(NAME audio_pipeline_wireless_arrivals COMMAND aa_audio_pipeline_test --gtest_filter=WirelessArrivalReplay.*)
-    set_tests_properties(audio_pipeline_wireless_arrivals PROPERTIES TIMEOUT 360)
+    add_test(NAME audio_pipeline_wireless_arrivals COMMAND aa_audio_pipeline_test
+        --gtest_filter=WirelessArrivalReplay.RecordedStagesAndSteadyControl)
+    add_test(NAME audio_pipeline_wireless_live_depths COMMAND aa_audio_pipeline_test
+        --gtest_filter=WirelessArrivalReplay.FixedLiveDepths)
+    add_test(NAME audio_pipeline_wireless_ceiling COMMAND aa_audio_pipeline_test
+        --gtest_filter=WirelessArrivalReplay.FixedCeiling)
+    set_tests_properties(audio_pipeline_wireless_arrivals audio_pipeline_wireless_live_depths
+        audio_pipeline_wireless_ceiling PROPERTIES TIMEOUT 360)
     add_test(NAME audio_pipeline_mix COMMAND aa_audio_pipeline_test --gtest_filter=AudioPipelineMix.*)
     add_test(NAME audio_pipeline_route COMMAND aa_audio_pipeline_test --gtest_filter=AudioPipelineRoute.*)
     add_test(NAME audio_pipeline_decode COMMAND aa_audio_pipeline_test --gtest_filter=AudioPipelineDecodeSuite.*)

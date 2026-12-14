@@ -6671,18 +6671,43 @@ TEST_F(AudioPipelineRoute, WirelessReserveGrowsBeforeStarvationAndExpiresLossles
     expect_whole_tone(route, 0);
 }
 
-TEST_F(AudioPipelineRoute, WirelessStarvationRefillsOnceAndResumeStartsFresh) {
+TEST_F(AudioPipelineRoute, WirelessStarvationRefillsAtFloorAndResumeKeepsReserve) {
     WiredRoute route{{}, adaptive_wireless};
     ASSERT_TRUE(route.router);
     ASSERT_TRUE(route.media(0));
     ASSERT_TRUE(route.media(260 * kMs));
     EXPECT_EQ(route.stats().playout_underruns, 1U);
     EXPECT_EQ(route.stats().playout_target, aa::audio::kMaxPlayoutDepth);
-    EXPECT_EQ(route.stats().playout_depth, aa::audio::kMaxPlayoutDepth);
+    EXPECT_EQ(route.stats().playout_depth, aa::audio::kWirelessPlayoutDepth);
     ASSERT_TRUE(route.media(2'000 * kMs));
-    EXPECT_EQ(route.stats().playout_target, aa::audio::kWirelessPlayoutDepth);
+    EXPECT_EQ(route.stats().playout_target, aa::audio::kMaxPlayoutDepth);
+    EXPECT_EQ(route.stats().playout_depth, aa::audio::kMaxPlayoutDepth);
     EXPECT_EQ(route.stats().playout_resumes, 1U);
     EXPECT_EQ(route.stats().playout_underruns, 1U);
+    expect_nothing_lost(route);
+}
+
+TEST_F(AudioPipelineRoute, WirelessSplitDroughtSurvivesStreamRestartButAgesOut) {
+    WiredRoute route{{}, adaptive_wireless};
+    ASSERT_TRUE(route.router);
+    ASSERT_TRUE(route.media(0));
+    ASSERT_TRUE(route.media(kA26ChunkNs + 55 * kMs));
+    EXPECT_EQ(route.stats().playout_target, aa::audio::kWirelessPlayoutDepth);
+    ASSERT_TRUE(route.media(2 * kA26ChunkNs + 109 * kMs));
+    const aa::core::Nanoseconds learned{130 * kMs};
+    EXPECT_EQ(route.stats().playout_target, learned);
+    (void)route.router->end_stream(aa::protocol::ChannelRole::media_audio);
+    ASSERT_TRUE(route.media(1'000 * kMs));
+    EXPECT_EQ(route.stats().playout_depth, learned);
+    // Do not count the pause or the previous stream's lag a second time.
+    ASSERT_TRUE(route.media(1'000 * kMs + kA26ChunkNs));
+    EXPECT_EQ(route.stats().playout_target, learned);
+    route.router->cancel_pending(aa::protocol::ChannelRole::media_audio);
+    ASSERT_TRUE(route.media(2'000 * kMs));
+    EXPECT_EQ(route.stats().playout_depth, learned);
+    ASSERT_TRUE(route.media(63'000 * kMs));
+    EXPECT_EQ(route.stats().playout_depth, aa::audio::kWirelessPlayoutDepth);
+    EXPECT_EQ(route.stats().playout_underruns, 0U);
     expect_nothing_lost(route);
 }
 
@@ -6713,56 +6738,94 @@ TEST_F(AudioPipelineRoute, WirelessSessionResetReportsFloorBeforeMediaAndKeepsRa
 // No PCM, absolute times or separately sampled worker receipt times.
 // Replay the complete stage, including startup, with synthetic 2048-frame
 // media. Bound memory by releasing each batch of already rendered writes.
-TEST(WirelessArrivalReplay, RecordedStagesAndSteadyControl) {
-    for (const auto& [name, count] : std::array<std::pair<const char*, int>, 4>{{
-             {"r1.txt", 42667}, {"r4.txt", 42579}, {"r6.txt", 42581}, {"", 42581}}}) {
-        SCOPED_TRACE(name);
-        const bool steady = *name == '\0';
-        std::ifstream gaps;
-        if (!steady) { gaps.open(fixture_path(name)); }
-        WiredRoute route{{}, adaptive_wireless};
-        ASSERT_TRUE(route.router);
-        std::int64_t at = 0;
-        const auto pcm = tone_pcm(0, kA26Frames);
-        for (int i = 0; i < count; ++i) {
-            if (steady) {
-                at = i * kA26ChunkNs;
-            } else if (i != 0) {
-                std::int64_t gap_ns{};
-                ASSERT_TRUE(gaps >> gap_ns);
-                ASSERT_GE(gap_ns, 0);
-                at += gap_ns;
-            }
-            ASSERT_TRUE(route.router->submit(make_message(aa::protocol::ChannelRole::media_audio,
-                ++route.media_chunks, {route.start + at}, pcm)));
-            ASSERT_TRUE(route.drain());
-            route.sink->writes.clear();
-            route.sink->write_ns.clear();
-            route.writes.clear();
+namespace {
+struct ArrivalTrace final {
+    const char* name;
+    int count;
+    std::int64_t live_depth_ms;
+    std::uint64_t live_underruns;
+};
+constexpr std::array<ArrivalTrace, 3> kStages{{
+    {"r1", 42667, 120, 1}, {"r4", 42579, 120, 1}, {"r6", 42581, 150, 2}}};
+
+void replay_arrivals(const ArrivalTrace& trace, std::optional<std::int64_t> fixed_ms,
+                     std::uint64_t expected_underruns) {
+    const std::string name{trace.name};
+    SCOPED_TRACE(name);
+    const bool steady = name == "steady";
+    std::ifstream gaps;
+    if (!steady) { gaps.open(fixture_path(name + ".txt")); }
+    WiredRoute route{{}, [&](auto& config) {
+        if (fixed_ms) { config.playout.depth = aa::core::Nanoseconds{*fixed_ms * kMs}; }
+        else { adaptive_wireless(config); }
+    }};
+    ASSERT_TRUE(route.router);
+    std::int64_t at = 0;
+    const auto pcm = tone_pcm(0, kA26Frames);
+    std::vector<std::int64_t> offsets;
+    std::uint64_t warped_chunks = 0;
+    for (int i = 0; i < trace.count; ++i) {
+        if (steady) {
+            at = i * kA26ChunkNs;
+        } else if (i != 0) {
+            std::int64_t gap_ns{};
+            ASSERT_TRUE(gaps >> gap_ns);
+            ASSERT_GE(gap_ns, 0);
+            at += gap_ns;
         }
-        ASSERT_GE(at, 1'800'000 * kMs);
-        if (!steady) { EXPECT_TRUE((gaps >> std::ws).eof()); }
-        const auto& stats = route.stats();
-        aa::audio::MediaTimingContext context;
-        context.playout_target = aa::audio::kWirelessPlayoutDepth;
-        context.lossless = true;
-        RecordProperty(steady ? "steady" : name, aa::audio::media_timing_json(stats, context));
+        const auto before = route.stats().frames_stretched + route.stats().frames_compressed;
+        ASSERT_TRUE(route.router->submit(make_message(aa::protocol::ChannelRole::media_audio,
+            ++route.media_chunks, {route.start + at}, pcm)));
+        ASSERT_TRUE(route.drain());
+        if (route.stats().frames_stretched + route.stats().frames_compressed > before) { ++warped_chunks; }
+        if (at >= 60'000 * kMs) { offsets.push_back(route.stats().playout_offset.count); }
+        route.sink->writes.clear();
+        route.sink->write_ns.clear();
+        route.writes.clear();
+    }
+    ASSERT_GE(at, 1'800'000 * kMs);
+    if (!steady) { EXPECT_TRUE((gaps >> std::ws).eof()); }
+    const auto& stats = route.stats();
+    aa::audio::MediaTimingContext context;
+    context.playout_target = aa::core::Nanoseconds{fixed_ms.value_or(120) * kMs};
+    context.lossless = true;
+    ::testing::Test::RecordProperty(name, aa::audio::media_timing_json(stats, context));
+    ASSERT_FALSE(offsets.empty());
+    std::sort(offsets.begin(), offsets.end());
+    ::testing::Test::RecordProperty(name + "_median_offset_ns", std::to_string(offsets[offsets.size() / 2]));
+    ::testing::Test::RecordProperty(name + "_warped_chunks", std::to_string(warped_chunks));
+    if (!fixed_ms) {
         EXPECT_EQ(stats.playout_target_min, aa::audio::kWirelessPlayoutDepth);
         EXPECT_EQ(stats.playout_target_max, steady ? aa::audio::kWirelessPlayoutDepth
                                                    : aa::audio::kMaxPlayoutDepth);
-        EXPECT_EQ(stats.playout_underruns, 0U);
-        EXPECT_EQ(stats.playout_resumes, 0U);
-        EXPECT_EQ(stats.frames_overflowed, 0U);
-        EXPECT_EQ(stats.frames_decoded, route.media_chunks * kA26Frames);
-        EXPECT_EQ(stats.frames_decoded + stats.frames_stretched,
-                  stats.frames_retained + stats.frames_compressed);
-        if (steady) {
-            EXPECT_LE(stats.playout_offset.count, 121 * kMs);
-        } else {
-            EXPECT_GT(stats.frames_stretched, 0U);
-        }
-        expect_nothing_lost(route);
     }
+    EXPECT_EQ(stats.playout_underruns, expected_underruns);
+    EXPECT_EQ(stats.playout_resumes, 0U);
+    EXPECT_EQ(stats.frames_overflowed, 0U);
+    EXPECT_EQ(stats.frames_decoded, route.media_chunks * kA26Frames);
+    EXPECT_EQ(stats.frames_decoded + stats.frames_stretched,
+              stats.frames_retained + stats.frames_compressed);
+    if (steady) {
+        EXPECT_LE(stats.playout_offset.count, context.playout_target->count + kMs);
+    } else {
+        EXPECT_GT(stats.frames_stretched, 0U);
+    }
+    expect_nothing_lost(route);
+}
+} // namespace
+
+TEST(WirelessArrivalReplay, RecordedStagesAndSteadyControl) {
+    for (const auto& stage : kStages) { replay_arrivals(stage, std::nullopt, 0); }
+    replay_arrivals({"steady", 42581, 0, 0}, std::nullopt, 0);
+}
+
+TEST(WirelessArrivalReplay, FixedLiveDepths) {
+    for (const auto& stage : kStages) { replay_arrivals(stage, stage.live_depth_ms, stage.live_underruns); }
+}
+
+TEST(WirelessArrivalReplay, FixedCeiling) {
+    for (const auto& stage : kStages) { replay_arrivals(stage, 180, 0); }
+    replay_arrivals({"steady", 42581, 0, 0}, 180, 0);
 }
 
 // Stall shapes of the wired A26 logs (2026-11-17, 1800 s drive): 283.6 ms sink

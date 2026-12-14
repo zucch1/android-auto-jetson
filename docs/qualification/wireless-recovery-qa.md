@@ -86,8 +86,8 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   4 s a stall the sink recovers from can queue (before, credits went out on
   receipt for only 4.0 s of 100 ms media packets and 3.6 s of guidance,
   against wired's 4.3 and 4.2 s).
-- **Playout clock** (default adaptive, explicit `--audio-playout-ms N` fixed): each role's
-  stream is anchored 120 ms after the arrival of its first chunk, and every
+- **Playout clock** (default adaptive, explicit `--audio-playout-ms N` fixed): the first
+  stream starts 120 ms after its first chunk by default, and every
   later chunk plays back to back after the previous one. Bursts and droughts
   inside the buffer therefore cost no trim and no silence. 120 ms covers a
   one-way delay excursion of 120 ms (a round trip near 250 ms on a 10 ms link)
@@ -97,16 +97,24 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   308 ms in window 11). A full ring can block the worker and, once the
   reserved worker queue fills, withhold credits from the phone. The block
   duration was not measured in that window.
-- **Adaptive media reserve (#413)**. Subtract the preceding chunk's PCM
-  duration from each inter-arrival gap. Add 20 ms to the largest excess
-  seen in the last minute, round up to 10 ms and clamp to 120–180 ms.
-  Move the lossless refill and drain thresholds together by the extra
-  reserve. Only the existing rate correction changes steady playback, so
-  building 60 ms at 0.5% takes at least 12 s. A first unexpected outage
-  can still underrun. Fresh anchors, including resumes, start at 120 ms.
-  Other roles keep their configured depth. Video follows actual writes.
-- **Underrun**: a chunk arriving after its slot re-anchors the role at its target
-  after that arrival. The elapsed hole is skipped without a write
+- **Adaptive media reserve (#413)**. Track dispatch time minus cumulative
+  unwarped PCM duration against its minimum in the current and previous
+  nine one-second buckets. Consecutive gaps add until delivery catches up.
+  Add 20 ms to the worst excess in the last minute, round up to 10 ms and
+  clamp to 120–180 ms. The rate controller refills below half this target
+  and drains above the target plus 10 ms. Building 60 ms at 0.5% takes at
+  least 12 s. Other roles keep their configured depth. Video follows writes.
+  A stream restart or resume resets the content baseline and anchors at
+  the unexpired target. A new session starts at 120 ms. The reserve lives
+  in the router, so replacing the sink route also starts fresh.
+  The captured 48 kHz media bypasses resampling. Decoder-held splits retain
+  the baseline and reserve, but these captures cannot qualify split timing.
+- **Underrun**. A late chunk re-anchors at the configured depth (120 ms for
+  adaptive media). The burst may already carry a backlog. Adding the full
+  reserve here could add 60 ms of silence and write lateness. The ordinary
+  rate controller rebuilds the reserve instead. Another gap can still
+  underrun during recovery and the live 300 ms gate still applies.
+  The elapsed hole is skipped without a write
   (`frames_skipped`), the refill is at most 180 ms of silence
   (`frames_silence`), `audio_playout_underrun` is logged, and the session
   continues. Playout never fails `late`. A stream silent more than 1 s past
@@ -125,7 +133,7 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
   caught up. A Wi-Fi burst deepens the buffer instead, the writes report the
   deeper offset, and the excess drains by resampling at most 0.5% fast (1%
   while more than 100 ms over, moving by at most 0.1% per chunk); a floor
-  below the refill threshold (60 ms plus the extra reserve) plays at most 0.5% slow. Silence is written only on an
+  below half the target plays at most 0.5% slow. Silence is written only on an
   anchor, a resume or an underrun. Overdue audio (its slot passed when it is
   about to be written: a blocked write, a held render thread) moves the whole
   timeline to 20 ms from now on the current clock, one `audio_playout_retime`
@@ -338,21 +346,21 @@ with a smaller `60` ms USB buffer and stop-and-wait `max_unacked 1`, #228;
 
 Latency this adds over the wired arrival model: the playout offset, for audio
 and for video alike (the hold follows it), which includes touch-to-photon on
-the projected UI and every IDR recovery. It is the 120 ms buffer plus however
+the projected UI and every IDR recovery. It includes the 120–180 ms buffer plus however
 late this phone's groups and opening backlog make the anchor chunk: windows
 11-12 settled at about 150-220 ms (window 12 ended at 217 ms). Since #230 a
-drought's backlog is kept rather than shed: up to 589 ms right after the
+drought's backlog is kept rather than shed: up to 649 ms right after the
 deepest burst, draining back by the rate correction in about a minute. **The owner accepted the
 cost** when choosing "Credit window + playout, ~100-150 ms buffer, video
-matched" on 2026-11-20. The buffer is still 120 ms; the rest is the A26's
+matched" on 2026-11-20. The buffer starts at 120 ms. The rest includes the A26's
 grouped delivery, which a fixed 120 ms delay cannot ride out without frequent
 underruns. Lip sync stays where it was.
 
 IDR and recovery budgets with the hold: a recovery IDR reaches the display
 one hold later, so each waiting_idr episode is that much longer. Against the
 drive smoke's `waiting_idr_max` (1.0 s per episode) that leaves 880 ms at the
-120 ms depth, ~780-830 ms at windows 11-12's 170-220 ms, ~410 ms right after
-the deepest phone burst (589 ms) and 300 ms at the 700 ms cap. The producer's IDR re-request interval (250 ms) may send one or
+120 ms depth, ~780-830 ms at windows 11-12's 170-220 ms, ~350 ms right after
+the deepest phone burst (649 ms) and 300 ms at the 700 ms cap. The producer's IDR re-request interval (250 ms) may send one or
 two extra requests while a recovery IDR is held, and the focus-transition
 escalation (after three nudges or 1.0 s) has one hold less margin. Windows 10-12 had no
 mid-session recovery episode to measure this (only startup episodes). The

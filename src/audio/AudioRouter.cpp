@@ -496,30 +496,66 @@ struct AudioRouter::Impl final {
         std::int64_t low;
         std::int64_t high;
     };
-    // Keep the last crossing of each 10 ms step. This gives a one-minute
-    // rolling maximum without allocating storage per packet. Planning can
-    // preview an underrun refill, but only committed media advances history.
+    // The reserve belongs to the link. Keep the last crossing of each
+    // 10 ms step so only committed arrivals can raise the one-minute peak.
     struct Reserve final {
         static constexpr std::int64_t step = 10'000'000;
         static constexpr std::int64_t window = 60'000'000'000;
         static constexpr auto base = kWirelessPlayoutDepth.count;
         std::array<std::optional<std::int64_t>, (kMaxPlayoutDepth.count - base) / step> seen{};
-        std::int64_t duration{};
-        std::int64_t target{base};
 
-        void observe(std::int64_t arrival, std::int64_t previous) noexcept {
-            const auto held = arrival - previous - duration;
-            target = base;
+        [[nodiscard]] std::int64_t target(std::int64_t arrival) const noexcept {
+            std::int64_t depth = base;
+            for (const auto& at : seen) {
+                if (!at || arrival - *at > window) { break; }
+                depth += step;
+            }
+            return depth;
+        }
+
+        void observe(std::int64_t arrival, std::int64_t held) noexcept {
             std::int64_t lower = base;
             for (auto& at : seen) {
                 if (held > lower - 20'000'000) { at = arrival; }
                 lower += step;
-                if (at && arrival - *at <= window) { target = lower; }
             }
         }
     };
+    Reserve media_reserve{};
+
+    // Arrival minus unwarped content time, relative to its recent minimum.
+    // One-second buckets bound memory and keep clock drift from building
+    // fictitious lag. Two partial droughts add until the delivery catches up.
+    struct DeliveryLag final {
+        struct Bucket final {
+            std::int64_t second{-1};
+            std::int64_t minimum{};
+        };
+        std::array<Bucket, 10> minima{};
+        std::optional<std::int64_t> origin{};
+        std::int64_t content_ns{};
+
+        std::int64_t observe(std::int64_t arrival, std::int64_t duration) noexcept {
+            // Align buckets to this stream so replay needs only relative times.
+            if (!origin) { origin = arrival; }
+            const auto second = (arrival - *origin) / 1'000'000'000;
+            const auto transit = arrival - content_ns;
+            content_ns = saturating_add_ns(content_ns, duration);
+            auto& bucket = minima[static_cast<std::size_t>(second) % minima.size()];
+            if (bucket.second != second) { bucket = {second, transit}; }
+            bucket.minimum = std::min(bucket.minimum, transit);
+            auto low = transit;
+            for (const auto& sample : minima) {
+                if (sample.second >= 0 && second - sample.second < 10) {
+                    low = std::min(low, sample.minimum);
+                }
+            }
+            return clamp_nanoseconds(static_cast<WideNanoseconds>(transit) - low);
+        }
+    };
+    DeliveryLag media_lag{};
+
     struct PlayoutRole final {
-        Reserve reserve{};
         bool anchored{false};
         std::deque<DepthEntry> depths{};
         // Current playout offset of the role (see commit_playout).
@@ -584,8 +620,8 @@ struct AudioRouter::Impl final {
     // by its receipt (overflow_beyond).
     // `stale`: a cached re-anchor whose time passed between writes (render_step()).
     // Not for stamps of another clock: those are placed as they say.
-    [[nodiscard]] std::optional<std::int64_t> overdue_start(const Run& run, bool stale = false) const noexcept {
-        const auto depth = config.playout.depth.count;
+    [[nodiscard]] std::optional<std::int64_t> overdue_start(
+        const Run& run, std::int64_t depth, bool stale = false) const noexcept {
         const auto arrival = run.timestamp.count;
         if (!lossless() || (timeline_base && !timeline_unwritten && !run.held_back && !stale)
             || arrival > INT64_MAX - depth || arrival + depth >= step_ns) { return {}; }
@@ -608,8 +644,8 @@ struct AudioRouter::Impl final {
 
     // Wanted playback-rate correction (ppm; positive drains, negative
     // refills) for a role whose window floor is `floor_ns` deep.
-    [[nodiscard]] double wanted_rate_ppm(std::int64_t floor_ns) const noexcept {
-        const double depth_ms = static_cast<double>(config.playout.depth.count) / 1e6;
+    [[nodiscard]] static double wanted_rate_ppm(std::int64_t floor_ns, std::int64_t target) noexcept {
+        const double depth_ms = static_cast<double>(target) / 1e6;
         const double floor_ms = static_cast<double>(floor_ns) / 1e6;
         const double excess_ms = floor_ms - depth_ms;
         if (excess_ms > kRateDeadBandMs) {
@@ -626,10 +662,8 @@ struct AudioRouter::Impl final {
     void apply_rate(std::size_t role, Run& run, PlayoutPlan& plan) {
         auto& state = playout[role];
         const auto floor = window_floor(role, run.timestamp.count, plan.depth_ns);
-        // Translate both sides of the dead band by the reserve. Merely
-        // changing depth would move the refill threshold by only half as much.
-        const auto extra = adaptive(role) ? state.reserve.target - config.playout.depth.count : 0;
-        const double wanted = floor.sustained ? wanted_rate_ppm(floor.low - extra) : 0.0;
+        const auto target = adaptive(role) ? media_reserve.target(run.timestamp.count) : config.playout.depth.count;
+        const double wanted = floor.sustained ? wanted_rate_ppm(floor.low, target) : 0.0;
         const double slew = kRateSlewPpmPerSecond * static_cast<double>(run.frames)
             / static_cast<double>(config.output_format.sample_rate_hz);
         state.rate_ppm += std::clamp(wanted - state.rate_ppm, -slew, slew);
@@ -661,7 +695,7 @@ struct AudioRouter::Impl final {
 
     void reset_playout(std::size_t role) noexcept {
         playout[role] = PlayoutRole{};
-        if (adaptive(role)) { report.stats.playout_target.reset(); }
+        if (adaptive(role)) { media_lag = {}; }
         arrival_bursts[role] = ArrivalBurst{};
         if (lossless()) {
             decoder_stale[role] = decoder_stale[role] || std::exchange(decoder_used[role], false);
@@ -770,15 +804,13 @@ struct AudioRouter::Impl final {
             plan.mode = underrun ? PlayoutPlan::Mode::underrun : PlayoutPlan::Mode::anchor;
             plan.resume = anchored && !underrun;
             plan.late_ns = std::max<std::int64_t>(0, arrival - due_ns);
-            auto refill = depth;
-            if (underrun && adaptive(role) && state.last_arrival) {
-                auto reserve = state.reserve;
-                reserve.observe(arrival, *state.last_arrival);
-                refill = reserve.target;
-            }
+            // A starving burst already carries backlog. Refill only to the
+            // configured floor and let rate correction rebuild the reserve.
+            // Ordinary starts and resumes can use the link's learned depth.
+            const auto refill = adaptive(role) && !underrun ? media_reserve.target(arrival) : depth;
             if (arrival > INT64_MAX - refill) { return false; }
             plan.target_ns = arrival + refill;
-            if (const auto overdue = overdue_start(run, stale); overdue && slot_ns < step_ns) {
+            if (const auto overdue = overdue_start(run, refill, stale); overdue && slot_ns < step_ns) {
                 plan.target_ns = *overdue;
                 plan.elapsed_ns = step_ns;
             }
@@ -1315,14 +1347,12 @@ struct AudioRouter::Impl final {
         while (state.depths.size() > kMaxPlayoutDepths) { state.depths.pop_front(); }
         state.anchored = true;
         if (adaptive(role)) {
-            auto& reserve = state.reserve;
-            if (plan.mode == PlayoutPlan::Mode::anchor || !state.last_arrival) {
-                reserve = {};
-            } else {
-                reserve.observe(run.timestamp.count, *state.last_arrival);
-            }
-            reserve.duration = frames_to_ns(run.content_frames).count;
-            const core::Nanoseconds target{reserve.target};
+            // A pause changes the content origin. A decoder split retains
+            // both the origin and reserve because the timeline continues.
+            if (plan.mode == PlayoutPlan::Mode::anchor && !plan.decoder_held) { media_lag = {}; }
+            const auto at = run.timestamp.count;
+            media_reserve.observe(at, media_lag.observe(at, frames_to_ns(run.content_frames).count));
+            const core::Nanoseconds target{media_reserve.target(at)};
             stats.playout_target = target;
             stats.playout_target_min = std::min(stats.playout_target_min.value_or(target), target);
             stats.playout_target_max = std::max(stats.playout_target_max.value_or(target), target);
@@ -2295,6 +2325,8 @@ void AudioRouter::reset_session_timeline() {
     impl_->last_reported.reset();
     impl_->last_write.reset();
     impl_->skipped_at_ns.reset();
+    impl_->media_reserve = {};
+    impl_->report.stats.playout_target.reset();
     impl_->report.stats.playout_reported_offset = {};
     impl_->playback_cursor_frames = 0;
     impl_->role_end_frames.fill(0);
@@ -2361,7 +2393,7 @@ core::Result<RenderStep> AudioRouter::render_step() {
         const auto lead = impl_->playout_enabled() ? impl_->config.playout.depth.count : 0;
         for (const auto& queue : impl_->pending) {
             for (const auto& run : queue) {
-                const core::Nanoseconds start{impl_->overdue_start(run).value_or(
+                const core::Nanoseconds start{impl_->overdue_start(run, lead).value_or(
                     run.timestamp.count > INT64_MAX - lead ? INT64_MAX : run.timestamp.count + lead)};
                 if (!base || start < *base) { base = start; }
             }
@@ -2439,7 +2471,7 @@ core::Result<RenderStep> AudioRouter::render_step() {
                 entry.skip_first = slot_frame;
                 entry.skip_last = std::min(entry.start_frame, static_cast<std::uint64_t>(arrived));
             }
-            const auto allowance = impl_->adaptive(role) && plan.mode == PlayoutPlan::Mode::underrun
+            const auto allowance = impl_->adaptive(role) && plan.mode == PlayoutPlan::Mode::anchor && !plan.decoder_held
                 ? core::Nanoseconds{plan.target_ns - plan.elapsed_ns} : impl_->config.playout.depth;
             entry.refill_allowance = impl_->ns_to_frames(allowance) + 1;
         }
