@@ -49,7 +49,49 @@ inline void append_tokens(std::vector<std::string>& out, std::string_view text) 
     }
 }
 
-inline bool run_gst_launch(const std::vector<std::string>& args) {
+struct ScopedFd {
+    int fd = -1;
+    ScopedFd() = default;
+    explicit ScopedFd(int value) : fd(value) {}
+    ~ScopedFd() { reset(); }
+    ScopedFd(const ScopedFd&) = delete;
+    ScopedFd& operator=(const ScopedFd&) = delete;
+    ScopedFd(ScopedFd&& other) noexcept : fd(other.fd) { other.fd = -1; }
+    ScopedFd& operator=(ScopedFd&& other) noexcept {
+        if (this != &other) {
+            reset();
+            fd = other.fd;
+            other.fd = -1;
+        }
+        return *this;
+    }
+    void reset() {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+    explicit operator bool() const { return fd >= 0; }
+};
+
+inline ScopedFd open_for_child(const std::filesystem::path& path, int flags, mode_t mode = 0) {
+    int fd = ::open(path.c_str(), flags | O_CLOEXEC, mode);
+    if (fd < 0) {
+        return {};
+    }
+    // Keep the parent's descriptor above the child's target slots (3 and 4)
+    // so posix_spawn_file_actions_adddup2() always duplicates onto a distinct
+    // descriptor (clearing FD_CLOEXEC in the child) while this parent fd stays
+    // FD_CLOEXEC and closes automatically on exec.
+    if (fd <= 4) {
+        const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, 5);
+        ::close(fd);
+        fd = moved;
+    }
+    return ScopedFd{fd};
+}
+
+inline bool run_gst_launch(const std::vector<std::string>& args, int input_fd, int output_fd) {
     std::string program = "gst-launch-1.0";
     std::vector<std::string> owned = args;
     std::vector<char*> argv;
@@ -64,9 +106,15 @@ inline bool run_gst_launch(const std::vector<std::string>& args) {
     if (posix_spawn_file_actions_init(&actions) != 0) {
         return false;
     }
-    const bool actions_ok =
+    bool actions_ok =
         posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0
         && posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0;
+    if (actions_ok && input_fd >= 0) {
+        actions_ok = posix_spawn_file_actions_adddup2(&actions, input_fd, 3) == 0;
+    }
+    if (actions_ok && output_fd >= 0) {
+        actions_ok = posix_spawn_file_actions_adddup2(&actions, output_fd, 4) == 0;
+    }
     pid_t pid = -1;
     const int spawned = actions_ok
         ? posix_spawnp(&pid, program.c_str(), &actions, nullptr, argv.data(), environ)
@@ -139,13 +187,13 @@ inline std::unique_ptr<Clip> clip(protocol::VideoCodec codec, unsigned width, un
     source.push_back("!");
     source.push_back(caps);
     source.push_back("!");
-    source.push_back("filesink");
-    source.push_back("location=" + stream.string());
+    source.push_back("fdsink");
+    source.push_back("fd=4");
 
     const std::vector<std::string> decode = {
         "-q",
-        "filesrc",
-        "location=" + stream.string(),
+        "fdsrc",
+        "fd=3",
         "!",
         h264 ? "h264parse" : "h265parse",
         "!",
@@ -155,16 +203,32 @@ inline std::unique_ptr<Clip> clip(protocol::VideoCodec codec, unsigned width, un
         "!",
         "video/x-raw,format=I420",
         "!",
-        "filesink",
-        "location=" + raw.string(),
+        "fdsink",
+        "fd=4",
     };
-    if (!run_gst_launch(source) || !run_gst_launch(decode)) {
-        return nullptr;
+    auto cleanup = [&] {
+        std::error_code ec;
+        std::filesystem::remove(stream, ec);
+        std::filesystem::remove(raw, ec);
+    };
+    {
+        ScopedFd stream_out = open_for_child(stream, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (!stream_out || !run_gst_launch(source, -1, stream_out.fd)) {
+            cleanup();
+            return nullptr;
+        }
+    }
+    {
+        ScopedFd stream_in = open_for_child(stream, O_RDONLY);
+        ScopedFd raw_out = open_for_child(raw, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (!stream_in || !raw_out || !run_gst_launch(decode, stream_in.fd, raw_out.fd)) {
+            cleanup();
+            return nullptr;
+        }
     }
     const auto bytes = read(stream);
     const auto reference = read(raw);
-    std::filesystem::remove(stream);
-    std::filesystem::remove(raw);
+    cleanup();
     auto result = std::make_unique<Clip>();
     const auto split = gpu_probe::split_access_units(bytes, h264 ? gpu_probe::Codec::h264 : gpu_probe::Codec::h265);
     for (const auto& unit : split) {
@@ -190,8 +254,8 @@ inline std::unique_ptr<Clip> clip_from_file(const std::string& path, unsigned wi
     const auto raw = directory / "fixture.i420";
     const std::vector<std::string> decode = {
         "-q",
-        "filesrc",
-        "location=" + path,
+        "fdsrc",
+        "fd=3",
         "!",
         "h264parse",
         "!",
@@ -201,15 +265,22 @@ inline std::unique_ptr<Clip> clip_from_file(const std::string& path, unsigned wi
         "!",
         "video/x-raw,format=I420",
         "!",
-        "filesink",
-        "location=" + raw.string(),
+        "fdsink",
+        "fd=4",
     };
-    if (!run_gst_launch(decode)) {
-        return nullptr;
+    {
+        ScopedFd fixture_in = open_for_child(path, O_RDONLY);
+        ScopedFd raw_out = open_for_child(raw, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (!fixture_in || !raw_out || !run_gst_launch(decode, fixture_in.fd, raw_out.fd)) {
+            std::error_code ec;
+            std::filesystem::remove(raw, ec);
+            return nullptr;
+        }
     }
     const auto bytes = read(path);
     const auto reference = read(raw);
-    std::filesystem::remove(raw);
+    std::error_code ec;
+    std::filesystem::remove(raw, ec);
     auto result = std::make_unique<Clip>();
     for (const auto& unit : gpu_probe::split_access_units(bytes, gpu_probe::Codec::h264)) {
         result->units.emplace_back(bytes.begin() + static_cast<std::ptrdiff_t>(unit.begin),
