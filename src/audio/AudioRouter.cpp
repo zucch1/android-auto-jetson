@@ -661,6 +661,7 @@ struct AudioRouter::Impl final {
 
     void reset_playout(std::size_t role) noexcept {
         playout[role] = PlayoutRole{};
+        if (adaptive(role)) { report.stats.playout_target.reset(); }
         arrival_bursts[role] = ArrivalBurst{};
         if (lossless()) {
             decoder_stale[role] = decoder_stale[role] || std::exchange(decoder_used[role], false);

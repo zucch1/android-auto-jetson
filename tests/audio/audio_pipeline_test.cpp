@@ -6686,6 +6686,27 @@ TEST_F(AudioPipelineRoute, WirelessStarvationRefillsOnceAndResumeStartsFresh) {
     expect_nothing_lost(route);
 }
 
+TEST_F(AudioPipelineRoute, WirelessSessionResetReportsFloorBeforeMediaAndKeepsRange) {
+    WiredRoute route{{}, adaptive_wireless};
+    ASSERT_TRUE(route.router);
+    ASSERT_TRUE(route.media(0));
+    ASSERT_TRUE(route.media(260 * kMs));
+    ASSERT_EQ(route.stats().playout_target, aa::audio::kMaxPlayoutDepth);
+
+    route.router->reset_session_timeline();
+    route.sink->writes.clear();
+    ASSERT_TRUE(route.submit_guidance(0));
+    ASSERT_TRUE(route.drain());
+    ASSERT_FALSE(route.sink->writes.empty());
+    EXPECT_FALSE(route.stats().playout_target);
+    EXPECT_EQ(route.stats().playout_target_min, aa::audio::kWirelessPlayoutDepth);
+    EXPECT_EQ(route.stats().playout_target_max, aa::audio::kMaxPlayoutDepth);
+    aa::audio::MediaTimingContext context;
+    context.playout_target = aa::audio::kWirelessPlayoutDepth;
+    const auto timing = aa::audio::media_timing_json(route.stats(), context);
+    EXPECT_NE(timing.find("\"playout_target_ms\":120,"), std::string::npos) << timing;
+}
+
 // #186, 2026-12-13/14. For each result-receiver.log select audio_ingress
 // role 1 in log order, subtract the first receiver_input_at_ns, round to
 // milliseconds, then difference adjacent values. No PCM or absolute times.
