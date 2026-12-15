@@ -29,6 +29,7 @@ void BluezBackend::Impl::method(GDBusConnection*, const gchar* sender, const gch
         (!profile && std::string_view{path} != kAgentPath)) { reject(); return; }
     if (profile && method == "Release") {
         self.close_connection(); self.registered = false;
+        if (self.managed_mode) self.profile_requested = false;
         g_dbus_method_invocation_return_value(invocation, nullptr); return;
     }
     if (!profile && (method == "Release" || method == "Cancel")) {

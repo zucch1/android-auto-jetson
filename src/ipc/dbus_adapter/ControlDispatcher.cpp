@@ -522,6 +522,28 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         return from_void(service.confirm_screen_retired(sender, incarnation.value(), number.value(),
                                                         attachment.value()));
     }
+    case dbus_contract::kAdoptBondedPhoneIndex: {
+        const auto address = cursor.read_string();
+        const auto adapter = cursor.read_string();
+        if (!address || !adapter || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto adopted = service.adopt_bonded_phone(sender, address.value(), adapter.value());
+        return adopted ? ok(adopted.value().value)
+                       : error_reply(error_name_for(adopted.error().code()),
+                                     adopted.error().message());
+    }
+    case dbus_contract::kLookupPhoneIndex: {
+        const auto address = cursor.read_string();
+        const auto adapter = cursor.read_string();
+        if (!address || !adapter || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        const auto found = service.lookup_phone(sender, address.value(), adapter.value());
+        return found ? ok(found.value().value)
+                     : error_reply(error_name_for(found.error().code()),
+                                   found.error().message());
+    }
     default: return error_reply("org.freedesktop.DBus.Error.UnknownMethod", "unknown member");
     }
 }

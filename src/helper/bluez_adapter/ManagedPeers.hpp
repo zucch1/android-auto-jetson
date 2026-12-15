@@ -47,4 +47,35 @@ private:
     std::string reason_;
     std::vector<PeerIdentity> peers_;
 };
+
+// Durable journal of provisional managed-mode adoptions (docs/resource-handoff.md §4.2).
+// Entries here are NEVER admitted; reconciliation drops stale provisional entries
+// so any crash before CommitAdoptPeerV1 falls back to "not adopted".
+class ProvisionalAdoptions {
+public:
+    struct Entry {
+        PeerIdentity peer;
+        std::uint64_t token{};
+        friend bool operator==(const Entry&, const Entry&) = default;
+    };
+    explicit ProvisionalAdoptions(std::string directory, std::uint32_t owner = 0,
+                                  std::string file = "provisional-adoptions");
+    bool valid() const { return valid_; }
+    const std::string& reason() const { return reason_; }
+    bool contains(const PeerIdentity&) const;
+    bool matches(const PeerIdentity&, std::uint64_t token) const;
+    bool remember(const PeerIdentity&, std::uint64_t token);
+    bool forget(const PeerIdentity&);
+    const std::vector<Entry>& entries() const { return entries_; }
+private:
+    bool replace(int directory, const std::vector<Entry>&);
+    bool sync_directory(int dir_fd);
+    std::string directory_;
+    std::string file_;
+    std::uint32_t owner_;
+    bool valid_{};
+    bool durable_{true};
+    std::string reason_;
+    std::vector<Entry> entries_;
+};
 }

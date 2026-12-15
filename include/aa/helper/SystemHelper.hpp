@@ -11,10 +11,13 @@
 namespace aa::helper {
 enum class Action : std::uint32_t {
     acquire_ap = 1, open_pairing, release_ap, ap_status, usb_status,
-    modem_status, register_profile, unregister_profile, reconnect, close_pairing
+    modem_status, register_profile, unregister_profile, reconnect, close_pairing,
+    profile_status
 };
 // GetBaselineV1 never treats an absent backend or the initial inactive state as proof.
 enum class ApBaseline : std::uint64_t { pending, clean, quarantine, unavailable, busy };
+// GetBluetoothBaselineV1 (1.9.0): read-only managed Bluetooth proof.
+enum class BluetoothBaseline : std::uint64_t { pending, clean, unavailable };
 enum class State : std::uint32_t { inactive, active, unavailable };
 // AP channels the helper may operate: non-DFS UNII-1. The exact channel is the
 // operator's ap.conf choice; the receiver must request that same channel.
@@ -40,6 +43,19 @@ struct SnapshotAuthority final {
 class Backend {
 public:
     virtual ApBaseline ap_baseline() { return ApBaseline::unavailable; }
+    virtual BluetoothBaseline bluetooth_baseline() { return BluetoothBaseline::unavailable; }
+    virtual core::Result<std::uint64_t> prepare_adopt(const std::string&, Source, const PeerIdentity&) {
+        return Error{ErrorCode::helper_rejected};
+    }
+    virtual core::Result<void> provisional_adopt(const std::string&, Source, std::uint64_t) {
+        return Error{ErrorCode::helper_rejected};
+    }
+    virtual core::Result<void> commit_adopt(const std::string&, Source, std::uint64_t, std::uint64_t) {
+        return Error{ErrorCode::helper_rejected};
+    }
+    virtual core::Result<void> abort_adopt(const std::string&, Source, std::uint64_t) {
+        return Error{ErrorCode::helper_rejected};
+    }
     virtual ~Backend() = default;
     virtual core::Result<State> apply(Action action, std::uint32_t channel) = 0;
     // Internal cleanup uses the stored lease, not authentication of a dead PID.
@@ -123,6 +139,11 @@ public:
     core::Result<std::uint64_t> issue(const std::string& sender, Source source,
                                       Action action, std::uint32_t channel, Time now);
     core::Result<ApBaseline> baseline(const std::string& sender, Time now);
+    core::Result<BluetoothBaseline> bluetooth_baseline(const std::string& sender);
+    core::Result<std::uint64_t> prepare_adopt(const std::string& sender, Source source, const PeerIdentity& peer);
+    core::Result<void> provisional_adopt(const std::string& sender, Source source, std::uint64_t token);
+    core::Result<void> commit_adopt(const std::string& sender, Source source, std::uint64_t token, std::uint64_t stored_marker);
+    core::Result<void> abort_adopt(const std::string& sender, Source source, std::uint64_t token);
     core::Result<State> execute(const std::string& sender, Invocation invocation, Time now);
     core::Result<void> invalidate(const std::string& sender, Source source);
     core::Result<void> revoke(const std::string& sender, std::uint64_t phone);

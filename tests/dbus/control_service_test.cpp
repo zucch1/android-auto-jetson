@@ -89,7 +89,7 @@ TEST(ControlService, StateCapabilitiesAndPingStayOpenToAnyCaller) {
     EXPECT_EQ(snapshot.projection, ProjectionState::stopped);
     EXPECT_EQ(snapshot.consumer, aa::core::ConsumerId{});
     EXPECT_EQ(caps.at("contract.interface"), aa::ipc::kContractInterface);
-    EXPECT_EQ(caps.at("contract.semver"), "1.19.0");
+    EXPECT_EQ(caps.at("contract.semver"), "1.20.0");
     EXPECT_EQ(caps.at("resources.mode"), "standalone");
     EXPECT_FALSE(fixture.service.legacy_capabilities().contains("resources.mode"));
     EXPECT_FALSE(caps.contains("display.screen_visible"));

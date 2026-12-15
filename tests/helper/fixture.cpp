@@ -3,6 +3,7 @@
 #include <aa/helper/BusService.hpp>
 #include <aa/ipc/ControlBusService.hpp>
 #include <aa/trust/PairingPolicy.hpp>
+#include "../../tools/wireless-receiver/ManagedBluetooth.hpp"
 #include "../trust/syscall_faults.hpp"
 #include <fstream>
 #include <future>
@@ -60,6 +61,20 @@ public:
     FixtureConfirmation(Confirmation& target, bool comparison) : target_(target), comparison_(comparison) {}
     bool requires_comparison() const override { return comparison_; }
     core::Result<std::optional<PeerIdentity>> prepare(core::ConsumerId g, core::PairingRequestId r) override { return target_.prepare(g, r); }
+    core::Result<std::uint64_t> prepare_adopt(core::ConsumerId g, core::PairingRequestId r, const PeerIdentity& p) override {
+        return target_.prepare_adopt(g, r, p);
+    }
+    core::Result<void> provisional_adopt(core::ConsumerId g, core::PairingRequestId r, std::uint64_t t) override {
+        return target_.provisional_adopt(g, r, t);
+    }
+    core::Result<void> commit_adopt(core::ConsumerId g, core::PairingRequestId r, std::uint64_t t, std::uint64_t m) override {
+        if (exit_before_commit) std::_Exit(9);
+        if (hold_commit) return Error{ErrorCode::helper_unavailable};
+        return target_.commit_adopt(g, r, t, m);
+    }
+    core::Result<void> abort_adopt(core::ConsumerId g, core::PairingRequestId r, std::uint64_t t) override {
+        return target_.abort_adopt(g, r, t);
+    }
     core::Result<void> confirmed(core::ConsumerId g, core::PairingRequestId r) override { return target_.confirmed(g, r); }
     core::Result<PairingComparison> comparison(core::ConsumerId g, core::PairingRequestId r) override { return target_.comparison(g, r); }
     core::Result<void> respond_comparison(core::ConsumerId g, core::PairingRequestId r, ComparisonResponse response) override { return target_.respond_comparison(g, r, response); }
@@ -90,7 +105,7 @@ private:
     Confirmation& target_;
     bool comparison_;
 };
-int receiver(const char* address, const std::filesystem::path& store_path, bool bluez) {
+int receiver(const char* address, const std::filesystem::path& store_path, bool bluez, bool managed = false) {
     trust::ApprovedPhoneStore store{store_path};
     if (!store.load()) return 2;
     trust::SteadyClock clock;
@@ -101,7 +116,15 @@ int receiver(const char* address, const std::filesystem::path& store_path, bool 
     auto helper = BusClient::private_bus_for_test(address, store);
     if (!helper) return 3;
     FixtureConfirmation confirmation{*helper.value(), bluez};
-    auto service = ipc::ControlBusService::start({::getuid()}, {ids, phones, &confirmation});
+    wireless_receiver::ManagedBluetooth bluetooth{*helper.value()};
+    ipc::ControlServiceConfig cfg{::getuid()};
+    if (managed) {
+        cfg.resource_mode = {ipc::ResourceMode::managed, "org.custom.BluezConsumer"};
+        cfg.resource_incarnation = 77;
+    }
+    ipc::ControlBusService::Deps deps{ids, phones, &confirmation};
+    if (managed) deps.resource_proof_hooks = &bluetooth;
+    auto service = ipc::ControlBusService::start(cfg, deps);
     if (!service) return 4;
     struct Worker {
         core::CancellationSource cancellation;
@@ -111,6 +134,12 @@ int receiver(const char* address, const std::filesystem::path& store_path, bool 
     Worker first, second;
     std::cout << "ready\n" << std::flush;
     for (;;) {
+        if (managed) {
+            if (auto* grants = service.value().service().resource_grants()) {
+                bluetooth.poll(*grants);
+                bluetooth.monitor(*grants);
+            }
+        }
         if (!service.value().cycle(core::Milliseconds{10})) return 5;
         ::pollfd input{STDIN_FILENO, POLLIN, 0};
         if (::poll(&input, 1, 0) <= 0) continue;
@@ -251,6 +280,23 @@ int receiver(const char* address, const std::filesystem::path& store_path, bool 
         } else if (command == "pending-pairings") {
             std::cout << phones.pending_count() << '\n' << std::flush;
             continue;
+        } else if (command == "begin-bt" && managed) {
+            auto* grants = service.value().service().resource_grants();
+            const auto owner = service.value().service().registered_consumer();
+            result = grants ? bluetooth.begin(*grants, owner) : core::Result<void>{Error{ErrorCode::session_illegal_transition}};
+        } else if (command == "end-bt" && managed) {
+            if (auto* grants = service.value().service().resource_grants()) bluetooth.stopped(*grants);
+            result = {};
+        } else if (command == "bt-baseline") {
+            const auto b = helper.value()->bluetooth_baseline();
+            if (b) std::cout << "baseline " << static_cast<unsigned>(b.value()) << '\n' << std::flush;
+            else std::cout << "error " << static_cast<unsigned>(b.error().code()) << '\n' << std::flush;
+            continue;
+        } else if (command == "profile-status") {
+            const auto s = helper.value()->status(Action::profile_status);
+            if (s) std::cout << "state " << static_cast<unsigned>(s.value()) << '\n' << std::flush;
+            else std::cout << "error " << static_cast<unsigned>(s.error().code()) << '\n' << std::flush;
+            continue;
         } else if (command == "refresh") {
             service.value().service().refresh_consumer_owner();
             result = {};
@@ -261,7 +307,10 @@ int receiver(const char* address, const std::filesystem::path& store_path, bool 
 }
 int main(int argc, char** argv) {
     if (argc != 5) return 2;
-    if (std::string{argv[1]} == "receiver") return receiver(argv[2], argv[3], std::string{argv[4]} == "bluez");
+    if (std::string{argv[1]} == "receiver") {
+        const std::string mode{argv[4]};
+        return receiver(argv[2], argv[3], mode == "bluez" || mode == "managed-bluez", mode == "managed-bluez");
+    }
     if (std::string{argv[1]} != "helper") return 2;
     auto policy = aa::helper::IdentityPolicy::load(std::string{argv[3]} + "/session.uid",
                                                  std::string{argv[3]} + "/receiver.sha256", ::getuid());

@@ -260,9 +260,21 @@ TEST(HelperBackend, ProductionNeverPretendsEffectsSucceeded) {
     EXPECT_EQ(backend.apply(Action::ap_status, 0).value(), State::unavailable);
     EXPECT_EQ(backend.apply(Action::usb_status, 0).value(), State::unavailable);
     EXPECT_EQ(backend.apply(Action::modem_status, 0).value(), State::unavailable);
+    EXPECT_EQ(backend.bluetooth_baseline(), BluetoothBaseline::unavailable);
     for (auto action : {Action::acquire_ap, Action::open_pairing, Action::reconnect,
                         Action::register_profile, Action::unregister_profile, Action::release_ap})
         EXPECT_FALSE(backend.apply(action, 36));
+}
+TEST_F(HelperCore, BluetoothBaselineAndAdoptionRequireAuthenticationAndNonZeroSource) {
+    EXPECT_EQ(helper.bluetooth_baseline(":1.2").value(), BluetoothBaseline::unavailable);
+    EXPECT_FALSE(helper.bluetooth_baseline(":1.3"));
+    EXPECT_TRUE(helper.execute(":1.2", {Action::profile_status, 0, 0}, now));
+    EXPECT_FALSE(helper.execute(":1.2", {Action::profile_status, 0, 1}, now));
+    EXPECT_FALSE(helper.prepare_adopt(":1.3", {1, 1}, {"02:00:00:00:00:01", "02:00:00:00:00:AA"}));
+    EXPECT_FALSE(helper.prepare_adopt(":1.2", {0, 1}, {"02:00:00:00:00:01", "02:00:00:00:00:AA"}));
+    EXPECT_FALSE(helper.provisional_adopt(":1.2", {1, 1}, 0));
+    EXPECT_FALSE(helper.commit_adopt(":1.2", {1, 1}, 1, 0));
+    EXPECT_FALSE(helper.abort_adopt(":1.2", {0, 1}, 1));
 }
 }
 }

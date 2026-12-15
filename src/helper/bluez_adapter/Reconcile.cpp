@@ -46,7 +46,8 @@ void BluezBackend::Impl::park() {
     if (pending.contains(identity) && !listed(awaiting, identity)) awaiting.push_back(identity);
 }
 bool BluezBackend::Impl::admitted(const PeerIdentity& peer) {
-    if (!reconciled || !pending.valid() || pending.contains(peer) || listed(awaiting, peer) || listed(refused, peer) ||
+    if (!reconciled || !pending.valid() || !provisional_adoptions.valid() || pending.contains(peer) ||
+        provisional_adoptions.contains(peer) || listed(awaiting, peer) || listed(refused, peer) ||
         revoked.contains(peer))
         return false;
     return managed.admitted(peer) || (managed.confirm_durable() && managed.admitted(peer));
@@ -93,7 +94,8 @@ bool BluezBackend::Impl::clear_revocation(const PeerIdentity& peer) {
 // stricter state stays and the receiver retries.
 core::Result<std::uint64_t> BluezBackend::reconcile_bonds(const std::vector<PeerIdentity>& approved) {
     auto& s = *impl_;
-    if (!s.managed.valid() || !s.pending.valid() || !s.revoked.valid()) return Error{ErrorCode::helper_unavailable};
+    if (!s.managed.valid() || !s.pending.valid() || !s.revoked.valid() || !s.provisional_adoptions.valid())
+        return Error{ErrorCode::helper_unavailable};
     if (approved.size() > SystemHelper::kMaxApprovedBonds) return Error{ErrorCode::helper_rejected};
     for (const auto& peer : approved)
         if (!address_valid(peer.address) || !address_valid(peer.adapter)) return Error{ErrorCode::helper_rejected};
@@ -150,6 +152,14 @@ core::Result<std::uint64_t> BluezBackend::reconcile_bonds(const std::vector<Peer
         if (live == peer || (listed(approved, peer) && bonded(peer))) continue;
         std::erase(s.awaiting, peer);
         s.release(peer, devices);
+    }
+    // Any uncommitted provisional adoption from an interrupted run is dropped without admitting.
+    // Revocation history stays intact (docs/resource-handoff.md §4.2).
+    const std::optional<PeerIdentity> live_adoption =
+        s.adoption ? std::optional<PeerIdentity>{s.adoption->observed.device.identity} : std::nullopt;
+    for (const auto& entry : std::vector<bluez_adapter::ProvisionalAdoptions::Entry>{s.provisional_adoptions.entries()}) {
+        if (live_adoption == entry.peer) continue;
+        durable = s.provisional_adoptions.forget(entry.peer) && durable;
     }
     // The adapter is shared (docs/enrolment-ordering.md, #136): a forgotten phone that is still,
     // or again, bonded is refused (admitted() never passes a revoked identity), never removed, and

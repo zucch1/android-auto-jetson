@@ -1138,6 +1138,38 @@ core::Result<void> ControlBusClient::confirm_screen_retired(std::uint64_t incarn
     return impl_->exchange_void("ConfirmScreenRetired", "ttt", body);
 }
 
+core::Result<core::PhoneId> ControlBusClient::adopt_bonded_phone(std::string_view address,
+                                                                 std::string_view adapter) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_string(address).put_string(adapter);
+    const auto reply = impl_->exchange("AdoptBondedPhone", "ss", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    Cursor cursor{reply.value().body};
+    const auto id = cursor.read_u64();
+    if (!id || !cursor.done()) return Error{ErrorCode::ipc_malformed_request};
+    return core::PhoneId{id.value()};
+}
+
+core::Result<core::PhoneId> ControlBusClient::lookup_phone(std::string_view address,
+                                                           std::string_view adapter) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_string(address).put_string(adapter);
+    const auto reply = impl_->exchange("LookupPhone", "ss", body);
+    if (!reply) return reply.error();
+    if (reply.value().type == MessageType::error_reply) {
+        return Error{error_code_for(reply.value().error_name)};
+    }
+    Cursor cursor{reply.value().body};
+    const auto id = cursor.read_u64();
+    if (!id || !cursor.done()) return Error{ErrorCode::ipc_malformed_request};
+    return core::PhoneId{id.value()};
+}
+
 core::Result<void> ControlBusClient::request_bus_name(const BusName& name) {
     if (!impl_) return Error{ErrorCode::transport_closed};
     return impl_->connection->request_name(name);

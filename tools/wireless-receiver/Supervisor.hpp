@@ -389,8 +389,9 @@ private:
         }
 
         // A replacement selection can arrive while the previous wireless
-        // transport is unwinding. Leave it queued until AP proof arrives.
-        if (service.resource_grants()->pending_retire_fence(ipc::ResourceKind::wifi))
+        // transport is unwinding. Leave it queued until AP and Bluetooth proofs arrive.
+        if (service.resource_grants()->pending_retire_fence(ipc::ResourceKind::wifi) ||
+            service.resource_grants()->pending_retire_fence(ipc::ResourceKind::bluetooth))
             return std::nullopt;
         // Copy before dispatching bus calls that can invalidate the store.
         const auto identity = entry->identity;

@@ -1257,7 +1257,7 @@ TEST(BusFlow, ConfirmScreenRetiredOverRealSessionBus) {
     auto& client = client_res.value();
     const auto caps = client.get_extended_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.19.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.20.0");
     EXPECT_EQ(caps.value().at("resources.screen_gate"), "true");
     const BusName consumer_name{"org.custom.TestScreenConfirm"};
     ASSERT_TRUE(client.request_bus_name(consumer_name).has_value());
@@ -1303,6 +1303,17 @@ TEST(BusFlow, ConfirmScreenRetiredOverRealSessionBus) {
     ASSERT_TRUE(after.has_value());
     EXPECT_EQ(after.value().at("screen.retiring_attachment"), "0");
     EXPECT_EQ(after.value().at("screen.state"), "granted");
+
+    // Managed Bluetooth D-Bus surface (1.20.0): LookupPhone returns 0 for unknown,
+    // rejects malformed MACs, refuses RequestAddPhone and AdoptBondedPhone without BT grant.
+    const auto not_found = client.lookup_phone("02:00:00:00:00:01", "02:00:00:00:00:AA");
+    ASSERT_TRUE(not_found.has_value());
+    EXPECT_EQ(not_found.value().value, 0ULL);
+    EXPECT_EQ(client.lookup_phone("bad-mac", "02:00:00:00:00:AA").error().code(),
+              ErrorCode::ipc_malformed_request);
+    EXPECT_EQ(client.adopt_bonded_phone("02:00:00:00:00:01", "02:00:00:00:00:AA").error().code(),
+              ErrorCode::ipc_stale_state);
+    EXPECT_EQ(client.request_add_phone().error().code(), ErrorCode::session_illegal_transition);
 }
 #endif
 
@@ -1450,6 +1461,26 @@ TEST(ResourceGrants, ManagedScreenGateRequiresActiveGrantAndSerializedRetirement
     ASSERT_TRUE(service.register_consumer(owner, name).has_value());
     EXPECT_EQ(service.confirm_screen_retired(owner, 42, 1, 2).error().code(),
               ErrorCode::ipc_peer_unauthorized);
+}
+
+TEST(ResourceGrants, StandaloneRefusesAdoptAndLookupPhone) {
+    StubCredentials creds;
+    const BusName owner{":1.90"};
+    const BusName name{"org.example.Standalone"};
+    creds.uids[owner.value] = 1000;
+    creds.owners[name.value] = owner.value;
+    RecordingEvents events;
+    SeqPairingIds ids;
+    EmptyPhones phones;
+
+    ControlServiceConfig cfg{};
+    cfg.session_unix_uid = 1000;
+    ControlService service{cfg, {creds, events, ids, phones}};
+    ASSERT_TRUE(service.register_consumer(owner, name).has_value());
+    EXPECT_EQ(service.adopt_bonded_phone(owner, "02:00:00:00:00:01", "02:00:00:00:00:AA").error().code(),
+              ErrorCode::session_illegal_transition);
+    EXPECT_EQ(service.lookup_phone(owner, "02:00:00:00:00:01", "02:00:00:00:00:AA").error().code(),
+              ErrorCode::session_illegal_transition);
 }
 
 } // namespace

@@ -130,6 +130,10 @@ if(NOT CMAKE_CROSSCOMPILING)
         "${CMAKE_SOURCE_DIR}/tests/helper/bluez_runtime.py" "${CMAKE_BINARY_DIR}")
     set_tests_properties(system_helper_bluez_runtime PROPERTIES
         TIMEOUT 120 RESOURCE_LOCK aa_wireless_composed LABELS "system_helper;wireless_e2e")
+    add_test(NAME system_helper_managed_bluetooth_runtime COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tests/helper/managed_bluetooth_runtime.py" "${CMAKE_BINARY_DIR}")
+    set_tests_properties(system_helper_managed_bluetooth_runtime PROPERTIES
+        TIMEOUT 120 RESOURCE_LOCK aa_wireless_composed LABELS "system_helper;wireless_e2e")
     add_test(NAME system_helper_enrolment_retirement COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/helper/enrolment_retirement.py" "${CMAKE_BINARY_DIR}")
     set_tests_properties(system_helper_enrolment_retirement PROPERTIES TIMEOUT 300)

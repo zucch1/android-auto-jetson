@@ -8,6 +8,9 @@ core::Result<core::PairingRequestId> ControlService::request_add_phone(const Bus
     if (!active) return active.error();
     const auto admitted = admit(caller, active.value());
     if (!admitted) return admitted.error();
+    // Managed mode refuses AA Bluetooth pairing windows (docs/resource-handoff.md §4.2).
+    // Wired enrolment (presents_candidates() == true) is unaffected.
+    if (grants_ && !phones_.presents_candidates()) return Error{ErrorCode::session_illegal_transition};
     // Room for the one tracked retirement an enrolment can leave behind.
     if (revocations_.size() >= 256) return Error{ErrorCode::ipc_queue_full};
     // Reap before allocation so expired requests release their admission slots.
@@ -63,6 +66,7 @@ core::Result<void> ControlService::confirm_phone_pairing(const BusName& caller, 
     if (!active) return active.error();
     const auto admitted = admit(caller, active.value());
     if (!admitted) return admitted.error();
+    if (grants_ && !phones_.presents_candidates()) return Error{ErrorCode::session_illegal_transition};
     if (revocations_.size() >= 256) return Error{ErrorCode::ipc_queue_full};
     const auto peer = phones_.pairing_wireless_identity(request);
     if (peer && revocation_blocks(*peer)) return Error{ErrorCode::trust_rejected};
@@ -315,5 +319,85 @@ core::Result<void> ControlService::revoke_phone(const Registered& active, core::
     if (!external) return external.error();
     events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "phone_forgotten", phone.value});
     return {};
+}
+
+namespace {
+bool exact_mac(std::string_view text) {
+    if (text.size() != 17) return false;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        if (i % 3 == 2 ? c != ':' : !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))) return false;
+    }
+    return true;
+}
+} // namespace
+
+core::Result<core::PhoneId> ControlService::lookup_phone(const BusName& caller,
+                                                         std::string_view address,
+                                                         std::string_view adapter) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    if (!exact_mac(address) || !exact_mac(adapter)) return Error{ErrorCode::ipc_malformed_request};
+    return phones_.lookup_wireless(helper::PeerIdentity{std::string{address}, std::string{adapter}});
+}
+
+core::Result<core::PhoneId> ControlService::adopt_bonded_phone(const BusName& caller,
+                                                               std::string_view address,
+                                                               std::string_view adapter) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    if (!grants_) return Error{ErrorCode::session_illegal_transition};
+    if (!exact_mac(address) || !exact_mac(adapter)) return Error{ErrorCode::ipc_malformed_request};
+    const auto owner = active.value().consumer;
+    if (grants_->barrier_raised() || !grants_->permits_session(ResourceKind::bluetooth, owner)) {
+        return Error{ErrorCode::ipc_stale_state};
+    }
+    if (revocations_.size() >= 256) return Error{ErrorCode::ipc_queue_full};
+    const helper::PeerIdentity peer{std::string{address}, std::string{adapter}};
+    if (revocation_blocks(peer)) return Error{ErrorCode::trust_rejected};
+    if (confirmation_ == nullptr) return Error{ErrorCode::helper_unavailable};
+    const auto existing = phones_.lookup_wireless(peer);
+    if (!existing) return existing.error();
+    if (existing.value().value != 0) return Error{ErrorCode::session_illegal_transition};
+
+    const core::PairingRequestId request{next_adoption_request_++};
+    if (!request) return Error{ErrorCode::ipc_queue_full};
+    // Step 1: prepared (helper verifies exact Paired+Bonded under current BlueZ incarnation).
+    const auto token = confirmation_->prepare_adopt(owner, request, peer);
+    if (!token) return token.error();
+    // Step 2: provisional (helper journals adoption; not in managed-bonds, revoked-bonds stays).
+    if (const auto prov = confirmation_->provisional_adopt(owner, request, token.value()); !prov) {
+        (void)confirmation_->abort_adopt(owner, request, token.value());
+        return prov.error();
+    }
+    // Step 3: stored (receiver durably writes trust row with adoption_marker).
+    const auto stored = phones_.adopt_wireless(peer, token.value());
+    if (!stored) {
+        if (stored.error().code() == ErrorCode::trust_store_not_durable) {
+            if (const auto landed = phones_.lookup_wireless(peer); landed && landed.value().value != 0) {
+                (void)phones_.retract_adopted(landed.value());
+            }
+        }
+        (void)confirmation_->abort_adopt(owner, request, token.value());
+        return stored.error();
+    }
+    const auto phone_id = stored.value();
+    // bluetooth revoke before committed wins (§4.2).
+    if (grants_->barrier_raised() || !grants_->permits_session(ResourceKind::bluetooth, owner)) {
+        (void)phones_.retract_adopted(phone_id);
+        (void)confirmation_->abort_adopt(owner, request, token.value());
+        return Error{ErrorCode::ipc_stale_state};
+    }
+    // Step 4: committed (helper admits to managed-bonds and clears revocation iff marker matches).
+    if (const auto committed = confirmation_->commit_adopt(owner, request, token.value(), token.value());
+        !committed) {
+        (void)phones_.retract_adopted(phone_id);
+        (void)confirmation_->abort_adopt(owner, request, token.value());
+        return committed.error();
+    }
+    return phone_id;
 }
 }

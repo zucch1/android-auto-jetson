@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.13.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.19.0`)
-- **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.8.0`)
+- **Contract version:** `1.14.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.20.0`)
+- **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.9.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.13.0` covers receiver `1.19.0` and helper `1.8.0`, including [managed Wi-Fi](#managed-wi-fi) (#269).
+Document version `1.14.0` covers receiver `1.20.0` and helper `1.9.0`, including [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.19.0` |
+| Contract SemVer | `1.20.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -110,6 +110,8 @@ Receiver `1.16.0` (#269, row 3) adds the [resource grant core](#resource-grants)
 | `StartSession` | `tst` | `` | `1.17.0` (#269). Select an approved phone by receiver incarnation, transport and phone ID. Zero clears selection. |
 | `ListAttachedPhones` | `` | `aa{ss}` | `1.17.0` (#269). Return currently observed approved phones. Each row contains only `phone_id` (decimal) and `transport`. |
 | `ConfirmScreenRetired` | `ttt` | `` | `1.18.0` (#269, §4.4). Confirm decoder and GPU retirement for `(incarnation, number, attachment)` before the next video attachment opens the managed screen gate. |
+| `AdoptBondedPhone` | `ss` | `t` | `1.20.0` (#269, §4.2). Managed, active consumer only. Adopt an infotainment-paired `(address, adapter)` bond under a live `bluetooth` grant; returns `phone_id`. |
+| `LookupPhone` | `ss` | `t` | `1.20.0` (#269, §4.2). Managed, active consumer only. Return the approved `phone_id` for exact uppercase `(address, adapter)`, or `0` if not approved. |
 | `GetResources` | `` | `a{ss}` | `1.16.0` (#269). Read per-resource grant state, `want_id`, remaining deadline, and raised barrier generation tied to `incarnation` and `registration`. |
 | `GrantResource` | `tstta{ss}` | `t` | `1.16.0` (#269). Conditionally grant `(incarnation, resource, want_id, replaces, terms)` and return the strictly increasing per-resource grant number. |
 | `RefuseResource` | `tsts` | `` | `1.16.0` (#269). Refuse a pending `want_id` with a closed-set refusal reason (`busy`, `user_declined`, `not_now`, `sleeping`, `policy`). |
@@ -314,6 +316,37 @@ before opening hardware. Standalone keeps its existing AP lifetime.
   Wait for proven release of the grant and check for a replacement before
   restoring station service. Association, address, route and DNS are separate
   infotainment checks. A clean AP baseline proves none of them.
+
+#### Managed Bluetooth
+
+Receiver `1.20.0` with helper `1.9.0` implements the `bluetooth` backend for
+the managed grant core (#269, row 7). Check the receiver version and the
+extended `resources.bluetooth` key together. Standalone keeps its existing
+agent, quiet path, unnamed observation and pairing window unchanged.
+
+- **Ownership and prohibitions:** Infotainment owns the Bluetooth adapter,
+  pairing agent, HFP (`0000111e`) and Bluetooth media. In managed mode the
+  helper registers no `org.bluez.Agent1`, never changes `Discoverable` or
+  `Pairable`, starts without requesting the AA profile, never re-registers the
+  profile on BlueZ owner restart, refuses `PollPeerV1` and AA pairing windows,
+  and never calls `Connect`, `ConnectProfile`, `Disconnect`,
+  `DisconnectProfile`, `CancelPairing` or `RemoveDevice` (`#136`, `#160`).
+- **Grant and proof:** The receiver registers the AA RFCOMM profile only under
+  a live `bluetooth` grant after a clean `GetBluetoothBaselineV1` proof, and
+  observes only the phone named in `StartSession` via `PollNamedPeerV1` (other
+  bonded devices are untouched). Revoking `bluetooth` or losing the profile
+  closes the session, unregisters the profile and waits for a clean
+  `GetBluetoothBaselineV1` proof fenced to the specific retirement before
+  allowing another grant.
+- **Adoption and lookup:** After infotainment's own user prompt, the active
+  consumer calls `AdoptBondedPhone(address, adapter)` (exact uppercase MACs,
+  live `bluetooth` grant required). The 4-step transaction (`prepared`,
+  `provisional` in `provisional-adoptions`, `stored` with `adoption_marker` in
+  `approved-phones.json`, `committed` into `managed-bonds`) falls back to "not
+  adopted" on any crash or abort before `committed`, keeping `revoked-bonds`
+  intact. `LookupPhone(address, adapter)` returns the approved `phone_id` (or
+  `0` if not approved) without exposing raw addresses in signals or logs.
+  Standalone refuses both calls with `Error.IllegalTransition`.
 
 #### Managed session selection
 
@@ -651,7 +684,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.19.0` |
+| `ContractSemVer` | `s` | `read` | `1.20.0` |
 
 ### Receiver Errors
 
@@ -867,7 +900,7 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 | Service name | `org.custom.AndroidAutoSystemHelper` |
 | Object path | `/org/custom/AndroidAutoSystemHelper` |
 | Interface | `org.custom.AndroidAutoSystemHelper1` |
-| Contract SemVer | `1.8.0` |
+| Contract SemVer | `1.9.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoSystemHelper1.xml` (reference metadata only; helper does not expose `Introspectable`) |
 
 ### Helper Methods
@@ -876,6 +909,11 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 | --- | --- | --- | --- |
 | `PollBootstrapV1` | `tt` | `utssu` | Polls active RFCOMM bootstrap handoff handle, peer address/adapter, and `local_failure` (`0..14`). |
 | `GetBaselineV1` | `` | `ut` | `1.8.0` authenticated, read-only Wi-Fi proof. Error, then 0 pending, 1 clean, 2 quarantine, 3 unavailable or 4 interface busy. Only (0, 1) is proof. |
+| `GetBluetoothBaselineV1` | `` | `ut` | `1.9.0` authenticated, read-only Bluetooth proof. Error, then 0 pending, 1 clean, 2 unavailable. Only (0, 1) is proof. |
+| `PrepareAdoptPeerV1` | `ttss` | `ut` | `1.9.0` (`#269`): verify exact `Paired` and `Bonded` device under current BlueZ incarnation; returns single-use 60 s `adoption_token`. |
+| `ProvisionalAdoptPeerV1` | `ttt` | `ut` | `1.9.0` (`#269`): durably record provisional adoption in `provisional-adoptions` without admitting to `managed-bonds` or clearing `revoked-bonds`. |
+| `CommitAdoptPeerV1` | `tttt` | `ut` | `1.9.0` (`#269`): admit provisional bond to `managed-bonds` and clear revocation iff `stored_marker` matches `adoption_token`. |
+| `AbortAdoptPeerV1` | `ttt` | `ut` | `1.9.0` (`#269`): cancel an open adoption and remove its `provisional-adoptions` entry; revocation history stays. |
 | `GetBootstrapWaitV1` | `tt` | `ut` | `1.5.0` (`#160`): read-only wait diagnostic (`0` none, `1` `no_bluetooth_link`). Grants nothing. |
 | `AuthorizeBootstrapV1` | `tttuu` | `ut` | Authorizes or denies RFCOMM bootstrap (`allow`, `listener_ready`). |
 | `GetAPCredentialsV1` | `ttt` | `utssssut` | Returns pinned AP activation snapshot (`ssid`, `password`, `bssid`, `receiver_ip`, `port`, `activation_generation`). |
@@ -886,7 +924,7 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 | `ReconnectPeerV1` | `t` | `ut` | Opens a 60 s reconnect window for an already-admitted, bonded peer handle. |
 | `RevokePeerV1` | `ss` | `ut` | Demotes an exact `(bond_address, adapter_identity)` to `revoked-bonds` without removing the BlueZ pairing (`#136`). |
 | `Issue` | `ttuu` | `ut` | Issues a single-use, 5 s random grant bound to `(receiver, generation, source, action, channel)`. |
-| `Execute` | `uut` | `ut` | Executes strict typed action `1..10` (`acquire_ap`, `open_pairing`, `release_ap`, `ap_status`, `usb_status`, `modem_status`, `register_profile`, `unregister_profile`, reserved `9`, `close_pairing`). |
+| `Execute` | `uut` | `ut` | Executes strict typed action `1..11` (`acquire_ap`, `open_pairing`, `release_ap`, `ap_status`, `usb_status`, `modem_status`, `register_profile`, `unregister_profile`, reserved `9`, `close_pairing`, `profile_status`). |
 | `PairingBondConfirmedV1` | `tt` | `ut` | Read-only verification that numeric comparison was accepted and the exact bond exists. |
 | `PairingBondAcknowledgedV1` | `tt` | `ut` | Marks the verified bond provisional after receiver-side checks pass (writes nothing durable). |
 | `PairingBondCommittedV1` | `tt` | `ut` | Admits the provisional bond into `managed-bonds` after the receiver's durable trust write. |
@@ -897,7 +935,7 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 
 ### Replacement Requirements
 
-Normative replacement rules live in `docs/system-helper.md` (Section "System bus API 1.8.0") and `src/helper/SystemHelper.cpp`. Any replacement must preserve:
+Normative replacement rules live in `docs/system-helper.md` (Section "System bus API 1.9.0") and `src/helper/SystemHelper.cpp`. Any replacement must preserve:
 
 - **Errors, states, and no `Introspectable`:** Wire error codes `0` (success), `1000` (unavailable), `1001` (rejected), `1002` (protocol mismatch). States: `0` (inactive), `1` (active), `2` (unavailable). Unknown interfaces, paths, members, or signatures fail closed. `docs/dbus/org.custom.AndroidAutoSystemHelper1.xml` is reference metadata only; the helper does not expose `org.freedesktop.DBus.Introspectable`.
 - **Single receiver identity pinning:** Every call authenticates the daemon-stamped unique sender via `GetConnectionUnixUser`, `GetConnectionUnixProcessID`, `/proc/PID/status` UIDs, live starttime, and full SHA-256 of `/proc/PID/exe` against `/etc/android-auto-receiver/session.uid` and `/etc/android-auto-receiver/receiver.sha256`. One verified receiver owns helper authority at a time. A one-second liveness sweep clears a stale binding and its authority. While a binding is still in place, the only request that can transfer ownership is a newly verified receiver’s startup `Execute(ap_status, 0, 0)` probe. The helper asks `org.freedesktop.DBus.NameHasOwner` about the previous unique name and runs full `bus_lost()` cleanup before rebinding only if the daemon confirms the name is unowned. If the name still has an owner or the check fails, the probe returns retryable `helper_unavailable` (1000) and preserves the existing binding and authority. Unverified calls and other calls from a different receiver while bound return `helper_rejected` (1001). Denial logs use fixed reasons without identifiers. The receiver retries only 1000, within a bounded startup window and while its bus connection remains open.

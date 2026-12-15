@@ -53,7 +53,7 @@ core::Result<std::uint64_t> SystemHelper::issue(const std::string& sender, Sourc
                                                Action action, std::uint32_t channel, Time now) {
     if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
     expire(now);
-    if (action < Action::acquire_ap || action > Action::close_pairing)
+    if (action < Action::acquire_ap || action > Action::profile_status)
         return Error{ErrorCode::helper_rejected};
     if (action == Action::reconnect) return Error{ErrorCode::helper_rejected};
     if (!privileged(action) || !source.generation || !source.confirmation ||
@@ -83,6 +83,35 @@ core::Result<ApBaseline> SystemHelper::baseline(const std::string& sender, Time 
         })) return ApBaseline::pending;
     return backend_.ap_baseline();
 }
+core::Result<BluetoothBaseline> SystemHelper::bluetooth_baseline(const std::string& sender) {
+    if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
+    if (handoff_binding_) return BluetoothBaseline::pending;
+    return backend_.bluetooth_baseline();
+}
+core::Result<std::uint64_t> SystemHelper::prepare_adopt(const std::string& sender, Source source,
+                                                        const PeerIdentity& peer) {
+    if (!authenticate(sender) || !source.generation || !source.confirmation)
+        return Error{ErrorCode::helper_rejected};
+    return backend_.prepare_adopt(sender, source, peer);
+}
+core::Result<void> SystemHelper::provisional_adopt(const std::string& sender, Source source,
+                                                   std::uint64_t token) {
+    if (!authenticate(sender) || !source.generation || !source.confirmation || !token)
+        return Error{ErrorCode::helper_rejected};
+    return backend_.provisional_adopt(sender, source, token);
+}
+core::Result<void> SystemHelper::commit_adopt(const std::string& sender, Source source,
+                                              std::uint64_t token, std::uint64_t stored_marker) {
+    if (!authenticate(sender) || !source.generation || !source.confirmation || !token || !stored_marker)
+        return Error{ErrorCode::helper_rejected};
+    return backend_.commit_adopt(sender, source, token, stored_marker);
+}
+core::Result<void> SystemHelper::abort_adopt(const std::string& sender, Source source,
+                                             std::uint64_t token) {
+    if (!authenticate(sender) || !source.generation || !source.confirmation)
+        return Error{ErrorCode::helper_rejected};
+    return backend_.abort_adopt(sender, source, token);
+}
 core::Result<State> SystemHelper::execute(const std::string& sender, Invocation invocation, Time now) {
     const auto began = std::chrono::steady_clock::now();
     const auto [action, channel, grant] = invocation;
@@ -90,7 +119,7 @@ core::Result<State> SystemHelper::execute(const std::string& sender, Invocation 
     if (const auto authenticated = authenticate(sender, startup_probe); !authenticated)
         return authenticated.error();
     expire(now + (std::chrono::steady_clock::now() - began));
-    if (action < Action::acquire_ap || action > Action::close_pairing)
+    if (action < Action::acquire_ap || action > Action::profile_status)
         return Error{ErrorCode::helper_rejected};
     if (action == Action::acquire_ap ? !ap_channel_allowed(channel) : channel != 0U)
         return Error{ErrorCode::helper_rejected};
@@ -114,7 +143,8 @@ core::Result<State> SystemHelper::execute(const std::string& sender, Invocation 
         return Error{ErrorCode::helper_rejected};
     // Conservatively remember ownership even if a backend reports a partial
     // failure, so loss cleanup never depends on a success reply.
-    if (action != Action::ap_status && action != Action::usb_status && action != Action::modem_status)
+    if (action != Action::ap_status && action != Action::usb_status && action != Action::modem_status &&
+        action != Action::profile_status)
         lease_ = grant_source.value_or(lease_.value_or(Source{}));
     if (action == Action::open_pairing) {
         const auto binding = std::find_if(bindings_.begin(), bindings_.end(),

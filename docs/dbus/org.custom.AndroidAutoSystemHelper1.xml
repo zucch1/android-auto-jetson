@@ -2,7 +2,43 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <node name="/org/custom/AndroidAutoSystemHelper">
   <interface name="org.custom.AndroidAutoSystemHelper1">
-    <annotation name="org.custom.Contract.SemVer" value="1.8.0"/>
+    <annotation name="org.custom.Contract.SemVer" value="1.9.0"/>
+    <!-- 1.9.0: read-only Bluetooth proof. 0 pending, 1 clean, 2 unavailable. -->
+    <method name="GetBluetoothBaselineV1">
+      <arg name="error" type="u" direction="out"/>
+      <arg name="bluetooth" type="t" direction="out"/>
+    </method>
+    <!-- 1.9.0 (#269, §4.2): managed adoption transaction for infotainment-paired bonds. -->
+    <method name="PrepareAdoptPeerV1">
+      <arg name="consumer_generation" type="t" direction="in"/>
+      <arg name="request_source" type="t" direction="in"/>
+      <arg name="bond_address" type="s" direction="in"/>
+      <arg name="adapter_identity" type="s" direction="in"/>
+      <arg name="error" type="u" direction="out"/>
+      <arg name="adoption_token" type="t" direction="out"/>
+    </method>
+    <method name="ProvisionalAdoptPeerV1">
+      <arg name="consumer_generation" type="t" direction="in"/>
+      <arg name="request_source" type="t" direction="in"/>
+      <arg name="adoption_token" type="t" direction="in"/>
+      <arg name="error" type="u" direction="out"/>
+      <arg name="reserved" type="t" direction="out"/>
+    </method>
+    <method name="CommitAdoptPeerV1">
+      <arg name="consumer_generation" type="t" direction="in"/>
+      <arg name="request_source" type="t" direction="in"/>
+      <arg name="adoption_token" type="t" direction="in"/>
+      <arg name="stored_marker" type="t" direction="in"/>
+      <arg name="error" type="u" direction="out"/>
+      <arg name="reserved" type="t" direction="out"/>
+    </method>
+    <method name="AbortAdoptPeerV1">
+      <arg name="consumer_generation" type="t" direction="in"/>
+      <arg name="request_source" type="t" direction="in"/>
+      <arg name="adoption_token" type="t" direction="in"/>
+      <arg name="error" type="u" direction="out"/>
+      <arg name="reserved" type="t" direction="out"/>
+    </method>
     <!-- 1.8.0: read-only AP proof. 0 pending, 1 clean, 2 quarantine, 3 unavailable, 4 busy. -->
     <method name="GetBaselineV1">
       <arg name="error" type="u" direction="out"/>

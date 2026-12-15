@@ -173,6 +173,57 @@ core::Result<core::PhoneId> ApprovedPhoneStore::approve_impl(
     return phone;
 }
 
+core::Result<core::PhoneId> ApprovedPhoneStore::approve_adopted(
+    const WirelessIdentity& identity, std::uint64_t adoption_marker) {
+    if (!usable_) {
+        return Error{ErrorCode::trust_store_io};
+    }
+    if (adoption_marker == 0) {
+        return Error{ErrorCode::invalid_argument};
+    }
+    const TransportIdentity transport{canonical_wireless(identity)};
+    const auto key = validated_key(transport);
+    if (!key.has_value()) {
+        return Error{ErrorCode::trust_unknown_phone};
+    }
+    if (index_of_key(key.value()).has_value()) {
+        return Error{ErrorCode::trust_rejected};
+    }
+    if (phones_.size() >= kMaxApprovedPhones || next_phone_id_ > kMaxPhoneId) {
+        return Error{ErrorCode::trust_store_io};
+    }
+    const core::PhoneId phone{next_phone_id_};
+    phones_.push_back(ApprovedPhone{phone, transport, strength_of(transport), adoption_marker});
+    ++mutation_epoch_;
+    ++next_phone_id_;
+    auto saved = persist();
+    if (!saved.has_value()) {
+        if (saved.error().code() != ErrorCode::trust_store_not_durable) {
+            phones_.pop_back();
+            --next_phone_id_;
+        }
+        return saved.error();
+    }
+    return phone;
+}
+
+core::Result<core::PhoneId> ApprovedPhoneStore::lookup_wireless(
+    const WirelessIdentity& identity) const {
+    if (!usable_) {
+        return Error{ErrorCode::trust_store_io};
+    }
+    const TransportIdentity transport{canonical_wireless(identity)};
+    const auto key = validated_key(transport);
+    if (!key.has_value()) {
+        return Error{ErrorCode::invalid_argument};
+    }
+    const auto index = index_of_key(key.value());
+    if (!index.has_value()) {
+        return core::PhoneId{0};
+    }
+    return phones_[index.value()].phone_id;
+}
+
 core::Result<void> ApprovedPhoneStore::forget(const PhoneIdentity& identity) {
     if (!usable_ || !usable_key(identity)) {
         return Error{ErrorCode::trust_unknown_phone};

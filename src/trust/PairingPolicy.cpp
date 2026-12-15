@@ -34,6 +34,16 @@ std::optional<helper::PeerIdentity> PairingPolicy::wireless_identity(core::Phone
     }
     return std::nullopt;
 }
+core::Result<core::PhoneId> PairingPolicy::lookup_wireless(const helper::PeerIdentity& peer) const {
+    return store_.lookup_wireless(WirelessIdentity{peer.address, peer.adapter});
+}
+core::Result<core::PhoneId> PairingPolicy::adopt_wireless(const helper::PeerIdentity& peer,
+                                                          std::uint64_t adoption_marker) {
+    return store_.approve_adopted(WirelessIdentity{peer.address, peer.adapter}, adoption_marker);
+}
+core::Result<void> PairingPolicy::retract_adopted(core::PhoneId phone) {
+    return store_.forget_phone(phone);
+}
 std::optional<std::vector<helper::PeerIdentity>> PairingPolicy::approved_wireless() const {
     if (!store_.usable()) return std::nullopt;
     std::vector<helper::PeerIdentity> approved;

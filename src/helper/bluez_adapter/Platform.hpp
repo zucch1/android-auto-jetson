@@ -36,6 +36,7 @@ struct BluezBackend::Impl {
     std::uint64_t owner_epoch{};
     std::map<std::string, std::uint64_t> incarnations;
     std::string owner;
+    bool managed_mode{false};
     bool profile_requested{true};
     bool registered{}, agent_registered{};
     std::vector<std::string> adapters;
@@ -54,6 +55,19 @@ struct BluezBackend::Impl {
     // Forgotten bonds: refused for every Android Auto path, their BlueZ bond kept (#136). Never
     // admission or acceptance of a new bond.
     bluez_adapter::ManagedPeers revoked;
+    // Managed-mode provisional adoptions (docs/resource-handoff.md §4.2): never admitted;
+    // dropped on abort or reconciliation so any crash before commit falls back to not adopted.
+    bluez_adapter::ProvisionalAdoptions provisional_adoptions;
+    struct PreparedAdoption {
+        std::string sender;
+        Source source;
+        std::uint64_t token{};
+        Observation observed;
+        Clock::time_point expires;
+        bool provisional{};
+    };
+    std::optional<PreparedAdoption> adoption;
+    void clear_adoption();
     std::optional<Observation> allowed;
     Clock::time_point window{};
     // Diagnostics only (#160): the open reconnect window's phone reported Device1.Connected=false.
@@ -115,7 +129,7 @@ struct BluezBackend::Impl {
     SnapshotFence fence;
     HandoffFailure last_failure{HandoffFailure::none};
     Clock::time_point next_check{};
-    Impl(const std::string&, Now, const std::string&, std::uint32_t);
+    Impl(const std::string&, Now, const std::string&, std::uint32_t, bool managed_mode);
     ~Impl();
     // Bounded at 150 ms.
     GVariant* call(const char*, const char*, const char*, GVariant*, const GVariantType* = nullptr);

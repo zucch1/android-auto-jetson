@@ -159,12 +159,16 @@ core::Result<ObservedPeer> BluezBackend::Impl::select(const PeerIdentity* named)
         incarnations[chosen->path], incarnations[chosen->adapter_path]});
     return ObservedPeer{id.value(), chosen->identity};
 }
-core::Result<ObservedPeer> BluezBackend::observe() { return impl_->select(nullptr); }
+core::Result<ObservedPeer> BluezBackend::observe() {
+    if (impl_->managed_mode) return Error{ErrorCode::helper_rejected};
+    return impl_->select(nullptr);
+}
 core::Result<ObservedPeer> BluezBackend::observe_named(const PeerIdentity& named) {
     if (!address_valid(named.address) || !address_valid(named.adapter)) return Error{ErrorCode::helper_rejected};
     return impl_->select(&named);
 }
 core::Result<State> BluezBackend::authorize(std::uint64_t handle) {
+    if (impl_->managed_mode) return Error{ErrorCode::helper_rejected};
     const auto observed = impl_->consume(handle);
     if (!observed || impl_->allowed) return Error{ErrorCode::helper_rejected};
     // A currently managed identity is enrolled already (it reconnects); it must be forgotten
@@ -262,7 +266,7 @@ core::Result<void> BluezBackend::revoke_peer(const PeerIdentity& identity) {
     // authorization and reconnect, and only the owner (or infotainment) unpairs it.
     if (!address_valid(identity.address) || !address_valid(identity.adapter)) return Error{ErrorCode::helper_rejected};
     const bool authority = impl_->managed.revocable(identity) || impl_->revoked.contains(identity) ||
-                           impl_->pending.contains(identity);
+                           impl_->pending.contains(identity) || impl_->provisional_adoptions.contains(identity);
     if (!impl_->current_owner()) {
         log_revocation_failure("system-helper: bond revoke could not resolve the BlueZ owner");
         return Error{ErrorCode::helper_unavailable};
@@ -272,6 +276,7 @@ core::Result<void> BluezBackend::revoke_peer(const PeerIdentity& identity) {
     if ((impl_->allowed && impl_->allowed->device.identity == identity) ||
         (impl_->connected && impl_->connected->device.identity == identity)) impl_->close_window();
     std::erase(impl_->awaiting, identity);
+    if (impl_->adoption && impl_->adoption->observed.device.identity == identity) impl_->clear_adoption();
     // A forgotten phone's lost-link note goes with it (its window was already closed).
     if (impl_->lost_link && impl_->lost_link->identity == identity) impl_->lost_link.reset();
     // Demoted first: once forgotten, the bond is never admitted (services, reconnect) again and is
@@ -279,7 +284,8 @@ core::Result<void> BluezBackend::revoke_peer(const PeerIdentity& identity) {
     // write is confirmed durable; otherwise the receiver retries.
     const bool demoted = impl_->demote(identity);
     std::erase_if(impl_->observations, [&](const auto& item) { return item.second.device.identity == identity; });
-    if (!demoted || (impl_->pending.contains(identity) && !impl_->pending.forget(identity))) {
+    if (!demoted || (impl_->pending.contains(identity) && !impl_->pending.forget(identity)) ||
+        (impl_->provisional_adoptions.contains(identity) && !impl_->provisional_adoptions.forget(identity))) {
         log_revocation_failure("system-helper: bond revoke could not confirm durable state");
         return Error{ErrorCode::helper_unavailable};
     }

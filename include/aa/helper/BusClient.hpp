@@ -26,6 +26,9 @@ public:
     ~BusClient() override;
     core::Result<Response> call(const Request&, core::Milliseconds, core::CancellationToken) override;
     core::Result<ApBaseline> ap_baseline();
+    core::Result<BluetoothBaseline> bluetooth_baseline();
+    core::Result<State> register_profile();
+    core::Result<State> unregister_profile();
     core::Result<void> release_ap(Source source);
     core::Result<State> status(Action action);
     [[nodiscard]] bool connected() const;
@@ -60,6 +63,10 @@ public:
     // Observes and binds an enrolment's peer; refuses a phone that is already approved and admitted
     // (#244). Must run on the store owner thread.
     core::Result<std::optional<PeerIdentity>> prepare(core::ConsumerId, core::PairingRequestId) override;
+    core::Result<std::uint64_t> prepare_adopt(core::ConsumerId, core::PairingRequestId, const PeerIdentity&) override;
+    core::Result<void> provisional_adopt(core::ConsumerId, core::PairingRequestId, std::uint64_t) override;
+    core::Result<void> commit_adopt(core::ConsumerId, core::PairingRequestId, std::uint64_t, std::uint64_t) override;
+    core::Result<void> abort_adopt(core::ConsumerId, core::PairingRequestId, std::uint64_t) override;
 private:
     struct Impl;
     explicit BusClient(std::unique_ptr<Impl> impl);

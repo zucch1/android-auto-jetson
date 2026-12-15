@@ -265,7 +265,22 @@ cannot be inferred safely and need explicit operator removal; they must be
 re-paired before they can reconnect. A staging file left by a power cut has a
 random name, blocks nothing and may be deleted by an operator.
 
-## System bus API 1.8.0
+## System bus API 1.9.0
+
+`GetBluetoothBaselineV1() → ut` uses the authenticated receiver binding and
+returns the usual error followed by Bluetooth state (0 pending, 1 clean,
+2 unavailable). Only `(0, 1)` proves retirement: no live or unconfirmed
+bootstrap, no open reconnect/pairing window or adoption, `profile_requested`
+cleared, and the AA profile unregistered with an acknowledged reply (or
+verified absent on the current BlueZ owner). In managed mode the BlueZ backend
+registers no `Agent1`, never writes `Discoverable`/`Pairable` (`quiet()` is a
+no-op), starts without requesting the AA profile, never re-registers the
+profile on BlueZ owner restart, refuses `PollPeerV1` and AA pairing windows,
+and exposes `PrepareAdoptPeerV1`, `ProvisionalAdoptPeerV1`, `CommitAdoptPeerV1`
+and `AbortAdoptPeerV1` backed by the `provisional-adoptions` journal file
+(same 0600 atomic write + directory fsync rules as `managed-bonds`; never
+admitted on reconciliation). Action `11` (`profile_status`, channel 0, grant 0)
+is a read-only status query for the AA RFCOMM profile.
 
 `GetBaselineV1() → ut` uses the authenticated receiver binding and returns
 the usual error followed by Wi-Fi state (0 pending, 1 clean, 2 quarantine,
@@ -382,6 +397,7 @@ Actions (wire numbers are append-only):
 | 7/8 | BlueZ register/unregister fixed AA profile | channel 0, grant 0, same binding |
 | 9 | Reserved targetless reconnect | Rejected; use ReconnectPeerV1, no renumbering |
 | 10 | Close pairing | channel 0, grant 0, same binding |
+| 11 | BlueZ AA profile status (read-only) | channel 0, grant 0, same binding |
 
 Issue grants are random server-side IDs distinct from confirmation IDs and
 bound to the pinned receiver, consumer generation, confirmed source, action,

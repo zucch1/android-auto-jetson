@@ -44,8 +44,26 @@ bool BluezBackend::Impl::register_profiles() {
 }
 bool BluezBackend::Impl::unregister_profiles() {
     if (!registered) return true;
-    auto* reply = call("/org/bluez", "org.bluez.ProfileManager1", "UnregisterProfile", g_variant_new("(o)", kProfilePath));
-    if (!reply) return false;
+    if (!bus || owner.empty()) return false;
+    GError* error = nullptr;
+    auto* reply = g_dbus_connection_call_sync(bus, owner.c_str(), "/org/bluez",
+        "org.bluez.ProfileManager1", "UnregisterProfile", g_variant_new("(o)", kProfilePath),
+        nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 150, nullptr, &error);
+    if (!reply) {
+        bool absent = false;
+        if (error && g_dbus_error_is_remote_error(error)) {
+            if (auto* remote = g_dbus_error_get_remote_error(error)) {
+                absent = std::string_view{remote} == "org.bluez.Error.DoesNotExist";
+                g_free(remote);
+            }
+        }
+        g_clear_error(&error);
+        if (absent) {
+            registered = false;
+            return true;
+        }
+        return false;
+    }
     g_variant_unref(reply);
     registered = false;
     return true;
