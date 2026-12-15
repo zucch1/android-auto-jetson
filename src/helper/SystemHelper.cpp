@@ -75,6 +75,14 @@ core::Result<std::uint64_t> SystemHelper::issue(const std::string& sender, Sourc
     grants_.push_back({id, source, action, channel, now + kGrantLifetime});
     return id;
 }
+core::Result<ApBaseline> SystemHelper::baseline(const std::string& sender, Time now) {
+    if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
+    if (handoff_binding_ || handoff_snapshot_ ||
+        std::any_of(grants_.begin(), grants_.end(), [now](const Grant& grant) {
+            return grant.action == Action::acquire_ap && grant.expires > now;
+        })) return ApBaseline::pending;
+    return backend_.ap_baseline();
+}
 core::Result<State> SystemHelper::execute(const std::string& sender, Invocation invocation, Time now) {
     const auto began = std::chrono::steady_clock::now();
     const auto [action, channel, grant] = invocation;

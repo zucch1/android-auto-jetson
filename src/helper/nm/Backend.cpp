@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <iostream> // IWYU pragma: keep
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <future>
@@ -28,7 +29,9 @@ struct Backend::Impl final {
     bool protected_interface{};
     bool owned_table{};
     bool reconciled{};
+    bool busy{};
     bool quarantined{};
+    bool deactivating{};
     ApSnapshot activation;
     struct SnapshotJob {
         std::promise<core::Result<ApSnapshot>> result;
@@ -46,12 +49,19 @@ struct Backend::Impl final {
     std::uint64_t validated_epoch{};
     std::pair<std::string, std::string> validated_endpoint;
     SnapshotDeadline validated_deadline;
+    struct BaselineJob {
+        std::uint64_t epoch{};
+        bool claimed{};
+        std::optional<ApBaseline> value;
+        Clock::time_point completed_at{};
+    };
+    std::shared_ptr<BaselineJob> baseline_job;
     std::thread worker;
     Impl(Policy provision, std::string bus, std::unique_ptr<Commands> runner)
         : policy(std::move(provision)), address(std::move(bus)), commands(std::move(runner)),
           worker([this] { run(); }) {}
     ~Impl() {
-        { const std::lock_guard lock{mutex}; exiting = true; wanted = false; ++generation; }
+        { const std::lock_guard lock{mutex}; exiting = true; wanted = false; ++generation; baseline_job.reset(); }
         changed.notify_all(); worker.join();
     }
     bool current(std::uint64_t epoch) {
@@ -61,13 +71,55 @@ struct Backend::Impl final {
     void publish(State value) {
         const std::lock_guard lock{mutex}; state = value; changed.notify_all();
     }
+    // Worker only, serialized behind activation, credential sends and stop().
+    // A fresh helper may inherit a table or a still-active profile. Never run
+    // reconcile() here: this query must not remove even a known table.
+    ApBaseline inspect_baseline() {
+        if (deactivating) return ApBaseline::pending;
+        if (protected_interface || owned_table || quarantined) return ApBaseline::quarantine;
+        if (activation.generation) return ApBaseline::pending;
+        const auto tables = commands->run({"/usr/sbin/nft", "list", "tables", "inet"});
+        if (!tables) return ApBaseline::unavailable;
+        if (tables.value().find("table inet aa_receiver_ap") != std::string::npos)
+            return ApBaseline::quarantine;
+        Connection probe{address};
+        if (!probe.healthy()) return ApBaseline::unavailable;
+        const auto path = probe.device(policy.interface);
+        if (path.empty() || probe.number_property(path, device_interface, "DeviceType") != 2 ||
+            probe.text_property(path, device_interface, "Interface") != policy.interface)
+            return ApBaseline::unavailable;
+        const auto active = probe.text_property(path, device_interface, "ActiveConnection");
+        if (active.empty()) return ApBaseline::unavailable;
+        if (active != "/") {
+            // A station uplink may already be up when the grantor connects.
+            const auto uuid = probe.text_property(active, "org.freedesktop.NetworkManager.Connection.Active", "Uuid");
+            if (!g_uuid_string_is_valid(uuid.c_str()) || g_ascii_strcasecmp(uuid.c_str(), kApUuid) == 0)
+                return ApBaseline::unavailable;
+        }
+        if (probe.device(policy.interface) != path ||
+            probe.text_property(path, device_interface, "ActiveConnection") != active || !probe.healthy())
+            return ApBaseline::unavailable;
+        // Refresh the device and owner on the next acquisition. A previous
+        // idle connection may have been pinned to an older NM incarnation.
+        reconciled = false;
+        return ApBaseline::clean;
+    }
+    bool device_idle() {
+        const auto active = connection->text_property(device, device_interface, "ActiveConnection");
+        if (active == "/") return true;
+        if (!active.empty()) {
+            const std::lock_guard lock{mutex};
+            busy = true;
+        }
+        return false;
+    }
     bool reconcile() {
         connection = std::make_unique<Connection>(address);
         if (!connection->healthy()) return false;
         device = connection->device(policy.interface);
         if (device.empty() || connection->number_property(device, device_interface, "DeviceType") != 2 ||
             connection->text_property(device, device_interface, "Interface") != policy.interface ||
-            connection->text_property(device, device_interface, "ActiveConnection") != "/") return false;
+            !device_idle()) return false;
         const auto tables = commands->run({"/usr/sbin/nft", "list", "tables", "inet"});
         if (!tables) return false;
         if (tables.value().find("table inet aa_receiver_ap\n") != std::string::npos) {
@@ -94,17 +146,24 @@ struct Backend::Impl final {
             "add rule inet aa_receiver_ap input iifname \"" + policy.interface + "\" drop\n").has_value();
     }
     bool stop() {
+        deactivating = false;
         wipe(activation.password); activation.generation = 0;
         if (protected_interface && !quarantined) quarantined = quarantine_input();
         if (!connection || device.empty()) return !protected_interface;
-        if (!connection->stop(device)) return false;
+        const auto result = connection->stop(device);
+        if (result == Connection::StopStatus::pending) {
+            deactivating = quarantined;
+            return false;
+        }
+        if (result != Connection::StopStatus::stopped) return false;
         return remove_rules();
     }
     bool start(std::uint64_t epoch) {
+        deactivating = false;
         const auto deadline = Clock::now() + std::chrono::seconds(5);
         if (!reconciled && !reconcile()) return false;
         if (!connection || !connection->healthy()) return false;
-        if (connection->text_property(device, device_interface, "ActiveConnection") != "/") return false;
+        if (!device_idle()) return false;
         if (!current(epoch) || !eligible(policy, *commands)) return false;
         // A fresh in-memory SSID/PSK per activation: credentials released for an
         // earlier activation never admit a station to this one.
@@ -133,6 +192,46 @@ struct Backend::Impl final {
 Backend::Backend(Policy policy, std::string address, std::unique_ptr<Commands> commands)
     : impl_(std::make_unique<Impl>(std::move(policy), std::move(address), std::move(commands))) {}
 Backend::~Backend() = default;
+ApBaseline Backend::ap_baseline() {
+    std::unique_lock lock{impl_->mutex};
+    if (impl_->wanted && impl_->state == State::unavailable && impl_->busy)
+        return ApBaseline::busy;
+    if (impl_->wanted || impl_->exiting || impl_->revoke_pending || impl_->snapshot_job ||
+        impl_->fence_job) {
+        impl_->baseline_job.reset();
+        return ApBaseline::pending;
+    }
+    if (impl_->baseline_job) {
+        const bool stale_epoch = impl_->baseline_job->epoch != impl_->generation;
+        const bool stale_value = impl_->baseline_job->value.has_value() &&
+            (*impl_->baseline_job->value == ApBaseline::pending ||
+             Clock::now() - impl_->baseline_job->completed_at > std::chrono::seconds(3));
+        if (stale_epoch || stale_value) impl_->baseline_job.reset();
+    }
+    if (impl_->baseline_job && impl_->baseline_job->value.has_value()) {
+        const auto result = *impl_->baseline_job->value;
+        impl_->baseline_job.reset();
+        return result;
+    }
+    if (!impl_->baseline_job) {
+        impl_->baseline_job = std::make_shared<Impl::BaselineJob>();
+        impl_->baseline_job->epoch = impl_->generation;
+        impl_->changed.notify_all();
+    }
+    auto job = impl_->baseline_job;
+    const auto ready = impl_->changed.wait_for(lock, std::chrono::milliseconds(450), [this, &job] {
+        return job->value.has_value() || impl_->exiting || impl_->wanted ||
+            impl_->revoke_pending || impl_->generation != job->epoch;
+    });
+    if (impl_->exiting || impl_->wanted || impl_->revoke_pending || impl_->generation != job->epoch) {
+        if (impl_->baseline_job == job) impl_->baseline_job.reset();
+        return ApBaseline::pending;
+    }
+    if (!ready || !job->value.has_value()) return ApBaseline::pending;
+    const auto result = *job->value;
+    if (impl_->baseline_job == job) impl_->baseline_job.reset();
+    return result;
+}
 bool Backend::snapshot_current(std::uint64_t epoch) {
     return with_snapshot(epoch, [] {});
 }
@@ -181,13 +280,14 @@ core::Result<State> Backend::apply(Action action, std::uint32_t channel) {
     case Action::acquire_ap:
         if (channel != impl_->policy.channel || impl_->revoke_pending) return Error{ErrorCode::helper_rejected};
         if (!impl_->wanted) {
-            impl_->wanted = true; ++impl_->generation; impl_->state = State::inactive;
+            impl_->busy = false; impl_->wanted = true; ++impl_->generation; impl_->baseline_job.reset();
+            impl_->state = State::inactive;
             impl_->changed.notify_all();
         }
         return impl_->state;
     case Action::ap_status: return impl_->state;
     case Action::release_ap:
-        impl_->wanted = false; ++impl_->generation; impl_->state = State::unavailable;
+        impl_->wanted = false; ++impl_->generation; impl_->baseline_job.reset(); impl_->state = State::unavailable;
         impl_->changed.notify_all(); return State::unavailable;
     case Action::usb_status:
     case Action::modem_status: return State::unavailable;
@@ -197,12 +297,12 @@ core::Result<State> Backend::apply(Action action, std::uint32_t channel) {
 void Backend::rekey(std::uint64_t epoch) {
     const std::lock_guard lock{impl_->mutex};
     if (!epoch || epoch != impl_->generation || !impl_->wanted || impl_->exiting || impl_->revoke_pending) return;
-    impl_->rekey_pending = true; ++impl_->generation; impl_->validated_epoch = 0;
+    impl_->rekey_pending = true; ++impl_->generation; impl_->baseline_job.reset(); impl_->validated_epoch = 0;
     impl_->state = State::inactive; impl_->changed.notify_all();
 }
 void Backend::cleanup() noexcept {
     const std::lock_guard lock{impl_->mutex};
-    impl_->wanted = false; ++impl_->generation; impl_->state = State::unavailable; impl_->changed.notify_all();
+    impl_->wanted = false; ++impl_->generation; impl_->baseline_job.reset(); impl_->state = State::unavailable; impl_->changed.notify_all();
 }
 core::Result<void> Backend::revoke(std::uint64_t phone) {
     std::unique_lock lock{impl_->mutex};
@@ -214,7 +314,7 @@ core::Result<void> Backend::revoke(std::uint64_t phone) {
     }
     if (!impl_->revoke_pending) {
         impl_->revoking_phone = phone; impl_->revoke_done = false; impl_->rotated = false;
-        impl_->revoke_pending = true; impl_->wanted = false; ++impl_->generation; impl_->changed.notify_all();
+        impl_->revoke_pending = true; impl_->wanted = false; ++impl_->generation; impl_->baseline_job.reset(); impl_->changed.notify_all();
     }
     if (impl_->changed.wait_for(lock, std::chrono::milliseconds(250), [this] { return impl_->revoke_done; })) return {};
     lock.unlock();

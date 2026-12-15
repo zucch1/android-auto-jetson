@@ -306,7 +306,7 @@ void ResourceGrantCore::start_revoke(Slot& s, Clock::time_point deadline,
         }
     }
     RetireOutcome outcome = needs_proof ? RetireOutcome::pending : RetireOutcome::released;
-    if (hooks_ != nullptr) {
+    if (hooks_ != nullptr && hooks_->handles(s.kind)) {
         outcome = hooks_->begin_retire(retire_fence, revocation_reason);
     }
     if (s.kind == ResourceKind::screen && screen_.retiring_attachment != 0 &&
@@ -838,7 +838,7 @@ bool ResourceGrantCore::confirm_acquired(const OperationFence& fence, Clock::tim
     }
     if (!same_live_op || s.state != ResourceState::acquiring) {
         // G2: late completion changes no state and starts its own effect's cleanup.
-        if (hooks_ != nullptr) {
+        if (hooks_ != nullptr && hooks_->handles(s.kind)) {
             hooks_->retire_late_effect(fence);
         }
         return false;
@@ -865,7 +865,7 @@ core::Result<OperationFence> ResourceGrantCore::end_use(const OperationFence& fe
     const OperationFence retire_fence{fence.grant, s.pending_retire_operation};
     // Fail-closed: an absent proof hook never counts as proven cleanup.
     RetireOutcome outcome = RetireOutcome::pending;
-    if (hooks_ != nullptr) {
+    if (hooks_ != nullptr && hooks_->handles(s.kind)) {
         outcome = hooks_->begin_retire(retire_fence, "session_ended");
     }
     if (s.kind == ResourceKind::screen && screen_.retiring_attachment != 0 &&
@@ -923,7 +923,7 @@ void ResourceGrantCore::report_hardware_lost(ResourceKind kind, std::string_view
         const OperationFence retire_fence{
             GrantFence{incarnation_, s.owner, s.kind, s.grant}, s.pending_retire_operation};
         RetireOutcome outcome = RetireOutcome::pending;
-        if (hooks_ != nullptr) {
+        if (hooks_ != nullptr && hooks_->handles(s.kind)) {
             outcome = hooks_->begin_retire(retire_fence, "hardware_busy");
         }
         if (outcome == RetireOutcome::released) {
@@ -938,8 +938,13 @@ void ResourceGrantCore::report_hardware_lost(ResourceKind kind, std::string_view
         }
         return;
     }
-    if (s.state == ResourceState::granted || s.state == ResourceState::acquiring ||
-        s.state == ResourceState::active) {
+    if (s.grant == 0 && s.state != ResourceState::unproven &&
+        (effective == "helper_unavailable" || effective == "quarantine")) {
+        s.want_id = 0;
+        s.pending_retire_operation = s.next_operation++;
+        mark_unproven(s, effective);
+    } else if (s.state == ResourceState::granted || s.state == ResourceState::acquiring ||
+               s.state == ResourceState::active) {
         start_revoke(s, add_ms(now, kDefaultRetireDeadlineMs), effective, effective, now);
     } else if (s.state == ResourceState::revoking) {
         mark_unproven(s, effective);
@@ -967,6 +972,11 @@ core::Result<void> ResourceGrantCore::report_proof(const OperationFence& fence,
         if (clean) {
             return report_baseline_clean(fence);
         }
+        if (reason == "helper_unavailable") {
+            if (s.reason != reason) mark_unproven(s, reason);
+            return {};
+        }
+        if (s.reason == "quarantine") return {};
         return report_baseline_quarantine(fence.grant.resource).has_value()
                    ? core::Result<void>{}
                    : core::Result<void>{Error{ErrorCode::session_illegal_transition}};
@@ -1007,6 +1017,7 @@ core::Result<void> ResourceGrantCore::report_proof(const OperationFence& fence,
         return Error{ErrorCode::ipc_stale_state};
     }
     if (!clean) {
+        if (s.state == ResourceState::unproven && s.reason == reason) return {};
         mark_unproven(s, reason.empty() ? "hardware_lost" : reason);
         return {};
     }

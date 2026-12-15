@@ -2,7 +2,12 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <node name="/org/custom/AndroidAutoSystemHelper">
   <interface name="org.custom.AndroidAutoSystemHelper1">
-    <annotation name="org.custom.Contract.SemVer" value="1.7.0"/>
+    <annotation name="org.custom.Contract.SemVer" value="1.8.0"/>
+    <!-- 1.8.0: read-only AP proof. 0 pending, 1 clean, 2 quarantine, 3 unavailable, 4 busy. -->
+    <method name="GetBaselineV1">
+      <arg name="error" type="u" direction="out"/>
+      <arg name="wifi" type="t" direction="out"/>
+    </method>
     <!-- 1.7.0 fences startup before any backend. No new bus member. -->
     <method name="PollBootstrapV1">
       <arg name="consumer_generation" type="t" direction="in"/>

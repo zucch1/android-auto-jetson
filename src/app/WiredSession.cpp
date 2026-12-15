@@ -91,9 +91,21 @@ void WiredSession::tick() {
 
 void WiredSession::request_stop() noexcept { lifecycle_.request_stop(); }
 
+bool WiredSession::send_wireless_goodbye() {
+    // Never interleave a control frame with a partial encrypted write.
+    if (!authenticated() || outbound_in_progress() || token().stop_requested()) return false;
+    auto encoded = protocol::encode(protocol::ByeByeRequest{protocol::ByeByeReason::user_selection});
+    if (!encoded) return false;
+    sending_goodbye_ = true;
+    const auto sent = send_frames(std::move(encoded).value(), true);
+    sending_goodbye_ = false;
+    return sent.has_value();
+}
+
 core::Deadline WiredSession::io_deadline(bool writing) const noexcept {
     auto until = writing ? core::Deadline::Clock::now() + core::kDefaultSendBudget
                          : core::Deadline::Clock::time_point::max();
+    if (sending_goodbye_) until = std::min(until, core::Deadline::Clock::now() + std::chrono::milliseconds{150});
     if (const auto left = lifecycle_.remaining_budget()) {
         until = std::min(until, core::Deadline::Clock::now() +
                                    std::chrono::nanoseconds{left->count});

@@ -178,6 +178,31 @@ bool BusClient::connected() const {
     const std::lock_guard lock{impl_->mutex};
     return impl_->bus.native_handle() >= 0;
 }
+core::Result<ApBaseline> BusClient::ap_baseline() {
+    const auto until = Clock::now() + std::chrono::milliseconds(750);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until)) return Error{ErrorCode::timeout};
+    const auto result = impl_->rpc("GetBaselineV1", "", {}, until);
+    if (!result) return result.error();
+    if (result.value() > static_cast<std::uint64_t>(ApBaseline::busy))
+        return Error{ErrorCode::helper_protocol_mismatch};
+    // A unique sender can still reply after losing the well-known name.
+    const auto owner = impl_->bus.get_name_owner(ipc::BusName{kBusName});
+    if (!owner || owner.value().value != impl_->helper_owner || Clock::now() >= until)
+        return Error{ErrorCode::helper_unavailable};
+    return static_cast<ApBaseline>(result.value());
+}
+core::Result<void> BusClient::release_ap(Source source) {
+    const auto until = Clock::now() + std::chrono::milliseconds(750);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until)) return Error{ErrorCode::timeout};
+    if (!source.generation || !source.confirmation ||
+        (impl_->ap_source && *impl_->ap_source != source)) return Error{ErrorCode::helper_rejected};
+    const auto result = impl_->execute({Action::release_ap, 0, 0}, until);
+    if (!result) return result.error();
+    // Retire the credential binding and one-use authority even on a lost acquire reply.
+    return impl_->invalidate_locked(source, until);
+}
 core::Result<State> BusClient::status(Action action) {
     const auto until = Clock::now() + std::chrono::milliseconds(1000);
     if (action != Action::ap_status && action != Action::usb_status && action != Action::modem_status)

@@ -19,6 +19,7 @@ public:
     ~WirelessLink() override;
     core::Result<void> listen(const helper::ApSnapshot&);
     void close_admission();
+    void goodbye();
     core::Result<bool> poll(HandoffEligibilityCoordinator&, std::function<void()> checkpoint = {});
     void stop();
     void configure(Config config) {

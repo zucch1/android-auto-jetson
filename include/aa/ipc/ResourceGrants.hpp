@@ -156,6 +156,10 @@ public:
     ResourceProofHooks(ResourceProofHooks&&) = delete;
     ResourceProofHooks& operator=(ResourceProofHooks&&) = delete;
 
+    // A backend may own only one resource. Preserve the core's default
+    // retirement rules for the other resources.
+    [[nodiscard]] virtual bool handles(ResourceKind) const { return true; }
+
     // Begin retiring a closing hold (G2). Fenced by the specific retirement
     // OperationFence (incarnation, registration, resource, grant, retire_op).
     // Must not acquire new hardware.

@@ -284,6 +284,7 @@ decode_encapsulated_ssl(std::span<const std::byte> payload);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const PingRequest &message);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const PingResponse &message);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const AudioFocusNotification &message);
+[[nodiscard]] core::Result<std::vector<std::byte>> encode(const ByeByeRequest &message);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const ByeByeResponse &message);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const NavFocusNotification &message);
 [[nodiscard]] core::Result<std::vector<std::byte>> encode(const ChannelOpenRequest &message);

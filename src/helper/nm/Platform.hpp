@@ -11,6 +11,7 @@
 #include <gio/gio.h>
 
 namespace aa::helper::nm {
+inline constexpr auto kApUuid = "589c713e-9d8b-452a-9e53-f1f4289ee035";
 struct Policy final {
     std::string interface;
     std::string country;
@@ -80,8 +81,9 @@ public:
     std::string device(const std::string& interface);
     std::string text_property(const std::string& path, const char* interface, const char* property);
     unsigned number_property(const std::string& path, const char* interface, const char* property);
+    enum class StopStatus { stopped, pending, failed };
     bool start(const Policy& policy, const Credentials& credentials, const std::string& device);
-    bool stop(const std::string& device);
+    StopStatus stop(const std::string& device);
     bool active() const;
     bool identity_current(const Policy&, const std::string& device);
     core::Result<std::pair<std::string, std::string>> endpoint(const Policy&, const std::string& device);
@@ -98,6 +100,7 @@ class Backend final : public helper::Backend {
 public:
     Backend(Policy policy, std::string address, std::unique_ptr<Commands> commands);
     ~Backend() override;
+    ApBaseline ap_baseline() override;
     core::Result<State> apply(Action action, std::uint32_t channel) override;
     void cleanup() noexcept override;
     core::Result<void> revoke(std::uint64_t phone) override;

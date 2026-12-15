@@ -211,10 +211,43 @@ class FakeHelperBackend final : public helper::Backend {
 public:
     explicit FakeHelperBackend(std::uint16_t port) : port_(port) {}
 
-    aa::core::Result<helper::State> apply(helper::Action, std::uint32_t) override {
+    aa::core::Result<helper::State> apply(helper::Action action, std::uint32_t) override {
+        std::lock_guard lock(mutex_);
+        if (action == helper::Action::acquire_ap) {
+            ap_active_ = true;
+            return helper::State::active;
+        }
+        if (action == helper::Action::release_ap) {
+            ap_active_ = false;
+            return helper::State::unavailable;
+        }
+        if (action == helper::Action::ap_status) {
+            return ap_active_ ? helper::State::active : helper::State::inactive;
+        }
         return helper::State::active;
     }
-    void cleanup() noexcept override {}
+    helper::ApBaseline ap_baseline() override {
+        std::lock_guard lock(mutex_);
+        ++baseline_calls_;
+        if (ap_active_) return helper::ApBaseline::pending;
+        if (pending_baselines_ > 0) {
+            --pending_baselines_;
+            return helper::ApBaseline::pending;
+        }
+        return helper::ApBaseline::clean;
+    }
+    void set_pending_baselines(int count) {
+        std::lock_guard lock(mutex_);
+        pending_baselines_ = count;
+    }
+    std::size_t baseline_calls() const {
+        std::lock_guard lock(mutex_);
+        return baseline_calls_;
+    }
+    void cleanup() noexcept override {
+        std::lock_guard lock(mutex_);
+        ap_active_ = false;
+    }
     aa::core::Result<helper::ObservedPeer> observe() override { return handoff(); }
     aa::core::Result<helper::State> reconnect_peer(std::uint64_t) override {
         std::lock_guard lock(mutex_);
@@ -270,7 +303,10 @@ private:
     std::uint64_t handle_{100};
     std::size_t authorized_count_{0};
     std::size_t reconnect_calls_{0};
+    std::size_t baseline_calls_{0};
+    int pending_baselines_{0};
     bool listening_ready_{false};
+    bool ap_active_{false};
 };
 
 struct PhonePeer final {
@@ -459,6 +495,7 @@ struct RuntimeFixture final {
     std::optional<ipc::DayNightSettings> day_night;
     std::unique_ptr<wr::Media> media;
     std::unique_ptr<app::WirelessReceiver> receiver;
+    std::optional<wr::ManagedWifi> managed_wifi;
     std::optional<ipc::ControlBusService> bus;
     std::optional<ipc::VideoServer> video_server;
     std::optional<ipc::InputServer> input_server;
@@ -493,6 +530,8 @@ struct RuntimeFixture final {
     bool managed_selection{false};
     bool use_managed_video{false};
     bool diagnostic_timing{false};
+    int pending_baselines{0};
+    std::uint64_t initial_wifi_grant{0};
     wr::ManagedVideoBroker managed_video_broker{};
     std::function<void()> on_mid_checkpoint{};
     // The supervisor's keep predicate, set before start(): non-empty makes the run managed.
@@ -525,6 +564,7 @@ struct RuntimeFixture final {
         const char* dbus_addr = std::getenv("DBUS_SESSION_BUS_ADDRESS");
         ASSERT_NE(dbus_addr, nullptr);
         backend = std::make_unique<FakeHelperBackend>(port);
+        if (pending_baselines > 0) backend->set_pending_baselines(pending_baselines);
         auto helper_bus_res = helper::BusService::private_bus(
             dbus_addr, {::getuid(), digest.value()}, *backend);
         ASSERT_TRUE(helper_bus_res);
@@ -578,12 +618,14 @@ struct RuntimeFixture final {
         if (managed_selection) {
             control.resource_mode = {ipc::ResourceMode::managed, "org.custom.TestConsumer"};
             control.resource_incarnation = 42;
+            managed_wifi.emplace(*helper_client);
         }
         auto bus_res = ipc::ControlBusService::start(
             control, {ids, *phones, &receiver->confirmation(),
                                    wr::projection_idr_gate(*receiver, wired),
                                    video_settings ? &video_policy : nullptr, {}, nullptr, false,
-                                   day_night ? &*day_night : nullptr});
+                                   day_night ? &*day_night : nullptr,
+                                   managed_wifi ? &*managed_wifi : nullptr});
         ASSERT_TRUE(bus_res);
         bus = std::move(bus_res).value();
 
@@ -618,7 +660,9 @@ struct RuntimeFixture final {
         ASSERT_TRUE(consumer_client->register_consumer(ipc::BusName{"org.custom.TestConsumer"}));
         if (managed_selection) {
             ASSERT_TRUE(consumer_client->resume_grants(42, 1));
-            ASSERT_TRUE(consumer_client->grant_resource(42, "wifi", 0, 0, {}));
+            const auto wifi_grant = consumer_client->grant_resource(42, "wifi", 0, 0, {});
+            ASSERT_TRUE(wifi_grant);
+            initial_wifi_grant = wifi_grant.value();
             ASSERT_TRUE(consumer_client->grant_resource(42, "bluetooth", 0, 0, {}));
             ASSERT_TRUE(consumer_client->start_session(42, "wireless", store.phones().front().phone_id));
         } else {
@@ -631,6 +675,7 @@ struct RuntimeFixture final {
             *receiver, *helper_client, *bus, *video_server, *input_server,
             *media, admit_observed ? std::nullopt : std::optional{identity}, deadline);
         runtime->keep_running = keep_running;
+        if (managed_wifi) runtime->wifi = &*managed_wifi;
         if (use_managed_video) {
             managed_video_broker.set_serialized(managed_selection);
             runtime->managed_video = &managed_video_broker;
@@ -695,6 +740,8 @@ struct RuntimeFixture final {
         if (runtime_thread.joinable()) runtime_thread.join();
         consumer_client.reset();
         if (bus) bus->close();
+        bus.reset();
+        managed_wifi.reset();
         receiver.reset();
         helper_client.reset();
         helper_pump.request_stop();
@@ -847,6 +894,36 @@ TEST(WirelessAudioRuntime, ManagedLinkLossReturnsToSupervisorWithoutReadmission)
     EXPECT_EQ(f.backend->reconnect_calls(), 1U);
     ASSERT_EQ(f.runtime_exit.load(), 0);
     EXPECT_TRUE(wr::running.load());
+}
+
+TEST(WirelessAudioRuntime, ManagedNamedStartRetriesPendingBaselineAndKeepsGrant) {
+    RuntimeFixture f;
+    f.managed_selection = true;
+    f.pending_baselines = 2;
+    f.keep_running = [](auto, const auto&) { return true; };
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_GT(f.initial_wifi_grant, 0U);
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    EXPECT_GE(f.backend->baseline_calls(), 3U);
+
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    ASSERT_NO_FATAL_FAILURE(f.await_active(*phone.value()));
+
+    const auto resources = f.consumer_client->get_resources();
+    ASSERT_TRUE(resources);
+    EXPECT_EQ(resources.value().at("wifi.state"), "active");
+    EXPECT_EQ(resources.value().at("wifi.grant"), std::to_string(f.initial_wifi_grant));
+
+    phone.value()->close();
+    const auto until = Clock::now() + 3s;
+    while (f.runtime_exit.load() < 0 && Clock::now() < until) {
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    ASSERT_EQ(f.runtime_exit.load(), 0);
 }
 
 TEST(WirelessAudioRuntime, VideoSelectionClearsBetweenWirelessSessions) {

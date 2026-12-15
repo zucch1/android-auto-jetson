@@ -37,6 +37,8 @@ public:
     void set_io_checkpoint_interval(std::chrono::milliseconds interval) noexcept override;
     core::Result<void> send(std::span<const std::byte> frame) override;
     [[nodiscard]] core::Result<std::vector<std::byte>> receive() override;
+    // Retirement only. Do not re-enter a receive already on the stack.
+    void wait_for_peer_activity(std::chrono::milliseconds budget) const noexcept;
     void close() noexcept override;
 
 private:

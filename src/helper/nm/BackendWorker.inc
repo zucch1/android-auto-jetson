@@ -5,18 +5,35 @@
         auto next_regulatory = Clock::now();
         auto next_revoke = Clock::now();
         for (;;) {
+            std::shared_ptr<BaselineJob> baseline;
             bool request{}, quit{}, revoke{}, pending_revocation{};
             std::uint64_t epoch{};
             { std::unique_lock lock{mutex};
               changed.wait_for(lock, std::chrono::milliseconds(100), [this, observed_generation, next_revoke] {
-                  return exiting || snapshot_job || fence_job || generation != observed_generation ||
+                  return exiting || (baseline_job && !baseline_job->claimed) || snapshot_job || fence_job ||
+                      generation != observed_generation ||
                       (revoke_pending && Clock::now() >= next_revoke);
               });
+              if (baseline_job && !baseline_job->claimed) {
+                  baseline = baseline_job;
+                  baseline->claimed = true;
+              }
               request = wanted; quit = exiting; epoch = generation; observed_generation = epoch;
               pending_revocation = revoke_pending;
               revoke = pending_revocation && Clock::now() >= next_revoke;
             }
-            if (quit) { (void)stop(); return; }
+            auto finish_baseline = [&](ApBaseline value) {
+                if (!baseline) return;
+                const std::lock_guard lock{mutex};
+                baseline->value = value;
+                baseline->completed_at = Clock::now();
+                if (baseline_job == baseline &&
+                    (value == ApBaseline::pending || generation != baseline->epoch || wanted || exiting || revoke_pending)) {
+                    baseline_job.reset();
+                }
+                changed.notify_all();
+            };
+            if (quit) { finish_baseline(ApBaseline::pending); (void)stop(); return; }
             std::shared_ptr<SnapshotJob> job;
             { const std::lock_guard lock{mutex}; job = std::move(snapshot_job); }
             if (job) {
@@ -39,7 +56,7 @@
                     if (!result && !connection->identity_current(policy, device)) {
                         const std::lock_guard lock{mutex};
                         validated_epoch = 0;
-                        if (generation == epoch) { ++generation; wanted = false; state = State::unavailable; }
+                        if (generation == epoch) { ++generation; baseline_job.reset(); wanted = false; state = State::unavailable; }
                     }
                     connection->collection_deadline({});
                 }
@@ -61,12 +78,13 @@
                         fence->send(); sent = true;
                     } else {
                         validated_epoch = 0;
-                        if (generation == fence->epoch) { ++generation; wanted = false; state = State::unavailable; }
+                        if (generation == fence->epoch) { ++generation; baseline_job.reset(); wanted = false; state = State::unavailable; }
                     }
                 }
                 connection->collection_deadline({});
                 fence->result.set_value(sent);
             }
+            if (baseline && (request || pending_revocation)) finish_baseline(ApBaseline::pending);
             if (pending_revocation && !revoke) continue;
             if (revoke) {
                 if (protected_interface && !quarantined) quarantined = quarantine_input();
@@ -80,7 +98,14 @@
             }
             if (!request) {
                 attempted = epoch;
-                publish(!protected_interface || stop() ? State::inactive : State::unavailable);
+                const bool had_protected = protected_interface;
+                const bool stopped = !had_protected || stop();
+                if (had_protected && stopped && !baseline) {
+                    const std::lock_guard lock{mutex};
+                    if (baseline_job && baseline_job->value.has_value()) baseline_job.reset();
+                }
+                publish(stopped ? State::inactive : State::unavailable);
+                if (baseline) finish_baseline(inspect_baseline());
                 continue;
             }
             if (attempted != epoch) {

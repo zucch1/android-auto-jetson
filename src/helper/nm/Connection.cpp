@@ -182,7 +182,7 @@ bool Connection::start(const Policy& policy, const Credentials& secret, const st
         g_variant_builder_add(&settings, "{s@a{sv}}", name, g_variant_builder_end(&fields));
     };
     section("connection", {{"id", g_variant_new_string("aa-system-helper-ap-v1")},
-        {"uuid", g_variant_new_string("589c713e-9d8b-452a-9e53-f1f4289ee035")},
+        {"uuid", g_variant_new_string(kApUuid)},
         {"type", g_variant_new_string("802-11-wireless")},
         {"interface-name", g_variant_new_string(policy.interface.c_str())},
         {"autoconnect", g_variant_new_boolean(FALSE)}});
@@ -260,22 +260,29 @@ core::Result<std::pair<std::string, std::string>> Connection::endpoint(const Pol
     if (!identity_current(policy, path)) return Error{ErrorCode::helper_unavailable};
     return std::pair{mac, ip};
 }
-bool Connection::stop(const std::string& device_path) {
+Connection::StopStatus Connection::stop(const std::string& device_path) {
     if (unknown_activation_ || !healthy()) {
         if (bus_) (void)g_dbus_connection_close_sync(bus_, nullptr, nullptr);
-        return false;
+        return StopStatus::failed;
     }
     if (!active_.empty() && !deactivation_ack_) {
         auto* reply = call(root, manager, "DeactivateConnection", g_variant_new("(o)", active_.c_str()), G_VARIANT_TYPE("()"));
-        if (!reply) return false;
+        if (!reply) return StopStatus::failed;
         g_variant_unref(reply);
         deactivation_ack_ = true;
     }
-    if (text_property(device_path, device_interface, "ActiveConnection") != "/") return false;
+    const auto active_connection = text_property(device_path, device_interface, "ActiveConnection");
+    if (active_connection.empty()) return StopStatus::failed;
+    if (active_connection != "/") {
+        if (deactivation_ack_ && !active_.empty() && active_connection == active_)
+            return StopStatus::pending;
+        return StopStatus::failed;
+    }
     if (!profile_.empty()) {
         auto* reply = call(profile_, "org.freedesktop.NetworkManager.Settings.Connection", "Delete", nullptr, G_VARIANT_TYPE("()"));
         if (reply) g_variant_unref(reply);
     }
-    active_.clear(); profile_.clear(); deactivation_ack_ = false; return true;
+    active_.clear(); profile_.clear(); deactivation_ack_ = false;
+    return StopStatus::stopped;
 }
 }

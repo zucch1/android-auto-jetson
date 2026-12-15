@@ -2,6 +2,7 @@
 #pragma once
 #include "AdmissionEvents.hpp"
 #include "ManagedVideo.hpp"
+#include "ManagedWifi.hpp"
 #include "Media.hpp"
 #include "../ScreenGate.hpp"
 #include "../day_night_event.hpp"
@@ -75,6 +76,9 @@ struct Runtime final {
     std::optional<trust::TransportIdentity> admitted{};
 
     tools::ScreenGate screen{};
+    ManagedWifi* wifi{};
+    bool retiring_wifi{};
+    std::optional<Clock::time_point> baseline_pending_until_{};
 
     void close_input_endpoint() noexcept {
         if (input) {
@@ -228,6 +232,7 @@ struct Runtime final {
     }
 
     void checkpoint() {
+        if (retiring_wifi) return; // The bounded ByeBye send can re-enter TCP work.
         if (!running.load() || Clock::now() >= deadline) stop_runtime();
         if (stopping) {
             if (auto* session = receiver.session()) session->request_stop();
@@ -278,10 +283,14 @@ struct Runtime final {
         if (auto step = bus.cycle(core::Milliseconds{0}); !step) {
             report("session bus dispatch", step.error().code()); failed = true; stop_runtime(true);
         }
+        if (wifi) wifi->monitor(*bus.service().resource_grants());
         const auto state = bus.service().state();
         if (stopping || (keep_running && !keep_running(state, admitted))) {
             stopping = true;
-            if (auto* session = receiver.session()) session->request_stop();
+            if (wifi) {
+                retiring_wifi = true;
+                receiver.retire_wireless();
+            } else if (auto* session = receiver.session()) session->request_stop();
             return;
         }
         auto* recovery_session = receiver.session();
@@ -450,6 +459,7 @@ struct Runtime final {
         if (auto* settings = bus.service().video_policy()) settings->retire_phone();
         selection_watchdog.reset();
         receiver.stop(); media.video.reset(); configured = nullptr; attempting = false; acquisition.reset();
+        baseline_pending_until_.reset();
         const bool managed = bus.service().resource_grants() != nullptr;
         queued_input.set_visible(!managed);
         if (managed) {
@@ -463,7 +473,7 @@ struct Runtime final {
         if (!identity || bus.service().resource_grants()) admitted.reset();
         // Only the initial wait may retry under this StartSession. The
         // supervisor retires this generation when the runtime returns.
-        if (managed_session_established) {
+        if (managed_session_established || (wifi && wifi->in_use())) {
             stop_runtime();
             return;
         }
@@ -471,27 +481,82 @@ struct Runtime final {
         backoff = std::min(backoff * 2, std::chrono::milliseconds{5000});
     }
     core::Result<void> admit(ipc::StateSnapshot state) {
+        auto* grants = bus.service().resource_grants();
+        if (grants) {
+            const auto selected = bus.service().selected_session();
+            if (!wifi || !identity || !selected || selected->transport != ipc::ProjectionTransport::wireless ||
+                !grants->permits_session(ipc::ResourceKind::wifi, state.consumer) ||
+                !grants->permits_session(ipc::ResourceKind::bluetooth, state.consumer)) {
+                baseline_pending_until_.reset();
+                stop_runtime();
+                return Error{ErrorCode::session_illegal_transition};
+            }
+        }
         // reconnect() stops the previous epoch and settles its denial before contacting the helper.
-        if (identity) {
-            const auto result = receiver.reconnect(bus.service(), *identity);
-            media.video.reset(); configured = nullptr;
-            if (!result) return result.error();
-            admitted = identity;
-        } else {
-            auto result = receiver.reconnect_observed(bus.service());
-            media.video.reset(); configured = nullptr;
-            if (!result) return result.error();
-            admitted = std::move(result.value());
+        if (!baseline_pending_until_) {
+            if (identity) {
+                const auto result = receiver.reconnect(bus.service(), *identity);
+                media.video.reset(); configured = nullptr;
+                if (!result) {
+                    const auto code = result.error().code();
+                    if (wifi && (code == ErrorCode::helper_unavailable || code == ErrorCode::timeout ||
+                                 code == ErrorCode::helper_protocol_mismatch))
+                        wifi->lost(*grants, "helper_unavailable");
+                    return result.error();
+                }
+                admitted = identity;
+            } else {
+                auto result = receiver.reconnect_observed(bus.service());
+                media.video.reset(); configured = nullptr;
+                if (!result) return result.error();
+                admitted = std::move(result.value());
+            }
+            // Keep handoff closed until the managed baseline check and AP acquisition succeed.
+            if (wifi) receiver.stop();
         }
         auto status = helper.status(helper::Action::ap_status);
-        if (!status) return status.error();
+        if (!status) {
+            baseline_pending_until_.reset();
+            if (wifi) wifi->lost(*grants, "helper_unavailable");
+            return status.error();
+        }
+        if (wifi && status.value() == helper::State::active) {
+            baseline_pending_until_.reset();
+            wifi->lost(*grants, "hardware_lost");
+            return Error{ErrorCode::helper_rejected};
+        }
         if (status.value() != helper::State::active) {
             if (confirmation == std::numeric_limits<std::uint64_t>::max())
                 return Error{ErrorCode::invalid_argument};
-            const helper::Source source{state.consumer.value, ++confirmation};
+            helper::Source source{state.consumer.value, ++confirmation};
+            if (wifi) {
+                const auto begun = wifi->begin(*grants, state.consumer);
+                if (!begun) {
+                    if (begun.error().code() == ErrorCode::timeout) {
+                        const auto now = Clock::now();
+                        if (!baseline_pending_until_) {
+                            baseline_pending_until_ = now + std::chrono::seconds{5};
+                        }
+                        if (now < *baseline_pending_until_) {
+                            retry = now + std::chrono::milliseconds{100};
+                            return {};
+                        }
+                        baseline_pending_until_.reset();
+                        wifi->lost(*grants, "helper_unavailable");
+                        return Error{ErrorCode::helper_unavailable};
+                    }
+                    baseline_pending_until_.reset();
+                    return begun.error();
+                }
+                baseline_pending_until_.reset();
+                source = begun.value();
+            }
             receiver.stop(); media.video.reset();
             const auto acquired = receiver.acquire_ap(bus.service(), source);
-            if (!acquired) return acquired.error();
+            if (!acquired) {
+                if (wifi) wifi->lost(*grants, "helper_unavailable");
+                return acquired.error();
+            }
             // No reconnect here: acquisition owns the helper lease from now on.
             acquisition = source;
             retry = Clock::now();
@@ -510,13 +575,13 @@ struct Runtime final {
             const bool wants = state.consumer.value && state.projection == ipc::ProjectionState::projecting;
             if (wants && owner != state.consumer) {
                 receiver.stop(); media.video.reset(); configured = nullptr; owner = state.consumer; attempting = false;
-                acquisition.reset(); queued_input.set_visible(!bus.service().resource_grants());
+                acquisition.reset(); baseline_pending_until_.reset(); queued_input.set_visible(!bus.service().resource_grants());
                 retry = turn; backoff = std::chrono::milliseconds{250};
             }
             if (!wants && state.consumer.value) {
                 receiver.stop();
                 if (configured || media.video.has_pending()) media.video.reset();
-                configured = nullptr; attempting = false; acquisition.reset(); queued_input.set_visible(!bus.service().resource_grants());
+                configured = nullptr; attempting = false; acquisition.reset(); baseline_pending_until_.reset(); queued_input.set_visible(!bus.service().resource_grants());
             }
             // A bootstrap observed late in the attempt runs to its own bounded deadline: deferring
             // would deny it and leave the phone retrying against a fresh window (#161).
@@ -535,13 +600,24 @@ struct Runtime final {
             }
             if (wants && acquisition && Clock::now() >= retry) {
                 const auto status = helper.status(helper::Action::ap_status);
-                if (!status) { report("AP activation status", status.error().code()); defer(); }
-                else if (status.value() == helper::State::active) {
+                if (!status) {
+                    if (wifi) wifi->lost(*bus.service().resource_grants(), "helper_unavailable");
+                    report("AP activation status", status.error().code());
+                    defer();
+                } else if (wifi && status.value() == helper::State::unavailable) {
+                    wifi->activation_failed(*bus.service().resource_grants());
+                    defer();
+                } else if (status.value() == helper::State::active) {
+                    if (wifi && !wifi->activated(*bus.service().resource_grants())) {
+                        defer();
+                        break;
+                    }
                     const auto begun = receiver.begin(bus.service(), *acquisition);
                     acquisition.reset();
                     if (!begun) { report("AP handoff begin", begun.error().code()); defer(); }
                 } else retry = Clock::now() + std::chrono::milliseconds{250};
             }
+            if (wifi && stopping) break;
             pending_link_error_.reset();
             const auto polled = [&] {
                 in_poll_ = true;
@@ -602,6 +678,7 @@ struct Runtime final {
         }
         media.audio.stop();
         receiver.stop();
+        if (wifi) wifi->stopped(*bus.service().resource_grants());
         if (bus.service().resource_grants()) {
             if (managed_video) managed_video->retire_active();
             close_input_endpoint();

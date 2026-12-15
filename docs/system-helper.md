@@ -265,7 +265,19 @@ cannot be inferred safely and need explicit operator removal; they must be
 re-paired before they can reconnect. A staging file left by a power cut has a
 random name, blocks nothing and may be deleted by an operator.
 
-## System bus API 1.7.0
+## System bus API 1.8.0
+
+`GetBaselineV1() → ut` uses the authenticated receiver binding and returns
+the usual error followed by Wi-Fi state (0 pending, 1 clean, 2 quarantine,
+3 unavailable, 4 interface busy during acquisition). Only a successful clean result proves retirement. The query
+issues no grant and never takes down a connection or removes a leftover
+table. It serializes inspection behind the AP worker's activation, credential
+fence and cleanup. Clean requires no pending acquire or credential handoff,
+no AA firewall table, and a stable device with no AA activation under the
+pinned NetworkManager owner. A foreign station connection may remain.
+An inherited table blocks managed startup until independently reconciled.
+The receiver treats errors, unknown replies and helper replacement as lost
+proof and retries against the current owner. Standalone needs no such call.
 
 1.7.0 adds the [installation check](installation-modes.md) before reading identity or starting BlueZ or NetworkManager. The wire members are unchanged. The unit launcher checks the installed set offline. No new caller takes the receiver binding.
 

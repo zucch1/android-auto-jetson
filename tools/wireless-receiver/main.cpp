@@ -36,7 +36,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
                             Runtime::Clock::time_point deadline, ipc::VideoServer& video,
                             ipc::InputServer& input, WirelessKeep keep_running = {},
                             ManagedVideoBroker* managed_video = nullptr,
-                            WirelessAudioLifecycle* audio_lifecycle = nullptr) {
+                            WirelessAudioLifecycle* audio_lifecycle = nullptr, ManagedWifi* wifi = nullptr) {
     WirelessAudioLifecycle local_lifecycle;
     auto& lifecycle = audio_lifecycle != nullptr ? *audio_lifecycle : local_lifecycle;
     auto startup = start_wireless_audio_ready(
@@ -183,6 +183,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     runtime.runtime_settings_seen = runtime_settings_seen;
     runtime.keep_running = std::move(keep_running);
     runtime.managed_video = managed_video;
+    runtime.wifi = wifi;
     runtime.offered_video_profiles = &offered_profiles;
     log_line("{\"event\":\"ready\",\"state\":\"waiting_for_consumer\"}");
     return runtime.run();
@@ -237,7 +238,8 @@ struct ProjectionSockets final {
 
 int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper::BusClient& helper,
                 app::WirelessReceiver& receiver, ipc::PairingIdSource& ids, ipc::PhoneDirectory& phones,
-                Runtime::Clock::time_point deadline, DiagnosticOutput& diagnostic_output) {
+                Runtime::Clock::time_point deadline, DiagnosticOutput& diagnostic_output,
+                const ipc::ResourceModePolicy& mode_policy) {
     WirelessAudioLifecycle wireless_audio;
     std::optional<ProjectionSockets> sockets;
     ipc::ControlBusService* bus_ptr = nullptr;
@@ -383,11 +385,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         [&] { return runtime_settings.restart_pending(); },
         [&] { return runtime_settings.session_generation(); }}};
     policy.apply = &live_apply;
-    const auto mode_policy =
-        ipc::resource_mode_from_admission(config::mode::Admission::standalone);
-    auto bus = ipc::ControlBusService::start({ipc::current_uid(), true, *mode_policy},
+    ManagedWifi wifi{helper};
+    auto bus = ipc::ControlBusService::start({ipc::current_uid(), true, mode_policy},
         {ids, phones, &receiver.confirmation(),
-         projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night});
+         projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night, &wifi});
     if (!bus) {
         report("session control bus", bus.error().code());
         return 3;
@@ -521,7 +522,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             if (!sockets) return 3;
             return run_wireless_projection(options, receiver, helper, bus.value(), named,
                                            deadline, sockets->video, sockets->input, keep,
-                                           &sockets->video_broker, &wireless_audio);
+                                           &sockets->video_broker, &wireless_audio,
+                                           bus.value().service().resource_grants() ? &wifi : nullptr);
         },
         [live_receiver] { return !live_receiver->session() && !live_receiver->bootstrapping(); },
         [&] { sockets.reset(); },
@@ -596,6 +598,7 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     supervisor_ptr = &supervisor;
     log_line("{\"event\":\"ready\",\"state\":\"pairing_only\"}");
     while (running.load() && Runtime::Clock::now() < deadline) {
+        if (auto* grants = bus.value().service().resource_grants()) wifi.poll(*grants);
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - Runtime::Clock::now()).count();
         const std::int64_t slice_cap =
@@ -690,7 +693,9 @@ int receiver_main(int argc, char **argv) {
     aa::app::WirelessReceiver receiver{
         {store, clock, diagnostics}, *helper.value(), aa::app::WirelessLink::Config{}};
     if (options->pairing_only) {
-        return run_managed(*options, store, *helper.value(), receiver, ids, phones, deadline, output);
+        // Installation admission still permits only standalone projection until row 10.
+        const auto policy = ipc::resource_mode_from_admission(config::mode::Admission::standalone);
+        return run_managed(*options, store, *helper.value(), receiver, ids, phones, deadline, output, *policy);
     }
     std::optional<aa::trust::TransportIdentity> identity;
     for (const auto &phone : store.phones()) {

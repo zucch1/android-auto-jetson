@@ -52,6 +52,18 @@ protected:
         return helper.issue(":1.2", source, action, channel, now);
     }
 };
+TEST_F(HelperCore, BaselineIsBoundReadOnlyAndCannotConsumeAnAcquire) {
+    const auto grant = issue();
+    ASSERT_TRUE(grant);
+    EXPECT_FALSE(helper.baseline(":1.3", now));
+    EXPECT_EQ(helper.baseline(":1.2", now).value(), ApBaseline::pending);
+    EXPECT_EQ(effects.calls, 0);
+    ASSERT_TRUE(helper.execute(":1.2", {Action::acquire_ap, 36, grant.value()}, now));
+    EXPECT_EQ(helper.baseline(":1.2", now).value(), ApBaseline::unavailable);
+    EXPECT_EQ(effects.calls, 1);
+    EXPECT_EQ(effects.cleanups, 0);
+}
+
 TEST_F(HelperCore, OneUseSeparateActionsAndArgumentBinding) {
     const auto ap = issue();
     const auto pairing = issue({1, 1}, Action::open_pairing, 0);
