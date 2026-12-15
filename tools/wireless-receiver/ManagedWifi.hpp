@@ -43,9 +43,15 @@ public:
         // Recheck after named reconnect, which can adopt a new helper owner.
         // Never activate against the previous owner's baseline.
         const auto baseline = helper_.ap_baseline();
-        if (!baseline || baseline.value() != Baseline::clean) {
-            lost(grants, baseline && baseline.value() == Baseline::quarantine
-                             ? "quarantine" : "helper_unavailable");
+        if (!baseline) {
+            lost(grants, "helper_unavailable");
+            return Error{ErrorCode::helper_unavailable};
+        }
+        if (baseline.value() == Baseline::pending) {
+            return Error{ErrorCode::timeout};
+        }
+        if (baseline.value() != Baseline::clean) {
+            lost(grants, baseline.value() == Baseline::quarantine ? "quarantine" : "helper_unavailable");
             return Error{ErrorCode::helper_unavailable};
         }
         const auto fence = grants.begin_acquire(wifi, Clock::now());

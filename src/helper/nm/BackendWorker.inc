@@ -98,8 +98,9 @@
             }
             if (!request) {
                 attempted = epoch;
-                const bool stopped = !protected_interface || stop();
-                if (stopped && !baseline) {
+                const bool had_protected = protected_interface;
+                const bool stopped = !had_protected || stop();
+                if (had_protected && stopped && !baseline) {
                     const std::lock_guard lock{mutex};
                     if (baseline_job && baseline_job->value.has_value()) baseline_job.reset();
                 }

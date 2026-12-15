@@ -257,9 +257,9 @@ TEST_F(ManagedWifiDelay, SlowInspectionSurvivesPendingReply) {
     ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
     EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
     EXPECT_EQ(observed->listings, 1);
-    // Completed-before-poll pickup: worker finishes while nobody is waiting, next poll consumes it.
+    // Completed-before-poll pickup across multiple 100 ms idle worker ticks.
     ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
-    std::this_thread::sleep_for(200ms);
+    std::this_thread::sleep_for(450ms);
     EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
     EXPECT_EQ(observed->listings, 2);
     // Intervening cleanup invalidates the retained sample so the next poll re-inspects.

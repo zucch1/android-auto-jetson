@@ -228,7 +228,21 @@ public:
     }
     helper::ApBaseline ap_baseline() override {
         std::lock_guard lock(mutex_);
-        return ap_active_ ? helper::ApBaseline::pending : helper::ApBaseline::clean;
+        ++baseline_calls_;
+        if (ap_active_) return helper::ApBaseline::pending;
+        if (pending_baselines_ > 0) {
+            --pending_baselines_;
+            return helper::ApBaseline::pending;
+        }
+        return helper::ApBaseline::clean;
+    }
+    void set_pending_baselines(int count) {
+        std::lock_guard lock(mutex_);
+        pending_baselines_ = count;
+    }
+    std::size_t baseline_calls() const {
+        std::lock_guard lock(mutex_);
+        return baseline_calls_;
     }
     void cleanup() noexcept override {
         std::lock_guard lock(mutex_);
@@ -289,6 +303,8 @@ private:
     std::uint64_t handle_{100};
     std::size_t authorized_count_{0};
     std::size_t reconnect_calls_{0};
+    std::size_t baseline_calls_{0};
+    int pending_baselines_{0};
     bool listening_ready_{false};
     bool ap_active_{false};
 };
@@ -514,6 +530,8 @@ struct RuntimeFixture final {
     bool managed_selection{false};
     bool use_managed_video{false};
     bool diagnostic_timing{false};
+    int pending_baselines{0};
+    std::uint64_t initial_wifi_grant{0};
     wr::ManagedVideoBroker managed_video_broker{};
     std::function<void()> on_mid_checkpoint{};
     // The supervisor's keep predicate, set before start(): non-empty makes the run managed.
@@ -546,6 +564,7 @@ struct RuntimeFixture final {
         const char* dbus_addr = std::getenv("DBUS_SESSION_BUS_ADDRESS");
         ASSERT_NE(dbus_addr, nullptr);
         backend = std::make_unique<FakeHelperBackend>(port);
+        if (pending_baselines > 0) backend->set_pending_baselines(pending_baselines);
         auto helper_bus_res = helper::BusService::private_bus(
             dbus_addr, {::getuid(), digest.value()}, *backend);
         ASSERT_TRUE(helper_bus_res);
@@ -641,7 +660,9 @@ struct RuntimeFixture final {
         ASSERT_TRUE(consumer_client->register_consumer(ipc::BusName{"org.custom.TestConsumer"}));
         if (managed_selection) {
             ASSERT_TRUE(consumer_client->resume_grants(42, 1));
-            ASSERT_TRUE(consumer_client->grant_resource(42, "wifi", 0, 0, {}));
+            const auto wifi_grant = consumer_client->grant_resource(42, "wifi", 0, 0, {});
+            ASSERT_TRUE(wifi_grant);
+            initial_wifi_grant = wifi_grant.value();
             ASSERT_TRUE(consumer_client->grant_resource(42, "bluetooth", 0, 0, {}));
             ASSERT_TRUE(consumer_client->start_session(42, "wireless", store.phones().front().phone_id));
         } else {
@@ -873,6 +894,36 @@ TEST(WirelessAudioRuntime, ManagedLinkLossReturnsToSupervisorWithoutReadmission)
     EXPECT_EQ(f.backend->reconnect_calls(), 1U);
     ASSERT_EQ(f.runtime_exit.load(), 0);
     EXPECT_TRUE(wr::running.load());
+}
+
+TEST(WirelessAudioRuntime, ManagedNamedStartRetriesPendingBaselineAndKeepsGrant) {
+    RuntimeFixture f;
+    f.managed_selection = true;
+    f.pending_baselines = 2;
+    f.keep_running = [](auto, const auto&) { return true; };
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_GT(f.initial_wifi_grant, 0U);
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    EXPECT_GE(f.backend->baseline_calls(), 3U);
+
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    ASSERT_NO_FATAL_FAILURE(f.await_active(*phone.value()));
+
+    const auto resources = f.consumer_client->get_resources();
+    ASSERT_TRUE(resources);
+    EXPECT_EQ(resources.value().at("wifi.state"), "active");
+    EXPECT_EQ(resources.value().at("wifi.grant"), std::to_string(f.initial_wifi_grant));
+
+    phone.value()->close();
+    const auto until = Clock::now() + 3s;
+    while (f.runtime_exit.load() < 0 && Clock::now() < until) {
+        std::this_thread::sleep_for(5ms);
+    }
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    ASSERT_EQ(f.runtime_exit.load(), 0);
 }
 
 TEST(WirelessAudioRuntime, VideoSelectionClearsBetweenWirelessSessions) {
