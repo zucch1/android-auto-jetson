@@ -135,6 +135,30 @@ bool Connection::healthy() const {
     g_variant_unref(reply);
     return same;
 }
+Connection::OwnerStatus Connection::verify_owner(std::chrono::steady_clock::time_point deadline) const {
+    if (!bus_ || g_dbus_connection_is_closed(bus_) || owner_.empty()) return OwnerStatus::changed;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (left <= 0) return OwnerStatus::pending;
+    const int timeout = static_cast<int>(std::clamp<std::int64_t>(left, 1, 300));
+    GError* error{};
+    auto* reply = g_dbus_connection_call_sync(bus_, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+        "org.freedesktop.DBus", "GetNameOwner", g_variant_new("(s)", manager), G_VARIANT_TYPE("(s)"),
+        G_DBUS_CALL_FLAGS_NONE, timeout, nullptr, &error);
+    if (!reply) {
+        const bool timed_out = error && (
+            g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
+            g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_TIMEOUT) ||
+            g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_NO_REPLY));
+        if (error) g_error_free(error);
+        return timed_out ? OwnerStatus::pending : OwnerStatus::changed;
+    }
+    const char* owner{};
+    g_variant_get(reply, "(&s)", &owner);
+    const bool same = owner_ == owner;
+    g_variant_unref(reply);
+    return same ? OwnerStatus::current : OwnerStatus::changed;
+}
 GVariant* Connection::call(const std::string& path, const char* interface, const char* method,
                             GVariant* args, const GVariantType* result, GError** error) {
     const int timeout = call_timeout();

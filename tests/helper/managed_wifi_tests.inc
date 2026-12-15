@@ -235,17 +235,136 @@ TEST_F(ManagedWifiDelay, ReplacementSurvivesDeactivation) { delayed_stop(Closing
 // Keep the delay outside the private command socket's own 500 ms timeout.
 class SlowListing final : public Commands {
 public:
-    explicit SlowListing(const std::string& path) : delegate(private_commands(path)) {}
+    explicit SlowListing(const std::string& path, std::chrono::milliseconds delay = 550ms)
+        : delay_(delay), delegate(private_commands(path)) {}
     core::Result<std::string> run(const std::vector<std::string>& args, const std::string& input) override {
         if (args.size() == 4 && args[2] == "tables") {
             ++listings;
-            std::this_thread::sleep_for(550ms);
+            std::this_thread::sleep_for(delay_);
         }
         return delegate->run(args, input);
     }
     std::atomic<int> listings{};
 private:
+    std::chrono::milliseconds delay_;
     std::unique_ptr<Commands> delegate;
+};
+
+class SlowOwnerBusProxy final {
+public:
+    std::atomic<int> owner_calls{};
+    std::atomic<int> first_delivery_delay_ms{};
+    std::atomic<int> next_delivery_delay_ms{};
+    SlowOwnerBusProxy(const std::string& upstream_address, const std::string& socket_path)
+        : listen_path_(socket_path), proxy_address_("unix:path=" + socket_path) {
+        listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        EXPECT_GE(listen_fd_, 0);
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        EXPECT_LT(socket_path.size(), sizeof(addr.sun_path));
+        std::copy(socket_path.begin(), socket_path.end(), addr.sun_path);
+        EXPECT_EQ(::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+        EXPECT_EQ(::listen(listen_fd_, 8), 0);
+        worker_ = std::jthread{[this, upstream_address](const std::stop_token& stop) {
+            std::vector<std::jthread> relays;
+            while (!stop.stop_requested()) {
+                ::pollfd event{listen_fd_, POLLIN, 0};
+                if (::poll(&event, 1, 10) != 1) continue;
+                const int client = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+                if (client < 0) continue;
+                const int upstream = connect_upstream(upstream_address);
+                if (upstream < 0) { ::close(client); continue; }
+                relays.emplace_back([this, client, upstream](const std::stop_token& relay_stop) {
+                    relay(client, upstream, relay_stop);
+                    ::close(client);
+                    ::close(upstream);
+                });
+            }
+            for (auto& thread : relays) thread.request_stop();
+        }};
+    }
+    ~SlowOwnerBusProxy() {
+        worker_.request_stop();
+        worker_.join();
+        if (listen_fd_ >= 0) ::close(listen_fd_);
+        ::unlink(listen_path_.c_str());
+    }
+    const std::string& address() const { return proxy_address_; }
+private:
+    static int connect_upstream(const std::string& bus_address) {
+        const auto extract = [&](const std::string_view key) -> std::string {
+            const auto pos = bus_address.find(key);
+            if (pos == std::string::npos) return {};
+            const auto start = pos + key.size();
+            const auto end = bus_address.find(',', start);
+            return bus_address.substr(start, end == std::string::npos ? end : end - start);
+        };
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        socklen_t length{};
+        if (const auto path = extract("unix:path="); !path.empty()) {
+            if (path.size() >= sizeof(addr.sun_path)) return -1;
+            std::copy(path.begin(), path.end(), addr.sun_path);
+            length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + path.size() + 1);
+        } else if (const auto abstract = extract("unix:abstract="); !abstract.empty()) {
+            if (abstract.size() + 1 > sizeof(addr.sun_path)) return -1;
+            addr.sun_path[0] = '\0';
+            std::copy(abstract.begin(), abstract.end(), addr.sun_path + 1);
+            length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + abstract.size());
+        } else {
+            return -1;
+        }
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return -1;
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), length) != 0) {
+            ::close(fd);
+            return -1;
+        }
+        return fd;
+    }
+    static bool send_all(int fd, const char* data, std::size_t size) {
+        std::size_t sent = 0;
+        while (sent < size) {
+            const auto n = ::send(fd, data + sent, size - sent, MSG_NOSIGNAL);
+            if (n <= 0) return false;
+            sent += static_cast<std::size_t>(n);
+        }
+        return true;
+    }
+    static void sleep_interruptible(int delay_ms, const std::stop_token& stop) {
+        const auto until = Clock::now() + std::chrono::milliseconds{delay_ms};
+        while (!stop.stop_requested() && Clock::now() < until)
+            std::this_thread::sleep_for(5ms);
+    }
+    void relay(int client, int upstream, const std::stop_token& stop) {
+        std::array<char, 8192> buffer{};
+        while (!stop.stop_requested()) {
+            ::pollfd fds[2]{{client, POLLIN, 0}, {upstream, POLLIN, 0}};
+            const int ready = ::poll(fds, 2, 10);
+            if (ready <= 0) continue;
+            if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+                const auto n = ::recv(client, buffer.data(), buffer.size(), 0);
+                if (n <= 0) return;
+                const std::string_view view{buffer.data(), static_cast<std::size_t>(n)};
+                if (view.find("GetNameOwner") != std::string_view::npos) {
+                    const int call = ++owner_calls;
+                    const int delay = call == 4 ? first_delivery_delay_ms.load()
+                                    : call >= 5 ? next_delivery_delay_ms.load() : 0;
+                    if (delay > 0) sleep_interruptible(delay, stop);
+                }
+                if (!send_all(upstream, buffer.data(), static_cast<std::size_t>(n))) return;
+            }
+            if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+                const auto n = ::recv(upstream, buffer.data(), buffer.size(), 0);
+                if (n <= 0) return;
+                if (!send_all(client, buffer.data(), static_cast<std::size_t>(n))) return;
+            }
+        }
+    }
+    std::string listen_path_;
+    std::string proxy_address_;
+    int listen_fd_{-1};
+    std::jthread worker_;
 };
 
 TEST_F(ManagedWifiDelay, SlowInspectionSurvivesPendingReply) {
@@ -269,4 +388,66 @@ TEST_F(ManagedWifiDelay, SlowInspectionSurvivesPendingReply) {
     ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
     EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
     EXPECT_EQ(observed->listings, 4);
+    // NM stop after completion invalidates the retained clean sample.
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    std::this_thread::sleep_for(450ms);
+    nm->stop();
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::unavailable);
+    EXPECT_EQ(observed->listings, 5);
+    nm = std::make_unique<NetworkManager>(address, *boundary);
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
+    EXPECT_EQ(observed->listings, 6);
+    // NM owner change after completion also invalidates the retained clean sample
+    // until the current owner proves clean.
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    std::this_thread::sleep_for(450ms);
+    nm->stop();
+    nm = std::make_unique<NetworkManager>(address, *boundary);
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::unavailable);
+    EXPECT_EQ(observed->listings, 7);
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
+    EXPECT_EQ(observed->listings, 8);
+}
+
+TEST_F(ManagedWifiDelay, SlowOwnerLookupStaysWithinRpcBudget) {
+    SlowOwnerBusProxy proxy{address, (directory / "nm-bus").string()};
+    proxy.first_delivery_delay_ms = 180;
+    proxy.next_delivery_delay_ms = 120;
+    auto commands = std::make_unique<SlowListing>((directory / "commands").string(), 350ms);
+    const auto* observed = commands.get();
+    Backend ap{Policy{"wlan-test", "US", 5277, (directory / "state").string(), ::getuid()},
+               proxy.address(), std::move(commands)};
+    const int fd = ::open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    const auto digest = crypto_adapter::hash_executable(fd, Clock::now() + 1s);
+    ::close(fd);
+    ASSERT_TRUE(digest);
+    auto service = BusService::private_bus(address, {::getuid(), digest.value()}, ap);
+    ASSERT_TRUE(service);
+    std::jthread pump{[&](const std::stop_token& stop) {
+        while (!stop.stop_requested()) {
+            if (!service.value().cycle()) return;
+        }
+    }};
+    auto connected = BusClient::private_bus_for_test(address, *store);
+    ASSERT_TRUE(connected);
+    // Inspection completes around 360 ms; the delayed owner check exceeds the
+    // remaining ~90 ms of the 450 ms backend budget, so the RPC returns pending
+    // well inside BusClient's 750 ms timeout and retains the completed sample.
+    const auto first = connected.value()->ap_baseline();
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first.value(), ApBaseline::pending);
+    EXPECT_EQ(observed->listings, 1);
+    EXPECT_GE(proxy.owner_calls.load(), 4);
+    // The next poll gets a fresh budget, verifies the same owner on the
+    // already-open connection, and delivers clean without re-inspecting.
+    const auto second = connected.value()->ap_baseline();
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second.value(), ApBaseline::clean);
+    EXPECT_EQ(observed->listings, 1);
+    EXPECT_GE(proxy.owner_calls.load(), 5);
+    pump.request_stop();
+    pump.join();
 }

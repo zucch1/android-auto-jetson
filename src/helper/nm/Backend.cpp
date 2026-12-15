@@ -49,10 +49,16 @@ struct Backend::Impl final {
     std::uint64_t validated_epoch{};
     std::pair<std::string, std::string> validated_endpoint;
     SnapshotDeadline validated_deadline;
+    struct BaselineSample {
+        ApBaseline value{ApBaseline::pending};
+        std::unique_ptr<Connection> probe;
+    };
     struct BaselineJob {
         std::uint64_t epoch{};
         bool claimed{};
+        bool verifying{};
         std::optional<ApBaseline> value;
+        std::unique_ptr<Connection> probe;
         Clock::time_point completed_at{};
     };
     std::shared_ptr<BaselineJob> baseline_job;
@@ -61,7 +67,9 @@ struct Backend::Impl final {
         : policy(std::move(provision)), address(std::move(bus)), commands(std::move(runner)),
           worker([this] { run(); }) {}
     ~Impl() {
-        { const std::lock_guard lock{mutex}; exiting = true; wanted = false; ++generation; baseline_job.reset(); }
+        std::shared_ptr<BaselineJob> dropped;
+        { const std::lock_guard lock{mutex}; exiting = true; wanted = false; ++generation; dropped = std::move(baseline_job); }
+        dropped.reset();
         changed.notify_all(); worker.join();
     }
     bool current(std::uint64_t epoch) {
@@ -74,35 +82,35 @@ struct Backend::Impl final {
     // Worker only, serialized behind activation, credential sends and stop().
     // A fresh helper may inherit a table or a still-active profile. Never run
     // reconcile() here: this query must not remove even a known table.
-    ApBaseline inspect_baseline() {
-        if (deactivating) return ApBaseline::pending;
-        if (protected_interface || owned_table || quarantined) return ApBaseline::quarantine;
-        if (activation.generation) return ApBaseline::pending;
+    BaselineSample inspect_baseline() {
+        if (deactivating) return {ApBaseline::pending, {}};
+        if (protected_interface || owned_table || quarantined) return {ApBaseline::quarantine, {}};
+        if (activation.generation) return {ApBaseline::pending, {}};
         const auto tables = commands->run({"/usr/sbin/nft", "list", "tables", "inet"});
-        if (!tables) return ApBaseline::unavailable;
+        if (!tables) return {ApBaseline::unavailable, {}};
         if (tables.value().find("table inet aa_receiver_ap") != std::string::npos)
-            return ApBaseline::quarantine;
-        Connection probe{address};
-        if (!probe.healthy()) return ApBaseline::unavailable;
-        const auto path = probe.device(policy.interface);
-        if (path.empty() || probe.number_property(path, device_interface, "DeviceType") != 2 ||
-            probe.text_property(path, device_interface, "Interface") != policy.interface)
-            return ApBaseline::unavailable;
-        const auto active = probe.text_property(path, device_interface, "ActiveConnection");
-        if (active.empty()) return ApBaseline::unavailable;
+            return {ApBaseline::quarantine, {}};
+        auto probe = std::make_unique<Connection>(address);
+        if (!probe->healthy()) return {ApBaseline::unavailable, {}};
+        const auto path = probe->device(policy.interface);
+        if (path.empty() || probe->number_property(path, device_interface, "DeviceType") != 2 ||
+            probe->text_property(path, device_interface, "Interface") != policy.interface)
+            return {ApBaseline::unavailable, {}};
+        const auto active = probe->text_property(path, device_interface, "ActiveConnection");
+        if (active.empty()) return {ApBaseline::unavailable, {}};
         if (active != "/") {
             // A station uplink may already be up when the grantor connects.
-            const auto uuid = probe.text_property(active, "org.freedesktop.NetworkManager.Connection.Active", "Uuid");
+            const auto uuid = probe->text_property(active, "org.freedesktop.NetworkManager.Connection.Active", "Uuid");
             if (!g_uuid_string_is_valid(uuid.c_str()) || g_ascii_strcasecmp(uuid.c_str(), kApUuid) == 0)
-                return ApBaseline::unavailable;
+                return {ApBaseline::unavailable, {}};
         }
-        if (probe.device(policy.interface) != path ||
-            probe.text_property(path, device_interface, "ActiveConnection") != active || !probe.healthy())
-            return ApBaseline::unavailable;
+        if (probe->device(policy.interface) != path ||
+            probe->text_property(path, device_interface, "ActiveConnection") != active || !probe->healthy())
+            return {ApBaseline::unavailable, {}};
         // Refresh the device and owner on the next acquisition. A previous
         // idle connection may have been pinned to an older NM incarnation.
         reconciled = false;
-        return ApBaseline::clean;
+        return {ApBaseline::clean, std::move(probe)};
     }
     bool device_idle() {
         const auto active = connection->text_property(device, device_interface, "ActiveConnection");
@@ -193,25 +201,57 @@ Backend::Backend(Policy policy, std::string address, std::unique_ptr<Commands> c
     : impl_(std::make_unique<Impl>(std::move(policy), std::move(address), std::move(commands))) {}
 Backend::~Backend() = default;
 ApBaseline Backend::ap_baseline() {
+    const auto deadline = Clock::now() + std::chrono::milliseconds(450);
+    std::shared_ptr<Impl::BaselineJob> dropped;
     std::unique_lock lock{impl_->mutex};
     if (impl_->wanted && impl_->state == State::unavailable && impl_->busy)
         return ApBaseline::busy;
     if (impl_->wanted || impl_->exiting || impl_->revoke_pending || impl_->snapshot_job ||
         impl_->fence_job) {
-        impl_->baseline_job.reset();
+        dropped = std::move(impl_->baseline_job);
         return ApBaseline::pending;
     }
-    if (impl_->baseline_job) {
+    if (impl_->baseline_job && !impl_->baseline_job->verifying) {
         const bool stale_epoch = impl_->baseline_job->epoch != impl_->generation;
         const bool stale_value = impl_->baseline_job->value.has_value() &&
             (*impl_->baseline_job->value == ApBaseline::pending ||
              Clock::now() - impl_->baseline_job->completed_at > std::chrono::seconds(3));
-        if (stale_epoch || stale_value) impl_->baseline_job.reset();
+        if (stale_epoch || stale_value) dropped = std::move(impl_->baseline_job);
     }
+    // By value: pins the job while the owner check runs unlocked (#444 review).
+    auto deliver = [&](std::shared_ptr<Impl::BaselineJob> job) -> ApBaseline {
+        const auto result = *job->value;
+        if (result != ApBaseline::clean) {
+            if (impl_->baseline_job == job) dropped = std::move(impl_->baseline_job);
+            return result;
+        }
+        if (job->verifying) return ApBaseline::pending;
+        auto probe = std::move(job->probe);
+        if (!probe) {
+            if (impl_->baseline_job == job) dropped = std::move(impl_->baseline_job);
+            return ApBaseline::unavailable;
+        }
+        job->verifying = true;
+        lock.unlock();
+        const auto status = probe->verify_owner(deadline);
+        lock.lock();
+        job->verifying = false;
+        if (impl_->exiting || impl_->wanted || impl_->revoke_pending || impl_->generation != job->epoch) {
+            if (impl_->baseline_job == job) dropped = std::move(impl_->baseline_job);
+            lock.unlock();
+            return ApBaseline::pending;
+        }
+        if (status == Connection::OwnerStatus::pending) {
+            if (impl_->baseline_job == job) job->probe = std::move(probe);
+            lock.unlock();
+            return ApBaseline::pending;
+        }
+        if (impl_->baseline_job == job) dropped = std::move(impl_->baseline_job);
+        lock.unlock();
+        return status == Connection::OwnerStatus::current ? ApBaseline::clean : ApBaseline::unavailable;
+    };
     if (impl_->baseline_job && impl_->baseline_job->value.has_value()) {
-        const auto result = *impl_->baseline_job->value;
-        impl_->baseline_job.reset();
-        return result;
+        return deliver(impl_->baseline_job);
     }
     if (!impl_->baseline_job) {
         impl_->baseline_job = std::make_shared<Impl::BaselineJob>();
@@ -219,18 +259,16 @@ ApBaseline Backend::ap_baseline() {
         impl_->changed.notify_all();
     }
     auto job = impl_->baseline_job;
-    const auto ready = impl_->changed.wait_for(lock, std::chrono::milliseconds(450), [this, &job] {
+    const auto ready = impl_->changed.wait_until(lock, deadline, [this, &job] {
         return job->value.has_value() || impl_->exiting || impl_->wanted ||
             impl_->revoke_pending || impl_->generation != job->epoch;
     });
     if (impl_->exiting || impl_->wanted || impl_->revoke_pending || impl_->generation != job->epoch) {
-        if (impl_->baseline_job == job) impl_->baseline_job.reset();
+        if (impl_->baseline_job == job) dropped = std::move(impl_->baseline_job);
         return ApBaseline::pending;
     }
     if (!ready || !job->value.has_value()) return ApBaseline::pending;
-    const auto result = *job->value;
-    if (impl_->baseline_job == job) impl_->baseline_job.reset();
-    return result;
+    return deliver(job);
 }
 bool Backend::snapshot_current(std::uint64_t epoch) {
     return with_snapshot(epoch, [] {});
@@ -275,19 +313,20 @@ core::Result<ApSnapshot> Backend::ap_snapshot(const SnapshotDeadline& deadline) 
     return snapshot;
 }
 core::Result<State> Backend::apply(Action action, std::uint32_t channel) {
+    std::shared_ptr<Impl::BaselineJob> dropped;
     const std::lock_guard lock{impl_->mutex};
     switch (action) {
     case Action::acquire_ap:
         if (channel != impl_->policy.channel || impl_->revoke_pending) return Error{ErrorCode::helper_rejected};
         if (!impl_->wanted) {
-            impl_->busy = false; impl_->wanted = true; ++impl_->generation; impl_->baseline_job.reset();
+            impl_->busy = false; impl_->wanted = true; ++impl_->generation; dropped = std::move(impl_->baseline_job);
             impl_->state = State::inactive;
             impl_->changed.notify_all();
         }
         return impl_->state;
     case Action::ap_status: return impl_->state;
     case Action::release_ap:
-        impl_->wanted = false; ++impl_->generation; impl_->baseline_job.reset(); impl_->state = State::unavailable;
+        impl_->wanted = false; ++impl_->generation; dropped = std::move(impl_->baseline_job); impl_->state = State::unavailable;
         impl_->changed.notify_all(); return State::unavailable;
     case Action::usb_status:
     case Action::modem_status: return State::unavailable;
@@ -295,16 +334,19 @@ core::Result<State> Backend::apply(Action action, std::uint32_t channel) {
     }
 }
 void Backend::rekey(std::uint64_t epoch) {
+    std::shared_ptr<Impl::BaselineJob> dropped;
     const std::lock_guard lock{impl_->mutex};
     if (!epoch || epoch != impl_->generation || !impl_->wanted || impl_->exiting || impl_->revoke_pending) return;
-    impl_->rekey_pending = true; ++impl_->generation; impl_->baseline_job.reset(); impl_->validated_epoch = 0;
+    impl_->rekey_pending = true; ++impl_->generation; dropped = std::move(impl_->baseline_job); impl_->validated_epoch = 0;
     impl_->state = State::inactive; impl_->changed.notify_all();
 }
 void Backend::cleanup() noexcept {
+    std::shared_ptr<Impl::BaselineJob> dropped;
     const std::lock_guard lock{impl_->mutex};
-    impl_->wanted = false; ++impl_->generation; impl_->baseline_job.reset(); impl_->state = State::unavailable; impl_->changed.notify_all();
+    impl_->wanted = false; ++impl_->generation; dropped = std::move(impl_->baseline_job); impl_->state = State::unavailable; impl_->changed.notify_all();
 }
 core::Result<void> Backend::revoke(std::uint64_t phone) {
+    std::shared_ptr<Impl::BaselineJob> dropped;
     std::unique_lock lock{impl_->mutex};
     if (impl_->revoke_done && impl_->revoking_phone == phone) return {};
     if (impl_->revoke_pending && impl_->revoking_phone != phone) {
@@ -314,7 +356,7 @@ core::Result<void> Backend::revoke(std::uint64_t phone) {
     }
     if (!impl_->revoke_pending) {
         impl_->revoking_phone = phone; impl_->revoke_done = false; impl_->rotated = false;
-        impl_->revoke_pending = true; impl_->wanted = false; ++impl_->generation; impl_->baseline_job.reset(); impl_->changed.notify_all();
+        impl_->revoke_pending = true; impl_->wanted = false; ++impl_->generation; dropped = std::move(impl_->baseline_job); impl_->changed.notify_all();
     }
     if (impl_->changed.wait_for(lock, std::chrono::milliseconds(250), [this] { return impl_->revoke_done; })) return {};
     lock.unlock();

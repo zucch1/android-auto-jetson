@@ -22,18 +22,22 @@
               pending_revocation = revoke_pending;
               revoke = pending_revocation && Clock::now() >= next_revoke;
             }
-            auto finish_baseline = [&](ApBaseline value) {
+            auto finish_baseline = [&](BaselineSample sample) {
                 if (!baseline) return;
-                const std::lock_guard lock{mutex};
-                baseline->value = value;
-                baseline->completed_at = Clock::now();
-                if (baseline_job == baseline &&
-                    (value == ApBaseline::pending || generation != baseline->epoch || wanted || exiting || revoke_pending)) {
-                    baseline_job.reset();
+                std::shared_ptr<BaselineJob> dropped;
+                {
+                    const std::lock_guard lock{mutex};
+                    baseline->value = sample.value;
+                    baseline->probe = std::move(sample.probe);
+                    baseline->completed_at = Clock::now();
+                    if (baseline_job == baseline &&
+                        (sample.value == ApBaseline::pending || generation != baseline->epoch || wanted || exiting || revoke_pending)) {
+                        dropped = std::move(baseline_job);
+                    }
+                    changed.notify_all();
                 }
-                changed.notify_all();
             };
-            if (quit) { finish_baseline(ApBaseline::pending); (void)stop(); return; }
+            if (quit) { finish_baseline({ApBaseline::pending, {}}); (void)stop(); return; }
             std::shared_ptr<SnapshotJob> job;
             { const std::lock_guard lock{mutex}; job = std::move(snapshot_job); }
             if (job) {
@@ -54,9 +58,10 @@
                         }
                     }
                     if (!result && !connection->identity_current(policy, device)) {
+                        std::shared_ptr<BaselineJob> dropped;
                         const std::lock_guard lock{mutex};
                         validated_epoch = 0;
-                        if (generation == epoch) { ++generation; baseline_job.reset(); wanted = false; state = State::unavailable; }
+                        if (generation == epoch) { ++generation; dropped = std::move(baseline_job); wanted = false; state = State::unavailable; }
                     }
                     connection->collection_deadline({});
                 }
@@ -71,6 +76,7 @@
                     connection->endpoint(policy, device) : core::Result<std::pair<std::string, std::string>>{Error{ErrorCode::helper_unavailable}};
                 const bool channel_current = endpoint && actual_channel(policy, *commands);
                 {
+                    std::shared_ptr<BaselineJob> dropped;
                     const std::lock_guard lock{mutex};
                     if (channel_current && endpoint.value() == validated_endpoint && validated_epoch == fence->epoch &&
                         generation == fence->epoch && wanted && !exiting && !revoke_pending && state == State::active &&
@@ -78,13 +84,13 @@
                         fence->send(); sent = true;
                     } else {
                         validated_epoch = 0;
-                        if (generation == fence->epoch) { ++generation; baseline_job.reset(); wanted = false; state = State::unavailable; }
+                        if (generation == fence->epoch) { ++generation; dropped = std::move(baseline_job); wanted = false; state = State::unavailable; }
                     }
                 }
                 connection->collection_deadline({});
                 fence->result.set_value(sent);
             }
-            if (baseline && (request || pending_revocation)) finish_baseline(ApBaseline::pending);
+            if (baseline && (request || pending_revocation)) finish_baseline({ApBaseline::pending, {}});
             if (pending_revocation && !revoke) continue;
             if (revoke) {
                 if (protected_interface && !quarantined) quarantined = quarantine_input();
@@ -101,8 +107,9 @@
                 const bool had_protected = protected_interface;
                 const bool stopped = !had_protected || stop();
                 if (had_protected && stopped && !baseline) {
+                    std::shared_ptr<BaselineJob> dropped;
                     const std::lock_guard lock{mutex};
-                    if (baseline_job && baseline_job->value.has_value()) baseline_job.reset();
+                    if (baseline_job && baseline_job->value.has_value()) dropped = std::move(baseline_job);
                 }
                 publish(stopped ? State::inactive : State::unavailable);
                 if (baseline) finish_baseline(inspect_baseline());
