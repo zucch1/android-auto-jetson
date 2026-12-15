@@ -81,8 +81,9 @@ public:
     std::string device(const std::string& interface);
     std::string text_property(const std::string& path, const char* interface, const char* property);
     unsigned number_property(const std::string& path, const char* interface, const char* property);
+    enum class StopStatus { stopped, pending, failed };
     bool start(const Policy& policy, const Credentials& credentials, const std::string& device);
-    bool stop(const std::string& device);
+    StopStatus stop(const std::string& device);
     bool active() const;
     bool identity_current(const Policy&, const std::string& device);
     core::Result<std::pair<std::string, std::string>> endpoint(const Policy&, const std::string& device);

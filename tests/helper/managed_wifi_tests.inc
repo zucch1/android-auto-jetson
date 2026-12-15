@@ -176,3 +176,97 @@ TEST_F(NmDaemon, ManagedWifiHelperDeathIsNotProofAndWiredResourcesAreUnaffected)
     ASSERT_TRUE(eventually([&] { backend.poll(grants); return grants.state_of(wifi) == ipc::ResourceState::idle; }));
     EXPECT_TRUE(grants.permits_session(screen, owner));
 }
+
+class ManagedWifiDelay : public NmDaemon {
+protected:
+    enum class Closing { session, revoke, replace };
+    void delayed_stop(Closing closing) {
+        start();
+        constexpr auto wifi = ipc::ResourceKind::wifi;
+        const core::ConsumerId owner{31};
+        wireless_receiver::ManagedWifi backend{*client};
+        ipc::ResourceGrantCore grants{46, &backend};
+        ASSERT_TRUE(grants.resume_grants(46, 1, Clock::now()));
+        ASSERT_TRUE(eventually([&] { backend.poll(grants); return grants.state_of(wifi) == ipc::ResourceState::idle; }));
+        const auto grant = grants.grant_resource(owner, 46, "wifi", 0, 0, {}, Clock::now());
+        ASSERT_TRUE(grant);
+        const auto source = backend.begin(grants, owner);
+        ASSERT_TRUE(source);
+        ASSERT_TRUE(client->acquire_ap(source.value()));
+        ASSERT_TRUE(state(State::active));
+        ASSERT_TRUE(backend.activated(grants));
+
+        nm->deactivate_delay_ms = 700;
+        auto expected = grant.value();
+        if (closing == Closing::revoke) {
+            ASSERT_TRUE(grants.revoke_resource(owner, 46, "wifi", grant.value(), 5000, "user", Clock::now()));
+            expected = 0;
+        } else if (closing == Closing::replace) {
+            const auto next = grants.grant_resource(owner, 46, "wifi", 0, grant.value(), {}, Clock::now());
+            ASSERT_TRUE(next);
+            expected = next.value();
+        }
+        backend.stopped(grants);
+        ASSERT_TRUE(eventually([&] { return nm->deactivations == 1; }));
+        const auto progress = client->ap_baseline();
+        ASSERT_TRUE(progress);
+        EXPECT_EQ(progress.value(), ApBaseline::pending);
+        EXPECT_TRUE(boundary->table);
+        EXPECT_TRUE(boundary->quarantined);
+        bool unproven = false;
+        ASSERT_TRUE(eventually([&] {
+            backend.poll(grants);
+            unproven |= grants.state_of(wifi) == ipc::ResourceState::unproven;
+            return !grants.pending_retire_fence(wifi);
+        }));
+        EXPECT_FALSE(unproven);
+        EXPECT_EQ(grants.state_of(wifi), expected ? ipc::ResourceState::granted : ipc::ResourceState::idle);
+        const auto resources = grants.get_resources(owner, Clock::now());
+        EXPECT_EQ(resources.at("wifi.grant"), std::to_string(expected));
+        EXPECT_FALSE(boundary->table);
+        EXPECT_EQ(nm->deactivations, 1);
+    }
+};
+
+TEST_F(ManagedWifiDelay, SessionEndPreservesGrant) { delayed_stop(Closing::session); }
+TEST_F(ManagedWifiDelay, RevokeWaitsForProof) { delayed_stop(Closing::revoke); }
+TEST_F(ManagedWifiDelay, ReplacementSurvivesDeactivation) { delayed_stop(Closing::replace); }
+
+// Keep the delay outside the private command socket's own 500 ms timeout.
+class SlowListing final : public Commands {
+public:
+    explicit SlowListing(const std::string& path) : delegate(private_commands(path)) {}
+    core::Result<std::string> run(const std::vector<std::string>& args, const std::string& input) override {
+        if (args.size() == 4 && args[2] == "tables") {
+            ++listings;
+            std::this_thread::sleep_for(550ms);
+        }
+        return delegate->run(args, input);
+    }
+    std::atomic<int> listings{};
+private:
+    std::unique_ptr<Commands> delegate;
+};
+
+TEST_F(ManagedWifiDelay, SlowInspectionSurvivesPendingReply) {
+    auto commands = std::make_unique<SlowListing>((directory / "commands").string());
+    const auto* observed = commands.get();
+    Backend backend{Policy{"wlan-test", "US", 5277, (directory / "state").string(), ::getuid()},
+                    address, std::move(commands)};
+    // In-flight pickup: second poll joins the running inspection and receives clean.
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
+    EXPECT_EQ(observed->listings, 1);
+    // Completed-before-poll pickup: worker finishes while nobody is waiting, next poll consumes it.
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    std::this_thread::sleep_for(200ms);
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
+    EXPECT_EQ(observed->listings, 2);
+    // Intervening cleanup invalidates the retained sample so the next poll re-inspects.
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    std::this_thread::sleep_for(200ms);
+    backend.cleanup();
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
+    EXPECT_EQ(observed->listings, 4);
+}

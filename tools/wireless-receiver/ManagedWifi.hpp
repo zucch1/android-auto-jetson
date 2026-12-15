@@ -113,6 +113,10 @@ public:
             if (!fence) {
                 // Idle/granted health check. A missing proof owner invalidates
                 // the previous baseline even before a phone is selected.
+                if (result == Baseline::pending) {
+                    next_probe_ = now + std::chrono::milliseconds{200};
+                    return;
+                }
                 if (result != Baseline::clean && !use_)
                     lost(grants, result == Baseline::quarantine ? "quarantine" : "helper_unavailable");
                 return;
