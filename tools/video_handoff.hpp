@@ -92,6 +92,17 @@ struct VideoHandoffPacket final {
     std::uint32_t socket_budget_bytes{};
 };
 
+// Private same-host screen-gate handoff packet carrying both the screen gate
+// generation (odd=closed, even=open) and the active screen attachment
+// generation (0 when standalone or closed; >=1 when open in managed mode).
+struct ScreenHandoffPacket final {
+    std::uint32_t kind{static_cast<std::uint32_t>(VideoHandoffKind::screen)};
+    std::uint32_t reserved{};
+    std::uint64_t generation{};
+    std::uint64_t attachment{};
+};
+static_assert(sizeof(ScreenHandoffPacket) == 24);
+
 // Private same-host packet. No pointers, optional object representations
 // or padding. A zero timestamp withdraws the previous sample.
 struct LocationPacket final {
@@ -112,6 +123,7 @@ struct VideoHandoffEvent final {
     bool night{};  // night_mode only
     ipc::IdrRecoveryStrategy idr_recovery{ipc::IdrRecoveryStrategy::auto_escalate};  // idr_recovery only
     std::uint64_t screen_generation{};
+    std::uint64_t screen_attachment{};
     std::optional<core::Location> location{};
     bool phone_navigation_focus{true};
     bool location_provider{};
@@ -158,21 +170,30 @@ struct VideoHandoffEvent final {
     return send_video_handoff_bytes(fd, &packet, sizeof(packet));
 }
 
-[[nodiscard]] inline bool send_video_handoff_screen(int channel_fd, std::uint64_t generation) noexcept {
-    const VideoHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::screen),
-                                    static_cast<std::uint32_t>(generation),
-                                    static_cast<std::uint32_t>(generation >> 32), 0};
+[[nodiscard]] inline bool send_video_handoff_screen(int channel_fd, std::uint64_t generation,
+                                                    std::uint64_t attachment = 0) noexcept {
+    const ScreenHandoffPacket packet{static_cast<std::uint32_t>(VideoHandoffKind::screen), 0,
+                                     generation, attachment};
     return send_video_handoff_bytes(channel_fd, &packet, sizeof(packet));
 }
 
 // Deliver the initial choice before a descriptor can admit a new worker.
 // A full handoff socket leaves the generation pending for the next turn.
 [[nodiscard]] inline bool sync_wired_screen(int fd, std::uint64_t generation,
-                                             std::uint64_t& sent) noexcept {
-    if (generation == sent) return true;
-    if (!send_video_handoff_screen(fd, generation)) return false;
-    sent = generation;
+                                            std::uint64_t attachment,
+                                            std::uint64_t& sent_generation,
+                                            std::uint64_t& sent_attachment) noexcept {
+    if (generation == sent_generation && attachment == sent_attachment) return true;
+    if (!send_video_handoff_screen(fd, generation, attachment)) return false;
+    sent_generation = generation;
+    sent_attachment = attachment;
     return true;
+}
+
+[[nodiscard]] inline bool sync_wired_screen(int fd, std::uint64_t generation,
+                                            std::uint64_t& sent) noexcept {
+    std::uint64_t unused_attachment = 0;
+    return sync_wired_screen(fd, generation, 0, sent, unused_attachment);
 }
 
 [[nodiscard]] inline bool send_video_handoff_keyframe(int channel_fd) noexcept {
@@ -333,6 +354,7 @@ struct VideoHandoffEvent final {
     static_assert(sizeof(VideoHandoffInsetsPacket) > sizeof(VideoHandoffPacket));
     union {
         VideoHandoffPacket packet;
+        ScreenHandoffPacket screen;
         VideoHandoffInsetsPacket insets;
         LocationPacket location;
     } buffer{};
@@ -390,6 +412,15 @@ struct VideoHandoffEvent final {
     if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) != 0) {
         close_all();
         return Error{ErrorCode::transport_io};
+    }
+    if (received == static_cast<ssize_t>(sizeof(ScreenHandoffPacket)) &&
+        buffer.screen.kind == static_cast<std::uint32_t>(VideoHandoffKind::screen)) {
+        close_all();
+        if (fd_count != 0 || buffer.screen.reserved != 0) return Error{ErrorCode::transport_io};
+        VideoHandoffEvent event{VideoHandoffKind::screen};
+        event.screen_generation = buffer.screen.generation;
+        event.screen_attachment = buffer.screen.attachment;
+        return event;
     }
     if (received == static_cast<ssize_t>(sizeof(VideoHandoffInsetsPacket)) &&
         buffer.insets.kind == static_cast<std::uint32_t>(VideoHandoffKind::insets) && fd_count == 0) {

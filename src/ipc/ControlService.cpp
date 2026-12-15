@@ -1069,6 +1069,10 @@ bool ControlService::screen_gate_open() const noexcept {
     return screen_generation() % 2 == 0;
 }
 
+std::uint64_t ControlService::screen_active_attachment() const noexcept {
+    return grants_ ? grants_->screen_active_attachment() : 0;
+}
+
 std::uint64_t ControlService::screen_retiring_attachment() const noexcept {
     return grants_ ? grants_->screen_retiring_attachment() : 0;
 }

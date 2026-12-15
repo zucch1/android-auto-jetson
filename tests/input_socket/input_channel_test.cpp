@@ -259,4 +259,63 @@ TEST(InputChannel, ConnectCongestionIsTypedAndCounted) {
     static_cast<void>(::rmdir(path.value.substr(0, slash).c_str()));
     ::rmdir(runtime.c_str());
 }
+
+TEST(InputChannel, ManagedBindRecordRoundTripsAndRejectsInvalidFirstRecord) {
+    // Codec round-trip for 64-bit attachment generation.
+    std::array<std::uint8_t, kInputRecordBytes> rec{};
+    constexpr std::uint64_t kGen = 0x0102030405060708ULL;
+    encode_input_bind_record(rec, kGen);
+    const auto decoded = decode_input_bind_record(rec);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(decoded.value(), kGen);
+    // Bind records are never decoded as regular input events.
+    const auto as_event = decode_input_record(rec);
+    ASSERT_FALSE(as_event.has_value());
+    EXPECT_EQ(as_event.error().code(), aa::ErrorCode::transport_malformed_frame);
+    // Zero generation and non-zero reserved field are rejected.
+    encode_input_bind_record(rec, 0);
+    EXPECT_EQ(decode_input_bind_record(rec).error().code(), aa::ErrorCode::transport_malformed_frame);
+    encode_input_bind_record(rec, 7);
+    rec[23] = 1;
+    EXPECT_EQ(decode_input_bind_record(rec).error().code(), aa::ErrorCode::transport_malformed_frame);
+
+    // End-to-end over InputServer/InputSender with generation != 0.
+    char tmpl[] = "/tmp/aa-inb-XXXXXX";
+    ASSERT_NE(::mkdtemp(tmpl), nullptr);
+    const std::string runtime{tmpl};
+    const auto path = input_socket_path_in(runtime);
+    auto server = InputServer::listen(path, {current_uid()});
+    ASSERT_TRUE(server.has_value());
+
+    InputSender sender;
+    sender.attach(path, current_uid(), 42);
+    ASSERT_TRUE(sender.send(InputEvent{KeyEvent{66, true}}).has_value());
+
+    auto endpoint = server.value().accept_sender(aa::core::Milliseconds{500});
+    ASSERT_TRUE(endpoint.has_value());
+    const auto bound = endpoint.value().receive_attachment_bind(aa::core::Milliseconds{500});
+    ASSERT_TRUE(bound.has_value());
+    EXPECT_EQ(bound.value(), 42ULL);
+    const auto ev = endpoint.value().receive(aa::core::Milliseconds{500});
+    ASSERT_TRUE(ev.has_value());
+    EXPECT_EQ(ev.value(), (InputEvent{KeyEvent{66, true}}));
+
+    // Unbound standalone sender sends a KeyEvent first, which receive_attachment_bind rejects.
+    endpoint.value().close();
+    InputSender standalone;
+    standalone.attach(path, current_uid());
+    ASSERT_TRUE(standalone.send(InputEvent{KeyEvent{67, true}}).has_value());
+    auto ep2 = server.value().accept_sender(aa::core::Milliseconds{500});
+    ASSERT_TRUE(ep2.has_value());
+    const auto bad_bind = ep2.value().receive_attachment_bind(aa::core::Milliseconds{500});
+    ASSERT_FALSE(bad_bind.has_value());
+    EXPECT_EQ(bad_bind.error().code(), aa::ErrorCode::transport_malformed_frame);
+    EXPECT_EQ(ep2.value().rejected(), 1U);
+
+    ep2.value().close();
+    server.value().close();
+    const auto slash = path.value.find_last_of('/');
+    static_cast<void>(::rmdir(path.value.substr(0, slash).c_str()));
+    ::rmdir(runtime.c_str());
+}
 } // namespace

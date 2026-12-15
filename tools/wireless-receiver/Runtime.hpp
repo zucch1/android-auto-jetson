@@ -81,15 +81,21 @@ struct Runtime final {
     ManagedBluetooth* bluetooth{};
     bool retiring_wifi{};
     std::optional<Clock::time_point> baseline_pending_until_{};
+    bool input_admitted{};
+    Clock::time_point input_accepted_at{};
+    std::uint64_t input_epoch{};
+    std::uint64_t input_attachment{};
+    std::function<void()> on_before_screen_gate_open_for_test{};
 
     void close_input_endpoint() noexcept {
         if (input) {
             input->close();
             input.reset();
         }
-        if (bus.service().resource_grants()) {
-            tools::drain_input_backlog(input_server);
-        }
+        input_admitted = false;
+        input_accepted_at = {};
+        input_epoch = 0;
+        input_attachment = 0;
     }
 
     // Managed mode (§4.4): poll the serialized video broker and immediately
@@ -99,11 +105,12 @@ struct Runtime final {
         if (!bus.service().resource_grants()) return;
         service_video_consumer(!recovery_session || !recovery_session->outbound_in_progress());
         const auto set_input = [&](bool visible) {
-            // Drain any pending input connections queued while closed BEFORE
-            // admitting the new open epoch (and on close, retire the active
-            // endpoint and backlog immediately).
             close_input_endpoint();
-            const auto input_dropped = queued_input.set_visible(visible);
+            if (visible && on_before_screen_gate_open_for_test) {
+                on_before_screen_gate_open_for_test();
+            }
+            const auto active_attachment = visible ? bus.service().screen_active_attachment() : 0ULL;
+            const auto input_dropped = queued_input.set_gate(visible, active_attachment);
             log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
                                  std::to_string(input_dropped) + "}");
         };
@@ -433,23 +440,77 @@ struct Runtime final {
         } else {
             service_video_consumer(!recovery_session || !recovery_session->outbound_in_progress());
         }
-        const bool input_open = !bus.service().resource_grants() ||
-                                (screen.visible() && bus.service().screen_gate_open());
+        const bool managed_input = bus.service().resource_grants() != nullptr;
+        const auto gate_snap = queued_input.snapshot();
+        const bool input_open = !managed_input ||
+                                (screen.visible() && bus.service().screen_gate_open() &&
+                                 gate_snap.visible && gate_snap.attachment != 0);
         if (input_open) {
-            if (!input) {
+            if (managed_input) {
+                if (input && (input_epoch != gate_snap.epoch ||
+                              input_attachment != gate_snap.attachment)) {
+                    close_input_endpoint();
+                }
+                if (input && !input_admitted) {
+                    auto token = input->receive_attachment_bind(core::Milliseconds{0});
+                    if (token) {
+                        if (token.value() == gate_snap.attachment) {
+                            input_admitted = true;
+                        } else {
+                            close_input_endpoint();
+                        }
+                    } else if (token.error().code() != ErrorCode::timeout ||
+                               Clock::now() - input_accepted_at >= std::chrono::milliseconds{200}) {
+                        close_input_endpoint();
+                    }
+                }
+                for (unsigned attempts = 0; !input && attempts < 16; ++attempts) {
+                    auto accepted = input_server.accept_sender(core::Milliseconds{0});
+                    if (!accepted) break;
+                    auto token = accepted.value().receive_attachment_bind(core::Milliseconds{0});
+                    if (token) {
+                        if (token.value() == gate_snap.attachment) {
+                            input.emplace(std::move(accepted.value()));
+                            input_admitted = true;
+                            input_epoch = gate_snap.epoch;
+                            input_attachment = gate_snap.attachment;
+                            break;
+                        }
+                        accepted.value().close();
+                        continue;
+                    }
+                    if (token.error().code() == ErrorCode::timeout) {
+                        input.emplace(std::move(accepted.value()));
+                        input_admitted = false;
+                        input_accepted_at = Clock::now();
+                        input_epoch = gate_snap.epoch;
+                        input_attachment = gate_snap.attachment;
+                        break;
+                    }
+                    accepted.value().close();
+                }
+            } else if (!input) {
                 auto accepted = input_server.accept_sender(core::Milliseconds{0});
-                if (accepted) input.emplace(std::move(accepted.value()));
+                if (accepted) {
+                    input.emplace(std::move(accepted.value()));
+                    input_admitted = true;
+                }
             }
             // Bound input work even if a consumer continuously floods its socket.
-            for (unsigned i = 0; input && i < 8; ++i) {
+            for (unsigned i = 0; input && (!managed_input || input_admitted) && i < 8; ++i) {
                 auto event = input->receive(core::Milliseconds{0});
                 if (!event) {
-                    if (event.error().code() != ErrorCode::timeout) input.reset();
+                    if (event.error().code() != ErrorCode::timeout) close_input_endpoint();
                     break;
                 }
                 if (receiver.active() &&
-                    state.projection == ipc::ProjectionState::projecting)
-                    queued_input.push(event.value());
+                    state.projection == ipc::ProjectionState::projecting) {
+                    if (managed_input) {
+                        queued_input.push_for_gate(event.value(), input_epoch, input_attachment);
+                    } else {
+                        queued_input.push(event.value());
+                    }
+                }
             }
         } else {
             close_input_endpoint();

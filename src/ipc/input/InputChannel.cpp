@@ -218,6 +218,7 @@ struct InputSender::Impl final {
     int fd{-1};
     InputSocketPath target{};
     std::uint32_t expected_uid{};
+    std::uint64_t attachment_generation{0};
     std::array<std::uint8_t, kInputRecordBytes> record{};
     std::uint64_t sent{};
     std::uint64_t dropped{};
@@ -279,6 +280,21 @@ struct InputSender::Impl final {
             ::close(candidate);
             return budget.error();
         }
+        if (attachment_generation != 0) {
+            encode_input_bind_record(record, attachment_generation);
+            ssize_t written;
+            do {
+                written = ::send(candidate, record.data(), record.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+            } while (written < 0 && errno == EINTR);
+            if (written != static_cast<ssize_t>(record.size())) {
+                const int err = errno;
+                ::close(candidate);
+                if (written < 0 && (err == EAGAIN || err == EWOULDBLOCK)) {
+                    return Error{ErrorCode::transport_queue_full};
+                }
+                return io_error();
+            }
+        }
         fd = candidate;
         return {};
     }
@@ -320,12 +336,18 @@ InputSender::~InputSender() { close(); }
 
 void InputSender::on_input(const InputEvent& event) { static_cast<void>(send(event)); }
 
-void InputSender::attach(InputSocketPath path, std::uint32_t expected_server_uid) {
+void InputSender::attach(InputSocketPath path, std::uint32_t expected_server_uid,
+                         std::uint64_t attachment_generation) {
     if (!impl_ || impl_->closed) {
         return;
     }
+    if (impl_->target != path || impl_->expected_uid != expected_server_uid ||
+        impl_->attachment_generation != attachment_generation) {
+        impl_->disconnect();
+    }
     impl_->target = std::move(path);
     impl_->expected_uid = expected_server_uid;
+    impl_->attachment_generation = attachment_generation;
 }
 
 core::Result<void> InputSender::send(const InputEvent& event) {
@@ -405,51 +427,83 @@ InputEndpoint& InputEndpoint::operator=(InputEndpoint&& other) noexcept {
 }
 InputEndpoint::~InputEndpoint() { close(); }
 
-core::Result<InputEvent> InputEndpoint::receive(core::Milliseconds timeout) {
-    if (!impl_ || impl_->closed) {
-        return closed_error();
-    }
-    auto ready = await_readable(impl_->fd, timeout);
+namespace {
+
+core::Result<std::size_t> receive_raw_record(int fd,
+                                             std::array<std::uint8_t, kInputRecordBytes>& buffer,
+                                             core::Milliseconds timeout,
+                                             std::uint64_t& rejected) noexcept {
+    auto ready = await_readable(fd, timeout);
     if (!ready) {
         return ready.error();
     }
     // One fixed-size stack record: the receive path never allocates and a
     // larger datagram is typed `transport_oversize_frame` via MSG_TRUNC.
-    std::array<std::uint8_t, kInputRecordBytes> buffer{};
     iovec vector{buffer.data(), buffer.size()};
     msghdr message{};
     message.msg_iov = &vector;
     message.msg_iovlen = 1;
     ssize_t size;
     do {
-        size = ::recvmsg(impl_->fd, &message, 0);
+        size = ::recvmsg(fd, &message, 0);
     } while (size < 0 && errno == EINTR);
     if (size < 0) {
         return io_error();
     }
     if ((message.msg_flags & MSG_TRUNC) != 0) {
-        ++impl_->rejected;
+        ++rejected;
         return Error{ErrorCode::transport_oversize_frame};
     }
     if (size == 0) {
-        pollfd ready{impl_->fd, POLLRDHUP, 0};
+        pollfd eof_ready{fd, POLLRDHUP, 0};
         int status;
         do {
-            status = ::poll(&ready, 1, 0);
+            status = ::poll(&eof_ready, 1, 0);
         } while (status < 0 && errno == EINTR);
-        if (status >= 0 && (ready.revents & (POLLRDHUP | POLLHUP))) {
+        if (status >= 0 && (eof_ready.revents & (POLLRDHUP | POLLHUP))) {
             return closed_error();
         }
-        ++impl_->rejected;
+        ++rejected;
         return Error{ErrorCode::transport_malformed_frame};
     }
-    auto event = decode_input_record(std::span<const std::uint8_t>{buffer.data(),
-                                                                  static_cast<std::size_t>(size)});
+    return static_cast<std::size_t>(size);
+}
+
+} // namespace
+
+core::Result<InputEvent> InputEndpoint::receive(core::Milliseconds timeout) {
+    if (!impl_ || impl_->closed) {
+        return closed_error();
+    }
+    std::array<std::uint8_t, kInputRecordBytes> buffer{};
+    auto size = receive_raw_record(impl_->fd, buffer, timeout, impl_->rejected);
+    if (!size) {
+        return size.error();
+    }
+    auto event = decode_input_record(std::span<const std::uint8_t>{buffer.data(), size.value()});
     if (!event) {
         ++impl_->rejected;
         return event.error();
     }
     return event.value();
+}
+
+core::Result<std::uint64_t> InputEndpoint::receive_attachment_bind(core::Milliseconds timeout) {
+    if (!impl_ || impl_->closed) {
+        return closed_error();
+    }
+    std::array<std::uint8_t, kInputRecordBytes> buffer{};
+    auto size = receive_raw_record(impl_->fd, buffer, timeout, impl_->rejected);
+    if (!size) {
+        return size.error();
+    }
+    auto bound =
+        decode_input_bind_record(std::span<const std::uint8_t>{buffer.data(), size.value()});
+    if (!bound) {
+        ++impl_->rejected;
+        return bound.error();
+    }
+    return bound.value();
 }
 
 void InputEndpoint::close() noexcept {

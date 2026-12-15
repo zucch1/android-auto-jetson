@@ -534,6 +534,7 @@ struct RuntimeFixture final {
     std::uint64_t initial_wifi_grant{0};
     wr::ManagedVideoBroker managed_video_broker{};
     std::function<void()> on_mid_checkpoint{};
+    std::function<void()> on_before_screen_gate_open{};
     // The supervisor's keep predicate, set before start(): non-empty makes the run managed.
     std::function<bool(ipc::StateSnapshot, const std::optional<aa::trust::TransportIdentity>&)>
         keep_running{};
@@ -681,6 +682,7 @@ struct RuntimeFixture final {
             runtime->managed_video = &managed_video_broker;
         }
         runtime->on_mid_checkpoint_for_test = on_mid_checkpoint;
+        runtime->on_before_screen_gate_open_for_test = on_before_screen_gate_open;
         static const std::vector<proto::VideoProfile> offered_profiles{{1280, 720, 30}};
         runtime->offered_video_profiles = &offered_profiles;
         runtime->on_turn_for_test = [this](bool live) {
@@ -1034,6 +1036,17 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
         }
         mid_eof_fired.store(true);
     };
+    std::atomic<bool> arm_pre_open_reconnect{false};
+    std::atomic<bool> pre_open_reconnect_fired{false};
+    f.on_before_screen_gate_open = [&] {
+        if (!arm_pre_open_reconnect.exchange(false)) return;
+        // Synchronized interleaving: stale UI 1's real InputSender (still bound
+        // to attachment 1) reconnects and sends key events RIGHT BEFORE the
+        // gate opens for attachment 2.
+        (void)ui1_input.send(ipc::KeyEvent{66, false});
+        (void)ui1_input.send(ipc::KeyEvent{66, true});
+        pre_open_reconnect_fired.store(true);
+    };
 
     ASSERT_NO_FATAL_FAILURE(f.start());
     ASSERT_TRUE(f.backend->wait_authorized(1));
@@ -1053,6 +1066,7 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     const auto isock = ipc::InputSocketPath{(f.dir.path / "i.sock").string()};
     auto c1 = ipc::connect_video_consumer(vsock, {{}, ipc::current_uid(), aa::core::Milliseconds{2000}});
     ASSERT_TRUE(c1.has_value());
+    EXPECT_EQ(c1.value().attachment_generation(), 1ULL);
     ui1_video.emplace(std::move(c1.value()));
 
     const auto wait_focus = [&](proto::VideoFocusMode expected) {
@@ -1069,7 +1083,7 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     };
     ASSERT_TRUE(wait_focus(proto::VideoFocusMode::projected));
 
-    ui1_input.attach(isock, ipc::current_uid());
+    ui1_input.attach(isock, ipc::current_uid(), ui1_video->attachment_generation());
     ASSERT_TRUE(ui1_input.send(ipc::KeyEvent{66, true}).has_value());
     bool got_ui1_input = false;
     for (int i = 0; i < 20 && !got_ui1_input; ++i) {
@@ -1120,19 +1134,19 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     EXPECT_EQ(res.value().at("screen.retiring_attachment"), "1");
     EXPECT_EQ(res.value().at("screen.gate"), "closed");
 
-    // Real InputSender reconnect while closed: ui1_input sees EPIPE on the
-    // retired fd, reconnects to input.sock, and queues records right before
-    // reopen. None may survive into the reopened gate.
-    (void)ui1_input.send(ipc::KeyEvent{66, false});
-    std::this_thread::sleep_for(20ms);
-    (void)ui1_input.send(ipc::KeyEvent{66, true});
+    // Arm synchronized pre-open reconnect from stale UI 1 right before UI 2's
+    // gate opens. None of UI 1's reconnected records may survive into the
+    // reopened gate.
+    arm_pre_open_reconnect.store(true);
 
     // Confirm UI 1 retired, attach UI 2 (video): gate reopens with ZERO old
     // input events forwarded on channel 104 before UI 2 sends its own input.
     ASSERT_TRUE(f.consumer_client->confirm_screen_retired(42, screen_grant.value(), 1).has_value());
     auto ui2_video = ipc::connect_video_consumer(vsock, {{}, ipc::current_uid(), aa::core::Milliseconds{2000}});
     ASSERT_TRUE(ui2_video.has_value());
+    EXPECT_EQ(ui2_video.value().attachment_generation(), 2ULL);
     ASSERT_TRUE(wait_focus(proto::VideoFocusMode::projected));
+    EXPECT_TRUE(pre_open_reconnect_fired.load());
     ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::PingRequest{150, false, {}}).value()));
     bool saw_ping150 = false;
     bool saw_stale_reopen_input = false;
@@ -1150,7 +1164,7 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     EXPECT_FALSE(saw_stale_reopen_input);
 
     ipc::InputSender ui2_input;
-    ui2_input.attach(isock, ipc::current_uid());
+    ui2_input.attach(isock, ipc::current_uid(), ui2_video.value().attachment_generation());
     ASSERT_TRUE(ui2_input.send(ipc::KeyEvent{66, true}).has_value());
     bool got_ui2_input = false;
     for (int i = 0; i < 20 && !got_ui2_input; ++i) {

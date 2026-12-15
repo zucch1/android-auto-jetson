@@ -62,6 +62,9 @@ public:
         }
         if (!server.closed()) {
             server.set_prepare_shared_state(true);
+            if (serialized_ && !server.has_pending_handshake()) {
+                server.set_next_attachment_generation(next_attachment_);
+            }
             const bool was_pending = server.has_pending_handshake();
             auto accepted = server.accept_consumer(core::Milliseconds{0});
             if (accepted.has_value()) {
@@ -76,7 +79,11 @@ public:
                         ++generation_;
                         changed = true;
                     } else {
-                        const std::uint64_t id = next_attachment_++;
+                        const std::uint64_t stamped = accepted.value().attachment_generation();
+                        const std::uint64_t id = stamped != 0 ? stamped : next_attachment_++;
+                        if (id >= next_attachment_) {
+                            next_attachment_ = id + 1;
+                        }
                         if (connection_.has_value()) {
                             close_active_connection();
                             changed = true;

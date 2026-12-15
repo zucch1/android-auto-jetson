@@ -86,4 +86,44 @@ core::Result<InputEvent> decode_input_record(std::span<const std::uint8_t> recor
     return malformed();
 }
 
+void encode_input_bind_record(std::array<std::uint8_t, kInputRecordBytes>& record,
+                              std::uint64_t attachment_generation) noexcept {
+    std::span<std::uint8_t> out{record.data(), record.size()};
+    put(out, 0, kInputRecordMagic, 4);
+    put(out, 4, kInputProtocolVersion, 2);
+    put(out, 6, kInputRecordBytes, 2);
+    put(out, 8, kInputKindBind, 4);
+    put(out, 12, attachment_generation >> 32, 4);
+    put(out, 16, attachment_generation & 0xFFFFFFFFULL, 4);
+    put(out, 20, 0, 4);
+}
+
+core::Result<std::uint64_t>
+decode_input_bind_record(std::span<const std::uint8_t> record) noexcept {
+    if (record.size() < kInputRecordBytes) {
+        return malformed();
+    }
+    if (record.size() > kInputRecordBytes) {
+        return oversize();
+    }
+    if (get<4>(record, 0) != kInputRecordMagic || get<2>(record, 6) != kInputRecordBytes) {
+        return malformed();
+    }
+    if (get<2>(record, 4) != kInputProtocolVersion) {
+        return Error{ErrorCode::protocol_version_mismatch};
+    }
+    const auto kind = get<4>(record, 8);
+    const auto high = get<4>(record, 12);
+    const auto low = get<4>(record, 16);
+    const auto reserved = get<4>(record, 20);
+    if (kind != kInputKindBind || reserved != 0) {
+        return malformed();
+    }
+    const std::uint64_t generation = (high << 32) | low;
+    if (generation == 0) {
+        return malformed();
+    }
+    return generation;
+}
+
 } // namespace aa::ipc

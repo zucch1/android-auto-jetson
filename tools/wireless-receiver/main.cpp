@@ -443,9 +443,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                     }
                     sockets->wired_video_generation = gen;
                 }
-                (void)wired.sync_screen(service.screen_generation());
+                (void)wired.sync_screen(service.screen_generation(),
+                                        service.screen_active_attachment());
             } else {
-                if (!wired.sync_screen(service.screen_generation())) return;
+                if (!wired.sync_screen(service.screen_generation(), 0)) return;
                 if (sockets->wired_video_generation != 0 && wired.clear_video_client()) {
                     sockets->wired_video_generation = 0;
                 }

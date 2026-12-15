@@ -121,6 +121,15 @@ TEST(VideoCodec, LimitsRecordRoundTrip) {
     const auto bad = decode_limits_record(record);
     ASSERT_FALSE(bad);
     EXPECT_EQ(bad.error().code(), aa::ErrorCode::transport_malformed_frame);
+
+    // Managed server offers carry a 64-bit attachment generation in bytes 24..31.
+    constexpr std::uint64_t kAttachmentGen = 0x1122334455667788ULL;
+    encode_limits_record(record, offered, kAttachmentGen);
+    std::uint64_t decoded_gen = 0;
+    const auto managed = decode_limits_record(record, &decoded_gen);
+    ASSERT_TRUE(managed);
+    EXPECT_EQ(managed.value(), offered);
+    EXPECT_EQ(decoded_gen, kAttachmentGen);
 }
 
 TEST(VideoCodec, LimitsRecordRejectsOutOfRangeOffer) {
