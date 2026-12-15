@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "AdmissionEvents.hpp"
+#include "ManagedBluetooth.hpp"
 #include "ManagedVideo.hpp"
 #include "ManagedWifi.hpp"
 #include "Media.hpp"
@@ -77,6 +78,7 @@ struct Runtime final {
 
     tools::ScreenGate screen{};
     ManagedWifi* wifi{};
+    ManagedBluetooth* bluetooth{};
     bool retiring_wifi{};
     std::optional<Clock::time_point> baseline_pending_until_{};
 
@@ -284,10 +286,11 @@ struct Runtime final {
             report("session bus dispatch", step.error().code()); failed = true; stop_runtime(true);
         }
         if (wifi) wifi->monitor(*bus.service().resource_grants());
+        if (bluetooth) bluetooth->monitor(*bus.service().resource_grants());
         const auto state = bus.service().state();
         if (stopping || (keep_running && !keep_running(state, admitted))) {
             stopping = true;
-            if (wifi) {
+            if (wifi || bluetooth) {
                 retiring_wifi = true;
                 receiver.retire_wireless();
             } else if (auto* session = receiver.session()) session->request_stop();
@@ -473,7 +476,7 @@ struct Runtime final {
         if (!identity || bus.service().resource_grants()) admitted.reset();
         // Only the initial wait may retry under this StartSession. The
         // supervisor retires this generation when the runtime returns.
-        if (managed_session_established || (wifi && wifi->in_use())) {
+        if (managed_session_established || (wifi && wifi->in_use()) || (bluetooth && bluetooth->in_use())) {
             stop_runtime();
             return;
         }
@@ -490,6 +493,27 @@ struct Runtime final {
                 baseline_pending_until_.reset();
                 stop_runtime();
                 return Error{ErrorCode::session_illegal_transition};
+            }
+            if (bluetooth && !bluetooth->in_use()) {
+                const auto begun = bluetooth->begin(*grants, state.consumer);
+                if (!begun) {
+                    if (begun.error().code() == ErrorCode::timeout) {
+                        const auto now = Clock::now();
+                        if (!baseline_pending_until_) {
+                            baseline_pending_until_ = now + std::chrono::seconds{5};
+                        }
+                        if (now < *baseline_pending_until_) {
+                            retry = now + std::chrono::milliseconds{100};
+                            return {};
+                        }
+                        baseline_pending_until_.reset();
+                        bluetooth->lost(*grants, "helper_unavailable");
+                        return Error{ErrorCode::helper_unavailable};
+                    }
+                    baseline_pending_until_.reset();
+                    return begun.error();
+                }
+                baseline_pending_until_.reset();
             }
         }
         // reconnect() stops the previous epoch and settles its denial before contacting the helper.
@@ -617,7 +641,7 @@ struct Runtime final {
                     if (!begun) { report("AP handoff begin", begun.error().code()); defer(); }
                 } else retry = Clock::now() + std::chrono::milliseconds{250};
             }
-            if (wifi && stopping) break;
+            if ((wifi || bluetooth) && stopping) break;
             pending_link_error_.reset();
             const auto polled = [&] {
                 in_poll_ = true;
@@ -679,6 +703,7 @@ struct Runtime final {
         media.audio.stop();
         receiver.stop();
         if (wifi) wifi->stopped(*bus.service().resource_grants());
+        if (bluetooth) bluetooth->stopped(*bus.service().resource_grants());
         if (bus.service().resource_grants()) {
             if (managed_video) managed_video->retire_active();
             close_input_endpoint();

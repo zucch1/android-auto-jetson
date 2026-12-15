@@ -23,10 +23,16 @@ int main(int argc, char **argv) {
         ::unsetenv("G_DBUS_DEBUG");
         std::cerr << "system-helper: ignoring G_DBUS_DEBUG; GDBus message logging would expose secrets\n";
     }
+    bool managed_fixture = false;
+    int effective_argc = argc;
+    if (effective_argc >= 5 && std::string{argv[effective_argc - 1]} == "--managed") {
+        managed_fixture = true;
+        --effective_argc;
+    }
     const bool fixture =
-        (argc == 4 || argc == 5 || (argc == 6 && std::string{argv[4]} == "--combined")) &&
+        (effective_argc == 4 || effective_argc == 5 || (effective_argc == 6 && std::string{argv[4]} == "--combined")) &&
         std::string{argv[1]} == "--private-bus" && ::getuid() != 0 && ::getuid() == ::geteuid();
-    if (argc != 1 && !fixture)
+    if ((argc != 1 || managed_fixture) && !fixture)
         return 2;
     const std::string directory = fixture ? argv[3] : "/etc/android-auto-receiver";
     const auto policy = aa::helper::IdentityPolicy::load(
@@ -41,7 +47,7 @@ int main(int argc, char **argv) {
     std::unique_ptr<aa::helper::BluezBackend> bluetooth;
     // Explicit standalone fixture modes keep absent capabilities unavailable.
     // Production always constructs both real adapters.
-    if (!fixture || argc >= 5) {
+    if (!fixture || effective_argc >= 5) {
         const auto provision = aa::helper::nm::load_policy(directory, fixture ? ::getuid() : 0);
         if (!provision) {
             std::cerr << "system-helper: invalid ap.conf; explicitly confirm jurisdiction\n";
@@ -49,12 +55,12 @@ int main(int argc, char **argv) {
         }
         ap = std::make_unique<aa::helper::nm::Backend>(
             provision.value(), bus_address,
-            fixture ? aa::helper::nm::private_commands(argv[argc - 1])
+            fixture ? aa::helper::nm::private_commands(argv[effective_argc - 1])
                     : aa::helper::nm::production_commands());
     }
-    if (!fixture || argc != 5) {
+    if (!fixture || effective_argc != 5) {
         bluetooth = std::make_unique<aa::helper::BluezBackend>(bus_address, std::chrono::steady_clock::now,
-            fixture ? directory : "/var/lib/aa-system-helper", fixture ? ::getuid() : 0);
+            fixture ? directory : "/var/lib/aa-system-helper", fixture ? ::getuid() : 0, managed_fixture);
         if (!bluetooth->available()) {
             const auto why = bluetooth->state_error();
             std::cerr << "system-helper: bluetooth unavailable: "

@@ -56,6 +56,8 @@ struct ApprovedPhone final {
     core::PhoneId phone_id{};
     TransportIdentity identity{};
     IdentityStrength strength{IdentityStrength::opaque};
+    std::uint64_t adoption_marker{0};
+    bool adoption_pending{false};
 
     [[nodiscard]] friend bool operator==(const ApprovedPhone&, const ApprovedPhone&) noexcept =
         default;
@@ -135,6 +137,21 @@ public:
     // Explicit weaker grant: any device presenting the same descriptors on this
     // port will match (on this port ONLY; never widened to other ports). Normal pairing never calls this API.
     [[nodiscard]] core::Result<core::PhoneId> approve_port_only(const WiredIdentity& identity);
+
+    // Managed-mode adoption (§4.2): persists a new wireless record tagged with
+    // the single-use adoption marker and adoption_pending=true (invisible to
+    // lookup/ListPhones/StartSession until finalize_adopted). Refuses if already
+    // present (committed or pending) so an older row never satisfies a commit.
+    [[nodiscard]] core::Result<core::PhoneId> approve_adopted(const WirelessIdentity& identity,
+                                                              std::uint64_t adoption_marker);
+    // Durably clears adoption_pending once the helper commit point has landed.
+    [[nodiscard]] core::Result<void> finalize_adopted(core::PhoneId phone,
+                                                      std::uint64_t adoption_marker);
+    [[nodiscard]] std::vector<ApprovedPhone> pending_adoptions() const;
+
+    // Managed-mode LookupPhone (§4.2): returns the approved PhoneId for an
+    // exact wireless identity, or PhoneId{0} when not approved or still pending.
+    [[nodiscard]] core::Result<core::PhoneId> lookup_wireless(const WirelessIdentity& identity) const;
 
     // ForgetPhone path: revoke by phone id, persist the removal.
     // Equivalent to apply_forget(p, write_prepared(p)) for p = prepare_forget(phone).

@@ -161,6 +161,20 @@ public:
     virtual bool same_wireless_identity(const helper::PeerIdentity& a,
                                         const helper::PeerIdentity& b) const { return a == b; }
     virtual std::optional<helper::PeerIdentity> wireless_identity(core::PhoneId) const { return std::nullopt; }
+    virtual core::Result<core::PhoneId> lookup_wireless(const helper::PeerIdentity&) const {
+        return core::PhoneId{0};
+    }
+    struct PendingAdoption final {
+        core::PhoneId phone{};
+        helper::PeerIdentity peer{};
+        std::uint64_t marker{};
+    };
+    virtual core::Result<core::PhoneId> adopt_wireless(const helper::PeerIdentity&, std::uint64_t) {
+        return Error{ErrorCode::trust_rejected};
+    }
+    virtual core::Result<void> finalize_adopted(core::PhoneId, std::uint64_t) { return {}; }
+    virtual std::vector<PendingAdoption> pending_adoptions() const { return {}; }
+    virtual core::Result<void> retract_adopted(core::PhoneId phone) { return forget(phone); }
     // Every approved wireless identity (the bond authority sent to the helper's reconciliation);
     // nullopt when the store is unusable, so nothing is reconciled and the helper stays fail-closed.
     virtual std::optional<std::vector<helper::PeerIdentity>> approved_wireless() const { return std::nullopt; }
@@ -445,6 +459,15 @@ public:
     [[nodiscard]] core::Result<void> cancel_phone_pairing(const BusName& caller,
                                                           core::PairingRequestId request);
     [[nodiscard]] core::Result<void> forget_phone(const BusName& caller, core::PhoneId phone);
+    // Managed Bluetooth (1.20.0, docs/resource-handoff.md §4.2): adopt an
+    // infotainment-paired bond and look up an already-approved phone by exact
+    // (address, adapter) without exposing raw addresses in signals or logs.
+    [[nodiscard]] core::Result<core::PhoneId> adopt_bonded_phone(const BusName& caller,
+                                                                 std::string_view address,
+                                                                 std::string_view adapter);
+    [[nodiscard]] core::Result<core::PhoneId> lookup_phone(const BusName& caller,
+                                                           std::string_view address,
+                                                           std::string_view adapter);
     [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> list_phones(
         const BusName& caller);
     [[nodiscard]] core::Result<std::string> pairing_outcome(const BusName& caller,
@@ -523,6 +546,7 @@ private:
     // cheap owner/set check per second that reconciles a reappeared helper. A success resolves
     // every revocation record's bond leg whose identity the store no longer approves.
     void reconcile_bonds();
+    bool recover_pending_adoptions();
     void request_reconcile() { reconcile_due_ = true; next_reconcile_ = std::chrono::steady_clock::time_point::min(); }
     bool reconcile_enrolment(core::PairingRequestId, bool bond_recorded);
     void advance_enrolment();
@@ -579,6 +603,7 @@ private:
     std::vector<CompletedRevocation> completed_revocations_;
     std::size_t source_retry_cursor_{0};
     std::uint64_t next_ap_sequence_{1};
+    std::uint64_t next_adoption_request_{1};
     bool reconcile_due_{true};
     bool reconcile_failing_{};
     std::uint64_t reconcile_unadmitted_{};

@@ -74,6 +74,8 @@ enum class ControlMethod {
     start_session,
     list_attached_phones,
     confirm_screen_retired,
+    adopt_bonded_phone,
+    lookup_phone,
 };
 
 // Stable wire names (the D-Bus introspection contract).
@@ -131,6 +133,8 @@ enum class ControlMethod {
     case ControlMethod::start_session: return "StartSession";
     case ControlMethod::list_attached_phones: return "ListAttachedPhones";
     case ControlMethod::confirm_screen_retired: return "ConfirmScreenRetired";
+    case ControlMethod::adopt_bonded_phone: return "AdoptBondedPhone";
+    case ControlMethod::lookup_phone: return "LookupPhone";
     }
     return {};
 }

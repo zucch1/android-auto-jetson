@@ -98,5 +98,23 @@ public:
     virtual core::Result<std::optional<PeerIdentity>> prepare(core::ConsumerId, core::PairingRequestId) {
         return std::optional<PeerIdentity>{};
     }
+    // Managed adoption of an infotainment-paired bond (docs/resource-handoff.md §4.2).
+    virtual core::Result<std::uint64_t> prepare_adopt(core::ConsumerId, core::PairingRequestId,
+                                                      const PeerIdentity&) {
+        return Error{ErrorCode::helper_rejected};
+    }
+    virtual core::Result<void> provisional_adopt(core::ConsumerId, core::PairingRequestId, std::uint64_t) {
+        return Error{ErrorCode::helper_rejected};
+    }
+    virtual core::Result<void> commit_adopt(core::ConsumerId, core::PairingRequestId,
+                                            std::uint64_t, std::uint64_t) {
+        return Error{ErrorCode::helper_rejected};
+    }
+    virtual core::Result<void> abort_adopt(core::ConsumerId, core::PairingRequestId, std::uint64_t) {
+        return {};
+    }
+    virtual core::Result<bool> adopt_committed(const PeerIdentity&) {
+        return Error{ErrorCode::helper_rejected};
+    }
 };
 } // namespace aa::helper

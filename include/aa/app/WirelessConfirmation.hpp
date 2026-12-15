@@ -46,6 +46,31 @@ public:
         if (deferred_) return Error{ErrorCode::helper_rejected};
         return target_.prepare(generation, source);
     }
+    core::Result<std::uint64_t> prepare_adopt(core::ConsumerId generation, core::PairingRequestId request,
+                                              const helper::PeerIdentity& peer) override {
+        flush();
+        if (deferred_) return Error{ErrorCode::helper_rejected};
+        return target_.prepare_adopt(generation, request, peer);
+    }
+    core::Result<void> provisional_adopt(core::ConsumerId generation, core::PairingRequestId request,
+                                         std::uint64_t token) override {
+        flush();
+        if (deferred_) return Error{ErrorCode::helper_rejected};
+        return target_.provisional_adopt(generation, request, token);
+    }
+    core::Result<void> commit_adopt(core::ConsumerId generation, core::PairingRequestId request,
+                                    std::uint64_t token, std::uint64_t stored_marker) override {
+        flush();
+        if (deferred_) return Error{ErrorCode::helper_rejected};
+        return target_.commit_adopt(generation, request, token, stored_marker);
+    }
+    core::Result<void> abort_adopt(core::ConsumerId generation, core::PairingRequestId request,
+                                   std::uint64_t token) override {
+        return target_.abort_adopt(generation, request, token);
+    }
+    core::Result<bool> adopt_committed(const helper::PeerIdentity& peer) override {
+        return target_.adopt_committed(peer);
+    }
     core::Result<helper::PairingComparison> comparison(core::ConsumerId generation,
                                                         core::PairingRequestId source) override {
         flush();

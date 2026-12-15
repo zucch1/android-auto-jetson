@@ -10,7 +10,7 @@ public:
     using Now = std::function<std::chrono::steady_clock::time_point()>;
     explicit BluezBackend(const std::string& bus_address, Now now = std::chrono::steady_clock::now,
                           const std::string& state_directory = "/var/lib/aa-system-helper",
-                          std::uint32_t state_owner = 0);
+                          std::uint32_t state_owner = 0, bool managed_mode = false);
     ~BluezBackend() override;
     bool available() const;
     core::Result<bool> bond_confirmed() override;
@@ -21,6 +21,12 @@ public:
     core::Result<void> respond_comparison(ComparisonResponse) override;
     // Why persistent managed-bond state was rejected at startup; empty when it loaded.
     std::string state_error() const;
+    BluetoothBaseline bluetooth_baseline() override;
+    core::Result<std::uint64_t> prepare_adopt(const std::string&, Source, const PeerIdentity&) override;
+    core::Result<void> provisional_adopt(const std::string&, Source, std::uint64_t) override;
+    core::Result<void> commit_adopt(const std::string&, Source, std::uint64_t, std::uint64_t) override;
+    core::Result<void> abort_adopt(const std::string&, Source, std::uint64_t) override;
+    core::Result<bool> adopt_committed(const PeerIdentity&) override;
     core::Result<State> apply(Action, std::uint32_t) override;
     core::Result<ObservedPeer> observe() override;
     core::Result<ObservedPeer> observe_named(const PeerIdentity&) override;

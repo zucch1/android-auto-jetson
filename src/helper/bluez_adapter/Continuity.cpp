@@ -17,6 +17,7 @@ void BluezBackend::Impl::lost_path(const std::string& path) {
         park(); reject_comparison(); release_window(); allowed.reset(); acknowledged = false;
     }
     if (connected && matches(*connected)) retire(handoff_handle, HandoffFailure::eligibility);
+    if (adoption && matches(adoption->observed)) clear_adoption();
 }
 void BluezBackend::Impl::watch_continuity() {
     removal_subscription = g_dbus_connection_signal_subscribe(bus, nullptr,

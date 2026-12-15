@@ -41,7 +41,7 @@ get_property(host_tests DIRECTORY PROPERTY TESTS)
 #   tmpdir: the TMPDIR socket budget
 #   xdg-runtime: XDG_RUNTIME_DIR must be a private 0700 directory
 set(aa_preflight_build_consumers
-    "^system_helper_(bluez_lifecycle_unregister|bluez_runtime|bond_restart|composed_runtime|enrolment_retirement)$"
+    "^system_helper_(bluez_lifecycle_unregister|bluez_runtime|bond_restart|composed_runtime|enrolment_retirement|managed_bluetooth_runtime)$"
     "^system_helper_(lifecycle_[A-Za-z]+|nm_ap_private_bus|nm_startup_private_bus|private_bus|security|several_bonds)$"
     "^system_helper_retirement_budget_(703|durable|stderr_[a-z]+)$"
     "^wireless_e2e_composed_[a-z_]+$" "^wireless_recovery_(ApOnly|R[0-9]+|ReconnectRetires)$")
@@ -102,7 +102,7 @@ foreach(test IN LISTS host_tests)
     if(test MATCHES "^(system_helper_retirement_budget_|system_helper_bluez_lifecycle_|system_helper_lifecycle_)" OR
        test MATCHES "^wireless_e2e_composed_" OR
        (test MATCHES "^wireless_recovery_" AND NOT test MATCHES "_qa_gates(_[0-9]+)?$") OR
-       test MATCHES "^(system_helper_bluez_runtime|system_helper_composed_runtime|system_helper_enrolment_retirement)$" OR
+       test MATCHES "^(system_helper_bluez_runtime|system_helper_composed_runtime|system_helper_enrolment_retirement|system_helper_managed_bluetooth_runtime)$" OR
        test MATCHES "^(system_helper_nm_ap_private_bus|system_helper_security|system_helper_private_bus)$")
         set_tests_properties("${test}" PROPERTIES RUN_SERIAL TRUE)
     endif()

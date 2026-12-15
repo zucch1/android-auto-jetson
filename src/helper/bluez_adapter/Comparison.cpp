@@ -4,6 +4,7 @@
 
 namespace aa::helper {
 core::Result<bool> BluezBackend::bond_confirmed() {
+    if (impl_->managed_mode) return Error{ErrorCode::helper_rejected};
     impl_->pump();
     if (!impl_->allowed) return Error{ErrorCode::helper_rejected};
     const auto captured = *impl_->allowed;
@@ -16,6 +17,7 @@ core::Result<bool> BluezBackend::bond_confirmed() {
 // changes; the journal entry written when the window opened stays, so after a receiver exit (or a
 // helper restart) the receiver's next reconciliation decides. Not admitted; never removed (#136).
 core::Result<void> BluezBackend::acknowledge_bond() {
+    if (impl_->managed_mode) return Error{ErrorCode::helper_rejected};
     const auto bonded = bond_confirmed();
     if (!bonded) return bonded.error();
     if (!bonded.value() || !impl_->allowed) return Error{ErrorCode::helper_rejected};
@@ -29,6 +31,7 @@ core::Result<void> BluezBackend::acknowledge_bond() {
 // journal entry kept, and parked in `awaiting` when the window closes (no services), because the
 // receiver's approval may already be durable. The receiver's next reconciliation decides.
 core::Result<void> BluezBackend::commit_bond() {
+    if (impl_->managed_mode) return Error{ErrorCode::helper_rejected};
     if (!impl_->acknowledged || !impl_->allowed) return Error{ErrorCode::helper_rejected};
     const auto identity = impl_->allowed->device.identity;
     const auto bonded = bond_confirmed();
@@ -56,6 +59,7 @@ void BluezBackend::Impl::reject_comparison() {
     g_object_unref(invocation);
 }
 core::Result<PairingComparison> BluezBackend::comparison() {
+    if (impl_->managed_mode) return Error{ErrorCode::helper_rejected};
     impl_->pump();
     if (!impl_->comparison) return Error{ErrorCode::helper_rejected};
     const auto captured = *impl_->comparison;
@@ -67,6 +71,7 @@ core::Result<PairingComparison> BluezBackend::comparison() {
     return captured.value;
 }
 core::Result<void> BluezBackend::respond_comparison(ComparisonResponse response) {
+    if (impl_->managed_mode) return Error{ErrorCode::helper_rejected};
     const auto current = comparison();
     if (!current || current.value().id != response.id) return Error{ErrorCode::helper_rejected};
     if (!response.accept) { impl_->close_admission(); return {}; }

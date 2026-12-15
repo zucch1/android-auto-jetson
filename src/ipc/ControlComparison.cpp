@@ -129,6 +129,7 @@ core::Result<std::map<std::string, std::string>> ControlService::pairing_compari
     if (!active) return active.error();
     const auto admitted = admit(caller, active.value());
     if (!admitted) return admitted.error();
+    if (grants_) return Error{ErrorCode::session_illegal_transition};
     if (!confirmation_ || !open_pairing_ || open_pairing_->request != request || !open_pairing_->peer ||
         now() >= open_pairing_->deadline) return Error{ErrorCode::trust_rejected};
     const auto value = confirmation_->comparison(active.value().consumer, request);
@@ -162,6 +163,7 @@ core::Result<void> ControlService::respond_pairing_comparison(const BusName& cal
     if (!active) return active.error();
     const auto admitted = admit(caller, active.value());
     if (!admitted) return admitted.error();
+    if (grants_) return Error{ErrorCode::session_illegal_transition};
     if (!confirmation_ || !open_pairing_ || open_pairing_->request != request || !response.id ||
         open_pairing_->presented_comparison != response.id || !open_pairing_->peer ||
         phones_.pairing_wireless_identity(request) != open_pairing_->peer ||

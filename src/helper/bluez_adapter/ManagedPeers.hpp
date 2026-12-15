@@ -47,4 +47,41 @@ private:
     std::string reason_;
     std::vector<PeerIdentity> peers_;
 };
+
+// Durable journal of managed-mode adoption intents (docs/resource-handoff.md §4.2).
+// Phase::provisional ('P'): not committed; any crash/abort rolls back (restores prior
+// revocation if was_revoked, removes any stray managed entry, drops intent).
+// Phase::committed ('C'): single commit point landed; any crash rolls forward into
+// managed-bonds, clears revocation history, then drops intent.
+class ProvisionalAdoptions {
+public:
+    enum class Phase : char { provisional = 'P', committed = 'C' };
+    struct Entry {
+        PeerIdentity peer;
+        std::uint64_t token{};
+        Phase phase{Phase::provisional};
+        bool was_revoked{};
+        friend bool operator==(const Entry&, const Entry&) = default;
+    };
+    explicit ProvisionalAdoptions(std::string directory, std::uint32_t owner = 0,
+                                  std::string file = "provisional-adoptions");
+    bool valid() const { return valid_; }
+    const std::string& reason() const { return reason_; }
+    bool contains(const PeerIdentity&) const;
+    bool matches(const PeerIdentity&, std::uint64_t token, Phase phase = Phase::provisional) const;
+    bool remember(const PeerIdentity&, std::uint64_t token, bool was_revoked);
+    bool mark_committed(const PeerIdentity&, std::uint64_t token);
+    bool forget(const PeerIdentity&);
+    const std::vector<Entry>& entries() const { return entries_; }
+private:
+    bool replace(int directory, const std::vector<Entry>&);
+    bool sync_directory(int dir_fd);
+    std::string directory_;
+    std::string file_;
+    std::uint32_t owner_;
+    bool valid_{};
+    bool durable_{true};
+    std::string reason_;
+    std::vector<Entry> entries_;
+};
 }

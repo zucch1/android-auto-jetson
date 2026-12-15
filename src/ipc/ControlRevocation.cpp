@@ -52,6 +52,15 @@ void ControlService::retire_acknowledged_pairing(core::ConsumerId consumer, core
 }
 void ControlService::reconcile_bonds() {
     next_reconcile_ = now() + std::chrono::seconds{1};
+    // Defer authoritative reconciliation while any pending adoption outcome cannot be
+    // durably resolved: sending an approved set omitting a helper-committed but locally
+    // unfinalized phone would demote it into revoked-bonds.
+    if (!recover_pending_adoptions()) {
+        reconcile_due_ = true;
+        if (!reconcile_failing_) events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "bond_reconcile_pending", 0});
+        reconcile_failing_ = true;
+        return;
+    }
     const auto approved = phones_.approved_wireless();
     if (!approved) return;  // unusable store: no authority to send; the helper stays fail-closed
     const auto result = confirmation_->reconcile_bonds(*approved, reconcile_due_);

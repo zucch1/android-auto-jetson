@@ -26,7 +26,11 @@ TEST(HelperSchema, ComposedContractPreservesNarrowApAndPeerMethods) {
     for (auto** method = node->interfaces[0]->methods; *method; ++method)
         EXPECT_TRUE(actual.emplace((*method)->name, Signatures{signature((*method)->in_args), signature((*method)->out_args)}).second);
     const std::map<std::string, Signatures> expected{
-        {"GetBaselineV1", {"", "ut"}}, {"Issue", {"ttuu", "ut"}}, {"Execute", {"uut", "ut"}}, {"Invalidate", {"tt", "ut"}},
+        {"GetBaselineV1", {"", "ut"}}, {"GetBluetoothBaselineV1", {"", "ut"}},
+        {"PrepareAdoptPeerV1", {"ttss", "ut"}}, {"ProvisionalAdoptPeerV1", {"ttt", "ut"}},
+        {"CommitAdoptPeerV1", {"tttt", "ut"}}, {"AbortAdoptPeerV1", {"ttt", "ut"}},
+        {"AdoptCommittedV1", {"ss", "ut"}},
+        {"Issue", {"ttuu", "ut"}}, {"Execute", {"uut", "ut"}}, {"Invalidate", {"tt", "ut"}},
         {"RevokeAP1", {"t", "ut"}}, {"PollPeerV1", {"", "utss"}}, {"PollNamedPeerV1", {"ss", "utss"}}, {"BindPeerV1", {"ttt", "ut"}},
         {"ReconnectPeerV1", {"t", "ut"}}, {"RevokePeerV1", {"ss", "ut"}},
         {"PollBootstrapV1", {"tt", "utssu"}}, {"GetBootstrapWaitV1", {"tt", "ut"}},

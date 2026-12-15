@@ -62,6 +62,13 @@ std::string write_store(const ParsedStore& store) {
         append_json_string(out, strength_name(strength_of(phone.identity)));
         out += ",\"identity\":";
         write_identity(out, phone.identity);
+        if (phone.adoption_marker != 0) {
+            out += ",\"adoption_marker\":";
+            out += std::to_string(phone.adoption_marker);
+            if (phone.adoption_pending) {
+                out += ",\"adoption_pending\":1";
+            }
+        }
         out += "}";
     }
     out += "]}";

@@ -31,7 +31,7 @@ private:
 };
 bool valid_action(std::uint32_t value) {
     return value >= static_cast<std::uint32_t>(Action::acquire_ap) &&
-           value <= static_cast<std::uint32_t>(Action::close_pairing);
+           value <= static_cast<std::uint32_t>(Action::profile_status);
 }
 }
 struct BusService::Impl {
@@ -185,6 +185,57 @@ struct BusService::Impl {
                 const auto proof = helper.baseline(message.sender, Clock::now());
                 result = proof ? core::Result<std::uint64_t>{static_cast<std::uint64_t>(proof.value())}
                                : core::Result<std::uint64_t>{proof.error()};
+            } else if (message.member == "GetBluetoothBaselineV1" && message.signature.empty() && body.done()) {
+                const auto proof = helper.bluetooth_baseline(message.sender);
+                result = proof ? core::Result<std::uint64_t>{static_cast<std::uint64_t>(proof.value())}
+                               : core::Result<std::uint64_t>{proof.error()};
+            } else if (message.member == "PrepareAdoptPeerV1" && message.signature == "ttss") {
+                const auto generation = body.read_u64();
+                const auto request = body.read_u64();
+                const auto address = body.read_string();
+                const auto adapter = body.read_string();
+                if (generation && request && address && adapter && body.done() &&
+                    address.value().size() <= 64 && adapter.value().size() <= 64) {
+                    result = helper.prepare_adopt(message.sender, {generation.value(), request.value()},
+                                                  {address.value(), adapter.value()});
+                }
+            } else if (message.member == "ProvisionalAdoptPeerV1" && message.signature == "ttt") {
+                const auto generation = body.read_u64();
+                const auto request = body.read_u64();
+                const auto token = body.read_u64();
+                if (generation && request && token && body.done()) {
+                    const auto ok = helper.provisional_adopt(message.sender, {generation.value(), request.value()},
+                                                             token.value());
+                    result = ok ? core::Result<std::uint64_t>{0} : core::Result<std::uint64_t>{ok.error()};
+                }
+            } else if (message.member == "CommitAdoptPeerV1" && message.signature == "tttt") {
+                const auto generation = body.read_u64();
+                const auto request = body.read_u64();
+                const auto token = body.read_u64();
+                const auto marker = body.read_u64();
+                if (generation && request && token && marker && body.done()) {
+                    const auto ok = helper.commit_adopt(message.sender, {generation.value(), request.value()},
+                                                        token.value(), marker.value());
+                    result = ok ? core::Result<std::uint64_t>{0} : core::Result<std::uint64_t>{ok.error()};
+                }
+            } else if (message.member == "AbortAdoptPeerV1" && message.signature == "ttt") {
+                const auto generation = body.read_u64();
+                const auto request = body.read_u64();
+                const auto token = body.read_u64();
+                if (generation && request && token && body.done()) {
+                    const auto ok = helper.abort_adopt(message.sender, {generation.value(), request.value()},
+                                                       token.value());
+                    result = ok ? core::Result<std::uint64_t>{0} : core::Result<std::uint64_t>{ok.error()};
+                }
+            } else if (message.member == "AdoptCommittedV1" && message.signature == "ss") {
+                const auto address = body.read_string();
+                const auto adapter = body.read_string();
+                if (address && adapter && body.done() &&
+                    address.value().size() <= 64 && adapter.value().size() <= 64) {
+                    const auto committed = helper.adopt_committed(message.sender, {address.value(), adapter.value()});
+                    result = committed ? core::Result<std::uint64_t>{committed.value() ? 1U : 0U}
+                                       : core::Result<std::uint64_t>{committed.error()};
+                }
             } else if (message.member == "Execute" && message.signature == "uut") {
                 const auto action = body.read_u32();
                 const auto channel = body.read_u32();

@@ -113,6 +113,10 @@ public:
         std::uint64_t incarnation, std::uint64_t barrier);
     [[nodiscard]] core::Result<void> confirm_screen_retired(
         std::uint64_t incarnation, std::uint64_t number, std::uint64_t attachment);
+    [[nodiscard]] core::Result<core::PhoneId> adopt_bonded_phone(
+        std::string_view address, std::string_view adapter);
+    [[nodiscard]] core::Result<core::PhoneId> lookup_phone(
+        std::string_view address, std::string_view adapter);
     [[nodiscard]] core::Result<void> request_bus_name(const BusName& name);
 
     // 1.13.0 (sensor.location). Empty map clears the fix. Never log these fields.

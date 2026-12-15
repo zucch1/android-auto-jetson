@@ -130,6 +130,10 @@ if(NOT CMAKE_CROSSCOMPILING)
         "${CMAKE_SOURCE_DIR}/tests/helper/bluez_runtime.py" "${CMAKE_BINARY_DIR}")
     set_tests_properties(system_helper_bluez_runtime PROPERTIES
         TIMEOUT 120 RESOURCE_LOCK aa_wireless_composed LABELS "system_helper;wireless_e2e")
+    add_test(NAME system_helper_managed_bluetooth_runtime COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_SOURCE_DIR}/tests/helper/managed_bluetooth_runtime.py" "${CMAKE_BINARY_DIR}")
+    set_tests_properties(system_helper_managed_bluetooth_runtime PROPERTIES
+        TIMEOUT 120 RESOURCE_LOCK aa_wireless_composed LABELS "system_helper;wireless_e2e")
     add_test(NAME system_helper_enrolment_retirement COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/helper/enrolment_retirement.py" "${CMAKE_BINARY_DIR}")
     set_tests_properties(system_helper_enrolment_retirement PROPERTIES TIMEOUT 300)
@@ -158,7 +162,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_link_options(aa_bluez_startup_test PRIVATE
         -Wl,--wrap=g_get_monotonic_time -Wl,--wrap=g_dbus_address_get_stream_finish
         -Wl,--wrap=g_dbus_connection_new_finish -Wl,--wrap=g_dbus_connection_close_finish
-        -Wl,--wrap=g_socket_new_from_fd)
+        -Wl,--wrap=g_socket_new_from_fd -Wl,--wrap=g_dbus_connection_call_sync)
     add_test(NAME bluez_startup_contract COMMAND dbus-run-session -- $<TARGET_FILE:aa_bluez_startup_test>)
     set_tests_properties(bluez_startup_contract PROPERTIES TIMEOUT 20)
     add_test(NAME system_helper_cross_smoke_configuration COMMAND "${CMAKE_COMMAND}"

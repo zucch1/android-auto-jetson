@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.19.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.20.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -429,6 +429,21 @@
       <arg name="incarnation" type="t" direction="in"/>
       <arg name="number" type="t" direction="in"/>
       <arg name="attachment" type="t" direction="in"/>
+    </method>
+
+    <!-- 1.20.0 (#269, §4.2). Managed, active consumer only. Adopts a phone
+         infotainment already paired and bonded (requires a live bluetooth grant
+         and exact uppercase MACs); LookupPhone returns the approved phone_id
+         or 0 without exposing raw addresses in signals or logs. -->
+    <method name="AdoptBondedPhone">
+      <arg name="address" type="s" direction="in"/>
+      <arg name="adapter" type="s" direction="in"/>
+      <arg name="phone_id" type="t" direction="out"/>
+    </method>
+    <method name="LookupPhone">
+      <arg name="address" type="s" direction="in"/>
+      <arg name="adapter" type="s" direction="in"/>
+      <arg name="phone_id" type="t" direction="out"/>
     </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->

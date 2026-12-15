@@ -36,7 +36,8 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
                             Runtime::Clock::time_point deadline, ipc::VideoServer& video,
                             ipc::InputServer& input, WirelessKeep keep_running = {},
                             ManagedVideoBroker* managed_video = nullptr,
-                            WirelessAudioLifecycle* audio_lifecycle = nullptr, ManagedWifi* wifi = nullptr) {
+                            WirelessAudioLifecycle* audio_lifecycle = nullptr, ManagedWifi* wifi = nullptr,
+                            ManagedBluetooth* bluetooth = nullptr) {
     WirelessAudioLifecycle local_lifecycle;
     auto& lifecycle = audio_lifecycle != nullptr ? *audio_lifecycle : local_lifecycle;
     auto startup = start_wireless_audio_ready(
@@ -184,6 +185,7 @@ int run_wireless_projection(const Options& options, app::WirelessReceiver& recei
     runtime.keep_running = std::move(keep_running);
     runtime.managed_video = managed_video;
     runtime.wifi = wifi;
+    runtime.bluetooth = bluetooth;
     runtime.offered_video_profiles = &offered_profiles;
     log_line("{\"event\":\"ready\",\"state\":\"waiting_for_consumer\"}");
     return runtime.run();
@@ -386,9 +388,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         [&] { return runtime_settings.session_generation(); }}};
     policy.apply = &live_apply;
     ManagedWifi wifi{helper};
+    ManagedBluetooth bluetooth{helper};
+    ManagedResourceHooks resource_hooks{&wifi, &bluetooth};
     auto bus = ipc::ControlBusService::start({ipc::current_uid(), true, mode_policy},
         {ids, phones, &receiver.confirmation(),
-         projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night, &wifi});
+         projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night, &resource_hooks});
     if (!bus) {
         report("session control bus", bus.error().code());
         return 3;
@@ -523,7 +527,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             return run_wireless_projection(options, receiver, helper, bus.value(), named,
                                            deadline, sockets->video, sockets->input, keep,
                                            &sockets->video_broker, &wireless_audio,
-                                           bus.value().service().resource_grants() ? &wifi : nullptr);
+                                           bus.value().service().resource_grants() ? &wifi : nullptr,
+                                           bus.value().service().resource_grants() ? &bluetooth : nullptr);
         },
         [live_receiver] { return !live_receiver->session() && !live_receiver->bootstrapping(); },
         [&] { sockets.reset(); },
@@ -598,7 +603,10 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     supervisor_ptr = &supervisor;
     log_line("{\"event\":\"ready\",\"state\":\"pairing_only\"}");
     while (running.load() && Runtime::Clock::now() < deadline) {
-        if (auto* grants = bus.value().service().resource_grants()) wifi.poll(*grants);
+        if (auto* grants = bus.value().service().resource_grants()) {
+            wifi.poll(*grants);
+            bluetooth.poll(*grants);
+        }
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - Runtime::Clock::now()).count();
         const std::int64_t slice_cap =

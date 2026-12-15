@@ -109,7 +109,10 @@ Decision ApprovedPhoneStore::lookup(const PhoneIdentity& identity) const {
     if (!usable_ || !usable_key(identity)) {
         return Decision::unknown;  // fail closed
     }
-    return index_of_key(identity.key).has_value() ? Decision::approved : Decision::unknown;
+    const auto index = index_of_key(identity.key);
+    return (index.has_value() && !phones_[index.value()].adoption_pending)
+               ? Decision::approved
+               : Decision::unknown;
 }
 
 core::Result<void> ApprovedPhoneStore::approve_once(const PhoneIdentity& identity) {
@@ -171,6 +174,95 @@ core::Result<core::PhoneId> ApprovedPhoneStore::approve_impl(
         return saved.error();
     }
     return phone;
+}
+
+core::Result<core::PhoneId> ApprovedPhoneStore::approve_adopted(
+    const WirelessIdentity& identity, std::uint64_t adoption_marker) {
+    if (!usable_) {
+        return Error{ErrorCode::trust_store_io};
+    }
+    if (adoption_marker == 0) {
+        return Error{ErrorCode::invalid_argument};
+    }
+    const TransportIdentity transport{canonical_wireless(identity)};
+    const auto key = validated_key(transport);
+    if (!key.has_value()) {
+        return Error{ErrorCode::trust_unknown_phone};
+    }
+    if (index_of_key(key.value()).has_value()) {
+        return Error{ErrorCode::trust_rejected};
+    }
+    if (phones_.size() >= kMaxApprovedPhones || next_phone_id_ > kMaxPhoneId) {
+        return Error{ErrorCode::trust_store_io};
+    }
+    const core::PhoneId phone{next_phone_id_};
+    phones_.push_back(ApprovedPhone{phone, transport, strength_of(transport), adoption_marker, true});
+    ++mutation_epoch_;
+    ++next_phone_id_;
+    auto saved = persist();
+    if (!saved.has_value()) {
+        if (saved.error().code() != ErrorCode::trust_store_not_durable) {
+            phones_.pop_back();
+            --next_phone_id_;
+        }
+        return saved.error();
+    }
+    return phone;
+}
+
+core::Result<void> ApprovedPhoneStore::finalize_adopted(core::PhoneId phone,
+                                                        std::uint64_t adoption_marker) {
+    if (!usable_) {
+        return Error{ErrorCode::trust_store_io};
+    }
+    if (!phone || adoption_marker == 0) {
+        return Error{ErrorCode::invalid_argument};
+    }
+    const auto it = std::find_if(phones_.begin(), phones_.end(), [&](const ApprovedPhone& entry) {
+        return entry.phone_id == phone && entry.adoption_marker == adoption_marker;
+    });
+    if (it == phones_.end()) {
+        return Error{ErrorCode::trust_unknown_phone};
+    }
+    if (!it->adoption_pending) {
+        return {};
+    }
+    it->adoption_pending = false;
+    ++mutation_epoch_;
+    auto saved = persist();
+    if (!saved.has_value()) {
+        if (saved.error().code() != ErrorCode::trust_store_not_durable) {
+            it->adoption_pending = true;
+        }
+        return saved.error();
+    }
+    return {};
+}
+
+std::vector<ApprovedPhone> ApprovedPhoneStore::pending_adoptions() const {
+    std::vector<ApprovedPhone> result;
+    if (!usable_) return result;
+    for (const auto& phone : phones_) {
+        if (phone.adoption_pending) result.push_back(phone);
+    }
+    return result;
+}
+
+core::Result<core::PhoneId> ApprovedPhoneStore::lookup_wireless(
+    const WirelessIdentity& identity) const {
+    if (!usable_) {
+        return Error{ErrorCode::trust_store_io};
+    }
+    const TransportIdentity transport{canonical_wireless(identity)};
+    const auto key = validated_key(transport);
+    if (!key.has_value()) {
+        return Error{ErrorCode::invalid_argument};
+    }
+    const auto index = index_of_key(key.value());
+    if (!index.has_value() || phones_[index.value()].adoption_pending) {
+        return core::PhoneId{0};
+    }
+    return phones_[index.value()].phone_id;
 }
 
 core::Result<void> ApprovedPhoneStore::forget(const PhoneIdentity& identity) {
@@ -296,6 +388,7 @@ core::Result<std::vector<std::map<std::string, std::string>>> list_approved_phon
     std::vector<std::map<std::string, std::string>> listed;
     listed.reserve(store.phones().size());
     for (const ApprovedPhone& phone : store.phones()) {
+        if (phone.adoption_pending) continue;
         std::string transport = "opaque";
         switch (kind_of(phone.identity)) {
         case TransportKind::wired:

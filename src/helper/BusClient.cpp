@@ -192,6 +192,32 @@ core::Result<ApBaseline> BusClient::ap_baseline() {
         return Error{ErrorCode::helper_unavailable};
     return static_cast<ApBaseline>(result.value());
 }
+core::Result<BluetoothBaseline> BusClient::bluetooth_baseline() {
+    const auto until = Clock::now() + std::chrono::milliseconds(750);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until)) return Error{ErrorCode::timeout};
+    const auto result = impl_->rpc("GetBluetoothBaselineV1", "", {}, until);
+    if (!result) return result.error();
+    if (result.value() > static_cast<std::uint64_t>(BluetoothBaseline::unavailable))
+        return Error{ErrorCode::helper_protocol_mismatch};
+    // A unique sender can still reply after losing the well-known name.
+    const auto owner = impl_->bus.get_name_owner(ipc::BusName{kBusName});
+    if (!owner || owner.value().value != impl_->helper_owner || Clock::now() >= until)
+        return Error{ErrorCode::helper_unavailable};
+    return static_cast<BluetoothBaseline>(result.value());
+}
+core::Result<State> BusClient::register_profile() {
+    const auto until = Clock::now() + std::chrono::milliseconds(1000);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
+    return impl_->execute({Action::register_profile, 0, 0}, until);
+}
+core::Result<State> BusClient::unregister_profile() {
+    const auto until = Clock::now() + std::chrono::milliseconds(1000);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
+    return impl_->execute({Action::unregister_profile, 0, 0}, until);
+}
 core::Result<void> BusClient::release_ap(Source source) {
     const auto until = Clock::now() + std::chrono::milliseconds(750);
     std::unique_lock lock{impl_->mutex, std::defer_lock};
@@ -205,7 +231,8 @@ core::Result<void> BusClient::release_ap(Source source) {
 }
 core::Result<State> BusClient::status(Action action) {
     const auto until = Clock::now() + std::chrono::milliseconds(1000);
-    if (action != Action::ap_status && action != Action::usb_status && action != Action::modem_status)
+    if (action != Action::ap_status && action != Action::usb_status && action != Action::modem_status &&
+        action != Action::profile_status)
         return Error{ErrorCode::invalid_argument};
     std::unique_lock lock{impl_->mutex, std::defer_lock};
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
@@ -217,6 +244,7 @@ core::Result<State> BusClient::reconnect(const trust::TransportIdentity& identit
     if (!key || impl_->store.lookup(trust::PhoneIdentity{key.value()}) != trust::Decision::approved)
         return Error{ErrorCode::trust_unknown_phone};
     // Runs on the store owner thread, so the approvals can be read here.
+    if (!impl_->store.pending_adoptions().empty()) return Error{ErrorCode::helper_unavailable};
     const auto approved = approved_bonds(impl_->store);
     std::unique_lock lock{impl_->mutex, std::defer_lock};
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
@@ -240,6 +268,7 @@ core::Result<State> BusClient::reconnect(const trust::TransportIdentity& identit
 core::Result<trust::TransportIdentity> BusClient::reconnect_observed() {
     const auto until = Clock::now() + std::chrono::milliseconds(1000);
     // Runs on the store owner thread, so the approvals can be read here.
+    if (!impl_->store.pending_adoptions().empty()) return Error{ErrorCode::helper_unavailable};
     const auto approved = approved_bonds(impl_->store);
     if (approved.empty()) return Error{ErrorCode::trust_unknown_phone};
     std::unique_lock lock{impl_->mutex, std::defer_lock};
@@ -284,6 +313,62 @@ core::Result<std::optional<PeerIdentity>> BusClient::prepare(core::ConsumerId ge
         if (admitted.value()) return Error{ErrorCode::helper_rejected};
     }
     return std::optional<PeerIdentity>{peer.value().identity};
+}
+core::Result<std::uint64_t> BusClient::prepare_adopt(core::ConsumerId generation, core::PairingRequestId request,
+                                                     const PeerIdentity& peer) {
+    const auto until = Clock::now() + std::chrono::milliseconds(1000);
+    if (!impl_->store.pending_adoptions().empty()) return Error{ErrorCode::helper_unavailable};
+    const auto approved = approved_bonds(impl_->store);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
+    if (const auto reconciled = impl_->reconcile(approved, false, until); !reconciled) return reconciled.error();
+    MessageWriter writer;
+    writer.put_u64(generation.value).put_u64(request.value).put_string(peer.address).put_string(peer.adapter);
+    const auto token = impl_->rpc("PrepareAdoptPeerV1", "ttss", writer, until);
+    if (!token) return token.error();
+    if (!token.value()) return Error{ErrorCode::helper_rejected};
+    return token.value();
+}
+core::Result<void> BusClient::provisional_adopt(core::ConsumerId generation, core::PairingRequestId request,
+                                                std::uint64_t token) {
+    const auto until = Clock::now() + std::chrono::milliseconds(1000);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
+    MessageWriter writer;
+    writer.put_u64(generation.value).put_u64(request.value).put_u64(token);
+    const auto ok = impl_->rpc("ProvisionalAdoptPeerV1", "ttt", writer, until);
+    return ok ? core::Result<void>{} : core::Result<void>{ok.error()};
+}
+core::Result<void> BusClient::commit_adopt(core::ConsumerId generation, core::PairingRequestId request,
+                                           std::uint64_t token, std::uint64_t stored_marker) {
+    const auto until = Clock::now() + std::chrono::milliseconds(1000);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
+    MessageWriter writer;
+    writer.put_u64(generation.value).put_u64(request.value).put_u64(token).put_u64(stored_marker);
+    const auto ok = impl_->rpc("CommitAdoptPeerV1", "tttt", writer, until);
+    return ok ? core::Result<void>{} : core::Result<void>{ok.error()};
+}
+core::Result<void> BusClient::abort_adopt(core::ConsumerId generation, core::PairingRequestId request,
+                                          std::uint64_t token) {
+    const auto until = Clock::now() + std::chrono::milliseconds(1000);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
+    MessageWriter writer;
+    writer.put_u64(generation.value).put_u64(request.value).put_u64(token);
+    const auto ok = impl_->rpc("AbortAdoptPeerV1", "ttt", writer, until);
+    return ok ? core::Result<void>{} : core::Result<void>{ok.error()};
+}
+core::Result<bool> BusClient::adopt_committed(const PeerIdentity& peer) {
+    const auto until = Clock::now() + std::chrono::milliseconds(1000);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
+    MessageWriter writer;
+    writer.put_string(peer.address).put_string(peer.adapter);
+    const auto committed = impl_->rpc("AdoptCommittedV1", "ss", writer, until);
+    if (!committed) return committed.error();
+    if (committed.value() > 1) return Error{ErrorCode::helper_protocol_mismatch};
+    return committed.value() == 1;
 }
 core::Result<Response> BusClient::call(const Request& request, core::Milliseconds timeout,
                                       core::CancellationToken cancellation) {

@@ -104,6 +104,13 @@ public:
     bool same_wireless_identity(const helper::PeerIdentity& a,
                                 const helper::PeerIdentity& b) const override;
     std::optional<helper::PeerIdentity> wireless_identity(core::PhoneId phone) const override;
+    core::Result<core::PhoneId> lookup_wireless(const helper::PeerIdentity& peer) const override;
+    core::Result<core::PhoneId> adopt_wireless(const helper::PeerIdentity& peer,
+                                               std::uint64_t adoption_marker) override;
+    core::Result<void> finalize_adopted(core::PhoneId phone,
+                                        std::uint64_t adoption_marker) override;
+    std::vector<PendingAdoption> pending_adoptions() const override;
+    core::Result<void> retract_adopted(core::PhoneId phone) override;
     std::optional<std::vector<helper::PeerIdentity>> approved_wireless() const override;
     std::optional<helper::PeerIdentity> pairing_wireless_identity(core::PairingRequestId request) const override;
 

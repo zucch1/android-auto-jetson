@@ -17,13 +17,30 @@ public:
         case Action::close_pairing:
         case Action::register_profile:
         case Action::unregister_profile:
-        case Action::reconnect: return bluetooth_.apply(action, channel);
+        case Action::reconnect:
+        case Action::profile_status: return bluetooth_.apply(action, channel);
         case Action::usb_status:
         case Action::modem_status: return State::unavailable;
         }
         return Error{ErrorCode::helper_rejected};
     }
     ApBaseline ap_baseline() override { return ap_.ap_baseline(); }
+    BluetoothBaseline bluetooth_baseline() override { return bluetooth_.bluetooth_baseline(); }
+    core::Result<std::uint64_t> prepare_adopt(const std::string& sender, Source source, const PeerIdentity& peer) override {
+        return bluetooth_.prepare_adopt(sender, source, peer);
+    }
+    core::Result<void> provisional_adopt(const std::string& sender, Source source, std::uint64_t token) override {
+        return bluetooth_.provisional_adopt(sender, source, token);
+    }
+    core::Result<void> commit_adopt(const std::string& sender, Source source, std::uint64_t token, std::uint64_t marker) override {
+        return bluetooth_.commit_adopt(sender, source, token, marker);
+    }
+    core::Result<void> abort_adopt(const std::string& sender, Source source, std::uint64_t token) override {
+        return bluetooth_.abort_adopt(sender, source, token);
+    }
+    core::Result<bool> adopt_committed(const PeerIdentity& peer) override {
+        return bluetooth_.adopt_committed(peer);
+    }
     void cleanup() noexcept override { ap_.cleanup(); bluetooth_.cleanup(); }
     void retire_lease() noexcept override { ap_.retire_lease(); bluetooth_.retire_lease(); }
     void tick() override { ap_.tick(); bluetooth_.tick(); }

@@ -46,7 +46,8 @@ void BluezBackend::Impl::park() {
     if (pending.contains(identity) && !listed(awaiting, identity)) awaiting.push_back(identity);
 }
 bool BluezBackend::Impl::admitted(const PeerIdentity& peer) {
-    if (!reconciled || !pending.valid() || pending.contains(peer) || listed(awaiting, peer) || listed(refused, peer) ||
+    if (!reconciled || !pending.valid() || !provisional_adoptions.valid() || pending.contains(peer) ||
+        provisional_adoptions.contains(peer) || listed(awaiting, peer) || listed(refused, peer) ||
         revoked.contains(peer))
         return false;
     return managed.admitted(peer) || (managed.confirm_durable() && managed.admitted(peer));
@@ -93,7 +94,8 @@ bool BluezBackend::Impl::clear_revocation(const PeerIdentity& peer) {
 // stricter state stays and the receiver retries.
 core::Result<std::uint64_t> BluezBackend::reconcile_bonds(const std::vector<PeerIdentity>& approved) {
     auto& s = *impl_;
-    if (!s.managed.valid() || !s.pending.valid() || !s.revoked.valid()) return Error{ErrorCode::helper_unavailable};
+    if (!s.managed.valid() || !s.pending.valid() || !s.revoked.valid() || !s.provisional_adoptions.valid())
+        return Error{ErrorCode::helper_unavailable};
     if (approved.size() > SystemHelper::kMaxApprovedBonds) return Error{ErrorCode::helper_rejected};
     for (const auto& peer : approved)
         if (!address_valid(peer.address) || !address_valid(peer.adapter)) return Error{ErrorCode::helper_rejected};
@@ -108,6 +110,12 @@ core::Result<std::uint64_t> BluezBackend::reconcile_bonds(const std::vector<Peer
     std::optional<PeerIdentity> live;
     if (s.allowed && s.pending.contains(s.allowed->device.identity)) live = s.allowed->device.identity;
     bool durable = true;
+    // Recover any adoption intents BEFORE evaluating approved bonds so a 'P' intent rolls back
+    // (removing any stray managed entry and restoring prior revocation) and a 'C' intent rolls
+    // forward into managed-bonds before admission checks run.
+    const std::optional<PeerIdentity> live_adoption =
+        s.adoption ? std::optional<PeerIdentity>{s.adoption->observed.device.identity} : std::nullopt;
+    durable = s.recover_adoptions(live_adoption) && durable;
     std::uint64_t unadmitted = 0;
     for (const auto& peer : approved) {
         if (live == peer) continue;
