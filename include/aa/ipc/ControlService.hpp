@@ -164,9 +164,16 @@ public:
     virtual core::Result<core::PhoneId> lookup_wireless(const helper::PeerIdentity&) const {
         return core::PhoneId{0};
     }
+    struct PendingAdoption final {
+        core::PhoneId phone{};
+        helper::PeerIdentity peer{};
+        std::uint64_t marker{};
+    };
     virtual core::Result<core::PhoneId> adopt_wireless(const helper::PeerIdentity&, std::uint64_t) {
         return Error{ErrorCode::trust_rejected};
     }
+    virtual core::Result<void> finalize_adopted(core::PhoneId, std::uint64_t) { return {}; }
+    virtual std::vector<PendingAdoption> pending_adoptions() const { return {}; }
     virtual core::Result<void> retract_adopted(core::PhoneId phone) { return forget(phone); }
     // Every approved wireless identity (the bond authority sent to the helper's reconciliation);
     // nullopt when the store is unusable, so nothing is reconciled and the helper stays fail-closed.
@@ -539,6 +546,7 @@ private:
     // cheap owner/set check per second that reconciles a reappeared helper. A success resolves
     // every revocation record's bond leg whose identity the store no longer approves.
     void reconcile_bonds();
+    void recover_pending_adoptions();
     void request_reconcile() { reconcile_due_ = true; next_reconcile_ = std::chrono::steady_clock::time_point::min(); }
     bool reconcile_enrolment(core::PairingRequestId, bool bond_recorded);
     void advance_enrolment();

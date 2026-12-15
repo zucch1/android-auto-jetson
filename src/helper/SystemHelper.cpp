@@ -112,6 +112,10 @@ core::Result<void> SystemHelper::abort_adopt(const std::string& sender, Source s
         return Error{ErrorCode::helper_rejected};
     return backend_.abort_adopt(sender, source, token);
 }
+core::Result<bool> SystemHelper::adopt_committed(const std::string& sender, const PeerIdentity& peer) {
+    if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
+    return backend_.adopt_committed(peer);
+}
 core::Result<State> SystemHelper::execute(const std::string& sender, Invocation invocation, Time now) {
     const auto began = std::chrono::steady_clock::now();
     const auto [action, channel, grant] = invocation;

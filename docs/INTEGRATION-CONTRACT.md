@@ -913,7 +913,8 @@ If infotainment or a future platform service replaces `aa-system-helper`, it mus
 | `PrepareAdoptPeerV1` | `ttss` | `ut` | `1.9.0` (`#269`): verify exact `Paired` and `Bonded` device under current BlueZ incarnation; returns single-use 60 s `adoption_token`. |
 | `ProvisionalAdoptPeerV1` | `ttt` | `ut` | `1.9.0` (`#269`): durably record provisional adoption in `provisional-adoptions` without admitting to `managed-bonds` or clearing `revoked-bonds`. |
 | `CommitAdoptPeerV1` | `tttt` | `ut` | `1.9.0` (`#269`): admit provisional bond to `managed-bonds` and clear revocation iff `stored_marker` matches `adoption_token`. |
-| `AbortAdoptPeerV1` | `ttt` | `ut` | `1.9.0` (`#269`): cancel an open adoption and remove its `provisional-adoptions` entry; revocation history stays. |
+| `AbortAdoptPeerV1` | `ttt` | `ut` | `1.9.0` (`#269`): cancel an open provisional adoption and roll back its `provisional-adoptions` entry; revocation history stays. |
+| `AdoptCommittedV1` | `ss` | `ut` | `1.9.0` (`#269`): recover any intent entry for `(bond_address, adapter_identity)` and report whether the single commit point landed (`0` no, `1` yes). |
 | `GetBootstrapWaitV1` | `tt` | `ut` | `1.5.0` (`#160`): read-only wait diagnostic (`0` none, `1` `no_bluetooth_link`). Grants nothing. |
 | `AuthorizeBootstrapV1` | `tttuu` | `ut` | Authorizes or denies RFCOMM bootstrap (`allow`, `listener_ready`). |
 | `GetAPCredentialsV1` | `ttt` | `utssssut` | Returns pinned AP activation snapshot (`ssid`, `password`, `bssid`, `receiver_ip`, `port`, `activation_generation`). |

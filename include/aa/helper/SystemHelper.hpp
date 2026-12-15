@@ -56,6 +56,9 @@ public:
     virtual core::Result<void> abort_adopt(const std::string&, Source, std::uint64_t) {
         return Error{ErrorCode::helper_rejected};
     }
+    virtual core::Result<bool> adopt_committed(const PeerIdentity&) {
+        return Error{ErrorCode::helper_rejected};
+    }
     virtual ~Backend() = default;
     virtual core::Result<State> apply(Action action, std::uint32_t channel) = 0;
     // Internal cleanup uses the stored lease, not authentication of a dead PID.
@@ -144,6 +147,7 @@ public:
     core::Result<void> provisional_adopt(const std::string& sender, Source source, std::uint64_t token);
     core::Result<void> commit_adopt(const std::string& sender, Source source, std::uint64_t token, std::uint64_t stored_marker);
     core::Result<void> abort_adopt(const std::string& sender, Source source, std::uint64_t token);
+    core::Result<bool> adopt_committed(const std::string& sender, const PeerIdentity& peer);
     core::Result<State> execute(const std::string& sender, Invocation invocation, Time now);
     core::Result<void> invalidate(const std::string& sender, Source source);
     core::Result<void> revoke(const std::string& sender, std::uint64_t phone);

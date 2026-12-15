@@ -110,6 +110,12 @@ core::Result<std::uint64_t> BluezBackend::reconcile_bonds(const std::vector<Peer
     std::optional<PeerIdentity> live;
     if (s.allowed && s.pending.contains(s.allowed->device.identity)) live = s.allowed->device.identity;
     bool durable = true;
+    // Recover any adoption intents BEFORE evaluating approved bonds so a 'P' intent rolls back
+    // (removing any stray managed entry and restoring prior revocation) and a 'C' intent rolls
+    // forward into managed-bonds before admission checks run.
+    const std::optional<PeerIdentity> live_adoption =
+        s.adoption ? std::optional<PeerIdentity>{s.adoption->observed.device.identity} : std::nullopt;
+    durable = s.recover_adoptions(live_adoption) && durable;
     std::uint64_t unadmitted = 0;
     for (const auto& peer : approved) {
         if (live == peer) continue;
@@ -152,14 +158,6 @@ core::Result<std::uint64_t> BluezBackend::reconcile_bonds(const std::vector<Peer
         if (live == peer || (listed(approved, peer) && bonded(peer))) continue;
         std::erase(s.awaiting, peer);
         s.release(peer, devices);
-    }
-    // Any uncommitted provisional adoption from an interrupted run is dropped without admitting.
-    // Revocation history stays intact (docs/resource-handoff.md §4.2).
-    const std::optional<PeerIdentity> live_adoption =
-        s.adoption ? std::optional<PeerIdentity>{s.adoption->observed.device.identity} : std::nullopt;
-    for (const auto& entry : std::vector<bluez_adapter::ProvisionalAdoptions::Entry>{s.provisional_adoptions.entries()}) {
-        if (live_adoption == entry.peer) continue;
-        durable = s.provisional_adoptions.forget(entry.peer) && durable;
     }
     // The adapter is shared (docs/enrolment-ordering.md, #136): a forgotten phone that is still,
     // or again, bonded is refused (admitted() never passes a revoked identity), never removed, and

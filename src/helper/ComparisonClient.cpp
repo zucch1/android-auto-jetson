@@ -51,9 +51,11 @@ core::Result<void> BusClient::respond_comparison(core::ConsumerId generation, co
 }
 std::vector<PeerIdentity> BusClient::approved_bonds(const trust::ApprovedPhoneStore& store) {
     std::vector<PeerIdentity> approved;
-    for (const auto& phone : store.phones())
+    for (const auto& phone : store.phones()) {
+        if (phone.adoption_pending) continue;
         if (const auto* wireless = std::get_if<trust::WirelessIdentity>(&phone.identity))
             approved.push_back({wireless->bond_address, wireless->adapter});
+    }
     return approved;
 }
 // Short lock wait: this runs from the receiver's paced refresh and must not stall control calls

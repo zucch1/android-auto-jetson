@@ -65,6 +65,9 @@ std::string write_store(const ParsedStore& store) {
         if (phone.adoption_marker != 0) {
             out += ",\"adoption_marker\":";
             out += std::to_string(phone.adoption_marker);
+            if (phone.adoption_pending) {
+                out += ",\"adoption_pending\":1";
+            }
         }
         out += "}";
     }

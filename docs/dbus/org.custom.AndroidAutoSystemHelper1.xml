@@ -39,6 +39,12 @@
       <arg name="error" type="u" direction="out"/>
       <arg name="reserved" type="t" direction="out"/>
     </method>
+    <method name="AdoptCommittedV1">
+      <arg name="bond_address" type="s" direction="in"/>
+      <arg name="adapter_identity" type="s" direction="in"/>
+      <arg name="error" type="u" direction="out"/>
+      <arg name="committed" type="t" direction="out"/>
+    </method>
     <!-- 1.8.0: read-only AP proof. 0 pending, 1 clean, 2 quarantine, 3 unavailable, 4 busy. -->
     <method name="GetBaselineV1">
       <arg name="error" type="u" direction="out"/>

@@ -32,7 +32,8 @@ from bluez_runtime import RECEIVER, PATH, INTERFACE, command, control, rejected,
 from private_bus import line, process, send
 
 PHONE1 = "02:00:00:00:00:01"
-PHONE2 = "02:00:00:00:00:10"
+PHONE2 = "02:00:00:00:01:00"
+PHONE3 = "02:00:00:00:01:01"
 ADAPTER = "02:00:00:00:00:AA"
 INCARNATION = 77
 
@@ -89,7 +90,7 @@ def main() -> None:
             for filename in ("session.uid", "receiver.sha256"):
                 (directory / filename).chmod(0o600)
 
-            stack.enter_context(process(
+            helper_proc = stack.enter_context(process(
                 [str(build / "aa-system-helper"), "--private-bus", helper_bus_addr, str(directory), "--managed"],
                 env, report_stderr="helper"))
 
@@ -218,10 +219,128 @@ def main() -> None:
             assert control(consumer, "LookupPhone", GLib.Variant("(ss)", (PHONE1, ADAPTER))).unpack()[0] == 0
             assert control(consumer, "LookupPhone", GLib.Variant("(ss)", (PHONE2, ADAPTER))).unpack()[0] == 0
 
+            # 6. Ambiguous RegisterProfile + failed rollback UnregisterProfile (r4923244103):
+            #    must remain unproven (never clean) until UnregisterProfile succeeds.
+            assert command(mock, "late-register-aa") == "ok"
+            assert command(mock, "fail-unregister") == "ok"
+            assert command(receiver, "begin-bt") != "0"
+            assert len(json.loads(command(mock, "state"))["profile"]) == 1
+            assert command(receiver, "bt-baseline") == "baseline 2"
+            wait(lambda: get_resources(consumer)["bluetooth.state"] == "unproven")
+            rejected(consumer, "GrantResource",
+                     GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {})))
+            # Once UnregisterProfile succeeds, profile clears and baseline becomes clean -> idle.
+            assert command(mock, "allow-unregister") == "ok"
+            wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
+            assert json.loads(command(mock, "state"))["profile"] == []
+            assert command(receiver, "bt-baseline") == "baseline 1"
+
+            # 7. Receiver crash between stored and committed (r4923244097):
+            #    approved-phones.json persists adoption_pending=1; on restart recovery retracts it.
+            grant4 = control(
+                consumer, "GrantResource",
+                GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {}))).unpack()[0]
+            assert grant4 > 0
+            assert command(receiver, "exit-before-commit") == "0"
+            rejected(consumer, "AdoptBondedPhone", GLib.Variant("(ss)", (PHONE2, ADAPTER)))
+            assert receiver.wait(timeout=4) == 9
+            store_path = directory / "store"
+            assert '"adoption_pending":1' in store_path.read_text()
+
+            # Restart receiver against the same store and same helper: pending row is retracted.
+            receiver2 = stack.enter_context(process(
+                [str(fixture_bin), "receiver", helper_bus_addr, str(store_path), "managed-bluez"],
+                env, report_stderr="receiver2"))
+            assert line(receiver2) == "ready"
+            control(consumer, "RegisterConsumer", GLib.Variant("(s)", ("org.custom.BluezConsumer",)))
+            wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
+            assert control(consumer, "LookupPhone", GLib.Variant("(ss)", (PHONE2, ADAPTER))).unpack()[0] == 0
+            assert '"adoption_pending":1' not in store_path.read_text()
+            barrier2 = int(get_resources(consumer)["barrier"])
+            control(consumer, "ResumeGrants", GLib.Variant("(tt)", (INCARNATION, barrier2)))
+            grant5 = control(
+                consumer, "GrantResource",
+                GLib.Variant("(tstta{ss})", (INCARNATION, "bluetooth", 0, 0, {}))).unpack()[0]
+            assert grant5 > 0
+            phone2_id = control(
+                consumer, "AdoptBondedPhone", GLib.Variant("(ss)", (PHONE2, ADAPTER))).unpack()[0]
+            assert phone2_id > 0
+            assert control(consumer, "LookupPhone", GLib.Variant("(ss)", (PHONE2, ADAPTER))).unpack()[0] == phone2_id
+            assert_no_forbidden_bluez_calls(mock)
+            send(receiver2, "quit")
+            assert receiver2.wait(timeout=4) == 0
+
+            # 8. Helper crash-atomic intent recovery (r4923244092):
+            #    8A: 'P' intent with was_revoked=1 + stray managed entry rolls back and restores revoked-bonds.
+            helper_proc.terminate()
+            helper_proc.wait(timeout=4)
+            assert command(mock, "extra-bonds 2") == "ok"
+            managed_file = directory / "managed-bonds"
+            revoked_file = directory / "revoked-bonds"
+            prov_file = directory / "provisional-adoptions"
+            managed_text = managed_file.read_text()
+            if f"{PHONE3} {ADAPTER}\n" not in managed_text:
+                managed_file.write_text(managed_text + f"{PHONE3} {ADAPTER}\n")
+                managed_file.chmod(0o600)
+            revoked_lines = [l for l in revoked_file.read_text().splitlines() if l and f"{PHONE3} {ADAPTER}" not in l]
+            revoked_file.write_text("\n".join(revoked_lines) + "\n")
+            revoked_file.chmod(0o600)
+            prov_file.write_text(f"v2\n{PHONE3} {ADAPTER} 0123456789abcdef P 1\n")
+            prov_file.chmod(0o600)
+
+            helper_proc2 = stack.enter_context(process(
+                [str(build / "aa-system-helper"), "--private-bus", helper_bus_addr, str(directory), "--managed"],
+                env, report_stderr="helper2"))
+            receiver3 = stack.enter_context(process(
+                [str(fixture_bin), "receiver", helper_bus_addr, str(store_path), "managed-bluez"],
+                env, report_stderr="receiver3"))
+            assert line(receiver3) == "ready"
+            control(consumer, "RegisterConsumer", GLib.Variant("(s)", ("org.custom.BluezConsumer",)))
+            wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
+            wait(lambda: f"{PHONE3} {ADAPTER}\n" not in managed_file.read_text())
+            assert f"{PHONE3} {ADAPTER}\n" in revoked_file.read_text()
+            assert prov_file.read_text() == "v2\n"
+            send(receiver3, "quit")
+            assert receiver3.wait(timeout=4) == 0
+            helper_proc2.terminate()
+            helper_proc2.wait(timeout=4)
+
+            #    8B: 'C' intent with was_revoked=1 before managed-bonds/clear_revocation + receiver
+            #        adoption_pending=1 rolls forward on restart into managed-bonds and finalizes store.
+            prov_file.write_text(f"v2\n{PHONE3} {ADAPTER} 123456789abcdef0 C 1\n")
+            prov_file.chmod(0o600)
+            store_data = json.loads(store_path.read_text())
+            p3_id = store_data["next_phone_id"]
+            store_data["next_phone_id"] = p3_id + 1
+            store_data["phones"].append({
+                "phone_id": p3_id,
+                "strength": "bond-backed",
+                "identity": {"kind": "wireless", "bond_address": PHONE3, "adapter": ADAPTER},
+                "adoption_marker": 0x123456789abcdef0,
+                "adoption_pending": 1,
+            })
+            store_path.write_text(json.dumps(store_data, separators=(",", ":")))
+            store_path.chmod(0o600)
+
+            stack.enter_context(process(
+                [str(build / "aa-system-helper"), "--private-bus", helper_bus_addr, str(directory), "--managed"],
+                env, report_stderr="helper3"))
+            receiver4 = stack.enter_context(process(
+                [str(fixture_bin), "receiver", helper_bus_addr, str(store_path), "managed-bluez"],
+                env, report_stderr="receiver4"))
+            assert line(receiver4) == "ready"
+            control(consumer, "RegisterConsumer", GLib.Variant("(s)", ("org.custom.BluezConsumer",)))
+            wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
+            assert control(consumer, "LookupPhone", GLib.Variant("(ss)", (PHONE3, ADAPTER))).unpack()[0] == p3_id
+            assert f"{PHONE3} {ADAPTER}\n" in managed_file.read_text()
+            assert f"{PHONE3} {ADAPTER}\n" not in revoked_file.read_text()
+            assert prov_file.read_text() == "v2\n"
+            assert '"adoption_pending":1' not in store_path.read_text()
+
             # Final check: zero forbidden BlueZ calls across the entire run.
             assert_no_forbidden_bluez_calls(mock)
-            send(receiver, "quit")
-            assert receiver.wait(timeout=4) == 0
+            send(receiver4, "quit")
+            assert receiver4.wait(timeout=4) == 0
     print("managed_bluetooth_runtime PASS")
 
 

@@ -38,7 +38,7 @@ struct BluezBackend::Impl {
     std::string owner;
     bool managed_mode{false};
     bool profile_requested{true};
-    bool registered{}, agent_registered{};
+    bool registered{}, profile_unknown{}, agent_registered{};
     std::vector<std::string> adapters;
     std::map<std::uint64_t, Observation> observations;
     // Bond states (docs/enrolment-ordering.md). Admitted: on `managed`, durably synced, and not
@@ -68,6 +68,8 @@ struct BluezBackend::Impl {
     };
     std::optional<PreparedAdoption> adoption;
     void clear_adoption();
+    bool recover_adoption_entry(const bluez_adapter::ProvisionalAdoptions::Entry& entry);
+    bool recover_adoptions(const std::optional<PeerIdentity>& skip_provisional = std::nullopt);
     std::optional<Observation> allowed;
     Clock::time_point window{};
     // Diagnostics only (#160): the open reconnect window's phone reported Device1.Connected=false.

@@ -132,9 +132,41 @@ bool BluezBackend::Impl::quiet() {
 void BluezBackend::Impl::clear_adoption() {
     if (!adoption) return;
     const auto identity = adoption->observed.device.identity;
+    const auto token = adoption->token;
     const bool was_provisional = adoption->provisional;
     adoption.reset();
-    if (was_provisional) (void)provisional_adoptions.forget(identity);
+    // Never erase a committed ('C') intent; only roll back a provisional ('P') one.
+    if (was_provisional && provisional_adoptions.matches(identity, token, bluez_adapter::ProvisionalAdoptions::Phase::provisional)) {
+        for (const auto& entry : std::vector<bluez_adapter::ProvisionalAdoptions::Entry>{provisional_adoptions.entries()}) {
+            if (entry.peer == identity && entry.token == token &&
+                entry.phase == bluez_adapter::ProvisionalAdoptions::Phase::provisional) {
+                (void)recover_adoption_entry(entry);
+                break;
+            }
+        }
+    }
+}
+bool BluezBackend::Impl::recover_adoption_entry(const bluez_adapter::ProvisionalAdoptions::Entry& entry) {
+    using Phase = bluez_adapter::ProvisionalAdoptions::Phase;
+    if (entry.phase == Phase::committed) {
+        // Single commit point landed: roll forward idempotently, keeping the 'C' intent until all durable.
+        if (!managed.remember(entry.peer)) return false;
+        if (!clear_revocation(entry.peer)) return false;
+        return provisional_adoptions.forget(entry.peer);
+    }
+    // Phase::provisional: not committed -> roll back, preserving any prior revocation history.
+    if (!managed.forget(entry.peer)) return false;
+    if (entry.was_revoked && !revoked.remember(entry.peer, true)) return false;
+    return provisional_adoptions.forget(entry.peer);
+}
+bool BluezBackend::Impl::recover_adoptions(const std::optional<PeerIdentity>& skip_provisional) {
+    using Phase = bluez_adapter::ProvisionalAdoptions::Phase;
+    bool durable = true;
+    for (const auto& entry : std::vector<bluez_adapter::ProvisionalAdoptions::Entry>{provisional_adoptions.entries()}) {
+        if (entry.phase == Phase::provisional && skip_provisional == entry.peer) continue;
+        durable = recover_adoption_entry(entry) && durable;
+    }
+    return durable;
 }
 void BluezBackend::Impl::close_connection() {
     // `connection` is owned here only between socket_fd() and the Bootstrap that takes it
@@ -172,7 +204,7 @@ void BluezBackend::Impl::reset() {
     release_window();
     allowed.reset(); window = {}; pairing_enabled = false; comparison_accepted = false; acknowledged = false;
     observations.clear(); adapters.clear(); lost_link.reset();
-    registered = false; agent_registered = false;
+    registered = false; profile_unknown = false; agent_registered = false;
     if (managed_mode) profile_requested = false;
 }
 void BluezBackend::Impl::pump() {
@@ -308,7 +340,7 @@ void BluezBackend::cleanup() noexcept {
     impl_->close_window();
     if (impl_->managed_mode) {
         impl_->profile_requested = false;
-        if (impl_->registered) (void)impl_->unregister_profiles();
+        if (impl_->registered || impl_->profile_unknown) (void)impl_->unregister_profiles();
     }
 }
 void BluezBackend::retire_lease() noexcept { impl_->lost_link.reset(); impl_->close_window(); }
@@ -317,6 +349,9 @@ BluetoothBaseline BluezBackend::bluetooth_baseline() {
     if (impl_->adoption && impl_->now() >= impl_->adoption->expires) impl_->clear_adoption();
     if (!impl_->bus || g_dbus_connection_is_closed(impl_->bus)) return BluetoothBaseline::unavailable;
     if (!impl_->current_owner()) return BluetoothBaseline::unavailable;
+    // Ambiguous RegisterProfile/rollback failure is never clean until UnregisterProfile
+    // succeeds or returns DoesNotExist on the verified current owner (or owner changes).
+    if (impl_->profile_unknown) return BluetoothBaseline::unavailable;
     if (impl_->registered || impl_->profile_requested) return BluetoothBaseline::pending;
     if (impl_->allowed || impl_->connected || impl_->connection >= 0 || impl_->adoption ||
         (impl_->bootstrap && (impl_->bootstrap->live() || impl_->bootstrap->awaiting_confirmation()))) {
@@ -369,8 +404,9 @@ core::Result<void> BluezBackend::provisional_adopt(const std::string& sender, So
         s.clear_adoption();
         return Error{ErrorCode::helper_rejected};
     }
-    if (!s.provisional_adoptions.remember(observed.device.identity, token)) {
-        s.clear_adoption();
+    const bool was_revoked = s.revoked.contains(observed.device.identity);
+    if (!s.provisional_adoptions.remember(observed.device.identity, token, was_revoked)) {
+        s.adoption.reset();
         return Error{ErrorCode::helper_unavailable};
     }
     s.adoption->provisional = true;
@@ -378,6 +414,7 @@ core::Result<void> BluezBackend::provisional_adopt(const std::string& sender, So
 }
 core::Result<void> BluezBackend::commit_adopt(const std::string& sender, Source source,
                                               std::uint64_t token, std::uint64_t stored_marker) {
+    using Phase = bluez_adapter::ProvisionalAdoptions::Phase;
     auto& s = *impl_;
     if (!s.managed_mode) return Error{ErrorCode::helper_rejected};
     s.pump();
@@ -387,8 +424,8 @@ core::Result<void> BluezBackend::commit_adopt(const std::string& sender, Source 
         return Error{ErrorCode::helper_rejected};
     }
     const auto observed = s.adoption->observed;
-    const auto& identity = observed.device.identity;
-    if (!s.provisional_adoptions.matches(identity, token)) {
+    const auto identity = observed.device.identity;
+    if (!s.provisional_adoptions.matches(identity, token, Phase::provisional)) {
         s.clear_adoption();
         return Error{ErrorCode::helper_rejected};
     }
@@ -397,13 +434,21 @@ core::Result<void> BluezBackend::commit_adopt(const std::string& sender, Source 
         s.clear_adoption();
         return Error{ErrorCode::helper_rejected};
     }
-    if (!s.clear_revocation(identity) || !s.managed.remember(identity) ||
-        !s.provisional_adoptions.forget(identity)) {
-        s.clear_adoption();
+    // Single durable commit point: flip the intent record from 'P' to 'C' before touching
+    // managed-bonds or revoked-bonds. A failure before this completes leaves 'P' on disk
+    // (rolls back on abort/reconcile). Once 'C' is durable, any subsequent failure or crash
+    // leaves 'C' intact so recovery rolls forward without losing revocation or commit state.
+    if (!s.provisional_adoptions.mark_committed(identity, token)) {
         return Error{ErrorCode::helper_unavailable};
     }
     s.adoption.reset();
-    return {};
+    for (const auto& entry : std::vector<bluez_adapter::ProvisionalAdoptions::Entry>{s.provisional_adoptions.entries()}) {
+        if (entry.peer == identity && entry.token == token && entry.phase == Phase::committed) {
+            if (!s.recover_adoption_entry(entry)) return Error{ErrorCode::helper_unavailable};
+            return {};
+        }
+    }
+    return Error{ErrorCode::helper_unavailable};
 }
 core::Result<void> BluezBackend::abort_adopt(const std::string& sender, Source source, std::uint64_t token) {
     auto& s = *impl_;
@@ -413,6 +458,22 @@ core::Result<void> BluezBackend::abort_adopt(const std::string& sender, Source s
         s.clear_adoption();
     }
     return {};
+}
+core::Result<bool> BluezBackend::adopt_committed(const PeerIdentity& peer) {
+    auto& s = *impl_;
+    if (!s.managed_mode) return Error{ErrorCode::helper_rejected};
+    if (!mac_valid(peer.address) || !mac_valid(peer.adapter)) return Error{ErrorCode::helper_rejected};
+    if (!s.managed.valid() || !s.revoked.valid() || !s.provisional_adoptions.valid())
+        return Error{ErrorCode::helper_unavailable};
+    const std::optional<PeerIdentity> skip =
+        s.adoption ? std::optional<PeerIdentity>{s.adoption->observed.device.identity} : std::nullopt;
+    for (const auto& entry : std::vector<bluez_adapter::ProvisionalAdoptions::Entry>{s.provisional_adoptions.entries()}) {
+        if (entry.peer != peer) continue;
+        if (entry.phase == bluez_adapter::ProvisionalAdoptions::Phase::provisional && skip == peer)
+            return false;
+        if (!s.recover_adoption_entry(entry)) return Error{ErrorCode::helper_unavailable};
+    }
+    return s.managed.admitted(peer) || (s.managed.confirm_durable() && s.managed.admitted(peer));
 }
 core::Result<State> BluezBackend::apply(Action action, std::uint32_t channel) {
     if (channel) return Error{ErrorCode::helper_rejected};

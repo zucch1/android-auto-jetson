@@ -67,6 +67,7 @@ public:
     core::Result<void> provisional_adopt(core::ConsumerId, core::PairingRequestId, std::uint64_t) override;
     core::Result<void> commit_adopt(core::ConsumerId, core::PairingRequestId, std::uint64_t, std::uint64_t) override;
     core::Result<void> abort_adopt(core::ConsumerId, core::PairingRequestId, std::uint64_t) override;
+    core::Result<bool> adopt_committed(const PeerIdentity&) override;
 private:
     struct Impl;
     explicit BusClient(std::unique_ptr<Impl> impl);

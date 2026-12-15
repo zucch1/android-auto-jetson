@@ -227,6 +227,15 @@ struct BusService::Impl {
                                                        token.value());
                     result = ok ? core::Result<std::uint64_t>{0} : core::Result<std::uint64_t>{ok.error()};
                 }
+            } else if (message.member == "AdoptCommittedV1" && message.signature == "ss") {
+                const auto address = body.read_string();
+                const auto adapter = body.read_string();
+                if (address && adapter && body.done() &&
+                    address.value().size() <= 64 && adapter.value().size() <= 64) {
+                    const auto committed = helper.adopt_committed(message.sender, {address.value(), adapter.value()});
+                    result = committed ? core::Result<std::uint64_t>{committed.value() ? 1U : 0U}
+                                       : core::Result<std::uint64_t>{committed.error()};
+                }
             } else if (message.member == "Execute" && message.signature == "uut") {
                 const auto action = body.read_u32();
                 const auto channel = body.read_u32();

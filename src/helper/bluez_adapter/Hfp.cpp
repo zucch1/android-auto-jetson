@@ -12,8 +12,22 @@ bool BluezBackend::Impl::register_profiles() {
     const Profile profiles[]{{kProfilePath, kAaUuid, "Android Auto", 8, registered}};
     std::vector<const Profile*> added;
     const auto unregister = [&](const char* path) {
-        auto* reply = call("/org/bluez", "org.bluez.ProfileManager1", "UnregisterProfile", g_variant_new("(o)", path));
-        if (!reply) return false;
+        if (!bus || owner.empty()) return false;
+        GError* error = nullptr;
+        auto* reply = g_dbus_connection_call_sync(bus, owner.c_str(), "/org/bluez",
+            "org.bluez.ProfileManager1", "UnregisterProfile", g_variant_new("(o)", path),
+            nullptr, G_DBUS_CALL_FLAGS_NO_AUTO_START, 150, nullptr, &error);
+        if (!reply) {
+            bool absent = false;
+            if (error && g_dbus_error_is_remote_error(error)) {
+                if (auto* remote = g_dbus_error_get_remote_error(error)) {
+                    absent = std::string_view{remote} == "org.bluez.Error.DoesNotExist";
+                    g_free(remote);
+                }
+            }
+            g_clear_error(&error);
+            return absent;
+        }
         g_variant_unref(reply);
         return true;
     };
@@ -27,10 +41,14 @@ bool BluezBackend::Impl::register_profiles() {
         g_variant_builder_add(&options, "{sv}", "RequireAuthentication", g_variant_new_boolean(TRUE));
         g_variant_builder_add(&options, "{sv}", "RequireAuthorization", g_variant_new_boolean(TRUE));
         g_variant_builder_add(&options, "{sv}", "AutoConnect", g_variant_new_boolean(FALSE));
+        // Mark ambiguous before sending: if RegisterProfile times out after BlueZ applied it
+        // and rollback also fails/times out, the hold stays unproven until UnregisterProfile
+        // succeeds or returns DoesNotExist (or confirmed BlueZ owner loss).
+        profile_unknown = true;
         auto* reply = call("/org/bluez", "org.bluez.ProfileManager1", "RegisterProfile",
             g_variant_new("(os@a{sv})", profile.path, profile.uuid, g_variant_builder_end(&options)));
         if (!reply) {
-            (void)unregister(profile.path);
+            if (unregister(profile.path)) profile_unknown = false;
             for (const auto* previous : added) {
                 if (unregister(previous->path)) previous->active = false;
             }
@@ -38,12 +56,13 @@ bool BluezBackend::Impl::register_profiles() {
         }
         g_variant_unref(reply);
         profile.active = true;
+        profile_unknown = false;
         added.push_back(&profile);
     }
     return true;
 }
 bool BluezBackend::Impl::unregister_profiles() {
-    if (!registered) return true;
+    if (!registered && !profile_unknown) return true;
     if (!bus || owner.empty()) return false;
     GError* error = nullptr;
     auto* reply = g_dbus_connection_call_sync(bus, owner.c_str(), "/org/bluez",
@@ -60,12 +79,14 @@ bool BluezBackend::Impl::unregister_profiles() {
         g_clear_error(&error);
         if (absent) {
             registered = false;
+            profile_unknown = false;
             return true;
         }
         return false;
     }
     g_variant_unref(reply);
     registered = false;
+    profile_unknown = false;
     return true;
 }
 int BluezBackend::Impl::socket_fd(GDBusMethodInvocation* invocation) {

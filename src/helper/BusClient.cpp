@@ -356,6 +356,17 @@ core::Result<void> BusClient::abort_adopt(core::ConsumerId generation, core::Pai
     const auto ok = impl_->rpc("AbortAdoptPeerV1", "ttt", writer, until);
     return ok ? core::Result<void>{} : core::Result<void>{ok.error()};
 }
+core::Result<bool> BusClient::adopt_committed(const PeerIdentity& peer) {
+    const auto until = Clock::now() + std::chrono::milliseconds(1000);
+    std::unique_lock lock{impl_->mutex, std::defer_lock};
+    if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
+    MessageWriter writer;
+    writer.put_string(peer.address).put_string(peer.adapter);
+    const auto committed = impl_->rpc("AdoptCommittedV1", "ss", writer, until);
+    if (!committed) return committed.error();
+    if (committed.value() > 1) return Error{ErrorCode::helper_protocol_mismatch};
+    return committed.value() == 1;
+}
 core::Result<Response> BusClient::call(const Request& request, core::Milliseconds timeout,
                                       core::CancellationToken cancellation) {
     const auto began = Clock::now();

@@ -41,15 +41,31 @@ core::Result<core::PhoneId> PairingPolicy::adopt_wireless(const helper::PeerIden
                                                           std::uint64_t adoption_marker) {
     return store_.approve_adopted(WirelessIdentity{peer.address, peer.adapter}, adoption_marker);
 }
+core::Result<void> PairingPolicy::finalize_adopted(core::PhoneId phone,
+                                                   std::uint64_t adoption_marker) {
+    return store_.finalize_adopted(phone, adoption_marker);
+}
+std::vector<ipc::PhoneDirectory::PendingAdoption> PairingPolicy::pending_adoptions() const {
+    std::vector<ipc::PhoneDirectory::PendingAdoption> pending;
+    for (const auto& entry : store_.pending_adoptions()) {
+        if (const auto* wireless = std::get_if<WirelessIdentity>(&entry.identity)) {
+            pending.push_back({entry.phone_id, {wireless->bond_address, wireless->adapter},
+                               entry.adoption_marker});
+        }
+    }
+    return pending;
+}
 core::Result<void> PairingPolicy::retract_adopted(core::PhoneId phone) {
     return store_.forget_phone(phone);
 }
 std::optional<std::vector<helper::PeerIdentity>> PairingPolicy::approved_wireless() const {
     if (!store_.usable()) return std::nullopt;
     std::vector<helper::PeerIdentity> approved;
-    for (const auto& entry : store_.phones())
+    for (const auto& entry : store_.phones()) {
+        if (entry.adoption_pending) continue;
         if (const auto* wireless = std::get_if<WirelessIdentity>(&entry.identity))
             approved.push_back({wireless->bond_address, wireless->adapter});
+    }
     return approved;
 }
 std::optional<helper::PeerIdentity> PairingPolicy::pairing_wireless_identity(core::PairingRequestId request) const {

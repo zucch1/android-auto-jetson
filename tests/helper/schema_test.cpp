@@ -29,6 +29,7 @@ TEST(HelperSchema, ComposedContractPreservesNarrowApAndPeerMethods) {
         {"GetBaselineV1", {"", "ut"}}, {"GetBluetoothBaselineV1", {"", "ut"}},
         {"PrepareAdoptPeerV1", {"ttss", "ut"}}, {"ProvisionalAdoptPeerV1", {"ttt", "ut"}},
         {"CommitAdoptPeerV1", {"tttt", "ut"}}, {"AbortAdoptPeerV1", {"ttt", "ut"}},
+        {"AdoptCommittedV1", {"ss", "ut"}},
         {"Issue", {"ttuu", "ut"}}, {"Execute", {"uut", "ut"}}, {"Invalidate", {"tt", "ut"}},
         {"RevokeAP1", {"t", "ut"}}, {"PollPeerV1", {"", "utss"}}, {"PollNamedPeerV1", {"ss", "utss"}}, {"BindPeerV1", {"ttt", "ut"}},
         {"ReconnectPeerV1", {"t", "ut"}}, {"RevokePeerV1", {"ss", "ut"}},

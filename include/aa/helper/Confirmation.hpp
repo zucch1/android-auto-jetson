@@ -113,5 +113,8 @@ public:
     virtual core::Result<void> abort_adopt(core::ConsumerId, core::PairingRequestId, std::uint64_t) {
         return {};
     }
+    virtual core::Result<bool> adopt_committed(const PeerIdentity&) {
+        return Error{ErrorCode::helper_rejected};
+    }
 };
 } // namespace aa::helper

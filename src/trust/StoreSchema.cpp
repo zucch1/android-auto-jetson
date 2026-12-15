@@ -141,9 +141,11 @@ using Object = JsonValue::Object;
     }
     const auto& members = value.as_object();
     const bool has_marker = has_strength && member(members, "adoption_marker") != nullptr;
+    const bool has_pending = has_marker && member(members, "adoption_pending") != nullptr;
     auto checked = has_strength
-        ? (has_marker ? exact_keys(members, {"phone_id", "identity", "strength", "adoption_marker"})
-                      : exact_keys(members, {"phone_id", "identity", "strength"}))
+        ? (has_pending ? exact_keys(members, {"phone_id", "identity", "strength", "adoption_marker", "adoption_pending"})
+                       : has_marker ? exact_keys(members, {"phone_id", "identity", "strength", "adoption_marker"})
+                                    : exact_keys(members, {"phone_id", "identity", "strength"}))
         : exact_keys(members, {"phone_id", "identity"});
     if (!checked.has_value()) {
         return checked.error();
@@ -180,6 +182,7 @@ using Object = JsonValue::Object;
         }
     }
     std::uint64_t adoption_marker = 0;
+    bool adoption_pending = false;
     if (has_marker) {
         if (!std::holds_alternative<WirelessIdentity>(parsed.value())) {
             return reject();
@@ -189,8 +192,16 @@ using Object = JsonValue::Object;
             return reject();
         }
         adoption_marker = marker.value();
+        if (has_pending) {
+            auto pending = uint_member(members, "adoption_pending");
+            if (!pending.has_value() || pending.value() != 1) {
+                return reject();
+            }
+            adoption_pending = true;
+        }
     }
-    return ApprovedPhone{core::PhoneId{id.value()}, std::move(parsed.value()), strength, adoption_marker};
+    return ApprovedPhone{core::PhoneId{id.value()}, std::move(parsed.value()), strength,
+                         adoption_marker, adoption_pending};
 }
 
 [[nodiscard]] core::Result<ApprovedPhone> parse_record(const JsonValue& value) {

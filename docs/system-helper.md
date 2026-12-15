@@ -276,11 +276,14 @@ verified absent on the current BlueZ owner). In managed mode the BlueZ backend
 registers no `Agent1`, never writes `Discoverable`/`Pairable` (`quiet()` is a
 no-op), starts without requesting the AA profile, never re-registers the
 profile on BlueZ owner restart, refuses `PollPeerV1` and AA pairing windows,
-and exposes `PrepareAdoptPeerV1`, `ProvisionalAdoptPeerV1`, `CommitAdoptPeerV1`
-and `AbortAdoptPeerV1` backed by the `provisional-adoptions` journal file
-(same 0600 atomic write + directory fsync rules as `managed-bonds`; never
-admitted on reconciliation). Action `11` (`profile_status`, channel 0, grant 0)
-is a read-only status query for the AA RFCOMM profile.
+and exposes `PrepareAdoptPeerV1`, `ProvisionalAdoptPeerV1`, `CommitAdoptPeerV1`,
+`AbortAdoptPeerV1` and `AdoptCommittedV1` backed by the `provisional-adoptions`
+v2 intent journal (`P`/`C` phase + prior revocation flag; same 0600 atomic write
++ directory fsync rules as `managed-bonds`). An ambiguous `RegisterProfile` or
+rollback failure leaves the profile unproven (`unavailable`) until
+`UnregisterProfile` succeeds or returns `DoesNotExist` on the verified current
+owner, or confirmed BlueZ owner loss clears it. Action `11` (`profile_status`,
+channel 0, grant 0) is a read-only status query for the AA RFCOMM profile.
 
 `GetBaselineV1() → ut` uses the authenticated receiver binding and returns
 the usual error followed by Wi-Fi state (0 pending, 1 clean, 2 quarantine,

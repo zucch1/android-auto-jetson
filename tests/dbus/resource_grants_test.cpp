@@ -1483,4 +1483,80 @@ TEST(ResourceGrants, StandaloneRefusesAdoptAndLookupPhone) {
               ErrorCode::session_illegal_transition);
 }
 
+TEST(ResourceGrants, FailedAdoptionRetractionStaysInvisibleUntilRecovered) {
+    StubCredentials creds;
+    const BusName owner{":1.91"};
+    const BusName name{"org.example.Managed"};
+    creds.uids[owner.value] = 1000;
+    creds.owners[name.value] = owner.value;
+    RecordingEvents events;
+    SeqPairingIds ids;
+
+    struct FlakyAdoptPhones final : EmptyPhones {
+        bool fail_retract{true};
+        bool retracted{false};
+        bool pending{false};
+        aa::helper::PeerIdentity peer{"02:00:00:00:00:01", "02:00:00:00:00:AA"};
+        aa::core::Result<aa::core::PhoneId> lookup_wireless(const aa::helper::PeerIdentity&) const override {
+            return aa::core::PhoneId{0}; // pending rows are never exposed
+        }
+        aa::core::Result<aa::core::PhoneId> adopt_wireless(const aa::helper::PeerIdentity&, std::uint64_t) override {
+            pending = true;
+            return aa::core::PhoneId{7};
+        }
+        std::vector<PendingAdoption> pending_adoptions() const override {
+            if (!pending) return {};
+            return {{aa::core::PhoneId{7}, peer, 999}};
+        }
+        aa::core::Result<void> retract_adopted(aa::core::PhoneId) override {
+            if (fail_retract) return aa::Error{ErrorCode::trust_store_io};
+            pending = false;
+            retracted = true;
+            return {};
+        }
+    } phones;
+
+    struct FailingCommitConfirmation final : aa::helper::Confirmation {
+        aa::core::Result<void> confirmed(aa::core::ConsumerId, aa::core::PairingRequestId) override { return {}; }
+        aa::core::Result<void> cancel(aa::core::ConsumerId, aa::core::PairingRequestId) override { return {}; }
+        void teardown(aa::core::ConsumerId) override {}
+        aa::helper::RevocationAttempt forgotten_v1(const aa::helper::RevocationV1&,
+                                                   const aa::helper::RevocationProgress&) override { return {}; }
+        aa::core::Result<std::uint64_t> prepare_adopt(aa::core::ConsumerId, aa::core::PairingRequestId,
+                                                      const aa::helper::PeerIdentity&) override { return 999ULL; }
+        aa::core::Result<void> provisional_adopt(aa::core::ConsumerId, aa::core::PairingRequestId,
+                                                 std::uint64_t) override { return {}; }
+        aa::core::Result<void> commit_adopt(aa::core::ConsumerId, aa::core::PairingRequestId,
+                                            std::uint64_t, std::uint64_t) override {
+            return aa::Error{ErrorCode::helper_unavailable};
+        }
+        aa::core::Result<bool> adopt_committed(const aa::helper::PeerIdentity&) override { return false; }
+    } confirmation;
+
+    ControlServiceConfig cfg{};
+    cfg.session_unix_uid = 1000;
+    cfg.resource_mode = {aa::ipc::ResourceMode::managed, name.value};
+    cfg.resource_incarnation = 55;
+    ControlService service{cfg, {creds, events, ids, phones, &confirmation}};
+    ASSERT_TRUE(service.register_consumer(owner, name).has_value());
+    auto& grants = *service.resource_grants();
+    for (const auto kind : aa::ipc::kAllResources) {
+        ASSERT_TRUE(grants.report_baseline_clean(*grants.pending_retire_fence(kind)));
+    }
+    ASSERT_TRUE(service.resume_grants(owner, 55, 1).has_value());
+    ASSERT_TRUE(service.grant_resource(owner, 55, "bluetooth", 0, 0, {}).has_value());
+
+    // Commit fails and initial retraction fails: row stays pending and invisible.
+    EXPECT_FALSE(service.adopt_bonded_phone(owner, "02:00:00:00:00:01", "02:00:00:00:00:AA").has_value());
+    EXPECT_TRUE(phones.pending);
+    EXPECT_FALSE(phones.retracted);
+    EXPECT_EQ(service.lookup_phone(owner, "02:00:00:00:00:01", "02:00:00:00:00:AA").value().value, 0ULL);
+
+    // Once disk I/O recovers, LookupPhone/recovery durably retracts the pending row.
+    phones.fail_retract = false;
+    EXPECT_EQ(service.lookup_phone(owner, "02:00:00:00:00:01", "02:00:00:00:00:AA").value().value, 0ULL);
+    EXPECT_FALSE(phones.pending);
+    EXPECT_TRUE(phones.retracted);
+}
+
 } // namespace

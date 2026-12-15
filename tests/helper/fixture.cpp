@@ -75,6 +75,9 @@ public:
     core::Result<void> abort_adopt(core::ConsumerId g, core::PairingRequestId r, std::uint64_t t) override {
         return target_.abort_adopt(g, r, t);
     }
+    core::Result<bool> adopt_committed(const PeerIdentity& peer) override {
+        return target_.adopt_committed(peer);
+    }
     core::Result<void> confirmed(core::ConsumerId g, core::PairingRequestId r) override { return target_.confirmed(g, r); }
     core::Result<PairingComparison> comparison(core::ConsumerId g, core::PairingRequestId r) override { return target_.comparison(g, r); }
     core::Result<void> respond_comparison(core::ConsumerId g, core::PairingRequestId r, ComparisonResponse response) override { return target_.respond_comparison(g, r, response); }

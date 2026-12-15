@@ -45,6 +45,7 @@ class MockBluez(ProfileSockets):
         self.built: tuple[object, GLib.Variant] | None = None
         self.hide_extras = False
         self.fail_set = False
+        self.fail_unregister = False
         self.slow_inventory = False
         self.fail_inventory = False
         self.owner_during_inventory = False
@@ -215,6 +216,9 @@ class MockBluez(ProfileSockets):
                     finish()
                 return
             case "UnregisterProfile":
+                if self.fail_unregister:
+                    invocation.return_dbus_error("org.bluez.Error.Timeout", "fixture UnregisterProfile failure")
+                    return
                 uuid = HFP if args.unpack()[0] == ROOT + "/hfp_ag_profile" else AA
                 if uuid in self.profile:
                     self.profile.remove(uuid)
@@ -407,6 +411,9 @@ class MockBluez(ProfileSockets):
             case "fail-register-hfp": self.fail_register.add(HFP)
             case "allow-register-hfp": self.fail_register.discard(HFP)
             case "late-register-hfp": self.late_register.add(HFP)
+            case "late-register-aa": self.late_register.add(AA)
+            case "fail-unregister": self.fail_unregister = True
+            case "allow-unregister": self.fail_unregister = False
             case "slow-inventory": self.slow_inventory = True
             case "fast-inventory": self.slow_inventory = False
             case "fail-inventory": self.fail_inventory = True

@@ -332,6 +332,19 @@ bool exact_mac(std::string_view text) {
 }
 } // namespace
 
+void ControlService::recover_pending_adoptions() {
+    if (!grants_ || confirmation_ == nullptr) return;
+    for (const auto& entry : phones_.pending_adoptions()) {
+        const auto committed = confirmation_->adopt_committed(entry.peer);
+        if (!committed) continue; // Helper unavailable: keep adoption_pending invisible, retry next refresh.
+        if (committed.value()) {
+            (void)phones_.finalize_adopted(entry.phone, entry.marker);
+        } else {
+            (void)phones_.retract_adopted(entry.phone);
+        }
+    }
+}
+
 core::Result<core::PhoneId> ControlService::lookup_phone(const BusName& caller,
                                                          std::string_view address,
                                                          std::string_view adapter) {
@@ -340,6 +353,7 @@ core::Result<core::PhoneId> ControlService::lookup_phone(const BusName& caller,
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!grants_) return Error{ErrorCode::session_illegal_transition};
     if (!exact_mac(address) || !exact_mac(adapter)) return Error{ErrorCode::ipc_malformed_request};
+    recover_pending_adoptions();
     return phones_.lookup_wireless(helper::PeerIdentity{std::string{address}, std::string{adapter}});
 }
 
@@ -359,6 +373,7 @@ core::Result<core::PhoneId> ControlService::adopt_bonded_phone(const BusName& ca
     const helper::PeerIdentity peer{std::string{address}, std::string{adapter}};
     if (revocation_blocks(peer)) return Error{ErrorCode::trust_rejected};
     if (confirmation_ == nullptr) return Error{ErrorCode::helper_unavailable};
+    recover_pending_adoptions();
     const auto existing = phones_.lookup_wireless(peer);
     if (!existing) return existing.error();
     if (existing.value().value != 0) return Error{ErrorCode::session_illegal_transition};
@@ -368,35 +383,36 @@ core::Result<core::PhoneId> ControlService::adopt_bonded_phone(const BusName& ca
     // Step 1: prepared (helper verifies exact Paired+Bonded under current BlueZ incarnation).
     const auto token = confirmation_->prepare_adopt(owner, request, peer);
     if (!token) return token.error();
-    // Step 2: provisional (helper journals adoption; not in managed-bonds, revoked-bonds stays).
+    // Step 2: provisional (helper journals 'P' intent with prior revocation state).
     if (const auto prov = confirmation_->provisional_adopt(owner, request, token.value()); !prov) {
         (void)confirmation_->abort_adopt(owner, request, token.value());
         return prov.error();
     }
-    // Step 3: stored (receiver durably writes trust row with adoption_marker).
+    // Step 3: stored (receiver durably writes trust row with adoption_marker and adoption_pending=true;
+    // invisible to LookupPhone/ListPhones/StartSession until Step 4 commits).
     const auto stored = phones_.adopt_wireless(peer, token.value());
     if (!stored) {
-        if (stored.error().code() == ErrorCode::trust_store_not_durable) {
-            if (const auto landed = phones_.lookup_wireless(peer); landed && landed.value().value != 0) {
-                (void)phones_.retract_adopted(landed.value());
-            }
-        }
         (void)confirmation_->abort_adopt(owner, request, token.value());
+        recover_pending_adoptions();
         return stored.error();
     }
     const auto phone_id = stored.value();
     // bluetooth revoke before committed wins (§4.2).
     if (grants_->barrier_raised() || !grants_->permits_session(ResourceKind::bluetooth, owner)) {
-        (void)phones_.retract_adopted(phone_id);
         (void)confirmation_->abort_adopt(owner, request, token.value());
+        (void)phones_.retract_adopted(phone_id);
         return Error{ErrorCode::ipc_stale_state};
     }
-    // Step 4: committed (helper admits to managed-bonds and clears revocation iff marker matches).
+    // Step 4: committed (helper atomically flips intent to 'C', admits to managed-bonds, clears revocation).
     if (const auto committed = confirmation_->commit_adopt(owner, request, token.value(), token.value());
         !committed) {
-        (void)phones_.retract_adopted(phone_id);
         (void)confirmation_->abort_adopt(owner, request, token.value());
+        recover_pending_adoptions();
         return committed.error();
+    }
+    // Finalize locally: clear adoption_pending so the committed phone becomes visible.
+    if (const auto finalized = phones_.finalize_adopted(phone_id, token.value()); !finalized) {
+        return finalized.error();
     }
     return phone_id;
 }

@@ -237,8 +237,9 @@ ProvisionalAdoptions::ProvisionalAdoptions(std::string path, std::uint32_t owner
         reject("state file is not a single-link regular 0600 file owned by the helper user");
         return;
     }
-    constexpr std::size_t kRecordBytes = 53; // 17 + 1 + 17 + 1 + 16 + 1
-    constexpr std::size_t kMaxBytes = 3 + kLimit * kRecordBytes;
+    constexpr std::size_t kRecordBytesV1 = 53; // 17 + 1 + 17 + 1 + 16 + 1
+    constexpr std::size_t kRecordBytesV2 = 57; // 17 + 1 + 17 + 1 + 16 + 1 + 1 + 1 + 1 + 1
+    constexpr std::size_t kMaxBytes = 3 + kLimit * kRecordBytesV2;
     if (st.st_size < 3 || static_cast<std::size_t>(st.st_size) > kMaxBytes) {
         reject("state file has an invalid size");
         return;
@@ -247,15 +248,37 @@ ProvisionalAdoptions::ProvisionalAdoptions(std::string path, std::uint32_t owner
     ssize_t n;
     do { n = ::read(input.value, text.data(), text.size()); } while (n < 0 && errno == EINTR);
     if (n != st.st_size) { reject("state file could not be read completely"); return; }
-    if (!text.starts_with("v1\n") || text.back() != '\n') {
+    const bool v2 = text.starts_with("v2\n");
+    const bool v1 = text.starts_with("v1\n");
+    if ((!v1 && !v2) || text.back() != '\n') {
         reject("state file has an unknown version or a truncated record");
         return;
     }
+    const std::size_t record_bytes = v2 ? kRecordBytesV2 : kRecordBytesV1;
     std::vector<Entry> parsed;
-    for (std::size_t offset = 3; offset < text.size(); offset += kRecordBytes) {
-        if (offset + kRecordBytes > text.size() || text[offset + 17] != ' ' ||
-            text[offset + 35] != ' ' || text[offset + 52] != '\n' || parsed.size() >= kLimit) {
+    for (std::size_t offset = 3; offset < text.size(); offset += record_bytes) {
+        if (offset + record_bytes > text.size() || text[offset + 17] != ' ' ||
+            text[offset + 35] != ' ' || parsed.size() >= kLimit) {
             reject("state file has a malformed or excess record");
+            return;
+        }
+        Phase phase = Phase::provisional;
+        bool was_revoked = false;
+        if (v2) {
+            if (text[offset + 52] != ' ' || text[offset + 54] != ' ' || text[offset + 56] != '\n') {
+                reject("state file has a malformed v2 adoption record");
+                return;
+            }
+            const char p = text[offset + 53];
+            const char r = text[offset + 55];
+            if ((p != 'P' && p != 'C') || (r != '0' && r != '1')) {
+                reject("state file has an invalid v2 adoption state");
+                return;
+            }
+            phase = static_cast<Phase>(p);
+            was_revoked = (r == '1');
+        } else if (text[offset + 52] != '\n') {
+            reject("state file has a malformed v1 adoption record");
             return;
         }
         PeerIdentity peer{text.substr(offset, 17), text.substr(offset + 18, 17)};
@@ -266,7 +289,7 @@ ProvisionalAdoptions::ProvisionalAdoptions(std::string path, std::uint32_t owner
             reject("state file has an invalid or duplicate adoption record");
             return;
         }
-        parsed.push_back(Entry{std::move(peer), token});
+        parsed.push_back(Entry{std::move(peer), token, phase, was_revoked});
     }
     entries_ = std::move(parsed);
     valid_ = true;
@@ -275,10 +298,10 @@ ProvisionalAdoptions::ProvisionalAdoptions(std::string path, std::uint32_t owner
 bool ProvisionalAdoptions::contains(const PeerIdentity& peer) const {
     return valid_ && std::any_of(entries_.begin(), entries_.end(), [&](const Entry& e) { return e.peer == peer; });
 }
-bool ProvisionalAdoptions::matches(const PeerIdentity& peer, std::uint64_t token) const {
+bool ProvisionalAdoptions::matches(const PeerIdentity& peer, std::uint64_t token, Phase phase) const {
     return valid_ && token != 0 &&
            std::any_of(entries_.begin(), entries_.end(),
-                       [&](const Entry& e) { return e.peer == peer && e.token == token; });
+                       [&](const Entry& e) { return e.peer == peer && e.token == token && e.phase == phase; });
 }
 bool ProvisionalAdoptions::sync_directory(int dir_fd) {
     if (fsync_retry(dir_fd)) {
@@ -289,9 +312,14 @@ bool ProvisionalAdoptions::sync_directory(int dir_fd) {
     return true;
 }
 bool ProvisionalAdoptions::replace(int directory_fd, const std::vector<Entry>& next) {
-    std::string data{"v1\n"};
-    for (const auto& entry : next)
-        data += entry.peer.address + " " + entry.peer.adapter + " " + format_token(entry.token) + "\n";
+    std::string data{"v2\n"};
+    for (const auto& entry : next) {
+        data += entry.peer.address + " " + entry.peer.adapter + " " + format_token(entry.token) + " ";
+        data.push_back(static_cast<char>(entry.phase));
+        data.push_back(' ');
+        data.push_back(entry.was_revoked ? '1' : '0');
+        data.push_back('\n');
+    }
     const auto temp = staging_name(file_);
     Fd out{::openat(directory_fd, temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
     if (out.value < 0) return false;
@@ -304,7 +332,7 @@ bool ProvisionalAdoptions::replace(int directory_fd, const std::vector<Entry>& n
     if (renamed) return abandon();
     return true;
 }
-bool ProvisionalAdoptions::remember(const PeerIdentity& peer, std::uint64_t token) {
+bool ProvisionalAdoptions::remember(const PeerIdentity& peer, std::uint64_t token, bool was_revoked) {
     if (!valid_ || !token || !address_valid(peer.address) || !address_valid(peer.adapter)) return false;
     Fd dir{directory(directory_, owner_)};
     if (dir.value < 0) return false;
@@ -312,7 +340,22 @@ bool ProvisionalAdoptions::remember(const PeerIdentity& peer, std::uint64_t toke
     auto next = entries_;
     std::erase_if(next, [&](const Entry& e) { return e.peer == peer; });
     if (next.size() >= kLimit) return false;
-    next.push_back(Entry{peer, token});
+    next.push_back(Entry{peer, token, Phase::provisional, was_revoked});
+    if (!replace(dir.value, next)) return false;
+    entries_ = std::move(next);
+    return sync_directory(dir.value);
+}
+bool ProvisionalAdoptions::mark_committed(const PeerIdentity& peer, std::uint64_t token) {
+    if (!valid_ || !token) return false;
+    Fd dir{directory(directory_, owner_)};
+    if (dir.value < 0) return false;
+    if (!durable_ && !sync_directory(dir.value)) return false;
+    auto next = entries_;
+    const auto it = std::find_if(next.begin(), next.end(), [&](const Entry& e) {
+        return e.peer == peer && e.token == token && e.phase == Phase::provisional;
+    });
+    if (it == next.end()) return false;
+    it->phase = Phase::committed;
     if (!replace(dir.value, next)) return false;
     entries_ = std::move(next);
     return sync_directory(dir.value);

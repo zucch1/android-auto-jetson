@@ -26,6 +26,7 @@ public:
     core::Result<void> provisional_adopt(const std::string&, Source, std::uint64_t) override;
     core::Result<void> commit_adopt(const std::string&, Source, std::uint64_t, std::uint64_t) override;
     core::Result<void> abort_adopt(const std::string&, Source, std::uint64_t) override;
+    core::Result<bool> adopt_committed(const PeerIdentity&) override;
     core::Result<State> apply(Action, std::uint32_t) override;
     core::Result<ObservedPeer> observe() override;
     core::Result<ObservedPeer> observe_named(const PeerIdentity&) override;

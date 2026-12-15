@@ -68,6 +68,9 @@ public:
                                    std::uint64_t token) override {
         return target_.abort_adopt(generation, request, token);
     }
+    core::Result<bool> adopt_committed(const helper::PeerIdentity& peer) override {
+        return target_.adopt_committed(peer);
+    }
     core::Result<helper::PairingComparison> comparison(core::ConsumerId generation,
                                                         core::PairingRequestId source) override {
         flush();

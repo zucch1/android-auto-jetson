@@ -38,6 +38,9 @@ public:
     core::Result<void> abort_adopt(const std::string& sender, Source source, std::uint64_t token) override {
         return bluetooth_.abort_adopt(sender, source, token);
     }
+    core::Result<bool> adopt_committed(const PeerIdentity& peer) override {
+        return bluetooth_.adopt_committed(peer);
+    }
     void cleanup() noexcept override { ap_.cleanup(); bluetooth_.cleanup(); }
     void retire_lease() noexcept override { ap_.retire_lease(); bluetooth_.retire_lease(); }
     void tick() override { ap_.tick(); bluetooth_.tick(); }
