@@ -1559,4 +1559,116 @@ TEST(ResourceGrants, FailedAdoptionRetractionStaysInvisibleUntilRecovered) {
     EXPECT_TRUE(phones.retracted);
 }
 
+TEST(ResourceGrants, CommittedAdoptionSurvivesFinalizeFailureAndUnavailableHelperDuringReconcile) {
+    using namespace std::chrono_literals;
+    StubCredentials creds;
+    const BusName owner{":1.92"};
+    const BusName name{"org.example.ManagedReconcile"};
+    creds.uids[owner.value] = 1000;
+    creds.owners[name.value] = owner.value;
+    RecordingEvents events;
+    SeqPairingIds ids;
+    auto now = std::chrono::steady_clock::now();
+
+    struct FinalizeFlakyPhones final : EmptyPhones {
+        bool fail_finalize{true};
+        bool pending{false};
+        bool finalized{false};
+        aa::helper::PeerIdentity peer{"02:00:00:00:00:01", "02:00:00:00:00:AA"};
+        aa::core::Result<aa::core::PhoneId> lookup_wireless(const aa::helper::PeerIdentity& p) const override {
+            return (finalized && p == peer) ? aa::core::PhoneId{9} : aa::core::PhoneId{0};
+        }
+        aa::core::Result<aa::core::PhoneId> adopt_wireless(const aa::helper::PeerIdentity&, std::uint64_t) override {
+            pending = true;
+            return aa::core::PhoneId{9};
+        }
+        aa::core::Result<void> finalize_adopted(aa::core::PhoneId, std::uint64_t) override {
+            if (fail_finalize) return aa::Error{ErrorCode::trust_store_io};
+            pending = false;
+            finalized = true;
+            return {};
+        }
+        std::vector<PendingAdoption> pending_adoptions() const override {
+            if (!pending) return {};
+            return {{aa::core::PhoneId{9}, peer, 777}};
+        }
+        std::optional<std::vector<aa::helper::PeerIdentity>> approved_wireless() const override {
+            if (finalized) return std::vector<aa::helper::PeerIdentity>{peer};
+            return std::vector<aa::helper::PeerIdentity>{};
+        }
+    } phones;
+
+    struct ReconcilingConfirmation final : aa::helper::Confirmation {
+        bool commit_status_unavailable{false};
+        int reconcile_calls{0};
+        std::vector<aa::helper::PeerIdentity> last_reconciled{};
+        bool reconciles() const override { return true; }
+        aa::core::Result<std::uint64_t> reconcile_bonds(const std::vector<aa::helper::PeerIdentity>& approved,
+                                                        bool) override {
+            ++reconcile_calls;
+            last_reconciled = approved;
+            return 0ULL;
+        }
+        aa::core::Result<void> confirmed(aa::core::ConsumerId, aa::core::PairingRequestId) override { return {}; }
+        aa::core::Result<void> cancel(aa::core::ConsumerId, aa::core::PairingRequestId) override { return {}; }
+        void teardown(aa::core::ConsumerId) override {}
+        aa::helper::RevocationAttempt forgotten_v1(const aa::helper::RevocationV1&,
+                                                   const aa::helper::RevocationProgress&) override { return {}; }
+        aa::core::Result<std::uint64_t> prepare_adopt(aa::core::ConsumerId, aa::core::PairingRequestId,
+                                                      const aa::helper::PeerIdentity&) override { return 777ULL; }
+        aa::core::Result<void> provisional_adopt(aa::core::ConsumerId, aa::core::PairingRequestId,
+                                                 std::uint64_t) override { return {}; }
+        aa::core::Result<void> commit_adopt(aa::core::ConsumerId, aa::core::PairingRequestId,
+                                            std::uint64_t, std::uint64_t) override { return {}; }
+        aa::core::Result<bool> adopt_committed(const aa::helper::PeerIdentity&) override {
+            if (commit_status_unavailable) return aa::Error{ErrorCode::helper_unavailable};
+            return true;
+        }
+    } confirmation;
+
+    ControlServiceConfig cfg{};
+    cfg.session_unix_uid = 1000;
+    cfg.resource_mode = {aa::ipc::ResourceMode::managed, name.value};
+    cfg.resource_incarnation = 56;
+    ControlService service{cfg, {creds, events, ids, phones, &confirmation, [&] { return now; }}};
+    ASSERT_TRUE(service.register_consumer(owner, name).has_value());
+    auto& grants = *service.resource_grants();
+    for (const auto kind : aa::ipc::kAllResources) {
+        ASSERT_TRUE(grants.report_baseline_clean(*grants.pending_retire_fence(kind)));
+    }
+    ASSERT_TRUE(service.resume_grants(owner, 56, 1).has_value());
+    ASSERT_TRUE(service.grant_resource(owner, 56, "bluetooth", 0, 0, {}).has_value());
+    const int initial_reconciles = confirmation.reconcile_calls;
+
+    // Helper commits durably, then local finalize_adopted fails (EIO).
+    EXPECT_EQ(service.adopt_bonded_phone(owner, "02:00:00:00:00:01", "02:00:00:00:00:AA").error().code(),
+              ErrorCode::trust_store_io);
+    EXPECT_TRUE(phones.pending);
+    EXPECT_FALSE(phones.finalized);
+
+    // Reconciliation must be deferred while finalize_adopted still fails (must NOT demote committed bond).
+    now += 2s;
+    service.refresh_consumer_owner();
+    EXPECT_EQ(confirmation.reconcile_calls, initial_reconciles);
+
+    // Reconciliation must also be deferred while AdoptCommittedV1 is transiently unavailable.
+    confirmation.commit_status_unavailable = true;
+    phones.fail_finalize = false;
+    now += 2s;
+    service.refresh_consumer_owner();
+    EXPECT_EQ(confirmation.reconcile_calls, initial_reconciles);
+    EXPECT_TRUE(phones.pending);
+
+    // Once helper is reachable and finalize_adopted succeeds, row finalizes and reconcile includes it.
+    confirmation.commit_status_unavailable = false;
+    now += 2s;
+    service.refresh_consumer_owner();
+    EXPECT_FALSE(phones.pending);
+    EXPECT_TRUE(phones.finalized);
+    EXPECT_EQ(confirmation.reconcile_calls, initial_reconciles + 1);
+    ASSERT_EQ(confirmation.last_reconciled.size(), 1U);
+    EXPECT_EQ(confirmation.last_reconciled.front().address, "02:00:00:00:00:01");
+    EXPECT_EQ(service.lookup_phone(owner, "02:00:00:00:00:01", "02:00:00:00:00:AA").value().value, 9ULL);
+}
+
 } // namespace

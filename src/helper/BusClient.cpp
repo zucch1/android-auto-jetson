@@ -244,6 +244,7 @@ core::Result<State> BusClient::reconnect(const trust::TransportIdentity& identit
     if (!key || impl_->store.lookup(trust::PhoneIdentity{key.value()}) != trust::Decision::approved)
         return Error{ErrorCode::trust_unknown_phone};
     // Runs on the store owner thread, so the approvals can be read here.
+    if (!impl_->store.pending_adoptions().empty()) return Error{ErrorCode::helper_unavailable};
     const auto approved = approved_bonds(impl_->store);
     std::unique_lock lock{impl_->mutex, std::defer_lock};
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};
@@ -267,6 +268,7 @@ core::Result<State> BusClient::reconnect(const trust::TransportIdentity& identit
 core::Result<trust::TransportIdentity> BusClient::reconnect_observed() {
     const auto until = Clock::now() + std::chrono::milliseconds(1000);
     // Runs on the store owner thread, so the approvals can be read here.
+    if (!impl_->store.pending_adoptions().empty()) return Error{ErrorCode::helper_unavailable};
     const auto approved = approved_bonds(impl_->store);
     if (approved.empty()) return Error{ErrorCode::trust_unknown_phone};
     std::unique_lock lock{impl_->mutex, std::defer_lock};
@@ -315,6 +317,7 @@ core::Result<std::optional<PeerIdentity>> BusClient::prepare(core::ConsumerId ge
 core::Result<std::uint64_t> BusClient::prepare_adopt(core::ConsumerId generation, core::PairingRequestId request,
                                                      const PeerIdentity& peer) {
     const auto until = Clock::now() + std::chrono::milliseconds(1000);
+    if (!impl_->store.pending_adoptions().empty()) return Error{ErrorCode::helper_unavailable};
     const auto approved = approved_bonds(impl_->store);
     std::unique_lock lock{impl_->mutex, std::defer_lock};
     if (!lock.try_lock_until(until) || Clock::now() >= until) return Error{ErrorCode::timeout};

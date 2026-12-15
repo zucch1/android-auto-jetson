@@ -546,7 +546,7 @@ private:
     // cheap owner/set check per second that reconciles a reappeared helper. A success resolves
     // every revocation record's bond leg whose identity the store no longer approves.
     void reconcile_bonds();
-    void recover_pending_adoptions();
+    bool recover_pending_adoptions();
     void request_reconcile() { reconcile_due_ = true; next_reconcile_ = std::chrono::steady_clock::time_point::min(); }
     bool reconcile_enrolment(core::PairingRequestId, bool bond_recorded);
     void advance_enrolment();

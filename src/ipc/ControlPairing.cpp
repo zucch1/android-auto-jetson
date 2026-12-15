@@ -332,17 +332,22 @@ bool exact_mac(std::string_view text) {
 }
 } // namespace
 
-void ControlService::recover_pending_adoptions() {
-    if (!grants_ || confirmation_ == nullptr) return;
+bool ControlService::recover_pending_adoptions() {
+    if (!grants_ || confirmation_ == nullptr) return phones_.pending_adoptions().empty();
+    bool all_resolved = true;
     for (const auto& entry : phones_.pending_adoptions()) {
         const auto committed = confirmation_->adopt_committed(entry.peer);
-        if (!committed) continue; // Helper unavailable: keep adoption_pending invisible, retry next refresh.
-        if (committed.value()) {
-            (void)phones_.finalize_adopted(entry.phone, entry.marker);
-        } else {
-            (void)phones_.retract_adopted(entry.phone);
+        if (!committed) {
+            // Inconclusive/unavailable helper: keep adoption_pending and defer reconciliation.
+            all_resolved = false;
+            continue;
         }
+        const auto settled = committed.value()
+                                 ? phones_.finalize_adopted(entry.phone, entry.marker)
+                                 : phones_.retract_adopted(entry.phone);
+        if (!settled) all_resolved = false;
     }
+    return all_resolved && phones_.pending_adoptions().empty();
 }
 
 core::Result<core::PhoneId> ControlService::lookup_phone(const BusName& caller,
@@ -373,7 +378,7 @@ core::Result<core::PhoneId> ControlService::adopt_bonded_phone(const BusName& ca
     const helper::PeerIdentity peer{std::string{address}, std::string{adapter}};
     if (revocation_blocks(peer)) return Error{ErrorCode::trust_rejected};
     if (confirmation_ == nullptr) return Error{ErrorCode::helper_unavailable};
-    recover_pending_adoptions();
+    if (!recover_pending_adoptions()) return Error{ErrorCode::helper_unavailable};
     const auto existing = phones_.lookup_wireless(peer);
     if (!existing) return existing.error();
     if (existing.value().value != 0) return Error{ErrorCode::session_illegal_transition};

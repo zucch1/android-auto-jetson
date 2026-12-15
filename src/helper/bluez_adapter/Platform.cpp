@@ -107,9 +107,25 @@ bool BluezBackend::Impl::current_owner() {
     auto* reply = g_dbus_connection_call_sync(bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
         "org.freedesktop.DBus", "GetNameOwner", g_variant_new("(s)", "org.bluez"),
         G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 100, nullptr, &error);
+    if (!reply) {
+        // Only NameHasNoOwner proves org.bluez is absent. Timeouts and transport errors are
+        // inconclusive: preserve the last verified owner and any registered/profile_unknown hold.
+        bool absent = false;
+        if (error && g_dbus_error_is_remote_error(error)) {
+            if (auto* remote = g_dbus_error_get_remote_error(error)) {
+                absent = std::string_view{remote} == "org.freedesktop.DBus.Error.NameHasNoOwner";
+                g_free(remote);
+            }
+        }
+        g_clear_error(&error);
+        if (absent && !owner.empty()) { reset(); owner.clear(); }
+        return false;
+    }
     g_clear_error(&error);
-    std::string current;
-    if (reply) { const char* value{}; g_variant_get(reply, "(&s)", &value); current = value; g_variant_unref(reply); }
+    const char* value{};
+    g_variant_get(reply, "(&s)", &value);
+    std::string current = value ? value : std::string{};
+    g_variant_unref(reply);
     if (current != owner) { reset(); owner = current; }
     return !owner.empty();
 }
@@ -495,7 +511,7 @@ core::Result<State> BluezBackend::apply(Action action, std::uint32_t channel) {
     }
     case Action::profile_status:
         impl_->drain_events();
-        if (!impl_->current_owner()) return State::unavailable;
+        if (!impl_->current_owner() || impl_->profile_unknown) return State::unavailable;
         return impl_->registered ? State::active : State::inactive;
     default: { UnavailableBackend unavailable; return unavailable.apply(action, channel); }
     }
