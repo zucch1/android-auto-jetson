@@ -218,7 +218,8 @@ ApBaseline Backend::ap_baseline() {
              Clock::now() - impl_->baseline_job->completed_at > std::chrono::seconds(3));
         if (stale_epoch || stale_value) dropped = std::move(impl_->baseline_job);
     }
-    auto deliver = [&](const std::shared_ptr<Impl::BaselineJob>& job) -> ApBaseline {
+    // By value: pins the job while the owner check runs unlocked (#444 review).
+    auto deliver = [&](std::shared_ptr<Impl::BaselineJob> job) -> ApBaseline {
         const auto result = *job->value;
         if (result != ApBaseline::clean) {
             if (impl_->baseline_job == job) dropped = std::move(impl_->baseline_job);
