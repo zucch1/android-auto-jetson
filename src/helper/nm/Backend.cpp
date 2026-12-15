@@ -49,10 +49,15 @@ struct Backend::Impl final {
     std::uint64_t validated_epoch{};
     std::pair<std::string, std::string> validated_endpoint;
     SnapshotDeadline validated_deadline;
+    struct BaselineSample {
+        ApBaseline value{ApBaseline::pending};
+        std::string owner;
+    };
     struct BaselineJob {
         std::uint64_t epoch{};
         bool claimed{};
         std::optional<ApBaseline> value;
+        std::string owner;
         Clock::time_point completed_at{};
     };
     std::shared_ptr<BaselineJob> baseline_job;
@@ -74,35 +79,35 @@ struct Backend::Impl final {
     // Worker only, serialized behind activation, credential sends and stop().
     // A fresh helper may inherit a table or a still-active profile. Never run
     // reconcile() here: this query must not remove even a known table.
-    ApBaseline inspect_baseline() {
-        if (deactivating) return ApBaseline::pending;
-        if (protected_interface || owned_table || quarantined) return ApBaseline::quarantine;
-        if (activation.generation) return ApBaseline::pending;
+    BaselineSample inspect_baseline() {
+        if (deactivating) return {ApBaseline::pending, {}};
+        if (protected_interface || owned_table || quarantined) return {ApBaseline::quarantine, {}};
+        if (activation.generation) return {ApBaseline::pending, {}};
         const auto tables = commands->run({"/usr/sbin/nft", "list", "tables", "inet"});
-        if (!tables) return ApBaseline::unavailable;
+        if (!tables) return {ApBaseline::unavailable, {}};
         if (tables.value().find("table inet aa_receiver_ap") != std::string::npos)
-            return ApBaseline::quarantine;
+            return {ApBaseline::quarantine, {}};
         Connection probe{address};
-        if (!probe.healthy()) return ApBaseline::unavailable;
+        if (!probe.healthy()) return {ApBaseline::unavailable, {}};
         const auto path = probe.device(policy.interface);
         if (path.empty() || probe.number_property(path, device_interface, "DeviceType") != 2 ||
             probe.text_property(path, device_interface, "Interface") != policy.interface)
-            return ApBaseline::unavailable;
+            return {ApBaseline::unavailable, {}};
         const auto active = probe.text_property(path, device_interface, "ActiveConnection");
-        if (active.empty()) return ApBaseline::unavailable;
+        if (active.empty()) return {ApBaseline::unavailable, {}};
         if (active != "/") {
             // A station uplink may already be up when the grantor connects.
             const auto uuid = probe.text_property(active, "org.freedesktop.NetworkManager.Connection.Active", "Uuid");
             if (!g_uuid_string_is_valid(uuid.c_str()) || g_ascii_strcasecmp(uuid.c_str(), kApUuid) == 0)
-                return ApBaseline::unavailable;
+                return {ApBaseline::unavailable, {}};
         }
         if (probe.device(policy.interface) != path ||
             probe.text_property(path, device_interface, "ActiveConnection") != active || !probe.healthy())
-            return ApBaseline::unavailable;
+            return {ApBaseline::unavailable, {}};
         // Refresh the device and owner on the next acquisition. A previous
         // idle connection may have been pinned to an older NM incarnation.
         reconciled = false;
-        return ApBaseline::clean;
+        return {ApBaseline::clean, probe.owner()};
     }
     bool device_idle() {
         const auto active = connection->text_property(device, device_interface, "ActiveConnection");
@@ -208,10 +213,18 @@ ApBaseline Backend::ap_baseline() {
              Clock::now() - impl_->baseline_job->completed_at > std::chrono::seconds(3));
         if (stale_epoch || stale_value) impl_->baseline_job.reset();
     }
+    auto deliver = [&](ApBaseline result, const std::string& owner) {
+        if (result != ApBaseline::clean) return result;
+        if (owner.empty()) return ApBaseline::unavailable;
+        lock.unlock();
+        const Connection probe{impl_->address};
+        return probe.owner() == owner ? ApBaseline::clean : ApBaseline::unavailable;
+    };
     if (impl_->baseline_job && impl_->baseline_job->value.has_value()) {
         const auto result = *impl_->baseline_job->value;
+        const auto owner = impl_->baseline_job->owner;
         impl_->baseline_job.reset();
-        return result;
+        return deliver(result, owner);
     }
     if (!impl_->baseline_job) {
         impl_->baseline_job = std::make_shared<Impl::BaselineJob>();
@@ -229,8 +242,9 @@ ApBaseline Backend::ap_baseline() {
     }
     if (!ready || !job->value.has_value()) return ApBaseline::pending;
     const auto result = *job->value;
+    const auto owner = job->owner;
     if (impl_->baseline_job == job) impl_->baseline_job.reset();
-    return result;
+    return deliver(result, owner);
 }
 bool Backend::snapshot_current(std::uint64_t epoch) {
     return with_snapshot(epoch, [] {});

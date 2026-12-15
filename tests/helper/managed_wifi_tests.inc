@@ -269,4 +269,25 @@ TEST_F(ManagedWifiDelay, SlowInspectionSurvivesPendingReply) {
     ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
     EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
     EXPECT_EQ(observed->listings, 4);
+    // NM stop after completion invalidates the retained clean sample.
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    std::this_thread::sleep_for(450ms);
+    nm->stop();
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::unavailable);
+    EXPECT_EQ(observed->listings, 5);
+    nm = std::make_unique<NetworkManager>(address, *boundary);
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
+    EXPECT_EQ(observed->listings, 6);
+    // NM owner change after completion also invalidates the retained clean sample
+    // until the current owner proves clean.
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    std::this_thread::sleep_for(450ms);
+    nm->stop();
+    nm = std::make_unique<NetworkManager>(address, *boundary);
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::unavailable);
+    EXPECT_EQ(observed->listings, 7);
+    ASSERT_EQ(backend.ap_baseline(), ApBaseline::pending);
+    EXPECT_EQ(backend.ap_baseline(), ApBaseline::clean);
+    EXPECT_EQ(observed->listings, 8);
 }

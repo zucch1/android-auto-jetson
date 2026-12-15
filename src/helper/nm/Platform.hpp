@@ -76,6 +76,7 @@ public:
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
     bool healthy() const;
+    const std::string& owner() const noexcept { return owner_; }
     GVariant* call(const std::string& path, const char* interface, const char* method,
                    GVariant* args, const GVariantType* result, GError** error = nullptr);
     std::string device(const std::string& interface);

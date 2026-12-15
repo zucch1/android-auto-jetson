@@ -22,18 +22,19 @@
               pending_revocation = revoke_pending;
               revoke = pending_revocation && Clock::now() >= next_revoke;
             }
-            auto finish_baseline = [&](ApBaseline value) {
+            auto finish_baseline = [&](BaselineSample sample) {
                 if (!baseline) return;
                 const std::lock_guard lock{mutex};
-                baseline->value = value;
+                baseline->value = sample.value;
+                baseline->owner = std::move(sample.owner);
                 baseline->completed_at = Clock::now();
                 if (baseline_job == baseline &&
-                    (value == ApBaseline::pending || generation != baseline->epoch || wanted || exiting || revoke_pending)) {
+                    (sample.value == ApBaseline::pending || generation != baseline->epoch || wanted || exiting || revoke_pending)) {
                     baseline_job.reset();
                 }
                 changed.notify_all();
             };
-            if (quit) { finish_baseline(ApBaseline::pending); (void)stop(); return; }
+            if (quit) { finish_baseline({ApBaseline::pending, {}}); (void)stop(); return; }
             std::shared_ptr<SnapshotJob> job;
             { const std::lock_guard lock{mutex}; job = std::move(snapshot_job); }
             if (job) {
@@ -84,7 +85,7 @@
                 connection->collection_deadline({});
                 fence->result.set_value(sent);
             }
-            if (baseline && (request || pending_revocation)) finish_baseline(ApBaseline::pending);
+            if (baseline && (request || pending_revocation)) finish_baseline({ApBaseline::pending, {}});
             if (pending_revocation && !revoke) continue;
             if (revoke) {
                 if (protected_interface && !quarantined) quarantined = quarantine_input();
