@@ -5,13 +5,15 @@
         auto next_regulatory = Clock::now();
         auto next_revoke = Clock::now();
         for (;;) {
+            std::shared_ptr<std::promise<ApBaseline>> baseline;
             bool request{}, quit{}, revoke{}, pending_revocation{};
             std::uint64_t epoch{};
             { std::unique_lock lock{mutex};
               changed.wait_for(lock, std::chrono::milliseconds(100), [this, observed_generation, next_revoke] {
-                  return exiting || snapshot_job || fence_job || generation != observed_generation ||
+                  return exiting || baseline_job || snapshot_job || fence_job || generation != observed_generation ||
                       (revoke_pending && Clock::now() >= next_revoke);
               });
+              baseline = std::move(baseline_job);
               request = wanted; quit = exiting; epoch = generation; observed_generation = epoch;
               pending_revocation = revoke_pending;
               revoke = pending_revocation && Clock::now() >= next_revoke;
@@ -67,6 +69,7 @@
                 connection->collection_deadline({});
                 fence->result.set_value(sent);
             }
+            if (baseline && (request || pending_revocation)) baseline->set_value(ApBaseline::pending);
             if (pending_revocation && !revoke) continue;
             if (revoke) {
                 if (protected_interface && !quarantined) quarantined = quarantine_input();
@@ -81,6 +84,7 @@
             if (!request) {
                 attempted = epoch;
                 publish(!protected_interface || stop() ? State::inactive : State::unavailable);
+                if (baseline) baseline->set_value(inspect_baseline());
                 continue;
             }
             if (attempted != epoch) {

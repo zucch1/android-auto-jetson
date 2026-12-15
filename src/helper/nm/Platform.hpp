@@ -11,6 +11,7 @@
 #include <gio/gio.h>
 
 namespace aa::helper::nm {
+inline constexpr auto kApUuid = "589c713e-9d8b-452a-9e53-f1f4289ee035";
 struct Policy final {
     std::string interface;
     std::string country;
@@ -98,6 +99,7 @@ class Backend final : public helper::Backend {
 public:
     Backend(Policy policy, std::string address, std::unique_ptr<Commands> commands);
     ~Backend() override;
+    ApBaseline ap_baseline() override;
     core::Result<State> apply(Action action, std::uint32_t channel) override;
     void cleanup() noexcept override;
     core::Result<void> revoke(std::uint64_t phone) override;

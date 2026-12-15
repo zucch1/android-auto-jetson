@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test-only resource grantor tool (docs/resource-handoff.md §7, row 3, #269).
-// Exercises org.custom.AndroidAutoReceiver1 1.18.0 grant methods over the
+// Exercises org.custom.AndroidAutoReceiver1 1.19.0 grant methods over the
 // session D-Bus without installing into production packaging.
 #include <aa/ipc/ControlBusClient.hpp>
 
@@ -81,7 +81,7 @@ bool read_line_interruptible(int stdin_fd, int sig_read_fd, std::string& buffer,
 
 constexpr const char* kUsage =
     "usage: aa-test-grantor [--consumer-name NAME] [--stdin] [--help]\n"
-    "  Test-only resource grantor for org.custom.AndroidAutoReceiver1 (1.18.0, #269).\n"
+    "  Test-only resource grantor for org.custom.AndroidAutoReceiver1 (1.19.0, #269).\n"
     "  Reads commands from stdin (one per line) and writes ok/err lines to stdout:\n"
     "    caps\n"
     "    resources\n"

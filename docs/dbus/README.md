@@ -94,7 +94,9 @@ Typed errors added with the method:
 
 `1.18.0` (#269) adds consumer-only `ConfirmScreenRetired(ttt)`, `screen.attachment`, `screen.retiring_attachment` and `screen.gate` in `GetResources`, and extended capability `resources.screen_gate`. See [Managed screen gate and two consumers](../INTEGRATION-CONTRACT.md#managed-screen-gate-and-two-consumers).
 
-`ContractSemVer` is `1.18.0`. The major version is carried in the interface
+`1.19.0` adds managed Wi-Fi retirement proof with helper `1.8.0` (`GetBaselineV1`). See [Managed Wi-Fi](../INTEGRATION-CONTRACT.md#managed-wi-fi).
+
+`ContractSemVer` is `1.19.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,

@@ -181,6 +181,10 @@ struct BusService::Impl {
                 if (generation && confirmation && action && channel && body.done() && valid_action(action.value()))
                     result = helper.issue(message.sender, {generation.value(), confirmation.value()},
                                           static_cast<Action>(action.value()), channel.value(), Clock::now());
+            } else if (message.member == "GetBaselineV1" && message.signature.empty() && body.done()) {
+                const auto proof = helper.baseline(message.sender, Clock::now());
+                result = proof ? core::Result<std::uint64_t>{static_cast<std::uint64_t>(proof.value())}
+                               : core::Result<std::uint64_t>{proof.error()};
             } else if (message.member == "Execute" && message.signature == "uut") {
                 const auto action = body.read_u32();
                 const auto channel = body.read_u32();

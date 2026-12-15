@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../../src/helper/nm/Platform.hpp"
+#include "../../tools/wireless-receiver/ManagedWifi.hpp"
 #include "../../src/helper/crypto_adapter/Crypto.hpp"
 #include <aa/helper/BusClient.hpp>
 #include <aa/helper/BusService.hpp>
@@ -447,6 +448,7 @@ protected:
         std::filesystem::remove_all(directory);
     }
 };
+#include "managed_wifi_tests.inc"
 TEST_F(NmDaemon, HappyStartProjectionIsolationAndRollback) {
     start(); acquire(); ASSERT_TRUE(state(State::active)); EXPECT_TRUE(nm->valid);
     ASSERT_EQ(nm->starts, 1); ASSERT_TRUE(boundary->table);

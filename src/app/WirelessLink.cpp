@@ -25,6 +25,16 @@ void WirelessLink::close_admission() {
     if (listener_) listener_->close();
     listener_.reset();
 }
+void WirelessLink::goodbye() {
+    close_admission();
+    // Any input or hangup ends the grace period. Nothing from the peer is
+    // dispatched or counted as proof after admission closes.
+    // A send can re-enter checkpoint even before the first socket write.
+    // Do not pump credential observation during retirement.
+    if (session_ && transport_ && session_->send_wireless_goodbye())
+        transport_->wait_for_peer_activity(100ms);
+    if (session_) session_->request_stop();
+}
 void WirelessLink::stop() {
     close_admission();
     if (session_) {
@@ -97,6 +107,7 @@ core::Result<void> WirelessLink::attach(std::unique_ptr<transport::TcpTransport>
     return {};
 }
 void WirelessLink::checkpoint(HandoffEligibilityCoordinator& coordinator, const std::function<void()>& work) {
+    if (session_ && session_->sending_goodbye()) return;
     if (work) work();
     const bool active = session_ && (session_->state() == session::State::active || session_->state() == session::State::degraded);
     coordinator.tick(active);

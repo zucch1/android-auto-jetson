@@ -290,6 +290,33 @@ TEST(ManagedSupervisor, KnownUsbDuringNamedWirelessWaitOnlyChangesAttachedPhones
     EXPECT_TRUE(empty && empty.value().empty());
 }
 
+TEST(ManagedSupervisor, ReplacementWaitsForWifiRetirementProof) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+    auto& grants = *h.service.resource_grants();
+    std::optional<ipc::OperationFence> retirement;
+    h.wireless = [&](const wr::WirelessKeep& keep) {
+        const auto use = grants.begin_acquire(ipc::ResourceKind::wifi, std::chrono::steady_clock::now());
+        EXPECT_TRUE(use);
+        if (!use) return 1;
+        EXPECT_TRUE(grants.confirm_acquired(use.value(), std::chrono::steady_clock::now()));
+        EXPECT_TRUE(h.service.start_session(h.owner, 42, "wireless", {9}));
+        EXPECT_FALSE(keep(h.service.state(), kWirelessA));
+        const auto closing = grants.end_use(use.value(), std::chrono::steady_clock::now());
+        if (closing) retirement = closing.value();
+        return 0;
+    };
+    h.step(3);
+    ASSERT_TRUE(retirement);
+    EXPECT_EQ(h.wireless_runs, 1U);
+    h.wireless = [](const wr::WirelessKeep&) { return 0; };
+    ASSERT_TRUE(grants.report_proof(*retirement, true, {}, std::chrono::steady_clock::now()));
+    h.step();
+    EXPECT_EQ(h.wireless_runs, 2U);
+    EXPECT_EQ(h.named, kWirelessB);
+}
+
 TEST(ManagedSupervisor, RevokeForgetAndReleaseFenceWaitsAndPreventRetries) {
     Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
     prepare_managed(h);

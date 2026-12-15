@@ -25,6 +25,8 @@ public:
                                                                        trust::ApprovedPhoneStore& store);
     ~BusClient() override;
     core::Result<Response> call(const Request&, core::Milliseconds, core::CancellationToken) override;
+    core::Result<ApBaseline> ap_baseline();
+    core::Result<void> release_ap(Source source);
     core::Result<State> status(Action action);
     [[nodiscard]] bool connected() const;
     core::Result<State> reconnect(const trust::TransportIdentity& identity);

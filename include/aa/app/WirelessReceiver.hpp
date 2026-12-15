@@ -72,9 +72,15 @@ public:
         if (auto begun = begin(control, {state.consumer.value, 0}); !begun) return begun.error();
         return admitted;
     }
+    void retire_wireless() {
+        retiring_ = true;
+        link_.goodbye();
+        eligibility_.retire(HandoffEligibilityCoordinator::Retirement::respect_backoff);
+    }
     core::Result<bool> poll(ipc::ControlService& control, std::function<void()> work = {}) {
         auto result = link_.poll(eligibility_, [this, &control, work = std::move(work)] {
             if (work) work();
+            if (retiring_) return;
             const auto state = control.state();
             eligibility_.tick(active());
             eligibility_.consumer(state.consumer.value ? std::optional{state.consumer} : std::nullopt);
@@ -106,8 +112,10 @@ public:
     }
 private:
     void stop(HandoffEligibilityCoordinator::Retirement retirement) {
+        retiring_ = false;
         link_.stop(); eligibility_.retire(retirement); confirmation_.flush(true); last_source_.reset();
     }
+    bool retiring_{};
     helper::BusClient& helper_;
     std::uint32_t ap_channel_;
     std::optional<helper::Source> last_source_;

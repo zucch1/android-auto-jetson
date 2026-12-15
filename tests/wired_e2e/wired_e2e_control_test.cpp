@@ -3,6 +3,7 @@
 
 #include <aap_protobuf/service/control/message/AudioFocusNotification.pb.h>
 #include <aap_protobuf/service/control/message/ByeByeResponse.pb.h>
+#include <aap_protobuf/service/control/message/ByeByeRequest.pb.h>
 #include <aap_protobuf/service/control/message/NavFocusNotification.pb.h>
 #include <gtest/gtest.h>
 
@@ -164,6 +165,16 @@ TEST_F(WiredControl, AudioFocusGainTransientDuckAndReleaseReplyThenPingSurvives)
         EXPECT_EQ(session.unhandled_controls(), 0u);
         expect_ping();
     }
+}
+
+TEST_F(WiredControl, WirelessRetirementSendsEncryptedUserSelection) {
+    ASSERT_TRUE(session.apply(ss::Event::negotiation_succeeded));
+    ASSERT_TRUE(session.send_wireless_goodbye());
+    ctl::ByeByeRequest request;
+    expect_encrypted_reply(15, request);
+    EXPECT_EQ(request.reason(), ctl::USER_SELECTION);
+    session.request_stop();
+    EXPECT_FALSE(session.send_wireless_goodbye());
 }
 
 TEST_F(WiredControl, ByeByeRepliesBeforeGracefulStopAndDoesNotRouteFollowingPing) {

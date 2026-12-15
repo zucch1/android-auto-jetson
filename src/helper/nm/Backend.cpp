@@ -28,6 +28,7 @@ struct Backend::Impl final {
     bool protected_interface{};
     bool owned_table{};
     bool reconciled{};
+    bool busy{};
     bool quarantined{};
     ApSnapshot activation;
     struct SnapshotJob {
@@ -46,6 +47,7 @@ struct Backend::Impl final {
     std::uint64_t validated_epoch{};
     std::pair<std::string, std::string> validated_endpoint;
     SnapshotDeadline validated_deadline;
+    std::shared_ptr<std::promise<ApBaseline>> baseline_job;
     std::thread worker;
     Impl(Policy provision, std::string bus, std::unique_ptr<Commands> runner)
         : policy(std::move(provision)), address(std::move(bus)), commands(std::move(runner)),
@@ -61,13 +63,54 @@ struct Backend::Impl final {
     void publish(State value) {
         const std::lock_guard lock{mutex}; state = value; changed.notify_all();
     }
+    // Worker only, serialized behind activation, credential sends and stop().
+    // A fresh helper may inherit a table or a still-active profile. Never run
+    // reconcile() here: this query must not remove even a known table.
+    ApBaseline inspect_baseline() {
+        if (protected_interface || owned_table || quarantined) return ApBaseline::quarantine;
+        if (activation.generation) return ApBaseline::pending;
+        const auto tables = commands->run({"/usr/sbin/nft", "list", "tables", "inet"});
+        if (!tables) return ApBaseline::unavailable;
+        if (tables.value().find("table inet aa_receiver_ap") != std::string::npos)
+            return ApBaseline::quarantine;
+        Connection probe{address};
+        if (!probe.healthy()) return ApBaseline::unavailable;
+        const auto path = probe.device(policy.interface);
+        if (path.empty() || probe.number_property(path, device_interface, "DeviceType") != 2 ||
+            probe.text_property(path, device_interface, "Interface") != policy.interface)
+            return ApBaseline::unavailable;
+        const auto active = probe.text_property(path, device_interface, "ActiveConnection");
+        if (active.empty()) return ApBaseline::unavailable;
+        if (active != "/") {
+            // A station uplink may already be up when the grantor connects.
+            const auto uuid = probe.text_property(active, "org.freedesktop.NetworkManager.Connection.Active", "Uuid");
+            if (!g_uuid_string_is_valid(uuid.c_str()) || g_ascii_strcasecmp(uuid.c_str(), kApUuid) == 0)
+                return ApBaseline::unavailable;
+        }
+        if (probe.device(policy.interface) != path ||
+            probe.text_property(path, device_interface, "ActiveConnection") != active || !probe.healthy())
+            return ApBaseline::unavailable;
+        // Refresh the device and owner on the next acquisition. A previous
+        // idle connection may have been pinned to an older NM incarnation.
+        reconciled = false;
+        return ApBaseline::clean;
+    }
+    bool device_idle() {
+        const auto active = connection->text_property(device, device_interface, "ActiveConnection");
+        if (active == "/") return true;
+        if (!active.empty()) {
+            const std::lock_guard lock{mutex};
+            busy = true;
+        }
+        return false;
+    }
     bool reconcile() {
         connection = std::make_unique<Connection>(address);
         if (!connection->healthy()) return false;
         device = connection->device(policy.interface);
         if (device.empty() || connection->number_property(device, device_interface, "DeviceType") != 2 ||
             connection->text_property(device, device_interface, "Interface") != policy.interface ||
-            connection->text_property(device, device_interface, "ActiveConnection") != "/") return false;
+            !device_idle()) return false;
         const auto tables = commands->run({"/usr/sbin/nft", "list", "tables", "inet"});
         if (!tables) return false;
         if (tables.value().find("table inet aa_receiver_ap\n") != std::string::npos) {
@@ -104,7 +147,7 @@ struct Backend::Impl final {
         const auto deadline = Clock::now() + std::chrono::seconds(5);
         if (!reconciled && !reconcile()) return false;
         if (!connection || !connection->healthy()) return false;
-        if (connection->text_property(device, device_interface, "ActiveConnection") != "/") return false;
+        if (!device_idle()) return false;
         if (!current(epoch) || !eligible(policy, *commands)) return false;
         // A fresh in-memory SSID/PSK per activation: credentials released for an
         // earlier activation never admit a station to this one.
@@ -133,6 +176,25 @@ struct Backend::Impl final {
 Backend::Backend(Policy policy, std::string address, std::unique_ptr<Commands> commands)
     : impl_(std::make_unique<Impl>(std::move(policy), std::move(address), std::move(commands))) {}
 Backend::~Backend() = default;
+ApBaseline Backend::ap_baseline() {
+    auto job = std::make_shared<std::promise<ApBaseline>>();
+    auto result = job->get_future();
+    std::uint64_t epoch{};
+    {
+        const std::lock_guard lock{impl_->mutex};
+        if (impl_->wanted && impl_->state == State::unavailable && impl_->busy)
+            return ApBaseline::busy;
+        if (impl_->wanted || impl_->exiting || impl_->revoke_pending || impl_->snapshot_job ||
+            impl_->fence_job || impl_->baseline_job) return ApBaseline::pending;
+        epoch = impl_->generation;
+        impl_->baseline_job = job;
+        impl_->changed.notify_all();
+    }
+    if (result.wait_for(std::chrono::milliseconds(450)) != std::future_status::ready)
+        return ApBaseline::pending;
+    const std::lock_guard lock{impl_->mutex};
+    return epoch == impl_->generation && !impl_->wanted ? result.get() : ApBaseline::pending;
+}
 bool Backend::snapshot_current(std::uint64_t epoch) {
     return with_snapshot(epoch, [] {});
 }
@@ -181,7 +243,7 @@ core::Result<State> Backend::apply(Action action, std::uint32_t channel) {
     case Action::acquire_ap:
         if (channel != impl_->policy.channel || impl_->revoke_pending) return Error{ErrorCode::helper_rejected};
         if (!impl_->wanted) {
-            impl_->wanted = true; ++impl_->generation; impl_->state = State::inactive;
+            impl_->busy = false; impl_->wanted = true; ++impl_->generation; impl_->state = State::inactive;
             impl_->changed.notify_all();
         }
         return impl_->state;

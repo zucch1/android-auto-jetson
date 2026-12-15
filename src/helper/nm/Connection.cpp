@@ -182,7 +182,7 @@ bool Connection::start(const Policy& policy, const Credentials& secret, const st
         g_variant_builder_add(&settings, "{s@a{sv}}", name, g_variant_builder_end(&fields));
     };
     section("connection", {{"id", g_variant_new_string("aa-system-helper-ap-v1")},
-        {"uuid", g_variant_new_string("589c713e-9d8b-452a-9e53-f1f4289ee035")},
+        {"uuid", g_variant_new_string(kApUuid)},
         {"type", g_variant_new_string("802-11-wireless")},
         {"interface-name", g_variant_new_string(policy.interface.c_str())},
         {"autoconnect", g_variant_new_boolean(FALSE)}});

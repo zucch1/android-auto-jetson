@@ -23,6 +23,7 @@ public:
         }
         return Error{ErrorCode::helper_rejected};
     }
+    ApBaseline ap_baseline() override { return ap_.ap_baseline(); }
     void cleanup() noexcept override { ap_.cleanup(); bluetooth_.cleanup(); }
     void retire_lease() noexcept override { ap_.retire_lease(); bluetooth_.retire_lease(); }
     void tick() override { ap_.tick(); bluetooth_.tick(); }

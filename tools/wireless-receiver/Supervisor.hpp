@@ -388,6 +388,10 @@ private:
             return std::nullopt;
         }
 
+        // A replacement selection can arrive while the previous wireless
+        // transport is unwinding. Leave it queued until AP proof arrives.
+        if (service.resource_grants()->pending_retire_fence(ipc::ResourceKind::wifi))
+            return std::nullopt;
         // Copy before dispatching bus calls that can invalidate the store.
         const auto identity = entry->identity;
         if (!std::holds_alternative<trust::WirelessIdentity>(identity)) {

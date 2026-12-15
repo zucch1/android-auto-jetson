@@ -120,6 +120,8 @@ class WiredSession final {
     [[nodiscard]] core::Result<void> fail(Error reason);
     void tick();
     void request_stop() noexcept;
+    [[nodiscard]] bool send_wireless_goodbye();
+    [[nodiscard]] bool sending_goodbye() const noexcept { return sending_goodbye_; }
 
     // Per-link lifecycle: attach_transport() begins a FRESH link and drops
     // every per-link artifact of the previous one - wire parser, reassembler
@@ -345,6 +347,7 @@ class WiredSession final {
     };
     [[nodiscard]] core::Result<void> open_io(core::Deadline::Clock::time_point deadline,
                                              const core::CancellationToken &token);
+    bool sending_goodbye_{};
     [[nodiscard]] core::Result<void> send_frame(std::span<const std::byte> frame);
     [[nodiscard]] Error io_error(Error reason, const core::Deadline &deadline);
     [[nodiscard]] core::Result<bool>

@@ -86,6 +86,12 @@ core::Result<std::vector<std::byte>> TcpTransport::receive() {
     return got;
 }
 
+void TcpTransport::wait_for_peer_activity(std::chrono::milliseconds budget) const noexcept {
+    if (!impl_ || impl_->fd < 0 || budget.count() <= 0) return;
+    pollfd peer{impl_->fd, POLLIN, 0};
+    (void)::poll(&peer, 1, static_cast<int>(budget.count()));
+}
+
 void TcpTransport::close() noexcept {
     if (impl_) {
         impl_->io.close();

@@ -106,6 +106,13 @@ core::Result<ByeByeRequest> decode_byebye_request(std::span<const std::byte> pay
     }
 }
 
+core::Result<std::vector<std::byte>> encode(const ByeByeRequest &request) {
+    if (request.reason != ByeByeReason::user_selection) return aasdk_adapter::malformed();
+    ctl::ByeByeRequest wire;
+    wire.set_reason(ctl::USER_SELECTION);
+    return aasdk_adapter::framed(ControlMessageId::byebye_request, wire);
+}
+
 core::Result<std::vector<std::byte>> encode(const ByeByeResponse &) {
     return aasdk_adapter::framed(ControlMessageId::byebye_response, ctl::ByeByeResponse{});
 }
