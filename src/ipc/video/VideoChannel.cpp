@@ -1609,10 +1609,14 @@ void VideoServer::set_prepare_shared_state(bool enabled) noexcept {
     }
 }
 
-void VideoServer::set_next_attachment_generation(std::uint64_t next_generation) noexcept {
-    if (impl_) {
-        impl_->next_attachment_generation = next_generation;
+void VideoServer::set_next_attachment_generation(std::uint64_t min_next_generation) noexcept {
+    if (impl_ && min_next_generation > impl_->next_attachment_generation) {
+        impl_->next_attachment_generation = min_next_generation;
     }
+}
+
+std::uint64_t VideoServer::next_attachment_generation() const noexcept {
+    return impl_ ? impl_->next_attachment_generation : 0ULL;
 }
 
 void VideoServer::set_clock_for_test(

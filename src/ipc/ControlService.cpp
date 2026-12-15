@@ -1073,6 +1073,10 @@ std::uint64_t ControlService::screen_active_attachment() const noexcept {
     return grants_ ? grants_->screen_active_attachment() : 0;
 }
 
+std::uint32_t ControlService::screen_open_generation() const noexcept {
+    return grants_ ? grants_->screen_open_generation() : 0U;
+}
+
 std::uint64_t ControlService::screen_retiring_attachment() const noexcept {
     return grants_ ? grants_->screen_retiring_attachment() : 0;
 }

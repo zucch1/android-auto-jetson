@@ -70,10 +70,12 @@ public:
 
     // Sets the delivery target (receiver endpoint). Idempotent. When
     // `attachment_generation != 0` (managed mode), every new connection sends a
-    // kInputKindBind first record carrying that screen attachment generation
-    // before any input event. Standalone leaves it 0 and sends no bind record.
+    // kInputKindBind first record carrying (attachment_generation, open_generation)
+    // before any input event. Standalone leaves attachment_generation 0 and
+    // sends no bind record.
     void attach(InputSocketPath path, std::uint32_t expected_server_uid,
-                std::uint64_t attachment_generation = 0);
+                std::uint64_t attachment_generation = 0,
+                std::uint32_t open_generation = 1);
 
     // One record per event. Connects on demand; a detached or still
     // unreachable target yields transport_closed / transport_unavailable.
@@ -113,10 +115,11 @@ public:
     [[nodiscard]] core::Result<InputEvent> receive(core::Milliseconds timeout);
 
     // Managed-mode first-record admission: reads one fixed-size datagram and
-    // requires it to be a valid kInputKindBind carrying a non-zero attachment
-    // generation. Non-bind or malformed records are counted in rejected() and
-    // return an error; callers close the endpoint without forwarding anything.
-    [[nodiscard]] core::Result<std::uint64_t> receive_attachment_bind(core::Milliseconds timeout);
+    // requires it to be a valid kInputKindBind carrying non-zero
+    // (attachment_generation, open_generation). Non-bind or malformed records
+    // are counted in rejected() and return an error; callers close the endpoint
+    // without forwarding anything.
+    [[nodiscard]] core::Result<InputBindToken> receive_attachment_bind(core::Milliseconds timeout);
 
     void close() noexcept;
     [[nodiscard]] bool closed() const noexcept;

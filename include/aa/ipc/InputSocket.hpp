@@ -87,10 +87,10 @@ inline constexpr std::uint32_t kInputKindBind = 3;
 // Fixed 24-byte wire record (big-endian, field order is the layout):
 //   offset  0: magic (kInputRecordMagic)
 //   offset  4: protocol version (u16), record size (u16 = 24)
-//   offset  8: kind (u32: 1 key, 2 touch, 3 managed attachment bind)
+//   offset  8: kind (u32: 1 key, 2 touch, 3 managed open-period bind)
 //   offset 12: a (u32: key -> keycode, touch -> x, bind -> attachment_generation high)
 //   offset 16: b (u32: key -> pressed 0|1, touch -> y, bind -> attachment_generation low)
-//   offset 20: c (u32: key -> 0, touch -> action 0|1|2, bind -> 0)
+//   offset 20: c (u32: key -> 0, touch -> action 0|1|2, bind -> open_generation >= 1)
 struct InputRecordHeader final {
     std::uint32_t kind{};
     std::uint32_t a{};
@@ -105,11 +105,22 @@ void encode_input_record(std::array<std::uint8_t, kInputRecordBytes>& record,
 [[nodiscard]] core::Result<InputEvent>
 decode_input_record(std::span<const std::uint8_t> record) noexcept;
 
-// Managed-mode first-record attachment bind (kInputKindBind). Standalone mode
-// does not send or require this record.
+// Managed-mode first-record open-period bind (kInputKindBind). Identifies both
+// the video attachment generation (from AAL1) and the gate open generation
+// (1 on initial open, incremented on every SetScreenVisible(true) reopen).
+// Standalone mode does not send or require this record.
+struct InputBindToken final {
+    std::uint64_t attachment_generation{};
+    std::uint32_t open_generation{1};
+
+    [[nodiscard]] friend constexpr bool operator==(const InputBindToken&,
+                                                   const InputBindToken&) noexcept = default;
+};
+
 void encode_input_bind_record(std::array<std::uint8_t, kInputRecordBytes>& record,
-                              std::uint64_t attachment_generation) noexcept;
-[[nodiscard]] core::Result<std::uint64_t>
+                              std::uint64_t attachment_generation,
+                              std::uint32_t open_generation = 1) noexcept;
+[[nodiscard]] core::Result<InputBindToken>
 decode_input_bind_record(std::span<const std::uint8_t> record) noexcept;
 
 struct InputSocketPath final {

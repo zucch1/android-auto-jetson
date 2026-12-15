@@ -314,9 +314,11 @@ public:
     void cancel_pending_handshake() noexcept;
     void set_prepare_shared_state(bool enabled) noexcept;
     // Managed mode: stamp a strictly increasing screen attachment generation
-    // (>= 1) into each accepted consumer's AAL1 limits record. Zero (default)
-    // leaves standalone AAL1 unchanged.
-    void set_next_attachment_generation(std::uint64_t next_generation) noexcept;
+    // (>= 1) into each accepted consumer's AAL1 limits record. Monotonic-only:
+    // never rewinds a generation already advertised in AAL1 (including failed
+    // or cancelled handshakes). Zero (default) leaves standalone AAL1 unchanged.
+    void set_next_attachment_generation(std::uint64_t min_next_generation) noexcept;
+    [[nodiscard]] std::uint64_t next_attachment_generation() const noexcept;
     void set_clock_for_test(std::function<std::chrono::steady_clock::time_point()> clock);
     // Cancel any pending handshake and perform a bounded nonblocking drain of
     // connections already queued in the listener's kernel accept backlog,

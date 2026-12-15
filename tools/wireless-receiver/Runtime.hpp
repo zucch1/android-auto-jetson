@@ -85,6 +85,7 @@ struct Runtime final {
     Clock::time_point input_accepted_at{};
     std::uint64_t input_epoch{};
     std::uint64_t input_attachment{};
+    std::uint32_t input_open_generation{};
     std::function<void()> on_before_screen_gate_open_for_test{};
 
     void close_input_endpoint() noexcept {
@@ -96,6 +97,7 @@ struct Runtime final {
         input_accepted_at = {};
         input_epoch = 0;
         input_attachment = 0;
+        input_open_generation = 0;
     }
 
     // Managed mode (§4.4): poll the serialized video broker and immediately
@@ -110,7 +112,8 @@ struct Runtime final {
                 on_before_screen_gate_open_for_test();
             }
             const auto active_attachment = visible ? bus.service().screen_active_attachment() : 0ULL;
-            const auto input_dropped = queued_input.set_gate(visible, active_attachment);
+            const auto open_gen = visible ? bus.service().screen_open_generation() : 0U;
+            const auto input_dropped = queued_input.set_gate(visible, active_attachment, open_gen);
             log_line_nonblocking(std::string{"{\"event\":\"screen_gate\",\"input_dropped\":"} +
                                  std::to_string(input_dropped) + "}");
         };
@@ -136,6 +139,9 @@ struct Runtime final {
 
     void service_video_consumer(bool may_install) {
         if (managed_video != nullptr) {
+            if (bus.service().resource_grants() && !managed_video->serialized()) {
+                managed_video->set_serialized(true);
+            }
             (void)managed_video->poll(video_server);
             if (bus.service().resource_grants()) {
                 sync_managed_video_broker(*managed_video, bus.service(), receiver.session() != nullptr);
@@ -444,17 +450,21 @@ struct Runtime final {
         const auto gate_snap = queued_input.snapshot();
         const bool input_open = !managed_input ||
                                 (screen.visible() && bus.service().screen_gate_open() &&
-                                 gate_snap.visible && gate_snap.attachment != 0);
+                                 gate_snap.visible && gate_snap.attachment != 0 &&
+                                 gate_snap.open_generation != 0);
         if (input_open) {
             if (managed_input) {
+                const ipc::InputBindToken expected_token{gate_snap.attachment,
+                                                         gate_snap.open_generation};
                 if (input && (input_epoch != gate_snap.epoch ||
-                              input_attachment != gate_snap.attachment)) {
+                              input_attachment != gate_snap.attachment ||
+                              input_open_generation != gate_snap.open_generation)) {
                     close_input_endpoint();
                 }
                 if (input && !input_admitted) {
                     auto token = input->receive_attachment_bind(core::Milliseconds{0});
                     if (token) {
-                        if (token.value() == gate_snap.attachment) {
+                        if (token.value() == expected_token) {
                             input_admitted = true;
                         } else {
                             close_input_endpoint();
@@ -469,11 +479,12 @@ struct Runtime final {
                     if (!accepted) break;
                     auto token = accepted.value().receive_attachment_bind(core::Milliseconds{0});
                     if (token) {
-                        if (token.value() == gate_snap.attachment) {
+                        if (token.value() == expected_token) {
                             input.emplace(std::move(accepted.value()));
                             input_admitted = true;
                             input_epoch = gate_snap.epoch;
                             input_attachment = gate_snap.attachment;
+                            input_open_generation = gate_snap.open_generation;
                             break;
                         }
                         accepted.value().close();
@@ -485,6 +496,7 @@ struct Runtime final {
                         input_accepted_at = Clock::now();
                         input_epoch = gate_snap.epoch;
                         input_attachment = gate_snap.attachment;
+                        input_open_generation = gate_snap.open_generation;
                         break;
                     }
                     accepted.value().close();
@@ -506,7 +518,8 @@ struct Runtime final {
                 if (receiver.active() &&
                     state.projection == ipc::ProjectionState::projecting) {
                     if (managed_input) {
-                        queued_input.push_for_gate(event.value(), input_epoch, input_attachment);
+                        queued_input.push_for_gate(event.value(), input_epoch, input_attachment,
+                                                   input_open_generation);
                     } else {
                         queued_input.push(event.value());
                     }

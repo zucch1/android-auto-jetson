@@ -2479,4 +2479,89 @@ TEST(ManagedSupervisor, ConnectHelperFailsBoundedWhenServerNeverAccepts) {
     EXPECT_LT(elapsed, 2000ms);
 }
 
+TEST(ManagedSupervisor, FailedAal1HandshakeBurnsGenerationAndSerializedBrokerRejectsZeroStamp) {
+    RealVideoHarness h;
+    ASSERT_TRUE(h.policy.check_ready());
+    // Real supervisor managed startup ordering: configure serialization and
+    // monotonic AAL1 stamping BEFORE the listener's first poll.
+    h.server->set_next_attachment_generation(1);
+    h.broker.set_serialized(true);
+
+    // 1. Raw client connects, receives AAL1(1), and aborts without completing
+    //    the handshake. Generation 1 MUST be burned and never reissued.
+    const int abort_fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    ASSERT_GE(abort_fd, 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    ASSERT_LT(h.video_path.value.size(), sizeof(addr.sun_path));
+    std::memcpy(addr.sun_path, h.video_path.value.c_str(), h.video_path.value.size() + 1);
+    ASSERT_EQ(::connect(abort_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+
+    (void)h.broker.poll(*h.server);
+    ASSERT_TRUE(h.server->has_pending_handshake());
+    std::array<std::uint8_t, ipc::kLimitsRecordBytes> server_record{};
+    ASSERT_EQ(::recv(abort_fd, server_record.data(), server_record.size(), 0),
+              static_cast<ssize_t>(ipc::kLimitsRecordBytes));
+    std::uint64_t offered_gen = 0;
+    const auto decoded = ipc::decode_limits_record(server_record, &offered_gen);
+    ASSERT_TRUE(decoded.has_value());
+    EXPECT_EQ(offered_gen, 1ULL);
+
+    // Abort the handshake by closing the peer before sending client AAL1.
+    ::close(abort_fd);
+    (void)h.broker.poll(*h.server);
+    EXPECT_FALSE(h.server->has_pending_handshake());
+    EXPECT_FALSE(h.broker.has_connection());
+
+    // Next real consumer MUST receive a generation strictly greater than 1.
+    auto consumer =
+        connect_via_supervisor(h.video_path, *h.server, h.broker, [&] { (void)h.broker.poll(*h.server); });
+    ASSERT_TRUE(consumer.has_value());
+    EXPECT_GT(consumer.value().attachment_generation(), 1ULL);
+    EXPECT_EQ(h.broker.active_attachment(), consumer.value().attachment_generation());
+    consumer.value().close();
+
+    // 2. Serialized broker MUST refuse to activate a zero-stamped producer
+    //    (e.g. a pending handshake that started before serialization was enabled).
+    const ipc::VideoSocketPath vsock2{
+        (std::filesystem::path(h.video_path.value).parent_path() / "v2.sock").string()};
+    auto s2 = ipc::VideoServer::listen(vsock2, {{}, ipc::current_uid(), true});
+    ASSERT_TRUE(s2.has_value());
+    wr::ManagedVideoBroker b2;
+    const int raw_fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    ASSERT_GE(raw_fd, 0);
+    sockaddr_un addr2{};
+    addr2.sun_family = AF_UNIX;
+    ASSERT_LT(vsock2.value.size(), sizeof(addr2.sun_path));
+    std::memcpy(addr2.sun_path, vsock2.value.c_str(), vsock2.value.size() + 1);
+    ASSERT_EQ(::connect(raw_fd, reinterpret_cast<sockaddr*>(&addr2), sizeof(addr2)), 0);
+
+    // Start handshake while server has next_attachment_generation == 0.
+    (void)s2.value().accept_consumer(aa::core::Milliseconds{0});
+    ASSERT_TRUE(s2.value().has_pending_handshake());
+    std::array<std::uint8_t, ipc::kLimitsRecordBytes> zero_offer{};
+    ASSERT_EQ(::recv(raw_fd, zero_offer.data(), zero_offer.size(), 0),
+              static_cast<ssize_t>(ipc::kLimitsRecordBytes));
+    std::uint64_t zero_gen = 99;
+    ASSERT_TRUE(ipc::decode_limits_record(zero_offer, &zero_gen).has_value());
+    EXPECT_EQ(zero_gen, 0ULL);
+
+    // Now enable serialization and complete the client's AAL1: broker MUST reject it.
+    b2.set_serialized(true);
+    std::array<std::uint8_t, ipc::kLimitsRecordBytes> client_record{};
+    ipc::encode_limits_record(client_record, ipc::NegotiatedLimits{});
+    ASSERT_EQ(::send(raw_fd, client_record.data(), client_record.size(), MSG_NOSIGNAL),
+              static_cast<ssize_t>(ipc::kLimitsRecordBytes));
+    (void)b2.poll(s2.value());
+    EXPECT_FALSE(b2.has_connection());
+    EXPECT_EQ(b2.active_attachment(), 0ULL);
+    ::close(raw_fd);
+
+    // Subsequent real consumer gets a valid non-zero generation and activates cleanly.
+    auto c2 = connect_via_supervisor(vsock2, s2.value(), b2, [&] { (void)b2.poll(s2.value()); });
+    ASSERT_TRUE(c2.has_value());
+    EXPECT_GE(c2.value().attachment_generation(), 1ULL);
+    EXPECT_EQ(b2.active_attachment(), c2.value().attachment_generation());
+}
+
 } // namespace
