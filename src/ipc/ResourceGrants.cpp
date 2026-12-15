@@ -448,6 +448,7 @@ std::map<std::string, std::string> ResourceGrantCore::get_resources(
                    std::to_string(screen_.active_attachment ? screen_.active_attachment : screen_.attached));
     result.emplace("screen.retiring_attachment", std::to_string(screen_.retiring_attachment));
     result.emplace("screen.gate", screen_gate_open() ? "open" : "closed");
+    result.emplace("screen.open_generation", std::to_string(screen_open_generation()));
     return result;
 }
 
@@ -1025,6 +1026,16 @@ core::Result<void> ResourceGrantCore::report_proof(const OperationFence& fence,
     return {};
 }
 
+void ResourceGrantCore::set_screen_visible(bool visible) noexcept {
+    const bool was_open = screen_gate_open();
+    screen_.visible = visible;
+    if (!was_open && screen_gate_open()) {
+        if (++screen_.open_generation == 0) {
+            screen_.open_generation = 1;
+        }
+    }
+}
+
 bool ResourceGrantCore::screen_gate_open() const noexcept {
     const auto& s = slot(ResourceKind::screen);
     return !barrier_raised_ && s.state == ResourceState::active && !s.use_cleanup_pending &&
@@ -1039,6 +1050,7 @@ void ResourceGrantCore::begin_screen_use_retire(Clock::time_point now) {
     screen_.retiring_grant = screen_.active_grant;
     const auto active_fence = screen_.active_fence;
     screen_.active_attachment = 0;
+    screen_.open_generation = 0;
     screen_.active_grant = 0;
     screen_.active_fence = {};
     screen_.receiver_retired = false;
@@ -1111,6 +1123,7 @@ bool ResourceGrantCore::try_activate_screen(core::ConsumerId registration, Clock
         return false;
     }
     screen_.active_attachment = screen_.attached;
+    screen_.open_generation = 1;
     screen_.active_grant = slot(ResourceKind::screen).grant;
     screen_.active_fence = fence.value();
     return true;

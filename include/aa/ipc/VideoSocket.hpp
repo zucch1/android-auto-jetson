@@ -128,8 +128,9 @@ struct NegotiatedLimits final {
 //   offset 12: max_datagram_payload (u32)
 //   offset 16: max_access_unit_bytes (u32)
 //   offset 20: socket_budget_bytes (u32)
-//   offset 24: reserved (u32 = 0)
-//   offset 28: reserved (u32 = 0)
+//   offset 24: attachment_generation (u64: 0 in standalone and client offers;
+//              strictly increasing screen attachment generation in managed
+//              server offers)
 inline constexpr std::size_t kLimitsRecordBytes = 32;
 inline constexpr std::uint32_t kLimitsRecordKind = 1;
 
@@ -164,9 +165,11 @@ void encode_frame_header(std::span<std::uint8_t> record_prefix,
 decode_frame_header(std::span<const std::uint8_t> record, const NegotiatedLimits& limits) noexcept;
 
 void encode_limits_record(std::array<std::uint8_t, kLimitsRecordBytes>& record,
-                          const NegotiatedLimits& limits) noexcept;
+                          const NegotiatedLimits& limits,
+                          std::uint64_t attachment_generation = 0) noexcept;
 [[nodiscard]] core::Result<NegotiatedLimits>
-decode_limits_record(std::span<const std::uint8_t> record) noexcept;
+decode_limits_record(std::span<const std::uint8_t> record,
+                     std::uint64_t* attachment_generation = nullptr) noexcept;
 
 // Effective limits = per-field minimum of both offers (already hard-bounded by
 // decode). Documented in docs/video/video-socket.md.

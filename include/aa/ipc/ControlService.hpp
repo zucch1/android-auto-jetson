@@ -413,6 +413,8 @@ public:
     void report_screen_receiver_retired(std::uint64_t closed_generation);
     void report_screen_receiver_retired();
     [[nodiscard]] bool screen_gate_open() const noexcept;
+    [[nodiscard]] std::uint64_t screen_active_attachment() const noexcept;
+    [[nodiscard]] std::uint32_t screen_open_generation() const noexcept;
     [[nodiscard]] std::uint64_t screen_retiring_attachment() const noexcept;
     [[nodiscard]] ResourceGrantCore* resource_grants() noexcept {
         return grants_.has_value() ? &*grants_ : nullptr;

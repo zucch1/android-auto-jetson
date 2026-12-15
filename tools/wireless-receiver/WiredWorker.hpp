@@ -227,6 +227,8 @@ public:
             pid_ = child;
             phone_focus_sent_ = true;
             screen_sent_ = managed_screen_gate ? 1 : 0;
+            screen_attachment_sent_ = 0;
+            screen_open_generation_sent_ = 0;
             video_handoff_fd_ = handoff[0];
         } else {
             ::close(handoff[0]);
@@ -259,8 +261,12 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool sync_screen(std::uint64_t generation) noexcept {
-        return pid_ > 0 && tools::sync_wired_screen(video_handoff_fd_, generation, screen_sent_);
+    [[nodiscard]] bool sync_screen(std::uint64_t generation, std::uint64_t attachment = 0,
+                                   std::uint32_t open_generation = 0) noexcept {
+        return pid_ > 0 &&
+               tools::sync_wired_screen(video_handoff_fd_, generation, attachment, open_generation,
+                                        screen_sent_, screen_attachment_sent_,
+                                        screen_open_generation_sent_);
     }
 
     [[nodiscard]] bool send_night_mode(bool night) const noexcept {
@@ -362,6 +368,8 @@ private:
     pid_t pid_{};
     bool phone_focus_sent_{true};
     std::uint64_t screen_sent_{};
+    std::uint64_t screen_attachment_sent_{};
+    std::uint32_t screen_open_generation_sent_{};
     int video_handoff_fd_{-1};
 };
 

@@ -98,7 +98,9 @@ Typed errors added with the method:
 
 `1.20.0` (#269) adds managed Bluetooth (`AdoptBondedPhone`, `LookupPhone`, no AA agent or quiet path, named observation only, and profile retirement proof with helper `1.9.0` `GetBluetoothBaselineV1`). See [Managed Bluetooth](../INTEGRATION-CONTRACT.md#managed-bluetooth).
 
-`ContractSemVer` is `1.20.0`. The major version is carried in the interface
+`1.21.0` (#441) binds managed `input.sock` admission to the current screen open period (`attachment_generation` from the managed `video.sock` `AAL1` limits record and `screen.open_generation` in `GetResources`, echoed in a `kInputKindBind` (`3`) first record on `input.sock`); standalone input is unchanged. See [Managed screen gate and two consumers](../INTEGRATION-CONTRACT.md#managed-screen-gate-and-two-consumers).
+
+`ContractSemVer` is `1.21.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,
