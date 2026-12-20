@@ -104,6 +104,7 @@ INPUT_CONSTANTS: Final[tuple[str, ...]] = (
     "kInputRecordMagic",
     "kInputKindKey",
     "kInputKindTouch",
+    "kInputKindBind",
 )
 
 REPO_PATH_PREFIXES: Final[tuple[str, ...]] = (

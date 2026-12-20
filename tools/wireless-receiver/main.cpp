@@ -263,6 +263,8 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             return Error{ErrorCode::session_illegal_transition};
         }
         sockets.emplace(std::move(opened.value()));
+        // Before the first poll, so no consumer is ever accepted unserialized.
+        sockets->video_broker.set_serialized(mode_policy.mode == ipc::ResourceMode::managed);
         sockets->video_broker.set_error_reporter([&bus_ptr](const char* what, ErrorCode code) {
             report(what, code);
             log_line_nonblocking(
@@ -443,9 +445,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                     }
                     sockets->wired_video_generation = gen;
                 }
-                (void)wired.sync_screen(service.screen_generation());
+                (void)wired.sync_screen(service.screen_generation(), service.screen_open_token());
             } else {
-                if (!wired.sync_screen(service.screen_generation())) return;
+                if (!wired.sync_screen(service.screen_generation(), service.screen_open_token())) return;
                 if (sockets->wired_video_generation != 0 && wired.clear_video_client()) {
                     sockets->wired_video_generation = 0;
                 }

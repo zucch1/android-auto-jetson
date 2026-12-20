@@ -68,8 +68,13 @@ public:
     // never throw or allocate.
     void on_input(const InputEvent& event) override;
 
-    // Sets the delivery target (receiver endpoint). Idempotent.
-    void attach(InputSocketPath path, std::uint32_t expected_server_uid);
+    // Sets the delivery target (receiver endpoint). Idempotent. When
+    // `open_token != 0` (managed mode), every new connection sends a
+    // kInputKindBind first record carrying that 64-bit random open token
+    // before any input event. Standalone leaves open_token 0 and sends no
+    // bind record.
+    void attach(InputSocketPath path, std::uint32_t expected_server_uid,
+                std::uint64_t open_token = 0);
 
     // One record per event. Connects on demand; a detached or still
     // unreachable target yields transport_closed / transport_unavailable.
@@ -107,6 +112,12 @@ public:
     // records are rejected typed and counted in rejected(); the endpoint
     // stays usable for the next record.
     [[nodiscard]] core::Result<InputEvent> receive(core::Milliseconds timeout);
+
+    // Managed-mode first-record admission: reads one fixed-size datagram and
+    // requires it to be a valid kInputKindBind carrying a non-zero 64-bit
+    // open token. Non-bind or malformed records are counted in rejected() and
+    // return an error; callers close the endpoint without forwarding anything.
+    [[nodiscard]] core::Result<std::uint64_t> receive_open_token(core::Milliseconds timeout);
 
     void close() noexcept;
     [[nodiscard]] bool closed() const noexcept;

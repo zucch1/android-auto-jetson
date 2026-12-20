@@ -259,8 +259,9 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool sync_screen(std::uint64_t generation) noexcept {
-        return pid_ > 0 && tools::sync_wired_screen(video_handoff_fd_, generation, screen_sent_);
+    [[nodiscard]] bool sync_screen(std::uint64_t generation, std::uint64_t open_token = 0) noexcept {
+        return pid_ > 0 &&
+               tools::sync_wired_screen(video_handoff_fd_, generation, screen_sent_, open_token);
     }
 
     [[nodiscard]] bool send_night_mode(bool night) const noexcept {

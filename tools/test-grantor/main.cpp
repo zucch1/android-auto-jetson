@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test-only resource grantor tool (docs/resource-handoff.md §7, row 3, #269).
-// Exercises org.custom.AndroidAutoReceiver1 1.20.0 grant methods over the
+// Exercises org.custom.AndroidAutoReceiver1 1.21.0 grant methods over the
 // session D-Bus without installing into production packaging.
 #include <aa/ipc/ControlBusClient.hpp>
 
@@ -232,8 +232,16 @@ int main(int argc, char** argv) {
         }
         if (cmd == "resources") {
             auto res = client.get_resources();
-            if (!res) print_error("resources", res.error());
-            else print_map("ok resources", res.value());
+            if (!res) {
+                print_error("resources", res.error());
+            } else {
+                // The input open token is a secret: show only whether one is set.
+                auto shown = res.value();
+                if (const auto token = shown.find("screen.open_token"); token != shown.end()) {
+                    token->second = token->second == "0" ? "unset" : "set";
+                }
+                print_map("ok resources", shown);
+            }
             continue;
         }
         if (cmd == "attached") {

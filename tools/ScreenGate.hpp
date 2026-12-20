@@ -4,60 +4,61 @@
 #include "wired-receiver/VideoOutlet.hpp"
 #include <aa/app/WiredSession.hpp>
 #include <aa/ipc/InputChannel.hpp>
+#include <atomic>
+#include <chrono>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <utility>
 
 namespace aa::tools {
 
-// Accepts and immediately closes any pending connections queued in the input
-// listener's kernel backlog (non-blocking), discarding any records queued on
-// them. Bounded so a local connect flood cannot starve the session loop.
-inline void drain_input_backlog(ipc::InputServer& server, std::size_t limit = 64) noexcept {
-    for (std::size_t i = 0; i < limit; ++i) {
-        auto pending = server.accept_sender(core::Milliseconds{0});
-        if (!pending) {
-            if (pending.error().code() == ErrorCode::timeout) break;
-            continue;
-        }
-        pending.value().close();
-    }
-}
+// Atomic snapshot of the screen input gate. `epoch` identifies one open period
+// inside this process; `open_token` is the random value the receiver published
+// for it, which managed input connections must bind in their first record (0
+// admits no managed input). Never log the token.
+struct ScreenInputGate final {
+    bool visible{true};
+    std::uint64_t epoch{0};
+    std::uint64_t open_token{0};
 
-// Wired input arrives on a different thread. Changing admission and
-// retiring the queue must be one operation relative to a concurrent push.
+    [[nodiscard]] bool admits_bound_input() const noexcept { return visible && open_token != 0; }
+    [[nodiscard]] friend constexpr bool operator==(const ScreenInputGate&,
+                                                   const ScreenInputGate&) noexcept = default;
+};
+
+// Wired input arrives on a different thread. Changing admission, advancing the
+// epoch, replacing the open token, and retiring the queue must be one atomic
+// operation relative to concurrent snapshots/pushes.
 class ScreenInputQueue final {
   public:
-    std::uint64_t set_visible(bool visible) {
+    std::uint64_t set_gate(bool visible, std::uint64_t open_token) {
         std::lock_guard lock(mutex_);
-        visible_ = visible;
-        if (!visible) ++epoch_;
+        const std::uint64_t next_token = visible ? open_token : 0ULL;
+        if (!visible || next_token != gate_.open_token) {
+            ++gate_.epoch;
+        }
+        gate_.visible = visible;
+        gate_.open_token = next_token;
         dropped_ += queue_.size();
         queue_.clear();
         return dropped_;
     }
-    [[nodiscard]] bool visible() const {
+    std::uint64_t set_visible(bool visible) { return set_gate(visible, 0); }
+    [[nodiscard]] ScreenInputGate snapshot() const {
         std::lock_guard lock(mutex_);
-        return visible_;
-    }
-    [[nodiscard]] std::uint64_t epoch() const {
-        std::lock_guard lock(mutex_);
-        return epoch_;
+        return gate_;
     }
     void push(const ipc::InputEvent &event) {
         std::lock_guard lock(mutex_);
-        if (!visible_) { ++dropped_; return; }
-        if (queue_.size() < kMaxQueued) {
-            queue_.push_back(event);
-        }
+        push_locked(event, gate_.visible);
     }
+    // Managed input: admitted only while the period it was bound to is open.
     void push_for_epoch(const ipc::InputEvent &event, std::uint64_t expected_epoch) {
         std::lock_guard lock(mutex_);
-        if (!visible_ || epoch_ != expected_epoch) { ++dropped_; return; }
-        if (queue_.size() < kMaxQueued) {
-            queue_.push_back(event);
-        }
+        push_locked(event, gate_.admits_bound_input() && gate_.epoch == expected_epoch);
     }
     std::optional<ipc::InputEvent> pop() {
         std::lock_guard lock(mutex_);
@@ -71,12 +72,79 @@ class ScreenInputQueue final {
 
   private:
     static constexpr std::size_t kMaxQueued = 64;
+    void push_locked(const ipc::InputEvent &event, bool admitted) {
+        if (!admitted) { ++dropped_; return; }
+        if (queue_.size() < kMaxQueued) {
+            queue_.push_back(event);
+        }
+    }
     mutable std::mutex mutex_{};
-    bool visible_{true};
-    std::uint64_t epoch_{0};
+    ScreenInputGate gate_{};
     std::uint64_t dropped_{};
     std::deque<ipc::InputEvent> queue_{};
 };
+
+// A managed input connection that does not bind within this time is closed.
+inline constexpr std::chrono::milliseconds kInputBindTimeout{200};
+
+// One iteration of the managed wired input-thread admission loop. A connection
+// forwards nothing until its first record binds the open token of the snapshot
+// it was accepted under, and only while that exact snapshot stays current.
+inline void run_managed_wired_input_iteration(
+    ipc::InputServer& server, ScreenInputQueue& input_queue,
+    const std::atomic<bool>& running, std::atomic<bool>& endpoint_live,
+    std::atomic<std::uint64_t>& retired_epoch,
+    const std::function<void()>& on_accepted = {},
+    const std::function<void(const ScreenInputGate&)>& on_after_snapshot_for_test = {}) {
+    // With no endpoint held, a closed gate's input is retired up to its epoch.
+    const auto report_retired = [&] {
+        if (const auto now = input_queue.snapshot(); !now.visible) {
+            retired_epoch.store(now.epoch, std::memory_order_release);
+        }
+    };
+    const auto admitted = input_queue.snapshot();
+    if (on_after_snapshot_for_test) {
+        on_after_snapshot_for_test(admitted);
+    }
+    if (!admitted.admits_bound_input()) {
+        report_retired();
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+        return;
+    }
+    auto endpoint = server.accept_sender(core::Milliseconds{20});
+    if (!endpoint) {
+        report_retired();
+        return;
+    }
+    const auto current = [&] { return running.load() && input_queue.snapshot() == admitted; };
+    const auto bind_deadline = std::chrono::steady_clock::now() + kInputBindTimeout;
+    bool bound = false;
+    while (current() && std::chrono::steady_clock::now() < bind_deadline) {
+        const auto token = endpoint.value().receive_open_token(core::Milliseconds{20});
+        if (!token && token.error().code() == ErrorCode::timeout) {
+            continue;
+        }
+        bound = token && token.value() == admitted.open_token;
+        break;
+    }
+    if (bound) {
+        endpoint_live.store(true, std::memory_order_release);
+        if (on_accepted) {
+            on_accepted();
+        }
+        while (current()) {
+            auto event = endpoint.value().receive(core::Milliseconds{20});
+            if (event) {
+                input_queue.push_for_epoch(event.value(), admitted.epoch);
+            } else if (event.error().code() != ErrorCode::timeout) {
+                break;
+            }
+        }
+    }
+    endpoint.value().close();
+    endpoint_live.store(false, std::memory_order_release);
+    report_retired();
+}
 
 // Session-thread only. Both transports service this before IDR recovery.
 // Generation zero leaves legacy consumers independent of socket attachment.

@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <sys/random.h>
 
 namespace aa::ipc {
 
@@ -297,6 +299,19 @@ void ControlService::resource_changed(const ResourceChangedEvent& event) {
     events_.emit(event);
 }
 
+namespace {
+// 0 on failure: there is deliberately no fallback to a predictable value.
+std::uint64_t random_open_token() noexcept {
+    std::uint64_t token = 0;
+    while (token == 0) {
+        const auto n = ::getrandom(&token, sizeof(token), 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n != static_cast<ssize_t>(sizeof(token))) return 0;
+    }
+    return token;
+}
+} // namespace
+
 void ControlService::sync_managed_screen_generation() {
     if (!grants_) return;
     const bool open = screen_gate_open();
@@ -309,6 +324,17 @@ void ControlService::sync_managed_screen_generation() {
         } else {
             idr_recovery_requested_.store(false);
             forced_keyframe_requested_.store(false);
+        }
+        // Every effective open gets its own unguessable input token; every close
+        // destroys it, so input bound before this open can never match (#441).
+        screen_open_token_ = 0;
+        if (open) {
+            screen_open_token_ = screen_token_source_for_test_ ? screen_token_source_for_test_()
+                                                               : random_open_token();
+            if (screen_open_token_ == 0) {
+                events_.emit(DiagnosticEmitted{DiagnosticSeverity::error,
+                                               "screen_open_token_unavailable", 0});
+            }
         }
         generation = generation == 0 ? (open ? 2 : 1) : (generation + 1);
         screen_generation_.store(generation);
@@ -931,7 +957,9 @@ core::Result<std::map<std::string, std::string>> ControlService::get_resources(
     if (!active) return active.error();
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!grants_) return Error{ErrorCode::session_illegal_transition};
-    return grants_->get_resources(active.value().consumer, now());
+    auto resources = grants_->get_resources(active.value().consumer, now());
+    resources.insert_or_assign("screen.open_token", std::to_string(screen_open_token()));
+    return resources;
 }
 
 core::Result<std::uint64_t> ControlService::grant_resource(
@@ -1067,6 +1095,10 @@ bool ControlService::screen_gate_open() const noexcept {
         return grants_->screen_gate_open();
     }
     return screen_generation() % 2 == 0;
+}
+
+std::uint64_t ControlService::screen_open_token() const noexcept {
+    return grants_ && grants_->screen_gate_open() ? screen_open_token_ : 0ULL;
 }
 
 std::uint64_t ControlService::screen_retiring_attachment() const noexcept {
