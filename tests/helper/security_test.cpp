@@ -4,6 +4,8 @@
 #include <aa/helper/BluezBackend.hpp>
 #include <aa/helper/BusClient.hpp>
 #include <aa/helper/BusService.hpp>
+#include <aa/ipc/ControlService.hpp>
+#include <aa/trust/PairingPolicy.hpp>
 #include <gtest/gtest.h>
 #include "../trust/syscall_faults.hpp"
 #include <algorithm>
@@ -1825,6 +1827,234 @@ TEST_F(ManagedBonds, AcknowledgedReEnrolmentOfARevokedIdentityIsAdmittedOnReconc
     const auto obs = backend.observe();
     ASSERT_TRUE(obs);
     EXPECT_TRUE(backend.reconnect_peer(obs.value().handle));
+}
+
+TEST_F(ManagedBonds, AdoptCommittedRestartFailingDirFsyncPreservesPendingAdoption) {
+    using namespace std::chrono_literals;
+    using namespace trust::test::faults;
+    const auto* bus_address = std::getenv("DBUS_SESSION_BUS_ADDRESS");
+    ASSERT_NE(bus_address, nullptr);
+    MockBluez mock{bus_address};
+    ASSERT_EQ(mock.command("paired"), "ok");
+
+    const auto backend_dir = directory + "/helper";
+    const auto store_dir = directory + "/store";
+    ASSERT_EQ(::mkdir(backend_dir.c_str(), 0700), 0);
+    ASSERT_EQ(::mkdir(store_dir.c_str(), 0700), 0);
+    const auto store_path = std::filesystem::path{store_dir} / "approved-phones.json";
+
+    trust::ApprovedPhoneStore store{store_path};
+    ASSERT_TRUE(store.load());
+    trust::SteadyClock trust_clock;
+    trust::PairingPolicy phones{store, trust_clock};
+
+    // Initial helper commits the adoption durably into managed-bonds, while the receiver's
+    // trust row remains adoption_pending (simulating finalize failure or receiver crash).
+    core::PhoneId adopted_id{};
+    {
+        helper::BluezBackend initial{bus_address, steady(), backend_dir, ::getuid(), true};
+        ASSERT_TRUE(initial.available()) << initial.state_error();
+        ASSERT_TRUE(initial.reconcile_bonds({}));
+        const auto token = initial.prepare_adopt(":1.90", {1, 1}, primary_peer);
+        ASSERT_TRUE(token);
+        ASSERT_TRUE(initial.provisional_adopt(":1.90", {1, 1}, token.value()));
+        const auto stored = phones.adopt_wireless(primary_peer, token.value());
+        ASSERT_TRUE(stored);
+        adopted_id = stored.value();
+        ASSERT_TRUE(initial.commit_adopt(":1.90", {1, 1}, token.value(), token.value()));
+        // Intentionally skip phones.finalize_adopted() to leave the receiver row adoption_pending.
+    }
+    ASSERT_TRUE(peer_in(backend_dir, "managed-bonds"));
+    ASSERT_FALSE(peer_in(backend_dir, "provisional-adoptions"));
+    ASSERT_EQ(phones.pending_adoptions().size(), 1U);
+
+    struct StubCreds final : ipc::PeerCredentialLookup {
+        std::map<std::string, std::uint32_t> uids;
+        std::map<std::string, std::string> owners;
+        core::Result<std::uint32_t> unix_uid(const ipc::BusName& name) const override {
+            const auto it = uids.find(name.value);
+            return it == uids.end() ? core::Result<std::uint32_t>{Error{ErrorCode::ipc_peer_unauthorized}}
+                                    : core::Result<std::uint32_t>{it->second};
+        }
+        core::Result<ipc::BusName> name_owner(const ipc::BusName& name) const override {
+            const auto it = owners.find(name.value);
+            return it == owners.end() ? core::Result<ipc::BusName>{Error{ErrorCode::ipc_peer_unauthorized}}
+                                      : core::Result<ipc::BusName>{ipc::BusName{it->second}};
+        }
+    } creds;
+    const ipc::BusName owner{":1.91"};
+    const ipc::BusName name{"org.example.AdoptDurability"};
+    creds.uids[owner.value] = 1000;
+    creds.owners[name.value] = owner.value;
+
+    struct NullEvents final : ipc::ControlEventSink {
+        void emit(const ipc::ControlEvent&) override {}
+    } events;
+    struct SeqIds final : ipc::PairingIdSource {
+        std::uint64_t next_id{1};
+        core::PairingRequestId next() override { return core::PairingRequestId{next_id++}; }
+    } ids;
+
+    std::unique_ptr<helper::BluezBackend> restarted;
+    struct BackendConfirmation final : helper::Confirmation {
+        helper::BluezBackend*& backend;
+        int reconcile_calls{0};
+        explicit BackendConfirmation(helper::BluezBackend*& b) : backend(b) {}
+        bool reconciles() const override { return true; }
+        core::Result<std::uint64_t> reconcile_bonds(const std::vector<helper::PeerIdentity>& approved, bool) override {
+            ++reconcile_calls;
+            return backend->reconcile_bonds(approved);
+        }
+        core::Result<void> confirmed(core::ConsumerId, core::PairingRequestId) override { return {}; }
+        core::Result<void> cancel(core::ConsumerId, core::PairingRequestId) override { return {}; }
+        void teardown(core::ConsumerId) override {}
+        helper::RevocationAttempt forgotten_v1(const helper::RevocationV1&,
+                                               const helper::RevocationProgress&) override { return {}; }
+        core::Result<bool> adopt_committed(const helper::PeerIdentity& peer) override {
+            return backend->adopt_committed(peer);
+        }
+    };
+    helper::BluezBackend* backend_ptr = nullptr;
+    BackendConfirmation confirmation{backend_ptr};
+
+    auto now = std::chrono::steady_clock::now();
+    ipc::ControlServiceConfig cfg{};
+    cfg.session_unix_uid = 1000;
+    cfg.resource_mode = {ipc::ResourceMode::managed, name.value};
+    cfg.resource_incarnation = 46;
+    ipc::ControlService service{cfg, {creds, events, ids, phones, &confirmation, [&] { return now; }}};
+
+    // Restart the helper while directory fsync fails repeatedly.
+    {
+        ScopedFault fail{Fault::dir_fsync};
+        restarted = std::make_unique<helper::BluezBackend>(bus_address, steady(), backend_dir, ::getuid(), true);
+        ASSERT_TRUE(restarted->available()) << restarted->state_error();
+        backend_ptr = restarted.get();
+
+        // Direct AdoptCommittedV1 must report helper_unavailable (never definite false).
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const auto committed = restarted->adopt_committed(primary_peer);
+            ASSERT_FALSE(committed) << "indeterminate durability answered definite committed/absent";
+            EXPECT_EQ(committed.error().code(), ErrorCode::helper_unavailable);
+        }
+
+        // Register consumer and drive repeated receiver recovery + refresh cycles while dir fsync fails.
+        ASSERT_TRUE(service.register_consumer(owner, name).has_value());
+        const int reconciles_before = confirmation.reconcile_calls;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const auto looked = service.lookup_phone(owner, primary_peer.address, primary_peer.adapter);
+            ASSERT_TRUE(looked);
+            EXPECT_EQ(looked.value().value, 0ULL);
+            now += 2s;
+            service.refresh_consumer_owner();
+            EXPECT_EQ(confirmation.reconcile_calls, reconciles_before)
+                << "reconciliation ran while AdoptCommittedV1 was inconclusive";
+            EXPECT_EQ(phones.pending_adoptions().size(), 1U)
+                << "receiver retracted pending row on inconclusive AdoptCommittedV1";
+            EXPECT_TRUE(peer_in(backend_dir, "managed-bonds"));
+            EXPECT_FALSE(peer_in(backend_dir, "revoked-bonds"));
+        }
+    }
+
+    // Storage recovers: retry confirms durability, finalizes the pending row, and reconciles cleanly.
+    const auto confirmed = restarted->adopt_committed(primary_peer);
+    ASSERT_TRUE(confirmed);
+    EXPECT_TRUE(confirmed.value());
+
+    now += 2s;
+    service.refresh_consumer_owner();
+    EXPECT_TRUE(phones.pending_adoptions().empty());
+    EXPECT_TRUE(peer_in(backend_dir, "managed-bonds"));
+    EXPECT_FALSE(peer_in(backend_dir, "revoked-bonds"));
+
+    const auto looked = service.lookup_phone(owner, primary_peer.address, primary_peer.adapter);
+    ASSERT_TRUE(looked);
+    EXPECT_EQ(looked.value(), adopted_id);
+
+    ASSERT_TRUE(restarted->apply(helper::Action::register_profile, 0));
+    const auto observed = restarted->observe_named(primary_peer);
+    ASSERT_TRUE(observed);
+    EXPECT_NE(observed.value().handle, 0ULL);
+    EXPECT_EQ(observed.value().identity, primary_peer);
+    EXPECT_TRUE(restarted->reconnect_peer(observed.value().handle));
+}
+
+TEST_F(ManagedBonds, ObserveNamedReportsUnavailableWhenDurabilityUnconfirmed) {
+    using namespace trust::test::faults;
+    const auto* bus_address = std::getenv("DBUS_SESSION_BUS_ADDRESS");
+    ASSERT_NE(bus_address, nullptr);
+    MockBluez mock{bus_address};
+    ASSERT_EQ(mock.command("paired"), "ok");
+    ASSERT_EQ(mock.command("extra-bonds 1"), "ok");
+    const helper::PeerIdentity secondary{"02:00:00:00:01:00", "02:00:00:00:00:AA"};
+
+    const auto backend_dir = directory + "/helper";
+    ASSERT_EQ(::mkdir(backend_dir.c_str(), 0700), 0);
+
+    {
+        helper::BluezBackend initial{bus_address, steady(), backend_dir, ::getuid(), true};
+        ASSERT_TRUE(initial.available()) << initial.state_error();
+        ASSERT_TRUE(initial.reconcile_bonds({}));
+        const auto token = initial.prepare_adopt(":1.90", {1, 1}, primary_peer);
+        ASSERT_TRUE(token);
+        ASSERT_TRUE(initial.provisional_adopt(":1.90", {1, 1}, token.value()));
+        ASSERT_TRUE(initial.commit_adopt(":1.90", {1, 1}, token.value(), token.value()));
+    }
+
+    // 1. Before reconciliation (and while dir fsync fails), PollNamedPeerV1 must return
+    // helper_unavailable rather than an empty ObservedPeer (definite not-admitted).
+    std::unique_ptr<helper::BluezBackend> restarted;
+    {
+        ScopedFault fail{Fault::dir_fsync};
+        restarted = std::make_unique<helper::BluezBackend>(bus_address, steady(), backend_dir, ::getuid(), true);
+        ASSERT_TRUE(restarted->available()) << restarted->state_error();
+        ASSERT_TRUE(restarted->apply(helper::Action::register_profile, 0));
+        const auto named = restarted->observe_named(primary_peer);
+        ASSERT_FALSE(named) << "PollNamedPeerV1 answered definite absent while unreconciled/unconfirmed";
+        EXPECT_EQ(named.error().code(), ErrorCode::helper_unavailable);
+    }
+
+    // Reconcile primary_peer so it is durably admitted.
+    ASSERT_TRUE(restarted->reconcile_bonds({primary_peer}));
+    const auto ok_primary = restarted->observe_named(primary_peer);
+    ASSERT_TRUE(ok_primary);
+    EXPECT_NE(ok_primary.value().handle, 0ULL);
+
+    // 2. While already reconciled, fail dir_fsync right after managed-bonds renames in a new peer
+    // (secondary). primary_peer stays in the durable prefix (still admitted), while another bonded
+    // peer (third) cannot have durability confirmed and must return helper_unavailable (not handle 0).
+    ASSERT_EQ(mock.command("extra-bonds 2"), "ok");
+    const helper::PeerIdentity third{"02:00:00:00:01:01", "02:00:00:00:00:AA"};
+    const auto token2 = restarted->prepare_adopt(":1.90", {1, 2}, secondary);
+    ASSERT_TRUE(token2);
+    ASSERT_TRUE(restarted->provisional_adopt(":1.90", {1, 2}, token2.value()));
+    set_observer([&] {
+        std::ifstream in{backend_dir + "/managed-bonds"};
+        const std::string text{std::istreambuf_iterator<char>{in}, {}};
+        if (text.find(secondary.address) != std::string::npos) arm(Fault::dir_fsync);
+    });
+    const auto committed2 = restarted->commit_adopt(":1.90", {1, 2}, token2.value(), token2.value());
+    set_observer({});
+    ASSERT_FALSE(committed2);
+    EXPECT_EQ(committed2.error().code(), ErrorCode::helper_unavailable);
+
+    // Fault::dir_fsync is still armed: primary_peer (already in durable prefix) stays admitted,
+    // while third cannot confirm durability so PollNamedPeerV1 must return helper_unavailable.
+    {
+        struct Disarm { ~Disarm() { disarm(); } } cleanup;
+        const auto still_primary = restarted->observe_named(primary_peer);
+        ASSERT_TRUE(still_primary);
+        EXPECT_NE(still_primary.value().handle, 0ULL);
+
+        const auto third_obs = restarted->observe_named(third);
+        ASSERT_FALSE(third_obs) << "PollNamedPeerV1 answered definite absent while durability was unconfirmed";
+        EXPECT_EQ(third_obs.error().code(), ErrorCode::helper_unavailable);
+    }
+
+    // Once dir_fsync recovers, durability confirms and third is definitely absent (handle 0).
+    const auto third_after = restarted->observe_named(third);
+    ASSERT_TRUE(third_after);
+    EXPECT_EQ(third_after.value().handle, 0ULL);
 }
 
 TEST(HelperOwner, NonRootOwnerIsRefusedBeforeAnyHelperCall) {

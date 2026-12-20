@@ -109,7 +109,9 @@ struct BluezBackend::Impl {
     void park();
     // Admission authority for services, reconnect and the handoff: reconciled, durably on
     // `managed`, not journalled, not awaiting, not being demoted and not revoked. Retries an unconfirmed
-    // directory sync once.
+    // directory sync once. `admitted_state` distinguishes inconclusive durability/reconciliation
+    // (`helper_unavailable`) from definite absence (`false`).
+    core::Result<bool> admitted_state(const PeerIdentity&);
     bool admitted(const PeerIdentity&);
     // The observation PollPeerV1 / PollNamedPeerV1 hand out (Peers.cpp). named: nullptr for none.
     core::Result<ObservedPeer> select(const PeerIdentity* named);
