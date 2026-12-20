@@ -85,6 +85,11 @@ struct Runtime final {
     Clock::time_point input_accepted_at{};
     std::uint64_t input_epoch{};
     std::function<void()> on_before_screen_gate_open_for_test{};
+    std::function<Clock::time_point()> input_bind_clock_for_test{};
+
+    [[nodiscard]] Clock::time_point input_bind_now() const {
+        return input_bind_clock_for_test ? input_bind_clock_for_test() : Clock::now();
+    }
 
     void close_input_endpoint() noexcept {
         if (input) {
@@ -452,14 +457,19 @@ struct Runtime final {
                         auto accepted = input_server.accept_sender(core::Milliseconds{0});
                         if (!accepted) break;
                         input.emplace(std::move(accepted.value()));
-                        input_accepted_at = Clock::now();
+                        input_accepted_at = input_bind_now();
                         input_epoch = input_gate.epoch;
                     }
+                    if (input_bind_now() - input_accepted_at >= tools::kInputBindTimeout) {
+                        close_input_endpoint();
+                        continue;
+                    }
                     const auto token = input->receive_open_token(core::Milliseconds{0});
-                    if (token && token.value() == input_gate.open_token) {
+                    const bool expired =
+                        input_bind_now() - input_accepted_at >= tools::kInputBindTimeout;
+                    if (!expired && token && token.value() == input_gate.open_token) {
                         input_admitted = true;
-                    } else if (!token && token.error().code() == ErrorCode::timeout &&
-                               Clock::now() - input_accepted_at < tools::kInputBindTimeout) {
+                    } else if (!expired && !token && token.error().code() == ErrorCode::timeout) {
                         break;
                     } else {
                         close_input_endpoint();

@@ -1389,6 +1389,8 @@ std::atomic<int> runtime_sends{0};
 bool runtime_recovers = false;
 int runtime_wait_on_open_attempt = 0;
 int runtime_fake_usb_from_attempt = 0;
+std::mutex runtime_open_wait_mutex;
+std::condition_variable runtime_open_wait_cv;
 std::atomic<bool> runtime_open_wait_started{false};
 std::atomic<bool> runtime_open_wait_cancelled{false};
 std::chrono::milliseconds runtime_reenumeration_delay{0};
@@ -1861,7 +1863,11 @@ runtime_open_link(const aa::transport::UsbDeviceSelector &selector,
         std::mutex mutex;
         std::condition_variable_any cv;
         std::unique_lock lock(mutex);
-        runtime_open_wait_started.store(true);
+        {
+            const std::lock_guard open_lock(runtime_open_wait_mutex);
+            runtime_open_wait_started.store(true);
+        }
+        runtime_open_wait_cv.notify_all();
         cv.wait_until(lock, deadline.cancellation, deadline.until, [] { return false; });
         const bool cancelled = deadline.cancellation.stop_requested();
         runtime_open_wait_cancelled.store(cancelled);
@@ -2687,17 +2693,29 @@ TEST(WiredReceiver, DefaultReconnectWindowSurvivesSlowUsbReenumeration) {
 
 void check_signal_interrupts_link_open(int attempt) {
     runtime_wait_on_open_attempt = attempt;
-    runtime_open_wait_started.store(false);
+    {
+        const std::lock_guard open_lock(runtime_open_wait_mutex);
+        runtime_open_wait_started.store(false);
+    }
     runtime_open_wait_cancelled.store(false);
-    auto run = std::async(std::launch::async, [] { return run_runtime(false, 3'000); });
-    const auto ready_by = std::chrono::steady_clock::now() + std::chrono::seconds{2};
-    while (!runtime_open_wait_started.load() && std::chrono::steady_clock::now() < ready_by) {
-        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    auto run = std::async(std::launch::async, [] { return run_runtime(false, 30'000); });
+    const auto ready_by = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+    {
+        std::unique_lock open_lock(runtime_open_wait_mutex);
+        while (!runtime_open_wait_started.load() &&
+               std::chrono::steady_clock::now() < ready_by &&
+               run.wait_for(std::chrono::milliseconds{0}) != std::future_status::ready) {
+            runtime_open_wait_cv.wait_for(
+                open_lock, std::chrono::milliseconds{10},
+                [] { return runtime_open_wait_started.load(); });
+        }
     }
     const bool waiting = runtime_open_wait_started.load();
     const auto sent = std::chrono::steady_clock::now();
     if (waiting) {
         EXPECT_EQ(::raise(SIGTERM), 0);
+    } else {
+        g_running.store(false);
     }
     const auto result = run.get();
     const auto elapsed = std::chrono::steady_clock::now() - sent;
