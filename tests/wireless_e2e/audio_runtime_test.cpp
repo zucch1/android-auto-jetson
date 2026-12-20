@@ -1252,10 +1252,13 @@ struct ManagedUiRun final {
         const auto wanted = proto::encode(proto::PingResponse{id, {}}).value();
         return read_until([&](const auto& m) { return m.channel == 0 && m.payload == wanted; });
     }
-    // Connections are admitted in arrival order: once `sender`'s event arrives,
-    // every connection queued before it has been admitted or refused.
+    // Nothing queued so far is forwarded, and then `sender`'s event is. The
+    // receiver serves one connection at a time, so a wrongly admitted earlier one
+    // would otherwise pass for `sender`: give it several turns to show up first.
     void expect_only_forwarded(ipc::InputSender& sender) {
         const auto before = inputs;
+        for (int i = 0; i < 5; ++i) ASSERT_TRUE(fence());
+        ASSERT_EQ(inputs, before);
         // The listener holds two pending connections; retry while stale ones drain.
         bool sent = false;
         for (int i = 0; i < 100 && !(sent = sender.send(ipc::KeyEvent{66, true}).has_value()); ++i) {
