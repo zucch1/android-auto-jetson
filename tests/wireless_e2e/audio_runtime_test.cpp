@@ -881,6 +881,44 @@ TEST(WirelessAudioRuntime, NavigationWriteFailureRetiresOnlyTheWirelessLink) {
     EXPECT_EQ(f.stop_and_join(), 0);
 }
 
+TEST(WirelessAudioRuntime, ManagedSleepEndsLiveSessionWithGoodbye) {
+    RuntimeFixture f;
+    f.managed_selection = true;
+    f.keep_running = [&f](auto, const auto&) { return f.bus->service().selected_session().has_value(); };
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    ASSERT_NO_FATAL_FAILURE(f.await_active(*phone.value()));
+
+    const auto sleep = f.consumer_client->release_all(42, 2000, "sleep");
+    ASSERT_TRUE(sleep);
+    EXPECT_EQ(sleep.value().at("outcome"), "revoking");
+    const auto goodbye = phone.value()->recv_msg();
+    ASSERT_TRUE(goodbye);
+    EXPECT_EQ(goodbye.value().payload, proto::encode(proto::ByeByeRequest{
+        proto::ByeByeReason::user_selection}).value());
+    EXPECT_EQ(f.join_runtime(), 0);
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    EXPECT_TRUE(f.bus->service().resource_grants()->barrier_raised());
+}
+
+TEST(WirelessAudioRuntime, ManagedSleepCancelsPendingBaselineRetry) {
+    RuntimeFixture f;
+    f.managed_selection = true;
+    f.pending_baselines = 100;
+    f.keep_running = [&f](auto, const auto&) { return f.bus->service().selected_session().has_value(); };
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    const auto until = Clock::now() + 3s;
+    while (f.backend->baseline_calls() < 2 && Clock::now() < until) std::this_thread::sleep_for(5ms);
+    ASSERT_GE(f.backend->baseline_calls(), 2U);
+    ASSERT_TRUE(f.consumer_client->release_all(42, 2000, "sleep"));
+    EXPECT_EQ(f.join_runtime(), 0);
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    EXPECT_TRUE(f.bus->service().resource_grants()->barrier_raised());
+}
+
 TEST(WirelessAudioRuntime, ManagedLinkLossReturnsToSupervisorWithoutReadmission) {
     RuntimeFixture f;
     f.managed_selection = true;

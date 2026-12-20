@@ -31,7 +31,7 @@ void WirelessLink::goodbye() {
     // dispatched or counted as proof after admission closes.
     // A send can re-enter checkpoint even before the first socket write.
     // Do not pump credential observation during retirement.
-    if (session_ && transport_ && session_->send_wireless_goodbye())
+    if (session_ && transport_ && session_->send_goodbye())
         transport_->wait_for_peer_activity(100ms);
     if (session_) session_->request_stop();
 }

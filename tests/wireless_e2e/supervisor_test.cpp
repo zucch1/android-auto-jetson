@@ -317,6 +317,87 @@ TEST(ManagedSupervisor, ReplacementWaitsForWifiRetirementProof) {
     EXPECT_EQ(h.named, kWirelessB);
 }
 
+TEST(ManagedSupervisor, SleepWaitsForWiredWorkerAndAbortNeverRestartsIt) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    h.attach();
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    ASSERT_TRUE(h.worker_running);
+
+    const auto sleep = h.service.release_all(h.owner, 42, 5000, "sleep");
+    ASSERT_TRUE(sleep);
+    EXPECT_EQ(sleep.value().at("outcome"), "revoking");
+    EXPECT_EQ(sleep.value().at("revoking"), "transport");
+    EXPECT_FALSE(h.service.selected_session());
+    EXPECT_EQ(h.service.start_session(h.owner, 42, "wired", {7}).error().code(), ErrorCode::ipc_stale_state);
+    const auto expired = h.service.release_all(h.owner, 42, 0, "sleep");
+    ASSERT_TRUE(expired);
+    EXPECT_EQ(expired.value().at("barrier"), "2");
+    EXPECT_EQ(expired.value().at("unproven"), "transport");
+    EXPECT_EQ(h.service.get_resources(h.owner).value().at("barrier.outcome"), "unproven");
+    h.step(3);
+    EXPECT_EQ(h.worker_stops, 1U);
+    EXPECT_EQ(h.worker_starts, 1U);
+    EXPECT_EQ(h.service.get_resources(h.owner).value().at("barrier.outcome"), "released");
+
+    ASSERT_TRUE(h.service.resume_grants(h.owner, 42, 2));
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    // Abort sleep before the queued start reaches the worker.
+    const auto next = h.service.release_all(h.owner, 42, 1000, "sleep");
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next.value().at("barrier"), "3");
+    EXPECT_EQ(h.service.resume_grants(h.owner, 42, 2).error().code(), ErrorCode::ipc_stale_state);
+    EXPECT_FALSE(h.service.start_session(h.owner, 42, "wired", {7}));
+    ASSERT_TRUE(h.service.resume_grants(h.owner, 42, 3));
+    ASSERT_TRUE(h.service.resume_grants(h.owner, 42, 3));
+    h.step(3);
+    EXPECT_EQ(h.worker_starts, 1U);
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    EXPECT_EQ(h.worker_starts, 2U);
+}
+
+TEST(ManagedSupervisor, SleepFencesWirelessWaitAndLiveLinkUntilProof) {
+    for (const bool connected : {false, true}) {
+        Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+        prepare_managed(h);
+        auto& grants = *h.service.resource_grants();
+        ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+        const auto now = std::chrono::steady_clock::now();
+        const auto use = grants.begin_acquire(ipc::ResourceKind::wifi, now);
+        ASSERT_TRUE(use);
+        if (connected) { ASSERT_TRUE(grants.confirm_acquired(use.value(), now)); }
+        h.wireless = [&](const wr::WirelessKeep& keep) {
+            EXPECT_TRUE(keep(h.service.state(), connected ? std::optional{kWirelessA} : std::nullopt));
+            const auto sleep = h.service.release_all(h.owner, 42, 5000, "sleep");
+            EXPECT_TRUE(sleep);
+            if (!sleep) return 1;
+            EXPECT_EQ(sleep.value().at("revoking"), "wifi,transport");
+            EXPECT_FALSE(keep(h.service.state(), kWirelessA));
+            EXPECT_FALSE(keep(h.service.state(), std::nullopt));
+            EXPECT_FALSE(grants.confirm_acquired(use.value(), now));
+            EXPECT_FALSE(h.service.start_session(h.owner, 42, "wireless", {8}));
+            EXPECT_FALSE(h.service.grant_resource(h.owner, 42, "bluetooth", 0, 0, {}));
+            return 0;
+        };
+        h.step(3);
+        EXPECT_EQ(h.wireless_runs, 1U);
+        const auto fence = grants.pending_retire_fence(ipc::ResourceKind::wifi);
+        ASSERT_TRUE(fence);
+        ASSERT_TRUE(grants.report_proof(*fence, false, "quarantine", now));
+        const auto partial = h.service.get_resources(h.owner);
+        ASSERT_TRUE(partial);
+        EXPECT_EQ(partial.value().at("barrier.outcome"), "unproven");
+        EXPECT_EQ(partial.value().at("barrier.unproven"), "wifi");
+        ASSERT_TRUE(grants.report_proof(*fence, true, {}, now));
+        EXPECT_EQ(h.service.get_resources(h.owner).value().at("barrier.outcome"), "released");
+        ASSERT_TRUE(h.service.resume_grants(h.owner, 42, 2));
+        h.step(3);
+        EXPECT_EQ(h.wireless_runs, 1U);
+    }
+}
+
 TEST(ManagedSupervisor, RevokeForgetAndReleaseFenceWaitsAndPreventRetries) {
     Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
     prepare_managed(h);
