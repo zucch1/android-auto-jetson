@@ -45,12 +45,22 @@ void BluezBackend::Impl::park() {
     const auto& identity = allowed->device.identity;
     if (pending.contains(identity) && !listed(awaiting, identity)) awaiting.push_back(identity);
 }
-bool BluezBackend::Impl::admitted(const PeerIdentity& peer) {
-    if (!reconciled || !pending.valid() || !provisional_adoptions.valid() || pending.contains(peer) ||
-        provisional_adoptions.contains(peer) || listed(awaiting, peer) || listed(refused, peer) ||
-        revoked.contains(peer))
+core::Result<bool> BluezBackend::Impl::admitted_state(const PeerIdentity& peer) {
+    if (!reconciled || !managed.valid() || !pending.valid() || !revoked.valid() ||
+        !provisional_adoptions.valid()) {
+        return Error{ErrorCode::helper_unavailable};
+    }
+    if (pending.contains(peer) || provisional_adoptions.contains(peer) || listed(awaiting, peer) ||
+        listed(refused, peer) || revoked.contains(peer)) {
         return false;
-    return managed.admitted(peer) || (managed.confirm_durable() && managed.admitted(peer));
+    }
+    if (managed.admitted(peer)) return true;
+    if (!managed.confirm_durable()) return Error{ErrorCode::helper_unavailable};
+    return managed.admitted(peer);
+}
+bool BluezBackend::Impl::admitted(const PeerIdentity& peer) {
+    const auto state = admitted_state(peer);
+    return state && state.value();
 }
 bool BluezBackend::Impl::demote(const PeerIdentity& peer) {
     if (!managed.contains(peer)) {
@@ -174,6 +184,7 @@ core::Result<std::uint64_t> BluezBackend::reconcile_bonds(const std::vector<Peer
                      "phone. To use it, unpair it in Bluetooth settings first, then enrol it again in "
                      "Android Auto.\n";
     }
+    durable = s.managed.confirm_durable() && durable;
     s.reconciled = durable;
     if (!durable) return Error{ErrorCode::helper_unavailable};
     return unadmitted | (live ? std::uint64_t{1} << 32 : 0U);

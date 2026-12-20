@@ -122,8 +122,17 @@ core::Result<ObservedPeer> BluezBackend::Impl::select(const PeerIdentity* named)
     const Device* chosen{};
     const char* refusal{};
     if (named) {
-        for (const auto& device : devices)
-            if (device.identity == *named && device.bonded && admitted(device.identity)) chosen = &device;
+        if (!reconciled || !managed.valid() || !pending.valid() || !revoked.valid() ||
+            !provisional_adoptions.valid()) {
+            return Error{ErrorCode::helper_unavailable};
+        }
+        for (const auto& device : devices) {
+            if (device.identity == *named && device.bonded) {
+                const auto state = admitted_state(device.identity);
+                if (!state) return state.error();
+                if (state.value()) chosen = &device;
+            }
+        }
         if (!chosen) refusal = "the named phone is not a listed, bonded, admitted phone";
     } else {
         std::vector<const Device*> connected, approved, enrolment;

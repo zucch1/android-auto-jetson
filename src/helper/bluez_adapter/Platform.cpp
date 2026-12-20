@@ -489,14 +489,19 @@ core::Result<bool> BluezBackend::adopt_committed(const PeerIdentity& peer) {
             return false;
         if (!s.recover_adoption_entry(entry)) return Error{ErrorCode::helper_unavailable};
     }
-    return s.managed.admitted(peer) || (s.managed.confirm_durable() && s.managed.admitted(peer));
+    if (s.managed.admitted(peer)) return true;
+    if (!s.managed.confirm_durable()) return Error{ErrorCode::helper_unavailable};
+    return s.managed.admitted(peer);
 }
 core::Result<State> BluezBackend::apply(Action action, std::uint32_t channel) {
     if (channel) return Error{ErrorCode::helper_rejected};
     switch (action) {
     case Action::register_profile:
         impl_->profile_requested = true;
-        if (impl_->ensure()) return State::active;
+        if (impl_->ensure()) {
+            impl_->profile_requested = true;
+            return State::active;
+        }
         if (impl_->managed_mode) impl_->profile_requested = false;
         return Error{ErrorCode::helper_unavailable};
     case Action::close_pairing:
