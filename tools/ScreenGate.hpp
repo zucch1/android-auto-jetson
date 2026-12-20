@@ -4,6 +4,7 @@
 #include "wired-receiver/VideoOutlet.hpp"
 #include <aa/app/WiredSession.hpp>
 #include <aa/ipc/InputChannel.hpp>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -95,7 +96,8 @@ inline void run_managed_wired_input_iteration(
     const std::atomic<bool>& running, std::atomic<bool>& endpoint_live,
     std::atomic<std::uint64_t>& retired_epoch,
     const std::function<void()>& on_accepted = {},
-    const std::function<void(const ScreenInputGate&)>& on_after_snapshot_for_test = {}) {
+    const std::function<void(const ScreenInputGate&)>& on_after_snapshot_for_test = {},
+    const std::function<std::chrono::steady_clock::time_point()>& clock_for_test = {}) {
     // With no endpoint held, a closed gate's input is retired up to its epoch.
     const auto report_retired = [&] {
         if (const auto now = input_queue.snapshot(); !now.visible) {
@@ -116,15 +118,29 @@ inline void run_managed_wired_input_iteration(
         report_retired();
         return;
     }
+    const auto now = [&] {
+        return clock_for_test ? clock_for_test() : std::chrono::steady_clock::now();
+    };
     const auto current = [&] { return running.load() && input_queue.snapshot() == admitted; };
-    const auto bind_deadline = std::chrono::steady_clock::now() + kInputBindTimeout;
+    const auto bind_deadline = now() + kInputBindTimeout;
     bool bound = false;
-    while (current() && std::chrono::steady_clock::now() < bind_deadline) {
-        const auto token = endpoint.value().receive_open_token(core::Milliseconds{20});
+    while (current()) {
+        const auto remaining = bind_deadline - now();
+        if (remaining <= std::chrono::steady_clock::duration::zero()) {
+            break;
+        }
+        const auto slice = std::min(
+            std::chrono::milliseconds{20},
+            std::chrono::duration_cast<std::chrono::milliseconds>(remaining));
+        const auto token = endpoint.value().receive_open_token(
+            core::Milliseconds{std::max<std::int64_t>(slice.count(), 1)});
+        if (now() >= bind_deadline) {
+            break;
+        }
         if (!token && token.error().code() == ErrorCode::timeout) {
             continue;
         }
-        bound = token && token.value() == admitted.open_token;
+        bound = current() && token && token.value() == admitted.open_token;
         break;
     }
     if (bound) {

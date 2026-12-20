@@ -48,10 +48,12 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <poll.h>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -540,6 +542,8 @@ struct RuntimeFixture final {
     wr::ManagedVideoBroker managed_video_broker{};
     std::function<void()> on_mid_checkpoint{};
     std::function<void()> on_before_screen_gate_open{};
+    std::function<Clock::time_point()> input_bind_clock{};
+    std::function<std::uint64_t()> screen_token_source{};
     // The supervisor's keep predicate, set before start(): non-empty makes the run managed.
     std::function<bool(ipc::StateSnapshot, const std::optional<aa::trust::TransportIdentity>&)>
         keep_running{};
@@ -634,6 +638,9 @@ struct RuntimeFixture final {
                                    managed_wifi ? &*managed_wifi : nullptr});
         ASSERT_TRUE(bus_res);
         bus = std::move(bus_res).value();
+        if (screen_token_source) {
+            bus->service().set_screen_token_source_for_test(screen_token_source);
+        }
 
         const auto vsock = (sockets() / "v.sock").string();
         const auto isock = (sockets() / "i.sock").string();
@@ -688,6 +695,7 @@ struct RuntimeFixture final {
         }
         runtime->on_mid_checkpoint_for_test = on_mid_checkpoint;
         runtime->on_before_screen_gate_open_for_test = on_before_screen_gate_open;
+        runtime->input_bind_clock_for_test = input_bind_clock;
         static const std::vector<proto::VideoProfile> offered_profiles{{1280, 720, 30}};
         runtime->offered_video_profiles = &offered_profiles;
         runtime->on_turn_for_test = [this](bool live) {
@@ -1392,6 +1400,204 @@ TEST(WirelessAudioRuntime, ManagedSenderKeptAcrossReceiverRestartNeedsTheNewToke
     ASSERT_NO_FATAL_FAILURE(second.expect_only_forwarded(fresh));
     EXPECT_EQ(second.inputs, 1U);
     second.stop();
+}
+
+struct RawInputClient final {
+    int fd{-1};
+    ~RawInputClient() {
+        if (fd >= 0) ::close(fd);
+    }
+    RawInputClient() = default;
+    RawInputClient(const RawInputClient&) = delete;
+    RawInputClient& operator=(const RawInputClient&) = delete;
+    RawInputClient(RawInputClient&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
+    RawInputClient& operator=(RawInputClient&& other) noexcept {
+        if (this != &other) {
+            if (fd >= 0) ::close(fd);
+            fd = std::exchange(other.fd, -1);
+        }
+        return *this;
+    }
+
+    static RawInputClient connect(const std::filesystem::path& path) {
+        RawInputClient client;
+        client.fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (client.fd < 0) return client;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path.c_str(), sizeof(addr.sun_path) - 1);
+        if (::connect(client.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(client.fd);
+            client.fd = -1;
+        }
+        return client;
+    }
+    [[nodiscard]] bool send_bytes(const void* data, std::size_t size) const {
+        return fd >= 0 && ::send(fd, data, size, MSG_NOSIGNAL) == static_cast<ssize_t>(size);
+    }
+    [[nodiscard]] bool send_bind(std::uint64_t token) const {
+        std::array<std::uint8_t, ipc::kInputRecordBytes> record{};
+        ipc::encode_input_bind_record(record, token);
+        return send_bytes(record.data(), record.size());
+    }
+    [[nodiscard]] bool send_key(std::int32_t keycode, bool pressed = true) const {
+        std::array<std::uint8_t, ipc::kInputRecordBytes> record{};
+        ipc::encode_input_record(record, ipc::KeyEvent{keycode, pressed});
+        return send_bytes(record.data(), record.size());
+    }
+    [[nodiscard]] bool wait_closed(int timeout_ms = 1000) const {
+        if (fd < 0) return false;
+        pollfd pfd{fd, POLLIN | POLLRDHUP, 0};
+        const int ready = ::poll(&pfd, 1, timeout_ms);
+        if (ready <= 0) return false;
+        if ((pfd.revents & (POLLHUP | POLLRDHUP | POLLERR)) != 0) return true;
+        std::uint8_t byte{};
+        const ssize_t n = ::recv(fd, &byte, sizeof(byte), MSG_DONTWAIT);
+        return n == 0 || (n < 0 && errno == ECONNRESET);
+    }
+};
+
+TEST(WirelessAudioRuntime, ManagedIdleBindExpiresWithoutForwarding) {
+    std::atomic<std::int64_t> bind_now_ms{1000};
+    std::atomic<int> clock_calls{0};
+    ManagedUiRun run;
+    run.f.input_bind_clock = [&] {
+        clock_calls.fetch_add(1);
+        return Clock::time_point{std::chrono::milliseconds{bind_now_ms.load()}};
+    };
+    ASSERT_NO_FATAL_FAILURE(run.start());
+    auto video = run.connect_video();
+    ASSERT_TRUE(video.has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::projected));
+
+    auto idle = RawInputClient::connect(run.f.sockets() / "i.sock");
+    ASSERT_GE(idle.fd, 0);
+    for (int i = 0; i < 50 && clock_calls.load() == 0; ++i) ASSERT_TRUE(run.fence());
+    ASSERT_GT(clock_calls.load(), 0);
+    EXPECT_FALSE(idle.wait_closed(0));
+
+    bind_now_ms.fetch_add(aa::tools::kInputBindTimeout.count());
+    ASSERT_TRUE(run.fence());
+    EXPECT_TRUE(idle.wait_closed());
+    EXPECT_EQ(run.inputs, 0U);
+
+    ipc::InputSender fresh;
+    run.bind(fresh, run.token());
+    ASSERT_NO_FATAL_FAILURE(run.expect_only_forwarded(fresh));
+    EXPECT_EQ(run.inputs, 1U);
+    run.stop();
+}
+
+TEST(WirelessAudioRuntime, ManagedLateValidBindAfterDeadlineIsRejected) {
+    constexpr std::int64_t kT0Ms = 1000;
+    const auto kTimeoutMs = aa::tools::kInputBindTimeout.count();
+    std::atomic<int> phase{0};
+    std::atomic<int> accept_calls{0};
+    std::atomic<int> late_clock_step{0};
+    std::atomic<bool> arm_late_bind{false};
+    std::atomic<std::uint64_t> armed_token{0};
+    RawInputClient late;
+
+    ManagedUiRun run;
+    run.f.input_bind_clock = [&] {
+        if (phase.load() == 0) {
+            accept_calls.fetch_add(1);
+            return Clock::time_point{std::chrono::milliseconds{kT0Ms}};
+        }
+        const int step = late_clock_step.fetch_add(1);
+        // Step 0 is the pre-receive check (1 ms left); step 1 is the post-receive check (expired).
+        const auto offset = step == 0 ? (kTimeoutMs - 1) : kTimeoutMs;
+        return Clock::time_point{std::chrono::milliseconds{kT0Ms + offset}};
+    };
+    run.f.on_mid_checkpoint = [&] {
+        if (!arm_late_bind.exchange(false)) return;
+        EXPECT_TRUE(late.send_bind(armed_token.load()));
+        EXPECT_TRUE(late.send_key(68, true));
+        phase.store(1);
+    };
+    ASSERT_NO_FATAL_FAILURE(run.start());
+    auto video = run.connect_video();
+    ASSERT_TRUE(video.has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::projected));
+
+    late = RawInputClient::connect(run.f.sockets() / "i.sock");
+    ASSERT_GE(late.fd, 0);
+    for (int i = 0; i < 50 && accept_calls.load() == 0; ++i) ASSERT_TRUE(run.fence());
+    ASSERT_GT(accept_calls.load(), 0);
+
+    armed_token.store(run.token());
+    arm_late_bind.store(true);
+    for (int i = 0; i < 50 && late_clock_step.load() < 2; ++i) ASSERT_TRUE(run.fence());
+    ASSERT_GE(late_clock_step.load(), 2);
+    EXPECT_TRUE(late.wait_closed());
+    EXPECT_EQ(run.inputs, 0U);
+
+    ipc::InputSender fresh;
+    run.bind(fresh, run.token());
+    ASSERT_NO_FATAL_FAILURE(run.expect_only_forwarded(fresh));
+    EXPECT_EQ(run.inputs, 1U);
+    run.stop();
+}
+
+TEST(WirelessAudioRuntime, ManagedMalformedFirstRecordClosesWithoutForwarding) {
+    ManagedUiRun run;
+    ASSERT_NO_FATAL_FAILURE(run.start());
+    auto video = run.connect_video();
+    ASSERT_TRUE(video.has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::projected));
+
+    auto malformed = RawInputClient::connect(run.f.sockets() / "i.sock");
+    ASSERT_GE(malformed.fd, 0);
+    const std::array<std::uint8_t, 4> garbage{0xDE, 0xAD, 0xBE, 0xEF};
+    ASSERT_TRUE(malformed.send_bytes(garbage.data(), garbage.size()));
+    ASSERT_TRUE(malformed.send_key(68, true));
+
+    ASSERT_TRUE(run.fence());
+    EXPECT_TRUE(malformed.wait_closed());
+    EXPECT_EQ(run.inputs, 0U);
+
+    ipc::InputSender fresh;
+    run.bind(fresh, run.token());
+    ASSERT_NO_FATAL_FAILURE(run.expect_only_forwarded(fresh));
+    EXPECT_EQ(run.inputs, 1U);
+    run.stop();
+}
+
+TEST(WirelessAudioRuntime, ManagedFailedTokenGenerationKeepsInputClosedUntilTheNextOpen) {
+    constexpr std::uint64_t kRecoveredToken = 0x5152535455565758ULL;
+    std::atomic<bool> fail_token{true};
+    ManagedUiRun run;
+    run.f.screen_token_source = [&] {
+        return fail_token.load() ? 0ULL : kRecoveredToken;
+    };
+    ASSERT_NO_FATAL_FAILURE(run.start());
+    auto video = run.connect_video();
+    ASSERT_TRUE(video.has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::projected));
+    EXPECT_EQ(run.token(), 0ULL);
+
+    ipc::InputSender unbound;
+    ipc::InputSender guessed;
+    run.bind(unbound, 0);
+    run.bind(guessed, 1);
+    ASSERT_TRUE(unbound.send(ipc::KeyEvent{68, true}).has_value());
+    ASSERT_TRUE(guessed.send(ipc::KeyEvent{68, true}).has_value());
+    for (int i = 0; i < 5; ++i) ASSERT_TRUE(run.fence());
+    EXPECT_EQ(run.inputs, 0U);
+
+    fail_token.store(false);
+    ASSERT_TRUE(run.f.consumer_client->set_screen_visible(false).has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::native));
+    EXPECT_EQ(run.inputs, 0U);
+    ASSERT_TRUE(run.f.consumer_client->set_screen_visible(true).has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::projected));
+    EXPECT_EQ(run.token(), kRecoveredToken);
+
+    ipc::InputSender fresh;
+    run.bind(fresh, run.token());
+    ASSERT_NO_FATAL_FAILURE(run.expect_only_forwarded(fresh));
+    EXPECT_EQ(run.inputs, 1U);
+    run.stop();
 }
 
 TEST(WirelessAudioRuntime, IdrRecoveryRequestIsRefusedUnlessVideoProjects) {

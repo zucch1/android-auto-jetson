@@ -10,12 +10,17 @@
 #include <aa/consumer/Decode.hpp>
 #include <aa/ipc/ControlService.hpp>
 #include <aa/ipc/InputChannel.hpp>
+#include <aa/ipc/InputSocket.hpp>
 #include <gtest/gtest.h>
+#include <array>
 #include <condition_variable>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <mutex>
+#include <poll.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <thread>
 #include <unistd.h>
 
@@ -1282,5 +1287,187 @@ TEST(ScreenGateWired, FailedTokenGenerationKeepsInputClosedUntilTheNextOpen) {
     ASSERT_TRUE(rig.turn_until([&] { return rig.gate.visible(); }));
     auto input = bound_sender(rig, rig.token());
     rig.expect_first_forwarded(input, 67);
+}
+
+struct RawInputClient final {
+    int fd{-1};
+    ~RawInputClient() {
+        if (fd >= 0) ::close(fd);
+    }
+    RawInputClient() = default;
+    RawInputClient(const RawInputClient&) = delete;
+    RawInputClient& operator=(const RawInputClient&) = delete;
+    RawInputClient(RawInputClient&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
+
+    static RawInputClient connect(const aa::ipc::InputSocketPath& path) {
+        RawInputClient client;
+        client.fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        if (client.fd < 0) return client;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path.value.c_str(), sizeof(addr.sun_path) - 1);
+        if (::connect(client.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(client.fd);
+            client.fd = -1;
+        }
+        return client;
+    }
+    [[nodiscard]] bool send_bytes(const void* data, std::size_t size) const {
+        return fd >= 0 && ::send(fd, data, size, MSG_NOSIGNAL) == static_cast<ssize_t>(size);
+    }
+    [[nodiscard]] bool send_bind(std::uint64_t token) const {
+        std::array<std::uint8_t, aa::ipc::kInputRecordBytes> record{};
+        aa::ipc::encode_input_bind_record(record, token);
+        return send_bytes(record.data(), record.size());
+    }
+    [[nodiscard]] bool send_key(std::int32_t keycode, bool pressed = true) const {
+        std::array<std::uint8_t, aa::ipc::kInputRecordBytes> record{};
+        aa::ipc::encode_input_record(record, KeyEvent{keycode, pressed});
+        return send_bytes(record.data(), record.size());
+    }
+    [[nodiscard]] bool wait_closed(int timeout_ms = 1000) const {
+        if (fd < 0) return false;
+        pollfd pfd{fd, POLLIN | POLLRDHUP, 0};
+        const int ready = ::poll(&pfd, 1, timeout_ms);
+        if (ready <= 0) return false;
+        if ((pfd.revents & (POLLHUP | POLLRDHUP | POLLERR)) != 0) return true;
+        std::uint8_t byte{};
+        const ssize_t n = ::recv(fd, &byte, sizeof(byte), MSG_DONTWAIT);
+        return n == 0 || (n < 0 && errno == ECONNRESET);
+    }
+};
+
+void expect_fresh_wired_bind_forwards(aa::ipc::InputServer& server,
+                                      aa::tools::ScreenInputQueue& queue,
+                                      const aa::ipc::InputSocketPath& isock,
+                                      std::uint64_t token,
+                                      std::int32_t keycode) {
+    auto fresh = RawInputClient::connect(isock);
+    ASSERT_GE(fresh.fd, 0);
+    ASSERT_TRUE(fresh.send_bind(token));
+    ASSERT_TRUE(fresh.send_key(keycode, true));
+    ASSERT_EQ(::shutdown(fresh.fd, SHUT_WR), 0);
+
+    std::atomic<bool> running{true};
+    std::atomic<bool> endpoint_live{false};
+    std::atomic<std::uint64_t> retired_epoch{0};
+    bool accepted = false;
+    const auto t0 = std::chrono::steady_clock::time_point{std::chrono::milliseconds{1000}};
+    aa::tools::run_managed_wired_input_iteration(
+        server, queue, running, endpoint_live, retired_epoch,
+        [&] { accepted = true; }, {}, [t0] { return t0; });
+    EXPECT_TRUE(accepted);
+    const auto event = queue.pop();
+    ASSERT_TRUE(event.has_value());
+    ASSERT_TRUE(std::holds_alternative<KeyEvent>(*event));
+    EXPECT_EQ(std::get<KeyEvent>(*event).keycode, keycode);
+    EXPECT_FALSE(queue.pop().has_value());
+}
+
+TEST(ScreenGateWired, IdleBindExpiresWithoutForwarding) {
+    ShortSocketDir dir;
+    const aa::ipc::InputSocketPath isock{(dir.dir / "i.sock").string()};
+    auto server = aa::ipc::InputServer::listen(isock, {aa::ipc::current_uid()});
+    ASSERT_TRUE(server.has_value());
+    constexpr std::uint64_t kToken = 0x1122334455667788ULL;
+    aa::tools::ScreenInputQueue queue;
+    (void)queue.set_gate(true, kToken);
+
+    auto idle = RawInputClient::connect(isock);
+    ASSERT_GE(idle.fd, 0);
+
+    std::atomic<bool> running{true};
+    std::atomic<bool> endpoint_live{false};
+    std::atomic<std::uint64_t> retired_epoch{0};
+    bool accepted = false;
+    int clock_step = 0;
+    const auto t0 = std::chrono::steady_clock::time_point{std::chrono::milliseconds{1000}};
+    const auto controlled_clock = [&] {
+        switch (clock_step++) {
+            case 0: return t0;
+            case 1: return t0 + aa::tools::kInputBindTimeout - std::chrono::milliseconds{1};
+            default: return t0 + aa::tools::kInputBindTimeout;
+        }
+    };
+    aa::tools::run_managed_wired_input_iteration(
+        server.value(), queue, running, endpoint_live, retired_epoch,
+        [&] { accepted = true; }, {}, controlled_clock);
+
+    EXPECT_FALSE(accepted);
+    EXPECT_GE(clock_step, 3);
+    EXPECT_TRUE(idle.wait_closed());
+    EXPECT_FALSE(queue.pop().has_value());
+    ASSERT_NO_FATAL_FAILURE(
+        expect_fresh_wired_bind_forwards(server.value(), queue, isock, kToken, 67));
+}
+
+TEST(ScreenGateWired, LateValidBindAfterDeadlineIsRejected) {
+    ShortSocketDir dir;
+    const aa::ipc::InputSocketPath isock{(dir.dir / "i.sock").string()};
+    auto server = aa::ipc::InputServer::listen(isock, {aa::ipc::current_uid()});
+    ASSERT_TRUE(server.has_value());
+    constexpr std::uint64_t kToken = 0x2233445566778899ULL;
+    aa::tools::ScreenInputQueue queue;
+    (void)queue.set_gate(true, kToken);
+
+    auto late = RawInputClient::connect(isock);
+    ASSERT_GE(late.fd, 0);
+    ASSERT_TRUE(late.send_bind(kToken));
+    ASSERT_TRUE(late.send_key(68, true));
+
+    std::atomic<bool> running{true};
+    std::atomic<bool> endpoint_live{false};
+    std::atomic<std::uint64_t> retired_epoch{0};
+    bool accepted = false;
+    int clock_step = 0;
+    const auto t0 = std::chrono::steady_clock::time_point{std::chrono::milliseconds{1000}};
+    const auto controlled_clock = [&] {
+        switch (clock_step++) {
+            case 0: return t0;
+            case 1: return t0 + aa::tools::kInputBindTimeout - std::chrono::milliseconds{1};
+            default: return t0 + aa::tools::kInputBindTimeout;
+        }
+    };
+    aa::tools::run_managed_wired_input_iteration(
+        server.value(), queue, running, endpoint_live, retired_epoch,
+        [&] { accepted = true; }, {}, controlled_clock);
+
+    EXPECT_FALSE(accepted);
+    EXPECT_GE(clock_step, 3);
+    EXPECT_TRUE(late.wait_closed());
+    EXPECT_FALSE(queue.pop().has_value());
+    ASSERT_NO_FATAL_FAILURE(
+        expect_fresh_wired_bind_forwards(server.value(), queue, isock, kToken, 67));
+}
+
+TEST(ScreenGateWired, MalformedFirstRecordClosesWithoutForwarding) {
+    ShortSocketDir dir;
+    const aa::ipc::InputSocketPath isock{(dir.dir / "i.sock").string()};
+    auto server = aa::ipc::InputServer::listen(isock, {aa::ipc::current_uid()});
+    ASSERT_TRUE(server.has_value());
+    constexpr std::uint64_t kToken = 0x33445566778899AAULL;
+    aa::tools::ScreenInputQueue queue;
+    (void)queue.set_gate(true, kToken);
+
+    auto malformed = RawInputClient::connect(isock);
+    ASSERT_GE(malformed.fd, 0);
+    const std::array<std::uint8_t, 4> garbage{0xDE, 0xAD, 0xBE, 0xEF};
+    ASSERT_TRUE(malformed.send_bytes(garbage.data(), garbage.size()));
+    ASSERT_TRUE(malformed.send_key(68, true));
+
+    std::atomic<bool> running{true};
+    std::atomic<bool> endpoint_live{false};
+    std::atomic<std::uint64_t> retired_epoch{0};
+    bool accepted = false;
+    const auto t0 = std::chrono::steady_clock::time_point{std::chrono::milliseconds{1000}};
+    aa::tools::run_managed_wired_input_iteration(
+        server.value(), queue, running, endpoint_live, retired_epoch,
+        [&] { accepted = true; }, {}, [t0] { return t0; });
+
+    EXPECT_FALSE(accepted);
+    EXPECT_TRUE(malformed.wait_closed());
+    EXPECT_FALSE(queue.pop().has_value());
+    ASSERT_NO_FATAL_FAILURE(
+        expect_fresh_wired_bind_forwards(server.value(), queue, isock, kToken, 67));
 }
 } // namespace
