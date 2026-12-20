@@ -1390,15 +1390,28 @@ TEST_P(AudioPipelineSinkLogging, PreservesUserThresholdsWithRealHandoff) {
         ? posix_spawn(&pid, "/usr/bin/timeout", &actions, nullptr, argv, envp.data()) : redirected;
     posix_spawn_file_actions_destroy(&actions);
     ASSERT_EQ(spawned, 0);
+    const auto child_started = std::chrono::steady_clock::now();
     int status = 0;
     pid_t waited;
     do { waited = waitpid(pid, &status, 0); } while (waited == -1 && errno == EINTR);
+    const auto child_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - child_started).count();
     ASSERT_EQ(waited, pid);
     std::ifstream input{path};
     const std::string output{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
     RecordProperty("child_stderr", output);
-    ASSERT_TRUE(WIFEXITED(status)) << status << "\n" << output;
-    ASSERT_EQ(WEXITSTATUS(status), 0) << output;
+    const auto tail_of = [](const std::string& text) {
+        constexpr std::size_t kMaxTailBytes = 4096;
+        if (text.size() <= kMaxTailBytes) { return text; }
+        const auto pos = text.find('\n', text.size() - kMaxTailBytes);
+        return text.substr(pos == std::string::npos ? text.size() - kMaxTailBytes : pos + 1);
+    };
+    ASSERT_TRUE(WIFEXITED(status))
+        << "status=" << status << " elapsed_ms=" << child_elapsed_ms
+        << " output_bytes=" << output.size() << "\n" << tail_of(output);
+    ASSERT_EQ(WEXITSTATUS(status), 0)
+        << "exit=" << WEXITSTATUS(status) << " elapsed_ms=" << child_elapsed_ms
+        << " output_bytes=" << output.size() << "\n" << tail_of(output);
     bool sink_debug = false;
     bool factory_info = false;
     std::istringstream lines{output};

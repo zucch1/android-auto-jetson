@@ -1373,8 +1373,22 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     EXPECT_EQ(initial.value().at("requested.path"), "automatic");
     EXPECT_EQ(initial.value().at("planned.path"), "software");
 
-    ASSERT_TRUE(client.value().set_video_path("gpu_zero_copy"));
-    ASSERT_TRUE(client.value().set_video_profile("800x480@30:h264"));
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const auto res = client.value().set_video_path("gpu_zero_copy");
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        ASSERT_TRUE(res) << "error=" << aa::to_string(res.error().code())
+                         << " elapsed_ms=" << elapsed_ms;
+    }
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const auto res = client.value().set_video_profile("800x480@30:h264");
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        ASSERT_TRUE(res) << "error=" << aa::to_string(res.error().code())
+                         << " elapsed_ms=" << elapsed_ms;
+    }
     EXPECT_FALSE(client.value().set_video_profile("2560x1440@60:h265"));
     ASSERT_TRUE(client.value().start_projection());
     const auto active = client.value().get_video_settings();
@@ -1384,7 +1398,14 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     EXPECT_FALSE(client.value().report_video_path(projection, "software", "", false));
     EXPECT_FALSE(client.value().report_video_path(projection, "", "untrusted text", false));
     ASSERT_TRUE(client.value().report_video_path(projection, "", "not_built", false));
-    ASSERT_TRUE(client.value().set_video_path("nvdec_cpu"));
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const auto res = client.value().set_video_path("nvdec_cpu");
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        ASSERT_TRUE(res) << "error=" << aa::to_string(res.error().code())
+                         << " elapsed_ms=" << elapsed_ms;
+    }
     const auto pending = client.value().get_video_settings();
     ASSERT_TRUE(pending);
     EXPECT_EQ(pending.value().at("requested.path"), "nvdec_cpu");
@@ -1554,7 +1575,14 @@ TEST(BusBoundary, DayNightRoundTripsOverTheBusAndPersists) {
     EXPECT_EQ(client.value().get_day_night().value(),
               (std::map<std::string, std::string>{{"mode", "day"}, {"takes_effect", "live"}, {"source", "default"}}));
     EXPECT_EQ(client.value().set_day_night("auto").error().code(), ErrorCode::invalid_argument);
-    ASSERT_TRUE(client.value().set_day_night("night"));
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const auto res = client.value().set_day_night("night");
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        ASSERT_TRUE(res) << "error=" << aa::to_string(res.error().code())
+                         << " elapsed_ms=" << elapsed_ms;
+    }
     EXPECT_EQ(client.value().get_day_night().value().at("mode"), "night");
     // The session thread picks the change up for a live send.
     EXPECT_EQ(settings.take(session_seen), std::optional<bool>{true});
