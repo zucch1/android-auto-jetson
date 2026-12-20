@@ -297,9 +297,9 @@ def main() -> None:
             assert line(receiver3) == "ready"
             control(consumer, "RegisterConsumer", GLib.Variant("(s)", ("org.custom.BluezConsumer",)))
             wait(lambda: get_resources(consumer)["bluetooth.state"] == "idle")
-            wait(lambda: f"{PHONE3} {ADAPTER}\n" not in managed_file.read_text())
+            wait(lambda: prov_file.read_text() == "v2\n")
+            assert f"{PHONE3} {ADAPTER}\n" not in managed_file.read_text()
             assert f"{PHONE3} {ADAPTER}\n" in revoked_file.read_text()
-            assert prov_file.read_text() == "v2\n"
             send(receiver3, "quit")
             assert receiver3.wait(timeout=4) == 0
             helper_proc2.terminate()
