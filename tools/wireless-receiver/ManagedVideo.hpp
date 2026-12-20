@@ -62,28 +62,9 @@ public:
         }
         if (!server.closed()) {
             server.set_prepare_shared_state(true);
-            if (serialized_) {
-                server.set_next_attachment_generation(next_attachment_);
-                const auto server_next = server.next_attachment_generation();
-                if (server_next > next_attachment_) {
-                    next_attachment_ = server_next;
-                }
-            }
             const bool was_pending = server.has_pending_handshake();
             auto accepted = server.accept_consumer(core::Milliseconds{0});
-            if (serialized_) {
-                const auto server_next = server.next_attachment_generation();
-                if (server_next > next_attachment_) {
-                    next_attachment_ = server_next;
-                }
-            }
             if (accepted.has_value()) {
-                if (serialized_ && accepted.value().attachment_generation() == 0) {
-                    report_error("video attachment generation",
-                                 ErrorCode::protocol_negotiation_failed);
-                    accepted.value().close();
-                    return changed;
-                }
                 auto prepared = accepted.value().prepare_shared_state();
                 if (prepared.has_value()) {
                     if (!serialized_) {
@@ -95,10 +76,7 @@ public:
                         ++generation_;
                         changed = true;
                     } else {
-                        const std::uint64_t id = accepted.value().attachment_generation();
-                        if (id >= next_attachment_) {
-                            next_attachment_ = id + 1;
-                        }
+                        const std::uint64_t id = next_attachment_++;
                         if (connection_.has_value()) {
                             close_active_connection();
                             changed = true;

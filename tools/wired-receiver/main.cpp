@@ -1161,11 +1161,10 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     std::optional<bool> pending_navigation;
     std::mutex managed_screen_mutex;
     std::uint64_t managed_screen{managed_screen_gate ? 1ULL : 0ULL};
-    std::uint64_t managed_screen_attachment{0ULL};
-    std::uint32_t managed_screen_open_generation{0U};
+    std::uint64_t managed_screen_open_token{0ULL};
     std::uint64_t reported_paused_screen{managed_screen_gate ? 1ULL : 0ULL};
     aa::tools::ScreenInputQueue input_queue;
-    if (managed_screen_gate) input_queue.set_gate(false, 0, 0);
+    if (managed_screen_gate) input_queue.set_visible(false);
 #ifdef AA_WIRED_RECEIVER_SHUTDOWN_TEST
     ObservedSessionMutex session_mutex;
 #else
@@ -1204,8 +1203,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 {
                     std::lock_guard screen_lock(managed_screen_mutex);
                     managed_screen = event.value().screen_generation;
-                    managed_screen_attachment = event.value().screen_attachment;
-                    managed_screen_open_generation = event.value().screen_open_generation;
+                    managed_screen_open_token = event.value().screen_open_token;
                 }
                 // A screen-aware worker can negotiate without a video client.
                 admitted.store(true);
@@ -1310,22 +1308,17 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             ~Guard() { active = false; }
         } guard{in_video_recovery};
         std::uint64_t generation = 0;
-        std::uint64_t attachment = 0;
-        std::uint32_t open_generation = 0;
+        std::uint64_t open_token = 0;
         if (bus) {
             generation = bus->service().screen_generation();
-            attachment = bus->service().screen_active_attachment();
-            open_generation = bus->service().screen_open_generation();
+            open_token = bus->service().screen_open_token();
         } else {
             std::lock_guard screen_lock(managed_screen_mutex);
             generation = managed_screen;
-            attachment = managed_screen_attachment;
-            open_generation = managed_screen_open_generation;
+            open_token = managed_screen_open_token;
         }
         const auto set_input = [&](bool visible) {
-            const auto dropped =
-                input_queue.set_gate(visible, visible ? attachment : 0ULL,
-                                     visible ? open_generation : 0U);
+            const auto dropped = input_queue.set_gate(visible, open_token);
             if (!visible) {
                 g_managed_idr.store(false);
                 g_forced_keyframe.store(false);

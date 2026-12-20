@@ -264,15 +264,12 @@ public:
     [[nodiscard]] bool try_activate_screen(core::ConsumerId registration, Clock::time_point now);
     void end_screen_session(Clock::time_point now);
     void report_screen_receiver_retired(Clock::time_point now);
-    void set_screen_visible(bool visible) noexcept;
+    void set_screen_visible(bool visible) noexcept { screen_.visible = visible; }
     [[nodiscard]] bool screen_visible() const noexcept { return screen_.visible; }
 
     [[nodiscard]] bool screen_gate_open() const noexcept;
     [[nodiscard]] std::uint64_t screen_attached() const noexcept { return screen_.attached; }
     [[nodiscard]] std::uint64_t screen_active_attachment() const noexcept { return screen_.active_attachment; }
-    [[nodiscard]] std::uint32_t screen_open_generation() const noexcept {
-        return screen_gate_open() ? screen_.open_generation : 0U;
-    }
     [[nodiscard]] std::uint64_t screen_retiring_attachment() const noexcept { return screen_.retiring_attachment; }
     [[nodiscard]] std::uint64_t screen_retiring_grant() const noexcept { return screen_.retiring_grant; }
 
@@ -368,7 +365,6 @@ private:
         std::uint64_t next_attachment{1};
         std::uint64_t attached{};
         std::uint64_t active_attachment{};
-        std::uint32_t open_generation{};
         std::uint64_t active_grant{};
         OperationFence active_fence{};
         std::uint64_t retiring_attachment{};

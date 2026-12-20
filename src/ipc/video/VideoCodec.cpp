@@ -116,8 +116,7 @@ decode_frame_header(std::span<const std::uint8_t> record,
 }
 
 void encode_limits_record(std::array<std::uint8_t, kLimitsRecordBytes>& record,
-                          const NegotiatedLimits& limits,
-                          std::uint64_t attachment_generation) noexcept {
+                          const NegotiatedLimits& limits) noexcept {
     std::span<std::uint8_t> out{record};
     put(out, 0, kVideoLimitsMagic, 4);
     put(out, 4, kVideoProtocolVersion, 2);
@@ -126,17 +125,17 @@ void encode_limits_record(std::array<std::uint8_t, kLimitsRecordBytes>& record,
     put(out, 12, limits.max_datagram_payload, 4);
     put(out, 16, limits.max_access_unit_bytes, 4);
     put(out, 20, limits.socket_budget_bytes, 4);
-    put(out, 24, attachment_generation, 8);
+    put(out, 24, 0, 4);
+    put(out, 28, 0, 4);
 }
 
 core::Result<NegotiatedLimits>
-decode_limits_record(std::span<const std::uint8_t> record,
-                     std::uint64_t* attachment_generation) noexcept {
+decode_limits_record(std::span<const std::uint8_t> record) noexcept {
     if (record.size() != kLimitsRecordBytes) {
         return malformed();
     }
     if (get<4>(record, 0) != kVideoLimitsMagic || get<2>(record, 6) != kLimitsRecordBytes ||
-        get<4>(record, 8) != kLimitsRecordKind) {
+        get<4>(record, 8) != kLimitsRecordKind || get<4>(record, 28) != 0) {
         return malformed();
     }
     if (get<2>(record, 4) != kVideoProtocolVersion) {
@@ -146,8 +145,7 @@ decode_limits_record(std::span<const std::uint8_t> record,
     limits.max_datagram_payload = static_cast<std::uint32_t>(get<4>(record, 12));
     limits.max_access_unit_bytes = static_cast<std::uint32_t>(get<4>(record, 16));
     limits.socket_budget_bytes = static_cast<std::uint32_t>(get<4>(record, 20));
-    const std::uint64_t generation = get<8>(record, 24);
-    if (attachment_generation == nullptr && generation != 0) {
+    if (get<4>(record, 24) != 0) {
         return malformed();
     }
     if (limits.max_datagram_payload < kMinDatagramPayload ||
@@ -156,9 +154,6 @@ decode_limits_record(std::span<const std::uint8_t> record,
         limits.socket_budget_bytes == 0 ||
         limits.socket_budget_bytes > static_cast<std::uint32_t>(kSocketBudgetBytes)) {
         return Error{ErrorCode::protocol_negotiation_failed};
-    }
-    if (attachment_generation != nullptr) {
-        *attachment_generation = generation;
     }
     return limits;
 }

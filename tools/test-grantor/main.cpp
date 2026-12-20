@@ -232,8 +232,16 @@ int main(int argc, char** argv) {
         }
         if (cmd == "resources") {
             auto res = client.get_resources();
-            if (!res) print_error("resources", res.error());
-            else print_map("ok resources", res.value());
+            if (!res) {
+                print_error("resources", res.error());
+            } else {
+                // The input open token is a secret: show only whether one is set.
+                auto shown = res.value();
+                if (const auto token = shown.find("screen.open_token"); token != shown.end()) {
+                    token->second = token->second == "0" ? "unset" : "set";
+                }
+                print_map("ok resources", shown);
+            }
             continue;
         }
         if (cmd == "attached") {

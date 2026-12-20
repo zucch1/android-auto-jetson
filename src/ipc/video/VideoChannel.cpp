@@ -183,8 +183,7 @@ core::Result<std::size_t> read_record(int fd, std::span<std::uint8_t> buffer,
 }
 
 core::Result<NegotiatedLimits> exchange_limits(int fd, const NegotiatedLimits& local,
-                                               core::Milliseconds timeout,
-                                               std::uint64_t* attachment_generation = nullptr) noexcept {
+                                               core::Milliseconds timeout) noexcept {
     std::array<std::uint8_t, kLimitsRecordBytes> record{};
     encode_limits_record(record, local);
     if (auto sent = write_record(fd, record); !sent) {
@@ -198,7 +197,7 @@ core::Result<NegotiatedLimits> exchange_limits(int fd, const NegotiatedLimits& l
     if (got.value() != kLimitsRecordBytes) {
         return Error{ErrorCode::protocol_malformed_message};
     }
-    auto peer = decode_limits_record(peer_record, attachment_generation);
+    auto peer = decode_limits_record(peer_record);
     if (!peer) {
         return peer.error();
     }
@@ -651,7 +650,6 @@ struct VideoProducer::Impl final {
     int state_fd{-1};
     SharedStreamCounters* shared{nullptr};
     NegotiatedLimits limits{};
-    std::uint64_t attachment_generation{0};
     std::array<std::uint8_t, kFrameHeaderBytes + kMaxDatagramPayload> packet{};
     std::uint64_t sequence{};
     std::uint64_t last_frame{};
@@ -1095,9 +1093,6 @@ bool VideoProducer::peer_closed() const noexcept {
 bool VideoProducer::retired() const noexcept { return impl_ && impl_->is_retired(); }
 bool VideoProducer::waiting_idr() const noexcept { return !impl_ || impl_->waiting_idr; }
 const NegotiatedLimits& VideoProducer::limits() const noexcept { return impl_->limits; }
-std::uint64_t VideoProducer::attachment_generation() const noexcept {
-    return impl_ ? impl_->attachment_generation : 0;
-}
 std::uint64_t VideoProducer::last_frame_id() const noexcept {
     if (!impl_) {
         return 0;
@@ -1123,7 +1118,6 @@ int VideoProducer::native_handle() const noexcept { return impl_->fd; }
 struct VideoConsumer::Impl final {
     int fd{-1};
     NegotiatedLimits limits{};
-    std::uint64_t attachment_generation{0};
     std::unique_ptr<VideoReassembler> assembler;
     std::array<std::uint8_t, kFrameHeaderBytes + kMaxDatagramPayload> packet{};
     VideoStreamCapture* capture{nullptr};
@@ -1264,9 +1258,6 @@ core::Result<SocketBufferResult> VideoConsumer::configure_receive_buffer(
 bool VideoConsumer::closed() const noexcept { return !impl_ || impl_->closed; }
 bool VideoConsumer::waiting_idr() const noexcept { return impl_->assembler->waiting_idr(); }
 const NegotiatedLimits& VideoConsumer::limits() const noexcept { return impl_->limits; }
-std::uint64_t VideoConsumer::attachment_generation() const noexcept {
-    return impl_ ? impl_->attachment_generation : 0;
-}
 std::uint64_t VideoConsumer::resyncs() const noexcept { return impl_->assembler->resyncs(); }
 std::uint64_t VideoConsumer::rejected() const noexcept { return impl_->assembler->rejected(); }
 std::uint64_t VideoConsumer::suppressed() const noexcept { return impl_->assembler->suppressed(); }
@@ -1278,7 +1269,6 @@ struct VideoServer::Impl final {
         int state_fd{-1};
         SharedStreamCounters* shared{nullptr};
         PeerCredentials peer{};
-        std::uint64_t attachment_generation{0};
         std::chrono::steady_clock::time_point deadline{};
 
         void close() noexcept {
@@ -1288,7 +1278,6 @@ struct VideoServer::Impl final {
             }
             release_shared_state(state_fd, shared);
             peer = {};
-            attachment_generation = 0;
             deadline = {};
         }
     };
@@ -1299,7 +1288,6 @@ struct VideoServer::Impl final {
     VideoServerOptions options{};
     StartupLock lock{};
     PendingHandshake pending{};
-    std::uint64_t next_attachment_generation{0};
     std::function<std::chrono::steady_clock::time_point()> clock_for_test{};
     std::uint64_t unauthorized{};
     bool closed{false};
@@ -1502,14 +1490,12 @@ core::Result<VideoProducer> VideoServer::accept_consumer(core::Milliseconds acce
         producer_impl->state_fd = impl_->pending.state_fd;
         producer_impl->shared = impl_->pending.shared;
         producer_impl->limits = negotiated.value();
-        producer_impl->attachment_generation = impl_->pending.attachment_generation;
         producer_impl->endpoint = VideoEndpoint{VideoEndpointKind::send_started,
             static_cast<std::uint32_t>(::getpid()), impl_->pending.peer.pid, video_monotonic_ns()};
         impl_->pending.fd = -1;
         impl_->pending.state_fd = -1;
         impl_->pending.shared = nullptr;
         impl_->pending.peer = {};
-        impl_->pending.attachment_generation = 0;
         impl_->pending.deadline = {};
         return VideoProducer{std::move(producer_impl)};
     };
@@ -1574,10 +1560,8 @@ core::Result<VideoProducer> VideoServer::accept_consumer(core::Milliseconds acce
         state_fd = prepared.value().fd;
         shared = prepared.value().counters;
     }
-    const std::uint64_t attachment_generation =
-        impl_->next_attachment_generation != 0 ? impl_->next_attachment_generation++ : 0ULL;
     std::array<std::uint8_t, kLimitsRecordBytes> record{};
-    encode_limits_record(record, impl_->options.local_limits, attachment_generation);
+    encode_limits_record(record, impl_->options.local_limits);
     if (auto sent = write_record(fd, record, MSG_DONTWAIT); !sent) {
         release_shared_state(state_fd, shared);
         ::close(fd);
@@ -1588,7 +1572,6 @@ core::Result<VideoProducer> VideoServer::accept_consumer(core::Milliseconds acce
     impl_->pending.state_fd = state_fd;
     impl_->pending.shared = shared;
     impl_->pending.peer = peer.value();
-    impl_->pending.attachment_generation = attachment_generation;
     impl_->pending.deadline = clock_now() + std::chrono::milliseconds{hs_budget.count};
     return complete_pending(remaining_call_wait(), /*newly_accepted=*/true);
 }
@@ -1607,16 +1590,6 @@ void VideoServer::set_prepare_shared_state(bool enabled) noexcept {
     if (impl_) {
         impl_->options.prepare_shared_state = enabled;
     }
-}
-
-void VideoServer::set_next_attachment_generation(std::uint64_t min_next_generation) noexcept {
-    if (impl_ && min_next_generation > impl_->next_attachment_generation) {
-        impl_->next_attachment_generation = min_next_generation;
-    }
-}
-
-std::uint64_t VideoServer::next_attachment_generation() const noexcept {
-    return impl_ ? impl_->next_attachment_generation : 0ULL;
 }
 
 void VideoServer::set_clock_for_test(
@@ -1728,10 +1701,8 @@ core::Result<VideoConsumer> connect_video_consumer(const VideoSocketPath& path,
         ::close(fd);
         return authorized.error();
     }
-    std::uint64_t attachment_generation = 0;
-    auto negotiated = exchange_limits(fd, options.local_limits,
-                                      bounded_handshake_timeout(options.timeout),
-                                      &attachment_generation);
+    auto negotiated =
+        exchange_limits(fd, options.local_limits, bounded_handshake_timeout(options.timeout));
     if (!negotiated) {
         ::close(fd);
         return negotiated.error();
@@ -1743,7 +1714,6 @@ core::Result<VideoConsumer> connect_video_consumer(const VideoSocketPath& path,
     auto consumer_impl = std::make_unique<VideoConsumer::Impl>();
     consumer_impl->fd = fd;
     consumer_impl->limits = negotiated.value();
-    consumer_impl->attachment_generation = attachment_generation;
     consumer_impl->endpoint = VideoEndpoint{VideoEndpointKind::receive_completed,
         peer.value().pid, static_cast<std::uint32_t>(::getpid()), connection_ns};
     consumer_impl->assembler =

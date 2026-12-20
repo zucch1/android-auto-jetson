@@ -228,21 +228,13 @@ struct ProjectionSockets final {
     std::uint64_t wired_video_generation{0};
 
     static core::Result<ProjectionSockets> listen(const Options& options,
-                                                  bool prepare_shared_state = false,
-                                                  bool serialized = false) {
+                                                  bool managed = false) {
         auto video = ipc::VideoServer::listen(
-            {options.video_socket}, {{}, ipc::current_uid(), prepare_shared_state});
+            {options.video_socket}, {{}, ipc::current_uid(), managed});
         if (!video) return video.error();
-        if (serialized) {
-            video.value().set_next_attachment_generation(1);
-        }
         auto input = ipc::InputServer::listen({options.input_socket}, {ipc::current_uid()});
         if (!input) return input.error();
-        ProjectionSockets opened{std::move(video.value()), std::move(input.value())};
-        if (serialized) {
-            opened.video_broker.set_serialized(true);
-        }
-        return opened;
+        return ProjectionSockets{std::move(video.value()), std::move(input.value())};
     }
 };
 
@@ -265,14 +257,14 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
         // A quick pairing_only -> projection_ready toggle can arrive before the
         // loop has released the listeners: keep the ones already open.
         if (sockets) return {};
-        auto opened = ProjectionSockets::listen(
-            options, /*prepare_shared_state=*/true,
-            /*serialized=*/mode_policy.mode == ipc::ResourceMode::managed);
+        auto opened = ProjectionSockets::listen(options, /*managed=*/true);
         if (!opened) {
             report("projection sockets", opened.error().code());
             return Error{ErrorCode::session_illegal_transition};
         }
         sockets.emplace(std::move(opened.value()));
+        // Before the first poll, so no consumer is ever accepted unserialized.
+        sockets->video_broker.set_serialized(mode_policy.mode == ipc::ResourceMode::managed);
         sockets->video_broker.set_error_reporter([&bus_ptr](const char* what, ErrorCode code) {
             report(what, code);
             log_line_nonblocking(
@@ -453,11 +445,9 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                     }
                     sockets->wired_video_generation = gen;
                 }
-                (void)wired.sync_screen(service.screen_generation(),
-                                        service.screen_active_attachment(),
-                                        service.screen_open_generation());
+                (void)wired.sync_screen(service.screen_generation(), service.screen_open_token());
             } else {
-                if (!wired.sync_screen(service.screen_generation(), 0, 0)) return;
+                if (!wired.sync_screen(service.screen_generation(), service.screen_open_token())) return;
                 if (sockets->wired_video_generation != 0 && wired.clear_video_client()) {
                     sockets->wired_video_generation = 0;
                 }

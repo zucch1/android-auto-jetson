@@ -1381,6 +1381,11 @@ TEST(ResourceGrants, ManagedScreenGateRequiresActiveGrantAndSerializedRetirement
     EXPECT_EQ(res.value().at("screen.attachment"), "1");
     EXPECT_EQ(res.value().at("screen.retiring_attachment"), "0");
     EXPECT_EQ(res.value().at("screen.gate"), "open");
+    // Each open period has its own non-zero input token, reported only while open (#441).
+    const auto first_token = service.screen_open_token();
+    EXPECT_NE(first_token, 0ULL);
+    EXPECT_EQ(res.value().at("screen.open_token"), std::to_string(first_token));
+    EXPECT_FALSE(service.capabilities().contains("screen.open_token"));
 
     // Hide/show via SetScreenVisible keeps the same attachment without requiring ConfirmScreenRetired,
     // and GetResources reflects the effective gate state while hidden and shown.
@@ -1392,8 +1397,15 @@ TEST(ResourceGrants, ManagedScreenGateRequiresActiveGrantAndSerializedRetirement
     EXPECT_EQ(res.value().at("screen.state"), "active");
     EXPECT_EQ(res.value().at("screen.attachment"), "1");
     EXPECT_EQ(res.value().at("screen.gate"), "closed");
+    EXPECT_EQ(res.value().at("screen.open_token"), "0");
     ASSERT_TRUE(service.set_screen_visible(owner, true).has_value());
     EXPECT_TRUE(service.screen_gate_open());
+    const auto second_token = service.screen_open_token();
+    EXPECT_NE(second_token, 0ULL);
+    EXPECT_NE(second_token, first_token);
+    // A repeated show is not a new open period.
+    ASSERT_TRUE(service.set_screen_visible(owner, true).has_value());
+    EXPECT_EQ(service.screen_open_token(), second_token);
     EXPECT_EQ(service.screen_generation() % 2, 0U);
     res = service.get_resources(owner);
     ASSERT_TRUE(res.has_value());
@@ -1407,6 +1419,7 @@ TEST(ResourceGrants, ManagedScreenGateRequiresActiveGrantAndSerializedRetirement
     EXPECT_EQ(att2, 2ULL);
     EXPECT_FALSE(service.try_activate_screen());
     EXPECT_EQ(service.screen_retiring_attachment(), 1ULL);
+    EXPECT_EQ(service.screen_open_token(), 0ULL);
 
     // Stale/malformed ConfirmScreenRetired calls fail closed and keep generation 2 waiting.
     EXPECT_EQ(service.confirm_screen_retired(owner, 99, 1, 1).error().code(),
@@ -1438,6 +1451,7 @@ TEST(ResourceGrants, ManagedScreenGateRequiresActiveGrantAndSerializedRetirement
     ASSERT_TRUE(revoked.has_value());
     EXPECT_EQ(revoked.value().at("state"), "revoking");
     EXPECT_FALSE(service.screen_gate_open());
+    EXPECT_EQ(service.screen_open_token(), 0ULL);
     EXPECT_EQ(service.screen_generation() % 2, 1U);
     EXPECT_TRUE(service.selected_session().has_value());
     EXPECT_EQ(service.grant_resource(owner, 42, "screen", 0, 0, {}).error().code(),

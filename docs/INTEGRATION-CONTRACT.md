@@ -7,7 +7,7 @@
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.15.0` covers receiver `1.21.0` and helper `1.9.0`, including generation-bound managed input admission (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.15.0` covers receiver `1.21.0` and helper `1.9.0`, including [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -409,27 +409,27 @@ existing single-consumer and `SetScreenVisible` behaviour unchanged.
    grant/attachment, and `Error.StaleState` when `(number, attachment)` is not
    the currently retiring attachment.
 5. Since `1.21.0` (#441), managed `input.sock` admission is bound to the
-   current screen open period `(attachment_generation, open_generation)` on
-   both transports (including the inherited wired listener). The receiver
-   stamps each managed `video.sock` attachment's strictly increasing
-   `attachment_generation` (`>= 1`, monotonically allocated before sending
-   `AAL1` and never reissued on failed/aborted handshakes; zero-stamped
-   producers are never activated in managed mode) into bytes `24..31` of its
-   `AAL1` limits record (`VideoConsumer::attachment_generation()`). Each
-   attachment's first open period starts at `open_generation = 1`, and every
-   `SetScreenVisible(false)` → `SetScreenVisible(true)` reopen on the same
-   attachment increments `open_generation` (reported in `GetResources` as
-   `screen.open_generation`, `0` while closed). Every managed `input.sock`
-   connection MUST send a `kInputKindBind` (`3`) first record carrying that
-   exact `(attachment_generation, open_generation)` (handled automatically by
-   `InputSender::attach(path, uid, attachment_generation, open_generation)`),
-   and every gate close drops the accepted connection so the UI re-binds after
-   each show or replacement. Connections whose first record is missing,
-   malformed, non-bind, or carries a stale/mismatched pair are closed
-   immediately without forwarding any event; admitted connections forward
-   records only while that open period's atomic gate snapshot remains open.
-   Standalone mode leaves `AAL1` bytes `24..31` zero and requires no
-   `kInputKindBind` record on `input.sock`.
+   current open period by a random token, on both transports (including the
+   inherited wired listener). Each time the effective gate opens the receiver
+   draws a fresh non-zero 64-bit value from the OS CSPRNG and reports it in
+   `GetResources` as decimal `screen.open_token`; every gate close destroys it
+   (`0` while closed). It is independent of the attachment and of the receiver
+   incarnation, so nothing can be bound before an open, and a token kept across
+   hide/show, replacement or receiver restart never matches again.
+   - `infotainmentd` reads `screen.open_token` after its `SetScreenVisible(true)`
+     reply and after `ResourceChanged` reports `screen` `active`, and hands it to
+     the UI, which calls `InputSender::attach(path, uid, open_token)`. If the
+     gate is `closed`, read again after the next such event.
+   - The sender then binds it in a `kInputKindBind` (`3`) first record on every
+     connection. The receiver closes a connection whose first record is missing
+     (within 200 ms), malformed, not a bind, or carries any other token, and
+     forwards nothing from it. Every gate close also closes the admitted
+     connection, so the UI attaches again with the new token after each open.
+   - If the CSPRNG fails, `screen.gate` is `open` with `screen.open_token` `0`:
+     video shows but all input stays refused until the next open, and
+     `DiagnosticEvent("error", "screen_open_token_unavailable", 0)` is emitted.
+   - The token is a secret between the receiver and its consumer. Do not log it.
+   - Standalone `input.sock` is unchanged and has no `kInputKindBind` record.
 
 ### Navigation focus
 
@@ -785,7 +785,8 @@ Sent by both sides immediately after `SO_PEERCRED` passes (32 bytes, big-endian)
 | `max_datagram_payload` | `12` | `4` | Fragment payload cap (`u32`, `1024..16384`). |
 | `max_access_unit_bytes` | `16` | `4` | Reassembled AU cap (`u32`, `1..4194304`). |
 | `socket_budget_bytes` | `20` | `4` | Kernel socket buffer budget (`u32`, `1..262144`). |
-| `attachment_generation` | `24` | `8` | `u64`: `0` in standalone and client offers; strictly increasing screen attachment generation (`>= 1`) in managed server offers (`1.21.0`, #441). |
+| `reserved_0` | `24` | `4` | Reserved (`u32 = 0`). |
+| `reserved_1` | `28` | `4` | Reserved (`u32 = 0`). |
 
 #### Video Fragment Header Layout
 
@@ -822,21 +823,21 @@ On the packaged supervisor, a single consumer video connection remains open acro
 | `kInputRecordMagic` | `0x41414931` | `"AAI1"` big-endian magic at offset 0. |
 | `kInputKindKey` | `1` | Keyboard / D-pad / steering-wheel Android keycode event. |
 | `kInputKindTouch` | `2` | Absolute-viewport touch event. |
-| `kInputKindBind` | `3` | Managed-mode first-record attachment generation bind (`1.21.0`, #441). |
+| `kInputKindBind` | `3` | Managed-mode first-record open-token bind (`1.21.0`, #441). |
 
 #### Input Record Layout
 
-24 bytes, big-endian. `InputSender` is strictly nonblocking so a congested receiver (`transport_queue_full`) never stalls the consumer's GUI thread; congestion is counted without tearing down the socket. In managed mode only, the first record on each `input.sock` connection must be `kInputKindBind` (`3`) carrying the current open period (`a` = `attachment_generation >> 32`, `b` = `attachment_generation & 0xFFFFFFFF`, `c` = `open_generation`, both non-zero); standalone mode sends and expects only key/touch records.
+24 bytes, big-endian. `InputSender` is strictly nonblocking so a congested receiver (`transport_queue_full`) never stalls the consumer's GUI thread; congestion is counted without tearing down the socket. In managed mode only, the first record on each `input.sock` connection must be `kInputKindBind` (`3`) carrying the current non-zero `screen.open_token` (`a` = high 32 bits, `b` = low 32 bits, `c` = `0`); standalone mode sends and expects only key/touch records.
 
 | Field | Offset | Size | Description |
 | --- | --- | --- | --- |
 | `magic` | `0` | `4` | `0x41414931` (`"AAI1"`). |
 | `version` | `4` | `2` | Input wire protocol version (`u16 = 1`). |
 | `record_size` | `6` | `2` | Fixed record size (`u16 = 24`). |
-| `kind` | `8` | `4` | `u32`: `1` key, `2` touch, `3` managed open-period bind. |
-| `a` | `12` | `4` | `u32`: Android `keycode` for key; `x` in input-descriptor pixels for touch; `attachment_generation >> 32` for bind. |
-| `b` | `16` | `4` | `u32`: `pressed` (`0\|1`) for key; `y` in input-descriptor pixels for touch; `attachment_generation & 0xFFFFFFFF` for bind. |
-| `c` | `20` | `4` | `u32`: `0` for key; `TouchAction` (`0`=down, `1`=move, `2`=up) for touch; `open_generation` (`>= 1`) for bind. |
+| `kind` | `8` | `4` | `u32`: `1` key, `2` touch, `3` managed open-token bind. |
+| `a` | `12` | `4` | `u32`: Android `keycode` for key; `x` in input-descriptor pixels for touch; `open_token >> 32` for bind. |
+| `b` | `16` | `4` | `u32`: `pressed` (`0\|1`) for key; `y` in input-descriptor pixels for touch; `open_token & 0xFFFFFFFF` for bind. |
+| `c` | `20` | `4` | `u32`: `0` for key and bind; `TouchAction` (`0`=down, `1`=move, `2`=up) for touch. |
 
 ### Display Geometry and Input Mapping
 

@@ -472,6 +472,11 @@ struct PhonePeer final {
 
 struct RuntimeFixture final {
     TempDir dir;
+    // Set before start() to keep the sockets across two fixtures (a receiver restart).
+    std::filesystem::path socket_dir{};
+    [[nodiscard]] std::filesystem::path sockets() const {
+        return socket_dir.empty() ? dir.path : socket_dir;
+    }
     std::uint16_t port{0};
     aa::trust::ApprovedPhoneStore store{dir.path / "approved-phones.json"};
     aa::trust::TransportIdentity identity{
@@ -630,8 +635,8 @@ struct RuntimeFixture final {
         ASSERT_TRUE(bus_res);
         bus = std::move(bus_res).value();
 
-        const auto vsock = (dir.path / "v.sock").string();
-        const auto isock = (dir.path / "i.sock").string();
+        const auto vsock = (sockets() / "v.sock").string();
+        const auto isock = (sockets() / "i.sock").string();
         auto v_res = ipc::VideoServer::listen(
             ipc::VideoSocketPath{vsock}, ipc::VideoServerOptions{{}, ipc::current_uid(), use_managed_video});
         ASSERT_TRUE(v_res);
@@ -1041,7 +1046,7 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     f.on_before_screen_gate_open = [&] {
         if (!arm_pre_open_reconnect.exchange(false)) return;
         // Synchronized interleaving: stale UI 1's real InputSender (still bound
-        // to attachment 1) reconnects and sends key events RIGHT BEFORE the
+        // to its own open token) reconnects and sends key events RIGHT BEFORE the
         // gate opens for attachment 2.
         (void)ui1_input.send(ipc::KeyEvent{66, false});
         (void)ui1_input.send(ipc::KeyEvent{66, true});
@@ -1066,7 +1071,6 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     const auto isock = ipc::InputSocketPath{(f.dir.path / "i.sock").string()};
     auto c1 = ipc::connect_video_consumer(vsock, {{}, ipc::current_uid(), aa::core::Milliseconds{2000}});
     ASSERT_TRUE(c1.has_value());
-    EXPECT_EQ(c1.value().attachment_generation(), 1ULL);
     ui1_video.emplace(std::move(c1.value()));
 
     const auto wait_focus = [&](proto::VideoFocusMode expected) {
@@ -1083,7 +1087,10 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     };
     ASSERT_TRUE(wait_focus(proto::VideoFocusMode::projected));
 
-    ui1_input.attach(isock, ipc::current_uid(), ui1_video->attachment_generation());
+    const auto open_token = [&] {
+        return std::stoull(f.consumer_client->get_resources().value().at("screen.open_token"));
+    };
+    ui1_input.attach(isock, ipc::current_uid(), open_token());
     ASSERT_TRUE(ui1_input.send(ipc::KeyEvent{66, true}).has_value());
     bool got_ui1_input = false;
     for (int i = 0; i < 20 && !got_ui1_input; ++i) {
@@ -1144,7 +1151,6 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     ASSERT_TRUE(f.consumer_client->confirm_screen_retired(42, screen_grant.value(), 1).has_value());
     auto ui2_video = ipc::connect_video_consumer(vsock, {{}, ipc::current_uid(), aa::core::Milliseconds{2000}});
     ASSERT_TRUE(ui2_video.has_value());
-    EXPECT_EQ(ui2_video.value().attachment_generation(), 2ULL);
     ASSERT_TRUE(wait_focus(proto::VideoFocusMode::projected));
     EXPECT_TRUE(pre_open_reconnect_fired.load());
     ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::PingRequest{150, false, {}}).value()));
@@ -1164,7 +1170,7 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     EXPECT_FALSE(saw_stale_reopen_input);
 
     ipc::InputSender ui2_input;
-    ui2_input.attach(isock, ipc::current_uid(), ui2_video.value().attachment_generation());
+    ui2_input.attach(isock, ipc::current_uid(), open_token());
     ASSERT_TRUE(ui2_input.send(ipc::KeyEvent{66, true}).has_value());
     bool got_ui2_input = false;
     for (int i = 0; i < 20 && !got_ui2_input; ++i) {
@@ -1179,128 +1185,210 @@ TEST(WirelessAudioRuntime, ManagedMidCheckpointVideoEofRetiresInputAndKeepsSessi
     EXPECT_EQ(f.stop_and_join(), 0);
 }
 
-TEST(WirelessAudioRuntime, ManagedSameAttachmentHideShowFencesHiddenReconnect) {
+// One phone session plus the infotainment side of a managed wireless run.
+struct ManagedUiRun final {
     RuntimeFixture f;
-    f.managed_selection = true;
-    f.use_managed_video = true;
-    f.keep_running = [](auto, const auto&) { return true; };
+    std::unique_ptr<PhonePeer> phone;
+    std::uint64_t grant{0};
+    unsigned inputs{0}; // input reports the phone has received so far
+    std::int64_t ping{1000};
 
-    ipc::InputSender ui1_input;
-    std::atomic<bool> arm_pre_open_reconnect{false};
-    std::atomic<bool> pre_open_reconnect_fired{false};
-    f.on_before_screen_gate_open = [&] {
-        if (!arm_pre_open_reconnect.exchange(false)) return;
-        // Synchronized interleaving: stale UI 1 InputSender (still bound to
-        // (1, 1)) reconnects and sends events right before SetScreenVisible(true)
-        // opens (1, 2) on the same video attachment.
-        (void)ui1_input.send(ipc::KeyEvent{66, false});
-        (void)ui1_input.send(ipc::KeyEvent{66, true});
-        pre_open_reconnect_fired.store(true);
-    };
+    explicit ManagedUiRun(std::filesystem::path socket_dir = {}) {
+        f.managed_selection = true;
+        f.use_managed_video = true;
+        f.socket_dir = std::move(socket_dir);
+        f.keep_running = [](auto, const auto&) { return true; };
+    }
+    void start() {
+        ASSERT_NO_FATAL_FAILURE(f.start(Clock::now() + 40s));
+        ASSERT_TRUE(f.backend->wait_authorized(1));
+        const auto screen = f.consumer_client->grant_resource(42, "screen", 0, 0, {});
+        ASSERT_TRUE(screen.has_value());
+        grant = screen.value();
+        auto peer = PhonePeer::connect(f.port);
+        ASSERT_TRUE(peer);
+        phone = std::move(peer).value();
+        ASSERT_NO_FATAL_FAILURE(phone->handshake_and_open_av());
+        ASSERT_NO_FATAL_FAILURE(f.await_active(*phone));
+        ASSERT_TRUE(phone->send_msg(0, proto::encode(proto::ChannelOpenRequest{0, proto::ServiceKey{104}}).value()));
+        ASSERT_TRUE(phone->recv_msg(3s));
+    }
+    void stop() {
+        EXPECT_TRUE(f.consumer_client->start_session(42, "wireless", {}));
+        phone->close();
+        EXPECT_EQ(f.stop_and_join(), 0);
+    }
+    [[nodiscard]] aa::core::Result<ipc::VideoConsumer> connect_video() const {
+        return ipc::connect_video_consumer({(f.sockets() / "v.sock").string()},
+                                           {{}, ipc::current_uid(), aa::core::Milliseconds{2000}});
+    }
+    void bind(ipc::InputSender& sender, std::uint64_t token) const {
+        sender.attach({(f.sockets() / "i.sock").string()}, ipc::current_uid(), token);
+    }
+    [[nodiscard]] std::string resource(const std::string& key) {
+        return f.consumer_client->get_resources().value().at(key);
+    }
+    [[nodiscard]] std::uint64_t token() { return std::stoull(resource("screen.open_token")); }
 
-    ASSERT_NO_FATAL_FAILURE(f.start());
-    ASSERT_TRUE(f.backend->wait_authorized(1));
-    const auto screen_grant = f.consumer_client->grant_resource(42, "screen", 0, 0, {});
-    ASSERT_TRUE(screen_grant.has_value());
-
-    auto phone = PhonePeer::connect(f.port);
-    ASSERT_TRUE(phone);
-    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
-    ASSERT_NO_FATAL_FAILURE(f.await_active(*phone.value()));
-    ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::ChannelOpenRequest{0, proto::ServiceKey{104}}).value()));
-    ASSERT_TRUE(phone.value()->recv_msg(3s));
-
-    const auto vsock = ipc::VideoSocketPath{(f.dir.path / "v.sock").string()};
-    const auto isock = ipc::InputSocketPath{(f.dir.path / "i.sock").string()};
-    auto ui1_video = ipc::connect_video_consumer(vsock, {{}, ipc::current_uid(), aa::core::Milliseconds{2000}});
-    ASSERT_TRUE(ui1_video.has_value());
-    EXPECT_EQ(ui1_video.value().attachment_generation(), 1ULL);
-
-    const auto wait_focus = [&](proto::VideoFocusMode expected) {
+    // Read phone messages until `done`, counting every input report on the way.
+    template <class Predicate> [[nodiscard]] bool read_until(Predicate done) {
         const auto until = Clock::now() + 3s;
         while (Clock::now() < until) {
-            auto msg = phone.value()->recv_msg(500ms);
-            if (!msg) continue;
-            if (msg.value().channel == 99 &&
-                msg.value().payload == proto::encode(proto::VideoFocusNotification{expected, true}).value()) {
-                return true;
-            }
+            auto message = phone->recv_msg(500ms);
+            if (!message) continue;
+            if (message.value().channel == 104) ++inputs;
+            if (done(message.value())) return true;
         }
         return false;
-    };
-    ASSERT_TRUE(wait_focus(proto::VideoFocusMode::projected));
-    {
-        const auto res = f.consumer_client->get_resources();
-        ASSERT_TRUE(res.has_value());
-        EXPECT_EQ(res.value().at("screen.attachment"), "1");
-        EXPECT_EQ(res.value().at("screen.open_generation"), "1");
     }
-
-    ui1_input.attach(isock, ipc::current_uid(), 1ULL, 1U);
-    ASSERT_TRUE(ui1_input.send(ipc::KeyEvent{66, true}).has_value());
-    bool got_initial_input = false;
-    for (int i = 0; i < 20 && !got_initial_input; ++i) {
-        (void)phone.value()->send_msg(0, proto::encode(proto::PingRequest{10 + static_cast<std::int64_t>(i), false, {}}).value());
-        auto msg = phone.value()->recv_msg(250ms);
-        if (msg && msg.value().channel == 104) got_initial_input = true;
+    [[nodiscard]] bool focus(proto::VideoFocusMode mode) {
+        const auto wanted = proto::encode(proto::VideoFocusNotification{mode, true}).value();
+        return read_until([&](const auto& m) { return m.channel == 99 && m.payload == wanted; });
     }
-    ASSERT_TRUE(got_initial_input);
-
-    // Hide without closing video.sock: same attachment stays active, gate closes.
-    ASSERT_TRUE(f.consumer_client->set_screen_visible(false).has_value());
-    ASSERT_TRUE(wait_focus(proto::VideoFocusMode::native));
-    {
-        const auto res = f.consumer_client->get_resources();
-        ASSERT_TRUE(res.has_value());
-        EXPECT_EQ(res.value().at("screen.attachment"), "1");
-        EXPECT_EQ(res.value().at("screen.retiring_attachment"), "0");
-        EXPECT_EQ(res.value().at("screen.gate"), "closed");
-        EXPECT_EQ(res.value().at("screen.open_generation"), "0");
+    // Everything the receiver forwarded before answering this ping is counted.
+    [[nodiscard]] bool fence() {
+        const auto id = ++ping;
+        if (!phone->send_msg(0, proto::encode(proto::PingRequest{id, false, {}}).value())) return false;
+        const auto wanted = proto::encode(proto::PingResponse{id, {}}).value();
+        return read_until([&](const auto& m) { return m.channel == 0 && m.payload == wanted; });
     }
-
-    // Arm pre-open reconnect from stale (1, 1) sender and show again -> (1, 2).
-    arm_pre_open_reconnect.store(true);
-    ASSERT_TRUE(f.consumer_client->set_screen_visible(true).has_value());
-    ASSERT_TRUE(wait_focus(proto::VideoFocusMode::projected));
-    EXPECT_TRUE(pre_open_reconnect_fired.load());
-    {
-        const auto res = f.consumer_client->get_resources();
-        ASSERT_TRUE(res.has_value());
-        EXPECT_EQ(res.value().at("screen.attachment"), "1");
-        EXPECT_EQ(res.value().at("screen.open_generation"), "2");
-        EXPECT_EQ(res.value().at("screen.gate"), "open");
-    }
-
-    ASSERT_TRUE(phone.value()->send_msg(0, proto::encode(proto::PingRequest{160, false, {}}).value()));
-    bool saw_ping160 = false;
-    bool saw_stale_input = false;
-    const auto reopen_until = Clock::now() + 3s;
-    while (!saw_ping160 && Clock::now() < reopen_until) {
-        auto msg = phone.value()->recv_msg(3s);
-        ASSERT_TRUE(msg);
-        if (msg.value().channel == 104) saw_stale_input = true;
-        if (msg.value().channel == 0 &&
-            msg.value().payload == proto::encode(proto::PingResponse{160, {}}).value()) {
-            saw_ping160 = true;
+    // Connections are admitted in arrival order: once `sender`'s event arrives,
+    // every connection queued before it has been admitted or refused.
+    void expect_only_forwarded(ipc::InputSender& sender) {
+        const auto before = inputs;
+        // The listener holds two pending connections; retry while stale ones drain.
+        bool sent = false;
+        for (int i = 0; i < 100 && !(sent = sender.send(ipc::KeyEvent{66, true}).has_value()); ++i) {
+            ASSERT_TRUE(fence());
         }
+        ASSERT_TRUE(sent);
+        for (int i = 0; i < 100 && inputs == before; ++i) ASSERT_TRUE(fence());
+        ASSERT_TRUE(fence());
+        EXPECT_EQ(inputs, before + 1);
     }
-    EXPECT_TRUE(saw_ping160);
-    EXPECT_FALSE(saw_stale_input);
+};
 
-    // Re-bind UI 1 to (1, 2): input works again on the same video attachment.
-    ui1_input.attach(isock, ipc::current_uid(), 1ULL, 2U);
-    ASSERT_TRUE(ui1_input.send(ipc::KeyEvent{66, true}).has_value());
-    bool got_rebound_input = false;
-    for (int i = 0; i < 20 && !got_rebound_input; ++i) {
-        (void)phone.value()->send_msg(0, proto::encode(proto::PingRequest{220 + static_cast<std::int64_t>(i), false, {}}).value());
-        auto msg = phone.value()->recv_msg(250ms);
-        if (msg && msg.value().channel == 104) got_rebound_input = true;
+TEST(WirelessAudioRuntime, ManagedHideShowNeedsTheNewTokenAndNeverLogsIt) {
+    StdoutCapture capture;
+    std::uint64_t token1 = 0;
+    std::uint64_t token2 = 0;
+    {
+        ManagedUiRun run;
+        ipc::InputSender input;
+        std::atomic<bool> armed{false};
+        std::atomic<bool> fired{false};
+        run.f.on_before_screen_gate_open = [&] {
+            if (!armed.exchange(false)) return;
+            (void)input.send(ipc::KeyEvent{66, false}); // a retired descriptor may swallow one
+            EXPECT_TRUE(input.send(ipc::KeyEvent{66, true}).has_value());
+            fired.store(true);
+        };
+        ASSERT_NO_FATAL_FAILURE(run.start());
+        EXPECT_EQ(run.token(), 0ULL);
+        auto video = run.connect_video();
+        ASSERT_TRUE(video.has_value());
+        ASSERT_TRUE(run.focus(proto::VideoFocusMode::projected));
+        token1 = run.token();
+        ASSERT_NE(token1, 0ULL);
+        run.bind(input, token1);
+        ASSERT_NO_FATAL_FAILURE(run.expect_only_forwarded(input));
+
+        ASSERT_TRUE(run.f.consumer_client->set_screen_visible(false).has_value());
+        ASSERT_TRUE(run.focus(proto::VideoFocusMode::native));
+        EXPECT_EQ(run.resource("screen.gate"), "closed");
+        EXPECT_EQ(run.resource("screen.retiring_attachment"), "0");
+        EXPECT_EQ(run.token(), 0ULL);
+
+        const auto before = run.inputs;
+        armed.store(true);
+        ASSERT_TRUE(run.f.consumer_client->set_screen_visible(true).has_value());
+        ASSERT_TRUE(run.focus(proto::VideoFocusMode::projected));
+        ASSERT_TRUE(fired.load());
+        token2 = run.token();
+        EXPECT_NE(token2, 0ULL);
+        EXPECT_NE(token2, token1);
+        EXPECT_EQ(run.resource("screen.attachment"), "1");
+        ipc::InputSender fresh;
+        run.bind(fresh, token2);
+        ASSERT_NO_FATAL_FAILURE(run.expect_only_forwarded(fresh));
+        EXPECT_EQ(run.inputs, before + 1);
+        run.stop();
     }
-    EXPECT_TRUE(got_rebound_input);
+    const auto output = capture.stop();
+    EXPECT_NE(output.find("\"event\":\"screen_gate\""), std::string::npos);
+    EXPECT_EQ(output.find(std::to_string(token1)), std::string::npos);
+    EXPECT_EQ(output.find(std::to_string(token2)), std::string::npos);
+}
 
-    EXPECT_TRUE(f.consumer_client->start_session(42, "wireless", {}));
-    phone.value()->close();
-    EXPECT_EQ(f.stop_and_join(), 0);
+TEST(WirelessAudioRuntime, ManagedWaitingReplacementCannotBindBeforeItsGateOpens) {
+    ManagedUiRun run;
+    ASSERT_NO_FATAL_FAILURE(run.start());
+    auto a = run.connect_video();
+    ASSERT_TRUE(a.has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::projected));
+    const auto a_token = run.token();
+    ipc::InputSender a_input;
+    run.bind(a_input, a_token);
+    ASSERT_NO_FATAL_FAILURE(run.expect_only_forwarded(a_input));
+
+    // B completes its AAL1 handshake while A is alive, and waits for A's retirement.
+    auto b = run.connect_video();
+    ASSERT_TRUE(b.has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::native));
+    EXPECT_EQ(run.resource("screen.retiring_attachment"), "1");
+    EXPECT_EQ(run.resource("screen.gate"), "closed");
+    EXPECT_EQ(run.token(), 0ULL);
+
+    // All B can know now is its attachment number and A's token. Both binds are
+    // queued (they fill the listener's backlog) before the gate opens.
+    const auto before = run.inputs;
+    ipc::InputSender guessed;
+    ipc::InputSender borrowed;
+    run.bind(guessed, 2);
+    run.bind(borrowed, a_token);
+    ASSERT_TRUE(guessed.send(ipc::KeyEvent{66, true}).has_value());
+    ASSERT_TRUE(borrowed.send(ipc::KeyEvent{66, true}).has_value());
+    ASSERT_TRUE(run.f.consumer_client->confirm_screen_retired(42, run.grant, 1).has_value());
+    ASSERT_TRUE(run.focus(proto::VideoFocusMode::projected));
+    EXPECT_EQ(run.resource("screen.attachment"), "2");
+
+    ipc::InputSender b_input;
+    run.bind(b_input, run.token());
+    ASSERT_NO_FATAL_FAILURE(run.expect_only_forwarded(b_input));
+    EXPECT_EQ(run.inputs, before + 1);
+    run.stop();
+}
+
+TEST(WirelessAudioRuntime, ManagedSenderKeptAcrossReceiverRestartNeedsTheNewToken) {
+    TempDir sockets;
+    ipc::InputSender kept;
+    std::uint64_t old_token = 0;
+    {
+        ManagedUiRun first{sockets.path};
+        ASSERT_NO_FATAL_FAILURE(first.start());
+        auto video = first.connect_video();
+        ASSERT_TRUE(video.has_value());
+        ASSERT_TRUE(first.focus(proto::VideoFocusMode::projected));
+        old_token = first.token();
+        first.bind(kept, old_token);
+        ASSERT_NO_FATAL_FAILURE(first.expect_only_forwarded(kept));
+        first.stop();
+    }
+    ManagedUiRun second{sockets.path};
+    ASSERT_NO_FATAL_FAILURE(second.start());
+    auto video = second.connect_video();
+    ASSERT_TRUE(video.has_value());
+    ASSERT_TRUE(second.focus(proto::VideoFocusMode::projected));
+    EXPECT_EQ(second.resource("screen.attachment"), "1");
+    const auto new_token = second.token();
+    EXPECT_NE(new_token, old_token);
+    // The kept sender reconnects by itself and re-binds its cached token.
+    ASSERT_TRUE(kept.send(ipc::KeyEvent{66, true}).has_value());
+    ipc::InputSender fresh;
+    second.bind(fresh, new_token);
+    ASSERT_NO_FATAL_FAILURE(second.expect_only_forwarded(fresh));
+    EXPECT_EQ(second.inputs, 1U);
+    second.stop();
 }
 
 TEST(WirelessAudioRuntime, IdrRecoveryRequestIsRefusedUnlessVideoProjects) {

@@ -218,8 +218,7 @@ struct InputSender::Impl final {
     int fd{-1};
     InputSocketPath target{};
     std::uint32_t expected_uid{};
-    std::uint64_t attachment_generation{0};
-    std::uint32_t open_generation{1};
+    std::uint64_t open_token{0};
     std::array<std::uint8_t, kInputRecordBytes> record{};
     std::uint64_t sent{};
     std::uint64_t dropped{};
@@ -281,8 +280,8 @@ struct InputSender::Impl final {
             ::close(candidate);
             return budget.error();
         }
-        if (attachment_generation != 0) {
-            encode_input_bind_record(record, attachment_generation, open_generation);
+        if (open_token != 0) {
+            encode_input_bind_record(record, open_token);
             ssize_t written;
             do {
                 written = ::send(candidate, record.data(), record.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -338,19 +337,17 @@ InputSender::~InputSender() { close(); }
 void InputSender::on_input(const InputEvent& event) { static_cast<void>(send(event)); }
 
 void InputSender::attach(InputSocketPath path, std::uint32_t expected_server_uid,
-                         std::uint64_t attachment_generation, std::uint32_t open_generation) {
+                         std::uint64_t open_token) {
     if (!impl_ || impl_->closed) {
         return;
     }
     if (impl_->target != path || impl_->expected_uid != expected_server_uid ||
-        impl_->attachment_generation != attachment_generation ||
-        impl_->open_generation != open_generation) {
+        impl_->open_token != open_token) {
         impl_->disconnect();
     }
     impl_->target = std::move(path);
     impl_->expected_uid = expected_server_uid;
-    impl_->attachment_generation = attachment_generation;
-    impl_->open_generation = open_generation;
+    impl_->open_token = open_token;
 }
 
 core::Result<void> InputSender::send(const InputEvent& event) {
@@ -491,7 +488,7 @@ core::Result<InputEvent> InputEndpoint::receive(core::Milliseconds timeout) {
     return event.value();
 }
 
-core::Result<InputBindToken> InputEndpoint::receive_attachment_bind(core::Milliseconds timeout) {
+core::Result<std::uint64_t> InputEndpoint::receive_open_token(core::Milliseconds timeout) {
     if (!impl_ || impl_->closed) {
         return closed_error();
     }

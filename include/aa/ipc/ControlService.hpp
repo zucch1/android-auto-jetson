@@ -413,8 +413,14 @@ public:
     void report_screen_receiver_retired(std::uint64_t closed_generation);
     void report_screen_receiver_retired();
     [[nodiscard]] bool screen_gate_open() const noexcept;
-    [[nodiscard]] std::uint64_t screen_active_attachment() const noexcept;
-    [[nodiscard]] std::uint32_t screen_open_generation() const noexcept;
+    // Managed mode: random non-zero token of the current open period, which the
+    // first record on every input.sock connection must carry (#441). 0 while the
+    // gate is closed, in standalone mode, or if the OS CSPRNG failed (input then
+    // stays refused until the next open). Never log it.
+    [[nodiscard]] std::uint64_t screen_open_token() const noexcept;
+    void set_screen_token_source_for_test(std::function<std::uint64_t()> source) {
+        screen_token_source_for_test_ = std::move(source);
+    }
     [[nodiscard]] std::uint64_t screen_retiring_attachment() const noexcept;
     [[nodiscard]] ResourceGrantCore* resource_grants() noexcept {
         return grants_.has_value() ? &*grants_ : nullptr;
@@ -618,6 +624,8 @@ private:
     // bits encode none/request/release, upper bits count observations.
     std::atomic<std::uint64_t> navigation_request_{};
     std::atomic<std::uint64_t> screen_generation_{};
+    std::uint64_t screen_open_token_{};
+    std::function<std::uint64_t()> screen_token_source_for_test_{};
     std::atomic<bool> idr_recovery_requested_{false};
     std::atomic<bool> forced_keyframe_requested_{false};
     std::uint64_t next_consumer_id_{1};

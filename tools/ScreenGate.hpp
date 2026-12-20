@@ -15,71 +15,50 @@
 
 namespace aa::tools {
 
-// Atomic snapshot of the managed screen input gate: visibility, close-epoch,
-// active screen attachment generation, and open-period generation that new
-// input connections must bind in their first record.
+// Atomic snapshot of the screen input gate. `epoch` identifies one open period
+// inside this process; `open_token` is the random value the receiver published
+// for it, which managed input connections must bind in their first record (0
+// admits no managed input). Never log the token.
 struct ScreenInputGate final {
     bool visible{true};
     std::uint64_t epoch{0};
-    std::uint64_t attachment{0};
-    std::uint32_t open_generation{0};
+    std::uint64_t open_token{0};
 
+    [[nodiscard]] bool admits_bound_input() const noexcept { return visible && open_token != 0; }
     [[nodiscard]] friend constexpr bool operator==(const ScreenInputGate&,
                                                    const ScreenInputGate&) noexcept = default;
 };
 
 // Wired input arrives on a different thread. Changing admission, advancing the
-// close epoch, updating the active attachment/open generation, and retiring the
-// queue must be one atomic operation relative to concurrent snapshots/pushes.
+// epoch, replacing the open token, and retiring the queue must be one atomic
+// operation relative to concurrent snapshots/pushes.
 class ScreenInputQueue final {
   public:
-    std::uint64_t set_gate(bool visible, std::uint64_t attachment = 0,
-                           std::uint32_t open_generation = 0) {
+    std::uint64_t set_gate(bool visible, std::uint64_t open_token) {
         std::lock_guard lock(mutex_);
-        const std::uint64_t next_attachment = visible ? attachment : 0ULL;
-        const std::uint32_t next_open = visible ? open_generation : 0U;
-        if (!visible || next_attachment != attachment_ || next_open != open_generation_) {
-            ++epoch_;
+        const std::uint64_t next_token = visible ? open_token : 0ULL;
+        if (!visible || next_token != gate_.open_token) {
+            ++gate_.epoch;
         }
-        visible_ = visible;
-        attachment_ = next_attachment;
-        open_generation_ = next_open;
+        gate_.visible = visible;
+        gate_.open_token = next_token;
         dropped_ += queue_.size();
         queue_.clear();
         return dropped_;
     }
-    std::uint64_t set_visible(bool visible) {
-        return set_gate(visible, 0, 0);
-    }
+    std::uint64_t set_visible(bool visible) { return set_gate(visible, 0); }
     [[nodiscard]] ScreenInputGate snapshot() const {
         std::lock_guard lock(mutex_);
-        return {visible_, epoch_, attachment_, open_generation_};
-    }
-    [[nodiscard]] bool visible() const {
-        return snapshot().visible;
-    }
-    [[nodiscard]] std::uint64_t epoch() const {
-        return snapshot().epoch;
+        return gate_;
     }
     void push(const ipc::InputEvent &event) {
         std::lock_guard lock(mutex_);
-        if (!visible_) { ++dropped_; return; }
-        if (queue_.size() < kMaxQueued) {
-            queue_.push_back(event);
-        }
+        push_locked(event, gate_.visible);
     }
-    void push_for_gate(const ipc::InputEvent &event, std::uint64_t expected_epoch,
-                       std::uint64_t expected_attachment,
-                       std::uint32_t expected_open_generation = 1) {
+    // Managed input: admitted only while the period it was bound to is open.
+    void push_for_epoch(const ipc::InputEvent &event, std::uint64_t expected_epoch) {
         std::lock_guard lock(mutex_);
-        if (!visible_ || epoch_ != expected_epoch || attachment_ != expected_attachment ||
-            open_generation_ != expected_open_generation) {
-            ++dropped_;
-            return;
-        }
-        if (queue_.size() < kMaxQueued) {
-            queue_.push_back(event);
-        }
+        push_locked(event, gate_.admits_bound_input() && gate_.epoch == expected_epoch);
     }
     std::optional<ipc::InputEvent> pop() {
         std::lock_guard lock(mutex_);
@@ -93,117 +72,78 @@ class ScreenInputQueue final {
 
   private:
     static constexpr std::size_t kMaxQueued = 64;
+    void push_locked(const ipc::InputEvent &event, bool admitted) {
+        if (!admitted) { ++dropped_; return; }
+        if (queue_.size() < kMaxQueued) {
+            queue_.push_back(event);
+        }
+    }
     mutable std::mutex mutex_{};
-    bool visible_{true};
-    std::uint64_t epoch_{0};
-    std::uint64_t attachment_{0};
-    std::uint32_t open_generation_{0};
+    ScreenInputGate gate_{};
     std::uint64_t dropped_{};
     std::deque<ipc::InputEvent> queue_{};
 };
 
-// One iteration of the managed wired input-thread admission loop.
-// Visibility, epoch, attachment generation, and open generation are read as one
-// atomic snapshot; every accepted connection must send a valid kInputKindBind
-// first record matching that exact (attachment, open_generation) before any
-// event is read or forwarded, and records are forwarded only while that
-// (epoch, attachment, open_generation) remains open.
+// A managed input connection that does not bind within this time is closed.
+inline constexpr std::chrono::milliseconds kInputBindTimeout{200};
+
+// One iteration of the managed wired input-thread admission loop. A connection
+// forwards nothing until its first record binds the open token of the snapshot
+// it was accepted under, and only while that exact snapshot stays current.
 inline void run_managed_wired_input_iteration(
     ipc::InputServer& server, ScreenInputQueue& input_queue,
     const std::atomic<bool>& running, std::atomic<bool>& endpoint_live,
     std::atomic<std::uint64_t>& retired_epoch,
     const std::function<void()>& on_accepted = {},
     const std::function<void(const ScreenInputGate&)>& on_after_snapshot_for_test = {}) {
-    const auto before = input_queue.snapshot();
+    // With no endpoint held, a closed gate's input is retired up to its epoch.
+    const auto report_retired = [&] {
+        if (const auto now = input_queue.snapshot(); !now.visible) {
+            retired_epoch.store(now.epoch, std::memory_order_release);
+        }
+    };
+    const auto admitted = input_queue.snapshot();
     if (on_after_snapshot_for_test) {
-        on_after_snapshot_for_test(before);
+        on_after_snapshot_for_test(admitted);
     }
-    if (!before.visible || before.attachment == 0 || before.open_generation == 0) {
-        retired_epoch.store(before.epoch, std::memory_order_release);
+    if (!admitted.admits_bound_input()) {
+        report_retired();
         std::this_thread::sleep_for(std::chrono::milliseconds{5});
         return;
     }
     auto endpoint = server.accept_sender(core::Milliseconds{20});
     if (!endpoint) {
-        const auto now_gate = input_queue.snapshot();
-        if (!now_gate.visible) {
-            retired_epoch.store(now_gate.epoch, std::memory_order_release);
-        }
+        report_retired();
         return;
     }
-    const auto admitted_gate = input_queue.snapshot();
-    if (!admitted_gate.visible || admitted_gate.attachment == 0 ||
-        admitted_gate.open_generation == 0 || admitted_gate.epoch != before.epoch ||
-        admitted_gate.attachment != before.attachment ||
-        admitted_gate.open_generation != before.open_generation) {
-        endpoint.value().close();
-        if (!admitted_gate.visible) {
-            retired_epoch.store(admitted_gate.epoch, std::memory_order_release);
-        }
-        return;
-    }
-    const auto bind_deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds{200};
+    const auto current = [&] { return running.load() && input_queue.snapshot() == admitted; };
+    const auto bind_deadline = std::chrono::steady_clock::now() + kInputBindTimeout;
     bool bound = false;
-    while (running.load() && std::chrono::steady_clock::now() < bind_deadline) {
-        const auto current = input_queue.snapshot();
-        if (!current.visible || current.epoch != admitted_gate.epoch ||
-            current.attachment != admitted_gate.attachment ||
-            current.open_generation != admitted_gate.open_generation) {
-            break;
+    while (current() && std::chrono::steady_clock::now() < bind_deadline) {
+        const auto token = endpoint.value().receive_open_token(core::Milliseconds{20});
+        if (!token && token.error().code() == ErrorCode::timeout) {
+            continue;
         }
-        auto token = endpoint.value().receive_attachment_bind(core::Milliseconds{20});
-        if (!token) {
-            if (token.error().code() == ErrorCode::timeout) {
-                continue;
-            }
-            break;
-        }
-        const auto after_bind = input_queue.snapshot();
-        if (after_bind.visible && after_bind.epoch == admitted_gate.epoch &&
-            after_bind.attachment == admitted_gate.attachment &&
-            after_bind.open_generation == admitted_gate.open_generation &&
-            token.value().attachment_generation == admitted_gate.attachment &&
-            token.value().open_generation == admitted_gate.open_generation) {
-            bound = true;
-        }
+        bound = token && token.value() == admitted.open_token;
         break;
     }
-    if (!bound) {
-        endpoint.value().close();
-        const auto now_gate = input_queue.snapshot();
-        if (!now_gate.visible) {
-            retired_epoch.store(now_gate.epoch, std::memory_order_release);
+    if (bound) {
+        endpoint_live.store(true, std::memory_order_release);
+        if (on_accepted) {
+            on_accepted();
         }
-        return;
-    }
-    endpoint_live.store(true, std::memory_order_release);
-    if (on_accepted) {
-        on_accepted();
-    }
-    while (running.load()) {
-        const auto current = input_queue.snapshot();
-        if (!current.visible || current.epoch != admitted_gate.epoch ||
-            current.attachment != admitted_gate.attachment ||
-            current.open_generation != admitted_gate.open_generation) {
-            break;
-        }
-        auto event = endpoint.value().receive(core::Milliseconds{20});
-        if (!event) {
-            if (event.error().code() == ErrorCode::timeout) {
-                continue;
+        while (current()) {
+            auto event = endpoint.value().receive(core::Milliseconds{20});
+            if (event) {
+                input_queue.push_for_epoch(event.value(), admitted.epoch);
+            } else if (event.error().code() != ErrorCode::timeout) {
+                break;
             }
-            break;
         }
-        input_queue.push_for_gate(event.value(), admitted_gate.epoch, admitted_gate.attachment,
-                                  admitted_gate.open_generation);
     }
     endpoint.value().close();
     endpoint_live.store(false, std::memory_order_release);
-    const auto after_close = input_queue.snapshot();
-    if (!after_close.visible) {
-        retired_epoch.store(after_close.epoch, std::memory_order_release);
-    }
+    report_retired();
 }
 
 // Session-thread only. Both transports service this before IDR recovery.
