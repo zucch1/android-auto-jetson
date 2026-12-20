@@ -167,14 +167,14 @@ TEST_F(WiredControl, AudioFocusGainTransientDuckAndReleaseReplyThenPingSurvives)
     }
 }
 
-TEST_F(WiredControl, WirelessRetirementSendsEncryptedUserSelection) {
+TEST_F(WiredControl, RetirementSendsEncryptedUserSelection) {
     ASSERT_TRUE(session.apply(ss::Event::negotiation_succeeded));
-    ASSERT_TRUE(session.send_wireless_goodbye());
+    ASSERT_TRUE(session.send_goodbye());
     ctl::ByeByeRequest request;
     expect_encrypted_reply(15, request);
     EXPECT_EQ(request.reason(), ctl::USER_SELECTION);
     session.request_stop();
-    EXPECT_FALSE(session.send_wireless_goodbye());
+    EXPECT_FALSE(session.send_goodbye());
 }
 
 TEST_F(WiredControl, ByeByeRepliesBeforeGracefulStopAndDoesNotRouteFollowingPing) {

@@ -120,7 +120,7 @@ class WiredSession final {
     [[nodiscard]] core::Result<void> fail(Error reason);
     void tick();
     void request_stop() noexcept;
-    [[nodiscard]] bool send_wireless_goodbye();
+    [[nodiscard]] bool send_goodbye();
     [[nodiscard]] bool sending_goodbye() const noexcept { return sending_goodbye_; }
 
     // Per-link lifecycle: attach_transport() begins a FRESH link and drops

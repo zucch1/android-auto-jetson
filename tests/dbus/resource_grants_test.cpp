@@ -409,6 +409,69 @@ TEST(ResourceGrants, BarrierReleaseAllAndResume) {
     EXPECT_FALSE(core.barrier_raised());
 }
 
+TEST(ResourceGrants, StaleAndDuplicateResumeDoNotPollExpiredRetirements) {
+    const auto now = Clock::now();
+    const ConsumerId owner{1};
+    ResourceGrantCore core(202);
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(202, 1, now));
+    ASSERT_TRUE(core.grant_resource(owner, 202, "audio", 0, 0, {}, now));
+    ASSERT_TRUE(core.begin_acquire(ResourceKind::audio, now));
+    ASSERT_TRUE(core.release_all(owner, 202, 100, "sleep", now));
+    ASSERT_TRUE(core.resume_grants(202, 2, now));
+
+    const auto late = now + std::chrono::milliseconds{101};
+    EXPECT_EQ(core.resume_grants(202, 1, late).error().code(), ErrorCode::ipc_stale_state);
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::revoking);
+    ASSERT_TRUE(core.resume_grants(202, 2, late));
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::revoking);
+    core.poll_deadlines(late);
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::unproven);
+}
+
+TEST(ResourceGrants, SleepWaitsForBothScreenOwnersEvenAfterDeadline) {
+    const auto now = Clock::now();
+    const ConsumerId owner{1};
+    ResourceGrantCore core(202);
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(202, 1, now));
+    const auto grant = core.grant_resource(owner, 202, "screen", 0, 0, {}, now);
+    ASSERT_TRUE(grant);
+    const auto attachment = core.attach_screen(now);
+    ASSERT_TRUE(core.try_activate_screen(owner, now));
+    const auto sleep = core.release_all(owner, 202, 100, "sleep", now);
+    ASSERT_TRUE(sleep);
+    EXPECT_FALSE(core.screen_gate_open());
+    EXPECT_EQ(sleep.value().at("revoking"), "screen");
+    const auto retry = core.release_all(owner, 202, 5000, "sleep", now);
+    ASSERT_TRUE(retry);
+    EXPECT_EQ(retry.value().at("deadline_ms_left"), "100");
+    core.report_screen_receiver_retired(now);
+    const auto fence = core.pending_retire_fence(ResourceKind::screen);
+    ASSERT_TRUE(fence);
+    EXPECT_FALSE(core.report_proof(*fence, true, {}, now));
+    const auto late = now + std::chrono::milliseconds{101};
+    EXPECT_EQ(core.get_resources(owner, late).at("barrier.unproven"), "screen");
+    ASSERT_TRUE(core.confirm_screen_retired(owner, 202, grant.value(), attachment, late));
+    EXPECT_EQ(core.get_resources(owner, late).at("barrier.outcome"), "released");
+}
+
+TEST(ResourceGrants, RestartDuringSleepRequiresFreshIncarnationEvenForSameGeneration) {
+    const auto now = Clock::now();
+    ResourceGrantCore before(202, nullptr);
+    const auto sleep = before.release_all(ConsumerId{1}, 202, 500, "sleep", now);
+    ASSERT_TRUE(sleep);
+    EXPECT_EQ(sleep.value().at("barrier"), "1");
+    ResourceGrantCore after(203, nullptr);
+    EXPECT_EQ(after.resume_grants(202, 1, now).error().code(), ErrorCode::ipc_stale_incarnation);
+    EXPECT_TRUE(after.barrier_raised());
+    EXPECT_EQ(after.get_resources(ConsumerId{1}, now).at("barrier.outcome"), "unproven");
+    clear_all_baselines(after);
+    EXPECT_FALSE(after.grant_resource(ConsumerId{1}, 203, "audio", 0, 0, {}, now));
+    ASSERT_TRUE(after.resume_grants(203, 1, now));
+    EXPECT_TRUE(after.grant_resource(ConsumerId{1}, 203, "audio", 0, 0, {}, now));
+}
+
 TEST(ResourceGrants, ReplacementInProgressWaitsForOldHoldProof) {
     StubProofHooks hooks;
     hooks.next_outcome = RetireOutcome::pending;
@@ -1011,6 +1074,7 @@ TEST(BusFlow, ManagedResourceGrantsRoundTripAndSignals) {
     EXPECT_EQ(client.resume_grants(1234, 1).error().code(), ErrorCode::ipc_stale_incarnation);
     ASSERT_TRUE(client.resume_grants(9001, 1).has_value());
     EXPECT_EQ(caps.value().at("resources.start_session"), "true");
+    EXPECT_EQ(caps.value().at("resources.sleep"), "true");
     const auto attached = client.list_attached_phones();
     EXPECT_TRUE(attached && attached.value() == phones.listed_phones.value());
     EXPECT_TRUE(client.start_session(9001, "wired", {7}));
@@ -1257,7 +1321,7 @@ TEST(BusFlow, ConfirmScreenRetiredOverRealSessionBus) {
     auto& client = client_res.value();
     const auto caps = client.get_extended_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.21.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.22.0");
     EXPECT_EQ(caps.value().at("resources.screen_gate"), "true");
     const BusName consumer_name{"org.custom.TestScreenConfirm"};
     ASSERT_TRUE(client.request_bus_name(consumer_name).has_value());
@@ -1338,6 +1402,7 @@ TEST(ResourceGrants, ManagedScreenGateRequiresActiveGrantAndSerializedRetirement
         ControlService standalone{{1000, true}, {creds, events, ids, phones}};
         ASSERT_TRUE(standalone.register_consumer(owner, name).has_value());
         EXPECT_FALSE(standalone.capabilities().contains("resources.screen_gate"));
+        EXPECT_FALSE(standalone.capabilities().contains("resources.sleep"));
         EXPECT_EQ(standalone.confirm_screen_retired(owner, 1, 1, 1).error().code(),
                   ErrorCode::session_illegal_transition);
     }

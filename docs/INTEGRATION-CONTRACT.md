@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.15.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.21.0`)
+- **Contract version:** `1.16.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.22.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.9.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.15.0` covers receiver `1.21.0` and helper `1.9.0`, including [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.16.0` covers receiver `1.22.0` and helper `1.9.0`, including [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.21.0` |
+| Contract SemVer | `1.22.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -148,6 +148,7 @@ Keys marked *extended* are only in `GetExtendedCapabilities`.
 | `navigation.focus` | *Extended.* `true` supports navigation focus on wired and wireless. |
 | `resources.mode` | *Extended.* `standalone` (since `1.15.0`; default) or `managed` (row-2 test admission only until row 10). |
 | `resources.start_session` | *Extended.* `true` when managed session selection and attachment reporting are available (`1.17.0`). |
+| `resources.sleep` | *Extended.* `true` when the managed sleep barrier includes transport retirement (`1.22.0`). |
 | `resources.screen_gate` | *Extended.* `true` when the managed screen gate, serialized video attachments and `ConfirmScreenRetired` are available (`1.18.0`). |
 | `resources.control` | *Extended.* `true` when the managed resource grant core is active (`1.16.0`). |
 | `resources.incarnation` | *Extended.* Random non-zero 64-bit decimal receiver incarnation for managed grant calls (G1). |
@@ -293,6 +294,36 @@ Since `1.16.0` (#269, `docs/resource-handoff.md` §2, row 3), `ResourceModePolic
 - **Conditional grants and replacement in progress (G7):** `GrantResource` requires exact `(want_id, replaces)` matching (0 when absent) and fails `Error.StaleState` otherwise. Replacing an active/acquiring hold puts the old hold into `revoking` with a pending replacement (`<r>.pending_grant` in `GetResources`, `state=pending_replacement` in `GetGrant`); the new grant's terms take effect only after the old hold is proven released. Explicit revocation, `ReleaseAll`, deadline expiry, or registration end cancels a pending replacement.
 - **Outcomes, owner loss, and same-connection re-registration (G8):** Owner loss or `UnregisterConsumer` retires all live grants with `registration_ended` and raises a fresh barrier generation. Re-registering — even from the same D-Bus connection — creates a new `registration` (`consumer_id`): retries naming an earlier registration's grant fail `Error.PeerUnauthorized`, unknown or zero grant numbers fail `Error.MalformedRequest`, and stale barriers fail `Error.StaleState`. The last 64 retired grants per registration remain queryable via `GetGrant`.
 - **Signals:** `ResourceChanged(incarnation, registration, resource, number, state, reason)` carries only closed-set state/reason tokens and numeric ids (no identifiers).
+
+#### Managed sleep
+
+Receiver `1.22.0` (#269, row 9) advertises `resources.sleep=true` in
+`GetExtendedCapabilities` in managed mode. Infotainment owns the sleep decision.
+The receiver takes no inhibitor.
+
+1. Call `ReleaseAll(incarnation, deadline_ms, "sleep")`. Save the returned
+   barrier generation. This clears the selected phone, fences starts and retries
+   on both transports and revokes every grant. Repeating the call keeps the
+   generation and can only shorten the deadline. A managed wired worker requires
+   a fresh start after link loss. Both transports attempt a bounded goodbye
+   when the link can still send safely.
+2. Check `outcome` and both pending lists. Poll `GetResources` for the same
+   incarnation, registration and nonzero barrier, using `barrier.outcome`,
+   `barrier.revoking` and `barrier.unproven`. The lists can include `transport`
+   until the wired worker stops or the wireless runtime returns. Transport
+   completion alone proves nothing about the four resources. Continue servicing
+   retirement requests, including `ConfirmScreenRetired`. A resource without
+   baseline proof stays unproven even if it never received a grant.
+3. Sleep only on `released` for that barrier. Otherwise wait for proof, recover
+   the unavailable backend or abort sleep. On wake or abort, call
+   `ResumeGrants(incarnation, barrier)`. This restores admission only. Pending
+   proof still blocks re-grant, and a new session needs a fresh `StartSession`.
+   After receiver restart, register again and read the new incarnation and raised
+   startup barrier. Never replay an old resume against a new incarnation.
+
+The test grantor supports `release-all <deadline_ms> sleep`, `resources` and
+`resume <barrier>`. The separate experimental audio fixture does not supply
+production baseline proof. Keep managed production startup disabled.
 
 #### Managed Wi-Fi
 
@@ -706,7 +737,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.21.0` |
+| `ContractSemVer` | `s` | `read` | `1.22.0` |
 
 ### Receiver Errors
 

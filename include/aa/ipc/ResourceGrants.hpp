@@ -217,7 +217,7 @@ public:
 
     // D-Bus consumer methods (caller already authenticated as active registration).
     [[nodiscard]] std::map<std::string, std::string> get_resources(
-        core::ConsumerId registration, Clock::time_point now);
+        core::ConsumerId registration, Clock::time_point now, bool transport_active = false);
 
     [[nodiscard]] core::Result<std::uint64_t> grant_resource(
         core::ConsumerId registration, std::uint64_t incarnation, std::string_view resource,
@@ -244,7 +244,7 @@ public:
     // shortens deadlines if smaller, and returns barrier + aggregate status.
     [[nodiscard]] core::Result<std::map<std::string, std::string>> release_all(
         core::ConsumerId registration, std::uint64_t incarnation, std::uint32_t deadline_ms,
-        std::string_view reason, Clock::time_point now);
+        std::string_view reason, Clock::time_point now, bool transport_active = false);
 
     [[nodiscard]] core::Result<void> resume_grants(
         std::uint64_t incarnation, std::uint64_t barrier, Clock::time_point now);
@@ -394,7 +394,7 @@ private:
     void complete_release(Slot& s, std::string_view reason);
     void mark_unproven(Slot& s, std::string_view reason);
     [[nodiscard]] std::map<std::string, std::string> format_barrier_summary(
-        core::ConsumerId registration, Clock::time_point now) const;
+        core::ConsumerId registration, Clock::time_point now, bool transport_active) const;
     [[nodiscard]] std::map<std::string, std::string> format_revoke_reply(
         const Slot& s, core::ConsumerId registration, std::uint64_t grant,
         Clock::time_point now) const;

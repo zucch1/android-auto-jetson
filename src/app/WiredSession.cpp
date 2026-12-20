@@ -91,7 +91,7 @@ void WiredSession::tick() {
 
 void WiredSession::request_stop() noexcept { lifecycle_.request_stop(); }
 
-bool WiredSession::send_wireless_goodbye() {
+bool WiredSession::send_goodbye() {
     // Never interleave a control frame with a partial encrypted write.
     if (!authenticated() || outbound_in_progress() || token().stop_requested()) return false;
     auto encoded = protocol::encode(protocol::ByeByeRequest{protocol::ByeByeReason::user_selection});

@@ -343,7 +343,7 @@ void ResourceGrantCore::poll_deadlines(Clock::time_point now) {
 }
 
 std::map<std::string, std::string> ResourceGrantCore::format_barrier_summary(
-    core::ConsumerId registration, Clock::time_point now) const {
+    core::ConsumerId registration, Clock::time_point now, bool transport_active) const {
     std::string revoking_list;
     std::string unproven_list;
     for (const auto kind : kAllResources) {
@@ -355,6 +355,13 @@ std::map<std::string, std::string> ResourceGrantCore::format_barrier_summary(
             if (!unproven_list.empty()) unproven_list.push_back(',');
             unproven_list.append(to_string(kind));
         }
+    }
+    // The selection closes synchronously, but its worker or wireless runtime
+    // may still be unwinding. Transport retirement cannot prove any grant.
+    if (barrier_raised_ && transport_active) {
+        auto& list = now >= barrier_deadline_ ? unproven_list : revoking_list;
+        if (!list.empty()) list.push_back(',');
+        list.append("transport");
     }
     std::string outcome = "released";
     if (!revoking_list.empty()) {
@@ -415,9 +422,9 @@ std::map<std::string, std::string> ResourceGrantCore::format_revoke_reply(
 }
 
 std::map<std::string, std::string> ResourceGrantCore::get_resources(
-    core::ConsumerId registration, Clock::time_point now) {
+    core::ConsumerId registration, Clock::time_point now, bool transport_active) {
     poll_deadlines(now);
-    auto summary = format_barrier_summary(registration, now);
+    auto summary = format_barrier_summary(registration, now, transport_active);
     std::map<std::string, std::string> result{
         {"incarnation", std::to_string(incarnation_)},
         {"registration", std::to_string(registration.value)},
@@ -671,7 +678,7 @@ core::Result<std::map<std::string, std::string>> ResourceGrantCore::get_grant(
 
 core::Result<std::map<std::string, std::string>> ResourceGrantCore::release_all(
     core::ConsumerId registration, std::uint64_t incarnation, std::uint32_t deadline_ms,
-    std::string_view reason, Clock::time_point now) {
+    std::string_view reason, Clock::time_point now, bool transport_active) {
     if (incarnation != incarnation_) {
         return Error{ErrorCode::ipc_stale_incarnation};
     }
@@ -710,7 +717,7 @@ core::Result<std::map<std::string, std::string>> ResourceGrantCore::release_all(
         }
     }
 
-    return format_barrier_summary(registration, now);
+    return format_barrier_summary(registration, now, transport_active);
 }
 
 core::Result<void> ResourceGrantCore::resume_grants(std::uint64_t incarnation,
@@ -719,11 +726,11 @@ core::Result<void> ResourceGrantCore::resume_grants(std::uint64_t incarnation,
     if (incarnation != incarnation_) {
         return Error{ErrorCode::ipc_stale_incarnation};
     }
-    poll_deadlines(now);
     if (barrier != barrier_generation_) {
         return Error{ErrorCode::ipc_stale_state};
     }
     if (barrier_raised_) {
+        poll_deadlines(now);
         barrier_raised_ = false;
         barrier_deadline_ = Clock::time_point::max();
     }
@@ -984,6 +991,12 @@ core::Result<void> ResourceGrantCore::report_proof(const OperationFence& fence,
 
     if (fence.grant.grant == 0) {
         return Error{ErrorCode::ipc_malformed_request};
+    }
+
+    // An attachment needs both owners. Only maybe_complete_screen_retirement
+    // clears it before submitting the final clean proof.
+    if (clean && s.kind == ResourceKind::screen && screen_.retiring_attachment != 0) {
+        return Error{ErrorCode::ipc_stale_state};
     }
 
     // Proof of grant-preserving cleanup (session end or hardware_busy) returning to granted (§2.2, §5).

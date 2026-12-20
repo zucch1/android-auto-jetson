@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.21.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.22.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -386,6 +386,8 @@
       <arg name="number" type="t" direction="in"/>
       <arg name="grant" type="a{ss}" direction="out"/>
     </method>
+    <!-- Since 1.22.0, resources.sleep indicates transport retirement in
+         the revoking and unproven lists here and under GetResources barrier.*. -->
     <method name="ReleaseAll">
       <arg name="incarnation" type="t" direction="in"/>
       <arg name="deadline_ms" type="u" direction="in"/>

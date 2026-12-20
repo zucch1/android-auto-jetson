@@ -100,7 +100,9 @@ Typed errors added with the method:
 
 `1.21.0` (#441) adds `screen.open_token` to `GetResources`: a random token drawn each time the managed screen gate opens (`0` while closed), which every managed `input.sock` connection must carry in a `kInputKindBind` (`3`) first record. Standalone input is unchanged. See [Managed screen gate and two consumers](../INTEGRATION-CONTRACT.md#managed-screen-gate-and-two-consumers).
 
-`ContractSemVer` is `1.21.0`. The major version is carried in the interface
+`1.22.0` (#269) adds the extended capability `resources.sleep`. The aggregate release lists include `transport` while a managed link is stopping. See [Managed sleep](../INTEGRATION-CONTRACT.md#managed-sleep).
+
+`ContractSemVer` is `1.22.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,

@@ -633,7 +633,8 @@ struct RuntimeFixture final {
         auto bus_res = ipc::ControlBusService::start(
             control, {ids, *phones, &receiver->confirmation(),
                                    wr::projection_idr_gate(*receiver, wired),
-                                   video_settings ? &video_policy : nullptr, {}, nullptr, false,
+                                   (video_settings || managed_selection) ? &video_policy : nullptr,
+                                   {}, nullptr, false,
                                    day_night ? &*day_night : nullptr,
                                    managed_wifi ? &*managed_wifi : nullptr});
         ASSERT_TRUE(bus_res);
@@ -887,6 +888,58 @@ TEST(WirelessAudioRuntime, NavigationWriteFailureRetiresOnlyTheWirelessLink) {
     ASSERT_TRUE(f.consumer_client->stop_projection());
     second.value()->close();
     EXPECT_EQ(f.stop_and_join(), 0);
+}
+
+TEST(WirelessAudioRuntime, ManagedSleepEndsLiveSessionWithGoodbye) {
+    RuntimeFixture f;
+    f.managed_selection = true;
+    f.video_policy.active_transport = ipc::ProjectionTransport::wireless;
+    f.keep_running = [&f](auto, const auto&) { return f.bus->service().selected_session().has_value(); };
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    ASSERT_TRUE(f.backend->wait_authorized(1));
+    auto phone = PhonePeer::connect(f.port);
+    ASSERT_TRUE(phone);
+    ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+    ASSERT_NO_FATAL_FAILURE(f.await_active(*phone.value()));
+
+    const auto sleep = f.consumer_client->release_all(42, 2000, "sleep");
+    ASSERT_TRUE(sleep);
+    EXPECT_EQ(sleep.value().at("outcome"), "revoking");
+    EXPECT_EQ(sleep.value().at("revoking"), "wifi,transport");
+    const auto goodbye = phone.value()->recv_msg();
+    ASSERT_TRUE(goodbye);
+    EXPECT_EQ(goodbye.value().payload, proto::encode(proto::ByeByeRequest{
+        proto::ByeByeReason::user_selection}).value());
+    EXPECT_EQ(f.join_runtime(), 0);
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    // Mirror the supervisor after run_wireless returns. A clean helper
+    // baseline is still needed after the transport has stopped.
+    f.video_policy.active_transport.reset();
+    auto& grants = *f.bus->service().resource_grants();
+    ASSERT_TRUE(grants.barrier_raised());
+    const auto until = Clock::now() + 3s;
+    while (grants.pending_retire_fence(ipc::ResourceKind::wifi) && Clock::now() < until) {
+        f.managed_wifi->poll(grants);
+        std::this_thread::sleep_for(5ms);
+    }
+    const auto status = f.bus->service().get_resources(f.consumer_client->unique_name());
+    ASSERT_TRUE(status);
+    EXPECT_EQ(status.value().at("barrier.outcome"), "released");
+}
+
+TEST(WirelessAudioRuntime, ManagedSleepCancelsPendingBaselineRetry) {
+    RuntimeFixture f;
+    f.managed_selection = true;
+    f.pending_baselines = 100;
+    f.keep_running = [&f](auto, const auto&) { return f.bus->service().selected_session().has_value(); };
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    const auto until = Clock::now() + 3s;
+    while (f.backend->baseline_calls() < 2 && Clock::now() < until) std::this_thread::sleep_for(5ms);
+    ASSERT_GE(f.backend->baseline_calls(), 2U);
+    ASSERT_TRUE(f.consumer_client->release_all(42, 2000, "sleep"));
+    EXPECT_EQ(f.join_runtime(), 0);
+    EXPECT_EQ(f.backend->reconnect_calls(), 1U);
+    EXPECT_TRUE(f.bus->service().resource_grants()->barrier_raised());
 }
 
 TEST(WirelessAudioRuntime, ManagedLinkLossReturnsToSupervisorWithoutReadmission) {

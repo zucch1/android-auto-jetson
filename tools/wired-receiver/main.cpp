@@ -1187,7 +1187,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 if (code == aa::ErrorCode::timeout) break;
                 // A failed install may already count as delivered in the
                 // supervisor. Exit so the next worker gets the current generation.
-                if (code != aa::ErrorCode::transport_closed) {
+                if (code == aa::ErrorCode::transport_closed) {
+                    // The supervisor closes the handoff before SIGTERM. Publish
+                    // shutdown first so the session owner can still say goodbye.
+                    if (managed_screen_gate) g_shutdown.store(true);
+                } else {
                     session_failed.store(true);
                     log_line_nonblocking(std::string{"{\"event\":\"video_handoff_failed\",\"code\":\""} +
                                          std::string{aa::to_string(code)} + "\"}");
@@ -1527,8 +1531,15 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         return session.sync_navigation_focus(bus ? bus->service().phone_navigation_focus()
                                                  : managed_phone_focus.load());
     };
+    // Only the session owner may write the bounded goodbye. A USB checkpoint
+    // can run inside that write, or while another frame is still in flight.
+    const auto stop_link = [&] {
+        if (managed_screen_gate && g_shutdown.load()) (void)session.send_goodbye();
+        session.request_stop();
+    };
     auto io_checkpoint = [&] {
-        if (!g_running.load()) session.request_stop();
+        if (session.sending_goodbye()) return;
+        if (!g_running.load()) stop_link();
         control.checkpoint();
         if (in_receive_poll && !session.failure() && g_running.load()) {
             if (!session.outbound_in_progress()) {
@@ -1780,7 +1791,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                         break;
                     }
                     log_line_nonblocking(poll_error_json(code, session, audio_sink));
-                    if (!session.failure() &&
+                    // A managed worker owns one StartSession. It cannot see
+                    // a new supervisor barrier while reopening USB on its own.
+                    if (!managed_screen_gate && !session.failure() &&
                         (code == aa::ErrorCode::transport_closed ||
                          code == aa::ErrorCode::transport_io || code == aa::ErrorCode::timeout)) {
                         const auto recovered = reconnect();
@@ -1827,7 +1840,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         std::lock_guard lock(session_mutex);
         audio_sink.stop();
         (void)control.finish();
-        session.request_stop();
+        stop_link();
         session.tick();
         if (session.state() == aa::session::State::stopping) {
             (void)session.apply(aa::session::Event::cleanup_finished);
@@ -1956,7 +1969,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             shutdown_observation->main_stop();
         }
 #endif
-        session.request_stop();
+        if (!managed_screen_gate) session.request_stop();
     }
 #ifdef AA_WIRED_RECEIVER_SHUTDOWN_TEST
     if (shutdown_observation) {
