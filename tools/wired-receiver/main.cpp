@@ -1187,7 +1187,11 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 if (code == aa::ErrorCode::timeout) break;
                 // A failed install may already count as delivered in the
                 // supervisor. Exit so the next worker gets the current generation.
-                if (code != aa::ErrorCode::transport_closed) {
+                if (code == aa::ErrorCode::transport_closed) {
+                    // The supervisor closes the handoff before SIGTERM. Publish
+                    // shutdown first so the session owner can still say goodbye.
+                    if (managed_screen_gate) g_shutdown.store(true);
+                } else {
                     session_failed.store(true);
                     log_line_nonblocking(std::string{"{\"event\":\"video_handoff_failed\",\"code\":\""} +
                                          std::string{aa::to_string(code)} + "\"}");

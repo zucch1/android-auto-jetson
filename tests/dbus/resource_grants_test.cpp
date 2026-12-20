@@ -409,6 +409,26 @@ TEST(ResourceGrants, BarrierReleaseAllAndResume) {
     EXPECT_FALSE(core.barrier_raised());
 }
 
+TEST(ResourceGrants, StaleAndDuplicateResumeDoNotPollExpiredRetirements) {
+    const auto now = Clock::now();
+    const ConsumerId owner{1};
+    ResourceGrantCore core(202);
+    clear_all_baselines(core);
+    ASSERT_TRUE(core.resume_grants(202, 1, now));
+    ASSERT_TRUE(core.grant_resource(owner, 202, "audio", 0, 0, {}, now));
+    ASSERT_TRUE(core.begin_acquire(ResourceKind::audio, now));
+    ASSERT_TRUE(core.release_all(owner, 202, 100, "sleep", now));
+    ASSERT_TRUE(core.resume_grants(202, 2, now));
+
+    const auto late = now + std::chrono::milliseconds{101};
+    EXPECT_EQ(core.resume_grants(202, 1, late).error().code(), ErrorCode::ipc_stale_state);
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::revoking);
+    ASSERT_TRUE(core.resume_grants(202, 2, late));
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::revoking);
+    core.poll_deadlines(late);
+    EXPECT_EQ(core.state_of(ResourceKind::audio), ResourceState::unproven);
+}
+
 TEST(ResourceGrants, SleepWaitsForBothScreenOwnersEvenAfterDeadline) {
     const auto now = Clock::now();
     const ConsumerId owner{1};

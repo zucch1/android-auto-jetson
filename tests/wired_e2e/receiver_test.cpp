@@ -11732,8 +11732,13 @@ TEST(WiredReceiver, StdoutLogFinishAbandonsStalledSinkWithParkedRecords) {
     EXPECT_EQ(finished_probe->bytes.find("log_complete"), std::string::npos);
 }
 
-static void verify_managed_wired_video(const char* test_name, bool truncate_handoff,
-                                      bool start_hidden = false, bool navigation_failure = false) {
+enum class ManagedWiredCase { replace, truncated, hidden, navigation_failure, eof_first, signal_first, link_loss };
+
+static void verify_managed_wired_video(const char* test_name, ManagedWiredCase scenario) {
+    const bool start_hidden = scenario == ManagedWiredCase::hidden;
+    const bool managed_stop = scenario == ManagedWiredCase::eof_first ||
+                              scenario == ManagedWiredCase::signal_first ||
+                              scenario == ManagedWiredCase::link_loss;
     // Exercise the REAL production wired_receiver_main managed dispatch path
     // (fd 3 video handoff + fd 4 input listener + --managed-by + fake USB):
     // 1. Deliver a 32 KiB+ fragmented IDR under unequal negotiated limits.
@@ -11847,6 +11852,7 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
             "--audio-playout-ms", "0",
             "--require-video-consumer",
             "--duration-ms", "15000"};
+        if (managed_stop) args.emplace_back("--managed-screen-gate");
         std::vector<char *> argv;
         for (auto &arg : args) { argv.push_back(arg.data()); }
 
@@ -11855,6 +11861,15 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
             receiver_code = wired_receiver_main(static_cast<int>(argv.size()), argv.data());
         });
 
+        const auto finish_child = [&](int code) {
+            if (handoff_parent >= 0) ::close(handoff_parent);
+            admission_link_state.reset();
+            (void)broker.release_connection(&video_server.value());
+            video_server.value().close();
+            input_server.value().close();
+            std::filesystem::remove_all(root);
+            ::_exit(code);
+        };
         auto fail_child = [&](int code) {
             g_running.store(false);
             {
@@ -11862,14 +11877,8 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
                 state->closed = true;
                 state->cv.notify_all();
             }
-            ::close(handoff_parent);
-            if (receiver.joinable()) { receiver.join(); }
-            admission_link_state.reset();
-            (void)broker.release_connection(&video_server.value());
-            video_server.value().close();
-            input_server.value().close();
-            std::filesystem::remove_all(root);
-            ::_exit(code);
+            if (receiver.joinable()) receiver.join();
+            finish_child(code);
         };
 
         {
@@ -11904,7 +11913,7 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
         custom.socket_budget_bytes = 192U * 1024U;
         auto consumer1 = connect_consumer(custom);
         if (!consumer1.has_value()) { fail_child(21); }
-        if (truncate_handoff) {
+        if (scenario == ManagedWiredCase::truncated) {
             // The receiver has ancillary space for four descriptors. The
             // kernel delivers the payload and sets MSG_CTRUNC for this install.
             aa::tools::VideoHandoffPacket packet{
@@ -11992,7 +12001,7 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
             }
             return body;
         };
-        if (start_hidden) {
+        if (start_hidden || managed_stop) {
             const auto wait_for = [&](const std::vector<std::byte>& expected, std::uint8_t channel = 99) {
                 std::unique_lock lock(state->mutex);
                 return state->cv.wait_for(lock, std::chrono::seconds{3}, [&] {
@@ -12006,6 +12015,29 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
             };
             if (!wait_for(p::encode(p::VideoFocusNotification{p::VideoFocusMode::native, true}).value()))
                 fail_child(56);
+            if (managed_stop) {
+                if (scenario == ManagedWiredCase::link_loss) {
+                    std::lock_guard lock(state->mutex);
+                    state->closed = true;
+                    state->cv.notify_all();
+                } else {
+                    // Withhold the second stop indication until the phone has
+                    // received the encrypted goodbye. Either one must suffice.
+                    if (scenario == ManagedWiredCase::eof_first) {
+                        ::close(std::exchange(handoff_parent, -1));
+                    } else {
+                        ::raise(SIGTERM);
+                    }
+                    if (!wait_for(p::encode(p::ByeByeRequest{p::ByeByeReason::user_selection}).value(), 0))
+                        fail_child(70);
+                    if (scenario == ManagedWiredCase::eof_first) ::raise(SIGTERM);
+                    else ::close(std::exchange(handoff_parent, -1));
+                }
+                receiver.join();
+                if (runtime_connects.load() != 1) fail_child(71);
+                if (receiver_code != (scenario == ManagedWiredCase::link_loss ? 1 : 0)) fail_child(72);
+                finish_child(0);
+            }
             // Navigation still works while hidden. Check both directions of
             // the worker socket and a regrant without a second phone request.
             if (!wait_for(p::encode(p::NavFocusNotification{p::NavFocusType::native}).value(), 0))
@@ -12146,7 +12178,7 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
         }
         if (runtime_connects.load() != 1) { fail_child(36); }
 
-        if (navigation_failure) {
+        if (scenario == ManagedWiredCase::navigation_failure) {
             // The admission seam refuses every replacement. Observe retirement
             // on the worker socket while the owner is still trying to reopen.
             const auto wait_status = [&](std::string_view expected) {
@@ -12173,14 +12205,9 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
 
         // Closing the supervisor side of the handoff channel cleanly ends the
         // managed wired worker with exit code 0.
-        ::close(handoff_parent);
+        ::close(std::exchange(handoff_parent, -1));
         receiver.join();
-        admission_link_state.reset();
-        (void)broker.release_connection(&video_server.value());
-        video_server.value().close();
-        input_server.value().close();
-        std::filesystem::remove_all(root);
-        ::_exit(receiver_code == 0 ? 0 : (40 + receiver_code));
+        finish_child(receiver_code == 0 ? 0 : (40 + receiver_code));
     }
 
     std::string child_env = "AA_TEST_MANAGED_WIRED_CHILD=1";
@@ -12228,19 +12255,31 @@ static void verify_managed_wired_video(const char* test_name, bool truncate_hand
     EXPECT_EQ(WEXITSTATUS(status), 0) << "child failed at checkpoint " << WEXITSTATUS(status);
 }
 
+TEST(WiredReceiver, ManagedSleepHandoffEofFirst) {
+    verify_managed_wired_video("ManagedSleepHandoffEofFirst", ManagedWiredCase::eof_first);
+}
+
+TEST(WiredReceiver, ManagedSleepSignalFirst) {
+    verify_managed_wired_video("ManagedSleepSignalFirst", ManagedWiredCase::signal_first);
+}
+
+TEST(WiredReceiver, ManagedLinkLossDoesNotReopenUsb) {
+    verify_managed_wired_video("ManagedLinkLossDoesNotReopenUsb", ManagedWiredCase::link_loss);
+}
+
 TEST(WiredReceiver, ManagedNavigationSendTimeoutRetiresIntentBeforeReopen) {
-    verify_managed_wired_video("ManagedNavigationSendTimeoutRetiresIntentBeforeReopen", false, false, true);
+    verify_managed_wired_video("ManagedNavigationSendTimeoutRetiresIntentBeforeReopen", ManagedWiredCase::navigation_failure);
 }
 
 TEST(WiredReceiver, ManagedWiredStartsHiddenAndShowsOnTheSameUsbLink) {
-    verify_managed_wired_video("ManagedWiredStartsHiddenAndShowsOnTheSameUsbLink", false, true);
+    verify_managed_wired_video("ManagedWiredStartsHiddenAndShowsOnTheSameUsbLink", ManagedWiredCase::hidden);
 }
 
 TEST(WiredReceiver, ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlaceReplacement) {
     verify_managed_wired_video(
-        "ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlaceReplacement", false);
+        "ManagedWiredEntryPointDeliversFragmentedIdrAndSurvivesInPlaceReplacement", ManagedWiredCase::replace);
 }
 
 TEST(WiredReceiver, ManagedWiredEntryPointRecoversFromTruncatedHandoff) {
-    verify_managed_wired_video("ManagedWiredEntryPointRecoversFromTruncatedHandoff", true);
+    verify_managed_wired_video("ManagedWiredEntryPointRecoversFromTruncatedHandoff", ManagedWiredCase::truncated);
 }

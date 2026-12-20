@@ -358,6 +358,34 @@ TEST(ManagedSupervisor, SleepWaitsForWiredWorkerAndAbortNeverRestartsIt) {
     EXPECT_EQ(h.worker_starts, 2U);
 }
 
+TEST(ManagedSupervisor, SecondSleepKeepsEarlierGrantDeadlineAndWaitsForSameWorker) {
+    Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
+    prepare_managed(h);
+    h.attach();
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    ASSERT_TRUE(h.worker_running);
+    auto& grants = *h.service.resource_grants();
+    ASSERT_TRUE(h.service.grant_resource(h.owner, 42, "audio", 0, 0, {}));
+    ASSERT_TRUE(grants.begin_acquire(ipc::ResourceKind::audio, std::chrono::steady_clock::now()));
+    ASSERT_TRUE(h.service.release_all(h.owner, 42, 5000, "sleep"));
+    ASSERT_TRUE(h.service.resume_grants(h.owner, 42, 2));
+    const auto next = h.service.release_all(h.owner, 42, 60000, "sleep");
+    ASSERT_TRUE(next);
+    EXPECT_EQ(next.value().at("barrier"), "3");
+    EXPECT_EQ(next.value().at("revoking"), "audio,transport");
+    const auto status = h.service.get_resources(h.owner);
+    ASSERT_TRUE(status);
+    EXPECT_LE(std::stoul(status.value().at("audio.deadline_ms_left")), 5000UL);
+    const auto fence = grants.pending_retire_fence(ipc::ResourceKind::audio);
+    ASSERT_TRUE(fence);
+    ASSERT_TRUE(grants.report_proof(*fence, true, {}, std::chrono::steady_clock::now()));
+    EXPECT_EQ(h.service.get_resources(h.owner).value().at("barrier.revoking"), "transport");
+    h.step();
+    EXPECT_EQ(h.worker_stops, 1U);
+    EXPECT_EQ(h.service.get_resources(h.owner).value().at("barrier.outcome"), "released");
+}
+
 TEST(ManagedSupervisor, SleepFencesWirelessWaitAndLiveLinkUntilProof) {
     for (const bool connected : {false, true}) {
         Harness h{fast_policy(), true, {ipc::ResourceMode::managed, "org.custom.Consumer"}};
