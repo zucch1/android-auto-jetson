@@ -266,6 +266,16 @@ TEST(UploadPixels, BlockedPassFaultsBeforeFirstFenceAndRejectsMoreFrames) {
     EXPECT_EQ(uploads.load(), 0U);
 }
 
+// The child cannot use gtest assertions: a failed child exits 1, which is
+// also kRestartRequiredExit.
+void child_require(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("child_check_failed:%s\n", what);
+        std::fflush(stdout);
+        _exit(3);
+    }
+}
+
 void report_render_fault(TelemetryWriter& writer, const UploadEvent& event) {
     if (event.stage == UploadEvent::Stage::fault) {
         exit_on_render_fault(writer, "restart_required", event.reason, [] {
@@ -290,7 +300,7 @@ TEST(UploadPixels, PermanentPreDrawStallExitsProcess) {
             QGuiApplication::processEvents();
             QThread::msleep(5);
         }
-        ASSERT_TRUE(window.isExposed());
+        child_require(window.isExposed(), "exposed");
         QObject::connect(&window, &QQuickWindow::beforeRendering, &window, [] {
             std::puts("pre_draw_blocked");
             std::fflush(stdout);
@@ -299,14 +309,20 @@ TEST(UploadPixels, PermanentPreDrawStallExitsProcess) {
         consumer::DecodedFrame frame;
         frame.upload = std::make_shared<consumer::UploadFrame>();
         item.publish(frame);
-        QGuiApplication::processEvents();
-        FAIL() << "the render thread did not block";
+        QElapsedTimer pump;
+        pump.start();
+        while (pump.elapsed() < 2000) {
+            QGuiApplication::processEvents();
+            QThread::msleep(5);
+        }
+        child_require(false, "render_thread_did_not_block");
         return;
     }
 
     auto env = QProcessEnvironment::systemEnvironment();
     env.insert("AA_TEST_PERMANENT_RENDER_STALL", "1");
     QProcess child;
+    child.setProcessChannelMode(QProcess::MergedChannels);
     child.setProcessEnvironment(env);
     child.start(QGuiApplication::applicationFilePath(),
                 {"--gtest_filter=UploadPixels.PermanentPreDrawStallExitsProcess"});
@@ -314,19 +330,24 @@ TEST(UploadPixels, PermanentPreDrawStallExitsProcess) {
     QByteArray output;
     QElapsedTimer startup;
     startup.start();
-    while (!output.contains("pre_draw_blocked") && startup.elapsed() < 3000) {
+    while (!output.contains("pre_draw_blocked") && child.state() != QProcess::NotRunning && startup.elapsed() < 3000) {
         child.waitForReadyRead(100);
         output += child.readAllStandardOutput();
     }
-    ASSERT_TRUE(output.contains("pre_draw_blocked")) << output.constData();
+    output += child.readAllStandardOutput();
+    ASSERT_TRUE(output.contains("pre_draw_blocked"))
+        << "status=" << child.exitStatus() << " code=" << child.exitCode() << "\n"
+        << output.constData();
     // The watchdog faults at ~500 ms and the fallback exits 750 ms later.
     // Loaded CI runners add scheduling delay, so allow headroom here; the
     // point is that a permanently wedged render thread still ends the process.
-    ASSERT_TRUE(child.waitForFinished(3000));
+    ASSERT_TRUE(child.state() == QProcess::NotRunning || child.waitForFinished(3000))
+        << "child hung:\n" << output.constData();
     output += child.readAllStandardOutput();
-    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit);
-    EXPECT_EQ(child.exitCode(), kRestartRequiredExit);
-    EXPECT_EQ(output.count("\"code\":\"restart_required\",\"cause\":\"render_progress_timeout\""), 1);
+    EXPECT_EQ(child.exitStatus(), QProcess::NormalExit) << output.constData();
+    EXPECT_EQ(child.exitCode(), kRestartRequiredExit) << output.constData();
+    EXPECT_EQ(output.count("\"code\":\"restart_required\",\"cause\":\"render_progress_timeout\""), 1)
+        << output.constData();
 }
 
 TEST(UploadPixels, TelemetryMutexStallExitsProcess) {
@@ -378,16 +399,6 @@ TEST(UploadPixels, TelemetryMutexStallExitsProcess) {
 std::uint64_t monotonic_ns() {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
-// The child cannot use gtest assertions: a failed child exits 1, which is
-// also kRestartRequiredExit.
-void child_require(bool ok, const char* what) {
-    if (!ok) {
-        std::printf("child_check_failed:%s\n", what);
-        std::fflush(stdout);
-        _exit(3);
-    }
 }
 
 template<class Done>

@@ -22,6 +22,7 @@ non-ASCII UTF-8 and CRLF input must all round-trip exactly.
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ from typing import Final
 
 TOOL: Final[Path] = Path(__file__).resolve().parents[2] / "tools" / "ipc" / "dbus_contract.py"
 CONTRACT: Final[str] = "docs/dbus/org.custom.AndroidAutoReceiver1.xml"
+CONTRACT_SEMVER: Final[str] = "1.22.0"
 PASS_SUMMARY: Final[str] = "dbus-contract PASS interface=org.custom.AndroidAutoReceiver1"
 METHOD_NAMES: Final[tuple[str, ...]] = (
     "RegisterConsumer", "UnregisterConsumer", "StartProjection", "StopProjection",
@@ -76,7 +78,7 @@ def run_tool(*, mode: str, xml: Path, out: Path | None = None) -> subprocess.Com
 
 
 def expect_failure(result: subprocess.CompletedProcess[str], markers: tuple[str, ...],
-                    case: str, out: Path | None) -> int:
+                    case: str, out: Path | None, *, exact: bool = False) -> int:
     if result.returncode != 1:
         print(f"{case}: expected tool exit 1, got {result.returncode}\n{result.stdout}{result.stderr}")
         return 1
@@ -85,6 +87,12 @@ def expect_failure(result: subprocess.CompletedProcess[str], markers: tuple[str,
         if marker not in result.stdout:
             print(f"{case}: expected {marker} in output\n{result.stdout}")
             verdict = 1
+    if exact:
+        reported = set(re.findall(r"DBUS_CONTRACT_[A-Z0-9_]+", result.stdout))
+        unexpected = sorted(reported - set(markers))
+        if unexpected:
+            print(f"{case}: unexpected extra diagnostics {unexpected}\n{result.stdout}")
+            verdict = 1
     if out is not None and out.exists():
         print(f"{case}: codegen silently accepted invalid XML (header written)")
         verdict = 1
@@ -92,7 +100,7 @@ def expect_failure(result: subprocess.CompletedProcess[str], markers: tuple[str,
 
 
 def reject(root: Path, transform: Callable[[str], str], case: str,
-           markers: tuple[str, ...]) -> int:
+           markers: tuple[str, ...], *, exact: bool = False) -> int:
     """Runs a mutated fixture through BOTH tool modes: `check` and `generate`
     must each fail closed with the named diagnostics, and `generate` must not
     write a header."""
@@ -105,10 +113,10 @@ def reject(root: Path, transform: Callable[[str], str], case: str,
     fixture = scratch / "mutated.xml"
     fixture.write_text(changed, encoding="utf-8")
     verdict = expect_failure(run_tool(mode="check", xml=fixture), markers,
-                             f"{case}[check]", None)
+                             f"{case}[check]", None, exact=exact)
     out = scratch / "should_not_exist.generated.hpp"
     result = run_tool(mode="generate", xml=fixture, out=out)
-    return verdict | expect_failure(result, markers, f"{case}[generate]", out)
+    return verdict | expect_failure(result, markers, f"{case}[generate]", out, exact=exact)
 
 
 def generated_path(scratch: Path) -> Path:
@@ -186,7 +194,7 @@ def case_real_generate(root: Path) -> int:
     if 'kInterfaceName = "org.custom.AndroidAutoReceiver1"' not in generated:
         print("real-generate: missing interface metadata")
         return 1
-    if 'kContractSemVer = "1.22.0"' not in generated:
+    if f'kContractSemVer = "{CONTRACT_SEMVER}"' not in generated:
         print("real-generate: missing SemVer metadata")
         return 1
     if "kMethodInSignatures" not in generated or "kMethodOutSignatures" not in generated:
@@ -266,7 +274,7 @@ def case_neg_semver_mismatch(root: Path) -> int:
     return reject(
         root,
         lambda text: text.replace(
-            'name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.22.0"',
+            f'name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="{CONTRACT_SEMVER}"',
             'name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="2.0.0"'),
         "neg-semver-mismatch", ("DBUS_CONTRACT_SEMVER_MISMATCH",))
 
@@ -362,7 +370,10 @@ def case_embedding_crlf(root: Path) -> int:
 
 # --- structural-allowlist regressions (round 3 review) ------------------------
 
-ANNOTATION_TAG = '<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.22.0"/>'
+ANNOTATION_TAG = (
+    f'<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer"'
+    f' value="{CONTRACT_SEMVER}"/>'
+)
 PROPERTY_TAG = '<property name="ContractSemVer" type="s" access="read"/>'
 NODE_OPEN = '<node name="/org/custom/AndroidAutoReceiver">'
 INTERFACE_OPEN = '<interface name="org.custom.AndroidAutoReceiver1">'
@@ -439,8 +450,8 @@ def case_neg_unexpected_nested_element(root: Path) -> int:
          '<arg name="consumer_name" type="s" direction="in"><bogus/></arg>',
          ("DBUS_CONTRACT_UNEXPECTED_ELEMENT",)),
         (ANNOTATION_TAG,
-         '<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer"'
-         ' value="1.22.0"><bogus/></annotation>',
+         f'<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer"'
+         f' value="{CONTRACT_SEMVER}"><bogus/></annotation>',
          ("DBUS_CONTRACT_UNEXPECTED_ELEMENT",)),
     )
     for label, (original, replaced, markers) in zip(
@@ -450,7 +461,8 @@ def case_neg_unexpected_nested_element(root: Path) -> int:
             lambda text, original=original, replaced=replaced: text.replace(
                 original, replaced, 1),
             f"neg-unexpected-nested-element[{label}]",
-            markers)
+            markers,
+            exact=True)
         if verdict != 0:
             return verdict
     return 0
@@ -466,8 +478,8 @@ def case_neg_unexpected_attribute(root: Path) -> int:
         ('<arg name="consumer_name" type="s" direction="in"/>',
          '<arg name="consumer_name" type="s" direction="in" role="x"/>'),
         (ANNOTATION_TAG,
-         '<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer"'
-         ' value="1.9.0" role="x"/>'),
+         f'<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer"'
+         f' value="{CONTRACT_SEMVER}" role="x"/>'),
     )
     for label, (original, replaced) in zip(
             ("node", "interface", "method", "signal", "property", "arg", "annotation"),
@@ -477,7 +489,8 @@ def case_neg_unexpected_attribute(root: Path) -> int:
             lambda text, original=original, replaced=replaced: text.replace(
                 original, replaced, 1),
             f"neg-unexpected-attribute[{label}]",
-            ("DBUS_CONTRACT_UNEXPECTED_ATTRIBUTE",))
+            ("DBUS_CONTRACT_UNEXPECTED_ATTRIBUTE",),
+            exact=True)
         if verdict != 0:
             return verdict
     return 0
@@ -520,7 +533,7 @@ def case_neg_unexpected_text(root: Path) -> int:
 
 
 def case_neg_duplicate_annotation(root: Path) -> int:
-    conflicting = ANNOTATION_TAG.replace('value="1.22.0"', 'value="2.0.0"')
+    conflicting = ANNOTATION_TAG.replace(f'value="{CONTRACT_SEMVER}"', 'value="2.0.0"')
     if conflicting == ANNOTATION_TAG:
         # A stale version literal would make "conflicting" a second copy of
         # the identical case (review of #356 round 5).
@@ -543,8 +556,9 @@ def case_neg_duplicate_annotation(root: Path) -> int:
 
 def case_neg_unexpected_annotation(root: Path) -> int:
     for label, original, replaced in (
-            ("renamed", ANNOTATION_TAG,
-             '<annotation name="org.freedesktop.DBus.GLib.CSymbol" value="1.9.0"/>'),
+            ("extra", ANNOTATION_TAG,
+             ANNOTATION_TAG
+             + f'\n    <annotation name="org.freedesktop.DBus.GLib.CSymbol" value="{CONTRACT_SEMVER}"/>'),
             ("nested", '<method name="Ping">',
              '<method name="Ping">\n      ' + ANNOTATION_TAG)):
         verdict = reject(
@@ -552,7 +566,8 @@ def case_neg_unexpected_annotation(root: Path) -> int:
             lambda text, original=original, replaced=replaced: text.replace(
                 original, replaced, 1),
             f"neg-unexpected-annotation[{label}]",
-            ("DBUS_CONTRACT_UNEXPECTED_ANNOTATION",))
+            ("DBUS_CONTRACT_UNEXPECTED_ANNOTATION",),
+            exact=True)
         if verdict != 0:
             return verdict
     return 0
@@ -624,8 +639,8 @@ def case_neg_invalid_preserves_existing_header(root: Path) -> int:
     fixtures = (
         ("extra-attribute",
          base.replace(ANNOTATION_TAG,
-                      '<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer"'
-                      ' value="1.9.0" role="x"/>', 1),
+                      f'<annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer"'
+                      f' value="{CONTRACT_SEMVER}" role="x"/>', 1),
          ("DBUS_CONTRACT_UNEXPECTED_ATTRIBUTE",)),
         ("lexical-bypass",
          base.replace(NODE_OPEN,
@@ -643,7 +658,8 @@ def case_neg_invalid_preserves_existing_header(root: Path) -> int:
         out.write_bytes(sentinel)
         result = run_tool(mode="generate", xml=fixture, out=out)
         verdict |= expect_failure(result, markers,
-                                  f"neg-invalid-preserves-existing-header[{label}]", None)
+                                  f"neg-invalid-preserves-existing-header[{label}]", None,
+                                  exact=True)
         if out.read_bytes() != sentinel:
             print(f"neg-invalid-preserves-existing-header[{label}]: existing header was clobbered")
             verdict = 1
