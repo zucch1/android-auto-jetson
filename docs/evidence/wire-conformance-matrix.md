@@ -1,5 +1,12 @@
 # Wire-conformance matrix (schema `aa-wire-conformance-1`)
 
+> **Historical Baseline (2026-10-09, `57f4045`):** Point-in-time pre-28
+> conformance baseline whose 24 legacy discrepancies are SHA-256 pinned in
+> `wire-conformance-matrix.json` and checked by `tools/protocol/protobuf_audit.py`.
+> Rows showing `ours_status: absent` reflect the pre-28 tree; for current
+> schema/receiver audit coverage, see
+> [protobuf-audit-report.md](protobuf-audit-report.md).
+
 Pre-28 conformance audit: project-owned protocol behavior vs the OAA wire rulebook.
 Machine-readable source of truth: `wire-conformance-matrix.json` (same directory).
 

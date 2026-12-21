@@ -57,7 +57,8 @@ GIT_MASTER=1 git -C "$OAA_REPO" ls-tree -r -l 61eab61c5f9968154ff1a80faa8c0a427b
 # Pass the selected literal paths after -- to git archive; do not export research.
 python3 -B tools/provenance/inventory.py "$PWD" > inventory.candidate.json
 tools/provenance/check.sh
-cmake -S . -B build/provenance
+# Requires AA_GOOGLETEST_ARCHIVE (or pre-staged .local/dependencies/googletest-v1.15.2.tar.gz)
+cmake -S . -B build/provenance -DAA_GOOGLETEST_ARCHIVE="${AA_GOOGLETEST_ARCHIVE:-.local/dependencies/googletest-v1.15.2.tar.gz}"
 ctest --test-dir build/provenance -R provenance_isolation --output-on-failure
 ```
 
@@ -78,7 +79,7 @@ never edited in place. Both patches keep original blob/listing identities and
 are recorded as separately reviewable artifacts with path, original SHA-256
 and patch SHA-256 bound in `deps/manifest.lock`.
 
-### Sanitization transformation (2026-10-10) — the vendored tree no longer byte-matches upstream
+### Sanitization transformation (2026-10-10; documentation correction 2026-11-11) — the vendored tree no longer byte-matches upstream
 
 The owner-approved license remediation removed every published copy of the
 historical head-unit credential from the shipped tree. The upstream ls-tree

@@ -120,8 +120,10 @@ at300ms. The startup deadline is five seconds from the start of the attempt;
 success is published only after NM State2 and an actual `iw` AP/configured-channel check
 before that deadline. The short control RPC queues work: pending acquire returns
 state0 and `Response.applied=false`; callers must poll AP status. State1 is
-verified active, never simply an accepted NM request. No new wire action/state
-numbers were added.
+verified active, never simply an accepted NM request. Task35 itself added no new
+wire action or state numbers (later helper contracts `1.8.0`/`1.9.0` added
+read-only baseline/adoption RPCs and action `11` `profile_status`; see
+[system-helper.md](system-helper.md)).
 
 Cleanup/release increments an ownership generation and queues teardown. A
 cancelled generation can never publish active. Deactivation uses only the
@@ -192,8 +194,12 @@ rotate credentials. A bounded250ms helper wait may return unavailable while
 revocation is pending; the backend retains and retries it, with no duplicate
 rotation on the same in-flight/completed phone ID. Distinct phone IDs start
 distinct rotations. External failures are reported and retained in a bounded
-ControlService queue with the exact immutable old snapshot and per-leg progress; repeating the authorized
-ForgetPhone for that ID retries external work without repeating store deletion.
+ControlService queue with the exact immutable old snapshot and per-leg progress; since #423
+(`69c8cb78`), `ControlService::refresh_consumer_owner` automatically retries pending AP
+revocations in the background with bounded pacing and backoff (retrying only the newest
+pending AP sequence and settling older pending AP legs on completion), while repeating the
+authorized ForgetPhone for that ID also retries external work directly without repeating
+store deletion (and `ReconcileBondsV1` settles the bond leg).
 Error703 remains703 on every retry; `phone_revocation_ap_pending` and
 `phone_revocation_bond_pending` separately expose unfinished work. Acknowledged AP
 success is not resent when only bond removal fails, preserving credential bytes.
@@ -220,17 +226,18 @@ build/host-dev/aa_nm_ap_test --gtest_filter='NmDaemon.HappyStartProjectionIsolat
 aa-system-helper binary**, serves a GDBus NM double with the official signature,
 and drives the real BusClient/authorization/backend chain. Only the privileged
 `iw`/`nft` boundary is replaced with a framed AF_UNIX service; private mode
-**never execs** privileged tools. Private mode requires an explicit fifth
-command-socket argument for standalone NM, or explicit `--combined SOCKET` for
-both adapters, and is refused for root or setuid processes. Four-argument private
-mode supplies BlueZ only with AP unavailable. There is no environment switch
-that enables fake commands in production.
+**never execs** privileged tools. Private mode requires an explicit fifth command-socket argument for standalone NM,
+or explicit `--combined SOCKET` for both adapters (optionally followed by `--managed`
+for managed BlueZ fixture mode), and is refused for root or setuid processes.
+Four-argument private mode supplies BlueZ only with AP unavailable. There is no
+environment switch that enables fake commands in production.
 
 Host tests prove RPC/profile construction, sequencing, failure
 behavior and filesystem policy, not a physical DHCP lease or kernel firewall.
-RTL8822CE configured-channel operation, real five-second startup, phone join/revocation, effective
-kernel firewall isolation, Jetson RSS and installed-service/sandbox behavior
-remain **TARGET BLOCKED**. Task35 is not fully closed or target-accepted.
-Since then, live runs have shown the receiver-owned AP on channel 36 with the
-rebuilt driver and a phone joining it (#73, [jetson-wifi-driver.md](jetson-wifi-driver.md)).
-Installed-system qualification is still open (#191).
+At the end of Task35, RTL8822CE configured-channel operation, real five-second
+startup, phone join/revocation, effective kernel firewall isolation, Jetson RSS,
+and installed-service/sandbox behavior were **TARGET BLOCKED**. Since then, live
+runs have shown the receiver-owned AP on channel 36 with the rebuilt driver and
+a phone joining it (#73, [jetson-wifi-driver.md](jetson-wifi-driver.md)), while
+wireless qualification (#186, #187) and installed-system qualification (#191)
+remain open.

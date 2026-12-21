@@ -74,8 +74,10 @@ case reads `profile.cause=phone_selected_alternate` in `GetVideoSettings`.
 ## Runtime codec discovery
 
 Use the same `--decoder software|hardware|auto` and offered profile list on the
-receiver and display. The receiver checks the decoder admission policy locally
-before announcing anything. The display checks its configured list at startup
+wired receiver (`aa-wired-receiver`) and display (`aa-dummy-display`);
+`aa-wireless-receiver` does not expose `--decoder` or `--list-video-capabilities`.
+The wired receiver checks the decoder admission policy locally before announcing
+anything. The display checks its configured list at startup
 and probes the actual selected codec again when opening a decode session.
 `auto` uses an installed usable hardware path, otherwise software. Explicit
 hardware never silently downgrades to software.
@@ -382,7 +384,9 @@ unchanged.
 5. Benchmark every available combination at every configured profile through
    the existing 1800 s and 7200 s stages (the 60 s stage is retired; a
    same-phone drive smoke gates them): A/V skew <=50 ms, audio latency
-   <=200 ms, receiver CPU <=50% of one core, RSS <=250 MB and growth <10%, zero
+   <=200 ms on wired (wireless uses <=300 ms max write lateness, zero lost
+   audio, and pro-rata playout underruns per #417 / `tools/perf/aa_audio_gate.py`),
+   receiver CPU <=50% of one core, RSS <=250 MB and growth <10%, zero
    crashes, and strict all-zone thermal coverage. Record copy/upload costs,
    frame loss and per-thread load. Decode p95 remains informational. Choose the
    documented default from those results, rather than rejecting profiles in

@@ -27,7 +27,7 @@ Exactly the approved identities, on **any** host USB port:
 
 | Mode | idVendor:idProduct |
 | --- | --- |
-| Phone (MTP), Samsung Galaxy S24 Ultra | `04e8:6860` |
+| Phone (MTP), Samsung Galaxy S24 Ultra / Galaxy A26 | `04e8:6860` |
 | AOA accessory | `18d1:2d00` |
 | AOA + ADB accessory (post-switch enumeration) | `18d1:2d01` |
 
@@ -94,8 +94,9 @@ sudo -n bash tools/usb-policy/install.sh
 Idempotent and fail-closed:
 
 1. Captures the rules file into a private snapshot and validates **that one
-   copy** (`rules_check.py` verify - which requires byte identity with the shipped policy,
-   not merely parseable rules - and `udevadm verify` when available); the same
+   copy** (`rules_check.py` verify — which requires exact canonical rule-line
+   identity with the shipped 6 rule lines in order, not merely parseable rules —
+   and `udevadm verify` when available); the same
    snapshot is hashed and installed, so a source swap between steps can
    neither install rejected content nor record a wrong digest. Malformed or
    non-approved input aborts **before any system state is touched**.

@@ -18,10 +18,12 @@ machine-checked structural facts, not prose.
 - Upstream tree: `19fbb172a1f7390e4f6618018029de8b7f10c3b0`
 - Vendoring strategy: exact tracked snapshot (566 tracked files, 564
   retained, 2 credential files deleted by the sanitization below); every
-  retained byte except the single documented `src/Messenger/Cryptor.cpp`
-  credential-stripping edit matches upstream exactly. The downstream
-  transformation record lives in `third_party/provenance/inventory.json`
-  (`downstream_patches`) and `PROVENANCE.md`.
+  retained byte except the two documented downstream edits
+  (`src/Messenger/Cryptor.cpp` credential stripping on 2026-10-10 and
+  `cert/README.md` credential-documentation correction on 2026-11-11) matches
+  upstream exactly. The downstream transformation record lives in
+  `third_party/provenance/inventory.json` (`downstream_patches`) and
+  `PROVENANCE.md`.
 - Declared license: GPL-3.0-or-later, per per-file headers ("either version 3
   of the License, or (at your option) any later version") and the upstream
   `Readme.md` ("GNU GPLv3", Copyright (c) 2018 f1x.studio (Michal Szwaj);
@@ -125,7 +127,7 @@ notice), stated below.
 
 | Component | Version scope | Evidence path | Header coverage (2026-10-10 scan) |
 |---|---|---|---|
-| Project-owned code (`src/`, `include/`, `tools/`, `tests/`, `cmake/`) | GPL-3.0-or-later | root `LICENSE`; per-file `SPDX-License-Identifier: GPL-3.0-or-later` | 399 of 399 code files carry the header (count re-verified 2026-10-10: 209 backfilled in r3; 399 includes the 2026-10-10 credential-generator test tooling) |
+| Project-owned code (`src/`, `include/`, `tools/`, `tests/`, `cmake/`) | GPL-3.0-or-later | root `LICENSE`; per-file `SPDX-License-Identifier: GPL-3.0-or-later` | 399 of 399 code files carried the header in the **historical 2026-10-10 audit snapshot** (209 backfilled in r3; 399 included the 2026-10-10 credential-generator test tooling). Stale snapshot: the tree has since grown substantially and requires a fresh SPDX audit before release (#194/#195). |
 | AASDK per-file grant set | GPL-3.0-or-later ("either version 3 … or any later version") | e.g. `third_party/aasdk/src/Channel/Bluetooth/BluetoothService.cpp:1-16` | 200 of 566 tracked files (include/ 119, src/ 73, aasdk_proto/ 5, plus `Dockerfile`, `.github` script, `cmake_modules/DebPackageFilename.cmake`) |
 | AASDK in-file BSD modules | BSD-3-Clause (GPL-3-compatible, build-only) | `third_party/aasdk/cmake_modules/{Findlibusb-1.0.cmake,CodeCoverage.cmake}` and `cmake_modules_old/` copies, in-file text | 4 of 566 |
 | AASDK headerless material | no per-file grant; covered under upstream project-level `Readme.md` "GNU GPLv3" statement on current interpretation; later-version permission **not established** | `third_party/aasdk/protobuf/aap_protobuf/**/*.proto` (254, all compiled via `protobuf_generate_cpp`), `unit_test/` (24), build/meta/docs/scripts (84) | 362 of 566 |
@@ -134,13 +136,16 @@ notice), stated below.
 | GoogleTest v1.15.2 (build/test, fetched not vendored) | BSD-3-Clause | `deps/manifest.json` pin (`b514bdc`, archive sha `7b42b4d6…`); upstream `LICENSE` at the pinned commit | n/a (test binaries link it statically) |
 | Sanitized credential paths (removed 2026-10-10) | no third-party grant ever existed (finding c3) | `third_party/provenance/inventory.json` `downstream_patches`; `third_party/compat-credentials/README.md` | 0 copies retained (scanner-enforced) |
 
-## Binary-distribution attribution (stub)
+## Binary-distribution attribution (stub — stale pending release sign-off)
 
 Attributions that apply when binaries or packages are distributed (host or
-Jetson image; task 46 packaging). This is a stub with the verified component
-set from `deps/manifest.json` and `toolchains/jetson-sysroot-manifest.json`;
-it must be completed as a shipped `NOTICE`/attribution file before any binary
-release:
+Jetson image). Debian packaging (`docs/debian-package.md`,
+`packaging/debian/copyright`, `tools/packaging/build-deb.py`) is now implemented
+and ships this file in `/usr/share/doc/android-auto-receiver/`, while the
+release/attribution sign-off tracked under #194/#195 remains open. This table is
+a stub with the verified component set from `deps/manifest.json` and
+`toolchains/jetson-sysroot-manifest.json`; it must be completed and reviewed as
+a shipped `NOTICE`/attribution file before any binary release:
 
 | Component | License (as published upstream) | Where it attaches |
 |---|---|---|
@@ -164,7 +169,7 @@ identities for all 814 retained vendored files are recorded in
 `third_party/provenance/inventory.json` (`copyright_lines` section
 aggregates copyright-bearing header lines with counts); its
 `downstream_patches` section is the sanitization-transformation record for
-the 5 removed/edited paths. Header retention is gated by exact original raw
+the 6 removed/edited paths (4 deleted credential files and 2 sanitized files). Header retention is gated by exact original raw
 Git blob identity (`BLOB_MISMATCH`) in the checker; changing any header byte
 fails even if the inventory is edited too.
 

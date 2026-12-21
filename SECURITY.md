@@ -89,15 +89,18 @@ projection TCP port from non-AP interfaces, permits only client DHCP (UDP
 on that interface, and drops forwarding to and from it.
 
 The receiver checks the session UID and registered consumer's D-Bus identity
-for consumer-authorized operations (contract `1.15.0`), including
+for consumer-authorized operations (contract `1.22.0`), including
 `SetNavigationFocus`, `GetNavigationFocus`,
 `StartProjection`, `SetProjectionMode`, `SetTransportEnabled`,
 `StopProjection`, `RequestAddPhone`, `ListPhones`, `ForgetPhone`,
 `RequestIdrRecovery`, `SetDisplayViewport`, `SetScreenVisible`,
-`SetLocationProvider`, `PushLocation`, and the video, display, content-margin,
-day/night and runtime-settings methods. Read-only status methods (`GetState`,
-`GetCapabilities`, `GetExtendedCapabilities`, `Ping`, `Introspect`) remain open
-before registration. The packaged
+`SetLocationProvider`, `PushLocation`, the video, display, content-margin,
+day/night and runtime-settings methods, and the managed resource-handoff
+methods (`GetResources`, `GrantResource`, `RefuseResource`, `RevokeResource`,
+`GetGrant`, `ReleaseAll`, `ResumeGrants`, `StartSession`, `ListAttachedPhones`,
+`ConfirmScreenRetired`, `AdoptBondedPhone`, `LookupPhone`). Read-only status
+methods (`GetState`, `GetCapabilities`, `GetExtendedCapabilities`, `Ping`,
+`Introspect`) remain open before registration. The packaged
 `aa-receiver.service` starts with `--pairing-only` as a startup default, not an
 access control: a registered same-UID consumer can switch to `projection_ready`
 at runtime through `SetProjectionMode`. Processes running as the trusted
@@ -110,22 +113,30 @@ scope for a deployment, pin the trusted session bus address and GUID.
 
 When supervising wired projection, the receiver spawns `aa-wired-receiver`
 (`--no-bus`) under the same UID (no privilege crossing), bound with
-`--managed-by`, `getppid()` and `PR_SET_PDEATHSIG` (`SIGKILL`). The supervisor
+`--managed-by`, `getppid()` and `PR_SET_PDEATHSIG` (`SIGKILL`), plus
+`--managed-phone-id` (and `--managed-screen-gate` in managed screen mode). The supervisor
 accepts consumer connections on `video.sock` (enforcing `SO_PEERCRED`) and
 hands off the accepted socket over an `AF_UNIX` `SOCK_SEQPACKET` channel on fd
-3 (`SCM_RIGHTS`), alongside the inherited input listener on fd 4; the worker's
+3 (`SCM_RIGHTS`), alongside the inherited input listener on fd 4; in managed
+screen mode (contract `1.21.0`), `input.sock` connections must also present a
+`kInputKindBind` (`3`) first record carrying the random 64-bit
+`screen.open_token` drawn for the active screen-gate open. The worker's
 `adopt_accepted` relies on the supervisor's peer check and does not
 re-authorize the consumer UID, and the helper's executable-digest check covers
 only the supervisor. Stream counters are shared between supervisor and worker
 only (never sent to the consumer) through a `0600` `memfd` sealed with
 `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` (not write-sealed, so both
 same-UID sides update counters) and checked for size and magic on adoption.
+Standalone and managed test installations are separated at startup via
+`mode.conf` and `/usr/lib/android-auto-receiver/mode.py` SHA-256 verification
+before exec (see [installation modes](docs/installation-modes.md)).
 
 The helper's packaged D-Bus policy denies calls by default. The operator
 provisions the session UID, receiver executable digest and a per-UID delivery
 rule. For each request the helper resolves the unique caller and verifies the
 UID, PID, process start time and executable digest. Privileged effects are
-limited to the supported operations. Scoped grants expire, and the helper
+limited to the supported operations (plus read-only baseline queries
+`GetBaselineV1` and `GetBluetoothBaselineV1` in helper `1.8.0`/`1.9.0`). Scoped grants expire, and the helper
 rejects reused grants during its process lifetime. The helper uses wiped buffers for the copies of the AP passphrase
 it controls and disables GDBus message debugging. GLib serialization, kernel
 socket buffers, NetworkManager and an authorized debugger can still have access

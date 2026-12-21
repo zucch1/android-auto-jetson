@@ -1,8 +1,9 @@
 # Real-time audio sink policy (#80)
 
-The wired receiver refuses the native GStreamer `pipewiresink` route outright.
-`pulsesink` (via `pipewire-pulse`) is the default and only supported real-time
-route (`--audio-sink automatic` selects `pulsesink`, never `pipewiresink`).
+Both production receivers (`aa-wired-receiver` and `aa-wireless-receiver`)
+refuse the native GStreamer `pipewiresink` route outright. `pulsesink` (via
+`pipewire-pulse`) is the default and only supported real-time route
+(`--audio-sink automatic` selects `pulsesink`, never `pipewiresink`).
 
 Why: on the target platform (PipeWire 1.0.5 on Ubuntu noble), `pipewiresink`
 has no rate control and degrades after 1.5-2.3 hours of playback, and no fixed

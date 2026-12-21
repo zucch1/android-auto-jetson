@@ -4,7 +4,9 @@
 
 Two processes keep durable bond state: the receiver's trust store
 (`approved-phones.json`) and the helper's `managed-bonds`, `pending-removals` (the
-enrolment journal; the name is historical) and `revoked-bonds`. They cannot be committed atomically together, so exactly one of them
+enrolment journal; the name is historical), `revoked-bonds`, and — since #445 for
+managed-mode bond adoption — `provisional-adoptions` (the v2 `P`/`C` adoption
+intent journal). They cannot be committed atomically together, so exactly one of them
 is the authority: **the receiver's trust store decides which wireless bonds exist and are
 admitted. The helper's files are a cache of that decision**, reconciled to it and never
 trusted beyond it. Every crash window between the two writes is healed the same way: the
@@ -144,7 +146,10 @@ step.
 
 Receiver-side revocation records for wireless bonds are not needed for correctness any
 more. ForgetPhone still tries `RevokePeerV1` at once (the fast path), and #113's bounded
-retry loop remains for the source-only cases (helper source retirement) and the AP leg.
+retry loop remains for the source-only cases (helper source retirement) and the AP leg
+(since #423, `ControlService::refresh_consumer_owner` also retries pending AP revocations
+automatically in the background with bounded pacing/backoff, retrying only the newest
+pending AP sequence).
 A successful reconciliation marks every bond leg whose identity the store no longer
 approves complete (the helper keeps every such bond refused and never removes one, #136), so no
 bond record can pin the 256 slots and block pairing or revocation (finding 3).
@@ -161,8 +166,11 @@ Every bond the helper knows is in exactly one state:
 | revoked | `RevokePeerV1` (ForgetPhone, a retraction), or reconciliation of an identity the store no longer approves | moved from `managed-bonds` to `revoked-bonds` (history, then removal from managed; each durable) | refused (also a bond paired again outside Android Auto) | kept (shared adapter, #136); history is refusal only, cleared only by a committed fresh enrolment |
 | left behind | an enrolment window closed without a commit, its entry released | nothing (the identity is on none of the helper's files) | refused (not on `managed-bonds`) | kept |
 
-Admission is checked by one predicate: reconciled in this helper run, on `managed-bonds`,
-durably synced, not on `pending-removals`, not parked, not being demoted and not revoked. No
+Admission is checked by one predicate (`admitted_state()`): reconciled in this helper run,
+`provisional-adoptions` valid and not containing the peer (#445; `ReconcileBondsV1` recovers
+pending adoption intents first), on `managed-bonds`, durably synced (`managed.confirm_durable()`,
+returning `helper_unavailable` on failure per #448), not on `pending-removals`, not parked,
+not being demoted and not revoked. No
 bond is ever removed, so no history can be mistaken for acceptance of a new bond (finding B):
 only a fresh enrolment's commit admits it. An identity that is currently on `managed-bonds`
 cannot open a new enrolment window; it must be forgotten first. A phone whose pairing is kept

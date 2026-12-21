@@ -111,6 +111,9 @@ This four-argument mode cannot be selected by root and uses the real BlueZ adapt
 with AP explicitly unavailable. Adding a command-socket argument selects standalone
 NM with BlueZ unavailable. `--private-bus ADDRESS POLICY_DIRECTORY --combined SOCKET`
 selects both real adapters with the non-executing private command boundary.
+Appending `--managed` to any non-root `--private-bus` invocation enables
+managed BlueZ fixture mode (no default `Agent1`, no unsolicited AA profile
+registration, `PollPeerV1` and pairing windows refused).
 Production always requires valid `ap.conf` and constructs both adapters; no ambient
 environment switch changes capabilities or the privileged command boundary.
 The recording backend exists only in the separate test fixture executable.
@@ -176,8 +179,11 @@ already manage (acknowledged, then a failed store write) uses the same queue wit
 bond leg. All of these phone-less records retry through one bounded loop: a
 per-invocation budget (4 attempts or 500 ms), a round-robin cursor and exponential
 backoff of 1-30 s measured from the end of each attempt, during owner
-reconciliation (including idle calls); ordinary phone revocations retain their
-existing ForgetPhone retry path. Cancel, consumer teardown/owner loss,
+reconciliation (including idle calls). Since #423 (#371), `ControlService::refresh_consumer_owner`
+also automatically retries pending `ForgetPhone` AP revocation records in that
+same bounded loop (retrying only the newest pending AP revocation and settling
+older pending AP legs once it succeeds), while explicit `ForgetPhone` retries
+continue to resume the record directly. Cancel, consumer teardown/owner loss,
 successful or committed-not-durable forget, and control-service shutdown
 invalidate helper authority. Committed forget invalidates
 only the retired phone's sources locally and remotely, then sends narrow revocation
@@ -207,29 +213,29 @@ executable/process binding, not because it independently has the user store.
 `PairingPolicy` and `WiredPhoneControl` capture an immutable
 `RevocationV1{PhoneId, TransportIdentity}` on the store owner before deletion;
 `StorePhones` forwards the owner-queue snapshot. Only successful deletion or
-committed-not-durable703 permits external effects. Missing committed snapshots
+committed-not-durable 703 permits external effects. Missing committed snapshots
 are contract errors, never ordinary-cleanup success. Precommit failure preserves
 trust and external state.
 
-`ControlService` alone owns up to256 pending records: snapshot, AP completion,
+`ControlService` alone owns up to 256 pending records: snapshot, AP completion,
 optional bond completion and original durability result. AP revocation is required
 for wired, wireless and migrated opaque identities. Wireless additionally requires
 the captured exact address+adapter bond. `forgotten_v1(snapshot, progress)` reports
 both independent results; AP is attempted first, bond even if AP fails. Acknowledged
 success is monotonic and never resent. The client has no revocation retry queue.
-Each attempt shares at most1000ms starting before timed mutex acquisition, including
-associated local authority cleanup; each leg has at most500ms, with time reserved
+Each attempt shares at most 1000 ms starting before timed mutex acquisition, including
+associated local authority cleanup; each leg has at most 500 ms, with time reserved
 for the second. Unavailable capabilities remain pending.
 
 Repeated authenticated `ForgetPhone` for a pending ID retries that one record,
 without store deletion or duplicate PairingClosed. New deletion is rejected before
-mutation if all256 slots are occupied. Matching open/pending pairing IDs close
+mutation if all 256 slots are occupied. Matching open/pending pairing IDs close
 once after commit; unrelated requests/history are preserved. The captured wireless
 identity cannot be reapproved until its pending record completes. Consumer teardown
 and helper-owner change do not erase committed progress. Fixtures observe count
 and per-phone progress from ControlService.
 
-Original703 wins every external result on the initial attempt and every retry.
+Original 703 wins every external result on the initial attempt and every retry.
 For durable deletion an incomplete AP error precedes an incomplete bond error;
 fully completed external work returns success. Diagnostics reference PhoneId:
 `phone_revocation_ap_pending`, `phone_revocation_bond_pending`, and
@@ -306,8 +312,19 @@ the helper does not expose Introspectable). Methods:
 
 | Member | In | Out | Meaning |
 |---|---|---|---|
+| PollBootstrapV1 | `tt` generation, source | `utssu` error, handle, peer address, adapter identity, local failure | Polls active RFCOMM bootstrap handoff handle, peer identity, and `local_failure` (`0..14`) |
+| GetBaselineV1 | empty | `ut` error, Wi-Fi baseline state | 1.8.0 (#269): authenticated read-only Wi-Fi retirement proof (`0` pending, `1` clean, `2` quarantine, `3` unavailable, `4` interface busy) |
+| GetBluetoothBaselineV1 | empty | `ut` error, Bluetooth baseline state | 1.9.0 (#269): authenticated read-only Bluetooth retirement proof (`0` pending, `1` clean, `2` unavailable) |
+| PrepareAdoptPeerV1 | `ttss` generation, source, bond address, adapter identity | `ut` error, adoption token | 1.9.0 (#269): verify exact `Paired` and `Bonded` device under current BlueZ incarnation; returns single-use 60 s `adoption_token` |
+| ProvisionalAdoptPeerV1 | `ttt` generation, source, adoption token | `ut` error, reserved zero | 1.9.0 (#269): durably record provisional adoption in `provisional-adoptions` without admitting to `managed-bonds` or clearing `revoked-bonds` |
+| CommitAdoptPeerV1 | `tttt` generation, source, adoption token, stored marker | `ut` error, reserved zero | 1.9.0 (#269): admit provisional bond to `managed-bonds` and clear revocation iff `stored_marker` matches `adoption_token` |
+| AbortAdoptPeerV1 | `ttt` generation, source, adoption token | `ut` error, reserved zero | 1.9.0 (#269): cancel an open provisional adoption and roll back its `provisional-adoptions` entry; revocation history stays |
+| AdoptCommittedV1 | `ss` bond address, adapter identity | `ut` error, committed flag | 1.9.0 (#269): recover any adoption intent for `(bond_address, adapter_identity)` and report whether commit landed (`0` no, `1` yes) |
+| GetBootstrapWaitV1 | `tt` generation, source | `ut` error, wait code | 1.5.0 (#160): read-only wait diagnostic (`0` none, `1` `no_bluetooth_link`); grants nothing |
+| AuthorizeBootstrapV1 | `tttuu` generation, source, handle, allow, listener ready | `ut` error, reserved zero | Authorizes or denies an observed RFCOMM bootstrap handoff |
+| GetAPCredentialsV1 | `ttt` generation, source, handle | `utssssut` error, generation, ssid, password, bssid, receiver IP, port, activation generation | Returns pinned AP activation snapshot for an authorized RFCOMM handoff |
 | Issue | `ttuu` generation, confirmed source, action, channel | `ut` error, grant | Trusted receiver bridge only |
-| Execute | `uut` action, channel, grant | `ut` error, state | Strict typed action dispatch |
+| Execute | `uut` action, channel, grant | `ut` error, state | Strict typed action dispatch (`1..11`) |
 | Invalidate | `tt` generation, source | `ut` error, reserved zero | Zero selects all generations/sources |
 | RevokeAP1 | `t` committed forgotten phone ID | `ut` error, reserved zero | Shared AP rotation/eviction, same authenticated receiver binding |
 | PollPeerV1 | empty | `utss` error, handle, address, adapter identity | One helper-observed public BR/EDR device chosen by the unnamed rule (Peer selection below), otherwise reject |
@@ -355,8 +372,11 @@ in range or not, and the adapter is shared (#136), so each eligible device is so
 
 `PollNamedPeerV1` observes the named phone, connected or not, while it is listed, bonded and
 admitted; other devices never matter. For any other phone it answers error 0 with handle 0 and
-empty strings (not admitted); a 1001 there is a refusal that says nothing about the phone, such as
-a receiver that did not authenticate or no free observation slot. Neither lets a reconnect through,
+empty strings (not admitted); a `1000` (`helper_unavailable`, #448) indicates the helper is
+unreconciled, bond state is invalid, or `managed-bonds` durability is unconfirmed (so the receiver
+retries rather than treating the phone as absent); a `1001` (`helper_rejected`) is a refusal that
+says nothing about the phone, such as a receiver that did not authenticate or no free observation
+slot. Neither lets a reconnect through,
 and no log line carries an identifier. Observation never relaxes a later check: `exact()` compares
 the device's object path, adapter, identity and generations at every use, and admission rechecks
 revocation.
@@ -517,7 +537,7 @@ an explicit fixture-UID delivery grant still requires executable authentication.
 
 The task36 runtime suite additionally exercises the actual daemon and real
 GIO adapter against a private-bus BlueZ mock, including Unix-FD transfer,
-exact-peer callbacks, revocation703 and a real 60s idle window. Real AP,
+exact-peer callbacks, revocation 703 and a real 60s idle window. Real AP,
 USB-policy verification, ModemManager exclusion, target/phone BlueZ behavior,
 installed sandbox and Jetson RSS/timing qualification remain **BLOCKED**.
 Host fixture success is not wireless or target acceptance.
@@ -525,7 +545,7 @@ Host fixture success is not wireless or target acceptance.
 `system_helper_composed_runtime` drives the actual compiled daemon with BOTH NM
 and BlueZ wire doubles, the fake privileged command socket, and a separate
 receiver/control session bus. It covers confirmed pairing+AP, both asymmetric
-revocation failures, credential stability on repeated bond retries, repeated703
+revocation failures, credential stability on repeated bond retries, repeated 703
 failure precedence, precommit preservation, wired AP-only deletion, persistent
 unregister and cleanup of both backends after receiver loss. This is a local
 buildable handoff, not hardware qualification or final parent acceptance.

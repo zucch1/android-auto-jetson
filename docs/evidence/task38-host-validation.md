@@ -1,5 +1,10 @@
 # Task 38 host validation
 
+> **Historical Snapshot:** Point-in-time Task 38 host validation record pinned
+> to commit `bf4cb096b0bf5c44a51a4ac953291b60c0f3b3a1` (against `main` at
+> `4c906e12781cf6a639eb4ebef26f8a9dc18db039`, 592 registered CTests). Preserved
+> verbatim as historical evidence; current CI and test counts have grown since.
+
 The current source verification is for `bf4cb096b0bf5c44a51a4ac953291b60c0f3b3a1`.
 The latest fetched main is `4c906e12781cf6a639eb4ebef26f8a9dc18db039` and is an ancestor.
 No rebase or force-push was used. Builds stayed under this worktree, with at most

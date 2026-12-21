@@ -1,5 +1,11 @@
 # S24 credential probe plan — three-arm differential (`s24-credential-probe-plan.md`)
 
+> **Historical Plan (2026-10-10):** Prepared on the pre-remediation branch
+> (`aa/license-remediation`) as the Stage 2 probe protocol. Preserved as a
+> historical decision protocol; for current TLS and `HU_KEY_PATH` credential
+> posture, see [tls-credentials.md](../tls-credentials.md) and
+> [SECURITY.md](../../SECURITY.md).
+
 **Status: PLAN ONLY — requires the owner's phone. Do not attempt without the
 owner. No probe has been run; this document defines the protocol and the
 decision table for the staged dual-track Stage 2.**

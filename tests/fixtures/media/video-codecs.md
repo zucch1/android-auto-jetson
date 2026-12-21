@@ -33,3 +33,7 @@ ffmpeg -f lavfi -i color=gray:size=800x480:rate=30 -frames:v 1 \
   -bsf:v 'h264_metadata=video_full_range_flag=1:colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2:chroma_sample_loc_type=0,filter_units=remove_types=6' \
   -f h264 h264_480p30_full_left_1f.h264
 ```
+
+This directory also holds `h264_720p30_baseline_90f.h264` (22,158 bytes,
+90-frame 1280x720 Constrained Baseline H.264 fixture used by decode-probe and
+replay QA; see `THIRD_PARTY_NOTICES.md` and `tools/aa-decode-probe/README.md`).

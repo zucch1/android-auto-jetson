@@ -1,5 +1,15 @@
 # Capability gate report (task 13)
 
+> **Historical Snapshot (Task 13, 2026-10-13):** This report and its signed
+> machine-readable companion (`docs/capability-gate.json`) preserve the
+> point-in-time Task 13 continuation gate (L4T R39.2.1 / `6.8.12-1021-tegra`,
+> owner-signed reduced scopes). Historical measured values and sign-offs are
+> intentionally kept unchanged; since then the Jetson moved to L4T R39.2.2
+> (`6.8.12-1029-tegra`) with the rebuilt RTL8822CE channel-36 driver
+> ([jetson-wifi-driver.md](jetson-wifi-driver.md)), and current live
+> qualification criteria live in [qualification/wireless.md](qualification/wireless.md)
+> and [qualification/wired-perf-runbook.md](qualification/wired-perf-runbook.md).
+
 Machine-readable companion: [`docs/capability-gate.json`](capability-gate.json)
 (schema `aa-capability-gate/1`). Checker: `tools/gates/check_capability.py`.
 This report is self-contained and redacted: it carries real measured values,

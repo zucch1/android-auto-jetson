@@ -45,6 +45,9 @@ tools/deploy/aa-deploy.sh zucchi@192.168.55.3 \
 
 `--confirm-jurisdiction CC` is mandatory on every install or upgrade and must
 match the two-letter regulatory country code in `/etc/android-auto-receiver/ap.conf`.
+Optional flags include `--infotainment-dir PATH` (override the infotainment
+checkout verified across deploy/rollback), `--ssh-opt OPT` (repeatable extra
+OpenSSH `-o` option), `--state-dir DIR`, and `--min-free-mb N`.
 
 ### Rollback
 
@@ -88,10 +91,13 @@ drop-ins in `/etc`, `/run`, `/usr/local/lib`, `/usr/lib` and the
 `system.control` directories used by `systemctl set-property`, plus unit files
 or mask symlinks that shadow the packaged units, such as a legacy
 `/etc/systemd/system/aa-system-helper.service` left by an interrupted migration.
-The system-manager scan also covers transient and generated unit files, masks
-and drop-ins in `/run/systemd/transient`, `/run/systemd/generator.early`,
-`/run/systemd/generator` and `/run/systemd/generator.late`, as well as
-`/lib/systemd/system` when it is distinct from `/usr/lib/systemd/system`.
+The system-manager scan also covers transient, attached, and generated unit
+files, masks and drop-ins in `/run/systemd/transient`,
+`/etc/systemd/system.attached`, `/run/systemd/system.attached`,
+`/run/systemd/generator.early`, `/run/systemd/generator` and
+`/run/systemd/generator.late`, dash-prefix drop-in directories
+(`aa-system-.service.d`, `aa-.service.d`), as well as `/lib/systemd/system`
+when it is distinct from `/usr/lib/systemd/system`.
 Any host-wide `service.d` drop-in is rejected too, even an unrelated one,
 because it applies to every service. Review and resolve those overrides before
 retrying.

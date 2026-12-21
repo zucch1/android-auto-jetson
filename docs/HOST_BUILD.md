@@ -6,7 +6,7 @@ Requires CMake >= 3.20, Ninja, Python >= 3.12, and a C/C++ compiler with C++20 s
 
 The native host build and tests require system development packages (matching the package-install step of the host shard action, `.github/actions/host-build-test-shard/action.yml`):
 
-- **Build tools**: `cmake`, `ninja-build`, `pkg-config`, `binutils`, `g++` (or `clang`).
+- **Build & packaging tools**: `cmake`, `ninja-build`, `pkg-config`, `binutils`, `g++` (or `clang`), `g++-aarch64-linux-gnu`, `ccache`, `lintian`.
 - **Protobuf**: `libprotobuf-dev`, `protobuf-compiler` (versions must match; tested with 3.21.12).
 - **Boost**: `libboost-system-dev`, `libboost-log-dev` (tested with 1.83.0).
 - **Security & USB**: `libssl-dev` (OpenSSL 3.0), `libusb-1.0-0-dev`.
@@ -21,7 +21,7 @@ The audio pipeline route tests open the default output of the user session (`pip
 
 ### Dependency staging
 
-Supply the pinned GoogleTest v1.15.2 archive offline. `CMakeLists.txt:6-9` resolves `AA_GOOGLETEST_ARCHIVE` in order:
+Supply the pinned GoogleTest v1.15.2 archive offline. `CMakeLists.txt:7-10` resolves `AA_GOOGLETEST_ARCHIVE` in order:
 1. An existing CMake cache value (`-DAA_GOOGLETEST_ARCHIVE=...` or from a gitignored `CMakeUserPresets.json`),
 2. The environment variable `$AA_GOOGLETEST_ARCHIVE`,
 3. The default location `${CMAKE_SOURCE_DIR}/.local/dependencies/googletest-v1.15.2.tar.gz` (gitignored).

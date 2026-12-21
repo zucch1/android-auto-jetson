@@ -802,8 +802,8 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   With a display pacing log set, every picture the presenter was given also gets its §12 record.
   **Not implemented:** the HUD beyond the frame rate.
 - **Held decoder, live (2026-12-05, wireless 720p30) [M].** The "Measured limitation" hold also costs A/V: signed A/V was 57 ms at
-  p50 and 120 ms at p99 (19 and 34 ms on the CPU path), and submit-to-decoded 44 ms at p50 (6 ms). A fix for the hold
-  is coming as a separate decoder change. Releasing each unit early at the receiver was also tried live and is not in
+  p50 and 120 ms at p99 (19 and 34 ms on the CPU path), and submit-to-decoded 44 ms at p50 (6 ms). That hold fix
+  (`DISABLE_COMPLETE_FRAME_INPUT` + `DISABLE_DPB`, #315) subsequently landed and is documented in §9 above and §A E15. Releasing each unit early at the receiver was also tried live and is not in
   the code: on audio pairs covering 43% of the run, -2 ms at p50 and 35 ms at p99, but 7 pairs above 90 ms (up to
   173 ms), each where the next unit arrived late just after the phone started audio.
 - **Presenter pickup.** On the measured setup (Qt 6.4) Qt holds a window update request for 5 ms before the render
@@ -994,12 +994,14 @@ with the pacing logs off (the default) no output of the receiver or the display 
   - Pass: AUs arrive byte-identical, in order and complete.
   - Beyond the deadline: loss is bounded and resync happens on the next eligible key.
   - Also covered: repeated large recovery keys, fragment expiry, disconnect and reconnect, and stale-key credit (#259).
-- **The outlet's pending byte budget must admit one maximum AU of the active profile.** Today an AU that finds the
-  socket full and exceeds the budget is dropped [M: E12].
+- **The outlet's pending byte budget must admit one maximum AU of the active profile.** Landed in PR 3 (#263):
+  `recommended_backpressure_budget()` (`src/ipc/video/VideoCodec.cpp`) scales multi-AU byte budgets to 1,024 KiB
+  (1080p), 1,536 KiB (1440p), and 2,048 KiB (4K), and `VideoOutlet` admits one valid AU up to negotiated
+  `max_access_unit_bytes` (≤ 4 MiB) on an empty pending queue (previously [M: E12], an AU exceeding the smaller
+  budget on a full socket was dropped).
 - **Decoder input size.** The decoder's compressed-input buffers are sized from the negotiated cap and the OUTPUT
   size actually granted. An incompatible cap is refused typed. PR 4 enforces the negotiated AU limit against its
   real input allocation.
-- PR 3 can start now against the existing socket baseline.
 
 ## 14. Video preferences (#221)
 
@@ -1139,7 +1141,9 @@ approved endpoint (§11):
 - every 5 s window mean within ±40 ms; p99 ≤ 50 ms;
 - drive cap 90 ms; soak excursion rate and 150 ms hard cap;
 - 90% coverage.
-Also the #79 drive, 1800 s and 7200 s stages, with receiver CPU, RSS, audio latency and crash gates.
+Also the #79 drive, 1800 s and 7200 s stages, with receiver CPU, RSS, audio latency (wired ≤200 ms; wireless ≤300 ms
+max write lateness, zero lost audio, and pro-rata playout underruns per #417 / `tools/perf/aa_audio_gate.py`) and
+crash gates.
 
 Reported alongside: actual received source cadence, unique painted against received, per-stage losses, missed slots
 and the longest gap, against a stated gap and late-frame limit. Plus a replay of #259's stale burst.
@@ -1165,10 +1169,6 @@ operator flags stay.
 Status on main: 1 to 4 and 7 have landed. 5 has landed in the reference display (prototype, `gpu_upload`, then
 route A presentation). 6's control API landed as receiver contract 1.4.0 (§14). 8 has the decoder open pre-warm
 (#309). 9 and 10 remain.
-
-After this PR, 2, 3, 7, 5's prototype and 6's contract can proceed in parallel, and `gpu_upload` follows 2.
-4 waits for the owner. 8 can run
-alongside 5's integration.
 
 ## A. Evidence appendix [M]
 

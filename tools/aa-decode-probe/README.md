@@ -6,18 +6,18 @@ Task 9 at reduced scope at `a0a2049e137e6b505b84b3aa1edc9a125819dbed`:
 600 seconds of NVIDIA H.264 decode at 1280x720@30 and approximately 10 Mbps,
 18000/18000 frames, zero drops, and 3.83% CPU of one core. The measured p95 was
 36.09 ms, so the <=33 ms latency-budget claim was withdrawn. The software
-fallback remains unqualified. These build-system corrections do not extend that
-sign-off to a new runtime qualification, phone/display coverage, or Task8 integration.
+fallback remains unqualified. Building or running the standalone probe does not
+extend that sign-off to a new runtime qualification, phone/display coverage, or
+TLS/credential integration.
 
-From the repository root of this worktree:
+From the repository root:
 
 ```sh
-cmake -S tools/aa-decode-probe -B build/local-probe-correction -G Ninja
-cmake --build build/local-probe-correction --parallel 4
-ctest --test-dir build/local-probe-correction --output-on-failure
+cmake -S tools/aa-decode-probe -B build/aa-decode-probe -G Ninja
+cmake --build build/aa-decode-probe --parallel 4
+ctest --test-dir build/aa-decode-probe --output-on-failure
 ```
 
-The local clangd files use the compilation database from this build directory.
 GStreamer development packages and host `openh264dec` are required for the
 software smoke scenario. Unit tests cover strict numeric parsing, JSON escaping,
 nearest-rank p95, exact PTS correlation, and explicit decoder classification.

@@ -1,11 +1,12 @@
 # Wireless reconnect and recovery evidence
 
 Status: **real-device qualification pending**. Historical host evidence remains
-host-only, not production wireless admission or full wireless compliance. The
-authenticated type5 bond has survived reconnect, but HFP presence still fails;
-there is no passing real-phone baseline or full-scope qualification receipt.
-The schema support below does not change those outcomes. Parent-supplied actual
-target receipts and explicit owner sign-off are still required for closure.
+host-only, not production wireless admission or full wireless compliance. While
+live runs have since exercised wireless projection with the explicit operator
+HFP helper (`aa-hfp-link-test-only.sh`), there is still no passing full-scope
+real-phone Task 38 recovery qualification receipt. The schema support below does
+not change those outcomes. Parent-supplied actual target receipts and explicit
+owner sign-off are still required for closure.
 
 ## HFP link (operator step, #160)
 
@@ -446,8 +447,9 @@ mean signed pair skew minus the mean `av_role_offset_ms` must be within 40 ms,
 and a window with a null offset in it or next to it is not judged and counts
 against its 80 % coverage (the subtraction turns the pairs into video against the
 audio of the same phone time; the replay tests measure that directly and it
-agrees). The soak report does not have it yet (see the runbook). #58 (physical
-sync) judges what is heard and seen. And
+agrees). Since #422 (`aa-projection-perf/4`), soak captures and reports evaluate
+`av_same_content` with the same shared evaluator (`tools/perf/aa_av_same_content.py`,
+`tools/qualification/results.py`). #58 (physical sync) judges what is heard and seen. And
 `media_timing` carries `frames_trimmed`, `frames_silence`, `frames_skipped`,
 `frames_padded`, `frames_shed`, `playout_depth_ms`, `playout_depth_min_ms`,
 `playout_depth_max_ms`, `playout_offset_ms` (the router's target),

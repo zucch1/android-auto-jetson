@@ -1,5 +1,15 @@
 # rtl8822ce-regd-shim — Jetson Wi-Fi regulatory fix
 
+> **Superseded / Fallback Reference:** On the current Jetson target (L4T R39.2.2,
+> kernel `6.8.12-1029-tegra`), this shim is **superseded** by the rebuilt
+> `rtl8822ce` driver (`-DCONFIG_REGD_SRC_FROM_OS -DCONFIG_FORCE_SW_CHANNEL_PLAN`),
+> which enables channel 36 AP directly; both `rtl8822ce-regd-shim.service` and
+> `rtl8822ce-regd-watchdog.service` are disabled on that image (see
+> [docs/jetson-wifi-driver.md](../../../docs/jetson-wifi-driver.md) and
+> [docs/qualification/wireless.md](../../../docs/qualification/wireless.md)).
+> Keep this directory as a fallback/rollback reference for unpatched vendor
+> `rtl8822ce` builds only.
+
 Registers the US regulatory domain on the RTL8822CE's self-managed wiphy — the call
 NVIDIA's vendor driver never makes — and keeps it registered against the driver's
 mode-transition clobbering. Tested on Jetson Orin Nano (kernel `6.8.12-1021-tegra`,

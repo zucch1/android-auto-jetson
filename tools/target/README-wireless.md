@@ -1,11 +1,11 @@
 # Wireless capability probe
 
-This phase is host implementation only. No Jetson or phone has been contacted.
-Run host fixtures with `python3 -B tests/wireless/test_probe.py`,
+Host fixtures run without target contact via `python3 -B tests/wireless/test_probe.py`,
 `python3 -B tests/wireless/test_regulatory.py`, and
 `python3 -B tests/wireless/test_psk.py`. CTest registers six original scenario groups,
 12 regulatory and 6 PSK regressions, `wireless_watchdog` and `wireless_hfp_link_tool`.
-`tests/wireless/assert_coverage.py` requires the first 25 of these names.
+`tests/wireless/assert_coverage.py` requires the first 25 of these names plus
+14 `system_helper` / `wireless_e2e` labeled suites.
 Reports use `aa-wireless-probe/1`.
 Discovery does not imply AP operation or BlueZ registration. Failed capabilities
 are blockers, never pairing, trust, projection, phone-hosted AP, or P2P claims.
@@ -82,7 +82,8 @@ projection. It verifies actual AP type and frequency rather than echoing configu
 BlueZ exports a custom Profile1 and rejecting Agent1, registers both, services the
 event context, then unregisters/disconnects. It never requests default-agent status,
 calls Pair, changes Trusted, or initiates Bluetooth connections. Callback names are
-observations only; behavioral pairing assertions remain deferred to task 36.
+observations only; full behavioral pairing assertions live in the task-36 BlueZ
+suites (`docs/task36-bluez.md`, `system_helper_bluez_*`).
 
 Target qualification is always false in this probe report. Actual target capability
 results and complete protected-path evidence are pending the separate gated window.

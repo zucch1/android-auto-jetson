@@ -75,11 +75,13 @@ phone remain out of scope.
 
 ## Immutable vendor and locked effective patch
 
-All 566 original AASDK files remain pinned by task-2 provenance: 564 are
-retained byte-identical and 2 credential files were deleted by the 2026-10-10
-sanitization record (`third_party/provenance/inventory.json`
-`downstream_patches`), which also records the credential-stripping edit to
-`src/Messenger/Cryptor.cpp`. Staging first
+All 566 original AASDK files remain pinned by task-2 provenance: 562 are
+retained byte-identical, 2 files were sanitized (`src/Messenger/Cryptor.cpp` on
+2026-10-10 to strip embedded credentials and `cert/README.md` on 2026-11-11 to
+correct credential documentation), and 2 credential files (`cert/headunit.crt`,
+`cert/headunit.key`) were deleted by the sanitization record
+(`third_party/provenance/inventory.json` `downstream_patches`), leaving 564
+vendored files. Staging first
 verifies that gate and both patch digests. The existing GoogleTest patch remains
 a unified diff. `deps/patches/aasdk-tls-credentials.patch` is a reviewed JSON
 text-edit recipe (`aa-locked-source-patch/1`) rather than a unified diff: this

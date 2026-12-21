@@ -1,5 +1,24 @@
 # Resource handoff: infotainment lends the Jetson's hardware to Android Auto (#269, #235)
 
+> **Stale / Historical Design Document:** This document records the pre-implementation
+> design written when the receiver contract was at `1.4.0` (before rows 2–9 landed).
+> Many `[V]` `file:line` citations in §1, the §2.6 D-Bus wire sketches (e.g.,
+> `RevokeResource`, `ReleaseAll`, and `ResourceChanged` signatures), and the §7
+> future-work wording are **stale** relative to `main`.
+>
+> **Implementation status:** Rows 2 (installation modes), 3 (grant core, `1.16.0`),
+> 4 (managed session selection, `1.17.0`), 5 (managed screen gate, `1.18.0`, plus
+> `kInputKindBind` `screen.open_token` in `1.21.0`), 6 (managed Wi-Fi, `1.19.0` /
+> helper `1.8.0`), 7 (managed Bluetooth, `1.20.0` / helper `1.9.0`), and 9 (managed
+> sleep, `1.22.0`) have landed; row 8 has experimental host replay
+> (`tests/managed_audio/main.cpp`), leaving production row 8 (audio) and row 10
+> (production enablement).
+>
+> **Normative authorities:** [INTEGRATION-CONTRACT.md](INTEGRATION-CONTRACT.md),
+> [docs/dbus/org.custom.AndroidAutoReceiver1.xml](dbus/org.custom.AndroidAutoReceiver1.xml),
+> [docs/dbus/org.custom.AndroidAutoSystemHelper1.xml](dbus/org.custom.AndroidAutoSystemHelper1.xml),
+> and [installation-modes.md](installation-modes.md).
+
 This is a design. See [installation modes](installation-modes.md) for the row 2 implementation. Each PR that
 implements a part edits `docs/INTEGRATION-CONTRACT.md`, the D-Bus XML, the validators, the reference tools and the
 infotainment checklist together.
