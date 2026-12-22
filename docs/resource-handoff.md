@@ -493,7 +493,7 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 display runs only together with the test grantor. `aa-wired-enrol` is unaffected. The qualification checks get
 managed-mode inputs in row 8.
 
-## 8. Owner questions
+## 8. Settled owner questions
 
 Q2 of the first draft is settled: no-loss is the rule, and a change goes through #247.
 
@@ -508,8 +508,6 @@ dropped, and the uplink once took about 3.5 min to come back (#73).
 [#338](https://github.com/zucch1/android-auto-jetson/issues/338) tracks that slow return. A second Wi-Fi adapter for
 the internet connection stays possible later; the helper would need a check limited to the AP's radio.
 
-**Q4. Should Android Auto voice (the microphone) be in v1?**
-- (a) No, keep the microphone off.
-- (b) Yes. That needs capture ownership, focus and privacy rules, and its own qualification.
-
-HFP call audio stays with infotainment either way. Recommendation: (a).
+**Q4, settled 2026-12-22: the microphone stays off in v1.** Talking to the phone's assistant through the car needs
+capture ownership, focus and privacy rules, and its own qualification, so it comes after v1. The phone's spoken replies
+and guidance still play. HFP call audio stays with infotainment either way.
