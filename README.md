@@ -16,7 +16,7 @@ Coding agents: start with [AGENTS.md](AGENTS.md).
 - **Video:** H.264 by default, plus H.265, VP9 and AV1. Decoding runs in software or on the Jetson's hardware decoder, with an optional zero-copy GPU path.
 - **Audio:** media, guidance and system sounds through PipeWire, kept in sync with the picture.
 - **Input and sensors:** touch and keys, day/night mode, and optionally the car's GPS position.
-- **Phone approval:** a phone must be approved once before it can connect. Unknown phones are refused.
+- **Phone approval:** approve each phone once per transport before it can connect. A phone approved over USB still needs its own wireless approval. Unknown phones are refused.
 - **Control API:** a versioned D-Bus interface for phones, sessions, display and settings.
 
 Android Auto's voice assistant and phone calls have not been qualified.
@@ -68,7 +68,7 @@ flowchart LR
 
 ## Try it without a phone
 
-This plays a recorded 3-second clip through the real control API, video socket, decoder and display. You need Ubuntu 24.04 on x86-64 or ARM64, and the packages listed in [HOST_BUILD.md](docs/HOST_BUILD.md#dependencies).
+This plays a 3-second synthetic test clip, a white dot moving on black, through the real control API, video socket, decoder and display. You need Ubuntu 24.04 on x86-64 or ARM64, and the packages listed in [HOST_BUILD.md](docs/HOST_BUILD.md#dependencies).
 
 **1. Get the code and the one dependency the build won't download.** The build verifies its checksum.
 
@@ -95,15 +95,15 @@ demo="$(mktemp -d)"
 build/host-dev/aa-test-receiver \
   --video-socket "$demo/video.sock" --input-socket "$demo/input.sock" \
   --fixture tests/fixtures/media/h264_720p30_baseline_90f.h264 &
+receiver=$!
+trap 'kill "$receiver"; wait "$receiver"; rm -r -- "$demo"' EXIT
 sleep 1
 build/host-dev/aa-dummy-display --test-only-autostart \
   --video-socket "$demo/video.sock" --input-socket "$demo/input.sock"
-kill %1
-rm -r -- "$demo"
 EOS
 ```
 
-Both programs print one JSON event per line. `video_decode_completed` means a frame was decoded and `video_presented` means it was drawn. Without a screen, run the same path as a test:
+Both programs print one JSON event per line. `video_decode_completed` means a frame was decoded and `video_presented` means it was drawn. The command exits with the display's status, so 0 means the display ran cleanly. Without a screen, run the same path as a test:
 
 ```sh
 ctest --preset host-dev -R '^dummy_display_exec_replay$'
@@ -151,10 +151,25 @@ Only one receiver can run at a time, so stop `aa-receiver.service` first if you 
 
 The service needs setup that the package leaves to you on purpose:
 
-1. Set your country and Wi-Fi settings in `ap.conf`: [access point setup](docs/networkmanager-ap.md).
+1. Set your Wi-Fi interface, country and channel in `ap.conf`: [access point setup](docs/networkmanager-ap.md). Leave the channel out to use 36, which the installed service expects. For 40, 44 or 48, also do step 4.
 2. Allow your user to talk to the root helper: [helper provisioning](docs/system-helper.md#explicit-fail-closed-provisioning-not-installed-by-this-task).
-3. Give the service your credential and enable it: [service files and provisioning](docs/debian-package.md#service-files-and-provisioning).
-4. Approve the phone from your app: [wireless enrolment sequence](docs/INTEGRATION-CONTRACT.md#wireless-enrolment-sequence-srcipccontrolpairingcpp-srcipccontrolcomparisoncpp). There is no terminal tool for wireless approval.
+3. Give the service your credential: [service files and provisioning](docs/debian-package.md#service-files-and-provisioning).
+4. Only if `ap.conf` sets a channel other than 36, give the receiver the same one. The helper refuses a mismatch. Run `systemctl --user edit aa-receiver.service` and add this, with your channel in place of 44:
+
+   ```ini
+   [Service]
+   ExecStart=
+   ExecStart=/usr/bin/aa-wireless-receiver --store-dir %S/android-auto-receiver --pairing-only --ap-channel 44
+   ```
+
+5. Start the root helper first, then the receiver as your own user. The receiver exits if it can't reach the helper.
+
+   ```sh
+   sudo systemctl enable --now aa-system-helper.service
+   systemctl --user enable --now aa-receiver.service
+   ```
+
+6. Approve the phone from your app: [wireless enrolment sequence](docs/INTEGRATION-CONTRACT.md#wireless-enrolment-sequence-srcipccontrolpairingcpp-srcipccontrolcomparisoncpp). There is no terminal tool for wireless approval.
 
 [`tools/deploy/aa-deploy.sh`](docs/deploy.md) installs, upgrades and rolls back the package over SSH. It was written for this project's own car computer and expects a separate project directory on the target; point `--infotainment-dir` at one or use `apt` as above.
 
