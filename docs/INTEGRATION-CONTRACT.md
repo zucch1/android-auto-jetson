@@ -440,7 +440,14 @@ Feature-detect with `ContractSemVer >= 1.23.0` and `resources.mode=managed`.
    which `StartSession(incarnation, "wired", phone_id)` accepts. Approval never
    starts a session by itself. If the store's directory sync fails,
    `ConfirmPhonePairing` returns `Error.NotDurable` and the outcome is
-   `"not_durable"`: never report that as an approval.
+   `"not_durable"`: never report that as an approval. A wired approval whose
+   save is not confirmed authorizes nothing: `ListPhones` and
+   `ListAttachedPhones` leave it out and `StartSession` refuses it with
+   `Error.MalformedRequest`. The receiver retries the directory sync about once
+   a second; once one succeeds the phone counts as saved and appears with
+   `PhonesChanged`. The outcome stays `"not_durable"`. The same gate covers wired
+   records loaded after a receiver restart until its first directory sync
+   succeeds.
 5. **One prompt per attachment.** A no, an expiry, a refused early confirm or a
    not-durable result all settle the attachment: the receiver does not ask again
    until the phone has been absent from its port for about 3 s (unplugged). The
@@ -448,13 +455,21 @@ Feature-detect with `ContractSemVer >= 1.23.0` and `resources.mode=managed`.
    prompt closes it (`PairingClosed`, outcome `"cancelled"`). A request closed
    because the registration ended is not an answer: the next registered consumer
    is asked again.
+6. **Barrier.** Nothing is probed between `ReleaseAll` (or registration loss)
+   and `ResumeGrants`. A probe already running is stopped and reaped, and until
+   then `ReleaseAll` and `GetResources` list `transport` as still revoking, so
+   the release is not reported complete while it holds the USB device. Its
+   attachment is probed again after `ResumeGrants`. A prompt already open stays
+   open, because it holds no device: a yes writes the approval, which
+   `StartSession` cannot use before `ResumeGrants`. No new prompt opens while the
+   barrier is raised.
 
 Limits: the receiver's per-run pairing id budget (`PairingGate::kIssuedBudget`,
 64) bounds prompts until the receiver restarts; the probe switches an unknown
 phone to accessory mode before the owner answers, which the phone may show; and
-a not-durable record stays in the store's memory (as in standalone wired
-enrolment), so the phone can still appear in `ListAttachedPhones`. Production
-managed startup remains disabled until row 10.
+an unconfirmed record stays in the store file, where only the durability gate
+above keeps it from authorizing anything. Production managed startup remains
+disabled until row 10.
 
 #### Managed screen gate and two consumers
 

@@ -207,8 +207,10 @@ Keys: `resources.mode`, `resources.incarnation`, `resources.control`, `resources
 - A never-approved USB phone gets one probe-only wired worker (accessory switch and store check, no session, picture
   or sound). When the store refuses it, the receiver sends the registered consumer a `PairingRequest`, and
   infotainment asks its owner before any projection. A yes is the usual durable `ConfirmPhonePairing`; the phone then
-  appears in `ListAttachedPhones` with an approved `phone_id` for `StartSession`. A no, or no answer, means no further
-  prompt until the phone is unplugged. See
+  appears in `ListAttachedPhones` with an approved `phone_id` for `StartSession`; an approval whose save is not
+  confirmed authorizes nothing until a later directory sync confirms it. A no, or no answer, means no further prompt
+  until the phone is unplugged. No probe runs between `ReleaseAll` and `ResumeGrants`; a running one is stopped and
+  reaped and counts as `transport` until then. See
   [managed wired approval](INTEGRATION-CONTRACT.md#managed-wired-approval) (#455).
 - The supervisor's transport arbitration, wired-first takeover and the legacy wired auto-project path are
   standalone only. In managed mode a running session is replaced only by a new `StartSession` from infotainment.

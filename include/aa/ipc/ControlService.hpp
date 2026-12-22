@@ -504,6 +504,11 @@ public:
     // The recorded outcome ("pending", "approved", "not_durable", ...) of a
     // request, nullopt once it has aged out of the outcome table.
     [[nodiscard]] std::optional<std::string> recorded_pairing_outcome(core::PairingRequestId request) const;
+    // A managed enrolment probe worker holds a USB device (#455). It counts as
+    // transport still unwinding in GetResources and ReleaseAll, so a release
+    // is never reported complete while the probe runs. The supervisor clears
+    // it only after the probe has exited and been reaped.
+    void set_usb_probe_active(bool active) noexcept { usb_probe_active_ = active; }
 
     // GetState / GetCapabilities / Ping (open to every caller). state()
     // reconciles the incumbent owner before snapshotting and can emit the
@@ -667,6 +672,10 @@ private:
     std::vector<PairingOutcomeRecord> pairing_outcomes_{};
     // Requests open_wired_prompt issued (bounded by PairingGate::kIssuedBudget).
     std::vector<core::PairingRequestId> wired_prompts_{};
+    bool usb_probe_active_{false};
+    [[nodiscard]] bool transport_active() const noexcept {
+        return usb_probe_active_ || (projection_policy_ && projection_policy_->active_transport);
+    }
     [[nodiscard]] bool is_wired_prompt(core::PairingRequestId request) const {
         return std::find(wired_prompts_.begin(), wired_prompts_.end(), request) != wired_prompts_.end();
     }

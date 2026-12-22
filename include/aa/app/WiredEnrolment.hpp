@@ -48,6 +48,15 @@
 // forwarded to `after` unchanged; only the wired candidate flow is handled
 // here. The supervisor never closes it.
 //
+// Managed durability gate (#455): a wired approval whose durability is not
+// confirmed authorizes nothing. list_phones() (and with it ListPhones,
+// ListAttachedPhones and StartSession's approval check) leaves out every wired
+// record that is still unconfirmed: the one a not-durable confirm committed,
+// and, until the first directory sync of this process succeeds, every wired
+// record loaded at startup (a restart after a failed sync). Each list_phones()
+// retries the directory sync, at most once per kConfirmRetry after a failure;
+// the first success confirms them all. Standalone (owned policy) is unchanged.
+//
 // Ownership/threading: the store-owner thread (the thread that runs the bus
 // dispatch while no session is active) calls everything, serialized, exactly
 // like PairingPolicy. No internal locks.
@@ -76,6 +85,8 @@ public:
     static constexpr core::Milliseconds kCandidateFreshness{120'000};
     // Directory-sync retries after a committed-but-not-durable approval.
     static constexpr int kDirectorySyncAttempts = 3;
+    // Managed: minimum spacing of directory-sync retries for unconfirmed records.
+    static constexpr core::Milliseconds kConfirmRetry{1'000};
 
     // The outcome of the one confirmed approval: the committed phone and
     // whether its store write is durable (directory sync succeeded).
@@ -92,7 +103,8 @@ public:
     // the same `store`; `after` is usually the same object.
     WiredEnrolment(trust::ApprovedPhoneStore& store, const trust::Clock& clock,
                    trust::PairingPolicy& policy, ipc::PhoneDirectory& after)
-        : store_(store), clock_(clock), policy_(policy), after_(after) {}
+        : store_(store), clock_(clock), policy_(policy), after_(after), managed_(true),
+          loaded_unconfirmed_(true) {}
 
     // Record the captured identity of an attempt admission REFUSED. Fails
     // invalid_argument for an identity with no usable material; fails
@@ -174,6 +186,13 @@ private:
     std::vector<core::PairingRequestId> invalidated_{};
     std::optional<Completion> completion_{};
     bool open_{true};
+    // Managed durability gate (see above). Mutable: list_phones() is const
+    // but confirms durability lazily.
+    [[nodiscard]] bool confirm_durability() const;
+    bool managed_{false};
+    mutable bool loaded_unconfirmed_{false};
+    mutable std::vector<core::PhoneId> unconfirmed_{};
+    mutable std::optional<core::Nanoseconds> last_failed_sync_{};
 };
 
 } // namespace aa::app

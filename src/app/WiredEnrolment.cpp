@@ -31,7 +31,25 @@ void WiredEnrolment::untrack(core::PairingRequestId request) {
     std::erase_if(requests_, [request](const Request& entry) { return entry.id == request; });
 }
 
+bool WiredEnrolment::confirm_durability() const {
+    if (!loaded_unconfirmed_ && unconfirmed_.empty()) return true;
+    const auto now = clock_.now();
+    if (last_failed_sync_ &&
+        now.count - last_failed_sync_->count < core::to_nanoseconds(kConfirmRetry).count) {
+        return false;
+    }
+    if (store_.sync_directory()) {
+        loaded_unconfirmed_ = false;
+        unconfirmed_.clear();
+        last_failed_sync_.reset();
+        return true;
+    }
+    last_failed_sync_ = now;
+    return false;
+}
+
 core::Result<void> WiredEnrolment::forget(core::PhoneId phone) {
+    std::erase(unconfirmed_, phone);
     if (!open_) return after_.forget(phone);
     auto forgotten = policy_.forget(phone);
     for (const auto request : policy_.take_invalidated_pairings()) {
@@ -42,7 +60,19 @@ core::Result<void> WiredEnrolment::forget(core::PhoneId phone) {
 }
 
 core::Result<std::vector<std::map<std::string, std::string>>> WiredEnrolment::list_phones() const {
-    return open_ ? trust::list_approved_phones(store_) : after_.list_phones();
+    if (!open_) return after_.list_phones();
+    auto rows = trust::list_approved_phones(store_);
+    if (!managed_ || !rows || confirm_durability()) return rows;
+    std::erase_if(rows.value(), [&](const auto& row) {
+        const auto transport = row.find("transport");
+        if (transport == row.end() || transport->second != "wired") return false;
+        if (loaded_unconfirmed_) return true;
+        const auto id = row.find("phone_id");
+        return id == row.end() || std::any_of(unconfirmed_.begin(), unconfirmed_.end(), [&](auto phone) {
+                   return std::to_string(phone.value) == id->second;
+               });
+    });
+    return rows;
 }
 
 std::optional<helper::RevocationV1> WiredEnrolment::take_revocation_v1() {
@@ -110,6 +140,10 @@ core::Result<core::PhoneId> WiredEnrolment::pairing_confirmed(core::PairingReque
         }
     }
     completion_ = Completion{*committed, false};
+    if (managed_) {
+        unconfirmed_.push_back(*committed);
+        last_failed_sync_ = clock_.now();
+    }
     return approved;
 }
 

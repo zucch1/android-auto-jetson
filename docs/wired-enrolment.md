@@ -111,7 +111,13 @@ directory is this same `app::WiredEnrolment`, sharing the supervisor's
 `PairingPolicy`. The receiver opens the request itself and emits
 `PairingRequest`; steps 3 to 7 above then apply unchanged. `RequestAddPhone` is
 refused in managed mode. A no, an expiry or a not-durable result suppresses
-further prompts until the phone is unplugged. See
+further prompts until the phone is unplugged. Unlike standalone, where the
+receiver exits on a not-durable approval, the managed directory keeps running,
+so it leaves every wired record whose save is unconfirmed out of `ListPhones`
+(and so out of `ListAttachedPhones` and `StartSession`). It retries the
+directory sync about once a second until one succeeds. Records loaded at
+startup wait for the process's first successful sync. No probe runs between
+`ReleaseAll` and `ResumeGrants`. See
 [managed wired approval](INTEGRATION-CONTRACT.md#managed-wired-approval).
 
 Wireless trust is unchanged. Wireless enrolment keeps its numeric-comparison

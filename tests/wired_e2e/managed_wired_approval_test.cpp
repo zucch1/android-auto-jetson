@@ -100,6 +100,8 @@ struct Fixture final {
     bool probe_running{};
     std::string probe_port{};
     bool probe_finds_nothing{};
+    bool probe_hangs{};
+    unsigned probe_stops{};
     unsigned worker_starts{};
     bool worker_running{};
     unsigned wireless_runs{};
@@ -149,6 +151,7 @@ struct Fixture final {
                   return true;
               },
               [this]() -> std::optional<std::optional<trust::WiredIdentity>> {
+                  if (probe_running && probe_hangs) return std::nullopt;
                   if (probe_running) {
                       // One turn later the scripted worker has switched the
                       // phone and admission has refused it.
@@ -157,7 +160,13 @@ struct Fixture final {
                   }
                   return finish_probe();
               },
-              [this] { probe_running = false; },
+              [this] {
+                  // Killed and reaped: it reports nothing.
+                  if (probe_running) ++probe_stops;
+                  probe_running = false;
+                  probe_hangs = false;
+                  probe_port.clear();
+              },
               [this](const trust::WiredIdentity& identity) { return enrolment.note_refused(identity).has_value(); },
           }, fast_policy()) {
         EXPECT_TRUE(store.load().has_value());
@@ -410,6 +419,171 @@ TEST(ManagedWiredApproval, ApprovalNotConfirmedDurableIsNeverSuccess) {
     f.expect_nothing_started();
 }
 
+// Review of #460 P1: the not-durable record is still in the store, but while
+// its durability is unconfirmed it authorizes nothing: not listed, not
+// attached, refused by StartSession. Once a later directory sync succeeds it
+// counts as saved.
+TEST(ManagedWiredApproval, UnconfirmedApprovalAuthorizesNothingUntilASaveIsConfirmed) {
+    Fixture f;
+    std::filesystem::create_directories(f.dir.file().parent_path());
+    std::filesystem::permissions(f.dir.file().parent_path(), std::filesystem::perms::owner_all);
+    f.prepare();
+    const auto request = f.prompted();
+    ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
+    aa::core::PhoneId phone{};
+    {
+        const ttest::faults::ScopedFault fault{ttest::faults::Fault::dir_fsync};
+        ASSERT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+        ASSERT_EQ(f.store.phones().size(), 1U);  // committed, kept in memory
+        phone = f.store.phones()[0].phone_id;
+        for (int round = 0; round < 3; ++round) {
+            f.step(2);
+            const auto attached = f.service.list_attached_phones(f.owner);
+            ASSERT_TRUE(attached);
+            EXPECT_TRUE(attached.value().empty());
+            const auto listed = f.service.list_phones(f.owner);
+            ASSERT_TRUE(listed);
+            EXPECT_TRUE(listed.value().empty());
+            const auto started = f.service.start_session(f.owner, 42, "wired", phone);
+            ASSERT_FALSE(started);
+            EXPECT_EQ(started.error().code(), ErrorCode::ipc_malformed_request);
+            f.advance(2s);  // past the retry spacing: the next list retries the sync
+        }
+    }
+    f.step(2);
+    f.expect_nothing_started();
+    // The fault is gone: the next retry confirms the save.
+    f.advance(2s);
+    f.step(2);
+    const auto attached = f.service.list_attached_phones(f.owner);
+    ASSERT_TRUE(attached);
+    ASSERT_EQ(attached.value().size(), 1U);
+    EXPECT_EQ(attached.value()[0].at("phone_id"), std::to_string(phone.value));
+    ASSERT_TRUE(f.service.start_session(f.owner, 42, "wired", phone));
+    f.step();
+    EXPECT_EQ(f.worker_starts, 1U);
+    EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "not_durable");  // never rewritten
+}
+
+// After a restart the managed directory does not trust wired records it loaded
+// until one directory sync succeeds; standalone enrolment is unchanged.
+TEST(ManagedWiredApproval, RestartLoadedRecordsWaitForAConfirmedSave) {
+    ttest::TempStoreDir dir;
+    std::filesystem::create_directories(dir.file().parent_path());
+    std::filesystem::permissions(dir.file().parent_path(), std::filesystem::perms::owner_all);
+    {
+        trust::ApprovedPhoneStore first{dir.file()};
+        ASSERT_TRUE(first.load());
+        ASSERT_TRUE(first.approve(trust::TransportIdentity{kPhone}));
+    }
+    trust::ApprovedPhoneStore store{dir.file()};
+    ASSERT_TRUE(store.load());
+    ttest::ManualClock clock{};
+    trust::PairingPolicy policy{store, clock};
+    aa::app::WiredEnrolment managed{store, clock, policy, policy};
+    ipc::test::RecordingPhoneDirectory after{};
+    aa::app::WiredEnrolment standalone{store, clock, after};
+    {
+        const ttest::faults::ScopedFault fault{ttest::faults::Fault::dir_fsync};
+        const auto rows = managed.list_phones();
+        ASSERT_TRUE(rows);
+        EXPECT_TRUE(rows.value().empty());
+        const auto unchanged = standalone.list_phones();
+        ASSERT_TRUE(unchanged);
+        EXPECT_EQ(unchanged.value().size(), 1U);
+    }
+    clock.advance(aa::core::Milliseconds{2'000});
+    const auto rows = managed.list_phones();
+    ASSERT_TRUE(rows);
+    ASSERT_EQ(rows.value().size(), 1U);
+    EXPECT_EQ(rows.value()[0].at("transport"), "wired");
+}
+
+// Review of #460 P2: nothing probes between ReleaseAll and ResumeGrants, a
+// running probe is stopped and reaped, and the release is not reported
+// complete while it still runs.
+TEST(ManagedWiredApproval, ReleaseAllStopsAndFencesProbesUntilResumeGrants) {
+    Fixture f;
+    f.prepare();
+    f.probe_hangs = true;
+    f.plug();
+    f.step();
+    ASSERT_EQ(f.probes.size(), 1U);
+    ASSERT_TRUE(f.probe_running);
+    const auto released = f.service.release_all(f.owner, 42, 5000, "sleep");
+    ASSERT_TRUE(released);
+    EXPECT_NE(released.value().at("outcome"), "released");
+    EXPECT_NE(released.value().at("revoking").find("transport"), std::string::npos);
+    f.step();
+    EXPECT_FALSE(f.probe_running);
+    EXPECT_EQ(f.probe_stops, 1U);
+    const auto after = f.service.get_resources(f.owner);
+    ASSERT_TRUE(after);
+    EXPECT_EQ(after.value().at("barrier.outcome"), "released");
+    // Raised barrier: no probe, however long the phone stays.
+    f.step(5);
+    f.advance(10s);
+    f.step(5);
+    EXPECT_EQ(f.probes.size(), 1U);
+    EXPECT_TRUE(f.requests().empty());
+    const auto barrier = std::stoull(released.value().at("barrier"));
+    ASSERT_TRUE(f.service.resume_grants(f.owner, 42, barrier));
+    f.step(3);
+    EXPECT_EQ(f.probes.size(), 2U);
+    EXPECT_EQ(f.requests().size(), 1U);
+    f.expect_nothing_started();
+}
+
+TEST(ManagedWiredApproval, OpenPromptSurvivesReleaseAllButNoNewPromptOpens) {
+    Fixture f;
+    f.prepare();
+    const auto request = f.prompted();
+    f.devices["1-3"] = Device{"18d1", "4ee7", "OTHERFIXTURE", "x", "y"};
+    const auto released = f.service.release_all(f.owner, 42, 5000, "sleep");
+    ASSERT_TRUE(released);
+    EXPECT_EQ(released.value().at("outcome"), "released");
+    f.step(5);
+    EXPECT_EQ(f.probes.size(), 1U);  // 1-3 waits for ResumeGrants
+    EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "pending");
+    // A yes during the barrier only writes the approval; nothing can start.
+    ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
+    ASSERT_TRUE(f.service.confirm_phone_pairing(f.owner, request));
+    f.step(2);
+    const auto phone = f.store.phones().at(0).phone_id;
+    EXPECT_FALSE(f.service.start_session(f.owner, 42, "wired", phone));
+    f.expect_nothing_started();
+    ASSERT_TRUE(f.service.resume_grants(f.owner, 42, std::stoull(released.value().at("barrier"))));
+    f.step(3);
+    EXPECT_EQ(f.probes.size(), 2U);
+    EXPECT_TRUE(f.service.start_session(f.owner, 42, "wired", phone));
+}
+
+TEST(ManagedWiredApproval, ConsumerLossAndShutdownStopARunningProbe) {
+    Fixture f;
+    f.prepare();
+    f.probe_hangs = true;
+    f.plug();
+    f.step();
+    ASSERT_TRUE(f.probe_running);
+    ASSERT_TRUE(f.service.unregister_consumer(f.owner));
+    f.step();
+    EXPECT_FALSE(f.probe_running);
+    EXPECT_EQ(f.probe_stops, 1U);
+
+    Fixture g;
+    g.prepare();
+    g.probe_hangs = true;
+    g.plug();
+    g.step();
+    ASSERT_TRUE(g.probe_running);
+    g.supervisor.stop_approval();
+    EXPECT_FALSE(g.probe_running);
+    EXPECT_EQ(g.probe_stops, 1U);
+    const auto resources = g.service.get_resources(g.owner);
+    ASSERT_TRUE(resources);
+    EXPECT_EQ(resources.value().at("barrier.outcome"), "released");
+}
+
 TEST(ManagedWiredApproval, NothingIsApprovedOrStartedWithoutAnAnswer) {
     Fixture f;
     f.prepare();
@@ -491,6 +665,12 @@ TEST(ManagedWiredApproval, ConsumerLossIsNotAnAnswerAndTheNextConsumerIsAsked) {
     EXPECT_EQ(f.requests().size(), 1U);  // nobody to ask
     EXPECT_EQ(f.supervisor.approval_phase("1-2"), wr::Supervisor::ApprovalPhase::candidate);
     ASSERT_TRUE(f.service.register_consumer(f.owner, f.name));
+    // A new registration starts behind the barrier: no prompt before ResumeGrants.
+    f.step(2);
+    EXPECT_EQ(f.requests().size(), 1U);
+    const auto resources = f.service.get_resources(f.owner);
+    ASSERT_TRUE(resources);
+    ASSERT_TRUE(f.service.resume_grants(f.owner, 42, std::stoull(resources.value().at("barrier"))));
     f.step(2);
     ASSERT_EQ(f.requests().size(), 2U);
     EXPECT_NE(f.requests().back(), first);

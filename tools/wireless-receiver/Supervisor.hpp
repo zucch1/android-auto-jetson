@@ -346,11 +346,8 @@ public:
         return found->second.phase;
     }
 
-    // Ends a running probe (the supervisor is stopping).
-    void stop_approval() {
-        if (probing_ && ports_.stop_probe) ports_.stop_probe();
-        probing_.reset();
-    }
+    // Ends a running probe (the supervisor is stopping). stop_probe reaps it.
+    void stop_approval() { end_probe(); }
 
 private:
     void scan_managed_usb() {
@@ -392,12 +389,31 @@ private:
     //      with its approved phone_id, ready for StartSession.
     //   4. A request closed because the consumer went away is not an answer:
     //      the next registered consumer is asked again.
+    //   5. Nothing probes between ReleaseAll (or registration loss, which raises
+    //      the barrier too) and ResumeGrants. A running probe is stopped and
+    //      reaped at once and its attachment forgotten, so it is probed again
+    //      after ResumeGrants; until it has been reaped it counts as transport
+    //      in the release summary. A prompt already open stays open: it holds
+    //      no device, and a yes only writes the approval, which StartSession
+    //      cannot use before ResumeGrants. No new prompt opens meanwhile.
+    void end_probe() {
+        if (!probing_) return;
+        if (ports_.stop_probe) ports_.stop_probe();
+        if (ports_.poll_probe) (void)ports_.poll_probe();
+        watched_.erase(*probing_);
+        probing_.reset();
+        ports_.service().set_usb_probe_active(false);
+    }
+
     void tick_approval(Clock::time_point time) {
         if (!ports_.scan_unknown_wired || !ports_.start_probe || !ports_.poll_probe ||
             !ports_.note_candidate) {
             return;
         }
         auto& service = ports_.service();
+        const auto* grants = service.resource_grants();
+        const bool fenced = !grants || grants->barrier_raised() || !service.registered_consumer().value;
+        if (fenced) end_probe();
         const auto unknown = ports_.scan_unknown_wired();
         if (probing_) {
             auto& entry = watched_[*probing_];
@@ -424,6 +440,7 @@ private:
                 }
                 entry.absent_since.reset();
                 probing_.reset();
+                service.set_usb_probe_active(false);
             }
         }
         // Presence: an attachment ends once its port has held none of its
@@ -457,7 +474,7 @@ private:
                                   ? ApprovalPhase::candidate
                                   : ApprovalPhase::settled;
             }
-            if (entry.phase == ApprovalPhase::candidate && consumer.value && !entry.absent_since &&
+            if (entry.phase == ApprovalPhase::candidate && !fenced && !entry.absent_since &&
                 ports_.note_candidate(*entry.identity)) {
                 if (const auto request = service.open_wired_prompt()) {
                     entry.phase = ApprovalPhase::prompting;
@@ -466,16 +483,19 @@ private:
                 }
             }
         }
-        if (probing_ || !consumer.value) return;
+        if (probing_ || fenced) return;
         for (const auto& device : unknown) {
             if (watched_.contains(device.port)) continue;
             Watched entry{};
             entry.fingerprints.push_back(device.fingerprint);
             entry.started = time;
+            // Counted before the spawn, so no release in between misses it.
+            service.set_usb_probe_active(true);
             if (ports_.start_probe(device.port)) {
                 probing_ = device.port;
             } else {
                 entry.phase = ApprovalPhase::no_candidate;
+                service.set_usb_probe_active(false);
                 ports_.report("wired enrolment probe", ErrorCode::transport_unavailable);
             }
             watched_.emplace(device.port, std::move(entry));
