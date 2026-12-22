@@ -17,6 +17,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
@@ -48,6 +49,9 @@ struct ArbitrationPolicy final {
     unsigned wired_attempts{3};
     std::chrono::milliseconds absent_reset{3'000};
     std::chrono::milliseconds scan_interval{250};
+    // Managed wired approval (#455): an enrolment probe that has not ended by
+    // then is stopped and counts as finding no candidate.
+    std::chrono::milliseconds probe_timeout{20'000};
 };
 
 class TransportArbiter final {
@@ -203,6 +207,16 @@ struct SupervisorPorts final {
     // apply now ticks (review of #356 rounds 7 to 9); returns false while
     // statuses stay queued.
     std::function<bool()> worker_status{};
+    // Managed wired approval (#455). Leave all empty to turn it off.
+    // USB devices on numeric ports that match no approved phone.
+    std::function<std::vector<UnknownWired>()> scan_unknown_wired{};
+    // Spawns the enrolment probe for one port. False: not started.
+    std::function<bool(const std::string&)> start_probe{};
+    // nullopt while the probe runs; then the identity it refused, if any.
+    std::function<std::optional<std::optional<trust::WiredIdentity>>()> poll_probe{};
+    std::function<void()> stop_probe{};
+    // Makes `identity` the directory's wired candidate (WiredEnrolment::note_refused).
+    std::function<bool(const trust::WiredIdentity&)> note_candidate{};
 };
 
 class Supervisor final {
@@ -323,6 +337,21 @@ public:
     [[nodiscard]] const TransportArbiter& arbiter() const noexcept { return arbiter_; }
     [[nodiscard]] const std::optional<WiredCandidate>& wired() const noexcept { return wired_; }
 
+    // Managed wired approval (#455): what the supervisor tracks per USB port
+    // whose device matches no approved phone. Exposed for tests.
+    enum class ApprovalPhase { probing, no_candidate, candidate, prompting, settled };
+    [[nodiscard]] std::optional<ApprovalPhase> approval_phase(const std::string& port) const {
+        const auto found = watched_.find(port);
+        if (found == watched_.end()) return std::nullopt;
+        return found->second.phase;
+    }
+
+    // Ends a running probe (the supervisor is stopping).
+    void stop_approval() {
+        if (probing_ && ports_.stop_probe) ports_.stop_probe();
+        probing_.reset();
+    }
+
 private:
     void scan_managed_usb() {
         const auto time = now();
@@ -332,6 +361,126 @@ private:
         std::vector<core::PhoneId> phones;
         for (const auto& candidate : attached_) phones.push_back(candidate.phone);
         ports_.service().observe_phones(ipc::ProjectionTransport::wired, std::move(phones));
+        tick_approval(time);
+    }
+
+    struct Watched final {
+        ApprovalPhase phase{ApprovalPhase::probing};
+        // Device fingerprints that count as this same attachment: the one the
+        // probe saw, then the phone's native and accessory-mode descriptors.
+        std::vector<std::string> fingerprints{};
+        std::optional<trust::WiredIdentity> identity{};
+        core::PairingRequestId request{};
+        core::ConsumerId consumer{};
+        Clock::time_point started{};
+        std::optional<Clock::time_point> absent_since{};
+    };
+
+    // Managed wired approval (#455). A never-approved USB phone reaches the
+    // registered consumer as a receiver-opened pairing request; nothing here
+    // approves, selects or starts anything.
+    //   1. A device that matches no approved phone gets one enrolment probe
+    //      (one at a time, only while a consumer is registered). The probe
+    //      worker switches it to accessory mode and reports the identity
+    //      admission refused; no session, picture or sound.
+    //   2. The identity becomes the directory's candidate and the consumer
+    //      gets PairingRequest (ControlService::open_wired_prompt).
+    //   3. Any answer, or no answer before the request expires, settles the
+    //      attachment: no further prompt until the device has been absent for
+    //      `absent_reset` (unplugged). "Yes" approves through the usual durable
+    //      ConfirmPhonePairing; the next scan then lists the phone as attached
+    //      with its approved phone_id, ready for StartSession.
+    //   4. A request closed because the consumer went away is not an answer:
+    //      the next registered consumer is asked again.
+    void tick_approval(Clock::time_point time) {
+        if (!ports_.scan_unknown_wired || !ports_.start_probe || !ports_.poll_probe ||
+            !ports_.note_candidate) {
+            return;
+        }
+        auto& service = ports_.service();
+        const auto unknown = ports_.scan_unknown_wired();
+        if (probing_) {
+            auto& entry = watched_[*probing_];
+            auto polled = ports_.poll_probe();
+            if (!polled && time - entry.started >= arbiter_.policy().probe_timeout) {
+                if (ports_.stop_probe) ports_.stop_probe();
+                polled = ports_.poll_probe();
+                if (!polled) polled = std::optional<trust::WiredIdentity>{};
+            }
+            if (polled) {
+                const auto& candidate = *polled;
+                if (candidate && candidate->port_context == *probing_ &&
+                    trust::validated_wired_phone_key(*candidate)) {
+                    entry.identity = *candidate;
+                    entry.phase = ApprovalPhase::candidate;
+                    entry.fingerprints.push_back(usb_fingerprint(candidate->usb_vendor_id,
+                                                                 candidate->usb_product_id,
+                                                                 candidate->usb_serial));
+                    for (const auto* product : {"2d00", "2d01"}) {
+                        entry.fingerprints.push_back(usb_fingerprint("18d1", product, candidate->aoa_serial));
+                    }
+                } else {
+                    entry.phase = ApprovalPhase::no_candidate;
+                }
+                entry.absent_since.reset();
+                probing_.reset();
+            }
+        }
+        // Presence: an attachment ends once its port has held none of its
+        // devices for absent_reset (the probe's own re-enumeration is shorter).
+        for (auto it = watched_.begin(); it != watched_.end();) {
+            auto& entry = it->second;
+            const bool present = probing_ == it->first ||
+                std::any_of(unknown.begin(), unknown.end(), [&](const auto& device) {
+                    return device.port == it->first &&
+                           std::find(entry.fingerprints.begin(), entry.fingerprints.end(),
+                                     device.fingerprint) != entry.fingerprints.end();
+                });
+            if (present) {
+                entry.absent_since.reset();
+            } else if (!entry.absent_since) {
+                entry.absent_since = time;
+            } else if (time - *entry.absent_since >= arbiter_.policy().absent_reset) {
+                if (entry.phase == ApprovalPhase::prompting) service.close_wired_prompt(entry.request);
+                it = watched_.erase(it);
+                continue;
+            }
+            ++it;
+        }
+        const auto consumer = service.registered_consumer();
+        for (auto& [port, entry] : watched_) {
+            if (entry.phase == ApprovalPhase::prompting) {
+                const auto outcome = service.recorded_pairing_outcome(entry.request);
+                if (outcome && *outcome == "pending") continue;
+                // Closed by consumer loss, not by an answer: ask the next consumer.
+                entry.phase = outcome && *outcome == "cancelled" && consumer != entry.consumer
+                                  ? ApprovalPhase::candidate
+                                  : ApprovalPhase::settled;
+            }
+            if (entry.phase == ApprovalPhase::candidate && consumer.value && !entry.absent_since &&
+                ports_.note_candidate(*entry.identity)) {
+                if (const auto request = service.open_wired_prompt()) {
+                    entry.phase = ApprovalPhase::prompting;
+                    entry.request = request.value();
+                    entry.consumer = consumer;
+                }
+            }
+        }
+        if (probing_ || !consumer.value) return;
+        for (const auto& device : unknown) {
+            if (watched_.contains(device.port)) continue;
+            Watched entry{};
+            entry.fingerprints.push_back(device.fingerprint);
+            entry.started = time;
+            if (ports_.start_probe(device.port)) {
+                probing_ = device.port;
+            } else {
+                entry.phase = ApprovalPhase::no_candidate;
+                ports_.report("wired enrolment probe", ErrorCode::transport_unavailable);
+            }
+            watched_.emplace(device.port, std::move(entry));
+            break;
+        }
     }
 
     std::optional<int> step_managed() {
@@ -509,6 +658,8 @@ private:
     std::optional<WiredCandidate> last_wired_{};
     Clock::time_point next_scan_{};
     bool restart_requested_{};
+    std::map<std::string, Watched> watched_{};
+    std::optional<std::string> probing_{};
 };
 
 } // namespace aa::wireless_receiver

@@ -7,7 +7,8 @@
 > future-work wording are **stale** relative to `main`.
 >
 > **Implementation status:** Rows 2 (installation modes), 3 (grant core, `1.16.0`),
-> 4 (managed session selection, `1.17.0`), 5 (managed screen gate, `1.18.0`, plus
+> 4 (managed session selection, `1.17.0`, with managed wired approval of a never-approved
+> USB phone in `1.23.0`, #455), 5 (managed screen gate, `1.18.0`, plus
 > `kInputKindBind` `screen.open_token` in `1.21.0`), 6 (managed Wi-Fi, `1.19.0` /
 > helper `1.8.0`), 7 (managed Bluetooth, `1.20.0` / helper `1.9.0`), and 9 (managed
 > sleep, `1.22.0`) have landed; row 8 has experimental host replay
@@ -203,6 +204,12 @@ Keys: `resources.mode`, `resources.incarnation`, `resources.control`, `resources
   uses (`wifi` and `bluetooth` for wireless).
 - Device detection never starts anything. A USB attach or an observed Bluetooth peer only updates
   `ListAttachedPhones` and emits `PhonesChanged`.
+- A never-approved USB phone gets one probe-only wired worker (accessory switch and store check, no session, picture
+  or sound). When the store refuses it, the receiver sends the registered consumer a `PairingRequest`, and
+  infotainment asks its owner before any projection. A yes is the usual durable `ConfirmPhonePairing`; the phone then
+  appears in `ListAttachedPhones` with an approved `phone_id` for `StartSession`. A no, or no answer, means no further
+  prompt until the phone is unplugged. See
+  [managed wired approval](INTEGRATION-CONTRACT.md#managed-wired-approval) (#455).
 - The supervisor's transport arbitration, wired-first takeover and the legacy wired auto-project path are
   standalone only. In managed mode a running session is replaced only by a new `StartSession` from infotainment.
 - With no phone named, AA waits. It never falls back to the first or the only phone observed.
@@ -294,7 +301,7 @@ The infotainment repository already runs two processes [V]: `infotainmentd` (per
 | Standalone (today) | Managed |
 |---|---|
 | Helper is the default agent and keeps the adapter quiet | No AA agent and no quiet path anywhere. Infotainment's agent owns pairing. It also authorizes the AA service UUID for adopted phones. The helper keeps its exact-identity check on every RFCOMM connection to its profile. |
-| AA pairing window and comparison | Refused. Wired enrolment (no Bluetooth) is unchanged. |
+| AA pairing window and comparison | Refused, and so is `RequestAddPhone`. Wired approval needs no Bluetooth: the receiver opens the request itself for a refused never-approved USB phone ([managed wired approval](INTEGRATION-CONTRACT.md#managed-wired-approval), #455). The supervised worker runs with `--no-bus`, so its probe mode hands the refused identity to the supervisor over the private worker channel. |
 | `PollPeerV1` (unnamed, standalone only) or `PollNamedPeerV1` (the phone the receiver names) (#244) | The helper observes only the phone named in `StartSession` (as `PollNamedPeerV1` does) and ignores every other device. |
 
 **These prohibitions stay literal (#136, #160).** AA never calls `Connect`, `ConnectProfile`, `Disconnect`,
@@ -490,7 +497,8 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 | 10 | Allow managed in production | — | Full managed run with infotainment |
 
 **Reference tools.** Standalone, the default, keeps every tool and runbook as it is. In managed mode the reference
-display runs only together with the test grantor. `aa-wired-enrol` is unaffected. The qualification checks get
+display runs only together with the test grantor. `aa-wired-enrol` is for standalone `aa-wired-receiver --wired-enrolment`
+only: in managed mode the receiver opens the wired request itself (#455), and `RequestAddPhone` is refused. The qualification checks get
 managed-mode inputs in row 8.
 
 ## 8. Settled owner questions

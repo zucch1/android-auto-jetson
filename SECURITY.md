@@ -89,7 +89,7 @@ projection TCP port from non-AP interfaces, permits only client DHCP (UDP
 on that interface, and drops forwarding to and from it.
 
 The receiver checks the session UID and registered consumer's D-Bus identity
-for consumer-authorized operations (contract `1.22.0`), including
+for consumer-authorized operations (contract `1.23.0`), including
 `SetNavigationFocus`, `GetNavigationFocus`,
 `StartProjection`, `SetProjectionMode`, `SetTransportEnabled`,
 `StopProjection`, `RequestAddPhone`, `ListPhones`, `ForgetPhone`,

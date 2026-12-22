@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.22.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.23.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -184,7 +184,11 @@
       <arg name="operator_override" type="b" direction="in"/>
     </method>
 
-    <!-- One-time pairing request id awaiting ConfirmPhonePairing. -->
+    <!-- One-time pairing request id awaiting ConfirmPhonePairing. Since
+         1.23.0, in managed mode the receiver also emits it unrequested when
+         its enrolment probe refuses a never-approved USB phone (managed
+         wired approval, #455); the registered consumer answers it like its
+         own. Carries only the request id. -->
     <signal name="PairingRequest">
       <arg name="request_id" type="t"/>
     </signal>

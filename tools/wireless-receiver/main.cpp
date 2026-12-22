@@ -9,6 +9,7 @@
 #include "WirelessStartup.hpp"
 #include "../day_night_event.hpp"
 #include "../screen_description.hpp"
+#include <aa/app/WiredEnrolment.hpp>
 #include <aa/ipc/DayNightSettings.hpp>
 #include <aa/ipc/DisplaySettings.hpp>
 #include <aa/ipc/LiveApply.hpp>
@@ -239,7 +240,7 @@ struct ProjectionSockets final {
 };
 
 int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper::BusClient& helper,
-                app::WirelessReceiver& receiver, ipc::PairingIdSource& ids, ipc::PhoneDirectory& phones,
+                app::WirelessReceiver& receiver, ipc::PairingIdSource& ids, trust::PairingPolicy& phones,
                 Runtime::Clock::time_point deadline, DiagnosticOutput& diagnostic_output,
                 const ipc::ResourceModePolicy& mode_policy) {
     WirelessAudioLifecycle wireless_audio;
@@ -392,8 +393,17 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     ManagedWifi wifi{helper};
     ManagedBluetooth bluetooth{helper};
     ManagedResourceHooks resource_hooks{&wifi, &bluetooth};
+    // Managed wired approval (#455): in managed mode the directory also holds
+    // the wired candidate the enrolment probe refused. It shares `phones` (and
+    // with it the store binding); standalone keeps `phones` alone.
+    trust::SteadyClock enrolment_clock{};
+    app::WiredEnrolment managed_enrolment{store, enrolment_clock, phones, phones};
+    const bool managed_mode = mode_policy.mode == ipc::ResourceMode::managed;
+    ipc::PhoneDirectory& directory =
+        managed_mode ? static_cast<ipc::PhoneDirectory&>(managed_enrolment) : phones;
+    WiredWorker probe;
     auto bus = ipc::ControlBusService::start({ipc::current_uid(), true, mode_policy},
-        {ids, phones, &receiver.confirmation(),
+        {ids, directory, &receiver.confirmation(),
          projection_idr_gate(receiver, wired), &policy, {}, &margins, true, &day_night, &resource_hooks});
     if (!bus) {
         report("session control bus", bus.error().code());
@@ -601,6 +611,16 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
                                            bus.value().service().report_screen_receiver_retired(paused_generation);
                                        }}, Supervisor::Clock::now());
         },
+        [&] {
+            return wired_available && managed_mode ? find_unknown_wired(store.phones())
+                                                   : std::vector<UnknownWired>{};
+        },
+        [&](const std::string& port) { return probe.start_probe(wired_executable, port, store_path); },
+        [&] { return probe.poll_probe(); },
+        [&] { (void)probe.stop(); },
+        [&](const trust::WiredIdentity& identity) {
+            return managed_mode && managed_enrolment.note_refused(identity).has_value();
+        },
     }};
     supervisor_ptr = &supervisor;
     log_line("{\"event\":\"ready\",\"state\":\"pairing_only\"}");
@@ -615,10 +635,12 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
             (sockets && sockets->video_broker.has_pending_handshake(sockets->video)) ? 5 : 50;
         const core::Milliseconds wait{std::clamp<std::int64_t>(remaining, 0, slice_cap)};
         if (const auto exit = supervisor.step(wait)) {
+            supervisor.stop_approval();
             wired.stop();
             return *exit;
         }
     }
+    supervisor.stop_approval();
     wired.stop();
     bus.value().service().shutdown();
     log_line("{\"event\":\"stopping\"}");

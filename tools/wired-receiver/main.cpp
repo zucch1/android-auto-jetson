@@ -6,6 +6,7 @@
 #include "../video_capabilities.hpp"
 #include "../video_handoff.hpp"
 #include "../video_profile_status.hpp"
+#include "../wired_enrol_candidate.hpp"
 #include "../screen_description.hpp"
 //
 // Wired end-to-end receiver entry point (task 30 phase-B harness driver): the
@@ -494,6 +495,44 @@ std::string live_ui_config_event(aa::channels::AvSink::UiConfigEvent event,
 // admission: a committed-but-not-durable approval admits in memory yet is not
 // a completed enrolment (#141 B2), so it logs wired_enrolment_not_durable and
 // exits 1.
+// Managed wired approval (#455): the supervisor's enrolment probe. Switch the
+// phone on `port` to accessory mode, let the store decide, and stop. Nothing
+// here starts a session, opens audio or video, or touches the bus. A refused
+// identity goes to the supervisor over fd 3 (never to a log); an admitted phone
+// is left for a StartSession worker. Exit 3: refused and reported; 0: admitted;
+// 1: no candidate (not an AOA phone, I/O failure, timeout).
+int run_enrol_probe(const std::string &port, const aa::trust::ApprovedPhoneStore &store) {
+    if (!aa::tools::validate_video_handoff_fd(3)) {
+        log_line("{\"event\":\"err\",\"detail\":\"socket\"}");
+        return 1;
+    }
+    aa::transport::UsbDeviceSelector selector{};
+    selector.port_context = port;
+    const aa::transport::AoaAccessoryInfo accessory{};
+    const auto redacted_port = aa::diagnostics::redact_identifier(port);
+    log_line("{\"event\":\"enrol_probe\",\"port\":\"" + redacted_port + "\"}");
+    aa::trust::WiredIdentity attempted{};
+    aa::core::CancellationSource stop;
+    auto watch_shutdown = cancel_open_on_shutdown(stop);
+    aa::core::Deadline budget{std::chrono::steady_clock::now() + std::chrono::seconds{15}, stop.get_token()};
+    aa::transport::AoaRecovery recovery;
+    auto link = aa::app::open_wired_link(selector, accessory, store, budget, &attempted, &recovery);
+    if (link) {
+        log_line("{\"event\":\"enrol_probe_result\",\"result\":\"admitted\"}");
+        return 0;
+    }
+    if (link.error().code() == aa::ErrorCode::transport_unauthorized_peer &&
+        !attempted.port_context.empty() && aa::trust::validated_wired_phone_key(attempted) &&
+        aa::tools::send_enrol_candidate(3, attempted)) {
+        log_line("{\"event\":\"enrol_probe_result\",\"result\":\"refused\",\"phone_id\":\"" +
+                 aa::trust::redacted_label(aa::trust::TransportIdentity{attempted}) + "\"}");
+        return 3;
+    }
+    log_line(std::string{"{\"event\":\"enrol_probe_result\",\"result\":\"none\",\"code\":\""} +
+             std::string{aa::to_string(link.error().code())} + "\"}");
+    return 1;
+}
+
 int run_wired_enrolment(aa::ipc::ControlBusService &bus, aa::app::WiredEnrolment &enrolment,
                         const aa::trust::WiredIdentity &refused,
                         std::chrono::steady_clock::time_point deadline) {
@@ -611,6 +650,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
     bool require_video_consumer = false;
     bool managed_screen_gate = false;
     bool wired_enrolment = false;
+    bool enrol_probe = false;
     std::string required_usb_serial;
     aa::audio::SinkBackend audio_backend = aa::audio::SinkBackend::pulse;
     aa::tools::PlayoutOptions playout{
@@ -688,6 +728,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
             managed_screen_gate = true;
         } else if (std::strcmp(argv[index], "--wired-enrolment") == 0) {
             wired_enrolment = true;
+        } else if (std::strcmp(argv[index], "--managed-enrol-probe") == 0) {
+            enrol_probe = true;
         } else if (std::strcmp(argv[index], "--require-usb-serial") == 0 && index + 1 < argc) {
             required_usb_serial = argv[++index];
             if (required_usb_serial.empty()) {
@@ -734,8 +776,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         }
     }
     if (port.empty() || duration_ms < 0 || (wired_enrolment && no_bus) ||
-        (supervisor_pid ? (!no_bus || !managed_phone.value || !required_usb_serial.empty())
-                        : (managed_phone.value != 0)) ||
+        (supervisor_pid ? (!no_bus || (enrol_probe ? managed_phone.value != 0 : !managed_phone.value) ||
+                           !required_usb_serial.empty())
+                        : (managed_phone.value != 0 || enrol_probe)) ||
         !aa::tools::validate_playout_options(playout)) {
         std::fputs(kUsage, stderr);
         return 2;
@@ -835,6 +878,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
         log_line("{\"event\":\"err\",\"detail\":\"trust_store\"}");
         return 3;
     }
+
+    if (enrol_probe) return run_enrol_probe(port, store);
 
     if (supervisor_pid) {
         for (const auto& phone : store.phones()) {

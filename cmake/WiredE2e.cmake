@@ -49,6 +49,7 @@ set(AA_WIRED_TEST_SOURCES
     tests/wired_e2e/wired_e2e_control_test.cpp
     tests/wired_e2e/wired_e2e_recovery_test.cpp
     tests/wired_e2e/wired_enrolment_test.cpp
+    tests/wired_e2e/managed_wired_approval_test.cpp
     tests/wired_e2e/wired_enrol_flow_test.cpp)
 foreach(source IN LISTS AA_WIRED_SOURCES AA_WIRED_TEST_SOURCES)
     if(NOT EXISTS "${CMAKE_SOURCE_DIR}/${source}")
@@ -90,6 +91,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_executable(aa_wired_e2e_test ${AA_WIRED_TEST_SOURCES})
     add_test(NAME screen_gate COMMAND aa_wired_e2e_test --gtest_filter=ScreenGate.*:ScreenGateWired.*:BothTransports/ScreenGateReplay.*)
     add_test(NAME wired_e2e_av_credit_ledger COMMAND aa_wired_e2e_test --gtest_filter=AvCreditLedger.*)
+    add_test(NAME managed_wired_approval COMMAND aa_wired_e2e_test --gtest_filter=ManagedWiredApproval.*)
     set_target_properties(aa_wired_e2e_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     target_link_libraries(aa_wired_e2e_test PRIVATE

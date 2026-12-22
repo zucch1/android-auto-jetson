@@ -3,6 +3,7 @@
 
 #include "../video_handoff.hpp"
 #include "../video_profile_status.hpp"
+#include "../wired_enrol_candidate.hpp"
 #include <aa/config/Screen.hpp>
 
 #include <aa/ipc/VideoSocket.hpp>
@@ -104,6 +105,49 @@ inline std::optional<WiredCandidate> find_wired_candidate(
     auto found = find_wired_candidates(phones, last_candidate, usb_devices);
     if (found.empty()) return std::nullopt;
     return found.front();
+}
+
+// Managed wired approval (#455): a USB device on a numeric port that matches no
+// approved phone. `fingerprint` (vendor:product:serial) is raw identity
+// material: it stays in the supervisor's memory, used only to tell whether the
+// same device is still attached, and is never logged or sent anywhere.
+struct UnknownWired final {
+    std::string port;
+    std::string fingerprint;
+    friend bool operator==(const UnknownWired&, const UnknownWired&) = default;
+};
+
+inline std::string usb_fingerprint(std::string_view vendor, std::string_view product, std::string_view serial) {
+    return std::string{vendor} + ':' + std::string{product} + ':' + std::string{serial};
+}
+
+// Read-only. Hubs and devices without a serial are skipped (a serial-less phone
+// can never be approved by this flow), and so is every port an approved phone
+// occupies. Whether the device is a phone at all is the probe's question.
+inline std::vector<UnknownWired> find_unknown_wired(
+    const std::vector<trust::ApprovedPhone>& phones,
+    const std::filesystem::path& usb_devices = "/sys/bus/usb/devices") {
+    const auto approved = find_wired_candidates(phones, {}, usb_devices);
+    std::error_code error;
+    std::vector<UnknownWired> found;
+    for (std::filesystem::directory_iterator device{usb_devices, error}, end;
+         !error && device != end; device.increment(error)) {
+        const auto port = device->path().filename().string();
+        if (port.find('-') == std::string::npos || port.find(':') != std::string::npos ||
+            port.find_first_not_of("0123456789.-") != std::string::npos) {
+            continue;
+        }
+        if (usb_attribute(device->path(), "bDeviceClass") == "09") continue;
+        const auto serial = usb_attribute(device->path(), "serial");
+        if (serial.empty()) continue;
+        if (std::any_of(approved.begin(), approved.end(), [&](const auto& row) { return row.port == port; })) {
+            continue;
+        }
+        found.push_back({port, usb_fingerprint(usb_attribute(device->path(), "idVendor"),
+                                               usb_attribute(device->path(), "idProduct"), serial)});
+    }
+    std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.port < b.port; });
+    return found;
 }
 
 // The worker advertises exactly this screen: the supervisor's operator flags
@@ -232,6 +276,60 @@ public:
             ::close(handoff[0]);
         }
         return started;
+    }
+
+    // Managed wired approval (#455): the enrolment probe. The worker switches
+    // the phone on `port` to accessory mode, lets the store decide and exits;
+    // it never starts a session, opens audio or video, or uses the bus. A
+    // refused identity arrives on fd 3 (receive_candidate).
+    [[nodiscard]] bool start_probe(const std::filesystem::path& executable, const std::string& port,
+                                   const std::filesystem::path& store) {
+        if (pid_ > 0) return false;
+        int handoff[2]{-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, handoff) != 0) return false;
+        std::vector<std::string> arguments{
+            executable.string(), "--no-bus", "--managed-by", std::to_string(::getpid()),
+            "--managed-enrol-probe", "--port", port, "--store", store.string()};
+        std::vector<char*> argv;
+        for (auto& argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
+        const int handoff_source = ::fcntl(handoff[1], F_DUPFD_CLOEXEC, 5);
+        posix_spawn_file_actions_t actions;
+        const bool actions_ready = ::posix_spawn_file_actions_init(&actions) == 0;
+        pid_t child{};
+        const bool started = actions_ready && handoff_source >= 0 &&
+                             ::posix_spawn_file_actions_adddup2(&actions, handoff_source, 3) == 0 &&
+                             ::posix_spawn(&child, executable.c_str(), &actions, nullptr, argv.data(),
+                                           environ) == 0;
+        if (actions_ready) ::posix_spawn_file_actions_destroy(&actions);
+        if (handoff_source >= 0) ::close(handoff_source);
+        ::close(handoff[1]);
+        if (started) {
+            pid_ = child;
+            video_handoff_fd_ = handoff[0];
+        } else {
+            ::close(handoff[0]);
+        }
+        return started;
+    }
+
+    // nullopt while the probe runs. Once it has ended (or was never started):
+    // the refused identity it reported, if any. The record is read before the
+    // channel closes, so a worker that reported and exited is never missed.
+    [[nodiscard]] std::optional<std::optional<trust::WiredIdentity>> poll_probe() {
+        if (pid_ > 0) {
+            int status = 0;
+            pid_t result;
+            do {
+                result = ::waitpid(pid_, &status, WNOHANG);
+            } while (result < 0 && errno == EINTR);
+            if (result == 0) return std::nullopt;
+            pid_ = 0;
+        }
+        std::optional<trust::WiredIdentity> candidate;
+        if (video_handoff_fd_ >= 0) candidate = tools::receive_enrol_candidate(video_handoff_fd_);
+        close_handoff();
+        return candidate;
     }
 
     [[nodiscard]] bool send_video_client(int client_fd, int state_fd,

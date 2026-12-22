@@ -12,6 +12,7 @@
 #include <aa/ipc/PeerCredentials.hpp>
 #include <aa/ipc/ResourceGrants.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -486,6 +487,24 @@ public:
     core::Result<std::map<std::string, std::string>> pairing_candidate(const BusName&, core::PairingRequestId);
     core::Result<void> respond_pairing_comparison(const BusName&, core::PairingRequestId, helper::ComparisonResponse);
 
+    // Managed wired approval (#455), receiver side only (never a bus method).
+    // The supervisor's enrolment probe refused a never-approved USB phone and
+    // the directory holds it as the candidate (WiredEnrolment::note_refused).
+    // Opens a one-time pairing request on behalf of the registered consumer
+    // and emits PairingRequest, so the consumer can ask its owner before any
+    // projection. The consumer answers through the usual GetPairingCandidate,
+    // ConfirmPhonePairing (yes) and CancelPhonePairing (no). These requests
+    // never involve the Bluetooth helper. Refused (illegal transition) in
+    // standalone mode, without a registered consumer, or for a directory that
+    // presents no wired candidates.
+    [[nodiscard]] core::Result<core::PairingRequestId> open_wired_prompt();
+    // The phone went away: close a still-pending prompt (PairingClosed,
+    // outcome "cancelled"). No-op for an answered or unknown request.
+    void close_wired_prompt(core::PairingRequestId request);
+    // The recorded outcome ("pending", "approved", "not_durable", ...) of a
+    // request, nullopt once it has aged out of the outcome table.
+    [[nodiscard]] std::optional<std::string> recorded_pairing_outcome(core::PairingRequestId request) const;
+
     // GetState / GetCapabilities / Ping (open to every caller). state()
     // reconciles the incumbent owner before snapshotting and can emit the
     // teardown events, so it is not const or noexcept.
@@ -646,6 +665,11 @@ private:
         bool terminal{false};
     };
     std::vector<PairingOutcomeRecord> pairing_outcomes_{};
+    // Requests open_wired_prompt issued (bounded by PairingGate::kIssuedBudget).
+    std::vector<core::PairingRequestId> wired_prompts_{};
+    [[nodiscard]] bool is_wired_prompt(core::PairingRequestId request) const {
+        return std::find(wired_prompts_.begin(), wired_prompts_.end(), request) != wired_prompts_.end();
+    }
 };
 
 } // namespace aa::ipc

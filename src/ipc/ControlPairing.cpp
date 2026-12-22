@@ -9,8 +9,9 @@ core::Result<core::PairingRequestId> ControlService::request_add_phone(const Bus
     const auto admitted = admit(caller, active.value());
     if (!admitted) return admitted.error();
     // Managed mode refuses AA Bluetooth pairing windows (docs/resource-handoff.md §4.2).
-    // Wired enrolment (presents_candidates() == true) is unaffected.
-    if (grants_ && !phones_.presents_candidates()) return Error{ErrorCode::session_illegal_transition};
+    // A managed wired approval is opened by the receiver when its probe refuses
+    // a never-approved USB phone (open_wired_prompt, #455), never by the consumer.
+    if (grants_) return Error{ErrorCode::session_illegal_transition};
     // Room for the one tracked retirement an enrolment can leave behind.
     if (revocations_.size() >= 256) return Error{ErrorCode::ipc_queue_full};
     // Reap before allocation so expired requests release their admission slots.
@@ -68,6 +69,8 @@ core::Result<void> ControlService::confirm_phone_pairing(const BusName& caller, 
     if (!admitted) return admitted.error();
     if (grants_ && !phones_.presents_candidates()) return Error{ErrorCode::session_illegal_transition};
     if (revocations_.size() >= 256) return Error{ErrorCode::ipc_queue_full};
+    // A managed wired prompt (#455) never involves the Bluetooth helper.
+    helper::Confirmation* const confirmation = is_wired_prompt(request) ? nullptr : confirmation_;
     const auto peer = phones_.pairing_wireless_identity(request);
     if (peer && revocation_blocks(*peer)) return Error{ErrorCode::trust_rejected};
     const auto opened = gate_.confirm({active.value().consumer, active.value().name}, request);
@@ -84,8 +87,8 @@ core::Result<void> ControlService::confirm_phone_pairing(const BusName& caller, 
             request, live.error().code() == ErrorCode::session_pairing_timeout ? "expired" : "failed");
         return live.error();
     }
-    if (confirmation_ != nullptr) {
-        const auto granted = confirmation_->confirmed(active.value().consumer, request);
+    if (confirmation != nullptr) {
+        const auto granted = confirmation->confirmed(active.value().consumer, request);
         if (!granted) {
             // No approval has been persisted: retire the pending snapshot too.
             phones_.pairing_cancelled(request);
@@ -111,7 +114,7 @@ core::Result<void> ControlService::confirm_phone_pairing(const BusName& caller, 
             return still_live.error();
         }
     }
-    if (confirmation_ && confirmation_->requires_comparison()) {
+    if (confirmation && confirmation->requires_comparison()) {
         open_pairing_ = OpenPairing{request, {}, phones_.pairing_wireless_identity(request),
             now() + std::chrono::seconds(60)};
         open_pairing_->awaiting_acceptance = true;
@@ -137,7 +140,7 @@ core::Result<void> ControlService::persist_pairing(const Registered& active, cor
         }
     }
     if (!approved) {
-        if (confirmation_ != nullptr) {
+        if (confirmation_ != nullptr && !is_wired_prompt(request)) {
             // A comparison bond was acknowledged before this write: retire it with tracking.
             if (comparison) retire_acknowledged_pairing(active.consumer, request, compared_peer);
             else retire_failed_pairing(active.consumer, request, compared_peer);
@@ -422,3 +425,45 @@ core::Result<core::PhoneId> ControlService::adopt_bonded_phone(const BusName& ca
     return phone_id;
 }
 }
+
+namespace aa::ipc {
+core::Result<core::PairingRequestId> ControlService::open_wired_prompt() {
+    if (!grants_ || !registered_ || !phones_.presents_candidates()) {
+        return Error{ErrorCode::session_illegal_transition};
+    }
+    const BoundConsumer bound_consumer{registered_->consumer, registered_->name};
+    const auto request = gate_.request(bound_consumer);
+    if (!request) {
+        events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "wired_approval_prompt_failed", 0});
+        return request.error();
+    }
+    if (const auto bound = phones_.pairing_requested(request.value()); !bound) {
+        (void)gate_.cancel(bound_consumer, request.value());
+        events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "wired_approval_prompt_failed", 0});
+        return bound.error();
+    }
+    wired_prompts_.push_back(request.value());
+    record_pairing_pending(request.value(), registered_->consumer);
+    events_.emit(PairingRequested{request.value()});
+    events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "wired_approval_prompted", request.value().value});
+    return request;
+}
+
+void ControlService::close_wired_prompt(core::PairingRequestId request) {
+    if (!registered_ || !is_wired_prompt(request)) return;
+    const BoundConsumer bound_consumer{registered_->consumer, registered_->name};
+    if (!gate_.pending(bound_consumer, request)) return;
+    phones_.pairing_cancelled(request);
+    (void)gate_.cancel(bound_consumer, request);
+    events_.emit(PairingClosed{request});
+    finalize_pairing_outcome(request, "cancelled");
+    events_.emit(DiagnosticEmitted{DiagnosticSeverity::info, "wired_approval_phone_detached", request.value});
+}
+
+std::optional<std::string> ControlService::recorded_pairing_outcome(core::PairingRequestId request) const {
+    for (const auto& record : pairing_outcomes_) {
+        if (record.request == request) return record.outcome;
+    }
+    return std::nullopt;
+}
+} // namespace aa::ipc

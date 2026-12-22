@@ -102,7 +102,9 @@ Typed errors added with the method:
 
 `1.22.0` (#269) adds the extended capability `resources.sleep`. The aggregate release lists include `transport` while a managed link is stopping. See [Managed sleep](../INTEGRATION-CONTRACT.md#managed-sleep).
 
-`ContractSemVer` is `1.22.0`. The major version is carried in the interface
+`1.23.0` (#455) adds managed wired approval: in managed mode the receiver itself emits `PairingRequest` when its enrolment probe refuses a never-approved USB phone, and the consumer answers with the existing `GetPairingCandidate`, `ConfirmPhonePairing` and `CancelPhonePairing`. `RequestAddPhone` stays refused in managed mode. No method, signal or error signature changes. See [Managed wired approval](../INTEGRATION-CONTRACT.md#managed-wired-approval).
+
+`ContractSemVer` is `1.23.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,

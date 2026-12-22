@@ -1,0 +1,566 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Managed wired approval (#455): a never-approved USB phone reaches the
+// registered consumer as a receiver-opened pairing request, through the real
+// ControlService (managed), the real WiredEnrolment over a real PairingPolicy
+// and store, the real USB scans over a scripted sysfs tree, and the packaged
+// supervisor loop. Only the enrolment probe worker is scripted: it "switches"
+// the device to accessory mode and reports the identity admission refused.
+#include "../../tools/wired_enrol_candidate.hpp"
+#include "../../tools/wireless-receiver/Supervisor.hpp"
+#include "../../tools/wireless-receiver/WiredWorker.hpp"
+
+#include <aa/app/WiredEnrolment.hpp>
+#include <aa/ipc/ControlService.hpp>
+#include <aa/transport/UsbAoa.hpp>
+#include <aa/trust/PairingPolicy.hpp>
+#include <aa/trust/Store.hpp>
+
+#include "../dbus/fakes.hpp"
+#include "../trust/fakes.hpp"
+#include "../trust/syscall_faults.hpp"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <map>
+
+namespace {
+
+namespace wr = aa::wireless_receiver;
+namespace ipc = aa::ipc;
+namespace trust = aa::trust;
+namespace ttest = aa::trust::test;
+using aa::ErrorCode;
+using namespace std::chrono_literals;
+
+constexpr std::uint32_t kUid = 1000;
+constexpr std::string_view kSerial = "MANAGEDFIXTURE01";
+const trust::WiredIdentity kPhone{"04e8", "6860", std::string{kSerial}, "samsung", "SM-FIXTURE",
+                                  std::string{kSerial}, "1-2"};
+
+struct Device final {
+    std::string vendor;
+    std::string product;
+    std::string serial;
+    std::string manufacturer;
+    std::string model;
+    std::string device_class{"00"};
+};
+
+// The Bluetooth helper's confirmation, as the packaged supervisor wires it:
+// it refuses anything it did not prepare and records every call.
+struct RefusingHelper final : aa::helper::Confirmation {
+    unsigned calls{};
+    aa::core::Result<void> confirmed(aa::core::ConsumerId, aa::core::PairingRequestId) override {
+        ++calls;
+        return aa::Error{ErrorCode::helper_rejected};
+    }
+    aa::core::Result<void> cancel(aa::core::ConsumerId, aa::core::PairingRequestId) override {
+        ++calls;
+        return aa::Error{ErrorCode::helper_rejected};
+    }
+    void teardown(aa::core::ConsumerId) override {}
+    aa::helper::RevocationAttempt forgotten_v1(const aa::helper::RevocationV1&,
+                                               const aa::helper::RevocationProgress&) override {
+        ++calls;
+        return {};
+    }
+};
+
+wr::ArbitrationPolicy fast_policy() {
+    wr::ArbitrationPolicy policy;
+    policy.scan_interval = 0ms;
+    policy.absent_reset = 3s;
+    policy.probe_timeout = 20s;
+    return policy;
+}
+
+struct Fixture final {
+    ttest::TempStoreDir dir{};
+    trust::ApprovedPhoneStore store{dir.file()};
+    ttest::ManualClock trust_clock{};
+    trust::PairingPolicy policy_dir{store, trust_clock};
+    aa::app::WiredEnrolment enrolment{store, trust_clock, policy_dir, policy_dir};
+    ipc::test::FakePeerCredentials credentials{};
+    ipc::test::RecordingEventSink events{};
+    ipc::test::SequencePairingIds ids{};
+    ipc::ProjectionPolicy projection{};
+    wr::Supervisor::Clock::time_point fake_now{100s};
+    RefusingHelper helper{};
+    ipc::ControlService service;
+    const ipc::BusName owner{":1.40"};
+    const ipc::BusName name{"org.custom.Consumer"};
+    const ipc::BusName foreign{":1.77"};
+    std::filesystem::path sysfs{};
+
+    std::map<std::string, Device> devices{};
+    std::vector<std::string> probes{};
+    bool probe_running{};
+    std::string probe_port{};
+    bool probe_finds_nothing{};
+    unsigned worker_starts{};
+    bool worker_running{};
+    unsigned wireless_runs{};
+    std::vector<std::string> reports{};
+    wr::Supervisor supervisor;
+
+    explicit Fixture(bool managed = true, bool with_helper = false)
+        : service({kUid, managed, managed ? ipc::ResourceModePolicy{ipc::ResourceMode::managed, "org.custom.Consumer"}
+                                          : ipc::ResourceModePolicy{}, 42},
+                  {credentials, events, ids, enrolment, with_helper ? &helper : nullptr, [this] { return fake_now; },
+                   [this] { return worker_running; }, &projection}),
+          supervisor(wr::SupervisorPorts{
+              [](aa::core::Milliseconds) -> aa::core::Result<void> { return {}; },
+              [this]() -> ipc::ControlService& { return service; },
+              projection,
+              [this]() -> const std::vector<trust::ApprovedPhone>& { return store.phones(); },
+              [this](const std::optional<wr::WiredCandidate>& last) {
+                  write_sysfs();
+                  return wr::find_wired_candidates(store.phones(), last, sysfs);
+              },
+              [this](const wr::WiredCandidate&) {
+                  ++worker_starts;
+                  worker_running = true;
+                  return true;
+              },
+              [this] { return worker_running; },
+              [this] { worker_running = false; },
+              [] {},
+              [this](const wr::WirelessKeep&, const std::optional<trust::TransportIdentity>&) {
+                  ++wireless_runs;
+                  return 0;
+              },
+              [] { return true; },
+              [] {},
+              [] { return true; },
+              [this](const char* what, ErrorCode) { reports.emplace_back(what); },
+              [this] { return fake_now; },
+              {}, {}, {}, {}, {}, {},
+              [this] {
+                  write_sysfs();
+                  return wr::find_unknown_wired(store.phones(), sysfs);
+              },
+              [this](const std::string& port) {
+                  probes.push_back(port);
+                  probe_running = true;
+                  probe_port = port;
+                  return true;
+              },
+              [this]() -> std::optional<std::optional<trust::WiredIdentity>> {
+                  if (probe_running) {
+                      // One turn later the scripted worker has switched the
+                      // phone and admission has refused it.
+                      probe_running = false;
+                      return std::nullopt;
+                  }
+                  return finish_probe();
+              },
+              [this] { probe_running = false; },
+              [this](const trust::WiredIdentity& identity) { return enrolment.note_refused(identity).has_value(); },
+          }, fast_policy()) {
+        EXPECT_TRUE(store.load().has_value());
+        static unsigned counter = 0;
+        sysfs = dir.file().parent_path() / ("sysfs-" + std::to_string(counter++));
+        credentials.add_connection(owner, kUid);
+        credentials.add_connection(foreign, kUid + 1);
+        credentials.set_owner(name, owner);
+        projection.check_ready = [] { return aa::core::Result<void>{}; };
+    }
+
+    std::optional<trust::WiredIdentity> finish_probe() {
+        if (probe_port.empty()) return std::nullopt;
+        const auto port = std::exchange(probe_port, std::string{});
+        auto found = devices.find(port);
+        if (found == devices.end() || probe_finds_nothing) return std::nullopt;
+        // The AOA switch: the phone re-enumerates in accessory mode.
+        found->second.vendor = "18d1";
+        found->second.product = "2d01";
+        auto identity = kPhone;
+        identity.port_context = port;
+        if (aa::transport::admit_via(store)(identity)) return std::nullopt;
+        return identity;
+    }
+
+    void write_sysfs() {
+        std::filesystem::remove_all(sysfs);
+        std::filesystem::create_directories(sysfs);
+        for (const auto& [port, device] : devices) {
+            const auto path = sysfs / port;
+            std::filesystem::create_directories(path);
+            const auto put = [&](const char* file, const std::string& value) {
+                std::ofstream{path / file} << value << '\n';
+            };
+            put("idVendor", device.vendor);
+            put("idProduct", device.product);
+            put("serial", device.serial);
+            put("manufacturer", device.manufacturer);
+            put("product", device.model);
+            put("bDeviceClass", device.device_class);
+        }
+    }
+
+    void plug(const std::string& port = "1-2") {
+        devices[port] = Device{kPhone.usb_vendor_id, kPhone.usb_product_id, kPhone.usb_serial,
+                               kPhone.aoa_manufacturer, kPhone.aoa_model};
+    }
+    void unplug(const std::string& port = "1-2") { devices.erase(port); }
+
+    void prepare() {
+        ASSERT_TRUE(service.register_consumer(owner, name));
+        auto& grants = *service.resource_grants();
+        for (const auto kind : ipc::kAllResources) {
+            ASSERT_TRUE(grants.report_baseline_clean(*grants.pending_retire_fence(kind)));
+        }
+        ASSERT_TRUE(service.resume_grants(owner, 42, 1));
+    }
+
+    void step(unsigned turns = 1) {
+        for (unsigned i = 0; i < turns; ++i) {
+            EXPECT_FALSE(supervisor.step(aa::core::Milliseconds{0}).has_value());
+        }
+    }
+    void advance(std::chrono::milliseconds by) {
+        fake_now += by;
+        trust_clock.advance(aa::core::Milliseconds{by.count()});
+    }
+
+    [[nodiscard]] std::vector<aa::core::PairingRequestId> requests() const {
+        std::vector<aa::core::PairingRequestId> found;
+        for (const auto& event : events.events) {
+            if (const auto* requested = std::get_if<ipc::PairingRequested>(&event)) found.push_back(requested->request);
+        }
+        return found;
+    }
+    // Brings a never-approved phone to the point where the consumer is asked.
+    aa::core::PairingRequestId prompted() {
+        plug();
+        step(3);
+        const auto asked = requests();
+        EXPECT_EQ(asked.size(), 1U);
+        return asked.empty() ? aa::core::PairingRequestId{} : asked.back();
+    }
+    [[nodiscard]] bool admitted() const { return aa::transport::admit_via(store)(kPhone); }
+    void expect_nothing_started() const {
+        EXPECT_EQ(worker_starts, 0U);
+        EXPECT_EQ(wireless_runs, 0U);
+        EXPECT_FALSE(service.selected_session());
+    }
+    // No signal or diagnostic carries the phone's raw serial or port.
+    void expect_no_identifiers() const {
+        for (const auto& event : events.events) {
+            if (const auto* diagnostic = std::get_if<ipc::DiagnosticEmitted>(&event)) {
+                EXPECT_EQ(diagnostic->event.find(kSerial), std::string_view::npos);
+            }
+            if (const auto* completed = std::get_if<ipc::PairingCompleted>(&event)) {
+                EXPECT_EQ(completed->outcome.find(kSerial), std::string::npos);
+            }
+        }
+        for (const auto& report : reports) EXPECT_EQ(report.find(kSerial), std::string::npos);
+    }
+};
+
+TEST(ManagedWiredApproval, NeverApprovedPhonePromptsTheConsumerBeforeAnyProjection) {
+    Fixture f;
+    f.prepare();
+    f.plug();
+    f.step();
+    ASSERT_EQ(f.probes.size(), 1U);
+    EXPECT_EQ(f.probes[0], "1-2");
+    EXPECT_TRUE(f.requests().empty());
+    f.step(2);
+    const auto asked = f.requests();
+    ASSERT_EQ(asked.size(), 1U);
+    EXPECT_EQ(f.supervisor.approval_phase("1-2"), wr::Supervisor::ApprovalPhase::prompting);
+    // Nothing was approved, attached, selected or started.
+    EXPECT_FALSE(f.admitted());
+    EXPECT_TRUE(f.store.phones().empty());
+    const auto attached = f.service.list_attached_phones(f.owner);
+    ASSERT_TRUE(attached);
+    EXPECT_TRUE(attached.value().empty());
+    f.expect_nothing_started();
+
+    const auto candidate = f.service.pairing_candidate(f.owner, asked[0]);
+    ASSERT_TRUE(candidate);
+    EXPECT_EQ(candidate.value().at("transport"), "wired");
+    EXPECT_EQ(candidate.value().at("strength"), "serial-backed");
+    for (const auto& [key, value] : candidate.value()) {
+        EXPECT_EQ(value.find(kSerial), std::string::npos) << key;
+        EXPECT_EQ(value.find("1-2"), std::string::npos) << key;
+    }
+    // One prompt per attachment, however long the phone stays.
+    f.step(10);
+    EXPECT_EQ(f.requests().size(), 1U);
+    EXPECT_EQ(f.probes.size(), 1U);
+    f.expect_no_identifiers();
+}
+
+TEST(ManagedWiredApproval, NoSuppressesFurtherPromptsUntilUnplugged) {
+    Fixture f;
+    f.prepare();
+    const auto request = f.prompted();
+    ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
+    ASSERT_TRUE(f.service.cancel_phone_pairing(f.owner, request));
+    f.step(5);
+    f.advance(10s);
+    f.step(5);
+    EXPECT_EQ(f.requests().size(), 1U);
+    EXPECT_EQ(f.probes.size(), 1U);
+    EXPECT_EQ(f.supervisor.approval_phase("1-2"), wr::Supervisor::ApprovalPhase::settled);
+    EXPECT_FALSE(f.admitted());
+    // A short drop (re-enumeration) is not an unplug.
+    f.unplug();
+    f.step();
+    f.advance(1s);
+    f.plug();
+    f.devices["1-2"].vendor = "18d1";
+    f.devices["1-2"].product = "2d01";
+    f.step(3);
+    EXPECT_EQ(f.requests().size(), 1U);
+    // Unplugged for longer than absent_reset: the next attachment is asked again.
+    f.unplug();
+    f.step();
+    f.advance(4s);
+    f.step();
+    EXPECT_FALSE(f.supervisor.approval_phase("1-2"));
+    f.plug();
+    f.step(3);
+    EXPECT_EQ(f.probes.size(), 2U);
+    EXPECT_EQ(f.requests().size(), 2U);
+    f.expect_nothing_started();
+}
+
+TEST(ManagedWiredApproval, YesYieldsAnApprovedPhoneIdThatStartSessionAccepts) {
+    Fixture f;
+    f.prepare();
+    const auto request = f.prompted();
+    ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
+    f.expect_nothing_started();
+    ASSERT_TRUE(f.service.confirm_phone_pairing(f.owner, request));
+    EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "approved");
+    EXPECT_EQ(f.events.count_opened(), 1U);
+    ASSERT_EQ(f.store.phones().size(), 1U);
+    const auto phone = f.store.phones()[0].phone_id;
+    // Durable: a fresh load of the file admits the phone.
+    trust::ApprovedPhoneStore fresh{f.dir.file()};
+    ASSERT_TRUE(fresh.load());
+    EXPECT_TRUE(aa::transport::admit_via(fresh)(kPhone));
+    // The answer alone starts nothing.
+    f.step(3);
+    f.expect_nothing_started();
+    const auto attached = f.service.list_attached_phones(f.owner);
+    ASSERT_TRUE(attached);
+    const std::vector<std::map<std::string, std::string>> expected{
+        {{"phone_id", std::to_string(phone.value)}, {"transport", "wired"}}};
+    EXPECT_EQ(attached.value(), expected);
+    ASSERT_TRUE(f.service.start_session(f.owner, 42, "wired", phone));
+    f.step();
+    EXPECT_EQ(f.worker_starts, 1U);
+    EXPECT_EQ(f.requests().size(), 1U);
+    f.expect_no_identifiers();
+}
+
+TEST(ManagedWiredApproval, WiredPromptsNeverInvolveTheBluetoothHelper) {
+    Fixture f{true, true};
+    f.prepare();
+    const auto yes = f.prompted();
+    ASSERT_TRUE(f.service.pairing_candidate(f.owner, yes));
+    ASSERT_TRUE(f.service.confirm_phone_pairing(f.owner, yes));
+    EXPECT_EQ(f.service.pairing_outcome(f.owner, yes).value(), "approved");
+    EXPECT_TRUE(f.admitted());
+    EXPECT_EQ(f.helper.calls, 0U);
+
+    Fixture g{true, true};
+    g.prepare();
+    const auto no = g.prompted();
+    ASSERT_TRUE(g.service.cancel_phone_pairing(g.owner, no));
+    g.advance(61s);
+    g.step(3);
+    EXPECT_EQ(g.helper.calls, 0U);
+    for (const auto& event : g.events.events) {
+        if (const auto* diagnostic = std::get_if<ipc::DiagnosticEmitted>(&event)) {
+            EXPECT_NE(diagnostic->event, "phone_revocation_retirement_pending");
+        }
+    }
+}
+
+TEST(ManagedWiredApproval, ApprovalNotConfirmedDurableIsNeverSuccess) {
+    Fixture f;
+    std::filesystem::create_directories(f.dir.file().parent_path());
+    std::filesystem::permissions(f.dir.file().parent_path(), std::filesystem::perms::owner_all);
+    f.prepare();
+    const auto request = f.prompted();
+    ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
+    {
+        const ttest::faults::ScopedFault fault{ttest::faults::Fault::dir_fsync};
+        const auto confirmed = f.service.confirm_phone_pairing(f.owner, request);
+        ASSERT_FALSE(confirmed);
+        EXPECT_EQ(confirmed.error().code(), ErrorCode::trust_store_not_durable);
+    }
+    EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "not_durable");
+    EXPECT_EQ(f.events.count_opened(), 0U);
+    for (const auto& event : f.events.events) {
+        if (const auto* completed = std::get_if<ipc::PairingCompleted>(&event)) {
+            EXPECT_NE(completed->outcome, "approved");
+        }
+    }
+    f.step(3);
+    EXPECT_EQ(f.requests().size(), 1U);
+    f.expect_nothing_started();
+}
+
+TEST(ManagedWiredApproval, NothingIsApprovedOrStartedWithoutAnAnswer) {
+    Fixture f;
+    f.prepare();
+    const auto request = f.prompted();
+    // The consumer never answers: the request expires and writes nothing.
+    f.advance(61s);
+    f.service.refresh_consumer_owner();
+    f.step(3);
+    EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "expired");
+    EXPECT_EQ(f.supervisor.approval_phase("1-2"), wr::Supervisor::ApprovalPhase::settled);
+    EXPECT_FALSE(f.admitted());
+    EXPECT_TRUE(f.store.phones().empty());
+    EXPECT_EQ(f.requests().size(), 1U);
+    f.expect_nothing_started();
+    // A late yes changes nothing.
+    EXPECT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+    EXPECT_FALSE(f.admitted());
+}
+
+TEST(ManagedWiredApproval, StaleForeignAndDuplicateAnswersChangeNothing) {
+    Fixture f;
+    f.prepare();
+    const auto request = f.prompted();
+    // Foreign: another connection (other uid, not the name owner).
+    EXPECT_FALSE(f.service.pairing_candidate(f.foreign, request));
+    EXPECT_FALSE(f.service.confirm_phone_pairing(f.foreign, request));
+    EXPECT_FALSE(f.service.cancel_phone_pairing(f.foreign, request));
+    EXPECT_FALSE(f.admitted());
+    EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "pending");
+    // Unknown id: nothing.
+    EXPECT_FALSE(f.service.confirm_phone_pairing(f.owner, aa::core::PairingRequestId{request.value + 1000}));
+    // Consumer-opened requests stay refused in managed mode.
+    EXPECT_FALSE(f.service.request_add_phone(f.owner));
+    // Duplicate: the second yes after a durable approval writes nothing more.
+    ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
+    ASSERT_TRUE(f.service.confirm_phone_pairing(f.owner, request));
+    EXPECT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+    // Closing the window afterwards keeps the one approval.
+    EXPECT_TRUE(f.service.cancel_phone_pairing(f.owner, request));
+    EXPECT_EQ(f.store.phones().size(), 1U);
+    EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "approved");
+    f.expect_nothing_started();
+}
+
+TEST(ManagedWiredApproval, UnplugClosesAPendingPromptAndAStaleYesApprovesNothing) {
+    Fixture f;
+    f.prepare();
+    const auto request = f.prompted();
+    ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
+    f.unplug();
+    f.step();
+    f.advance(4s);
+    f.step();
+    EXPECT_EQ(f.service.pairing_outcome(f.owner, request).value(), "cancelled");
+    EXPECT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+    EXPECT_FALSE(f.admitted());
+    EXPECT_TRUE(f.store.phones().empty());
+    f.expect_nothing_started();
+}
+
+TEST(ManagedWiredApproval, YesBeforeTheCandidateWasShownApprovesNothing) {
+    Fixture f;
+    f.prepare();
+    const auto request = f.prompted();
+    EXPECT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+    EXPECT_FALSE(f.admitted());
+    f.step(3);
+    EXPECT_EQ(f.requests().size(), 1U);
+    EXPECT_EQ(f.supervisor.approval_phase("1-2"), wr::Supervisor::ApprovalPhase::settled);
+}
+
+TEST(ManagedWiredApproval, ConsumerLossIsNotAnAnswerAndTheNextConsumerIsAsked) {
+    Fixture f;
+    f.prepare();
+    const auto first = f.prompted();
+    ASSERT_TRUE(f.service.unregister_consumer(f.owner));
+    EXPECT_EQ(f.service.recorded_pairing_outcome(first), "cancelled");
+    f.step(3);
+    EXPECT_EQ(f.requests().size(), 1U);  // nobody to ask
+    EXPECT_EQ(f.supervisor.approval_phase("1-2"), wr::Supervisor::ApprovalPhase::candidate);
+    ASSERT_TRUE(f.service.register_consumer(f.owner, f.name));
+    f.step(2);
+    ASSERT_EQ(f.requests().size(), 2U);
+    EXPECT_NE(f.requests().back(), first);
+    EXPECT_EQ(f.probes.size(), 1U);
+    ASSERT_TRUE(f.service.pairing_candidate(f.owner, f.requests().back()));
+    ASSERT_TRUE(f.service.confirm_phone_pairing(f.owner, f.requests().back()));
+    EXPECT_TRUE(f.admitted());
+}
+
+TEST(ManagedWiredApproval, NoProbeWithoutAConsumerAndNonPhonesAreProbedOnce) {
+    Fixture f;
+    f.plug();
+    f.step(3);
+    EXPECT_TRUE(f.probes.empty());
+    f.prepare();
+    f.probe_finds_nothing = true;
+    f.step(3);
+    ASSERT_EQ(f.probes.size(), 1U);
+    EXPECT_EQ(f.supervisor.approval_phase("1-2"), wr::Supervisor::ApprovalPhase::no_candidate);
+    f.step(5);
+    EXPECT_EQ(f.probes.size(), 1U);
+    EXPECT_TRUE(f.requests().empty());
+}
+
+TEST(ManagedWiredApproval, StandaloneNeverProbesOrPrompts) {
+    Fixture f{false};
+    ASSERT_TRUE(f.service.register_consumer(f.owner, f.name));
+    f.plug();
+    f.step(5);
+    EXPECT_TRUE(f.probes.empty());
+    EXPECT_TRUE(f.requests().empty());
+    const auto opened = f.service.open_wired_prompt();
+    ASSERT_FALSE(opened);
+    EXPECT_EQ(opened.error().code(), ErrorCode::session_illegal_transition);
+}
+
+TEST(ManagedWiredApproval, CandidateRecordRoundTripsAndRejectsMalformedRecords) {
+    const auto record = aa::tools::encode_enrol_candidate(kPhone);
+    EXPECT_EQ(record.find(kSerial), std::string::npos);  // hex, never plain text
+    EXPECT_EQ(aa::tools::decode_enrol_candidate(record), kPhone);
+    EXPECT_FALSE(aa::tools::decode_enrol_candidate(""));
+    EXPECT_FALSE(aa::tools::decode_enrol_candidate(record + "\n00"));
+    EXPECT_FALSE(aa::tools::decode_enrol_candidate(record.substr(0, record.size() - 1)));
+    EXPECT_FALSE(aa::tools::decode_enrol_candidate("aa-enrol-candidate-v1\nzz\n\n\n\n\n\n"));
+    EXPECT_TRUE(aa::tools::decode_enrol_candidate("aa-enrol-candidate-v1\n\n\n\n\n\n\n"));
+    int pair[2];
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair), 0);
+    ASSERT_TRUE(aa::tools::send_enrol_candidate(pair[1], kPhone));
+    EXPECT_EQ(aa::tools::receive_enrol_candidate(pair[0]), kPhone);
+    EXPECT_FALSE(aa::tools::receive_enrol_candidate(pair[0]));
+    ::close(pair[0]);
+    ::close(pair[1]);
+}
+
+TEST(ManagedWiredApproval, UnknownScanSkipsHubsSerialLessAndApprovedDevices) {
+    Fixture f;
+    f.plug("1-2");
+    f.devices["1-3"] = Device{"1d6b", "0002", "hubserial", "", "", "09"};
+    f.devices["1-4"] = Device{"046d", "c52b", "", "", ""};
+    f.devices["1-5"] = Device{"046d", "c52b", "DONGLE", "", ""};
+    f.write_sysfs();
+    auto unknown = wr::find_unknown_wired(f.store.phones(), f.sysfs);
+    ASSERT_EQ(unknown.size(), 2U);
+    EXPECT_EQ(unknown[0].port, "1-2");
+    EXPECT_EQ(unknown[1].port, "1-5");
+    auto approved = kPhone;
+    ASSERT_TRUE(f.store.approve(trust::TransportIdentity{approved}));
+    unknown = wr::find_unknown_wired(f.store.phones(), f.sysfs);
+    ASSERT_EQ(unknown.size(), 1U);
+    EXPECT_EQ(unknown[0].port, "1-5");
+}
+
+} // namespace
