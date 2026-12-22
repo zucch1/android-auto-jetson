@@ -109,6 +109,8 @@ Both programs print one JSON event per line. `video_decode_completed` means a fr
 ctest --preset host-dev -R '^dummy_display_exec_replay$'
 ```
 
+For consumer end-to-end tests with continuous audio, touch readback and managed screen handoff, use the [scripted phone](docs/scripted-phone.md).
+
 ## Run it with a phone
 
 ### What you need

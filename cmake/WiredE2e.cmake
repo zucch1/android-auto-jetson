@@ -87,6 +87,18 @@ if(NOT CMAKE_CROSSCOMPILING)
             "AA_WIRED_E2E_REQUIRES_AUDIO_ROUTER: include cmake/AudioPipeline.cmake before cmake/WiredE2e.cmake")
     endif()
     include("${CMAKE_CURRENT_LIST_DIR}/AudioWorker.cmake")
+    add_executable(aa-scripted-phone tests/wired_e2e/scripted_phone.cpp)
+    target_compile_features(aa-scripted-phone PRIVATE cxx_std_20)
+    target_link_libraries(aa-scripted-phone PRIVATE aa_audio_worker aa_wired aa_protocol_adapter aap_protobuf
+        aasdk aa_video aa_input aa_ipc_control aa_ipc_dbus aareceiver-audio pthread)
+    target_include_directories(aa-scripted-phone PRIVATE "${CMAKE_BINARY_DIR}/aasdk/protobuf")
+    list(APPEND AA_WIRED_WARN_TARGETS aa-scripted-phone)
+    add_test(NAME scripted_phone COMMAND
+        "${CMAKE_SOURCE_DIR}/tests/wired_e2e/scripted_phone.sh"
+        "${Python3_EXECUTABLE}" "$<TARGET_FILE:aa-scripted-phone>"
+        "${CMAKE_SOURCE_DIR}/tests/fixtures/media/h264_720p30_baseline_90f.h264")
+    set_tests_properties(scripted_phone PROPERTIES TIMEOUT 45 SKIP_RETURN_CODE 77)
+
     add_executable(aa_wired_e2e_test ${AA_WIRED_TEST_SOURCES})
     add_test(NAME screen_gate COMMAND aa_wired_e2e_test --gtest_filter=ScreenGate.*:ScreenGateWired.*:BothTransports/ScreenGateReplay.*)
     add_test(NAME wired_e2e_av_credit_ledger COMMAND aa_wired_e2e_test --gtest_filter=AvCreditLedger.*)
