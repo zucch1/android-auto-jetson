@@ -45,8 +45,9 @@ launches. Each of `--receiver`/`--display` is accepted when it lies inside
 `--build-dir` (symlinks resolved) or is byte-identical to a binary that build
 produced; anything else is `BLOCKED build_dir_mismatch`. So either launch the
 receivers out of the build tree, or install an unchanged copy of exactly that
-build. A cross build (`jetson-aarch64`) may name the build tree on the host that
-built it: the launcher verifies that local `CMakeCache.txt`, derives each
+build. A native ARM64 build made on another machine may name the build tree on
+the host that built it (the `jetson-aarch64` cross preset does not build the
+receivers): the launcher verifies that local `CMakeCache.txt`, derives each
 launched binary from the tree, and the capture records
 `build.verified_on: "host"`. Every capture and result records
 `build.build_type`, `build.build_dir`, `build.allow_unoptimized_build` and
@@ -107,22 +108,25 @@ needs the display the owner's screen session is actually on, so name it
 explicitly:
 
 ```bash
-tools/perf/aa-projection-perf.sh --mode wired --duration 30m \
+tools/perf/aa-projection-perf.sh --readiness-only \
     --display-env ":0,/run/user/1000/gdm/Xauthority" \
-    --build-dir "$AA_BUILD_DIR" --out /tmp/task-32-perf-30m.json
+    --out /tmp/task-32-readiness.json
 ```
 
 and confirm the positive `xrandr --query` evidence comes from that session
-before starting (`--readiness-only` uses the same environment). A
+before starting. Pass the same `--display-env` to the live stage, with the
+build, smoke, phone and media inputs shown under
+[Exact invocations](#exact-invocations). A
 `DISPLAY`/`XAUTHORITY` value that is not a plain session path is a usage error;
 the values are embedded in the remote command, so they are never passed through
 a shell unquoted.
 
 ## Drive smoke before any soak (#137)
 
-The soak workload is a near-static screen with a tone on one phone. The S24
-Ultra video freeze (#134) showed up only with a moving map, so no soak stage
-could catch it. **No soak stage (1800 or 7200 s) starts without a passing
+The soak stages originally ran a near-static screen with a tone. The S24 Ultra
+video freeze (#134) showed up only with a moving map, so they could not catch
+it. They now run the same moving-map workload as the drive smoke
+([Soak stages](#soak-stages-moving-map-workload-and-signed-av-v3v4)). **No soak stage (1800 or 7200 s) starts without a passing
 ten-minute moving-map drive smoke on the same build.**
 
 `tools/wired-qa/aa_drive_smoke.py run` runs on the Jetson the phone is plugged
@@ -968,8 +972,10 @@ Wireless is the product's primary path. The drive smoke
 the soak chain (`aa_soak_chain.py --transport wireless --phone-id N
 --phone-serial SERIAL --store DIR/approved-phones.json`) and the launcher
 (`aa-projection-perf.sh --mode wireless`, live stages only) run the **same**
-criteria, A/V contract, gates and interference rules as wired. Only the
-session setup differs (tools/perf/aa_transport.py).
+A/V contract and interference rules as wired. The session setup differs
+(`tools/perf/aa_transport.py`), and so do the audio criteria: wireless allows
+300 ms max write lateness instead of 200 ms and adds zero lost audio and a
+pro-rata playout underrun limit (`tools/perf/aa_audio_gate.py`).
 
 **Physical setup.** Keep the phone **USB-cabled** in MTP+adb (never AOA). Two
 live runs on 2026-11-28 (A26) showed that wireless projection starts and runs

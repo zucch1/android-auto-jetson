@@ -383,7 +383,9 @@ unchanged.
    with 8 owner-approved layout entries (#319). See [GPU video](gpu-video.md).
 5. Benchmark every available combination at every configured profile through
    the existing 1800 s and 7200 s stages (the 60 s stage is retired; a
-   same-phone drive smoke gates them): A/V skew <=50 ms, audio latency
+   same-phone drive smoke gates them): the
+   [signed A/V contract](qualification/wired-perf-runbook.md#signed-av-contract)
+   (p99 of |skew| <=50 ms among its limits), audio latency
    <=200 ms on wired (wireless uses <=300 ms max write lateness, zero lost
    audio, and pro-rata playout underruns per #417 / `tools/perf/aa_audio_gate.py`),
    receiver CPU <=50% of one core, RSS <=250 MB and growth <10%, zero

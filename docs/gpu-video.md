@@ -1139,7 +1139,8 @@ investigate if the owner prefers a reported layout. **The owner decides:**
 **Live gates (#79).** The existing signed A/V contract (`tools/perf/aa_av_contract.py`) applies unchanged, on the
 approved endpoint (§11):
 - every 5 s window mean within ±40 ms; p99 ≤ 50 ms;
-- drive cap 90 ms; soak excursion rate and 150 ms hard cap;
+- excursion threshold 90 ms: a drive allows one episode of at most 3 pairs, a soak floor(active s / 1800) pairs;
+- hard cap 150 ms, on drives and soaks;
 - 90% coverage.
 Also the #79 drive, 1800 s and 7200 s stages, with receiver CPU, RSS, audio latency (wired ≤200 ms; wireless ≤300 ms
 max write lateness, zero lost audio, and pro-rata playout underruns per #417 / `tools/perf/aa_audio_gate.py`) and

@@ -10,9 +10,10 @@ This document describes the **phase-B procedure**: it qualifies the real approve
 
 ## Build
 
-Phase B must run an optimized build: `cmake --preset host-release` on the
-Jetson, or `jetson-aarch64` for cross builds; `RelWithDebInfo` is acceptable
-when symbols are needed. Never the Debug `host-dev` or `host-asan` preset: a
+Phase B must run an optimized native build: `cmake --preset host-release` on the
+Jetson. The `jetson-aarch64` cross preset does not build the receivers
+(`cmake/WiredE2e.cmake`). `RelWithDebInfo` is acceptable when symbols are
+needed. Never the Debug `host-dev` or `host-asan` preset: a
 Debug build is not a slower measurement of the same code — building only the
 projection widget's pixel conversion unoptimized reproduced a 106.8 ms A/V
 failure against the 50 ms gate, where the same commit measured 16.2-30.1 ms

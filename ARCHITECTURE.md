@@ -136,8 +136,9 @@ The host-tested receiver listener and helper-owned RFCOMM bootstrap are implemen
   The video producer then reports `dropped_backpressure`, drops subsequent
   non-IDR units with `dropped_waiting_idr`, and resumes on the next IDR that
   can be sent; the consumer resynchronizes on that IDR.
-- Audio: wired ≤200 ms latency, ≤50 ms A/V skew (`aa::audio`); wireless uses its own audio gate of ≤300 ms max write lateness, zero lost audio, and ≤2 playout underruns per 2 hours (#417, [wireless.md](docs/qualification/wireless.md)) with adaptive wireless playout depth (120–180 ms default, #433).
-- Display pump cadence: 5 ms precise timer (`tools/dummy-display/pump_timer.hpp`), bounding schedule-to-present delay to pass the 50 ms A/V gate (PR #81).
+- Audio: wired ≤200 ms latency (`aa::audio`); wireless uses its own audio gate of ≤300 ms max write lateness, zero lost audio, and ≤2 playout underruns per 2 hours (#417, [wireless.md](docs/qualification/wireless.md)) with adaptive wireless playout depth (120–180 ms default, #433).
+- Display pump cadence: 5 ms precise timer (`tools/dummy-display/pump_timer.hpp`), bounding schedule-to-present delay to pass the A/V gate (PR #81).
+- A/V skew limits (signed contract, `tools/perf/aa_av_contract.py`): every 5 s window mean within ±40 ms, p99 of |skew| ≤50 ms, 90 ms excursion threshold and 150 ms hard cap. A drive smoke and a soak allow different numbers of excursions; see the [signed A/V contract](docs/qualification/wired-perf-runbook.md#signed-av-contract).
 - A/V sync formula: `abs((video_done - video_stamp) - (audio_done - audio_begin))` schedule-to-completion latency difference.
 - Audio routing default: `pulsesink` via `pipewire-pulse` (PR #88) is the default and only supported real-time route (`--audio-sink automatic` selects `pulsesink`; `--audio-sink pipewire` fails at startup with `audio_sink_unavailable`, see [audio-quantum.md](docs/audio-quantum.md)).
 - `bench_defaults()` carries only the two default video profiles. The wired receiver's service list (`service_descriptors` in `tools/wired-receiver/main.cpp`) advertises video, media, guidance and system audio, input, sensors (night mode, plus optional GNSS location when `SetLocationProvider(true)` is active, #426) and a 16 kHz mono microphone.
@@ -239,7 +240,7 @@ arguments at launch. Stream margins and non-square pixels keep the
 experimental gate. See the
 [display description contract](docs/INTEGRATION-CONTRACT.md#display-description).
 
-**Apply now (#221, contract 1.9.0).** `ipc::LiveApply` (owned by the packaged
+**Apply now (#221, contract 1.10.0).** `ipc::LiveApply` (owned by the packaged
 supervisor next to `VideoSettings` and `DisplaySettings`) applies saved
 settings to the running projection when the consumer calls
 `ApplySettingsNow`. Content and stable insets go out live in one

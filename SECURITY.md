@@ -128,8 +128,14 @@ only (never sent to the consumer) through a `0600` `memfd` sealed with
 `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL` (not write-sealed, so both
 same-UID sides update counters) and checked for size and magic on adoption.
 Standalone and managed test installations are separated at startup via
-`mode.conf` and `/usr/lib/android-auto-receiver/mode.py` SHA-256 verification
-before exec (see [installation modes](docs/installation-modes.md)).
+`mode.conf`. The packaged `/usr/lib/android-auto-receiver/mode.py` is only the
+provisioning source. Provisioning a test installation copies it to
+`/etc/android-auto-receiver/mode.py`, and the persistent unit overrides launch
+through that copy. In standalone the launcher checks the mode and executes the
+installed binary without a hash check. Only a managed test launch checks the
+SHA-256 of all three pinned executables before exec and then verifies the
+running image. Both are separate from the helper's own receiver digest check
+(see [installation modes](docs/installation-modes.md)).
 
 The helper's packaged D-Bus policy denies calls by default. The operator
 provisions the session UID, receiver executable digest and a per-UID delivery
