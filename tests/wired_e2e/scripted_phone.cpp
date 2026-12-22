@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Host-only scripted wired peer. All I/O except the audio backend is driven
-// on the bus thread, so gate closure and endpoint retirement are synchronous.
+// Host-only scripted wired peer. The bus thread drives the session and video.
 #include "../../tools/ScreenGate.hpp"
 #include "../../tools/aa-test-receiver/annexb_units.hpp"
 #include "../../tools/wireless-receiver/ManagedVideo.hpp"
@@ -9,6 +8,7 @@
 #include <aa/app/AvAudioRegistration.hpp>
 #include <aa/ipc/ControlBusService.hpp>
 #include <aap_protobuf/service/inputsource/message/InputReport.pb.h>
+#include <atomic>
 #include <cmath>
 #include <csignal>
 #include <fstream>
@@ -16,6 +16,7 @@
 #include <numbers>
 #include <source_location>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace std::chrono_literals;
@@ -68,6 +69,31 @@ std::vector<std::byte> tone() {
     return chunk;
 }
 
+// The wired reader can block for the lifetime of an input connection.
+// Keep it off the dispatch thread and join it before retiring the session.
+struct ManagedInput {
+    aa::tools::ScreenInputQueue queue;
+    std::atomic<bool> running{true}, live{false};
+    std::atomic<std::uint64_t> retired_epoch{};
+    std::thread reader;
+
+    explicit ManagedInput(ipc::InputServer &server) {
+        queue.set_visible(false);
+        reader = std::thread([this, &server] {
+            while (running.load())
+                aa::tools::run_managed_wired_input_iteration(server, queue, running, live,
+                                                             retired_epoch);
+        });
+    }
+
+    ~ManagedInput() {
+        running.store(false);
+        reader.join();
+    }
+
+    bool retired() const { return !live.load() && retired_epoch.load() >= queue.snapshot().epoch; }
+};
+
 struct Projection {
     aa::session::test::MapTrustStore trust;
     aa::session::SteadyClock clock;
@@ -81,9 +107,9 @@ struct Projection {
     wiredtest::FakeHandshakeCipher *cipher{};
     aa::tools::ScreenGate gate;
     std::optional<ipc::InputEndpoint> endpoint;
-    std::uint64_t token{}, installed{};
-    bool bound{};
-    Clock::time_point bind_until{}, start{Clock::now()};
+    std::optional<ManagedInput> managed_input;
+    std::uint64_t installed{};
+    Clock::time_point start{};
     std::chrono::milliseconds next_audio{};
     std::chrono::nanoseconds next_video{};
     std::size_t index{};
@@ -99,7 +125,8 @@ struct Projection {
         }
     }
 
-    Projection(bool managed, aa::config::ContentMargins &margins) : gate(managed) {
+    Projection(bool managed, aa::config::ContentMargins &margins, ipc::InputServer &server)
+        : gate(managed) {
         const auto phone = aa::session::test::kApprovedId;
         trust.set(phone, aa::trust::Decision::approved);
         auto services = wiredtest::golden_services();
@@ -154,6 +181,8 @@ struct Projection {
                                      return session.request_video_idr();
                                  },
                                  [] { return Clock::now(); }});
+        if (managed)
+            managed_input.emplace(server);
         start = Clock::now();
     }
 
@@ -177,27 +206,22 @@ struct Projection {
                   << R"(,"y":)" << point.y() << "}" << std::endl;
     }
 
-    void input(ipc::InputServer &server, bool managed) {
-        if (managed && !token)
+    void input(ipc::InputServer &server) {
+        if (managed_input) {
+            for (int n = 0; n < 32; ++n) {
+                auto event = managed_input->queue.pop();
+                if (!event)
+                    break;
+                if (session.submit_input(*event))
+                    report_touch();
+            }
             return;
+        }
         if (!endpoint) {
             auto client = server.accept_sender(Milliseconds{0});
             if (!client)
                 return;
             endpoint.emplace(std::move(client.value()));
-            bound = !managed;
-            bind_until = Clock::now() + aa::tools::kInputBindTimeout;
-        }
-        if (!bound) {
-            auto record = endpoint->receive_open_token(Milliseconds{0});
-            if (!record && record.error().code() == aa::ErrorCode::timeout &&
-                Clock::now() < bind_until)
-                return;
-            if (!record || record.value() != token || Clock::now() >= bind_until) {
-                endpoint.reset();
-                return;
-            }
-            bound = true;
         }
         for (int n = 0; n < 32; ++n) {
             auto event = endpoint->receive(Milliseconds{0});
@@ -227,17 +251,17 @@ struct Projection {
         }
         const auto generation = control.screen_generation();
         check(gate.service(generation, session, outlet, [&](bool visible) {
-            if (managed)
-                endpoint.reset();
-            token = visible ? control.screen_open_token() : 0;
+            if (managed_input)
+                managed_input->queue.set_gate(visible, control.screen_open_token());
             index = 0;
         }));
-        if (managed && gate.closed_at(generation) && !outlet.attached() && !endpoint)
+        if (managed_input && gate.closed_at(generation) && !outlet.attached() &&
+            managed_input->retired())
             control.report_screen_receiver_retired(generation);
         if (control.consume_idr_recovery_request())
             check(outlet.request_idr_external("consumer"));
         check(outlet.service_pending());
-        input(server, managed);
+        input(server);
         if (audio)
             check(aa::app::service_audio_completions(session, *audio));
         const auto elapsed = Clock::now() - start;
@@ -316,12 +340,15 @@ int main(int argc, char **argv) try {
             margins.end();
             policy.active_transport.reset();
         }
-        if (active && !projection) {
+        broker.poll(video.value());
+        // Match --require-video-consumer. Admission latches for this worker:
+        // losing the display after negotiation must not interrupt music.
+        if (active && !projection &&
+            (managed || broker.has_connection() || control.screen_generation() != 0)) {
             selected = control.selected_session();
-            projection.emplace(managed, margins);
+            projection.emplace(managed, margins, input.value());
             policy.active_transport = ipc::ProjectionTransport::wired;
         }
-        broker.poll(video.value());
         aa::wireless_receiver::sync_managed_video_broker(broker, control, active);
         if (projection)
             projection->step(control, broker, input.value(), fixture);

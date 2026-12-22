@@ -16,7 +16,7 @@ unshare -Urn sh -ec '
 '
 ```
 
-Without namespace support, run just the ctest command. The test starts a private session bus and a private PipeWire null sink. Check for a pass, since missing runtime tools or dbus-python cause a skip.
+Without namespace support, run just the ctest command. The test starts a private session bus and a private PipeWire null sink. Missing runtime tools or dbus-python skip the test locally and fail it when `CI` is set.
 
 ## Launch from infotainment
 
@@ -38,9 +38,13 @@ SH
 
 Read newline-delimited JSON on stdout continuously. Wait for `{"event":"ready"}` before registering. Keep that D-Bus connection alive independently of the UI. Stop the child with SIGTERM and wait for exit.
 
-* **Standalone.** Own a well-known bus name and pass it to `RegisterConsumer`. Call `SetProjectionMode("projection_ready")`, then `StartProjection`. The phone sends a continuous 500 Hz media tone (48 kHz stereo) through the receiver's mixed output. Use `SetScreenVisible(false)` to hide the picture before startup or while projecting. Sound continues. On show, discard any stale socket data and resume on the new IDR.
+* **Standalone.** Own a well-known bus name and pass it to `RegisterConsumer`. Call `SetProjectionMode("projection_ready")`, then `StartProjection`. As in the packaged supervisor, negotiation waits until a video client connects or the controller calls `SetScreenVisible`. Until then, `GetState` can report `projecting` while the output stays silent. After negotiation the phone sends a continuous 500 Hz media tone (48 kHz stereo) through the receiver's mixed output. Use `SetScreenVisible(false)` to hide the picture before startup or while projecting. Sound continues through a hide or a UI crash while the controller stays registered. A replacement UI can reconnect directly. On show, discard any stale socket data and resume on the new IDR.
 * **Picture and touch.** The supplied 720p30 H.264 fixture loops. Set margins before starting. Use the effective geometry from `GetContentMarginsStatus` to crop and map coordinates. As with the packaged wired worker, a change during projection needs a session restart. Recorded pixels cannot reflow. Send touch over input.sock as in the [integration contract](INTEGRATION-CONTRACT.md). A line such as `{"event":"touch","action":"down","x":815,"y":312}` reports the decoded phone-side AAP InputReport in stream pixels. Actions are `down`, `move` and `up`.
 * **Managed.** Append the controller's well-known bus name as the fourth argument. Register, read the incarnation and barrier from `GetResources`, then call `ResumeGrants`. Use the approved wired entry from `ListAttachedPhones` with `StartSession`. Grant `screen` and attach video. Once the gate opens, bind the first input record to `screen.open_token`. Reconnect input with the new token after every reopen. Never log tokens.
-* **UI loss.** Close the UI sockets while keeping the controller registered. The replacement picture waits for `ConfirmScreenRetired` with the old grant and attachment. Confirm only once decoder and GPU work have ended. To end the session and release grants, call `ReleaseAll`, confirm any outstanding retirement and check `barrier.outcome`.
+* **Managed UI loss.** Close the UI sockets while keeping the controller registered. The replacement picture waits for `ConfirmScreenRetired` with the old grant and attachment. Confirm only once decoder and GPU work have ended. To end the session and release grants, call `ReleaseAll`, confirm any outstanding retirement and check `barrier.outcome`.
 
 The host fixture uses an in-memory wired transport and test handshake with one preapproved synthetic peer. It exercises the production control service, session and media paths without device discovery, pairing or hardware. Managed mode exercises screen handoff only. It produces no audio pending separate managed streams in [#235](https://github.com/zucch1/android-auto-jetson/issues/235).
+
+## Differences from the packaged supervisor
+
+The fixture omits the optional capabilities `video.settings`, `display.description`, `display.day_night`, `settings.apply_now` and `settings.runtime`. Check `GetExtendedCapabilities` before using those features. The wired fixture reports `transport.wireless.enabled=false`. Managed `wifi` and `bluetooth` grants can succeed immediately because there are no hardware hooks. A successful grant here proves nothing about device access or release.

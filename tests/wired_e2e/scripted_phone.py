@@ -61,16 +61,55 @@ def touch(phone, token=0):
         assert json.loads(phone.stdout.readline()) == dict(event='touch', action='down', x=815, y=312)
 
 
-def sound():
+def sound(*, silent=False):
     with subprocess.Popen(['parec', '-d', 'scripted.monitor', '--raw', '--channels=1',
                            '--format=s16le', '--rate=48000'], stdout=subprocess.PIPE) as capture:
         try:
-            samples = array.array('h', capture.stdout.read(48000))
-            assert max(samples) > 1000
-            crossings = sum(a <= 0 < b for a, b in zip(samples, samples[1:]))
-            assert 175 < crossings < 280, crossings
+            # Startup can include Pulse preroll. Require a sustained tone
+            # in a half-second window, even when checking a cold start.
+            # Check a longer interval for silence so preroll cannot mask
+            # a receiver that incorrectly starts playing before admission.
+            for _ in range(3 if silent else 6):
+                samples = array.array('h', capture.stdout.read(48000))
+                assert len(samples) == 24000
+                if silent:
+                    assert not any(samples)
+                    continue
+                crossings = sum(a <= 0 < b for a, b in zip(samples, samples[1:]))
+                if max(samples) > 1000 and 175 < crossings < 280:
+                    return
+            if not silent:
+                raise AssertionError('missing sustained 500 Hz tone')
         finally:
             capture.terminate()
+
+
+def standalone_startup(api, owner):
+    api.SetProjectionMode('projection_ready')
+    api.StartProjection()
+    assert api.GetState() == ('projecting', owner)
+    sound(silent=True)
+
+    # The UI owns only the video socket. Kill it without a clean disconnect.
+    with subprocess.Popen([sys.executable, __file__, '--ui', sys.argv[2]],
+                          stdout=subprocess.PIPE) as ui:
+        try:
+            assert ui.stdout.readline() == b'picture\n'
+            sound()
+            assert ui.poll() is None
+        finally:
+            ui.kill()
+            ui.wait()
+    assert api.GetState() == ('projecting', owner)
+    sound()
+    with connect('video') as replacement:
+        picture(replacement)
+    api.StopProjection()
+
+    # An explicit visibility choice also admits negotiation without a UI.
+    api.StartProjection()
+    api.SetScreenVisible(False)
+    sound()
 
 
 def exercise(phone, managed):
@@ -93,9 +132,7 @@ def exercise(phone, managed):
         attached, = api.ListAttachedPhones()
         api.StartSession(incarnation, 'wired', dbus.UInt64(attached['phone_id']))
     else:
-        api.SetProjectionMode('projection_ready')
-        api.SetScreenVisible(False)
-        api.StartProjection()
+        standalone_startup(api, owner)
     assert api.GetState() == ('projecting', owner)
     geometry = api.GetContentMarginsStatus()
     assert geometry['width'] == '1280' and geometry['bottom'] == '80'
@@ -153,6 +190,15 @@ def exercise(phone, managed):
         api.StopProjection()
     assert api.GetState() == ('stopped', owner)
     bus.close()
+
+
+if sys.argv[1] == '--ui':
+    with connect('video') as screen:
+        picture(screen)
+        print('picture', flush=True)
+        while screen.recv(65536):
+            pass
+    sys.exit(1)
 
 
 for managed in (False, True):
