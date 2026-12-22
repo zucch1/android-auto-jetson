@@ -6,7 +6,7 @@
 namespace aa::ipc {
 void ControlService::retire_failed_pairing(core::ConsumerId consumer, core::PairingRequestId request,
                                             const std::optional<helper::PeerIdentity>& peer) {
-    if (!confirmation_) return;
+    if (!confirmation_ || is_wired_prompt(request)) return;
     const auto retired = confirmation_->cancel(consumer, request);
     if (retired) return;
     // No phone id was allocated. Reuse identity blocking and acknowledged

@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.16.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.22.0`)
+- **Contract version:** `1.17.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.23.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.9.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.16.0` covers receiver `1.22.0` and helper `1.9.0`, including [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.17.0` covers receiver `1.23.0` and helper `1.9.0`, including [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.22.0` |
+| Contract SemVer | `1.23.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -69,6 +69,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 Receiver `1.15.0` adds `resources.mode=standalone` to `GetExtendedCapabilities` only. Helper `1.7.0` checks the installation before opening any backend. Neither interface adds a method. A managed test start verifies the installed set and exits before D-Bus. See [installation modes](installation-modes.md).
 
 Receiver `1.16.0` (#269, row 3) adds the [resource grant core](#resource-grants) (`GetResources`, `GrantResource`, `RefuseResource`, `RevokeResource`, `GetGrant`, `ReleaseAll`, `ResumeGrants`, signal `ResourceChanged`, errors `Error.StaleIncarnation` and `Error.StaleState`, and extended keys `resources.control`, `resources.incarnation`, `resources.wifi`, `resources.bluetooth`, `resources.audio`, `resources.screen`). Standalone receivers keep reporting `resources.mode=standalone` and refuse every grant method with `Error.IllegalTransition`; production managed mode stays off until row 10. `1.17.0` (#269, row 4) adds `StartSession`, `ListAttachedPhones`, signal `PhonesChanged`, and `resources.start_session` for [managed session selection](#managed-session-selection). `1.18.0` (#269, row 5) adds `ConfirmScreenRetired` and `resources.screen_gate` for [managed screen gate and two consumers](#managed-screen-gate-and-two-consumers). `1.19.0` (#269, row 6, with helper `1.8.0` `GetBaselineV1`) wires the [managed Wi-Fi](#managed-wi-fi) backend. `1.20.0` (#269, row 7, with helper `1.9.0` `GetBluetoothBaselineV1` and adoption RPCs) adds `AdoptBondedPhone` and `LookupPhone` for [managed Bluetooth](#managed-bluetooth). `1.21.0` (#441) adds `screen.open_token` and `kInputKindBind` (`3`) on `input.sock`. `1.22.0` (#269, row 9) adds `resources.sleep` and transport-retirement barriers for [managed sleep](#managed-sleep).
+Receiver `1.23.0` (#455) adds [managed wired approval](#managed-wired-approval): in managed mode the receiver emits `PairingRequest` itself when a never-approved USB phone is refused, and the consumer answers with the existing `GetPairingCandidate`, `ConfirmPhonePairing` and `CancelPhonePairing`. No method, signal, error or capability key is added.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -280,7 +281,7 @@ The `*` fields are `density`, `real_density`, `pixel_aspect_ratio_e4`, `width_ma
 
 ### Resource grants
 
-Receiver `1.17.0`–`1.22.0` build on the grant model with [managed session selection](#managed-session-selection) (`1.17.0`), [managed screen gate and two consumers](#managed-screen-gate-and-two-consumers) (`1.18.0`, plus `screen.open_token` / `kInputKindBind` in `1.21.0`), [managed Wi-Fi](#managed-wi-fi) (`1.19.0`), [managed Bluetooth](#managed-bluetooth) (`1.20.0`), and [managed sleep](#managed-sleep) (`1.22.0`).
+Receiver `1.17.0`–`1.22.0` build on the grant model with [managed session selection](#managed-session-selection) (`1.17.0`), [managed screen gate and two consumers](#managed-screen-gate-and-two-consumers) (`1.18.0`, plus `screen.open_token` / `kInputKindBind` in `1.21.0`), [managed Wi-Fi](#managed-wi-fi) (`1.19.0`), [managed Bluetooth](#managed-bluetooth) (`1.20.0`), and [managed sleep](#managed-sleep) (`1.22.0`), and [managed wired approval](#managed-wired-approval) (`1.23.0`).
 
 Since `1.16.0` (#269, `docs/resource-handoff.md` §2, row 3), `ResourceModePolicy` (`include/aa/ipc/ResourceGrants.hpp`) is filled from the row-2 installation mode source (`include/aa/config/InstallationMode.hpp`, `tools/mode/mode.py`). Production builds stay in `standalone`, where `GetExtendedCapabilities` reports `resources.mode=standalone`, every grant method fails with `Error.IllegalTransition`, and standalone behaviour is unchanged. Managed mode requires row-2 test admission (exercised with `tools/test-grantor/main.cpp`) until row 10, and refuses legacy `SetProjectionMode("projection_ready")` / `StartProjection` with `Error.IllegalTransition`.
 
@@ -405,6 +406,71 @@ and retains its existing start and takeover behaviour.
    newer request. After a run ends a fresh start is required.
 
 Rows 3–7 and 9 have landed for host/test verification (managed screen gate, Wi-Fi, Bluetooth, and sleep retirement); production audio (row 8) and production managed startup enablement (row 10) remain disabled.
+
+#### Managed wired approval
+
+Since `1.23.0` (#455) a never-approved USB phone reaches the registered consumer
+in managed mode, so infotainment can ask its owner ("Use Android Auto with this
+phone?") before any projection. The receiver asks; the consumer never calls
+`RequestAddPhone`, which managed mode refuses with `Error.IllegalTransition`.
+Feature-detect with `ContractSemVer >= 1.23.0` and `resources.mode=managed`.
+
+1. **Probe.** While a consumer is registered, the supervisor gives each attached
+   USB device that matches no approved phone one enrolment probe, one at a time.
+   The probe runs the supervised wired worker in a probe-only mode: it switches
+   the device to accessory mode, lets the trust store decide, and exits. It starts
+   no session, sends no picture or sound and opens no listener. Hubs and devices
+   without a USB serial are never probed. A device that is not an AOA phone is
+   not probed again until it is unplugged.
+2. **Prompt.** When admission refuses the phone, the receiver opens a one-time
+   request bound to that refused identity on the consumer's behalf and emits
+   `PairingRequest(request_id)`. `ListAttachedPhones` does not list the phone yet;
+   nothing is selected or started.
+3. **Answer.** Call `GetPairingCandidate(request_id)` and show its `label`
+   (per-process pseudonym; no serial, port or AOA string). A yes is
+   `ConfirmPhonePairing(request_id)`, a no is `CancelPhonePairing(request_id)`.
+   The rules of the [wired enrolment sequence](#wired-enrolment-sequence-docswired-enrolmentmd)
+   apply unchanged: confirm before `GetPairingCandidate` is refused and spends the
+   id, the request expires after 60 s, the id is one-time and bound to this
+   registration, and a foreign caller is refused. These requests never involve
+   the Bluetooth helper.
+4. **Result.** A durable yes emits `PairingOpened` and
+   `PairingCompleted(request_id, "approved")`. On the next USB scan the phone
+   appears in `ListAttachedPhones` with its approved `phone_id` (`PhonesChanged`),
+   which `StartSession(incarnation, "wired", phone_id)` accepts. Approval never
+   starts a session by itself. If the store's directory sync fails,
+   `ConfirmPhonePairing` returns `Error.NotDurable` and the outcome is
+   `"not_durable"`: never report that as an approval. A wired approval whose
+   save is not confirmed authorizes nothing: `ListPhones` and
+   `ListAttachedPhones` leave it out and `StartSession` refuses it with
+   `Error.MalformedRequest`. The receiver retries the directory sync about once
+   a second; once one succeeds the phone counts as saved and appears with
+   `PhonesChanged`. The outcome stays `"not_durable"`. The same gate covers wired
+   records loaded after a receiver restart: the receiver syncs the directory
+   once at startup, before it takes its bus name, and keeps them out until a
+   sync succeeds.
+5. **One prompt per attachment.** A no, an expiry, a refused early confirm or a
+   not-durable result all settle the attachment: the receiver does not ask again
+   until the phone has been absent from its port for about 3 s (unplugged). The
+   probe's own re-enumeration does not count. Unplugging a phone with a pending
+   prompt closes it (`PairingClosed`, outcome `"cancelled"`). A request closed
+   because the registration ended is not an answer: the next registered consumer
+   is asked again.
+6. **Barrier.** Nothing is probed between `ReleaseAll` (or registration loss)
+   and `ResumeGrants`. A probe already running is stopped and reaped, and until
+   then `ReleaseAll` and `GetResources` list `transport` as still revoking, so
+   the release is not reported complete while it holds the USB device. Its
+   attachment is probed again after `ResumeGrants`. A prompt already open stays
+   open, because it holds no device: a yes writes the approval, which
+   `StartSession` cannot use before `ResumeGrants`. No new prompt opens while the
+   barrier is raised.
+
+Limits: the receiver's per-run pairing id budget (`PairingGate::kIssuedBudget`,
+64) bounds prompts until the receiver restarts; the probe switches an unknown
+phone to accessory mode before the owner answers, which the phone may show; and
+an unconfirmed record stays in the store file, where only the durability gate
+above keeps it from authorizing anything. Production managed startup remains
+disabled until row 10.
 
 #### Managed screen gate and two consumers
 
@@ -689,6 +755,8 @@ Both enrolment flows keep all user-facing prompts in infotainment. Neither flow 
 
 #### Wired enrolment sequence (`docs/wired-enrolment.md`)
 
+This is the standalone flow. In managed mode the receiver opens the request itself; see [managed wired approval](#managed-wired-approval).
+
 1. **Refused candidate:** An unapproved phone connects while `aa-wired-receiver --wired-enrolment` is running (with session bus enabled, not `--no-bus`). Admission refuses it (`transport_unauthorized_peer`) and opens a 120 s candidate window (`wired_enrolment_open`, `WiredEnrolment::kCandidateFreshness`) bound to that refused identity. The window never outlives the receiver run: it is `min(now + 120 s, the receiver's --duration-ms deadline)`, so a short `--duration-ms` truncates the candidate window. A refusal older than the window is stale (`RequestAddPhone` binds nothing).
 2. **Request:** Registered consumer calls `RequestAddPhone()` -> receives one-time `request_id` and `PairingRequest(request_id)`. The request itself is fresh for 60 s (`PairingPolicy::kConfirmWindow`): the confirmation must land inside it or the request is spent.
 3. **Inspect candidate:** Consumer calls `GetPairingCandidate(request_id)` (`1.1.0+`) -> receives `transport` (`"wired"`), `label` (per-process pseudonym matching `phone_id` in the refusal log, not a persistent `phone_id`), and `strength` (`"serial-backed"`). Confirming before calling `GetPairingCandidate` is refused and closes the request.
@@ -715,7 +783,7 @@ Both enrolment flows keep all user-facing prompts in infotainment. Neither flow 
 
 | Signal | Signature | Notes |
 | --- | --- | --- |
-| `PairingRequest` | `t` | One-time `request_id` awaiting `ConfirmPhonePairing`. |
+| `PairingRequest` | `t` | One-time `request_id` awaiting `ConfirmPhonePairing`. Since `1.23.0` also emitted unrequested in managed mode for a refused never-approved USB phone ([managed wired approval](#managed-wired-approval)). |
 | `PairingOpened` | `t` | Pairing window opened (or wired approval committed) for `request_id`. |
 | `PairingClosed` | `t` | Pending request or open window closed for `request_id`. |
 | `PairingCompleted` | `ts` | Terminal outcome for `request_id` (`1.2.0`, `pairing.outcomes`): `"approved"`, `"approved_commit_failed"`, `"not_durable"`, `"retracted"`, `"retraction_failed"`, `"rejected"`, `"cancelled"`, `"expired"`, or `"failed"`. Never carries identifiers or secrets. |
@@ -737,7 +805,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.22.0` |
+| `ContractSemVer` | `s` | `read` | `1.23.0` |
 
 ### Receiver Errors
 
@@ -1019,7 +1087,7 @@ Only the uninstalled host fixture in `tests/managed_audio/main.cpp` implements t
 experiment. The production gate in [resource handoff §7](resource-handoff.md#7-migration-in-small-prs-p)
 still requires rows 8 and 10 (rows 2–7 and 9 have landed). The packaged receivers,
 their local focus policy, mixed Pulse output, frozen base capability map and
-production receiver `1.22.0` XML remain unchanged by this fixture.
+production receiver `1.23.0` XML remain unchanged by this fixture.
 The replay target has no audio router or output backend. It never falls back
 to Pulse, including on denial, socket failure or registration loss.
 

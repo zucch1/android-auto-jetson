@@ -41,6 +41,25 @@
 // outstanding request back so ControlService releases its gate entry and emits
 // PairingClosed, and forget/revocation delegate to `after`.
 //
+// Managed mode (#455): the packaged supervisor builds this over the SAME
+// trust::PairingPolicy it already uses as its directory (the shared-policy
+// constructor), so wired candidates and wireless adoption share one store
+// binding. Everything wireless (adoption, lookup, bond reconciliation) is
+// forwarded to `after` unchanged; only the wired candidate flow is handled
+// here. The supervisor never closes it.
+//
+// Managed durability gate (#455): a wired approval whose durability is not
+// confirmed authorizes nothing. list_phones() (and with it ListPhones,
+// ListAttachedPhones and StartSession's approval check) leaves out every wired
+// record that is still unconfirmed: the one a not-durable confirm committed,
+// and, until the first directory sync of this process succeeds, every wired
+// record loaded at startup (a restart after a failed sync). The supervisor
+// calls confirm_loaded() once at startup, before it serves the bus, so the
+// startup sync never runs on the control loop. Only after a sync has actually
+// failed does list_phones() retry it, at most once per kConfirmRetry; the
+// first success confirms them all. A record stays unconfirmed until its forget
+// succeeds. Standalone (owned policy) is unchanged.
+//
 // Ownership/threading: the store-owner thread (the thread that runs the bus
 // dispatch while no session is active) calls everything, serialized, exactly
 // like PairingPolicy. No internal locks.
@@ -56,6 +75,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace aa::app {
@@ -68,6 +88,8 @@ public:
     static constexpr core::Milliseconds kCandidateFreshness{120'000};
     // Directory-sync retries after a committed-but-not-durable approval.
     static constexpr int kDirectorySyncAttempts = 3;
+    // Managed: minimum spacing of directory-sync retries for unconfirmed records.
+    static constexpr core::Milliseconds kConfirmRetry{1'000};
 
     // The outcome of the one confirmed approval: the committed phone and
     // whether its store write is durable (directory sync succeeded).
@@ -78,13 +100,25 @@ public:
 
     WiredEnrolment(trust::ApprovedPhoneStore& store, const trust::Clock& clock,
                    ipc::PhoneDirectory& after)
-        : store_(store), clock_(clock), policy_(store, clock), after_(after) {}
+        : store_(store), clock_(clock), owned_policy_(std::in_place, store, clock),
+          policy_(*owned_policy_), after_(after) {}
+    // Shared-policy form (managed supervisor, #455): `policy` must be bound to
+    // the same `store`; `after` is usually the same object.
+    WiredEnrolment(trust::ApprovedPhoneStore& store, const trust::Clock& clock,
+                   trust::PairingPolicy& policy, ipc::PhoneDirectory& after)
+        : store_(store), clock_(clock), policy_(policy), after_(after), managed_(true),
+          loaded_unconfirmed_(true) {}
 
     // Record the captured identity of an attempt admission REFUSED. Fails
     // invalid_argument for an identity with no usable material; fails
     // cancelled once closed. Replacing the candidate never changes what an
     // already-bound request approves.
     [[nodiscard]] core::Result<void> note_refused(const trust::WiredIdentity& identity);
+
+    // Managed: confirm the durability of the records loaded at startup with one
+    // directory sync. Call before serving the bus. False: the sync failed, and
+    // list_phones() keeps wired records out and retries after kConfirmRetry.
+    bool confirm_loaded();
 
     void close();
     [[nodiscard]] bool open() const noexcept { return open_; }
@@ -108,6 +142,38 @@ public:
     std::optional<std::map<std::string, std::string>> pairing_candidate(core::PairingRequestId request) override;
     bool presents_candidates() const override { return true; }
 
+    // Wireless candidates, adoption and bond reconciliation are not handled
+    // here: forwarded unchanged.
+    core::Result<void> note_wireless_candidate(const helper::PeerIdentity& peer) override {
+        return after_.note_wireless_candidate(peer);
+    }
+    bool same_wireless_identity(const helper::PeerIdentity& a, const helper::PeerIdentity& b) const override {
+        return after_.same_wireless_identity(a, b);
+    }
+    std::optional<helper::PeerIdentity> wireless_identity(core::PhoneId phone) const override {
+        return after_.wireless_identity(phone);
+    }
+    core::Result<core::PhoneId> lookup_wireless(const helper::PeerIdentity& peer) const override {
+        return after_.lookup_wireless(peer);
+    }
+    core::Result<core::PhoneId> adopt_wireless(const helper::PeerIdentity& peer, std::uint64_t marker) override {
+        return after_.adopt_wireless(peer, marker);
+    }
+    core::Result<void> finalize_adopted(core::PhoneId phone, std::uint64_t marker) override {
+        return after_.finalize_adopted(phone, marker);
+    }
+    std::vector<PendingAdoption> pending_adoptions() const override { return after_.pending_adoptions(); }
+    core::Result<void> retract_adopted(core::PhoneId phone) override { return after_.retract_adopted(phone); }
+    std::optional<std::vector<helper::PeerIdentity>> approved_wireless() const override {
+        return after_.approved_wireless();
+    }
+    std::optional<helper::PeerIdentity> pairing_wireless_identity(core::PairingRequestId request) const override {
+        return after_.pairing_wireless_identity(request);
+    }
+    std::optional<helper::PeerIdentity> take_expired_wireless_identity(core::PairingRequestId request) override {
+        return after_.take_expired_wireless_identity(request);
+    }
+
 private:
     struct Request final {
         core::PairingRequestId id{};
@@ -119,7 +185,8 @@ private:
 
     trust::ApprovedPhoneStore& store_;
     const trust::Clock& clock_;
-    trust::PairingPolicy policy_;
+    std::optional<trust::PairingPolicy> owned_policy_{};
+    trust::PairingPolicy& policy_;
     ipc::PhoneDirectory& after_;
     std::optional<trust::WiredIdentity> refused_{};
     core::Nanoseconds refused_at_{};
@@ -127,6 +194,13 @@ private:
     std::vector<core::PairingRequestId> invalidated_{};
     std::optional<Completion> completion_{};
     bool open_{true};
+    // Managed durability gate (see above). Mutable: list_phones() is const
+    // but confirms durability lazily.
+    [[nodiscard]] bool confirm_durability() const;
+    bool managed_{false};
+    mutable bool loaded_unconfirmed_{false};
+    mutable std::vector<core::PhoneId> unconfirmed_{};
+    mutable std::optional<core::Nanoseconds> last_failed_sync_{};
 };
 
 } // namespace aa::app

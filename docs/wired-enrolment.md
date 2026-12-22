@@ -97,5 +97,29 @@ aa-wired-enrol                                          # second terminal: check
 # start the receiver again (without --wired-enrolment if preferred)
 ```
 
+## Managed mode (#455)
+
+The packaged supervisor in managed mode does not use `--wired-enrolment` or
+`aa-wired-enrol`. Its supervised wired worker runs with `--no-bus`, so it
+cannot serve the contract. Instead, the supervisor gives each attached USB
+device that matches no approved phone one probe (`aa-wired-receiver
+--managed-enrol-probe`, internal). The probe switches the device to accessory
+mode, lets the store decide and exits, with no session, audio or video. When
+admission refuses the phone, the probe hands the captured identity to the
+supervisor over the private fd 3 channel; it is never logged. The supervisor's
+directory is this same `app::WiredEnrolment`, sharing the supervisor's
+`PairingPolicy`. The receiver opens the request itself and emits
+`PairingRequest`; steps 3 to 7 above then apply unchanged. `RequestAddPhone` is
+refused in managed mode. A no, an expiry or a not-durable result suppresses
+further prompts until the phone is unplugged. Unlike standalone, where the
+receiver exits on a not-durable approval, the managed directory keeps running,
+so it leaves every wired record whose save is unconfirmed out of `ListPhones`
+(and so out of `ListAttachedPhones` and `StartSession`). It retries the
+directory sync about once a second until one succeeds. The supervisor syncs
+the directory once at startup, before it serves the bus; records loaded at
+startup stay out until a sync succeeds. No probe runs between
+`ReleaseAll` and `ResumeGrants`. See
+[managed wired approval](INTEGRATION-CONTRACT.md#managed-wired-approval).
+
 Wireless trust is unchanged. Wireless enrolment keeps its numeric-comparison
 flow (`docs/task36-bluez.md`).

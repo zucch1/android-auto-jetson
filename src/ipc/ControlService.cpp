@@ -959,7 +959,7 @@ core::Result<std::map<std::string, std::string>> ControlService::get_resources(
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!grants_) return Error{ErrorCode::session_illegal_transition};
     auto resources = grants_->get_resources(active.value().consumer, now(),
-                                            projection_policy_ && projection_policy_->active_transport);
+                                            transport_active());
     resources.insert_or_assign("screen.open_token", std::to_string(screen_open_token()));
     return resources;
 }
@@ -1016,7 +1016,7 @@ core::Result<std::map<std::string, std::string>> ControlService::release_all(
     if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
     if (!grants_) return Error{ErrorCode::session_illegal_transition};
     auto result = grants_->release_all(active.value().consumer, incarnation, deadline_ms, reason, now(),
-                                       projection_policy_ && projection_policy_->active_transport);
+                                       transport_active());
     if (result && selection_) publish_projection_stop(active.value().consumer);
     return result;
 }
