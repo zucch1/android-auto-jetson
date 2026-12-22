@@ -28,7 +28,7 @@ The public CI workflow (`.github/workflows/ci.yml`) executes independent, nonmat
 |---|---|
 | `ci/host-build-test` | Aggregator over 4 explicit parallel Ubuntu 24.04 host build/test shard jobs (`ci/host-build-test-shard (1..4/4)`), requiring positive completion outputs from all 4 shards under `if: always()`, covering AASDK ABI, IPC, protocol, transport, audio, display, wired E2E, recovery, target-safety, binary hardening, and `input_sensors_memory` memcheck (public required job) |
 | `ci/ipc-bench-600` | Dedicated 600 s `ipc-bench-happy-600` throughput gate. Runs in parallel with the host shards and reports to `ci/host-build-test` |
-| `ci/host-release-build` | Ubuntu 24.04 GCC 13 `host-release` build of the Debian package binaries (`receiver-deb-binaries`: receivers, enrolment and probe tools, `aa-system-helper`, `aareceiver-consumer`), then the `deb_package_staged` test, which must not skip (public job) |
+| `ci/host-release-build` | Ubuntu 24.04 GCC 13 `host-release` build of the Debian package binaries (`receiver-deb-binaries`: receivers, enrolment, display and probe/bench tools, `aa-system-helper`, `aareceiver-consumer`, `aasdk`, `aap_protobuf`), then the `deb_package_staged` test, which must not skip (public job) |
 | `ci/decode-overlay-cross` | Synthetic cross fixture dependencies, AArch64 ELF verification, and external overlay provenance check (public job) |
 | `ci/base-validators` | Runs `tools/deps/check_manifest.py`, `tools/provenance/check.py`, and `tools/tls/scan.py` from `main` against the PR tree in a separate fresh-runner scrubbed environment; gates `ci/provenance-lint` (public job; optionally required in the ruleset) |
 | `ci/provenance-lint` | Requires `ci/base-validators` to have succeeded, then runs in-tree dependency lock checks (`check_manifest.py`), source/notice verification (`tools/provenance/check.sh`), scratch mutation tests, and protobuf audit verification (`protobuf_audit.py --check`, `audit_scenarios.py`) (public required job) |
@@ -192,10 +192,10 @@ tools/ci/arm64-cross-relay.sh [--sandbox auto|podman|bwrap|docker] [--allow-auth
 ```
 
 The initial executable must come from an **independently reviewed full commit SHA**.
-Never run a PR checkout's relay with owner credentials. For the #92 bootstrap (main
-still has the unsafe relay), the owner must review the exact raw bytes of
-`arm64-cross-relay.sh`, `relay-sandbox-lib.sh` and `relay-export-tree.py`, then install
-that pinned set in a separate owner-only repository. Choose the SHA explicitly after
+Never run a PR checkout's relay with owner credentials. For initial bootstrap (or
+when pinning an explicit reviewed revision), the owner reviews the exact raw bytes of
+`arm64-cross-relay.sh`, `relay-sandbox-lib.sh` and `relay-export-tree.py`, then installs
+that pinned set in a separate owner-only directory. Choose the SHA explicitly after
 review; do not derive it from a mutable PR ref at execution time:
 
 ```bash
@@ -260,9 +260,9 @@ memory.
 
 CTest runs the host target-safety suites as `target_safety_*`. Each suite gets its
 own `TMPDIR` under the build directory (`build/<preset>/tmp/target_safety_<suite>`),
-so they can run in parallel. `sizing_admission`, `sizing_bundle` and
-`sizing_sqlite_stdin` keep the shallow system `TMPDIR` and run serially, because
-deep paths exceed their ancestor-watch ceiling. Acquisition tests use `/tmp` when
+so they can run in parallel. `namespace`, `sizing_admission`, `sizing_bundle`
+and `sizing_sqlite_stdin` keep the shallow system `TMPDIR` and run serially,
+because deep paths exceed their ancestor-watch ceiling. Acquisition tests use `/tmp` when
 they need to exercise the target scratch allowlist. Use a short checkout and
 `TMPDIR` for tests that use Unix sockets.
 See `tests/target_safety/assert_coverage.py` for suites excluded from CTest.
@@ -279,7 +279,7 @@ for case in baseline overlay content header extra generated license gpl inventor
   python3 -B tests/provenance/scenarios.py "$PWD" "$case"
 done
 python3 -B tools/protocol/protobuf_audit.py --check
-for case in baseline drift-inventory report-drift missing-file tampered-proto unpinned-file listing-tampered repin-comment field-number-changed field-type-changed enum-value-removed new-unmatched-message vanished-difference unparsed-construct finding-dangling-diff uncovered-by-removal duplicate-id missing-field invalid-disposition status-mismatch unexplained-deletion nonlegacy-deletion legacy-altered citation-broken absence-stale crosslink-dangling orphan-finding mapping-dangling triage-missing-diff triage-dangling-diff triage-invalid-disposition triage-missing-metadata sentinel-false-match genuine-rename-still-matches renamed-enums-path-only zero-only-enum-false-match message-path-shape-boundary; do
+for case in baseline drift-inventory report-drift missing-file tampered-proto unpinned-file listing-tampered repin-comment field-number-changed field-type-changed enum-value-removed new-unmatched-message vanished-difference unparsed-construct finding-dangling-diff uncovered-by-removal duplicate-id missing-field invalid-disposition status-mismatch unexplained-deletion nonlegacy-deletion legacy-altered citation-broken absence-stale crosslink-dangling orphan-finding mapping-dangling triage-missing-diff triage-dangling-diff triage-invalid-disposition triage-missing-metadata sentinel-false-match genuine-rename-still-matches renamed-enums-path-only zero-only-enum-false-match message-path-shape-boundary contrasting-entity-annotations entity-annotation-mismatch channel-annotation-mismatch two-sibling-header-ambiguity malformed-triage-summary; do
   python3 -B tests/protocol/audit_scenarios.py "$PWD" "$case"
 done
 ```

@@ -58,7 +58,8 @@ lintian --fail-on error "$deb"   # optional
 ```
 
 The package contains the two receivers, wired enrolment CLI, privileged
-helper, consumer decode archive, dummy display, USB and decode probes,
+helper, installation-mode launcher (`/usr/lib/android-auto-receiver/mode.py`),
+consumer decode archive, dummy display, USB and decode probes,
 IPC benchmark, D-Bus policy and interface definitions, scoped udev policy,
 and operator docs. The bundled AASDK/Protobuf libraries use a private
 library directory. Build inputs and any operator state stay outside the
@@ -124,5 +125,5 @@ masking symlink. For manual installs, back up and move an obsolete override
 out of the rules directory before installing, or reload udev and reconnect
 the affected device after moving it. The deployment tool backs up and removes
 the legacy rule during migration. Package configuration reloads the rules and
-triggers only the approved USB devices, their USB interfaces, and their tty
-children.
+triggers only the approved USB devices, their USB interfaces, and their `tty`,
+`net`, and `usbmisc` children.

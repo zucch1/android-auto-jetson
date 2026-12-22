@@ -39,22 +39,34 @@ patched effective AASDK CMake file. It exports
 effective block rejects missing staging before FetchContent can run. This uses
 the installed CMake FetchContent source-directory override guarantee, rather than
 relying on `FETCHCONTENT_FULLY_DISCONNECTED`. GoogleTest/GoogleMock targets are
-real dependency targets; this configure does **not** compile the full AASDK.
-The effective full AASDK source is available in the same stage for later tasks.
+real dependency targets. Building only `--target gtest gmock` skips compiling
+the full AASDK; when host development packages are installed, the root project
+also includes `cmake/AasdkAbi.cmake` and compiles full upstream AASDK (`aasdk`,
+`aap_protobuf`) from the same verified stage.
 
 ## Original and effective AASDK identity
 
-Pristine `third_party/aasdk/` remains the complete 566-file original snapshot at
-`9bf6adf933665dee26532201719fac14a047ccf1`; original upstream listing/blob anchors
-remain unchanged. OAA stays a reference-only 250-file subset at
-`61eab61c5f9968154ff1a80faa8c0a427b208479`. The manifest's AASDK/OAA archive
-checksums describe complete `git archive --format=tar COMMIT` outputs, without
-prefixes, not arbitrary recompressed GitHub archives or the retained OAA subset.
+`third_party/aasdk/` retains 564 of the 566 upstream-tracked files at
+`9bf6adf933665dee26532201719fac14a047ccf1` (2 credential files deleted and 2
+files — `src/Messenger/Cryptor.cpp` and `cert/README.md` — sanitized per
+`third_party/provenance/inventory.json` and `PROVENANCE.md`); original upstream
+listing/blob anchors remain unchanged. OAA stays a reference-only 250-file
+subset at `61eab61c5f9968154ff1a80faa8c0a427b208479`. The manifest's AASDK/OAA
+archive checksums describe complete `git archive --format=tar COMMIT` outputs,
+without prefixes, not arbitrary recompressed GitHub archives or the retained OAA
+subset.
 
-The only downstream patch is `deps/patches/aasdk-googletest.patch`. It preserves
-upstream headers, replaces the moving GoogleTest reference with the immutable
-commit, and adds the staging precondition. It is applied with GNU patch
-`--batch --fuzz=0 --posix --output`, leaving original files untouched.
+Two effective-stage patches are locked in `deps/manifest.lock` and applied only
+to the content-addressed build stage (`tools/deps/stage.py`), leaving vendored
+files untouched:
+
+1. `deps/patches/aasdk-googletest.patch` (unified diff applied with GNU patch
+   `--batch --fuzz=0 --posix --output`) — preserves upstream headers, replaces
+   the moving GoogleTest reference with the immutable commit, and adds the
+   staging precondition.
+2. `deps/patches/aasdk-tls-credentials.patch` (`aa-locked-source-patch/1`,
+   SHA-256 `1c0c02d505d07ccb8b5ce101523a676a6304e83f8cbe2ed25a71b332098448cf`) —
+   replaces the vendored credential-loading seam in the effective AASDK stage.
 
 | Identity | Value |
 |---|---|
@@ -98,9 +110,10 @@ The current target state is `bound-task5-observed` in `deps/manifest.json`. It b
    missing/optional status distinct from installed versions. Do not promote an
    apt candidate to an installed pin. Task-5 target updates require a new immutable
    sysroot manifest/cache identity and later capability requalification.
-5. Compute `sha256sum deps/manifest.json deps/patches/aasdk-googletest.patch` and
-   explicitly update the lock after reviewing these inputs. There is no automatic
-   "accept arbitrary hashes" mode. Re-run checker, ten manifest mutations, staging
+5. Compute `sha256sum deps/manifest.json deps/patches/aasdk-googletest.patch deps/patches/aasdk-tls-credentials.patch`
+   and explicitly update the lock after reviewing these inputs. There is no
+   automatic "accept arbitrary hashes" mode. Re-run the checker, all 14 manifest
+   and patch mutation scenarios (`tests/deps/scenarios.py`), staging
    reuse/tamper/guard tests, and the unchanged provenance suite.
 6. Run offline QA with a fresh build directory; retain the resulting command/trace
    evidence. Namespace isolation is preferred. Where `unshare -Urn` is denied,

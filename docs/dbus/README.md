@@ -160,7 +160,7 @@ unknown methods with `org.freedesktop.DBus.Error.UnknownMethod`. See
 
 - `tools/ipc/dbus_contract.py` runs in `check` (validate the checked XML) and
   `generate` (validate, then emit the introspection header) modes.
-- Validation permits exactly 52 methods, 8 signals and
+- Validation permits exactly 54 methods, 8 signals and
   one read-only property, with argument types restricted to scalars, the string
   map (`a{ss}`), and the bounded string-map array (`aa{ss}`) so bulk or
   high-rate payload shapes are rejected.

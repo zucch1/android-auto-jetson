@@ -4,10 +4,9 @@ Phase A covers the host-side tool, schema, fixtures and tests (`ctest -R wired_p
 This document is the **phase-B procedure**: the real 30-minute performance run
 and the separate 2-hour soak on `jetson.local`.
 
-> Phase B is owner/orchestrator-controlled and was NOT run during phase A (the
-> Jetson display is DISCONNECTED: the HDMI/DP audio sink node 47 is absent).
-> **No performance or soak number is claimed until the two live runs below
-> produce result documents.** A green host test is not a live measurement.
+> Phase B is owner/orchestrator-controlled. **No performance or soak number is
+> claimed until the live runs below produce result documents.** A green host
+> test is not a live measurement.
 
 ## Build
 
@@ -15,9 +14,11 @@ Qualification and soak runs measure the deployed binaries themselves, so the
 build type is part of the measurement: **both runs require an optimized build.**
 
 ```bash
-# On the Jetson (native aarch64):
+# On the Jetson (native aarch64; receiver/display are native-only targets):
 cmake --preset host-release && cmake --build --preset host-release
-# Cross build: cmake --preset jetson-aarch64
+# Launch the qualification binaries directly from that Release build directory
+# (or an unmodified byte-identical copy); stripped Debian package binaries fail
+# aa_build_guard.py with build_dir_mismatch against the unstripped build tree.
 ```
 
 Never the Debug `host-dev` or `host-asan` preset. `RelWithDebInfo` is acceptable
@@ -44,8 +45,9 @@ launches. Each of `--receiver`/`--display` is accepted when it lies inside
 `--build-dir` (symlinks resolved) or is byte-identical to a binary that build
 produced; anything else is `BLOCKED build_dir_mismatch`. So either launch the
 receivers out of the build tree, or install an unchanged copy of exactly that
-build. A cross build (`jetson-aarch64`) may name the build tree on the host that
-built it: the launcher verifies that local `CMakeCache.txt`, derives each
+build. A native ARM64 build made on another machine may name the build tree on
+the host that built it (the `jetson-aarch64` cross preset does not build the
+receivers): the launcher verifies that local `CMakeCache.txt`, derives each
 launched binary from the tree, and the capture records
 `build.verified_on: "host"`. Every capture and result records
 `build.build_type`, `build.build_dir`, `build.allow_unoptimized_build` and
@@ -63,8 +65,9 @@ never weakened.
 
 ## Prerequisites (once per target)
 
-1. Task-29 udev policy installed:
-   `sudo -n bash tools/usb-policy/install.sh` (matched ids on port `1-2.1`).
+1. Task-29 udev policy installed (or shipped by the Debian package):
+   `sudo -n bash tools/usb-policy/install.sh` (matched ids on any host USB port,
+   #133).
 2. Approved phone connected on port `1-2.1` (phone mode `04e8:6860` before the
    AOA switch; `18d1:2d00`/`18d1:2d01` after) with Android Auto / USB debugging
    as needed, and the approved-phone trust store loaded (task 27).
@@ -76,10 +79,15 @@ never weakened.
    nvidia-drm may leave sysfs at `disconnected` despite a working session output;
    xrandr's positive evidence is accepted. Absent/failed probes or all sources
    disconnected provide no positive evidence and BLOCK on `display_disconnected`.
-4. An installed `aa-wired-receiver` (and `aa-dummy-display`) on the target. Until
-   the aarch64 receiver/adapter packaging (task 41) lands, the target binary may
-   be unavailable; the run is then BLOCKED on `receiver_binary_absent` (see
-   `docs/qualification/wired-live-qa.md`, task-30 limitation).
+4. Native ARM64 Release binaries `aa-wired-receiver` (and `aa-dummy-display`)
+   on the target, launched from the `--build-dir` `host-release` build tree (or
+   as an unmodified byte-identical copy so `aa_build_guard.py` /
+   `verify_launched_binaries` can prove they came from `--build-dir`; binaries
+   installed from the `.deb` are stripped and have their install `RUNPATH`
+   rewritten during `cmake --install`, which fails the guard with
+   `build_dir_mismatch` unless `--build-dir` retains the matching staged
+   binaries). If the binary is missing, the run records BLOCKED on
+   `receiver_binary_absent`.
 5. The phone and display must stay connected and undisturbed for the whole run
     (30 minutes; then 2 hours for the soak). A disconnect invalidates the run.
    The collector probes DRM/session output connection at every sampling boundary,
@@ -100,22 +108,25 @@ needs the display the owner's screen session is actually on, so name it
 explicitly:
 
 ```bash
-tools/perf/aa-projection-perf.sh --mode wired --duration 30m \
+tools/perf/aa-projection-perf.sh --readiness-only \
     --display-env ":0,/run/user/1000/gdm/Xauthority" \
-    --build-dir "$AA_BUILD_DIR" --out /tmp/task-32-perf-30m.json
+    --out /tmp/task-32-readiness.json
 ```
 
 and confirm the positive `xrandr --query` evidence comes from that session
-before starting (`--readiness-only` uses the same environment). A
+before starting. Pass the same `--display-env` to the live stage, with the
+build, smoke, phone and media inputs shown under
+[Exact invocations](#exact-invocations). A
 `DISPLAY`/`XAUTHORITY` value that is not a plain session path is a usage error;
 the values are embedded in the remote command, so they are never passed through
 a shell unquoted.
 
 ## Drive smoke before any soak (#137)
 
-The soak workload is a near-static screen with a tone on one phone. The S24
-Ultra video freeze (#134) showed up only with a moving map, so no soak stage
-could catch it. **No soak stage (1800 or 7200 s) starts without a passing
+The soak stages originally ran a near-static screen with a tone. The S24 Ultra
+video freeze (#134) showed up only with a moving map, so they could not catch
+it. They now run the same moving-map workload as the drive smoke
+([Soak stages](#soak-stages-moving-map-workload-and-signed-av-v3v4)). **No soak stage (1800 or 7200 s) starts without a passing
 ten-minute moving-map drive smoke on the same build.**
 
 `tools/wired-qa/aa_drive_smoke.py run` runs on the Jetson the phone is plugged
@@ -487,11 +498,12 @@ repeats. The drive smoke now runs first, on the same build, for ten minutes,
 with a moving workload. The soak chain is the 1800 s stage, then the 7200 s
 stage.
 
-## Soak stages: moving-map workload and signed A/V (v3)
+## Soak stages: moving-map workload and signed A/V (v3/v4)
 
-Starting with v3 captures and result `aa-projection-perf/3` (#137), every
-live soak stage (1800 s, then 7200 s) runs the drive smoke's workload and
-is judged by its A/V contract.
+Starting with v3 captures (`aa-projection-perf/3`, #137; current live runs emit
+v4 `aa-projection-perf/4` adding `av_same_content` per #422), every live soak
+stage (1800 s, then 7200 s) runs the drive smoke's workload and is judged by its
+A/V contract.
 
 **Workload.** `tools/perf/aa_moving_map.py` is the one implementation, shared
 with the drive smoke. Before the receiver starts, the collector resets the
@@ -820,11 +832,12 @@ does not, so check the host by hand before one.
 
 The chain handles SIGTERM/SIGINT with a stop flag, as the drive smoke does.
 Each stage runs in its own local process group: the launcher and its local
-helpers. On a stop, the group gets TERM. The grace, `STOP_GRACE_S` (180 s),
-applies to the whole group: the chain polls the group until it is empty, even
-after the launcher itself has exited, and KILLs only what is left when the
-grace expires. The interrupted stage and every later one get a not-run marker,
-and the chain exits 128+signal. A stop during the idle gate starts no stage.
+helpers. On a stop, the group gets TERM. The grace, `STOP_GRACE_S` (480 s in
+`tools/perf/aa_soak_chain.py`), applies to the whole group: the chain polls the
+group until it is empty, even after the launcher itself has exited, and KILLs
+only what is left when the grace expires. The interrupted stage and every later
+one get a not-run marker, and the chain exits 128+signal. A stop during the idle
+gate starts no stage.
 
 **The stop reaches the target.** The collector runs on the far side of the
 launcher's ssh session. Ending a non-PTY ssh client does not signal the remote
@@ -909,8 +922,9 @@ by name.
 The worst case is the sum of those, 142 s on a signal. The script prints it
 with `--worst-case ACK APPEAR`, run locally. The launcher bounds the stop's
 ssh at that plus `REMOTE_STOP_SSH_MARGIN_S` (15 s: the 10 s connect timeout
-plus 5 s), so its limit is strictly larger. The chain's 180 s grace covers the
-157 s.
+plus 5 s), so its limit is strictly larger (157 s). The chain's 480 s grace
+(`STOP_GRACE_S`) covers that 157 s remote stop plus up to 300 s of two-hour
+log export and SSH kill graces.
 
 A media-stop attempt is a force-stop, a `pidof` that finds no player, and a
 second one `MEDIA_SETTLE_S` (2 s) later: an `am start` already delivered to
@@ -958,8 +972,10 @@ Wireless is the product's primary path. The drive smoke
 the soak chain (`aa_soak_chain.py --transport wireless --phone-id N
 --phone-serial SERIAL --store DIR/approved-phones.json`) and the launcher
 (`aa-projection-perf.sh --mode wireless`, live stages only) run the **same**
-criteria, A/V contract, gates and interference rules as wired. Only the
-session setup differs (tools/perf/aa_transport.py).
+A/V contract and interference rules as wired. The session setup differs
+(`tools/perf/aa_transport.py`), and so do the audio criteria: wireless allows
+300 ms max write lateness instead of 200 ms and adds zero lost audio and a
+pro-rata playout underrun limit (`tools/perf/aa_audio_gate.py`).
 
 **Physical setup.** Keep the phone **USB-cabled** in MTP+adb (never AOA). Two
 live runs on 2026-11-28 (A26) showed that wireless projection starts and runs

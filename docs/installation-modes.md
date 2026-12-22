@@ -3,19 +3,24 @@
 Standalone remains the default. Existing installs, commands and clients need no
 changes. The helper, supervisor, wired receiver (including its supervised
 entry point) and reference display check before opening any backend. Wired
-enrolment is unchanged. Receiver 1.15.0 advertises `resources.mode=standalone`
-only in `GetExtendedCapabilities`. Older clients still see at most 16 base keys.
-Helper 1.7.0 adds no RPC. Only the wireless receiver uses the helper binding.
-The launcher checks files offline, so a compatibility probe cannot claim the
-one permitted connection.
+enrolment is unchanged. Receiver `1.15.0` introduced `resources.mode=standalone`
+in `GetExtendedCapabilities` (older clients still see at most 16 base keys) and
+helper `1.7.0` added the startup installation check without adding RPCs; later
+managed-mode rows (`1.16.0`–`1.22.0` on the receiver and `1.8.0`–`1.9.0` on the
+helper) added the grant, session, screen-gate, Wi-Fi, Bluetooth, and sleep RPCs
+documented in [INTEGRATION-CONTRACT.md](INTEGRATION-CONTRACT.md). Only the
+wireless receiver uses the helper binding. The launcher checks files offline, so
+a compatibility probe cannot claim the one permitted connection.
 
-**There is no managed projection in this release.** A managed test start
-verifies the installation and exits successfully without a listener, agent,
-profile, pairing, audio sink or device access. The reference display refuses.
-Keep real hardware in standalone. A row 2 host run needs no row 3 grantor.
-For row 5, exercise screen and input with the test grantor and synthetic
-audio continuity observations. Defer actual speaker continuity to row 8.
-Do not enable standalone playout for that check.
+**There is no production managed projection in this release.** Although rows
+3–7 and 9 have landed for host/test verification (exercised with
+`tools/test-grantor`), a packaged managed test start still verifies the
+installation and exits successfully without a listener, agent, profile,
+pairing, audio sink or device access until row 10 enables production managed
+startup. The reference display refuses. Keep real hardware in standalone. A row
+2 host run needs no row 3 grantor. Screen and input managed checks use the test
+grantor and synthetic audio continuity observations; production speaker
+continuity waits on row 8. Do not enable standalone playout for that check.
 
 ## Host exercise
 

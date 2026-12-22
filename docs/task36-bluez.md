@@ -1,10 +1,17 @@
 # Task36: exact-peer BlueZ pairing host reference
 
+> **Reference scope:** This document records the Task36 BlueZ pairing host
+> implementation. For current normative details, see
+> [enrolment-ordering.md](enrolment-ordering.md) (durable bond/trust-store
+> ordering), [system-helper.md](system-helper.md) (helper `1.9.0` API and peer
+> selection), and [INTEGRATION-CONTRACT.md](INTEGRATION-CONTRACT.md#managed-bluetooth)
+> (managed Bluetooth mode).
+
 ## Boundary and source evidence
 
 The actual `aa-system-helper` executable instantiates `BluezBackend`. GIO is
 private to `src/helper/bluez_adapter/`; the existing raw receiver/helper IPC,
-action numbers 1-10, unique receiver name/UID/PID/starttime/executable digest,
+action numbers 1-11 (action `11` `profile_status` added in helper `1.9.0`), unique receiver name/UID/PID/starttime/executable digest,
 source-owned five-second one-use grants and consume-before-effect checks remain.
 The composed executable also instantiates NM and routes by actual operation.
 Cleanup and ticks reach both; NM retains its dedicated worker. The explicit
@@ -53,31 +60,38 @@ human-mediated during explicit enrollment only, never automatically approved.
    monotonic60s expiry. The receiver binds it to the request source, and the
    session/store owner calls `PairingPolicy::note_candidate` through the narrow
    `note_wireless_candidate` seam before `pairing_requested` snapshots identity.
-3. Only the same registered consumer may confirm. `PairingPolicy` persists the
-   exact snapshot. The bridge issues the existing separate AP/pairing grants and
-   **executes the pairing grant**. The helper consumes it, revalidates process,
-   source, handle, owner and actual identity, then opens Pairable/Discoverable
-   for at most60s. Only an active result permits `PairingOpened`. A failed helper
-   operation never implicitly erases already committed approval. AP's grant is
-    retained for the separately requested AP acquire; pending AP status is not active.
-4. `ConfirmPhonePairing` opens enrollment and preserves the existing snapshot-only
-   store approval; it does **not** approve an unseen comparison number. BlueZ
-   `RequestConfirmation` retains one asynchronous invocation per enrollment.
-   Only the authenticated registered consumer can call `GetPairingComparison(t)`
-   for that request. Its string map contains `challenge_id` (decimal uint64),
-   `comparison` (exactly six digits, including leading zeroes), `address` and
-   `adapter`. The consumer must display that number beside the phone identity,
-   ask a human whether both devices show the same number, and call
-   `RespondPairingComparison(ttb)` with an explicit decision. No comparison
-   signal is broadcast; comparison numbers are never persisted or included in
-   `DiagnosticEvent`. Retrieval is not acceptance, and a response without prior
-   retrieval is rejected. The one-use challenge is bound to the existing
-   consumer generation/request, approved snapshot, exact peer and BlueZ
-   owner/device/adapter incarnations. Revalidation precedes answering BlueZ.
-   Rejection, cancel, original monotonic enrollment deadline, consumer/receiver
-   loss, owner or peer continuity loss all reject the pending invocation.
-   Reconnect cannot create or answer comparisons. Failed comparison does not
-   roll back the already committed application approval or delete a bond.
+3. Only the same registered consumer may confirm. For the production wireless
+   helper (`requires_comparison() == true`), `ConfirmPhonePairing` opens an
+   in-memory pending enrolment and persists **nothing** to the trust store yet
+   (see [enrolment-ordering.md](enrolment-ordering.md)). The bridge issues the
+   separate AP/pairing grants and **executes the pairing grant**. The helper
+   consumes it, revalidates process, source, handle, owner and actual identity,
+   then opens Pairable/Discoverable for at most 60 s. Only an active result
+   permits `PairingOpened`. A failed helper operation never persists approval.
+   AP's grant is retained for the separately requested AP acquire; pending AP
+   status is not active.
+4. `ConfirmPhonePairing` opens enrollment without approving an unseen
+   comparison number or persisting the phone. BlueZ `RequestConfirmation`
+   retains one asynchronous invocation per enrollment. Only the authenticated
+   registered consumer can call `GetPairingComparison(t)` for that request. Its
+   string map contains `challenge_id` (decimal uint64), `comparison` (exactly
+   six digits, including leading zeroes), `address` and `adapter`. The consumer
+   must display that number beside the phone identity, ask a human whether both
+   devices show the same number, and call `RespondPairingComparison(ttb)` with
+   an explicit decision. No comparison signal is broadcast; comparison numbers
+   are never persisted or included in `DiagnosticEvent`. Retrieval is not
+   acceptance, and a response without prior retrieval is rejected. The one-use
+   challenge is bound to the existing consumer generation/request, captured
+   snapshot, exact peer and BlueZ owner/device/adapter incarnations.
+   Revalidation precedes answering BlueZ. After explicit acceptance, the
+   receiver polls `PairingBondConfirmedV1`, runs its checks, calls
+   `PairingBondAcknowledgedV1`, persists the trust-store approval
+   (`persist_pairing`), and only after a durable write calls
+   `PairingBondCommittedV1` to admit the bond (see
+   [enrolment-ordering.md](enrolment-ordering.md)). Rejection, cancel, original
+   monotonic enrollment deadline, consumer/receiver loss, owner or peer
+   continuity loss all reject the pending invocation and persist no approval
+   (and never delete a bond). Reconnect cannot create or answer comparisons.
 5. Every effect-bearing Agent1/Profile1 callback authenticates the CURRENT BlueZ
    owner, exact device identity, and deadline; service authorization accepts only
    the AA or scoped HFP Hands-Free unit UUID and an actual paired bond for that same peer.
@@ -152,10 +166,13 @@ Before deletion, PairingPolicy/WiredPhoneControl captures the immutable full ide
 on the store-owner thread. Only durable success or committed-not-durable703 sends
 RevokeAP1 and, for wireless, RevokePeerV1. Precommit failures preserve trust and external bonds. The backend
 accepts revocation only for an identity it managed and demotes it; the BlueZ bond
-stays paired and refused, never removed (shared adapter, #136). External failures emit
-per-leg pending diagnostics and retain snapshot/progress in ControlService alone.
-Authenticated ForgetPhone retries one phone without deleting again or resending
-acknowledged legs; original703 wins every retry. The client owns no separate queue.
+stays paired and refused, never removed (shared adapter, #136). External failures emit per-leg pending diagnostics and retain snapshot/progress
+in ControlService alone. Since #423, `ControlService::refresh_consumer_owner`
+automatically retries pending AP revocations in the background (with bounded
+pacing/backoff), `ReconcileBondsV1` settles pending bond legs, and authenticated
+`ForgetPhone` also retries one phone directly without deleting again or
+resending acknowledged legs; original 703 wins every retry. The client owns no
+separate queue.
 Pending exact wireless identities cannot be reapproved. No backend opens or
 even receives the user's ApprovedPhoneStore/file.
 

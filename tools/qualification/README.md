@@ -1,12 +1,16 @@
-# Wired evidence export contract (task33)
+# Qualification evidence export contracts (wired & wireless)
 
-These offline, stdlib-only tools **do not perform qualification** or change the
-canonical evidence. Tasks31/32 still require actual live acceptance. The fixture
-generator under `tests/qualification/` produces synthetic test data only. Never
-publish its output as `docs/qualification/wired.json`.
+These offline, stdlib-only tools validate wired (`check_wired.py`, task 33) and
+wireless (`check_wireless.py`, #187, see `docs/qualification/wireless.md`)
+qualification evidence packages plus shared privacy rules (`check_privacy.py`).
+They **do not perform qualification** or change canonical evidence; live runs
+still require actual target acceptance. The fixture generator under
+`tests/qualification/` produces synthetic test data only. Never publish its
+output as `docs/qualification/wired.json` or `docs/qualification/wireless.json`.
 
 ```sh
 python3 -B tools/qualification/check_wired.py PACKAGE/wired.json
+python3 -B tools/qualification/check_wireless.py PACKAGE/wireless.json
 python3 -B tools/qualification/check_privacy.py PACKAGE
 python3 -B -m unittest discover -s tests/qualification -v
 ```
@@ -66,10 +70,23 @@ private raw paths are not exported. Never invent missing historical bytes.
   checks live/COMPLETE_LIVE, PASS, empty gaps/violations/invalid telemetry, zero
   crashes, complete observed **and active** windows >=1800 / >=7200 seconds,
   positive media counters, connected/surviving display, orderly collector stop,
-  no early exit/terminal/projection error and startup grace <=60 seconds.
-  RSS <=250 MB, sustained CPU <=50% one core, A/V <=50 ms, audio <=200 ms and
-  RSS growth <10% are recomputed from metric values, not metric labels. Gate
-  flags, units, operators and per-metric budgets cannot weaken those limits.
+  no early exit/terminal/projection error, and startup wait `<= 60` seconds on
+  wired (on wireless, bounded by `max_wireless_startup_timeout_seconds(seconds)`
+  in `tools/qualification/results.py`; the collector defaults to `120` s).
+  RSS <=250 MB, sustained CPU <=50% one core, and RSS growth <10% are
+  recomputed from metric values, not metric labels:
+  - **v2 (wired):** A/V max <=50 ms, audio latency <=200 ms.
+  - **v3/v4 (wired & wireless):** signed A/V (`av_window_mean_abs_ms <= 40`,
+    `av_p99_abs_ms <= 50`, `av_excursions <= floor(active/1800)`,
+    `av_hard_cap_pairs == 0`, `av_coverage_pct >= 90`), moving-map workload,
+    `cleanup_failures == []`, and `concurrent_builds == []`; v4 additionally
+    enforces `av_same_content` (`<= 40 ms` per judged 5 s window with `>= 80%`
+    judged after startup when phone-paced, #422).
+  - **Audio gate:** wired keeps audio latency `<= 200 ms`; wireless enforces
+    `audio_latency_ms <= 300 ms`, `audio_loss_sources == 0` (every loss
+    component known and zero), and `audio_playout_underruns <= ceil(2*s/7200)`
+    (#186, #417).
+  Gate flags, units, operators and per-metric budgets cannot weaken those limits.
   Helper RSS must be null/NOT_REQUIRED. Decode, frame-drop, IPC, RSS/CPU and
   thermal informational measurements must be numeric; thermal zones must be
   recorded. This does not reintroduce the withdrawn decode-p95 budget.
@@ -129,8 +146,11 @@ needed for this test. It does not certify a real qualification package.
 `synthetic_capture.py` constructs complete live-shaped v2 samples and endpoint
 blocks for both windows; `fixture.py` passes those inputs through the real
 reporter without relabeling offline results or patching verdicts. Decode p95 is
-100 ms and remains informational. `test_coverage.py` exercises independent
-sanitized-summary rejection in addition to the existing wired/privacy tests.
-The shared `tools/perf/aa_measurement_coverage.py`, v2 default schema, reporter
-and typed-sample `ProjectionProgress` must be delivered together before running
-these tests. Actual 30-minute and two-hour hardware acceptance remains outstanding.
+100 ms and remains informational. `test_coverage.py`, `test_v3.py`, `test_wireless.py`, and
+`test_thermal_policy.py` exercise independent sanitized-summary rejection, v3/v4
+signed and same-content A/V rules, wireless evidence validation (including the
+`PENDING` `docs/qualification/wireless.json` template and privacy check on
+`docs/qualification/`), and thermal-policy retirement in addition to the wired
+and privacy tests. Live runs use `aa-projection-perf/4` as the default schema
+while v2/v3 fixtures remain tested for historical result validation. Actual
+30-minute and two-hour hardware acceptance remains outstanding.

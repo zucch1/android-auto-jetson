@@ -5,8 +5,11 @@ shared projection-session path. Host tests cover scripted peers and recovery.
 
 Wireless projection ran live on a Galaxy A26 over Wi-Fi on Jetson L4T R39.2.2.
 The [November 30, 2026 run](https://github.com/zucch1/android-auto-jetson/issues/186#issuecomment-7276853530)
-completed 30 minutes and failed only audio latency (271.7 ms against a 200 ms
-limit). The two-hour soak was not run in that session. The video load was light
+completed 30 minutes and failed only the audio latency criterion in effect at
+the time (271.7 ms against a 200 ms limit; on 2026-12-12 [#417](https://github.com/zucch1/android-auto-jetson/issues/417)
+raised the dedicated wireless audio gate to 300 ms with zero lost audio and
+pro-rata underruns, see [qualification/wireless.md](qualification/wireless.md)).
+The two-hour soak was not run in that session. The video load was light
 (188 kbit/s at 1280x720 30 fps, [#274](https://github.com/zucch1/android-auto-jetson/issues/274)),
 so the run does not show performance at a realistic bit rate.
 
@@ -172,11 +175,13 @@ active) or `phone_handoff` (a link, or an unknown answer). `Device1.Connected` i
 true for any bearer, so `phone_handoff` does not prove HFP was up. No address or
 identity is logged.
 
-The receiver uses only authenticated `PollBootstrapV1`,
-`AuthorizeBootstrapV1`, and `GetAPCredentialsV1`. The handoff adds no helper methods
-beyond those. The receiver never reads the root-only `ap.credentials` file and
-does not expose returned secrets through logs, status, properties, or persisted
-receiver state.
+For bootstrap and reconnect, the receiver uses the authenticated helper RPCs
+`PollBootstrapV1`, `AuthorizeBootstrapV1`, `GetAPCredentialsV1`,
+`GetBootstrapWaitV1` (`1.5.0`), and `PollNamedPeerV1` (`1.6.0`) (helper `1.9.0`
+also provides read-only baseline and managed adoption RPCs; see
+[system-helper.md](system-helper.md)). The receiver never reads the root-only
+`ap.credentials` file and does not expose returned secrets through logs, status,
+properties, or persisted receiver state.
 
 At request entry and again immediately before any secret leaves the helper,
 the helper re-resolves the receiver identity using the full executable hash.
@@ -353,9 +358,10 @@ python3 -B tools/wireless-qa/wireless_recovery_qa.py run --build build/host-dev 
   --out "$qa_dir/wireless-recovery.json"
 ```
 
-The 32 `wireless_e2e`-labeled groups (the `wireless_e2e_*` suites plus the 14 shared
-`system_helper_*` lifecycle, snapshot, bootstrap, authority, secrets, BlueZ, and
-retirement suites) run the D6 matrix. The `wireless_recovery` groups
+The 33 `wireless_e2e`-labeled groups (the 18 `wireless_e2e_*` suites plus the 15
+shared `system_helper_*` lifecycle, snapshot, bootstrap, authority, secrets,
+BlueZ, managed-Bluetooth, and retirement suites) run the D6 matrix. The
+`wireless_recovery` groups
 run R01-R11 plus validator mutation gates; see
 [qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md)
 for the evidence contract and sign-off requirements. One end-to-end case composes the

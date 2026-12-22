@@ -51,7 +51,14 @@ and is never target acceptance. The original incomplete `sysroot-a64` fails
 readiness for missing target startup/development inputs instead of falling
 back. No observed Jetson build or target execution is claimed by this QA.
 
-## Observed offline acceptance
+## Observed offline acceptance (Task-5 historical acceptance record)
+
+> **Historical record:** The host CTest count (`31`), selected-input breakdown, and
+> private cache archive identity below record the Task-5 observed-sysroot
+> acceptance run. Do not alter these measured values without re-running observed
+> sysroot acceptance; current host builds have many more CTests and compile host
+> AASDK ABI (`docs/aasdk-abi.md`), while cross/target development libraries remain
+> unbound (`docs/DEPENDENCIES.md`).
 
 The later observed qualification uses the frozen
 `.local/sysroots/jetson-r39.2.1/rootfs` as both `AA_SYSROOT_ROOTFS` and
@@ -74,5 +81,4 @@ host target-runtime substitution, target contact, or target execution was needed
 
 The observed acceptance evidence is retained privately. The frozen artifact's capability stays `pending`;
 cross-build/cache qualification is external and does not imply target execution
-or full receiver/AASDK ABI qualification. LSP diagnostics were requested but the
-previously declined basedpyright/biome servers are unavailable.
+or full receiver/AASDK ABI qualification.

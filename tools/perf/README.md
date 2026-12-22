@@ -1,11 +1,11 @@
-# Wired projection performance + soak measurement (task 32)
+# Projection performance + soak measurement (wired & wireless)
 
-`aa-projection-perf.sh` measures wired (USB/AOA) Android Auto projection
-performance on the target Jetson and evaluates the **contractual** budgets.
-It is the task-32 deliverable: phase A ships the tool, its JSON schema, its
-fixtures/tests and the phase-B runbook; the actual 30-minute performance run and
-2-hour soak are run later under orchestrator control (see
-`docs/qualification/wired-perf-runbook.md`).
+`aa-projection-perf.sh` measures wired (USB/AOA) and wireless (Wi-Fi AP) Android
+Auto projection performance on the target Jetson and evaluates the **contractual**
+budgets. Phase A ships the tool, its JSON schemas, its fixtures/tests and the
+phase-B runbook; the actual 30-minute performance run and 2-hour soak are run
+under orchestrator control (see `docs/qualification/wired-perf-runbook.md` and
+`docs/qualification/wireless.md`).
 
 ```
 tools/perf/
@@ -13,8 +13,14 @@ tools/perf/
   aa_projection_collect.py         on-target collector (launched over ssh)
   aa_build_guard.py                refuses a stage from an unoptimized build or a
                                    binary that build did not produce
+  aa_host_preflight.py             checks target readiness/isolation before stages
+  aa_transport.py                  wired/wireless transport helpers for collector
   aa_video_measurements.py         bounded side-band video endpoint reducer
+  aa_video_pacing.py               video presentation pacing metrics/evaluator
   aa_measurement_coverage.py       shared typed active-window evidence contract
+  aa_audio_gate.py                 monotonic wireless audio gate evaluator (#186, #417)
+  aa_log_integrity.py              receiver/display JSONL integrity and truncation checks
+  aa_export_run_logs.py            exports bounded per-stage run logs from target
   aa_perf_report.py                capture -> result document + budget verdict
   aa_perf_schema.py                stdlib JSON Schema validator (own output)
   aa_av_contract.py                signed A/V contract (shared with the drive smoke)
@@ -23,6 +29,7 @@ tools/perf/
   aa_soak_chain.py                 the 1800 s + 7200 s soak chain
   aa_remote_stop.sh                stops a collector run on the target and confirms
                                    its cleanup (phone restore fallback)
+  audio-write-completed.schema.json receiver audio_write_completed event schema
   aa-projection-perf-v4.schema.json current result-document contract (v4)
   aa-projection-perf-v3.schema.json historical v3 results (signed A/V)
   aa-projection-perf-v2.schema.json historical v2 results (A/V max <= 50 ms)
@@ -45,13 +52,13 @@ The current contract is defined by `aa-projection-perf-v4.schema.json` and
 | A/V, p99 \|skew\| | <= 50 ms (`av_p99_abs_ms`) | FAIL on miss |
 | A/V excursions (\|skew\| > 90 ms) | at most floor(active s / 1800) pairs (`av_excursions`) | FAIL on miss |
 | A/V hard cap | no pair over 150 ms (`av_hard_cap_pairs`) | FAIL on any |
-| A/V, max \|skew\| | (`av_max_abs_ms`) | informational in v3 (owner decision 2026-11-17) |
+| A/V, max \|skew\| | (`av_max_abs_ms`) | informational in v3/v4 (owner decision 2026-11-17) |
 | A/V audio coverage | >= 90 % of the active window (`av_coverage_pct`) | FAIL on miss, including no audio |
 | audio path latency (`audio_latency_ms`, lifetime max write lateness) | wired <= 200 ms; wireless <= 300 ms (owner decision 2026-12-12, #186) | FAIL on miss |
 | lost audio (`audio_loss_sources`: how many of stall dropouts, unrecovered stalls, catch-ups, playout overflows, stop discards and trimmed frames show a loss) | wireless: 0, every component known | FAIL on any known loss, BLOCKED when a component is unknown and none shows a loss (wireless); informational on wired, never changes a wired verdict |
 | playout underruns (`audio_playout_underruns`) | wireless: ceil(2 x requested s / 7200), so 1 per 1800 s stage, 2 per 7200 s | FAIL on miss (wireless); informational on wired |
 | crashes | 0 | FAIL on any |
-| helper RSS | `null` | recorded `null` (wired path needs no helper before todo 34) |
+| helper RSS | `null` | recorded `null` in the native perf report (helper RSS is recorded separately in the wireless qualification receipt) |
 
 Frame drops, decode timing (p50/p95/fps/frames), IPC throughput/latency, mean
 RSS and peak CPU and the thermal state are **recorded** but are not gates. The
@@ -166,26 +173,35 @@ evidence. Neither proves a live run or hardware authenticity.
 ## Usage
 
 ```sh
-tools/perf/aa-projection-perf.sh --mode wired --duration 30m --media-uri "$MEDIA" --out /tmp/perf-30m.json
-tools/perf/aa-projection-perf.sh --mode wired --duration 2h  --media-uri "$MEDIA" --out /tmp/soak-2h.json
+tools/perf/aa-projection-perf.sh --mode wired --duration 30m \
+    --build-dir "$BUILD_DIR" --drive-smoke "$SMOKE_JSON" --phone-serial "$SERIAL" \
+    --media-uri "$MEDIA" --media-component "$PKG/$ACT" --out /tmp/perf-30m.json
+tools/perf/aa-projection-perf.sh --mode wired --duration 2h \
+    --build-dir "$BUILD_DIR" --drive-smoke "$SMOKE_JSON" --phone-serial "$SERIAL" \
+    --media-uri "$MEDIA" --media-component "$PKG/$ACT" --out /tmp/soak-2h.json
 tools/perf/aa-projection-perf.sh --readiness-only --out /tmp/readiness.json
 tools/perf/aa-projection-perf.sh --mode wired --duration 30m \
     --capture capture.json --out result.json     # offline: report a capture
 ```
 
-Every live stage also needs `--drive-smoke RESULT` (or `AA_DRIVE_SMOKE`) and
-`--phone-serial SERIAL` (or `AA_PHONE_SERIAL`): a passing
-`tools/wired-qa/aa_drive_smoke.py` result from that same phone (attached on
-`--port`), for the same receiver/display sha256, the default video offer and
+Every live stage requires `--build-dir DIR` (or `AA_BUILD_DIR`),
+`--drive-smoke RESULT` (or `AA_DRIVE_SMOKE`), `--phone-serial SERIAL` (or
+`AA_PHONE_SERIAL`), `--media-uri URI`, and `--media-component PKG/ACTIVITY`: a
+passing `tools/wired-qa/aa_drive_smoke.py` result from that same phone, for the same receiver/display sha256, the default video offer and
 configuration and the full 600 s, at most 24 h old (#137). Without one the
-stage is `BLOCKED drive_smoke_*` (exit 3) before the collector starts. See the
+stage is `BLOCKED drive_smoke_*` (exit 3) before the collector starts. A wired
+phone must be attached on `--port`. A wireless phone may use any USB port: the
+checks are its adb serial, host USB presence without AOA, and the AP session
+peer matching the phone's own address. See the
 runbook's **Drive smoke before any soak**. The soak chain is the 1800 s and
 7200 s stages; the 60 s stage is retired.
 
 `--duration` is strict: `<int>[smh]?` (no unit = seconds). Anything else is a
 usage error (exit 2). `--mode` is `wired` or `wireless`. `wireless` is for live
 stages only and needs `--phone-id N`, `--store DIR/approved-phones.json` and
-`--ap-interface IFACE` ([runbook](../../docs/qualification/wired-perf-runbook.md#wireless-sessions---transport-wireless)). `--host` (default
+`--ap-interface IFACE` (plus optional wireless flags `--ap-channel`,
+`--diagnostic-timing`, `--audio-max-unacked`, `--video-max-unacked`; see the
+[runbook](../../docs/qualification/wired-perf-runbook.md#wireless-sessions---transport-wireless)). `--host` (default
 `jetson.local`) and `--port` (default `1-2.1`) select the target; `--receiver`
 and `--display` name the installed binaries. Every ssh is wrapped in `timeout`.
 
@@ -211,9 +227,9 @@ newline-delimited JSON event stream:
 | audio scheduling skew (informational) | `media_timing.audio_scheduling_skew_ms` |
 | audio latency | an event field `audio_latency_ms` |
 | audio stall dropouts (informational) | `audio_stall_bypass` `phase:"end"` events with outcome `write_returned` or `sink_reopened`: sink stalls survived by dropping audio (#60), and the `dropped` + `discarded` + `partial` chunks every ended stall cost (`partial`: some frames reached the sink before the rest was cancelled); in-flight chunks the blocked write fully delivered are reported as `rendered`, not lost |
-| audio catch-up loss (informational, v3) | `audio_catch_up` events (#154): the receiver dropped a placement backlog in one run because the run would have played more than the 90 ms catch-up watermark behind its arrival (typically the phone's burst after a sink stall). Each record carries the render worker's running totals over the receiver's life, `events_lifetime` and `frames_lifetime` (output-rate frames removed beyond the ordinary bounded drift trim; that 5 ms-per-run allowance is not included), which survive a sink reopen (`frames_total` restarts there) and restore any earlier record the rate-limited media log dropped. `audio_catch_up_events` / `audio_catch_up_frames` are the newest record's totals and `audio_catch_up_ms` is those frames as duration at the logged `rate`. A `media_telemetry_dropped` notice after the newest catch-up record (a lost record no later one restores), a malformed record, or a catch-up record or notice cut off mid-line makes all three null: unknown, never undercounted. The totals freeze at the measurement cutoff, but the receiver reports a drop only with a later media record, possibly as it stops: a positive notice (or cut-off record) read only in the collector's final poll after the receiver exits also nulls the frozen totals. Only a drop the receiver never reports (killed before its next media record) cannot be seen. Never counted as an `audio_stall_*` dropout and never gated; a v3 capture recorded before the event existed reports null |
+| audio catch-up loss (raw totals, v3/v4; a proven event fails the wireless gate) | `audio_catch_up` events (#154): the receiver dropped a placement backlog in one run because the run would have played more than the configured catch-up watermark (`--audio-catch-up-watermark-ms`; `0`, the default, disables catch-up, and 90 ms is only an example) behind its arrival (typically the phone's burst after a sink stall). Each record carries the render worker's running totals over the receiver's life, `events_lifetime` and `frames_lifetime` (output-rate frames removed beyond the ordinary bounded drift trim; that 5 ms-per-run allowance is not included), which survive a sink reopen (`frames_total` restarts there) and restore any earlier record the rate-limited media log dropped. `audio_catch_up_events` / `audio_catch_up_frames` are the newest record's totals and `audio_catch_up_ms` is those frames as duration at the logged `rate`. A `media_telemetry_dropped` notice after the newest catch-up record (a lost record no later one restores), a malformed record, or a catch-up record or notice cut off mid-line makes all three null: unknown, never undercounted. The totals freeze at the measurement cutoff, but the receiver reports a drop only with a later media record, possibly as it stops: a positive notice (or cut-off record) read only in the collector's final poll after the receiver exits also nulls the frozen totals. Only a drop the receiver never reports (killed before its next media record) cannot be seen. Never counted as an `audio_stall_*` dropout. These raw totals are informational and wired runs never gate them. On wireless, a proven catch-up counts toward `audio_loss_sources` and fails the stage, and wireless export requires zero events, frames and ms (`tools/qualification/results.py`); a v3 capture recorded before the event existed reports null |
 | unrecovered audio stalls (informational) | `audio_stall_bypass` ends with any other outcome (`reopen_failed`, `stopped`), plus a bypass still open when the capture ends |
-| wireless audio gate evidence (v3, `events.audio_gate`; #186, #417) | `aa_audio_gate.Evidence`: for each gate counter (stall dropouts and unrecovered stalls, catch-ups, playout overflows, stop discards, trimmed frames, playout underruns, write lateness) a **proven** lower bound and whether it is **uncertain**. Sources: `audio_stall_bypass` (each begin is a dropout, an end other than `write_returned`/`sink_reopened` is unrecovered), `audio_catch_up` and `audio_playout_underrun` (their lifetime counts, which restore a record the media log lost), `audio_playout_overflow` and `audio_stop_discarded` (per record), `media_timing.frames_trimmed` (the lifetime trim total: drift head trims on the legacy arrival model and overflow cuts) and any `audio_latency_ms`. Only well-formed records stamped inside the window prove anything, whenever they are read (the evidence never freezes, so a record read in the final poll still counts). A record without `emit_ns`, a malformed value, or a positive `media_telemetry_dropped` notice only marks the counter uncertain, and a doubt never lowers a proven value. `media_timing` is periodic (every 50 chunks), so every counter starts uncertain (unobserved) and is observed only by the **window-end reading**, the earliest `media_timing` emitted at or after the window end. Its lifetime totals are authoritative for every counter it carries (`frames_trimmed`, `frames_caught_up`, `playout_overflows`, `playout_underruns` and the `audio_latency_ms` peak): the certified value is the larger of the in-window proof and the reading's total. The baseline is the receiver's launch, so anything between the window end and the reading counts toward the stage, erring toward FAIL. A counter the reading lacks, or carries malformed, stays uncertain. Stall bypasses and stop discards have no total there: the reading proves the receiver's media log ran past the window end, so no such record inside it is an observed zero. Without the reading every counter stays uncertain. The report judges every wireless clause with `aa_audio_gate.clause`: a proven breach is FAIL whatever else is unknown, otherwise uncertain is BLOCKED, otherwise PASS. None of this enters `invalid_telemetry`, and wired verdicts never read it. A capture without the block is all uncertain, which BLOCKS a wireless stage |
+| wireless audio gate evidence (v3/v4, `events.audio_gate`; #186, #417) | `aa_audio_gate.Evidence`: for each gate counter (stall dropouts and unrecovered stalls, catch-ups, playout overflows, stop discards, trimmed frames, playout underruns, write lateness) a **proven** lower bound and whether it is **uncertain**. Sources: `audio_stall_bypass` (each begin is a dropout, an end other than `write_returned`/`sink_reopened` is unrecovered), `audio_catch_up` and `audio_playout_underrun` (their lifetime counts, which restore a record the media log lost), `audio_playout_overflow` and `audio_stop_discarded` (per record), `media_timing.frames_trimmed` (the lifetime trim total: drift head trims on the legacy arrival model and overflow cuts) and any `audio_latency_ms`. Only well-formed records stamped inside the window prove anything, whenever they are read (the evidence never freezes, so a record read in the final poll still counts). A record without `emit_ns`, a malformed value, or a positive `media_telemetry_dropped` notice only marks the counter uncertain, and a doubt never lowers a proven value. `media_timing` is periodic (every 50 chunks), so every counter starts uncertain (unobserved) and is observed only by the **window-end reading**, the earliest `media_timing` emitted at or after the window end. Its lifetime totals are authoritative for every counter it carries (`frames_trimmed`, `frames_caught_up`, `playout_overflows`, `playout_underruns` and the `audio_latency_ms` peak): the certified value is the larger of the in-window proof and the reading's total. The baseline is the receiver's launch, so anything between the window end and the reading counts toward the stage, erring toward FAIL. A counter the reading lacks, or carries malformed, stays uncertain. Stall bypasses and stop discards have no total there: the reading proves the receiver's media log ran past the window end, so no such record inside it is an observed zero. Without the reading every counter stays uncertain. The report judges every wireless clause with `aa_audio_gate.clause`: a proven breach is FAIL whatever else is unknown, otherwise uncertain is BLOCKED, otherwise PASS. None of this enters `invalid_telemetry`, and wired verdicts never read it. A capture without the block is all uncertain, which BLOCKS a wireless stage |
 | crashes | receiver exit status (non-zero, or death before the window ends) |
 
 A metric with no source in the current build stays `null`. The wired receiver
@@ -235,8 +251,9 @@ catch-up part), `frames_silence` (synthesized gap frames), `frames_skipped`
 (elapsed time advanced without a write: withheld credit or a playout
 underrun's hole) and `frames_idle_skipped` (settled all-role idle), all in
 48 kHz output frames. When the playout clock is enabled (default on both
-wireless, `120` ms, owner decision 2026-11-20, and wired, `60` ms, owner
-decision 2026-11-23 / #228), `media_timing` adds the playout buffer and
+wireless, adaptive `120–180` ms per #433 when `--audio-playout-ms` is omitted,
+and wired, fixed `60` ms, owner decision 2026-11-23 / #228), `media_timing` adds
+the playout buffer and
 credit window fields: `playout_target_ms` (current target, configured depth before media),
 `playout_target_min_ms` and `playout_target_max_ms` (adaptive media target
 range across sink routes),
@@ -392,22 +409,20 @@ role offsets for the shared smoke evaluator. Its `workload` proves the moving-ma
 ran: it started, no phone command failed, the drag rate met the floor, and no
 gap was over 10 s. `--media-uri` is required for every live stage. A build seen
 on the target during a stage (`concurrent_builds`) BLOCKS it. See the runbook's
-**Soak stages: moving-map workload and signed A/V (v3)**.
+**Soak stages: moving-map workload and signed A/V (v3/v4)**.
 
 ## Tests
 
 ```sh
-ctest --preset host-dev -R wired_perf --output-on-failure
+ctest --preset host-dev -R 'wired_perf|wired_drive_smoke|wireless_qa_transport' --output-on-failure
 ```
 
-`wired_perf_schema`, `wired_perf_nominal`, `wired_perf_budget_fail`,
-`wired_perf_duration`, `wired_perf_contract`, `wired_perf_collector`,
-`wired_perf_media_timing` and `wired_perf_readiness` cover schema validation
-(valid and malformed documents), the nominal PASS fixture, the failing-budget
-fixture, strict duration parsing, the plan-mandated contracts, the collector
-against a deterministic fake receiver, and the task-48 media-timing hook (the
-collector picks up both fields, the value tracks the injected measurement, an
-absent measurement stays BLOCKED). No live hardware is required.
+`cmake/WiredPerf.cmake` registers the full host perf/soak CTest suite (30+
+entries), including `wired_perf_{schema,nominal,budget_fail,duration,contract,collector,media_timing,readiness}`
+alongside `wired_perf_{receiver_timing,startup_repair,measurement_freeze,av_sync,display_sources,stall_dropouts,log_integrity_parser,display_disconnect,frozen,active_window,collector_frozen,display_exit_after_complete,collector_gaps,v3_av_contract,cutoff_poll,catch_up_loss,moving_map,soak_chain,host_preflight,video_pacing,audio_gate}`,
+`wired_perf_remote_stop_{launcher,fallback,production_budget}`,
+`wired_drive_smoke_{1..4}`, `wireless_qa_transport_{1..4}`, and the suites
+described below. No live hardware is required.
 
 `wired_perf_video_measurements` adds deterministic delta/byte/count/quantile,
 reordering, duplicate, reconnect, stale and capacity cases, then drives the real
@@ -453,7 +468,8 @@ when a slot exists, otherwise one of:
 The collector retains diagnostic counts as `playback_slot_absences` in the
 capture, including unknown future reason strings. Historical events without
 this field remain readable. Reasons never substitute a handoff endpoint or
-change interval matching, null invalidation, or the 50 ms maximum A/V gate.
+change interval matching, null invalidation, or the A/V sync gates (v2 50 ms
+max, or the v3/v4 signed A/V contract).
 
 The audio route uses initial preroll at PTS zero (readiness retries use running
 time once the clock settles), then requires settled PLAYING

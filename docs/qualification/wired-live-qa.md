@@ -4,15 +4,16 @@ Phase A uses `ctest -R wired_e2e` and host module verification.
 This document describes the **phase-B procedure**: it qualifies the real approved phone over USB/AOA on
 `jetson.local` and drives the full projection path.
 
-> Phase B is owner/orchestrator-controlled and was NOT run during phase A (the
-> Jetson display is DP-1 DISCONNECTED). No projection claim is made until the
-> live record below is produced.
+> Phase B is owner/orchestrator-controlled. Host tests (`ctest -R wired_e2e`) do
+> not qualify live projection; no projection claim is made until a live run
+> produces the result record below.
 
 ## Build
 
-Phase B must run an optimized build: `cmake --preset host-release` on the
-Jetson, or `jetson-aarch64` for cross builds; `RelWithDebInfo` is acceptable
-when symbols are needed. Never the Debug `host-dev` or `host-asan` preset: a
+Phase B must run an optimized native build: `cmake --preset host-release` on the
+Jetson. The `jetson-aarch64` cross preset does not build the receivers
+(`cmake/WiredE2e.cmake`). `RelWithDebInfo` is acceptable when symbols are
+needed. Never the Debug `host-dev` or `host-asan` preset: a
 Debug build is not a slower measurement of the same code — building only the
 projection widget's pixel conversion unoptimized reproduced a 106.8 ms A/V
 failure against the 50 ms gate, where the same commit measured 16.2-30.1 ms
@@ -77,13 +78,14 @@ composes the modules above and reimplements none of them.
    admission and serves the task-21 D-Bus contract, the task-22 video server,
    the task-24 input server and the task-25 audio router. CLI:
    `aa-wired-receiver --port <usb-port-context> [--store PATH] [--no-bus]`.
-   The source is in this tree and builds with the host presets
-   (`cmake --build --preset host-dev --target aa-wired-receiver`), but the
-   target binary is NOT yet buildable from this tree: `aa_protocol_adapter`
-   (the AASDK-backed protocol codec) is native-only - the frozen cross sysroot
-   has no AASDK development inputs - and the aarch64 AASDK + libdbus enablement
-   is todo 41 scope. Until then, the live projection step below is BLOCKED on
-   `receiver_binary_unavailable_on_target` and is recorded as such.
+   The source builds natively on ARM64 (on the Jetson via
+   `cmake --preset host-release && cmake --build --preset host-release` or as
+   the ARM64 Debian package `-DAA_ENABLE_DEB_PACKAGE=ON`, see
+   [debian-package.md](../debian-package.md)); `aa_protocol_adapter` and the
+   receiver binaries are native-only CMake targets (the `jetson-aarch64` cross
+   preset builds the smaller sysroot-verification subset). If no target binary
+   is deployed, the live projection step below records BLOCKED on
+   `receiver_binary_unavailable_on_target`.
 
 ## One documented command sequence
 

@@ -6,9 +6,9 @@ This document is the **phase-B procedure**: it drives the REAL approved phone an
 the on-target wired receiver through the plan's recovery scenarios and records
 per-scenario recovery time and retry counts.
 
-> Phase B is owner/orchestrator-controlled and remains BLOCKED/not performed in
-> this local fix round. Historical device-readiness observations are not current
-> device observations. No live recovery or soak claim is made by host tests.
+> Phase B is owner/orchestrator-controlled. Historical device-readiness
+> observations are not current device observations. No live recovery or soak
+> claim is made by host tests.
 
 ## Scenario matrix (plan §31)
 
@@ -28,8 +28,9 @@ per-scenario recovery time and retry counts.
 2. Approved phone on the qualified port (default `1-2.1`), phone mode before the
    AOA switch, and the approved-phone trust store loaded (task 27).
 3. Display connected (DP-1/HDMI-A-1 `connected`) and a PipeWire output sink.
-4. An on-target `aa-wired-receiver` binary (see
-   `docs/qualification/wired-live-qa.md`); target packaging is task-41 scope.
+4. An on-target `aa-wired-receiver` binary (built natively on ARM64 via
+   `host-release` or installed from the ARM64 Debian package; see
+   `docs/qualification/wired-live-qa.md` and `docs/debian-package.md`).
 5. Passwordless `sudo` for the sysfs `unbind`/`bind` step and an authorized ADB.
 6. The phone actively projecting video and playing audio during the run: the
    media PASS gates observe real delivery (painted frames, a successful audio
@@ -138,10 +139,13 @@ normal operation.
 
 ## Named limitations
 
-- **No outer receiver recovery loop (task 41)**: `tools/wired-receiver` relinks
-  on its session thread but has no supervisor restart loop yet. A full
-  `receiver_restart` cycle (kill the process, come back, re-project) may record
-  `FAILED` against today's binary - the harness fails closed and never masks it.
+- **No internal supervisor restart loop in standalone `aa-wired-receiver`**:
+  `tools/wired-receiver` relinks on its session thread, while packaged service
+  restart is provided by systemd (`aa-receiver.service` runs the supervising
+  `aa-wireless-receiver`, see `docs/debian-package.md`). A standalone
+  `receiver_restart` cycle (kill `aa-wired-receiver`, come back, re-project)
+  requires the harness/operator or systemd to restart the process — the harness
+  fails closed and never masks a failure.
 - **One disturbance per scenario**: the unplug/replug, phone Android Auto
   restart and phone lock/unlock cases each exercise one relink cycle.
   The receiver may make several link-open attempts during that cycle.
@@ -165,10 +169,10 @@ normal operation.
   evidence. Probe windows, including `EVIDENCE_WAIT_MS`, can shorten but never
   extend that absolute deadline. This locally tested harness behavior is not
   a claim of live device acceptance.
-- **Integrated receiver boundary PENDING**: handwritten hermetic rejection
-  records test harness parsing, not production receiver serialization. The
-  actual rejected-attempt and pre-admission-failure child-process tests belong
-  on the integrated task-30/task-31 receiver seam, not this standalone lane.
+- **Harness rejection-parsing fixture boundary**: handwritten hermetic
+  rejection records in the harness test suite verify parser behavior rather
+  than full live receiver child-process execution; full live rejection still
+  requires a real second unapproved phone on target.
 
 ## Budget caveats carried from task 9 (do NOT claim)
 

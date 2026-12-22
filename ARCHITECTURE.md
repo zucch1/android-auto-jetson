@@ -7,8 +7,8 @@
 - `aa-wired-receiver` (unprivileged user session; standalone wired receiver, no packaged unit runs it): Android Auto protocol and session state, media handling, session D-Bus control/status service (`org.custom.AndroidAutoReceiver`), bounded video socket, and input socket.
 - `aa-wireless-receiver` (unprivileged user session): wireless projection over TCP on the helper's access point (AAP framing with encapsulated TLS, not an outer TLS socket), with the same D-Bus service, video socket and input socket. The packaged `aa-receiver.service` user unit runs it as the supervisor: it starts in `pairing_only` and arbitrates wired and wireless projection.
 - `aa-system-helper` (`aa-system-helper.service`, privileged, narrowly scoped): NetworkManager access point management, USB policy status, BlueZ profile registration and RFCOMM bootstrap mediation. The receiver reaches it only through `aa::helper::HelperClient`; no privileged tool is called directly.
-- `aa-dummy-display` (consumer-side decode helper and test display): GStreamer hardware/software H.264 decode pipeline, Qt6 presentation, and a 5 ms precise timer pump (`tools/dummy-display/pump_timer.hpp`) for A/V synchronization.
-- Bounded `AF_UNIX` `SOCK_SEQPACKET` channels: Video channel carrying encoded H.264 access units (timestamps, sequence numbers, IDR flags, drop-to-IDR recovery, 16 KiB fragment payload, 4 MiB frame limit, 56-byte header) and input channel for touch and key input reports.
+- `aa-dummy-display` (consumer-side decode helper and test display): GStreamer hardware/software multi-codec (H.264 default, plus H.265/HEVC, VP9, AV1) decode pipeline, optional Jetson V4L2/EGL GPU zero-copy presentation, Qt6 presentation, and a 5 ms precise timer pump (`tools/dummy-display/pump_timer.hpp`) for A/V synchronization.
+- Bounded `AF_UNIX` `SOCK_SEQPACKET` channels: Video channel carrying encoded video access units (H.264, H.265/HEVC, VP9, or AV1; timestamps, sequence numbers, IDR flags, drop-to-IDR recovery, 16 KiB fragment payload, 4 MiB frame limit, 56-byte header) and input channel for touch and key input reports (plus per-open `kInputKindBind` tokens in managed mode).
 
 ## Module map
 
@@ -19,17 +19,18 @@
 | protocol | `include/aa/protocol/*` | message/channel shape, channel roles, AASDK adapter, service and input validation | implemented (`src/protocol/*`, `src/protocol/aasdk_adapter`) |
 | session | `include/aa/session/*` | session state machine, lifecycle deadlines, event dispatch | implemented (`src/session/*`) |
 | channels | `include/aa/channels/*` | capability advertisement, service dispatch, AV/input/sensor/microphone sinks | implemented (`src/channels/*`) |
-| ipc | `include/aa/ipc/*` | D-Bus control surface contract (`org.custom.AndroidAutoReceiver1`), pairing gate, video socket, input socket | implemented (`src/ipc/*`, `src/ipc/video`, `src/ipc/dbus_adapter`) |
+| ipc | `include/aa/ipc/*` | D-Bus control surface contract (`org.custom.AndroidAutoReceiver1`), pairing gate, video socket, input socket, resource grants | implemented (`src/ipc/*`, `src/ipc/video`, `src/ipc/input`, `src/ipc/dbus_adapter`) |
+| tls | `include/aa/tls/*` | head-unit PEM credential loading, policy validation, and OpenSSL context boundary (confined to `src/tls/**` and private adapters) | implemented (`src/tls/*`) |
 | audio | `include/aa/audio/*` | multi-role PCM audio routing and sink boundary, A/V sync gating; `pulsesink` is the default and only supported real-time route (`pipewiresink` is refused on PipeWire 1.0.5 / Ubuntu noble) | implemented (`src/audio/*`, `src/audio/gstreamer_adapter`) |
 | trust | `include/aa/trust/*` | persistent identity allowlist, atomic persistence, fail-closed admission (wired identifiers are spoofable; serial-backed wired approvals match on any port) | implemented (`src/trust/*`) |
-| config | `include/aa/config/*` | typed validated configuration boundary, fail-closed jurisdiction rules | implemented (`src/config/*`) |
+| config | `include/aa/config/*` | typed validated configuration boundary, fail-closed jurisdiction rules, installation-mode gate | implemented (`src/config/*`) |
 | diagnostics | `include/aa/diagnostics/*` | structured JSON events, privacy redaction (salted pseudonyms), ring buffers | implemented (`src/diagnostics/*`) |
-| helper | `include/aa/helper/*` | privileged helper client/service, NetworkManager AP worker, BlueZ AA RFCOMM bootstrap | implemented (`src/helper/*`, `src/helper/bluez_adapter`, `src/helper/nm`) |
-| display | `include/aa/display/*` | Qt6 presentation adapter, 5 ms precise timer pump, telemetry writer | implemented (`src/display/*`, `tools/dummy-display/`) |
-| consumer | `include/aa/consumer/*` | consumer-side GStreamer H.264 hardware/software decode pipeline | implemented (`src/consumer/*`) |
+| helper | `include/aa/helper/*` | privileged helper client/service, NetworkManager AP worker, BlueZ AA RFCOMM bootstrap | implemented (`src/helper/*`, `src/helper/bluez_adapter`, `src/helper/bluetooth_bootstrap`, `src/helper/crypto_adapter`, `src/helper/nm`) |
+| display | `include/aa/display/*` | Qt6 presentation adapter, GPU/zero-copy display import, 5 ms precise timer pump, telemetry writer | implemented (`src/display/*`, `src/display/gpu_import`, `src/display/qt_adapter`, `src/display/quick_video`, `src/display/zero_copy`, `tools/dummy-display/`) |
+| consumer | `include/aa/consumer/*` | consumer-side multi-codec GStreamer hardware/software decode and Jetson V4L2 GPU zero-copy decode pipelines | implemented (`src/consumer/*`, `src/consumer/gpu`, `src/consumer/gstreamer_adapter`, `src/consumer/v4l2_adapter`) |
 | input | `include/aa/input/*` | input event injection, capability advertisement, vehicle sensors service | implemented (`src/input/*`) |
 | replay | `include/aa/replay/*` | deterministic session recording, verification, and fixture playback | implemented (`src/replay/*`) |
-| app | `include/aa/app/*` | wired receiver session (`WiredSession`, `WiredLink`), wireless handoff eligibility/link | implemented (`src/app/*`, `tools/wired-receiver/`, `tools/wireless-receiver/`) |
+| app | `include/aa/app/*` | wired receiver session (`WiredSession`, `WiredLink`), wireless handoff eligibility/link | implemented (`src/app/*`, `tools/wired-receiver/`, `tools/wired-enrol/`, `tools/wireless-receiver/`) |
 
 ## Error model
 
@@ -125,7 +126,7 @@ The host-tested receiver listener and helper-owned RFCOMM bootstrap are implemen
 
 ## Contract budgets referenced by interfaces
 
-- Video: 1280x720@30 primary, 800x480@30 fallback (`aa::channels::CapabilityProfile::bench_defaults()`).
+- Video: provisional default `1280x720@30:h264` primary, `800x480@30:h264` fallback (`aa::channels::CapabilityProfile::bench_defaults()` / `aa::config::default_video_profiles()`), with `--video-profiles` supporting up to 4K60 across H.264, H.265/HEVC, VP9, and AV1 (72 protocol combinations; H.264 >= 2560x1440 is refused per #405/#412; see [video-pipeline.md](docs/video-pipeline.md)).
 - Video socket: 16 KiB datagram payload, 4 MiB encoded access unit, 56-byte fragment header (`aa::ipc` — the wire format).
 - The display controller retains one complete access unit rejected by the
   decoder with `ipc_queue_full`, pumps the decoder, and retries that unit before
@@ -135,11 +136,12 @@ The host-tested receiver listener and helper-owned RFCOMM bootstrap are implemen
   The video producer then reports `dropped_backpressure`, drops subsequent
   non-IDR units with `dropped_waiting_idr`, and resumes on the next IDR that
   can be sent; the consumer resynchronizes on that IDR.
-- Audio: ≤200 ms latency, ≤50 ms A/V skew (`aa::audio`).
-- Display pump cadence: 5 ms precise timer (`tools/dummy-display/pump_timer.hpp`), bounding schedule-to-present delay to pass the 50 ms A/V gate (PR #81).
+- Audio: wired ≤200 ms latency (`aa::audio`); wireless uses its own audio gate of ≤300 ms max write lateness, zero lost audio, and ≤2 playout underruns per 2 hours (#417, [wireless.md](docs/qualification/wireless.md)) with adaptive wireless playout depth (120–180 ms default, #433).
+- Display pump cadence: 5 ms precise timer (`tools/dummy-display/pump_timer.hpp`), bounding schedule-to-present delay to pass the A/V gate (PR #81).
+- A/V skew limits (signed contract, `tools/perf/aa_av_contract.py`): every 5 s window mean within ±40 ms, p99 of |skew| ≤50 ms, 90 ms excursion threshold and 150 ms hard cap. A drive smoke and a soak allow different numbers of excursions; see the [signed A/V contract](docs/qualification/wired-perf-runbook.md#signed-av-contract).
 - A/V sync formula: `abs((video_done - video_stamp) - (audio_done - audio_begin))` schedule-to-completion latency difference.
 - Audio routing default: `pulsesink` via `pipewire-pulse` (PR #88) is the default and only supported real-time route (`--audio-sink automatic` selects `pulsesink`; `--audio-sink pipewire` fails at startup with `audio_sink_unavailable`, see [audio-quantum.md](docs/audio-quantum.md)).
-- `bench_defaults()` carries only the two video profiles. The wired receiver's service list (`service_descriptors` in `tools/wired-receiver/main.cpp`) advertises video, media, guidance and system audio, input, sensors and a 16 kHz mono microphone.
+- `bench_defaults()` carries only the two default video profiles. The wired receiver's service list (`service_descriptors` in `tools/wired-receiver/main.cpp`) advertises video, media, guidance and system audio, input, sensors (night mode, plus optional GNSS location when `SetLocationProvider(true)` is active, #426) and a 16 kHz mono microphone.
 
 ## Scope boundaries
 
@@ -170,14 +172,15 @@ name the field on stderr, and fail before opening USB, sockets or the store.
 
 The bounds are conservative receiver policy, not claimed protocol limits.
 
-**Per-profile meaning.** The receiver offers two stream profiles, 1280×720
-(primary, listed first) and 800×480. Pixel quantities (`width-margin`,
-`height-margin` and every inset edge) are **given in the primary profile's
-pixels** and are scaled **per axis** to each other offered profile and rounded
-half up: x (width margin, left, right) by 800/1280, y (height margin, top,
-bottom) by 480/720. So `--screen-height-margin 120` announces 120 in the
-1280×720 entry and 80 in the 800×480 entry: the same fraction of the panel
-whichever profile the phone picks. This follows the protocol, where margins and
+**Per-profile meaning.** By default the receiver offers two stream profiles,
+1280×720 (primary, listed first) and 800×480, and `--video-profiles` may offer
+other resolutions/codecs (#79, #415). Pixel quantities (`width-margin`,
+`height-margin` and every inset edge) are **given in the first offered
+(reference) profile's pixels** and are scaled **per axis** to each remaining
+offered profile and rounded half up (for the default offer, x by 800/1280 and y
+by 480/720). So `--screen-height-margin 120` announces 120 in the 1280×720 entry
+and 80 in the 800×480 entry: the same fraction of the panel whichever profile
+the phone picks. This follows the protocol, where margins and
 insets are "pixels from edge" of the stream the entry describes (open-android-auto
 `UiConfigMessages.proto` `Insets`; `VideoConfigData.proto` margin fields), so
 they cannot be one number shared by two stream sizes. Panel properties
@@ -237,7 +240,7 @@ arguments at launch. Stream margins and non-square pixels keep the
 experimental gate. See the
 [display description contract](docs/INTEGRATION-CONTRACT.md#display-description).
 
-**Apply now (#221, contract 1.9.0).** `ipc::LiveApply` (owned by the packaged
+**Apply now (#221, contract 1.10.0).** `ipc::LiveApply` (owned by the packaged
 supervisor next to `VideoSettings` and `DisplaySettings`) applies saved
 settings to the running projection when the consumer calls
 `ApplySettingsNow`. Content and stable insets go out live in one
@@ -279,6 +282,13 @@ become worker launch arguments. `RuntimeSettings::begin_session` records what a
 session read, so `LiveApply` adds a changed non-live setting of the running
 transport to its controlled restart. Audio flags are not exposed.
 
+**Screen visibility, GNSS, navigation focus, and managed resource handoff (contracts 1.12.0–1.22.0).**
+- **Screen visibility (`1.12.0`, #425):** `SetScreenVisible` / `tools/ScreenGate.hpp` hides or restores Android Auto video projection and input without stopping audio or voice guidance.
+- **GNSS location forwarding (`1.13.0`, #426):** `SetLocationProvider` and `PushLocation` forward fresh consumer-supplied GNSS fixes over the wired and wireless sensor channel.
+- **Navigation focus (`1.14.0`, #432):** `SetNavigationFocus` / `GetNavigationFocus` lets infotainment arbitrate turn-by-turn navigation guidance focus.
+- **Installation modes (`1.15.0`, #438):** `docs/installation-modes.md` and `aa::config::standalone_start` separate standalone and managed test installations so packaged managed mode cannot touch hardware before production enablement.
+- **Managed resource handoff (`1.16.0`–`1.22.0`, #269):** `ipc::ResourceGrants` and `docs/INTEGRATION-CONTRACT.md#resource-grants` implement grant-bound resource ownership, managed session/transport selection (`StartSession`, `ListAttachedPhones`), serialized managed screen/input attachment (`ConfirmScreenRetired`, per-open `kInputKindBind` `screen.open_token`), Wi-Fi and Bluetooth retirement proofs (`AdoptBondedPhone`, `LookupPhone`, helper `1.8.0`/`1.9.0` baseline RPCs), and managed sleep retirement (`ReleaseAll`, `ResumeGrants`). See [INTEGRATION-CONTRACT.md](docs/INTEGRATION-CONTRACT.md) for the normative contract and [resource-handoff.md](docs/resource-handoff.md) for the original design notes.
+
 **Live UI configuration spike (#335).** Enable `--test-only-live-ui-config`
 on the wired receiver and on the reference display with `--video-path software`.
 Alt+1, Alt+2 and Alt+3 request a full, half or one-third right-aligned pane.
@@ -312,8 +322,10 @@ aa-wired-receiver --port 1-2.1 --screen-density 240 \
   --screen-pixel-aspect-ratio-e4 10000 --screen-decoder-additional-depth 1
 ```
 
-These options describe capabilities during service discovery; video setup
-continues to use the existing fixed stream profiles. The pinned schema has no
+These options describe screen capabilities during service discovery across the
+offered video profiles (default 720p30/480p30, or the profiles selected via
+`--video-profiles` / consumer `VideoSettings`; see [video-pipeline.md](docs/video-pipeline.md)).
+The pinned schema has no
 separate panel refresh-rate or presentation-pacing field. Decoder depth is a
 phone buffering hint, **not** vsync or a frame-rate negotiation control (#79,
 #85). `theme` sets `ui_config.ui_theme` in service discovery only and is

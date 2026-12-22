@@ -1,5 +1,12 @@
 # Task 5 observability / deadline hardening - implementation report
 
+> **Historical Record (Task 5, Round 3):** The file SHA-256 checksums, source-file
+> counts (`75` sources / `44` suites), and review-bundle hashes below capture the
+> point-in-time Task 5 Round 3 review snapshot and are intentionally preserved
+> unedited (the `tools/target_safety/` and `tests/target_safety/` trees have since
+> grown and been updated). For the live deadline envelope and suites, see
+> `tools/target_safety/deadline.py` and `tests/target_safety/`.
+
 This local implementation report covers nine corrections from the Oracle
 design review. Three launcher fault-injection cases reproduced the historical
 0-byte transcript at GNU 960.02 s. The work used no target, network, SSH or git
