@@ -168,6 +168,22 @@ This is a startup smoke matrix, not a decode or performance benchmark. The
 consumer suite separately decodes synthetic H.265, VP9 and AV1 single-frame
 fixtures whenever their software elements are available.
 
+### Reference display video paths
+
+Use `aa-dummy-display --video-path=software|nvdec_cpu|gpu_upload|automatic` to select a
+presentation path. `gpu_upload` uses the NVIDIA decoder and decode worker with three
+8-bit I420 plane uploads to the Qt Quick OpenGL RHI. `automatic` retains CPU presentation
+and chooses the decoder with the existing policy. The legacy `--decoder-backend` flag
+works as before when `--video-path` is absent. An incompatible combination is a usage
+error. `gpu_blit` is reserved and refused.
+
+`gpu_zero_copy` ([docs/gpu-video.md](gpu-video.md)) samples the Jetson decoder's own
+buffers through V4L2 and EGL dma-buf import. It is never chosen automatically. It exists
+only in builds configured with `-DAA_ENABLE_GPU_V4L2=ON`, needs EGL on X11, and refuses
+any platform or layout without an owner-approved allowlist entry. The shipped allowlist
+holds 8 approved entries for one exact Orin Nano L4T R39.2.2 platform
+([docs/gpu-video.md](gpu-video.md), section 3). For hardware testing only, `--gpu-qualification-allowlist=FILE` uses an operator's provisional entries.
+
 ## IPC compatibility
 
 Legacy senders retain the byte-identical version 1, 56-byte data header with a
