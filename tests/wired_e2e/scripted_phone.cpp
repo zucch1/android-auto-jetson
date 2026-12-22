@@ -109,6 +109,7 @@ struct Projection {
     std::optional<ipc::InputEndpoint> endpoint;
     std::optional<ManagedInput> managed_input;
     std::uint64_t installed{};
+    bool negotiated{};
     Clock::time_point start{};
     std::chrono::milliseconds next_audio{};
     std::chrono::nanoseconds next_video{};
@@ -125,8 +126,17 @@ struct Projection {
         }
     }
 
-    Projection(bool managed, aa::config::ContentMargins &margins, ipc::InputServer &server)
-        : gate(managed) {
+    explicit Projection(bool managed) : gate(managed) {
+        // Like the wired worker, open the sink before display admission.
+        // Only negotiated phone channels can supply PCM.
+        if (!managed) {
+            audio.emplace(aa::audio::pcm_router_config());
+            check(audio->ready());
+        }
+    }
+
+    void negotiate(aa::config::ContentMargins &margins, ipc::InputServer &server) {
+        const bool managed = !audio;
         const auto phone = aa::session::test::kApprovedId;
         trust.set(phone, aa::trust::Decision::approved);
         auto services = wiredtest::golden_services();
@@ -144,11 +154,8 @@ struct Projection {
         }
         check(session.configure(services));
         check(session.register_av_sink(p::ChannelRole::video, outlet));
-        if (!managed) {
-            audio.emplace(aa::audio::pcm_router_config());
-            check(audio->ready());
+        if (audio)
             check(aa::app::register_deferred_audio_sinks(session, *audio));
-        }
         session.attach_transport(&transport);
         auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
         cipher = owned.get();
@@ -184,6 +191,7 @@ struct Projection {
         if (managed)
             managed_input.emplace(server);
         start = Clock::now();
+        negotiated = true;
     }
 
     void report_touch() {
@@ -308,14 +316,15 @@ int main(int argc, char **argv) try {
     if (managed)
         config.resource_mode = {ipc::ResourceMode::managed, argv[4]};
     std::optional<Projection> projection;
-    auto bus = ipc::ControlBusService::start(config, {directory,
-                                                      directory,
-                                                      nullptr,
-                                                      [&] { return projection.has_value(); },
-                                                      &policy,
-                                                      {},
-                                                      &margins,
-                                                      true});
+    auto bus =
+        ipc::ControlBusService::start(config, {directory,
+                                               directory,
+                                               nullptr,
+                                               [&] { return projection && projection->negotiated; },
+                                               &policy,
+                                               {},
+                                               &margins,
+                                               true});
     check(bus);
     auto &control = bus.value().service();
     if (auto *grants = control.resource_grants()) {
@@ -340,17 +349,20 @@ int main(int argc, char **argv) try {
             margins.end();
             policy.active_transport.reset();
         }
+        if (active && !projection) {
+            selected = control.selected_session();
+            projection.emplace(managed);
+        }
         broker.poll(video.value());
         // Match --require-video-consumer. Admission latches for this worker:
         // losing the display after negotiation must not interrupt music.
-        if (active && !projection &&
+        if (projection && !projection->negotiated &&
             (managed || broker.has_connection() || control.screen_generation() != 0)) {
-            selected = control.selected_session();
-            projection.emplace(managed, margins, input.value());
+            projection->negotiate(margins, input.value());
             policy.active_transport = ipc::ProjectionTransport::wired;
         }
         aa::wireless_receiver::sync_managed_video_broker(broker, control, active);
-        if (projection)
+        if (projection && projection->negotiated)
             projection->step(control, broker, input.value(), fixture);
         else if (managed)
             control.report_screen_receiver_retired();

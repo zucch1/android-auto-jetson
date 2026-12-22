@@ -194,7 +194,9 @@ def exercise(phone, managed):
 
 if sys.argv[1] == '--ui':
     with connect('video') as screen:
+        screen.settimeout(10)
         picture(screen)
+        screen.settimeout(2)
         print('picture', flush=True)
         while screen.recv(65536):
             pass
