@@ -115,8 +115,9 @@ further prompts until the phone is unplugged. Unlike standalone, where the
 receiver exits on a not-durable approval, the managed directory keeps running,
 so it leaves every wired record whose save is unconfirmed out of `ListPhones`
 (and so out of `ListAttachedPhones` and `StartSession`). It retries the
-directory sync about once a second until one succeeds. Records loaded at
-startup wait for the process's first successful sync. No probe runs between
+directory sync about once a second until one succeeds. The supervisor syncs
+the directory once at startup, before it serves the bus; records loaded at
+startup stay out until a sync succeeds. No probe runs between
 `ReleaseAll` and `ResumeGrants`. See
 [managed wired approval](INTEGRATION-CONTRACT.md#managed-wired-approval).
 

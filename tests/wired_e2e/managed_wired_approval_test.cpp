@@ -217,6 +217,11 @@ struct Fixture final {
     void unplug(const std::string& port = "1-2") { devices.erase(port); }
 
     void prepare() {
+        // As the supervisor does at startup, before it serves the bus (its
+        // --store-dir always exists).
+        std::filesystem::create_directories(dir.file().parent_path());
+        std::filesystem::permissions(dir.file().parent_path(), std::filesystem::perms::owner_all);
+        ASSERT_TRUE(enrolment.confirm_loaded());
         ASSERT_TRUE(service.register_consumer(owner, name));
         auto& grants = *service.resource_grants();
         for (const auto kind : ipc::kAllResources) {
@@ -484,7 +489,9 @@ TEST(ManagedWiredApproval, RestartLoadedRecordsWaitForAConfirmedSave) {
     ipc::test::RecordingPhoneDirectory after{};
     aa::app::WiredEnrolment standalone{store, clock, after};
     {
+        // The startup confirmation (before the bus is served) fails.
         const ttest::faults::ScopedFault fault{ttest::faults::Fault::dir_fsync};
+        EXPECT_FALSE(managed.confirm_loaded());
         const auto rows = managed.list_phones();
         ASSERT_TRUE(rows);
         EXPECT_TRUE(rows.value().empty());
@@ -492,11 +499,75 @@ TEST(ManagedWiredApproval, RestartLoadedRecordsWaitForAConfirmedSave) {
         ASSERT_TRUE(unchanged);
         EXPECT_EQ(unchanged.value().size(), 1U);
     }
+    // Retried only after kConfirmRetry.
+    EXPECT_TRUE(managed.list_phones().value().empty());
     clock.advance(aa::core::Milliseconds{2'000});
     const auto rows = managed.list_phones();
     ASSERT_TRUE(rows);
     ASSERT_EQ(rows.value().size(), 1U);
     EXPECT_EQ(rows.value()[0].at("transport"), "wired");
+}
+
+// Review of #460 round 2: after a startup confirmation that succeeded, the
+// control loop's list_phones() never syncs (a slow disk cannot delay it).
+TEST(ManagedWiredApproval, SuccessfulStartupConfirmationLeavesNoSyncOnTheControlLoop) {
+    ttest::TempStoreDir dir;
+    std::filesystem::create_directories(dir.file().parent_path());
+    std::filesystem::permissions(dir.file().parent_path(), std::filesystem::perms::owner_all);
+    {
+        trust::ApprovedPhoneStore first{dir.file()};
+        ASSERT_TRUE(first.load());
+        ASSERT_TRUE(first.approve(trust::TransportIdentity{kPhone}));
+    }
+    trust::ApprovedPhoneStore store{dir.file()};
+    ASSERT_TRUE(store.load());
+    ttest::ManualClock clock{};
+    trust::PairingPolicy policy{store, clock};
+    aa::app::WiredEnrolment managed{store, clock, policy, policy};
+    unsigned syncs = 0;
+    ttest::faults::set_observer([&syncs] { ++syncs; });
+    EXPECT_TRUE(managed.confirm_loaded());
+    EXPECT_EQ(syncs, 1U);
+    for (int i = 0; i < 5; ++i) {
+        clock.advance(aa::core::Milliseconds{2'000});
+        const auto rows = managed.list_phones();
+        ASSERT_TRUE(rows);
+        EXPECT_EQ(rows.value().size(), 1U);
+    }
+    EXPECT_EQ(syncs, 1U);
+    ttest::faults::set_observer({});
+}
+
+// Review of #460 round 2: a forget that fails before the file is replaced
+// leaves the record in the store, still unconfirmed and still unauthorized.
+TEST(ManagedWiredApproval, FailedForgetKeepsAnUnconfirmedRecordUnauthorized) {
+    Fixture f;
+    std::filesystem::create_directories(f.dir.file().parent_path());
+    std::filesystem::permissions(f.dir.file().parent_path(), std::filesystem::perms::owner_all);
+    f.prepare();
+    const auto request = f.prompted();
+    ASSERT_TRUE(f.service.pairing_candidate(f.owner, request));
+    {
+        const ttest::faults::ScopedFault fault{ttest::faults::Fault::dir_fsync};
+        ASSERT_FALSE(f.service.confirm_phone_pairing(f.owner, request));
+    }
+    ASSERT_EQ(f.store.phones().size(), 1U);
+    const auto phone = f.store.phones()[0].phone_id;
+    {
+        const ttest::faults::ScopedFault fault{ttest::faults::Fault::renameat};
+        EXPECT_FALSE(f.service.forget_phone(f.owner, phone));
+    }
+    ASSERT_EQ(f.store.phones().size(), 1U);  // the removal never landed
+    // Inside the retry spacing nothing re-confirms it: still not authorized.
+    const auto listed = f.service.list_phones(f.owner);
+    ASSERT_TRUE(listed);
+    EXPECT_TRUE(listed.value().empty());
+    f.step(2);
+    const auto attached = f.service.list_attached_phones(f.owner);
+    ASSERT_TRUE(attached);
+    EXPECT_TRUE(attached.value().empty());
+    EXPECT_FALSE(f.service.start_session(f.owner, 42, "wired", phone));
+    f.expect_nothing_started();
 }
 
 // Review of #460 P2: nothing probes between ReleaseAll and ResumeGrants, a

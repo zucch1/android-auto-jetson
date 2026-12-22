@@ -53,9 +53,12 @@
 // ListAttachedPhones and StartSession's approval check) leaves out every wired
 // record that is still unconfirmed: the one a not-durable confirm committed,
 // and, until the first directory sync of this process succeeds, every wired
-// record loaded at startup (a restart after a failed sync). Each list_phones()
-// retries the directory sync, at most once per kConfirmRetry after a failure;
-// the first success confirms them all. Standalone (owned policy) is unchanged.
+// record loaded at startup (a restart after a failed sync). The supervisor
+// calls confirm_loaded() once at startup, before it serves the bus, so the
+// startup sync never runs on the control loop. Only after a sync has actually
+// failed does list_phones() retry it, at most once per kConfirmRetry; the
+// first success confirms them all. A record stays unconfirmed until its forget
+// succeeds. Standalone (owned policy) is unchanged.
 //
 // Ownership/threading: the store-owner thread (the thread that runs the bus
 // dispatch while no session is active) calls everything, serialized, exactly
@@ -111,6 +114,11 @@ public:
     // cancelled once closed. Replacing the candidate never changes what an
     // already-bound request approves.
     [[nodiscard]] core::Result<void> note_refused(const trust::WiredIdentity& identity);
+
+    // Managed: confirm the durability of the records loaded at startup with one
+    // directory sync. Call before serving the bus. False: the sync failed, and
+    // list_phones() keeps wired records out and retries after kConfirmRetry.
+    bool confirm_loaded();
 
     void close();
     [[nodiscard]] bool open() const noexcept { return open_; }

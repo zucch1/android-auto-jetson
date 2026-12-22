@@ -401,6 +401,11 @@ int run_managed(const Options& options, trust::ApprovedPhoneStore& store, helper
     const bool managed_mode = mode_policy.mode == ipc::ResourceMode::managed;
     ipc::PhoneDirectory& directory =
         managed_mode ? static_cast<ipc::PhoneDirectory&>(managed_enrolment) : phones;
+    // The startup directory sync runs here, before the bus name is taken, so a
+    // slow disk delays startup rather than the control loop (#455 review).
+    if (managed_mode && !managed_enrolment.confirm_loaded()) {
+        report("trust store directory sync", ErrorCode::trust_store_not_durable);
+    }
     WiredWorker probe;
     auto bus = ipc::ControlBusService::start({ipc::current_uid(), true, mode_policy},
         {ids, directory, &receiver.confirmation(),

@@ -48,10 +48,18 @@ bool WiredEnrolment::confirm_durability() const {
     return false;
 }
 
+bool WiredEnrolment::confirm_loaded() {
+    if (!managed_) return true;
+    last_failed_sync_.reset();
+    return confirm_durability();
+}
+
 core::Result<void> WiredEnrolment::forget(core::PhoneId phone) {
-    std::erase(unconfirmed_, phone);
     if (!open_) return after_.forget(phone);
     auto forgotten = policy_.forget(phone);
+    // Only a removal that landed ends the record's unconfirmed state: a forget
+    // that failed before the file was replaced keeps the record in the store.
+    if (forgotten) std::erase(unconfirmed_, phone);
     for (const auto request : policy_.take_invalidated_pairings()) {
         untrack(request);
         invalidated_.push_back(request);

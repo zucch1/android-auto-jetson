@@ -446,8 +446,9 @@ Feature-detect with `ContractSemVer >= 1.23.0` and `resources.mode=managed`.
    `Error.MalformedRequest`. The receiver retries the directory sync about once
    a second; once one succeeds the phone counts as saved and appears with
    `PhonesChanged`. The outcome stays `"not_durable"`. The same gate covers wired
-   records loaded after a receiver restart until its first directory sync
-   succeeds.
+   records loaded after a receiver restart: the receiver syncs the directory
+   once at startup, before it takes its bus name, and keeps them out until a
+   sync succeeds.
 5. **One prompt per attachment.** A no, an expiry, a refused early confirm or a
    not-durable result all settle the attachment: the receiver does not ask again
    until the phone has been absent from its port for about 3 s (unplugged). The
