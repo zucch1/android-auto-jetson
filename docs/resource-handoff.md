@@ -493,30 +493,21 @@ receiver methods takes the next receiver minor when it lands. Rows marked "helpe
 display runs only together with the test grantor. `aa-wired-enrol` is unaffected. The qualification checks get
 managed-mode inputs in row 8.
 
-## 8. Open owner questions
+## 8. Settled owner questions
 
 Q2 of the first draft is settled: no-loss is the rule, and a change goes through #247.
 
-**Q1. If `infotainmentd` crashes during a session, should the session end at once?**
-- (a) End at once and release everything. This follows rules G2-G4 directly.
-- (b) Keep the phone session for a fixed time and let a restarted daemon continue. That needs a separate hold you
-  authorize in advance, with fixed bounds, a fresh registration and no grants carried over.
+**Q1, settled 2026-12-22: if `infotainmentd` crashes during a session, the session ends at once and everything is
+released.** This follows rules G2-G4 directly, and a restarted daemon registers fresh (§2.5). There is no grace period:
+under G3 it would add a second kind of authority, and how long the daemon takes to recover is not known. A screen-app
+crash is different and keeps the session.
 
-Recommendation: (a) for v1. A grace is not simple under G3: it adds a second kind of authority, and how long the
-daemon takes to recover is not known.
+**Q3, settled 2026-12-22 for v1: there is no Wi-Fi internet while Android Auto uses Wi-Fi.** Running both is
+unsupported by this deployment and unproven on this module. On the A26 retest the AP came up 13 s after the uplink
+dropped, and the uplink once took about 3.5 min to come back (#73).
+[#338](https://github.com/zucch1/android-auto-jetson/issues/338) tracks that slow return. A second Wi-Fi adapter for
+the internet connection stays possible later; the helper would need a check limited to the AP's radio.
 
-**Q3. AA's hotspot and a Wi-Fi internet connection cannot run together today. Is that acceptable?**
-Running both is unsupported by this deployment and unproven on this module. On the A26 retest the AP came up 13 s
-after the uplink dropped, and the uplink once took about 3.5 min to come back (#73).
-- (a) Accept it: no Wi-Fi internet while Android Auto uses Wi-Fi.
-- (b) Add a second Wi-Fi adapter for the internet connection. The helper would need a check limited to the AP's radio.
-- (c) Investigate running both on the onboard radio.
-
-Use (a) for v1. [#338](https://github.com/zucch1/android-auto-jetson/issues/338)
-tracks the slow uplink return.
-
-**Q4. Should Android Auto voice (the microphone) be in v1?**
-- (a) No, keep the microphone off.
-- (b) Yes. That needs capture ownership, focus and privacy rules, and its own qualification.
-
-HFP call audio stays with infotainment either way. Recommendation: (a).
+**Q4, settled 2026-12-22: the microphone stays off in v1.** Talking to the phone's assistant through the car needs
+capture ownership, focus and privacy rules, and its own qualification, so it comes after v1. The phone's spoken replies
+and guidance still play. HFP call audio stays with infotainment either way.
