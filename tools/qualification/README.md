@@ -70,7 +70,9 @@ private raw paths are not exported. Never invent missing historical bytes.
   checks live/COMPLETE_LIVE, PASS, empty gaps/violations/invalid telemetry, zero
   crashes, complete observed **and active** windows >=1800 / >=7200 seconds,
   positive media counters, connected/surviving display, orderly collector stop,
-  no early exit/terminal/projection error and startup grace <=60 seconds.
+  no early exit/terminal/projection error, and startup wait `<= 60` seconds on
+  wired (on wireless, bounded by `max_wireless_startup_timeout_seconds(seconds)`
+  in `tools/qualification/results.py`; the collector defaults to `120` s).
   RSS <=250 MB, sustained CPU <=50% one core, and RSS growth <10% are
   recomputed from metric values, not metric labels:
   - **v2 (wired):** A/V max <=50 ms, audio latency <=200 ms.

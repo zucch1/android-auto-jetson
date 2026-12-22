@@ -46,8 +46,9 @@ tools/deploy/aa-deploy.sh zucchi@192.168.55.3 \
 `--confirm-jurisdiction CC` is mandatory on every install or upgrade and must
 match the two-letter regulatory country code in `/etc/android-auto-receiver/ap.conf`.
 Optional flags include `--infotainment-dir PATH` (override the infotainment
-checkout verified across deploy/rollback), `--ssh-opt OPT` (repeatable extra
-OpenSSH `-o` option), `--state-dir DIR`, and `--min-free-mb N`.
+checkout verified across deploy/rollback), `--ssh-opt=-oConnectTimeout=10`
+(repeatable verbatim argument passed to both `ssh` and `scp`; repeat the flag
+for each additional argument), `--state-dir DIR`, and `--min-free-mb N`.
 
 ### Rollback
 

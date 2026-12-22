@@ -16,7 +16,9 @@ build type is part of the measurement: **both runs require an optimized build.**
 ```bash
 # On the Jetson (native aarch64; receiver/display are native-only targets):
 cmake --preset host-release && cmake --build --preset host-release
-# Or build the ARM64 Debian package on Jetson (see docs/debian-package.md).
+# Launch the qualification binaries directly from that Release build directory
+# (or an unmodified byte-identical copy); stripped Debian package binaries fail
+# aa_build_guard.py with build_dir_mismatch against the unstripped build tree.
 ```
 
 Never the Debug `host-dev` or `host-asan` preset. `RelWithDebInfo` is acceptable
@@ -76,10 +78,15 @@ never weakened.
    nvidia-drm may leave sysfs at `disconnected` despite a working session output;
    xrandr's positive evidence is accepted. Absent/failed probes or all sources
    disconnected provide no positive evidence and BLOCK on `display_disconnected`.
-4. An installed `aa-wired-receiver` (and `aa-dummy-display`) on the target
-   (built natively on ARM64 via `host-release` or installed from the ARM64
-   Debian package, see `docs/debian-package.md`). If the binary is missing, the
-   run records BLOCKED on `receiver_binary_absent`.
+4. Native ARM64 Release binaries `aa-wired-receiver` (and `aa-dummy-display`)
+   on the target, launched from the `--build-dir` `host-release` build tree (or
+   as an unmodified byte-identical copy so `aa_build_guard.py` /
+   `verify_launched_binaries` can prove they came from `--build-dir`; binaries
+   installed from the `.deb` are stripped and have their install `RUNPATH`
+   rewritten during `cmake --install`, which fails the guard with
+   `build_dir_mismatch` unless `--build-dir` retains the matching staged
+   binaries). If the binary is missing, the run records BLOCKED on
+   `receiver_binary_absent`.
 5. The phone and display must stay connected and undisturbed for the whole run
     (30 minutes; then 2 hours for the soak). A disconnect invalidates the run.
    The collector probes DRM/session output connection at every sampling boundary,

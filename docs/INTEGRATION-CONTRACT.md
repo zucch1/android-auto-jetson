@@ -434,10 +434,11 @@ existing single-consumer and `SetScreenVisible` behaviour unchanged.
    without ending the AAP session or audio; `screen` remains `revoking` (or
    `unproven` after the deadline) until both receiver gate-close proof and
    `ConfirmScreenRetired` arrive. `ConfirmScreenRetired` fails
-   `Error.StaleIncarnation` on a mismatched incarnation, `Error.PeerUnauthorized`
-   for another registration's grant, `Error.MalformedRequest` for zero or unknown
-   grant/attachment, and `Error.StaleState` when `(number, attachment)` is not
-   the currently retiring attachment.
+   `Error.StaleIncarnation` on a mismatched incarnation, `Error.MalformedRequest`
+   for a zero grant `number`, zero `attachment`, or unknown grant `number`,
+   `Error.PeerUnauthorized` for another registration's grant, and
+   `Error.StaleState` when `(number, attachment)` is not the currently retiring
+   attachment (including any nonzero `attachment` that is not retiring).
 5. Since `1.21.0` (#441), managed `input.sock` admission is bound to the
    current open period by a random token, on both transports (including the
    inherited wired listener). Each time the effective gate opens the receiver
@@ -747,7 +748,7 @@ Custom contract errors defined in `src/ipc/dbus_adapter/DispatchReply.hpp`:
 | `org.custom.AndroidAutoReceiver1.Error.UnsupportedContractMajor` | Caller addressed an unsupported `org.custom.AndroidAutoReceiverN` major version. |
 | `org.custom.AndroidAutoReceiver1.Error.PeerUnauthorized` | Caller UID mismatch, unowned consumer name, not the active consumer, or `GetPairingOutcome` queried with a `request_id` issued to a different registration. |
 | `org.custom.AndroidAutoReceiver1.Error.ConsumerRejected` | Another consumer is already registered, no consumer is registered, or pairing request/window already open or spent. |
-| `org.custom.AndroidAutoReceiver1.Error.MalformedRequest` | Zero or unknown `request_id` in `PairingGate` (`src/ipc/PairingGate.cpp`) or `GetPairingOutcome`, zero or unknown `attachment` in `ConfirmScreenRetired` (`1.18.0`), invalid `StartSession` transport, or a phone outside its approved transport. Not used for D-Bus signature or viewport-bounds errors. |
+| `org.custom.AndroidAutoReceiver1.Error.MalformedRequest` | Zero or unknown `request_id` in `PairingGate` (`src/ipc/PairingGate.cpp`) or `GetPairingOutcome`, zero `number`/`attachment` or unknown grant `number` in `ConfirmScreenRetired` (`1.18.0`; a nonzero non-retiring `attachment` for an owned grant returns `Error.StaleState`), invalid `StartSession` transport, or a phone outside its approved transport. Not used for D-Bus signature or viewport-bounds errors. |
 | `org.custom.AndroidAutoReceiver1.Error.QueueFull` | Pending pairing table full (`8`), tracked revocation queue full (`256`), or gate-lifetime request budget spent (`64`; restart required). |
 | `org.custom.AndroidAutoReceiver1.Error.IllegalTransition` | Invalid state transition (e.g., `StartProjection` while projecting, `RequestIdrRecovery` while stopped or while no phone session is projecting video, including an active or degraded session whose video is not projecting). |
 | `org.custom.AndroidAutoReceiver1.Error.NotWiredCandidate` | `GetPairingCandidate` called on a request with no wired candidate (e.g., wireless request). Request stays pending. |

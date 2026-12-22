@@ -111,9 +111,12 @@ This four-argument mode cannot be selected by root and uses the real BlueZ adapt
 with AP explicitly unavailable. Adding a command-socket argument selects standalone
 NM with BlueZ unavailable. `--private-bus ADDRESS POLICY_DIRECTORY --combined SOCKET`
 selects both real adapters with the non-executing private command boundary.
-Appending `--managed` to any non-root `--private-bus` invocation enables
-managed BlueZ fixture mode (no default `Agent1`, no unsolicited AA profile
-registration, `PollPeerV1` and pairing windows refused).
+Appending `--managed` to the BlueZ-only (`--private-bus ADDRESS POLICY_DIRECTORY --managed`)
+or combined (`--private-bus ADDRESS POLICY_DIRECTORY --combined SOCKET --managed`)
+non-root fixture invocations enables managed BlueZ fixture mode (no default
+`Agent1`, no unsolicited AA profile registration, `PollPeerV1` and pairing
+windows refused). The single command-socket form constructs only NetworkManager
+and leaves BlueZ unavailable even if `--managed` is passed.
 Production always requires valid `ap.conf` and constructs both adapters; no ambient
 environment switch changes capabilities or the privileged command boundary.
 The recording backend exists only in the separate test fixture executable.
