@@ -25,17 +25,22 @@ Run the checker:
 python3 -B tools/readiness/check.py docs/READINESS.md
 ```
 
-**Offline checker boundary:** `tools/readiness/check.py` runs without network
-access. For every `SIGNED (owner, YYYY-MM-DD)` entry and owner decision link,
-the checker verifies that the link has the GitHub issue-comment shape
-`https://github.com/zucch1/android-auto-jetson/issues/<N>#issuecomment-<ID>`
-and prints all such links so a person can confirm them manually. Qualification,
-live rollback, `FULL-PASS`, and `F1`–`F4` approvals must link to non-empty
-recorded evidence files under `docs/qualification/` or `docs/evidence/` (not
-general documentation), and `F1`–`F4` evidence files must record the executed
-commands (`command: ...`) and exit codes (`exit_code: ...`).
+**What the checker can't tell:** it runs offline and checks form, not truth. It
+prints every sign-off link and evidence file so a person can open and confirm
+each one before release.
+
+- **Sign-offs and owner decisions** link to a comment on an issue in this
+  repository (`.../issues/<N>#issuecomment-<ID>`).
+- **Evidence** for qualification, live rollback, `FULL-PASS` and `F1`–`F4` is a
+  file under `docs/qualification/` or `docs/evidence/` with a `result: PASS`
+  line, which runbooks don't have. `F1`–`F4` files also record each
+  `command: ...` and `exit_code: ...`, all 0.
+- **The capability, wired and wireless sections** each start with a status line
+  that must say `COMPLETE`.
 
 ## Capability gate
+
+- **Status:** `PENDING`: awaits the live qualification below.
 
 The Task 13 continuation gate is preserved as a historical point-in-time
 snapshot in [docs/capability-gate.md](capability-gate.md) and its signed

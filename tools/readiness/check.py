@@ -11,9 +11,11 @@ Exits 0 only when v1.0 is ready: all required sections and fixed table items
 exist with exact columns, local links resolve to non-empty files, privacy
 checks pass, wired and wireless qualification manifests pass their checkers,
 qualification/rollback/FULL-PASS/F1-F4 items link to non-empty evidence files
-under docs/qualification/ or docs/evidence/ (with commands and exit codes for
-F1-F4), and every reduced-scope sign-off links to a GitHub issue comment in
-this repository (printed for manual confirmation; checked offline by shape).
+under docs/qualification/ or docs/evidence/ that record a passing result (plus
+commands and zero exit codes for F1-F4), the capability, wired and wireless
+sections are marked COMPLETE, and every reduced-scope sign-off links to a GitHub issue comment in
+this repository. Sign-off links and evidence files are printed so a person can
+confirm them: the checker can't tell whether a recorded result is true.
 Exits 1 otherwise, and 2 on CLI usage errors.
 """
 from __future__ import annotations
@@ -48,6 +50,10 @@ REQUIRED_SECTIONS: Final = (
     "Final verification wave (F1-F4)",
     "Evidence index",
 )
+
+# Sections without a table: each needs exactly one "- **Status:** `COMPLETE`" line.
+STATUS_LINE_SECTIONS: Final = ("Capability gate", "Wired evidence", "Wireless evidence")
+SECTION_STATUS_RE: Final = re.compile(r"(?m)^-\s+\*\*Status:\*\*\s+`([^`\r\n]+)`")
 
 TARGET_QUAL_HEADERS: Final = ("ID", "Area", "Status", "Evidence")
 TARGET_QUAL_IDS: Final = (
@@ -100,8 +106,10 @@ ISSUE_COMMENT_RE: Final = re.compile(
 )
 CMD_RE: Final = re.compile(r'(?im)(?:"command"\s*:|^\s*(?:command|cmd)\s*:\s*\S|^\s*\$\s+\S)')
 EXIT_CODE_RE: Final = re.compile(
-    r'(?i)(?:"exit_code"\s*:\s*\d+|\bexit(?:[_ ]?(?:code|status))?\s*[:=]\s*\d+\b)'
+    r'(?i)(?:"exit_code"\s*:\s*|\bexit(?:[_ ]?(?:code|status))?\s*[:=]\s*)(-?\d+)\b'
 )
+# Runbooks and general docs don't carry this line; a recorded result must.
+RESULT_RE: Final = re.compile(r'(?im)^\s*(?:-\s+)?"?result"?\s*:(.*)$')
 
 
 def strip_fenced_code(text: str) -> str:
@@ -282,6 +290,12 @@ def extract_links(cell: str) -> list[str]:
     return [target for _, target in LINK_RE.findall(cell)]
 
 
+def records_passing_result(path: Path) -> bool:
+    """True when the file has at least one result line and every one says PASS."""
+    results = RESULT_RE.findall(path.read_text(encoding="utf-8"))
+    return bool(results) and all(value.strip(' \t",') == "PASS" for value in results)
+
+
 def find_evidence_files(
     cell: str,
     report_path: Path,
@@ -289,7 +303,7 @@ def find_evidence_files(
     *,
     under_evidence_roots: bool = True,
 ) -> list[Path]:
-    """Return resolved non-empty regular files linked from cell."""
+    """Return non-empty files linked from cell; evidence files must record a pass."""
     found: list[Path] = []
     root_resolved = root.resolve()
     allowed_dirs = tuple((root_resolved / rel).resolve() for rel in EVIDENCE_ROOTS)
@@ -299,7 +313,9 @@ def find_evidence_files(
         resolved, err = resolve_local_link(report_path, root_resolved, target)
         if err is not None or resolved is None or not is_nonempty_regular_file(resolved):
             continue
-        if under_evidence_roots and not any(resolved.is_relative_to(d) for d in allowed_dirs):
+        if under_evidence_roots and not (
+            any(resolved.is_relative_to(d) for d in allowed_dirs) and records_passing_result(resolved)
+        ):
             continue
         found.append(resolved)
     return found
@@ -314,11 +330,12 @@ def evidence_has_commands_and_exits(path: Path) -> bool:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return False
-    return bool(CMD_RE.search(text) and EXIT_CODE_RE.search(text))
+    codes = EXIT_CODE_RE.findall(text)
+    return bool(CMD_RE.search(text) and codes and all(int(code) == 0 for code in codes))
 
 
 def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str], list[str]]:
-    """Return (failures, signoff_comment_links). Empty failures means v1.0 is ready."""
+    """Return (failures, items a person must confirm). Empty failures means v1.0 is ready."""
     if not report_path.is_file():
         return [f"[report] readiness report not found: {report_path}"], []
 
@@ -329,7 +346,12 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
 
     raw_text = report_resolved.read_text(encoding="utf-8")
     failures: list[str] = []
-    signoff_links: list[str] = []
+    to_confirm: list[str] = []
+
+    def recorded_evidence(label: str, cell: str) -> list[Path]:
+        files = find_evidence_files(cell, report_resolved, root, under_evidence_roots=True)
+        to_confirm.extend(f"{label}: {path.relative_to(root)}" for path in files)
+        return files
 
     # 1. Privacy check on the readiness report itself (content withheld).
     try:
@@ -356,6 +378,11 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
     for name in REQUIRED_SECTIONS:
         if name not in sections or not sections[name].strip():
             failures.append(f"[section] missing or empty required section: '## {name}'")
+
+    for name in STATUS_LINE_SECTIONS:
+        found = SECTION_STATUS_RE.findall(sections.get(name, ""))
+        if found != ["COMPLETE"]:
+            failures.append(f"[evidence] '{name}' status is '{', '.join(found) or 'MISSING'}' (must be COMPLETE)")
 
     # 4. Local link verification across the whole report.
     failures.extend(check_local_links(report_resolved, root, stripped))
@@ -408,10 +435,10 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
             st = row["Status"].strip("` ")
             ev = row["Evidence"]
             if st == "QUALIFIED":
-                if not find_evidence_files(ev, report_resolved, root, under_evidence_roots=True):
+                if not recorded_evidence(item_id, ev):
                     failures.append(
                         f"[evidence] Target qualification '{item_id}': QUALIFIED requires a non-empty evidence file "
-                        "under docs/qualification/ or docs/evidence/"
+                        "under docs/qualification/ or docs/evidence/ with result: PASS"
                     )
             elif st == "OWNER-SIGNED-REDUCED-SCOPE":
                 has_reduced_scope = True
@@ -422,7 +449,7 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
                         "GitHub issue comment link (#issuecomment-<id>)"
                     )
                 else:
-                    signoff_links.extend(f"Target qualification '{item_id}': {u}" for u in comments)
+                    to_confirm.extend(f"Target qualification '{item_id}': {u}" for u in comments)
             else:
                 failures.append(f"[evidence] Target qualification '{item_id}': status is '{st or 'EMPTY'}'")
 
@@ -443,13 +470,14 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
                     failures.append(f"[evidence] Security review '{item_id}': requires a non-empty local file link")
             else:
                 comments = find_issue_comment_links(ev)
-                ev_files = find_evidence_files(ev, report_resolved, root, under_evidence_roots=True)
+                ev_files = recorded_evidence(item_id, ev)
                 if comments:
-                    signoff_links.extend(f"Security review '{item_id}': {u}" for u in comments)
+                    to_confirm.extend(f"Security review '{item_id}': {u}" for u in comments)
                 elif not ev_files:
                     failures.append(
                         f"[evidence] Security review '{item_id}': requires an owner issue comment link "
-                        "(#issuecomment-<id>) or a non-empty evidence file under docs/qualification/ or docs/evidence/"
+                        "(#issuecomment-<id>) or a non-empty evidence file "
+                        "under docs/qualification/ or docs/evidence/ with result: PASS"
                     )
 
     # 10. Package rollback (fixed IDs; live-jetson-rollback requires recorded evidence file).
@@ -464,10 +492,10 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
             if item_id == "live-jetson-rollback":
                 if st != "QUALIFIED":
                     failures.append(f"[evidence] Package rollback '{item_id}': status is '{st or 'EMPTY'}'")
-                elif not find_evidence_files(ev, report_resolved, root, under_evidence_roots=True):
+                elif not recorded_evidence(item_id, ev):
                     failures.append(
                         f"[evidence] Package rollback '{item_id}': QUALIFIED requires a non-empty evidence file "
-                        "under docs/qualification/ or docs/evidence/"
+                        "under docs/qualification/ or docs/evidence/ with result: PASS"
                     )
             else:
                 if st != "COMPLETE":
@@ -491,10 +519,10 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
             if withdrawn.lower() in PLACEHOLDER_VALUES:
                 failures.append(f"[sign-off] todo {todo_id}: withdrawn claims must be named")
             if signoff == "FULL-PASS":
-                if not find_evidence_files(ev, report_resolved, root, under_evidence_roots=True):
+                if not recorded_evidence(f"Todo {todo_id}", ev):
                     failures.append(
                         f"[evidence] todo {todo_id}: FULL-PASS requires a non-empty evidence file "
-                        "under docs/qualification/ or docs/evidence/"
+                        "under docs/qualification/ or docs/evidence/ with result: PASS"
                     )
             elif SIGNOFF_RE.match(signoff):
                 has_reduced_scope = True
@@ -505,7 +533,7 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
                         "(#issuecomment-<id>) in Evidence"
                     )
                 else:
-                    signoff_links.extend(f"Todo {todo_id}: {u}" for u in comments)
+                    to_confirm.extend(f"Todo {todo_id}: {u}" for u in comments)
             else:
                 failures.append(
                     f"[sign-off] todo {todo_id}: missing valid owner sign-off (found '{signoff or 'EMPTY'}')"
@@ -538,15 +566,15 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
             if st != "APPROVED":
                 failures.append(f"[verification] gate {gate_id}: status is '{st or 'EMPTY'}' (must be APPROVED)")
                 continue
-            ev_files = find_evidence_files(ev, report_resolved, root, under_evidence_roots=True)
+            ev_files = recorded_evidence(f"Gate {gate_id}", ev)
             if not ev_files:
                 failures.append(
                     f"[verification] gate {gate_id}: APPROVED requires a non-empty evidence file "
-                    "under docs/qualification/ or docs/evidence/"
+                    "under docs/qualification/ or docs/evidence/ with result: PASS"
                 )
             elif not any(evidence_has_commands_and_exits(p) for p in ev_files):
                 failures.append(
-                    f"[verification] gate {gate_id}: evidence file must record commands and exit codes"
+                    f"[verification] gate {gate_id}: evidence file must record commands and exit codes, all 0"
                 )
 
     # 14. Evidence index rows must each have a link.
@@ -562,7 +590,7 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
             if not any(LINK_RE.search(v) for v in row.values()):
                 failures.append(f"[link] Evidence index '{label}': row has no file or issue link")
 
-    return failures, signoff_links
+    return failures, to_confirm
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -571,10 +599,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=None, help="Repository root (default: inferred from report path)")
     args = parser.parse_args(argv)
 
-    failures, signoff_links = check_report(args.report, root=args.root)
-    if signoff_links:
-        print("Owner sign-off / decision links to confirm manually (checked offline by shape):")
-        for entry in signoff_links:
+    failures, to_confirm = check_report(args.report, root=args.root)
+    if to_confirm:
+        print("Open and confirm each of these; only their format was checked:")
+        for entry in to_confirm:
             print(f"  - {entry}")
     if failures:
         print(f"readiness-check: NOT READY ({len(failures)} blocking item(s))")

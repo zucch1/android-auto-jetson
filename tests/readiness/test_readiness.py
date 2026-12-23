@@ -73,13 +73,19 @@ Synthetic fixture only.
 
 ## Capability gate
 
+- **Status:** `COMPLETE`
+
 See [docs/capability-gate.md](capability-gate.md).
 
 ## Wired evidence
 
+- **Status:** `COMPLETE`
+
 See [wired.json](qualification/wired/wired.json).
 
 ## Wireless evidence
+
+- **Status:** `COMPLETE`
 
 See [wireless.json](qualification/wireless/wireless.json).
 
@@ -172,12 +178,12 @@ class ReadinessCheckerTests(unittest.TestCase):
 
         for item_id in (*readiness_check.TARGET_QUAL_IDS, "live-jetson-rollback", "local-key-cleanup", "todo-full-pass"):
             (cls.base_root / f"docs/evidence/{item_id}.md").write_text(
-                f"# Synthetic evidence for {item_id}\n", encoding="utf-8"
+                f"# Synthetic evidence for {item_id}\nresult: PASS\n", encoding="utf-8"
             )
 
         for gate in readiness_check.REQUIRED_VERIFICATION_GATES:
             (cls.base_root / f"docs/evidence/{gate.lower()}.md").write_text(
-                f"# Synthetic {gate} verification\ncommand: ctest --preset host-dev\nexit_code: 0\n",
+                f"# Synthetic {gate} verification\nresult: PASS\ncommand: ctest --preset host-dev\nexit_code: 0\n",
                 encoding="utf-8",
             )
 
@@ -218,6 +224,7 @@ class ReadinessCheckerTests(unittest.TestCase):
         self.assertIn("PASS", res.stdout)
         self.assertIn(SYNTHETIC_SIGNOFF_URL, res.stdout)
         self.assertIn(SYNTHETIC_SECURITY_URL, res.stdout)
+        self.assertIn("installed-jetson-e2e: docs/evidence/installed-jetson-e2e.md", res.stdout)
 
     def test_full_pass_consistency_and_evidence_enforced(self) -> None:
         repo = self.make_copy()
@@ -388,10 +395,43 @@ class ReadinessCheckerTests(unittest.TestCase):
 
         # 3. F3 evidence file missing commands / exit codes blocks.
         repo3 = self.make_copy()
-        (repo3 / "docs/evidence/f3.md").write_text("# F3 looks good\n", encoding="utf-8")
+        (repo3 / "docs/evidence/f3.md").write_text("# F3 looks good\nresult: PASS\n", encoding="utf-8")
         res_f3_cmd = run_checker(repo3 / "docs/READINESS.md")
         self.assertEqual(res_f3_cmd.returncode, 1)
         self.assertIn("gate F3: evidence file must record commands and exit codes", res_f3_cmd.stdout)
+
+    def test_evidence_must_record_a_pass(self) -> None:
+        runbook = (ROOT / "docs/qualification/wired-live-qa.md").read_text(encoding="utf-8")
+        cases = {
+            "real runbook": ("installed-jetson-e2e", runbook),
+            "failed result": ("installed-jetson-e2e", "result: FAIL, see notes\n"),
+            "mixed results": ("installed-jetson-e2e", "result: PASS\nresult: FAIL, see notes\n"),
+            "qualified pass": ("installed-jetson-e2e", "result: PASS except audio\n"),
+            "failed command": ("f3", "result: PASS\ncommand: ctest --preset host-dev\nexit_code: 8\n"),
+            "one failed command": ("f3", "result: PASS\ncommand: a\nexit_code: 0\ncommand: b\nexit_code: 1\n"),
+        }
+        for name, (item, content) in cases.items():
+            with self.subTest(name):
+                repo = self.make_copy()
+                (repo / f"docs/evidence/{item}.md").write_text(content, encoding="utf-8")
+                res = run_checker(repo / "docs/READINESS.md")
+                self.assertEqual(res.returncode, 1, res.stdout)
+                self.assertIn("NOT READY (1 blocking", res.stdout)
+
+    def test_section_status_must_be_complete(self) -> None:
+        for name in readiness_check.STATUS_LINE_SECTIONS:
+            heading = f"## {name}\n\n"
+            good = heading + "- **Status:** `COMPLETE`\n"
+            for bad in (heading, heading + "- **Status:** `FAILED`\n", good + "- **Status:** `PENDING`\n"):
+                with self.subTest(section=name, bad=bad):
+                    repo = self.make_copy()
+                    report = repo / "docs/READINESS.md"
+                    text = report.read_text(encoding="utf-8")
+                    self.assertIn(good, text)
+                    report.write_text(text.replace(good, bad), encoding="utf-8")
+                    res = run_checker(report)
+                    self.assertEqual(res.returncode, 1)
+                    self.assertIn(f"'{name}' status is", res.stdout)
 
     def test_missing_evidence_manifests_fail(self) -> None:
         # 1. Missing wired manifest.
