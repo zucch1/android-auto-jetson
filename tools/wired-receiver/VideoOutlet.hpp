@@ -1642,6 +1642,11 @@ private:
                ",\"lateness_ms\":" + std::to_string(stats.lateness_ns / 1'000'000) +
                ",\"lateness_peak_ms\":" + std::to_string(peak / 1'000'000) +
                ",\"envelope_us\":" + std::to_string(stats.drift_ns / 1'000) +
+               // No amount of steady post-reset mapping distinguishes a
+               // video-only phone step from a path delay change without a
+               // pre-reset comparison. Expose this separately from warmup.
+               (basis_uncertain_ && !last_role_basis_
+                    ? R"(,"av_role_offset_blocked":"no_prior_basis")" : "") +
                ",\"av_role_offset_ms\":" + role_offset_locked();
     }
 
