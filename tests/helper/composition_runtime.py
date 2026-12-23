@@ -344,10 +344,12 @@ def slow_ap_revoke_reenrol_without_retry(surface: ComposedSurface) -> None:
     phone = surface.approve_and_acquire()
     before = surface.nm_state()["deactivations"]
     command(surface.nm, "delay-stop")
+    assert command(surface.receiver, "stop-clock") == "0"
     # When: ForgetPhone runs once; trust is removed while AP shutdown outlives the 250 ms budget.
     surface.forget_error(phone, "revocation pending")
     assert surface.phone() == 0
     assert command(surface.receiver, "pending-revocations") == "1"
+    assert command(surface.receiver, "start-clock") == "0"
     # Then: the receiver finishes the pending AP revocation by itself with no extra rotation,
     # and re-adding the same phone works without a second ForgetPhone or restart.
     wait(lambda: command(surface.receiver, "pending-revocations") == "0")

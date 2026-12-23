@@ -127,6 +127,9 @@ int receiver(const char* address, const std::filesystem::path& store_path, bool 
     }
     ipc::ControlBusService::Deps deps{ids, phones, &confirmation};
     if (managed) deps.resource_proof_hooks = &bluetooth;
+    // While stopped, no timed revocation retry comes due: only an explicit ForgetPhone acts.
+    std::optional<std::chrono::steady_clock::time_point> stopped_clock;
+    deps.clock = [&stopped_clock] { return stopped_clock.value_or(std::chrono::steady_clock::now()); };
     auto service = ipc::ControlBusService::start(cfg, deps);
     if (!service) return 4;
     struct Worker {
@@ -214,6 +217,10 @@ int receiver(const char* address, const std::filesystem::path& store_path, bool 
             using trust::test::faults::Fault;
             trust::test::faults::arm(command == "fault-dir" ? Fault::dir_fsync :
                                      command == "fault-temp" ? Fault::temp_fsync : Fault::none);
+            result = {};
+        } else if (command == "stop-clock" || command == "start-clock") {
+            if (command == "stop-clock") stopped_clock = std::chrono::steady_clock::now();
+            else stopped_clock.reset();
             result = {};
         } else if (command == "pending-revocations") {
             std::cout << service.value().service().pending_revocations() << '\n' << std::flush;
