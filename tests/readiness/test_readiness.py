@@ -418,6 +418,24 @@ class ReadinessCheckerTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 1, res.stdout)
                 self.assertIn("NOT READY (1 blocking", res.stdout)
 
+    def test_passing_evidence_does_not_hide_a_failing_file(self) -> None:
+        cases = {
+            "installed-jetson-e2e": "result: FAIL\n",
+            "f3": "result: PASS\ncommand: ctest --preset host-dev\nexit_code: 8\n",
+        }
+        for item, content in cases.items():
+            with self.subTest(item):
+                repo = self.make_copy()
+                (repo / "docs/evidence/second.md").write_text(content, encoding="utf-8")
+                report = repo / "docs/READINESS.md"
+                text = report.read_text(encoding="utf-8")
+                link = f"(evidence/{item}.md)"
+                self.assertIn(link, text)
+                report.write_text(text.replace(link, f"{link}, [second](evidence/second.md)"), encoding="utf-8")
+                res = run_checker(report)
+                self.assertEqual(res.returncode, 1, res.stdout)
+                self.assertIn("NOT READY (1 blocking", res.stdout)
+
     def test_section_status_must_be_complete(self) -> None:
         for name in readiness_check.STATUS_LINE_SECTIONS:
             heading = f"## {name}\n\n"

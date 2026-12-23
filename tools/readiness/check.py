@@ -303,7 +303,7 @@ def find_evidence_files(
     *,
     under_evidence_roots: bool = True,
 ) -> list[Path]:
-    """Return non-empty files linked from cell; evidence files must record a pass."""
+    """Return non-empty files linked from cell; every linked evidence file must record a pass."""
     found: list[Path] = []
     root_resolved = root.resolve()
     allowed_dirs = tuple((root_resolved / rel).resolve() for rel in EVIDENCE_ROOTS)
@@ -313,10 +313,11 @@ def find_evidence_files(
         resolved, err = resolve_local_link(report_path, root_resolved, target)
         if err is not None or resolved is None or not is_nonempty_regular_file(resolved):
             continue
-        if under_evidence_roots and not (
-            any(resolved.is_relative_to(d) for d in allowed_dirs) and records_passing_result(resolved)
-        ):
-            continue
+        if under_evidence_roots:
+            if not any(resolved.is_relative_to(d) for d in allowed_dirs):
+                continue
+            if not records_passing_result(resolved):
+                return []  # one failing file must not hide behind a passing one
         found.append(resolved)
     return found
 
@@ -572,7 +573,7 @@ def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str]
                     f"[verification] gate {gate_id}: APPROVED requires a non-empty evidence file "
                     "under docs/qualification/ or docs/evidence/ with result: PASS"
                 )
-            elif not any(evidence_has_commands_and_exits(p) for p in ev_files):
+            elif not all(evidence_has_commands_and_exits(p) for p in ev_files):
                 failures.append(
                     f"[verification] gate {gate_id}: evidence file must record commands and exit codes, all 0"
                 )

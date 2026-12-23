@@ -33,8 +33,8 @@ each one before release.
   repository (`.../issues/<N>#issuecomment-<ID>`).
 - **Evidence** for qualification, live rollback, `FULL-PASS` and `F1`–`F4` is a
   file under `docs/qualification/` or `docs/evidence/` with a `result: PASS`
-  line, which runbooks don't have. `F1`–`F4` files also record each
-  `command: ...` and `exit_code: ...`, all 0.
+  line, which runbooks don't have. Every linked file there must pass. `F1`–`F4`
+  files also record each `command: ...` and `exit_code: ...`, all 0.
 - **The capability, wired and wireless sections** each start with a status line
   that must say `COMPLETE`.
 
