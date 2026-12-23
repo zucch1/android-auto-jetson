@@ -800,6 +800,10 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   good is only counted, and `failed` is its disposition only if it retires without a swap. The session's `gpu_open`,
   `gpu_drain`, `gpu_fault` and pool records go with them.
   With a display pacing log set, every picture the presenter was given also gets its §12 record.
+  A deadline rejection before presenter handoff ends in a single `video_zero_copy_disposition` with
+  `disposition=withheld` and `cause=presentation_deadline` (or `missing_deadline` after eviction).
+  Software and GPU upload use `video_withheld`. Both records include the controller's cumulative
+  `frames_withheld`. Withheld pictures count as drops in perf and never as paints in drive smoke.
   **Not implemented:** the HUD beyond the frame rate.
 - **Held decoder, live (2026-12-05, wireless 720p30) [M].** The "Measured limitation" hold also costs A/V: signed A/V was 57 ms at
   p50 and 120 ms at p99 (19 and 34 ms on the CPU path), and submit-to-decoded 44 ms at p50 (6 ms). That hold fix

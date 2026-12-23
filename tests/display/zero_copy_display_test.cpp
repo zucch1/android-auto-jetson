@@ -3,6 +3,7 @@
 // DecodeSession seam, frames carrying leased pictures, telemetry completions
 // and the report the controller reads.
 #include "ZeroCopyDisplay.hpp"
+#include "../../src/display/PresentationDeadlines.hpp"
 
 #include "../consumer/gpu/GpuFakes.hpp"
 #include "../consumer/gpu/MockDecoder.hpp"
@@ -165,6 +166,47 @@ TEST(ZeroCopyDisplay, SessionsDeliverLeasedPicturesThroughTheDecodeSeam) {
     EXPECT_FALSE(value.state->restart_required());
     const std::lock_guard lock{mutex};
     EXPECT_EQ(detached.size(), 1U);
+}
+
+TEST(ZeroCopyDisplay, ExpiredPictureReturnsItsUnusedBufferWithOneDisposition) {
+    auto decoder = std::make_shared<test::MockDecoder>();
+    const auto value = runtime(decoder);
+    aa::display::PresentationDeadlines deadlines;
+    deadlines.submit(7, 100);
+    std::vector<std::string> events;
+    unsigned queued = 0;
+    consumer::DecodeConfig config;
+    config.caps = protocol::VideoProfile{1280, 720, 30};
+    config.on_frame = [&](const consumer::DecodedFrame& frame) {
+        queued = decoder->capture_queued_total();
+        EXPECT_FALSE(deadlines.present(frame, 1101, [&](std::string line) { events.push_back(std::move(line)); }));
+    };
+    auto opened = decode_sessions(value, {}, {})(config);
+    ASSERT_TRUE(opened.has_value());
+    auto& session = *opened.value();
+    ipc::VideoAccessUnit unit;
+    unit.frame = 7;
+    unit.sequence = 70;
+    unit.timestamp_ns = 1000;
+    unit.payload = idr();
+    ASSERT_TRUE(session.submit(unit).has_value());
+    // The mock keeps one picture until the next submission or flush.
+    unit.frame = 8;
+    unit.sequence = 71;
+    unit.timestamp_ns = 2000;
+    unit.payload = {0, 0, 0, 1, 0x41, 0x9a, 0x21, 0x40};
+    ASSERT_TRUE(session.submit(unit).has_value());
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while ((events.empty() || decoder->capture_queued_total() == queued)
+           && std::chrono::steady_clock::now() < deadline) {
+        ASSERT_TRUE(session.pump(core::Milliseconds{5}).has_value());
+    }
+    EXPECT_GT(decoder->capture_queued_total(), queued);
+    session.close();
+    EXPECT_EQ(value.state->join_retired(5s), 0U);
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_NE(events.front().find("video_zero_copy_disposition"), std::string::npos);
+    EXPECT_NE(events.front().find(R"("cause":"presentation_deadline","frames_withheld":1)"), std::string::npos);
 }
 
 // §16 gate 7: a picture the caller never pumps still has its decode record and

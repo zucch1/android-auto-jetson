@@ -3279,12 +3279,13 @@ struct PacedOutlet final {
     std::optional<videotest::Pair> pair{};
     bool blocked{}; // sends fail with EAGAIN while set
 
-    explicit PacedOutlet(bool pacing) {
+    std::vector<std::uint32_t> budgets;
+    explicit PacedOutlet(bool pacing, bool deadlines = false) {
         VideoOutlet::IdrRecoveryHooks hooks;
         hooks.clock = [this] { return now; };
         outlet.set_idr_recovery(std::move(hooks));
         outlet.set_phone_pacing(pacing);
-        auto made = videotest::make_pair({});
+        auto made = videotest::make_pair({.presentation_deadlines = deadlines});
         if (!made) { std::abort(); }
         made.value().producer.set_datagram_send_for_test(
             [this](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
@@ -3303,6 +3304,7 @@ struct PacedOutlet final {
         for (;;) {
             const auto received = pair->consumer.receive(Milliseconds{0});
             if (!received || received.value() != aa::ipc::ReceiveStatus::complete) { return; }
+            budgets.push_back(pair->consumer.access_unit().presentation_budget_ns);
             released.emplace_back(static_cast<std::int64_t>(pair->consumer.access_unit().timestamp_ns), ns());
         }
     }
@@ -3416,6 +3418,53 @@ TEST(WiredReceiver, PhonePacingReleasesFramesPastTheirSlotAtOnce) {
     f.drain();
     EXPECT_EQ(f.released.size(), before + 8);
     EXPECT_EQ(f.outlet.late_releases(), 1U);
+}
+
+TEST(VideoContentClock, PairedDeliveryConfirmsASustainedLateStep) {
+    VideoContentClock clock;
+    const auto frame = [&](int n, int delay) {
+        const auto phone = 1'000'000 + n * 16'667;
+        (void)clock.map(static_cast<std::uint64_t>(phone),
+                        static_cast<std::int64_t>(phone + delay) * 1000, 0, true);
+    };
+    for (int n = 0; n < 60; ++n) { frame(n, 0); }
+    for (int n = 60; n < 66; n += 2) {
+        frame(n, 350'000);
+        frame(n + 1, 350'000 - 16'667);
+    }
+    EXPECT_EQ(clock.stats().resets, 1U);
+}
+
+TEST(WiredReceiver, Run4GapPreservesDependentPictures) {
+    using namespace std::chrono_literals;
+    constexpr std::byte delta[]{std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x41}, std::byte{1}};
+    // A fourth case sends too many stale references even within one second.
+    struct Burst { int gap; int spacing_us; unsigned sent; };
+    for (const auto [gap, spacing, sent] : {Burst{353, 16'667, 21}, Burst{1000, 16'667, 59},
+                                           Burst{1500, 16'667, 0}, Burst{1000, 10'000, 64}}) {
+        SCOPED_TRACE(gap);
+        PacedOutlet f{true, true};
+        f.outlet.set_presentation_delay(120ms);
+        std::uint64_t phone = 50'000'000;
+        for (int i = 0; i < 120; ++i) {
+            if (i) { f.advance(spacing / 1000); f.now += std::chrono::microseconds{spacing % 1000}; }
+            f.frame(phone);
+            phone += static_cast<unsigned>(spacing);
+        }
+        f.advance(gap);
+        for (int i = 0; i < gap * 1000 / spacing; ++i) {
+            f.frame(phone, 0, delta);
+            phone += static_cast<unsigned>(spacing);
+        }
+        f.advance(150);
+        ASSERT_EQ(f.released.size(), 120U + sent);
+        if (sent && sent < 64) {
+            EXPECT_EQ(f.budgets[120], 200'000'000U);
+            EXPECT_GT(f.released[120].second - f.released[120].first, f.budgets[120]);
+            EXPECT_LE(f.released.back().second - f.released.back().first, f.budgets.back());
+        }
+        EXPECT_EQ(f.outlet.pacing_stats()->resets, 0U);
+    }
 }
 
 // #411 review: the cutoff applies to every phone-paced frame, with the clock
