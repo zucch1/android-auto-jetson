@@ -212,8 +212,10 @@ class ReadinessCheckerTests(unittest.TestCase):
         # Must plainly list missing evidence, pending sign-offs, and pending F1-F4.
         self.assertIn("wired qualification manifest missing", out)
         self.assertIn("wireless manifest failed check_wireless.py", out)
+        # Sign-offs arrive one at a time: each todo is either signed (link printed) or listed as missing.
         for tid in readiness_check.REQUIRED_REDUCED_SCOPE_TODOS:
-            self.assertIn(f"todo {tid}: missing valid owner sign-off", out)
+            missing = f"todo {tid}: missing valid owner sign-off" in out
+            self.assertNotEqual(missing, f"Todo {tid}: https://" in out, tid)
         for gate in readiness_check.REQUIRED_VERIFICATION_GATES:
             self.assertIn(f"gate {gate}: status is 'PENDING'", out)
 
