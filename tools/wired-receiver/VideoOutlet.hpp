@@ -694,6 +694,7 @@ private:
     struct PacedRelease final {
         core::Nanoseconds content;
         std::chrono::nanoseconds hold;
+        std::uint32_t budget_ns{};
     };
     using Freshness = std::optional<PacedRelease>;
 
@@ -837,7 +838,8 @@ private:
         }
 
         const auto sent = producer_->try_send_access_unit(ipc::VideoSendRequest{
-            frame_id, timestamp_ns, is_idr, payload, message.header.video_profile});
+            frame_id, timestamp_ns, is_idr, payload, message.header.video_profile,
+            freshness ? freshness->budget_ns : 0U});
         if (!sent) {
             if (handle_transport_error_locked(sent.error(), /*extra_drops=*/1)) {
                 return {};
@@ -1034,12 +1036,11 @@ private:
             }));
     }
 
-    // Every phone-paced AU is dispatched (released from the hold, or sent on a
-    // socket retry) only up to this allowance for video decode and paint past
+    // Every phone-paced picture has this allowance for decode and paint past
     // its slot: the later of its audio's (the requested delay, before capping
     // or slewing) and its own (the hold it was released with, which the
     // down-slew can keep above the request). Past it the AU would show after
-    // its audio has played: it is dropped and the reference chain retired.
+    // its audio has played. Deadline-aware displays can still decode it.
     static constexpr std::chrono::milliseconds kVideoFreshnessBudget{80};
     // Wait briefly for another AU and for a recovery key in the same burst.
     // The adjacent phone timestamps must still look like a video cadence.
@@ -1057,15 +1058,20 @@ private:
     // input from the AU itself: the covered audio slot of its content (or the
     // requested delay without a slot source), its own hold (the one it was
     // released with), and the budget.
-    [[nodiscard]] bool expired_locked(const PacedRelease& au) const {
+    [[nodiscard]] std::uint32_t presentation_budget_locked(const PacedRelease& au) const {
         auto slot = requested_delay_locked(au.content);
         if (audio_slot_source_) {
             const auto covered = audio_slot_source_(au.content);
-            if (!covered) { return false; }
+            if (!covered) { return au.budget_ns; } // retain coverage across socket retries
             slot = *covered;
         }
-        return std::chrono::nanoseconds{steady_ns(now_locked()) - au.content.count} >
-            std::max(slot, au.hold) + kVideoFreshnessBudget;
+        const auto budget = std::max(slot, au.hold) + kVideoFreshnessBudget;
+        return static_cast<std::uint32_t>(std::clamp<std::int64_t>(budget.count(), 1, 0x7fffffff));
+    }
+
+    [[nodiscard]] bool expired_locked(const PacedRelease& au) const {
+        const auto budget = presentation_budget_locked(au);
+        return budget && steady_ns(now_locked()) - au.content.count > budget;
     }
 
     // An AU still in the hold (or arriving): the hold it would be released
@@ -1075,6 +1081,7 @@ private:
     }
 
     void reset_late_video_locked() noexcept {
+        catchup_start_.reset();
         recovery_deadline_.reset();
         burst_sample_.reset();
         last_paced_arrival_.reset();
@@ -1118,13 +1125,24 @@ private:
     }
 
     [[nodiscard]] bool drop_late_video_locked(
-        std::uint64_t epoch, const Freshness& freshness, bool decoder_start,
+        std::uint64_t epoch, Freshness& freshness, bool decoder_start,
         const std::optional<protocol::VideoProfile>& profile, bool can_queue = false) {
         // The one gate every AU passes on its way out (a release from the
         // hold, a send, a socket retry): the cutoff comes first, whatever
         // stream the AU belongs to.
         const bool current = epoch == stream_epoch_;
-        if (freshness && expired_locked(*freshness)) {
+        if (freshness) { freshness->budget_ns = presentation_budget_locked(*freshness); }
+        const auto age = freshness ? steady_ns(now_locked()) - freshness->content.count : 0;
+        const bool expired = freshness && freshness->budget_ns && age > freshness->budget_ns;
+        // Preserve up to one second of references on an intact chain. Bound
+        // both age and work: a continuously late stream must eventually
+        // request a key. Count completed sends, never gate visits or retries.
+        if (current && !expired) { catchup_start_.reset(); }
+        if (current && expired && !catchup_start_) { catchup_start_ = units_; }
+        const bool catchup = current && expired && !skip_reference_chain_ &&
+            producer_ && producer_->limits().presentation_deadlines &&
+            age <= 1'050'000'000 && units_ - *catchup_start_ < 64;
+        if (expired && !catchup) {
             if (current) {
                 if (can_queue) { clear_pending_locked(/*abandon_partial=*/false, "late_video"); }
                 retire_video_chain_locked();
@@ -1356,7 +1374,7 @@ private:
         auto item = std::move(delayed_.front());
         delayed_.pop_front();
         delayed_bytes_ -= item.payload.size();
-        const Freshness freshness = item.check_freshness
+        Freshness freshness = item.check_freshness
             ? Freshness{PacedRelease{item.header.timestamp, applied.hold}} : Freshness{};
         if (drop_late_video_locked(item.stream_epoch, freshness,
                                    item.idr, item.header.video_profile, !pending_queue_.empty())) {
@@ -1798,7 +1816,7 @@ private:
         std::unique_lock<std::mutex>& lock) {
         while (!pending_queue_.empty() && producer_.has_value()) {
             const auto now = now_locked();
-            const auto& front = pending_queue_.front();
+            auto& front = pending_queue_.front();
             if (drop_late_video_locked(front.stream_epoch,
                                        front.freshness, front.decoder_start, front.profile)) {
                 pending_bytes_ -= front.payload.size();
@@ -1816,7 +1834,8 @@ private:
                 return DrainOutcome::overflowed;
             }
             const auto sent = producer_->try_send_access_unit(ipc::VideoSendRequest{
-                front.sequence, front.timestamp_ns, front.idr, front.payload, front.profile});
+                front.sequence, front.timestamp_ns, front.idr, front.payload, front.profile,
+                front.freshness ? front.freshness->budget_ns : 0U});
             if (!sent) {
                 if (handle_transport_error_locked(sent.error(), /*extra_drops=*/0)) {
                     return DrainOutcome::disconnected;
@@ -2127,6 +2146,7 @@ private:
     std::function<std::optional<std::uint64_t>()> audio_mapping_source_{};
     std::function<bool()> audio_started_source_{};
     std::function<std::optional<std::chrono::nanoseconds>(core::Nanoseconds)> audio_slot_source_{};
+    std::optional<std::uint64_t> catchup_start_;
     std::optional<std::chrono::steady_clock::time_point> recovery_deadline_;
     std::optional<BurstSample> burst_sample_;
     std::optional<std::int64_t> last_paced_arrival_;

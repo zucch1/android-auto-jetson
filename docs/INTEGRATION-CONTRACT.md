@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.17.0`
+- **Contract version:** `1.18.0`
 - **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.23.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.9.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.17.0` covers receiver `1.23.0` and helper `1.9.0`, including [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.18.0` covers receiver `1.23.0` and helper `1.9.0`, including [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -884,8 +884,10 @@ Sent by both sides immediately after `SO_PEERCRED` passes (32 bytes, big-endian)
 | `max_datagram_payload` | `12` | `4` | Fragment payload cap (`u32`, `1024..16384`). |
 | `max_access_unit_bytes` | `16` | `4` | Reassembled AU cap (`u32`, `1..4194304`). |
 | `socket_budget_bytes` | `20` | `4` | Kernel socket buffer budget (`u32`, `1..262144`). |
-| `reserved_0` | `24` | `4` | Reserved (`u32 = 0`). |
-| `reserved_1` | `28` | `4` | Reserved (`u32 = 0`). |
+| `presentation_deadlines` | `24` | `4` | Server sends zero. Consumer sends zero (legacy) or `0x44504c31` (DPL1) to accept presentation deadlines. |
+| `reserved_0` | `28` | `4` | Reserved (`u32 = 0`). |
+
+Contract 1.18.0 adds optional presentation deadlines. A consumer opting in must decode each AU in order but withhold the picture if monotonic time at presentation handoff exceeds `timestamp_ns` plus the nonzero budget. A zero budget imposes no deadline. A deadline applies to the whole picture even when it spans fragments. The receiver derives it from the later of covered audio playout and the applied video hold plus 80 ms. Legacy consumers retain pre-decode expiry and keyframe recovery. Upgrade the receiver first since older servers reject nonzero reserved words.
 
 #### Video Fragment Header Layout
 
@@ -898,7 +900,7 @@ On the packaged supervisor, a single consumer video connection remains open acro
 | `magic` | `0` | `4` | `0x41415631` (`"AAV1"`). |
 | `version` | `4` | `2` | `u16`: `1` without profile metadata, `2` with profile metadata. |
 | `header_size` | `6` | `2` | Fixed header size (`u16 = 56`). |
-| `idr` | `8` | `4` | `u32`: `0` non-IDR, `1` IDR. |
+| `idr` | `8` | `4` | Bit 0 indicates IDR. Bits 1–31 are zero except on a DPL1 consumer’s final fragment, where they carry the presentation budget in ns. |
 | `frame` | `12` | `8` | `u64` access-unit id. |
 | `index` | `20` | `4` | `u32` fragment index (`0..count-1`). |
 | `count` | `24` | `4` | `u32` total fragments for this access unit. |

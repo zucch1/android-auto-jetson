@@ -2,6 +2,7 @@
 #include <aa/display/Display.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
 
+#include <map>
 #include <utility>
 
 namespace aa::display {
@@ -153,9 +154,24 @@ struct DisplayController::Impl final {
 
     // #85 PR 7: each decode session is a stream generation for the presenter.
     std::uint64_t stream_generation{};
-    void begin_stream() { frames.on_video_stream(++stream_generation); }
+    // Decoder output may reorder, coalesce or omit submissions. Keep only
+    // deadlines, bounded like the decoder's correlation table. A missing
+    // entry (including eviction) cannot authorize a stale presentation.
+    std::map<std::uint64_t, std::uint32_t> budgets{};
+    void begin_stream() {
+        budgets.clear();
+        frames.on_video_stream(++stream_generation);
+    }
 
     void on_decoded(const consumer::DecodedFrame& frame) {
+        const auto entry = budgets.extract(frame.frame);
+        if (entry.empty()) { return; }
+        const auto budget = entry.mapped();
+        if (budget) {
+            const auto ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now().time_since_epoch()).count());
+            if (ns > frame.timestamp_ns && ns - frame.timestamp_ns > budget) { return; }
+        }
         ++frames_presented;
         frames.on_frame(frame);
     }
@@ -328,7 +344,7 @@ core::Result<void> DisplayController::start_projection(const ipc::VideoSocketPat
         session = std::move(opened.value());
     }
     auto connected = ipc::connect_video_consumer(
-        video_socket, ipc::VideoClientOptions{{}, ipc::current_uid(), Milliseconds{5000}});
+        video_socket, ipc::VideoClientOptions{{.presentation_deadlines = true}, ipc::current_uid(), Milliseconds{5000}});
     if (!connected.has_value()) {
         if (session) session->close();
         impl_->rollback_projection_start();
@@ -506,6 +522,8 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
             impl_->active_caps = profile;
             impl_->configure_receive_buffer(*impl_->video, impl_->active_caps);
         }
+        impl_->budgets.emplace(unit.frame, unit.presentation_budget_ns);
+        if (impl_->budgets.size() > 512) { impl_->budgets.erase(impl_->budgets.begin()); }
         const auto submitted = impl_->session->submit(unit);
         if (!submitted.has_value()) {
             if (submitted.error().code() != ErrorCode::ipc_queue_full) {

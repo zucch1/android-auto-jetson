@@ -1677,7 +1677,7 @@ TEST(DummyDisplayContractControl, SecondConsumerRejectedAndViewportRoundTrips) {
         << "rejected registrant must not keep (or queue) its proposed name";
 }
 
-TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
+void render_replay(bool with_gap) {
     // Given: a live service export, the display consumer and a replay stream
     // served over the task-22 video channel from the checked fixture.
     auto service = ServiceHarness::start();
@@ -1699,6 +1699,7 @@ TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
 
     const auto units = fixture_units();
     ASSERT_EQ(units.size(), 90U);
+    const auto expected = with_gap ? 70U : 90U;
     const auto runtime = private_runtime_dir();
     ASSERT_FALSE(runtime.empty());
     const auto socket = aa::ipc::video_socket_path_in(runtime);
@@ -1716,7 +1717,8 @@ TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
             auto sent = producer.value().send_access_unit(aa::ipc::VideoSendRequest{
                 static_cast<std::uint64_t>(index),
                 kTimestampBaseNs + static_cast<std::uint64_t>(index) * kFramePeriodNs,
-                units[index].idr, units[index].data});
+                units[index].idr, units[index].data, {},
+                with_gap && index >= 10 && index < 30 ? 200'000'000U : 0U});
             if (!sent.has_value()) {
                 feeder_ok.store(false);
                 return;
@@ -1730,7 +1732,7 @@ TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
     const auto started = controller.value().start_projection(socket);
     ASSERT_TRUE(started.has_value()) << "start_projection failed";
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{120};
-    while (controller.value().frames_presented() < 90 &&
+    while (controller.value().frames_presented() < expected &&
            std::chrono::steady_clock::now() < deadline) {
         auto pumped = controller.value().pump(Milliseconds{50});
         ASSERT_TRUE(pumped.has_value());
@@ -1739,16 +1741,17 @@ TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
 
     // Then: the todo-23 helper decoded the todo-22 stream; every frame kept
     // the channel metadata and the correct dimensions.
-    EXPECT_EQ(controller.value().frames_presented(), 90U);
+    EXPECT_EQ(controller.value().frames_presented(), expected);
     EXPECT_TRUE(feeder_ok.load());
     EXPECT_EQ(helper_opens, 1);
-    ASSERT_EQ(recorder.records.size(), 90U);
+    ASSERT_EQ(recorder.records.size(), expected);
     for (std::size_t index = 0; index < recorder.records.size(); ++index) {
+        const auto source = index + (with_gap && index >= 10 ? 20U : 0U);
         EXPECT_EQ(recorder.records[index].width, 1280U);
         EXPECT_EQ(recorder.records[index].height, 720U);
-        EXPECT_EQ(recorder.records[index].frame, static_cast<std::uint64_t>(index));
+        EXPECT_EQ(recorder.records[index].frame, static_cast<std::uint64_t>(source));
         EXPECT_EQ(recorder.records[index].timestamp_ns,
-                  kTimestampBaseNs + static_cast<std::uint64_t>(index) * kFramePeriodNs);
+                  kTimestampBaseNs + static_cast<std::uint64_t>(source) * kFramePeriodNs);
         if (index > 0) {
             EXPECT_LT(recorder.records[index - 1].timestamp_ns,
                       recorder.records[index].timestamp_ns);
@@ -1759,6 +1762,14 @@ TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
     EXPECT_EQ(render.width(), 1280);
     EXPECT_EQ(render.height(), 720);
     EXPECT_GE(widget.frames_painted(), 1U);
+}
+
+TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
+    render_replay(false);
+}
+
+TEST(DummyDisplayContractRender, ExpiredPicturesDecodeWithoutReachingTheWidget) {
+    render_replay(true);
 }
 
 TEST(DummyDisplayContractRender, PathAndRefusalReportsRetryWithoutAnotherDecoderOpen) {

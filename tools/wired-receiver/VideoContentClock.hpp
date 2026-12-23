@@ -129,7 +129,13 @@ private:
             if ((early && offset >= c.limit) || (!early && offset <= c.limit)) {
                 candidate_.reset();
             } else {
-                if (offset < c.offset - kPhaseToleranceNs || offset > c.offset + kPhaseToleranceNs) {
+                // At 60 fps three pictures from a queued burst fit inside
+                // 50 ms. While phone time gains on ingress they do not
+                // corroborate a new phase. Keep the mapping suspect until
+                // the burst clears or ordinary cadence confirms the step.
+                const bool catching_up = !early && arrival_delta_ns <= delta_ns / 2;
+                if (catching_up || offset < c.offset - kPhaseToleranceNs ||
+                    offset > c.offset + kPhaseToleranceNs) {
                     c.offset = offset;
                     c.samples = 1;
                 } else if (++c.samples == 3) {
