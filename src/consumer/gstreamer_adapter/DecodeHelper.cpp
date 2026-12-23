@@ -230,6 +230,7 @@ struct DecodeHelper::Impl final {
     bool gpu_upload{};
     std::mutex upload_caps_mutex;
     bool upload_nvdec{};
+    bool upload_nvvidconv{};
     std::optional<UploadColour> parser_colour;
     std::optional<UploadColour> sps_colour;
     std::optional<UploadColour> decoder_colour;
@@ -271,7 +272,8 @@ struct DecodeHelper::Impl final {
             return;
         }
         const auto colour = resolve_upload_colour(sps_colour.value_or(UploadColour{}),
-            *parser_colour, *decoder_colour, upload_nvdec, colour_disagreement, upload_caps_error_detail);
+            *parser_colour, *decoder_colour, upload_nvdec, upload_nvvidconv,
+            colour_disagreement, upload_caps_error_detail);
         if (!colour) {
             upload_caps_error = colour.error().code();
         } else if (resolved_colour &&
@@ -604,6 +606,7 @@ core::Result<void> DecodeHelper::Impl::build_pipeline(const std::string& decoder
     this->pipeline = pipeline;
     this->appsrc = source;
     this->appsink = sink;
+    this->upload_nvvidconv = needs_nvmm_conversion;
     this->bus = gst_element_get_bus(pipeline);
     arrival_pad = gst_element_get_static_pad(sink, "sink");
     if (arrival_pad != nullptr) {

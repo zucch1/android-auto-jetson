@@ -24,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -375,15 +376,24 @@ TEST(ConsumerDecodeCaps, UploadUsesBt709WhenNvdecReportsBt601) {
     EXPECT_EQ(*sps.value(), parser.value());
     for (const auto& vui : {*sps.value(), UploadColour{}}) {
         std::optional<DecodeColourDisagreement> diagnostic;
-        const auto result = resolve_upload_colour(vui, parser.value(), decoder.value(),
-                                                   true, diagnostic, detail);
-        ASSERT_TRUE(result) << detail;
-        EXPECT_EQ(result.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_BT709);
-        EXPECT_EQ(result.value().colour.range, GST_VIDEO_COLOR_RANGE_16_235);
+        const auto no_conv = resolve_upload_colour(vui, parser.value(), decoder.value(),
+                                                   true, false, diagnostic, detail);
+        ASSERT_TRUE(no_conv) << detail;
+        EXPECT_EQ(no_conv.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_BT709);
+        EXPECT_EQ(no_conv.value().colour.range, GST_VIDEO_COLOR_RANGE_16_235);
         ASSERT_TRUE(diagnostic);
         EXPECT_EQ(decode_colour_json(*diagnostic),
             "{\"event\":\"video_colour\",\"source\":\"stream\","
             "\"decoder_caps\":\"bt601, chroma-site=0\",\"stream\":\"bt709, chroma-site=0\"}");
+
+        std::optional<DecodeColourDisagreement> conv_diag;
+        const auto with_conv = resolve_upload_colour(vui, parser.value(), decoder.value(),
+                                                     true, true, conv_diag, detail);
+        ASSERT_TRUE(with_conv) << detail;
+        EXPECT_EQ(with_conv.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_BT601);
+        EXPECT_EQ(with_conv.value().colour.range, GST_VIDEO_COLOR_RANGE_16_235);
+        ASSERT_TRUE(conv_diag);
+        EXPECT_EQ(decode_colour_json(*conv_diag), decode_colour_json(*diagnostic));
     }
 }
 
@@ -394,13 +404,28 @@ TEST(ConsumerDecodeCaps, UploadKeepsFullRangeAndLeftChromaWithNumericNvdecCaps) 
     const auto sps = upload_h264::annex_b_colour(read_file(AA_UPLOAD_COLOUR_FIXTURE), detail);
     ASSERT_TRUE(sps) << detail;
     ASSERT_TRUE(sps.value());
-    std::optional<DecodeColourDisagreement> diagnostic;
-    const auto result = resolve_upload_colour(*sps.value(), {}, decoder.value(), true, diagnostic, detail);
-    ASSERT_TRUE(result) << detail;
-    EXPECT_EQ(result.value().colour.range, GST_VIDEO_COLOR_RANGE_0_255);
-    EXPECT_EQ(result.value().chroma, GST_VIDEO_CHROMA_SITE_MPEG2);
-    EXPECT_EQ(result.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_UNKNOWN);
-    EXPECT_FALSE(diagnostic);
+    {
+        std::optional<DecodeColourDisagreement> diagnostic;
+        const auto result = resolve_upload_colour(*sps.value(), {}, decoder.value(),
+                                                  true, false, diagnostic, detail);
+        ASSERT_TRUE(result) << detail;
+        EXPECT_EQ(result.value().colour.range, GST_VIDEO_COLOR_RANGE_0_255);
+        EXPECT_EQ(result.value().chroma, GST_VIDEO_CHROMA_SITE_MPEG2);
+        EXPECT_EQ(result.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_UNKNOWN);
+        EXPECT_FALSE(diagnostic);
+    }
+    {
+        // With nvvidconv, full range with no matrix is converted to limited-range BT.601
+        // while chroma siting stays intact (#474 row 5).
+        std::optional<DecodeColourDisagreement> diagnostic;
+        const auto result = resolve_upload_colour(*sps.value(), {}, decoder.value(),
+                                                  true, true, diagnostic, detail);
+        ASSERT_TRUE(result) << detail;
+        EXPECT_EQ(result.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_BT601);
+        EXPECT_EQ(result.value().colour.range, GST_VIDEO_COLOR_RANGE_16_235);
+        EXPECT_EQ(result.value().chroma, GST_VIDEO_CHROMA_SITE_MPEG2);
+        EXPECT_FALSE(diagnostic);
+    }
 }
 
 TEST(ConsumerDecodeCaps, UploadAcceptsMatchingBt709Caps) {
@@ -410,9 +435,11 @@ TEST(ConsumerDecodeCaps, UploadAcceptsMatchingBt709Caps) {
     ASSERT_TRUE(parser);
     ASSERT_TRUE(decoder);
     std::optional<DecodeColourDisagreement> diagnostic;
-    const auto result = resolve_upload_colour({}, parser.value(), decoder.value(), true, diagnostic, detail);
+    const auto result = resolve_upload_colour({}, parser.value(), decoder.value(),
+                                              true, true, diagnostic, detail);
     ASSERT_TRUE(result) << detail;
-    EXPECT_EQ(result.value(), parser.value());
+    EXPECT_EQ(result.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_BT601);
+    EXPECT_EQ(result.value().colour.range, GST_VIDEO_COLOR_RANGE_16_235);
     EXPECT_FALSE(diagnostic);
 }
 
@@ -421,11 +448,69 @@ TEST(ConsumerDecodeCaps, UploadPreservesUnspecifiedForNvdecDefaultCaps) {
     const auto decoder = parse_upload_caps("video/x-raw,format=NV12,colorimetry=bt601", detail);
     ASSERT_TRUE(decoder);
     std::optional<DecodeColourDisagreement> diagnostic;
-    const auto result = resolve_upload_colour({}, {}, decoder.value(), true, diagnostic, detail);
+    const auto result = resolve_upload_colour({}, {}, decoder.value(), true, true, diagnostic, detail);
     ASSERT_TRUE(result) << detail;
     EXPECT_EQ(result.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_UNKNOWN);
     EXPECT_EQ(result.value().colour.range, GST_VIDEO_COLOR_RANGE_UNKNOWN);
     EXPECT_FALSE(diagnostic);
+}
+
+TEST(ConsumerDecodeCaps, UploadNvvidconvMatchesMeasuredTable) {
+    // All five measured rows from issue #474, plus no-VUI and BT.601 full-range.
+    struct Case {
+        const char* name;
+        GstVideoColorMatrix stream_matrix;
+        GstVideoColorRange stream_range;
+        const char* decoder_caps;
+        GstVideoColorMatrix nv_matrix;
+        GstVideoColorRange nv_range;
+    };
+    const std::array<Case, 7> cases{{
+        {"bt709_limited", GST_VIDEO_COLOR_MATRIX_BT709, GST_VIDEO_COLOR_RANGE_16_235,
+         "video/x-raw,format=NV12,colorimetry=bt709",
+         GST_VIDEO_COLOR_MATRIX_BT601, GST_VIDEO_COLOR_RANGE_16_235},
+        {"bt709_full", GST_VIDEO_COLOR_MATRIX_BT709, GST_VIDEO_COLOR_RANGE_0_255,
+         "video/x-raw,format=NV12,colorimetry=1:3:5:1",
+         GST_VIDEO_COLOR_MATRIX_BT601, GST_VIDEO_COLOR_RANGE_16_235},
+        {"bt601_limited", GST_VIDEO_COLOR_MATRIX_BT601, GST_VIDEO_COLOR_RANGE_16_235,
+         "video/x-raw,format=NV12,colorimetry=bt601",
+         GST_VIDEO_COLOR_MATRIX_BT601, GST_VIDEO_COLOR_RANGE_16_235},
+        {"no_matrix_limited", GST_VIDEO_COLOR_MATRIX_UNKNOWN, GST_VIDEO_COLOR_RANGE_16_235,
+         "video/x-raw,format=NV12,colorimetry=bt601",
+         GST_VIDEO_COLOR_MATRIX_UNKNOWN, GST_VIDEO_COLOR_RANGE_16_235},
+        {"no_matrix_full", GST_VIDEO_COLOR_MATRIX_UNKNOWN, GST_VIDEO_COLOR_RANGE_0_255,
+         "video/x-raw,format=NV12,colorimetry=1:4:16:4",
+         GST_VIDEO_COLOR_MATRIX_BT601, GST_VIDEO_COLOR_RANGE_16_235},
+        {"no_matrix_unspecified_range", GST_VIDEO_COLOR_MATRIX_UNKNOWN, GST_VIDEO_COLOR_RANGE_UNKNOWN,
+         "video/x-raw,format=NV12,colorimetry=bt601",
+         GST_VIDEO_COLOR_MATRIX_UNKNOWN, GST_VIDEO_COLOR_RANGE_UNKNOWN},
+        {"bt601_full", GST_VIDEO_COLOR_MATRIX_BT601, GST_VIDEO_COLOR_RANGE_0_255,
+         "video/x-raw,format=NV12,colorimetry=1:4:5:3",
+         GST_VIDEO_COLOR_MATRIX_BT601, GST_VIDEO_COLOR_RANGE_16_235},
+    }};
+    for (const auto& entry : cases) {
+        SCOPED_TRACE(entry.name);
+        std::string detail;
+        UploadColour sps;
+        sps.colour.matrix = entry.stream_matrix;
+        sps.colour.range = entry.stream_range;
+        const auto decoder = parse_upload_caps(entry.decoder_caps, detail);
+        ASSERT_TRUE(decoder) << detail;
+
+        // NVIDIA path (nvv4l2decoder + nvvidconv): output matches converted pixels.
+        std::optional<DecodeColourDisagreement> nv_diag;
+        const auto nv = resolve_upload_colour(sps, {}, decoder.value(), true, true, nv_diag, detail);
+        ASSERT_TRUE(nv) << detail;
+        EXPECT_EQ(nv.value().colour.matrix, entry.nv_matrix);
+        EXPECT_EQ(nv.value().colour.range, entry.nv_range);
+
+        // Software path (avdec_h264, no nvvidconv): stream matrix and range stay unchanged.
+        std::optional<DecodeColourDisagreement> sw_diag;
+        const auto sw = resolve_upload_colour(sps, {}, UploadColour{}, false, false, sw_diag, detail);
+        ASSERT_TRUE(sw) << detail;
+        EXPECT_EQ(sw.value().colour.matrix, entry.stream_matrix);
+        EXPECT_EQ(sw.value().colour.range, entry.stream_range);
+    }
 }
 
 TEST(ConsumerDecodeCaps, UploadIgnoresConflictingDecoderHdrFields) {
@@ -438,9 +523,10 @@ TEST(ConsumerDecodeCaps, UploadIgnoresConflictingDecoderHdrFields) {
     ASSERT_TRUE(decoder);
     std::optional<DecodeColourDisagreement> diagnostic;
     const auto result = resolve_upload_colour(sps.value(), parser.value(), decoder.value(),
-                                               true, diagnostic, detail);
+                                               true, true, diagnostic, detail);
     ASSERT_TRUE(result) << detail;
-    EXPECT_EQ(result.value(), sps.value());
+    EXPECT_EQ(result.value().colour.matrix, GST_VIDEO_COLOR_MATRIX_BT601);
+    EXPECT_EQ(result.value().colour.range, GST_VIDEO_COLOR_RANGE_16_235);
     ASSERT_TRUE(diagnostic);
     EXPECT_EQ(diagnostic->stream, "bt709, chroma-site=0");
 }
@@ -452,11 +538,225 @@ TEST(ConsumerDecodeCaps, UploadRejectsUnsupportedSignalledTransferWithDetail) {
     ASSERT_TRUE(parser);
     ASSERT_TRUE(decoder);
     std::optional<DecodeColourDisagreement> diagnostic;
-    const auto result = resolve_upload_colour({}, parser.value(), decoder.value(), true, diagnostic, detail);
+    const auto result = resolve_upload_colour({}, parser.value(), decoder.value(),
+                                              true, true, diagnostic, detail);
     ASSERT_FALSE(result);
     EXPECT_EQ(result.error().code(), ErrorCode::colour_unsupported);
     EXPECT_EQ(detail, "parser caps: transfer=14 (2:3:14:1, chroma-site=0)");
     EXPECT_FALSE(diagnostic);
+}
+
+namespace {
+
+std::array<int, 3> yuv_to_rgb(std::uint8_t y, std::uint8_t u, std::uint8_t v,
+                              YuvMatrix matrix, YuvRange range, int height) {
+    const bool bt709 = matrix == YuvMatrix::bt709 ||
+        (matrix == YuvMatrix::unspecified && height >= 720);
+    const bool full = range == YuvRange::full;
+    const double kr = bt709 ? 0.2126 : 0.299;
+    const double kb = bt709 ? 0.0722 : 0.114;
+    const double kg = 1.0 - kr - kb;
+    const double yn = full ? (static_cast<double>(y) / 255.0)
+                           : ((static_cast<double>(y) - 16.0) / 219.0);
+    const double un = full ? ((static_cast<double>(u) - 128.0) / 255.0)
+                           : ((static_cast<double>(u) - 128.0) / 224.0);
+    const double vn = full ? ((static_cast<double>(v) - 128.0) / 255.0)
+                           : ((static_cast<double>(v) - 128.0) / 224.0);
+    const auto to_byte = [](double channel) {
+        return static_cast<int>(std::lround(std::clamp(channel, 0.0, 1.0) * 255.0));
+    };
+    return {
+        to_byte(yn + 2.0 * (1.0 - kr) * vn),
+        to_byte(yn - 2.0 * kb * (1.0 - kb) / kg * un - 2.0 * kr * (1.0 - kr) / kg * vn),
+        to_byte(yn + 2.0 * (1.0 - kb) * un),
+    };
+}
+
+std::array<std::uint8_t, 3> centre_yuv(const UploadFrame& upload,
+                                       std::uint16_t width, std::uint16_t height) {
+    const std::size_t cx = width / 2U;
+    const std::size_t cy = height / 2U;
+    const std::size_t y_idx = upload.planes[0].offset + cy * upload.planes[0].stride + cx;
+    const std::size_t u_idx = upload.planes[1].offset + (cy / 2U) * upload.planes[1].stride + (cx / 2U);
+    const std::size_t v_idx = upload.planes[2].offset + (cy / 2U) * upload.planes[2].stride + (cx / 2U);
+    return {upload.bytes.at(y_idx), upload.bytes.at(u_idx), upload.bytes.at(v_idx)};
+}
+
+std::vector<std::uint8_t> encode_flat_h264_au(std::uint16_t width, std::uint16_t height,
+                                              std::uint8_t y, std::uint8_t u, std::uint8_t v,
+                                              const char* colorimetry) {
+    gst_init(nullptr, nullptr);
+    for (const char* name : {"appsrc", "x264enc", "capsfilter", "h264parse", "appsink"}) {
+        GstElementFactory* factory = gst_element_factory_find(name);
+        if (!factory) { return {}; }
+        gst_object_unref(factory);
+    }
+    GstElement* pipeline = gst_pipeline_new("aa_flat_bt709_enc");
+    GstElement* src = gst_element_factory_make("appsrc", "src");
+    GstElement* enc = gst_element_factory_make("x264enc", "enc");
+    GstElement* profile_caps = gst_element_factory_make("capsfilter", "profile_caps");
+    GstElement* parser = gst_element_factory_make("h264parse", "parser");
+    GstElement* sink = gst_element_factory_make("appsink", "sink");
+    if (!pipeline || !src || !enc || !profile_caps || !parser || !sink) {
+        if (pipeline) { gst_object_unref(pipeline); }
+        if (src) { gst_object_unref(src); }
+        if (enc) { gst_object_unref(enc); }
+        if (profile_caps) { gst_object_unref(profile_caps); }
+        if (parser) { gst_object_unref(parser); }
+        if (sink) { gst_object_unref(sink); }
+        return {};
+    }
+    GstCaps* raw_caps = gst_caps_new_simple("video/x-raw",
+        "format", G_TYPE_STRING, "I420",
+        "width", G_TYPE_INT, static_cast<int>(width),
+        "height", G_TYPE_INT, static_cast<int>(height),
+        "framerate", GST_TYPE_FRACTION, 30, 1,
+        "colorimetry", G_TYPE_STRING, colorimetry,
+        nullptr);
+    g_object_set(src, "caps", raw_caps, "format", GST_FORMAT_TIME, nullptr);
+    gst_util_set_object_arg(G_OBJECT(enc), "pass", "quant");
+    gst_util_set_object_arg(G_OBJECT(enc), "speed-preset", "ultrafast");
+    gst_util_set_object_arg(G_OBJECT(enc), "tune", "zerolatency");
+    g_object_set(enc, "bframes", 0, "quantizer", 18, "key-int-max", 1, nullptr);
+    GstCaps* enc_caps = gst_caps_new_simple("video/x-h264", "profile", G_TYPE_STRING, "main", nullptr);
+    g_object_set(profile_caps, "caps", enc_caps, nullptr);
+    gst_caps_unref(enc_caps);
+    GstCaps* out_caps = gst_caps_new_simple("video/x-h264",
+        "stream-format", G_TYPE_STRING, "byte-stream",
+        "alignment", G_TYPE_STRING, "au",
+        nullptr);
+    g_object_set(sink, "emit-signals", FALSE, "sync", FALSE, "caps", out_caps, nullptr);
+    gst_caps_unref(out_caps);
+
+    gst_bin_add_many(GST_BIN(pipeline), src, enc, profile_caps, parser, sink, nullptr);
+    std::vector<std::uint8_t> au;
+    if (gst_element_link_many(src, enc, profile_caps, parser, sink, nullptr) &&
+        gst_element_set_state(pipeline, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE) {
+        GstVideoInfo info;
+        if (gst_video_info_from_caps(&info, raw_caps)) {
+            GstBuffer* buf = gst_buffer_new_allocate(nullptr, info.size, nullptr);
+            GstVideoFrame frame;
+            if (buf && gst_video_frame_map(&frame, &info, buf, GST_MAP_WRITE)) {
+                const std::array<std::uint8_t, 3> fill{y, u, v};
+                for (std::uint32_t plane = 0; plane < 3; ++plane) {
+                    auto* dst = static_cast<std::uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&frame, plane));
+                    const auto stride = static_cast<std::size_t>(GST_VIDEO_FRAME_PLANE_STRIDE(&frame, plane));
+                    const std::size_t rows = plane == 0 ? height : height / 2U;
+                    const std::size_t cols = plane == 0 ? width : width / 2U;
+                    for (std::size_t row = 0; row < rows; ++row) {
+                        std::memset(dst + row * stride, fill[plane], cols);
+                    }
+                }
+                gst_video_frame_unmap(&frame);
+                GST_BUFFER_PTS(buf) = 0;
+                GST_BUFFER_DURATION(buf) = 33'333'333ULL;
+                if (gst_app_src_push_buffer(GST_APP_SRC(src), buf) == GST_FLOW_OK &&
+                    gst_app_src_end_of_stream(GST_APP_SRC(src)) == GST_FLOW_OK) {
+                    GstSample* sample = gst_app_sink_try_pull_sample(
+                        GST_APP_SINK(sink), 5'000'000'000ULL);
+                    if (sample) {
+                        GstBuffer* out = gst_sample_get_buffer(sample);
+                        GstMapInfo map{};
+                        if (out && gst_buffer_map(out, &map, GST_MAP_READ)) {
+                            au.assign(map.data, map.data + map.size);
+                            gst_buffer_unmap(out, &map);
+                        }
+                        gst_sample_unref(sample);
+                    }
+                }
+            } else if (buf) {
+                gst_buffer_unref(buf);
+            }
+        }
+    }
+    gst_caps_unref(raw_caps);
+    gst_element_set_state(pipeline, GST_STATE_NULL);
+    gst_object_unref(pipeline);
+    return au;
+}
+
+} // namespace
+
+TEST(ConsumerDecodeCaps, UploadSoftwareBt709FlatPictureMatchesLabel) {
+    constexpr std::uint8_t kY = 76;
+    constexpr std::uint8_t kU = 109;
+    constexpr std::uint8_t kV = 211;
+    const auto stream = encode_flat_h264_au(kFallbackCaps.width, kFallbackCaps.height,
+                                            kY, kU, kV, "bt709");
+    if (stream.empty()) {
+        GTEST_SKIP() << "x264enc unavailable on this host";
+    }
+    std::shared_ptr<const UploadFrame> upload;
+    DecodeConfig config;
+    config.caps = kFallbackCaps;
+    config.on_frame = [&](const DecodedFrame& frame) { upload = frame.upload; };
+    auto helper = DecodeHelperTestAccess::open_software_upload(std::move(config));
+    ASSERT_TRUE(helper) << static_cast<int>(helper.error().code());
+    ASSERT_TRUE(helper.value().submit(VideoAccessUnit{0, 0, kTimestampBaseNs, true, stream}));
+    ASSERT_TRUE(helper.value().end_of_stream());
+    const auto pumped = helper.value().pump(Milliseconds{2000});
+    ASSERT_TRUE(pumped) << static_cast<int>(pumped.error().code());
+    ASSERT_EQ(pumped.value(), 1U);
+    ASSERT_NE(upload, nullptr);
+    EXPECT_EQ(upload->matrix, YuvMatrix::bt709);
+    EXPECT_EQ(upload->range, YuvRange::limited);
+
+    const auto px = centre_yuv(*upload, kFallbackCaps.width, kFallbackCaps.height);
+    const auto actual_rgb = yuv_to_rgb(px[0], px[1], px[2],
+                                       upload->matrix, upload->range, kFallbackCaps.height);
+    const auto expected_rgb = yuv_to_rgb(kY, kU, kV,
+                                         YuvMatrix::bt709, YuvRange::limited, kFallbackCaps.height);
+    for (std::size_t c = 0; c < 3; ++c) {
+        EXPECT_NEAR(actual_rgb[c], expected_rgb[c], 5)
+            << "channel=" << c << " YUV=(" << int{px[0]} << "," << int{px[1]} << "," << int{px[2]} << ")";
+    }
+}
+
+TEST(ConsumerDecodeCaps, UploadNvidiaBt709FlatPictureMatchesLabel) {
+    const auto report = DecodeHelper::probe_backends(aa::protocol::VideoCodec::h264);
+    const bool nvdec_viable = std::any_of(report.backends.begin(), report.backends.end(),
+        [](const auto& backend) { return backend.element == "nvv4l2decoder" && backend.viable; });
+    if (!nvdec_viable) {
+        GTEST_SKIP() << "nvv4l2decoder + nvvidconv unavailable on this host";
+    }
+    constexpr std::uint8_t kY = 76;
+    constexpr std::uint8_t kU = 109;
+    constexpr std::uint8_t kV = 211;
+    const auto stream = encode_flat_h264_au(kFallbackCaps.width, kFallbackCaps.height,
+                                            kY, kU, kV, "bt709");
+    if (stream.empty()) {
+        GTEST_SKIP() << "x264enc unavailable on this host";
+    }
+
+    std::shared_ptr<const UploadFrame> upload;
+    DecodeConfig config;
+    config.caps = kFallbackCaps;
+    config.backend = DecodeBackend::nvidia;
+    config.execution = DecodeExecution::worker;
+    config.gpu_upload = true;
+    config.on_frame = [&](const DecodedFrame& frame) { upload = frame.upload; };
+    auto helper = DecodeHelper::open(std::move(config));
+    ASSERT_TRUE(helper) << static_cast<int>(helper.error().code());
+    ASSERT_TRUE(helper.value().submit(VideoAccessUnit{0, 0, kTimestampBaseNs, true, stream}));
+    ASSERT_TRUE(helper.value().end_of_stream());
+    for (int attempt = 0; attempt < 20 && !upload; ++attempt) {
+        const auto pumped = helper.value().pump(Milliseconds{500});
+        ASSERT_TRUE(pumped) << static_cast<int>(pumped.error().code());
+    }
+    helper.value().close();
+    ASSERT_NE(upload, nullptr);
+    EXPECT_EQ(upload->matrix, YuvMatrix::bt601);
+    EXPECT_EQ(upload->range, YuvRange::limited);
+
+    const auto px = centre_yuv(*upload, kFallbackCaps.width, kFallbackCaps.height);
+    const auto actual_rgb = yuv_to_rgb(px[0], px[1], px[2],
+                                       upload->matrix, upload->range, kFallbackCaps.height);
+    const auto expected_rgb = yuv_to_rgb(kY, kU, kV,
+                                         YuvMatrix::bt709, YuvRange::limited, kFallbackCaps.height);
+    for (std::size_t c = 0; c < 3; ++c) {
+        EXPECT_NEAR(actual_rgb[c], expected_rgb[c], 5)
+            << "channel=" << c << " YUV=(" << int{px[0]} << "," << int{px[1]} << "," << int{px[2]} << ")";
+    }
 }
 
 TEST(ConsumerDecodeCaps, PrimaryProfileNegotiates) {

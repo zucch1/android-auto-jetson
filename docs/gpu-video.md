@@ -835,7 +835,7 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
 - **`gpu_blit` is not #85's mode C.** It exists for Qt compositing. `gpu_upload` is the issue's comparator, and the GPU
   presentation left when the DMA-BUF layout or import is not qualified.
 - **`gpu_upload` rules.** Planes are uploaded as separate 2D textures, with stride handled on upload. The shader uses
-  the stream's matrix and range (§3, "Colour"). Frames come from the CPU adapter, so §4's fence rules apply only to
+  the delivered frame's `matrix` and `range` (§3, "Colour"). Frames come from the CPU adapter, so §4's fence rules apply only to
   its textures and upload buffers: none is rewritten until its last draw is covered. The pixel, telemetry and
   scene gates are the same as for the other GPU paths. 8-bit only in v1; 10-bit is refused (`codec_unsupported`).
   - The CPU worker hands off immutable, strided system-memory I420. Copy counters count application row
@@ -846,6 +846,10 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
   - The H.264 SPS VUI takes precedence, followed by parser caps. Decoder caps fill remaining fields. The
     NVDEC BT.601 defaults leave unspecified matrix and limited range to the §3 fallback. Decoder disagreements
     with signalled values emit one `video_colour` record per decode session and use the stream values.
+    On the NVIDIA path, `nvvidconv` converts NVMM surfaces to limited-range BT.601 system-memory I420 for any
+    stream with a signalled matrix or full range, while leaving streams with no matrix and non-full range
+    unchanged (#474); `UploadFrame::matrix` and `range` publish the delivered pixels' colour rather than the
+    pre-conversion stream colour.
     A midstream change that affects rendering is refused as `colour_unsupported` until the CPU adapter can
     associate colour metadata with reordered output.
 - **Flags.** `--video-path=automatic|gpu_zero_copy|gpu_blit|gpu_upload|nvdec_cpu|software`, one value per row.

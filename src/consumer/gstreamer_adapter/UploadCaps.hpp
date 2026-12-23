@@ -114,7 +114,7 @@ inline core::Result<UploadColour> upload_colour(const GstStructure* caps, std::s
 
 inline core::Result<UploadColour> resolve_upload_colour(
     const UploadColour& sps, const UploadColour& parser, const UploadColour& decoder,
-    bool nvdec, std::optional<DecodeColourDisagreement>& diagnostic, std::string& detail) {
+    bool nvdec, bool nvvidconv, std::optional<DecodeColourDisagreement>& diagnostic, std::string& detail) {
     UploadColour stream;
     UploadColour result;
     bool disagrees = false;
@@ -154,6 +154,17 @@ inline core::Result<UploadColour> resolve_upload_colour(
     }
     if (disagrees && !diagnostic) {
         diagnostic = DecodeColourDisagreement{decoder.describe(), stream.describe()};
+    }
+    // nvvidconv converts NVMM output to system-memory I420 in limited-range
+    // BT.601 (NVBUF_COLOR_FORMAT_YUV420) while carrying upstream colorimetry
+    // through its caps, so output caps cannot be trusted to describe the
+    // pixels. Streams with no matrix and non-full range pass through unchanged
+    // because nvv4l2decoder defaults them to NVBUF_COLOR_FORMAT_NV12. (#474)
+    if (nvvidconv &&
+        !(result.colour.matrix == GST_VIDEO_COLOR_MATRIX_UNKNOWN &&
+          result.colour.range != GST_VIDEO_COLOR_RANGE_0_255)) {
+        result.colour.matrix = GST_VIDEO_COLOR_MATRIX_BT601;
+        result.colour.range = GST_VIDEO_COLOR_RANGE_16_235;
     }
     return result;
 }
