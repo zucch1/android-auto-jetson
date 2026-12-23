@@ -181,6 +181,20 @@ def drain_stderr(driver):
     return "".join(chunks)
 
 
+def await_stderr(driver, text, timeout=TIMEOUT):
+    """Wait for text on stderr.
+
+    The display writes stdout and stderr from separate threads, so a status
+    line can arrive before the diagnostic for the same change.
+    """
+    deadline = time.monotonic() + timeout
+    seen = drain_stderr(driver)
+    while text not in seen and time.monotonic() < deadline:
+        time.sleep(0.05)
+        seen += drain_stderr(driver)
+    assert text in seen, f"missing on stderr: {text!r}; got {seen!r}"
+
+
 def start_display(args, video, input_sock, autostart, env, decoder_backend: str | None = None):
     argv = [args.display, "--test-only-control-stdin", "--video-socket", video,
             "--input-socket", input_sock]
@@ -647,7 +661,7 @@ def case_stopreject(args):
             timeout=30)
         assert failed["helper_started"] is True, failed
         assert failed["frames_presented"] == 90, failed
-        assert "stop_failed: StopProjection failed (session_illegal_transition)"             in drain_stderr(display), "typed rejection missing on stderr"
+        await_stderr(display, "stop_failed: StopProjection failed (session_illegal_transition)", timeout=30)
         # The one reconcile GetState answered "same consumer still projecting"
         # (a different/zero consumer would have reconciled to unavailable).
         receiver.await_output(
