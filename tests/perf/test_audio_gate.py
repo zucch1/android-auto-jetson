@@ -348,8 +348,31 @@ def test_event_losses_published_across_cutoff_count_through_first_reading() -> N
                 assert judged(capture("wireless", audio_gate=found))["verdict"] == "FAIL"
                 assert judged(capture("wired", audio_gate=found))["verdict"] == "PASS"
         # Out-of-order teardown after the earliest boundary is outside the gate.
-        found = feed(windowed(), reading(1_200), at(event, 1_101), BOUNDARY)
+        late = event.replace('"at_ns":990', '"at_ns":1101')
+        found = feed(windowed(), reading(1_200), at(late, 1_101), BOUNDARY)
         assert judged(capture("wireless", audio_gate=found))["verdict"] == "PASS", found
+
+
+def test_bypass_occurrence_precedes_boundary_but_publication_follows_it() -> None:
+    bypass = '{"event":"audio_stall_bypass","phase":"begin","since_ns":980,"at_ns":990,"trigger":"write"}'
+    found = feed(windowed(frozen=True), IN_WINDOW_LATENESS, reading(1_005), at(bypass, 1_050))
+    assert found["proven"]["audio_stall_dropouts"] == 1, found
+    assert judged(capture("wireless", audio_gate=found))["verdict"] == "FAIL"
+    assert judged(capture("wired", audio_gate=found))["verdict"] == "PASS"
+    for bad in ("null", "true", "0", "-1", '"990"'):
+        found = feed(windowed(frozen=True), reading(1_005), at(bypass.replace("990", bad), 1_050))
+        assert "audio_stall_dropouts" in found["uncertain"], found
+        assert judged(capture("wireless", audio_gate=found))["verdict"] == "BLOCKED"
+
+
+def test_shutdown_discard_only_counts_through_cutoff() -> None:
+    shutdown = '{"event":"audio_stop_discarded","role":null,"chunks":2,"frames":1920}'
+    for stamp, tail, verdict in ((6_000, (reading(6_050),), "PASS"), (6_000, (), "BLOCKED"),
+                                 (990, (reading(6_050),), "FAIL"), (1_000, (), "FAIL")):
+        found = feed(windowed(frozen=True), IN_WINDOW_LATENESS, at(shutdown, stamp), *tail)
+        assert found["proven"]["audio_stop_discards"] == int(stamp <= 1_000), found
+        assert judged(capture("wireless", audio_gate=found))["verdict"] == verdict, found
+        assert judged(capture("wired", audio_gate=found))["verdict"] == "PASS"
 
 
 def test_periodic_breach_survives_incomplete_boundary() -> None:

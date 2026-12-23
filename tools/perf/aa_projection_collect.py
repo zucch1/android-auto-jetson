@@ -697,12 +697,23 @@ class EventParser:
         latency = "audio_latency_ms" in event
         if envelope not in _GATE_ENVELOPES and not latency:
             return
-        stamp = aa_log_integrity.emit_ns(event)
+        if envelope == "audio_stall_bypass" and "at_ns" in event:
+            # The worker timestamps the transition under lock, then publishes
+            # after unlocking. It can reach the log after the closing reading.
+            occurrence = event["at_ns"]
+            stamp = occurrence if type(occurrence) is int and occurrence > 0 else None
+        else:
+            stamp = aa_log_integrity.emit_ns(event)
         if stamp is None:
             keys = self._gate_keys(event, envelope, latency)
             if keys:
                 self.gate.doubt(*keys)
         elif self.cutoff_ns is not None and stamp >= self.cutoff_ns:
+            # Only worker shutdown emits an explicit null role. It can
+            # precede the final media_timing even on a clean run.
+            if (stamp > self.cutoff_ns and envelope == "audio_stop_discarded"
+                    and "role" in event and event["role"] is None):
+                return
             self.gate_tail.append((stamp, event))
         else:
             self._gate_proof(self.gate, event)

@@ -163,10 +163,18 @@ through cleanup. Shutdown records leave the frozen measurements unchanged.
 
 The **wireless audio gate** has a separate evidence window. It includes every
 source from the start through the first `media_timing` emitted at or after the
-measurement cutoff, inclusive. The collector uses `emit_ns` even when it reads
-records out of order in the final drain. This counts a stop discard or stall
-bypass committed before cutoff but logged just afterward. It can also count
-loss that occurs during that final interval. Later teardown is outside the window.
+measurement cutoff, inclusive. The collector uses `emit_ns` to order records
+even when the final drain reads them out of order. Stall bypasses use their
+own `at_ns` when present. The worker timestamps the transition before releasing
+its lock, so a bypass can count even if published after the closing reading.
+A malformed `at_ns` leaves stall evidence uncertain.
+
+A stop discard with an explicit null `role` comes from worker shutdown. It
+counts through the measurement cutoff only, even if shutdown produces the
+closing reading. Role-specific discards count through that reading. They carry
+no occurrence time, so a discard committed before cutoff but published after
+the closing reading can still escape detection. Conversely, a role-specific
+discard during the interval from cutoff to the reading can fail the stage.
 
 Every valid event and periodic reading contributes a lower bound. Lifetime
 totals include startup. The gate takes the larger of the event count and the
