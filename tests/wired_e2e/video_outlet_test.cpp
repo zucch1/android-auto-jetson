@@ -4258,6 +4258,45 @@ TEST(WiredReceiver, RoleOffsetWaitsForBothRolesAfterSubTwoSecondVideoClockSteps)
     }
 }
 
+// #186: a stream can open with a late burst, and the frames that then arrive on
+// time restart the video clock. Before any audio that restart has no offset to
+// protect, so the first audio establishes one. The live run withheld it for the
+// whole session. Once audio plays the fence of #410 stays, also while its first
+// interval has no mapping yet (#473 review) or when nothing says it plays.
+TEST(WiredReceiver, RoleOffsetSurvivesAVideoClockRestartBeforeTheFirstAudio) {
+    using namespace std::chrono_literals;
+    enum class Audio { none, unknown, started, mapped };
+    for (const auto at_restart : {Audio::none, Audio::unknown, Audio::started, Audio::mapped}) {
+        SCOPED_TRACE(static_cast<int>(at_restart));
+        PacedOutlet f{true};
+        f.outlet.set_presentation_delay(350ms);
+        std::uint64_t phone = 50'000'000;
+        const auto on_time = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
+        bool started = at_restart == Audio::started || at_restart == Audio::mapped;
+        std::optional<std::uint64_t> audio;
+        if (at_restart == Audio::mapped) { audio = on_time; }
+        f.outlet.set_audio_mapping_source([&] { return audio; });
+        if (at_restart != Audio::unknown) { f.outlet.set_audio_started_source([&] { return started; }); }
+        const auto run = [&](int frames) {
+            for (int n = 0; n < frames; ++n) {
+                ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+                ASSERT_NO_FATAL_FAILURE(f.advance(33));
+                phone += 33'000;
+            }
+        };
+        ASSERT_NO_FATAL_FAILURE(f.advance(80)); // the first frames arrive 80 ms late
+        ASSERT_NO_FATAL_FAILURE(run(2));
+        phone += 80'000; // and the rest on time
+        ASSERT_NO_FATAL_FAILURE(run(120));
+        ASSERT_EQ(f.outlet.pacing_stats()->resets, 1U);
+        EXPECT_EQ(f.outlet.role_offset_ms(), "null");
+        audio = on_time;
+        started = true;
+        ASSERT_NO_FATAL_FAILURE(run(120));
+        EXPECT_EQ(f.outlet.role_offset_ms(), at_restart == Audio::none ? "80" : "null");
+    }
+}
+
 // #411 review: late-video recovery re-anchors the video clock (a relock at a
 // self-configuring key, or the window's timeout). Like any re-anchor it cannot
 // publish a numeric role offset until audio corroborates the new basis: after

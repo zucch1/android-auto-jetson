@@ -343,6 +343,13 @@ public:
         audio_mapping_source_ = std::move(source);
     }
 
+    // Whether audio plays, or did since its history was cleared. Without this
+    // source it counts as playing. Called under the outlet's lock.
+    void set_audio_started_source(std::function<bool()> source) {
+        std::lock_guard lock(mutex_);
+        audio_started_source_ = std::move(source);
+    }
+
     // Frames that arrived after their paced slot and left at once.
     [[nodiscard]] std::uint64_t missed_slots() const {
         std::lock_guard lock(mutex_);
@@ -1244,10 +1251,14 @@ private:
             // it: a clock restart, a recovery relock or timeout (#259), an
             // untimed frame. The new mapping cannot be compared with audio on
             // the old basis until audio corroborates it. Only a new stream
-            // (reset_mapping_locked, which forgets the basis) starts fresh.
+            // (reset_mapping_locked, which forgets the basis) starts fresh, and
+            // a restart before any audio: there is no relationship yet to lose
+            // or to corroborate (#186, a late startup burst withheld the offset
+            // for a whole session).
             ++mapping_epoch_;
             video_mapping_ = {};
-            if (last_role_basis_ || continuity == Continuity::phase_change || was_suspect) {
+            if (last_role_basis_ || ((continuity == Continuity::phase_change || was_suspect)
+                                     && audio_heard_locked())) {
                 basis_uncertain_ = true;
             }
             invalidate_mapping_locked();
@@ -1643,8 +1654,12 @@ private:
         ++mapping_epoch_;
         video_mapping_ = {};
         last_role_basis_.reset();
-        basis_uncertain_ = false;
+        basis_uncertain_ = audio_heard_ = false;
         invalidate_mapping_locked();
+    }
+
+    [[nodiscard]] bool audio_heard_locked() const {
+        return audio_heard_ || !audio_started_source_ || audio_started_source_();
     }
 
     // #259: old or suspect AUs can still reach the decoder. They cannot
@@ -1694,6 +1709,7 @@ private:
         video_mapping_.count = 0;
         video_mapping_.broken = false;
         const auto audio = audio_mapping_source_ ? audio_mapping_source_() : std::nullopt;
+        audio_heard_ = audio_heard_locked() || audio.has_value();
         ++role_offset_reports_;
         role_offset_ = "null";
         if (!video.broken && video.count >= kMinMappedFrames && video.high - video.low <= kMaxMappingMoveNs
@@ -2105,9 +2121,11 @@ private:
     static constexpr std::uint64_t kBasisToleranceNs = 30'000'000;
     std::optional<std::uint64_t> last_role_basis_{};
     bool basis_uncertain_{};
+    bool audio_heard_{}; // audio played at a report of this stream
     std::uint64_t role_offset_reports_{};
     std::string role_offset_{"null"};
     std::function<std::optional<std::uint64_t>()> audio_mapping_source_{};
+    std::function<bool()> audio_started_source_{};
     std::function<std::optional<std::chrono::nanoseconds>(core::Nanoseconds)> audio_slot_source_{};
     std::optional<std::chrono::steady_clock::time_point> recovery_deadline_;
     std::optional<BurstSample> burst_sample_;

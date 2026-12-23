@@ -162,6 +162,7 @@ inline void configure_video_hold(wired_receiver::VideoOutlet& video,
     });
     if (options.video_pacing) {
         video.set_audio_mapping_source([&audio] { return audio.take_media_mapping(); });
+        video.set_audio_started_source([&audio] { return audio.playout_started(); });
     }
     if (follow_out) {
         if (audio.lossless()) { video.set_max_presentation_delay(kLosslessVideoHoldCap); }
