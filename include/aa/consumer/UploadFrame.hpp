@@ -18,6 +18,12 @@ struct UploadPlane final {
 
 // System-memory I420 owned by the consumer. The graphics adapter receives
 // immutable storage, including the positive byte stride of each plane.
+// `matrix` and `range` describe the delivered `bytes` after any backend
+// conversion (for example, `nvvidconv` on Jetson converts streams with a
+// signalled matrix or full range to limited-range BT.601, while streams with
+// no matrix and non-full range pass through unchanged). `unspecified` means
+// the pixels passed through without a signalled value and the consumer should
+// apply its own default/resolution fallback.
 struct UploadFrame final {
     std::array<UploadPlane, 3> planes{};
     std::vector<std::uint8_t> bytes{};

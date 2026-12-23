@@ -33,7 +33,7 @@ void encode_frame_header(std::span<std::uint8_t> record_prefix,
     put(record_prefix, 0, kVideoFrameMagic, 4);
     put(record_prefix, 4, header.profile ? 2 : kVideoProtocolVersion, 2);
     put(record_prefix, 6, kFrameHeaderBytes, 2);
-    put(record_prefix, 8, header.idr ? 1 : 0, 4);
+    put(record_prefix, 8, (header.presentation_budget_ns << 1) | (header.idr ? 1U : 0U), 4);
     put(record_prefix, 12, header.frame, 8);
     put(record_prefix, 20, header.index, 4);
     put(record_prefix, 24, header.count, 4);
@@ -60,7 +60,7 @@ decode_frame_header(std::span<const std::uint8_t> record,
         return oversize();
     }
     if (get<4>(record, 0) != kVideoFrameMagic || get<2>(record, 6) != kFrameHeaderBytes ||
-        get<4>(record, 8) > 1 || (get<2>(record, 4) == 1 && get<4>(record, 52) != 0)) {
+        (get<2>(record, 4) == 1 && get<4>(record, 52) != 0)) {
         return malformed();
     }
     if (get<2>(record, 4) != kVideoProtocolVersion && get<2>(record, 4) != 2) {
@@ -82,7 +82,11 @@ decode_frame_header(std::span<const std::uint8_t> record,
     header.timestamp_ns = get<8>(record, 36);
     header.frame_bytes = static_cast<std::uint32_t>(get<4>(record, 44));
     header.payload_bytes = static_cast<std::uint32_t>(get<4>(record, 48));
-    header.idr = get<4>(record, 8) == 1;
+    header.idr = (get<4>(record, 8) & 1U) != 0;
+    header.presentation_budget_ns = static_cast<std::uint32_t>(get<4>(record, 8) >> 1);
+    if (header.presentation_budget_ns && (!limits.presentation_deadlines || header.index + 1 != header.count)) {
+        return malformed();
+    }
 
     const auto datagram_cap = std::min<std::size_t>(limits.max_datagram_payload, kMaxDatagramPayload);
     const auto unit_cap = std::min<std::size_t>(limits.max_access_unit_bytes, kMaxAccessUnitBytes);
@@ -115,6 +119,8 @@ decode_frame_header(std::span<const std::uint8_t> record,
     return header;
 }
 
+static constexpr std::uint32_t kDeadlineOffer = 0x44504c31U; // DPL1
+
 void encode_limits_record(std::array<std::uint8_t, kLimitsRecordBytes>& record,
                           const NegotiatedLimits& limits) noexcept {
     std::span<std::uint8_t> out{record};
@@ -125,7 +131,7 @@ void encode_limits_record(std::array<std::uint8_t, kLimitsRecordBytes>& record,
     put(out, 12, limits.max_datagram_payload, 4);
     put(out, 16, limits.max_access_unit_bytes, 4);
     put(out, 20, limits.socket_budget_bytes, 4);
-    put(out, 24, 0, 4);
+    put(out, 24, limits.presentation_deadlines ? kDeadlineOffer : 0, 4);
     put(out, 28, 0, 4);
 }
 
@@ -145,7 +151,8 @@ decode_limits_record(std::span<const std::uint8_t> record) noexcept {
     limits.max_datagram_payload = static_cast<std::uint32_t>(get<4>(record, 12));
     limits.max_access_unit_bytes = static_cast<std::uint32_t>(get<4>(record, 16));
     limits.socket_budget_bytes = static_cast<std::uint32_t>(get<4>(record, 20));
-    if (get<4>(record, 24) != 0) {
+    limits.presentation_deadlines = get<4>(record, 24) == kDeadlineOffer;
+    if (get<4>(record, 24) != 0 && !limits.presentation_deadlines) {
         return malformed();
     }
     if (limits.max_datagram_payload < kMinDatagramPayload ||

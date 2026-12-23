@@ -78,6 +78,7 @@ public:
         unit_.sequence = current_.sequence;
         unit_.timestamp_ns = current_.timestamp_ns;
         unit_.profile = current_.profile;
+        unit_.presentation_budget_ns = header.presentation_budget_ns;
         unit_.idr = current_.idr;
         unit_.payload.resize(used_);
         if (waiting_idr_) {

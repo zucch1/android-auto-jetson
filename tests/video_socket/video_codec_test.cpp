@@ -38,6 +38,24 @@ TEST(VideoCodec, WireRoundTrip) {
     EXPECT_EQ(record[7], static_cast<std::uint8_t>(kFrameHeaderBytes));
 }
 
+TEST(VideoCodec, DeadlinesRequireOptInAndTheFinalFragment) {
+    NegotiatedLimits limits{.max_datagram_payload = 1024, .presentation_deadlines = true};
+    auto header = sample_header();
+    header.presentation_budget_ns = 200'000'000;
+    header.frame_bytes = 1124;
+    header.count = 2;
+    header.payload_bytes = 1024;
+    EXPECT_FALSE(decode_frame_header(encode(header), limits));
+    header.index = 1;
+    header.payload_bytes = 100;
+    const auto decoded = decode_frame_header(encode(header), limits);
+    ASSERT_TRUE(decoded);
+    EXPECT_TRUE(decoded.value().idr);
+    EXPECT_EQ(decoded.value().presentation_budget_ns, header.presentation_budget_ns);
+    limits.presentation_deadlines = false;
+    EXPECT_FALSE(decode_frame_header(encode(header), limits));
+}
+
 TEST(VideoCodec, RejectsHeaderMutations) {
     const auto good = encode(VideoFrameHeader{1, 1, 2, 0, 1, 100, 100, true});
     for (const std::size_t offset : {std::size_t{0}, std::size_t{6}, std::size_t{8}, std::size_t{52}}) {
