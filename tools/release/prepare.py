@@ -169,6 +169,12 @@ def check_clean_tree(root: Path) -> None:
     head = run_cmd(["git", "-C", str(root), "rev-parse", "--verify", "HEAD"])
     if head.returncode != 0:
         raise ReleaseError("MISSING_HEAD", "repository has no commits")
+    shallow = run_cmd(["git", "-C", str(root), "rev-parse", "--is-shallow-repository"])
+    if shallow.returncode == 0 and shallow.stdout.strip() == "true":
+        raise ReleaseError(
+            "SHALLOW_CLONE",
+            "shallow clone cannot determine release tags or full commit history; fetch full history and tags first",
+        )
     status = git(root, "status", "--porcelain", "--untracked-files=normal")
     if status:
         lines = [line for line in status.splitlines() if line.strip()]
@@ -410,8 +416,8 @@ def evaluate_evidence_checklist(root: Path) -> dict[str, Any]:
                 "id": "wired-qualification",
                 "issue": "#188",
                 "scope": "jetson+phone",
-                "status": "PRESENT",
-                "detail": res.stdout.strip(),
+                "status": "VALID_FORMAT_UNBOUND",
+                "detail": f"valid format, not bound to this commit ({res.stdout.strip()})",
             })
         else:
             reason = res.stdout.strip() or res.stderr.strip() or "check_wired.py failed"
@@ -447,8 +453,8 @@ def evaluate_evidence_checklist(root: Path) -> dict[str, Any]:
                 "id": "wireless-qualification",
                 "issue": "#187 / #186",
                 "scope": "jetson+phone",
-                "status": "PRESENT",
-                "detail": res.stdout.strip(),
+                "status": "VALID_FORMAT_UNBOUND",
+                "detail": f"valid format, not bound to this commit ({res.stdout.strip()})",
             })
         else:
             status_note = f"manifest status={raw_status!r}; " if raw_status else ""
@@ -466,9 +472,9 @@ def evaluate_evidence_checklist(root: Path) -> dict[str, Any]:
         "id": "installed-jetson-and-readiness",
         "issue": "#191 / #195 / #196",
         "scope": "jetson+phone",
-        "status": "PRESENT" if readiness_doc.is_file() else "MISSING",
+        "status": "MANUAL_REVIEW" if readiness_doc.is_file() else "MISSING",
         "detail": (
-            "docs/READINESS.md present"
+            "docs/READINESS.md exists but has no automated checker; manual verification required"
             if readiness_doc.is_file()
             else "docs/READINESS.md absent; installed Jetson E2E (#191), GPU matrix (#85), "
             "higher video profiles (#79), and managed/audio/nav handoff (#269, #235, #430) "
@@ -648,11 +654,19 @@ def render_text_report(
     lines.extend([
         "",
         f"Readiness: {readiness}",
-        "Manual actions (never run by this script):",
-        f"   git tag -a {ver['tag']} -m \"Android Auto Receiver {ver['tag']}\" {ver['head_commit']}",
-        f"   git push origin {ver['tag']}",
-        f"   sha256sum {artifacts['primary_package']} > {artifacts['checksum_file']}",
     ])
+    if evidence["release_ready"]:
+        lines.extend([
+            "Manual actions (never run by this script):",
+            f"   git tag -a {ver['tag']} -m \"Android Auto Receiver {ver['tag']}\" {ver['head_commit']}",
+            f"   git push origin {ver['tag']}",
+            f"   sha256sum {artifacts['primary_package']} > {artifacts['checksum_file']}",
+        ])
+    else:
+        lines.append(
+            "WARNING: NOT READY — do not tag or publish until all missing/unbound evidence "
+            "and open pre-release items are resolved."
+        )
     return "\n".join(lines) + "\n"
 
 

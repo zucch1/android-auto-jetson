@@ -30,6 +30,7 @@ COPY_DIRS = (
     "tools/provenance",
     "tools/qualification",
     "tools/release",
+    "tools/tls",
 )
 COPY_FILES = (
     "PROVENANCE.md",
@@ -53,6 +54,20 @@ def git_init_and_commit(repo: Path, message: str = "initial commit") -> None:
         res = run(args, cwd=repo)
         if res.returncode != 0:
             raise RuntimeError(f"{' '.join(args)} failed: {res.stdout}{res.stderr}")
+
+
+def tree_snapshot(root: Path) -> dict[str, str]:
+    """Return {rel_path: sha256} for all non-.git regular files in root."""
+    snap: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if ".git" in path.parts or not path.is_file():
+            continue
+        snap[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return snap
+
+
+def blob_oid(data: bytes) -> str:
+    return hashlib.sha1(b"blob " + str(len(data)).encode("ascii") + b"\0" + data).hexdigest()
 
 
 def make_scratch_repo(base: Path) -> Path:
@@ -123,6 +138,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn("[MISSING] wireless-qualification", out)
             self.assertIn("[OPEN] historical-key-counsel", out)
             self.assertIn("[OPEN] old-local-key-copies-cleanup", out)
+            self.assertIn("WARNING: NOT READY", out)
+            self.assertNotIn("git tag -a", out)
 
             # Dry run must leave git state completely untouched.
             self.assertEqual(run(["git", "status", "--porcelain"], cwd=repo).stdout.strip(), "")
@@ -133,6 +150,36 @@ class ReleaseWorkflowTests(unittest.TestCase):
             strict = run([str(PREPARE_SH), "--dry-run", "--strict-evidence", "--root", str(repo)])
             self.assertNotEqual(strict.returncode, 0)
             self.assertIn("EVIDENCE_INCOMPLETE", strict.stderr)
+
+    def test_empty_readiness_doc_stays_manual_review_not_present(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aa-rel-") as tmp:
+            repo = make_scratch_repo(Path(tmp))
+            (repo / "docs/READINESS.md").write_text("", encoding="utf-8")
+            run(["git", "add", "docs/READINESS.md"], cwd=repo)
+            run(["git", "commit", "-q", "-m", "add empty readiness doc"], cwd=repo)
+
+            res = run([str(PREPARE_SH), "--dry-run", "--json", "--root", str(repo)])
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(res.stdout)
+            by_id = {item["id"]: item for item in data["evidence"]["qualification_evidence"]}
+            self.assertEqual(by_id["installed-jetson-and-readiness"]["status"], "MANUAL_REVIEW")
+            self.assertFalse(data["evidence"]["release_ready"])
+
+    def test_dry_run_fails_on_shallow_clone(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aa-rel-") as tmp:
+            tmp_path = Path(tmp)
+            origin = make_scratch_repo(tmp_path)
+            (origin / "EXTRA.txt").write_text("second commit\n", encoding="utf-8")
+            run(["git", "add", "EXTRA.txt"], cwd=origin)
+            run(["git", "commit", "-q", "-m", "second commit"], cwd=origin)
+
+            shallow = tmp_path / "shallow"
+            clone = run(["git", "clone", "--depth=1", f"file://{origin}", str(shallow)])
+            self.assertEqual(clone.returncode, 0, clone.stderr)
+
+            res = run([str(PREPARE_SH), "--dry-run", "--root", str(shallow)])
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("SHALLOW_CLONE", res.stderr)
 
     def test_dry_run_fails_on_dirty_tree(self) -> None:
         with tempfile.TemporaryDirectory(prefix="aa-rel-") as tmp:
@@ -369,6 +416,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertFalse(json.loads(dry.stdout)["patch_checks"]["aasdk-googletest.patch"]["applies_cleanly"])
 
+            before = tree_snapshot(repo)
             apply_res = run([
                 sys.executable, "-B", str(UPDATE_DEPS_PY),
                 "--component", "aasdk",
@@ -378,7 +426,200 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 "--apply",
             ])
             self.assertNotEqual(apply_res.returncode, 0)
-            self.assertIn("PATCH_CONFLICT", apply_res.stderr)
+            self.assertEqual(tree_snapshot(repo), before)
+
+    def test_update_deps_refuses_dirty_tree_and_oaa_failure_leaves_tree_identical(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="aa-rel-") as tmp:
+            tmp_path = Path(tmp)
+            repo = make_scratch_repo(tmp_path)
+            upstream = tmp_path / "upstream-oaa"
+            (upstream / "oaa").mkdir(parents=True)
+            (upstream / "LICENSE").write_text("MIT\n", encoding="utf-8")
+            (upstream / "README.md").write_text("# OAA\n", encoding="utf-8")
+            # Symlink inside included oaa/*.proto subset must fail extraction cleanly.
+            (upstream / "oaa/bad.proto").symlink_to("LICENSE")
+            git_init_and_commit(upstream, "bad symlink in oaa")
+            bad_sha = run(["git", "rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+
+            before = tree_snapshot(repo)
+            fail = run([
+                sys.executable, "-B", str(UPDATE_DEPS_PY),
+                "--component", "oaa",
+                "--commit", bad_sha,
+                "--upstream-repo", str(upstream),
+                "--root", str(repo),
+                "--apply",
+            ])
+            self.assertNotEqual(fail.returncode, 0)
+            self.assertIn("UNSUPPORTED_OBJECT", fail.stderr)
+            self.assertEqual(tree_snapshot(repo), before)
+
+            # Dirty tree must be refused before doing any work.
+            (repo / "PROVENANCE.md").write_text("dirty\n", encoding="utf-8")
+            dirty = run([
+                sys.executable, "-B", str(UPDATE_DEPS_PY),
+                "--component", "oaa",
+                "--commit", bad_sha,
+                "--upstream-repo", str(upstream),
+                "--root", str(repo),
+                "--apply",
+            ])
+            self.assertNotEqual(dirty.returncode, 0)
+            self.assertIn("DIRTY_WORKTREE", dirty.stderr)
+
+    def test_update_deps_aasdk_reapply_with_dotfile_sanitization_and_tls_patch_failure(self) -> None:
+        """Exercise AASDK --apply with a synthetic upstream containing a dotfile and sanitized files."""
+        with tempfile.TemporaryDirectory(prefix="aa-rel-") as tmp:
+            tmp_path = Path(tmp)
+            repo = make_scratch_repo(tmp_path)
+
+            # Build a small synthetic upstream AASDK using the real CMakeLists.txt so
+            # deps/patches/aasdk-googletest.patch applies cleanly, plus a dotfile and
+            # synthetic (non-real) credential files.
+            upstream = tmp_path / "upstream-aasdk"
+            (upstream / "cert").mkdir(parents=True)
+            (upstream / "src/Messenger").mkdir(parents=True)
+            cmake_bytes = (repo / "third_party/aasdk/CMakeLists.txt").read_bytes()
+            (upstream / "CMakeLists.txt").write_bytes(cmake_bytes)
+            (upstream / ".gitignore").write_text("build/\n*.o\n", encoding="utf-8")
+
+            syn_crt = b"SYNTHETIC-TEST-CERT-NOT-REAL\n"
+            syn_key = b"SYNTHETIC-TEST-KEY-NOT-REAL\n"
+            syn_readme_orig = b"# Upstream cert readme (synthetic)\n"
+            syn_readme_san = b"# Sanitized cert readme (HU_KEY_PATH only)\n"
+            syn_cryptor_orig = b"// SPDX-License-Identifier: GPL-3.0-or-later\nconst char* k = \"SYNTHETIC-EMBEDDED-KEY\";\n"
+            syn_cryptor_san = b"// SPDX-License-Identifier: GPL-3.0-or-later\n// sanitized HU_KEY_PATH loader\n"
+
+            (upstream / "cert/headunit.crt").write_bytes(syn_crt)
+            (upstream / "cert/headunit.key").write_bytes(syn_key)
+            (upstream / "cert/README.md").write_bytes(syn_readme_orig)
+            (upstream / "src/Messenger/Cryptor.cpp").write_bytes(syn_cryptor_orig)
+            git_init_and_commit(upstream, "synthetic aasdk")
+            sha = run(["git", "rev-parse", "HEAD"], cwd=upstream).stdout.strip()
+            tree_oid = run(["git", "rev-parse", f"{sha}^{{tree}}"], cwd=upstream).stdout.strip()
+            ls_tree = subprocess.check_output(["git", "-C", str(upstream), "ls-tree", "-r", "-l", sha])
+            archive = subprocess.check_output(["git", "-C", str(upstream), "archive", "--format=tar", sha])
+            listing_sha = hashlib.sha256(ls_tree).hexdigest()
+            archive_sha = hashlib.sha256(archive).hexdigest()
+
+            # Point the scratch repo's vendored AASDK + provenance + TLS patch at this synthetic baseline.
+            shutil.rmtree(repo / "third_party/aasdk")
+            (repo / "third_party/aasdk/cert").mkdir(parents=True)
+            (repo / "third_party/aasdk/src/Messenger").mkdir(parents=True)
+            (repo / "third_party/aasdk/CMakeLists.txt").write_bytes(cmake_bytes)
+            (repo / "third_party/aasdk/.gitignore").write_text("build/\n*.o\n", encoding="utf-8")
+            (repo / "third_party/aasdk/cert/README.md").write_bytes(syn_readme_san)
+            (repo / "third_party/aasdk/src/Messenger/Cryptor.cpp").write_bytes(syn_cryptor_san)
+            (repo / "third_party/provenance/aasdk.ls-tree").write_bytes(ls_tree)
+
+            # Update TLS patch recipe to target our synthetic sanitized Cryptor.cpp.
+            tls_recipe = {
+                "schema": "aa-locked-source-patch/1",
+                "files": [
+                    {
+                        "path": "src/Messenger/Cryptor.cpp",
+                        "original_sha256": hashlib.sha256(syn_cryptor_san).hexdigest(),
+                        "replace": [
+                            {"old": "HU_KEY_PATH loader", "new": "HU_KEY_PATH patched loader"}
+                        ],
+                    }
+                ],
+            }
+            tls_patch_path = repo / "deps/patches/aasdk-tls-credentials.patch"
+            tls_patch_path.write_text(json.dumps(tls_recipe, indent=2) + "\n", encoding="utf-8")
+            tls_patch_sha = hashlib.sha256(tls_patch_path.read_bytes()).hexdigest()
+
+            # Update inventory.py with the synthetic AASDK source + sanitization digests.
+            inv_py = repo / "tools/provenance/inventory.py"
+            inv_text = inv_py.read_text(encoding="utf-8")
+            for old_s, new_s in (
+                ("9bf6adf933665dee26532201719fac14a047ccf1", sha),
+                ("19fbb172a1f7390e4f6618018029de8b7f10c3b0", tree_oid),
+                ("9327631eeae914a72eee8aa59aa639d07ec655b7b2e1fd90a4aafd367fd4521a", listing_sha),
+                ("45ad6cc4fd9fe202fa4e83c98bcc214f11b7332e", blob_oid(syn_crt)),
+                ("85b5043a09b1ba9464f745e6917bdbaa2bc582fe48cb727a7787c1a832a773e4", hashlib.sha256(syn_crt).hexdigest()),
+                ("c2b2666a80217d4c1d64d8a9fe85ac39a62016ce", blob_oid(syn_key)),
+                ("9e837a172a1eef5b05cda9df9d086753639648a17f76c2c939bcbd094aa972f2", hashlib.sha256(syn_key).hexdigest()),
+                ("429467a2d8b89609dd1e9029d24672832bc51a01", blob_oid(syn_readme_orig)),
+                ("73f7d67eadd4619276d655a4597529e14c9be79d27994bfb2d2f67b27e3c3bcd", hashlib.sha256(syn_readme_orig).hexdigest()),
+                ("0e19ca804e43a4dc42ba033f235ddcbd70f14c2c", blob_oid(syn_readme_san)),
+                ("33b985853b7743f93aa57102ad2698eddb1ef9200284a71b0dd92c90da30ee2a", hashlib.sha256(syn_readme_san).hexdigest()),
+                ("71c679ff32e1c457925a201beb4a17fd96d05bd2", blob_oid(syn_cryptor_orig)),
+                ("af6d9f58d135229a0ef1de3a09caf59b32a3cf064c0198d4a82626ca2fc2be9d", hashlib.sha256(syn_cryptor_orig).hexdigest()),
+                ("cce822d47b7ee11e8806478d7f10cd01aa3ee1b9", blob_oid(syn_cryptor_san)),
+                ("6c895a8ea672225bb750ee6cc2d19add84fdc66f5f5fbe3393ef271372f7b4b7", hashlib.sha256(syn_cryptor_san).hexdigest()),
+            ):
+                inv_text = inv_text.replace(old_s, new_s)
+            inv_py.write_text(inv_text, encoding="utf-8")
+
+            # Update manifest.json, manifest.lock, check_manifest.py, and regenerate inventory.json.
+            manifest_path = repo / "deps/manifest.json"
+            m_text = manifest_path.read_text(encoding="utf-8")
+            m_text = m_text.replace("9bf6adf933665dee26532201719fac14a047ccf1", sha)
+            m_text = m_text.replace("78f570189bf504e7323b28cbfa5159b6f16d722a3c547ad3a0f9bdc12a9ca111", archive_sha)
+            manifest_path.write_text(m_text, encoding="utf-8")
+            lock_path = repo / "deps/manifest.lock"
+            lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
+            lock_doc["manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+            lock_doc["source_commits"]["aasdk"] = sha
+            lock_doc["tls_patch_sha256"] = tls_patch_sha
+            lock_path.write_text(json.dumps(lock_doc, indent=2) + "\n", encoding="utf-8")
+
+            cm_path = repo / "tools/deps/check_manifest.py"
+            cm_text = cm_path.read_text(encoding="utf-8")
+            for old_s, new_s in (
+                ("9bf6adf933665dee26532201719fac14a047ccf1", sha),
+                ("78f570189bf504e7323b28cbfa5159b6f16d722a3c547ad3a0f9bdc12a9ca111", archive_sha),
+                ("1c0c02d505d07ccb8b5ce101523a676a6304e83f8cbe2ed25a71b332098448cf", tls_patch_sha),
+            ):
+                cm_text = cm_text.replace(old_s, new_s)
+            cm_path.write_text(cm_text, encoding="utf-8")
+
+            regen = subprocess.check_output([sys.executable, "-B", str(inv_py), str(repo)])
+            (repo / "third_party/provenance/inventory.json").write_bytes(regen)
+            run(["git", "add", "-A"], cwd=repo)
+            run(["git", "commit", "-q", "-m", "synthetic aasdk baseline"], cwd=repo)
+
+            # 1. Successful re-apply of the same AASDK commit with dotfile + sanitized files.
+            ok = run([
+                sys.executable, "-B", str(UPDATE_DEPS_PY),
+                "--component", "aasdk",
+                "--commit", sha,
+                "--upstream-repo", str(upstream),
+                "--root", str(repo),
+                "--apply",
+                "--json",
+            ])
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertTrue((repo / "third_party/aasdk/.gitignore").is_file())
+            self.assertFalse((repo / "third_party/aasdk/gitignore").exists())
+            self.assertFalse((repo / "third_party/aasdk/cert/headunit.crt").exists())
+            self.assertFalse((repo / "third_party/aasdk/cert/headunit.key").exists())
+            self.assertEqual((repo / "third_party/aasdk/src/Messenger/Cryptor.cpp").read_bytes(), syn_cryptor_san)
+            self.assertEqual((repo / "third_party/aasdk/cert/README.md").read_bytes(), syn_readme_san)
+
+            # 2. TLS patch failure must fail cleanly and leave the working tree byte-identical.
+            tls_recipe["files"][0]["replace"][0]["old"] = "NONEXISTENT_TEXT"
+            tls_patch_path.write_text(json.dumps(tls_recipe, indent=2) + "\n", encoding="utf-8")
+            bad_tls_sha = hashlib.sha256(tls_patch_path.read_bytes()).hexdigest()
+            lock_doc["tls_patch_sha256"] = bad_tls_sha
+            lock_path.write_text(json.dumps(lock_doc, indent=2) + "\n", encoding="utf-8")
+            cm_path.write_text(cm_path.read_text(encoding="utf-8").replace(tls_patch_sha, bad_tls_sha), encoding="utf-8")
+            run(["git", "add", "-A"], cwd=repo)
+            run(["git", "commit", "-q", "-m", "break tls patch"], cwd=repo)
+
+            before_tls_fail = tree_snapshot(repo)
+            tls_fail = run([
+                sys.executable, "-B", str(UPDATE_DEPS_PY),
+                "--component", "aasdk",
+                "--commit", sha,
+                "--upstream-repo", str(upstream),
+                "--root", str(repo),
+                "--apply",
+            ])
+            self.assertNotEqual(tls_fail.returncode, 0)
+            self.assertIn("TLS_PATCH_CONFLICT", tls_fail.stderr)
+            self.assertEqual(tree_snapshot(repo), before_tls_fail)
 
 
 if __name__ == "__main__":

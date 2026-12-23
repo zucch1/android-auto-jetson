@@ -70,7 +70,14 @@ that pushes Git tags or publishes GitHub releases.
        and [SECURITY.md](../SECURITY.md)).
      - Cleanup of any old local copies of the removed head-unit credential
        outside Git.
+     - Both `#194` items are hard-coded `OPEN` in
+       [tools/release/prepare.py](../tools/release/prepare.py), so reaching
+       `READY` (and passing `--strict-evidence`) requires resolving them and
+       editing `prepare.py` to remove those open entries.
    - Host and CI passes are never Jetson or phone qualification evidence.
+     Wired/wireless manifests whose format validates are still reported as
+     `VALID_FORMAT_UNBOUND` (not bound to `HEAD`) and `docs/READINESS.md`
+     requires manual review.
 
 5. Stage release notes and provenance output locally if desired:
 
@@ -121,13 +128,16 @@ hex commit SHA. Branches, tags, `HEAD`, and abbreviated SHAs are rejected.
      --apply
    ```
 
-   `--apply` updates the vendored tree (for OAA, only `LICENSE`, `README.md`,
-   and `oaa/**/*.proto`; never `analysis/`, `captures/`, or `research/`),
-   refreshes `third_party/provenance/<component>.ls-tree`, updates the pin
-   anchors in `tools/provenance/inventory.py`, `deps/manifest.json`,
-   `deps/manifest.lock`, and `tools/deps/check_manifest.py`, regenerates
+   `--apply` requires a clean working tree, stages the complete candidate in a
+   temporary directory (preserving sanitized AASDK files and failing before
+   writing if upstream changed their originals), checks all patches, refreshes
+   `third_party/provenance/<component>.ls-tree`, updates the pin anchors in
+   `tools/provenance/inventory.py`, `deps/manifest.json`, `deps/manifest.lock`,
+   and `tools/deps/check_manifest.py`, regenerates
    `third_party/provenance/inventory.json` via `tools/provenance/inventory.py`,
-   and runs both `tools/deps/check_manifest.py` and `tools/provenance/check.py`.
+   and verifies with `tools/deps/check_manifest.py`, `tools/provenance/check.py`,
+   and `tools/tls/scan.py` before copying anything into the working tree.
+   `PROVENANCE.md` is updated manually in step 5.
 
 4. **AASDK-specific rules:**
    - Never edit pristine vendored build logic in place; keep build-stage
