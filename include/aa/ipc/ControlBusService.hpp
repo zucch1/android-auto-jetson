@@ -6,6 +6,7 @@
 #include <aa/ipc/ControlService.hpp>
 
 #include <cstdint>
+#include <chrono>
 #include <functional>
 #include <memory>
 
@@ -51,6 +52,8 @@ public:
         bool wired_margins_next_session{};
         DayNightSettings* day_night{};
         ResourceProofHooks* resource_proof_hooks{nullptr};
+        // Defaults to the steady clock. Tests stop it to hold back the timed revocation retries.
+        std::function<std::chrono::steady_clock::time_point()> clock{};
     };
 
     // Connects to the session bus (DBUS_SESSION_BUS_ADDRESS), owns the

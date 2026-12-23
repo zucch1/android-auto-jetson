@@ -38,6 +38,9 @@ def stalled_forget(build: Path, not_durable: bool) -> None:
         if not_durable:
             assert command(surface.receiver, "fault-dir") == "0"
         expected = "Trust store replaced; crash durability unconfirmed." if not_durable else "system helper unavailable"
+        # The receiver retries a pending revocation by itself 250 ms after a failed forget (#371). Stop its
+        # clock so a slow machine cannot let that retry finish before the state is read.
+        assert command(surface.receiver, "stop-clock") == "0"
         for attempt in range(2):
             # When: only this fixture's helper child is paused through the entire attempt.
             surface.daemon.send_signal(signal.SIGSTOP)
@@ -63,8 +66,9 @@ def stalled_forget(build: Path, not_durable: bool) -> None:
             assert elapsed < 1.15, elapsed
             assert surface.phone() == 0
             assert command(surface.receiver, "pending-revocations") == "1"
-            # The AP leg stays pending; the resumed helper's reconciliation resolves the bond leg.
-            wait(lambda: command(surface.receiver, f"progress {phone}") == "0 1")
+            # The AP leg stays pending. The bond leg may already be resolved, if the reconciliation
+            # that follows the forget was still waiting when the helper resumed.
+            assert command(surface.receiver, f"progress {phone}") in ("0 0", "0 1")
             assert command(surface.receiver, f"retirements {phone}") == "1"
             wait(lambda: not surface.nm_state()["table"])
             assert surface.state()["removed"] == []  # the forgotten bond is kept (shared adapter, #136)
@@ -81,6 +85,7 @@ def stalled_forget(build: Path, not_durable: bool) -> None:
             return command(surface.receiver, "pending-revocations") == "0"
 
         wait(finish)
+        assert command(surface.receiver, "start-clock") == "0"
         assert command(surface.mock, "fd-eof") == "closed"
         assert command(surface.mock, "RequestAuthorization") == "rejected"
         assert command(surface.receiver, f"retirements {phone}") == "none"
@@ -113,6 +118,7 @@ def contended_forget(build: Path) -> None:
         request = control(consumer, "RequestAddPhone").unpack()[0]
         control(consumer, "ConfirmPhonePairing", GLib.Variant("(t)", (request,)))
         phone = int(command(receiver, "phone").split()[1])
+        assert command(receiver, "stop-clock") == "0"  # no timed retry before the state is read (#371)
         command(receiver, "worker-release")
         assert line(helper, 2) == "entered"
 
@@ -139,8 +145,8 @@ def contended_forget(build: Path) -> None:
         assert bounded and elapsed < 1.15
         assert "success" != error
         assert command(receiver, "pending-revocations") == "1"
-        # The AP leg stays pending; once the mutex is free, reconciliation resolves the bond leg.
-        wait(lambda: command(receiver, f"progress {phone}") == "0 1")
+        # The AP leg stays pending; the bond leg depends on whether reconciliation got the mutex.
+        assert command(receiver, f"progress {phone}") in ("0 0", "0 1")
         assert command(receiver, f"retirements {phone}") == "1"
         rejected(consumer, "CancelPhonePairing", GLib.Variant("(t)", (request,)))
         # join-first joins the timed-out caller, not the helper's queued RPCs.

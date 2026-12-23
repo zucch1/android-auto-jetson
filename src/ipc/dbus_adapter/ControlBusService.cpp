@@ -133,7 +133,7 @@ struct ControlBusService::Impl final {
     Impl(ControlServiceConfig config, Deps deps)
         : pairing_ids(deps.pairing_ids), phones(deps.phones),
           service(std::move(config), ControlServiceDeps{credentials, emitter, pairing_ids, phones, deps.confirmation,
-                                             {}, std::move(deps.session_active), deps.projection_policy,
+                                             std::move(deps.clock), std::move(deps.session_active), deps.projection_policy,
                                              std::move(deps.stop_legacy_projection), deps.content_margins,
                                              deps.wired_margins_next_session, deps.day_night,
                                              deps.resource_proof_hooks}),
