@@ -1469,6 +1469,7 @@ template <typename RoundTrip>
         baseline = h.transport.sent_count();
         return true;
     };
+    EXPECT_FALSE(audio.playout_started());
     const auto change_chunk = static_cast<std::uint64_t>(burst_change_s * 1'000'000'000LL / kChunkNs);
     for (std::uint64_t k = 0;; ++k) {
         auto released = (k / burst) * burst + burst - 1;
@@ -1514,6 +1515,7 @@ template <typename RoundTrip>
     if (!replay.failure) { (void)service(); }
     replay.max_unacked_held = audio.max_unacked_held();
     replay.playout_offset = audio.current_playout_offset().count();
+    EXPECT_EQ(audio.playout_started(), !completions->empty());
     replay.capped_holds = media.video.capped_holds();
     for (std::size_t i = 1; i < completions->size(); ++i) {
         const auto& a = (*completions)[i - 1];

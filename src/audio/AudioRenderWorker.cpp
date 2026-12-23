@@ -339,6 +339,11 @@ std::chrono::nanoseconds AudioRenderWorker::current_playout_offset() const {
     return std::chrono::nanoseconds{playout_writes_.empty() ? 0 : playout_writes_.back().end_offset};
 }
 
+bool AudioRenderWorker::playout_started() const {
+    std::lock_guard lock(playout_mutex_);
+    return write_in_flight_ || !playout_writes_.empty();
+}
+
 std::optional<std::uint64_t> AudioRenderWorker::take_media_mapping() {
     std::lock_guard lock(playout_mutex_);
     auto& m = media_mapping_;

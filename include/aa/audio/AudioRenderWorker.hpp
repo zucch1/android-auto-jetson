@@ -125,6 +125,11 @@ public:
     // up to 19 ms on the A26 capture), so only the mean is meaningful. Any
     // thread; takes only the playout lock.
     [[nodiscard]] std::optional<std::uint64_t> take_media_mapping();
+    // Whether a playout write started since the history was last cleared, a
+    // blocked one included. take_media_mapping() stays absent for longer: its
+    // first interval has nothing to follow on from. Any thread; takes only the
+    // playout lock.
+    [[nodiscard]] bool playout_started() const;
     static constexpr std::uint32_t kMinMappedWrites = 3;
     static constexpr std::int64_t kMappedPhoneJumpNs = 40'000'000;
     static constexpr std::int64_t kMaxMappedOffsetMoveNs = 10'000'000;
