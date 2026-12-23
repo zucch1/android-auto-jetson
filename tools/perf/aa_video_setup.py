@@ -65,13 +65,28 @@ class Evidence:
                 "presented_paths": sorted(self.paths)}
 
 
+def normalized(record: object) -> dict:
+    """``record`` in the shape the result schemas accept, whatever it was."""
+    raw = record if isinstance(record, dict) else {}
+
+    def names(key: str) -> list[str]:
+        values = raw.get(key)
+        return [str(value) for value in values] if isinstance(values, list) else []
+    return {"name": raw["name"] if isinstance(raw.get("name"), str) else "unknown",
+            "negotiated_profiles": names("negotiated_profiles"),
+            "presented_paths": names("presented_paths")}
+
+
 def gap(record: object, name: str) -> str | None:
     """Why ``record`` does not prove a run of setup ``name``; None when it does."""
-    setup = SETUPS[name]
-    if not isinstance(record, dict) or record.get("name") != name:
-        return "setup"
-    if record.get("negotiated_profiles") != [setup.profile]:
+    setup = SETUPS.get(name)
+    if setup is None:
+        return "unknown"
+    seen = normalized(record)
+    if seen["name"] != name:
+        return "missing" if record is None else "mismatch"
+    if seen["negotiated_profiles"] != [setup.profile]:
         return "profile"
-    if setup.video_path is not None and record.get("presented_paths") != [setup.video_path]:
+    if setup.video_path is not None and seen["presented_paths"] != [setup.video_path]:
         return "path"
     return None

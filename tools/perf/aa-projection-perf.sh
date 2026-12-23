@@ -12,7 +12,8 @@
 #   Every live stage needs --drive-smoke RESULT (or AA_DRIVE_SMOKE) and
 #   --phone-serial SERIAL (or AA_PHONE_SERIAL): a passing
 #   tools/wired-qa/aa_drive_smoke.py result from that same phone, attached on
-#   --port, for the same binaries and the default configuration (#137).
+#   --port, for the same binaries and video setup (#137).
+#   Optional --video-setup gpu-1080p60 (default: default), as in that smoke.
 #   Every live stage drives the moving-map workload and needs --media-uri URI
 #   and --media-component PKG/ACTIVITY (the player the cleanup stops and
 #   verifies; optional --media-type, --geo-uri): media for the whole stage,
@@ -106,6 +107,7 @@ MEDIA_COMPONENT="${AA_MEDIA_COMPONENT:-}"
 GEO_URI="${AA_GEO_URI:-}"
 VIDEO_PACING=0
 VIDEO_SETUP=default
+video_setup_args=()  # what the reporter must find proven; empty for the default setup
 DIAGNOSTIC_TIMING=0
 AUDIO_MAX_UNACKED=""
 VIDEO_MAX_UNACKED=""
@@ -113,7 +115,7 @@ VIDEO_MAX_UNACKED=""
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
 
 usage() {
-    sed -n '6,20p' "$0"
+    sed -n '6,22p' "$0"
     exit 2
 }
 
@@ -183,7 +185,9 @@ while (($# > 0)); do
                 echo "usage error: --video-setup must be default or gpu-1080p60" >&2
                 exit 2
             fi
-            VIDEO_SETUP="$2"; shift 2 ;;
+            VIDEO_SETUP="$2"; video_setup_args=()
+            if [[ "$2" != default ]]; then video_setup_args=(--video-setup "$2"); fi
+            shift 2 ;;
         --diagnostic-timing) DIAGNOSTIC_TIMING=1; shift ;;
         --audio-max-unacked|--video-max-unacked)
             require_value "$@"
@@ -464,7 +468,7 @@ if [[ -n "$CAPTURE" ]]; then
     set +e
     "$PY" -B "$REPORTER" --capture "$CAPTURE" --out "$OUT" \
         --duration-requested "${DURATION:-}" --capture-sha256 "$capture_sha" \
-        --now "${NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+        --now "${NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" "${video_setup_args[@]}"
     rc=$?
     set -e
     if [[ "$rc" == "4" ]]; then
@@ -902,7 +906,8 @@ fi
 capture_sha="$(sha256sum "$capture_file" | cut -d' ' -f1)"
 
 report_args=(--live --capture "$capture_file" --out "$OUT" --duration-requested "$DURATION"
-    --capture-sha256 "$capture_sha" --now "${NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}")
+    --capture-sha256 "$capture_sha" --now "${NOW:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+    "${video_setup_args[@]}")
 if [[ -s "$prov_file" ]]; then
     report_args+=(--provenance "$prov_file")
 fi

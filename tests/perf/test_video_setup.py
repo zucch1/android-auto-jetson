@@ -71,10 +71,14 @@ def collect(root: Path, profile=(1920, 1080, 60), path="gpu_zero_copy", **setup)
     return capture, commands
 
 
-def blocked_on(record: dict) -> str:
-    doc = v3_fixture.result({**v3_fixture.v3(60), "video_setup": record}, live=True)
-    assert doc["video_setup"] == record
-    return doc["blocked_on"] or ""
+def result(capture_fields: dict, requested: str | None = None) -> dict:
+    return reporter.build_result({**v3_fixture.v3(60), **capture_fields}, duration_requested=None,
+                                 now="2026-12-23T00:00:00Z", capture_path=None, capture_sha256=None,
+                                 requested_setup=requested)
+
+
+def blocked_on(record: object, requested: str | None = GPU) -> str:
+    return result({"video_setup": record}, requested)["blocked_on"] or ""
 
 
 def test_the_collector_launches_the_setup_and_records_its_proof() -> None:
@@ -100,11 +104,18 @@ def test_a_stage_without_the_setups_proof_is_blocked() -> None:
     for reason, record in (("path", {**PROVEN, "presented_paths": ["gpu_zero_copy", "software"]}),
                            ("path", {**PROVEN, "presented_paths": []}),
                            ("profile", {**PROVEN, "negotiated_profiles": []}),
-                           ("unknown", {**PROVEN, "name": "other"})):
+                           ("mismatch", {**PROVEN, "name": "other"}), ("missing", None),
+                           ("mismatch", []), ("mismatch", {}), ("mismatch", {**PROVEN, "name": []})):
         blocked = blocked_on(record)
         assert f"run_evidence:video_setup_{reason}" in blocked, (record, blocked)
-    for malformed in (None, [], {}, {**PROVEN, "name": []}):
-        assert reporter._video_setup_gap(malformed) == "unknown", malformed
+        # The document itself stays valid: build_result checks it against its schema.
+        assert "run_evidence:video_setup_" in blocked_on(record, None), record
+
+
+def test_a_requested_setup_must_be_in_the_capture() -> None:
+    assert result({})["verdict"] == "PASS"  # a default stage
+    assert result({"video_setup": PROVEN}, GPU)["verdict"] == "PASS"
+    assert result({}, GPU)["blocked_on"] == "unavailable_metric:run_evidence:video_setup_missing"
 
 
 def test_the_result_schemas_know_the_record() -> None:
@@ -162,6 +173,16 @@ def test_the_launcher_gates_on_the_setup_and_forwards_it() -> None:
         admitted = stage("--video-setup", GPU)
         assert "drive smoke: PASS" in admitted.stderr, admitted.stderr
         assert f"--video-setup '{GPU}'" in log.read_text()
+        # The stand-in's capture proves no setup, so the stage is BLOCKED, live or replayed.
+        assert admitted.returncode == 3, admitted.stdout + admitted.stderr
+        doc = json.loads((root / "result.json").read_text(encoding="utf-8"))
+        assert "run_evidence:video_setup_missing" in doc["blocked_on"], doc["blocked_on"]
+        replay = ["bash", str(launcher_fixture.SHELL), "--mode", "wired", "--capture",
+                  str(launcher_fixture.NOMINAL), "--out", str(root / "replay.json")]
+        for extra, code in (([], 0), (["--video-setup", GPU], 3)):
+            done = subprocess.run([*replay, *extra], capture_output=True, text=True, timeout=60,
+                                  check=False)
+            assert done.returncode == code, (extra, done.stdout, done.stderr)
         assert stage("--video-setup", "4k").returncode == 2
 
 

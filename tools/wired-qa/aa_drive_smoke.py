@@ -1119,7 +1119,12 @@ def analyze_dir(out: Path) -> dict:
     evidence = video_setup.Evidence()
     for event in (*receiver_events, *display_events):
         evidence.observe(event)
-    result["video_setup"] = evidence.record(run.get("video_setup", video_setup.DEFAULT))
+    setup_name = run.get("video_setup", video_setup.DEFAULT)
+    result["video_setup"] = evidence.record(setup_name)
+    if setup_name != video_setup.DEFAULT and result["verdict"] == "PASS":
+        gap = video_setup.gap(result["video_setup"], setup_name)
+        if gap is not None:  # the drive measured something else
+            result.update(verdict="BLOCKED", blocked_on="video_setup_" + gap)
     # Report-only pacing evidence (#283): never alters verdict or criteria.
     pacing_enabled = run.get("video_pacing_enabled")
     if isinstance(pacing_enabled, bool):

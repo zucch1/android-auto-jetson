@@ -383,7 +383,8 @@ def _build_record(capture: dict) -> dict:
 def build_result(capture: dict, *, duration_requested: str | None, now: str,
                  capture_path: str | None, capture_sha256: str | None,
                  provenance_override: dict | None = None,
-                 blocked_on_override: str | None = None) -> dict:
+                 blocked_on_override: str | None = None,
+                 requested_setup: str | None = None) -> dict:
     if not isinstance(capture, dict):
         raise ContractError("capture must be a JSON object")
     if capture.get("schema") not in RESULT_FOR_CAPTURE:
@@ -632,10 +633,6 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
                     or (name in ("receiver_exit_code", "display_exit_code") and type(value) is not int)
                     or (name in ("video_units", "audio_chunks") and value <= 0)):
                 unavailable.append("run_evidence:" + name)
-        if "video_setup" in capture:
-            gap = _video_setup_gap(capture["video_setup"])
-            if gap is not None:
-                unavailable.append("run_evidence:video_setup_" + gap)
         if "observed_duration_seconds" not in capture:
             unavailable.append("run_evidence:observed_duration_seconds")
         if signed_contract:
@@ -698,6 +695,14 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
     unavailable.extend("provenance:" + name for name in provenance_gaps)
     if provenance_numeric_errors:
         unavailable.append("invalid_telemetry")
+
+    # A setup the caller asked for, or the capture names, must be proven, live or
+    # replayed. A default stage asks for none and its capture names none.
+    if requested_setup is not None or "video_setup" in capture:
+        gap = video_setup.gap(capture.get("video_setup"), requested_setup
+                              or video_setup.normalized(capture["video_setup"])["name"])
+        if gap is not None:
+            unavailable.append("run_evidence:video_setup_" + gap)
 
     blocked_on: str | None = None
     if violations:
@@ -778,7 +783,7 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         "build": build,
     }
     if "video_setup" in capture:
-        result["video_setup"] = capture["video_setup"]
+        result["video_setup"] = video_setup.normalized(capture["video_setup"])
     if signed_contract:
         result["av_contract"] = av_block
         result["workload"] = _workload_record(capture.get("workload"), window)
@@ -1145,12 +1150,6 @@ def _drag_gap(raw: dict, window: Window | None) -> float | None:
     return max_drag_gap_s(raw.get("drag_t_ns"), window.start_ns, window.end_ns)
 
 
-def _video_setup_gap(record: object) -> str | None:
-    name = record.get("name") if isinstance(record, dict) else None
-    known = isinstance(name, str) and name in video_setup.SETUPS
-    return video_setup.gap(record, name) if known else "unknown"
-
-
 def _workload_record(raw: object, window: Window | None) -> dict:
     """The result's workload record. For moving-map every evidence field is present;
     a missing or malformed one is recorded as not proven (0 drags, not started,
@@ -1221,6 +1220,8 @@ def _cli(argv: list[str]) -> int:
     parser.add_argument("--now", default=None, help="override generated_at_utc (determinism/tests)")
     parser.add_argument("--blocked-on", default=None,
                          help="force a BLOCKED verdict with this reason (pre-run prerequisites)")
+    parser.add_argument("--video-setup", choices=video_setup.SETUPS, default=None,
+                        help="the setup the caller asked for: a capture that does not prove it is BLOCKED")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--thermal-policy", type=thermal_policy_option,
                         help="thermal policy (strict-all-zones)")
@@ -1261,6 +1262,7 @@ def _cli(argv: list[str]) -> int:
             capture_sha256=args.capture_sha256,
             provenance_override=provenance_override,
             blocked_on_override=args.blocked_on,
+            requested_setup=args.video_setup,
         )
     except (ContractError, CoverageError) as exc:
         print(f"contract violation: {exc}", file=sys.stderr)

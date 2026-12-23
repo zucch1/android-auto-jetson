@@ -447,9 +447,9 @@ drive smoke, the soak chain and `aa-projection-perf.sh` offers the phone
 
 - A smoke admits only stages of its own setup.
 - The smoke and stage results carry `video_setup`: the profiles the phone
-  negotiated and the paths that presented frames. A smoke without that proof is
-  refused as `drive_smoke_video_setup_unproven`; a stage without it is
-  `BLOCKED run_evidence:video_setup_profile` or `..._path`.
+  negotiated and the paths that presented frames. Without that proof the smoke is
+  `BLOCKED video_setup_profile` or `..._path`, the gate refuses its record, and a
+  stage is `BLOCKED run_evidence:video_setup_*`.
 - The programs run with explicit options, so this qualifies the video path and
   profile. It does not test how the control API's `automatic` picks them.
 
