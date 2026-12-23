@@ -336,6 +336,41 @@ def test_clean_run_evidence_passes_and_counts_live_records() -> None:
     assert doc["verdict"] == "PASS", (doc["violations"], doc["blocked_on"])
 
 
+def test_event_losses_published_across_cutoff_count_through_first_reading() -> None:
+    # The worker releases its lock before logging a discard or bypass.
+    discard = '{"event":"audio_stop_discarded","role":3,"chunks":1}'
+    bypass = '{"event":"audio_stall_bypass","phase":"begin","at_ns":990}'
+    for key, event in (("audio_stop_discards", discard), ("audio_stall_dropouts", bypass)):
+        for stamp in (1_050, 1_100):
+            for records in ((at(event, stamp), BOUNDARY), (BOUNDARY, at(event, stamp))):
+                found = feed(windowed(frozen=True), IN_WINDOW_LATENESS, *records)
+                assert found["proven"][key] == 1, found
+                assert judged(capture("wireless", audio_gate=found))["verdict"] == "FAIL"
+                assert judged(capture("wired", audio_gate=found))["verdict"] == "PASS"
+        # Out-of-order teardown after the earliest boundary is outside the gate.
+        found = feed(windowed(), reading(1_200), at(event, 1_101), BOUNDARY)
+        assert judged(capture("wireless", audio_gate=found))["verdict"] == "PASS", found
+
+
+def test_periodic_breach_survives_incomplete_boundary() -> None:
+    for field, value in (("playout_underruns", 2), ("frames_caught_up", 480),
+                         ("playout_overflows", 1), ("frames_trimmed", 48), ("audio_latency_ms", 301)):
+        key = COUNTERS.get(field, gate.LATENESS)
+        for tail in ((), (reading(drop=field),), (reading(**{field: "bad"}),)):
+            found = feed(windowed(), reading(900, **{field: value}), *tail)
+            assert key in found["uncertain"], found
+            assert found["proven"][key] == (1 if field == "frames_caught_up" else value), found
+            doc = judged(capture("wireless", audio_gate=found))
+            assert doc["verdict"] == "FAIL" and violation(doc, METRIC[key]), found
+            assert judged(capture("wired", audio_gate=found))["verdict"] == "PASS"
+
+
+def test_overflow_events_and_lifetime_counts_are_overlapping_proof() -> None:
+    overflow = at(PROOF["audio_playout_overflows"][0], 950)
+    found = feed(windowed(), reading(900, playout_overflows=2), overflow, reading(playout_overflows=2))
+    assert found["proven"]["audio_playout_overflows"] == 2, found
+
+
 def test_window_end_reading_certifies_the_final_interval() -> None:
     # #417 review round 6 (Sol, pullrequestreview-6317244417). P1: 248 ms read
     # in the window, but the window-end reading's lifetime peak is 310 ms: the

@@ -62,23 +62,10 @@ def counter(value: object) -> int | None:
     return value
 
 
-# --- Monotonic gate evidence (#417 review round 3) --------------------------
-#
-# One mechanism for every wireless audio clause. The collector keeps, per
-# counter, a proven value (a lower bound: what well-formed in-window records
-# prove) and whether any doubtful record (no emission time, malformed value,
-# lost media telemetry) left it uncertain. Every counter starts uncertain
-# (unobserved) and is observed only by the receiver's media_timing reading at
-# or after the window end (#417 review round 6). Its lifetime totals are
-# authoritative for every counter it carries (trims, catch-ups, overflows,
-# underruns, the lateness peak): the certified value is the larger of the
-# in-window proof and the reading's total, so the final interval counts toward
-# the stage. A counter it lacks stays uncertain. For the per-event loss
-# records it has no total for (stall bypasses, stop discards), the reading
-# proves the audio telemetry ran through the window, so no record in it means
-# none happened.
-# A doubt never lowers a proven value, so once records prove a FAIL clause no
-# later record can turn it into BLOCKED or PASS. ``clause`` judges each one.
+# Wireless evidence runs through the first media_timing emitted at or after
+# the cutoff. Every valid field contributes proof, but only that reading
+# establishes coverage. Missing coverage or doubtful telemetry can block a
+# pass, never undo a proven breach.
 UNDERRUNS = "audio_playout_underruns"
 LATENESS = "audio_latency_ms"
 EVIDENCE_KEYS: Final = (*(name for name, _ in LOSS_COMPONENTS), UNDERRUNS, LATENESS)
@@ -94,6 +81,9 @@ class Evidence:
 
     def __init__(self) -> None:
         self.proven: dict[str, int | float] = {key: 0 for key in EVIDENCE_KEYS}
+        # Events and lifetime totals can describe the same losses. Keep
+        # independent counts so a late event cannot inflate a lifetime peak.
+        self.events: dict[str, int] = {}
         self.observed: set[str] = set()
         self.doubted: set[str] = set()
 
@@ -105,7 +95,8 @@ class Evidence:
         self.proven[key] = max(self.proven[key], value)
 
     def add(self, key: str, amount: int = 1) -> None:
-        self.proven[key] += amount
+        self.events[key] = self.events.get(key, 0) + amount
+        self.peak(key, self.events[key])
 
     def observe(self, *keys: str) -> None:
         self.observed.update(keys)
@@ -115,6 +106,7 @@ class Evidence:
 
     def copy(self) -> "Evidence":
         other = Evidence()
+        other.events = dict(self.events)
         other.proven, other.observed, other.doubted = dict(self.proven), set(self.observed), set(self.doubted)
         return other
 
