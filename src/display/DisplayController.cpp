@@ -2,7 +2,7 @@
 #include <aa/display/Display.hpp>
 #include <aa/ipc/IdrRecovery.hpp>
 
-#include <map>
+#include "PresentationDeadlines.hpp"
 #include <utility>
 
 namespace aa::display {
@@ -154,23 +154,17 @@ struct DisplayController::Impl final {
 
     // #85 PR 7: each decode session is a stream generation for the presenter.
     std::uint64_t stream_generation{};
-    // Decoder output may reorder, coalesce or omit submissions. Keep only
-    // deadlines, bounded like the decoder's correlation table. A missing
-    // entry (including eviction) cannot authorize a stale presentation.
-    std::map<std::uint64_t, std::uint32_t> budgets{};
+    PresentationDeadlines deadlines{};
     void begin_stream() {
-        budgets.clear();
+        deadlines.clear();
         frames.on_video_stream(++stream_generation);
     }
 
     void on_decoded(const consumer::DecodedFrame& frame) {
-        const auto entry = budgets.extract(frame.frame);
-        if (entry.empty()) { return; }
-        const auto budget = entry.mapped();
-        if (budget) {
-            const auto ns = static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(now().time_since_epoch()).count());
-            if (ns > frame.timestamp_ns && ns - frame.timestamp_ns > budget) { return; }
+        const auto ns = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now().time_since_epoch()).count());
+        if (!deadlines.present(frame, ns, [this](std::string line) { emit_diagnostic(std::move(line)); })) {
+            return;
         }
         ++frames_presented;
         frames.on_frame(frame);
@@ -186,6 +180,7 @@ struct DisplayController::Impl final {
     }
 
     void release_media() noexcept {
+        deadlines.clear();
         pending_unit.reset();
         saw_video_unit = false;
         profile_reopen_pending = false;
@@ -345,6 +340,12 @@ core::Result<void> DisplayController::start_projection(const ipc::VideoSocketPat
     }
     auto connected = ipc::connect_video_consumer(
         video_socket, ipc::VideoClientOptions{{.presentation_deadlines = true}, ipc::current_uid(), Milliseconds{5000}});
+    if (!connected && connected.error().code() == ErrorCode::transport_closed) {
+        // A pre-1.18 receiver closes after reading the opt-in. Retry the
+        // handshake once with the legacy offer, keeping the same session.
+        connected = ipc::connect_video_consumer(
+            video_socket, ipc::VideoClientOptions{{}, ipc::current_uid(), Milliseconds{5000}});
+    }
     if (!connected.has_value()) {
         if (session) session->close();
         impl_->rollback_projection_start();
@@ -522,8 +523,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
             impl_->active_caps = profile;
             impl_->configure_receive_buffer(*impl_->video, impl_->active_caps);
         }
-        impl_->budgets.emplace(unit.frame, unit.presentation_budget_ns);
-        if (impl_->budgets.size() > 512) { impl_->budgets.erase(impl_->budgets.begin()); }
+        impl_->deadlines.submit(unit.frame, unit.presentation_budget_ns);
         const auto submitted = impl_->session->submit(unit);
         if (!submitted.has_value()) {
             if (submitted.error().code() != ErrorCode::ipc_queue_full) {

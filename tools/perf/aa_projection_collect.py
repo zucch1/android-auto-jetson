@@ -591,6 +591,7 @@ class EventParser:
         # Peak/cumulative values of in-window records read after the cutoff,
         # merged into the frozen metrics at the end (never into live state).
         self.late_values: dict[str, float | int] = {}
+        self.withheld = 0
         self._source: str | None = None
         # Wireless: the receiver's launch on the monotonic clock, for startup_ms
         # from its session_state_changed -> active diagnostic (mono_ns).
@@ -1185,6 +1186,14 @@ class EventParser:
         # evidence independently of the frozen signed-pair reducers.
         if self.receiver_log is not None and self._source == self.receiver_log:
             self._role_offset_record(event, envelope)
+        # One terminal record per withheld picture, including across display
+        # restarts. Count in-window records even when read in the final poll.
+        if envelope in ("video_withheld", "video_zero_copy_disposition") and event.get("disposition") == "withheld":
+            stamp = aa_log_integrity.emit_ns(event)
+            if self.cutoff_ns is None or (stamp is not None and stamp <= self.cutoff_ns):
+                self.withheld += 1
+            elif stamp is None:
+                self.late_targets.add("frame_drops")
         # Before the generic cutoff rules: the gate evidence applies its own.
         self._gate_record(event, envelope)
         if self.cutoff_ns is not None and not self._admit_after_cutoff(event, envelope, kind):
@@ -1874,6 +1883,10 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             continue
         prior = events.get(target)
         events[target] = value if prior is None else max(prior, value)
+    # Add to the receiver's cumulative count only after merging late values.
+    # Missing receiver evidence must remain missing.
+    if events.get("frame_drops") is not None:
+        events["frame_drops"] += parser.withheld
     # Wireless audio gate evidence (#186): proven bounds and doubts, read to the end.
     events["audio_gate"] = parser.gate_evidence()
     if parser.late_targets:

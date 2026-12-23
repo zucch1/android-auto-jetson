@@ -29,7 +29,7 @@ FRAME = 100 * MS
 SAMPLE_COST = 400 * MS  # poll -> t_ns, as measured on the Jetson (#266)
 ACTIVE = 1 * SECOND
 STAMPED = ("audio_write_completed", "media_timing", "decode_stats", "video_sent", "audio_chunks",
-           "audio_catch_up", "audio_stall_bypass")
+           "audio_catch_up", "audio_stall_bypass", "video_withheld", "video_zero_copy_disposition")
 
 
 def frame(index: int, skew_ms: int = 10) -> list[tuple[str, int, dict]]:
@@ -271,6 +271,19 @@ def test_tail_values_count_at_their_emission_time() -> None:
             events = capture["events"]
             assert (events["audio_latency_ms"], events["frame_drops"], events["audio_catch_up_frames"]) == (
                 100, 0, 0), (mode, after, events)
+
+
+def test_withheld_pictures_add_to_drops_only_inside_the_window() -> None:
+    withheld = {"event": "video_withheld", "disposition": "withheld", "frames_withheld": 1}
+    zero = withheld | {"event": "video_zero_copy_disposition", "frames_withheld": 2}
+    for mode in END:
+        capture = run(mode, extra={-150 * MS: ("receiver", {"event": "decode_stats", "frame_drops": 4}),
+                                   -100 * MS: ("display", withheld), -50 * MS: ("display", zero),
+                                   MS: ("display", zero)},
+                      edit=lambda log, at, r: r if r["event"] != "decode_stats" or r["frame_drops"]
+                      or at < END[mode] - 150 * MS else None)
+        assert capture["invalid_telemetry"] == []
+        assert capture["events"]["frame_drops"] == 6
 
 
 def test_after_window_pairs_stay_out() -> None:

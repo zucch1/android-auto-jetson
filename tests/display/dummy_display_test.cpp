@@ -49,6 +49,7 @@
 #include <QQuickWindow>
 
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1677,7 +1678,7 @@ TEST(DummyDisplayContractControl, SecondConsumerRejectedAndViewportRoundTrips) {
         << "rejected registrant must not keep (or queue) its proposed name";
 }
 
-void render_replay(bool with_gap) {
+void render_replay(bool with_gap, bool legacy = false) {
     // Given: a live service export, the display consumer and a replay stream
     // served over the task-22 video channel from the checked fixture.
     auto service = ServiceHarness::start();
@@ -1690,11 +1691,16 @@ void render_replay(bool with_gap) {
     RecordingFrameTarget recorder{};
     TeeFrameTarget tee(widget, recorder);
     int helper_opens = 0;
+    auto config = test_config("Render");
+    std::vector<std::string> withheld;
+    config.on_diagnostic = [&](std::string line) {
+        if (line.find("video_withheld") != std::string::npos) { withheld.push_back(std::move(line)); }
+    };
     auto controller = DisplayController::attach(
         DisplayController::Deps{client.value(), counting_factory(&helper_opens,
                                                                  helper_decode_sessions()),
                                 tee},
-        test_config("Render"));
+        config);
     ASSERT_TRUE(controller.has_value());
 
     const auto units = fixture_units();
@@ -1708,11 +1714,25 @@ void render_replay(bool with_gap) {
     ASSERT_TRUE(server.has_value());
     std::atomic<bool> feeder_ok{true};
     std::thread feeder([&] {
+        if (legacy) {
+            // As in 1.17, send valid server limits before rejecting DPL1.
+            pollfd ready{server.value().native_handle(), POLLIN, 0};
+            ASSERT_EQ(::poll(&ready, 1, 5000), 1);
+            const int fd = ::accept(ready.fd, nullptr, nullptr);
+            ASSERT_GE(fd, 0);
+            std::array<std::uint8_t, aa::ipc::kLimitsRecordBytes> record{};
+            aa::ipc::encode_limits_record(record, {});
+            EXPECT_EQ(::send(fd, record.data(), record.size(), MSG_NOSIGNAL), 32);
+            EXPECT_EQ(::recv(fd, record.data(), record.size(), 0), 32);
+            ::close(fd);
+            EXPECT_NE(record[24], 0);
+        }
         auto producer = server.value().accept_consumer(Milliseconds{10000});
         if (!producer.has_value()) {
             feeder_ok.store(false);
             return;
         }
+        EXPECT_EQ(producer.value().limits().presentation_deadlines, !legacy);
         for (std::size_t index = 0; index < units.size(); ++index) {
             auto sent = producer.value().send_access_unit(aa::ipc::VideoSendRequest{
                 static_cast<std::uint64_t>(index),
@@ -1743,6 +1763,8 @@ void render_replay(bool with_gap) {
     // the channel metadata and the correct dimensions.
     EXPECT_EQ(controller.value().frames_presented(), expected);
     EXPECT_TRUE(feeder_ok.load());
+    ASSERT_EQ(withheld.size(), units.size() - expected);
+    if (with_gap) { EXPECT_NE(withheld.back().find(R"("frames_withheld":20)"), std::string::npos); }
     EXPECT_EQ(helper_opens, 1);
     ASSERT_EQ(recorder.records.size(), expected);
     for (std::size_t index = 0; index < recorder.records.size(); ++index) {
@@ -1770,6 +1792,10 @@ TEST(DummyDisplayContractRender, ReplayFixtureRendersThroughHelperAndChannel) {
 
 TEST(DummyDisplayContractRender, ExpiredPicturesDecodeWithoutReachingTheWidget) {
     render_replay(true);
+}
+
+TEST(DummyDisplayContractRender, RetriesARejectedDeadlineOfferWithLegacyLimits) {
+    render_replay(false, true);
 }
 
 TEST(DummyDisplayContractRender, PathAndRefusalReportsRetryWithoutAnotherDecoderOpen) {

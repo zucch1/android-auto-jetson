@@ -3420,6 +3420,21 @@ TEST(WiredReceiver, PhonePacingReleasesFramesPastTheirSlotAtOnce) {
     EXPECT_EQ(f.outlet.late_releases(), 1U);
 }
 
+TEST(VideoContentClock, PairedDeliveryConfirmsASustainedLateStep) {
+    VideoContentClock clock;
+    const auto frame = [&](int n, int delay) {
+        const auto phone = 1'000'000 + n * 16'667;
+        (void)clock.map(static_cast<std::uint64_t>(phone),
+                        static_cast<std::int64_t>(phone + delay) * 1000, 0, true);
+    };
+    for (int n = 0; n < 60; ++n) { frame(n, 0); }
+    for (int n = 60; n < 66; n += 2) {
+        frame(n, 350'000);
+        frame(n + 1, 350'000 - 16'667);
+    }
+    EXPECT_EQ(clock.stats().resets, 1U);
+}
+
 TEST(WiredReceiver, Run4GapPreservesDependentPictures) {
     using namespace std::chrono_literals;
     constexpr std::byte delta[]{std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x41}, std::byte{1}};

@@ -887,7 +887,7 @@ Sent by both sides immediately after `SO_PEERCRED` passes (32 bytes, big-endian)
 | `presentation_deadlines` | `24` | `4` | Server sends zero. Consumer sends zero (legacy) or `0x44504c31` (DPL1) to accept presentation deadlines. |
 | `reserved_0` | `28` | `4` | Reserved (`u32 = 0`). |
 
-Contract 1.18.0 adds optional presentation deadlines. A consumer opting in must decode each AU in order but withhold the picture if monotonic time at presentation handoff exceeds `timestamp_ns` plus the nonzero budget. A zero budget imposes no deadline. A deadline applies to the whole picture even when it spans fragments. The receiver derives it from the later of covered audio playout and the applied video hold plus 80 ms. Legacy consumers retain pre-decode expiry and keyframe recovery. Upgrade the receiver first since older servers reject nonzero reserved words.
+Contract 1.18.0 adds optional presentation deadlines. A consumer opting in must decode each AU in order but withhold the picture if monotonic time at presentation handoff exceeds `timestamp_ns` plus the nonzero budget. A zero budget imposes no deadline. A deadline applies to the whole picture even when it spans fragments. The receiver derives it from the later of covered audio playout and the applied video hold plus 80 ms. Legacy consumers retain pre-decode expiry and keyframe recovery. For DPL1 only, the server confirms acceptance with a separate four-byte ASCII `DPL1` record after both limits records and before any fragments. Earlier receivers send their limits then close on the nonzero reserved word. On EOF during this handshake the reference display reconnects once with zero at offset 24. Other failures propagate. Legacy connections have no acknowledgement.
 
 #### Video Fragment Header Layout
 

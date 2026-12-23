@@ -239,7 +239,7 @@ newline-delimited JSON event stream:
 | --- | --- |
 | receiver RSS / CPU | `/proc/<pid>/status` (`VmRSS`), `/proc/<pid>/stat` (utime+stime over the sampling interval) |
 | thermal state | `/sys/class/thermal/thermal_zone*/{temp,type}` |
-| frame drops | receiver `decode_stats.frame_drops`: run-cumulative observed outlet AU drops admitted through the measurement cutoff; shutdown-only final flush excluded |
+| frame drops | receiver `decode_stats.frame_drops`: run-cumulative observed outlet AU drops plus one per display picture withheld at presentation handoff through the measurement cutoff; shutdown-only final flush excluded |
 | decode timing | matched `video_decode_completed` local submit-entry / I420-copy completion events |
 | IPC | correlated `video_ipc_send` / `video_ipc_receive` endpoints; consumed payload bytes over measured consumer window |
 | A/V sync | peak absolute schedule-to-completion latency difference of concurrent `video_presented` / `audio_write_completed` events; audio completes at `presented_ns` (#60, owner-approved 2026-11-08: when the chunk starts playing, max(handoff, its slot on the sink's clock from the element's position query)). Receivers on this contract log the key on every write, `null` when the sink gave no slot; a whole legacy log without the key keeps the `completed_ns` handoff. A `null`/malformed value, or a run mixing writes with and without the key, invalidates A/V rather than mixing endpoints |

@@ -134,11 +134,13 @@ private:
                 // corroborate a new phase. Keep the mapping suspect until
                 // the burst clears or ordinary cadence confirms the step.
                 const bool catching_up = !early && arrival_delta_ns <= delta_ns / 2;
-                if (catching_up || offset < c.offset - kPhaseToleranceNs ||
+                if (offset < c.offset - kPhaseToleranceNs ||
                     offset > c.offset + kPhaseToleranceNs) {
                     c.offset = offset;
                     c.samples = 1;
-                } else if (++c.samples == 3) {
+                } else if (!catching_up && ++c.samples == 3) {
+                    // Count the first arrival of each pair. Its queued
+                    // partner neither confirms nor erases that evidence.
                     return Continuity::phase_change;
                 }
                 return Continuity::suspect;
