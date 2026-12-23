@@ -305,6 +305,9 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME release_workflow_tests COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
         -s "${CMAKE_SOURCE_DIR}/tests/release" -v)
     set_tests_properties(release_workflow_tests PROPERTIES TIMEOUT 120)
+    add_test(NAME readiness_checker_tests COMMAND "${Python3_EXECUTABLE}" -B -m unittest discover
+        -s "${CMAKE_SOURCE_DIR}/tests/readiness" -v)
+    set_tests_properties(readiness_checker_tests PROPERTIES TIMEOUT 120)
 endif()
 
 # Last, after every module has created its executables (TlsHardening is after
