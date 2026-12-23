@@ -245,14 +245,18 @@ TEST_F(HelperConfirmation, MissingHelperKeepsRequiredApPending) {
     EXPECT_EQ(unavailable.pending_revocations(), 1U);
 }
 TEST_F(HelperConfirmation, FullPendingTableRejectsBeforeStoreMutation) {
+    // Fixed clock: a slow disk must not let a background retry (due after 250 ms) add a forget.
+    const auto fixed = std::chrono::steady_clock::now();
+    ipc::ControlService timed{{1000}, {credentials, events, ids, phones, &bridge, [fixed] { return fixed; }}};
+    ASSERT_TRUE(timed.register_consumer(caller, name));
     bridge.ap = Error{ErrorCode::helper_unavailable};
     for (int index = 0; index < 256; ++index) {
         const auto phone = store.approve(trust::OpaqueIdentity{"pending-" + std::to_string(index)}); ASSERT_TRUE(phone);
-        EXPECT_FALSE(control.forget_phone(caller, phone.value()));
+        EXPECT_FALSE(timed.forget_phone(caller, phone.value()));
     }
-    EXPECT_EQ(control.pending_revocations(), 256U);
+    EXPECT_EQ(timed.pending_revocations(), 256U);
     const auto retained = store.approve(trust::OpaqueIdentity{"retained"}); ASSERT_TRUE(retained);
-    const auto full = control.forget_phone(caller, retained.value()); ASSERT_FALSE(full);
+    const auto full = timed.forget_phone(caller, retained.value()); ASSERT_FALSE(full);
     EXPECT_EQ(full.error().code(), ErrorCode::ipc_queue_full);
     ASSERT_EQ(store.phones().size(), 1U); EXPECT_EQ(store.phones().front().phone_id, retained.value());
     EXPECT_EQ(bridge.forgets, 256);
