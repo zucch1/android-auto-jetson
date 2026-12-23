@@ -144,8 +144,8 @@ completeness.
 ### Measurement cutoff versus terminal diagnostics
 
 Immediately after `VideoMeasurements.finish(last_sample)`, before the receiver
-grace wait, termination or final log drain, the collector snapshots all exported
-event measurements: scalars, counters, startup timing and `helper_rss_mb: null`,
+grace wait, termination or final log drain, the collector snapshots the ordinary
+event measurements, including scalars, counters, startup timing and `helper_rss_mb: null`,
 plus invalid-measurement markers and all `video_telemetry`. Samples, sealed video
 evidence and progress retain their existing semantics. An event first consumed
 after this cutoff cannot change measurements, even if its completion timestamp
@@ -159,10 +159,29 @@ are reduced over the active window separately.
 
 Terminal `err` records, crashes, actual exit status, early exit, unexpected
 display death and unsuccessful bounded cleanup remain genuine failure information
-through cleanup. Raw shutdown logs retain numbers for diagnostics only; a final
-shutdown flush is not eligible measurement input. A pre-cutoff budget breach
-still yields FAIL. Shutdown-only over-budget numbers change neither measurements
-nor verdict, but a genuine failure can still make the verdict FAIL.
+through cleanup. Shutdown records leave the frozen measurements unchanged.
+
+The **wireless audio gate** has a separate evidence window. It includes every
+source from the start through the first `media_timing` emitted at or after the
+measurement cutoff, inclusive. The collector uses `emit_ns` to order records
+even when the final drain reads them out of order. Stall bypasses use their
+own `at_ns` when present. The worker timestamps the transition before releasing
+its lock, so a bypass can count even if published after the closing reading.
+A malformed `at_ns` leaves stall evidence uncertain.
+
+A stop discard with an explicit null `role` comes from worker shutdown. It
+counts through the measurement cutoff only, even if shutdown produces the
+closing reading. Role-specific discards count through that reading. They carry
+no occurrence time, so a discard committed before cutoff but published after
+the closing reading can still escape detection. Conversely, a role-specific
+discard during the interval from cutoff to the reading can fail the stage.
+
+Every valid event and periodic reading contributes a lower bound. Lifetime
+totals include startup. The gate takes the larger of the event count and the
+cumulative peak where they overlap. Only the closing reading establishes
+coverage. A missing or malformed field leaves its counter uncertain, and
+without the reading all counters remain uncertain. A proven breach still
+fails the stage. Otherwise incomplete evidence blocks it.
 
 Missing RSS/CPU/thermal or any video stream yields BLOCKED/INCOMPLETE, without
 adding throughput/FPS/thermal/decode budgets. Definite measured budget breaches
@@ -229,7 +248,7 @@ newline-delimited JSON event stream:
 | audio stall dropouts (informational) | `audio_stall_bypass` `phase:"end"` events with outcome `write_returned` or `sink_reopened`: sink stalls survived by dropping audio (#60), and the `dropped` + `discarded` + `partial` chunks every ended stall cost (`partial`: some frames reached the sink before the rest was cancelled); in-flight chunks the blocked write fully delivered are reported as `rendered`, not lost |
 | audio catch-up loss (raw totals, v3/v4; a proven event fails the wireless gate) | `audio_catch_up` events (#154): the receiver dropped a placement backlog in one run because the run would have played more than the configured catch-up watermark (`--audio-catch-up-watermark-ms`; `0`, the default, disables catch-up, and 90 ms is only an example) behind its arrival (typically the phone's burst after a sink stall). Each record carries the render worker's running totals over the receiver's life, `events_lifetime` and `frames_lifetime` (output-rate frames removed beyond the ordinary bounded drift trim; that 5 ms-per-run allowance is not included), which survive a sink reopen (`frames_total` restarts there) and restore any earlier record the rate-limited media log dropped. `audio_catch_up_events` / `audio_catch_up_frames` are the newest record's totals and `audio_catch_up_ms` is those frames as duration at the logged `rate`. A `media_telemetry_dropped` notice after the newest catch-up record (a lost record no later one restores), a malformed record, or a catch-up record or notice cut off mid-line makes all three null: unknown, never undercounted. The totals freeze at the measurement cutoff, but the receiver reports a drop only with a later media record, possibly as it stops: a positive notice (or cut-off record) read only in the collector's final poll after the receiver exits also nulls the frozen totals. Only a drop the receiver never reports (killed before its next media record) cannot be seen. Never counted as an `audio_stall_*` dropout. These raw totals are informational and wired runs never gate them. On wireless, a proven catch-up counts toward `audio_loss_sources` and fails the stage, and wireless export requires zero events, frames and ms (`tools/qualification/results.py`); a v3 capture recorded before the event existed reports null |
 | unrecovered audio stalls (informational) | `audio_stall_bypass` ends with any other outcome (`reopen_failed`, `stopped`), plus a bypass still open when the capture ends |
-| wireless audio gate evidence (v3/v4, `events.audio_gate`; #186, #417) | `aa_audio_gate.Evidence`: for each gate counter (stall dropouts and unrecovered stalls, catch-ups, playout overflows, stop discards, trimmed frames, playout underruns, write lateness) a **proven** lower bound and whether it is **uncertain**. Sources: `audio_stall_bypass` (each begin is a dropout, an end other than `write_returned`/`sink_reopened` is unrecovered), `audio_catch_up` and `audio_playout_underrun` (their lifetime counts, which restore a record the media log lost), `audio_playout_overflow` and `audio_stop_discarded` (per record), `media_timing.frames_trimmed` (the lifetime trim total: drift head trims on the legacy arrival model and overflow cuts) and any `audio_latency_ms`. Only well-formed records stamped inside the window prove anything, whenever they are read (the evidence never freezes, so a record read in the final poll still counts). A record without `emit_ns`, a malformed value, or a positive `media_telemetry_dropped` notice only marks the counter uncertain, and a doubt never lowers a proven value. `media_timing` is periodic (every 50 chunks), so every counter starts uncertain (unobserved) and is observed only by the **window-end reading**, the earliest `media_timing` emitted at or after the window end. Its lifetime totals are authoritative for every counter it carries (`frames_trimmed`, `frames_caught_up`, `playout_overflows`, `playout_underruns` and the `audio_latency_ms` peak): the certified value is the larger of the in-window proof and the reading's total. The baseline is the receiver's launch, so anything between the window end and the reading counts toward the stage, erring toward FAIL. A counter the reading lacks, or carries malformed, stays uncertain. Stall bypasses and stop discards have no total there: the reading proves the receiver's media log ran past the window end, so no such record inside it is an observed zero. Without the reading every counter stays uncertain. The report judges every wireless clause with `aa_audio_gate.clause`: a proven breach is FAIL whatever else is unknown, otherwise uncertain is BLOCKED, otherwise PASS. None of this enters `invalid_telemetry`, and wired verdicts never read it. A capture without the block is all uncertain, which BLOCKS a wireless stage |
+| wireless audio gate evidence (v3/v4, `events.audio_gate`) | Each counter has a proven lower bound and an uncertainty flag. See [measurement cutoff](#measurement-cutoff-versus-terminal-diagnostics). Every `media_timing` contributes `frames_trimmed`, `frames_caught_up` (positive proves at least one catch-up), `playout_overflows` and `playout_underruns`. Any record can carry the `audio_latency_ms` peak. Catch-up and underrun events carry lifetime counts. Overflow and stop discard events count individually. Each stall bypass begin counts as a dropout, and an end other than `write_returned` or `sink_reopened` counts as unrecovered. The closing reading establishes coverage for stalls and stop discards by its presence. Unstamped records, malformed values and lost telemetry add uncertainty. A missing block leaves all counters uncertain. Wired verdicts ignore this block. |
 | crashes | receiver exit status (non-zero, or death before the window ends) |
 
 A metric with no source in the current build stays `null`. The wired receiver
