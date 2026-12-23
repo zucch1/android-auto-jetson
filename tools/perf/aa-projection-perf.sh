@@ -105,6 +105,7 @@ MEDIA_TYPE="${AA_MEDIA_TYPE:-}"
 MEDIA_COMPONENT="${AA_MEDIA_COMPONENT:-}"
 GEO_URI="${AA_GEO_URI:-}"
 VIDEO_PACING=0
+VIDEO_SETUP=default
 DIAGNOSTIC_TIMING=0
 AUDIO_MAX_UNACKED=""
 VIDEO_MAX_UNACKED=""
@@ -175,6 +176,14 @@ while (($# > 0)); do
         --geo-uri) require_value "$@"; GEO_URI="$2"; shift 2 ;;
         --allow-unoptimized-build) ALLOW_UNOPTIMIZED=1; shift ;;
         --video-pacing) VIDEO_PACING=1; shift ;;
+        --video-setup)
+            require_value "$@"
+            # The names in tools/perf/aa_video_setup.py; both values are safe in the remote command.
+            if [[ ! "$2" =~ ^(default|gpu-1080p60)$ ]]; then
+                echo "usage error: --video-setup must be default or gpu-1080p60" >&2
+                exit 2
+            fi
+            VIDEO_SETUP="$2"; shift 2 ;;
         --diagnostic-timing) DIAGNOSTIC_TIMING=1; shift ;;
         --audio-max-unacked|--video-max-unacked)
             require_value "$@"
@@ -617,6 +626,7 @@ if ! smoke_reason="$("$PY" -B "$TOOL_DIR/../wired-qa/aa_drive_smoke.py" check \
         --record "${DRIVE_SMOKE:-/nonexistent}" \
         --receiver-sha256 "$receiver_sha" --display-sha256 "$display_sha" \
         --phone-serial "$verified_serial" --transport "$MODE" ${PHONE_ID:+--phone-id "$PHONE_ID"} \
+        --video-setup "$VIDEO_SETUP" \
         "${smoke_ap_args[@]}")"; then
     smoke_reason="${smoke_reason:-drive_smoke_missing}"
     blocked_result "$smoke_reason" "$build_type_known" "$BUILD_DIR" "$ALLOW_UNOPTIMIZED"
@@ -637,7 +647,7 @@ root = pathlib.Path(sys.argv[1])
 collector = (root / "aa_projection_collect.py").read_text()
 print("import sys, types")
 for name in ("aa_measurement_coverage", "aa_video_measurements", "aa_build_guard", "aa_moving_map",
-             "aa_log_integrity", "aa_transport", "aa_video_pacing", "aa_audio_gate",
+             "aa_log_integrity", "aa_transport", "aa_video_pacing", "aa_video_setup", "aa_audio_gate",
              "aa_av_contract", "aa_av_same_content"):
     source = (root / (name + ".py")).read_text()
     print("module = types.ModuleType(" + repr(name) + ")")
@@ -772,7 +782,7 @@ timeout -k "$SSH_KILL_GRACE_S" "$collector_timeout" ssh "${SSH_OPTS[@]}" "$HOST"
         ${verified_serial:+--phone-serial '${verified_serial}'} \
         --workload moving-map --media-uri '${MEDIA_URI}' ${MEDIA_TYPE:+--media-type '${MEDIA_TYPE}'} \
         ${MEDIA_COMPONENT:+--media-component '${MEDIA_COMPONENT}'} ${GEO_URI:+--geo-uri '${GEO_URI}'} \
-        --transport '${MODE}' ${PHONE_ID:+--phone-id '${PHONE_ID}'} \
+        --transport '${MODE}' ${PHONE_ID:+--phone-id '${PHONE_ID}'} --video-setup '${VIDEO_SETUP}' \
         ${AP_INTERFACE:+--ap-interface '${AP_INTERFACE}'} ${AP_CHANNEL:+--ap-channel '${AP_CHANNEL}'} \
         ${STARTUP_TIMEOUT_SECONDS:+--startup-timeout-seconds '${STARTUP_TIMEOUT_SECONDS}'} \
         --run-file '${RUN_FILE}' --state-dir '${REMOTE_STATE}'${video_pacing_remote}${diagnostic_timing_remote} \

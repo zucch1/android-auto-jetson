@@ -792,6 +792,33 @@
         "harness_launch_to_active"
       ]
     },
+    "video_setup": {
+      "type": "object",
+      "description": "Named video setup of a non-default stage and what its logs show (aa_video_setup.py)",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "negotiated_profiles",
+        "presented_paths"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "negotiated_profiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "presented_paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "video_pacing": {
       "$ref": "#/$defs/video_pacing"
     }

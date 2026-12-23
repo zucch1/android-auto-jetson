@@ -55,6 +55,7 @@ import aa_av_contract as av_contract  # noqa: E402
 import aa_av_same_content as av_same_content  # noqa: E402
 import aa_audio_gate as audio_gate  # noqa: E402
 import aa_video_pacing as video_pacing  # noqa: E402
+import aa_video_setup as video_setup  # noqa: E402
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ, cleanup_gaps, max_drag_gap_s  # noqa: E402
 from aa_measurement_coverage import (
     CoverageError, Window, coverage_gaps, coverage_to_json, parse_capture, reduce_capture, thermal_policy_option,
@@ -631,6 +632,10 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
                     or (name in ("receiver_exit_code", "display_exit_code") and type(value) is not int)
                     or (name in ("video_units", "audio_chunks") and value <= 0)):
                 unavailable.append("run_evidence:" + name)
+        if "video_setup" in capture:
+            gap = _video_setup_gap(capture["video_setup"])
+            if gap is not None:
+                unavailable.append("run_evidence:video_setup_" + gap)
         if "observed_duration_seconds" not in capture:
             unavailable.append("run_evidence:observed_duration_seconds")
         if signed_contract:
@@ -772,6 +777,8 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         "notes": notes,
         "build": build,
     }
+    if "video_setup" in capture:
+        result["video_setup"] = capture["video_setup"]
     if signed_contract:
         result["av_contract"] = av_block
         result["workload"] = _workload_record(capture.get("workload"), window)
@@ -1136,6 +1143,12 @@ def _drag_gap(raw: dict, window: Window | None) -> float | None:
     if window is None:
         return None
     return max_drag_gap_s(raw.get("drag_t_ns"), window.start_ns, window.end_ns)
+
+
+def _video_setup_gap(record: object) -> str | None:
+    name = record.get("name") if isinstance(record, dict) else None
+    known = isinstance(name, str) and name in video_setup.SETUPS
+    return video_setup.gap(record, name) if known else "unknown"
 
 
 def _workload_record(raw: object, window: Window | None) -> dict:

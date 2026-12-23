@@ -118,6 +118,7 @@ from aa_video_measurements import DecodeEndpoint, IpcEndpoint, VideoMeasurements
 import aa_moving_map as moving_map
 import aa_transport as transport
 import aa_video_pacing as video_pacing
+import aa_video_setup as video_setup
 from aa_measurement_coverage import (
     CoverageError, STRICT_THERMAL_POLICY, Sample, ThermalZone, VideoEvidence, thermal_policy_option,
 )
@@ -626,6 +627,7 @@ class EventParser:
         self.stall_open = False
         self.stall_failed = 0
         self.video_units: int | None = None
+        self.video_setup = video_setup.Evidence()
         self.audio_chunks: int | None = None
         self.startup_ms: int | None = None
         self.invalid_telemetry: list[str] = []
@@ -1181,6 +1183,7 @@ class EventParser:
             elif any(r.get("event") in ("log_complete", "telemetry_complete") for r in records[-1:]):
                 # A record after the completion record: the log was not proven complete.
                 records.append({"event": aa_log_integrity.AFTER_COMPLETION})
+        self.video_setup.observe(event)
         # Offset intervals can straddle cutoff, so preserve their boundary
         # evidence independently of the frozen signed-pair reducers.
         if self.receiver_log is not None and self._source == self.receiver_log:
@@ -1378,6 +1381,8 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
         receiver_cmd += ["--video-socket", video_socket]
     if input_socket:
         receiver_cmd += ["--input-socket", input_socket]
+    setup = video_setup.SETUPS[getattr(args, "video_setup", video_setup.DEFAULT)]
+    receiver_cmd += setup.receiver_flags
     phone_serial = getattr(args, "phone_serial", None)
     if phone_serial and not wireless:
         # Same-phone binding at the point of use (#137): the receiver itself
@@ -1606,7 +1611,7 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
             if (parser.receiver_ready and now < deadline
                     and not early_exit and not parser.terminal_errors):
                 disp_file = open(display_log, "w", encoding="utf-8")
-                display_cmd = [args.display, "--test-only-autostart"]
+                display_cmd = [args.display, "--test-only-autostart", *setup.display_flags]
                 if workload is not None:
                     display_cmd += ["--test-only-control-stdin"]  # the map drags
                 if video_socket:
@@ -1955,6 +1960,8 @@ def collect(args: argparse.Namespace, build: dict | None = None) -> dict:
                             "drag_t_ns": [t - origin_ns for t in workload.drag_ns][:_AV_SERIES_LIMIT]}
                            if workload is not None else {"kind": "none"})
     capture["concurrent_builds"] = concurrent_builds
+    if setup.name != video_setup.DEFAULT:
+        capture["video_setup"] = parser.video_setup.record(setup.name)
     if wireless:
         ap_channel = getattr(args, "ap_channel", None)
         capture["link"] = link
@@ -1987,6 +1994,8 @@ def _cli(argv: list[str]) -> int:
                              "ap.conf is never read)")
     parser.add_argument("--ap-channel", type=int, choices=transport.AP_CHANNELS, default=None,
                         help="wireless: the AP channel ap.conf names (receiver default 36)")
+    parser.add_argument("--video-setup", choices=video_setup.SETUPS, default=video_setup.DEFAULT,
+                        help="named video setup of both programs (tools/perf/aa_video_setup.py)")
     parser.add_argument("--duration-seconds", required=True, type=int)
     parser.add_argument("--interval", type=float, default=5.0)
     parser.add_argument("--store", default=None, help="approved-phone store path passed to receiver")

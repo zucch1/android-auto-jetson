@@ -1,0 +1,77 @@
+"""Named video setups that the drive smoke and the soak stages can qualify.
+
+A setup fixes what the receiver offers the phone and the path the display runs.
+``default`` launches both programs with no video flag at all. Any other setup
+adds its flags to both commands, and a run counts for it only with evidence that
+the phone negotiated the setup's profile, and no other, and that every presented
+frame came through its path.
+
+The drive smoke and the stage must name the same setup: a smoke of one never
+admits a stage of another (docs/qualification/wired-perf-runbook.md).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class VideoSetup:
+    name: str
+    profile: str  # WIDTHxHEIGHT@FPS:CODEC, what the phone must negotiate
+    offer: str | None = None  # --video-profiles of both programs
+    video_path: str | None = None  # --video-path of the display
+
+    @property
+    def receiver_flags(self) -> list[str]:
+        return ["--video-profiles", self.offer] if self.offer else []
+
+    @property
+    def display_flags(self) -> list[str]:
+        return ([f"--video-path={self.video_path}"] if self.video_path else []) + self.receiver_flags
+
+
+DEFAULT = "default"
+SETUPS = {setup.name: setup for setup in (
+    VideoSetup(DEFAULT, "1280x720@30:h264"),
+    # The owner's `automatic` choice for v1.0 (#186): zero copy at 1080p60. The
+    # explicit path never falls back, so a decoder that cannot run ends the run.
+    VideoSetup("gpu-1080p60", "1920x1080@60:h264", offer="1920x1080@60:h264",
+               video_path="gpu_zero_copy"),
+)}
+
+
+def profile_name(event: dict) -> str:
+    """The profile of a receiver ``video_profile`` record, as the setups spell it."""
+    return f"{event.get('width')}x{event.get('height')}@{event.get('fps')}:{event.get('codec')}"
+
+
+class Evidence:
+    """What a run's two logs say about its video setup."""
+
+    def __init__(self) -> None:
+        self.profiles: set[str] = set()
+        self.paths: set[str] = set()
+
+    def observe(self, event: dict) -> None:
+        kind = event.get("event")
+        if kind == "video_profile":
+            self.profiles.add(profile_name(event))
+        elif kind == "video_presented":
+            self.paths.add(str(event.get("video_path")))
+
+    def record(self, name: str) -> dict:
+        return {"name": name, "negotiated_profiles": sorted(self.profiles),
+                "presented_paths": sorted(self.paths)}
+
+
+def gap(record: object, name: str) -> str | None:
+    """Why ``record`` does not prove a run of setup ``name``; None when it does."""
+    setup = SETUPS[name]
+    if not isinstance(record, dict) or record.get("name") != name:
+        return "setup"
+    if record.get("negotiated_profiles") != [setup.profile]:
+        return "profile"
+    if setup.video_path is not None and record.get("presented_paths") != [setup.video_path]:
+        return "path"
+    return None

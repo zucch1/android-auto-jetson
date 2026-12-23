@@ -1720,6 +1720,32 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(self.check(record(configuration=configuration)),
                                  "drive_smoke_configuration")
 
+    def test_a_named_video_setup_admits_only_its_own_stages(self) -> None:
+        setup = smoke.video_setup.SETUPS["gpu-1080p60"]
+        proof = {"name": setup.name, "negotiated_profiles": ["1920x1080@60:h264"],
+                 "presented_paths": ["gpu_zero_copy"]}
+
+        def gpu(**changes) -> dict:
+            return record(**{"video_profiles": setup.offer, "video_setup": proof,
+                             "configuration": smoke.setup_configuration(setup), **changes})
+
+        def check(doc: dict, setup_name: str) -> str | None:
+            return smoke.check_record(doc, receiver_sha256=A, display_sha256=B, phone_serial=PHONE,
+                                      now=NOW, setup_name=setup_name)[0]
+        self.assertIsNone(check(gpu(), "gpu-1080p60"))
+        self.assertEqual(check(gpu(), "default"), "drive_smoke_configuration")
+        self.assertEqual(check(record(), "gpu-1080p60"), "drive_smoke_configuration")
+        self.assertEqual(check(gpu(video_profiles="1280x720@60:h264"), "gpu-1080p60"),
+                         "drive_smoke_profile")
+        for bad in (None, {**proof, "name": "default"}, {**proof, "negotiated_profiles": []},
+                    {**proof, "negotiated_profiles": ["1280x720@30:h264"]},
+                    {**proof, "negotiated_profiles": ["1280x720@30:h264", "1920x1080@60:h264"]},
+                    {**proof, "presented_paths": ["None"]},
+                    {**proof, "presented_paths": ["gpu_zero_copy", "software"]}):
+            with self.subTest(bad=bad):
+                self.assertEqual(check(gpu(video_setup=bad), "gpu-1080p60"),
+                                 "drive_smoke_video_setup_unproven")
+
     def test_missing_phone_or_configuration_fails_closed(self) -> None:
         for field in ("phone_serial", "configuration"):
             with self.subTest(field=field):
