@@ -2233,3 +2233,210 @@ TEST(BusBoundary, ContentMarginsStatusReportsARequestSkippedAtSessionStart) {
     EXPECT_EQ(margins.begin(std::array{primary, fallback})->margins, (aa::config::ScreenInsets{1, 479, 0, 0}));
     EXPECT_FALSE(client.value().get_content_margins_status().value().contains("reason"));
 }
+
+#include <sys/wait.h>
+
+// #479: stopping the receiver process with SIGSTOP while peer-credential
+// lookups and queued calls are in flight must not permanently kill registration
+// with PeerUnauthorized after SIGCONT.
+TEST(BusBoundary, RegisterConsumerRecoversAfterProcessFreezeWithQueuedCalls) {
+    int ready_pipe[2]{-1, -1};
+    ASSERT_EQ(::pipe(ready_pipe), 0);
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        ::close(ready_pipe[0]);
+        aa::ipc::test::SequencePairingIds ids;
+        aa::ipc::test::RecordingPhoneDirectory phones;
+        auto service = aa::ipc::ControlBusService::start(
+            {static_cast<std::uint32_t>(::getuid())}, {ids, phones});
+        if (!service) _exit(2);
+        const char ok = '1';
+        static_cast<void>(::write(ready_pipe[1], &ok, 1));
+        ::close(ready_pipe[1]);
+        for (;;) {
+            auto step = service.value().cycle(aa::core::Milliseconds{3});
+            if (!step) _exit(3);
+        }
+    }
+    ::close(ready_pipe[1]);
+    char ready_byte = 0;
+    ASSERT_EQ(::read(ready_pipe[0], &ready_byte, 1), 1);
+    ::close(ready_pipe[0]);
+    struct ChildGuard {
+        pid_t pid;
+        ~ChildGuard() {
+            if (pid > 0) {
+                ::kill(pid, SIGCONT);
+                ::kill(pid, SIGKILL);
+                int status = 0;
+                ::waitpid(pid, &status, 0);
+            }
+        }
+    } guard{child};
+
+    auto conn_res = bus::BusConnection::connect_session();
+    ASSERT_TRUE(conn_res);
+    auto& conn = conn_res.value();
+    ASSERT_TRUE(conn.request_name(BusName{kConsumerName}));
+    auto owner = conn.get_name_owner(BusName{kReceiverName});
+    ASSERT_TRUE(owner);
+
+    // Initial RegisterConsumer succeeds.
+    {
+        bus::MessageWriter call;
+        call.destination(kReceiverName)
+            .path(kReceiverPath)
+            .interface_name("org.custom.AndroidAutoReceiver1")
+            .member("RegisterConsumer")
+            .body_signature("s")
+            .put_string(kConsumerName);
+        auto serial = conn.send_message(bus::MessageType::method_call, call);
+        ASSERT_TRUE(serial);
+        auto reply = conn.await_reply(serial.value(), owner.value());
+        ASSERT_TRUE(reply);
+        ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
+    }
+
+    // Fire continuous authorized calls (driving BusPeerLookup) and SIGSTOP in the middle.
+    std::atomic<bool> stop_storm{false};
+    std::jthread storm([&] {
+        auto storm_conn_res = bus::BusConnection::connect_session();
+        if (!storm_conn_res) return;
+        auto& storm_conn = storm_conn_res.value();
+        while (!stop_storm.load(std::memory_order_relaxed)) {
+            bus::MessageWriter call;
+            call.destination(kReceiverName)
+                .path(kReceiverPath)
+                .interface_name("org.custom.AndroidAutoReceiver1")
+                .member("ListPhones")
+                .body_signature("");
+            if (!storm_conn.send_message(bus::MessageType::method_call, call)) break;
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    ASSERT_EQ(::kill(child, SIGSTOP), 0);
+
+    // Queue many calls while the receiver is frozen.
+    for (int i = 0; i < 60; ++i) {
+        bus::MessageWriter call;
+        call.destination(kReceiverName)
+            .path(kReceiverPath)
+            .interface_name("org.custom.AndroidAutoReceiver1")
+            .member("ListPhones")
+            .body_signature("");
+        static_cast<void>(conn.send_message(bus::MessageType::method_call, call));
+    }
+    stop_storm.store(true, std::memory_order_relaxed);
+    storm.join();
+
+    // Hold stopped longer than bus_io::kIoTimeoutMs (2000 ms).
+    std::this_thread::sleep_for(std::chrono::milliseconds{2500});
+    ASSERT_EQ(::kill(child, SIGCONT), 0);
+
+    // Release consumer name from old connection and re-register on a fresh connection:
+    // registration must succeed without restarting the receiver.
+    static_cast<void>(conn.release_name(BusName{kConsumerName}));
+    auto fresh_res = bus::BusConnection::connect_session();
+    ASSERT_TRUE(fresh_res);
+    auto& fresh = fresh_res.value();
+    ASSERT_TRUE(fresh.request_name(BusName{kConsumerName}));
+
+    bool registered = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        bus::MessageWriter call;
+        call.destination(kReceiverName)
+            .path(kReceiverPath)
+            .interface_name("org.custom.AndroidAutoReceiver1")
+            .member("RegisterConsumer")
+            .body_signature("s")
+            .put_string(kConsumerName);
+        auto serial = fresh.send_message(bus::MessageType::method_call, call);
+        ASSERT_TRUE(serial);
+        auto reply = fresh.await_reply(serial.value(), owner.value());
+        ASSERT_TRUE(reply) << "attempt " << attempt
+                           << " await_reply failed: " << static_cast<int>(reply.error().code());
+        if (reply.value().type == bus::MessageType::method_return) {
+            registered = true;
+            break;
+        }
+        EXPECT_NE(reply.value().error_name,
+                  "org.custom.AndroidAutoReceiver1.Error.PeerUnauthorized");
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+    EXPECT_TRUE(registered) << "RegisterConsumer did not recover after SIGSTOP/SIGCONT";
+}
+
+// #479: reply waiting on both BusConnection::await_reply and ControlBusClient::exchange
+// handles more than 32 queued messages ahead of the reply without losing or reordering signals.
+TEST(BusBoundary, ReplyWaitingHandlesQueuedMessagesWithoutLosingOrReorderingSignals) {
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{5})) {}
+    });
+
+    // 1) ControlBusClient::exchange with 48 DiagnosticEvent signals queued ahead of GetState.
+    auto client = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    // Drain the StateChanged + consumer_registered diagnostic emitted by RegisterConsumer.
+    while (true) {
+        auto drained = client.value().wait_signal(aa::core::Milliseconds{20});
+        if (!drained.has_value()) {
+            ASSERT_EQ(drained.error().code(), ErrorCode::timeout);
+            break;
+        }
+    }
+
+    constexpr std::uint64_t kBurstCount = 48;
+    for (std::uint64_t seq = 1; seq <= kBurstCount; ++seq) {
+        service.value().service().emit_diagnostic(aa::ipc::DiagnosticSeverity::info, "burst", seq);
+    }
+    // Give the daemon a brief moment to deliver the burst into the client socket before GetState.
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+
+    const auto state = client.value().get_state();
+    ASSERT_TRUE(state) << "GetState failed behind queued signals: "
+                       << static_cast<int>(state.error().code());
+
+    for (std::uint64_t expected = 1; expected <= kBurstCount; ++expected) {
+        const auto sig = client.value().wait_signal(aa::core::Milliseconds{200});
+        ASSERT_TRUE(sig) << "missing signal " << expected;
+        EXPECT_EQ(sig.value().member, "DiagnosticEvent");
+        EXPECT_EQ(sig.value().event, "burst");
+        EXPECT_EQ(sig.value().subject, expected);
+    }
+
+    // 2) BusConnection::await_reply with 48 stale replies queued ahead of the awaited serial.
+    auto raw_res = bus::BusConnection::connect_session();
+    ASSERT_TRUE(raw_res);
+    auto& raw = raw_res.value();
+    auto owner = raw.get_name_owner(BusName{kReceiverName});
+    ASSERT_TRUE(owner);
+    for (int i = 0; i < 48; ++i) {
+        bus::MessageWriter ping;
+        ping.destination(kReceiverName)
+            .path(kReceiverPath)
+            .interface_name("org.custom.AndroidAutoReceiver1")
+            .member("Ping")
+            .body_signature("");
+        ASSERT_TRUE(raw.send_message(bus::MessageType::method_call, ping));
+    }
+    bus::MessageWriter final_ping;
+    final_ping.destination(kReceiverName)
+        .path(kReceiverPath)
+        .interface_name("org.custom.AndroidAutoReceiver1")
+        .member("Ping")
+        .body_signature("");
+    const auto final_serial = raw.send_message(bus::MessageType::method_call, final_ping);
+    ASSERT_TRUE(final_serial);
+    const auto final_reply = raw.await_reply(final_serial.value(), owner.value());
+    ASSERT_TRUE(final_reply) << "await_reply failed behind 48 queued replies: "
+                             << static_cast<int>(final_reply.error().code());
+    EXPECT_EQ(final_reply.value().type, bus::MessageType::method_return);
+    EXPECT_EQ(final_reply.value().reply_serial, final_serial.value());
+}

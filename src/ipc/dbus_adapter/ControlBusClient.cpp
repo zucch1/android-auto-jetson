@@ -27,7 +27,9 @@ using dbus_adapter::MessageWriter;
 using dbus_adapter::MessageType;
 using dbus_adapter::ParsedMessage;
 
-constexpr int kMaxSkippedMessages = 32;
+constexpr int kMaxSkippedMessages = 512;
+constexpr int kMaxForgedReplies = 32;
+constexpr std::size_t kMaxPendingSignals = 1024;
 constexpr int kMaxFramesPerNonBlockingWait = 16;
 constexpr int kPollCapMs = 2000;
 
@@ -203,12 +205,12 @@ struct ControlBusClient::Impl final {
         return owner.value();
     }
 
-    void park_signal(const ParsedMessage& message) {
+    [[nodiscard]] bool park_signal(const ParsedMessage& message) {
         if (!is_unique_name(message.sender) || message.interface_name != kContractInterface) {
-            return;
+            return true;
         }
         if (owner_cache.has_value() && message.sender != owner_cache->value) {
-            return;
+            return true;
         }
         ContractSignal signal{};
         signal.member = message.member;
@@ -217,7 +219,7 @@ struct ControlBusClient::Impl final {
             auto projection = cursor.read_string();
             auto consumer = cursor.read_u64();
             if (!projection.has_value() || !consumer.has_value() || !cursor.done()) {
-                return;
+                return true;
             }
             signal.projection = projection.value() == "projecting" ? ProjectionState::projecting
                                                                    : ProjectionState::stopped;
@@ -226,14 +228,14 @@ struct ControlBusClient::Impl final {
                    message.member == "PairingClosed") {
             auto request = cursor.read_u64();
             if (!request.has_value() || !cursor.done()) {
-                return;
+                return true;
             }
             signal.request = core::PairingRequestId{request.value()};
         } else if (message.member == "PairingCompleted") {
             auto request = cursor.read_u64();
             auto outcome = cursor.read_string();
             if (!request.has_value() || !outcome.has_value() || !cursor.done()) {
-                return;
+                return true;
             }
             signal.request = core::PairingRequestId{request.value()};
             signal.outcome = std::move(outcome.value());
@@ -243,7 +245,7 @@ struct ControlBusClient::Impl final {
             auto subject = cursor.read_u64();
             if (!severity.has_value() || !event.has_value() || !subject.has_value() ||
                 !cursor.done()) {
-                return;
+                return true;
             }
             if (severity.value() == "info") {
                 signal.severity = DiagnosticSeverity::info;
@@ -252,12 +254,12 @@ struct ControlBusClient::Impl final {
             } else if (severity.value() == "error") {
                 signal.severity = DiagnosticSeverity::error;
             } else {
-                return;
+                return true;
             }
             signal.event = std::move(event.value());
             signal.subject = subject.value();
         } else if (message.member == "PhonesChanged") {
-            if (!cursor.done() || !message.signature.empty()) return;
+            if (!cursor.done() || !message.signature.empty()) return true;
         } else if (message.member == "ResourceChanged") {
             auto incarnation = cursor.read_u64();
             auto registration = cursor.read_u64();
@@ -267,7 +269,7 @@ struct ControlBusClient::Impl final {
             auto reason = cursor.read_string();
             if (!incarnation || !registration || !resource || !number || !state || !reason ||
                 !cursor.done()) {
-                return;
+                return true;
             }
             signal.incarnation = incarnation.value();
             signal.registration = core::ConsumerId{registration.value()};
@@ -276,9 +278,13 @@ struct ControlBusClient::Impl final {
             signal.resource_state = std::move(state.value());
             signal.reason = std::move(reason.value());
         } else {
-            return;
+            return true;
+        }
+        if (pending.size() >= kMaxPendingSignals) {
+            return false;
         }
         pending.push_back(std::move(signal));
+        return true;
     }
 
     bool collect_query_reply(ParsedMessage& message) {
@@ -341,19 +347,26 @@ struct ControlBusClient::Impl final {
         if (!serial.has_value()) {
             return serial.error();
         }
-        bool saw_forged = false;
+        int forged_count = 0;
+        connection->deadline(dbus_adapter::bus_io::deadline());
+        struct ClearDeadline {
+            BusConnection& target;
+            ~ClearDeadline() { target.clear_deadline(); }
+        } clear_deadline{*connection};
         for (int skipped = 0; skipped < kMaxSkippedMessages; ++skipped) {
             auto message = connection->read_message();
             if (!message.has_value()) {
                 if (message.error().code() == ErrorCode::transport_message_dropped) {
                     continue;
                 }
-                return saw_forged ? core::Result<ParsedMessage>{Error{
-                                        ErrorCode::transport_unauthorized_peer}}
-                                  : core::Result<ParsedMessage>{message.error()};
+                return forged_count > 0 ? core::Result<ParsedMessage>{Error{
+                                              ErrorCode::transport_unauthorized_peer}}
+                                        : core::Result<ParsedMessage>{message.error()};
             }
             if (message.value().type == MessageType::signal) {
-                park_signal(message.value());
+                if (!park_signal(message.value())) {
+                    return Error{ErrorCode::ipc_queue_full};
+                }
                 continue;
             }
             if (collect_query_reply(message.value())) continue;
@@ -365,12 +378,15 @@ struct ControlBusClient::Impl final {
             const bool from_expected = message.value().sender == owner.value().value;
             const bool to_us = message.value().destination == connection->unique_name().value;
             if (!from_expected || !to_us) {
-                saw_forged = true;
+                if (++forged_count >= kMaxForgedReplies) {
+                    return Error{ErrorCode::transport_unauthorized_peer};
+                }
                 continue;
             }
             return message;
         }
-        return Error{ErrorCode::transport_io};
+        return Error{forged_count > 0 ? ErrorCode::transport_unauthorized_peer
+                                      : ErrorCode::transport_io};
     }
 
     [[nodiscard]] core::Result<void> exchange_void(std::string_view member,
@@ -1237,7 +1253,9 @@ core::Result<ControlBusClient::ContractSignal> ControlBusClient::wait_signal(
             continue;
         }
         if (message.value()->type == MessageType::signal) {
-            impl_->park_signal(*message.value());
+            if (!impl_->park_signal(*message.value())) {
+                return Error{ErrorCode::ipc_queue_full};
+            }
         } else {
             impl_->collect_query_reply(*message.value());
         }
