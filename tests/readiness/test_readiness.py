@@ -22,9 +22,14 @@ REPO_REPORT = ROOT / "docs/READINESS.md"
 sys.path.insert(0, str(ROOT / "tests/qualification"))
 sys.path.insert(0, str(ROOT / "tools/qualification"))
 sys.path.insert(0, str(ROOT / "tools/perf"))
+sys.path.insert(0, str(ROOT / "tools/readiness"))
 
+import check as readiness_check  # noqa: E402
 import fixture as wired_fixture  # noqa: E402
 import test_wireless as wireless_fixture  # noqa: E402
+
+SYNTHETIC_SIGNOFF_URL = "https://github.com/zucch1/android-auto-jetson/issues/195#issuecomment-9990001"
+SYNTHETIC_SECURITY_URL = "https://github.com/zucch1/android-auto-jetson/issues/194#issuecomment-9990002"
 
 
 def run_checker(report: Path, *extra: str) -> subprocess.CompletedProcess[str]:
@@ -41,12 +46,20 @@ def render_complete_report(
     *,
     status: str = "READY (reduced-scope)",
     outcome: str = "owner-signed-reduced-scope",
-    signoff_value: str = "SIGNED (Newton, 2026-12-23, synthetic-ref)",
+    signoff_value: str = "SIGNED (owner, 2026-12-23)",
+    signoff_evidence: str = f"[owner sign-off]({SYNTHETIC_SIGNOFF_URL})",
 ) -> str:
+    target_rows = "\n".join(
+        f"| `{item_id}` | Synthetic {item_id} | `QUALIFIED` | [evidence](evidence/{item_id}.md) |"
+        for item_id in readiness_check.TARGET_QUAL_IDS
+    )
     todo_rows = "\n".join(
-        f"| `{tid}` | Synthetic todo {tid} | Synthetic withdrawn claim {tid} | `{signoff_value}` | "
-        f"[docs/capability-gate.md](capability-gate.md) |"
-        for tid in ("30", "31", "32", "34", "35", "36", "37", "38", "49")
+        f"| `{tid}` | Synthetic todo {tid} | Synthetic withdrawn claim {tid} | `{signoff_value}` | {signoff_evidence} |"
+        for tid in readiness_check.REQUIRED_REDUCED_SCOPE_TODOS
+    )
+    gate_rows = "\n".join(
+        f"| `{gate}` | Synthetic {gate} | `APPROVED` | [receipt](evidence/{gate.lower()}.md) |"
+        for gate in readiness_check.REQUIRED_VERIFICATION_GATES
     )
     return f"""# Synthetic v1.0 Readiness Report
 
@@ -72,22 +85,25 @@ See [wireless.json](qualification/wireless/wireless.json).
 
 ## Target qualification
 
-| Area | Status | Evidence / Tracker |
-| --- | --- | --- |
-| Installed Jetson E2E | `QUALIFIED` | [docs/deploy.md](deploy.md) |
-| Shipped video profile | `QUALIFIED` | [docs/video-pipeline.md](video-pipeline.md) |
+| ID | Area | Status | Evidence |
+| --- | --- | --- | --- |
+{target_rows}
 
 ## Security review
 
-| Security / release item | Status | Evidence / Tracker |
-| --- | --- | --- |
-| Threat model and pre-tag checks | `COMPLETE` | [SECURITY.md](../SECURITY.md) |
+| ID | Item | Status | Evidence |
+| --- | --- | --- | --- |
+| `threat-model` | Threat model and hardening | `COMPLETE` | [SECURITY.md](../SECURITY.md) |
+| `historical-key-counsel` | Counsel question on historical key | `RESOLVED` | [owner decision]({SYNTHETIC_SECURITY_URL}) |
+| `local-key-cleanup` | Old local key cleanup | `RESOLVED` | [cleanup receipt](evidence/local-key-cleanup.md) |
 
 ## Package rollback
 
-| Packaging / rollback item | Status | Evidence / Tracker |
-| --- | --- | --- |
-| Live Jetson install and rollback | `QUALIFIED` | [docs/deploy.md](deploy.md) |
+| ID | Item | Status | Evidence |
+| --- | --- | --- | --- |
+| `deb-package-build` | Debian package build | `COMPLETE` | [docs/debian-package.md](debian-package.md) |
+| `deploy-rollback-tooling` | Deploy and rollback tooling | `COMPLETE` | [docs/deploy.md](deploy.md) |
+| `live-jetson-rollback` | Live Jetson install and rollback | `QUALIFIED` | [rollback receipt](evidence/live-jetson-rollback.md) |
 
 ## Integration handoff
 
@@ -95,7 +111,7 @@ See [docs/INTEGRATION-CONTRACT.md](INTEGRATION-CONTRACT.md).
 
 ## Reduced-scope todos and owner sign-offs
 
-| Todo | Scope summary | Withdrawn claims | Owner sign-off | Reference |
+| Todo | Scope summary | Withdrawn claims | Owner sign-off | Evidence |
 | --- | --- | --- | --- | --- |
 {todo_rows}
 
@@ -119,12 +135,9 @@ See [docs/INTEGRATION-CONTRACT.md](INTEGRATION-CONTRACT.md).
 
 ## Final verification wave (F1-F4)
 
-| Gate | Scope | Status | Evidence / Reference |
+| Gate | Scope | Status | Evidence |
 | --- | --- | --- | --- |
-| `F1` | Plan compliance audit | `APPROVED` | [docs/capability-gate.md](capability-gate.md) |
-| `F2` | Code quality review | `APPROVED` | [SECURITY.md](../SECURITY.md) |
-| `F3` | Real-device QA | `APPROVED` | [docs/deploy.md](deploy.md) |
-| `F4` | Scope fidelity | `APPROVED` | [docs/INTEGRATION-CONTRACT.md](INTEGRATION-CONTRACT.md) |
+{gate_rows}
 
 ## Evidence index
 
@@ -144,18 +157,29 @@ class ReadinessCheckerTests(unittest.TestCase):
         cls.base_root = Path(cls._base_tmp.name) / "repo"
         (cls.base_root / "docs/qualification/wired").mkdir(parents=True)
         (cls.base_root / "docs/qualification/wireless").mkdir(parents=True)
+        (cls.base_root / "docs/evidence").mkdir(parents=True)
 
-        # Create stub target docs referenced by local links.
         for rel in (
             "SECURITY.md",
             "docs/capability-gate.md",
+            "docs/debian-package.md",
             "docs/deploy.md",
-            "docs/video-pipeline.md",
             "docs/INTEGRATION-CONTRACT.md",
         ):
             target = cls.base_root / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("# Synthetic stub\n", encoding="utf-8")
+            target.write_text("# Synthetic doc stub\n", encoding="utf-8")
+
+        for item_id in (*readiness_check.TARGET_QUAL_IDS, "live-jetson-rollback", "local-key-cleanup", "todo-full-pass"):
+            (cls.base_root / f"docs/evidence/{item_id}.md").write_text(
+                f"# Synthetic evidence for {item_id}\n", encoding="utf-8"
+            )
+
+        for gate in readiness_check.REQUIRED_VERIFICATION_GATES:
+            (cls.base_root / f"docs/evidence/{gate.lower()}.md").write_text(
+                f"# Synthetic {gate} verification\ncommand: ctest --preset host-dev\nexit_code: 0\n",
+                encoding="utf-8",
+            )
 
         wired_fixture.make_package(cls.base_root / "docs/qualification/wired")
         wireless_fixture.make_package(cls.base_root / "docs/qualification/wireless")
@@ -173,7 +197,8 @@ class ReadinessCheckerTests(unittest.TestCase):
         self.assertEqual(res.returncode, 1, f"expected nonzero exit today, got {res.returncode}\n{res.stdout}")
         out = res.stdout
         self.assertIn("NOT READY", out)
-        # Committed draft must have valid structure, valid local links, and clean privacy.
+        # Committed draft must have valid structure, exact table schemas, valid links, and clean privacy.
+        self.assertNotIn("[table]", out)
         self.assertNotIn("[link]", out)
         self.assertNotIn("[section]", out)
         self.assertNotIn("[scope]", out)
@@ -181,20 +206,23 @@ class ReadinessCheckerTests(unittest.TestCase):
         # Must plainly list missing evidence, pending sign-offs, and pending F1-F4.
         self.assertIn("wired qualification manifest missing", out)
         self.assertIn("wireless manifest failed check_wireless.py", out)
-        for tid in ("30", "31", "32", "34", "35", "36", "37", "38", "49"):
+        for tid in readiness_check.REQUIRED_REDUCED_SCOPE_TODOS:
             self.assertIn(f"todo {tid}: missing valid owner sign-off", out)
-        for gate in ("F1", "F2", "F3", "F4"):
-            self.assertIn(f"gate {gate}: status is PENDING", out)
+        for gate in readiness_check.REQUIRED_VERIFICATION_GATES:
+            self.assertIn(f"gate {gate}: status is 'PENDING'", out)
 
-    def test_complete_fixture_passes(self) -> None:
+    def test_complete_fixture_passes_and_prints_signoff_links(self) -> None:
         repo = self.make_copy()
         res = run_checker(repo / "docs/READINESS.md")
         self.assertEqual(res.returncode, 0, f"expected PASS:\n{res.stdout}\n{res.stderr}")
         self.assertIn("PASS", res.stdout)
+        self.assertIn(SYNTHETIC_SIGNOFF_URL, res.stdout)
+        self.assertIn(SYNTHETIC_SECURITY_URL, res.stdout)
 
-    def test_full_pass_consistency_enforced(self) -> None:
+    def test_full_pass_consistency_and_evidence_enforced(self) -> None:
         repo = self.make_copy()
         report = repo / "docs/READINESS.md"
+
         # Signed reduced-scope todos cannot claim full-pass outcome.
         report.write_text(
             render_complete_report(status="READY", outcome="full-pass"),
@@ -204,15 +232,168 @@ class ReadinessCheckerTests(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("cannot be 'full-pass'", res.stdout)
 
-        # When all todos are FULL-PASS, full-pass outcome succeeds.
+        # Bare FULL-PASS without an evidence file under docs/qualification/ or docs/evidence/ fails.
         report.write_text(
-            render_complete_report(status="READY", outcome="full-pass", signoff_value="FULL-PASS"),
+            render_complete_report(
+                status="READY",
+                outcome="full-pass",
+                signoff_value="FULL-PASS",
+                signoff_evidence="[docs/deploy.md](deploy.md)",
+            ),
+            encoding="utf-8",
+        )
+        res_bare = run_checker(report)
+        self.assertEqual(res_bare.returncode, 1)
+        self.assertIn("FULL-PASS requires a non-empty evidence file", res_bare.stdout)
+
+        # FULL-PASS with non-empty evidence under docs/evidence/ passes.
+        report.write_text(
+            render_complete_report(
+                status="READY",
+                outcome="full-pass",
+                signoff_value="FULL-PASS",
+                signoff_evidence="[receipt](evidence/todo-full-pass.md)",
+            ),
             encoding="utf-8",
         )
         res_ok = run_checker(report)
         self.assertEqual(res_ok.returncode, 0, res_ok.stdout)
 
-    def test_missing_evidence_fails(self) -> None:
+    def test_removing_each_required_item_in_turn_blocks(self) -> None:
+        repo = self.make_copy()
+        report = repo / "docs/READINESS.md"
+        original = report.read_text(encoding="utf-8")
+        all_required_ids = (
+            *readiness_check.TARGET_QUAL_IDS,
+            *readiness_check.SECURITY_IDS,
+            *readiness_check.ROLLBACK_IDS,
+            *readiness_check.REQUIRED_REDUCED_SCOPE_TODOS,
+            *readiness_check.REQUIRED_VERIFICATION_GATES,
+        )
+        for item_id in all_required_ids:
+            with self.subTest(removed_id=item_id):
+                lines = [line for line in original.splitlines() if not line.startswith(f"| `{item_id}` |")]
+                self.assertLess(len(lines), len(original.splitlines()), f"did not find row for {item_id}")
+                report.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                res = run_checker(report)
+                self.assertEqual(res.returncode, 1, f"removing {item_id} must block")
+                self.assertIn(f"missing required", res.stdout)
+                self.assertIn(item_id, res.stdout)
+
+    def test_misspelled_header_and_unknown_or_duplicate_rows_block(self) -> None:
+        repo = self.make_copy()
+        report = repo / "docs/READINESS.md"
+        original = report.read_text(encoding="utf-8")
+
+        # Misspelled 'Status' header with a FAILED row must block.
+        bad_header = original.replace("| ID | Area | Status | Evidence |", "| ID | Area | Stauts | Evidence |", 1)
+        bad_header = bad_header.replace("| `gpu-zero-copy` | Synthetic gpu-zero-copy | `QUALIFIED` |",
+                                        "| `gpu-zero-copy` | Synthetic gpu-zero-copy | `FAILED` |", 1)
+        report.write_text(bad_header, encoding="utf-8")
+        res = run_checker(report)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("columns must be", res.stdout)
+
+        # Duplicate ID must block.
+        dup_line = "| `gpu-zero-copy` | Synthetic gpu-zero-copy | `QUALIFIED` | [evidence](evidence/gpu-zero-copy.md) |"
+        report.write_text(original.replace(dup_line, dup_line + "\n" + dup_line, 1), encoding="utf-8")
+        res_dup = run_checker(report)
+        self.assertEqual(res_dup.returncode, 1)
+        self.assertIn("duplicate ID 'gpu-zero-copy'", res_dup.stdout)
+
+        # Unknown ID must block.
+        extra_line = "| `unknown-extra` | Extra | `QUALIFIED` | [evidence](evidence/gpu-zero-copy.md) |"
+        report.write_text(original.replace(dup_line, dup_line + "\n" + extra_line, 1), encoding="utf-8")
+        res_unk = run_checker(report)
+        self.assertEqual(res_unk.returncode, 1)
+        self.assertIn("unknown ID 'unknown-extra'", res_unk.stdout)
+
+    def test_empty_linked_file_and_general_doc_as_evidence_block(self) -> None:
+        # 1. Truncating a linked file (docs/deploy.md) to zero bytes blocks.
+        repo = self.make_copy()
+        (repo / "docs/deploy.md").write_text("", encoding="utf-8")
+        res = run_checker(repo / "docs/READINESS.md")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("linked file is empty", res.stdout)
+
+        # 2. Pointing a qualification item at a general doc (docs/deploy.md) instead of docs/evidence/ blocks.
+        repo2 = self.make_copy()
+        report2 = repo2 / "docs/READINESS.md"
+        report2.write_text(
+            report2.read_text(encoding="utf-8").replace(
+                "[evidence](evidence/installed-jetson-e2e.md)",
+                "[docs/deploy.md](deploy.md)",
+            ),
+            encoding="utf-8",
+        )
+        res2 = run_checker(report2)
+        self.assertEqual(res2.returncode, 1)
+        self.assertIn("QUALIFIED requires a non-empty evidence file under docs/qualification/ or docs/evidence/",
+                      res2.stdout)
+
+        # 3. Pointing live-jetson-rollback at a general doc blocks.
+        repo3 = self.make_copy()
+        report3 = repo3 / "docs/READINESS.md"
+        report3.write_text(
+            report3.read_text(encoding="utf-8").replace(
+                "[rollback receipt](evidence/live-jetson-rollback.md)",
+                "[docs/deploy.md](deploy.md)",
+            ),
+            encoding="utf-8",
+        )
+        res3 = run_checker(report3)
+        self.assertEqual(res3.returncode, 1)
+        self.assertIn("live-jetson-rollback", res3.stdout)
+
+    def test_bad_signoff_and_pending_f3_evidence_block(self) -> None:
+        # 1. Bogus sign-off string or missing #issuecomment-<id> link blocks.
+        repo = self.make_copy()
+        report = repo / "docs/READINESS.md"
+        report.write_text(
+            render_complete_report(
+                signoff_value="SIGNED (owner, 2026-12-23, PENDING)",
+                signoff_evidence="PENDING",
+            ),
+            encoding="utf-8",
+        )
+        res = run_checker(report)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("missing valid owner sign-off", res.stdout)
+
+        # Valid SIGNED header but Evidence is PENDING (no #issuecomment-<id> link) blocks.
+        report.write_text(
+            render_complete_report(
+                signoff_value="SIGNED (owner, 2026-12-23)",
+                signoff_evidence="PENDING",
+            ),
+            encoding="utf-8",
+        )
+        res_no_url = run_checker(report)
+        self.assertEqual(res_no_url.returncode, 1)
+        self.assertIn("#issuecomment-<id>", res_no_url.stdout)
+
+        # 2. F3 APPROVED with PENDING evidence blocks.
+        repo2 = self.make_copy()
+        report2 = repo2 / "docs/READINESS.md"
+        report2.write_text(
+            report2.read_text(encoding="utf-8").replace(
+                "| `F3` | Synthetic F3 | `APPROVED` | [receipt](evidence/f3.md) |",
+                "| `F3` | Synthetic F3 | `APPROVED` | PENDING |",
+            ),
+            encoding="utf-8",
+        )
+        res_f3 = run_checker(report2)
+        self.assertEqual(res_f3.returncode, 1)
+        self.assertIn("gate F3: APPROVED requires a non-empty evidence file", res_f3.stdout)
+
+        # 3. F3 evidence file missing commands / exit codes blocks.
+        repo3 = self.make_copy()
+        (repo3 / "docs/evidence/f3.md").write_text("# F3 looks good\n", encoding="utf-8")
+        res_f3_cmd = run_checker(repo3 / "docs/READINESS.md")
+        self.assertEqual(res_f3_cmd.returncode, 1)
+        self.assertIn("gate F3: evidence file must record commands and exit codes", res_f3_cmd.stdout)
+
+    def test_missing_evidence_manifests_fail(self) -> None:
         # 1. Missing wired manifest.
         repo = self.make_copy()
         (repo / "docs/qualification/wired/wired.json").unlink()
@@ -230,41 +411,7 @@ class ReadinessCheckerTests(unittest.TestCase):
         self.assertEqual(res2.returncode, 1)
         self.assertIn("wireless manifest failed check_wireless.py", res2.stdout)
 
-        # 3. Pending target qualification row.
-        repo3 = self.make_copy()
-        report3 = repo3 / "docs/READINESS.md"
-        report3.write_text(
-            report3.read_text(encoding="utf-8").replace("| `QUALIFIED` |", "| `PENDING` |", 1),
-            encoding="utf-8",
-        )
-        res3 = run_checker(report3)
-        self.assertEqual(res3.returncode, 1)
-        self.assertIn("Target qualification", res3.stdout)
-        self.assertIn("PENDING", res3.stdout)
-
-    def test_missing_signoff_fails(self) -> None:
-        repo = self.make_copy()
-        report = repo / "docs/READINESS.md"
-        text = report.read_text(encoding="utf-8")
-        report.write_text(
-            text.replace(
-                "| `34` | Synthetic todo 34 | Synthetic withdrawn claim 34 | `SIGNED (Newton, 2026-12-23, synthetic-ref)` |",
-                "| `34` | Synthetic todo 34 | Synthetic withdrawn claim 34 | `PENDING` |",
-            ),
-            encoding="utf-8",
-        )
-        res = run_checker(report)
-        self.assertEqual(res.returncode, 1)
-        self.assertIn("todo 34: missing valid owner sign-off", res.stdout)
-
-        # Missing required todo row altogether.
-        lines = [line for line in text.splitlines() if not line.startswith("| `49` |")]
-        report.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        res2 = run_checker(report)
-        self.assertEqual(res2.returncode, 1)
-        self.assertIn("missing required reduced-scope todo 49", res2.stdout)
-
-    def test_broken_link_fails(self) -> None:
+    def test_broken_and_escaping_links_fail(self) -> None:
         repo = self.make_copy()
         report = repo / "docs/READINESS.md"
         text = report.read_text(encoding="utf-8")
@@ -276,7 +423,6 @@ class ReadinessCheckerTests(unittest.TestCase):
         self.assertEqual(res.returncode, 1)
         self.assertIn("[link] broken local link: does-not-exist.md", res.stdout)
 
-        # Path escaping repo root also fails.
         report.write_text(
             text.replace("[docs/deploy.md](deploy.md)", "[escape](../../../../etc/passwd)", 1),
             encoding="utf-8",
@@ -285,33 +431,28 @@ class ReadinessCheckerTests(unittest.TestCase):
         self.assertEqual(res2.returncode, 1)
         self.assertIn("escapes repository root", res2.stdout)
 
-    def test_missing_out_of_scope_and_pending_verification_fail(self) -> None:
+    def test_missing_out_of_scope_fails(self) -> None:
         repo = self.make_copy()
         report = repo / "docs/READINESS.md"
-        text = report.read_text(encoding="utf-8")
-        lines = [line for line in text.splitlines() if "Google certification" not in line]
-        report.write_text(
-            "\n".join(lines).replace("| `F3` | Real-device QA | `APPROVED` |", "| `F3` | Real-device QA | `PENDING` |"),
-            encoding="utf-8",
-        )
+        lines = [line for line in report.read_text(encoding="utf-8").splitlines() if "Google certification" not in line]
+        report.write_text("\n".join(lines) + "\n", encoding="utf-8")
         res = run_checker(report)
         self.assertEqual(res.returncode, 1)
         self.assertIn("[scope]", res.stdout)
-        self.assertIn("gate F3: status is PENDING", res.stdout)
 
-    def test_privacy_violation_fails_without_echoing_secret(self) -> None:
+    def test_privacy_violation_fails_without_echoing_identifier(self) -> None:
         repo = self.make_copy()
         report = repo / "docs/READINESS.md"
-        secret_mac = "02:11:22:33:44:55"
+        synthetic_mac = "02:11:22:33:44:55"
         report.write_text(
-            report.read_text(encoding="utf-8") + f"\nSynthetic leak {secret_mac}\n",
+            report.read_text(encoding="utf-8") + f"\nSynthetic leak {synthetic_mac}\n",
             encoding="utf-8",
         )
         res = run_checker(report)
         self.assertEqual(res.returncode, 1)
         self.assertIn("[privacy]", res.stdout)
-        self.assertNotIn(secret_mac, res.stdout)
-        self.assertNotIn(secret_mac, res.stderr)
+        self.assertNotIn(synthetic_mac, res.stdout)
+        self.assertNotIn(synthetic_mac, res.stderr)
 
     def test_cli_usage_error_exits_2(self) -> None:
         res = subprocess.run(

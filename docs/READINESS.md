@@ -25,6 +25,16 @@ Run the checker:
 python3 -B tools/readiness/check.py docs/READINESS.md
 ```
 
+**Offline checker boundary:** `tools/readiness/check.py` runs without network
+access. For every `SIGNED (owner, YYYY-MM-DD)` entry and owner decision link,
+the checker verifies that the link has the GitHub issue-comment shape
+`https://github.com/zucch1/android-auto-jetson/issues/<N>#issuecomment-<ID>`
+and prints all such links so a person can confirm them manually. Qualification,
+live rollback, `FULL-PASS`, and `F1`–`F4` approvals must link to non-empty
+recorded evidence files under `docs/qualification/` or `docs/evidence/` (not
+general documentation), and `F1`–`F4` evidence files must record the executed
+commands (`command: ...`) and exit codes (`exit_code: ...`).
+
 ## Capability gate
 
 The Task 13 continuation gate is preserved as a historical point-in-time
@@ -90,17 +100,18 @@ and installed-system qualification tracked in
 
 Host and CI tests cover protocol, IPC, trust, helper authorization, packaging,
 and replay logic, but do not qualify live hardware. Every item below requires
-recorded Jetson and phone evidence per
+recorded Jetson and phone evidence under `docs/qualification/` or
+`docs/evidence/` (or an owner-signed reduced-scope comment link) per
 [#196](https://github.com/zucch1/android-auto-jetson/issues/196):
 
-| Area | Status | Evidence / Tracker |
-| --- | --- | --- |
-| Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md) |
-| GPU zero-copy decode comparison matrix | `PENDING` | Hardware decode and GPU zero-copy paths are built; synthetic and live comparison runs (PRs 9–10) remain open in [#85](https://github.com/zucch1/android-auto-jetson/issues/85) and [docs/gpu-video.md](gpu-video.md) |
-| Shipped video profile (1080p60 target / 1440p60) | `PENDING` | 30-minute and 2-hour passes at 1080p60 remain open in [#79](https://github.com/zucch1/android-auto-jetson/issues/79) and [docs/video-pipeline.md](video-pipeline.md) |
-| Managed mode (infotainment lends hardware) | `PENDING` | Rows 2–7 and 9 merged with host tests only; live phone checks (including [#455](https://github.com/zucch1/android-auto-jetson/issues/455)), row 8 (audio), and row 10 (production enablement) remain open in [#269](https://github.com/zucch1/android-auto-jetson/issues/269) and [docs/resource-handoff.md](resource-handoff.md) |
-| Audio handoff to infotainment | `PENDING` | Test-only prototypes merged; production audio wiring and bench capture remain open in [#235](https://github.com/zucch1/android-auto-jetson/issues/235) and [docs/installation-modes.md](installation-modes.md) |
-| Navigation focus dual-route guidance | `PENDING` | D-Bus and protocol landed; dual-route guidance muting depends on `#235` in [#430](https://github.com/zucch1/android-auto-jetson/issues/430) |
+| ID | Area | Status | Evidence |
+| --- | --- | --- | --- |
+| `installed-jetson-e2e` | Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md) |
+| `gpu-zero-copy` | GPU zero-copy decode comparison matrix | `PENDING` | Hardware decode and GPU zero-copy paths are built; synthetic and live comparison runs (PRs 9–10) remain open in [#85](https://github.com/zucch1/android-auto-jetson/issues/85) and [docs/gpu-video.md](gpu-video.md) |
+| `video-profile-1080p60` | Shipped video profile (1080p60 target / 1440p60) | `PENDING` | 30-minute and 2-hour passes at 1080p60 remain open in [#79](https://github.com/zucch1/android-auto-jetson/issues/79) and [docs/video-pipeline.md](video-pipeline.md) |
+| `managed-mode` | Managed mode (infotainment lends hardware) | `PENDING` | Rows 2–7 and 9 merged with host tests only; live phone checks (including [#455](https://github.com/zucch1/android-auto-jetson/issues/455)), row 8 (audio), and row 10 (production enablement) remain open in [#269](https://github.com/zucch1/android-auto-jetson/issues/269) and [docs/resource-handoff.md](resource-handoff.md) |
+| `audio-handoff` | Audio handoff to infotainment | `PENDING` | Test-only prototypes merged; production audio wiring and bench capture remain open in [#235](https://github.com/zucch1/android-auto-jetson/issues/235) and [docs/installation-modes.md](installation-modes.md) |
+| `navigation-focus` | Navigation focus dual-route guidance | `PENDING` | D-Bus and protocol landed; dual-route guidance muting depends on `#235` in [#430](https://github.com/zucch1/android-auto-jetson/issues/430) |
 
 ## Security review
 
@@ -113,11 +124,11 @@ are documented in [SECURITY.md](../SECURITY.md),
 Owner decisions recorded on 2026-12-22 keep current CI trust rules (M5) and do
 not rewrite Git history for the removed pre-2026-10-10 head-unit key (M6).
 
-| Security / release item | Status | Evidence / Tracker |
-| --- | --- | --- |
-| Threat model, TLS hardening, secret scanner, provenance | `COMPLETE` | [SECURITY.md](../SECURITY.md), [PROVENANCE.md](../PROVENANCE.md), [#193](https://github.com/zucch1/android-auto-jetson/issues/193), [#89](https://github.com/zucch1/android-auto-jetson/issues/89) |
-| Counsel question on historical head-unit key in Git history | `OPEN` | Pre-tag requirement tracked in [#194](https://github.com/zucch1/android-auto-jetson/issues/194) and [docs/release.md](release.md) |
-| Cleanup of old local copies of removed head-unit credential | `OPEN` | Pre-tag requirement tracked in [#194](https://github.com/zucch1/android-auto-jetson/issues/194) and [docs/release.md](release.md) |
+| ID | Item | Status | Evidence |
+| --- | --- | --- | --- |
+| `threat-model` | Threat model, TLS hardening, secret scanner, provenance | `COMPLETE` | [SECURITY.md](../SECURITY.md), [PROVENANCE.md](../PROVENANCE.md), [#193](https://github.com/zucch1/android-auto-jetson/issues/193), [#89](https://github.com/zucch1/android-auto-jetson/issues/89) |
+| `historical-key-counsel` | Counsel question on historical head-unit key in Git history | `OPEN` | Pre-tag requirement tracked in [#194](https://github.com/zucch1/android-auto-jetson/issues/194) and [docs/release.md](release.md) |
+| `local-key-cleanup` | Cleanup of old local copies of removed head-unit credential | `OPEN` | Pre-tag requirement tracked in [#194](https://github.com/zucch1/android-auto-jetson/issues/194) and [docs/release.md](release.md) |
 
 ## Package rollback
 
@@ -128,11 +139,11 @@ manual SemVer release preparation are merged and host-tested in
 [tools/packaging/build-deb.py](../tools/packaging/build-deb.py), and
 [tools/deploy/aa-deploy.sh](../tools/deploy/aa-deploy.sh).
 
-| Packaging / rollback item | Status | Evidence / Tracker |
-| --- | --- | --- |
-| Debian package build and host staging tests | `COMPLETE` | [docs/debian-package.md](debian-package.md), [#189](https://github.com/zucch1/android-auto-jetson/issues/189) |
-| SSH deploy and rollback tooling (host-tested) | `COMPLETE` | [docs/deploy.md](deploy.md), [#190](https://github.com/zucch1/android-auto-jetson/issues/190) |
-| Live Jetson install, upgrade, and 60 s rollback qualification | `PENDING` | Target package refresh, live rollback timing, and log-retention sudo step tracked in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) |
+| ID | Item | Status | Evidence |
+| --- | --- | --- | --- |
+| `deb-package-build` | Debian package build and host staging tests | `COMPLETE` | [docs/debian-package.md](debian-package.md), [#189](https://github.com/zucch1/android-auto-jetson/issues/189) |
+| `deploy-rollback-tooling` | SSH deploy and rollback tooling (host-tested) | `COMPLETE` | [docs/deploy.md](deploy.md), [#190](https://github.com/zucch1/android-auto-jetson/issues/190) |
+| `live-jetson-rollback` | Live Jetson install, upgrade, and 60 s rollback qualification | `PENDING` | Target package refresh, live rollback timing, and log-retention sudo step tracked in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) |
 
 ## Integration handoff
 
@@ -158,10 +169,12 @@ repository under a separate authorized plan.
 
 The original plan's todos 30, 31, 32, 34–38, and 49 were never formally closed
 with complete live hardware receipts. Each row below names the withdrawn claims
-requiring explicit owner sign-off (format `SIGNED (Newton, YYYY-MM-DD, <ref>)`)
-unless superseded by a recorded full-pass hardware qualification (`FULL-PASS`).
+requiring explicit owner sign-off (`SIGNED (owner, YYYY-MM-DD)` plus a GitHub
+`#issuecomment-<id>` link in this repository) unless superseded by a recorded
+full-pass hardware qualification (`FULL-PASS` plus a non-empty evidence file
+under `docs/qualification/` or `docs/evidence/`).
 
-| Todo | Scope summary | Withdrawn claims | Owner sign-off | Reference |
+| Todo | Scope summary | Withdrawn claims | Owner sign-off | Evidence |
 | --- | --- | --- | --- | --- |
 | `30` | Wired end-to-end projection | Standalone Task 30 live-projection receipt on current `main` (superseded by `#188` / `#191` qualification) | `PENDING` | [docs/qualification/wired-live-qa.md](qualification/wired-live-qa.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
 | `31` | Wired reconnect and recovery matrix | Full Phase-B live recovery matrix including second-device unknown-phone and ADB phone-side stimulation receipts | `PENDING` | [docs/qualification/wired-recovery-qa.md](qualification/wired-recovery-qa.md), [#188](https://github.com/zucch1/android-auto-jetson/issues/188) |
@@ -258,10 +271,11 @@ claimed complete for v1.0:
 ## Final verification wave (F1-F4)
 
 All four verification gates run after all v1.0 evidence and reduced-scope
-sign-offs are in place. All four must reach `APPROVED` before v1.0 is declared
-ready.
+sign-offs are in place. All four must reach `APPROVED` and link to a non-empty
+evidence file under `docs/evidence/` or `docs/qualification/` recording the
+executed commands and exit codes.
 
-| Gate | Scope | Status | Evidence / Reference |
+| Gate | Scope | Status | Evidence |
 | --- | --- | --- | --- |
 | `F1` | Plan compliance audit (all requirements evidenced, guardrails intact, reduced-scope sign-offs verified) | `PENDING` | [#195](https://github.com/zucch1/android-auto-jetson/issues/195) |
 | `F2` | Code quality review (C++20 boundaries, AASDK isolation, IPC/helper privileges, tests, pinned deps) | `PENDING` | [#195](https://github.com/zucch1/android-auto-jetson/issues/195) |

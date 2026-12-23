@@ -7,12 +7,14 @@
 # Run: python3 -B tools/readiness/check.py docs/READINESS.md
 """Check v1.0 readiness report, links, sign-offs, and qualification evidence.
 
-Exits 0 only when v1.0 is ready: all required sections exist, local links
-resolve, privacy checks pass, wired and wireless qualification manifests pass
-their checkers, every reduced-scope todo has an owner sign-off (or full-pass),
-all target/security/rollback items are qualified or resolved, and F1-F4 are
-approved. Exits 1 with a plain list of missing items otherwise, and 2 on CLI
-usage errors.
+Exits 0 only when v1.0 is ready: all required sections and fixed table items
+exist with exact columns, local links resolve to non-empty files, privacy
+checks pass, wired and wireless qualification manifests pass their checkers,
+qualification/rollback/FULL-PASS/F1-F4 items link to non-empty evidence files
+under docs/qualification/ or docs/evidence/ (with commands and exit codes for
+F1-F4), and every reduced-scope sign-off links to a GitHub issue comment in
+this repository (printed for manual confirmation; checked offline by shape).
+Exits 1 otherwise, and 2 on CLI usage errors.
 """
 from __future__ import annotations
 
@@ -47,8 +49,38 @@ REQUIRED_SECTIONS: Final = (
     "Evidence index",
 )
 
+TARGET_QUAL_HEADERS: Final = ("ID", "Area", "Status", "Evidence")
+TARGET_QUAL_IDS: Final = (
+    "installed-jetson-e2e",
+    "gpu-zero-copy",
+    "video-profile-1080p60",
+    "managed-mode",
+    "audio-handoff",
+    "navigation-focus",
+)
+
+SECURITY_HEADERS: Final = ("ID", "Item", "Status", "Evidence")
+SECURITY_IDS: Final = (
+    "threat-model",
+    "historical-key-counsel",
+    "local-key-cleanup",
+)
+
+ROLLBACK_HEADERS: Final = ("ID", "Item", "Status", "Evidence")
+ROLLBACK_IDS: Final = (
+    "deb-package-build",
+    "deploy-rollback-tooling",
+    "live-jetson-rollback",
+)
+
+REDUCED_SCOPE_HEADERS: Final = ("Todo", "Scope summary", "Withdrawn claims", "Owner sign-off", "Evidence")
 REQUIRED_REDUCED_SCOPE_TODOS: Final = ("30", "31", "32", "34", "35", "36", "37", "38", "49")
+
+VERIFICATION_HEADERS: Final = ("Gate", "Scope", "Status", "Evidence")
 REQUIRED_VERIFICATION_GATES: Final = ("F1", "F2", "F3", "F4")
+
+EVIDENCE_ROOTS: Final = ("docs/qualification", "docs/evidence")
+PLACEHOLDER_VALUES: Final = {"", "-", "n/a", "none", "pending", "tbd", "unknown"}
 
 REQUIRED_OUT_OF_SCOPE_TOPICS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("infotainment-plan non-mutation / no production UI", ("infotainment", "production ui")),
@@ -60,12 +92,16 @@ REQUIRED_OUT_OF_SCOPE_TOPICS: Final[tuple[tuple[str, tuple[str, ...]], ...]] = (
     ("no physical HDMI audibility or physical A/V sync claim", ("hdmi", "physical")),
 )
 
-PASSING_STATUSES: Final = {"QUALIFIED", "PASSED", "COMPLETE", "OWNER-SIGNED-REDUCED-SCOPE"}
-PLACEHOLDER_VALUES: Final = {"", "-", "n/a", "none", "pending", "tbd", "unknown"}
-
 META_RE: Final = re.compile(r"^-\s+\*\*([^*:]+):\*\*\s+`([^`\r\n]+)`\s*$")
 LINK_RE: Final = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
-SIGNOFF_RE: Final = re.compile(r"^SIGNED\s*\([^,]+,\s*\d{4}-\d{2}-\d{2},\s*[^)]+\)$")
+SIGNOFF_RE: Final = re.compile(r"^SIGNED\s*\(owner,\s*\d{4}-\d{2}-\d{2}\)$")
+ISSUE_COMMENT_RE: Final = re.compile(
+    r"^https://github\.com/zucch1/android-auto-jetson/issues/[1-9]\d*#issuecomment-[1-9]\d*$"
+)
+CMD_RE: Final = re.compile(r'(?im)(?:"command"\s*:|^\s*(?:command|cmd)\s*:\s*\S|^\s*\$\s+\S)')
+EXIT_CODE_RE: Final = re.compile(
+    r'(?i)(?:"exit_code"\s*:\s*\d+|\bexit(?:[_ ]?(?:code|status))?\s*[:=]\s*\d+\b)'
+)
 
 
 def strip_fenced_code(text: str) -> str:
@@ -107,31 +143,71 @@ def parse_metadata(preamble: str) -> dict[str, str]:
     return meta
 
 
-def parse_tables(body: str) -> list[list[dict[str, str]]]:
-    """Parse GitHub-flavored markdown tables in a section body."""
-    tables: list[list[dict[str, str]]] = []
+def parse_strict_table(
+    section: str,
+    body: str,
+    expected_headers: tuple[str, ...],
+    expected_ids: tuple[str, ...] | None,
+) -> tuple[dict[str, dict[str, str]], list[str]]:
+    """Parse one markdown table with exact headers and fixed IDs."""
     lines = body.splitlines()
+    tables: list[tuple[tuple[str, ...], list[list[str]]]] = []
     idx = 0
     while idx < len(lines):
         line = lines[idx].strip()
         if line.startswith("|") and line.endswith("|") and idx + 1 < len(lines):
             sep = lines[idx + 1].strip()
             if sep.startswith("|") and set(sep.replace("|", "").replace("-", "").replace(":", "").strip()) == set():
-                headers = [cell.strip() for cell in line.strip("|").split("|")]
-                rows: list[dict[str, str]] = []
+                headers = tuple(cell.strip() for cell in line.strip("|").split("|"))
+                raw_rows: list[list[str]] = []
                 idx += 2
                 while idx < len(lines):
                     row_line = lines[idx].strip()
                     if not (row_line.startswith("|") and row_line.endswith("|")):
                         break
-                    cells = [cell.strip() for cell in row_line.strip("|").split("|")]
-                    if len(cells) == len(headers):
-                        rows.append(dict(zip(headers, cells)))
+                    raw_rows.append([cell.strip() for cell in row_line.strip("|").split("|")])
                     idx += 1
-                tables.append(rows)
+                tables.append((headers, raw_rows))
                 continue
         idx += 1
-    return tables
+
+    if len(tables) != 1:
+        return {}, [f"[table] '{section}' must contain exactly one table (found {len(tables)})"]
+
+    headers, raw_rows = tables[0]
+    if headers != expected_headers:
+        return {}, [f"[table] '{section}' columns must be {expected_headers}, got {headers}"]
+    if not raw_rows:
+        return {}, [f"[table] '{section}' table has no rows"]
+
+    issues: list[str] = []
+    by_id: dict[str, dict[str, str]] = {}
+    id_col = expected_headers[0]
+    allowed_ids = set(expected_ids) if expected_ids is not None else None
+
+    for row_num, cells in enumerate(raw_rows, start=1):
+        if len(cells) != len(expected_headers):
+            issues.append(f"[table] '{section}' row {row_num} has {len(cells)} cells, expected {len(expected_headers)}")
+            continue
+        row = dict(zip(expected_headers, cells))
+        row_id = row[id_col].strip("` ")
+        if not row_id:
+            issues.append(f"[table] '{section}' row {row_num} has empty {id_col}")
+            continue
+        if row_id in by_id:
+            issues.append(f"[table] '{section}' has duplicate {id_col} '{row_id}'")
+            continue
+        if allowed_ids is not None and row_id not in allowed_ids:
+            issues.append(f"[table] '{section}' has unknown {id_col} '{row_id}'")
+            continue
+        by_id[row_id] = row
+
+    if expected_ids is not None:
+        for req_id in expected_ids:
+            if req_id not in by_id:
+                issues.append(f"[table] '{section}' is missing required {id_col} '{req_id}'")
+
+    return by_id, issues
 
 
 def resolve_repo_path(root: Path, rel: str) -> Path | None:
@@ -150,10 +226,42 @@ def resolve_repo_path(root: Path, rel: str) -> Path | None:
     return resolved
 
 
-def check_local_links(report_path: Path, root: Path, text: str) -> list[str]:
-    issues: list[str] = []
+def resolve_local_link(report_path: Path, root: Path, raw_target: str) -> tuple[Path | None, str | None]:
+    """Resolve a markdown link target relative to report_path inside root."""
+    path_part = raw_target.split("#", 1)[0]
+    if not path_part:
+        return None, None
+    if Path(path_part).is_absolute():
+        return None, f"[link] absolute local link is not allowed: {raw_target}"
     base_dir = report_path.resolve().parent
     root_resolved = root.resolve()
+    candidate = base_dir / path_part
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        return None, f"[link] local link escapes repository root: {raw_target}"
+    # Reject symlinks anywhere along the repo-relative path.
+    rel_parts = resolved.relative_to(root_resolved).parts
+    cur = root_resolved
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None, f"[link] symlink target is not allowed: {raw_target}"
+    if not resolved.exists():
+        return None, f"[link] broken local link: {raw_target}"
+    return resolved, None
+
+
+def is_nonempty_regular_file(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    try:
+        return bool(path.read_text(encoding="utf-8").strip())
+    except (OSError, UnicodeError):
+        return False
+
+
+def check_local_links(report_path: Path, root: Path, text: str) -> list[str]:
+    issues: list[str] = []
     seen: set[str] = set()
     for _, raw_target in LINK_RE.findall(text):
         if raw_target.startswith(("http://", "https://", "mailto:", "#")):
@@ -162,39 +270,57 @@ def check_local_links(report_path: Path, root: Path, text: str) -> list[str]:
         if not path_part or path_part in seen:
             continue
         seen.add(path_part)
-        if Path(path_part).is_absolute():
-            issues.append(f"[link] absolute local link is not allowed: {raw_target}")
-            continue
-        target = (base_dir / path_part).resolve()
-        if not target.is_relative_to(root_resolved):
-            issues.append(f"[link] local link escapes repository root: {raw_target}")
-            continue
-        if not target.exists():
-            issues.append(f"[link] broken local link: {raw_target}")
+        resolved, err = resolve_local_link(report_path, root, raw_target)
+        if err is not None:
+            issues.append(err)
+        elif resolved is not None and resolved.is_file() and not is_nonempty_regular_file(resolved):
+            issues.append(f"[link] linked file is empty or unreadable: {raw_target}")
     return issues
 
 
-def check_status_table(section: str, body: str, *, require_link: bool = True) -> list[str]:
-    issues: list[str] = []
-    tables = parse_tables(body)
-    if not tables or not tables[0]:
-        return [f"[section] '{section}' must include a non-empty status table"]
-    for row in tables[0]:
-        if "Status" not in row:
+def extract_links(cell: str) -> list[str]:
+    return [target for _, target in LINK_RE.findall(cell)]
+
+
+def find_evidence_files(
+    cell: str,
+    report_path: Path,
+    root: Path,
+    *,
+    under_evidence_roots: bool = True,
+) -> list[Path]:
+    """Return resolved non-empty regular files linked from cell."""
+    found: list[Path] = []
+    root_resolved = root.resolve()
+    allowed_dirs = tuple((root_resolved / rel).resolve() for rel in EVIDENCE_ROOTS)
+    for target in extract_links(cell):
+        if target.startswith(("http://", "https://", "mailto:", "#")):
             continue
-        item = next((v for k, v in row.items() if k != "Status"), "item")
-        status = row["Status"].strip("` ").upper()
-        if status not in PASSING_STATUSES:
-            issues.append(f"[evidence] {section} -> {item}: status is {status}")
-        if require_link and not any(LINK_RE.search(v) for v in row.values()):
-            issues.append(f"[link] {section} -> {item}: row has no file or issue link")
-    return issues
+        resolved, err = resolve_local_link(report_path, root_resolved, target)
+        if err is not None or resolved is None or not is_nonempty_regular_file(resolved):
+            continue
+        if under_evidence_roots and not any(resolved.is_relative_to(d) for d in allowed_dirs):
+            continue
+        found.append(resolved)
+    return found
 
 
-def check_report(report_path: Path, root: Path | None = None) -> list[str]:
-    """Return a list of readiness failures; an empty list means v1.0 is ready."""
+def find_issue_comment_links(cell: str) -> list[str]:
+    return [target for target in extract_links(cell) if ISSUE_COMMENT_RE.match(target)]
+
+
+def evidence_has_commands_and_exits(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return False
+    return bool(CMD_RE.search(text) and EXIT_CODE_RE.search(text))
+
+
+def check_report(report_path: Path, root: Path | None = None) -> tuple[list[str], list[str]]:
+    """Return (failures, signoff_comment_links). Empty failures means v1.0 is ready."""
     if not report_path.is_file():
-        return [f"[report] readiness report not found: {report_path}"]
+        return [f"[report] readiness report not found: {report_path}"], []
 
     report_resolved = report_path.resolve()
     if root is None:
@@ -203,6 +329,7 @@ def check_report(report_path: Path, root: Path | None = None) -> list[str]:
 
     raw_text = report_resolved.read_text(encoding="utf-8")
     failures: list[str] = []
+    signoff_links: list[str] = []
 
     # 1. Privacy check on the readiness report itself (content withheld).
     try:
@@ -269,81 +396,173 @@ def check_report(report_path: Path, root: Path | None = None) -> list[str]:
             code = exc.code if isinstance(exc, EvidenceError) else type(exc).__name__
             failures.append(f"[evidence] wireless manifest failed check_wireless.py: {wireless_rel} ({code})")
 
-    # 8. Target qualification, security review, and package rollback tables.
-    for sec in ("Target qualification", "Security review", "Package rollback"):
-        if sec in sections:
-            failures.extend(check_status_table(sec, sections[sec]))
+    has_reduced_scope = False
 
-    # 9. Reduced-scope todos and owner sign-offs.
-    has_reduced_scope_signoff = False
-    if "Reduced-scope todos and owner sign-offs" in sections:
-        tables = parse_tables(sections["Reduced-scope todos and owner sign-offs"])
-        if not tables or not tables[0]:
-            failures.append("[sign-off] reduced-scope todos table is missing or empty")
-        else:
-            seen_todos: dict[str, dict[str, str]] = {}
-            for row in tables[0]:
-                todo_id = row.get("Todo", "").strip("` ")
-                seen_todos[todo_id] = row
-                withdrawn = row.get("Withdrawn claims", "").strip("` ")
-                signoff = row.get("Owner sign-off", "").strip("` ")
-                if withdrawn.lower() in PLACEHOLDER_VALUES:
-                    failures.append(f"[sign-off] todo {todo_id}: withdrawn claims must be named")
-                if signoff == "FULL-PASS":
-                    pass
-                elif SIGNOFF_RE.match(signoff):
-                    has_reduced_scope_signoff = True
-                else:
+    # 8. Target qualification (fixed IDs + evidence files under docs/qualification or docs/evidence).
+    if "Target qualification" in sections:
+        rows, errs = parse_strict_table(
+            "Target qualification", sections["Target qualification"], TARGET_QUAL_HEADERS, TARGET_QUAL_IDS
+        )
+        failures.extend(errs)
+        for item_id, row in rows.items():
+            st = row["Status"].strip("` ")
+            ev = row["Evidence"]
+            if st == "QUALIFIED":
+                if not find_evidence_files(ev, report_resolved, root, under_evidence_roots=True):
                     failures.append(
-                        f"[sign-off] todo {todo_id}: missing valid owner sign-off (found '{signoff or 'EMPTY'}')"
+                        f"[evidence] Target qualification '{item_id}': QUALIFIED requires a non-empty evidence file "
+                        "under docs/qualification/ or docs/evidence/"
                     )
-                if not any(LINK_RE.search(v) for v in row.values()):
-                    failures.append(f"[link] reduced-scope todo {todo_id}: row has no file or issue link")
-            for required_id in REQUIRED_REDUCED_SCOPE_TODOS:
-                if required_id not in seen_todos:
-                    failures.append(f"[sign-off] missing required reduced-scope todo {required_id}")
+            elif st == "OWNER-SIGNED-REDUCED-SCOPE":
+                has_reduced_scope = True
+                comments = find_issue_comment_links(ev)
+                if not comments:
+                    failures.append(
+                        f"[sign-off] Target qualification '{item_id}': OWNER-SIGNED-REDUCED-SCOPE requires an owner "
+                        "GitHub issue comment link (#issuecomment-<id>)"
+                    )
+                else:
+                    signoff_links.extend(f"Target qualification '{item_id}': {u}" for u in comments)
+            else:
+                failures.append(f"[evidence] Target qualification '{item_id}': status is '{st or 'EMPTY'}'")
 
-    if has_reduced_scope_signoff and outcome == "full-pass":
+    # 9. Security review (fixed IDs).
+    if "Security review" in sections:
+        rows, errs = parse_strict_table(
+            "Security review", sections["Security review"], SECURITY_HEADERS, SECURITY_IDS
+        )
+        failures.extend(errs)
+        for item_id, row in rows.items():
+            st = row["Status"].strip("` ")
+            ev = row["Evidence"]
+            if st not in {"COMPLETE", "RESOLVED"}:
+                failures.append(f"[evidence] Security review '{item_id}': status is '{st or 'EMPTY'}'")
+                continue
+            if item_id == "threat-model":
+                if not find_evidence_files(ev, report_resolved, root, under_evidence_roots=False):
+                    failures.append(f"[evidence] Security review '{item_id}': requires a non-empty local file link")
+            else:
+                comments = find_issue_comment_links(ev)
+                ev_files = find_evidence_files(ev, report_resolved, root, under_evidence_roots=True)
+                if comments:
+                    signoff_links.extend(f"Security review '{item_id}': {u}" for u in comments)
+                elif not ev_files:
+                    failures.append(
+                        f"[evidence] Security review '{item_id}': requires an owner issue comment link "
+                        "(#issuecomment-<id>) or a non-empty evidence file under docs/qualification/ or docs/evidence/"
+                    )
+
+    # 10. Package rollback (fixed IDs; live-jetson-rollback requires recorded evidence file).
+    if "Package rollback" in sections:
+        rows, errs = parse_strict_table(
+            "Package rollback", sections["Package rollback"], ROLLBACK_HEADERS, ROLLBACK_IDS
+        )
+        failures.extend(errs)
+        for item_id, row in rows.items():
+            st = row["Status"].strip("` ")
+            ev = row["Evidence"]
+            if item_id == "live-jetson-rollback":
+                if st != "QUALIFIED":
+                    failures.append(f"[evidence] Package rollback '{item_id}': status is '{st or 'EMPTY'}'")
+                elif not find_evidence_files(ev, report_resolved, root, under_evidence_roots=True):
+                    failures.append(
+                        f"[evidence] Package rollback '{item_id}': QUALIFIED requires a non-empty evidence file "
+                        "under docs/qualification/ or docs/evidence/"
+                    )
+            else:
+                if st != "COMPLETE":
+                    failures.append(f"[evidence] Package rollback '{item_id}': status is '{st or 'EMPTY'}'")
+                elif not find_evidence_files(ev, report_resolved, root, under_evidence_roots=False):
+                    failures.append(f"[evidence] Package rollback '{item_id}': requires a non-empty local file link")
+
+    # 11. Reduced-scope todos and owner sign-offs (fixed IDs).
+    if "Reduced-scope todos and owner sign-offs" in sections:
+        rows, errs = parse_strict_table(
+            "Reduced-scope todos and owner sign-offs",
+            sections["Reduced-scope todos and owner sign-offs"],
+            REDUCED_SCOPE_HEADERS,
+            REQUIRED_REDUCED_SCOPE_TODOS,
+        )
+        failures.extend(errs)
+        for todo_id, row in rows.items():
+            withdrawn = row["Withdrawn claims"].strip("` ")
+            signoff = row["Owner sign-off"].strip("` ")
+            ev = row["Evidence"]
+            if withdrawn.lower() in PLACEHOLDER_VALUES:
+                failures.append(f"[sign-off] todo {todo_id}: withdrawn claims must be named")
+            if signoff == "FULL-PASS":
+                if not find_evidence_files(ev, report_resolved, root, under_evidence_roots=True):
+                    failures.append(
+                        f"[evidence] todo {todo_id}: FULL-PASS requires a non-empty evidence file "
+                        "under docs/qualification/ or docs/evidence/"
+                    )
+            elif SIGNOFF_RE.match(signoff):
+                has_reduced_scope = True
+                comments = find_issue_comment_links(ev)
+                if not comments:
+                    failures.append(
+                        f"[sign-off] todo {todo_id}: SIGNED requires an owner GitHub issue comment link "
+                        "(#issuecomment-<id>) in Evidence"
+                    )
+                else:
+                    signoff_links.extend(f"Todo {todo_id}: {u}" for u in comments)
+            else:
+                failures.append(
+                    f"[sign-off] todo {todo_id}: missing valid owner sign-off (found '{signoff or 'EMPTY'}')"
+                )
+
+    if has_reduced_scope and outcome == "full-pass":
         failures.append(
             "[status] release outcome cannot be 'full-pass' while reduced-scope owner sign-offs remain"
         )
 
-    # 10. Out-of-scope items explicitly restated as not claimed.
+    # 12. Out-of-scope items explicitly restated as not claimed.
     if "Out-of-scope items (not claimed)" in sections:
         lower_oos = sections["Out-of-scope items (not claimed)"].lower()
         for label, keywords in REQUIRED_OUT_OF_SCOPE_TOPICS:
             if not all(kw in lower_oos for kw in keywords):
                 failures.append(f"[scope] out-of-scope section missing explicit disclaimer: {label}")
 
-    # 11. Final verification wave (F1-F4).
+    # 13. Final verification wave (F1-F4) with evidence files recording commands and exit codes.
     if "Final verification wave (F1-F4)" in sections:
-        tables = parse_tables(sections["Final verification wave (F1-F4)"])
-        if not tables or not tables[0]:
-            failures.append("[verification] final verification wave table (F1-F4) is missing or empty")
-        else:
-            seen_gates: dict[str, str] = {}
-            for row in tables[0]:
-                gate = row.get("Gate", "").strip("` ")
-                gate_status = row.get("Status", "").strip("` ").upper()
-                seen_gates[gate] = gate_status
-                if gate_status != "APPROVED":
-                    failures.append(f"[verification] gate {gate}: status is {gate_status or 'EMPTY'} (must be APPROVED)")
-            for req_gate in REQUIRED_VERIFICATION_GATES:
-                if req_gate not in seen_gates:
-                    failures.append(f"[verification] missing required verification gate {req_gate}")
+        rows, errs = parse_strict_table(
+            "Final verification wave (F1-F4)",
+            sections["Final verification wave (F1-F4)"],
+            VERIFICATION_HEADERS,
+            REQUIRED_VERIFICATION_GATES,
+        )
+        failures.extend(errs)
+        for gate_id, row in rows.items():
+            st = row["Status"].strip("` ")
+            ev = row["Evidence"]
+            if st != "APPROVED":
+                failures.append(f"[verification] gate {gate_id}: status is '{st or 'EMPTY'}' (must be APPROVED)")
+                continue
+            ev_files = find_evidence_files(ev, report_resolved, root, under_evidence_roots=True)
+            if not ev_files:
+                failures.append(
+                    f"[verification] gate {gate_id}: APPROVED requires a non-empty evidence file "
+                    "under docs/qualification/ or docs/evidence/"
+                )
+            elif not any(evidence_has_commands_and_exits(p) for p in ev_files):
+                failures.append(
+                    f"[verification] gate {gate_id}: evidence file must record commands and exit codes"
+                )
 
-    # 12. Evidence index rows must link to existing files or issues.
+    # 14. Evidence index rows must each have a link.
     if "Evidence index" in sections:
-        tables = parse_tables(sections["Evidence index"])
-        if not tables or not tables[0]:
-            failures.append("[evidence] evidence index table is missing or empty")
-        else:
-            for row in tables[0]:
-                if not any(LINK_RE.search(v) for v in row.values()):
-                    label = next(iter(row.values()), "row")
-                    failures.append(f"[link] evidence index -> {label}: row has no file or issue link")
+        rows, errs = parse_strict_table(
+            "Evidence index",
+            sections["Evidence index"],
+            ("Artifact / Area", "State", "Location / Tracker"),
+            None,
+        )
+        failures.extend(errs)
+        for label, row in rows.items():
+            if not any(LINK_RE.search(v) for v in row.values()):
+                failures.append(f"[link] Evidence index '{label}': row has no file or issue link")
 
-    return failures
+    return failures, signoff_links
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -352,7 +571,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", type=Path, default=None, help="Repository root (default: inferred from report path)")
     args = parser.parse_args(argv)
 
-    failures = check_report(args.report, root=args.root)
+    failures, signoff_links = check_report(args.report, root=args.root)
+    if signoff_links:
+        print("Owner sign-off / decision links to confirm manually (checked offline by shape):")
+        for entry in signoff_links:
+            print(f"  - {entry}")
     if failures:
         print(f"readiness-check: NOT READY ({len(failures)} blocking item(s))")
         for item in failures:
