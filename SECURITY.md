@@ -49,8 +49,10 @@ exposed and replace it wherever it is still in use. The current tree has no
 credential exception. The scanner can permit PEM armor for one labeled
 public reference under `third_party/compat-credentials/` when both the exact
 repository-relative path and SHA-256 match. The removed credential's digests
-remain denied even if pinned as a reference. History remediation and cleanup
-of any old local copies remain owner decisions before a release or tag. See the
+remain denied even if pinned as a reference. The owner confirmed on 2026-12-22
+that Git history is not rewritten for v1.0. The counsel question and cleanup of
+old local copies stay open before a release or tag
+([#194](https://github.com/zucch1/android-auto-jetson/issues/194)). See the
 [credential disposition](third_party/compat-credentials/README.md).
 
 ## Phone trust and local authorization
@@ -233,5 +235,10 @@ excludes Git history, arbitrary binary containers and unrecognized secret format
 
 The host profile uses disposable fixtures. Installed-system hardening and
 storage retention remain deployment checks. Observed-sysroot ELF/runtime
-qualification and repository-side CI workflow trust enforcement are tracked
-as open items in [the security audit](https://github.com/zucch1/android-auto-jetson/issues/89).
+qualification is tracked as an open item in
+[the security audit](https://github.com/zucch1/android-auto-jetson/issues/89).
+
+**CI trust (#89 M5).** Workflow files come from the pull request, so a pull
+request can change the checks that judge it. GitHub does not block this. The
+owner accepted it for v1.0 on 2026-12-22; the compensating practice is a closer
+review of any pull request that changes `.github/` or the gate scripts.
