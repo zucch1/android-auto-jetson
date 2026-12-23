@@ -1469,6 +1469,7 @@ template <typename RoundTrip>
         baseline = h.transport.sent_count();
         return true;
     };
+    EXPECT_FALSE(audio.playout_started());
     const auto change_chunk = static_cast<std::uint64_t>(burst_change_s * 1'000'000'000LL / kChunkNs);
     for (std::uint64_t k = 0;; ++k) {
         auto released = (k / burst) * burst + burst - 1;
@@ -1514,6 +1515,7 @@ template <typename RoundTrip>
     if (!replay.failure) { (void)service(); }
     replay.max_unacked_held = audio.max_unacked_held();
     replay.playout_offset = audio.current_playout_offset().count();
+    EXPECT_EQ(audio.playout_started(), !completions->empty());
     replay.capped_holds = media.video.capped_holds();
     for (std::size_t i = 1; i < completions->size(); ++i) {
         const auto& a = (*completions)[i - 1];
@@ -1975,6 +1977,29 @@ TEST(WirelessAudioWorker, LosslessPlayoutCutsOnlyBeyondTheEmergencyBound) {
     // (2 s less the 120 ms depth the burst started from, at 48 kHz).
     EXPECT_GT(stats.frames_output, 90'000U);
     EXPECT_LE(*stats.playout_depth_max, aa::core::Nanoseconds{2'000'000'000LL + kChunkNs});
+}
+
+TEST(WirelessAudioWorker, FirstTimedWriteSeedsTheMappingAndPeekDoesNotConsumeIt) {
+    auto gate = std::make_shared<SinkGate>();
+    std::atomic<std::int64_t> now{audio::AudioRenderWorker::monotonic_now().count};
+    audio::AudioRenderWorker audio{quiet_wireless_config(), {}, fake_router(gate),
+                                   [&] { return aa::core::Nanoseconds{now.load()}; }};
+    ASSERT_TRUE(audio.ready());
+    const auto role = proto::ChannelRole::media_audio;
+    for (std::uint64_t seq = 1; seq <= 4; ++seq) {
+        proto::MessageHeader header{role, seq, {now.load()}};
+        header.peer_timestamp_us = static_cast<std::uint64_t>(now.load() / 1000);
+        ASSERT_TRUE(audio.submit({header, pcm_chunk_2048()}, {role, 0, seq, 7}));
+        ASSERT_TRUE(audio.wait_idle(std::chrono::steady_clock::now() + std::chrono::seconds{2}));
+        if (seq < 4) { EXPECT_FALSE(audio.peek_media_mapping()); }
+        now += kChunkNs;
+    }
+    const auto first = audio.peek_media_mapping();
+    EXPECT_TRUE(first);
+    EXPECT_EQ(audio.take_media_mapping(), first);
+    EXPECT_FALSE(audio.peek_media_mapping());
+    audio.stop();
+    ASSERT_TRUE(audio.finish());
 }
 
 // #411 review: the covered audio slot of content that the write in flight

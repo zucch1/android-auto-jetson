@@ -3279,12 +3279,13 @@ struct PacedOutlet final {
     std::optional<videotest::Pair> pair{};
     bool blocked{}; // sends fail with EAGAIN while set
 
-    explicit PacedOutlet(bool pacing) {
+    std::vector<std::uint32_t> budgets;
+    explicit PacedOutlet(bool pacing, bool deadlines = false) {
         VideoOutlet::IdrRecoveryHooks hooks;
         hooks.clock = [this] { return now; };
         outlet.set_idr_recovery(std::move(hooks));
         outlet.set_phone_pacing(pacing);
-        auto made = videotest::make_pair({});
+        auto made = videotest::make_pair({.presentation_deadlines = deadlines});
         if (!made) { std::abort(); }
         made.value().producer.set_datagram_send_for_test(
             [this](int fd, const void* buf, std::size_t len, int flags, int& out_errno) -> std::ptrdiff_t {
@@ -3303,6 +3304,7 @@ struct PacedOutlet final {
         for (;;) {
             const auto received = pair->consumer.receive(Milliseconds{0});
             if (!received || received.value() != aa::ipc::ReceiveStatus::complete) { return; }
+            budgets.push_back(pair->consumer.access_unit().presentation_budget_ns);
             released.emplace_back(static_cast<std::int64_t>(pair->consumer.access_unit().timestamp_ns), ns());
         }
     }
@@ -3416,6 +3418,53 @@ TEST(WiredReceiver, PhonePacingReleasesFramesPastTheirSlotAtOnce) {
     f.drain();
     EXPECT_EQ(f.released.size(), before + 8);
     EXPECT_EQ(f.outlet.late_releases(), 1U);
+}
+
+TEST(VideoContentClock, PairedDeliveryConfirmsASustainedLateStep) {
+    VideoContentClock clock;
+    const auto frame = [&](int n, int delay) {
+        const auto phone = 1'000'000 + n * 16'667;
+        (void)clock.map(static_cast<std::uint64_t>(phone),
+                        static_cast<std::int64_t>(phone + delay) * 1000, 0, true);
+    };
+    for (int n = 0; n < 60; ++n) { frame(n, 0); }
+    for (int n = 60; n < 66; n += 2) {
+        frame(n, 350'000);
+        frame(n + 1, 350'000 - 16'667);
+    }
+    EXPECT_EQ(clock.stats().resets, 1U);
+}
+
+TEST(WiredReceiver, Run4GapPreservesDependentPictures) {
+    using namespace std::chrono_literals;
+    constexpr std::byte delta[]{std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0x41}, std::byte{1}};
+    // A fourth case sends too many stale references even within one second.
+    struct Burst { int gap; int spacing_us; unsigned sent; };
+    for (const auto [gap, spacing, sent] : {Burst{353, 16'667, 21}, Burst{1000, 16'667, 59},
+                                           Burst{1500, 16'667, 0}, Burst{1000, 10'000, 64}}) {
+        SCOPED_TRACE(gap);
+        PacedOutlet f{true, true};
+        f.outlet.set_presentation_delay(120ms);
+        std::uint64_t phone = 50'000'000;
+        for (int i = 0; i < 120; ++i) {
+            if (i) { f.advance(spacing / 1000); f.now += std::chrono::microseconds{spacing % 1000}; }
+            f.frame(phone);
+            phone += static_cast<unsigned>(spacing);
+        }
+        f.advance(gap);
+        for (int i = 0; i < gap * 1000 / spacing; ++i) {
+            f.frame(phone, 0, delta);
+            phone += static_cast<unsigned>(spacing);
+        }
+        f.advance(150);
+        ASSERT_EQ(f.released.size(), 120U + sent);
+        if (sent && sent < 64) {
+            EXPECT_EQ(f.budgets[120], 200'000'000U);
+            EXPECT_GT(f.released[120].second - f.released[120].first, f.budgets[120]);
+            EXPECT_LE(f.released.back().second - f.released.back().first, f.budgets.back());
+        }
+        EXPECT_EQ(f.outlet.pacing_stats()->resets, 0U);
+    }
 }
 
 // #411 review: the cutoff applies to every phone-paced frame, with the clock
@@ -4255,6 +4304,123 @@ TEST(WiredReceiver, RoleOffsetWaitsForBothRolesAfterSubTwoSecondVideoClockSteps)
         audio = original_audio - static_cast<std::uint64_t>(step * kMs);
         ASSERT_NO_FATAL_FAILURE(run(60));
         EXPECT_EQ(f.outlet.role_offset_ms(), "80");
+    }
+}
+
+TEST(WiredReceiver, RoleOffsetPreservesAValidIntervalBeforeTheFirstReport) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    f.outlet.set_presentation_delay(120ms);
+    std::uint64_t phone = 50'000'000;
+    auto audio = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
+    int peeks = 0;
+    f.outlet.set_audio_mapping_source([&] { return audio; }, [&] { ++peeks; return audio; });
+    const auto run = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+            ASSERT_NO_FATAL_FAILURE(f.advance(33));
+            phone += 33'000;
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(run(22));
+    ASSERT_EQ(f.outlet.role_offset_ms(), "null");
+    phone += 80'000;
+    ASSERT_NO_FATAL_FAILURE(run(90));
+    EXPECT_EQ(peeks, 1);
+    EXPECT_EQ(f.outlet.pacing_stats()->resets, 1U);
+    EXPECT_EQ(f.outlet.role_offset_ms(), "null"); // video alone stepped
+    audio -= 80'000'000;
+    ASSERT_NO_FATAL_FAILURE(run(60));
+    EXPECT_EQ(f.outlet.role_offset_ms(), "80");
+}
+
+// #186: the first audio write is in flight at 4 s. There is no valid
+// audio interval yet. These observations have two possible explanations:
+//   * the video path lost 80 ms of delay, so the new basis is +80 ms;
+//   * only the phone's video clock advanced 80 ms, so the same +80 ms
+//     calculation is spurious (equal timestamps no longer pair content).
+// Neither the first valid audio interval nor more steady samples distinguish
+// them. Only the new stream below establishes a fresh comparison.
+TEST(WiredReceiver, RoleOffsetCannotInferAFirstBasisAcrossAFourSecondClockStep) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    f.outlet.set_presentation_delay(120ms);
+    std::uint64_t phone = 50'000'000;
+    const auto audio_stamp = static_cast<std::uint64_t>(f.ns()) - phone * 1'000;
+    bool started = false;
+    std::optional<std::uint64_t> audio;
+    f.outlet.set_audio_started_source([&] { return started; });
+    f.outlet.set_audio_mapping_source([&] { return audio; }, [&] { return audio; });
+    const auto run = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+            f.now += 33'333us;
+            ASSERT_TRUE(f.outlet.release_held());
+            f.drain();
+            phone += 33'333;
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(run(120));
+    ASSERT_EQ(f.outlet.pacing_stats()->resets, 0U);
+    ASSERT_EQ(f.outlet.role_offset_ms(), "null");
+    started = true;
+    phone += 80'000;
+    ASSERT_NO_FATAL_FAILURE(run(4));
+    ASSERT_EQ(f.outlet.pacing_stats()->resets, 1U);
+    audio = audio_stamp;
+    const auto reports = f.outlet.role_offset_report().first;
+    for (int second = 0; second < 5; ++second) {
+        ASSERT_NO_FATAL_FAILURE(run(30));
+        EXPECT_EQ(f.outlet.role_offset_ms(), "null");
+    }
+    EXPECT_GE(f.outlet.role_offset_report().first, reports + 5);
+    const auto missing_basis = [](const std::string& line) {
+        return line.find(R"("av_role_offset_blocked":"no_prior_basis")") != std::string::npos;
+    };
+    EXPECT_GE(std::count_if(f.media.begin(), f.media.end(), missing_basis), 5);
+    f.media.clear();
+    f.generation = 2;
+    ASSERT_NO_FATAL_FAILURE(run(120));
+    EXPECT_EQ(f.outlet.role_offset_ms(), "80");
+    EXPECT_TRUE(std::none_of(f.media.begin(), f.media.end(), missing_basis));
+}
+
+// #186: a stream can open with a late burst, and the frames that then arrive on
+// time restart the video clock. Before any audio that restart has no offset to
+// protect, so the first audio establishes one. The live run withheld it for the
+// whole session. Once audio plays the fence of #410 stays, also while its first
+// interval has no mapping yet (#473 review) or when nothing says it plays.
+TEST(WiredReceiver, RoleOffsetSurvivesAVideoClockRestartBeforeTheFirstAudio) {
+    using namespace std::chrono_literals;
+    enum class Audio { none, unknown, started, mapped };
+    for (const auto at_restart : {Audio::none, Audio::unknown, Audio::started, Audio::mapped}) {
+        SCOPED_TRACE(static_cast<int>(at_restart));
+        PacedOutlet f{true};
+        f.outlet.set_presentation_delay(350ms);
+        std::uint64_t phone = 50'000'000;
+        const auto on_time = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
+        bool started = at_restart == Audio::started || at_restart == Audio::mapped;
+        std::optional<std::uint64_t> audio;
+        if (at_restart == Audio::mapped) { audio = on_time; }
+        f.outlet.set_audio_mapping_source([&] { return audio; });
+        if (at_restart != Audio::unknown) { f.outlet.set_audio_started_source([&] { return started; }); }
+        const auto run = [&](int frames) {
+            for (int n = 0; n < frames; ++n) {
+                ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+                ASSERT_NO_FATAL_FAILURE(f.advance(33));
+                phone += 33'000;
+            }
+        };
+        ASSERT_NO_FATAL_FAILURE(f.advance(80)); // the first frames arrive 80 ms late
+        ASSERT_NO_FATAL_FAILURE(run(2));
+        phone += 80'000; // and the rest on time
+        ASSERT_NO_FATAL_FAILURE(run(120));
+        ASSERT_EQ(f.outlet.pacing_stats()->resets, 1U);
+        EXPECT_EQ(f.outlet.role_offset_ms(), "null");
+        audio = on_time;
+        started = true;
+        ASSERT_NO_FATAL_FAILURE(run(120));
+        EXPECT_EQ(f.outlet.role_offset_ms(), at_restart == Audio::none ? "80" : "null");
     }
 }
 

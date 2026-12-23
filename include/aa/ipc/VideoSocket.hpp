@@ -86,6 +86,7 @@ struct VideoFrameHeader final {
     std::uint32_t payload_bytes{}; // bytes in this fragment
     bool idr{};                    // access unit is an IDR
     std::optional<protocol::VideoProfile> profile{};
+    std::uint32_t presentation_budget_ns{}; // from timestamp_ns, zero means unrestricted
 };
 
 // Peer credential gate: only the registered consumer (UID check via
@@ -106,6 +107,7 @@ struct NegotiatedLimits final {
     std::uint32_t max_datagram_payload{kMaxDatagramPayload};
     std::uint32_t max_access_unit_bytes{kMaxAccessUnitBytes};
     std::uint32_t socket_budget_bytes{kSocketBudgetBytes};
+    bool presentation_deadlines{}; // consumer opt-in, independent of the three size limits
 
     [[nodiscard]] friend constexpr bool operator==(const NegotiatedLimits&,
                                                    const NegotiatedLimits&) noexcept = default;
@@ -128,7 +130,7 @@ struct NegotiatedLimits final {
 //   offset 12: max_datagram_payload (u32)
 //   offset 16: max_access_unit_bytes (u32)
 //   offset 20: socket_budget_bytes (u32)
-//   offset 24: reserved (u32 = 0)
+//   offset 24: consumer presentation deadline support (0 or "DPL1")
 //   offset 28: reserved (u32 = 0)
 inline constexpr std::size_t kLimitsRecordBytes = 32;
 inline constexpr std::uint32_t kLimitsRecordKind = 1;
@@ -142,6 +144,7 @@ struct VideoAccessUnit final {
     bool idr{};
     std::vector<std::uint8_t> payload{};
     std::optional<protocol::VideoProfile> profile{};
+    std::uint32_t presentation_budget_ns{}; // from timestamp_ns, zero means unrestricted
 
     [[nodiscard]] friend bool operator==(const VideoAccessUnit&,
                                          const VideoAccessUnit&) noexcept = default;
@@ -154,6 +157,7 @@ struct VideoSendRequest final {
     bool idr{};
     std::span<const std::uint8_t> payload{};
     std::optional<protocol::VideoProfile> profile{};
+    std::uint32_t presentation_budget_ns{}; // from timestamp_ns, zero means unrestricted
 };
 
 // Pure wire codec (no sockets). Every decode failure is a typed error; no

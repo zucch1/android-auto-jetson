@@ -85,6 +85,8 @@ struct VideoHandoffInsetsPacket final {
     VideoHandoffInsets values{};
 };
 
+// Install packets reserve the high bit of the bounded socket budget.
+inline constexpr std::uint32_t kDeadlineBit = 1U << 31;
 struct VideoHandoffPacket final {
     std::uint32_t kind{};
     std::uint32_t max_datagram_payload{};
@@ -216,7 +218,7 @@ struct VideoHandoffEvent final {
         .kind = static_cast<std::uint32_t>(VideoHandoffKind::install),
         .max_datagram_payload = limits.max_datagram_payload,
         .max_access_unit_bytes = limits.max_access_unit_bytes,
-        .socket_budget_bytes = limits.socket_budget_bytes,
+        .socket_budget_bytes = limits.socket_budget_bytes | (limits.presentation_deadlines ? kDeadlineBit : 0U),
     };
     iovec iov{&packet, sizeof(packet)};
     alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int) * 2)> control{};
@@ -501,7 +503,8 @@ struct VideoHandoffEvent final {
     const ipc::NegotiatedLimits limits{
         .max_datagram_payload = packet.max_datagram_payload,
         .max_access_unit_bytes = packet.max_access_unit_bytes,
-        .socket_budget_bytes = packet.socket_budget_bytes,
+        .socket_budget_bytes = packet.socket_budget_bytes & ~kDeadlineBit,
+        .presentation_deadlines = (packet.socket_budget_bytes & kDeadlineBit) != 0,
     };
     if (!ipc::valid_negotiated_limits(limits)) {
         close_all();

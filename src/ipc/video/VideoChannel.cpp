@@ -182,6 +182,11 @@ core::Result<std::size_t> read_record(int fd, std::span<std::uint8_t> buffer,
     return static_cast<std::size_t>(size);
 }
 
+// The server sends its limits before it reads the client's. Only this
+// acknowledgement distinguishes acceptance from a legacy server that
+// sends valid limits and then closes on the nonzero reserved field.
+constexpr std::array<std::uint8_t, 4> kDeadlineAck{'D', 'P', 'L', '1'};
+
 core::Result<NegotiatedLimits> exchange_limits(int fd, const NegotiatedLimits& local,
                                                core::Milliseconds timeout) noexcept {
     std::array<std::uint8_t, kLimitsRecordBytes> record{};
@@ -194,12 +199,22 @@ core::Result<NegotiatedLimits> exchange_limits(int fd, const NegotiatedLimits& l
     if (!got) {
         return got.error();
     }
+    if (local.presentation_deadlines && got.value() == 0) { return closed_error(); }
     if (got.value() != kLimitsRecordBytes) {
         return Error{ErrorCode::protocol_malformed_message};
     }
     auto peer = decode_limits_record(peer_record);
     if (!peer) {
         return peer.error();
+    }
+    if (local.presentation_deadlines) {
+        std::array<std::uint8_t, 4> ack{};
+        auto received = read_record(fd, ack, timeout);
+        if (!received) { return received.error(); }
+        if (received.value() == 0) { return closed_error(); }
+        if (received.value() != ack.size() || ack != kDeadlineAck) {
+            return Error{ErrorCode::protocol_malformed_message};
+        }
     }
     return negotiate_limits(local, peer.value());
 }
@@ -873,6 +888,9 @@ core::Result<SendStatus> VideoProducer::send_access_unit(const VideoSendRequest&
                                 index,          count,
                                 static_cast<std::uint32_t>(request.payload.size()),
                                 static_cast<std::uint32_t>(length), request.idr, request.profile};
+        if (impl_->limits.presentation_deadlines && index + 1 == count) {
+            header.presentation_budget_ns = request.presentation_budget_ns;
+        }
         encode_frame_header(std::span<std::uint8_t>{impl_->packet.data(), kFrameHeaderBytes},
                             header);
         std::memcpy(impl_->packet.data() + kFrameHeaderBytes,
@@ -981,6 +999,9 @@ core::Result<TrySendStatus> VideoProducer::try_send_access_unit(const VideoSendR
                                 index,          count,
                                 static_cast<std::uint32_t>(request.payload.size()),
                                 static_cast<std::uint32_t>(length), request.idr, request.profile};
+        if (impl_->limits.presentation_deadlines && index + 1 == count) {
+            header.presentation_budget_ns = request.presentation_budget_ns;
+        }
         encode_frame_header(std::span<std::uint8_t>{impl_->packet.data(), kFrameHeaderBytes},
                             header);
         std::memcpy(impl_->packet.data() + kFrameHeaderBytes,
@@ -1485,11 +1506,20 @@ core::Result<VideoProducer> VideoServer::accept_consumer(core::Milliseconds acce
             impl_->pending.close();
             return budget.error();
         }
+        if (peer_limits.value().presentation_deadlines) {
+            if (auto sent = write_record(impl_->pending.fd, kDeadlineAck, MSG_DONTWAIT); !sent) {
+                impl_->pending.close();
+                return sent.error();
+            }
+        }
         auto producer_impl = std::make_unique<VideoProducer::Impl>();
         producer_impl->fd = impl_->pending.fd;
         producer_impl->state_fd = impl_->pending.state_fd;
         producer_impl->shared = impl_->pending.shared;
         producer_impl->limits = negotiated.value();
+        // Only the consumer advertises this capability. A legacy display
+        // must still receive an all-zero reserved word in the server offer.
+        producer_impl->limits.presentation_deadlines = peer_limits.value().presentation_deadlines;
         producer_impl->endpoint = VideoEndpoint{VideoEndpointKind::send_started,
             static_cast<std::uint32_t>(::getpid()), impl_->pending.peer.pid, video_monotonic_ns()};
         impl_->pending.fd = -1;
@@ -1714,6 +1744,7 @@ core::Result<VideoConsumer> connect_video_consumer(const VideoSocketPath& path,
     auto consumer_impl = std::make_unique<VideoConsumer::Impl>();
     consumer_impl->fd = fd;
     consumer_impl->limits = negotiated.value();
+    consumer_impl->limits.presentation_deadlines = options.local_limits.presentation_deadlines;
     consumer_impl->endpoint = VideoEndpoint{VideoEndpointKind::receive_completed,
         peer.value().pid, static_cast<std::uint32_t>(::getpid()), connection_ns};
     consumer_impl->assembler =
