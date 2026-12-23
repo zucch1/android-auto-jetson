@@ -143,6 +143,9 @@ public:
     [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> list_video_options();
     [[nodiscard]] core::Result<void> report_video_path(std::uint64_t projection, std::string_view effective,
                                                        std::string_view cause, bool operator_override);
+    // 1.24.0 (video.support): whether this display can run `path`
+    // (gpu_zero_copy), before StartProjection. An empty cause means usable.
+    [[nodiscard]] core::Result<void> report_video_support(std::string_view path, std::string_view cause);
     [[nodiscard]] core::Result<void> set_projection_mode(std::string_view mode);
     [[nodiscard]] core::Result<void> set_transport_enabled(std::string_view transport, bool enabled);
     [[nodiscard]] core::Result<void> set_screen_visible(bool visible);

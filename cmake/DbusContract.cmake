@@ -152,7 +152,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME dbus_contract_display COMMAND aa_dbus_contract_test --gtest_filter=DisplaySettings.*)
     add_test(NAME dbus_contract_day_night COMMAND aa_dbus_contract_test --gtest_filter=DayNightSettings.*)
     add_test(NAME dbus_contract_runtime_settings COMMAND aa_dbus_contract_test --gtest_filter=RuntimeSettings.*)
-    add_test(NAME dbus_contract_apply COMMAND aa_dbus_contract_test --gtest_filter=LiveApply.*)
+    add_test(NAME dbus_contract_apply COMMAND aa_dbus_contract_test --gtest_filter=LiveApply.*:AutomaticVideo.*)
     add_test(NAME dbus_contract_grants COMMAND aa_dbus_contract_test --gtest_filter=ResourceGrants.*)
     add_test(NAME dbus_contract_access COMMAND aa_dbus_contract_test --gtest_filter=AccessControl.*)
     add_test(NAME dbus_contract_pairing COMMAND aa_dbus_contract_test

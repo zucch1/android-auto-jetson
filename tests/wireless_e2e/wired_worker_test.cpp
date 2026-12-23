@@ -5,6 +5,7 @@
 
 #include "../../tools/media_playout_options.hpp"
 #include "../dbus/fakes.hpp"
+#include <aa/ipc/VideoSettings.hpp>
 #include <aa/channels/SensorSink.hpp>
 #include <aa/ipc/RuntimeSettings.hpp>
 #include <aa/ipc/InputChannel.hpp>
@@ -483,6 +484,35 @@ TEST(ManagedWiredWorker, LaunchCarriesTheWiredRuntimeSettings) {
         << text;
     // #245: a short link-loss window, so wireless can take over soon after an unplug.
     EXPECT_NE(text.find("--reconnect-ms\n5000\n"), std::string::npos) << text;
+}
+
+// #186: over USB the worker offers exactly what `automatic` planned.
+TEST(ManagedWiredWorker, LaunchCarriesTheAutomaticOffer) {
+    Scratch scratch;
+    ASSERT_FALSE(scratch.path.empty());
+    auto input = aa::ipc::InputServer::listen({(scratch.path / "input.sock").string()}, {aa::ipc::current_uid()});
+    ASSERT_TRUE(input);
+    const auto worker_script = scratch.path / "fake-receiver";
+    {
+        std::ofstream fixture{worker_script};
+        fixture << "#!/bin/bash\nprintf '%s\\n' \"$@\" > \"${0%/*}/args\"\n";
+    }
+    ASSERT_EQ(::chmod(worker_script.c_str(), 0700), 0);
+    const std::string baseline = "1280x720@30:h264,800x480@30:h264\n--exact-video-profiles\n";
+    for (const std::string cause : {"", "runtime_missing"}) {
+        aa::ipc::VideoSettings video{scratch.path / "video-settings", aa::config::default_video_profiles(), false};
+        ASSERT_TRUE(video.report_support(aa::ipc::kZeroCopyVideo, cause));
+        video.begin_projection();
+        wr::WiredWorker worker;
+        ASSERT_TRUE(worker.start(worker_script, {{17}, "1-2.3"}, scratch.path / "store",
+                                 input.value().native_handle(),
+                                 video.begin_phone(aa::ipc::Viewport{1920, 1080, 160})));
+        ASSERT_TRUE(worker.wait_exit());
+        std::ifstream args{scratch.path / "args"};
+        const std::string text{std::istreambuf_iterator<char>{args}, std::istreambuf_iterator<char>{}};
+        EXPECT_NE(text.find("--video-profiles\n" + (cause.empty() ? "1920x1080@60:h264," + baseline : baseline)),
+                  std::string::npos) << text;
+    }
 }
 
 TEST(ManagedWiredWorker, LaunchCarriesTheStoredNightMode) {

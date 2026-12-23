@@ -94,8 +94,9 @@ and installed-system qualification tracked in
   and [docs/qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md).
 - **Open blockers:**
   - Live 30-minute and 2-hour wireless soak on current `main` at the video
-    profile v1.0 ships, followed by switching the automatic video choice to GPU
-    zero-copy with 1080p60 offered
+    profile v1.0 ships. The automatic video choice now uses GPU zero-copy with
+    1080p60 offered (owner decision, 2026-12-11), and no live 1080p60 run is
+    recorded yet
     ([#186](https://github.com/zucch1/android-auto-jetson/issues/186)).
   - Sanitized wireless evidence package populated with `#186` results and
     passing `check_wireless.py`

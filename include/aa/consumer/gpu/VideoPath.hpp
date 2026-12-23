@@ -48,7 +48,7 @@ struct Refusal final {
 [[nodiscard]] std::string describe(const Refusal& refusal);
 
 // What a path can do right now. `runnable` means an explicit request would
-// run it; `eligible_for_automatic` means §10's gates have qualified it.
+// run it; `eligible_for_automatic` means §10 lets `automatic` choose it.
 struct PathStatus final {
     VideoPath path{};
     bool runnable{};
@@ -73,8 +73,8 @@ inline constexpr std::array<VideoPath, 5> kAutomaticRanking{
 [[nodiscard]] PathDecision decide_video_path(VideoPath requested, std::span<const PathStatus> statuses);
 
 // The zero-copy row's status from its three independent causes (§2): build
-// switch, runtime presence, then layout. `eligible_for_automatic` stays false
-// until §10's gates pass and the owner approves the default (PR 10).
+// switch, runtime presence, then layout. A runnable zero-copy path is eligible
+// for `automatic` (owner decision 2026-12-11, §10).
 struct ZeroCopyInputs final {
     bool built{};
     std::optional<Refusal> runtime{}; // runtime_missing with its cause, or nothing

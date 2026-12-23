@@ -4,7 +4,10 @@ The receiver offers an ordered list; the phone selects an announced
 configuration index. The **provisional default** remains
 **1280x720@30 H.264, then 800x480@30 H.264**. It is defined in the single return
 statement of `aa::config::default_video_profiles()`; changing the default after
-benchmarking is a one-line configuration change. No resolution or rate is
+benchmarking is a one-line configuration change. The packaged supervisor puts
+**1920x1080@60 H.264** first when its control API choices are `automatic` and the
+registered display reports zero-copy support
+([automatic video](INTEGRATION-CONTRACT.md#automatic-video)). No resolution or rate is
 rejected for performance reasons.
 
 ```
@@ -178,7 +181,11 @@ works as before when `--video-path` is absent. An incompatible combination is a 
 error. `gpu_blit` is reserved and refused.
 
 `gpu_zero_copy` ([docs/gpu-video.md](gpu-video.md)) samples the Jetson decoder's own
-buffers through V4L2 and EGL dma-buf import. It is never chosen automatically. It exists
+buffers through V4L2 and EGL dma-buf import. The control API's
+`automatic` path chooses it when this display reports it usable, and the packaged receiver
+then offers the phone 1080p60 first
+([automatic video](INTEGRATION-CONTRACT.md#automatic-video)). `--video-path=automatic` does
+not choose it. It exists
 only in builds configured with `-DAA_ENABLE_GPU_V4L2=ON`, needs EGL on X11, and refuses
 any platform or layout without an owner-approved allowlist entry. The shipped allowlist
 holds 8 approved entries for one exact Orin Nano L4T R39.2.2 platform

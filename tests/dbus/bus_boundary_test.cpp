@@ -483,7 +483,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x32, 0x33, 0x2e, 0x30, 0x00};
+                                             0x31, 0x2e, 0x32, 0x34, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -491,7 +491,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.23.0");
+    EXPECT_EQ(value.value(), "1.24.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -516,7 +516,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
         0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
         0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x32,
-        0x33, 0x2e, 0x30, 0x00};
+        0x34, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto array_length = cursor.read_u32();
@@ -533,7 +533,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.23.0");
+    EXPECT_EQ(value.value(), "1.24.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -556,7 +556,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.23.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.24.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -768,7 +768,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.23.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.24.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1359,6 +1359,17 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     EXPECT_EQ(outsider.value().set_video_profile("800x480@30:h264").error().code(), ErrorCode::ipc_peer_unauthorized);
     EXPECT_EQ(outsider.value().report_video_path(1, "software", "", false).error().code(),
               ErrorCode::ipc_peer_unauthorized);
+    // 1.24.0: the display's support report decides what automatic plans.
+    EXPECT_EQ(caps.value().count("video.support"), 0U);
+    EXPECT_EQ(client.value().get_extended_capabilities().value().at("video.support"), "true");
+    EXPECT_EQ(outsider.value().report_video_support("gpu_zero_copy", "").error().code(),
+              ErrorCode::ipc_peer_unauthorized);
+    EXPECT_FALSE(client.value().report_video_support("software", ""));
+    ASSERT_TRUE(client.value().report_video_support("gpu_zero_copy", ""));
+    EXPECT_EQ(client.value().get_video_settings().value().at("planned.path"), "gpu_zero_copy");
+    ASSERT_TRUE(client.value().report_video_support("gpu_zero_copy", "layout_unqualified"));
+    EXPECT_EQ(client.value().get_video_settings().value().at("planned.path"), "software");
+    EXPECT_EQ(client.value().get_video_settings().value().at("automatic.cause"), "layout_unqualified");
 
     const auto options = client.value().list_video_options();
     ASSERT_TRUE(options);
@@ -1772,7 +1783,7 @@ TEST(BusBoundary, LegacyCapabilitiesFitA16ClientUnderTheFullPackagedPolicy) {
     const auto legacy = client.value().get_capabilities();
     ASSERT_TRUE(legacy) << static_cast<int>(legacy.error().code());
     EXPECT_LE(legacy.value().size(), 16U);
-    EXPECT_EQ(legacy.value().at("contract.semver"), "1.23.0");
+    EXPECT_EQ(legacy.value().at("contract.semver"), "1.24.0");
     EXPECT_EQ(legacy.value().at("projection.mode.current"), "pairing_only");
     EXPECT_EQ(legacy.value().at("video.settings"), "true");
     EXPECT_EQ(legacy.value().at("display.live_margins"), "true");
@@ -2028,6 +2039,8 @@ TEST(BusBoundary, VideoSettingsDeclareEveryOfferBeginPhoneCanReturn) {
              {aa::config::default_video_profiles(), false}, {custom, false}, {custom, true}}) {
         aa::ipc::VideoSettings settings(file, profiles, operator_profiles);
         const auto offers = settings.margin_offers();
+        // With zero copy usable, automatic can return every offer it ever makes.
+        ASSERT_TRUE(settings.report_support(aa::ipc::kZeroCopyVideo, ""));
         std::vector<std::string> settings_names{std::string{aa::ipc::kAutomaticVideo}};
         for (const auto& profile : profiles) settings_names.push_back(aa::config::video_profile_name(profile));
         for (const auto path : {aa::ipc::kAutomaticVideo, aa::ipc::kSoftwareVideo, aa::ipc::kCopyVideo,
@@ -2051,13 +2064,15 @@ TEST(BusBoundary, VideoSettingsDeclareEveryOfferBeginPhoneCanReturn) {
         }
     }
 
-    // The default policy offers 720p then 800x480, either one alone, but
-    // never 800x480 ahead of 720p, so top 1 / bottom 479 at 720p is valid.
+    // The default policy offers 720p then 800x480, either one alone, or both
+    // after 1080p, but never 800x480 ahead of 720p, so top 2 / bottom 478 at
+    // 720p is valid (at 1080p it is exactly the 360-row floor).
     aa::ipc::VideoSettings defaults(file, aa::config::default_video_profiles(), false);
     EXPECT_EQ(defaults.margin_offers(),
-              (std::vector<Margins::Offer>{{{1280, 720}, {800, 480}}, {{800, 480}}, {{1280, 720}}}));
+              (std::vector<Margins::Offer>{{{1280, 720}, {800, 480}}, {{800, 480}},
+                                           {{1920, 1080}, {1280, 720}, {800, 480}}, {{1280, 720}}}));
     Margins margins{{}, defaults.margin_offers()};
-    const Margins::Geometry tall{{1280, 720}, {1, 479, 0, 0}};
+    const Margins::Geometry tall{{1280, 720}, {2, 478, 0, 0}};
     EXPECT_EQ(margins.set(tall, Margins::Clock::time_point{}).value(), Margins::Outcome::next_session);
     // An operator order that leads with 800x480 does refuse it.
     aa::ipc::VideoSettings reordered(file, {{800, 480, 30}, {1280, 720, 30}}, true);

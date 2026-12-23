@@ -334,6 +334,8 @@ private:
     // next apply tries it again.
     bool path_timed_out_{};
     std::uint64_t restart_generation_{};
+    // The phone session a fallback from zero copy already asked to replace.
+    std::optional<std::uint64_t> fallback_generation_{};
     // The restart was started with no phone session, for runtime settings
     // only: it is done when the new run read them (runtime_session moved).
     bool restart_without_phone_{};

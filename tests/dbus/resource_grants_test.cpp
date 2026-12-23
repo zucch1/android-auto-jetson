@@ -1321,7 +1321,7 @@ TEST(BusFlow, ConfirmScreenRetiredOverRealSessionBus) {
     auto& client = client_res.value();
     const auto caps = client.get_extended_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.23.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.24.0");
     EXPECT_EQ(caps.value().at("resources.screen_gate"), "true");
     const BusName consumer_name{"org.custom.TestScreenConfirm"};
     ASSERT_TRUE(client.request_bus_name(consumer_name).has_value());

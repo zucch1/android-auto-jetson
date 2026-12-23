@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.17.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.23.0`)
+- **Contract version:** `1.18.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.24.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.9.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.17.0` covers receiver `1.23.0` and helper `1.9.0`, including [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.18.0` covers receiver `1.24.0` and helper `1.9.0`, including [automatic GPU video](#automatic-video) (#186), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.23.0` |
+| Contract SemVer | `1.24.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -70,6 +70,7 @@ Receiver `1.15.0` adds `resources.mode=standalone` to `GetExtendedCapabilities` 
 
 Receiver `1.16.0` (#269, row 3) adds the [resource grant core](#resource-grants) (`GetResources`, `GrantResource`, `RefuseResource`, `RevokeResource`, `GetGrant`, `ReleaseAll`, `ResumeGrants`, signal `ResourceChanged`, errors `Error.StaleIncarnation` and `Error.StaleState`, and extended keys `resources.control`, `resources.incarnation`, `resources.wifi`, `resources.bluetooth`, `resources.audio`, `resources.screen`). Standalone receivers keep reporting `resources.mode=standalone` and refuse every grant method with `Error.IllegalTransition`; production managed mode stays off until row 10. `1.17.0` (#269, row 4) adds `StartSession`, `ListAttachedPhones`, signal `PhonesChanged`, and `resources.start_session` for [managed session selection](#managed-session-selection). `1.18.0` (#269, row 5) adds `ConfirmScreenRetired` and `resources.screen_gate` for [managed screen gate and two consumers](#managed-screen-gate-and-two-consumers). `1.19.0` (#269, row 6, with helper `1.8.0` `GetBaselineV1`) wires the [managed Wi-Fi](#managed-wi-fi) backend. `1.20.0` (#269, row 7, with helper `1.9.0` `GetBluetoothBaselineV1` and adoption RPCs) adds `AdoptBondedPhone` and `LookupPhone` for [managed Bluetooth](#managed-bluetooth). `1.21.0` (#441) adds `screen.open_token` and `kInputKindBind` (`3`) on `input.sock`. `1.22.0` (#269, row 9) adds `resources.sleep` and transport-retirement barriers for [managed sleep](#managed-sleep).
 Receiver `1.23.0` (#455) adds [managed wired approval](#managed-wired-approval): in managed mode the receiver emits `PairingRequest` itself when a never-approved USB phone is refused, and the consumer answers with the existing `GetPairingCandidate`, `ConfirmPhonePairing` and `CancelPhonePairing`. No method, signal, error or capability key is added.
+Receiver `1.24.0` (#186) adds `ReportVideoSupport` and the extended capability `video.support`. A display that reports zero-copy support gets the GPU path and a 1080p60 offer from the `automatic` choices. See [automatic video](#automatic-video). Without a report nothing changes.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -102,6 +103,7 @@ Receiver `1.23.0` (#455) adds [managed wired approval](#managed-wired-approval):
 | `SetVideoPath` | `s` | `` | Saves a path for the next projection start. |
 | `SetVideoProfile` | `s` | `` | Saves a profile for the next phone session. |
 | `ReportVideoPath` | `tssb` | `` | Reports the running path or a refusal. The Boolean marks a display command-line override. |
+| `ReportVideoSupport` | `ss` | `` | `1.24.0` (#186). Reports before projection whether this display can run `gpu_zero_copy`. Arguments are the path and a cause; an empty cause means usable. See [automatic video](#automatic-video). |
 | `SetContentMargins` | `uuuuuu` | `s` | Stores margins given as stream width, height, top, bottom, left and right. Returns the initial outcome. |
 | `GetContentMarginsStatus` | `` | `a{ss}` | Reads the last outcome and the current stream geometry. |
 | `GetDisplayDescription` | `` | `a{ss}` | Reads the saved request, the operator defaults, the plan for the next session and what the current session advertised. |
@@ -143,6 +145,7 @@ Keys marked *extended* are only in `GetExtendedCapabilities`.
 | `transport.wired.enabled` | `true` or `false`. |
 | `transport.wireless.enabled` | `true` or `false`. |
 | `video.settings` | `true` when the video preference and status methods are available. |
+| `video.support` | *Extended.* `true` when `ReportVideoSupport` is available (`1.24.0`). |
 | `display.live_margins` | `true` when the content margin methods are available. |
 | `display.live_margins.wired` | `next_session` on the packaged supervisor. Its wired worker applies margins at launch. |
 | `display.description` | *Extended.* `true` when the display description methods are available. |
@@ -189,8 +192,8 @@ Since `1.12.0` (#424), the registered consumer can call `SetScreenVisible(false)
 
 The active registered consumer can list, read, set and report video settings. The packaged supervisor saves the path and profile in a separate file in its state directory. Both start at `automatic`. Successful setters persist across receiver restarts and leave the current session running. A write failure before replacement keeps the old choice. If replacement succeeds and directory sync fails, the new choice is visible and the reply is `Error.NotDurable`. Re-read to see the saved value. There is no change signal.
 
-- **Path.** `automatic`, `gpu_zero_copy` (hardware direct), `nvdec_cpu` (hardware decode with a copy to system memory), or `software` (CPU). The plan is fixed at the next successful `StartProjection`. The reference display applies it before opening a decoder. The current automatic baseline is software. The hardware routes can be requested explicitly and need display support. A selected route that cannot run reports a cause. The UI can offer the recommendation and let the user change the saved choice.
-- **Profile.** `automatic` or one configured `WxH@FPS:CODEC` token. The receiver takes the choice when it prepares the next phone session. A wired link recovery inside the same worker keeps that session's offer. Explicit selection offers exactly one index. Automatic offers the existing 720p30 and 480p30 H.264 baseline, highest fitting the reported viewport first. If neither fits it offers the smallest baseline. Without a viewport it offers 720p30 first. AAP lets the phone select an advertised index. It supplies no full phone profile list. A selection proves acceptance for that phone session. Other options remain unknown, and a timeout records the absence of a selection. This contract has no panel refresh rate. It adds no qualification for 1080p60, 1440p60 or other higher profiles.
+- **Path.** `automatic`, `gpu_zero_copy` (hardware direct), `nvdec_cpu` (hardware decode with a copy to system memory), or `software` (CPU). The plan is fixed at the next successful `StartProjection`. The reference display applies it before opening a decoder. `automatic` plans `gpu_zero_copy` when the display reported it usable, and `software` otherwise ([automatic video](#automatic-video)). The hardware routes can also be requested explicitly and need display support. A selected route that cannot run reports a cause. The UI can offer the recommendation and let the user change the saved choice.
+- **Profile.** `automatic` or one configured `WxH@FPS:CODEC` token. The receiver takes the choice when it prepares the next phone session. A wired link recovery inside the same worker keeps that session's offer. Explicit selection offers exactly one index. Automatic offers 1080p60 H.264 first when the automatic path is `gpu_zero_copy` ([automatic video](#automatic-video)), then the 720p30 and 480p30 H.264 baseline, highest fitting the reported viewport first. If neither fits it offers the smallest baseline. Without a viewport it offers 720p30 first. AAP lets the phone select an advertised index. It supplies no full phone profile list. A selection proves acceptance for that phone session. Other options remain unknown, and a timeout records the absence of a selection. This contract has no panel refresh rate. The 1080p60 automatic offer is an owner decision, not a qualification. No live 1080p60 qualification run is recorded.
 - **Flags.** The supervisor's `--video-profiles` and `--exact-video-profiles` define the selectable list and preserve operator offer order in automatic mode. An explicit API profile must be in that list and narrows the offer. A saved profile removed by a later flag change stays saved and is never replaced: only `automatic` falls back. While projection is requested the packaged supervisor starts no phone session on either transport. At the first refused attempt of each projection request it sets `profile.status` to `profile_unavailable` with the saved value in `session.profile`, and emits `DiagnosticEvent("error", "video_profile_unavailable", consumer_id)` once. It resumes as soon as `SetVideoProfile` saves an offered profile. Standalone receivers keep their CLI behavior. The display's explicit `--video-path`, `--decoder-backend`, `--decoder` and `--presentation` override its API path for that process. Its own `--video-profiles` describes local pipeline setup and legacy initial caps. It does not choose what the receiver offers.
 
 `ListVideoOptions` entries have `kind` (`path` or `profile`), `value`, `takes_effect` (`next_session`), `apply_class` (since `1.10.0`: `live_gap` for path rows and `reconnect` for profile rows, see [Apply now](#apply-now)), `recommended` and a displayable `reason`. Concrete options include `qualified` for the current baseline. Profiles include `phone` (`accepted` or `unknown`). Since `1.7.0`, profile rows include `available`. It is `false` only on the row for a saved profile that the receiver's flags no longer offer. That row stays listed so a UI can show the saved choice and replace it, and `SetVideoProfile` refuses its value. With operator profile flags the `automatic` row's reason says the operator's list sets the order. Hardware availability depends on the display, codec and runtime. Recommendations use the viewport size, the observed phone selection and the baseline limits. They never write a setting.
@@ -204,12 +207,35 @@ The active registered consumer can list, read, set and report video settings. Th
 | `effective.path`, `path.cause`, `path.override` | Path reported by the display, last failure or fallback cause, and whether the display CLI took precedence. An empty effective path means no running path has been reported. |
 | `session.profile`, `offered.profile`, `effective.profile` | Choice for the phone session, first offered index and observed phone selection. Empty values mean there is no observation for that field. |
 | `profile.status`, `profile.cause` | `idle`, `profile_unavailable`, `awaiting_phone`, `selection_timeout` or `selected`. The cause is `phone_selected_alternate` when the phone selects a later index. |
-| `recommended.path`, `preferred.profile`, `profile.operator_list` | Baseline path, first profile in baseline panel order and whether receiver profile flags set the automatic list. Use option rows for recommendations informed by the current phone selection. |
+| `recommended.path`, `preferred.profile`, `profile.operator_list` | The route `automatic` resolves to now, the first profile of the automatic offer in panel order and whether receiver profile flags set the automatic list. Use option rows for recommendations informed by the current phone selection. |
+| `automatic.cause` | Since `1.24.0`: why `automatic` does not use `gpu_zero_copy`. Empty when it does, or when the display has reported nothing. |
 | `apply_class.path`, `apply_class.profile` | Since `1.10.0`: `live_gap` and `reconnect`, how `ApplySettingsNow` applies each choice. |
 
-`ReportVideoPath` takes the active projection token, the effective route (empty for failure), a cause token and the override flag. Cause tokens are empty on success, or `not_built`, `runtime_missing`, `layout_unqualified`, `codec_unsupported`, `colour_unsupported`, `crop_unsupported`, `decode_failed`, `restart_required`, `import_failed` or `hardware_unavailable`. The receiver rejects stale tokens and route mismatches without an operator override. A display may fall back only when its own path choice is automatic. Today the API's automatic baseline has one route. The legacy automatic CLI backend can select software when hardware is unavailable and reports that cause.
+`ReportVideoPath` takes the active projection token, the effective route (empty for failure), a cause token and the override flag. Cause tokens are empty on success, or `not_built`, `runtime_missing`, `layout_unqualified`, `codec_unsupported`, `colour_unsupported`, `crop_unsupported`, `decode_failed`, `restart_required`, `import_failed` or `hardware_unavailable`. The receiver rejects stale tokens and route mismatches without an operator override. A display may fall back only when its own path choice is automatic. See [automatic video](#automatic-video) for that fallback. The legacy automatic CLI backend can select software when hardware is unavailable and reports that cause.
 
 Invalid option tokens and out-of-list profiles return `org.freedesktop.DBus.Error.InvalidArgs`. The reference display reads the plan when it opens a decoder and offers F10 for path and F12 for profile. While it is projecting without a decoder it reads `GetVideoSettings` every 2 s and, on `profile_unavailable`, shows the saved profile, the recommended profile and the F12 hint.
+
+#### Automatic video
+
+Since `1.24.0` the `automatic` choices use the GPU path with 1080p60 where the display can run it. This is the owner's decision of 2026-12-11 (#186). The gates that have not been run are listed in [docs/gpu-video.md](gpu-video.md), section 10.
+
+The phone receives its offer long before a display opens a decoder. The registered display therefore calls `ReportVideoSupport("gpu_zero_copy", cause)` after each registration and before `StartProjection`. An empty cause says the display can run every profile below. Otherwise send a `ReportVideoPath` cause token, for example `not_built`, `runtime_missing` or `layout_unqualified`. Other paths and tokens return `InvalidArgs`. The report ends with the registration and applies from the next `StartProjection` or path switch. A display started with a command-line path sends no report.
+
+| Saved path | Saved profile | Display report | Path | Offer, on USB and Wi-Fi |
+| --- | --- | --- | --- | --- |
+| `automatic` | `automatic` | usable | `gpu_zero_copy` | 1080p60, 720p30, 480p30 (all H.264) |
+| `automatic` | `automatic` | none, or a cause | `software` | 720p30, 480p30 |
+| `automatic` | explicit | usable | `gpu_zero_copy` | the explicit profile |
+| explicit | `automatic` | any | the explicit path | 720p30, 480p30 |
+
+- **Viewport.** Profiles larger than the viewport from `SetDisplayViewport` are left out as before. The 1080p60 offer needs a viewport of at least 1920x1080, or none.
+- **Operator flags.** With receiver profile flags, `automatic` offers the operator's list unchanged.
+- **Option rows.** 1080p60 is not a selectable profile unless the operator lists it. When the automatic offer starts with it, the `automatic` profile row is the recommended one and `preferred.profile` reads `1920x1080@60:h264`.
+- **Fallback.** When the planned route is an automatic `gpu_zero_copy` and the display cannot open it, the display calls `ReportVideoPath` with an empty path and the cause. The receiver then plans `software`, keeps the cause in `path.cause` and `automatic.cause`, and replaces a phone session that was offered 1080p60 with a baseline one through one controlled session restart. The display reads the plan again, calls `RequestIdrRecovery` and opens software at the next keyframe. It must not open software for a stream above 720p30 H.264 while `session.profile` is `automatic` and `profile.operator_list` is `false`: wait for the replacement session. An explicit profile keeps its offer, so software receives that profile.
+- **No retry loop.** After a fallback `automatic` stays on software, across registrations, until `SetVideoPath` succeeds or the receiver restarts.
+- **Explicit choices** never fall back.
+- **Apply now.** A switch between `automatic` and another path changes the offer as well as the route when 1080p60 is involved. `ApplySettingsNow` then restarts the phone session (`reconnect` cost) along with the path switch.
+
 
 ### Content margins
 
@@ -659,7 +685,7 @@ Since `1.10.0` the active registered consumer of the packaged supervisor can app
 | Class | Settings | What `ApplySettingsNow` does | Cost |
 | --- | --- | --- | --- |
 | `live` | Content insets, stable content insets | Sends one UpdateUiConfig with only the two insets, scaled to the selected stream. The phone merges fields, so content margins stay. The insets are checked on the running stream with its current content margins (screen rules and the pane floor), and again right before sending: if the phone switched streams meanwhile they are not sent and fail. The phone's echo confirms them. One update is in flight at a time; a newer call's insets follow once it is answered, so an answer never confirms a newer request. | None (the A26 echoed in 14–65 ms) |
-| `live_gap` | Video path | Changes the path the display plans for this projection (`projection.path` and `planned.path` in `GetVideoSettings`). The display then reopens its decoder at the next keyframe and reports the new route with `ReportVideoPath`. While the switch waits, the display's next `RequestIdrRecovery` makes the receiver force the keyframe with a focus transition, because the A26 ignores a plain IDR request. | A 0.7–1.6 s picture gap |
+| `live_gap` | Video path | Changes the path the display plans for this projection (`projection.path` and `planned.path` in `GetVideoSettings`). The display then reopens its decoder at the next keyframe and reports the new route with `ReportVideoPath`. While the switch waits, the display's next `RequestIdrRecovery` makes the receiver force the keyframe with a focus transition, because the A26 ignores a plain IDR request. | A 0.7–1.6 s picture gap. About 4 s when the switch also changes the automatic offer ([automatic video](#automatic-video)) |
 | `reconnect` | Density, real density, pixel aspect, stream margins, video profile, a content margin request that reads `restart_required`, and since `1.11.0` a non-live [runtime setting](#runtime-settings) of the running transport that differs from what its session read | All of them share one controlled session restart: the receiver ends the phone session and a new one starts with the saved values while the projection stays requested. The consumer's video connection stays open; the new stream starts with an IDR, possibly at another profile. Trust and enrolment are unchanged. | About 4 s without picture on a wired A26 (one of seven spike restarts took 10.8 s while the phone re-enumerated). Wireless needs the phone to reconnect and is not measured. |
 
 When live and reconnect changes are both pending, the restart carries the insets too. At most one restart is in flight. A call while one is in flight is absorbed when the new session has not started yet (it reads the saved values anyway); a call after the new session started queues at most one follow-up restart, however many calls arrive (`restart.follow_up`). The reply is one token:
@@ -805,7 +831,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.23.0` |
+| `ContractSemVer` | `s` | `read` | `1.24.0` |
 
 ### Receiver Errors
 
@@ -941,7 +967,7 @@ On the packaged supervisor, a single consumer video connection remains open acro
 ### Display Geometry and Input Mapping
 
 - **No geometry negotiation via `SetDisplayViewport`:** `SetDisplayViewport(width, height, dpi)` only validates (`width`, `height` in `1..8192`; `dpi` in `1..2000`) and stores the consumer-supplied viewport (`src/ipc/ControlService.cpp`). The receiver does **not** renegotiate video profiles or update input clamping from it. The packaged supervisor uses the size to order automatic video profiles and, since `1.8.0`, the `dpi` for `density=automatic` in the display description (Section 2). The advertised screen is otherwise set with `SetDisplayDescription`.
-- **Stream profiles:** The receiver offers an ordered list of `VideoProfile` entries (`include/aa/config/VideoProfiles.hpp`, `docs/video-pipeline.md`), defaulting to `1280x720@30:h264, 800x480@30:h264` with `1280x720@30:h264` as the universal fallback unless `--exact-video-profiles` is requested. H.264 entries at 2560x1440 and above are dropped with a `video_profile_dropped` log line, because phones refuse them (#405); see `docs/video-pipeline.md`. Supported wire resolutions (`include/aa/protocol/Protocol.hpp`): five landscape sizes (`800x480`, `1280x720`, `1920x1080`, `2560x1440`, `3840x2160`) and four portrait sizes (`720x1280`, `1080x1920`, `1440x2560`, `2160x3840`); `480x800` is excluded.
+- **Stream profiles:** The receiver offers an ordered list of `VideoProfile` entries (`include/aa/config/VideoProfiles.hpp`, `docs/video-pipeline.md`), defaulting to `1280x720@30:h264, 800x480@30:h264` with `1280x720@30:h264` as the universal fallback unless `--exact-video-profiles` is requested. The packaged supervisor puts `1920x1080@60:h264` first for [automatic video](#automatic-video) on a display that reports zero-copy support. H.264 entries at 2560x1440 and above are dropped with a `video_profile_dropped` log line, because phones refuse them (#405); see `docs/video-pipeline.md`. Supported wire resolutions (`include/aa/protocol/Protocol.hpp`): five landscape sizes (`800x480`, `1280x720`, `1920x1080`, `2560x1440`, `3840x2160`) and four portrait sizes (`720x1280`, `1080x1920`, `1440x2560`, `2160x3840`); `480x800` is excluded.
 - **Screen insets and scaling:** `aa::config::Screen` (`include/aa/config/Screen.hpp`, default `density = 160`) defines pixel margins and content insets in primary-profile pixels and scales them per axis (`scale_screen`) to every offered profile.
 - **Touch limits and coordinate mapping:**
   - Both shipped receiver entry points advertise only `ButtonConfiguration` on the AAP input channel (`tools/wired-receiver/main.cpp`, `tools/wireless-receiver/ServiceDescription.hpp`), not a touchscreen descriptor.
@@ -1087,7 +1113,7 @@ Only the uninstalled host fixture in `tests/managed_audio/main.cpp` implements t
 experiment. The production gate in [resource handoff §7](resource-handoff.md#7-migration-in-small-prs-p)
 still requires rows 8 and 10 (rows 2–7 and 9 have landed). The packaged receivers,
 their local focus policy, mixed Pulse output, frozen base capability map and
-production receiver `1.23.0` XML remain unchanged by this fixture.
+production receiver `1.24.0` XML remain unchanged by this fixture.
 The replay target has no audio router or output backend. It never falls back
 to Pulse, including on denial, socket failure or registration loss.
 
@@ -1379,6 +1405,7 @@ Items marked **Standalone** or **Managed** apply to that `resources.mode` only. 
 - [ ] Feature-detect `settings.apply_now` with `GetExtendedCapabilities` (`contract.semver` `1.10.0` or later). Offer one "Apply now" action after the user saves video or display settings, labelled with the cost from `apply_class`: `live` applies without interruption, `live_gap` (video path) briefly blanks the picture, `reconnect` restarts the phone session for about 4 s. Subscribe to `DiagnosticEvent` first, then call `ApplySettingsNow` once for all saved changes. On `applying` with `path` `switching` in `GetApplyStatus`, reopen the decoder at the next keyframe with the plan from `GetVideoSettings`, call `RequestIdrRecovery` and report the route with `ReportVideoPath`. Show the result from `settings_applied` / `settings_apply_partial` / `settings_apply_failed` or `GetApplyStatus`, including `partial` and `next_projection` for a path that waits for the next start.
 - [ ] Feature-detect `settings.runtime` with `GetExtendedCapabilities` (`contract.semver` `1.11.0` or later). Show `GetRuntimeSettings` in an advanced or service settings page, built from each row's `type`, `choices`, `min` and `max`, with `default` and `source`. Send `SetRuntimeSetting` only on user action, offer `ResetRuntimeSetting` per row, and label each change with `takes_effect`: `live` applies at once; for `next_session` or `next_projection`, offer the same "Apply now" action (a `reconnect` restart). Never expect audio settings here.
 - [ ] Feature-detect `video.settings`. Read `ListVideoOptions` and `GetVideoSettings`. Show the saved choice, the effective value, the timing and the recommendation reason. Send choices only on user action. The registered display applies the planned path at the next start and reports its actual path or failure. Keep video on the Unix socket.
+- [ ] Feature-detect `video.support` with `GetExtendedCapabilities` (`contract.semver` `1.24.0` or later). After each registration, and before `StartProjection`, call `ReportVideoSupport` with the result of the zero-copy probe for 1080p60, 720p30 and 480p30 H.264. Send the pane size with `SetDisplayViewport`. Implement the [automatic video](#automatic-video) fallback, and show `automatic.cause` in Settings. Until this is done `automatic` stays on software.
 
 ### App-Host
 

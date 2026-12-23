@@ -283,6 +283,14 @@ constexpr std::string_view kPropertiesInterface = "org.freedesktop.DBus.Properti
         return from_void(service.report_video_path(sender, projection.value(), effective.value(),
                                                    cause.value(), override.value() != 0));
     }
+    case dbus_contract::kReportVideoSupportIndex: {
+        const auto path = cursor.read_string();
+        const auto cause = cursor.read_string();
+        if (!path || !cause || !body_consumed(cursor)) {
+            return error_reply("org.freedesktop.DBus.Error.InvalidArgs", "malformed arguments");
+        }
+        return from_void(service.report_video_support(sender, path.value(), cause.value()));
+    }
     case dbus_contract::kSetContentMarginsIndex: {
         const auto width = cursor.read_u32();
         const auto height = cursor.read_u32();

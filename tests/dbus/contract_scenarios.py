@@ -32,7 +32,7 @@ from typing import Final
 
 TOOL: Final[Path] = Path(__file__).resolve().parents[2] / "tools" / "ipc" / "dbus_contract.py"
 CONTRACT: Final[str] = "docs/dbus/org.custom.AndroidAutoReceiver1.xml"
-CONTRACT_SEMVER: Final[str] = "1.23.0"
+CONTRACT_SEMVER: Final[str] = "1.24.0"
 PASS_SUMMARY: Final[str] = "dbus-contract PASS interface=org.custom.AndroidAutoReceiver1"
 METHOD_NAMES: Final[tuple[str, ...]] = (
     "RegisterConsumer", "UnregisterConsumer", "StartProjection", "StopProjection",
@@ -46,7 +46,7 @@ METHOD_NAMES: Final[tuple[str, ...]] = (
     "SetDayNight", "GetDayNight",
     "ApplySettingsNow", "GetApplyStatus",
     "GetRuntimeSettings", "SetRuntimeSetting", "ResetRuntimeSetting", "SetScreenVisible", "SetLocationProvider", "PushLocation", "SetNavigationFocus", "GetNavigationFocus",
-    "GetResources", "GrantResource", "RefuseResource", "RevokeResource", "GetGrant", "ReleaseAll", "ResumeGrants", "StartSession", "ListAttachedPhones", "ConfirmScreenRetired", "AdoptBondedPhone", "LookupPhone",
+    "GetResources", "GrantResource", "RefuseResource", "RevokeResource", "GetGrant", "ReleaseAll", "ResumeGrants", "StartSession", "ListAttachedPhones", "ConfirmScreenRetired", "AdoptBondedPhone", "LookupPhone", "ReportVideoSupport",
 )
 PROBE_SOURCE: Final[str] = """#include <aa/ipc/dbus_contract.generated.hpp>
 #include <cstdio>

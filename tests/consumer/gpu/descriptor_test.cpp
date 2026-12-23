@@ -208,12 +208,16 @@ TEST(GpuVideoPath, NamedPathNeverFallsBack) {
 }
 
 TEST(GpuVideoPath, AutomaticTakesOnlyEligiblePathsAndRecordsEveryCause) {
-    const auto all = statuses(true);
+    const auto zero_copy = decide_video_path(VideoPath::automatic, statuses(true));
+    EXPECT_EQ(zero_copy.effective, VideoPath::gpu_zero_copy);
+    EXPECT_TRUE(zero_copy.skipped.empty());
+
+    const auto all = statuses(false);
     const auto decision = decide_video_path(VideoPath::automatic, all);
     EXPECT_EQ(decision.effective, VideoPath::software);
     ASSERT_EQ(decision.skipped.size(), 4U);
     EXPECT_EQ(decision.skipped[0].first, VideoPath::gpu_zero_copy);
-    EXPECT_EQ(decision.skipped[0].second, (Refusal{GpuRefusal::not_eligible, "not_qualified_for_automatic"}));
+    EXPECT_EQ(decision.skipped[0].second.code, GpuRefusal::not_built);
     EXPECT_EQ(decision.skipped[1].second.code, GpuRefusal::not_built);
     EXPECT_EQ(decision.skipped[2].second.code, GpuRefusal::not_eligible);
     EXPECT_EQ(decision.skipped[3].second.code, GpuRefusal::runtime_missing);
@@ -226,7 +230,7 @@ TEST(GpuVideoPath, AutomaticWithNothingRunnableIsRefused) {
     ASSERT_TRUE(decision.refusal);
 }
 
-TEST(GpuVideoPath, ZeroCopyCausesInOrderAndNeverEligibleYet) {
+TEST(GpuVideoPath, ZeroCopyCausesInOrderAndEligibleOnlyWhenRunnable) {
     EXPECT_EQ(zero_copy_status({false, Refusal{GpuRefusal::runtime_missing, "device"}, std::nullopt}).refusal->code,
               GpuRefusal::not_built);
     EXPECT_EQ(zero_copy_status({true, Refusal{GpuRefusal::runtime_missing, "device"},
@@ -237,7 +241,9 @@ TEST(GpuVideoPath, ZeroCopyCausesInOrderAndNeverEligibleYet) {
               GpuRefusal::layout_unqualified);
     const auto runnable = zero_copy_status({true, std::nullopt, std::nullopt});
     EXPECT_TRUE(runnable.runnable);
-    EXPECT_FALSE(runnable.eligible_for_automatic);
+    EXPECT_TRUE(runnable.eligible_for_automatic);
+    EXPECT_FALSE(zero_copy_status({true, std::nullopt, Refusal{GpuRefusal::layout_unqualified, "x"}})
+                     .eligible_for_automatic);
 }
 
 TEST(GpuVideoPath, TheBackendSwitchIsOffByDefault) {

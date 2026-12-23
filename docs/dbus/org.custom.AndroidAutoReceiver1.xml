@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.23.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.24.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -450,6 +450,16 @@
       <arg name="address" type="s" direction="in"/>
       <arg name="adapter" type="s" direction="in"/>
       <arg name="phone_id" type="t" direction="out"/>
+    </method>
+
+    <!-- 1.24.0 (#186). Active consumer only. Says, before StartProjection,
+         whether the display can run `path` (gpu_zero_copy). An empty cause
+         means usable: `automatic` then plans that path and offers 1080p60
+         first. Kept until the consumer unregisters. Detect video.support in
+         GetExtendedCapabilities. -->
+    <method name="ReportVideoSupport">
+      <arg name="path" type="s" direction="in"/>
+      <arg name="cause" type="s" direction="in"/>
     </method>
 
     <!-- SemVer contract metadata; major must equal the interface-name major. -->

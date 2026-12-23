@@ -50,8 +50,10 @@ std::vector<aa::protocol::VideoProfile> profiles() {
 
 // The packaged supervisor's pieces, with a fake transport behind the ports.
 struct Rig final {
+    explicit Rig(bool operator_profiles = true)
+        : video{dir.path / "video-settings", profiles(), operator_profiles} {}
     TempDir dir;
-    VideoSettings video{dir.path / "video-settings", profiles(), true};
+    VideoSettings video;
     aa::config::ContentMargins margins{{}, video.margin_offers()};
     DisplaySettings display{dir.path / "display-description", {}, false, margins};
     std::vector<aa::config::LiveInsetsRequest> sent{};
@@ -242,6 +244,171 @@ TEST(LiveApply, PathSwitchesInTheProjectionAndCompletesWhenTheDisplayReportsIt) 
     EXPECT_FALSE(rig.apply.path_switch_waiting());
     EXPECT_EQ(rig.status("path"), "applied");
     EXPECT_EQ(rig.finished, std::vector<std::string>{"applied"});
+}
+
+// #186: `automatic` pairs the zero-copy path with a 1080p60-first offer.
+using Offer = std::vector<aa::protocol::VideoProfile>;
+constexpr aa::protocol::VideoProfile k1080p60{1920, 1080, 60};
+constexpr aa::protocol::VideoProfile k720p30{1280, 720, 30};
+constexpr aa::protocol::VideoProfile k480p30{800, 480, 30};
+
+TEST(AutomaticVideo, OffersThe1080p60ProfileOnlyForAReportedZeroCopyPath) {
+    Rig rig{false};
+    const auto offer = [&](std::optional<aa::ipc::Viewport> viewport = std::nullopt) {
+        rig.video.begin_projection();
+        auto profiles = rig.video.begin_phone(viewport);
+        rig.video.end_projection();
+        return profiles;
+    };
+    const auto planned = [&] { return rig.video.status(std::nullopt, false).at("planned.path"); };
+    // A display that reports nothing keeps the software baseline.
+    EXPECT_EQ(offer(), (Offer{k720p30, k480p30}));
+    EXPECT_EQ(planned(), "software");
+    for (const auto* cause : {"not_built", "runtime_missing", "layout_unqualified", "import_failed"}) {
+        ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", cause));
+        EXPECT_EQ(offer(), (Offer{k720p30, k480p30})) << cause;
+        EXPECT_EQ(planned(), "software");
+        EXPECT_EQ(rig.video.status(std::nullopt, false).at("automatic.cause"), cause);
+    }
+    ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", ""));
+    EXPECT_EQ(planned(), "gpu_zero_copy");
+    EXPECT_EQ(rig.video.status(std::nullopt, false).at("automatic.cause"), "");
+    EXPECT_EQ(rig.video.status(std::nullopt, false).at("preferred.profile"), "1920x1080@60:h264");
+    EXPECT_EQ(offer(), (Offer{k1080p60, k720p30, k480p30}));
+    EXPECT_EQ(offer(aa::ipc::Viewport{1920, 1080, 160}), (Offer{k1080p60, k720p30, k480p30}));
+    // The viewport rule is unchanged: a smaller pane is not sent 1080p.
+    EXPECT_EQ(offer(aa::ipc::Viewport{1280, 720, 160}), (Offer{k720p30, k480p30}));
+    EXPECT_EQ(offer(aa::ipc::Viewport{640, 400, 160}), (Offer{k480p30}));
+
+    // Explicit choices keep their offers.
+    ASSERT_TRUE(rig.video.set_profile("1280x720@30:h264"));
+    EXPECT_EQ(offer(), (Offer{k720p30}));
+    ASSERT_TRUE(rig.video.set_profile("automatic"));
+    for (const auto path : {aa::ipc::kSoftwareVideo, aa::ipc::kCopyVideo, aa::ipc::kZeroCopyVideo}) {
+        ASSERT_TRUE(rig.video.set_path(path));
+        EXPECT_EQ(planned(), path);
+        EXPECT_EQ(offer(), (Offer{k720p30, k480p30})) << path;
+    }
+    ASSERT_TRUE(rig.video.set_path("automatic"));
+    EXPECT_EQ(offer(), (Offer{k1080p60, k720p30, k480p30}));
+    // The report belongs to the registration.
+    rig.video.end_registration();
+    EXPECT_EQ(offer(), (Offer{k720p30, k480p30}));
+
+    EXPECT_FALSE(rig.video.report_support("nvdec_cpu", ""));
+    EXPECT_FALSE(rig.video.report_support("gpu_zero_copy", "untrusted text"));
+
+    // --video-profiles still sets the list and its order.
+    Rig listed{true};
+    ASSERT_TRUE(listed.video.report_support("gpu_zero_copy", ""));
+    listed.video.begin_projection();
+    EXPECT_EQ(listed.video.begin_phone(std::nullopt), (Offer{k720p30, k480p30}));
+    EXPECT_FALSE(listed.video.automatic_offer_stale());
+}
+
+TEST(AutomaticVideo, AFailedOpenReplacesTheSessionAtTheSoftwareBaseline) {
+    Rig rig{false};
+    ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", ""));
+    rig.project({1920, 1080});
+    ASSERT_EQ(rig.video.selected_profile(), k1080p60);
+    ASSERT_TRUE(rig.video.report_path(1, "", "import_failed", false));
+    auto status = rig.video.status(std::nullopt, true);
+    EXPECT_EQ(status.at("planned.path"), "software");
+    EXPECT_EQ(status.at("path.cause"), "import_failed");
+    EXPECT_TRUE(rig.video.fallback_waiting());
+
+    // The transport may not take the restart at once; it is asked only once
+    // per phone session after that.
+    rig.restart_ok = false;
+    rig.apply.tick(std::nullopt, rig.now);
+    rig.restart_ok = true;
+    rig.apply.tick(std::nullopt, rig.now);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 2);
+    rig.end_session();
+    rig.session({1280, 720});
+    EXPECT_EQ(rig.video.selected_profile(), k720p30);
+    EXPECT_FALSE(rig.video.automatic_offer_stale());
+    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 2);
+    EXPECT_FALSE(rig.video.fallback_waiting());
+    status = rig.video.status(std::nullopt, true);
+    EXPECT_EQ(status.at("effective.path"), "software");
+    EXPECT_EQ(status.at("path.cause"), "import_failed");
+    EXPECT_TRUE(rig.finished.empty());
+
+    // A display that restarts and reports support again does not loop on it.
+    rig.video.end_projection();
+    rig.video.end_registration();
+    ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", ""));
+    rig.project({1280, 720});
+    EXPECT_EQ(rig.video.planned_route(), "software");
+    ASSERT_TRUE(rig.video.report_path(2, "software", "", false));
+
+    // Choosing automatic again tries zero copy once more, live.
+    ASSERT_TRUE(rig.video.set_path("automatic"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.video.planned_route(), "gpu_zero_copy");
+    EXPECT_EQ(rig.status("path"), "switching");
+    EXPECT_EQ(rig.status("restart"), "restarting");
+}
+
+TEST(AutomaticVideo, AFallbackWithinTheBaselineNeedsNoNewSession) {
+    Rig rig{false};
+    ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", ""));
+    ASSERT_TRUE(rig.video.set_profile("1280x720@30:h264"));
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 0);
+    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+    // Software failing too is a plain failure.
+    ASSERT_TRUE(rig.video.report_path(1, "", "runtime_missing", false));
+    EXPECT_EQ(rig.video.status(std::nullopt, true).at("path.cause"), "runtime_missing");
+    EXPECT_FALSE(rig.video.fallback_waiting());
+}
+
+TEST(AutomaticVideo, LiveSwitchesMoveThePathAndTheOfferTogether) {
+    Rig rig{false};
+    ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", ""));
+    rig.project({1920, 1080});
+    ASSERT_TRUE(rig.video.report_path(1, "gpu_zero_copy", "", false));
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+
+    // To software: it must not be left on the 1080p60 stream.
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kSoftwareVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 1);
+    rig.end_session();
+    rig.session({1280, 720});
+    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+
+    // And back: 1080p60 again.
+    ASSERT_TRUE(rig.video.set_path("automatic"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 2);
+    rig.end_session();
+    rig.session({1920, 1080});
+    EXPECT_EQ(rig.video.selected_profile(), k1080p60);
+
+    // This time zero copy fails: the batch waits for software and applies.
+    ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 3);
+    EXPECT_EQ(rig.status("path"), "switching");
+    rig.end_session();
+    rig.session({1280, 720});
+    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+
+    // An explicit zero-copy path runs the same decoder with the baseline.
+    ASSERT_TRUE(rig.video.set_path(aa::ipc::kZeroCopyVideo));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 3);
 }
 
 TEST(LiveApply, PathFailureIsReportedWithTheDisplaysCauseNeverAFallback) {
@@ -686,6 +853,35 @@ TEST(LiveApply, OnlyTheActiveConsumerOnThePackagedSupervisorMayApply) {
     ASSERT_TRUE(standalone.register_consumer(owner, name));
     EXPECT_EQ(standalone.apply_settings_now(owner).error().code(), ErrorCode::session_illegal_transition);
     EXPECT_EQ(standalone.apply_status(owner).error().code(), ErrorCode::session_illegal_transition);
+}
+
+TEST(AutomaticVideo, AFallbackForcesTheKeyframeSoftwareNeeds) {
+    Rig rig{false};
+    ServiceFixture fixture;
+    aa::ipc::ProjectionPolicy policy{};
+    policy.ready = true;
+    policy.video = &rig.video;
+    policy.display = &rig.display;
+    policy.apply = &rig.apply;
+    aa::ipc::ControlService service{{kSessionUid}, {fixture.credentials, fixture.events, fixture.ids,
+                                                    fixture.phones, nullptr, {}, {}, &policy, {}, &rig.margins}};
+    const aa::ipc::BusName owner{":1.81"};
+    const aa::ipc::BusName name{"org.custom.ConsumerA"};
+    fixture.credentials.add_connection(owner, kSessionUid);
+    fixture.credentials.set_owner(name, owner);
+    ASSERT_TRUE(service.register_consumer(owner, name));
+    ASSERT_TRUE(service.report_video_support(owner, "gpu_zero_copy", ""));
+    ASSERT_TRUE(service.start_projection(owner));
+    rig.session({1920, 1080});
+    ASSERT_TRUE(service.request_idr_recovery(owner));
+    EXPECT_FALSE(service.consume_forced_keyframe_request());
+
+    ASSERT_TRUE(rig.video.report_path(std::stoull(rig.video.status(std::nullopt, true).at("projection")), "", "import_failed", false));
+    ASSERT_TRUE(service.request_idr_recovery(owner));
+    EXPECT_TRUE(service.consume_forced_keyframe_request());
+    ASSERT_TRUE(rig.video.report_path(std::stoull(rig.video.status(std::nullopt, true).at("projection")), "software", "", false));
+    ASSERT_TRUE(service.request_idr_recovery(owner));
+    EXPECT_FALSE(service.consume_forced_keyframe_request());
 }
 
 TEST(LiveApply, InsetsAndANvdecSwitchAfterZeroCopyBothApplyLive) {

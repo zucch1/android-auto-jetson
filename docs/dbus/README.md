@@ -104,7 +104,9 @@ Typed errors added with the method:
 
 `1.23.0` (#455) adds managed wired approval: in managed mode the receiver itself emits `PairingRequest` when its enrolment probe refuses a never-approved USB phone, and the consumer answers with the existing `GetPairingCandidate`, `ConfirmPhonePairing` and `CancelPhonePairing`. `RequestAddPhone` stays refused in managed mode. No method, signal or error signature changes. See [Managed wired approval](../INTEGRATION-CONTRACT.md#managed-wired-approval).
 
-`ContractSemVer` is `1.23.0`. The major version is carried in the interface
+`1.24.0` (#186) adds `ReportVideoSupport(path, cause)`, the extended capability `video.support` and the `GetVideoSettings` key `automatic.cause`. A display that reports `gpu_zero_copy` usable gets that path and a 1080p60-first offer from the `automatic` choices; without a report they are unchanged. See [Automatic video](../INTEGRATION-CONTRACT.md#automatic-video).
+
+`ContractSemVer` is `1.24.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,

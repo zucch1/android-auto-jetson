@@ -103,9 +103,9 @@ PathStatus zero_copy_status(const ZeroCopyInputs& inputs) {
     } else {
         status.runnable = true;
     }
-    // §10: eligibility for `automatic` comes only from the qualification gates
-    // and the owner's default change (PR 10). Nothing in this build grants it.
-    status.eligible_for_automatic = false;
+    // Owner decision 2026-12-11 (#186, §10): built, present and layout-qualified
+    // is enough for `automatic`.
+    status.eligible_for_automatic = status.runnable;
     return status;
 }
 

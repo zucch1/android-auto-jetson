@@ -19,6 +19,7 @@
 #include <aa/ipc/InputChannel.hpp>
 #include <aa/ipc/TestVideoUiConfig.hpp>
 #include <aa/ipc/VideoSettings.hpp>
+#include "automatic_video.hpp"
 
 #include "ProjectionWidget.hpp"
 #include "content_pane.hpp"
@@ -453,7 +454,13 @@ int display_main(int argc, char** argv) {
 
     aa::display::DisplayConfig config{};
     config.consumer_name = aa::ipc::BusName{"org.custom.DummyDisplay1"};
-    config.viewport = aa::ipc::Viewport{1280, 720, 160};
+    // Touch keeps the receiver's fixed 1280x720 input space. The viewport only
+    // orders the automatic offer: a panel that fits 1080p60 says so (#186).
+    constexpr aa::ipc::Viewport kInputViewport{1280, 720, 160};
+    config.viewport = kInputViewport;
+    if (const auto* screen = QGuiApplication::primaryScreen()) {
+        config.viewport = aa::display::offer_viewport(kInputViewport, screen->size() * screen->devicePixelRatio());
+    }
     config.caps = video_profiles.front();
     // Endpoint, decode and presentation telemetry is written by a background
     // thread: a slow stdout write must never stall the GUI thread that pumps,
@@ -501,7 +508,7 @@ int display_main(int argc, char** argv) {
     };
 
     aa::display::qt_adapter::ProjectionWidget widget(sender, config.caps);
-    widget.set_input_viewport(static_cast<std::uint16_t>(config.viewport.width),static_cast<std::uint16_t>(config.viewport.height));
+    widget.set_input_viewport(kInputViewport.width, kInputViewport.height);
     widget.set_telemetry_writer(&telemetry);
     widget.set_status(DisplayState::unavailable);
     if (test_live_ui_config) {
@@ -521,12 +528,18 @@ int display_main(int argc, char** argv) {
     aa::display::DecodeSessionFactory decode_sessions = aa::display::helper_decode_sessions();
 #ifdef AA_DISPLAY_ZERO_COPY
     aa::display::DecodeSessionFactory managed_zero_copy;
-    const auto zero_copy_setup_failure = [&errors](const aa::display::zero_copy::SetupFailure& failure) {
-        // Only send closed cause tokens to the receiver.
-        errors->report("video_path_setup", failure.code);
+    // Only closed cause tokens go to the receiver.
+    const auto zero_copy_cause = [](const aa::display::zero_copy::SetupFailure& failure) -> std::string_view {
         return failure.message.find("layout_unqualified") != std::string::npos
             ? "layout_unqualified" : path_failure(failure.code);
     };
+    const auto zero_copy_setup_failure = [&](const aa::display::zero_copy::SetupFailure& failure) {
+        errors->report("video_path_setup", failure.code);
+        return zero_copy_cause(failure);
+    };
+    // The probe's route A setup, kept for the first `automatic` decoder.
+    std::optional<aa::display::zero_copy::Setup> probed_setup;
+    bool probed_prewarm = false;
 #endif
 #ifdef AA_DISPLAY_ZERO_COPY
     if (zero_copy) {
@@ -562,14 +575,31 @@ int display_main(int argc, char** argv) {
     const auto show_notice = [&widget](const std::string& text) { widget.set_notice(text); };
     std::string recommended_path;
     aa::display::VideoPathReportQueue path_reports;
+    // Automatic selection (#186). `automatic_zero_copy`: this decoder plan is
+    // `automatic` resolved to zero copy, so a failure falls back to software.
+    bool automatic_zero_copy = false;
+    // Software may not take the larger automatic offer: the receiver is about
+    // to replace that phone session with one it can sustain.
+    bool software_waits_for_baseline = false;
+    bool fallback_reopen = false;
+    bool fallback_shown = false;
+    std::optional<std::string> zero_copy_support; // the probe's cause; empty: usable
     const auto report_path = [&](std::string_view actual, std::string_view cause) {
-        if (path_reports.update(video_projection, actual, cause) && actual.empty()) {
+        if (!path_reports.update(video_projection, actual, cause)) return;
+        if (actual.empty() && automatic_zero_copy && cause != "restart_required") {
+            fallback_reopen = fallback_shown = true;
+            widget.set_error("Zero-copy video unavailable (" + std::string{cause} + "). Using software video.");
+            static_cast<void>(telemetry.enqueue("{\"event\":\"video_path_fallback\",\"cause\":\"" +
+                                                std::string{cause} + "\"}"));
+        } else if (actual.empty()) {
             std::string message = "Video path unavailable (";
             message.append(cause).append(").");
             if (!recommended_path.empty()) {
                 message.append(" Recommended path: ").append(recommended_path).append(".");
             }
             widget.set_error(message);
+        } else if (std::exchange(fallback_shown, false)) {
+            widget.set_error({});
         }
     };
     std::string planned_path;
@@ -580,6 +610,7 @@ int display_main(int argc, char** argv) {
         planned_path.clear();
         recommended_path.clear();
         path_running = false;
+        automatic_zero_copy = software_waits_for_baseline = fallback_reopen = false;
     };
     const auto acquire_decode_plan = [&]() -> aa::core::Result<void> {
         auto fetched = client->get_video_settings();
@@ -600,6 +631,11 @@ int display_main(int argc, char** argv) {
         video_projection = projection;
         planned_path = path;
         recommended_path = settings["recommended.path"];
+        const bool automatic_path = !operator_path && settings["projection.path"] == aa::ipc::kAutomaticVideo;
+        automatic_zero_copy = automatic_path && path == aa::ipc::kZeroCopyVideo;
+        software_waits_for_baseline = !operator_path && path == aa::ipc::kSoftwareVideo &&
+                                      settings["session.profile"] == aa::ipc::kAutomaticVideo &&
+                                      settings["profile.operator_list"] == "false";
         return {};
     };
 #ifdef AA_DISPLAY_ZERO_COPY
@@ -666,6 +702,10 @@ int display_main(int argc, char** argv) {
                 ? aa::consumer::DecodeBackend::nvidia : aa::consumer::DecodeBackend::software;
         }
         const bool dynamic_zero_copy = !operator_path && planned_path == aa::ipc::kZeroCopyVideo;
+        if (software_waits_for_baseline && aa::display::exceeds_software_baseline(decode_config.caps)) {
+            // Retried at the next IDR; the baseline phone session brings one.
+            return aa::Error{aa::ErrorCode::channel_decode_timeout};
+        }
         effective_config.gpu_upload = gpu_upload;
         if (decode_worker || gpu_upload) {
             effective_config.execution = aa::consumer::DecodeExecution::worker;
@@ -698,16 +738,23 @@ int display_main(int argc, char** argv) {
                 return aa::Error{aa::ErrorCode::channel_decode_unavailable};
             }
             if (!managed_zero_copy) {
-                const std::array profiles{decode_config.caps};
-                auto prepared = aa::display::zero_copy::prepare({}, profiles, true);
-                if (const auto* failure = std::get_if<aa::display::zero_copy::SetupFailure>(&prepared)) {
-                    setup_refusal = true;
-                    report_path({}, zero_copy_setup_failure(*failure));
-                    return aa::Error{failure->code};
+                auto taken = std::exchange(probed_setup, std::nullopt);
+                if (!taken) {
+                    const std::array profiles{decode_config.caps};
+                    auto prepared = aa::display::zero_copy::prepare({}, profiles, true);
+                    if (const auto* failure = std::get_if<aa::display::zero_copy::SetupFailure>(&prepared)) {
+                        setup_refusal = true;
+                        report_path({}, zero_copy_setup_failure(*failure));
+                        return aa::Error{failure->code};
+                    }
+                    taken = std::get<aa::display::zero_copy::Setup>(std::move(prepared));
+                    taken->runtime.prewarm->set_log(
+                        [producers](std::string line) { producers->enqueue(std::move(line)); });
                 }
-                auto setup = std::get<aa::display::zero_copy::Setup>(std::move(prepared));
-                setup.runtime.prewarm->set_log([producers](std::string line) { producers->enqueue(std::move(line)); });
-                setup.runtime.prewarm->start(aa::consumer::gpu::DecoderPrewarm::Trigger::startup);
+                auto& setup = *taken;
+                if (!std::exchange(probed_prewarm, false)) {
+                    setup.runtime.prewarm->start(aa::consumer::gpu::DecoderPrewarm::Trigger::startup);
+                }
                 widget.enable_zero_copy([producers](std::string line) { producers->enqueue(std::move(line)); },
                                         aa::display::zero_copy_render_fault(producers, [&app] {
                     QMetaObject::invokeMethod(&app, [&app] { app.exit(aa::display::kRestartRequiredExit); },
@@ -766,6 +813,52 @@ int display_main(int argc, char** argv) {
                     aa::display::annotate_video_path(line, selected);
                     static_cast<void>(telemetry.enqueue(std::move(line)));
                 }, gpu_upload));
+    };
+
+    // Tells the receiver, before any projection, whether `automatic` may plan
+    // zero copy here (1.24.0): the receiver makes the phone offer long before
+    // a decoder opens. The machine is probed once per process.
+    const auto report_video_support = [&] {
+        if (!zero_copy_support) {
+#ifdef AA_DISPLAY_ZERO_COPY
+            if (aa::consumer::gpu::GpuPathState::process()->restart_required()) {
+                zero_copy_support = "restart_required";
+            } else if (egl_conflict || QQuickWindow::graphicsApi() != QSGRendererInterface::OpenGL) {
+                zero_copy_support = "runtime_missing";
+            } else {
+                // Every profile `automatic` offers for this path.
+                const std::array profiles{aa::config::kZeroCopyVideoProfile, aa::config::kFallbackVideoProfile,
+                                          aa::protocol::VideoProfile{800, 480, 30}};
+                auto prepared = aa::display::zero_copy::prepare({}, profiles, true);
+                if (const auto* failure = std::get_if<aa::display::zero_copy::SetupFailure>(&prepared)) {
+                    zero_copy_support = zero_copy_cause(*failure);
+                } else {
+                    zero_copy_support = "";
+                    probed_setup = std::get<aa::display::zero_copy::Setup>(std::move(prepared));
+                    probed_setup->runtime.prewarm->set_log(
+                        [producers](std::string line) { producers->enqueue(std::move(line)); });
+                }
+            }
+#else
+            zero_copy_support = "not_built";
+#endif
+            static_cast<void>(telemetry.enqueue("{\"event\":\"video_support\",\"path\":\"gpu_zero_copy\",\"cause\":\"" +
+                                                *zero_copy_support + "\"}"));
+        }
+        if (const auto sent = client->report_video_support(aa::ipc::kZeroCopyVideo, *zero_copy_support); !sent) {
+            errors->report("report_video_support", sent.error().code());
+            return;
+        }
+#ifdef AA_DISPLAY_ZERO_COPY
+        if (probed_setup && !probed_prewarm) {
+            // Warm the decoder only when the saved choice will use it.
+            auto settings = client->get_video_settings();
+            if (settings && settings.value()["planned.path"] == aa::ipc::kZeroCopyVideo) {
+                probed_prewarm = true;
+                probed_setup->runtime.prewarm->start(aa::consumer::gpu::DecoderPrewarm::Trigger::startup);
+            }
+        }
+#endif
     };
 
     const aa::ipc::VideoSocketPath video_path{video_socket};
@@ -933,6 +1026,8 @@ int display_main(int argc, char** argv) {
                     contract_apply_now = extended_cap("settings.apply_now");
                     // 1.11.0: runtime settings (test-only `runtime` command).
                     contract_runtime_settings = extended_cap("settings.runtime");
+                    // 1.24.0: a command-line path keeps the baseline offer.
+                    if (extended_cap("video.support") && !operator_path && !test_autostart) report_video_support();
                 }
             }
             if (has_cap("display.live_margins") && !test_live_ui_config) {
@@ -1248,6 +1343,16 @@ int display_main(int argc, char** argv) {
                     if (path_running && code != aa::ErrorCode::ipc_consumer_rejected &&
                         code != aa::ErrorCode::channel_caps_unsupported) {
                         report_path({}, path_failure(code));
+                        if (automatic_zero_copy && client) {
+                            // A decoder fault also ends the projection, so the
+                            // path report may not arrive. Later starts from
+                            // this process use software.
+                            zero_copy_support = path_failure(code);
+                            if (const auto sent = client->report_video_support(aa::ipc::kZeroCopyVideo,
+                                                                              *zero_copy_support); !sent) {
+                                errors->report("report_video_support", sent.error().code());
+                            }
+                        }
                         path_running = false;
                         telemetry_path.refused();
                     }
@@ -1306,6 +1411,13 @@ int display_main(int argc, char** argv) {
                         return client->report_video_path(projection, path, cause, operator_path);
                     });
                 if (!sent) errors->report("report_video_path", sent.error().code());
+                if (fallback_reopen && !path_reports.pending() && state == DisplayState::projecting) {
+                    // The receiver now plans software: open it at the next IDR.
+                    fallback_reopen = false;
+                    if (const auto reopened = controller->reopen_at_next_idr(); !reopened) {
+                        errors->report("reopen_at_next_idr", reopened.error().code());
+                    }
+                }
             }
             for (auto& line : decode_loss.observe(controller->decode_report(),
                                                   std::chrono::steady_clock::now())) {
