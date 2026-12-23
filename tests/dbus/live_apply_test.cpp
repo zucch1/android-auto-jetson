@@ -855,6 +855,38 @@ TEST(LiveApply, OnlyTheActiveConsumerOnThePackagedSupervisorMayApply) {
     EXPECT_EQ(standalone.apply_status(owner).error().code(), ErrorCode::session_illegal_transition);
 }
 
+// A GLX display (infotainment today) runs nvdec_cpu and never reports zero
+// copy, or reports that it lacks it. It may take over from one that did.
+TEST(AutomaticVideo, ADisplayWithoutZeroCopyIsNeverOffered1080p60) {
+    for (const char* cause : {static_cast<const char*>(nullptr), "runtime_missing"}) {
+        Rig rig{false};
+        ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", ""));
+        ASSERT_EQ(rig.video.planned_route(), "");
+        rig.video.end_registration();
+        if (cause) {
+            ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", cause));
+        }
+
+        rig.video.begin_projection();
+        const aa::ipc::Viewport panel{1920, 1080, 160};
+        EXPECT_EQ(rig.video.begin_phone(panel), (Offer{k720p30, k480p30}));
+        ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", true));
+        EXPECT_FALSE(rig.video.automatic_offer_stale());
+        EXPECT_EQ(rig.video.status(panel, true).at("effective.path"), "nvdec_cpu");
+        EXPECT_EQ(rig.video.status(panel, true).at("preferred.profile"), "1280x720@30:h264");
+        // The next phone session of the same projection keeps the baseline.
+        EXPECT_EQ(rig.video.begin_phone(panel), (Offer{k720p30, k480p30}));
+        rig.video.end_projection();
+
+        // Saved explicitly, without a command-line override, it is the same.
+        ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));
+        rig.video.begin_projection();
+        EXPECT_EQ(rig.video.begin_phone(panel), (Offer{k720p30, k480p30}));
+        ASSERT_TRUE(rig.video.report_path(2, "nvdec_cpu", "", false));
+        EXPECT_FALSE(rig.video.automatic_offer_stale());
+    }
+}
+
 TEST(AutomaticVideo, AFallbackForcesTheKeyframeSoftwareNeeds) {
     Rig rig{false};
     ServiceFixture fixture;
