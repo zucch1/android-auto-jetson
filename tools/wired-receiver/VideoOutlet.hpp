@@ -1244,10 +1244,14 @@ private:
             // it: a clock restart, a recovery relock or timeout (#259), an
             // untimed frame. The new mapping cannot be compared with audio on
             // the old basis until audio corroborates it. Only a new stream
-            // (reset_mapping_locked, which forgets the basis) starts fresh.
+            // (reset_mapping_locked, which forgets the basis) starts fresh, and
+            // a restart before the stream's audio reported a mapping: there is
+            // no relationship yet to lose or to corroborate (#186, a late
+            // startup burst withheld the offset for a whole session).
             ++mapping_epoch_;
             video_mapping_ = {};
-            if (last_role_basis_ || continuity == Continuity::phase_change || was_suspect) {
+            if (last_role_basis_
+                || (audio_mapped_ && (continuity == Continuity::phase_change || was_suspect))) {
                 basis_uncertain_ = true;
             }
             invalidate_mapping_locked();
@@ -1643,7 +1647,7 @@ private:
         ++mapping_epoch_;
         video_mapping_ = {};
         last_role_basis_.reset();
-        basis_uncertain_ = false;
+        basis_uncertain_ = audio_mapped_ = false;
         invalidate_mapping_locked();
     }
 
@@ -1694,6 +1698,7 @@ private:
         video_mapping_.count = 0;
         video_mapping_.broken = false;
         const auto audio = audio_mapping_source_ ? audio_mapping_source_() : std::nullopt;
+        audio_mapped_ = audio_mapped_ || audio.has_value();
         ++role_offset_reports_;
         role_offset_ = "null";
         if (!video.broken && video.count >= kMinMappedFrames && video.high - video.low <= kMaxMappingMoveNs
@@ -2105,6 +2110,7 @@ private:
     static constexpr std::uint64_t kBasisToleranceNs = 30'000'000;
     std::optional<std::uint64_t> last_role_basis_{};
     bool basis_uncertain_{};
+    bool audio_mapped_{}; // this stream's audio has reported a mapping
     std::uint64_t role_offset_reports_{};
     std::string role_offset_{"null"};
     std::function<std::optional<std::uint64_t>()> audio_mapping_source_{};
