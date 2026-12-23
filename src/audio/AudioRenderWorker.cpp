@@ -347,11 +347,21 @@ bool AudioRenderWorker::playout_started() const {
 std::optional<std::uint64_t> AudioRenderWorker::take_media_mapping() {
     std::lock_guard lock(playout_mutex_);
     auto& m = media_mapping_;
-    const auto interval = m;
+    const auto result = media_mapping_locked();
     m.sum = 0;
     m.count = 0;
-    m.broken = !m.output_end; // a write that follows on starts the next one valid
+    m.broken = false;
     m.offset_low = m.offset_high = m.offset_end;
+    return result;
+}
+
+std::optional<std::uint64_t> AudioRenderWorker::peek_media_mapping() const {
+    std::lock_guard lock(playout_mutex_);
+    return media_mapping_locked();
+}
+
+std::optional<std::uint64_t> AudioRenderWorker::media_mapping_locked() const {
+    const auto& interval = media_mapping_;
     if (interval.broken || interval.count < kMinMappedWrites
         || interval.offset_high - interval.offset_low > kMaxMappedOffsetMoveNs) {
         return std::nullopt;
@@ -367,8 +377,12 @@ void AudioRenderWorker::note_media_mapping_locked(const WriteCompletion& value, 
         return;
     }
     const auto skipped = static_cast<std::int64_t>(phone - m.phone_end);
-    if (!previous || *previous != value.scheduled.count || skipped > kMappedPhoneJumpNs
-        || skipped < -kMappedPhoneJumpNs) {
+    if (!previous) {
+        // Seed the range and continuity checks. Only writes with a
+        // predecessor can contribute to the interval mean.
+        m.offset_low = m.offset_high = value.playout_offset.count;
+    } else if (*previous != value.scheduled.count || skipped > kMappedPhoneJumpNs
+               || skipped < -kMappedPhoneJumpNs) {
         m.broken = true;
         m.offset_low = m.offset_high = value.playout_offset.count;
     }
@@ -378,7 +392,7 @@ void AudioRenderWorker::note_media_mapping_locked(const WriteCompletion& value, 
     m.offset_low = std::min({m.offset_low, value.playout_offset.count, value.playout_end_offset.count});
     m.offset_high = std::max({m.offset_high, value.playout_offset.count, value.playout_end_offset.count});
     // A broken interval is not summed: the phone's times are arbitrary.
-    if (m.broken) { return; }
+    if (!previous || m.broken) { return; }
     const auto mapped = static_cast<std::uint64_t>(value.scheduled.count - value.playout_offset.count) - phone;
     if (m.count == 0) { m.reference = mapped; }
     const auto moved = static_cast<std::int64_t>(mapped - m.reference);

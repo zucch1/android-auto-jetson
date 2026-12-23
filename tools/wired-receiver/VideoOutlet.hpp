@@ -338,9 +338,11 @@ public:
     // Media audio's content clock minus phone time over the interval since the
     // last call (AudioRenderWorker::take_media_mapping), for the
     // av_role_offset_ms of video_sent. Called under the outlet's lock.
-    void set_audio_mapping_source(std::function<std::optional<std::uint64_t>()> source) {
+    void set_audio_mapping_source(std::function<std::optional<std::uint64_t>()> source,
+                                  std::function<std::optional<std::uint64_t>()> peek = {}) {
         std::lock_guard lock(mutex_);
         audio_mapping_source_ = std::move(source);
+        audio_mapping_peek_ = std::move(peek);
     }
 
     // Whether audio plays, or did since its history was cleared. Without this
@@ -1246,6 +1248,15 @@ private:
         header.timestamp = {pacing_->map(header.peer_timestamp_us, arrival, room.count(), true, retain_mapping_)};
         const auto continuity = pacing_->continuity();
         if (retain_mapping_ && lag <= VideoContentClock::kMaxEarlyNs) { retain_mapping_ = false; }
+        // The current AU has not entered the dispatched interval. Preserve a
+        // valid pre-step comparison even between video_sent reports. Never
+        // bootstrap from samples collected behind an existing fence.
+        if (!last_role_basis_ && !basis_uncertain_ && !was_suspect && audio_mapping_peek_
+            && (pacing_->stats().paced == paced || continuity == Continuity::suspect)) {
+            if (const auto video = video_mapping_.mean()) {
+                if (const auto audio = audio_mapping_peek_()) { last_role_basis_ = *audio - *video; }
+            }
+        }
         if (pacing_->stats().paced == paced) {
             // Every re-anchor of the video clock lands here, whatever caused
             // it: a clock restart, a recovery relock or timeout (#259), an
@@ -1709,7 +1720,7 @@ private:
     // last value: the envelope slewing after a step or re-anchor), or too
     // little was released or written. Starts the next interval.
     [[nodiscard]] std::string role_offset_locked() {
-        const auto video = video_mapping_;
+        const auto video = video_mapping_.mean();
         video_mapping_.sum = 0;
         video_mapping_.count = 0;
         video_mapping_.broken = false;
@@ -1717,10 +1728,8 @@ private:
         audio_heard_ = audio_heard_locked() || audio.has_value();
         ++role_offset_reports_;
         role_offset_ = "null";
-        if (!video.broken && video.count >= kMinMappedFrames && video.high - video.low <= kMaxMappingMoveNs
-            && audio && pacing_->continuity() != VideoContentClock::Continuity::suspect) {
-            const auto mean = video.reference + static_cast<std::uint64_t>(video.sum / video.count);
-            const auto basis = *audio - mean;
+        if (video && audio && pacing_->continuity() != VideoContentClock::Continuity::suspect) {
+            const auto basis = *audio - *video;
             // A video-only clock step invalidates the equal-phone-time
             // comparison. A return to the prior phase or a matching audio
             // shift lets both roles corroborate their prior relationship.
@@ -2113,6 +2122,13 @@ private:
         std::uint32_t count{};
         bool broken{true};               // the first interval after a (re)start
         std::optional<std::uint64_t> last{}; // the newest value of a continued mapping
+
+        [[nodiscard]] std::optional<std::uint64_t> mean() const {
+            if (broken || count < kMinMappedFrames || high - low > kMaxMappingMoveNs) {
+                return std::nullopt;
+            }
+            return reference + static_cast<std::uint64_t>(sum / count);
+        }
     };
     static constexpr std::uint32_t kMinMappedFrames = 10;
     // A record interval over which the video mapping moved more is withheld
@@ -2130,6 +2146,7 @@ private:
     std::uint64_t role_offset_reports_{};
     std::string role_offset_{"null"};
     std::function<std::optional<std::uint64_t>()> audio_mapping_source_{};
+    std::function<std::optional<std::uint64_t>()> audio_mapping_peek_{};
     std::function<bool()> audio_started_source_{};
     std::function<std::optional<std::chrono::nanoseconds>(core::Nanoseconds)> audio_slot_source_{};
     std::optional<std::chrono::steady_clock::time_point> recovery_deadline_;

@@ -125,9 +125,11 @@ public:
     // up to 19 ms on the A26 capture), so only the mean is meaningful. Any
     // thread; takes only the playout lock.
     [[nodiscard]] std::optional<std::uint64_t> take_media_mapping();
+    // Same validation without consuming the interval. Takes only playout_mutex_.
+    [[nodiscard]] std::optional<std::uint64_t> peek_media_mapping() const;
     // Whether a playout write started since the history was last cleared, a
-    // blocked one included. take_media_mapping() stays absent for longer: its
-    // first interval has nothing to follow on from. Any thread; takes only the
+    // blocked one included. take_media_mapping() stays absent for longer: the
+    // first timed write seeds continuity and is excluded from the mean. Any thread; takes only the
     // playout lock.
     [[nodiscard]] bool playout_started() const;
     static constexpr std::uint32_t kMinMappedWrites = 3;
@@ -468,12 +470,13 @@ private:
         std::uint64_t reference{}; // the interval's first value
         std::int64_t sum{};        // of value - reference
         std::uint32_t count{};
-        bool broken{true};
+        bool broken{};
         std::int64_t offset_low{}, offset_high{};  // reported offsets, the last before included
         std::optional<std::int64_t> output_end{}; // of the last write
         std::uint64_t phone_end{};                // its phone time + its length
         std::int64_t offset_end{};                // its end offset
     };
+    [[nodiscard]] std::optional<std::uint64_t> media_mapping_locked() const;
     MediaMapping media_mapping_{};
     std::uint64_t write_media_phone_{}; // render thread: RouterConfig::on_write_media_phone
     void note_media_mapping_locked(const WriteCompletion& value, std::uint64_t phone);

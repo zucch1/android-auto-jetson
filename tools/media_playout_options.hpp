@@ -161,7 +161,8 @@ inline void configure_video_hold(wired_receiver::VideoOutlet& video,
         return audio.covered_playout_offset(content);
     });
     if (options.video_pacing) {
-        video.set_audio_mapping_source([&audio] { return audio.take_media_mapping(); });
+        video.set_audio_mapping_source([&audio] { return audio.take_media_mapping(); },
+                                       [&audio] { return audio.peek_media_mapping(); });
         video.set_audio_started_source([&audio] { return audio.playout_started(); });
     }
     if (follow_out) {

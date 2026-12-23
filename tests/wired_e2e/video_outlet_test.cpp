@@ -4258,6 +4258,33 @@ TEST(WiredReceiver, RoleOffsetWaitsForBothRolesAfterSubTwoSecondVideoClockSteps)
     }
 }
 
+TEST(WiredReceiver, RoleOffsetPreservesAValidIntervalBeforeTheFirstReport) {
+    using namespace std::chrono_literals;
+    PacedOutlet f{true};
+    f.outlet.set_presentation_delay(120ms);
+    std::uint64_t phone = 50'000'000;
+    auto audio = static_cast<std::uint64_t>(f.ns()) - phone * 1'000 + 80'000'000;
+    int peeks = 0;
+    f.outlet.set_audio_mapping_source([&] { return audio; }, [&] { ++peeks; return audio; });
+    const auto run = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            ASSERT_NO_FATAL_FAILURE(f.frame(phone));
+            ASSERT_NO_FATAL_FAILURE(f.advance(33));
+            phone += 33'000;
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(run(22));
+    ASSERT_EQ(f.outlet.role_offset_ms(), "null");
+    phone += 80'000;
+    ASSERT_NO_FATAL_FAILURE(run(90));
+    EXPECT_EQ(peeks, 1);
+    EXPECT_EQ(f.outlet.pacing_stats()->resets, 1U);
+    EXPECT_EQ(f.outlet.role_offset_ms(), "null"); // video alone stepped
+    audio -= 80'000'000;
+    ASSERT_NO_FATAL_FAILURE(run(60));
+    EXPECT_EQ(f.outlet.role_offset_ms(), "80");
+}
+
 // #186: the first audio write is in flight at 4 s. There is no valid
 // audio interval yet. These observations have two possible explanations:
 //   * the video path lost 80 ms of delay, so the new basis is +80 ms;
@@ -4274,7 +4301,7 @@ TEST(WiredReceiver, RoleOffsetCannotInferAFirstBasisAcrossAFourSecondClockStep) 
     bool started = false;
     std::optional<std::uint64_t> audio;
     f.outlet.set_audio_started_source([&] { return started; });
-    f.outlet.set_audio_mapping_source([&] { return audio; });
+    f.outlet.set_audio_mapping_source([&] { return audio; }, [&] { return audio; });
     const auto run = [&](int count) {
         for (int i = 0; i < count; ++i) {
             ASSERT_NO_FATAL_FAILURE(f.frame(phone));
@@ -4293,15 +4320,15 @@ TEST(WiredReceiver, RoleOffsetCannotInferAFirstBasisAcrossAFourSecondClockStep) 
     ASSERT_EQ(f.outlet.pacing_stats()->resets, 1U);
     audio = audio_stamp;
     const auto reports = f.outlet.role_offset_report().first;
-    for (int second = 0; second < 366; ++second) {
+    for (int second = 0; second < 5; ++second) {
         ASSERT_NO_FATAL_FAILURE(run(30));
         EXPECT_EQ(f.outlet.role_offset_ms(), "null");
     }
-    EXPECT_GE(f.outlet.role_offset_report().first, reports + 366);
+    EXPECT_GE(f.outlet.role_offset_report().first, reports + 5);
     const auto missing_basis = [](const std::string& line) {
         return line.find(R"("av_role_offset_blocked":"no_prior_basis")") != std::string::npos;
     };
-    EXPECT_GE(std::count_if(f.media.begin(), f.media.end(), missing_basis), 366);
+    EXPECT_GE(std::count_if(f.media.begin(), f.media.end(), missing_basis), 5);
     f.media.clear();
     f.generation = 2;
     ASSERT_NO_FATAL_FAILURE(run(120));

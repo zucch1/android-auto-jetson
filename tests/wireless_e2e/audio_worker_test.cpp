@@ -1979,6 +1979,29 @@ TEST(WirelessAudioWorker, LosslessPlayoutCutsOnlyBeyondTheEmergencyBound) {
     EXPECT_LE(*stats.playout_depth_max, aa::core::Nanoseconds{2'000'000'000LL + kChunkNs});
 }
 
+TEST(WirelessAudioWorker, FirstTimedWriteSeedsTheMappingAndPeekDoesNotConsumeIt) {
+    auto gate = std::make_shared<SinkGate>();
+    std::atomic<std::int64_t> now{audio::AudioRenderWorker::monotonic_now().count};
+    audio::AudioRenderWorker audio{quiet_wireless_config(), {}, fake_router(gate),
+                                   [&] { return aa::core::Nanoseconds{now.load()}; }};
+    ASSERT_TRUE(audio.ready());
+    const auto role = proto::ChannelRole::media_audio;
+    for (std::uint64_t seq = 1; seq <= 4; ++seq) {
+        proto::MessageHeader header{role, seq, {now.load()}};
+        header.peer_timestamp_us = static_cast<std::uint64_t>(now.load() / 1000);
+        ASSERT_TRUE(audio.submit({header, pcm_chunk_2048()}, {role, 0, seq, 7}));
+        ASSERT_TRUE(audio.wait_idle(std::chrono::steady_clock::now() + std::chrono::seconds{2}));
+        if (seq < 4) { EXPECT_FALSE(audio.peek_media_mapping()); }
+        now += kChunkNs;
+    }
+    const auto first = audio.peek_media_mapping();
+    EXPECT_TRUE(first);
+    EXPECT_EQ(audio.take_media_mapping(), first);
+    EXPECT_FALSE(audio.peek_media_mapping());
+    audio.stop();
+    ASSERT_TRUE(audio.finish());
+}
+
 // #411 review: the covered audio slot of content that the write in flight
 // holds is that write's planned slot, not the recorded history's. Before the
 // first write returns the history is empty, and the slot came back as 0 ms
