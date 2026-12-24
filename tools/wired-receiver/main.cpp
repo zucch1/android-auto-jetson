@@ -514,7 +514,9 @@ int run_enrol_probe(const std::string &port, const aa::trust::ApprovedPhoneStore
     aa::trust::WiredIdentity attempted{};
     aa::core::CancellationSource stop;
     auto watch_shutdown = cancel_open_on_shutdown(stop);
-    aa::core::Deadline budget{std::chrono::steady_clock::now() + std::chrono::seconds{15}, stop.get_token()};
+    // Covers the repeated resets of a phone that just entered accessory mode
+    // (#505); the supervisor stops a probe after its probe_timeout (20 s).
+    aa::core::Deadline budget{std::chrono::steady_clock::now() + std::chrono::seconds{18}, stop.get_token()};
     aa::transport::AoaRecovery recovery;
     auto link = aa::app::open_wired_link(selector, accessory, store, budget, &attempted, &recovery);
     if (link) {
@@ -1863,7 +1865,7 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                 if (session.state() == aa::session::State::negotiating &&
                     session.channel_opens() > 0) {
                     if (session.apply(aa::session::Event::negotiation_succeeded)) {
-                        recovery.reset_attempted = false;
+                        recovery.resets = 0;
                     }
                 }
                 if (session.state() == aa::session::State::active && active_ms.load() < 0) {

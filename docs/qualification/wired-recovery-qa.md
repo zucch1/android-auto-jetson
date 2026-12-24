@@ -61,10 +61,17 @@ tools/wired-qa/run-wired-recovery-qa.sh \
 The receiver allows 30 seconds from link loss to active projection by default.
 Set `aa-wired-receiver --reconnect-ms N` (1–120000 ms) to change that window.
 It retries while the selected device is absent. If the device is already in
-a supported AOA mode on replug or receiver restart, it attempts one targeted
-USB reset per loss or startup. The re-enumeration wait uses one-second slices
-during recovery and has a 15-second startup deadline. The libusb reset call
-is synchronous. The AOA IDs and accessory strings alone cannot identify the
+a supported AOA mode on replug or receiver restart, it issues a targeted USB
+reset. A phone that entered accessory mode less than about 10 seconds earlier
+ignores that reset and stays in accessory mode (#505). The receiver then resets
+it again every 3 seconds, at most 5 times per loss or startup, so the last reset
+comes about 12 seconds after the first. Each reset logs `aoa_reset` with status
+`issued` and then its result. Startup gives up 5 seconds after the last
+reset: about 17 seconds for a phone that never leaves accessory mode, 5 seconds
+for one that was unplugged. A reconnect waits in one-second slices until its
+window ends. The packaged supervisor's 5-second window fits two resets; its
+next wired worker then starts with a full set. The libusb reset call is
+synchronous. The AOA IDs and accessory strings alone cannot identify the
 approved phone. Admission requires a fresh phone-mode snapshot,
 AOA switch and lookup of the full wired identity. If the phone never returns
 to phone mode, the window expires without projection.

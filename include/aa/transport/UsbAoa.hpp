@@ -11,8 +11,9 @@
 // pre-switch and accessory-mode descriptor identities -> admission over the
 // captured WiredIdentity -> claim the accessory bulk pipe (IN 0x81 / OUT 0x01).
 // If the selected device is already in supported AOA mode, reset that device
-// and wait for phone mode before running the same pipeline. AoaRecovery keeps
-// the reset limit and a completed switch across calls with short deadlines.
+// and wait for phone mode before running the same pipeline, resetting again
+// while the phone stays in accessory mode. AoaRecovery keeps the reset count
+// and a completed switch across calls with short deadlines.
 //
 // TRUST: AOA enumeration success is NEVER trust. The endpoint is released only
 // for an identity `admit` accepts; every other case fails closed with
@@ -115,9 +116,10 @@ class UsbAoaEndpoint;
 // Keep one instance for a startup open or for all attempts on one link loss.
 // Reuse it only with the same selector and accessory setup.
 struct AoaRecovery final {
-    // Receives "issued" before the reset and its result code afterward.
+    // Receives "issued" before each reset and its result code afterward.
     std::function<void(std::string_view)> reset_status{};
-    bool reset_attempted{false};
+    unsigned resets{0};
+    core::Deadline::Clock::time_point last_reset{};
 
   private:
     friend class usb_adapter::UsbAoaEndpoint;

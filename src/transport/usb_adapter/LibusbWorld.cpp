@@ -385,12 +385,12 @@ class LibusbLinkFactory final : public AoaLinkFactory {
         }
         AoaRecovery local_recovery;
         auto &recovery = recovery_ ? *recovery_ : local_recovery;
-        // Once a reset has been issued for a device already in accessory mode,
-        // bound the wait for phone-mode re-enumeration even when the caller
+        // Once a device already in accessory mode has been reset, bound the
+        // wait for phone-mode re-enumeration even when the caller
         // passed an unbounded startup deadline so a phone that stays in
         // accessory mode times out cleanly instead of hanging forever.
         auto reenum_until = core::Deadline::Clock::time_point::max();
-        if (recovery.reset_attempted) {
+        if (recovery.resets > 0) {
             reenum_until = now() + std::chrono::milliseconds{kResetReenumWaitMs.count};
         }
         const auto check_budget = [&]() -> core::Result<void> {
@@ -448,7 +448,7 @@ class LibusbLinkFactory final : public AoaLinkFactory {
                     open_with_strings(session_.api(), found->device, pre_switch, budget);
                 if (!handle) {
                     const auto code = handle.error().code();
-                    if (recovery.reset_attempted &&
+                    if (recovery.resets > 0 &&
                         (code == ErrorCode::transport_closed ||
                          code == ErrorCode::transport_unavailable ||
                          code == ErrorCode::transport_io ||
@@ -460,7 +460,7 @@ class LibusbLinkFactory final : public AoaLinkFactory {
                     }
                     return handle.error();
                 }
-                if (recovery.reset_attempted && pre_switch.serial.empty()) {
+                if (recovery.resets > 0 && pre_switch.serial.empty()) {
                     wait_step();
                     continue;
                 }
@@ -474,7 +474,7 @@ class LibusbLinkFactory final : public AoaLinkFactory {
                         code == ErrorCode::invalid_argument ||
                         code == ErrorCode::transport_malformed_frame ||
                         code == ErrorCode::cancelled;
-                    if (recovery.reset_attempted && !permanent) {
+                    if (recovery.resets > 0 && !permanent) {
                         wait_step();
                         continue;
                     }
@@ -485,25 +485,31 @@ class LibusbLinkFactory final : public AoaLinkFactory {
             if (found != candidates.end() && !is_supported_accessory(found->snapshot)) {
                 return Error{ErrorCode::transport_unavailable};
             }
-            if (!recovery.reset_attempted) {
-                if (found == candidates.end()) {
-                    return Error{ErrorCode::transport_unavailable};
-                }
+            if (recovery.resets == 0 && found == candidates.end()) {
+                return Error{ErrorCode::transport_unavailable};
+            }
+            const bool reset_due =
+                recovery.resets == 0 ||
+                (recovery.resets < kMaxResets &&
+                 now() - recovery.last_reset >= std::chrono::milliseconds{kResetRetryMs.count});
+            if (found != candidates.end() && reset_due) {
                 // The existing AOA configuration lacks the original phone-mode
-                // VID/PID. Reset the exact enumerated device once, then require
+                // VID/PID. Reset the exact enumerated device, then require
                 // fresh phone-mode descriptors before any switch or admission.
                 if (auto checked = check_budget(); !checked) {
                     return checked.error();
                 }
-                recovery.reset_attempted = true;
+                ++recovery.resets;
                 const auto reset = reset_device(session_.api(), found->device, &recovery);
+                recovery.last_reset = now();
                 if (!reset && reset.error().code() != ErrorCode::transport_closed &&
                     reset.error().code() != ErrorCode::transport_unavailable) {
                     return reset.error();
                 }
                 // Start the bounded re-enumeration window after the synchronous
                 // kernel reset returns so reset latency does not consume it.
-                reenum_until = now() + std::chrono::milliseconds{kResetReenumWaitMs.count};
+                reenum_until =
+                    recovery.last_reset + std::chrono::milliseconds{kResetReenumWaitMs.count};
                 // A disconnect during the reset can invalidate the handle.
                 // Re-enumerate to determine whether the device changed modes.
                 continue;

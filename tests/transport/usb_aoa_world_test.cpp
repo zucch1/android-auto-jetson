@@ -256,39 +256,126 @@ TEST(UsbAoaWorld, PersistentAccessoryModeNeverReachesAdmission) {
     EXPECT_FALSE(contains(log, "libusb_claim_interface"));
 }
 
-TEST(UsbAoaWorld, PersistentAccessoryTimesOutAtFiveSecondCapWithUnboundedCaller) {
-    set_scenario("persistent-accessory");
-    auto fake_now = aa::core::Deadline::Clock::time_point{std::chrono::seconds{100}};
-    const auto start_now = fake_now;
-    unsigned waits = 0;
-    ua::LibusbClock clock{
-        [&] { return fake_now; },
-        [&](aa::core::Deadline::Clock::time_point until, const aa::core::CancellationToken &) {
-            ++waits;
-            fake_now = until;
-        },
-    };
-    auto factory = ua::make_libusb_link_factory_with_clock(std::move(clock));
-    ASSERT_TRUE(factory.has_value());
+// Drives connect_aoa() on a fake clock and records when each reset is issued.
+struct ResetRun final {
+    using TimePoint = aa::core::Deadline::Clock::time_point;
 
-    // Unbounded caller deadline (matches managed wired worker startup_budget).
-    const aa::core::Deadline unbounded{aa::core::Deadline::Clock::time_point::max(), {}};
-    auto link = ua::connect_aoa(
-        std::move(factory.value()), tr::UsbDeviceSelector{"1-2.1"}, {},
-        [](const auto &) {
-            ADD_FAILURE() << "accessory descriptors reached admission";
-            return true;
-        },
-        unbounded);
+    ResetRun() {
+        recovery.reset_status = [this](std::string_view status) {
+            if (status == "issued") {
+                resets.push_back(elapsed());
+            } else {
+                results.emplace_back(status);
+            }
+        };
+    }
+
+    // One open attempt with no deadline, cancelled once `stop_at` has passed.
+    aa::core::Result<tr::UsbAoaLink>
+    open(std::chrono::milliseconds stop_at = std::chrono::hours{1}) {
+        aa::core::CancellationSource stop;
+        auto factory = ua::make_libusb_link_factory_with_clock(
+            {[this] { return now; },
+             [&](TimePoint until, const aa::core::CancellationToken &) {
+                 now = until;
+                 if (elapsed() >= stop_at) {
+                     stop.request_stop();
+                 }
+             }});
+        if (!factory) {
+            return factory.error();
+        }
+        return ua::connect_aoa(
+            std::move(factory.value()), tr::UsbDeviceSelector{"1-2.1"}, {},
+            [this](const auto &identity) {
+                ++admissions;
+                return identity == approved;
+            },
+            {TimePoint::max(), stop.get_token()}, nullptr, &recovery);
+    }
+
+    [[nodiscard]] std::chrono::milliseconds elapsed() const {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(now - start);
+    }
+
+    const aa::trust::WiredIdentity approved{
+        "04e8", "6860", "TEST-SERIAL-001", "Android", "Android Auto", "HU-AAAAAA001", "1-2.1"};
+    const TimePoint start{std::chrono::seconds{100}};
+    TimePoint now{start};
+    tr::AoaRecovery recovery;
+    std::vector<std::chrono::milliseconds> resets;
+    std::vector<std::string> results;
+    int admissions{0};
+};
+
+using Times = std::vector<std::chrono::milliseconds>;
+using namespace std::chrono_literals;
+
+TEST(UsbAoaWorld, ResetsAgainUntilThePhoneLeavesAccessoryMode) {
+    set_scenario("debounced-accessory-4");
+    ResetRun run;
+    const auto link = run.open();
+
+    ASSERT_TRUE(link.has_value());
+    EXPECT_EQ(link.value().identity, run.approved);
+    EXPECT_EQ(run.resets, (Times{0ms, 3s, 6s, 9s, 12s}));
+    EXPECT_EQ(run.results, (std::vector<std::string>{"ok", "ok", "ok", "ok", "transport_unavailable"}));
+    EXPECT_LT(run.elapsed(), 13s);
+    EXPECT_EQ(count_of(read_log(), "libusb_control_transfer:53:0"), 1);
+}
+
+TEST(UsbAoaWorld, ResetCountAndIntervalSurviveReconnectSlices) {
+    set_scenario("debounced-accessory-2");
+    ResetRun run;
+    auto link = run.open(1s);
+    for (auto slice = 2s; !link && slice <= 10s; slice += 1s) {
+        EXPECT_EQ(link.error().code(), ErrorCode::cancelled);
+        link = run.open(slice);
+    }
+
+    ASSERT_TRUE(link.has_value());
+    EXPECT_EQ(link.value().identity, run.approved);
+    EXPECT_EQ(run.resets, (Times{0ms, 3s, 6s}));
+}
+
+TEST(UsbAoaWorld, PhoneThatNeverLeavesAccessoryModeTimesOutAfterTheLastReset) {
+    set_scenario("persistent-accessory");
+    ResetRun run;
+    const auto link = run.open();
 
     ASSERT_FALSE(link.has_value());
     EXPECT_EQ(link.error().code(), ErrorCode::timeout);
-    EXPECT_EQ(fake_now - start_now, std::chrono::milliseconds{ua::kResetReenumWaitMs.count});
-    EXPECT_GE(waits, 1U);
+    EXPECT_EQ(run.resets, (Times{0ms, 3s, 6s, 9s, 12s}));
+    EXPECT_EQ(run.elapsed(), 17s);
+    EXPECT_EQ(run.admissions, 0);
+    // Later slices of the same recovery keep waiting without more resets.
+    EXPECT_FALSE(run.open().has_value());
     const auto log = read_log();
-    EXPECT_EQ(count_of(log, "libusb_reset_device"), 1);
+    EXPECT_EQ(count_of(log, "libusb_reset_device"), 5);
     EXPECT_FALSE(contains(log, "libusb_control_transfer:53:0"));
     EXPECT_FALSE(contains(log, "libusb_claim_interface"));
+}
+
+TEST(UsbAoaWorld, CancellationBetweenResetsStopsAtOnce) {
+    set_scenario("persistent-accessory");
+    ResetRun run;
+    const auto link = run.open(4s);
+
+    ASSERT_FALSE(link.has_value());
+    EXPECT_EQ(link.error().code(), ErrorCode::cancelled);
+    EXPECT_EQ(run.elapsed(), 4s);
+    EXPECT_EQ(run.resets, (Times{0ms, 3s}));
+}
+
+TEST(UsbAoaWorld, PhoneUnpluggedAfterAResetTimesOutWithoutMoreResets) {
+    set_scenario("vanishes-on-reset");
+    ResetRun run;
+    const auto link = run.open();
+
+    ASSERT_FALSE(link.has_value());
+    EXPECT_EQ(link.error().code(), ErrorCode::timeout);
+    EXPECT_EQ(run.elapsed(), 5s);
+    EXPECT_EQ(run.resets, (Times{0ms}));
 }
 
 TEST(UsbAoaWorld, FailedStartupResetReturnsTypedError) {
