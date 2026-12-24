@@ -80,7 +80,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME system_helper_nm_ap_private_bus COMMAND aa_nm_ap_test --gtest_filter=-CompletedLifecycle.*:Terminal/*)
     set_tests_properties(system_helper_nm_ap_private_bus PROPERTIES
         TIMEOUT 90 RESOURCE_LOCK aa_wireless_composed LABELS "system_helper;wireless_e2e")
-    foreach(suite CompletedLifecycle CompletedLoss CompletedApLoss FailedReplacement)
+    foreach(suite CompletedLifecycle ConfirmedLoss CompletedLoss CompletedApLoss FailedReplacement)
         add_test(NAME system_helper_lifecycle_${suite} COMMAND aa_nm_ap_test --gtest_filter=*${suite}.*)
         set_tests_properties(system_helper_lifecycle_${suite} PROPERTIES
             TIMEOUT 90 RESOURCE_LOCK aa_wireless_composed LABELS "system_helper;wireless_e2e")

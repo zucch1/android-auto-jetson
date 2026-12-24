@@ -307,6 +307,17 @@ core::Result<ApSnapshot> SystemHelper::ap_credentials(const std::string& sender,
     if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
     return validated_snapshot(source, handle);
 }
+// The steady-state refresh. transmit_snapshot() repeats every check of validated_snapshot() after
+// it, against the same values: the fence compares the live endpoint with the one last validated,
+// which is the pinned one, because validated_snapshot() pins what it validates or retires the
+// hand-off. So the earlier reads are left out here, and only here: every path that can still
+// send to the phone validates in full first.
+core::Result<ApSnapshot> SystemHelper::reply_credentials(const std::string& sender, Source source, std::uint64_t handle) {
+    if (!authenticate(sender)) return Error{ErrorCode::helper_rejected};
+    if (handoff_snapshot_ && handoff_binding_ && handoff_binding_->source == source &&
+        handoff_binding_->handle == handle && backend_.handoff_confirmed()) return *handoff_snapshot_;
+    return validated_snapshot(source, handle);
+}
 core::Result<ApSnapshot> SystemHelper::validated_snapshot(Source source, std::uint64_t handle) {
     if (!handoff_bound(source, handle)) return Error{ErrorCode::helper_rejected};
     const auto deadline = backend_.handoff_deadline();

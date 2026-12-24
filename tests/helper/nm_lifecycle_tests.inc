@@ -79,6 +79,122 @@ TEST_F(CompletedLifecycle, RepeatedAllowDoesNotRestartPendingOrCompletedExchange
     EXPECT_EQ(bluez.command("wire-read"), "open");
     EXPECT_TRUE(client->authorize_bootstrap({1, 1}, handle, false, false)); retired(handle);
 }
+// Counts what a steady-state refresh costs (#481): every method call on the private bus, seen by a
+// monitor connection. Calls to the bus daemon count too; the receiver's own three are excluded.
+class BusCalls final {
+public:
+    std::atomic<int> total{}, networkmanager{}, inventories{}, endpoints{};
+    explicit BusCalls(const std::string& address) {
+        bus_ = g_dbus_connection_new_for_address_sync(address.c_str(),
+            static_cast<GDBusConnectionFlags>(G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+            G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION), nullptr, nullptr, nullptr);
+        if (!bus_) return;
+        g_dbus_connection_set_exit_on_close(bus_, FALSE);
+        (void)g_dbus_connection_add_filter(bus_, count, this, nullptr);
+        const char* rules[]{"type='method_call'", nullptr};
+        auto* reply = g_dbus_connection_call_sync(bus_, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+            "org.freedesktop.DBus.Monitoring", "BecomeMonitor", g_variant_new("(^asu)", rules, 0U), nullptr,
+            G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr);
+        ready = reply != nullptr;
+        if (reply) g_variant_unref(reply);
+    }
+    ~BusCalls() { if (bus_) { (void)g_dbus_connection_close_sync(bus_, nullptr, nullptr); g_object_unref(bus_); } }
+    BusCalls(const BusCalls&) = delete;
+    BusCalls& operator=(const BusCalls&) = delete;
+    bool ready{};
+private:
+    GDBusConnection* bus_{};
+    static GDBusMessage* count(GDBusConnection*, GDBusMessage* message, gboolean incoming, gpointer data) {
+        if (!incoming || g_dbus_message_get_message_type(message) != G_DBUS_MESSAGE_TYPE_METHOD_CALL) return message;
+        auto& self = *static_cast<BusCalls*>(data);
+        const std::string_view member{g_dbus_message_get_member(message)}, path{g_dbus_message_get_path(message)};
+        auto* body = g_dbus_message_get_body(message);
+        const char *first{}, *second{};
+        if (body && g_variant_is_of_type(body, G_VARIANT_TYPE("(s)"))) g_variant_get(body, "(&s)", &first);
+        else if (body && g_variant_is_of_type(body, G_VARIANT_TYPE("(ss)"))) g_variant_get(body, "(&s&s)", &first, &second);
+        ++self.total;
+        if (path.starts_with(root) || (member == "GetNameOwner" && first && std::string_view{first} == manager)) ++self.networkmanager;
+        if (member == "GetManagedObjects") ++self.inventories;
+        if (second && std::string_view{second} == "AddressData") ++self.endpoints;
+        g_object_unref(message);
+        return nullptr; // a monitor must never answer
+    }
+};
+TEST_F(CompletedLifecycle, ConfirmedRefreshReadsTheAccessPointOnceAndThePhoneTwice) {
+    // Given a hand-off the receiver has confirmed, as during projection.
+    const auto handle = accept(); complete(handle);
+    ASSERT_TRUE(client->authorize_bootstrap(source, handle, true, false));
+    const auto original = client->get_ap_credentials(source, handle); ASSERT_TRUE(original);
+    BusCalls calls{address}; ASSERT_TRUE(calls.ready);
+    const auto radios = boundary->radios.load();
+    // When the receiver refreshes it.
+    constexpr int refreshes = 20;
+    const auto started = Clock::now();
+    for (int i = 0; i < refreshes; ++i) {
+        const auto current = client->get_ap_credentials(source, handle); ASSERT_TRUE(current);
+        EXPECT_TRUE(current.value() == original.value());
+    }
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
+    std::this_thread::sleep_for(50ms); // the monitor sees the last calls
+    const auto iw = boundary->radios - radios;
+    const auto total = calls.total - 3 * refreshes;
+    std::cout << "per refresh: " << static_cast<double>(total) / refreshes << " D-Bus calls ("
+              << static_cast<double>(calls.networkmanager) / refreshes << " for NetworkManager, "
+              << static_cast<double>(calls.inventories) / refreshes << " BlueZ inventories), "
+              << static_cast<double>(iw) / refreshes << " iw starts, "
+              << static_cast<double>(ms) / refreshes << " ms\n";
+    // Then each one makes the transmit fence's checks and no others.
+    EXPECT_EQ(calls.endpoints, refreshes);
+    EXPECT_EQ(calls.inventories, 2 * refreshes);
+    // The periodic checks run beside it: per second at most three regulatory and health `iw` pairs,
+    // and about twenty D-Bus calls.
+    const auto seconds = static_cast<int>(ms / 1000 + 1);
+    EXPECT_GE(iw, refreshes);
+    EXPECT_LE(iw, refreshes + 6 * seconds);
+    EXPECT_LE(total, 25 * refreshes + 30 * seconds);
+}
+// The last read of the refresh is the one that decides, so a change during it is caught there.
+class ConfirmedLoss : public CompletedLifecycle, public ::testing::WithParamInterface<const char*> {};
+TEST_P(ConfirmedLoss, NextRefreshIsRefusedAndRestoringRevivesNothing) {
+    // Given a confirmed hand-off that refreshes.
+    const std::string loss{GetParam()};
+    const auto handle = accept(); complete(handle);
+    ASSERT_TRUE(client->authorize_bootstrap(source, handle, true, false));
+    ASSERT_TRUE(client->get_ap_credentials(source, handle));
+    // When the access point, NetworkManager, BlueZ or the phone changes before or during the next one.
+    const auto next = nm->address_reads + 1;
+    if (loss == "generation") ap->cleanup();
+    else if (loss == "ip") nm->changed_ip = true;
+    else if (loss == "mac") nm->changed_mac = true;
+    else if (loss == "device") nm->device_remapped = true;
+    else if (loss == "deactivated") nm->active_now = false, nm->pending = false;
+    else if (loss == "channel") boundary->wrong_channel = true;
+    else if (loss == "nm-restart-during") nm->release_owner_at_address = next;
+    else if (loss == "device-during") nm->replace_device_at_address = next;
+    else if (loss == "channel-during") nm->change_channel_at_address = next;
+    else if (loss == "revoked") forget_bond();
+    else { ASSERT_NE(bluez.command(loss), "rejected"); }
+    // Then that refresh is refused.
+    EXPECT_FALSE(client->get_ap_credentials(source, handle));
+    // And the hand-off stays retired when everything is back.
+    nm->changed_ip = nm->changed_mac = nm->device_remapped = false; boundary->wrong_channel = false;
+    ASSERT_EQ(bluez.command("acquire-name"), "ok"); ASSERT_EQ(bluez.command("restore"), "ok");
+    ASSERT_EQ(bluez.command("paired"), "ok"); retired(handle);
+}
+INSTANTIATE_TEST_SUITE_P(Terminal, ConfirmedLoss, ::testing::Values(
+    "generation", "ip", "mac", "device", "deactivated", "channel", "nm-restart-during", "device-during",
+    "channel-during", "revoked", "connected-false", "release-name", "owner-during-inventory", "bond-cycle"));
+TEST_F(CompletedLifecycle, UnconfirmedRefreshStillValidatesInFullBeforeTheFence) {
+    // Given a completed hand-off the receiver has not confirmed.
+    const auto handle = accept(); complete(handle);
+    const auto reads = nm->address_reads.load();
+    // When it is refreshed, then the snapshot is collected (two reads), rechecked and fenced.
+    ASSERT_TRUE(client->get_ap_credentials(source, handle)); EXPECT_EQ(nm->address_reads - reads, 4);
+    // A repeated ready authorization is no confirmation.
+    ASSERT_TRUE(client->authorize_bootstrap(source, handle, true, true));
+    const auto before = nm->address_reads.load();
+    ASSERT_TRUE(client->get_ap_credentials(source, handle)); EXPECT_EQ(nm->address_reads - before, 4);
+}
 class CompletedLoss : public CompletedLifecycle, public ::testing::WithParamInterface<const char*> {};
 TEST_P(CompletedLoss, ObservedLossPermanentlyRetiresExactHandle) {
     // Given completed authority.

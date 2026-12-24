@@ -101,7 +101,7 @@ struct BusService::Impl {
                     } else if (!bootstrap_poll) {
                         const auto handle = body.read_u64();
                         if (credentials && handle && body.done()) {
-                            auto fetched = helper.ap_credentials(message.sender, source, handle.value());
+                            auto fetched = helper.reply_credentials(message.sender, source, handle.value());
                             if (fetched) {
                                 snapshot = fetched.value(); snapshot_source = source; snapshot_handle = handle.value(); result = 0;
                             } else result = fetched.error();

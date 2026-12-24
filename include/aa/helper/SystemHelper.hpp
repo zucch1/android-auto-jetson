@@ -111,6 +111,9 @@ public:
     virtual core::Result<ApSnapshot> ap_snapshot() { return Error{ErrorCode::helper_unavailable}; }
     virtual core::Result<ApSnapshot> ap_snapshot(const SnapshotDeadline&) { return ap_snapshot(); }
     virtual SnapshotDeadline handoff_deadline() const { return {}; }
+    // The receiver confirmed the completed hand-off: nothing more is sent to the phone, and the
+    // confirmation validated the pinned snapshot with no deadline.
+    virtual bool handoff_confirmed() const { return false; }
     virtual bool snapshot_current(std::uint64_t) { return false; }
     virtual bool with_snapshot(std::uint64_t, const std::function<void()>&) { return false; }
     // Replace the current activation's credentials with a new activation.
@@ -168,6 +171,9 @@ public:
     // read-only wait reason. A refused source learns nothing.
     core::Result<BootstrapWait> bootstrap_wait(const std::string&, Source);
     core::Result<ApSnapshot> ap_credentials(const std::string&, Source, std::uint64_t);
+    // For a D-Bus reply only: the caller must release it through transmit_snapshot(). For a
+    // confirmed hand-off this is the pinned snapshot, unchecked: that fence checks it (#481).
+    core::Result<ApSnapshot> reply_credentials(const std::string&, Source, std::uint64_t);
     core::Result<void> authorize_handoff(const std::string&, Source, std::uint64_t, bool allow, bool ready);
     HandoffFailure handoff_failure(const std::string& sender) {
         return authenticate(sender) ? backend_.handoff_failure() : HandoffFailure::none;
