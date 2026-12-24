@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.21.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.26.0`)
+- **Contract version:** `1.22.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.27.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.9.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.21.0` covers receiver `1.26.0` and helper `1.9.0`, including [automatic GPU video](#automatic-video) (#186), the 1080p60 offer for [`nvdec_cpu`](#1080p60-with-nvdec_cpu) (#483), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.22.0` covers receiver `1.27.0` and helper `1.9.0`, including the [controlled restart in managed mode](#controlled-restart-in-managed-mode) (#495), [automatic GPU video](#automatic-video) (#186), the 1080p60 offer for [`nvdec_cpu`](#1080p60-with-nvdec_cpu) (#483), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.26.0` |
+| Contract SemVer | `1.27.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -74,6 +74,8 @@ Receiver `1.24.0` (#486) scales touch to the phone's picture size. Release note 
 Receiver `1.25.0` (#186) adds `ReportVideoSupport` and the extended capability `video.support`. A display that reports zero-copy support gets the GPU path and a 1080p60 offer from the `automatic` choices. See [automatic video](#automatic-video). Without a report nothing changes.
 
 Receiver `1.26.0` (#483) lets `ReportVideoSupport` take `nvdec_cpu`, under the extended capability `video.support.nvdec_cpu`. A display that reports it and has that path chosen explicitly gets the 1080p60 offer from the `automatic` profile. See [1080p60 with `nvdec_cpu`](#1080p60-with-nvdec_cpu). Method signatures are unchanged, and without the new report nothing changes.
+
+Receiver `1.27.0` (#495) carries out the [controlled restart in managed mode](#controlled-restart-in-managed-mode). Earlier versions accepted it there and kept the old phone session running. No method, signal, error or capability key is added, and standalone is unchanged.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -450,9 +452,37 @@ and retains its existing start and takeover behaviour.
    transport to clear it and wait without choosing a fallback. `StopProjection`,
    forgetting the selected phone, registration loss, `ReleaseAll` or loss of a
    required grant also fences pending work. A late completion cannot retire a
-   newer request. After a run ends a fresh start is required.
+   newer request. After a run ends a fresh start is required, except after a
+   [controlled restart](#controlled-restart-in-managed-mode).
 
 Rows 3–7 and 9 have landed for host/test verification (managed screen gate, Wi-Fi, Bluetooth, and sleep retirement); production audio (row 8) and production managed startup enablement (row 10) remain disabled.
+
+#### Controlled restart in managed mode
+
+Since `1.27.0` (#495) the receiver can replace the phone session of a managed
+selection by itself: for `reconnect` changes in [`ApplySettingsNow`](#apply-now)
+and after a display loses its 1080p60 offer ([automatic video](#automatic-video),
+[`nvdec_cpu`](#1080p60-with-nvdec_cpu)). Detect it with `ContractSemVer >= 1.27.0`.
+
+1. The running phone session ends, wired or wireless, and the same selection
+   starts again with the current plan. Do not call `StartSession` again. No
+   `StateChanged` is emitted, and the `projection` token in `GetVideoSettings`
+   stays the same, so a failed open still counts for that projection.
+2. The old session is retired like at any other session end. `video.sock` closes
+   if a video connection was activated in that session, even if the screen was
+   hidden since, and always after a wireless session: the UI reconnects. If `screen.retiring_attachment` is nonzero, retire the old decoder
+   and call `ConfirmScreenRetired` for it. The new session starts without waiting
+   for that, with the gate closed. Input needs the new `screen.open_token`.
+3. A wireless restart waits for the Wi-Fi and Bluetooth cleanup proofs before
+   the new session acquires either. The grants stay live.
+4. `RevokeResource` or loss of a required grant, `ReleaseAll`, a new or cleared
+   selection, `StopProjection`, forgetting the phone and registration loss win
+   over the restart at any point.
+5. The new session gets one start, under the same rules as after `StartSession`,
+   including the wait for a phone that is not attached. If it cannot start or
+   ends, the receiver emits `StateChanged(stopped)` and a fresh `StartSession` is
+   required. The same holds when the old session ended by itself or failed while
+   stopping.
 
 #### Managed wired approval
 
@@ -707,7 +737,7 @@ Since `1.10.0` the active registered consumer of the packaged supervisor can app
 | --- | --- | --- | --- |
 | `live` | Content insets, stable content insets | Sends one UpdateUiConfig with only the two insets, scaled to the selected stream. The phone merges fields, so content margins stay. The insets are checked on the running stream with its current content margins (screen rules and the pane floor), and again right before sending: if the phone switched streams meanwhile they are not sent and fail. The phone's echo confirms them. One update is in flight at a time; a newer call's insets follow once it is answered, so an answer never confirms a newer request. | None (the A26 echoed in 14–65 ms) |
 | `live_gap` | Video path | Changes the path the display plans for this projection (`projection.path` and `planned.path` in `GetVideoSettings`). The display then reopens its decoder at the next keyframe and reports the new route with `ReportVideoPath`. While the switch waits, the display's next `RequestIdrRecovery` makes the receiver force the keyframe with a focus transition, because the A26 ignores a plain IDR request. | A 0.7–1.6 s picture gap. About 4 s when the switch also changes the automatic offer ([automatic video](#automatic-video)) |
-| `reconnect` | Density, real density, pixel aspect, stream margins, video profile, a content margin request that reads `restart_required`, and since `1.11.0` a non-live [runtime setting](#runtime-settings) of the running transport that differs from what its session read | All of them share one controlled session restart: the receiver ends the phone session and a new one starts with the saved values while the projection stays requested. The consumer's video connection stays open; the new stream starts with an IDR, possibly at another profile. Trust and enrolment are unchanged. | About 4 s without picture on a wired A26 (one of seven spike restarts took 10.8 s while the phone re-enumerated). Wireless needs the phone to reconnect and is not measured. |
+| `reconnect` | Density, real density, pixel aspect, stream margins, video profile, a content margin request that reads `restart_required`, and since `1.11.0` a non-live [runtime setting](#runtime-settings) of the running transport that differs from what its session read | All of them share one controlled session restart: the receiver ends the phone session and a new one starts with the saved values while the projection stays requested. The consumer's video connection stays open (in managed mode it closes, see [controlled restart](#controlled-restart-in-managed-mode)); the new stream starts with an IDR, possibly at another profile. Trust and enrolment are unchanged. | About 4 s without picture on a wired A26 (one of seven spike restarts took 10.8 s while the phone re-enumerated). Wireless needs the phone to reconnect and is not measured. |
 
 When live and reconnect changes are both pending, the restart carries the insets too. At most one restart is in flight. A call while one is in flight is absorbed when the new session has not started yet (it reads the saved values anyway); a call after the new session started queues at most one follow-up restart, however many calls arrive (`restart.follow_up`). The reply is one token:
 
@@ -852,7 +882,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.26.0` |
+| `ContractSemVer` | `s` | `read` | `1.27.0` |
 
 ### Receiver Errors
 
@@ -940,7 +970,7 @@ Contract 1.18.0 adds optional presentation deadlines. A consumer opting in must 
 
 56-byte big-endian header preceding `payload_bytes` of encoded H.264/H.265/VP9/AV1 data. Slow consumers lose data at access-unit granularity with drop-to-IDR resync; end of stream is `shutdown(SHUT_WR)`, never a zero-length record.
 
-On the packaged supervisor, a single consumer video connection remains open across wired worker retries and wired↔wireless transport handoffs for the life of a projection request; `frame` and `sequence` continue monotonically across producer changes and each new producer begins at an IDR. Displays should connect on `video.sock` after receiving a successful `StartProjection` reply (connections queued before the reply are closed without `AAL1` by the pre-start boundary drain). Consumers should treat `transport_closed` (EOF) on `video.sock` as the end of that projection stream — expected on `StopProjection`, `StateChanged(stopped)`, receiver exit/restart, or replacement by a newer `video.sock` connection — and reconnect on `video.sock` (with a fresh `AAL1` limits exchange) after the next `StartProjection` reply or if the consumer deliberately replaces its own video socket under an active projection request. Handshake or shared-state preparation failures close the new socket before `AAL1` completion and emit `DiagnosticEvent("error", "video_consumer_setup_failed", consumer_id)`.
+On the packaged supervisor, a single consumer video connection remains open across wired worker retries and wired↔wireless transport handoffs for the life of a projection request; `frame` and `sequence` continue monotonically across producer changes and each new producer begins at an IDR. Displays should connect on `video.sock` after receiving a successful `StartProjection` reply (connections queued before the reply are closed without `AAL1` by the pre-start boundary drain). Consumers should treat `transport_closed` (EOF) on `video.sock` as the end of that projection stream — expected on `StopProjection`, `StateChanged(stopped)`, receiver exit/restart, a [controlled restart in managed mode](#controlled-restart-in-managed-mode) (reconnect at once), or replacement by a newer `video.sock` connection — and reconnect on `video.sock` (with a fresh `AAL1` limits exchange) after the next `StartProjection` reply or if the consumer deliberately replaces its own video socket under an active projection request. Handshake or shared-state preparation failures close the new socket before `AAL1` completion and emit `DiagnosticEvent("error", "video_consumer_setup_failed", consumer_id)`.
 
 | Field | Offset | Size | Description |
 | --- | --- | --- | --- |
@@ -1138,7 +1168,7 @@ Only the uninstalled host fixture in `tests/managed_audio/main.cpp` implements t
 experiment. The production gate in [resource handoff §7](resource-handoff.md#7-migration-in-small-prs-p)
 still requires rows 8 and 10 (rows 2–7 and 9 have landed). The packaged receivers,
 their local focus policy, mixed Pulse output, frozen base capability map and
-production receiver `1.26.0` XML remain unchanged by this fixture.
+production receiver `1.27.0` XML remain unchanged by this fixture.
 The replay target has no audio router or output backend. It never falls back
 to Pulse, including on denial, socket failure or registration loss.
 

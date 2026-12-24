@@ -326,8 +326,9 @@ public:
     }
 
     // Apply now (#221): end the running phone session so a new one starts
-    // with the saved settings, keeping the projection requested. False when
-    // no transport is running.
+    // with the saved settings, keeping the projection requested and, in
+    // managed mode, the StartSession selection. False when no transport is
+    // running.
     [[nodiscard]] bool request_restart() {
         if (!ports_.policy.active_transport) return false;
         restart_requested_ = true;
@@ -503,6 +504,13 @@ private:
         }
     }
 
+    // A controlled restart (#495) ends the run like any other, with the same
+    // screen, Wi-Fi and Bluetooth retirement, but keeps the selection and its
+    // projection. The next turns then start that selection through the checks
+    // every new StartSession passes, so a revoke, a barrier, a new selection or
+    // a forgotten phone during the restart wins. The request belongs to the
+    // current run: each run starts without one. A replacement run that fails or
+    // ends is not retried.
     std::optional<int> step_managed() {
         auto& service = ports_.service();
         auto& active = ports_.policy.active_transport;
@@ -511,18 +519,28 @@ private:
         const auto selected = service.selected_session();
         const auto& approved = ports_.approved();
         if (wired_) {
+            bool restart = false;
             if (selected != worker_selection_ || !approved_phone(approved, wired_->phone)) {
                 ports_.stop_wired();
             } else if (ports_.wired_running()) {
-                if (service.consume_idr_recovery_request()) ports_.wired_idr();
-                if (service.consume_forced_keyframe_request() && ports_.wired_keyframe) {
-                    ports_.wired_keyframe();
+                if (!restart_requested_) {
+                    if (service.consume_idr_recovery_request()) ports_.wired_idr();
+                    if (service.consume_forced_keyframe_request() && ports_.wired_keyframe) {
+                        ports_.wired_keyframe();
+                    }
+                    return std::nullopt;
                 }
-                return std::nullopt;
+                restart = true;
+                ports_.stop_wired();
+                next_scan_ = {};  // the phone may have re-enumerated
             }
             service.on_screen_session_ended();
             service.report_screen_receiver_retired();
-            service.end_session(*worker_selection_);
+            // Close the old video connection before the next bus call: a
+            // ConfirmScreenRetired there would finish the retirement and leave
+            // nothing that tells the video owner to close it.
+            if (ports_.service_video) ports_.service_video();
+            if (!restart) service.end_session(*worker_selection_);
             worker_selection_.reset();
             wired_.reset();
             active.reset();
@@ -551,6 +569,7 @@ private:
                 ports_.report("wired projection worker", ErrorCode::transport_unavailable);
                 return std::nullopt;
             }
+            restart_requested_ = false;
             wired_ = *candidate;
             worker_selection_ = selected;
             active = selected->transport;
@@ -570,6 +589,8 @@ private:
         }
         const auto key = trust::identity_key(identity);
         bool observed = false;
+        bool restart = false;
+        restart_requested_ = false;
         active = selected->transport;
         const auto result = ports_.run_wireless(
             [&](ipc::StateSnapshot, const std::optional<trust::TransportIdentity>& admitted) {
@@ -580,6 +601,10 @@ private:
                     return row.phone_id == selected->phone && trust::identity_key(row.identity) == key;
                 });
                 if (!still_approved || (admitted && trust::identity_key(*admitted) != key)) return false;
+                if (restart_requested_) {
+                    restart = true;
+                    return false;
+                }
                 if (observed != admitted.has_value()) {
                     observed = admitted.has_value();
                     if (observed) service.observe_phones(selected->transport, {selected->phone});
@@ -589,7 +614,8 @@ private:
             }, identity);
         service.observe_phones(selected->transport, {});
         active.reset();
-        service.end_session(*selected);
+        // A run that failed while it unwound is an ordinary end, not a restart.
+        if (!restart || result != 0) service.end_session(*selected);
         if (result != 0 && !ports_.process_running()) return result;
         return std::nullopt;
     }
