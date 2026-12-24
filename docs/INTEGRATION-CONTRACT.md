@@ -245,7 +245,7 @@ The phone receives its offer long before a display opens a decoder. The register
 
 Since `1.26.0` (#483) a display that decodes in hardware but cannot draw with zero copy can get the 1080p60 offer too. `automatic` as a path does not change: it stays zero copy or software, and never plans `nvdec_cpu`.
 
-- **Detect it** with `video.support.nvdec_cpu` = `true` in `GetExtendedCapabilities`. `video.support` alone is not enough: a `1.24.0` receiver has it and answers `InvalidArgs` for `nvdec_cpu`. That answer changes nothing, and the offer stays at 720p30.
+- **Detect it** with `video.support.nvdec_cpu` = `true` in `GetExtendedCapabilities`. `video.support` alone is not enough: a `1.25.0` receiver has it and answers `InvalidArgs` for `nvdec_cpu`. That answer changes nothing, and the offer stays at 720p30.
 - **Report it** with `ReportVideoSupport("nvdec_cpu", "")` after each registration and before `StartProjection`, in addition to any `gpu_zero_copy` report. An empty cause promises that this display decodes, copies and draws 1080p60, 720p30 and 480p30 H.264 on that path at full rate. The receiver cannot check that, and a display that cannot keep up gets a stream it cannot show. A decoder that merely opens is not enough evidence. Otherwise send a cause, or nothing.
 - **Choose it** with `SetVideoPath("nvdec_cpu")` and leave the profile on `automatic`. The report alone does not select the path. The viewport and operator-list rules above apply.
 - **When it fails to open**, the consumer must do this:
