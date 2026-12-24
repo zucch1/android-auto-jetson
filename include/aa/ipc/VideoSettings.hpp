@@ -35,10 +35,15 @@ public:
     [[nodiscard]] core::Result<void> report_path(std::uint64_t projection, std::string_view effective,
                                                 std::string_view cause, bool operator_override);
     // What the registered display can run, before any stream exists (#186).
-    // An empty cause makes `automatic` plan gpu_zero_copy from the next
-    // projection or path switch on. Without a report it plans software.
+    // An empty cause for gpu_zero_copy makes `automatic` plan it, with 1080p60
+    // offered; without a report it plans software. An empty cause for nvdec_cpu
+    // adds the 1080p60 offer when that path is chosen explicitly (#483). Both
+    // apply from the next projection or path switch on.
     [[nodiscard]] core::Result<void> report_support(std::string_view path, std::string_view cause);
-    void end_registration() { support_cause_.reset(); }
+    void end_registration() {
+        zero_copy_.support.reset();
+        copy_.support.reset();
+    }
     // The route a path choice resolves to: itself, or for `automatic` the
     // zero-copy path when it is usable and software otherwise.
     [[nodiscard]] std::string_view route(std::string_view path) const;
@@ -46,15 +51,18 @@ public:
     // when a failed zero-copy path makes `automatic` fall back to software.
     [[nodiscard]] const std::string& planned_route() const noexcept { return route_; }
     [[nodiscard]] bool path_overridden() const noexcept { return path_override_; }
-    // `automatic` fell back in this projection.
+    // A failed open took the 1080p60 offer back in this projection. Under
+    // `automatic` the route is software now; nvdec_cpu keeps its route.
     [[nodiscard]] bool fell_back() const noexcept { return fell_back_; }
-    // It did, and software has not opened yet.
+    // `automatic` fell back, and software has not opened yet.
     [[nodiscard]] bool fallback_waiting() const {
         return fell_back_ && effective_path_.empty() && path_cause_.empty();
     }
     // The running phone session's automatic offer differs from the one the
     // planned route calls for: only a new phone session can change it.
     [[nodiscard]] bool automatic_offer_stale() const;
+    // The saved path, planned now, would change whether 1080p60 is offered.
+    [[nodiscard]] bool offer_plan_stale() const { return wide_offer_ != wide_offer(path_); }
     void begin_projection();
     void end_projection();
     // Whether a phone session may start with the saved profile (#347). A saved
@@ -101,10 +109,23 @@ public:
 private:
     [[nodiscard]] core::Result<void> save(std::string_view path, std::string_view profile);
     [[nodiscard]] std::vector<protocol::VideoProfile> ranked_profiles(std::optional<Viewport> viewport,
-                                                                      bool zero_copy) const;
-    // Whether an automatic offer made now starts with kZeroCopyVideoProfile.
-    [[nodiscard]] bool zero_copy_offer() const;
+                                                                      bool wide) const;
+    // Whether `path`, planned now, gets kZeroCopyVideoProfile in an automatic
+    // offer. The second form is the running plan's, or the next one's.
+    [[nodiscard]] bool wide_offer(std::string_view path) const;
+    [[nodiscard]] bool wide_offer() const { return projection_path_.empty() ? wide_offer(path_) : wide_offer_; }
     void plan_route();
+
+    // One hardware path, as the display reports it.
+    struct HardwarePath {
+        // Unset: no report from the registered display. Empty: usable.
+        std::optional<std::string> support;
+        // Why it failed to open while it had the 1080p60 offer. Outlives the
+        // registration, so a display that restarts cannot loop on it; saving
+        // a path clears it.
+        std::string failure;
+        [[nodiscard]] bool usable() const { return support && support->empty() && failure.empty(); }
+    };
 
     std::filesystem::path file_;
     std::vector<protocol::VideoProfile> profiles_;
@@ -114,11 +135,9 @@ private:
     std::string phone_profile_;
     std::string projection_path_;
     std::string route_;
-    // Unset: no report from the registered display. Empty: usable.
-    std::optional<std::string> support_cause_;
-    // Why zero copy failed under `automatic`. Outlives the registration, so a
-    // display that restarts cannot loop on it; saving a path clears it.
-    std::string automatic_failure_;
+    HardwarePath zero_copy_; // under `automatic`
+    HardwarePath copy_;      // chosen explicitly
+    bool wide_offer_{};      // fixed with route_
     bool fell_back_{};
     std::uint64_t projection_{};
     std::string effective_path_;

@@ -817,7 +817,9 @@ int display_main(int argc, char** argv) {
 
     // Tells the receiver, before any projection, whether `automatic` may plan
     // zero copy here (1.24.0): the receiver makes the phone offer long before
-    // a decoder opens. The machine is probed once per process.
+    // a decoder opens. The machine is probed once per process. nvdec_cpu is
+    // not reported (1.25.0): no probe short of decoding and painting 1080p60
+    // here would show that this display keeps up on that path.
     const auto report_video_support = [&] {
         if (!zero_copy_support) {
 #ifdef AA_DISPLAY_ZERO_COPY

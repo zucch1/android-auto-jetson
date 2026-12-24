@@ -21,7 +21,7 @@
 -->
 <node name="/org/custom/AndroidAutoReceiver">
   <interface name="org.custom.AndroidAutoReceiver1">
-    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.24.0"/>
+    <annotation name="org.custom.AndroidAutoReceiver1.ContractSemVer" value="1.25.0"/>
 
     <!-- Registers caller as THE session consumer. Caller must own
          consumer_name and match the active session user; only one consumer
@@ -453,9 +453,11 @@
     </method>
 
     <!-- 1.24.0 (#186). Active consumer only. Says, before StartProjection,
-         whether the display can run `path` (gpu_zero_copy). An empty cause
-         means usable: `automatic` then plans that path and offers 1080p60
-         first. Kept until the consumer unregisters. Detect video.support in
+         whether the display can run `path`. An empty cause means usable.
+         gpu_zero_copy: `automatic` then plans that path and offers 1080p60
+         first. nvdec_cpu (1.25.0, #483): the automatic profile offers 1080p60
+         first when that path is chosen explicitly. Kept until the consumer
+         unregisters. Detect video.support and video.support.nvdec_cpu in
          GetExtendedCapabilities. -->
     <method name="ReportVideoSupport">
       <arg name="path" type="s" direction="in"/>

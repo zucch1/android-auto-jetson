@@ -295,7 +295,7 @@ TEST(AutomaticVideo, OffersThe1080p60ProfileOnlyForAReportedZeroCopyPath) {
     rig.video.end_registration();
     EXPECT_EQ(offer(), (Offer{k720p30, k480p30}));
 
-    EXPECT_FALSE(rig.video.report_support("nvdec_cpu", ""));
+    EXPECT_FALSE(rig.video.report_support("software", ""));
     EXPECT_FALSE(rig.video.report_support("gpu_zero_copy", "untrusted text"));
 
     // --video-profiles still sets the list and its order.
@@ -885,6 +885,197 @@ TEST(AutomaticVideo, ADisplayWithoutZeroCopyIsNeverOffered1080p60) {
         ASSERT_TRUE(rig.video.report_path(2, "nvdec_cpu", "", false));
         EXPECT_FALSE(rig.video.automatic_offer_stale());
     }
+}
+
+// #483: nvdec_cpu, chosen explicitly and reported usable, gets the same offer.
+TEST(AutomaticVideo, OffersThe1080p60ProfileForAReportedAndChosenCopyPath) {
+    Rig rig{false};
+    const auto offer = [&](std::optional<aa::ipc::Viewport> viewport = std::nullopt) {
+        rig.video.begin_projection();
+        auto profiles = rig.video.begin_phone(viewport);
+        rig.video.end_projection();
+        return profiles;
+    };
+    const Offer baseline{k720p30, k480p30};
+    const Offer wide{k1080p60, k720p30, k480p30};
+    const auto preferred = [&] { return rig.video.status(std::nullopt, false).at("preferred.profile"); };
+
+    // The report alone selects nothing: `automatic` is zero copy or software.
+    ASSERT_TRUE(rig.video.report_support("nvdec_cpu", ""));
+    EXPECT_EQ(rig.video.status(std::nullopt, false).at("planned.path"), "software");
+    EXPECT_EQ(rig.video.status(std::nullopt, false).at("automatic.cause"), "");
+    EXPECT_EQ(offer(), baseline);
+    for (const auto path : {aa::ipc::kSoftwareVideo, aa::ipc::kZeroCopyVideo}) {
+        ASSERT_TRUE(rig.video.set_path(path));
+        EXPECT_EQ(offer(), baseline) << path;
+    }
+
+    ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));
+    EXPECT_EQ(preferred(), "1920x1080@60:h264");
+    EXPECT_EQ(offer(), wide);
+    EXPECT_EQ(offer(aa::ipc::Viewport{1920, 1080, 160}), wide);
+    EXPECT_EQ(offer(aa::ipc::Viewport{1919, 1080, 160}), baseline);
+    EXPECT_EQ(offer(aa::ipc::Viewport{640, 400, 160}), (Offer{k480p30}));
+    // The two reports are separate.
+    ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", "runtime_missing"));
+    EXPECT_EQ(offer(), wide);
+    EXPECT_EQ(rig.video.status(std::nullopt, false).at("automatic.cause"), "runtime_missing");
+    ASSERT_TRUE(rig.video.set_profile("800x480@30:h264"));
+    EXPECT_EQ(offer(), (Offer{k480p30}));
+    ASSERT_TRUE(rig.video.set_profile("automatic"));
+
+    // A cause, or a zero-copy report only, keeps the baseline.
+    ASSERT_TRUE(rig.video.report_support("nvdec_cpu", "hardware_unavailable"));
+    EXPECT_EQ(offer(), baseline);
+    ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", ""));
+    EXPECT_EQ(offer(), baseline);
+    ASSERT_TRUE(rig.video.report_support("nvdec_cpu", ""));
+    EXPECT_EQ(offer(), wide);
+    rig.video.end_registration();
+    EXPECT_EQ(offer(), baseline);
+    EXPECT_EQ(preferred(), "1280x720@30:h264");
+    EXPECT_FALSE(rig.video.report_support("nvdec_cpu", "untrusted text"));
+
+    // --video-profiles still sets the list and its order.
+    Rig listed{true};
+    ASSERT_TRUE(listed.video.report_support("nvdec_cpu", ""));
+    ASSERT_TRUE(listed.video.set_path("nvdec_cpu"));
+    listed.video.begin_projection();
+    EXPECT_EQ(listed.video.begin_phone(std::nullopt), baseline);
+    EXPECT_FALSE(listed.video.automatic_offer_stale());
+}
+
+TEST(AutomaticVideo, AFailedCopyPathRestartsTheSessionOnceAndNeverBecomesSoftware) {
+    Rig rig{false};
+    ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));
+    ASSERT_TRUE(rig.video.report_support("nvdec_cpu", ""));
+    rig.project({1920, 1080});
+    ASSERT_EQ(rig.video.selected_profile(), k1080p60);
+    ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
+    EXPECT_EQ(rig.video.planned_route(), "nvdec_cpu");
+    EXPECT_FALSE(rig.video.report_path(1, "software", "", false));
+    EXPECT_EQ(rig.video.status(std::nullopt, true).at("path.cause"), "decode_failed");
+
+    // Asked until the transport takes it, then once per phone session.
+    rig.restart_ok = false;
+    rig.apply.tick(std::nullopt, rig.now);
+    rig.restart_ok = true;
+    rig.apply.tick(std::nullopt, rig.now);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 2);
+    rig.end_session();
+    rig.session({1280, 720});
+    EXPECT_EQ(rig.video.selected_profile(), k720p30);
+
+    // The retry on the baseline stream may fail too: no further restart.
+    ASSERT_TRUE(rig.video.report_path(1, "", "hardware_unavailable", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 2);
+    EXPECT_EQ(rig.video.status(std::nullopt, true).at("path.cause"), "hardware_unavailable");
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 2);
+    EXPECT_EQ(rig.video.status(std::nullopt, true).at("effective.path"), "nvdec_cpu");
+    EXPECT_EQ(rig.video.status(std::nullopt, true).at("path.cause"), "decode_failed");
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+    EXPECT_TRUE(rig.finished.empty());
+
+    // A display that restarts and reports support again does not loop on it.
+    rig.video.end_projection();
+    rig.video.end_registration();
+    ASSERT_TRUE(rig.video.report_support("nvdec_cpu", ""));
+    rig.project({1280, 720});
+    EXPECT_EQ(rig.video.selected_profile(), k720p30);
+    ASSERT_TRUE(rig.video.report_path(2, "nvdec_cpu", "", false));
+    EXPECT_EQ(rig.video.status(std::nullopt, true).at("path.cause"), "decode_failed");
+
+    // Choosing it again offers 1080p60 once more, without reopening the path.
+    ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.status("restart"), "restarting");
+    EXPECT_EQ(rig.video.effective_path(), "nvdec_cpu");
+    EXPECT_EQ(rig.restarts, 3);
+    rig.end_session();
+    rig.session({1920, 1080});
+    EXPECT_EQ(rig.video.selected_profile(), k1080p60);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+    EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
+}
+
+TEST(AutomaticVideo, ACopyPathWithoutTheOfferFailsAsBefore) {
+    Rig rig{false};
+    ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 0);
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    EXPECT_EQ(rig.video.status(std::nullopt, true).at("path.cause"), "");
+    // A report during the projection waits for the next start or switch.
+    ASSERT_TRUE(rig.video.report_support("nvdec_cpu", ""));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 0);
+    EXPECT_EQ(rig.video.begin_phone(std::nullopt), (Offer{k720p30, k480p30}));
+    rig.video.end_projection();
+    rig.video.begin_projection();
+    EXPECT_EQ(rig.video.begin_phone(std::nullopt), (Offer{k1080p60, k720p30, k480p30}));
+}
+
+TEST(AutomaticVideo, LiveSwitchesToAndFromTheCopyPathMoveTheOffer) {
+    Rig rig{false};
+    ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", "runtime_missing"));
+    ASSERT_TRUE(rig.video.report_support("nvdec_cpu", ""));
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+
+    ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 1);
+    rig.end_session();
+    rig.session({1920, 1080});
+    EXPECT_EQ(rig.video.selected_profile(), k1080p60);
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+
+    // Back to `automatic`, which is software here: the 1080p60 offer goes.
+    ASSERT_TRUE(rig.video.set_path("automatic"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.video.planned_route(), "software");
+    EXPECT_EQ(rig.restarts, 2);
+    // The display waits on the old stream by these keys.
+    EXPECT_EQ(rig.video.status(std::nullopt, true).at("session.profile"), "automatic");
+    rig.end_session();
+    rig.session({1280, 720});
+    EXPECT_EQ(rig.video.selected_profile(), k720p30);
+    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.status("outcome"), "applied");
+
+    // Between the two hardware paths the offer stays, and so does the session.
+    ASSERT_TRUE(rig.video.report_support("gpu_zero_copy", ""));
+    ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 3);
+    rig.end_session();
+    rig.session({1920, 1080});
+    ASSERT_TRUE(rig.video.report_path(1, "nvdec_cpu", "", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    ASSERT_TRUE(rig.video.set_path("automatic"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.video.planned_route(), "gpu_zero_copy");
+    EXPECT_EQ(rig.restarts, 3);
+
+    // Zero copy fails: software and the baseline. Then nvdec_cpu is chosen,
+    // and its own offer does not depend on that failure.
+    ASSERT_TRUE(rig.video.report_path(1, "", "import_failed", false));
+    ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    EXPECT_EQ(rig.restarts, 3);
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 3);
+    EXPECT_FALSE(rig.video.automatic_offer_stale());
 }
 
 TEST(AutomaticVideo, AFallbackForcesTheKeyframeSoftwareNeeds) {
