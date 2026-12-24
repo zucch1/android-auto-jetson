@@ -2519,8 +2519,6 @@ TEST(BusBoundary, ClientRefusesExchangeBeforeSendingWhenSignalQueueHasNoRoom) {
     const auto refused = client.value().start_projection();
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error().code(), ErrorCode::transport_queue_full);
-    std::this_thread::sleep_for(std::chrono::milliseconds{30});
-    EXPECT_EQ(service.value().service().state().projection, ProjectionState::stopped);
 
     // Draining must deliver every single signal in order with zero loss.
     for (std::uint64_t expected = 1; expected <= kTotalSignals; ++expected) {
@@ -2531,7 +2529,16 @@ TEST(BusBoundary, ClientRefusesExchangeBeforeSendingWhenSignalQueueHasNoRoom) {
         EXPECT_EQ(sig.value().subject, expected);
     }
 
+    // The refused call never reached the receiver. Ask over the bus: the service's
+    // own state() queries the peer-lookup connection that the pump thread is using.
+    const auto before = client.value().get_state();
+    ASSERT_TRUE(before.has_value()) << to_string(before.error().code());
+    EXPECT_EQ(before.value().projection, ProjectionState::stopped);
+
     // Once drained, calls succeed again.
-    ASSERT_TRUE(client.value().start_projection());
-    EXPECT_EQ(service.value().service().state().projection, ProjectionState::projecting);
+    const auto started = client.value().start_projection();
+    ASSERT_TRUE(started.has_value()) << to_string(started.error().code());
+    const auto after = client.value().get_state();
+    ASSERT_TRUE(after.has_value()) << to_string(after.error().code());
+    EXPECT_EQ(after.value().projection, ProjectionState::projecting);
 }
