@@ -1955,6 +1955,72 @@ struct RealVideoHarness final {
 
 } // namespace
 
+// Review of #496: ConfirmScreenRetired is the first bus call after the wired
+// worker ended. The old connection is closed by then and never activated again.
+TEST(ManagedRestart, AConfirmInTheNextCycleNeverRevivesTheOldVideoConnection) {
+    enum class End { restart, worker_exit, restart_with_waiting_connection };
+    for (const auto end : {End::restart, End::worker_exit, End::restart_with_waiting_connection}) {
+        SCOPED_TRACE(static_cast<int>(end));
+        VideoScratch scratch;
+        const ipc::VideoSocketPath path{(scratch.path / "android-auto-receiver" / "video.sock").string()};
+        auto server = ipc::VideoServer::listen(path, {{}, ipc::current_uid(), true});
+        ASSERT_TRUE(server);
+        wr::ManagedVideoBroker broker;
+        Harness h{fast_policy(), true, kManaged};
+        prepare_managed(h);
+        h.attach();
+        h.on_service_video = [&] {
+            (void)broker.poll(server.value());
+            wr::sync_managed_video_broker(broker, h.service, h.worker_running);
+        };
+        const auto grant = h.service.grant_resource(h.owner, 42, "screen", 0, 0, {});
+        ASSERT_TRUE(grant);
+        ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+        h.step();
+        auto old = connect_via_supervisor(path, server.value(), broker, [&] { h.step(); });
+        ASSERT_TRUE(old);
+        h.step();
+        ASSERT_TRUE(h.service.screen_gate_open());
+        const auto attachment = broker.active_attachment();
+
+        std::optional<ipc::VideoConsumer> next;
+        if (end == End::restart_with_waiting_connection) {
+            auto waiting = connect_via_supervisor(path, server.value(), broker, [&] { h.step(); });
+            ASSERT_TRUE(waiting);
+            next.emplace(std::move(waiting.value()));
+            ASSERT_TRUE(broker.has_waiting_connection());
+        }
+        if (end == End::worker_exit) {
+            h.worker_running = false;
+        } else {
+            ASSERT_TRUE(h.supervisor.request_restart());
+        }
+        h.step();
+        ASSERT_FALSE(h.worker_running);
+        EXPECT_FALSE(broker.has_connection());
+        EXPECT_FALSE(h.service.screen_gate_open());
+        const auto closed = old.value().receive(aa::core::Milliseconds{0});
+        ASSERT_FALSE(closed);
+        EXPECT_EQ(closed.error().code(), ErrorCode::transport_closed);
+
+        h.on_cycle = [&] {
+            EXPECT_TRUE(h.service.confirm_screen_retired(h.owner, 42, grant.value(), attachment));
+            h.on_cycle = {};
+        };
+        h.step();
+        if (end == End::worker_exit) {
+            ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+        }
+        h.step(2);
+        EXPECT_EQ(h.worker_starts, 2U);
+        EXPECT_TRUE(h.worker_running);
+        // Only a new connection reaches the new worker.
+        EXPECT_EQ(broker.has_connection(), next.has_value());
+        EXPECT_EQ(h.service.screen_gate_open(), next.has_value());
+        EXPECT_NE(broker.active_attachment(), attachment);
+    }
+}
+
 TEST(ManagedSupervisor, LateConnectSurvivesFailedFirstWiredWorkerAndDeliversSecondWorkerIdr) {
     RealVideoHarness h;
     h.approved.push_back({{7}, kWiredIdentity, aa::trust::IdentityStrength::serial_backed});

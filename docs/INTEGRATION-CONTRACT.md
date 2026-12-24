@@ -74,6 +74,7 @@ Receiver `1.24.0` (#486) scales touch to the phone's picture size. Release note 
 Receiver `1.25.0` (#186) adds `ReportVideoSupport` and the extended capability `video.support`. A display that reports zero-copy support gets the GPU path and a 1080p60 offer from the `automatic` choices. See [automatic video](#automatic-video). Without a report nothing changes.
 
 Receiver `1.26.0` (#483) lets `ReportVideoSupport` take `nvdec_cpu`, under the extended capability `video.support.nvdec_cpu`. A display that reports it and has that path chosen explicitly gets the 1080p60 offer from the `automatic` profile. See [1080p60 with `nvdec_cpu`](#1080p60-with-nvdec_cpu). Method signatures are unchanged, and without the new report nothing changes.
+
 Receiver `1.27.0` (#495) carries out the [controlled restart in managed mode](#controlled-restart-in-managed-mode). Earlier versions accepted it there and kept the old phone session running. No method, signal, error or capability key is added, and standalone is unchanged.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
@@ -468,8 +469,8 @@ and after a display loses its 1080p60 offer ([automatic video](#automatic-video)
    `StateChanged` is emitted, and the `projection` token in `GetVideoSettings`
    stays the same, so a failed open still counts for that projection.
 2. The old session is retired like at any other session end. `video.sock` closes
-   if the screen gate was open, and always after a wireless session: the UI
-   reconnects. If `screen.retiring_attachment` is nonzero, retire the old decoder
+   if a video connection was activated in that session, even if the screen was
+   hidden since, and always after a wireless session: the UI reconnects. If `screen.retiring_attachment` is nonzero, retire the old decoder
    and call `ConfirmScreenRetired` for it. The new session starts without waiting
    for that, with the gate closed. Input needs the new `screen.open_token`.
 3. A wireless restart waits for the Wi-Fi and Bluetooth cleanup proofs before

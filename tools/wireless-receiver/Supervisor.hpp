@@ -536,6 +536,10 @@ private:
             }
             service.on_screen_session_ended();
             service.report_screen_receiver_retired();
+            // Close the old video connection before the next bus call: a
+            // ConfirmScreenRetired there would finish the retirement and leave
+            // nothing that tells the video owner to close it.
+            if (ports_.service_video) ports_.service_video();
             if (!restart) service.end_session(*worker_selection_);
             worker_selection_.reset();
             wired_.reset();
