@@ -204,6 +204,8 @@ Device serials/MACs/IPs must not enter committed content or the receipt. The
 harness exports a host hash and pseudonymous identity/port evidence. Keep raw
 captures private, sanitize exported logs, and retain the sanitized evidence in a
 mode-0700 durable directory outside disposable worktrees with a SHA-256 manifest.
+The harness keeps its live logs in `/dev/shm` on the target, where a disk stall
+cannot delay them; copy them out before a reboot and delete them there.
 Do not bind receipts solely to `/tmp`: missing historical bytes must be disclosed
 as unavailable, not replaced by their recorded hashes. Local harness coverage,
 integrated receiver-boundary coverage, and live/soak acceptance are separate.

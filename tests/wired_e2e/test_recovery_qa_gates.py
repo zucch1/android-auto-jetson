@@ -74,7 +74,7 @@ if [ -f "$state/stimulus" ]; then
     case "$cmd" in
         *busctl*) [ -z "${FAKE_POST_STATE_DELAY:-}" ] || sleep "$FAKE_POST_STATE_DELAY" ;;
         *'--no-bus --duration-ms'*) [ -z "${FAKE_ATTEMPT_DELAY:-}" ] || sleep "$FAKE_ATTEMPT_DELAY" ;;
-        *'tail -c +1 /tmp/aa-wired-receiver-attempt.log'*) [ -z "${FAKE_ATTEMPT_LOG_DELAY:-}" ] || sleep "$FAKE_ATTEMPT_LOG_DELAY" ;;
+        *'tail -c +1 /dev/shm/aa-wired-receiver-attempt.log'*) [ -z "${FAKE_ATTEMPT_LOG_DELAY:-}" ] || sleep "$FAKE_ATTEMPT_LOG_DELAY" ;;
         *'"event":"status"'*)
             if [ -f "$state/frames_n" ]; then
                 [ -z "${FAKE_MEDIA_DELAY:-}" ] || sleep "$FAKE_MEDIA_DELAY"
@@ -85,7 +85,7 @@ fi
 if [ -n "${FAKE_TERMINAL_MS:-}" ]; then
     case "$cmd" in
         *'"event":"input_forwarded","ok":"true"'*) printf '3' > "$state/terminal_countdown" ;;
-        *'tail -c +1 /tmp/aa-wired-receiver-attempt.log'*) printf '2' > "$state/terminal_countdown" ;;
+        *'tail -c +1 /dev/shm/aa-wired-receiver-attempt.log'*) printf '2' > "$state/terminal_countdown" ;;
     esac
 fi
 case "$all_args" in
@@ -148,7 +148,7 @@ if [ "${FAKE_REAL_LOG:-0}" = 1 ]; then
                     exit "${FAKE_BOUNDARY_RC:-0}"
                 fi
             fi
-            bash -c "${cmd//\/tmp\/aa-wired-receiver.log/$state/receiver.log}"
+            bash -c "${cmd//\/dev\/shm\/aa-wired-receiver.log/$state/receiver.log}"
             exit $? ;;
     esac
 fi
@@ -162,12 +162,12 @@ case "$cmd" in
         # labels reported missing.
         [ "${FAKE_LOG_AUDIT_RC:-0}" = 0 ] || exit "$FAKE_LOG_AUDIT_RC"
         clean='{"event":"log_complete","runtime_dropped":0,"state_overflow":0,"media_rate_limited":0,"media_backpressure":0,"shutdown_dropped":0,"max_delivery_lag_ms":1}'
-        labels="$(printf '%s' "$cmd" | grep -oE '(gen[0-9]+|attempt):/tmp/' | cut -d: -f1 || true)"
+        labels="$(printf '%s' "$cmd" | grep -oE '(gen[0-9]+|attempt):/dev/shm/' | cut -d: -f1 || true)"
         if [ -z "$labels" ]; then
             # A harness without a manifest (glob scan): one unframed section.
-            printf '%s\n' '### /tmp/aa-wired-receiver.log' "${FAKE_LOG_AUDIT:-$clean}"
+            printf '%s\n' '### /dev/shm/aa-wired-receiver.log' "${FAKE_LOG_AUDIT:-$clean}"
             [ -z "${FAKE_LOG_AUDIT_attempt:-}" ] ||
-                printf '%s\n' '### /tmp/aa-wired-receiver-attempt.log' "$FAKE_LOG_AUDIT_attempt"
+                printf '%s\n' '### /dev/shm/aa-wired-receiver-attempt.log' "$FAKE_LOG_AUDIT_attempt"
             echo '### end'
             exit 0
         fi
@@ -500,13 +500,13 @@ class RecoveryQaGates(unittest.TestCase):
             env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_REAL_LOG": "1", "FAKE_SSH_LOG": str(log)}
             self.run_qa(["--only", "receiver_restart"], **env)
             logged = log.read_text(encoding="utf-8")
-        moves = re.findall(r"mv -f /tmp/aa-wired-receiver\.log (/tmp/aa-wired-receiver\.[0-9]+-[0-9]+-[0-9]+\.gen1\.log)",
+        moves = re.findall(r"mv -f /dev/shm/aa-wired-receiver\.log (/dev/shm/aa-wired-receiver\.[0-9]+-[0-9]+-[0-9]+\.gen1\.log)",
                            logged)
         self.assertEqual(len(moves), 1, logged)
         audit = [line for line in logged.splitlines() if "runtime_log_dropped" in line]
         # The audit names every generation by number, from the manifest.
         self.assertTrue(audit and f"gen1:{moves[0]}" in audit[-1] and
-                        "gen2:/tmp/aa-wired-receiver.log" in audit[-1], audit)
+                        "gen2:/dev/shm/aa-wired-receiver.log" in audit[-1], audit)
         self.assertNotIn("gen*", audit[-1])
 
     # #90 review 4 P1: a receiver generation missing from the audit (a failed
@@ -719,7 +719,7 @@ class RecoveryQaGates(unittest.TestCase):
         env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_ATTEMPT_LOG_DELAY": "5"}
         code, doc = self.run_qa(["--only", "unknown_phone"], **env)
         self.assertTrue(any(line.startswith("3|") and "--no-bus" in line for line in self.last_outcomes))
-        self.assertIn("tail -c +1 /tmp/aa-wired-receiver-attempt.log", self.last_calls)
+        self.assertIn("tail -c +1 /dev/shm/aa-wired-receiver-attempt.log", self.last_calls)
         self.assert_budget_failure(code, doc)
 
     def test_cumulative_probe_time(self):
@@ -1526,7 +1526,7 @@ class RecoveryQaGates(unittest.TestCase):
                 FAKE_LOG_SIZE="4096", FAKE_SSH_LOG=str(log))
             self.assertEqual(code, 0, doc)
             logged = log.read_text(encoding="utf-8")
-            self.assertIn("tail -c +1 /tmp/aa-wired-receiver.log", logged)
+            self.assertIn("tail -c +1 /dev/shm/aa-wired-receiver.log", logged)
             self.assertNotIn("tail -c +4097", logged)
 
 

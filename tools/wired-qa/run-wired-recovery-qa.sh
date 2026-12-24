@@ -369,7 +369,7 @@ wait_not_projecting() {
 # backpressure released after the offset can never pass as fresh evidence.
 log_offset() {
     local out size ns
-    out="$(remote "n=\$(python3 -c 'import time; print(time.monotonic_ns())') && s=\$(wc -c < /tmp/aa-wired-receiver.log 2>/dev/null) && echo boundary \$n \$s")" || return 1
+    out="$(remote "n=\$(python3 -c 'import time; print(time.monotonic_ns())') && s=\$(wc -c < /dev/shm/aa-wired-receiver.log 2>/dev/null) && echo boundary \$n \$s")" || return 1
     [[ "$out" =~ ^boundary\ (0|[1-9][0-9]{0,17})\ +(0|[1-9][0-9]{0,17})[[:blank:]]*$ ]] || return 1
     ns="${BASH_REMATCH[1]}" size="${BASH_REMATCH[2]}"
     printf '%s@%s\n' "$size" "$ns"
@@ -399,7 +399,7 @@ fresh_awk_remote() { # ns -> a remote pipeline stage (the ns was validated as di
 
 # Receiver-log content written after the given boundary's byte offset.
 log_since() {
-    remote "tail -c +$(( $(boundary_bytes "$1") + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null" || true
+    remote "tail -c +$(( $(boundary_bytes "$1") + 1 )) /dev/shm/aa-wired-receiver.log 2>/dev/null" || true
 }
 
 # Of that content, the records emitted after the boundary (stamped, fresh).
@@ -423,9 +423,9 @@ receiver_log_audit() {
     # each log's last JSON record so log_complete must be its terminal record.
     for entry in "${RECEIVER_LOGS[@]}"; do entries+=" $(shq "$entry")"; done
     if (( RECEIVER_GENERATION > 0 )); then
-        entries+=" $(shq "gen${RECEIVER_GENERATION}:/tmp/aa-wired-receiver.log")"
+        entries+=" $(shq "gen${RECEIVER_GENERATION}:/dev/shm/aa-wired-receiver.log")"
     fi
-    (( ATTEMPT_LAUNCHED )) && entries+=" $(shq "attempt:/tmp/aa-wired-receiver-attempt.log")"
+    (( ATTEMPT_LAUNCHED )) && entries+=" $(shq "attempt:/dev/shm/aa-wired-receiver-attempt.log")"
     stream="$(remote "for e in ${entries}; do l=\"\${e%%:*}\"; f=\"\${e#*:}\"; echo \"### \$l\"; if [ ! -e \"\$f\" ]; then echo '### missing'; continue; fi; grep -E '\"event\":\"(log_complete|runtime_log_dropped|media_telemetry_dropped)\"' \"\$f\"; [ \$? -le 1 ] || { echo '### unreadable'; continue; }; echo '### last'; grep '^{' \"\$f\" | tail -n 1; done; echo '### end'" 2>/dev/null)" ||
         stream="### unreadable"
     # The trailing end marker proves the listing itself completed.
@@ -444,7 +444,7 @@ stop_receiver_for_audit() {
 
 # The receiver's run-cumulative reconnect-attempt counter ("retries":N).
 retries_total() {
-    remote "grep -o '\"retries\":[0-9]*' /tmp/aa-wired-receiver.log 2>/dev/null | grep -o '[0-9]*' | sort -n | tail -1" || true
+    remote "grep -o '\"retries\":[0-9]*' /dev/shm/aa-wired-receiver.log 2>/dev/null | grep -o '[0-9]*' | sort -n | tail -1" || true
 }
 
 # Per-disturbance retry delta (item 7): the attempts attributed to THIS
@@ -474,7 +474,7 @@ painted_frame_probe() {
     # Only the reply to this request counts: a display that is busy reconnecting
     # answers late, and its previous line would name an older count.
     local line id="f${EPOCHREALTIME//[!0-9]/}-${RANDOM}"
-    line="$(remote "printf 'status ${id}\n' > /tmp/aa-disp.in 2>/dev/null && for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.05; grep -m1 '\"event\":\"status\".*\"request\":\"${id}\"}' /tmp/aa-wired-display.log 2>/dev/null && exit 0; done; exit 1" 2>/dev/null)" || return 1
+    line="$(remote "printf 'status ${id}\n' > /dev/shm/aa-disp.in 2>/dev/null && for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.05; grep -m1 '\"event\":\"status\".*\"request\":\"${id}\"}' /dev/shm/aa-wired-display.log 2>/dev/null && exit 0; done; exit 1" 2>/dev/null)" || return 1
     # Parse the whole JSON value, never an integer prefix; compare in Python so
     # unsigned display counters cannot overflow Bash's signed arithmetic.
     python3 -c '
@@ -527,8 +527,8 @@ audio_pumped() {
     bytes="$(boundary_bytes "$since")" ns="$(boundary_ns "$since")"
     [[ "$ns" =~ ^[0-9]+$ ]] || return 1
     fresh="$(fresh_awk_remote "$ns")"
-    remote "tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"audio_write_completed\"' | ${fresh} | awk -v t=${ns} -v now=\$(python3 -c 'import time; print(time.monotonic_ns())') $(shq "$PLAYED_AWK_PROGRAM") | grep -q . && echo ok" >/dev/null 2>&1 && return 0
-    remote "tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"media_timing\"' | ${fresh} | grep -q . && tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"audio_chunks\"' | ${fresh} | grep -q . && echo ok" >/dev/null 2>&1
+    remote "tail -c +$(( bytes + 1 )) /dev/shm/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"audio_write_completed\"' | ${fresh} | awk -v t=${ns} -v now=\$(python3 -c 'import time; print(time.monotonic_ns())') $(shq "$PLAYED_AWK_PROGRAM") | grep -q . && echo ok" >/dev/null 2>&1 && return 0
+    remote "tail -c +$(( bytes + 1 )) /dev/shm/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"media_timing\"' | ${fresh} | grep -q . && tail -c +$(( bytes + 1 )) /dev/shm/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"audio_chunks\"' | ${fresh} | grep -q . && echo ok" >/dev/null 2>&1
 }
 
 # Input delivery evidence: input_forwarded presence alone is not a delivery
@@ -537,13 +537,13 @@ input_ok() {
     local since="${1:-0}" bytes ns
     bytes="$(boundary_bytes "$since")" ns="$(boundary_ns "$since")"
     [[ "$ns" =~ ^[0-9]+$ ]] || return 1
-    remote "tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"input_forwarded\",\"ok\":\"true\"' | $(fresh_awk_remote "$ns") | grep -q . && echo ok" >/dev/null 2>&1
+    remote "tail -c +$(( bytes + 1 )) /dev/shm/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"input_forwarded\",\"ok\":\"true\"' | $(fresh_awk_remote "$ns") | grep -q . && echo ok" >/dev/null 2>&1
 }
 
 # Drive one real display key event through the shipped testcontrol seam so the
 # input path produces an observable input_forwarded record.
 stimulate_input() {
-    remote "printf 'key a press\nkey a release\n' > /tmp/aa-disp.in 2>/dev/null" >/dev/null 2>&1 || true
+    remote "printf 'key a press\nkey a release\n' > /dev/shm/aa-disp.in 2>/dev/null" >/dev/null 2>&1 || true
 }
 
 # Observed disturbance in the scenario's log window: the session's own
@@ -658,6 +658,8 @@ media_evidence() {
     return 1
 }
 
+# Live logs stay in the target's RAM: a disk stall there delays log writes by
+# seconds (#90), and a late record blocks the row.
 RECEIVER_PID=""
 CONSUMER_PID=""
 RECEIVER_GENERATION=0
@@ -673,14 +675,14 @@ start_receiver() {
     # Each receiver generation keeps its own log (#90 review): a restart must
     # never erase the previous generation's loss evidence or completion record.
     if (( RECEIVER_GENERATION > 0 )); then
-        local archive="/tmp/aa-wired-receiver.${RUN_TAG}.gen${RECEIVER_GENERATION}.log"
+        local archive="/dev/shm/aa-wired-receiver.${RUN_TAG}.gen${RECEIVER_GENERATION}.log"
         # A failed rename leaves this generation missing in the audit (the
         # next receiver truncates the live log): incomplete, never skipped.
-        remote "mv -f /tmp/aa-wired-receiver.log ${archive} 2>/dev/null; true" >/dev/null 2>&1 || true
+        remote "mv -f /dev/shm/aa-wired-receiver.log ${archive} 2>/dev/null; true" >/dev/null 2>&1 || true
         RECEIVER_LOGS+=("gen${RECEIVER_GENERATION}:${archive}")
     fi
     RECEIVER_GENERATION=$(( RECEIVER_GENERATION + 1 ))
-    RECEIVER_PID="$(remote "nohup $(shq "$RECEIVER") ${args} > /tmp/aa-wired-receiver.log 2>&1 & echo \$!" 2>/dev/null | tr -dc '0-9')"
+    RECEIVER_PID="$(remote "nohup $(shq "$RECEIVER") ${args} > /dev/shm/aa-wired-receiver.log 2>&1 & echo \$!" 2>/dev/null | tr -dc '0-9')"
     [[ -n "${RECEIVER_PID}" ]]
 }
 
@@ -689,7 +691,7 @@ start_consumer() {
     # The display runs with the shipped test-only stdin control channel open on
     # a FIFO (<> keeps the open non-blocking): it is the painted-frames and
     # input-stimulation evidence source for the PASS gates.
-    CONSUMER_PID="$(remote "mkfifo /tmp/aa-disp.in 2>/dev/null || true; nohup $(shq "$DISPLAY") --test-only-autostart --test-only-control-stdin <>/tmp/aa-disp.in > /tmp/aa-wired-display.log 2>&1 & echo \$!" 2>/dev/null | tr -dc '0-9')"
+    CONSUMER_PID="$(remote "mkfifo /dev/shm/aa-disp.in 2>/dev/null || true; nohup $(shq "$DISPLAY") --test-only-autostart --test-only-control-stdin <>/dev/shm/aa-disp.in > /dev/shm/aa-wired-display.log 2>&1 & echo \$!" 2>/dev/null | tr -dc '0-9')"
     [[ -n "${CONSUMER_PID}" ]]
 }
 
@@ -748,12 +750,12 @@ drive_admission_attempt() {
     ATTEMPT_RC=0
     ATTEMPT_LAUNCHED=1 SCENARIO_ATTEMPT=1
     # A stale attempt log from an earlier run must never be audited as this one.
-    remote "rm -f /tmp/aa-wired-receiver-attempt.log; true" >/dev/null 2>&1 || true
-    remote "$(shq "$RECEIVER") ${args} --no-bus --duration-ms 3000 --video-socket /tmp/aa-attempt-video.sock --input-socket /tmp/aa-attempt-input.sock > /tmp/aa-wired-receiver-attempt.log 2>&1" >/dev/null 2>&1 || ATTEMPT_RC=$?
+    remote "rm -f /dev/shm/aa-wired-receiver-attempt.log; true" >/dev/null 2>&1 || true
+    remote "$(shq "$RECEIVER") ${args} --no-bus --duration-ms 3000 --video-socket /dev/shm/aa-attempt-video.sock --input-socket /dev/shm/aa-attempt-input.sock > /dev/shm/aa-wired-receiver-attempt.log 2>&1" >/dev/null 2>&1 || ATTEMPT_RC=$?
 }
 
 attempt_window() {
-    remote "tail -c +1 /tmp/aa-wired-receiver-attempt.log 2>/dev/null" || true
+    remote "tail -c +1 /dev/shm/aa-wired-receiver-attempt.log 2>/dev/null" || true
 }
 
 # The intended stimulus device: the approved phone selected through the same
@@ -858,14 +860,14 @@ scenario_receiver_restart() {
     # From here every log record this row reads comes from the restarted
     # generation (the dip was observed by PID): only it can taint the row.
     SCENARIO_GEN_LO="$RECEIVER_GENERATION"
-    # start_receiver launches with `> /tmp/aa-wired-receiver.log` (truncate):
+    # start_receiver launches with `> /dev/shm/aa-wired-receiver.log` (truncate):
     # the pre-restart offset points past EOF in the fresh log and would miss
     # genuine post-recovery media. The evidence window is the fresh log from
     # byte 0 (N4) and the retry baseline restarts with it (item 7); only
     # records emitted after the relaunch count (#90 review 4).
     offset="0@${restart_ns}"
     if wait_projecting "${BUDGET_MS}"; then
-        if ! remote "grep -q '\"event\":\"active\"' /tmp/aa-wired-receiver.log 2>/dev/null && echo ok" >/dev/null 2>&1; then
+        if ! remote "grep -q '\"event\":\"active\"' /dev/shm/aa-wired-receiver.log 2>/dev/null && echo ok" >/dev/null 2>&1; then
             record receiver_restart FAILED "${recovery}" "$(retry_delta "${retries_before}")" "session_active_not_observed" "no_active_event"
             return
         fi
