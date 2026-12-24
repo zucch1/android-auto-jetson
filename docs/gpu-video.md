@@ -838,19 +838,17 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
 
 - **`gpu_blit` is not #85's mode C.** It exists for Qt compositing. `gpu_upload` is the issue's comparator, and the GPU
   presentation left when the DMA-BUF layout or import is not qualified.
-- **Delay of `nvdec_cpu` and `gpu_upload` (#493).** Measured before the change, 1080p60 from the A26 over Wi-Fi,
+- **Delay of `nvdec_cpu` (#493).** Measured before the change, 1080p60 from the A26 over Wi-Fi,
   600 s, median per picture from `video.sock` to the paint: 29.7 ms on `nvdec_cpu`, 11.0 ms on zero copy.
   - NVDEC, `nvvidconv` and their threads take 8.9 ms (push to the **appsink's** pad; `sink_pad_observed_arrival_ns`
     is not the decoder's). It is the same however long the next picture takes to come, so neither `h264parse` nor
     the decoder waits for it. The whole zero-copy decode takes 5.4 ms.
   - The decoded picture then waits 5.3 ms for the GUI thread's next pump, and 14.1 ms pass from the copy to the end
     of the paint, mostly on that same thread. The raster conversion is therefore vectorised and reuses its image.
-  - `disable-dpb` on `nvv4l2decoder` follows §8's gate: on only for `DpbVerdict::skippable`, before the decoder gets
-    its caps. A later IDR that needs the buffer drains the old stream and restarts the pipeline with it kept.
-    `decoder_dpb` in the display's output says `disabled`, `kept` or `no_control` (no such property).
-    It removes a hold for streams that have one, such as POC type 0; the measured A26 stream had none.
-  - Leave `enable-full-frame` alone: in NVIDIA's published plugin source the element always asks for complete frames,
-    and that property turns it off.
+  - `disable-dpb` on `nvv4l2decoder` is not set on this path, so a stream the decoder holds back (for example POC
+    type 0) keeps that hold. The measured A26 stream had none.
+  - Leave `enable-full-frame` alone: in a public copy of NVIDIA's plugin source the element always asks for complete
+    frames, and that property turns it off.
 - **`gpu_upload` rules.** Planes are uploaded as separate 2D textures, with stride handled on upload. The shader uses
   the delivered frame's `matrix` and `range` (§3, "Colour"). Frames come from the CPU adapter, so §4's fence rules apply only to
   its textures and upload buffers: none is rewritten until its last draw is covered. The pixel, telemetry and

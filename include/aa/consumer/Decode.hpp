@@ -85,28 +85,6 @@ struct BackendCandidate final {
     std::string cause;     // recorded note/cause for availability and viability
 };
 
-// What the hardware decoder was told about its decoded picture buffer
-// (nvv4l2decoder `disable-dpb`, #493). The buffer can hold a picture back until
-// later ones arrive, so it is switched off when the stream's own parameter sets
-// prove that no picture is reordered and at most one is referenced (the
-// zero-copy path's rule, docs/gpu-video.md §8), and kept on any doubt.
-enum class DecoderDpb : std::uint8_t {
-    not_applicable, // software decoder, other codec, or nothing submitted yet
-    kept,
-    disabled,
-    no_control, // a hardware decoder without the property: its default stays
-};
-
-[[nodiscard]] constexpr std::string_view to_string(DecoderDpb dpb) noexcept {
-    switch (dpb) {
-    case DecoderDpb::kept: return "kept";
-    case DecoderDpb::disabled: return "disabled";
-    case DecoderDpb::no_control: return "no_control";
-    case DecoderDpb::not_applicable: break;
-    }
-    return "not_applicable";
-}
-
 // Runtime decode report: full detection table plus selection and recorded
 // enable/disable causes. Counters grow across submit/pump calls. On
 // probe_backends() (no session open) nvidia_enabled/nvidia_cause report NVIDIA
@@ -146,7 +124,6 @@ struct DecodeReport final {
     // worker_fault before the first shown picture is a failed open (#487).
     bool deferred_open{};
     DecodeExecution execution{DecodeExecution::synchronous};
-    DecoderDpb decoder_dpb{DecoderDpb::not_applicable};
     // Present only for GPU upload. Immutable snapshots survive worker handoff.
     std::shared_ptr<const std::string> upload_error_detail{};
     std::shared_ptr<const DecodeColourDisagreement> upload_colour_disagreement{};
@@ -263,10 +240,6 @@ public:
     //    until an IDR re-arms the stream. The recovery IDR is still subject to
     //    the timestamp + byte admission; rejected AUs acquire no correlation
     //    mapping and do not consume their timestamps.
-    //    A hardware decoder whose picture buffer is off also answers it to an
-    //    IDR whose parameter sets need the buffer, until pump() has delivered
-    //    the pictures before it. The decoder is then restarted with it on. A
-    //    caller that drops that IDR gets the resync rejection until the next.
     //  - invalid_argument is a permanent contract violation (empty payload,
     //    non-increasing/duplicate timestamp, GST_CLOCK_TIME_NONE, use after
     //    close/end_of_stream) and is not retryable with the same arguments.

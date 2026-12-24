@@ -4,7 +4,6 @@
 // consumer library that may include GStreamer headers (tests/architecture
 // boundary_scan.py adapter zone); include/aa/consumer stays GStreamer-free.
 #include <aa/consumer/Decode.hpp>
-#include <aa/consumer/gpu/Bitstream.hpp> // DpbVerdict: the zero-copy path's gate
 #include <aa/protocol/Messages.hpp> // protocol::valid_video_profile (budget profile)
 
 #include "DecodeSessionState.hpp" // GStreamer-free admission + timestamp state
@@ -61,7 +60,6 @@ constexpr KnownDecoder kKnownDecoders[] = {
 };
 
 constexpr const char* kNvmmConversionElement = "nvvidconv";
-constexpr const char* kDisableDpbProperty = "disable-dpb";
 
 const char* codec_caps(protocol::VideoCodec codec) {
     switch (codec) {
@@ -334,71 +332,6 @@ struct DecodeHelper::Impl final {
     bool eos_sent{false};
     bool eos_drained{false};
 
-    // The decoder of the running pipeline, and how to build it again.
-    std::string decoder_name{};
-    bool decoder_nvmm{};
-    GstElement* dpb_decoder{nullptr}; // set only when it can switch its DPB off
-    bool decoder_fed{};
-    bool dpb_needed{};   // a parameter set since the DPB went off needs it
-    bool dpb_draining{}; // the old stream has ended, the restart is due
-
-    void set_source_caps(GstElement* source) const {
-        GstCaps* src_caps = gst_caps_new_simple(codec_caps(caps.codec),
-                                                "width", G_TYPE_INT, static_cast<int>(caps.width),
-                                                "height", G_TYPE_INT, static_cast<int>(caps.height),
-                                                "framerate", GST_TYPE_FRACTION,
-                                                static_cast<int>(caps.fps), 1,
-                                                nullptr);
-        if (caps.codec == protocol::VideoCodec::h264 || caps.codec == protocol::VideoCodec::h265) {
-            gst_caps_set_simple(src_caps, "stream-format", G_TYPE_STRING, "byte-stream", "alignment", G_TYPE_STRING, "au", nullptr);
-        }
-        gst_app_src_set_caps(GST_APP_SRC(source), src_caps);
-        gst_caps_unref(src_caps);
-    }
-
-    // The decoder reads `disable-dpb` when its caps arrive, and h264parse passes
-    // the source's caps on before any buffer. The source therefore gets its caps
-    // here, once the first unit has settled the property for the pipeline. When
-    // a later IDR brings parameter sets that need the buffer, the old stream is
-    // ended, pump() delivers its pictures, and the pipeline is built again.
-    [[nodiscard]] core::Result<void> prepare_dpb(const ipc::VideoAccessUnit& unit) {
-        if (dpb_decoder == nullptr || (decoder_fed && report.decoder_dpb != DecoderDpb::disabled)) {
-            return {};
-        }
-        const auto info = gpu::inspect_access_unit(caps.codec, unit.payload);
-        const bool skippable = info.dpb == gpu::DpbVerdict::skippable;
-        if (decoder_fed) {
-            const bool sets = info.has_sps || (caps.codec == protocol::VideoCodec::h265 && info.has_pps);
-            dpb_needed = dpb_needed || (sets && !skippable);
-            // A new decoder can only start on an IDR that carries its SPS.
-            const bool restart = unit.idr && info.has_sps;
-            if (!dpb_draining && !(dpb_needed && restart)) { return {}; }
-            if (!dpb_draining) {
-                // The old decoder gives up every picture it still holds.
-                if (gst_app_src_end_of_stream(GST_APP_SRC(appsrc)) != GST_FLOW_OK) {
-                    return fail_terminal(ErrorCode::channel_decode_failed);
-                }
-                dpb_draining = true;
-            }
-            if (session.pending_count() != 0) { return Error{ErrorCode::ipc_queue_full}; }
-            if (!restart) { return Error{ErrorCode::ipc_consumer_rejected}; } // the IDR was dropped
-            release();
-            {
-                const std::lock_guard lock(upload_caps_mutex);
-                parser_colour.reset();
-                decoder_colour.reset();
-                colour_pending = true;
-            }
-            if (!build_pipeline(decoder_name, decoder_nvmm)) {
-                return fail_terminal(ErrorCode::channel_decode_failed);
-            }
-        }
-        g_object_set(dpb_decoder, kDisableDpbProperty, skippable ? TRUE : FALSE, nullptr);
-        report.decoder_dpb = skippable ? DecoderDpb::disabled : DecoderDpb::kept;
-        set_source_caps(appsrc);
-        return {};
-    }
-
     ~Impl() { release(); }
 
     void release() noexcept {
@@ -426,10 +359,6 @@ struct DecodeHelper::Impl final {
         }
         appsrc = nullptr;
         appsink = nullptr;
-        dpb_decoder = nullptr;
-        decoder_fed = false;
-        dpb_needed = false;
-        dpb_draining = false;
         session.clear_correlations();
     }
 
@@ -613,17 +542,22 @@ core::Result<void> DecodeHelper::Impl::build_pipeline(const std::string& decoder
         return core::Result<void>{Error{ErrorCode::channel_decode_failed}};
     }
 
+    GstCaps* src_caps = gst_caps_new_simple(codec_caps(caps.codec),
+                                            "width", G_TYPE_INT, static_cast<int>(caps.width),
+                                            "height", G_TYPE_INT, static_cast<int>(caps.height),
+                                            "framerate", GST_TYPE_FRACTION,
+                                            static_cast<int>(caps.fps), 1,
+                                            nullptr);
+    if (caps.codec == protocol::VideoCodec::h264 || caps.codec == protocol::VideoCodec::h265) {
+        gst_caps_set_simple(src_caps, "stream-format", G_TYPE_STRING, "byte-stream", "alignment", G_TYPE_STRING, "au", nullptr);
+    }
     g_object_set(source,
+                 "caps", src_caps,
                  "format", GST_FORMAT_TIME,
                  "is-live", FALSE,
                  "block", FALSE,
                  nullptr);
-    if ((caps.codec == protocol::VideoCodec::h264 || caps.codec == protocol::VideoCodec::h265) &&
-        g_object_class_find_property(G_OBJECT_GET_CLASS(decoder), kDisableDpbProperty) != nullptr) {
-        dpb_decoder = decoder; // prepare_dpb() gives the source its caps
-    } else {
-        set_source_caps(source);
-    }
+    gst_caps_unref(src_caps);
 
     GstCaps* sink_caps = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "I420", nullptr);
     g_object_set(sink,
@@ -665,7 +599,6 @@ core::Result<void> DecodeHelper::Impl::build_pipeline(const std::string& decoder
         ? gst_element_link_many(source, parser, decoder, nvmm_convert, convert, sink, nullptr)
         : gst_element_link_many(source, parser, decoder, convert, sink, nullptr);
     if (!linked) {
-        dpb_decoder = nullptr;
         gst_object_unref(pipeline);
         return core::Result<void>{Error{ErrorCode::channel_decode_failed}};
     }
@@ -674,8 +607,6 @@ core::Result<void> DecodeHelper::Impl::build_pipeline(const std::string& decoder
     this->appsrc = source;
     this->appsink = sink;
     this->upload_nvvidconv = needs_nvmm_conversion;
-    decoder_name = decoder_element;
-    decoder_nvmm = needs_nvmm_conversion;
     this->bus = gst_element_get_bus(pipeline);
     arrival_pad = gst_element_get_static_pad(sink, "sink");
     if (arrival_pad != nullptr) {
@@ -802,10 +733,6 @@ core::Result<DecodeHelper> DecodeHelper::open_local(DecodeConfig config,
     report.selected_element = selection.element;
     report.nvidia_enabled = selection.hardware;
     report.nvidia_cause = nvidia_cause;
-    if (selection.hardware && impl->dpb_decoder == nullptr &&
-        (config.caps.codec == protocol::VideoCodec::h264 || config.caps.codec == protocol::VideoCodec::h265)) {
-        report.decoder_dpb = DecoderDpb::no_control;
-    }
     impl->report = std::move(report);
     return core::Result<DecodeHelper>{DecodeHelper{std::move(impl)}};
 }
@@ -860,7 +787,6 @@ core::Result<void> DecodeHelper::submit_local(const ipc::VideoAccessUnit& access
             return status;
         }
     }
-    if (const auto status = impl_->prepare_dpb(access_unit); !status) { return status; }
 
     GstBuffer* buffer = gst_buffer_new_allocate(nullptr, access_unit.payload.size(), nullptr);
     if (buffer == nullptr) {
@@ -882,7 +808,6 @@ core::Result<void> DecodeHelper::submit_local(const ipc::VideoAccessUnit& access
     if (flow != GST_FLOW_OK) {
         return impl_->fail_terminal(ErrorCode::channel_decode_failed);
     }
-    impl_->decoder_fed = true;
     impl_->session.accept_timestamp(access_unit.timestamp_ns);
     impl_->session.record_correlation(access_unit.frame, access_unit.sequence,
                                       access_unit.timestamp_ns, now - handoff_age, push_returned);

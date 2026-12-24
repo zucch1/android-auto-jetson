@@ -63,10 +63,7 @@ set_target_properties(aareceiver-consumer PROPERTIES
     CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
     POSITION_INDEPENDENT_CODE ON)
 target_include_directories(aareceiver-consumer PUBLIC "${CMAKE_SOURCE_DIR}/include")
-# aareceiver-consumer-gpu (cmake/GpuVideoBackend.cmake, included next) has the
-# parameter-set check both NVIDIA paths use for the decoded picture buffer.
-target_link_libraries(aareceiver-consumer PUBLIC aa_core
-    PRIVATE aareceiver-consumer-gpu PkgConfig::AA_CONSUMER_GST Threads::Threads)
+target_link_libraries(aareceiver-consumer PUBLIC aa_core PRIVATE PkgConfig::AA_CONSUMER_GST Threads::Threads)
 # FindPkgConfig leaves -l inputs as bare names when a root-only toolchain
 # re-roots the overlay libdir out of find_library's reach, and its imported
 # target does not carry the reported -L dirs. Re-attach them so executables
@@ -98,8 +95,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         POSITION_INDEPENDENT_CODE ON)
     target_include_directories(aareceiver-consumer-testclock PUBLIC "${CMAKE_SOURCE_DIR}/include")
     target_compile_definitions(aareceiver-consumer-testclock PUBLIC AA_DECODE_HELPER_TEST_CLOCK=1)
-    target_link_libraries(aareceiver-consumer-testclock PUBLIC aa_core
-        PRIVATE aareceiver-consumer-gpu PkgConfig::AA_CONSUMER_GST Threads::Threads)
+    target_link_libraries(aareceiver-consumer-testclock PUBLIC aa_core PRIVATE PkgConfig::AA_CONSUMER_GST Threads::Threads)
     if(AA_CONSUMER_GST_LIBRARY_DIRS)
         target_link_directories(aareceiver-consumer-testclock PUBLIC ${AA_CONSUMER_GST_LIBRARY_DIRS})
     endif()
@@ -112,7 +108,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     list(APPEND AA_CONSUMER_WARN_TARGETS aareceiver-consumer-testclock)
     add_executable(aa_consumer_decode_test ${AA_CONSUMER_TEST_SOURCES})
     target_link_libraries(aa_consumer_decode_test PRIVATE
-        aareceiver-consumer-testclock aareceiver-consumer-gpu aa_core PkgConfig::AA_CONSUMER_GST pthread GTest::gtest_main)
+        aareceiver-consumer-testclock aa_core PkgConfig::AA_CONSUMER_GST pthread GTest::gtest_main)
     set_target_properties(aa_consumer_decode_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
     # The tests cross-check runtime detection against the existing aa-decode-probe
@@ -157,13 +153,12 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME consumer_decode_probe COMMAND aa_consumer_decode_test --gtest_filter=ConsumerProbeIntegration.*)
     add_test(NAME consumer_decode_admission COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeAdmission.*)
     add_test(NAME consumer_decode_timing COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeTiming.*)
-    add_test(NAME consumer_decode_dpb COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeDpb.*)
     add_test(NAME consumer_decode_runtime
     COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeRuntime.*)
 add_test(NAME consumer_decode_correlation COMMAND aa_consumer_decode_test --gtest_filter=ConsumerDecodeCorrelation.*)
     set_tests_properties(consumer_decode_caps consumer_decode_fixture consumer_decode_backend
         consumer_decode_probe consumer_decode_admission consumer_decode_correlation
-        consumer_decode_dpb consumer_decode_runtime consumer_decode_timing consumer_decode_worker consumer_decode_worker_fault
+        consumer_decode_runtime consumer_decode_timing consumer_decode_worker consumer_decode_worker_fault
         PROPERTIES TIMEOUT 120)
     # Host-only tamper regression drivers: each configures the actual root project
     # for cross against the fixture-only hash-gated sysroot/overlay pair, changes a
