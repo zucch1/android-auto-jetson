@@ -8,7 +8,7 @@
 
 namespace aa::display {
 
-// Tightly packed I420 to 0xffRRGGBB, full-range BT.601 approximation: the CPU
+// Tightly packed I420 of even width and height to 0xffRRGGBB, full-range BT.601 approximation: the CPU
 // raster path's conversion. It runs on the GUI thread, which also reads the
 // next picture, so its time is added to the delay twice (#493). The 16-pixel
 // blocks of 8- and 16-bit values are there for the compiler to vectorise.

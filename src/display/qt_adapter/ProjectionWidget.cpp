@@ -57,10 +57,10 @@ namespace {
 }
 
 // `image` keeps its memory between pictures: a new 1080p image is 8 MB of
-// fresh pages every time.
+// fresh pages every time. Pixels that don't make a picture leave it null.
 void i420_to_image(const std::vector<std::uint8_t>& i420, int width, int height, QImage& image) {
     const std::size_t y_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-    if (width <= 0 || height <= 0 || i420.size() < y_bytes + y_bytes / 2) {
+    if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0 || i420.size() < y_bytes + y_bytes / 2) {
         image = QImage{};
         return;
     }
@@ -706,10 +706,7 @@ void ProjectionWidget::place_upload() {
 
 void ProjectionWidget::paintEvent(QPaintEvent*) {
     QPainter painter(this);
-    if (!pending_.empty() && (frame_stale_ || frame_.isNull())) {
-        i420_to_image(pending_, width_, height_, frame_);
-        frame_stale_ = false;
-    }
+    if (std::exchange(frame_stale_, false)) { i420_to_image(pending_, width_, height_, frame_); }
     if (frame_.isNull()) {
         paint_placeholder(painter);
     } else {

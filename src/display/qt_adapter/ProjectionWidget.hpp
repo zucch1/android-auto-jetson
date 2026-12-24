@@ -232,7 +232,7 @@ private:
     UploadHud* upload_hud_{};
     std::shared_ptr<UploadStats> upload_stats_;
     QImage frame_{};
-    bool frame_stale_{}; // pending_ is newer than frame_
+    bool frame_stale_{}; // frame_ is not yet made from pending_
     std::vector<std::uint8_t> pending_{};
     DisplayState state_{DisplayState::unavailable};
     QString status_{QStringLiteral("unavailable")};

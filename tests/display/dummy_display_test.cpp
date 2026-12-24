@@ -2790,8 +2790,21 @@ TEST(DummyDisplayRaster, EachPictureReplacesTheOneBefore) {
                                                    static_cast<std::uint16_t>(height), i420});
         shown.push_back(widget.grab().toImage().pixelColor(40, 50));
     }
-    static_cast<void>(testing::internal::GetCapturedStdout());
     EXPECT_EQ(shown, (std::vector<QColor>{QColor(40, 40, 40), QColor(200, 200, 200), QColor(90, 90, 90)}));
+    // One without usable pixels must not leave the last picture up.
+    const auto show = [&](int width, int height, std::size_t bytes) {
+        std::vector<std::uint8_t> i420(bytes, 128);
+        std::fill_n(i420.begin(), std::min(bytes, static_cast<std::size_t>(width * height)), std::uint8_t{90});
+        ++id;
+        widget.on_frame(aa::consumer::DecodedFrame{id, id, id, static_cast<std::uint16_t>(width),
+                                                   static_cast<std::uint16_t>(height), i420});
+        return widget.grab().toImage().pixelColor(40, 50) == QColor(90, 90, 90);
+    };
+    for (const auto& [width, height, bytes] : {std::tuple{16, 12, 0U}, {16, 11, 264U}, {15, 12, 270U}}) {
+        EXPECT_TRUE(show(16, 12, 288));
+        EXPECT_FALSE(show(width, height, bytes)) << width << "x" << height;
+    }
+    static_cast<void>(testing::internal::GetCapturedStdout());
 }
 
 // Review of #351: odd stream margins from GetContentMarginsStatus. The pane
