@@ -6,7 +6,8 @@ configuration index. The **provisional default** remains
 statement of `aa::config::default_video_profiles()`; changing the default after
 benchmarking is a one-line configuration change. The packaged supervisor puts
 **1920x1080@60 H.264** first when its control API choices are `automatic` and the
-registered display reports zero-copy support
+registered display reports zero-copy support, or when the path is `nvdec_cpu` and the
+display reports that it can run it
 ([automatic video](INTEGRATION-CONTRACT.md#automatic-video)). No resolution or rate is
 rejected for performance reasons.
 

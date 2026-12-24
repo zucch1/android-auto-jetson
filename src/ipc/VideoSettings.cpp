@@ -86,37 +86,42 @@ core::Result<void> VideoSettings::save(std::string_view path, std::string_view p
 core::Result<void> VideoSettings::set_path(std::string_view path) {
     if (!valid_path(path)) return Error{ErrorCode::invalid_argument};
     auto saved = save(path, profile_);
-    // The user chose again: `automatic` may try zero copy once more.
-    if (saved || saved.error().code() == ErrorCode::trust_store_not_durable) automatic_failure_.clear();
+    // The user chose again: a path that failed may be tried once more.
+    if (saved || saved.error().code() == ErrorCode::trust_store_not_durable) {
+        zero_copy_.failure.clear();
+        copy_.failure.clear();
+    }
     return saved;
 }
 
 core::Result<void> VideoSettings::report_support(std::string_view path, std::string_view cause) {
-    if (path != kZeroCopyVideo || !valid_cause(cause)) return Error{ErrorCode::invalid_argument};
-    support_cause_ = cause;
+    if ((path != kZeroCopyVideo && path != kCopyVideo) || !valid_cause(cause)) {
+        return Error{ErrorCode::invalid_argument};
+    }
+    (path == kZeroCopyVideo ? zero_copy_ : copy_).support = cause;
     return {};
 }
 
 std::string_view VideoSettings::route(std::string_view path) const {
     if (path != kAutomaticVideo) return path;
-    return support_cause_ && support_cause_->empty() && automatic_failure_.empty() ? kZeroCopyVideo : kSoftwareVideo;
+    return zero_copy_.usable() ? kZeroCopyVideo : kSoftwareVideo;
 }
 
 void VideoSettings::plan_route() {
     projection_path_ = path_;
     route_ = route(path_);
+    wide_offer_ = wide_offer(path_);
     fell_back_ = false;
 }
 
-bool VideoSettings::zero_copy_offer() const {
-    // An explicit path keeps the baseline offer: only `automatic` pairs them.
-    return projection_path_.empty() ? path_ == kAutomaticVideo && route(path_) == kZeroCopyVideo
-                                    : projection_path_ == kAutomaticVideo && route_ == kZeroCopyVideo;
+bool VideoSettings::wide_offer(std::string_view path) const {
+    // Explicit gpu_zero_copy and software keep the baseline offer.
+    return path == kAutomaticVideo ? zero_copy_.usable() : path == kCopyVideo && copy_.usable();
 }
 
 bool VideoSettings::automatic_offer_stale() const {
     return phone_active() && !projection_path_.empty() && phone_profile_ == kAutomaticVideo && !operator_profiles_ &&
-           offered_ != ranked_profiles(offer_viewport_, zero_copy_offer());
+           offered_ != ranked_profiles(offer_viewport_, wide_offer());
 }
 
 core::Result<void> VideoSettings::set_profile(std::string_view profile) {
@@ -145,9 +150,9 @@ VideoSettings::PhoneGate VideoSettings::gate_phone() {
 }
 
 std::vector<protocol::VideoProfile> VideoSettings::ranked_profiles(std::optional<Viewport> viewport,
-                                                                   bool zero_copy) const {
+                                                                   bool wide) const {
     std::vector<protocol::VideoProfile> ranked;
-    if (zero_copy) ranked.push_back(config::kZeroCopyVideoProfile);
+    if (wide) ranked.push_back(config::kZeroCopyVideoProfile);
     for (const auto& profile : profiles_) {
         if (baseline_profile(profile)) ranked.push_back(profile);
     }
@@ -186,7 +191,7 @@ std::vector<config::ContentMargins::Offer> VideoSettings::margin_offers() const 
         for (const auto width : widths) {
             for (const auto height : heights) add(ranked_profiles(Viewport{width, height, 0}, false));
         }
-        // With zero copy, a viewport that does not fit the larger profile gets
+        // With 1080p60 on top, a viewport that does not fit the larger profile gets
         // one of the baseline offers above. After them, so the reference
         // profile (the first extent) stays the baseline's. The larger profile
         // can be followed by any baseline profile that fits it.
@@ -201,7 +206,6 @@ std::vector<config::ContentMargins::Offer> VideoSettings::margin_offers() const 
 
 std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport) const {
     std::vector<VideoOption> result;
-    const bool zero_copy = zero_copy_offer();
     const auto automatic_route = route(kAutomaticVideo);
     for (const auto path : kPaths) {
         const bool cpu = path == kSoftwareVideo;
@@ -214,7 +218,7 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
                           {"qualified", cpu ? "true" : "false"}, {"recommended", path == automatic_route ? "true" : "false"},
                           {"reason", reason}});
     }
-    const auto ranked = ranked_profiles(viewport, zero_copy);
+    const auto ranked = ranked_profiles(viewport, wide_offer());
     // A phone only proves acceptance by selecting an index. Its alternate
     // profiles are unknown, even when they have the same codec.
     const protocol::VideoProfile* recommended = ranked.empty() ? nullptr : &ranked.front();
@@ -228,7 +232,7 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
                       {"reason", operator_profiles_
                            ? "Offer the receiver's --video-profiles list in the operator's order."
                            : recommend_automatic
-                           ? "Offer 1080p60 first for the zero-copy path, then the baseline profiles."
+                           ? "Offer 1080p60 first, which the display reported it can run on this path, then the baseline profiles."
                            : "Offer the baseline profiles in panel preference order."}});
     for (const auto& candidate : profiles_) {
         const bool accepted = selected_ == candidate;
@@ -258,9 +262,12 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
 }
 
 VideoOption VideoSettings::status(std::optional<Viewport> viewport, bool projecting) const {
-    const auto ranked = ranked_profiles(viewport, zero_copy_offer());
+    const auto ranked = ranked_profiles(viewport, wide_offer());
     const auto preferred = ranked.empty() ? std::string{} : config::video_profile_name(ranked.front());
     const auto active_path = projecting ? projection_path_ : path_;
+    // Why this projection lost, or was not given, the 1080p60 offer.
+    const auto withheld = projecting && projection_path_ == kCopyVideo ? copy_.failure
+        : fell_back_ ? zero_copy_.failure : std::string{};
     return {
         {"requested.path", path_}, {"requested.profile", profile_},
         {"projection.path", active_path},
@@ -270,10 +277,10 @@ VideoOption VideoSettings::status(std::optional<Viewport> viewport, bool project
         {"session.profile", phone_started_ ? phone_profile_ : ""},
         {"offered.profile", offered_.empty() ? "" : config::video_profile_name(offered_.front())},
         {"recommended.path", std::string{route(kAutomaticVideo)}}, {"preferred.profile", preferred},
-        {"path.cause", path_cause_.empty() && fell_back_ ? automatic_failure_ : path_cause_},
+        {"path.cause", path_cause_.empty() ? withheld : path_cause_},
         // 1.25.0: why `automatic` does not use zero copy. Empty when it does,
         // or while the display has reported nothing.
-        {"automatic.cause", !automatic_failure_.empty() ? automatic_failure_ : support_cause_.value_or("")},
+        {"automatic.cause", !zero_copy_.failure.empty() ? zero_copy_.failure : zero_copy_.support.value_or("")},
         {"path.override", path_override_ ? "true" : "false"},
         {"profile.operator_list", operator_profiles_ ? "true" : "false"},
         {"profile.status", !phone_started_ ? "idle" : offered_.empty() ? "profile_unavailable"
@@ -302,13 +309,29 @@ core::Result<void> VideoSettings::report_path(std::uint64_t projection, std::str
     if (!operator_override && effective.empty() && projection_path_ == kAutomaticVideo && route_ == kZeroCopyVideo) {
         // Only `automatic` falls back: the display reopens with software, and
         // LiveApply replaces a phone session that was offered 1080p60.
-        automatic_failure_ = cause;
+        zero_copy_.failure = cause;
         route_ = kSoftwareVideo;
+        wide_offer_ = false;
         fell_back_ = true;
         effective_path_.clear();
         path_cause_.clear();
         path_override_ = false;
         return {};
+    }
+    if (!operator_override && effective.empty() && projection_path_ == kCopyVideo && wide_offer_) {
+        // An explicit path never becomes software. It only loses 1080p60: the
+        // display tries it again on the baseline session LiveApply asks for.
+        copy_.failure = cause;
+        wide_offer_ = false;
+        fell_back_ = true;
+        if (automatic_offer_stale()) {
+            // The result is still open until that retry reports;
+            // status() shows the cause meanwhile.
+            effective_path_.clear();
+            path_cause_.clear();
+            path_override_ = false;
+            return {};
+        }
     }
     effective_path_ = effective;
     path_cause_ = cause;
@@ -337,6 +360,7 @@ void VideoSettings::begin_projection() {
 void VideoSettings::end_projection() {
     projection_path_.clear();
     route_.clear();
+    wide_offer_ = false;
     fell_back_ = false;
     end_phone();
 }
@@ -350,7 +374,7 @@ std::vector<protocol::VideoProfile> VideoSettings::begin_phone(std::optional<Vie
     offered_.clear();
     offer_viewport_ = viewport;
     if (profile_ == kAutomaticVideo) {
-        offered_ = operator_profiles_ ? profiles_ : ranked_profiles(viewport, zero_copy_offer());
+        offered_ = operator_profiles_ ? profiles_ : ranked_profiles(viewport, wide_offer());
     } else {
         const auto found = std::ranges::find_if(profiles_, [&](const auto& candidate) {
             return config::video_profile_name(candidate) == profile_;

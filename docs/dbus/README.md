@@ -108,7 +108,9 @@ Typed errors added with the method:
 
 `1.25.0` (#186) adds `ReportVideoSupport(path, cause)`, the extended capability `video.support` and the `GetVideoSettings` key `automatic.cause`. A display that reports `gpu_zero_copy` usable gets that path and a 1080p60-first offer from the `automatic` choices; without a report they are unchanged. See [Automatic video](../INTEGRATION-CONTRACT.md#automatic-video).
 
-`ContractSemVer` is `1.25.0`. The major version is carried in the interface
+`1.26.0` (#483) lets `ReportVideoSupport` take `nvdec_cpu`, under the extended capability `video.support.nvdec_cpu`. The `automatic` profile then offers 1080p60 first while that path is chosen explicitly. No signature changes. See [1080p60 with `nvdec_cpu`](../INTEGRATION-CONTRACT.md#1080p60-with-nvdec_cpu).
+
+`ContractSemVer` is `1.26.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,

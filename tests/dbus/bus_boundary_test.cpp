@@ -483,7 +483,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x32, 0x35, 0x2e, 0x30, 0x00};
+                                             0x31, 0x2e, 0x32, 0x36, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -491,7 +491,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.25.0");
+    EXPECT_EQ(value.value(), "1.26.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -516,7 +516,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
         0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
         0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x32,
-        0x35, 0x2e, 0x30, 0x00};
+        0x36, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto array_length = cursor.read_u32();
@@ -533,7 +533,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.25.0");
+    EXPECT_EQ(value.value(), "1.26.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -556,7 +556,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.25.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.26.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -768,7 +768,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.25.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.26.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1365,6 +1365,10 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     EXPECT_EQ(outsider.value().report_video_support("gpu_zero_copy", "").error().code(),
               ErrorCode::ipc_peer_unauthorized);
     EXPECT_FALSE(client.value().report_video_support("software", ""));
+    // 1.26.0: nvdec_cpu has a report of its own; `automatic` ignores it.
+    EXPECT_EQ(client.value().get_extended_capabilities().value().at("video.support.nvdec_cpu"), "true");
+    ASSERT_TRUE(client.value().report_video_support("nvdec_cpu", ""));
+    EXPECT_EQ(client.value().get_video_settings().value().at("planned.path"), "software");
     ASSERT_TRUE(client.value().report_video_support("gpu_zero_copy", ""));
     EXPECT_EQ(client.value().get_video_settings().value().at("planned.path"), "gpu_zero_copy");
     ASSERT_TRUE(client.value().report_video_support("gpu_zero_copy", "layout_unqualified"));
@@ -1783,7 +1787,7 @@ TEST(BusBoundary, LegacyCapabilitiesFitA16ClientUnderTheFullPackagedPolicy) {
     const auto legacy = client.value().get_capabilities();
     ASSERT_TRUE(legacy) << static_cast<int>(legacy.error().code());
     EXPECT_LE(legacy.value().size(), 16U);
-    EXPECT_EQ(legacy.value().at("contract.semver"), "1.25.0");
+    EXPECT_EQ(legacy.value().at("contract.semver"), "1.26.0");
     EXPECT_EQ(legacy.value().at("projection.mode.current"), "pairing_only");
     EXPECT_EQ(legacy.value().at("video.settings"), "true");
     EXPECT_EQ(legacy.value().at("display.live_margins"), "true");
@@ -2039,8 +2043,9 @@ TEST(BusBoundary, VideoSettingsDeclareEveryOfferBeginPhoneCanReturn) {
              {aa::config::default_video_profiles(), false}, {custom, false}, {custom, true}}) {
         aa::ipc::VideoSettings settings(file, profiles, operator_profiles);
         const auto offers = settings.margin_offers();
-        // With zero copy usable, automatic can return every offer it ever makes.
+        // With both hardware paths usable, automatic can return every offer it ever makes.
         ASSERT_TRUE(settings.report_support(aa::ipc::kZeroCopyVideo, ""));
+        ASSERT_TRUE(settings.report_support(aa::ipc::kCopyVideo, ""));
         std::vector<std::string> settings_names{std::string{aa::ipc::kAutomaticVideo}};
         for (const auto& profile : profiles) settings_names.push_back(aa::config::video_profile_name(profile));
         for (const auto path : {aa::ipc::kAutomaticVideo, aa::ipc::kSoftwareVideo, aa::ipc::kCopyVideo,

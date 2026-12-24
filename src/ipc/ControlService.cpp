@@ -856,7 +856,11 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     // 1.10.0: extended only.
     if (live_apply()) result.emplace("settings.apply_now", "true");
     // 1.25.0: extended only.
-    if (video_policy()) result.emplace("video.support", "true");
+    if (video_policy()) {
+        result.emplace("video.support", "true");
+        // 1.26.0: ReportVideoSupport takes nvdec_cpu too.
+        result.emplace("video.support.nvdec_cpu", "true");
+    }
     // 1.11.0: extended only.
     if (runtime_settings_policy()) result.emplace("settings.runtime", "true");
     // 1.12.0: extended only. Report the requested state, even before setup.
