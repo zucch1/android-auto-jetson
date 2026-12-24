@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.18.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.23.0`)
+- **Contract version:** `1.19.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.24.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.9.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.18.0` covers receiver `1.23.0` and helper `1.9.0`, including [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.19.0` covers receiver `1.24.0` and helper `1.9.0`, including [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.23.0` |
+| Contract SemVer | `1.24.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -70,6 +70,7 @@ Receiver `1.15.0` adds `resources.mode=standalone` to `GetExtendedCapabilities` 
 
 Receiver `1.16.0` (#269, row 3) adds the [resource grant core](#resource-grants) (`GetResources`, `GrantResource`, `RefuseResource`, `RevokeResource`, `GetGrant`, `ReleaseAll`, `ResumeGrants`, signal `ResourceChanged`, errors `Error.StaleIncarnation` and `Error.StaleState`, and extended keys `resources.control`, `resources.incarnation`, `resources.wifi`, `resources.bluetooth`, `resources.audio`, `resources.screen`). Standalone receivers keep reporting `resources.mode=standalone` and refuse every grant method with `Error.IllegalTransition`; production managed mode stays off until row 10. `1.17.0` (#269, row 4) adds `StartSession`, `ListAttachedPhones`, signal `PhonesChanged`, and `resources.start_session` for [managed session selection](#managed-session-selection). `1.18.0` (#269, row 5) adds `ConfirmScreenRetired` and `resources.screen_gate` for [managed screen gate and two consumers](#managed-screen-gate-and-two-consumers). `1.19.0` (#269, row 6, with helper `1.8.0` `GetBaselineV1`) wires the [managed Wi-Fi](#managed-wi-fi) backend. `1.20.0` (#269, row 7, with helper `1.9.0` `GetBluetoothBaselineV1` and adoption RPCs) adds `AdoptBondedPhone` and `LookupPhone` for [managed Bluetooth](#managed-bluetooth). `1.21.0` (#441) adds `screen.open_token` and `kInputKindBind` (`3`) on `input.sock`. `1.22.0` (#269, row 9) adds `resources.sleep` and transport-retirement barriers for [managed sleep](#managed-sleep).
 Receiver `1.23.0` (#455) adds [managed wired approval](#managed-wired-approval): in managed mode the receiver emits `PairingRequest` itself when a never-approved USB phone is refused, and the consumer answers with the existing `GetPairingCandidate`, `ConfirmPhonePairing` and `CancelPhonePairing`. No method, signal, error or capability key is added.
+Receiver `1.24.0` (#486) scales touch to the phone's picture size. Release note for `1.24.0`: `input.sock` keeps its 1280x720 space and framing, and a consumer that follows [Display geometry and input mapping](#display-geometry-and-input-mapping) changes nothing. A consumer that sent stream pixels itself to make taps land at another size must stop doing so when `ContractSemVer` is `1.24.0` or later, or its touches are scaled twice. Nothing changes in a 1280x720 stream. No D-Bus member is added.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -805,7 +806,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.23.0` |
+| `ContractSemVer` | `s` | `read` | `1.24.0` |
 
 ### Receiver Errors
 
@@ -948,7 +949,9 @@ On the packaged supervisor, a single consumer video connection remains open acro
 - **Touch limits and coordinate mapping:**
   - Both shipped receiver entry points advertise only `ButtonConfiguration` on the AAP input channel (`tools/wired-receiver/main.cpp`, `tools/wireless-receiver/ServiceDescription.hpp`), not a touchscreen descriptor.
   - `aa::input::InputService` (`src/input/InputService.cpp`) clamps incoming `TouchEvent` coordinates against a separate `aa::input::CapabilityDescriptor::touch_viewport()` defaulting to `1280x720` (`src/input/Capability.cpp`) — not `SetDisplayViewport` and not automatically the negotiated video stream dimensions.
-  - Map a pointer inside the displayed pane to pane pixels. Do not add `(left, top)`: the phone reads touch relative to its content area, not the full frame. For example, the first pixel of the right third of a 1280×720 stream is touch `(0, 0)`. A live A26 test on 2026-12-07 ignored taps that included the margin offset. Translate pane pixels to the input viewport before sending a `TouchEvent` by multiplying each axis by `input_extent / stream_extent` and rounding down. The reference display ignores new presses in the margins and clamps a drag at the pane edges.
+  - **The receiver scales, once (`1.24.0`, #486).** The phone reads touch in the pixels of the picture it is sending, so `aa::app::WiredSession` multiplies each axis by `stream_extent / input_extent` and rounds down before it sends any down, move or up, on USB and Wi-Fi. A 1280x720 stream changes nothing. The centre maps to the centre, and the last input pixel stays inside the stream: `(1279, 719)` becomes `(1918, 1078)` at 1920x1080. At 1080p on an A26 (USB, 2026-12-23), a tap in stream pixels opened the icon it was aimed at, while the same tap in 1280x720 pixels did nothing.
+  - The size is the one the phone selected for the stream that is running, never an earlier one. While no stream is running (before the phone starts one, and between a stop and the next start) the receiver refuses touches and sends nothing. It does not hold them back or replay them. If the phone changes size during a drag, the rest of the drag uses the new size.
+  - Map a pointer inside the displayed pane to pane pixels. Do not add `(left, top)`: the phone reads touch relative to its content area, not the full frame. For example, the first pixel of the right third of a 1280×720 stream is touch `(0, 0)`. A live A26 test on 2026-12-07 ignored taps that included the margin offset. Translate pane pixels to the input viewport before sending a `TouchEvent` by multiplying each axis by `input_extent / stream_extent` and rounding down, where `stream_extent` is the full selected stream size, not the pane. The receiver then undoes exactly that factor, so the phone gets the pane pixel back to within one input pixel and never one past the pane edge. Content margins therefore need no term in the receiver. The reference display ignores new presses in the margins and clamps a drag at the pane edges.
 
 ---
 
@@ -1089,7 +1092,7 @@ Only the uninstalled host fixture in `tests/managed_audio/main.cpp` implements t
 experiment. The production gate in [resource handoff §7](resource-handoff.md#7-migration-in-small-prs-p)
 still requires rows 8 and 10 (rows 2–7 and 9 have landed). The packaged receivers,
 their local focus policy, mixed Pulse output, frozen base capability map and
-production receiver `1.23.0` XML remain unchanged by this fixture.
+production receiver `1.24.0` XML remain unchanged by this fixture.
 The replay target has no audio router or output backend. It never falls back
 to Pulse, including on denial, socket failure or registration loss.
 
