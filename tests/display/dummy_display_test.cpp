@@ -28,6 +28,7 @@
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
 #include "../../tools/dummy-display/automatic_video.hpp"
 #include "../../tools/dummy-display/content_pane.hpp"
+#include "../../src/display/I420ToRgb32.hpp"
 #include "../../tools/dummy-display/decode_loss.hpp"
 #include "../../tools/dummy-display/pump_timer.hpp"
 #include "../../tools/dummy-display/render_fault_exit.hpp"
@@ -2732,6 +2733,78 @@ TEST(DummyDisplayContractInput, ConfirmedMarginsMapAllEdgesRelativeToPaneInInput
     mouse(QEvent::MouseButtonRelease, QPointF{1280, 720});
     EXPECT_EQ(sink.events, (std::vector<aa::ipc::InputEvent>{
         TouchEvent{0, 0, TouchAction::down}, TouchEvent{182, 329, TouchAction::up}}));
+}
+
+// #493: the raster path's conversion works in blocks. Every pixel must equal
+// the formula, also in the last partial block, with padded lines and for every
+// chroma pair; nothing outside the picture is written.
+TEST(DummyDisplayRaster, I420ConversionMatchesTheFormula) {
+    const auto clamp = [](int value) { return static_cast<std::uint32_t>(std::clamp(value, 0, 255)); };
+    for (const auto& [width, height] : {std::pair<std::size_t, std::size_t>{512, 512}, {54, 6}, {8, 6}, {2, 2}}) {
+        const std::size_t half = width / 2;
+        std::vector<std::uint8_t> y(width * height);
+        std::vector<std::uint8_t> u(half * height / 2);
+        std::vector<std::uint8_t> v(u.size());
+        for (std::size_t i = 0; i < y.size(); ++i) { y[i] = static_cast<std::uint8_t>(i * 31 + i / width * 7); }
+        for (std::size_t i = 0; i < u.size(); ++i) {
+            u[i] = static_cast<std::uint8_t>(i % half); // 512 wide: all 65536 pairs
+            v[i] = static_cast<std::uint8_t>(i / half);
+        }
+        const std::size_t pitch = width + 3;
+        std::vector<std::uint32_t> pixels(pitch * height, 7U);
+        aa::display::i420_to_rgb32(y.data(), u.data(), v.data(), width, height, pixels.data(), pitch);
+        std::size_t wrong = 0;
+        for (std::size_t row = 0; row < height; ++row) {
+            for (std::size_t x = 0; x < pitch; ++x) {
+                std::uint32_t expected = 7U;
+                if (x < width) {
+                    const int luma = y[row * width + x];
+                    const int cb = u[row / 2 * half + x / 2] - 128;
+                    const int cr = v[row / 2 * half + x / 2] - 128;
+                    expected = 0xff000000U | clamp(luma + ((359 * cr) >> 8)) << 16U |
+                               clamp(luma - ((88 * cb + 183 * cr) >> 8)) << 8U | clamp(luma + ((454 * cb) >> 8));
+                }
+                wrong += pixels[row * pitch + x] != expected ? 1U : 0U;
+            }
+        }
+        EXPECT_EQ(wrong, 0U) << width << "x" << height;
+    }
+}
+
+// #493: the image is reused, so each paint must show the newest picture, also
+// after a size change.
+TEST(DummyDisplayRaster, EachPictureReplacesTheOneBefore) {
+    static_cast<void>(qt_app());
+    CountingInputSink sink;
+    aa::display::qt_adapter::ProjectionWidget widget(sink, VideoProfile{8, 6, 30});
+    widget.resize(80, 60);
+    testing::internal::CaptureStdout();
+    std::uint64_t id = 0;
+    std::vector<QColor> shown;
+    for (const auto& [width, height, luma] : {std::tuple{8, 6, 40}, {8, 6, 200}, {16, 12, 90}}) {
+        const auto bytes = static_cast<std::size_t>(width * height);
+        std::vector<std::uint8_t> i420(bytes * 3 / 2, 128);
+        std::fill_n(i420.begin(), bytes, static_cast<std::uint8_t>(luma));
+        ++id;
+        widget.on_frame(aa::consumer::DecodedFrame{id, id, id, static_cast<std::uint16_t>(width),
+                                                   static_cast<std::uint16_t>(height), i420});
+        shown.push_back(widget.grab().toImage().pixelColor(40, 50));
+    }
+    EXPECT_EQ(shown, (std::vector<QColor>{QColor(40, 40, 40), QColor(200, 200, 200), QColor(90, 90, 90)}));
+    // One without usable pixels must not leave the last picture up.
+    const auto show = [&](int width, int height, std::size_t bytes) {
+        std::vector<std::uint8_t> i420(bytes, 128);
+        std::fill_n(i420.begin(), std::min(bytes, static_cast<std::size_t>(width * height)), std::uint8_t{90});
+        ++id;
+        widget.on_frame(aa::consumer::DecodedFrame{id, id, id, static_cast<std::uint16_t>(width),
+                                                   static_cast<std::uint16_t>(height), i420});
+        return widget.grab().toImage().pixelColor(40, 50) == QColor(90, 90, 90);
+    };
+    for (const auto& [width, height, bytes] : {std::tuple{16, 12, 0U}, {16, 11, 264U}, {15, 12, 270U}}) {
+        EXPECT_TRUE(show(16, 12, 288));
+        EXPECT_FALSE(show(width, height, bytes)) << width << "x" << height;
+    }
+    static_cast<void>(testing::internal::GetCapturedStdout());
 }
 
 // Review of #351: odd stream margins from GetContentMarginsStatus. The pane

@@ -241,6 +241,8 @@ if(NOT CMAKE_CROSSCOMPILING)
         "$<TARGET_FILE:aa_dummy_display_test>" --gtest_filter=DummyDisplayContractControl.*)
     add_test(NAME dummy_display_contract_render COMMAND "${AA_DBUS_RUN_SESSION}" --
         "$<TARGET_FILE:aa_dummy_display_test>" --gtest_filter=DummyDisplayContractRender.*)
+    add_test(NAME dummy_display_raster COMMAND "${AA_DBUS_RUN_SESSION}" --
+        "$<TARGET_FILE:aa_dummy_display_test>" --gtest_filter=DummyDisplayRaster.*)
     add_test(NAME dummy_display_contract_input COMMAND "${AA_DBUS_RUN_SESSION}" --
         "$<TARGET_FILE:aa_dummy_display_test>" --gtest_filter=DummyDisplayContractInput.*)
     add_test(NAME dummy_display_contract_absent COMMAND "${AA_DBUS_RUN_SESSION}" --
@@ -263,7 +265,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         "$<TARGET_FILE:aa_dummy_display_test>" --gtest_filter=DummyDisplayRegistration.*)
     add_test(NAME dummy_display_startup_readiness COMMAND "${AA_DBUS_RUN_SESSION}" --
         "$<TARGET_FILE:aa_dummy_display_test>" --gtest_filter=DummyDisplayStartupReadiness.*)
-    set_tests_properties(dummy_display_contract_control dummy_display_contract_render
+    set_tests_properties(dummy_display_raster dummy_display_contract_control dummy_display_contract_render
         dummy_display_contract_input dummy_display_contract_absent dummy_display_contract_idle
         dummy_display_contract_autostart dummy_display_stop_recovery dummy_display_backpressure
         dummy_display_registration dummy_display_startup_readiness
