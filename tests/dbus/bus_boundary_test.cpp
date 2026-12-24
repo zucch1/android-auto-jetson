@@ -2468,3 +2468,70 @@ TEST_F(SocketBoundary, TricklingPeerCannotHoldReadFullPastDeadline) {
                 result.error().code() == ErrorCode::transport_io);
     EXPECT_LT(elapsed, std::chrono::milliseconds{250});
 }
+
+// #479 review: a subscribed ControlBusClient that never drains refuses new
+// method calls BEFORE sending once the local signal queue lacks room for a
+// call's worst-case parked signals, so refused calls never execute on the
+// server, no signals are lost, and calls work again after draining.
+TEST(BusBoundary, ClientRefusesExchangeBeforeSendingWhenSignalQueueHasNoRoom) {
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{5})) {}
+    });
+
+    auto client = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    // Drain initial registration signals so our burst sequence starts cleanly at 1.
+    while (true) {
+        auto drained = client.value().wait_signal(aa::core::Milliseconds{20});
+        if (!drained.has_value()) {
+            ASSERT_EQ(drained.error().code(), ErrorCode::timeout);
+            break;
+        }
+    }
+
+    // Emit 1,200 signals in batches without draining; each get_state() parks the
+    // signals queued ahead of its reply until pending.size() + 512 > 1024.
+    constexpr std::uint64_t kTotalSignals = 1200;
+    constexpr std::uint64_t kBatchSize = 200;
+    bool hit_queue_full = false;
+    for (std::uint64_t sent = 0; sent < kTotalSignals; sent += kBatchSize) {
+        for (std::uint64_t seq = sent + 1; seq <= sent + kBatchSize; ++seq) {
+            service.value().service().emit_diagnostic(aa::ipc::DiagnosticSeverity::info, "flood",
+                                                      seq);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{30});
+        const auto state = client.value().get_state();
+        if (!state.has_value()) {
+            ASSERT_EQ(state.error().code(), ErrorCode::transport_queue_full);
+            hit_queue_full = true;
+        }
+    }
+    ASSERT_TRUE(hit_queue_full) << "expected transport_queue_full once local signal queue filled";
+
+    // A state-changing call while full must be refused BEFORE sending, so it never
+    // reaches the receiver and projection stays stopped.
+    const auto refused = client.value().start_projection();
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().code(), ErrorCode::transport_queue_full);
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    EXPECT_EQ(service.value().service().state().projection, ProjectionState::stopped);
+
+    // Draining must deliver every single signal in order with zero loss.
+    for (std::uint64_t expected = 1; expected <= kTotalSignals; ++expected) {
+        const auto sig = client.value().wait_signal(aa::core::Milliseconds{500});
+        ASSERT_TRUE(sig.has_value()) << "lost signal " << expected;
+        EXPECT_EQ(sig.value().member, "DiagnosticEvent");
+        EXPECT_EQ(sig.value().event, "flood");
+        EXPECT_EQ(sig.value().subject, expected);
+    }
+
+    // Once drained, calls succeed again.
+    ASSERT_TRUE(client.value().start_projection());
+    EXPECT_EQ(service.value().service().state().projection, ProjectionState::projecting);
+}

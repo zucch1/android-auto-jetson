@@ -205,12 +205,12 @@ struct ControlBusClient::Impl final {
         return owner.value();
     }
 
-    [[nodiscard]] bool park_signal(const ParsedMessage& message) {
+    void park_signal(const ParsedMessage& message) {
         if (!is_unique_name(message.sender) || message.interface_name != kContractInterface) {
-            return true;
+            return;
         }
         if (owner_cache.has_value() && message.sender != owner_cache->value) {
-            return true;
+            return;
         }
         ContractSignal signal{};
         signal.member = message.member;
@@ -219,7 +219,7 @@ struct ControlBusClient::Impl final {
             auto projection = cursor.read_string();
             auto consumer = cursor.read_u64();
             if (!projection.has_value() || !consumer.has_value() || !cursor.done()) {
-                return true;
+                return;
             }
             signal.projection = projection.value() == "projecting" ? ProjectionState::projecting
                                                                    : ProjectionState::stopped;
@@ -228,14 +228,14 @@ struct ControlBusClient::Impl final {
                    message.member == "PairingClosed") {
             auto request = cursor.read_u64();
             if (!request.has_value() || !cursor.done()) {
-                return true;
+                return;
             }
             signal.request = core::PairingRequestId{request.value()};
         } else if (message.member == "PairingCompleted") {
             auto request = cursor.read_u64();
             auto outcome = cursor.read_string();
             if (!request.has_value() || !outcome.has_value() || !cursor.done()) {
-                return true;
+                return;
             }
             signal.request = core::PairingRequestId{request.value()};
             signal.outcome = std::move(outcome.value());
@@ -245,7 +245,7 @@ struct ControlBusClient::Impl final {
             auto subject = cursor.read_u64();
             if (!severity.has_value() || !event.has_value() || !subject.has_value() ||
                 !cursor.done()) {
-                return true;
+                return;
             }
             if (severity.value() == "info") {
                 signal.severity = DiagnosticSeverity::info;
@@ -254,12 +254,12 @@ struct ControlBusClient::Impl final {
             } else if (severity.value() == "error") {
                 signal.severity = DiagnosticSeverity::error;
             } else {
-                return true;
+                return;
             }
             signal.event = std::move(event.value());
             signal.subject = subject.value();
         } else if (message.member == "PhonesChanged") {
-            if (!cursor.done() || !message.signature.empty()) return true;
+            if (!cursor.done() || !message.signature.empty()) return;
         } else if (message.member == "ResourceChanged") {
             auto incarnation = cursor.read_u64();
             auto registration = cursor.read_u64();
@@ -269,7 +269,7 @@ struct ControlBusClient::Impl final {
             auto reason = cursor.read_string();
             if (!incarnation || !registration || !resource || !number || !state || !reason ||
                 !cursor.done()) {
-                return true;
+                return;
             }
             signal.incarnation = incarnation.value();
             signal.registration = core::ConsumerId{registration.value()};
@@ -278,13 +278,9 @@ struct ControlBusClient::Impl final {
             signal.resource_state = std::move(state.value());
             signal.reason = std::move(reason.value());
         } else {
-            return true;
-        }
-        if (pending.size() >= kMaxPendingSignals) {
-            return false;
+            return;
         }
         pending.push_back(std::move(signal));
-        return true;
     }
 
     bool collect_query_reply(ParsedMessage& message) {
@@ -336,6 +332,12 @@ struct ControlBusClient::Impl final {
     [[nodiscard]] core::Result<ParsedMessage> exchange(std::string_view member,
                                                        std::string_view signature,
                                                        const MessageWriter& body) {
+        // Refuse before sending if the local signal buffer cannot hold the worst-case
+        // number of signals this call may park, so no call is executed on the server
+        // and no signal read after send is ever dropped.
+        if (pending.size() + static_cast<std::size_t>(kMaxSkippedMessages) > kMaxPendingSignals) {
+            return Error{ErrorCode::transport_queue_full};
+        }
         const auto owner = owner_cache.has_value()
                                ? core::Result<BusName>{*owner_cache}
                                : resolve_owner();
@@ -364,9 +366,7 @@ struct ControlBusClient::Impl final {
                                         : core::Result<ParsedMessage>{message.error()};
             }
             if (message.value().type == MessageType::signal) {
-                if (!park_signal(message.value())) {
-                    return Error{ErrorCode::ipc_queue_full};
-                }
+                park_signal(message.value());
                 continue;
             }
             if (collect_query_reply(message.value())) continue;
@@ -1253,9 +1253,7 @@ core::Result<ControlBusClient::ContractSignal> ControlBusClient::wait_signal(
             continue;
         }
         if (message.value()->type == MessageType::signal) {
-            if (!impl_->park_signal(*message.value())) {
-                return Error{ErrorCode::ipc_queue_full};
-            }
+            impl_->park_signal(*message.value());
         } else {
             impl_->collect_query_reply(*message.value());
         }
