@@ -135,9 +135,10 @@ normal operation.
 
   Locking the phone does not have to interrupt projection. When the receiver
   reports no dip, `phone_lock_unlock` passes with `phone_slept+frames+pump+input`:
-  the phone itself reported its screen off (`mWakefulness`), and pictures, sound
-  and input were delivered after the unlock. A phone that never slept is
-  `BLOCKED`.
+  the phone itself reported its screen off (`screenState` in `dumpsys window policy`), and pictures, sound
+  and input were delivered after the unlock. A phone whose screen
+  never went off is `BLOCKED`. The script cannot pass a secure lock screen, so on
+  such a phone this covers screen off and on.
 
   `GetState=projecting` with no media is NON-PASS
   (`no_media_evidence_after_recovery`). `unknown_phone` likewise requires an

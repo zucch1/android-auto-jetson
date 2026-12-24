@@ -773,10 +773,10 @@ adb_stimulus() {
     remote "adb -s $(shq "$serial") $*"
 }
 
-# The phone's own screen state: Awake, Asleep, Dozing or Dreaming.
-phone_wakefulness() {
-    adb_stimulus "$1" "shell dumpsys power" 2>/dev/null |
-        sed -n 's/^ *mWakefulness=\([A-Za-z]*\).*/\1/p' | head -n 1
+# The phone's own word that its screen is off. Not mWakefulness: while Android
+# Auto projects, that stays Awake for the car's display.
+phone_screen_off() {
+    [[ "$(adb_stimulus "$1" "shell dumpsys window policy" 2>/dev/null)" == *"screenState=SCREEN_STATE_OFF"* ]]
 }
 
 # The intended device's attribution label: the first phone_id the receiver
@@ -964,7 +964,7 @@ scenario_phone_lock_unlock() {
     # it, so the phone's own state is what proves the stimulus landed.
     local asleep=0 tries
     for (( tries = 0; tries < 10; tries++ )); do
-        [[ "$(phone_wakefulness "${serial}")" =~ ^(Asleep|Dozing)$ ]] && { asleep=1; break; }
+        phone_screen_off "${serial}" && { asleep=1; break; }
         sleep 0.1
     done
     sleep 1

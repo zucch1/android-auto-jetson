@@ -191,7 +191,7 @@ FAKEDEV2 device usb:1-2.3 product:fake model:FakeS9Edge device:fake transport_id
     *'n++'*) printf '%s' "${FAKE_ADB_COUNT:-2}"; exit 0 ;;
     *'print $1'*) printf '%s\n' "${FAKE_ADB_LIST:-FAKEDEV1 FAKEDEV2}" | tr ' ' '\n'; exit 0 ;;
     *'adb shell'*) exit 0 ;;
-    *'shell dumpsys power'*) printf '  mWakefulness=%s\n' "${FAKE_WAKEFULNESS:-Awake}"; exit 0 ;;
+    *'shell dumpsys window policy'*) printf '  screenState=SCREEN_STATE_%s\n' "${FAKE_SCREEN:-ON}"; exit 0 ;;
     *'shell input keyevent'*|*'shell input swipe'*|*'shell am force-stop'*) exit "${FAKE_ADB_STIMULUS_RC:-0}" ;;
     # Before the clock arm: this probe reads the target clock too.
     *'"event":"audio_write_completed"'*) [ "${FAKE_WRITE_COMPLETED:-0}" = "1" ] && exit 0 || exit 1 ;;
@@ -1350,15 +1350,15 @@ class RecoveryQaGates(unittest.TestCase):
 
     def test_a_session_that_outlives_the_screen_lock_passes(self) -> None:
         env = self.passing_env() | {"FAKE_LOG_WINDOW": '{"event":"diag","phone_id":"id-approved"}'}
-        code, doc = self.run_qa(["--only", "phone_lock_unlock"], **env, FAKE_WAKEFULNESS="Dozing")
+        code, doc = self.run_qa(["--only", "phone_lock_unlock"], **env, FAKE_SCREEN="OFF")
         self.assertEqual(code, 0, doc)
         self.assertEqual(doc["scenarios"][0]["evidence"], "phone_slept+frames+pump+input")
         # Without media after the unlock the same run fails...
         code, doc = self.run_qa(["--only", "phone_lock_unlock"], **(env | {"FAKE_INPUT_OK": "0"}),
-                                FAKE_WAKEFULNESS="Dozing")
+                                FAKE_SCREEN="OFF")
         self.assertEqual(code, 1, doc)
         # ...so does one whose picture froze: frames painted up to the unlock do not count...
-        code, doc = self.run_qa(["--only", "phone_lock_unlock"], **env, FAKE_WAKEFULNESS="Dozing",
+        code, doc = self.run_qa(["--only", "phone_lock_unlock"], **env, FAKE_SCREEN="OFF",
                                 FAKE_POST_STATUS='{"frames_painted":7,"render_ok":true}')
         self.assertEqual(code, 1, doc)
         self.assertEqual(doc["scenarios"][0]["evidence"], "phone_slept+media_unobserved")
