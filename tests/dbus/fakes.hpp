@@ -28,13 +28,18 @@ public:
     }
     // Owner-removal double: the bus daemon reports the name as unowned.
     void remove_owner(const BusName& name) { owners_.erase(name.value); }
-    // Controllable lookup-failure double: name_owner fails with a transport
-    // error (distinct from the production ipc_peer_unauthorized collapse) so
-    // regressions prove that ANY unverifiable lookup revokes authority.
+    // Controllable lookup-failure double: lookup fails with a transport error
+    // so regressions prove that ANY unverifiable lookup fails closed while
+    // staying distinguishable from an authorization refusal.
+    void fail_uid_lookup(const BusName& name) { failing_uids_.insert(name.value); }
+    void restore_uid_lookup(const BusName& name) { failing_uids_.erase(name.value); }
     void fail_owner_lookup(const BusName& name) { failing_.insert(name.value); }
     void restore_owner_lookup(const BusName& name) { failing_.erase(name.value); }
 
     [[nodiscard]] core::Result<std::uint32_t> unix_uid(const BusName& name) const override {
+        if (failing_uids_.contains(name.value)) {
+            return Error{ErrorCode::transport_io};
+        }
         const auto found = uids_.find(name.value);
         if (found == uids_.end()) {
             return Error{ErrorCode::ipc_peer_unauthorized};
@@ -56,6 +61,7 @@ public:
 private:
     std::map<std::string, std::uint32_t> uids_{};
     std::map<std::string, std::string> owners_{};
+    std::set<std::string> failing_uids_{};
     std::set<std::string> failing_{};
 };
 

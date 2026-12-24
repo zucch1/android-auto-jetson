@@ -23,8 +23,11 @@ struct BusName final {
 // real bus connection; tests inject a deterministic double so wrong-UID and
 // name-ownership shapes are reproducible.
 //
-// Error contract: an unknown connection or unowned name is a typed error
-// (ipc_peer_unauthorized), never a default value — admission fails closed.
+// Error contract: an unknown connection or unowned name is a typed refusal
+// (ipc_peer_unauthorized), while bus/transport lookup failures surface their
+// transport/timeout error so callers can distinguish a retryable lookup
+// failure from an authorization refusal; neither ever returns a default value,
+// so admission always fails closed.
 class PeerCredentialLookup {
 public:
     virtual ~PeerCredentialLookup() = default;

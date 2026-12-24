@@ -1,13 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Android Auto Infotainment Integration Contract
 
-- **Contract version:** `1.19.0`
-- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.24.0`)
+- **Contract version:** `1.20.0`
+- **Receiver D-Bus contract:** `org.custom.AndroidAutoReceiver1` (`1.25.0`)
 - **System helper D-Bus contract:** `org.custom.AndroidAutoSystemHelper1` (`1.9.0`)
 - **Video socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1` (data header v1 / v2 profile-bearing)
 - **Input socket ABI:** `AF_UNIX` `SOCK_SEQPACKET`, protocol version `1`
 
-Document version `1.19.0` covers receiver `1.24.0` and helper `1.9.0`, including [automatic GPU video](#automatic-video) (#186), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
+Document version `1.20.0` covers receiver `1.25.0` and helper `1.9.0`, including [automatic GPU video](#automatic-video) (#186), [touch scaling in the receiver](#display-geometry-and-input-mapping) (#486), [managed wired approval](#managed-wired-approval) (#455), [managed sleep](#managed-sleep), [token-bound managed input admission](#managed-screen-gate-and-two-consumers) (#441) and [managed Bluetooth](#managed-bluetooth) (#269).
 
 This document is the versioned integration boundary between `zucch1/android-auto-jetson` (Android Auto receiver, AA) and `zucch1/infotainment` (Mazda6 head unit, on the Jetson at `~/Desktop/infotainment`). `tools/contract/check_integration.py` enforces agreement between this document and the in-tree source for the contract SemVer and section structure, receiver and system-helper D-Bus XML and C++ identity constants (`Contract.hpp`, `BusService.hpp`), custom receiver error names and max D-Bus message size, AF_UNIX video/input framing constants, the documented field offsets in the video-frame, input and limits encoders plus the video-frame decoder's timestamp read, and socket paths; for the helper's `aa-system-helper.service` it enforces the single-valued `[Service]`/`[Unit]`/`[Install]` directives it names (service user/group, `ExecStart`, `StateDirectory`, `LimitCORE`, `NoNewPrivileges`, `Requires=`/`After=dbus.service`, `WantedBy=multi-user.target`) and the **effective** `UnsetEnvironment=` list (a later empty assignment resets it); for `aa-receiver.service` it checks the documented session and restart directives in Section 5; for `org.custom.AndroidAutoSystemHelper.conf` it enforces the **effective** policy — evaluated in document order, last matching rule wins — as default-deny for reference plus a root-only `own` allow, and fails closed on any policy shape it does not model; and it requires every in-tree backticked file path to exist. It does not verify every decoder field offset or the ordering of decoder reads (the encode/decode round trip is covered by the video codec and input socket unit tests under tests/, not by this checker), wildcard D-Bus rules or top-level directives other than `<policy>` such as `<include>`/`<includedir>` (both rejected as unsupported), the unit hardening directives outside the checks above, D-Bus policy rules outside that modelled shape or bus-name scope, or any behavioural prose, runtime sequence, or external `zucch1/infotainment` checklist item — those are reviewed manually.
 
@@ -47,7 +47,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 | Service name | `org.custom.AndroidAutoReceiver` |
 | Object path | `/org/custom/AndroidAutoReceiver` |
 | Interface | `org.custom.AndroidAutoReceiver1` |
-| Contract SemVer | `1.24.0` |
+| Contract SemVer | `1.25.0` |
 | Authority XML | `docs/dbus/org.custom.AndroidAutoReceiver1.xml` |
 | Schema validator | `tools/ipc/dbus_contract.py` (`tools/ipc/dbus_contract_schema.py`) |
 | Max message bytes | `65536` (`64 KiB`, `kMaxMessageBytes` in `src/ipc/dbus_adapter/BusWire.hpp`) |
@@ -56,7 +56,7 @@ Control and status only. Audio, video, and every other high-rate stream stay off
 
 - Exactly one registered session consumer may hold projection control at a time (`include/aa/ipc/Control.hpp`, `include/aa/ipc/PeerCredentials.hpp`).
 - **Calls available before registration:** `GetState`, `GetCapabilities`, `GetExtendedCapabilities` (`1.8.0`), `Ping`, `org.freedesktop.DBus.Properties` reads (`Get` / `GetAll` for `ContractSemVer`), and `org.freedesktop.DBus.Introspectable.Introspect` do not require a registered consumer (`src/ipc/dbus_adapter/ControlDispatcher.cpp`). `RegisterConsumer` is the one call that *creates* the registration: a caller that runs as the session UID and currently owns the `consumer_name` it supplies may register even while no consumer is active (`ControlService::register_consumer`; it rejects a second registration with `Error.ConsumerRejected`). Every other method requires the caller to be the active registered consumer.
-- The caller must run as the active session Unix UID (`GetConnectionUnixUser`) and currently own `consumer_name` (`GetNameOwner`). Unknown callers, wrong UIDs, and unowned names fail closed.
+- The caller must run as the active session Unix UID (`GetConnectionUnixUser`) and currently own `consumer_name` (`GetNameOwner`). Unknown callers, wrong UIDs, unowned names, and forged replies (including forged replies followed by a timeout) fail closed with `Error.PeerUnauthorized`. For `RegisterConsumer` (and UID lookup during `admit()`), a failed session-bus identity lookup fails closed (never registering or admitting the caller), emits `DiagnosticEvent("warning", "peer_lookup_failed", 0)`, and reports `org.freedesktop.DBus.Error.Failed` so consumers can distinguish a retryable lookup failure from an authorization refusal. For an already-registered consumer, a failed owner lookup during `require_consumer()` tears down the registration (`consumer_owner_lost`) and returns `Error.ConsumerRejected`, so the consumer must register again.
 - The session bus socket is authenticated via `SO_PEERCRED` (caller UID or root) before any D-Bus byte is sent; when `DBUS_SESSION_BUS_ADDRESS` carries `guid=`, the server GUID must match (`docs/system-helper.md`).
 - Owner-loss reconciliation (`ControlService::refresh_consumer_owner`) runs at least once per second; loss of `consumer_name` stops projection, closes pending pairing requests, and tears down consumer authority.
 - Messages larger than `65536` bytes are drained and dropped without a reply, emitting `DiagnosticEvent` (`dbus_message_dropped`, rate-limited to once per 10 s after the first drop).
@@ -70,7 +70,8 @@ Receiver `1.15.0` adds `resources.mode=standalone` to `GetExtendedCapabilities` 
 
 Receiver `1.16.0` (#269, row 3) adds the [resource grant core](#resource-grants) (`GetResources`, `GrantResource`, `RefuseResource`, `RevokeResource`, `GetGrant`, `ReleaseAll`, `ResumeGrants`, signal `ResourceChanged`, errors `Error.StaleIncarnation` and `Error.StaleState`, and extended keys `resources.control`, `resources.incarnation`, `resources.wifi`, `resources.bluetooth`, `resources.audio`, `resources.screen`). Standalone receivers keep reporting `resources.mode=standalone` and refuse every grant method with `Error.IllegalTransition`; production managed mode stays off until row 10. `1.17.0` (#269, row 4) adds `StartSession`, `ListAttachedPhones`, signal `PhonesChanged`, and `resources.start_session` for [managed session selection](#managed-session-selection). `1.18.0` (#269, row 5) adds `ConfirmScreenRetired` and `resources.screen_gate` for [managed screen gate and two consumers](#managed-screen-gate-and-two-consumers). `1.19.0` (#269, row 6, with helper `1.8.0` `GetBaselineV1`) wires the [managed Wi-Fi](#managed-wi-fi) backend. `1.20.0` (#269, row 7, with helper `1.9.0` `GetBluetoothBaselineV1` and adoption RPCs) adds `AdoptBondedPhone` and `LookupPhone` for [managed Bluetooth](#managed-bluetooth). `1.21.0` (#441) adds `screen.open_token` and `kInputKindBind` (`3`) on `input.sock`. `1.22.0` (#269, row 9) adds `resources.sleep` and transport-retirement barriers for [managed sleep](#managed-sleep).
 Receiver `1.23.0` (#455) adds [managed wired approval](#managed-wired-approval): in managed mode the receiver emits `PairingRequest` itself when a never-approved USB phone is refused, and the consumer answers with the existing `GetPairingCandidate`, `ConfirmPhonePairing` and `CancelPhonePairing`. No method, signal, error or capability key is added.
-Receiver `1.24.0` (#186) adds `ReportVideoSupport` and the extended capability `video.support`. A display that reports zero-copy support gets the GPU path and a 1080p60 offer from the `automatic` choices. See [automatic video](#automatic-video). Without a report nothing changes.
+Receiver `1.24.0` (#486) scales touch to the phone's picture size. Release note for `1.24.0`: `input.sock` keeps its 1280x720 space and framing, and a consumer that follows [Display geometry and input mapping](#display-geometry-and-input-mapping) changes nothing. A consumer that sent stream pixels itself to make taps land at another size must stop doing so when `ContractSemVer` is `1.24.0` or later, or its touches are scaled twice. Nothing changes in a 1280x720 stream. No D-Bus member is added.
+Receiver `1.25.0` (#186) adds `ReportVideoSupport` and the extended capability `video.support`. A display that reports zero-copy support gets the GPU path and a 1080p60 offer from the `automatic` choices. See [automatic video](#automatic-video). Without a report nothing changes.
 - The **patch** version fixes behavior or wording without changing wire shape.
 
 ### Receiver Methods
@@ -103,7 +104,7 @@ Receiver `1.24.0` (#186) adds `ReportVideoSupport` and the extended capability `
 | `SetVideoPath` | `s` | `` | Saves a path for the next projection start. |
 | `SetVideoProfile` | `s` | `` | Saves a profile for the next phone session. |
 | `ReportVideoPath` | `tssb` | `` | Reports the running path or a refusal. The Boolean marks a display command-line override. |
-| `ReportVideoSupport` | `ss` | `` | `1.24.0` (#186). Reports before projection whether this display can run `gpu_zero_copy`. Arguments are the path and a cause; an empty cause means usable. See [automatic video](#automatic-video). |
+| `ReportVideoSupport` | `ss` | `` | `1.25.0` (#186). Reports before projection whether this display can run `gpu_zero_copy`. Arguments are the path and a cause; an empty cause means usable. See [automatic video](#automatic-video). |
 | `SetContentMargins` | `uuuuuu` | `s` | Stores margins given as stream width, height, top, bottom, left and right. Returns the initial outcome. |
 | `GetContentMarginsStatus` | `` | `a{ss}` | Reads the last outcome and the current stream geometry. |
 | `GetDisplayDescription` | `` | `a{ss}` | Reads the saved request, the operator defaults, the plan for the next session and what the current session advertised. |
@@ -145,7 +146,7 @@ Keys marked *extended* are only in `GetExtendedCapabilities`.
 | `transport.wired.enabled` | `true` or `false`. |
 | `transport.wireless.enabled` | `true` or `false`. |
 | `video.settings` | `true` when the video preference and status methods are available. |
-| `video.support` | *Extended.* `true` when `ReportVideoSupport` is available (`1.24.0`). |
+| `video.support` | *Extended.* `true` when `ReportVideoSupport` is available (`1.25.0`). |
 | `display.live_margins` | `true` when the content margin methods are available. |
 | `display.live_margins.wired` | `next_session` on the packaged supervisor. Its wired worker applies margins at launch. |
 | `display.description` | *Extended.* `true` when the display description methods are available. |
@@ -208,7 +209,7 @@ The active registered consumer can list, read, set and report video settings. Th
 | `session.profile`, `offered.profile`, `effective.profile` | Choice for the phone session, first offered index and observed phone selection. Empty values mean there is no observation for that field. |
 | `profile.status`, `profile.cause` | `idle`, `profile_unavailable`, `awaiting_phone`, `selection_timeout` or `selected`. The cause is `phone_selected_alternate` when the phone selects a later index. |
 | `recommended.path`, `preferred.profile`, `profile.operator_list` | The route `automatic` resolves to now, the first profile of the automatic offer in panel order and whether receiver profile flags set the automatic list. Use option rows for recommendations informed by the current phone selection. |
-| `automatic.cause` | Since `1.24.0`: why `automatic` does not use `gpu_zero_copy`. Empty when it does, or when the display has reported nothing. |
+| `automatic.cause` | Since `1.25.0`: why `automatic` does not use `gpu_zero_copy`. Empty when it does, or when the display has reported nothing. |
 | `apply_class.path`, `apply_class.profile` | Since `1.10.0`: `live_gap` and `reconnect`, how `ApplySettingsNow` applies each choice. |
 
 `ReportVideoPath` takes the active projection token, the effective route (empty for failure), a cause token and the override flag. Cause tokens are empty on success, or `not_built`, `runtime_missing`, `layout_unqualified`, `codec_unsupported`, `colour_unsupported`, `crop_unsupported`, `decode_failed`, `restart_required`, `import_failed` or `hardware_unavailable`. The receiver rejects stale tokens and route mismatches without an operator override. A display may fall back only when its own path choice is automatic. See [automatic video](#automatic-video) for that fallback. The legacy automatic CLI backend can select software when hardware is unavailable and reports that cause.
@@ -217,7 +218,7 @@ Invalid option tokens and out-of-list profiles return `org.freedesktop.DBus.Erro
 
 #### Automatic video
 
-Since `1.24.0` the `automatic` choices use the GPU path with 1080p60 where the display can run it. This is the owner's decision of 2026-12-11 (#186). The gates that have not been run are listed in [docs/gpu-video.md](gpu-video.md), section 10.
+Since `1.25.0` the `automatic` choices use the GPU path with 1080p60 where the display can run it. This is the owner's decision of 2026-12-11 (#186). The gates that have not been run are listed in [docs/gpu-video.md](gpu-video.md), section 10.
 
 The phone receives its offer long before a display opens a decoder. The registered display therefore calls `ReportVideoSupport("gpu_zero_copy", cause)` after each registration and before `StartProjection`. An empty cause says the display can run every profile below. Otherwise send a `ReportVideoPath` cause token, for example `not_built`, `runtime_missing` or `layout_unqualified`. Other paths and tokens return `InvalidArgs`. The report ends with the registration and applies from the next `StartProjection` or path switch. A display started with a command-line path sends no report.
 
@@ -831,7 +832,7 @@ never preempted.
 
 | Property | Type | Access | Value |
 | --- | --- | --- | --- |
-| `ContractSemVer` | `s` | `read` | `1.24.0` |
+| `ContractSemVer` | `s` | `read` | `1.25.0` |
 
 ### Receiver Errors
 
@@ -857,7 +858,7 @@ Standard D-Bus errors returned by `src/ipc/dbus_adapter/ControlDispatcher.cpp` b
 | Error | When returned |
 | --- | --- |
 | `org.freedesktop.DBus.Error.InvalidArgs` | Wrong D-Bus method signature, unparseable or trailing body bytes, invalid boolean value (`> 1`), `ForgetPhone(0)`, or out-of-range `SetDisplayViewport` bounds (`width`/`height` not in `1..8192` or `dpi` not in `1..2000`). |
-| `org.freedesktop.DBus.Error.Failed` | Missing daemon-stamped unique sender name, or any trust/helper/internal error without a custom mapping above (including `trust_unknown_phone`, `trust_rejected`, `helper_rejected`, `helper_unavailable`, and `trust_store_not_durable` outside `ConfirmPhonePairing`). |
+| `org.freedesktop.DBus.Error.Failed` | Missing daemon-stamped unique sender name, a failed peer-identity lookup on the session bus during `RegisterConsumer` or `admit()` UID lookup (timeout/transport error; emits `DiagnosticEvent("warning", "peer_lookup_failed", 0)`, fails closed and retryable, distinct from `Error.PeerUnauthorized`; forged replies followed by a timeout still return `Error.PeerUnauthorized`, and a failed owner lookup for an already-registered consumer in `require_consumer()` tears down registration and returns `Error.ConsumerRejected`), or any trust/helper/internal error without a custom mapping above (including `trust_unknown_phone`, `trust_rejected`, `helper_rejected`, `helper_unavailable`, and `trust_store_not_durable` outside `ConfirmPhonePairing`). |
 | `org.freedesktop.DBus.Error.UnknownObject` | Object path is not `/org/custom/AndroidAutoReceiver`. |
 | `org.freedesktop.DBus.Error.UnknownInterface` | Interface is not `org.custom.AndroidAutoReceiver*`, `Properties`, or `Introspectable`. |
 | `org.freedesktop.DBus.Error.UnknownMethod` | Unknown member name on the interface. |
@@ -974,7 +975,9 @@ On the packaged supervisor, a single consumer video connection remains open acro
 - **Touch limits and coordinate mapping:**
   - Both shipped receiver entry points advertise only `ButtonConfiguration` on the AAP input channel (`tools/wired-receiver/main.cpp`, `tools/wireless-receiver/ServiceDescription.hpp`), not a touchscreen descriptor.
   - `aa::input::InputService` (`src/input/InputService.cpp`) clamps incoming `TouchEvent` coordinates against a separate `aa::input::CapabilityDescriptor::touch_viewport()` defaulting to `1280x720` (`src/input/Capability.cpp`) — not `SetDisplayViewport` and not automatically the negotiated video stream dimensions.
-  - Map a pointer inside the displayed pane to pane pixels. Do not add `(left, top)`: the phone reads touch relative to its content area, not the full frame. For example, the first pixel of the right third of a 1280×720 stream is touch `(0, 0)`. A live A26 test on 2026-12-07 ignored taps that included the margin offset. Translate pane pixels to the input viewport before sending a `TouchEvent` by multiplying each axis by `input_extent / stream_extent` and rounding down. The reference display ignores new presses in the margins and clamps a drag at the pane edges.
+  - **The receiver scales, once (`1.24.0`, #486).** The phone reads touch in the pixels of the picture it is sending, so `aa::app::WiredSession` multiplies each axis by `stream_extent / input_extent` and rounds down before it sends any down, move or up, on USB and Wi-Fi. A 1280x720 stream changes nothing. The centre maps to the centre, and the last input pixel stays inside the stream: `(1279, 719)` becomes `(1918, 1078)` at 1920x1080. At 1080p on an A26 (USB, 2026-12-23), a tap in stream pixels opened the icon it was aimed at, while the same tap in 1280x720 pixels did nothing.
+  - The size is the one the phone selected for the stream that is running, never an earlier one. While no stream is running (before the phone starts one, and between a stop and the next start) the receiver refuses touches and sends nothing. It does not hold them back or replay them. If the phone changes size during a drag, the rest of the drag uses the new size.
+  - Map a pointer inside the displayed pane to pane pixels. Do not add `(left, top)`: the phone reads touch relative to its content area, not the full frame. For example, the first pixel of the right third of a 1280×720 stream is touch `(0, 0)`. A live A26 test on 2026-12-07 ignored taps that included the margin offset. Translate pane pixels to the input viewport before sending a `TouchEvent` by multiplying each axis by `input_extent / stream_extent` and rounding down, where `stream_extent` is the full selected stream size, not the pane. The receiver then undoes exactly that factor, so the phone gets the pane pixel back to within one input pixel and never one past the pane edge. Content margins therefore need no term in the receiver. The reference display ignores new presses in the margins and clamps a drag at the pane edges.
 
 ---
 
@@ -1115,7 +1118,7 @@ Only the uninstalled host fixture in `tests/managed_audio/main.cpp` implements t
 experiment. The production gate in [resource handoff §7](resource-handoff.md#7-migration-in-small-prs-p)
 still requires rows 8 and 10 (rows 2–7 and 9 have landed). The packaged receivers,
 their local focus policy, mixed Pulse output, frozen base capability map and
-production receiver `1.24.0` XML remain unchanged by this fixture.
+production receiver `1.25.0` XML remain unchanged by this fixture.
 The replay target has no audio router or output backend. It never falls back
 to Pulse, including on denial, socket failure or registration loss.
 
@@ -1407,7 +1410,7 @@ Items marked **Standalone** or **Managed** apply to that `resources.mode` only. 
 - [ ] Feature-detect `settings.apply_now` with `GetExtendedCapabilities` (`contract.semver` `1.10.0` or later). Offer one "Apply now" action after the user saves video or display settings, labelled with the cost from `apply_class`: `live` applies without interruption, `live_gap` (video path) briefly blanks the picture, `reconnect` restarts the phone session for about 4 s. Subscribe to `DiagnosticEvent` first, then call `ApplySettingsNow` once for all saved changes. On `applying` with `path` `switching` in `GetApplyStatus`, reopen the decoder at the next keyframe with the plan from `GetVideoSettings`, call `RequestIdrRecovery` and report the route with `ReportVideoPath`. Show the result from `settings_applied` / `settings_apply_partial` / `settings_apply_failed` or `GetApplyStatus`, including `partial` and `next_projection` for a path that waits for the next start.
 - [ ] Feature-detect `settings.runtime` with `GetExtendedCapabilities` (`contract.semver` `1.11.0` or later). Show `GetRuntimeSettings` in an advanced or service settings page, built from each row's `type`, `choices`, `min` and `max`, with `default` and `source`. Send `SetRuntimeSetting` only on user action, offer `ResetRuntimeSetting` per row, and label each change with `takes_effect`: `live` applies at once; for `next_session` or `next_projection`, offer the same "Apply now" action (a `reconnect` restart). Never expect audio settings here.
 - [ ] Feature-detect `video.settings`. Read `ListVideoOptions` and `GetVideoSettings`. Show the saved choice, the effective value, the timing and the recommendation reason. Send choices only on user action. The registered display applies the planned path at the next start and reports its actual path or failure. Keep video on the Unix socket.
-- [ ] Feature-detect `video.support` with `GetExtendedCapabilities` (`contract.semver` `1.24.0` or later). After each registration, and before `StartProjection`, call `ReportVideoSupport` with the result of the zero-copy probe for 1080p60, 720p30 and 480p30 H.264. Send the pane size with `SetDisplayViewport`. Implement the [automatic video](#automatic-video) fallback, and show `automatic.cause` in Settings. Until this is done `automatic` stays on software.
+- [ ] Feature-detect `video.support` with `GetExtendedCapabilities` (`contract.semver` `1.25.0` or later). After each registration, and before `StartProjection`, call `ReportVideoSupport` with the result of the zero-copy probe for 1080p60, 720p30 and 480p30 H.264. Send the pane size with `SetDisplayViewport`. Implement the [automatic video](#automatic-video) fallback, and show `automatic.cause` in Settings. Until this is done `automatic` stays on software.
 
 ### App-Host
 
