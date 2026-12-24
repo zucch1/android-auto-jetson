@@ -13,8 +13,6 @@ namespace aa::display::quick_video {
 
 namespace {
 
-using Clock = std::chrono::steady_clock;
-
 constexpr unsigned kMaxBlockedPasses = PassGate::kBlockedPasses * 32; // about 16 s at 60 Hz
 
 std::chrono::nanoseconds refresh_of(const QQuickWindow& window) {
@@ -31,8 +29,8 @@ struct PassGate::Pass {
     Clock::time_point rendered{}; // render thread
 };
 
-PassGate::PassGate(QQuickWindow* window, std::function<void()> opened)
-    : window_(window), opened_(std::move(opened)), pass_(std::make_shared<Pass>()) {
+PassGate::PassGate(QQuickWindow* window, std::function<void()> opened, std::function<Clock::time_point()> now)
+    : window_(window), opened_(std::move(opened)), now_(std::move(now)), pass_(std::make_shared<Pass>()) {
     pass_->refresh_ns = refresh_of(*window).count();
     window->installEventFilter(this);
     // The GUI thread is still waiting for the sync when beforeFrameBegin is
@@ -43,13 +41,13 @@ PassGate::PassGate(QQuickWindow* window, std::function<void()> opened)
         pass->in_flight = true;
     }, Qt::DirectConnection);
     rendered_ = connect(window, &QQuickWindow::afterRendering, window,
-                        [pass = pass_] { pass->rendered = Clock::now(); }, Qt::DirectConnection);
+                        [now = now_, pass = pass_] { pass->rendered = now(); }, Qt::DirectConnection);
     end_ = connect(window, &QQuickWindow::afterFrameEnd, window,
-                   [window, gate = QPointer<PassGate>{this}, pass = pass_] {
+                   [window, gate = QPointer<PassGate>{this}, now = now_, pass = pass_] {
         // A full queue blocks for what is left of the refresh: often not much
         // of it. A free one took 0.8 ms on the measured driver.
         const bool blocked = pass->rendered != Clock::time_point{}
-            && Clock::now() - pass->rendered > std::chrono::nanoseconds{pass->refresh_ns / 8};
+            && now() - pass->rendered > std::chrono::nanoseconds{pass->refresh_ns / 8};
         pass->in_flight = false;
         // The gate can go while its window renders: only the GUI thread looks.
         QMetaObject::invokeMethod(window, [gate, blocked] {
@@ -69,8 +67,8 @@ PassGate::~PassGate() {
 
 bool PassGate::closed() const { return pass_->in_flight || drain_.isActive(); }
 
-bool PassGate::picture(bool replaced) {
-    if (replaced) {
+bool PassGate::picture() {
+    if (drain_.isActive() && now_() >= drain_until_) {
         drain_.stop();
     }
     if (closed()) {
@@ -91,8 +89,8 @@ bool PassGate::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void PassGate::pass_ended(bool blocked) {
-    if (!window_) {
-        return;
+    if (!window_ || drain_.isActive()) {
+        return; // a pass Qt made on its own (an expose) says nothing about the drain
     }
     const auto refresh = refresh_of(*window_);
     pass_->refresh_ns = refresh.count();
@@ -102,9 +100,12 @@ void PassGate::pass_ended(bool blocked) {
     // A pass that ends just before the refresh hardly blocks even when the
     // queue is full, so one free swap does not start the count again.
     blocked_ = blocked ? blocked_ + 1 : blocked_ - std::min(blocked_, 2U);
-    if (blocked_ >= limit_) {
+    // Not under a pass that began before this was delivered: its end drains
+    // instead, so the next pass to end is always one that began after the drain.
+    if (blocked_ >= limit_ && !pass_->in_flight) {
         blocked_ = 0;
         drained_ = true;
+        drain_until_ = now_() + refresh;
         drain_.start(std::chrono::ceil<std::chrono::milliseconds>(2 * refresh));
         return;
     }

@@ -350,9 +350,8 @@ std::uint64_t VideoItem::publish(const consumer::DecodedFrame& frame) {
         if (frame.gpu) {
             // A picture handed over during a pass can still join it: asking
             // for another one then would redraw it and cost a refresh (#490).
-            const bool replaced = zero_copy_->presenter().picture_pending();
             publication = zero_copy_->presenter().publish(*frame.gpu);
-            if (!gate_ || gate_->picture(replaced)) { update(); }
+            if (!gate_ || gate_->picture()) { update(); }
         }
         return publication;
     }

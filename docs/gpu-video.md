@@ -927,10 +927,11 @@ with the pacing logs off (the default) no output of the receiver or the display 
   - While pictures flow, the HUD's 500 ms refresh is drawn with the next picture. On its own it took two refreshes a
     second, more than 60 Hz has at 60 pictures a second.
   - A swap queue that has filled does not drain at one picture per refresh, and shows every later picture up to two
-    refreshes later in the simulated screen. After about half a second of mostly blocked swaps, passes stop until a
-    newer picture replaces the waiting one, for two refreshes at most. That costs one picture. If the next swap still
-    blocks, the next try waits twice as long, up to about 16 s.
-  - No picture waits otherwise, and no queue is added. `gpu_upload` shares the window code but not the gate.
+    refreshes later in the simulated screen. After about half a second of mostly blocked swaps, passes stop for
+    one refresh and until the next picture after it, two refreshes at most. The newest picture is then drawn; the one
+    or two it replaced are the cost. If the first pass after that still blocks, the next try waits twice as long, up
+    to about 16 s.
+  - No picture is held otherwise, and no queue is added. `gpu_upload` shares the window code but not the gate.
 - **Opt-in, isolated evidence.** `AA_RECEIVER_PACING_LOG=PATH` and `AA_DISPLAY_PACING_LOG=PATH` each open a separate
   file written by its own bounded ring and writer thread (`include/aa/diagnostics/PacingLog.hpp`). The hot path
   copies a small fixed record under a short lock, with no I/O, formatting or allocation, and never waits: a full

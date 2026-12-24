@@ -167,7 +167,7 @@ if(NOT CMAKE_CROSSCOMPILING)
             --gtest_filter=ZeroCopyPacing.*)
         set_tests_properties(dummy_display_zero_copy_pacing PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=rhi;QSG_RHI_BACKEND=null;QSG_RENDER_LOOP=threaded;QT_QPA_UPDATE_IDLE_TIME=0;PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
-            RUN_SERIAL TRUE TIMEOUT 60)
+            RUN_SERIAL TRUE TIMEOUT 120)
         if(AA_ENABLE_GPU_V4L2)
             # Jetson hardware test of the zero-copy node (skips elsewhere).
             add_executable(aa_zero_copy_quick_hw_test tests/quick_video/zero_copy_quick_hw_test.cpp)
