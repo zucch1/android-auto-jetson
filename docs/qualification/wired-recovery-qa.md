@@ -23,7 +23,8 @@ per-scenario recovery time and retry counts.
 
 ## Prerequisites (once per target)
 
-1. Task-29 udev policy installed: `sudo -n bash tools/usb-policy/install.sh`
+1. Task-29 udev policy installed, by the Debian package or by
+   `sudo -n bash tools/usb-policy/install.sh`
    (verify installation at run time; historical installation state is not proof).
 2. Approved phone on the qualified port (default `1-2.1`), phone mode before the
    AOA switch, and the approved-phone trust store loaded (task 27).
@@ -42,7 +43,8 @@ From the development checkout (bounded ssh, fail-closed), first create a private
 durable evidence directory outside disposable worktrees. Use its absolute path
 as `CAPTURE_DIR`. Retain sanitized results and command logs there with SHA-256
 hashes. Set `AA_TARGET_PHONE_STORE` to the absolute path of the approved-phone
-store on the Jetson.
+store on the Jetson. Set `AA_DISPLAY` (default `:1`) and `AA_XAUTHORITY` to the
+target's desktop session.
 
 `--out` is required, including for readiness-only runs. A bare invocation exits
 with usage status 2 and never writes a default result under `/tmp`.
@@ -118,12 +120,24 @@ normal operation.
     probe and contain an integer counter strictly greater than that baseline,
     greater than zero, with JSON boolean `render_ok: true`; unchanged counters,
     negative values, numeric prefixes, and non-integer values cannot pass;
-  - **successful audio pump**: BOTH `audio_chunks` and `media_timing` records
+  - **successful audio pump**: an `audio_write_completed` record with a playback
+    time (`presented_ns`), emitted after the disturbance, or BOTH `audio_chunks` and `media_timing` records
     in the post-disturbance byte window. The current receiver emits
     `audio_chunks` only after a successful pump writes frames; timing alone
     can also appear at final flush after a failed pump and cannot pass;
   - **delivered input**: an `input_forwarded` record with `"ok":"true"` - the
     bare event is not proof (`"ok":"false"` means the send failed).
+
+  Each scenario starts after 12 s of undisturbed projection (`SETTLE_MS`). For
+  about 10 s after it enters accessory mode, Android ignores a brief USB
+  disconnect (#505), so an earlier disturbance would measure that phone state.
+  The wait is outside the recovery budget.
+
+  Locking the phone does not have to interrupt projection. When the receiver
+  reports no dip, `phone_lock_unlock` passes with `phone_slept+frames+pump+input`:
+  the phone itself reported its screen off (`mWakefulness`), and pictures, sound
+  and input were delivered after the unlock. A phone that never slept is
+  `BLOCKED`.
 
   `GetState=projecting` with no media is NON-PASS
   (`no_media_evidence_after_recovery`). `unknown_phone` likewise requires an

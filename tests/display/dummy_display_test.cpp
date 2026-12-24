@@ -1583,6 +1583,7 @@ DisplayConfig test_config(const std::string& consumer_suffix) {
     config.consumer_name = BusName{"org.custom.DummyDisplayTest" + consumer_suffix};
     config.viewport = Viewport{1280, 720, 160};
     config.caps = kCaps;
+    config.video_connect_budget = aa::core::Milliseconds{50};
     return config;
 }
 
@@ -4755,6 +4756,47 @@ TEST(DummyDisplayStartupReadiness, DecoderFailureRejectsBeforeAnyAcceptedVideoCo
     EXPECT_FALSE(controller.value().helper_started());
     ::pollfd descriptor{server.value().native_handle(), POLLIN, 0};
     EXPECT_EQ(::poll(&descriptor, 1, 150), 0);
+}
+
+TEST(DummyDisplayStartupReadiness, WaitsForAVideoSocketThatOpensAfterTheStartReply) {
+    // Given: a receiver that answers StartProjection before it listens
+    OwnedRuntime runtime;
+    ASSERT_FALSE(runtime.path().empty());
+    const auto socket = aa::ipc::video_socket_path_in(runtime.path());
+    ScriptedReceiver::Script script{};
+    script["StartProjection"] = {ScriptedReply{.kind = ScriptedReply::Kind::ok}};
+    script["StopProjection"] = {ScriptedReply{.kind = ScriptedReply::Kind::ok}};
+    auto receiver = ScriptedReceiver::start(script);
+    ASSERT_NE(receiver, nullptr);
+    auto client = ControlBusClient::connect();
+    ASSERT_TRUE(client.has_value());
+    int opens = 0, closes = 0, submits = 0, eofs = 0;
+    auto factory = [&](const aa::consumer::DecodeConfig&) -> aa::core::Result<std::unique_ptr<DecodeSession>> {
+        ++opens;
+        return std::unique_ptr<DecodeSession>(std::make_unique<RecordingSession>(&opens, &closes, &submits, &eofs));
+    };
+    RecordingFrameTarget frames;
+    auto config = test_config("LateVideoSocket");
+    config.video_connect_budget = aa::core::Milliseconds{5000};
+    auto controller = DisplayController::attach(
+        DisplayController::Deps{client.value(), factory, frames}, config);
+    ASSERT_TRUE(controller.has_value());
+
+    // When: the socket appears 200 ms after the start request
+    bool accepted = false;
+    std::jthread late([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        auto server = aa::ipc::VideoServer::listen(socket, aa::ipc::VideoServerOptions{{}, aa::ipc::current_uid()});
+        if (server) accepted = server.value().accept_consumer(aa::core::Milliseconds{5000}).has_value();
+    });
+    const auto started = controller.value().start_projection(socket);
+    late.join();
+
+    // Then: the same start succeeds, without a stop that would end the phone session
+    EXPECT_TRUE(started.has_value());
+    EXPECT_TRUE(accepted);
+    EXPECT_EQ(controller.value().state(), DisplayState::projecting);
+    EXPECT_EQ(receiver->count_calls("StopProjection"), 0U);
 }
 
 TEST(DummyDisplayStartupReadiness, ConnectFailureClosesHelperExactlyOnceAndRollsBack) {

@@ -131,6 +131,10 @@ struct DisplayConfig final {
     // The reference display returns restart_required when the replaced
     // session's teardown did not finish (review of #366).
     std::function<core::Result<void>()> after_decoder_replaced{};
+    // How long start_projection() keeps trying to reach the video socket. The
+    // receiver answers StartProjection before it listens, and the wired one
+    // accepts only after it has opened the phone link (2 to 3 s on a restart).
+    core::Milliseconds video_connect_budget{5000};
 };
 
 // Dummy display consumer (task 24). Projection control ALWAYS travels the

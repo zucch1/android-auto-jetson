@@ -3,7 +3,9 @@
 #include <aa/ipc/IdrRecovery.hpp>
 
 #include "PresentationDeadlines.hpp"
+#include <chrono>
 #include <utility>
+#include <thread>
 
 namespace aa::display {
 
@@ -369,8 +371,19 @@ core::Result<void> DisplayController::start_projection(const ipc::VideoSocketPat
         }
         session = std::move(opened.value());
     }
-    auto connected = ipc::connect_video_consumer(
-        video_socket, ipc::VideoClientOptions{{.presentation_deadlines = true}, ipc::current_uid(), Milliseconds{5000}});
+    const auto budget = std::chrono::milliseconds{impl_->config.video_connect_budget.count};
+    const auto give_up = std::chrono::steady_clock::now() + budget;
+    const auto connect = [&] {
+        return ipc::connect_video_consumer(
+            video_socket, ipc::VideoClientOptions{{.presentation_deadlines = true}, ipc::current_uid(), Milliseconds{5000}});
+    };
+    auto connected = connect();
+    while (!connected && (connected.error().code() == ErrorCode::transport_unavailable ||
+                          connected.error().code() == ErrorCode::timeout) &&
+           std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        connected = connect();
+    }
     if (!connected && connected.error().code() == ErrorCode::transport_closed) {
         // A pre-1.18 receiver closes after reading the opt-in. Retry the
         // handshake once with the legacy offer, keeping the same session.

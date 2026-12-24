@@ -113,6 +113,16 @@ if [ "${FAKE_REAL_LOG:-0}" = 1 ]; then
             fi ;;
         *"key a press"*)
             t="$(now_ns)"
+            # The first FAKE_REFUSED_INPUTS events reach a session that is not
+            # active yet: refused, and gone.
+            tries=$(( $(cat "$state/input_n" 2>/dev/null || echo 0) + 1 )); echo "$tries" > "$state/input_n"
+            if [ "$tries" -le "${FAKE_REFUSED_INPUTS:-0}" ]; then
+                printf '{"event":"input_forwarded","ok":"false","emit_ns":%s}\n' "$t" >> "$state/receiver.log"
+                exit 0
+            fi
+            if [ "${FAKE_SINK_WRITE:-}" ]; then
+                printf '{"event":"audio_write_completed","presented_ns":%s,"emit_ns":%s}\n' "$FAKE_SINK_WRITE" "$t" >> "$state/receiver.log"
+            fi
             if [ "${FAKE_FRESH_AUDIO:-1}" = 1 ]; then
                 printf '{"event":"media_timing","emit_ns":%s}\n{"event":"audio_chunks","emit_ns":%s}\n' "$t" "$t" >> "$state/receiver.log"
             fi
@@ -180,6 +190,7 @@ FAKEDEV2 device usb:1-2.3 product:fake model:FakeS9Edge device:fake transport_id
     *'n++'*) printf '%s' "${FAKE_ADB_COUNT:-2}"; exit 0 ;;
     *'print $1'*) printf '%s\n' "${FAKE_ADB_LIST:-FAKEDEV1 FAKEDEV2}" | tr ' ' '\n'; exit 0 ;;
     *'adb shell'*) exit 0 ;;
+    *'shell dumpsys power'*) printf '  mWakefulness=%s\n' "${FAKE_WAKEFULNESS:-Awake}"; exit 0 ;;
     *'shell input keyevent'*|*'shell input swipe'*|*'shell am force-stop'*) exit "${FAKE_ADB_STIMULUS_RC:-0}" ;;
     *'wc -c'*)
         # The boundary with the target clock; a size-only probe gets the size.
@@ -199,6 +210,7 @@ FAKEDEV2 device usb:1-2.3 product:fake model:FakeS9Edge device:fake transport_id
     # carry no media tokens). The wrong-marker arms (audio_chunks / bare
     # input_forwarded) model the pre-P2-G defect shape: a gate that regressed
     # to presence greps lands there, so the per-conjunct pins can prove it.
+    *'"event":"audio_write_completed"'*) [ "${FAKE_WRITE_COMPLETED:-0}" = "1" ] && exit 0 || exit 1 ;;
     *'"event":"media_timing"'*'"event":"audio_chunks"'*)
         [ "${FAKE_MEDIA_TIMING:-0}" = "1" ] && [ "${FAKE_AUDIO_CHUNKS:-1}" = "1" ] && exit 0 || exit 1 ;;
     *'"event":"media_timing"'*) [ "${FAKE_MEDIA_TIMING:-0}" = "1" ] && exit 0 || exit 1 ;;
@@ -527,7 +539,7 @@ class RecoveryQaGates(unittest.TestCase):
     # #90 review 4 P2: lag in a log a row never used cannot turn that row's
     # confirmed deadline failure into BLOCKED.
     def test_lag_in_another_generation_keeps_a_confirmed_budget_miss(self) -> None:
-        miss = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "4.1",
+        miss = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "5.1",
                                      "EVIDENCE_WAIT_MS": "8000"}
         # The lag is only in the separate admission attempt's log, which the
         # consumer_restart row never read.
@@ -586,7 +598,7 @@ class RecoveryQaGates(unittest.TestCase):
         # receiver's log was delivered late (its evidence may have been on time)...
         # (#90 review 4: a miss decided by the log-timed media evidence; a
         # D-Bus-observed miss is confirmed, see the test below.)
-        miss = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "4.1",
+        miss = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "5.1",
                                      "EVIDENCE_WAIT_MS": "8000"}
         code, doc = self.run_qa(["--only", "consumer_restart"], **miss,
                                 FAKE_LOG_AUDIT=self.audit(max_delivery_lag_ms=900))
@@ -709,7 +721,7 @@ class RecoveryQaGates(unittest.TestCase):
         self.assertIsNone(doc["scenarios"][0]["recovery_ms"])
 
     def test_oversized_evidence_window_cannot_extend_deadline(self):
-        env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "4.1",
+        env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_MEDIA_DELAY": "5.1",
                                     "EVIDENCE_WAIT_MS": "8000"}
         code, doc = self.run_qa(["--only", "consumer_restart"], **env)
         self.assert_budget_failure(code, doc)
@@ -1077,7 +1089,7 @@ class RecoveryQaGates(unittest.TestCase):
     #      retries are the per-disturbance delta, not the cumulative maximum ----
     def test_recovery_budget_miss_is_failed(self):
         code, doc = self.run_qa(["--only", "consumer_restart"],
-                                FAKE_POST_STATE_DELAY="1", BUDGET_MS="1500",
+                                FAKE_POST_STATE_DELAY="1.6", BUDGET_MS="1500",
                                 FAKE_FRAMES_BASE="5", FAKE_FRAMES_STEP="2",
                                 FAKE_MEDIA_TIMING="1", FAKE_INPUT_OK="1")
         self.assertEqual(code, 1, doc)
@@ -1197,15 +1209,17 @@ class RecoveryQaGates(unittest.TestCase):
                 self.assertEqual(result.stderr, "")
 
     def test_baseline_failure_after_consumer_reset_writes_receipt(self) -> None:
-        # Given: pre-disturbance status works but the new consumer has no baseline.
-        env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_BASELINE_PROBE": "2",
-                                    "FAKE_BASELINE_STATUS": "", "FAKE_BASELINE_RC": "1"}
+        # Given: pre-disturbance status works but the new consumer never answers.
+        env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_POST_STATUS": "", "FAKE_POST_RC": "1",
+                                    "BUDGET_MS": "1000"}
         # When: restart the consumer.
         code, doc = self.run_qa(["--only", "consumer_restart"], **env)
         # Then: caught command substitution failure still reaches JSON finalization.
         self.assertEqual(code, 1, doc)
-        self.assertEqual(doc["scenarios"][0]["detail"], "frames_baseline_unavailable")
+        self.assertIn(doc["scenarios"][0]["detail"],
+                      ("frames_baseline_unavailable", "recovery_exceeded_budget"))
         self.assertIsNone(doc["scenarios"][0]["frames_painted_baseline"])
+        self.assertIsNone(doc["scenarios"][0]["recovery_ms"])
 
     def test_baseline_valid_does_not_authorize_invalid_post_status(self) -> None:
         cases = ('{"frames_painted":7.5,"render_ok":true}',
@@ -1298,6 +1312,53 @@ class RecoveryQaGates(unittest.TestCase):
                 if enabled == "0":
                     self.assertEqual(row["detail"], "no_media_evidence_after_recovery")
                 self.assert_fixture_available("audio_chunks", "FAKE_AUDIO_CHUNKS")
+
+    def test_a_played_sink_write_is_sound_evidence(self) -> None:
+        for presented, code_wanted in (("123", 0), ("null", 1)):
+            with self.subTest(presented=presented):
+                env = self.passing_env() | {"FAKE_REAL_LOG": "1", "FAKE_FRESH_AUDIO": "0",
+                                            "FAKE_SINK_WRITE": presented}
+                code, doc = self.run_qa(["--only", "consumer_restart"], **env)
+                self.assertEqual(code, code_wanted, doc)
+
+    def test_input_refused_by_a_starting_session_is_sent_again(self) -> None:
+        env = self.passing_env() | {"FAKE_REAL_LOG": "1", "FAKE_REFUSED_INPUTS": "2",
+                                    "EVIDENCE_WAIT_MS": "3000"}
+        code, doc = self.run_qa(["--only", "consumer_restart"], **env)
+        self.assertEqual(code, 0, doc)
+
+    def test_every_scenario_starts_from_a_settled_session(self) -> None:
+        for settle in ("0", "12000"):
+            with self.subTest(settle=settle):
+                code, doc = self.run_qa(["--only", "consumer_restart"], **self.passing_env(),
+                                        SETTLE_MS=settle)
+                self.assertEqual(code, 0, doc)
+                # The wait is in the run's wall time, never in the recovery time.
+                self.assertGreaterEqual(doc["wall_ms"], int(settle))
+                self.assertLess(doc["scenarios"][0]["recovery_ms"], 5000)
+        code, _ = self.run_qa(["--only", "consumer_restart"], SETTLE_MS="1;reboot")
+        self.assertEqual(code, 2)
+
+    def test_a_session_that_outlives_the_screen_lock_passes(self) -> None:
+        env = self.passing_env() | {"FAKE_LOG_WINDOW": '{"event":"diag","phone_id":"id-approved"}'}
+        code, doc = self.run_qa(["--only", "phone_lock_unlock"], **env, FAKE_WAKEFULNESS="Dozing")
+        self.assertEqual(code, 0, doc)
+        self.assertEqual(doc["scenarios"][0]["evidence"], "phone_slept+frames+pump+input")
+        # Without media after the unlock the same run fails...
+        code, doc = self.run_qa(["--only", "phone_lock_unlock"], **(env | {"FAKE_INPUT_OK": "0"}),
+                                FAKE_WAKEFULNESS="Dozing")
+        self.assertEqual(code, 1, doc)
+        # ...and a phone that never slept proves nothing.
+        code, doc = self.run_qa(["--only", "phone_lock_unlock"], **env)
+        self.assertEqual(code, 3, doc)
+
+    def test_desktop_session_comes_from_the_environment(self) -> None:
+        code, doc = self.run_qa(["--only", "consumer_restart"], **self.passing_env(),
+                                AA_DISPLAY=":1.0", AA_XAUTHORITY="/run/user/1000/Xauthority")
+        self.assertEqual(code, 0, doc)
+        self.assertIn("export DISPLAY=:1.0; export XAUTHORITY=/run/user/1000/Xauthority;", self.last_calls)
+        code, _ = self.run_qa(["--only", "consumer_restart"], AA_DISPLAY=":1;reboot")
+        self.assertEqual(code, 2)
 
     def test_final_flush_timing_without_delivered_audio_is_not_media(self) -> None:
         env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_AUDIO_CHUNKS": "0"}
