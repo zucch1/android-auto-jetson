@@ -38,6 +38,8 @@ struct EligibilityFixture {
     std::atomic<bool> helper_live{true};
     std::atomic<bool> stalled{false};
     std::atomic<bool> slow_refresh{false};
+    std::atomic<bool> refresh_wait{false};
+    std::atomic<unsigned> refreshes{};
     std::atomic<bool> moderate_refresh{false}, moderate_ops{false};
     std::atomic<bool> slow_setup{false};
     std::atomic<bool> early_sample{false};
@@ -69,7 +71,8 @@ struct EligibilityFixture {
             auto observed = peer; observed.handle = observed_handle.load();
             const bool live_at_start = helper_live.load();
             const bool delayed = stalled.load();
-            if (!initial) sampled = true;
+            if (!initial) { sampled = true; ++refreshes; }
+            while (!initial && refresh_wait.load()) std::this_thread::yield();
             if (initial && slow_setup.load()) std::this_thread::sleep_for(1100ms);
             if (delayed) std::this_thread::sleep_for(1200ms);
             if (!initial && slow_refresh.load()) std::this_thread::sleep_for(850ms);
@@ -106,7 +109,7 @@ struct EligibilityFixture {
     explicit EligibilityFixture(aa::app::HandoffTiming bounds = {}) : timing(bounds) {
         trust.set(identity, aa::trust::Decision::approved);
     }
-    ~EligibilityFixture() { authorize_wait = false; deny_wait = false; }
+    ~EligibilityFixture() { authorize_wait = false; deny_wait = false; refresh_wait = false; }
     bool eventually(const std::function<bool()>& predicate, std::chrono::milliseconds budget = 500ms,
                     bool active = false) {
         const auto until = real_eligibility_now() + budget;
@@ -243,6 +246,48 @@ TEST(WirelessEligibility, SlowHealthyLateSamplingCannotExtendConservativeEvidenc
     f.slow_refresh = true;
     EXPECT_TRUE(f.eventually([&] { return !f.listening; }, 1s));
 }
+// #481: once authorized, one refresh starts 400 ms after the previous request started. The clock
+// is virtual, so these bounds do not depend on the host's speed.
+TEST(WirelessEligibility, AuthorizedRefreshIsPacedFromTheStartOfThePreviousRequest) {
+    EligibilityFixture f;
+    VirtualClock clock;
+    f.start();
+    // Establishment and confirmation complete without any pause.
+    ASSERT_TRUE(f.eventually([&] { return f.coordinator.admitting(); }));
+    ASSERT_TRUE(f.confirm());
+    const auto established = f.refreshes.load();
+    for (unsigned cycle = 0; cycle < 5; ++cycle) {
+        EXPECT_FALSE(f.eventually([&] { return f.refreshes.load() > established + cycle; }, 30ms));
+        clock.advance(399ms);
+        EXPECT_FALSE(f.eventually([&] { return f.refreshes.load() > established + cycle; }, 30ms));
+        clock.advance(1ms);
+        ASSERT_TRUE(f.eventually([&] { return f.refreshes.load() > established + cycle; }));
+        ASSERT_TRUE(f.coordinator.valid_session());
+    }
+    EXPECT_EQ(f.refreshes.load(), established + 5);
+}
+void paced_refresh_margin(std::chrono::milliseconds duration, bool survives) {
+    EligibilityFixture f;
+    VirtualClock clock;
+    f.start();
+    ASSERT_TRUE(f.eventually([&] { return f.coordinator.admitting(); }));
+    const auto established = f.refreshes.load();
+    f.refresh_wait = true;
+    ASSERT_FALSE(f.eventually([&] { return f.refreshes.load() > established; }, 30ms));
+    clock.advance(400ms);
+    ASSERT_TRUE(f.eventually([&] { return f.refreshes.load() > established; }));
+    clock.advance(duration);
+    f.coordinator.tick();
+    EXPECT_EQ(f.coordinator.valid_session(), survives);
+    EXPECT_EQ(f.listening, survives);
+    f.refresh_wait = false;
+    if (!survives) return;
+    // It took longer than the period, so the next one starts as soon as it returns.
+    ASSERT_TRUE(f.eventually([&] { return f.refreshes.load() > established + 1; }));
+    EXPECT_TRUE(f.coordinator.valid_session());
+}
+TEST(WirelessEligibility, PacedRefreshHas550MsToFinish) { paced_refresh_margin(549ms, true); }
+TEST(WirelessEligibility, PacedRefreshSlowerThanItsMarginRetires) { paced_refresh_margin(550ms, false); }
 TEST(WirelessEligibility, HealthyEstablishmentMayExceedOneSecond) {
     EligibilityFixture f;
     f.slow_setup = true;

@@ -1083,6 +1083,45 @@ TEST_F(NmDaemon, UnexpectedChannelSwitchEvictsActiveAp) {
     start(); acquire(); ASSERT_TRUE(state(State::active)); boundary->wrong_channel = true;
     ASSERT_TRUE(state(State::unavailable)); ASSERT_TRUE(eventually([this] { return !boundary->table && !nm->active_now; }));
 }
+// #481: `radios` counts `iw dev <if> info`. Upper bounds only, so a loaded host cannot fail them.
+TEST_F(NmDaemon, HeldApIsCheckedOnAClockAndStillRollsBackPromptly) {
+    const Policy policy{"wlan-test", "US", 5277, (directory / "state").string(), ::getuid()};
+    Backend backend{policy, address, private_commands((directory / "commands").string())};
+    ASSERT_TRUE(backend.apply(Action::acquire_ap, 36));
+    ASSERT_TRUE(eventually([&] { return backend.apply(Action::ap_status, 0).value() == State::active; }));
+    auto before = boundary->radios.load();
+    std::this_thread::sleep_for(2s);
+    // At most 5 health passes and 3 regulatory passes of two; every sweep would make about 20.
+    EXPECT_LE(boundary->radios - before, 11);
+    // Each refresh keeps its three checks and adds no pass of its own.
+    before = boundary->radios.load();
+    const auto began = Clock::now();
+    for (int i = 0; i < 10; ++i) {
+        const auto snapshot = backend.ap_snapshot(); ASSERT_TRUE(snapshot);
+        ASSERT_TRUE(backend.snapshot_current(snapshot.value().generation));
+    }
+    const auto seconds = static_cast<int>(std::chrono::ceil<std::chrono::seconds>(Clock::now() - began).count());
+    EXPECT_GE(boundary->radios - before, 30);
+    EXPECT_LE(boundary->radios - before, 30 + 4 * (seconds + 1));
+    boundary->wrong_channel = true;
+    EXPECT_TRUE(eventually([&] { return backend.apply(Action::ap_status, 0).value() == State::unavailable; }, 1000ms));
+    EXPECT_TRUE(eventually([&] { return !nm->active_now && !boundary->table; }));
+}
+TEST_F(NmDaemon, RefreshesDoNotPostponeTheRegulatoryCheck) {
+    const Policy policy{"wlan-test", "US", 5277, (directory / "state").string(), ::getuid()};
+    Backend backend{policy, address, private_commands((directory / "commands").string())};
+    ASSERT_TRUE(backend.apply(Action::acquire_ap, 36));
+    ASSERT_TRUE(eventually([&] { return backend.apply(Action::ap_status, 0).value() == State::active; }));
+    const auto lost = [&] {
+        if (const auto snapshot = backend.ap_snapshot()) (void)backend.snapshot_current(snapshot.value().generation);
+        return backend.apply(Action::ap_status, 0).value() != State::active;
+    };
+    // Outlast the check due at activation, so only a later periodic one can see the change.
+    ASSERT_FALSE(eventually(lost, 500ms));
+    boundary->country = false;
+    EXPECT_TRUE(eventually(lost));
+    EXPECT_TRUE(eventually([&] { return !nm->active_now && !boundary->table; }));
+}
 TEST_F(NmDaemon, FailedActivationRollsBackRules) {
     nm->deny = true; start(); acquire(); ASSERT_TRUE(state(State::unavailable));
     EXPECT_EQ(nm->starts, 1); ASSERT_TRUE(eventually([this] { return !boundary->table; }));
