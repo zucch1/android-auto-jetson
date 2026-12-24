@@ -936,9 +936,9 @@ by name.
 The worst case is the sum of those, 142 s on a signal. The script prints it
 with `--worst-case ACK APPEAR`, run locally. The launcher bounds the stop's
 ssh at that plus `REMOTE_STOP_SSH_MARGIN_S` (15 s: the 10 s connect timeout
-plus 5 s), so its limit is strictly larger (157 s). The chain's 560 s grace
+plus 5 s), so its limit is strictly larger (157 s). The chain's 480 s grace
 (`STOP_GRACE_S`) covers that 157 s remote stop plus up to 300 s of two-hour
-log export, up to 60 s to move unexported logs out of RAM, and SSH kill graces.
+log export and SSH kill graces.
 
 A media-stop attempt is a force-stop, a `pidof` that finds no player, and a
 second one `MEDIA_SETTLE_S` (2 s) later: an `am start` already delivered to
@@ -1205,9 +1205,10 @@ sending, or the link died.
   target's available memory must hold 256 MiB plus 200 KiB per second of stage
   (about 1.6 GiB for two hours, which writes about 0.6 GB). Otherwise the stage is
   BLOCKED `live_log_ram_unavailable`.
-- If the export fails or the stop is unconfirmed, the launcher moves the logs to
-  `/tmp/aa-perf-run-<random>-logs` on the target and prints that path. If it
-  cannot reach the target, it says the logs may still hold RAM.
+- If the export fails or the stop is unconfirmed, the logs stay in `/dev/shm`
+  and hold RAM until you remove them or the target reboots. The launcher prints
+  the host and path, the usual size, and the commands to save and remove them.
+  Make sure the receiver and display have stopped first.
 - A target reboot during a stage loses that stage's logs.
 - A direct `aa_projection_collect.py` run logs to its `--state-dir`. Give it a
   directory under `/dev/shm` and move it afterwards.

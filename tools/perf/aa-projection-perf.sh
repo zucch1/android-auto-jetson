@@ -716,8 +716,6 @@ blocked_type=""
 run_id="$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
 RUN_FILE="/tmp/aa-perf-run-${run_id}"
 REMOTE_STATE="${LIVE_LOG_ROOT}/aa-perf-run-${run_id}-logs"
-# Where logs that could not be exported and retired are moved, out of RAM.
-SPILL_STATE="${RUN_FILE}-logs"
 RUN_LOGS_OUT="${SOAK_STATE_DIR:-${OUT%.json}-${run_id}-logs}"
 REMOTE_STOP_ACK_S="${AA_REMOTE_STOP_ACK_S:-30}"
 # The stop's ssh is bounded strictly above the script's own worst case
@@ -725,7 +723,6 @@ REMOTE_STOP_ACK_S="${AA_REMOTE_STOP_ACK_S:-30}"
 # restore budget + report), by the ssh connect timeout (10 s) plus 5 s.
 REMOTE_STOP_SSH_MARGIN_S=15
 RUN_LOG_SSH_TIMEOUT_S=300
-LOG_SPILL_SSH_TIMEOUT_S=60
 # The ssh calls are hard-bounded: TERM at their limit, KILL this much later.
 SSH_KILL_GRACE_S=5
 remote_stop_line="" remote_stop_rc=0
@@ -745,19 +742,15 @@ remote_stop() {
     echo "$remote_stop_line" >&2
     ((remote_stop_rc == 0)) || echo "remote cleanup: the remote stop reported a failure (rc ${remote_stop_rc})" >&2
 }
-# spill_run_logs: move logs still on the target from RAM to its disk, so a
-# failed export or an unconfirmed stop does not hold the memory. The move only
-# removes the RAM copy once the disk copy is complete.
-spill_run_logs() {
-    local out="$BUFFER/log-spill.out"
-    timeout -k "$SSH_KILL_GRACE_S" "$LOG_SPILL_SSH_TIMEOUT_S" ssh "${SSH_OPTS[@]}" "$HOST" \
-        "if test -d '${REMOTE_STATE}'; then mv -T -- '${REMOTE_STATE}' '${SPILL_STATE}' && echo moved; else echo absent; fi" \
-        >"$out" 2>/dev/null || true
-    if grep -qx moved "$out"; then
-        REMOTE_STATE="$SPILL_STATE"
-    elif ! grep -qx absent "$out"; then
-        echo "target logs may still hold RAM: move or remove ${HOST}:${REMOTE_STATE}" >&2
-    fi
+# report_logs_in_ram: the target's logs could not be exported or safely removed,
+# so they stay where they are. A surviving process may still be writing them, and
+# a copy to the target's disk could hang on the stall the RAM avoids (#90).
+report_logs_in_ram() {
+    echo "WARNING: logs left at ${HOST}:${REMOTE_STATE} hold the target's RAM until removed or a" \
+         "reboot (a full stage of this length usually writes about $((duration_secs / 12 + 1)) MB)." \
+         "Once the receiver and display have stopped, save them with:" \
+         "scp -rp '${HOST}:${REMOTE_STATE}' . ; then free the RAM with:" \
+         "ssh '${HOST}' rm -rf -- '${REMOTE_STATE}'" >&2
 }
 # Frame every file in the collector's flat state directory on one SSH stream.
 # Refuse unexpected entry types so nothing unexported can be retired.
@@ -765,8 +758,8 @@ save_run_logs() {
     local temporary rc=0 retire="true" sidecar=""
     if ! mkdir -p -- "$(dirname -- "$RUN_LOGS_OUT")" ||
        ! temporary="$(mktemp -d -- "${RUN_LOGS_OUT}.XXXXXX")"; then
-        spill_run_logs
         echo "run log export failed. Target logs preserved at ${HOST}:${REMOTE_STATE}" >&2
+        report_logs_in_ram
         return
     fi
     if [[ -z "${SOAK_STATE_DIR:-}" ]]; then
@@ -791,9 +784,6 @@ save_run_logs() {
          printf 'end\n' || exit 1
          IFS= read -r ack && [ \"\$ack\" = saved ] || exit 1
          ${retire}" || rc=$?
-    if ((rc != 0)) || [[ "$retire" == true ]]; then
-        spill_run_logs
-    fi
     if [[ ! -d "$temporary" ]]; then
         echo "run logs: ${RUN_LOGS_OUT}" >&2
     fi
@@ -808,6 +798,9 @@ save_run_logs() {
         fi
     elif [[ "$retire" == true ]]; then
         echo "target logs preserved at ${HOST}:${REMOTE_STATE} (stop unconfirmed)" >&2
+    fi
+    if ((rc != 0)) || [[ "$retire" == true ]]; then
+        report_logs_in_ram
     fi
     rm -rf -- "$temporary"
 }

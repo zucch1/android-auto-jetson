@@ -91,9 +91,8 @@ WATCH_PERIOD_S = 5
 # launcher's TERM handler stops the collector on the target over its own ssh,
 # bounded at aa_remote_stop.sh --worst-case 30 15 (142 s) plus its 15 s
 # connect margin: 157 s. It then has up to 300 s to export the two-hour run's logs.
-# Logs it could not export or retire then get up to 60 s to move out of the target's RAM.
-# Each SSH can take another 5 s to kill. The grace covers all three operations.
-STOP_GRACE_S = 560.0
+# Each SSH can take another 5 s to kill. The grace covers both operations.
+STOP_GRACE_S = 480.0
 COUNTER_FIRST_S = 120.0  # the first in-stage ERR sample (the receiver's stream exists by then)
 COUNTER_PERIOD_S = 300.0
 COUNTER_JOIN_S = 5.0

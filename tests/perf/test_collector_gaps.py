@@ -63,13 +63,16 @@ def progress_sample(second: int, av_pairs: int) -> Sample:
 def run_gap(*, jumps: tuple[tuple[float, float], ...] = ((5, 30),), mode: str = "healthy",
             duration: int = 10, stop_after: int | None = None, interval: int = 1,
             extra_stamps: tuple[int, ...] = (), silent_after: dict[str, int] | None = None,
-            display_crash_at: int | None = None) -> dict:
+            display_crash_at: int | None = None, log_root: Path | None = None,
+            disk_stall_at: int | None = None) -> dict:
     """Freeze collector sleeps while the receiver logs on its own clock.
 
     ``catchup`` holds the frozen window's lines in a userspace buffer until 0.5 s
     after the first post-gap sample. ``silence`` logs only the first and last
     seconds of that window. ``never`` stops logging at the gap. ``silent_after``
     ends one program's log (its name) after that second while the other goes on.
+    From ``disk_stall_at`` on, a display write to a log outside RAM (/dev/shm)
+    never lands; ``log_root`` is where the run's log directory is made.
     """
     clock = [0]
     prev_clock = [0]
@@ -91,6 +94,9 @@ def run_gap(*, jumps: tuple[tuple[float, float], ...] = ((5, 30),), mode: str = 
             processes[command[0]] = self
 
     def write(name: str, event: dict) -> None:
+        if (disk_stall_at is not None and name == "display" and clock[0] > disk_stall_at * NS
+                and not Path(logs[name].name).is_relative_to("/dev/shm")):
+            return
         logs[name].write(json.dumps(event) + "\n")
         logs[name].flush()
 
@@ -152,7 +158,7 @@ def run_gap(*, jumps: tuple[tuple[float, float], ...] = ((5, 30),), mode: str = 
         else:
             advance(clock[0] + round(seconds * NS))
 
-    with tempfile.TemporaryDirectory(prefix="perf-collector-gap-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="perf-collector-gap-", dir=log_root) as tmp:
         args = argparse.Namespace(receiver="receiver", display="display", port="fixture",
                                   no_display=False, duration_seconds=duration, interval=interval,
                                   startup_timeout_seconds=6, store=None, video_socket=None,
@@ -643,10 +649,13 @@ def launcher_state_dir() -> Path:
 
 
 def disk_stall_during_a_healthy_stage() -> None:
-    # 2026-12-23 (#90): the target's disk stalls at 5 s. A display log on that
-    # disk ends there, while the display paints and the receiver logs on.
-    on_disk = launcher_state_dir().parent != Path("/dev/shm")
-    capture = run_gap(jumps=(), duration=30, silent_after={"display": 5} if on_disk else None)
+    # 2026-12-23 (#90): the target's disk stalls at 5 s and blocks the display's
+    # log writer, while the display paints and the receiver logs on. With the
+    # logs on that disk the healthy run is lost...
+    on_disk = run_gap(jumps=(), duration=30, disk_stall_at=5, log_root=Path("/tmp"))
+    assert on_disk["projection_failure"].startswith("media_stalled:"), on_disk
+    # ...and where the launcher really puts them, the same stall does not reach them.
+    capture = run_gap(jumps=(), duration=30, disk_stall_at=5, log_root=launcher_state_dir().parent)
     assert capture["projection_failure"] is None, capture["projection_failure"]
     assert capture["display_survived"] and capture["active_projection_seconds"] >= 30, capture
 
