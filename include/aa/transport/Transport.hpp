@@ -47,6 +47,13 @@ public:
     virtual void set_io_checkpoint_interval(std::chrono::milliseconds interval) noexcept {
         (void)interval;
     }
+    // Opt-in: end the channel with transport_peer_silent once it has listened this long without
+    // one byte from the peer, in a receive or in a blocked send. No limit means never.
+    // False: this transport cannot, so its peer needs no pings from the session.
+    [[nodiscard]] virtual bool set_peer_silence_limit(std::optional<std::chrono::milliseconds> limit) noexcept {
+        (void)limit;
+        return false;
+    }
     virtual ~Transport() = default;
     Transport() = default;
     Transport(const Transport&) = delete;

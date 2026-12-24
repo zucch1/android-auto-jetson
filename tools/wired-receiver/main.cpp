@@ -1840,7 +1840,8 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
                     // a new supervisor barrier while reopening USB on its own.
                     if (!managed_screen_gate && !session.failure() &&
                         (code == aa::ErrorCode::transport_closed ||
-                         code == aa::ErrorCode::transport_io || code == aa::ErrorCode::timeout)) {
+                         code == aa::ErrorCode::transport_io || code == aa::ErrorCode::timeout ||
+                         code == aa::ErrorCode::transport_peer_silent)) {
                         const auto recovered = reconnect();
                         if (recovered) {
                             continue;
@@ -2045,7 +2046,9 @@ int receiver_session(int argc, char **argv, ResumableControl &resumable) {
              ",\"input_failures\":" + std::to_string(session.input_send_failures()) +
              ",\"channel_opens\":" + std::to_string(session.channel_opens()) +
              ",\"version_responses\":" + std::to_string(session.version_responses()) +
-             ",\"unhandled_controls\":" + std::to_string(session.unhandled_controls()) + "}");
+             ",\"unhandled_controls\":" + std::to_string(session.unhandled_controls()) +
+             // Compare with the silence limit; -1 means no ping was answered (#504).
+             ",\"slowest_ping_ms\":" + std::to_string(session.slowest_ping().value_or(std::chrono::milliseconds{-1}).count()) + "}");
     if (const auto *writer = aa::wired_receiver::active_stdout_log.load();
         writer && writer->latched_error()) {
         runtime_failed = true;

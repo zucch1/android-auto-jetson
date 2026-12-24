@@ -6,7 +6,9 @@
 #include <aa/transport/ByteEndpoint.hpp>
 #include <aa/transport/Transport.hpp>
 
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -32,6 +34,7 @@ public:
     core::Result<void> open(core::CancellationToken cancellation) override;
     void set_io_deadline(core::Deadline::Clock::time_point until) noexcept override;
     void set_io_checkpoint(std::function<void()> checkpoint) override;
+    [[nodiscard]] bool set_peer_silence_limit(std::optional<std::chrono::milliseconds> limit) noexcept override;
     core::Result<void> send(std::span<const std::byte> frame) override;
     [[nodiscard]] core::Result<std::vector<std::byte>> receive() override;
     [[nodiscard]] core::Result<std::optional<std::vector<std::byte>>>

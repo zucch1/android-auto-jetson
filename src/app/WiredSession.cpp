@@ -128,6 +128,9 @@ core::Result<void> WiredSession::send_frame(std::span<const std::byte> frame) {
     if (transport_ == nullptr) {
         return Error{ErrorCode::transport_unavailable};
     }
+    if (peer_silent_) {
+        return Error{ErrorCode::transport_peer_silent};
+    }
     const auto deadline = io_deadline(true);
     if (auto checked = deadline.check(); !checked) {
         return io_error(checked.error(), deadline);
@@ -143,6 +146,7 @@ core::Result<void> WiredSession::send_frame(std::span<const std::byte> frame) {
         return io_error(injected, deadline);
     }
     if (auto sent = transport_->send(frame); !sent) {
+        peer_silent_ = sent.error().code() == ErrorCode::transport_peer_silent;
         return io_error(sent.error(), deadline);
     }
     if (auto checked = deadline.check(); !checked) {
@@ -174,6 +178,9 @@ void WiredSession::reset_link() noexcept {
     live_insets_sent_.reset();
     pending_video_idr_.reset();
     pending_send_error_for_test_.reset();
+    ping_due_.reset();
+    ping_waiting_.reset();
+    peer_silent_ = false;
     reset_owned_av();
     parser_ = transport::FrameStreamParser{};
     reassembler_ = transport::MessageReassembler{};
@@ -527,6 +534,10 @@ core::Result<bool> WiredSession::poll_transport_impl(
     if (transport_ == nullptr) {
         return Error{ErrorCode::transport_unavailable};
     }
+    if (peer_silent_) {
+        return Error{ErrorCode::transport_peer_silent};
+    }
+    if (auto pinged = service_ping(); !pinged) { return pinged.error(); }
     const auto deadline = io_deadline();
     if (auto checked = deadline.check(); !checked) {
         return io_error(checked.error(), deadline);
@@ -544,6 +555,16 @@ core::Result<bool> WiredSession::poll_transport_impl(
             ~Reset() { active = nullptr; }
         } reset{active_receive_};
         if (until) { return transport_->poll_receive(std::min(*until, deadline.until)); }
+        if (ping_due_) {
+            // As receive(), but back in time for the next ping. The last millisecond is left
+            // out because a USB transfer cannot be that short.
+            const auto due = std::min(*ping_due_, deadline.until);
+            for (;;) {
+                auto polled = transport_->poll_receive(due);
+                if (!polled || polled.value() ||
+                    due - core::Deadline::Clock::now() < std::chrono::milliseconds{1}) { return polled; }
+            }
+        }
         auto received = transport_->receive();
         if (!received) { return received.error(); }
         return std::optional{std::move(received).value()};
@@ -583,6 +604,33 @@ core::Result<bool> WiredSession::poll_transport_impl(
         }
     }
     return routed;
+}
+
+core::Result<void> WiredSession::service_ping() {
+    if (state() != session::State::active && state() != session::State::degraded) { return {}; }
+    const auto now = core::Deadline::Clock::now();
+    if (!ping_due_) {
+        // A link that cannot watch for silence (Wi-Fi watches TCP instead) gets no pings.
+        if (transport_->set_peer_silence_limit(std::nullopt)) { ping_due_ = now + kPingInterval; }
+        return {};
+    }
+    if (now < *ping_due_ || outbound_in_progress()) { return {}; }
+    ping_due_ = now + kPingInterval;
+    if (!ping_waiting_) { ping_waiting_ = now; }
+    auto payload = protocol::encode(protocol::PingRequest{
+        std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count(), false, {}});
+    if (!payload) { return payload.error(); }
+    if (auto sent = send_frames(std::move(payload).value(), true); !sent) { return sent.error(); }
+    return {};
+}
+
+void WiredSession::note_ping_answer() noexcept {
+    if (!ping_waiting_) { return; }
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
+        core::Deadline::Clock::now() - *std::exchange(ping_waiting_, std::nullopt));
+    slowest_ping_ = std::max(slowest_ping_.value_or(took), took);
+    // Only now does silence prove anything: this phone does answer.
+    (void)transport_->set_peer_silence_limit(kPeerSilenceLimit);
 }
 
 core::Result<void> WiredSession::route(const transport::Message &message) {
@@ -812,6 +860,12 @@ core::Result<void> WiredSession::handle_control(std::span<const std::byte> paylo
         ++pings_answered_;
         return {};
     }
+    case protocol::ControlMessageId::ping_response:
+        if (ping_due_) {
+            note_ping_answer();
+            return {};
+        }
+        [[fallthrough]];
     default:
         // Pinned ControlServiceChannel.cpp:231-234 continues receiving unknown IDs.
         ++unhandled_controls_;

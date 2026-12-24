@@ -299,6 +299,71 @@ TEST(UsbAoaEndpoint, CancelFiresWhileWriteIsBlockedMidOperation) {
     EXPECT_EQ(code, aa::ErrorCode::cancelled);
 }
 
+TEST(UsbAoaEndpoint, SilentPeerEndsAnIdleReadOnlyWhenALimitIsSet) {
+    Connected link = connect();
+    ASSERT_TRUE(link.endpoint != nullptr);
+    std::array<std::byte, 8> buffer{};
+    const auto poll = [&] {
+        return link.endpoint->poll_read(buffer, {}, std::chrono::steady_clock::now() + std::chrono::milliseconds{60});
+    };
+    for (int i = 0; i < 3; ++i) { ASSERT_TRUE(poll().has_value()); }
+
+    ASSERT_TRUE(link.endpoint->set_peer_silence_limit(std::chrono::milliseconds{250}));
+    link.factory->pipe()->push_in(pattern(1)); // starts the count again
+    ASSERT_TRUE(poll().has_value());
+    ASSERT_TRUE(poll().has_value());
+    // This thread is away for longer than the limit. Nobody listened, so it does not count.
+    std::this_thread::sleep_for(std::chrono::milliseconds{300});
+    ASSERT_TRUE(poll().has_value());
+
+    const auto silent = link.endpoint->read(buffer, {});
+    ASSERT_FALSE(silent.has_value());
+    EXPECT_EQ(silent.error().code(), ErrorCode::transport_peer_silent);
+    EXPECT_TRUE(link.state->pipe_state()->closed);
+}
+
+TEST(UsbAoaEndpoint, BlockedWriteToASilentPeerEndsAtTheSilenceLimit) {
+    Connected link = connect();
+    ASSERT_TRUE(link.endpoint != nullptr);
+    ASSERT_TRUE(link.endpoint->set_peer_silence_limit(std::chrono::milliseconds{250}));
+    const auto began = std::chrono::steady_clock::now();
+    link.endpoint->set_io_deadline(began + std::chrono::seconds{5});
+    link.factory->pipe()->block_writes = true;
+    const auto written = link.endpoint->write(pattern(8), {});
+    ASSERT_FALSE(written.has_value());
+    EXPECT_EQ(written.error().code(), ErrorCode::transport_peer_silent);
+    EXPECT_LT(std::chrono::steady_clock::now() - began, std::chrono::seconds{2});
+}
+
+TEST(UsbAoaEndpoint, BlockedWriteToATalkingPeerGoesOnAndKeepsWhatItSaid) {
+    Connected link = connect();
+    ASSERT_TRUE(link.endpoint != nullptr);
+    ASSERT_TRUE(link.endpoint->set_peer_silence_limit(std::chrono::milliseconds{500}));
+    link.endpoint->set_io_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{5});
+    auto *pipe = link.factory->pipe();
+    pipe->block_writes = true;
+    const auto said = pattern(24);
+    std::thread phone([&] {
+        for (const auto byte : said) { // 1.2 s, well past the limit
+            pipe->push_in({byte});
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+        pipe->release_writes();
+    });
+    const auto written = link.endpoint->write(pattern(8), {});
+    phone.join();
+    ASSERT_TRUE(written.has_value()) << aa::to_string(written.error().code());
+
+    std::vector<std::byte> heard;
+    std::array<std::byte, 5> buffer{};
+    while (heard.size() < said.size()) {
+        const auto count = link.endpoint->read(buffer, {});
+        ASSERT_TRUE(count.has_value());
+        heard.insert(heard.end(), buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(count.value()));
+    }
+    EXPECT_EQ(heard, said);
+}
+
 TEST(UsbAoaEndpoint, IdsAreCapturedForTheApprovedRecord) {
     Connected link = connect();
     ASSERT_TRUE(link.endpoint != nullptr);

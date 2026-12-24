@@ -20,6 +20,7 @@ per-scenario recovery time and retry counts.
 | Malformed input | malformed AAP frame | `WiredRecoveryMalformed.*` (`transport_malformed_frame`/`transport_io`, no delivery) | `malformed_input` (N/A: host-covered, no shell injector) |
 | Unknown phone | second unapproved device | `WiredRecoveryUnknownPhone.*` (synthetic identity fails closed) | `unknown_phone` (BLOCKED when a distinct second device is absent) |
 | Phone lock/unlock + AA restart | ADB keyevent / `am force-stop` | `WiredRecoveryPhoneLockUnlock.*` (degrade/recover + link restart) | `phone_lock_unlock`, `phone_aa_restart` |
+| Android Auto dies on the phone | `am force-stop` while projecting | `WiredRecoverySilentPhone.*` (silent, slow and blocked phone over the real USB endpoint) | `phone_aa_restart` |
 
 ## Prerequisites (once per target)
 
@@ -70,6 +71,17 @@ is synchronous. The AOA IDs and accessory strings alone cannot identify the
 approved phone. Admission requires a fresh phone-mode snapshot,
 AOA switch and lookup of the full wired identity. If the phone never returns
 to phone mode, the window expires without projection.
+
+When Android Auto dies on the phone, the USB device stays in accessory mode and
+the bus looks healthy. An active USB session therefore pings the phone every
+500 ms. Once the phone has answered a ping, 1.5 s in which nothing at all
+arrives from it ends the link as `transport_peer_silent`, also while a write is
+blocked because the dead app no longer reads. Any received byte counts as life,
+and time in which the receiver itself was not listening does not count. The
+standalone receiver then reconnects as after a link loss, including the one USB
+reset. A managed worker ends, and the supervisor can start another. The
+receiver's `stopping` record gives the longest wait for a ping answer in the
+run as `slowest_ping_ms` (`-1`: none was answered); compare it with 1500 ms.
 
 The harness exits non-zero with a `BLOCKED` or `FAILED` result (`blocked_on`)
 whenever a prerequisite is unmet or a scenario does not recover within the wired

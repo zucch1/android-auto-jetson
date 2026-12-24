@@ -6,6 +6,8 @@
 
 #include "LibusbWorld.hpp"
 
+#include <algorithm>
+#include <array>
 #include <utility>
 
 namespace aa::transport {
@@ -103,6 +105,64 @@ core::Result<void> UsbAoaEndpoint::open(const core::Deadline &deadline, AoaRecov
     return {};
 }
 
+unsigned UsbAoaEndpoint::silence_slice_ms(unsigned timeout_ms) const noexcept {
+    if (!silence_limit_) {
+        return timeout_ms;
+    }
+    // Never zero: libusb reads that as an infinite timeout.
+    const auto left = std::chrono::ceil<std::chrono::milliseconds>(*silence_limit_ - silence_).count();
+    return static_cast<unsigned>(std::clamp<std::int64_t>(left, 1, timeout_ms));
+}
+
+core::Result<std::size_t> UsbAoaEndpoint::listen(std::span<std::byte> buffer, unsigned timeout_ms) {
+    const unsigned slice = silence_slice_ms(timeout_ms);
+    const auto started = core::Deadline::Clock::now();
+    auto count = pipe_->read(buffer, slice);
+    if (!count) {
+        return count;
+    }
+    if (count.value() > 0) {
+        silence_ = {};
+        return count;
+    }
+    // Capped, so a thread that was stopped during the transfer counts one slice at most.
+    silence_ += std::min<core::Deadline::Clock::duration>(core::Deadline::Clock::now() - started,
+                                                          std::chrono::milliseconds{slice});
+    if (silence_limit_ && silence_ >= *silence_limit_) {
+        return Error{ErrorCode::transport_peer_silent};
+    }
+    return count;
+}
+
+core::Result<void> UsbAoaEndpoint::listen_while_blocked(std::chrono::milliseconds blocked) {
+    if (!silence_limit_) {
+        return {};
+    }
+    std::array<std::byte, 4096> buffer{};
+    const auto count = listen(buffer, 5); // waiting bytes arrive at once; this only allows for load
+    if (!count) {
+        return count.error();
+    }
+    if (count.value() > 0) {
+        early_bytes_.insert(early_bytes_.end(), buffer.begin(),
+                            buffer.begin() + static_cast<std::ptrdiff_t>(count.value()));
+        return {};
+    }
+    silence_ += blocked;
+    if (silence_ >= *silence_limit_) {
+        return Error{ErrorCode::transport_peer_silent};
+    }
+    return {};
+}
+
+std::size_t UsbAoaEndpoint::take_early_bytes(std::span<std::byte> buffer) {
+    const auto count = std::min(buffer.size(), early_bytes_.size());
+    const auto end = early_bytes_.begin() + static_cast<std::ptrdiff_t>(count);
+    std::copy(early_bytes_.begin(), end, buffer.begin());
+    early_bytes_.erase(early_bytes_.begin(), end);
+    return count;
+}
+
 core::Result<std::size_t> UsbAoaEndpoint::read(std::span<std::byte> buffer,
                                                const core::CancellationToken &token) {
     if (!opened_ || terminal_ || !pipe_) {
@@ -130,7 +190,10 @@ core::Result<std::size_t> UsbAoaEndpoint::read(std::span<std::byte> buffer,
             close();
             return Error{ErrorCode::cancelled};
         }
-        auto count = pipe_->read(buffer, budget.slice_ms(kBulkTransferTimeoutMs));
+        if (const auto early = take_early_bytes(buffer); early > 0) {
+            return early;
+        }
+        auto count = listen(buffer, budget.slice_ms(kBulkTransferTimeoutMs));
         if (checkpoint_) {
             checkpoint_();
         }
@@ -165,6 +228,9 @@ UsbAoaEndpoint::poll_read(std::span<std::byte> buffer, const core::CancellationT
     if (buffer.empty()) {
         return std::optional<std::size_t>{0};
     }
+    if (const auto early = take_early_bytes(buffer); early > 0) {
+        return std::optional<std::size_t>{early};
+    }
     // libusb uses integer milliseconds; zero means INFINITE, so yield when
     // less than one millisecond remains rather than exceeding the poll budget.
     const auto now = core::Deadline::Clock::now();
@@ -180,7 +246,7 @@ UsbAoaEndpoint::poll_read(std::span<std::byte> buffer, const core::CancellationT
     }
     const auto timeout = static_cast<unsigned>(
         std::min<std::int64_t>(left, kBulkTransferTimeoutMs));
-    auto count = pipe_->read(buffer, timeout);
+    auto count = listen(buffer, timeout);
     if (checkpoint_) {
         checkpoint_();
     }
@@ -227,7 +293,12 @@ core::Result<std::size_t> UsbAoaEndpoint::write(std::span<const std::byte> data,
             close();
             return Error{ErrorCode::cancelled};
         }
-        auto count = pipe_->write(data, budget.slice_ms(kBulkTransferTimeoutMs));
+        const unsigned slice = silence_slice_ms(budget.slice_ms(kBulkTransferTimeoutMs));
+        const auto started = core::Deadline::Clock::now();
+        auto count = pipe_->write(data, slice);
+        const auto blocked = std::min(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          core::Deadline::Clock::now() - started),
+                                      std::chrono::milliseconds{slice});
         if (checkpoint_) {
             checkpoint_();
         }
@@ -241,6 +312,11 @@ core::Result<std::size_t> UsbAoaEndpoint::write(std::span<const std::byte> data,
         }
         if (count.value() > 0) {
             return count.value();
+        }
+        // A dead app stops reading too, so this write may never move again.
+        if (auto alive = listen_while_blocked(blocked); !alive) {
+            close();
+            return alive.error();
         }
         if (++zero_progress >= kMaxZeroProgressWrites &&
             io_deadline_ == core::Deadline::Clock::time_point::max()) {
