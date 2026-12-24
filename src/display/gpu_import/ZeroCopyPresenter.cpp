@@ -169,6 +169,11 @@ bool ZeroCopyPresenter::render_stalled(std::chrono::steady_clock::time_point now
     return visible_ && pending_since_ && now - *pending_since_ >= limit;
 }
 
+bool ZeroCopyPresenter::picture_pending() const {
+    const std::lock_guard lock{mutex_};
+    return pending_.has_value();
+}
+
 bool ZeroCopyPresenter::release_pending() const {
     const std::lock_guard lock{mutex_};
     // A hidden presenter keeps its imports; only the lease must go.

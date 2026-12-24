@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace aa::display::qt_adapter {
 
@@ -226,7 +227,8 @@ ProjectionWidget::ProjectionWidget(InputSink& input, protocol::VideoProfile caps
 void ProjectionWidget::expire_stale_fps() {
     drain_upload_pacing(); // reports keep reaching the log with no new frames
     if (upload_hud_) {
-        update_upload_hud();
+        hud_due_ = hud_joins_pictures_ && std::exchange(picture_since_hud_, false);
+        if (!hud_due_) { update_upload_hud(); }
         return;
     }
     if (fps_shown_ && hud_visible_ && !fps_meter_.reading(steady_now_ns()).has_value()) {
@@ -241,6 +243,8 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
     if (upload_item_) {
         place_upload();
         upload_container_->show();
+        picture_since_hud_ = true;
+        if (std::exchange(hud_due_, false)) { update_upload_hud(); }
         if (!pacing_log_ || (!frame.upload && !frame.gpu)) {
             upload_item_->publish(frame);
             return;
@@ -392,6 +396,7 @@ void ProjectionWidget::enable_zero_copy(
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
     using gpu_import::PresenterEvent;
     create_video_window();
+    hud_joins_pictures_ = true;
     upload_item_->enable_zero_copy(
         [record = std::move(record), stats = upload_stats_](const PresenterEvent& event) {
             // §11: one video_presented per picture drawn and queued; every
