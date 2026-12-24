@@ -12,6 +12,7 @@
 #include <memory>
 
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
+#include "PassGate.hpp"
 #include "ZeroCopyNode.hpp"
 #endif
 
@@ -66,6 +67,7 @@ private:
     std::shared_ptr<Scene> scene_;
     std::shared_ptr<UploadScene> upload_;
 #ifdef AA_QUICK_VIDEO_ZERO_COPY
+    void gate_passes(); // the zero-copy window's updates (#490)
     void wake_zero_copy();
     void zero_copy_tick(); // the 100 ms progress timer
     void retry_release();
@@ -81,6 +83,7 @@ private:
     unsigned unrenderable_retries_{};
     std::uint64_t release_attempts_{}; // render jobs posted and scene graphs released
     std::shared_ptr<ZeroCopyScene> zero_copy_;
+    std::unique_ptr<PassGate> gate_;
     QTimer zero_copy_progress_;
 #endif
     QPointer<QQuickWindow> observed_window_;

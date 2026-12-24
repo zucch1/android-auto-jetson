@@ -243,6 +243,11 @@ private:
     std::uint64_t pending_timestamp_ns_{};
     bool presentation_pending_{};
     bool hud_visible_{true};
+    // Zero-copy path (#490): while pictures flow, the HUD is redrawn with one
+    // instead of taking a refresh of its own.
+    bool hud_joins_pictures_{};
+    bool picture_since_hud_{};
+    bool hud_due_{};
     bool touch_active_{false};
     int test_pane_divisor_{1};
     std::function<bool(ipc::TestVideoUiCommand)> send_test_ui_config_;
