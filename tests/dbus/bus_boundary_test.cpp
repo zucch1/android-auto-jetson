@@ -483,7 +483,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
     ASSERT_EQ(reply.value().signature, "v");
     const std::vector<std::uint8_t> expected{0x01, 0x73, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
-                                             0x31, 0x2e, 0x32, 0x34, 0x2e, 0x30, 0x00};
+                                             0x31, 0x2e, 0x32, 0x35, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto contained = cursor.read_signature();
@@ -491,7 +491,7 @@ TEST(BusBoundary, PropertiesGetUsesVariantWireEncoding) {
     ASSERT_TRUE(contained.has_value());
     EXPECT_EQ(contained.value(), "s");
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.24.0");
+    EXPECT_EQ(value.value(), "1.25.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -516,7 +516,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
         0x23, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00, 0x00, 0x00, 0x43,
         0x6f, 0x6e, 0x74, 0x72, 0x61, 0x63, 0x74, 0x53, 0x65, 0x6d, 0x56, 0x65, 0x72,
         0x00, 0x01, 0x73, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x31, 0x2e, 0x32,
-        0x34, 0x2e, 0x30, 0x00};
+        0x35, 0x2e, 0x30, 0x00};
     EXPECT_EQ(reply.value().body, expected);
     bus::Cursor cursor(reply.value().body);
     const auto array_length = cursor.read_u32();
@@ -533,7 +533,7 @@ TEST(BusBoundary, PropertiesGetAllUsesVariantDictionaryEncoding) {
     EXPECT_EQ(contained.value(), "s");
     const auto value = cursor.read_string();
     ASSERT_TRUE(value.has_value());
-    EXPECT_EQ(value.value(), "1.24.0");
+    EXPECT_EQ(value.value(), "1.25.0");
     EXPECT_TRUE(cursor.done());
 }
 
@@ -556,7 +556,7 @@ TEST(BusBoundary, PropertiesSetReturnsPropertyReadOnly) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_EQ(reply.value().type, bus::MessageType::error_reply);
     EXPECT_EQ(reply.value().error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.24.0");
+    EXPECT_EQ(bus_state.service->capabilities().at("contract.semver"), "1.25.0");
 }
 
 TEST(BusBoundary, OversizeCallIsDrainedAndTheNextCallSurvives) {
@@ -768,7 +768,7 @@ TEST(BusBoundary, ListPhonesAndPairingOutcomeRoundTripOverRealSessionBus) {
 
     const auto caps = client.value().get_capabilities();
     ASSERT_TRUE(caps.has_value());
-    EXPECT_EQ(caps.value().at("contract.semver"), "1.24.0");
+    EXPECT_EQ(caps.value().at("contract.semver"), "1.25.0");
     EXPECT_EQ(caps.value().at("phones.list"), "true");
     EXPECT_EQ(caps.value().at("pairing.outcomes"), "true");
 
@@ -1359,7 +1359,7 @@ TEST(BusBoundary, VideoSettingsPersistAndReportsAreBoundToTheRegisteredProjectio
     EXPECT_EQ(outsider.value().set_video_profile("800x480@30:h264").error().code(), ErrorCode::ipc_peer_unauthorized);
     EXPECT_EQ(outsider.value().report_video_path(1, "software", "", false).error().code(),
               ErrorCode::ipc_peer_unauthorized);
-    // 1.24.0: the display's support report decides what automatic plans.
+    // 1.25.0: the display's support report decides what automatic plans.
     EXPECT_EQ(caps.value().count("video.support"), 0U);
     EXPECT_EQ(client.value().get_extended_capabilities().value().at("video.support"), "true");
     EXPECT_EQ(outsider.value().report_video_support("gpu_zero_copy", "").error().code(),
@@ -1783,7 +1783,7 @@ TEST(BusBoundary, LegacyCapabilitiesFitA16ClientUnderTheFullPackagedPolicy) {
     const auto legacy = client.value().get_capabilities();
     ASSERT_TRUE(legacy) << static_cast<int>(legacy.error().code());
     EXPECT_LE(legacy.value().size(), 16U);
-    EXPECT_EQ(legacy.value().at("contract.semver"), "1.24.0");
+    EXPECT_EQ(legacy.value().at("contract.semver"), "1.25.0");
     EXPECT_EQ(legacy.value().at("projection.mode.current"), "pairing_only");
     EXPECT_EQ(legacy.value().at("video.settings"), "true");
     EXPECT_EQ(legacy.value().at("display.live_margins"), "true");
@@ -2247,4 +2247,306 @@ TEST(BusBoundary, ContentMarginsStatusReportsARequestSkippedAtSessionStart) {
     margins.end();
     EXPECT_EQ(margins.begin(std::array{primary, fallback})->margins, (aa::config::ScreenInsets{1, 479, 0, 0}));
     EXPECT_FALSE(client.value().get_content_margins_status().value().contains("reason"));
+}
+
+#include <sys/wait.h>
+
+// #479: stopping the receiver process with SIGSTOP while peer-credential
+// lookups and queued calls are in flight must not permanently kill registration
+// with PeerUnauthorized after SIGCONT.
+TEST(BusBoundary, RegisterConsumerRecoversAfterProcessFreezeWithQueuedCalls) {
+    int ready_pipe[2]{-1, -1};
+    ASSERT_EQ(::pipe(ready_pipe), 0);
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        ::close(ready_pipe[0]);
+        aa::ipc::test::SequencePairingIds ids;
+        aa::ipc::test::RecordingPhoneDirectory phones;
+        auto service = aa::ipc::ControlBusService::start(
+            {static_cast<std::uint32_t>(::getuid())}, {ids, phones});
+        if (!service) _exit(2);
+        const char ok = '1';
+        static_cast<void>(::write(ready_pipe[1], &ok, 1));
+        ::close(ready_pipe[1]);
+        for (;;) {
+            auto step = service.value().cycle(aa::core::Milliseconds{3});
+            if (!step) _exit(3);
+        }
+    }
+    ::close(ready_pipe[1]);
+    char ready_byte = 0;
+    ASSERT_EQ(::read(ready_pipe[0], &ready_byte, 1), 1);
+    ::close(ready_pipe[0]);
+    struct ChildGuard {
+        pid_t pid;
+        ~ChildGuard() {
+            if (pid > 0) {
+                ::kill(pid, SIGCONT);
+                ::kill(pid, SIGKILL);
+                int status = 0;
+                ::waitpid(pid, &status, 0);
+            }
+        }
+    } guard{child};
+
+    auto conn_res = bus::BusConnection::connect_session();
+    ASSERT_TRUE(conn_res);
+    auto& conn = conn_res.value();
+    ASSERT_TRUE(conn.request_name(BusName{kConsumerName}));
+    auto owner = conn.get_name_owner(BusName{kReceiverName});
+    ASSERT_TRUE(owner);
+
+    // Initial RegisterConsumer succeeds.
+    {
+        bus::MessageWriter call;
+        call.destination(kReceiverName)
+            .path(kReceiverPath)
+            .interface_name("org.custom.AndroidAutoReceiver1")
+            .member("RegisterConsumer")
+            .body_signature("s")
+            .put_string(kConsumerName);
+        auto serial = conn.send_message(bus::MessageType::method_call, call);
+        ASSERT_TRUE(serial);
+        auto reply = conn.await_reply(serial.value(), owner.value());
+        ASSERT_TRUE(reply);
+        ASSERT_EQ(reply.value().type, bus::MessageType::method_return);
+    }
+
+    // Fire continuous authorized calls (driving BusPeerLookup) and SIGSTOP in the middle.
+    std::atomic<bool> stop_storm{false};
+    std::jthread storm([&] {
+        auto storm_conn_res = bus::BusConnection::connect_session();
+        if (!storm_conn_res) return;
+        auto& storm_conn = storm_conn_res.value();
+        while (!stop_storm.load(std::memory_order_relaxed)) {
+            bus::MessageWriter call;
+            call.destination(kReceiverName)
+                .path(kReceiverPath)
+                .interface_name("org.custom.AndroidAutoReceiver1")
+                .member("ListPhones")
+                .body_signature("");
+            if (!storm_conn.send_message(bus::MessageType::method_call, call)) break;
+        }
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    ASSERT_EQ(::kill(child, SIGSTOP), 0);
+
+    // Queue many calls while the receiver is frozen.
+    for (int i = 0; i < 60; ++i) {
+        bus::MessageWriter call;
+        call.destination(kReceiverName)
+            .path(kReceiverPath)
+            .interface_name("org.custom.AndroidAutoReceiver1")
+            .member("ListPhones")
+            .body_signature("");
+        static_cast<void>(conn.send_message(bus::MessageType::method_call, call));
+    }
+    stop_storm.store(true, std::memory_order_relaxed);
+    storm.join();
+
+    // Hold stopped longer than bus_io::kIoTimeoutMs (2000 ms).
+    std::this_thread::sleep_for(std::chrono::milliseconds{2500});
+    ASSERT_EQ(::kill(child, SIGCONT), 0);
+
+    // Release consumer name from old connection and re-register on a fresh connection:
+    // registration must succeed without restarting the receiver.
+    static_cast<void>(conn.release_name(BusName{kConsumerName}));
+    auto fresh_res = bus::BusConnection::connect_session();
+    ASSERT_TRUE(fresh_res);
+    auto& fresh = fresh_res.value();
+    ASSERT_TRUE(fresh.request_name(BusName{kConsumerName}));
+
+    bool registered = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        bus::MessageWriter call;
+        call.destination(kReceiverName)
+            .path(kReceiverPath)
+            .interface_name("org.custom.AndroidAutoReceiver1")
+            .member("RegisterConsumer")
+            .body_signature("s")
+            .put_string(kConsumerName);
+        auto serial = fresh.send_message(bus::MessageType::method_call, call);
+        ASSERT_TRUE(serial);
+        auto reply = fresh.await_reply(serial.value(), owner.value());
+        ASSERT_TRUE(reply) << "attempt " << attempt
+                           << " await_reply failed: " << static_cast<int>(reply.error().code());
+        if (reply.value().type == bus::MessageType::method_return) {
+            registered = true;
+            break;
+        }
+        EXPECT_NE(reply.value().error_name,
+                  "org.custom.AndroidAutoReceiver1.Error.PeerUnauthorized");
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    }
+    EXPECT_TRUE(registered) << "RegisterConsumer did not recover after SIGSTOP/SIGCONT";
+}
+
+// #479: reply waiting on both BusConnection::await_reply and ControlBusClient::exchange
+// handles more than 32 queued messages ahead of the reply without losing or reordering signals.
+TEST(BusBoundary, ReplyWaitingHandlesQueuedMessagesWithoutLosingOrReorderingSignals) {
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{5})) {}
+    });
+
+    // 1) ControlBusClient::exchange with 48 DiagnosticEvent signals queued ahead of GetState.
+    auto client = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    // Drain the StateChanged + consumer_registered diagnostic emitted by RegisterConsumer.
+    while (true) {
+        auto drained = client.value().wait_signal(aa::core::Milliseconds{20});
+        if (!drained.has_value()) {
+            ASSERT_EQ(drained.error().code(), ErrorCode::timeout);
+            break;
+        }
+    }
+
+    constexpr std::uint64_t kBurstCount = 48;
+    for (std::uint64_t seq = 1; seq <= kBurstCount; ++seq) {
+        service.value().service().emit_diagnostic(aa::ipc::DiagnosticSeverity::info, "burst", seq);
+    }
+    // Give the daemon a brief moment to deliver the burst into the client socket before GetState.
+    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+
+    const auto state = client.value().get_state();
+    ASSERT_TRUE(state) << "GetState failed behind queued signals: "
+                       << static_cast<int>(state.error().code());
+
+    for (std::uint64_t expected = 1; expected <= kBurstCount; ++expected) {
+        const auto sig = client.value().wait_signal(aa::core::Milliseconds{200});
+        ASSERT_TRUE(sig) << "missing signal " << expected;
+        EXPECT_EQ(sig.value().member, "DiagnosticEvent");
+        EXPECT_EQ(sig.value().event, "burst");
+        EXPECT_EQ(sig.value().subject, expected);
+    }
+
+    // 2) BusConnection::await_reply with 48 stale replies queued ahead of the awaited serial.
+    auto raw_res = bus::BusConnection::connect_session();
+    ASSERT_TRUE(raw_res);
+    auto& raw = raw_res.value();
+    auto owner = raw.get_name_owner(BusName{kReceiverName});
+    ASSERT_TRUE(owner);
+    for (int i = 0; i < 48; ++i) {
+        bus::MessageWriter ping;
+        ping.destination(kReceiverName)
+            .path(kReceiverPath)
+            .interface_name("org.custom.AndroidAutoReceiver1")
+            .member("Ping")
+            .body_signature("");
+        ASSERT_TRUE(raw.send_message(bus::MessageType::method_call, ping));
+    }
+    bus::MessageWriter final_ping;
+    final_ping.destination(kReceiverName)
+        .path(kReceiverPath)
+        .interface_name("org.custom.AndroidAutoReceiver1")
+        .member("Ping")
+        .body_signature("");
+    const auto final_serial = raw.send_message(bus::MessageType::method_call, final_ping);
+    ASSERT_TRUE(final_serial);
+    const auto final_reply = raw.await_reply(final_serial.value(), owner.value());
+    ASSERT_TRUE(final_reply) << "await_reply failed behind 48 queued replies: "
+                             << static_cast<int>(final_reply.error().code());
+    EXPECT_EQ(final_reply.value().type, bus::MessageType::method_return);
+    EXPECT_EQ(final_reply.value().reply_serial, final_serial.value());
+}
+
+// #479: a trickling peer with data always available must not hold read_full
+// open past its deadline.
+TEST_F(SocketBoundary, TricklingPeerCannotHoldReadFullPastDeadline) {
+    int pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair), 0);
+    std::atomic<bool> stop{false};
+    std::jthread trickler([&] {
+        const std::uint8_t byte = 0x42;
+        while (!stop.load(std::memory_order_relaxed)) {
+            static_cast<void>(::send(pair[1], &byte, 1, MSG_NOSIGNAL));
+            std::this_thread::sleep_for(std::chrono::microseconds{50});
+        }
+    });
+    std::vector<std::uint8_t> buffer(256U * 1024U, 0);
+    const auto start = std::chrono::steady_clock::now();
+    const auto result =
+        bus::bus_io::read_full(pair[0], buffer, start + std::chrono::milliseconds{50});
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    stop.store(true, std::memory_order_relaxed);
+    trickler.join();
+    ::close(pair[0]);
+    ::close(pair[1]);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_TRUE(result.error().code() == ErrorCode::timeout ||
+                result.error().code() == ErrorCode::transport_io);
+    EXPECT_LT(elapsed, std::chrono::milliseconds{250});
+}
+
+// #479 review: a subscribed ControlBusClient that never drains refuses new
+// method calls BEFORE sending once the local signal queue lacks room for a
+// call's worst-case parked signals, so refused calls never execute on the
+// server, no signals are lost, and calls work again after draining.
+TEST(BusBoundary, ClientRefusesExchangeBeforeSendingWhenSignalQueueHasNoRoom) {
+    aa::ipc::test::SequencePairingIds ids;
+    aa::ipc::test::RecordingPhoneDirectory phones;
+    auto service = aa::ipc::ControlBusService::start(
+        {static_cast<std::uint32_t>(::getuid())}, {ids, phones});
+    ASSERT_TRUE(service);
+    std::jthread pump([&](std::stop_token stop) {
+        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{5})) {}
+    });
+
+    auto client = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
+    ASSERT_TRUE(client);
+    ASSERT_TRUE(client.value().register_consumer(BusName{kConsumerName}));
+    // Drain initial registration signals so our burst sequence starts cleanly at 1.
+    while (true) {
+        auto drained = client.value().wait_signal(aa::core::Milliseconds{20});
+        if (!drained.has_value()) {
+            ASSERT_EQ(drained.error().code(), ErrorCode::timeout);
+            break;
+        }
+    }
+
+    // Emit 1,200 signals in batches without draining; each get_state() parks the
+    // signals queued ahead of its reply until pending.size() + 512 > 1024.
+    constexpr std::uint64_t kTotalSignals = 1200;
+    constexpr std::uint64_t kBatchSize = 200;
+    bool hit_queue_full = false;
+    for (std::uint64_t sent = 0; sent < kTotalSignals; sent += kBatchSize) {
+        for (std::uint64_t seq = sent + 1; seq <= sent + kBatchSize; ++seq) {
+            service.value().service().emit_diagnostic(aa::ipc::DiagnosticSeverity::info, "flood",
+                                                      seq);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{30});
+        const auto state = client.value().get_state();
+        if (!state.has_value()) {
+            ASSERT_EQ(state.error().code(), ErrorCode::transport_queue_full);
+            hit_queue_full = true;
+        }
+    }
+    ASSERT_TRUE(hit_queue_full) << "expected transport_queue_full once local signal queue filled";
+
+    // A state-changing call while full must be refused BEFORE sending, so it never
+    // reaches the receiver and projection stays stopped.
+    const auto refused = client.value().start_projection();
+    ASSERT_FALSE(refused.has_value());
+    EXPECT_EQ(refused.error().code(), ErrorCode::transport_queue_full);
+    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+    EXPECT_EQ(service.value().service().state().projection, ProjectionState::stopped);
+
+    // Draining must deliver every single signal in order with zero loss.
+    for (std::uint64_t expected = 1; expected <= kTotalSignals; ++expected) {
+        const auto sig = client.value().wait_signal(aa::core::Milliseconds{500});
+        ASSERT_TRUE(sig.has_value()) << "lost signal " << expected;
+        EXPECT_EQ(sig.value().member, "DiagnosticEvent");
+        EXPECT_EQ(sig.value().event, "flood");
+        EXPECT_EQ(sig.value().subject, expected);
+    }
+
+    // Once drained, calls succeed again.
+    ASSERT_TRUE(client.value().start_projection());
+    EXPECT_EQ(service.value().service().state().projection, ProjectionState::projecting);
 }

@@ -173,11 +173,22 @@ void ControlService::refresh_consumer_owner(core::PhoneId skip_phone) {
 core::Result<void> ControlService::admit(const BusName& caller, const Registered& active) {
     const auto uid = credentials_.unix_uid(caller);
     if (!uid.has_value()) {
+        if (uid.error().code() != ErrorCode::ipc_peer_unauthorized) {
+            events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "peer_lookup_failed", 0});
+            return uid.error();
+        }
         events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "access_denied", 0});
         return Error{ErrorCode::ipc_peer_unauthorized};
     }
     const auto owner = credentials_.name_owner(active.name);
-    if (!owner.has_value() || !(owner.value() == active.connection)) {
+    if (!owner.has_value()) {
+        teardown("consumer_owner_lost", DiagnosticSeverity::warning);
+        if (owner.error().code() != ErrorCode::ipc_peer_unauthorized) {
+            return owner.error();
+        }
+        return Error{ErrorCode::ipc_peer_unauthorized};
+    }
+    if (!(owner.value() == active.connection)) {
         teardown("consumer_owner_lost", DiagnosticSeverity::warning);
         return Error{ErrorCode::ipc_peer_unauthorized};
     }
@@ -197,12 +208,28 @@ core::Result<void> ControlService::admit(const BusName& caller, const Registered
 core::Result<core::ConsumerId> ControlService::register_consumer(const BusName& caller,
                                                                  const BusName& consumer_name) {
     const auto uid = credentials_.unix_uid(caller);
-    if (!uid.has_value() || uid.value() != config_.session_unix_uid) {
+    if (!uid.has_value()) {
+        if (uid.error().code() != ErrorCode::ipc_peer_unauthorized) {
+            events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "peer_lookup_failed", 0});
+            return uid.error();
+        }
+        events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "access_denied", 0});
+        return Error{ErrorCode::ipc_peer_unauthorized};
+    }
+    if (uid.value() != config_.session_unix_uid) {
         events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "access_denied", 0});
         return Error{ErrorCode::ipc_peer_unauthorized};
     }
     const auto owner = credentials_.name_owner(consumer_name);
-    if (!owner.has_value() || !(owner.value() == caller)) {
+    if (!owner.has_value()) {
+        if (owner.error().code() != ErrorCode::ipc_peer_unauthorized) {
+            events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "peer_lookup_failed", 0});
+            return owner.error();
+        }
+        events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "access_denied", 0});
+        return Error{ErrorCode::ipc_peer_unauthorized};
+    }
+    if (!(owner.value() == caller)) {
         events_.emit(DiagnosticEmitted{DiagnosticSeverity::warning, "access_denied", 0});
         return Error{ErrorCode::ipc_peer_unauthorized};
     }
@@ -828,7 +855,7 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     if (day_night_) result.emplace("display.day_night", "true");
     // 1.10.0: extended only.
     if (live_apply()) result.emplace("settings.apply_now", "true");
-    // 1.24.0: extended only.
+    // 1.25.0: extended only.
     if (video_policy()) result.emplace("video.support", "true");
     // 1.11.0: extended only.
     if (runtime_settings_policy()) result.emplace("settings.runtime", "true");

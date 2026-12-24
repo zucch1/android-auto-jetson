@@ -13,7 +13,8 @@ namespace aa::ipc::dbus_adapter {
 
 namespace {
 
-constexpr int kMaxSkippedMessages = 32;
+constexpr int kMaxSkippedMessages = 512;
+constexpr int kMaxForgedReplies = 32;
 // org.freedesktop.DBus.RequestName wire constants, defined locally with the
 // wire's own names (this adapter intentionally links NO external D-Bus
 // library): the request flag and the four DBUS_REQUEST_NAME_REPLY_* outcomes.
@@ -32,9 +33,10 @@ core::Result<std::uint32_t> BusConnection::send_message(MessageType type,
     const std::uint32_t serial = next_serial_++;
     auto bytes = message.build(type, serial);
     const core::SecretScope wipe_bytes{bytes, sensitive};
-    const auto sent = bus_io::write_full(fd_, bytes, deadline_.value_or(bus_io::deadline()));
+    std::size_t written = 0;
+    const auto sent = bus_io::write_full(fd_, bytes, deadline_.value_or(bus_io::deadline()), &written);
     if (!sent.has_value()) {
-        if (sent.error().code() == ErrorCode::transport_closed) close_connection();
+        if (written != 0 || sent.error().code() == ErrorCode::transport_closed) close_connection();
         return sent.error();
     }
     return serial;
@@ -64,7 +66,7 @@ core::Result<ParsedMessage> BusConnection::await_reply(std::uint32_t serial,
 core::Result<ParsedMessage> BusConnection::await_any_reply(std::span<const std::uint32_t> serials,
                                                            const BusName& expected_sender, bool sensitive) {
     sensitive_receive_ = sensitive_receive_ || sensitive;
-    bool saw_forged = false;
+    int forged_count = 0;
     const auto previous = deadline_;
     deadline_ = deadline_.value_or(bus_io::deadline());
     struct Restore {
@@ -78,8 +80,9 @@ core::Result<ParsedMessage> BusConnection::await_any_reply(std::span<const std::
             if (message.error().code() == ErrorCode::transport_message_dropped) {
                 continue;
             }
-            return saw_forged ? core::Result<ParsedMessage>{Error{ErrorCode::transport_unauthorized_peer}}
-                              : core::Result<ParsedMessage>{message.error()};
+            return forged_count > 0
+                       ? core::Result<ParsedMessage>{Error{ErrorCode::transport_unauthorized_peer}}
+                       : core::Result<ParsedMessage>{message.error()};
         }
         core::SecretScope wipe_body{message.value().body, sensitive_receive_};
         const bool is_reply = message.value().type == MessageType::method_return ||
@@ -94,13 +97,15 @@ core::Result<ParsedMessage> BusConnection::await_any_reply(std::span<const std::
                                      message.value().destination.front() == ':'
                                : message.value().destination == unique_name_.value;
         if (!from_expected || !to_us) {
-            saw_forged = true;
+            if (++forged_count >= kMaxForgedReplies) {
+                return Error{ErrorCode::transport_unauthorized_peer};
+            }
             continue;
         }
         wipe_body.release();
         return message;
     }
-    return Error{saw_forged ? ErrorCode::transport_unauthorized_peer : ErrorCode::transport_io};
+    return Error{forged_count > 0 ? ErrorCode::transport_unauthorized_peer : ErrorCode::transport_io};
 }
 
 core::Result<void> BusConnection::send_reply(std::uint32_t reply_serial, const BusName& destination,
@@ -296,7 +301,10 @@ core::Result<std::uint32_t> BusConnection::get_connection_unix_uid(const BusName
         return reply.error();
     }
     if (reply.value().type == MessageType::error_reply) {
-        return Error{ErrorCode::ipc_peer_unauthorized};
+        if (reply.value().error_name == "org.freedesktop.DBus.Error.NameHasNoOwner") {
+            return Error{ErrorCode::ipc_peer_unauthorized};
+        }
+        return Error{ErrorCode::transport_io};
     }
     return reply_u32(reply.value());
 }
@@ -305,8 +313,15 @@ core::Result<std::uint32_t> BusConnection::get_connection_unix_pid(const BusName
     MessageWriter body;
     body.put_string(name.value);
     const auto reply = call("GetConnectionUnixProcessID", "s", body);
-    if (!reply || reply.value().type == MessageType::error_reply)
-        return Error{ErrorCode::ipc_peer_unauthorized};
+    if (!reply.has_value()) {
+        return reply.error();
+    }
+    if (reply.value().type == MessageType::error_reply) {
+        if (reply.value().error_name == "org.freedesktop.DBus.Error.NameHasNoOwner") {
+            return Error{ErrorCode::ipc_peer_unauthorized};
+        }
+        return Error{ErrorCode::transport_io};
+    }
     return reply_u32(reply.value());
 }
 

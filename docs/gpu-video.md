@@ -1027,7 +1027,7 @@ with the pacing logs off (the default) no output of the receiver or the display 
 
 ## 14. Video preferences (#221)
 
-Contract 1.4.0 implements the phase 3 controls. See [Video preferences](INTEGRATION-CONTRACT.md#video-preferences) for the wire fields, timing and command-line precedence. Contract 1.24.0 lets `automatic` plan `gpu_zero_copy` and offer 1080p60 H.264 first when the display reports support (§10). Without that report it keeps the software path and the 720p30 and 480p30 profiles. Other paths and higher profiles still need the qualification work below. The display reports its path and refusal over D-Bus. Encoded pictures stay on the video socket. A path-by-profile qualification matrix, bitstream details and rates from real-scene measurements can extend the recommendations as evidence lands.
+Contract 1.4.0 implements the phase 3 controls. See [Video preferences](INTEGRATION-CONTRACT.md#video-preferences) for the wire fields, timing and command-line precedence. Contract 1.25.0 lets `automatic` plan `gpu_zero_copy` and offer 1080p60 H.264 first when the display reports support (§10). Without that report it keeps the software path and the 720p30 and 480p30 profiles. Other paths and higher profiles still need the qualification work below. The display reports its path and refusal over D-Bus. Encoded pictures stay on the video socket. A path-by-profile qualification matrix, bitstream details and rates from real-scene measurements can extend the recommendations as evidence lands.
 
 ## 15. Dependency and licensing boundary (the owner decides)
 
@@ -1192,7 +1192,7 @@ operator flags stay.
 
 Status on main: 1 to 4 and 7 have landed. 5 has landed in the reference display (prototype, `gpu_upload`, then
 route A presentation). 6's control API landed as receiver contract 1.4.0 (§14). 8 has the decoder open pre-warm
-(#309). 10's `automatic` switch landed with receiver contract 1.24.0 on the owner's decision (§10). 9 and 10's
+(#309). 10's `automatic` switch landed with receiver contract 1.25.0 on the owner's decision (§10). 9 and 10's
 phone runs remain.
 
 ## A. Evidence appendix [M]

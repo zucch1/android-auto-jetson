@@ -89,7 +89,7 @@ TEST(ControlService, StateCapabilitiesAndPingStayOpenToAnyCaller) {
     EXPECT_EQ(snapshot.projection, ProjectionState::stopped);
     EXPECT_EQ(snapshot.consumer, aa::core::ConsumerId{});
     EXPECT_EQ(caps.at("contract.interface"), aa::ipc::kContractInterface);
-    EXPECT_EQ(caps.at("contract.semver"), "1.24.0");
+    EXPECT_EQ(caps.at("contract.semver"), "1.25.0");
     EXPECT_EQ(caps.at("resources.mode"), "standalone");
     EXPECT_FALSE(fixture.service.legacy_capabilities().contains("resources.mode"));
     EXPECT_FALSE(caps.contains("display.screen_visible"));
@@ -1225,4 +1225,48 @@ TEST(ControlService, ManagedWiredMarginsReportManualRestartAndUseStoredValueAtLa
     EXPECT_EQ(margins.status(now).effective->margins.left, 0U);
     margins.end();
     EXPECT_EQ(margins.begin(std::array{extent}, false)->margins, half.margins);
+}
+
+TEST(AccessControl, IdentityLookupFailureFailsClosedAndIsDistinctFromRefusal) {
+    Fixture fixture;
+    const BusName caller{":1.201"};
+    const BusName consumer_name{"org.custom.ConsumerRetry"};
+    fixture.credentials.add_connection(caller, kSessionUid);
+    fixture.credentials.set_owner(consumer_name, caller);
+
+    // Failed UID lookup: never registers, reports lookup error (not PeerUnauthorized).
+    fixture.credentials.fail_uid_lookup(caller);
+    const auto uid_failed = fixture.service.register_consumer(caller, consumer_name);
+    ASSERT_FALSE(uid_failed.has_value());
+    EXPECT_EQ(uid_failed.error().code(), ErrorCode::transport_io);
+    EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
+
+    // Failed owner lookup: never registers, reports lookup error (not PeerUnauthorized).
+    fixture.credentials.restore_uid_lookup(caller);
+    fixture.credentials.fail_owner_lookup(consumer_name);
+    const auto owner_failed = fixture.service.register_consumer(caller, consumer_name);
+    ASSERT_FALSE(owner_failed.has_value());
+    EXPECT_EQ(owner_failed.error().code(), ErrorCode::transport_io);
+    EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
+
+    // Once lookups recover, retry succeeds.
+    fixture.credentials.restore_owner_lookup(consumer_name);
+    const auto registered = fixture.service.register_consumer(caller, consumer_name);
+    ASSERT_TRUE(registered.has_value());
+    EXPECT_EQ(fixture.service.state().consumer, registered.value());
+
+    // During admit(), a UID lookup failure fails closed with the lookup error.
+    fixture.credentials.fail_uid_lookup(caller);
+    const auto admit_uid_failed = fixture.service.start_projection(caller);
+    ASSERT_FALSE(admit_uid_failed.has_value());
+    EXPECT_EQ(admit_uid_failed.error().code(), ErrorCode::transport_io);
+    EXPECT_EQ(fixture.service.state().projection, ProjectionState::stopped);
+
+    // Owner lookup failure during require_consumer() revokes registration (fails closed).
+    fixture.credentials.restore_uid_lookup(caller);
+    fixture.credentials.fail_owner_lookup(consumer_name);
+    const auto admit_owner_failed = fixture.service.start_projection(caller);
+    ASSERT_FALSE(admit_owner_failed.has_value());
+    EXPECT_EQ(admit_owner_failed.error().code(), ErrorCode::ipc_consumer_rejected);
+    EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
 }
