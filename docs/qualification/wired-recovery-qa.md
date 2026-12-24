@@ -121,7 +121,7 @@ normal operation.
     greater than zero, with JSON boolean `render_ok: true`; unchanged counters,
     negative values, numeric prefixes, and non-integer values cannot pass;
   - **successful audio pump**: an `audio_write_completed` record with a playback
-    time (`presented_ns`), emitted after the disturbance, or BOTH `audio_chunks` and `media_timing` records
+    time (`presented_ns`) that lies after the disturbance and has already passed, or BOTH `audio_chunks` and `media_timing` records
     in the post-disturbance byte window. The current receiver emits
     `audio_chunks` only after a successful pump writes frames; timing alone
     can also appear at final flush after a failed pump and cannot pass;

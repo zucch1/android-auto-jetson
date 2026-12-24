@@ -121,6 +121,7 @@ if [ "${FAKE_REAL_LOG:-0}" = 1 ]; then
                 exit 0
             fi
             if [ "${FAKE_SINK_WRITE:-}" ]; then
+                case "$FAKE_SINK_WRITE" in +*) FAKE_SINK_WRITE=$(( t + ${FAKE_SINK_WRITE#+} )) ;; esac
                 printf '{"event":"audio_write_completed","presented_ns":%s,"emit_ns":%s}\n' "$FAKE_SINK_WRITE" "$t" >> "$state/receiver.log"
             fi
             if [ "${FAKE_FRESH_AUDIO:-1}" = 1 ]; then
@@ -192,6 +193,8 @@ FAKEDEV2 device usb:1-2.3 product:fake model:FakeS9Edge device:fake transport_id
     *'adb shell'*) exit 0 ;;
     *'shell dumpsys power'*) printf '  mWakefulness=%s\n' "${FAKE_WAKEFULNESS:-Awake}"; exit 0 ;;
     *'shell input keyevent'*|*'shell input swipe'*|*'shell am force-stop'*) exit "${FAKE_ADB_STIMULUS_RC:-0}" ;;
+    # Before the clock arm: this probe reads the target clock too.
+    *'"event":"audio_write_completed"'*) [ "${FAKE_WRITE_COMPLETED:-0}" = "1" ] && exit 0 || exit 1 ;;
     *'wc -c'*)
         # The boundary with the target clock; a size-only probe gets the size.
         case "$cmd" in
@@ -210,7 +213,6 @@ FAKEDEV2 device usb:1-2.3 product:fake model:FakeS9Edge device:fake transport_id
     # carry no media tokens). The wrong-marker arms (audio_chunks / bare
     # input_forwarded) model the pre-P2-G defect shape: a gate that regressed
     # to presence greps lands there, so the per-conjunct pins can prove it.
-    *'"event":"audio_write_completed"'*) [ "${FAKE_WRITE_COMPLETED:-0}" = "1" ] && exit 0 || exit 1 ;;
     *'"event":"media_timing"'*'"event":"audio_chunks"'*)
         [ "${FAKE_MEDIA_TIMING:-0}" = "1" ] && [ "${FAKE_AUDIO_CHUNKS:-1}" = "1" ] && exit 0 || exit 1 ;;
     *'"event":"media_timing"'*) [ "${FAKE_MEDIA_TIMING:-0}" = "1" ] && exit 0 || exit 1 ;;
@@ -327,6 +329,9 @@ DEFAULT_SCRIPT = Path(__file__).resolve().parents[2] / "tools/wired-qa/run-wired
 
 class RecoveryQaGates(unittest.TestCase):
     script = Path(os.environ.get("AA_WIRED_RECOVERY_QA_SCRIPT") or DEFAULT_SCRIPT)
+    # These take their baseline again after the disturbance: the fake display has
+    # painted 2 more frames by then.
+    rebaselined = ("phone_lock_unlock", "phone_aa_restart")
     recovery_scenarios = ("receiver_restart", "consumer_restart", "usb_unplug_replug",
                           "phone_lock_unlock", "phone_aa_restart", "unknown_phone")
     # run-wired-receiver logs identifier/port values through the repository
@@ -400,7 +405,8 @@ class RecoveryQaGates(unittest.TestCase):
                 code, doc = self.run_qa(["--only", scenario], **env)
                 # Then: valid recovery retains its baseline and bounded terminal receipt.
                 self.assertEqual(code, 0, doc)
-                self.assertEqual(doc["scenarios"][0]["frames_painted_baseline"], 5)
+                self.assertEqual(doc["scenarios"][0]["frames_painted_baseline"],
+                                 7 if scenario in self.rebaselined else 5)
                 self.assertLess(doc["scenarios"][0]["recovery_ms"], 5000)
 
     CLEAN = ('{"event":"log_complete","runtime_dropped":0,"state_overflow":0,'
@@ -1171,7 +1177,8 @@ class RecoveryQaGates(unittest.TestCase):
                 code, doc = self.run_qa(["--only", scenario], **env)
                 # Then: zero remains valid evidence, not an unavailable sentinel.
                 self.assertEqual(code, 0, doc)
-                self.assertEqual(doc["scenarios"][0]["frames_painted_baseline"], 0)
+                self.assertEqual(doc["scenarios"][0]["frames_painted_baseline"],
+                                 2 if scenario in self.rebaselined else 0)
                 self.assertEqual(doc["scenarios"][0]["status"], "PASS")
 
     def test_baseline_shim_failure_leaves_later_stale_status_available(self) -> None:
@@ -1314,7 +1321,9 @@ class RecoveryQaGates(unittest.TestCase):
                 self.assert_fixture_available("audio_chunks", "FAKE_AUDIO_CHUNKS")
 
     def test_a_played_sink_write_is_sound_evidence(self) -> None:
-        for presented, code_wanted in (("123", 0), ("null", 1)):
+        # Relative to the write: starts at once, still ahead when the evidence
+        # window ends, from before the disturbance, and unknown.
+        for presented, code_wanted in (("+0", 0), ("+900000000", 1), ("123", 1), ("null", 1)):
             with self.subTest(presented=presented):
                 env = self.passing_env() | {"FAKE_REAL_LOG": "1", "FAKE_FRESH_AUDIO": "0",
                                             "FAKE_SINK_WRITE": presented}
@@ -1348,6 +1357,11 @@ class RecoveryQaGates(unittest.TestCase):
         code, doc = self.run_qa(["--only", "phone_lock_unlock"], **(env | {"FAKE_INPUT_OK": "0"}),
                                 FAKE_WAKEFULNESS="Dozing")
         self.assertEqual(code, 1, doc)
+        # ...so does one whose picture froze: frames painted up to the unlock do not count...
+        code, doc = self.run_qa(["--only", "phone_lock_unlock"], **env, FAKE_WAKEFULNESS="Dozing",
+                                FAKE_POST_STATUS='{"frames_painted":7,"render_ok":true}')
+        self.assertEqual(code, 1, doc)
+        self.assertEqual(doc["scenarios"][0]["evidence"], "phone_slept+media_unobserved")
         # ...and a phone that never slept proves nothing.
         code, doc = self.run_qa(["--only", "phone_lock_unlock"], **env)
         self.assertEqual(code, 3, doc)

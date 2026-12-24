@@ -504,7 +504,11 @@ painted_frames_grew() {
     painted_frame_probe "$baseline" >/dev/null
 }
 
-# Sound evidence in this window: one completed sink write with a playback time,
+# A sink write names when its sound starts playing, which can still be ahead.
+# Keep only writes that have started since t (string-safe integer compares).
+PLAYED_AWK_PROGRAM='function le(a, b) { return length(a) < length(b) || (length(a) == length(b) && a "" <= b "") } match($0, /"presented_ns":[0-9]+/) { v = substr($0, RSTART + 15, RLENGTH - 15); if (le(t, v) && le(v, now)) print }'
+
+# Sound evidence in this window: one sink write whose sound has started playing,
 # or the periodic pair. Timing can be emitted at final flush after a failed
 # pump, so the pair needs the nonempty post-success audio_chunks record too; it
 # is written every 2 s, which is too coarse for the 5 s budget on its own.
@@ -513,7 +517,7 @@ audio_pumped() {
     bytes="$(boundary_bytes "$since")" ns="$(boundary_ns "$since")"
     [[ "$ns" =~ ^[0-9]+$ ]] || return 1
     fresh="$(fresh_awk_remote "$ns")"
-    remote "tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"audio_write_completed\"' | grep '\"presented_ns\":[0-9]' | ${fresh} | grep -q . && echo ok" >/dev/null 2>&1 && return 0
+    remote "tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"audio_write_completed\"' | ${fresh} | awk -v t=${ns} -v now=\$(python3 -c 'import time; print(time.monotonic_ns())') $(shq "$PLAYED_AWK_PROGRAM") | grep -q . && echo ok" >/dev/null 2>&1 && return 0
     remote "tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"media_timing\"' | ${fresh} | grep -q . && tail -c +$(( bytes + 1 )) /tmp/aa-wired-receiver.log 2>/dev/null | grep '\"event\":\"audio_chunks\"' | ${fresh} | grep -q . && echo ok" >/dev/null 2>&1
 }
 
@@ -970,6 +974,9 @@ scenario_phone_lock_unlock() {
         { record phone_lock_unlock FAILED "" "" "" "stimulus_failed"; return; }
     media_offset="$(log_offset)" ||
         { record phone_lock_unlock FAILED "" "" "" media_boundary_unavailable; return; }
+    # Pictures painted before or during the lock say nothing about the unlock.
+    FRAMES_BASELINE="$(frames_painted_baseline)" ||
+        { record phone_lock_unlock FAILED "" "" "" frames_baseline_unavailable; return; }
     if wait_projecting "${BUDGET_MS}"; then
         if ! dip_observed "${offset}"; then
             if (( ! asleep )); then
