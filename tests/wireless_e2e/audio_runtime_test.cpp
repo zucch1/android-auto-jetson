@@ -313,6 +313,7 @@ private:
 
 struct PhonePeer final {
     std::vector<proto::SensorKind> advertised_sensors;
+    std::vector<proto::VideoProfile> offered_video;
     using Codec = tr::tls_adapter::TlsRecordCodec;
 
     std::unique_ptr<tr::TcpTransport> tcp;
@@ -412,6 +413,9 @@ struct PhonePeer final {
         for (const auto& service : services.value().services) {
             if (const auto* sensors = std::get_if<proto::SensorConfiguration>(&service.configuration)) {
                 advertised_sensors = sensors->kinds;
+            }
+            if (const auto* video = std::get_if<proto::VideoConfiguration>(&service.configuration)) {
+                offered_video = video->profiles;
             }
         }
 
@@ -992,6 +996,27 @@ TEST(WirelessAudioRuntime, ManagedNamedStartRetriesPendingBaselineAndKeepsGrant)
     }
     EXPECT_EQ(f.backend->reconnect_calls(), 1U);
     ASSERT_EQ(f.runtime_exit.load(), 0);
+}
+
+// #186: over Wi-Fi the phone is offered 1080p60 first when the display has
+// reported a usable zero-copy path, and the baseline alone when it has not.
+TEST(WirelessAudioRuntime, AutomaticOffers1080p60FirstForAZeroCopyDisplay) {
+    for (const auto* cause : {"", "not_built"}) {
+        RuntimeFixture f;
+        f.video_settings.emplace(f.dir.path / "video-settings", aa::config::default_video_profiles(), false);
+        ASSERT_TRUE(f.video_settings->report_support(ipc::kZeroCopyVideo, cause));
+        ASSERT_NO_FATAL_FAILURE(f.start());
+        ASSERT_TRUE(f.backend->wait_authorized(1));
+        auto phone = PhonePeer::connect(f.port);
+        ASSERT_TRUE(phone);
+        ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
+        auto expected = aa::config::default_video_profiles();
+        if (*cause == '\0') expected.insert(expected.begin(), aa::config::kZeroCopyVideoProfile);
+        EXPECT_EQ(phone.value()->offered_video, expected) << cause;
+        EXPECT_TRUE(f.consumer_client->stop_projection());
+        phone.value()->close();
+        EXPECT_EQ(f.stop_and_join(), 0);
+    }
 }
 
 TEST(WirelessAudioRuntime, VideoSelectionClearsBetweenWirelessSessions) {

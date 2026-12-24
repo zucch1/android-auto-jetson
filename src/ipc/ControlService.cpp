@@ -49,6 +49,7 @@ void ControlService::teardown(std::string_view reason, DiagnosticSeverity severi
     }
     // The next consumer starts with no apply outcome (review of #356).
     if (auto* apply = live_apply()) apply->forget();
+    if (auto* video = video_policy()) video->end_registration();
     for (const auto request : gate_.close_all()) {
         phones_.pairing_cancelled(request);
         events_.emit(PairingClosed{request});
@@ -738,6 +739,16 @@ core::Result<void> ControlService::report_video_path(const BusName& caller, std:
     return video->report_path(projection, effective, cause, operator_override);
 }
 
+core::Result<void> ControlService::report_video_support(const BusName& caller, std::string_view path,
+                                                         std::string_view cause) {
+    const auto active = require_consumer();
+    if (!active) return active.error();
+    if (auto admitted = admit(caller, active.value()); !admitted) return admitted.error();
+    auto* video = video_policy();
+    if (!video) return Error{ErrorCode::session_illegal_transition};
+    return video->report_support(path, cause);
+}
+
 core::Result<void> ControlService::set_transport_enabled(const BusName& caller,
                                                          std::string_view transport, bool enabled) {
     const auto active = require_consumer();
@@ -799,7 +810,8 @@ core::Result<void> ControlService::request_idr_recovery(const BusName& caller) {
     if (screen_generation() % 2 || (session_active_ && !session_active_())) {
         return Error{ErrorCode::session_illegal_transition};
     }
-    if (auto* apply = live_apply(); apply && apply->path_switch_waiting()) {
+    const auto* video = video_policy();
+    if (auto* apply = live_apply(); (apply && apply->path_switch_waiting()) || (video && video->fallback_waiting())) {
         forced_keyframe_requested_.store(true);
     } else {
         idr_recovery_requested_.store(true);
@@ -843,6 +855,8 @@ std::map<std::string, std::string> ControlService::capabilities() const {
     if (day_night_) result.emplace("display.day_night", "true");
     // 1.10.0: extended only.
     if (live_apply()) result.emplace("settings.apply_now", "true");
+    // 1.25.0: extended only.
+    if (video_policy()) result.emplace("video.support", "true");
     // 1.11.0: extended only.
     if (runtime_settings_policy()) result.emplace("settings.runtime", "true");
     // 1.12.0: extended only. Report the requested state, even before setup.

@@ -64,6 +64,11 @@ inline std::string video_profile_name(const protocol::VideoProfile& profile) {
 inline constexpr protocol::VideoProfile kFallbackVideoProfile{
     1280, 720, 30, protocol::VideoCodec::h264};
 
+// What the packaged receiver's `automatic` offers first when the display has
+// reported a usable zero-copy path (owner decision 2026-12-11, #186).
+inline constexpr protocol::VideoProfile kZeroCopyVideoProfile{
+    1920, 1080, 60, protocol::VideoCodec::h264};
+
 // Ensures the offered list always ends with 1280x720@30:h264 so phones that
 // reject all higher/custom profiles still have a universally accepted config,
 // unless the caller requested exact profiles only.

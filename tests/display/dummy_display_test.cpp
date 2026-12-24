@@ -26,6 +26,7 @@
 #include "ProjectionWidget.hpp"
 
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
+#include "../../tools/dummy-display/automatic_video.hpp"
 #include "../../tools/dummy-display/content_pane.hpp"
 #include "../../tools/dummy-display/decode_loss.hpp"
 #include "../../tools/dummy-display/pump_timer.hpp"
@@ -195,6 +196,28 @@ public:
     void on_input(const InputEvent& event) override { events.push_back(event); }
     std::vector<InputEvent> events{};
 };
+
+// #186: what the display contributes to `automatic` video.
+TEST(DummyDisplayContractControl, AutomaticVideoFitsThePanelAndTheSoftwareDecoder) {
+    constexpr aa::ipc::Viewport kBaseline{1280, 720, 160};
+    const auto reported = [&](int width, int height) {
+        const auto viewport = aa::display::offer_viewport(kBaseline, QSize{width, height});
+        EXPECT_EQ(viewport.dpi, 160U);
+        return QSize{static_cast<int>(viewport.width), static_cast<int>(viewport.height)};
+    };
+    EXPECT_EQ(reported(1920, 1080), (QSize{1920, 1080}));
+    EXPECT_EQ(reported(2560, 1440), (QSize{2560, 1440}));
+    EXPECT_EQ(reported(10000, 9000), (QSize{8192, 8192}));
+    for (const auto small : {QSize{1919, 1080}, QSize{1920, 1079}, QSize{800, 480}, QSize{0, 0}}) {
+        EXPECT_EQ(reported(small.width(), small.height()), (QSize{1280, 720}));
+    }
+    using aa::protocol::VideoProfile;
+    EXPECT_FALSE(aa::display::exceeds_software_baseline(aa::config::kFallbackVideoProfile));
+    EXPECT_FALSE(aa::display::exceeds_software_baseline(VideoProfile{800, 480, 30}));
+    EXPECT_TRUE(aa::display::exceeds_software_baseline(aa::config::kZeroCopyVideoProfile));
+    EXPECT_TRUE(aa::display::exceeds_software_baseline(VideoProfile{1280, 720, 60}));
+    EXPECT_TRUE(aa::display::exceeds_software_baseline(VideoProfile{1920, 1080, 30}));
+}
 
 TEST(DummyDisplayContractRender, PaintCompletionRetainsCorrelationAndIgnoresRepaints) {
     // Given two queued frames; only the newest can actually be painted.

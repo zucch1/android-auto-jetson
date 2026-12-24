@@ -586,6 +586,13 @@ core::Result<void> ControlBusClient::report_video_path(std::uint64_t projection,
     return impl_->exchange_void("ReportVideoPath", "tssb", body);
 }
 
+core::Result<void> ControlBusClient::report_video_support(std::string_view path, std::string_view cause) {
+    if (!impl_) return Error{ErrorCode::transport_closed};
+    MessageWriter body;
+    body.put_string(path).put_string(cause);
+    return impl_->exchange_void("ReportVideoSupport", "ss", body);
+}
+
 core::Result<void> ControlBusClient::set_projection_mode(std::string_view mode) {
     if (!impl_) return Error{ErrorCode::transport_closed};
     MessageWriter body;

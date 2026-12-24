@@ -85,7 +85,38 @@ core::Result<void> VideoSettings::save(std::string_view path, std::string_view p
 
 core::Result<void> VideoSettings::set_path(std::string_view path) {
     if (!valid_path(path)) return Error{ErrorCode::invalid_argument};
-    return save(path, profile_);
+    auto saved = save(path, profile_);
+    // The user chose again: `automatic` may try zero copy once more.
+    if (saved || saved.error().code() == ErrorCode::trust_store_not_durable) automatic_failure_.clear();
+    return saved;
+}
+
+core::Result<void> VideoSettings::report_support(std::string_view path, std::string_view cause) {
+    if (path != kZeroCopyVideo || !valid_cause(cause)) return Error{ErrorCode::invalid_argument};
+    support_cause_ = cause;
+    return {};
+}
+
+std::string_view VideoSettings::route(std::string_view path) const {
+    if (path != kAutomaticVideo) return path;
+    return support_cause_ && support_cause_->empty() && automatic_failure_.empty() ? kZeroCopyVideo : kSoftwareVideo;
+}
+
+void VideoSettings::plan_route() {
+    projection_path_ = path_;
+    route_ = route(path_);
+    fell_back_ = false;
+}
+
+bool VideoSettings::zero_copy_offer() const {
+    // An explicit path keeps the baseline offer: only `automatic` pairs them.
+    return projection_path_.empty() ? path_ == kAutomaticVideo && route(path_) == kZeroCopyVideo
+                                    : projection_path_ == kAutomaticVideo && route_ == kZeroCopyVideo;
+}
+
+bool VideoSettings::automatic_offer_stale() const {
+    return phone_active() && !projection_path_.empty() && phone_profile_ == kAutomaticVideo && !operator_profiles_ &&
+           offered_ != ranked_profiles(offer_viewport_, zero_copy_offer());
 }
 
 core::Result<void> VideoSettings::set_profile(std::string_view profile) {
@@ -113,8 +144,10 @@ VideoSettings::PhoneGate VideoSettings::gate_phone() {
     return PhoneGate::newly_refused;
 }
 
-std::vector<protocol::VideoProfile> VideoSettings::ranked_profiles(std::optional<Viewport> viewport) const {
+std::vector<protocol::VideoProfile> VideoSettings::ranked_profiles(std::optional<Viewport> viewport,
+                                                                   bool zero_copy) const {
     std::vector<protocol::VideoProfile> ranked;
+    if (zero_copy) ranked.push_back(config::kZeroCopyVideoProfile);
     for (const auto& profile : profiles_) {
         if (baseline_profile(profile)) ranked.push_back(profile);
     }
@@ -141,7 +174,7 @@ std::vector<config::ContentMargins::Offer> VideoSettings::margin_offers() const 
     if (operator_profiles_) {
         add(profiles_);
     } else {
-        add(ranked_profiles(std::nullopt));
+        add(ranked_profiles(std::nullopt, false));
         // A ranking depends only on which profiles fit the viewport. Each fit
         // set is reached by a viewport whose sides are profile sides or 0.
         std::vector<std::uint16_t> widths{0};
@@ -151,8 +184,15 @@ std::vector<config::ContentMargins::Offer> VideoSettings::margin_offers() const 
             heights.push_back(profile.height);
         }
         for (const auto width : widths) {
-            for (const auto height : heights) add(ranked_profiles(Viewport{width, height, 0}));
+            for (const auto height : heights) add(ranked_profiles(Viewport{width, height, 0}, false));
         }
+        // With zero copy, a viewport that does not fit the larger profile gets
+        // one of the baseline offers above. After them, so the reference
+        // profile (the first extent) stays the baseline's. The larger profile
+        // can be followed by any baseline profile that fits it.
+        add(ranked_profiles(std::nullopt, true));
+        add(ranked_profiles(Viewport{config::kZeroCopyVideoProfile.width, config::kZeroCopyVideoProfile.height, 0},
+                            true));
     }
     // A fixed profile: set_profile() accepts any configured one.
     for (const auto& profile : profiles_) add({profile});
@@ -161,27 +201,34 @@ std::vector<config::ContentMargins::Offer> VideoSettings::margin_offers() const 
 
 std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport) const {
     std::vector<VideoOption> result;
+    const bool zero_copy = zero_copy_offer();
+    const auto automatic_route = route(kAutomaticVideo);
     for (const auto path : kPaths) {
         const bool cpu = path == kSoftwareVideo;
         const auto reason = cpu ? "Baseline path for the 480p30 and 720p30 H.264 profiles."
-            : path == kAutomaticVideo ? "Use the highest qualified path available to the display."
+            : path == kAutomaticVideo ? "Use the zero-copy GPU path when the display reports it usable, software otherwise."
+            : path == kZeroCopyVideo ? "Requires display support. The automatic path uses it when the display reports it usable."
             : "Requires display support. This hardware path is outside the automatic baseline.";
         result.push_back({{"kind", "path"}, {"value", std::string{path}},
                           {"takes_effect", "next_session"}, {"apply_class", std::string{to_string(ApplyClass::live_gap)}},
-                          {"qualified", cpu ? "true" : "false"}, {"recommended", cpu ? "true" : "false"},
+                          {"qualified", cpu ? "true" : "false"}, {"recommended", path == automatic_route ? "true" : "false"},
                           {"reason", reason}});
     }
-    const auto ranked = ranked_profiles(viewport);
+    const auto ranked = ranked_profiles(viewport, zero_copy);
     // A phone only proves acceptance by selecting an index. Its alternate
     // profiles are unknown, even when they have the same codec.
     const protocol::VideoProfile* recommended = ranked.empty() ? nullptr : &ranked.front();
     if (selected_ && baseline_profile(*selected_) && fits(*selected_, viewport)) {
         recommended = &*selected_;
     }
+    // The larger profile is no row of its own: recommend `automatic`, which offers it.
+    const bool recommend_automatic = !operator_profiles_ && recommended && *recommended == config::kZeroCopyVideoProfile;
     result.push_back({{"kind", "profile"}, {"value", std::string{kAutomaticVideo}},
-                      {"takes_effect", "next_session"}, {"apply_class", std::string{to_string(ApplyClass::reconnect)}}, {"recommended", "false"}, {"available", "true"},
+                      {"takes_effect", "next_session"}, {"apply_class", std::string{to_string(ApplyClass::reconnect)}}, {"recommended", recommend_automatic ? "true" : "false"}, {"available", "true"},
                       {"reason", operator_profiles_
                            ? "Offer the receiver's --video-profiles list in the operator's order."
+                           : recommend_automatic
+                           ? "Offer 1080p60 first for the zero-copy path, then the baseline profiles."
                            : "Offer the baseline profiles in panel preference order."}});
     for (const auto& candidate : profiles_) {
         const bool accepted = selected_ == candidate;
@@ -192,7 +239,7 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
                        : "Baseline profile. Viewport and phone acceptance are unknown.";
         result.push_back({{"kind", "profile"}, {"value", config::video_profile_name(candidate)},
                           {"takes_effect", "next_session"}, {"apply_class", std::string{to_string(ApplyClass::reconnect)}}, {"qualified", baseline_profile(candidate) ? "true" : "false"},
-                          {"recommended", recommended && *recommended == candidate ? "true" : "false"},
+                          {"recommended", !recommend_automatic && recommended && *recommended == candidate ? "true" : "false"},
                           {"phone", accepted ? "accepted" : "unknown"}, {"available", "true"},
                           {"reason", reason}});
     }
@@ -211,19 +258,22 @@ std::vector<VideoOption> VideoSettings::options(std::optional<Viewport> viewport
 }
 
 VideoOption VideoSettings::status(std::optional<Viewport> viewport, bool projecting) const {
-    const auto ranked = ranked_profiles(viewport);
+    const auto ranked = ranked_profiles(viewport, zero_copy_offer());
     const auto preferred = ranked.empty() ? std::string{} : config::video_profile_name(ranked.front());
     const auto active_path = projecting ? projection_path_ : path_;
     return {
         {"requested.path", path_}, {"requested.profile", profile_},
         {"projection.path", active_path},
-        {"planned.path", active_path == kAutomaticVideo ? std::string{kSoftwareVideo} : active_path},
+        {"planned.path", projecting ? route_ : std::string{route(path_)}},
         {"effective.path", projecting ? effective_path_ : ""},
         {"effective.profile", selected_ ? config::video_profile_name(*selected_) : ""},
         {"session.profile", phone_started_ ? phone_profile_ : ""},
         {"offered.profile", offered_.empty() ? "" : config::video_profile_name(offered_.front())},
-        {"recommended.path", std::string{kSoftwareVideo}}, {"preferred.profile", preferred},
-        {"path.cause", path_cause_},
+        {"recommended.path", std::string{route(kAutomaticVideo)}}, {"preferred.profile", preferred},
+        {"path.cause", path_cause_.empty() && fell_back_ ? automatic_failure_ : path_cause_},
+        // 1.25.0: why `automatic` does not use zero copy. Empty when it does,
+        // or while the display has reported nothing.
+        {"automatic.cause", !automatic_failure_.empty() ? automatic_failure_ : support_cause_.value_or("")},
         {"path.override", path_override_ ? "true" : "false"},
         {"profile.operator_list", operator_profiles_ ? "true" : "false"},
         {"profile.status", !phone_started_ ? "idle" : offered_.empty() ? "profile_unavailable"
@@ -246,8 +296,19 @@ core::Result<void> VideoSettings::report_path(std::uint64_t projection, std::str
         (!effective.empty() && effective != kSoftwareVideo && effective != kCopyVideo &&
          effective != kZeroCopyVideo && !(operator_override && (effective == "gpu_upload" || effective == "gpu_blit"))) ||
         (!operator_override && !effective.empty() &&
-         effective != (projection_path_ == kAutomaticVideo ? kSoftwareVideo : std::string_view{projection_path_}))) {
+         effective != route_)) {
         return Error{ErrorCode::invalid_argument};
+    }
+    if (!operator_override && effective.empty() && projection_path_ == kAutomaticVideo && route_ == kZeroCopyVideo) {
+        // Only `automatic` falls back: the display reopens with software, and
+        // LiveApply replaces a phone session that was offered 1080p60.
+        automatic_failure_ = cause;
+        route_ = kSoftwareVideo;
+        fell_back_ = true;
+        effective_path_.clear();
+        path_cause_.clear();
+        path_override_ = false;
+        return {};
     }
     effective_path_ = effective;
     path_cause_ = cause;
@@ -257,7 +318,7 @@ core::Result<void> VideoSettings::report_path(std::uint64_t projection, std::str
 
 void VideoSettings::switch_path_now(bool keep_effective) {
     if (projection_path_.empty()) return;
-    projection_path_ = path_;
+    plan_route();
     ++path_attempt_;
     if (keep_effective) return;
     effective_path_.clear();
@@ -267,7 +328,7 @@ void VideoSettings::switch_path_now(bool keep_effective) {
 
 void VideoSettings::begin_projection() {
     ++projection_;
-    projection_path_ = path_;
+    plan_route();
     effective_path_.clear();
     path_cause_.clear();
     path_override_ = false;
@@ -275,6 +336,8 @@ void VideoSettings::begin_projection() {
 
 void VideoSettings::end_projection() {
     projection_path_.clear();
+    route_.clear();
+    fell_back_ = false;
     end_phone();
 }
 
@@ -285,8 +348,9 @@ std::vector<protocol::VideoProfile> VideoSettings::begin_phone(std::optional<Vie
     phone_profile_ = profile_;
     profile_refused_ = false;
     offered_.clear();
+    offer_viewport_ = viewport;
     if (profile_ == kAutomaticVideo) {
-        offered_ = operator_profiles_ ? profiles_ : ranked_profiles(viewport);
+        offered_ = operator_profiles_ ? profiles_ : ranked_profiles(viewport, zero_copy_offer());
     } else {
         const auto found = std::ranges::find_if(profiles_, [&](const auto& candidate) {
             return config::video_profile_name(candidate) == profile_;

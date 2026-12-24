@@ -34,6 +34,27 @@ public:
     [[nodiscard]] std::vector<VideoOption> options(std::optional<Viewport> viewport) const;
     [[nodiscard]] core::Result<void> report_path(std::uint64_t projection, std::string_view effective,
                                                 std::string_view cause, bool operator_override);
+    // What the registered display can run, before any stream exists (#186).
+    // An empty cause makes `automatic` plan gpu_zero_copy from the next
+    // projection or path switch on. Without a report it plans software.
+    [[nodiscard]] core::Result<void> report_support(std::string_view path, std::string_view cause);
+    void end_registration() { support_cause_.reset(); }
+    // The route a path choice resolves to: itself, or for `automatic` the
+    // zero-copy path when it is usable and software otherwise.
+    [[nodiscard]] std::string_view route(std::string_view path) const;
+    // The route of the running projection. Changes only with a path switch or
+    // when a failed zero-copy path makes `automatic` fall back to software.
+    [[nodiscard]] const std::string& planned_route() const noexcept { return route_; }
+    [[nodiscard]] bool path_overridden() const noexcept { return path_override_; }
+    // `automatic` fell back in this projection.
+    [[nodiscard]] bool fell_back() const noexcept { return fell_back_; }
+    // It did, and software has not opened yet.
+    [[nodiscard]] bool fallback_waiting() const {
+        return fell_back_ && effective_path_.empty() && path_cause_.empty();
+    }
+    // The running phone session's automatic offer differs from the one the
+    // planned route calls for: only a new phone session can change it.
+    [[nodiscard]] bool automatic_offer_stale() const;
     void begin_projection();
     void end_projection();
     // Whether a phone session may start with the saved profile (#347). A saved
@@ -79,7 +100,11 @@ public:
 
 private:
     [[nodiscard]] core::Result<void> save(std::string_view path, std::string_view profile);
-    [[nodiscard]] std::vector<protocol::VideoProfile> ranked_profiles(std::optional<Viewport> viewport) const;
+    [[nodiscard]] std::vector<protocol::VideoProfile> ranked_profiles(std::optional<Viewport> viewport,
+                                                                      bool zero_copy) const;
+    // Whether an automatic offer made now starts with kZeroCopyVideoProfile.
+    [[nodiscard]] bool zero_copy_offer() const;
+    void plan_route();
 
     std::filesystem::path file_;
     std::vector<protocol::VideoProfile> profiles_;
@@ -88,11 +113,19 @@ private:
     std::string profile_{kAutomaticVideo};
     std::string phone_profile_;
     std::string projection_path_;
+    std::string route_;
+    // Unset: no report from the registered display. Empty: usable.
+    std::optional<std::string> support_cause_;
+    // Why zero copy failed under `automatic`. Outlives the registration, so a
+    // display that restarts cannot loop on it; saving a path clears it.
+    std::string automatic_failure_;
+    bool fell_back_{};
     std::uint64_t projection_{};
     std::string effective_path_;
     std::string path_cause_;
     bool path_override_{};
     std::vector<protocol::VideoProfile> offered_;
+    std::optional<Viewport> offer_viewport_;
     std::optional<protocol::VideoProfile> selected_;
     bool selection_timeout_{};
     bool phone_started_{};

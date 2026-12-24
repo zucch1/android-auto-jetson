@@ -41,6 +41,9 @@ std::string_view LiveApply::state_name(State state, bool restart) noexcept {
 
 bool LiveApply::needs_restart(std::optional<Viewport> viewport) const {
     if (video_.requested_profile() != video_.session_profile()) return true;
+    // `automatic` offers 1080p60 only for the zero-copy path, so a path switch
+    // can change the offer too (#186).
+    if (video_.automatic_offer_stale()) return true;
     if (runtime_pending()) return true;
     // A content margin request the running session cannot take live (the
     // packaged wired worker reads margins only at launch).
@@ -317,9 +320,6 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
     const std::optional<std::array<Axis, 3>> before =
         batch_ ? std::nullopt : std::optional{std::array<Axis, 3>{insets_, path_, restart_}};
     begin_batch();
-    const auto route = [](std::string_view path) {
-        return path == kAutomaticVideo ? kSoftwareVideo : path;
-    };
     const auto start_path_attempt = [&] {
         video_.switch_path_now();
         path_attempt_ = video_.path_attempt();
@@ -330,9 +330,9 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
     const auto& requested = video_.requested_path();
     // Every path switches live, nvdec_cpu after gpu_zero_copy too (#354).
     if (requested != video_.projection_path()) {
-        if (!video_.effective_path().empty() && video_.effective_path() == route(requested)) {
-            // automatic and software run the same route: nothing reopens, and
-            // the display would not report the same route again.
+        if (!video_.effective_path().empty() && video_.effective_path() == video_.route(requested)) {
+            // automatic already runs the requested route (or the reverse):
+            // nothing reopens, and the display would not report it again.
             video_.switch_path_now(/*keep_effective=*/true);
             path_ = {State::applied, {}};
         } else {
@@ -345,6 +345,11 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
             (!video_.path_cause().empty() || path_timed_out_)) {
             // The saved path failed in this projection (the display reported
             // why, or never reported): try it again as a new attempt.
+            start_path_attempt();
+        } else if (path_.state != State::in_progress && !video_.effective_path().empty() &&
+                   !video_.path_overridden() && video_.route(requested) != video_.planned_route()) {
+            // `automatic` resolves differently now: chosen again after a
+            // fallback, or the display's support report changed.
             start_path_attempt();
         }
     }
@@ -506,16 +511,23 @@ void LiveApply::link_advertised(std::optional<config::ScreenInsets> content,
 
 void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now) {
     flush_discovery();
+    // `automatic` fell back to software under a phone session that was offered
+    // 1080p60: replace that session, with or without a batch. Retried until
+    // the transport takes the request.
+    if (video_.fell_back() && video_.automatic_offer_stale() &&
+        fallback_generation_ != video_.phone_generation() && ports_.restart && ports_.restart()) {
+        fallback_generation_ = video_.phone_generation();
+        if (path_.state == State::in_progress) path_deadline_ = now + kPathTimeout;
+    }
     if (!batch_) return;
     reconcile_insets(now);
     if (path_.state == State::in_progress) {
-        const auto& planned = video_.projection_path();
-        const std::string_view route = planned == kAutomaticVideo ? kSoftwareVideo : std::string_view{planned};
+        const auto& planned = video_.planned_route();
         if (planned.empty() || video_.path_attempt() != path_attempt_) {
             // The projection ended, or another attempt replaced this one.
             path_.state = State::cancelled;
             batch_cancelled_ = true;
-        } else if (!video_.effective_path().empty() && video_.effective_path() == route) {
+        } else if (!video_.effective_path().empty() && video_.effective_path() == planned) {
             path_ = {State::applied, {}};
         } else if (video_.effective_path().empty() && !video_.path_cause().empty()) {
             path_ = {State::failed, video_.path_cause()};

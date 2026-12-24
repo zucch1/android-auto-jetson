@@ -76,6 +76,7 @@ enum class ControlMethod {
     confirm_screen_retired,
     adopt_bonded_phone,
     lookup_phone,
+    report_video_support,
 };
 
 // Stable wire names (the D-Bus introspection contract).
@@ -135,6 +136,7 @@ enum class ControlMethod {
     case ControlMethod::confirm_screen_retired: return "ConfirmScreenRetired";
     case ControlMethod::adopt_bonded_phone: return "AdoptBondedPhone";
     case ControlMethod::lookup_phone: return "LookupPhone";
+    case ControlMethod::report_video_support: return "ReportVideoSupport";
     }
     return {};
 }

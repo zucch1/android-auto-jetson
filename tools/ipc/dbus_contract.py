@@ -429,7 +429,7 @@ def generate(text: str, root: ET.Element) -> str:
                "GetExtendedCapabilities", "SetDayNight", "GetDayNight",
                "ApplySettingsNow", "GetApplyStatus",
                "GetRuntimeSettings", "SetRuntimeSetting", "ResetRuntimeSetting", "SetScreenVisible", "SetLocationProvider", "PushLocation", "SetNavigationFocus", "GetNavigationFocus",
-               "GetResources", "GrantResource", "RefuseResource", "RevokeResource", "GetGrant", "ReleaseAll", "ResumeGrants", "StartSession", "ListAttachedPhones", "ConfirmScreenRetired", "AdoptBondedPhone", "LookupPhone")
+               "GetResources", "GrantResource", "RefuseResource", "RevokeResource", "GetGrant", "ReleaseAll", "ResumeGrants", "StartSession", "ListAttachedPhones", "ConfirmScreenRetired", "AdoptBondedPhone", "LookupPhone", "ReportVideoSupport")
     method_indexes = "\n".join(
         f"inline constexpr std::size_t k{name}Index = {method_names.index(name)};"
         for name in indexed

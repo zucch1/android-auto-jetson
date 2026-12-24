@@ -141,7 +141,7 @@ merged and a live A26 `gpu_zero_copy` drive passed (2026-12-06, 600 s, wireless)
 
 The values are the ones the probe runs measured (`probefix-9`/`-10`/`-11`, #299; E14) and that every qualification
 run used. At 800x480 no row alignment gives the measured offset, so that entry names it explicitly. The pool checks and
-the known-frame check still run on every new pool. `gpu_zero_copy` stays opt-in and is never chosen by `automatic`.
+the known-frame check still run on every new pool. Since the owner's decision of 2026-12-11 `automatic` may choose `gpu_zero_copy` (§10).
 
 A route to investigate in PR 4, not yet probed: capture into buffers we allocate with a known interoperable layout
 (`V4L2_MEMORY_DMABUF`). It would need proof that the decoder accepts and respects that layout, plus its own acquire,
@@ -493,9 +493,9 @@ decoder or EGL. It includes no NVIDIA, GStreamer, EGL or Qt header, uses only th
 (`linux/sync_file.h`), and builds in host and cross builds. Nothing calls it yet, so no behaviour changes.
 - **Paths and refusals** (`VideoPath.hpp`). `decide_video_path` never falls back from a named path; `automatic` takes
   the first ranked path that is runnable and eligible and records a cause for each path it passed over. The zero-copy
-  status reports `not_built`, `runtime_missing` and `layout_unqualified` separately, in that order, and is never
-  eligible for `automatic` in this build. The backend's own switch, `AA_ENABLE_GPU_V4L2`, is OFF and has no effect
-  until PR 4b.
+  status reports `not_built`, `runtime_missing` and `layout_unqualified` separately, in that order, and is
+  eligible for `automatic` whenever it is runnable (§10). The backend's own switch, `AA_ENABLE_GPU_V4L2`, is OFF by
+  default.
 - **Descriptor** (`FrameDescriptor.hpp`). §3's checks are made with overflow-safe arithmetic. A non-zero crop origin is
   `crop_unsupported`. Colour follows §3, including the defaults for "unspecified". `same_layout` compares everything
   except the frame identity.
@@ -728,8 +728,8 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
       output order and safe, and a POC type 0 stream keeps the reorder hold. A stream with no reordering (POC type 2,
       or none stated) MAY come out before the next access unit, but this is not promised: measurement E15 (a POC
       type 0 Baseline stream with zero reorder frames) still showed up to one AU of hold with the buffer retained.
-      The refusal is logged (`gpu_decoder_control_refused`, `input_mode: partial`) and the handle stays out of
-      `automatic` as before; the code does not change the mode of a refusal.
+      The refusal is logged (`gpu_decoder_control_refused`, `input_mode: partial`) and the handle is not
+      qualified in that mode. The code does not change the mode of a refusal, or leave `automatic`'s path for it.
   - `gpu_open` logs `complete_frames` and `disable_dpb`, and the SPS facts and verdict: `profile_idc`, `poc_type`,
     `max_num_reorder`, `max_references` (-1 when not stated) and `dpb_gate` (`skippable`, `several_references`,
     `may_reorder` or `unproven`).
@@ -737,8 +737,7 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   - A changed SPS reopens the handle (a parameter set the handle does not run with), and the new open decides its
     own mode: a stream that starts to reorder goes from `DISABLE_DPB` applied to not requested. A test pins it.
   - With both controls, every non-reordering clip measured returns picture N before AU N+1 is queued, 6-22 ms after
-    `QBUF`, against 105-200 ms before. Pixels and the capture layout are unchanged [M: E15]. `automatic` stays
-    blocked by §10's gates as before. The phone streams' POC type, reorder depth and reference count still need a
+    `QBUF`, against 105-200 ms before. Pixels and the capture layout are unchanged [M: E15]. The phone streams' POC type, reorder depth and reference count still need a
     live run (#79): the new `gpu_open` fields record them, and a phone SPS that is POC type 0 without a
     `bitstream_restriction` of 0 keeps the buffer, so keeps one picture of hold.
 - **Left for PR 4b-2:** the presenter (import cache, fences, `ContextFinished`), the display decode session and
@@ -776,7 +775,8 @@ yet, so no behaviour changes; the presenter and `--video-path` wiring are PR 4b-
   context. GL calls run under the call watchdog; a stuck call, a visible picture no pass takes for 500 ms, a frame
   the node rendered in that Qt has not submitted and swapped within 500 ms, a blocked window teardown (500 ms),
   or a move to a different window (`video_window_changed`) is a render fault (`restart_required`, exit as `gpu_upload`).
-- **Selection.** `--video-path=gpu_zero_copy` only, never `automatic`. Without `AA_ENABLE_GPU_V4L2` it is refused
+- **Selection.** `--video-path=gpu_zero_copy`, the same choice in the control API, or the API's `automatic` (§10;
+  the display's own `--video-path=automatic` keeps today's CPU rule). Without `AA_ENABLE_GPU_V4L2` it is refused
   `not_built`. Otherwise it needs EGL on X11 (`QT_XCB_GL_INTEGRATION=xcb_egl`, set if unset), libv4l2, the decoder,
   the platform fingerprint and an allowlist entry for every offered profile; any failure is a typed refusal before
   start, and the platform fingerprint is printed with it. The default allowlist is the shipped one (§3, "Shipped entries"):
@@ -860,16 +860,30 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
   `--gpu-qualification-allowlist=FILE` accompanies `gpu_zero_copy` in hardware tests only (§9, "As implemented in
   PR 4b-2").
   - The existing `--decoder-backend` keeps its meaning when `--video-path` is absent: `software` is A, `nvidia` is B,
-    and `automatic` is today's rule.
+    and `automatic` is today's rule. The control API's `automatic` is the separate choice described below.
   - Giving both with conflicting values is a usage error.
   - Every log, report and telemetry record carries the effective path, so a comparison never mixes rows. When no path runs (before an API-planned display opens a decoder, or after a refused open) the reference display's records carry `"video_path":null` (#348).
 - **Environment.** All three GPU paths need the OpenGL RHI; `gpu_zero_copy` and `gpu_blit` also need EGL on
   X11 [M: the import failed under GLX in the tested configuration, E11].
 - **Qt builds.** 6.4.2 for the reference display; 6.8.3 or 6.11.3 for infotainment. The spike ran standalone builds
   of all three (E11).
-- **Becoming the default.** A mode becomes eligible for `automatic` only after the synthetic gates (§16), the
-  real-scene gates below, and the live gates that apply. The real scene is the infotainment app with MapLibre
-  animating, at 1080p60. It must pass:
+- **`automatic` uses `gpu_zero_copy` with 1080p60 (owner decision, 2026-12-11, #186).** The owner decided to switch the
+  control API's `automatic` from software with a 720p30/480p30 offer to this path with 1080p60 offered, once the
+  2-hour Wi-Fi qualification passed. That soak passed at 720p30. The decision replaces the rule below for this one path.
+  - **When.** The backend is built (`AA_ENABLE_GPU_V4L2`), its runtime is present, and the exact platform, codec
+    and size have an approved layout entry (§3) for 1080p60, 720p30 and 480p30. The reference display checks this
+    before projection and reports it (`ReportVideoSupport`). Anything else plans `software` and the baseline offer,
+    with the cause. So does a failure to open, which also replaces a phone session that was offered 1080p60.
+    [Automatic video](INTEGRATION-CONTRACT.md#automatic-video) has the rules.
+  - **Not run at the time of the decision.** None of these is claimed as passed: any live 1080p60 phone run, on USB
+    or Wi-Fi (A/V, 1800 s and 7200 s soaks included); the synthetic gates and targets of §16; and the real-scene
+    gates below.
+  - **Builds.** `AA_ENABLE_GPU_V4L2` is still OFF by default, in release packages too, because what is shipped is
+    an open owner decision (§15). Such a build reports `not_built` and stays on software.
+  - **Baseline.** `software` stays the operator baseline and can be chosen explicitly.
+- **Becoming the default.** For every other mode, and as the outstanding evidence for `gpu_zero_copy`: a mode becomes
+  eligible for `automatic` only after the synthetic gates (§16), the real-scene gates below, and the live gates that
+  apply. The real scene is the infotainment app with MapLibre animating, at 1080p60. It must pass:
   - the pixel gate on the item's region;
   - clip, opacity, stacking and scaling;
   - hide and show; context recreation;
@@ -1027,7 +1041,7 @@ with the pacing logs off (the default) no output of the receiver or the display 
 
 ## 14. Video preferences (#221)
 
-Contract 1.4.0 implements the phase 3 controls. See [Video preferences](INTEGRATION-CONTRACT.md#video-preferences) for the wire fields, timing and command-line precedence. The automatic baseline starts with the existing software path and H.264 profiles. New paths and higher profiles still need the qualification work below. The display reports its path and refusal over D-Bus. Encoded pictures stay on the video socket. A path-by-profile qualification matrix, bitstream details and rates from real-scene measurements can extend the recommendations as evidence lands.
+Contract 1.4.0 implements the phase 3 controls. See [Video preferences](INTEGRATION-CONTRACT.md#video-preferences) for the wire fields, timing and command-line precedence. Contract 1.25.0 lets `automatic` plan `gpu_zero_copy` and offer 1080p60 H.264 first when the display reports support (§10). Without that report it keeps the software path and the 720p30 and 480p30 profiles. Other paths and higher profiles still need the qualification work below. The display reports its path and refusal over D-Bus. Encoded pictures stay on the video socket. A path-by-profile qualification matrix, bitstream details and rates from real-scene measurements can extend the recommendations as evidence lands.
 
 ## 15. Dependency and licensing boundary (the owner decides)
 
@@ -1115,7 +1129,8 @@ investigate if the owner prefers a reported layout. **The owner decides:**
 - Pinned: warm-up, input window, drain, window and percentile definitions, sampling of CPU, RSS and power, and the
   display and driver builds.
 - All five paths of §10 are compared under matched conditions, at each rate the path can run.
-- A miss is reported with its cause. These targets block `automatic` eligibility, not a merge.
+- A miss is reported with its cause. These targets block `automatic` eligibility, not a merge. The owner's decision of
+  2026-12-11 made `gpu_zero_copy` eligible without them (§10).
 
 | Target | Value |
 |---|---|
@@ -1187,11 +1202,12 @@ operator flags stay.
 | 7 | Pacing (§12) | 1, #256 |
 | 8 | Cold start on the GPU path (#76/#77 behaviour unchanged unless the owner changes it). Measures first eligible key, first valid decode and scene presentation, warm controls and genuinely cold conditions, separately from startup wait and IDR expiry | 4 |
 | 9 | Synthetic qualification (§16), including the matrix's synthetic rows, against an explicit provisional offer manifest | 3, 4, 5, 7, 8 |
-| 10 | Phone runs, including the matrix's live rows. The qualified path becomes `automatic`'s choice, from final capability and qualification results | 6, 9 |
+| 10 | Phone runs, including the matrix's live rows. The qualified path becomes `automatic`'s choice, from final capability and qualification results. The owner made `gpu_zero_copy` that choice on 2026-12-11, ahead of these runs (§10) | 6, 9 |
 
 Status on main: 1 to 4 and 7 have landed. 5 has landed in the reference display (prototype, `gpu_upload`, then
 route A presentation). 6's control API landed as receiver contract 1.4.0 (§14). 8 has the decoder open pre-warm
-(#309). 9 and 10 remain.
+(#309). 10's `automatic` switch landed with receiver contract 1.25.0 on the owner's decision (§10). 9 and 10's
+phone runs remain.
 
 ## A. Evidence appendix [M]
 

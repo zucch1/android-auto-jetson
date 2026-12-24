@@ -355,6 +355,8 @@ public:
     [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> video_options(const BusName& caller);
     [[nodiscard]] core::Result<void> report_video_path(const BusName& caller, std::uint64_t projection,
         std::string_view effective, std::string_view cause, bool operator_override);
+    [[nodiscard]] core::Result<void> report_video_support(const BusName& caller, std::string_view path,
+                                                          std::string_view cause);
     [[nodiscard]] core::Result<void> set_transport_enabled(const BusName& caller,
                                                            std::string_view transport, bool enabled);
     [[nodiscard]] core::Result<std::string> set_content_margins(const BusName&, config::ContentMargins::Geometry);
