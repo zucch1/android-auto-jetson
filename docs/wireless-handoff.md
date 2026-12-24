@@ -308,7 +308,8 @@ A phone that leaves Wi-Fi without closing its TCP connection ends the session
 after 5 s in which nothing arrived from it, not even a TCP acknowledgement (#500).
 The receiver probes an idle link every second and the phone's kernel answers, so
 a static screen without audio counts as alive, and a radio stall of up to 3 s is
-survived. The log then says `wireless link retired: transport_peer_silent`. The
+normally survived. With four or more unacknowledged segments in flight a stall of
+about 2 s can already end the session. The log then says `wireless link retired: transport_peer_silent`. The
 session's end retires the hand-off, and the next `ReconnectPeerV1` reopens the
 window that admits the phone's Bluetooth retry; until then the helper refuses it.
 `src/transport/TcpIo.hpp` gives the reasoning behind the limits.

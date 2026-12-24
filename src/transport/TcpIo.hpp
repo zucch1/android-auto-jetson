@@ -18,9 +18,11 @@ namespace aa::transport {
 //
 // Upper bound: a reconnect should finish within 15 s of the drop. The phone retries over
 // Bluetooth about every 5.3 s and the new session takes about 4 s, which leaves 5.7 s.
-// Lower bound: a radio stall of 3 s must survive. Idle, the next probe is at most 1 s after it.
-// With data in flight, the next retransmission is at most 4.9 s after the stall began, given
-// linear timeouts (watch_peer); plain exponential backoff could need more than 6 s.
+// Lower bound: a radio stall of 3 s should survive. Idle, the next probe is at most 1 s after it.
+// With up to three segments in flight, the usual case for touches and acknowledgements, the next
+// retransmission is at most 4.9 s after the stall began, given linear timeouts (watch_peer).
+// Known limit: with four or more in flight the kernel keeps its exponential backoff, and a stall
+// of about 2 s or longer can then end a session that would have recovered.
 inline constexpr std::chrono::milliseconds kPeerSilenceLimit{5000};
 
 // Makes the peer's kernel prove it is there: with nothing in flight a keepalive probe goes out
