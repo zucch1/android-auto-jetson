@@ -129,6 +129,7 @@ public:
     // A visible pending picture no render pass has taken for `limit`.
     [[nodiscard]] bool render_stalled(std::chrono::steady_clock::time_point now,
                                       std::chrono::milliseconds limit = std::chrono::milliseconds{500}) const;
+    [[nodiscard]] bool picture_pending() const; // published, and no pass has taken it
     // Whether the render thread still owes a release: a detach, a clear or a
     // hidden presenter with a lease or imports.
     [[nodiscard]] bool release_pending() const;
