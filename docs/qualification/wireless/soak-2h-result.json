@@ -2,8 +2,8 @@
  "ap_channel": 36,
  "ap_interface": "wlP1p1s0",
  "av_contract": {
-  "abs_max_ms": 40.280136,
-  "abs_p99_ms": 16.578683,
+  "abs_max_ms": 44.026791,
+  "abs_p99_ms": 16.499331,
   "clauses": {
    "coverage": true,
    "excursions": true,
@@ -11,7 +11,7 @@
    "p99_abs": true,
    "window_mean": true
   },
-  "coverage": 0.9999839543325629,
+  "coverage": 0.9999875697687637,
   "excursion_allowance": 4,
   "excursion_pairs": [],
   "excursion_pairs_truncated": false,
@@ -29,23 +29,23 @@
   "max_clause": "soak_rate",
   "over_50_ms": 0,
   "over_hard_cap": 0,
-  "pairs": 376628,
+  "pairs": 375500,
   "passed": true,
-  "signed_max_ms": 40.280136,
-  "signed_min_ms": 5.464924,
-  "signed_p1_ms": 6.782371,
-  "signed_p50_ms": 11.798209,
-  "signed_p99_ms": 16.578683,
+  "signed_max_ms": 44.026791,
+  "signed_min_ms": 5.052315,
+  "signed_p1_ms": 6.733069,
+  "signed_p50_ms": 11.671433,
+  "signed_p99_ms": 16.499331,
   "valid": true,
-  "window_mean_max_ms": 14.203668021276616,
-  "window_mean_min_ms": 10.457260926070184,
-  "worst_window_mean_ms": 14.203668021276616
+  "window_mean_max_ms": 15.929505840336146,
+  "window_mean_min_ms": 10.444009478256408,
+  "worst_window_mean_ms": 15.929505840336146
  },
  "av_same_content": {
-  "estimate_max_ms": -13.182910010869564,
-  "estimate_min_ms": -20.096884056818183,
+  "estimate_max_ms": -13.178323124031007,
+  "estimate_min_ms": -18.690279019083967,
   "failing_windows": [],
-  "judged_windows": 1432,
+  "judged_windows": 1436,
   "limits": {
    "max_abs_ms": 40.0,
    "min_window_pairs": 30,
@@ -55,11 +55,11 @@
   },
   "pacing": "phone",
   "passed": true,
-  "role_offset_max_ms": 31.75,
-  "role_offset_min_ms": 26.0,
-  "window_coverage": 0.9951321279554938,
+  "role_offset_max_ms": 30.5,
+  "role_offset_min_ms": 26.25,
+  "window_coverage": 0.9972183588317107,
   "windows": 1440,
-  "withheld_windows": 8
+  "withheld_windows": 4
  },
  "blocked_on": null,
  "budgets": {
@@ -102,8 +102,8 @@
  },
  "crashes": 0,
  "duration_requested": "7200s",
- "duration_seconds": 7201.296639908,
- "generated_at_utc": "2026-12-24T07:23:27Z",
+ "duration_seconds": 7200.472726378,
+ "generated_at_utc": "2026-12-24T20:02:15Z",
  "invalid_telemetry": [],
  "link": {
   "adb_bound": true,
@@ -176,13 +176,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 40.007
+     "t_s": 40.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 50.007
+     "t_s": 50.006
     },
     {
      "aoa_attached": false,
@@ -200,25 +200,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 80.424
+     "t_s": 80.212
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 90.006
+     "t_s": 90.022
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 100.007
+     "t_s": 100.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 110.633
+     "t_s": 110.006
     },
     {
      "aoa_attached": false,
@@ -236,7 +236,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 140.006
+     "t_s": 140.214
     },
     {
      "aoa_attached": false,
@@ -248,25 +248,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 160.541
+     "t_s": 160.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 170.006
+     "t_s": 170.29
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 180.079
+     "t_s": 180.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 190.006
+     "t_s": 190.018
     },
     {
      "aoa_attached": false,
@@ -290,19 +290,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 230.468
+     "t_s": 230.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 240.024
+     "t_s": 240.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 250.006
+     "t_s": 250.498
     },
     {
      "aoa_attached": false,
@@ -320,7 +320,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 280.552
+     "t_s": 280.006
     },
     {
      "aoa_attached": false,
@@ -350,7 +350,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 330.006
+     "t_s": 330.477
     },
     {
      "aoa_attached": false,
@@ -362,13 +362,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 350.217
+     "t_s": 350.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 360.007
+     "t_s": 360.006
     },
     {
      "aoa_attached": false,
@@ -392,13 +392,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 400.545
+     "t_s": 400.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 410.006
+     "t_s": 410.444
     },
     {
      "aoa_attached": false,
@@ -410,7 +410,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 430.007
+     "t_s": 430.006
     },
     {
      "aoa_attached": false,
@@ -422,7 +422,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 450.368
+     "t_s": 450.006
     },
     {
      "aoa_attached": false,
@@ -434,7 +434,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 470.191
+     "t_s": 470.006
     },
     {
      "aoa_attached": false,
@@ -446,7 +446,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 490.028
+     "t_s": 490.406
     },
     {
      "aoa_attached": false,
@@ -464,7 +464,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 520.546
+     "t_s": 520.006
     },
     {
      "aoa_attached": false,
@@ -476,7 +476,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 540.016
+     "t_s": 540.006
     },
     {
      "aoa_attached": false,
@@ -494,7 +494,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 570.596
+     "t_s": 570.289
     },
     {
      "aoa_attached": false,
@@ -506,13 +506,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 590.168
+     "t_s": 590.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 600.006
+     "t_s": 600.51
     },
     {
      "aoa_attached": false,
@@ -536,7 +536,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 640.584
+     "t_s": 640.006
     },
     {
      "aoa_attached": false,
@@ -548,7 +548,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 660.008
+     "t_s": 660.006
     },
     {
      "aoa_attached": false,
@@ -560,13 +560,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 680.006
+     "t_s": 680.127
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 690.028
+     "t_s": 690.006
     },
     {
      "aoa_attached": false,
@@ -578,7 +578,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 710.158
+     "t_s": 710.007
     },
     {
      "aoa_attached": false,
@@ -596,7 +596,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 740.06
+     "t_s": 740.006
     },
     {
      "aoa_attached": false,
@@ -608,7 +608,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 760.402
+     "t_s": 760.526
     },
     {
      "aoa_attached": false,
@@ -620,13 +620,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 780.171
+     "t_s": 780.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 790.02
+     "t_s": 790.006
     },
     {
      "aoa_attached": false,
@@ -650,13 +650,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 830.552
+     "t_s": 830.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 840.006
+     "t_s": 840.44
     },
     {
      "aoa_attached": false,
@@ -692,7 +692,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 900.451
+     "t_s": 900.006
     },
     {
      "aoa_attached": false,
@@ -704,7 +704,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 920.006
+     "t_s": 920.53
     },
     {
      "aoa_attached": false,
@@ -722,7 +722,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 950.555
+     "t_s": 950.006
     },
     {
      "aoa_attached": false,
@@ -734,7 +734,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 970.185
+     "t_s": 970.006
     },
     {
      "aoa_attached": false,
@@ -746,13 +746,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 990.006
+     "t_s": 990.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1000.006
+     "t_s": 1000.479
     },
     {
      "aoa_attached": false,
@@ -764,7 +764,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1020.525
+     "t_s": 1020.006
     },
     {
      "aoa_attached": false,
@@ -788,7 +788,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1060.006
+     "t_s": 1060.007
     },
     {
      "aoa_attached": false,
@@ -800,13 +800,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1080.006
+     "t_s": 1080.465
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1090.19
+     "t_s": 1090.006
     },
     {
      "aoa_attached": false,
@@ -836,7 +836,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1140.493
+     "t_s": 1140.006
     },
     {
      "aoa_attached": false,
@@ -848,7 +848,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1160.006
+     "t_s": 1160.388
     },
     {
      "aoa_attached": false,
@@ -866,7 +866,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1190.261
+     "t_s": 1190.136
     },
     {
      "aoa_attached": false,
@@ -878,7 +878,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1210.034
+     "t_s": 1210.006
     },
     {
      "aoa_attached": false,
@@ -896,7 +896,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1240.048
+     "t_s": 1240.278
     },
     {
      "aoa_attached": false,
@@ -908,7 +908,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1260.305
+     "t_s": 1260.006
     },
     {
      "aoa_attached": false,
@@ -920,13 +920,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1280.006
+     "t_s": 1280.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1290.06
+     "t_s": 1290.062
     },
     {
      "aoa_attached": false,
@@ -944,19 +944,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1320.006
+     "t_s": 1320.439
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1330.429
+     "t_s": 1330.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1340.044
+     "t_s": 1340.054
     },
     {
      "aoa_attached": false,
@@ -974,25 +974,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1370.006
+     "t_s": 1370.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1380.481
+     "t_s": 1380.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1390.06
+     "t_s": 1390.018
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1400.155
+     "t_s": 1400.361
     },
     {
      "aoa_attached": false,
@@ -1016,13 +1016,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1440.006
+     "t_s": 1440.014
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1450.455
+     "t_s": 1450.006
     },
     {
      "aoa_attached": false,
@@ -1040,7 +1040,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1480.006
+     "t_s": 1480.337
     },
     {
      "aoa_attached": false,
@@ -1058,13 +1058,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1510.006
+     "t_s": 1510.439
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1520.404
+     "t_s": 1520.006
     },
     {
      "aoa_attached": false,
@@ -1076,7 +1076,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1540.08
+     "t_s": 1540.006
     },
     {
      "aoa_attached": false,
@@ -1088,13 +1088,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1560.006
+     "t_s": 1560.196
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1570.498
+     "t_s": 1570.006
     },
     {
      "aoa_attached": false,
@@ -1106,7 +1106,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1590.008
+     "t_s": 1590.599
     },
     {
      "aoa_attached": false,
@@ -1136,7 +1136,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1640.462
+     "t_s": 1640.126
     },
     {
      "aoa_attached": false,
@@ -1154,7 +1154,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1670.006
+     "t_s": 1670.316
     },
     {
      "aoa_attached": false,
@@ -1166,7 +1166,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1690.024
+     "t_s": 1690.006
     },
     {
      "aoa_attached": false,
@@ -1178,37 +1178,37 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1710.472
+     "t_s": 1710.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1720.007
+     "t_s": 1720.197
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1730.007
+     "t_s": 1730.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1740.007
+     "t_s": 1740.026
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1750.006
+     "t_s": 1750.574
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1760.485
+     "t_s": 1760.006
     },
     {
      "aoa_attached": false,
@@ -1220,19 +1220,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1780.167
+     "t_s": 1780.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1790.006
+     "t_s": 1790.038
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1800.006
+     "t_s": 1800.254
     },
     {
      "aoa_attached": false,
@@ -1250,13 +1250,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1830.513
+     "t_s": 1830.515
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1840.006
+     "t_s": 1840.018
     },
     {
      "aoa_attached": false,
@@ -1280,7 +1280,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1880.006
+     "t_s": 1880.242
     },
     {
      "aoa_attached": false,
@@ -1292,7 +1292,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1900.348
+     "t_s": 1900.006
     },
     {
      "aoa_attached": false,
@@ -1316,25 +1316,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1940.006
+     "t_s": 1940.026
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1950.499
+     "t_s": 1950.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1960.006
+     "t_s": 1960.42
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1970.006
+     "t_s": 1970.007
     },
     {
      "aoa_attached": false,
@@ -1346,7 +1346,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1990.006
+     "t_s": 1990.014
     },
     {
      "aoa_attached": false,
@@ -1358,13 +1358,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2010.006
+     "t_s": 2010.065
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2020.553
+     "t_s": 2020.006
     },
     {
      "aoa_attached": false,
@@ -1376,7 +1376,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2040.006
+     "t_s": 2040.059
     },
     {
      "aoa_attached": false,
@@ -1394,7 +1394,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2070.381
+     "t_s": 2070.006
     },
     {
      "aoa_attached": false,
@@ -1406,7 +1406,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2090.098
+     "t_s": 2090.006
     },
     {
      "aoa_attached": false,
@@ -1424,7 +1424,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2120.006
+     "t_s": 2120.484
     },
     {
      "aoa_attached": false,
@@ -1436,7 +1436,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2140.369
+     "t_s": 2140.006
     },
     {
      "aoa_attached": false,
@@ -1448,7 +1448,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2160.2
+     "t_s": 2160.006
     },
     {
      "aoa_attached": false,
@@ -1466,19 +1466,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2190.006
+     "t_s": 2190.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2200.006
+     "t_s": 2200.431
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2210.58
+     "t_s": 2210.006
     },
     {
      "aoa_attached": false,
@@ -1520,7 +1520,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2280.37
+     "t_s": 2280.476
     },
     {
      "aoa_attached": false,
@@ -1532,7 +1532,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2300.006
+     "t_s": 2300.074
     },
     {
      "aoa_attached": false,
@@ -1550,7 +1550,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2330.477
+     "t_s": 2330.006
     },
     {
      "aoa_attached": false,
@@ -1562,13 +1562,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2350.149
+     "t_s": 2350.012
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2360.006
+     "t_s": 2360.404
     },
     {
      "aoa_attached": false,
@@ -1586,13 +1586,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2390.007
+     "t_s": 2390.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2400.184
+     "t_s": 2400.006
     },
     {
      "aoa_attached": false,
@@ -1616,7 +1616,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2440.006
+     "t_s": 2440.517
     },
     {
      "aoa_attached": false,
@@ -1634,7 +1634,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2470.379
+     "t_s": 2470.006
     },
     {
      "aoa_attached": false,
@@ -1646,7 +1646,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2490.006
+     "t_s": 2490.046
     },
     {
      "aoa_attached": false,
@@ -1664,7 +1664,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2520.512
+     "t_s": 2520.411
     },
     {
      "aoa_attached": false,
@@ -1676,7 +1676,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2540.121
+     "t_s": 2540.006
     },
     {
      "aoa_attached": false,
@@ -1694,7 +1694,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2570.006
+     "t_s": 2570.096
     },
     {
      "aoa_attached": false,
@@ -1706,25 +1706,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2590.352
+     "t_s": 2590.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2600.006
+     "t_s": 2600.464
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2610.023
+     "t_s": 2610.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2620.007
+     "t_s": 2620.006
     },
     {
      "aoa_attached": false,
@@ -1742,13 +1742,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2650.006
+     "t_s": 2650.29
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2660.471
+     "t_s": 2660.006
     },
     {
      "aoa_attached": false,
@@ -1790,7 +1790,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2730.205
+     "t_s": 2730.381
     },
     {
      "aoa_attached": false,
@@ -1808,7 +1808,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2760.006
+     "t_s": 2760.506
     },
     {
      "aoa_attached": false,
@@ -1820,7 +1820,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2780.236
+     "t_s": 2780.006
     },
     {
      "aoa_attached": false,
@@ -1832,19 +1832,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2800.293
+     "t_s": 2800.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2810.006
+     "t_s": 2810.42
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2820.006
+     "t_s": 2820.007
     },
     {
      "aoa_attached": false,
@@ -1862,13 +1862,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2850.471
+     "t_s": 2850.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2860.006
+     "t_s": 2860.038
     },
     {
      "aoa_attached": false,
@@ -1886,7 +1886,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2890.006
+     "t_s": 2890.449
     },
     {
      "aoa_attached": false,
@@ -1904,7 +1904,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2920.474
+     "t_s": 2920.006
     },
     {
      "aoa_attached": false,
@@ -1934,7 +1934,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2970.006
+     "t_s": 2970.565
     },
     {
      "aoa_attached": false,
@@ -1946,7 +1946,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 2990.087
+     "t_s": 2990.006
     },
     {
      "aoa_attached": false,
@@ -1976,19 +1976,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3040.445
+     "t_s": 3040.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3050.006
+     "t_s": 3050.259
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3060.075
+     "t_s": 3060.007
     },
     {
      "aoa_attached": false,
@@ -2006,7 +2006,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3090.036
+     "t_s": 3090.006
     },
     {
      "aoa_attached": false,
@@ -2018,19 +2018,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3110.432
+     "t_s": 3110.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3120.006
+     "t_s": 3120.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3130.006
+     "t_s": 3130.554
     },
     {
      "aoa_attached": false,
@@ -2060,13 +2060,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3180.48
+     "t_s": 3180.019
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3190.008
+     "t_s": 3190.006
     },
     {
      "aoa_attached": false,
@@ -2078,7 +2078,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3210.006
+     "t_s": 3210.299
     },
     {
      "aoa_attached": false,
@@ -2090,7 +2090,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3230.547
+     "t_s": 3230.006
     },
     {
      "aoa_attached": false,
@@ -2102,13 +2102,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3250.245
+     "t_s": 3250.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3260.006
+     "t_s": 3260.229
     },
     {
      "aoa_attached": false,
@@ -2120,7 +2120,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3280.007
+     "t_s": 3280.006
     },
     {
      "aoa_attached": false,
@@ -2132,7 +2132,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3300.548
+     "t_s": 3300.006
     },
     {
      "aoa_attached": false,
@@ -2156,7 +2156,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3340.006
+     "t_s": 3340.393
     },
     {
      "aoa_attached": false,
@@ -2174,7 +2174,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3370.519
+     "t_s": 3370.006
     },
     {
      "aoa_attached": false,
@@ -2198,13 +2198,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3410.006
+     "t_s": 3410.078
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3420.006
+     "t_s": 3420.381
     },
     {
      "aoa_attached": false,
@@ -2216,7 +2216,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3440.497
+     "t_s": 3440.006
     },
     {
      "aoa_attached": false,
@@ -2246,19 +2246,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3490.135
+     "t_s": 3490.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3500.006
+     "t_s": 3500.529
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3510.369
+     "t_s": 3510.006
     },
     {
      "aoa_attached": false,
@@ -2288,7 +2288,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3560.519
+     "t_s": 3560.006
     },
     {
      "aoa_attached": false,
@@ -2330,7 +2330,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3630.316
+     "t_s": 3630.006
     },
     {
      "aoa_attached": false,
@@ -2342,13 +2342,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3650.238
+     "t_s": 3650.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3660.006
+     "t_s": 3660.536
     },
     {
      "aoa_attached": false,
@@ -2372,19 +2372,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3700.486
+     "t_s": 3700.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3710.007
+     "t_s": 3710.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3720.008
+     "t_s": 3720.006
     },
     {
      "aoa_attached": false,
@@ -2396,7 +2396,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3740.006
+     "t_s": 3740.545
     },
     {
      "aoa_attached": false,
@@ -2414,7 +2414,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3770.383
+     "t_s": 3770.006
     },
     {
      "aoa_attached": false,
@@ -2426,7 +2426,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3790.006
+     "t_s": 3790.059
     },
     {
      "aoa_attached": false,
@@ -2444,7 +2444,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3820.006
+     "t_s": 3820.49
     },
     {
      "aoa_attached": false,
@@ -2456,13 +2456,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3840.511
+     "t_s": 3840.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3850.007
+     "t_s": 3850.006
     },
     {
      "aoa_attached": false,
@@ -2474,31 +2474,31 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3870.006
+     "t_s": 3870.2
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3880.006
+     "t_s": 3880.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3890.498
+     "t_s": 3890.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3900.06
+     "t_s": 3900.459
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3910.282
+     "t_s": 3910.006
     },
     {
      "aoa_attached": false,
@@ -2522,13 +2522,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3950.056
+     "t_s": 3950.23
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3960.555
+     "t_s": 3960.006
     },
     {
      "aoa_attached": false,
@@ -2540,19 +2540,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3980.008
+     "t_s": 3980.477
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 3990.006
+     "t_s": 3990.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4000.036
+     "t_s": 4000.006
     },
     {
      "aoa_attached": false,
@@ -2570,7 +2570,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4030.27
+     "t_s": 4030.137
     },
     {
      "aoa_attached": false,
@@ -2588,7 +2588,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4060.006
+     "t_s": 4060.506
     },
     {
      "aoa_attached": false,
@@ -2600,7 +2600,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4080.5
+     "t_s": 4080.006
     },
     {
      "aoa_attached": false,
@@ -2612,13 +2612,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4100.397
+     "t_s": 4100.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4110.006
+     "t_s": 4110.305
     },
     {
      "aoa_attached": false,
@@ -2642,7 +2642,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4150.26
+     "t_s": 4150.006
     },
     {
      "aoa_attached": false,
@@ -2654,7 +2654,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4170.278
+     "t_s": 4170.006
     },
     {
      "aoa_attached": false,
@@ -2666,7 +2666,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4190.006
+     "t_s": 4190.593
     },
     {
      "aoa_attached": false,
@@ -2684,7 +2684,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4220.352
+     "t_s": 4220.006
     },
     {
      "aoa_attached": false,
@@ -2696,7 +2696,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4240.017
+     "t_s": 4240.218
     },
     {
      "aoa_attached": false,
@@ -2714,19 +2714,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4270.006
+     "t_s": 4270.626
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4280.006
+     "t_s": 4280.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4290.512
+     "t_s": 4290.006
     },
     {
      "aoa_attached": false,
@@ -2744,7 +2744,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4320.006
+     "t_s": 4320.487
     },
     {
      "aoa_attached": false,
@@ -2768,7 +2768,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4360.467
+     "t_s": 4360.006
     },
     {
      "aoa_attached": false,
@@ -2792,7 +2792,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4400.006
+     "t_s": 4400.416
     },
     {
      "aoa_attached": false,
@@ -2810,7 +2810,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4430.544
+     "t_s": 4430.006
     },
     {
      "aoa_attached": false,
@@ -2822,7 +2822,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4450.006
+     "t_s": 4450.151
     },
     {
      "aoa_attached": false,
@@ -2840,7 +2840,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4480.006
+     "t_s": 4480.547
     },
     {
      "aoa_attached": false,
@@ -2852,7 +2852,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4500.38
+     "t_s": 4500.006
     },
     {
      "aoa_attached": false,
@@ -2870,7 +2870,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4530.006
+     "t_s": 4530.212
     },
     {
      "aoa_attached": false,
@@ -2882,13 +2882,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4550.52
+     "t_s": 4550.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4560.006
+     "t_s": 4560.573
     },
     {
      "aoa_attached": false,
@@ -2918,13 +2918,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4610.006
+     "t_s": 4610.291
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4620.141
+     "t_s": 4620.006
     },
     {
      "aoa_attached": false,
@@ -2936,7 +2936,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4640.006
+     "t_s": 4640.498
     },
     {
      "aoa_attached": false,
@@ -2954,7 +2954,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4670.4
+     "t_s": 4670.006
     },
     {
      "aoa_attached": false,
@@ -2966,7 +2966,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4690.006
+     "t_s": 4690.207
     },
     {
      "aoa_attached": false,
@@ -2984,7 +2984,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4720.006
+     "t_s": 4720.561
     },
     {
      "aoa_attached": false,
@@ -2996,7 +2996,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4740.49
+     "t_s": 4740.006
     },
     {
      "aoa_attached": false,
@@ -3008,13 +3008,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4760.068
+     "t_s": 4760.059
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4770.006
+     "t_s": 4770.254
     },
     {
      "aoa_attached": false,
@@ -3026,7 +3026,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4790.514
+     "t_s": 4790.006
     },
     {
      "aoa_attached": false,
@@ -3038,7 +3038,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4810.037
+     "t_s": 4810.006
     },
     {
      "aoa_attached": false,
@@ -3062,13 +3062,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4850.006
+     "t_s": 4850.179
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4860.562
+     "t_s": 4860.038
     },
     {
      "aoa_attached": false,
@@ -3110,7 +3110,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4930.424
+     "t_s": 4930.437
     },
     {
      "aoa_attached": false,
@@ -3128,7 +3128,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4960.006
+     "t_s": 4960.018
     },
     {
      "aoa_attached": false,
@@ -3140,7 +3140,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 4980.419
+     "t_s": 4980.006
     },
     {
      "aoa_attached": false,
@@ -3152,25 +3152,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5000.328
+     "t_s": 5000.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5010.006
+     "t_s": 5010.158
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5020.007
+     "t_s": 5020.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5030.006
+     "t_s": 5030.007
     },
     {
      "aoa_attached": false,
@@ -3182,13 +3182,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5050.289
+     "t_s": 5050.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5060.006
+     "t_s": 5060.015
     },
     {
      "aoa_attached": false,
@@ -3206,7 +3206,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5090.006
+     "t_s": 5090.394
     },
     {
      "aoa_attached": false,
@@ -3218,25 +3218,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5110.013
+     "t_s": 5110.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5120.46
+     "t_s": 5120.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5130.006
+     "t_s": 5130.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5140.006
+     "t_s": 5140.234
     },
     {
      "aoa_attached": false,
@@ -3248,7 +3248,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5160.044
+     "t_s": 5160.006
     },
     {
      "aoa_attached": false,
@@ -3260,13 +3260,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5180.009
+     "t_s": 5180.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5190.475
+     "t_s": 5190.006
     },
     {
      "aoa_attached": false,
@@ -3278,13 +3278,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5210.04
+     "t_s": 5210.038
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5220.006
+     "t_s": 5220.217
     },
     {
      "aoa_attached": false,
@@ -3308,7 +3308,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5260.471
+     "t_s": 5260.046
     },
     {
      "aoa_attached": false,
@@ -3332,13 +3332,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5300.006
+     "t_s": 5300.31
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5310.422
+     "t_s": 5310.062
     },
     {
      "aoa_attached": false,
@@ -3350,7 +3350,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5330.153
+     "t_s": 5330.006
     },
     {
      "aoa_attached": false,
@@ -3368,19 +3368,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5360.006
+     "t_s": 5360.03
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5370.006
+     "t_s": 5370.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5380.02
+     "t_s": 5380.495
     },
     {
      "aoa_attached": false,
@@ -3392,19 +3392,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5400.048
+     "t_s": 5400.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5410.006
+     "t_s": 5410.05
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5420.007
+     "t_s": 5420.006
     },
     {
      "aoa_attached": false,
@@ -3422,13 +3422,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5450.285
+     "t_s": 5450.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5460.012
+     "t_s": 5460.411
     },
     {
      "aoa_attached": false,
@@ -3452,31 +3452,31 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5500.283
+     "t_s": 5500.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5510.033
+     "t_s": 5510.042
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5520.106
+     "t_s": 5520.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5530.007
+     "t_s": 5530.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5540.006
+     "t_s": 5540.489
     },
     {
      "aoa_attached": false,
@@ -3488,13 +3488,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5560.04
+     "t_s": 5560.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5570.135
+     "t_s": 5570.006
     },
     {
      "aoa_attached": false,
@@ -3512,19 +3512,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5600.007
+     "t_s": 5600.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5610.048
+     "t_s": 5610.058
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5620.006
+     "t_s": 5620.577
     },
     {
      "aoa_attached": false,
@@ -3536,7 +3536,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5640.39
+     "t_s": 5640.006
     },
     {
      "aoa_attached": false,
@@ -3548,7 +3548,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5660.044
+     "t_s": 5660.066
     },
     {
      "aoa_attached": false,
@@ -3572,13 +3572,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5700.006
+     "t_s": 5700.235
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5710.334
+     "t_s": 5710.006
     },
     {
      "aoa_attached": false,
@@ -3608,7 +3608,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5760.008
+     "t_s": 5760.006
     },
     {
      "aoa_attached": false,
@@ -3620,7 +3620,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5780.323
+     "t_s": 5780.322
     },
     {
      "aoa_attached": false,
@@ -3638,7 +3638,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5810.006
+     "t_s": 5810.441
     },
     {
      "aoa_attached": false,
@@ -3650,7 +3650,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5830.28
+     "t_s": 5830.007
     },
     {
      "aoa_attached": false,
@@ -3662,13 +3662,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5850.136
+     "t_s": 5850.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5860.006
+     "t_s": 5860.285
     },
     {
      "aoa_attached": false,
@@ -3686,19 +3686,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5890.006
+     "t_s": 5890.422
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5900.59
+     "t_s": 5900.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5910.006
+     "t_s": 5910.066
     },
     {
      "aoa_attached": false,
@@ -3716,25 +3716,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5940.006
+     "t_s": 5940.41
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5950.533
+     "t_s": 5950.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5960.006
+     "t_s": 5960.018
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 5970.177
+     "t_s": 5970.006
     },
     {
      "aoa_attached": false,
@@ -3758,13 +3758,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6010.006
+     "t_s": 6010.05
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6020.48
+     "t_s": 6020.276
     },
     {
      "aoa_attached": false,
@@ -3776,7 +3776,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6040.008
+     "t_s": 6040.006
     },
     {
      "aoa_attached": false,
@@ -3806,13 +3806,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6090.399
+     "t_s": 6090.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6100.006
+     "t_s": 6100.232
     },
     {
      "aoa_attached": false,
@@ -3824,13 +3824,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6120.072
+     "t_s": 6120.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6130.006
+     "t_s": 6130.349
     },
     {
      "aoa_attached": false,
@@ -3848,19 +3848,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6160.341
+     "t_s": 6160.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6170.06
+     "t_s": 6170.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6180.007
+     "t_s": 6180.127
     },
     {
      "aoa_attached": false,
@@ -3878,19 +3878,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6210.559
+     "t_s": 6210.467
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6220.028
+     "t_s": 6220.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6230.133
+     "t_s": 6230.006
     },
     {
      "aoa_attached": false,
@@ -3908,7 +3908,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6260.006
+     "t_s": 6260.298
     },
     {
      "aoa_attached": false,
@@ -3920,7 +3920,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6280.494
+     "t_s": 6280.006
     },
     {
      "aoa_attached": false,
@@ -3938,13 +3938,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6310.006
+     "t_s": 6310.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6320.036
+     "t_s": 6320.007
     },
     {
      "aoa_attached": false,
@@ -3956,13 +3956,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6340.006
+     "t_s": 6340.368
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6350.496
+     "t_s": 6350.006
     },
     {
      "aoa_attached": false,
@@ -3974,13 +3974,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6370.04
+     "t_s": 6370.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6380.007
+     "t_s": 6380.006
     },
     {
      "aoa_attached": false,
@@ -3992,7 +3992,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6400.367
+     "t_s": 6400.006
     },
     {
      "aoa_attached": false,
@@ -4004,7 +4004,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6420.056
+     "t_s": 6420.245
     },
     {
      "aoa_attached": false,
@@ -4034,7 +4034,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6470.462
+     "t_s": 6470.315
     },
     {
      "aoa_attached": false,
@@ -4046,7 +4046,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6490.008
+     "t_s": 6490.006
     },
     {
      "aoa_attached": false,
@@ -4058,7 +4058,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6510.006
+     "t_s": 6510.03
     },
     {
      "aoa_attached": false,
@@ -4076,19 +4076,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6540.533
+     "t_s": 6540.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6550.006
+     "t_s": 6550.406
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6560.008
+     "t_s": 6560.074
     },
     {
      "aoa_attached": false,
@@ -4118,19 +4118,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6610.511
+     "t_s": 6610.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6620.007
+     "t_s": 6620.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6630.007
+     "t_s": 6630.42
     },
     {
      "aoa_attached": false,
@@ -4148,7 +4148,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6660.006
+     "t_s": 6660.074
     },
     {
      "aoa_attached": false,
@@ -4160,7 +4160,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6680.475
+     "t_s": 6680.006
     },
     {
      "aoa_attached": false,
@@ -4178,7 +4178,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6710.006
+     "t_s": 6710.544
     },
     {
      "aoa_attached": false,
@@ -4202,19 +4202,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6750.311
+     "t_s": 6750.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6760.006
+     "t_s": 6760.34
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6770.059
+     "t_s": 6770.006
     },
     {
      "aoa_attached": false,
@@ -4244,7 +4244,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6820.482
+     "t_s": 6820.006
     },
     {
      "aoa_attached": false,
@@ -4256,7 +4256,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6840.006
+     "t_s": 6840.485
     },
     {
      "aoa_attached": false,
@@ -4268,13 +4268,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6860.006
+     "t_s": 6860.078
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6870.524
+     "t_s": 6870.006
     },
     {
      "aoa_attached": false,
@@ -4286,7 +4286,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6890.008
+     "t_s": 6890.065
     },
     {
      "aoa_attached": false,
@@ -4298,13 +4298,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6910.006
+     "t_s": 6910.074
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6920.006
+     "t_s": 6920.52
     },
     {
      "aoa_attached": false,
@@ -4316,7 +4316,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6940.146
+     "t_s": 6940.006
     },
     {
      "aoa_attached": false,
@@ -4334,19 +4334,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6970.006
+     "t_s": 6970.476
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6980.006
+     "t_s": 6980.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 6990.592
+     "t_s": 6990.007
     },
     {
      "aoa_attached": false,
@@ -4358,7 +4358,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7010.019
+     "t_s": 7010.074
     },
     {
      "aoa_attached": false,
@@ -4382,13 +4382,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7050.006
+     "t_s": 7050.479
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7060.517
+     "t_s": 7060.006
     },
     {
      "aoa_attached": false,
@@ -4400,7 +4400,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7080.007
+     "t_s": 7080.006
     },
     {
      "aoa_attached": false,
@@ -4418,7 +4418,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7110.354
+     "t_s": 7110.006
     },
     {
      "aoa_attached": false,
@@ -4430,7 +4430,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7130.006
+     "t_s": 7130.391
     },
     {
      "aoa_attached": false,
@@ -4448,19 +4448,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7160.006
+     "t_s": 7160.042
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7170.006
+     "t_s": 7170.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7180.51
+     "t_s": 7180.006
     },
     {
      "aoa_attached": false,
@@ -4478,7 +4478,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7210.006
+     "t_s": 7210.488
     },
     {
      "aoa_attached": false,
@@ -4490,7 +4490,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 7230.138
+     "t_s": 7230.006
     },
     {
      "aoa_attached": false,
@@ -4499,20 +4499,20 @@
      "t_s": 7240.006
     }
    ],
-   "window_end_s": 7237.36,
-   "window_start_s": 36.063
+   "window_end_s": 7231.467,
+   "window_start_s": 30.995
   },
   "phone_power": {
    "after": {
-    "level": 79,
-    "status": 4,
-    "temperature_c": 30.9,
+    "level": 78,
+    "status": 2,
+    "temperature_c": 30.8,
     "usb_powered": true
    },
    "before": {
-    "level": 79,
+    "level": 78,
     "status": 2,
-    "temperature_c": 31.3,
+    "temperature_c": 32.3,
     "usb_powered": true
    }
   },
@@ -4521,37 +4521,37 @@
  "measurement_coverage": {
   "cpu": {
    "baseline_valid": true,
-   "expected": 1138,
-   "first_ns": 36063090985,
-   "last_ns": 7237359730893,
+   "expected": 1171,
+   "first_ns": 30994529677,
+   "last_ns": 7231467256055,
    "max_gap_ns": 0,
-   "measured_interval_ns": 7201296639908,
+   "measured_interval_ns": 7200472726378,
    "missing": 0,
-   "valid": 1138
+   "valid": 1171
   },
   "decode": {
-   "begin_ns": 36084532238,
+   "begin_ns": 31008862605,
    "bytes": 0,
-   "count": 376645,
-   "first_ns": 36088826646,
-   "last_ns": 7237358692549,
-   "max_gap_ns": 215617720
+   "count": 375511,
+   "first_ns": 31013132633,
+   "last_ns": 7231455826235,
+   "max_gap_ns": 262720395
   },
   "ipc_consumption": {
-   "begin_ns": 36063090985,
-   "bytes": 220634164,
-   "count": 376645,
-   "first_ns": 36084455851,
-   "last_ns": 7237354318937,
-   "max_gap_ns": 215521620
+   "begin_ns": 30994529677,
+   "bytes": 227774923,
+   "count": 375512,
+   "first_ns": 31008793802,
+   "last_ns": 7231466402596,
+   "max_gap_ns": 274657737
   },
   "ipc_matches": {
-   "begin_ns": 36080110113,
+   "begin_ns": 31007453589,
    "bytes": 0,
-   "count": 376645,
-   "first_ns": 36084455851,
-   "last_ns": 7237354318937,
-   "max_gap_ns": 215521620
+   "count": 375512,
+   "first_ns": 31008793802,
+   "last_ns": 7231466402596,
+   "max_gap_ns": 274657737
   },
   "policy": "active-window-coverage/1",
   "quantiles": {
@@ -4561,30 +4561,30 @@
    "policy": "nearest-rank-last-4096-eligible-processing-order"
   },
   "rss": {
-   "expected": 1139,
-   "first_ns": 36063090985,
-   "last_ns": 7237359730893,
-   "max_gap_ns": 6521281767,
+   "expected": 1172,
+   "first_ns": 30994529677,
+   "last_ns": 7231467256055,
+   "max_gap_ns": 6316384061,
    "missing": 0,
-   "valid": 1139
+   "valid": 1172
   },
   "sampling": {
-   "count": 1139,
-   "first_ns": 36063090985,
-   "last_ns": 7237359730893,
-   "max_gap_ns": 6521281767
+   "count": 1172,
+   "first_ns": 30994529677,
+   "last_ns": 7231467256055,
+   "max_gap_ns": 6316384061
   },
   "thermal": {
-   "expected": 1139,
-   "first_ns": 36063090985,
-   "last_ns": 7237359730893,
-   "max_gap_ns": 6521281767,
+   "expected": 1172,
+   "first_ns": 30994529677,
+   "last_ns": 7231467256055,
+   "max_gap_ns": 6316384061,
    "missing": 0,
-   "valid": 1139
+   "valid": 1172
   },
   "window": {
-   "end_ns": 7237359730893,
-   "start_ns": 36063090985
+   "end_ns": 7231467256055,
+   "start_ns": 30994529677
   }
  },
  "measurement_origin": "live",
@@ -4616,10 +4616,10 @@
   "audio_latency_ms": {
    "budget_max": 300.0,
    "gated": true,
-   "note": "lifetime max write lateness; wireless limit 300 ms; proven peak 174.323 ms",
+   "note": "lifetime max write lateness; wireless limit 300 ms; proven peak 205.946 ms",
    "status": "PASS",
    "unit": "ms",
-   "value": 174.322875
+   "value": 205.946083
   },
   "audio_loss_sources": {
    "budget_max": 0.0,
@@ -4701,7 +4701,7 @@
    "op": "ge",
    "status": "PASS",
    "unit": "%",
-   "value": 99.99839543325629
+   "value": 99.99875697687636
   },
   "av_excursions": {
    "budget_max": 4,
@@ -4725,7 +4725,7 @@
    "note": "max |signed skew| in the active window; informational (the soak judges the excursion rate and the hard cap)",
    "status": "INFORMATIONAL",
    "unit": "ms",
-   "value": 40.280136
+   "value": 44.026791
   },
   "av_p99_abs_ms": {
    "budget_max": 50.0,
@@ -4733,7 +4733,7 @@
    "note": "nearest-rank p99 of |signed skew|",
    "status": "PASS",
    "unit": "ms",
-   "value": 16.578683
+   "value": 16.499331
   },
   "av_same_content": {
    "budget_max": 40.0,
@@ -4741,7 +4741,7 @@
    "note": "largest |mean signed skew minus mean role offset|",
    "status": "PASS",
    "unit": "ms",
-   "value": 20.096884056818183
+   "value": 18.690279019083967
   },
   "av_sync_ms": {
    "budget_max": null,
@@ -4749,7 +4749,7 @@
    "note": "run-cumulative max |skew| through the measurement cutoff; v3 gates the signed contract (av_window_mean_abs_ms, av_p99_abs_ms, av_excursions, av_hard_cap_pairs, av_coverage_pct) instead",
    "status": "INFORMATIONAL",
    "unit": "ms",
-   "value": 40.280136
+   "value": 70.468103
   },
   "av_window_mean_abs_ms": {
    "budget_max": 40.0,
@@ -4757,7 +4757,7 @@
    "note": "largest |mean signed skew| over every full 5 s window of the active window",
    "status": "PASS",
    "unit": "ms",
-   "value": 14.203668021276616
+   "value": 15.929505840336146
   },
   "decode_fps": {
    "budget_max": null,
@@ -4765,7 +4765,7 @@
    "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
    "status": "INFORMATIONAL",
    "unit": "fps",
-   "value": 52.30254974540976
+   "value": 52.15106810684591
   },
   "decode_frames": {
    "budget_max": null,
@@ -4773,7 +4773,7 @@
    "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
    "status": "INFORMATIONAL",
    "unit": "frames",
-   "value": 376645
+   "value": 375511
   },
   "decode_p50_ms": {
    "budget_max": null,
@@ -4781,7 +4781,7 @@
    "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
    "status": "INFORMATIONAL",
    "unit": "ms",
-   "value": 4.32209
+   "value": 4.324434
   },
   "decode_p95_ms": {
    "budget_max": null,
@@ -4789,14 +4789,14 @@
    "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
    "status": "INFORMATIONAL",
    "unit": "ms",
-   "value": 5.392212
+   "value": 5.368766
   },
   "frame_drops": {
    "budget_max": null,
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "frames",
-   "value": 0
+   "value": 1
   },
   "helper_rss_mb": {
    "budget_max": 32.0,
@@ -4811,42 +4811,42 @@
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "ms",
-   "value": 5.117673
+   "value": 5.093778
   },
   "ipc_throughput_mbps": {
    "budget_max": null,
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "Mbps",
-   "value": 0.24510511464233273
+   "value": 0.2530666623187986
   },
   "receiver_cpu_peak_pct_one_core": {
    "budget_max": null,
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "% of one core",
-   "value": 12.38980360181109
+   "value": 14.199623398904277
   },
   "receiver_cpu_sustained_pct_one_core": {
    "budget_max": 50.0,
    "gated": true,
    "status": "PASS",
    "unit": "% of one core",
-   "value": 10.167335642617743
+   "value": 9.789635025179528
   },
   "receiver_rss_mean_mb": {
    "budget_max": null,
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "MB",
-   "value": 28.838259300921862
+   "value": 28.262258692406142
   },
   "receiver_rss_peak_mb": {
    "budget_max": 250.0,
    "gated": true,
    "status": "PASS",
    "unit": "MB",
-   "value": 28.84765625
+   "value": 28.28515625
   },
   "rss_growth_pct": {
    "budget_max": 10.0,
@@ -4854,14 +4854,14 @@
    "op": "lt",
    "status": "PASS",
    "unit": "%",
-   "value": 1.2753702687877126
+   "value": 2.4331588626396945
   },
   "thermal_peak_c": {
    "budget_max": null,
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "C",
-   "value": 58.781
+   "value": 58.906
   }
  },
  "mode": "wireless",
@@ -4872,7 +4872,7 @@
   "provenance equivalence is provisional; post-package equivalence is todo 43"
  ],
  "provenance": {
-  "build_artifact_digest": "360e3c968e96dd0dff848a5c409ca54f6fed5b408db647ba6da87ccf9b553cae",
+  "build_artifact_digest": "396566d87fffc86d4590311a6cf840ee0e116bc4b8ba5c58e11d05123a8ceb82",
   "configuration_digest": "5ef6440ffbc0b3eba7d5dc71e8848485e8696d54a2738b785639dae019eeb364",
   "dependency_versions": {
    "bluez": "5.72-0ubuntu5.8",
@@ -4883,7 +4883,7 @@
    "openssl": "3.0.13-0ubuntu3.18",
    "pipewire": "1.0.5-1ubuntu3.3",
    "qt6": "6.4.2+dfsg-21.1build5",
-   "source_commit": "363a2573b7d10c99950c9aba462d11768d6e5356",
+   "source_commit": "8db69a23591b09cb3d9e2f058fe075422e7d12f8",
    "wireplumber": "0.4.17-1ubuntu4.1"
   },
   "equivalence_status": "provisional",
@@ -4894,7 +4894,7 @@
     "name": "aa-system-helper.service"
    }
   ],
-  "source_digest": "0742081f5ae1be9afe9edb1954e3c5eb007f38fb70cc0fb9ae4061d8ead0f931",
+  "source_digest": "b49377cbf2b93fe50a99c8238af7ab3ad074a30c55c0663c57e2c52cdea72298",
   "target_hardware_state": {
    "cpufreq_governor": "schedutil",
    "kernel_release": "6.8.12-1029-tegra",
@@ -4907,7 +4907,7 @@
  "provenance_gaps": [],
  "qualification_status": "COMPLETE_LIVE",
  "run_status": {
-  "active_projection_seconds": 7201.296639908,
+  "active_projection_seconds": 7200.472726378,
   "audio_chunks": 168951,
   "concurrent_builds": [],
   "display_connected": true,
@@ -4917,39 +4917,39 @@
   "projection_failure": null,
   "receiver_exit_code": 0,
   "receiver_stopped_by_collector": true,
-  "startup_ms": 21828,
-  "startup_wait_seconds": 36.063090985,
+  "startup_ms": 16830,
+  "startup_wait_seconds": 30.994529677,
   "terminal_errors": [],
-  "video_units": 377161
+  "video_units": 376021
  },
  "schema": "aa-projection-perf/4",
  "startup_basis": "harness_launch_to_active",
  "task": "32. Measure wired performance and two-hour soak",
  "thermal_state": {
-  "peak_c": 58.781,
+  "peak_c": 58.906,
   "zones": [
    {
-    "temp_c": 58.687,
+    "temp_c": 58.906,
     "zone": "thermal_zone0:cpu-thermal"
    },
    {
-    "temp_c": 57.906,
+    "temp_c": 58.0,
     "zone": "thermal_zone1:gpu-thermal"
    },
    {
-    "temp_c": 57.312,
+    "temp_c": 57.437,
     "zone": "thermal_zone2:soc0-thermal"
    },
    {
-    "temp_c": 57.687,
+    "temp_c": 57.968,
     "zone": "thermal_zone3:soc1-thermal"
    },
    {
-    "temp_c": 57.093,
+    "temp_c": 57.218,
     "zone": "thermal_zone4:soc2-thermal"
    },
    {
-    "temp_c": 58.781,
+    "temp_c": 58.906,
     "zone": "thermal_zone5:tj-thermal"
    }
   ]
@@ -4967,9 +4967,9 @@
  "violations": [],
  "workload": {
   "cleanup_failures": [],
-  "drags": 4717,
+  "drags": 4695,
   "kind": "moving-map",
-  "max_drag_gap_s": 1.761628059,
+  "max_drag_gap_s": 1.754632485,
   "media_relaunches": 0,
   "phone_failure": null,
   "stimulus_started": true
