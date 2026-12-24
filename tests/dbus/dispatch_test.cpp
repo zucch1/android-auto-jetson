@@ -868,4 +868,35 @@ TEST(CallBoundary, DispatchesListPhonesAndGetPairingOutcomeWithAuthorization) {
     EXPECT_EQ(std::get<std::string>(approved->body), "approved");
 }
 
+TEST(CallBoundary, IdentityLookupFailureReturnsDBusFailedInsteadOfPeerUnauthorized) {
+    BoundaryFixture fixture;
+    const BusName caller{":1.88"};
+    const BusName name{"org.custom.ConsumerRetry"};
+    fixture.credentials.add_connection(caller, kSessionUid);
+    fixture.credentials.set_owner(name, caller);
+    fixture.credentials.fail_uid_lookup(caller);
+
+    const auto lookup_failed = fixture.dispatcher.handle(
+        call_from(caller.value, "RegisterConsumer", "s", marshal_string(name.value)));
+    ASSERT_TRUE(lookup_failed.has_value());
+    ASSERT_TRUE(lookup_failed->is_error);
+    EXPECT_EQ(lookup_failed->error_name, "org.freedesktop.DBus.Error.Failed");
+    EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
+
+    // Real authorization refusal (unowned name) still returns PeerUnauthorized.
+    fixture.credentials.restore_uid_lookup(caller);
+    const auto refused = fixture.dispatcher.handle(
+        call_from(caller.value, "RegisterConsumer", "s", marshal_string("org.custom.Unowned")));
+    ASSERT_TRUE(refused.has_value());
+    ASSERT_TRUE(refused->is_error);
+    EXPECT_EQ(refused->error_name, "org.custom.AndroidAutoReceiver1.Error.PeerUnauthorized");
+    EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
+
+    // Retry succeeds once lookup works.
+    const auto ok_reply = fixture.dispatcher.handle(
+        call_from(caller.value, "RegisterConsumer", "s", marshal_string(name.value)));
+    ASSERT_TRUE(ok_reply.has_value());
+    EXPECT_FALSE(ok_reply->is_error);
+}
+
 } // namespace

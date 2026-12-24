@@ -26,7 +26,12 @@ namespace aa::ipc {
 //
 // Threading: caller-driven; one thread at a time per instance. Declared
 // contract signals are parked during method exchanges and drained by
-// wait_signal(), so interleaved signals are never lost.
+// wait_signal(), so interleaved signals are never lost. The local parked-signal
+// queue is bounded (1024 entries); if fewer than 512 slots remain (the maximum
+// one method exchange can park), method calls refuse before sending anything
+// with ErrorCode::transport_queue_full (distinct from the receiver's own
+// Error.QueueFull -> ErrorCode::ipc_queue_full) so no call executes on the
+// receiver and no signal is dropped. Drain via wait_signal() and retry.
 class ControlBusClient final {
 public:
     // One declared contract signal as received on the wire (the six members
