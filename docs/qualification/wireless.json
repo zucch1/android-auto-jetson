@@ -2,66 +2,87 @@
   "schema": "aa-wireless-qualification/1",
   "status": "PENDING",
   "target": {
-    "model": null,
-    "jetpack_version": null,
-    "l4t_version": null,
-    "kernel_version": null
+    "model": "NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super",
+    "jetpack_version": "7.2.2-b56",
+    "l4t_version": "R39.2.2",
+    "kernel_version": "6.8.12-1029-tegra"
   },
   "ap": {
-    "interface": null,
-    "channel": null,
-    "regulatory_domain": null,
-    "confirmed_jurisdiction": null,
-    "startup_ms": null,
-    "receipt": null
+    "interface": "wlP1p1s0",
+    "channel": 36,
+    "regulatory_domain": "US",
+    "confirmed_jurisdiction": "US",
+    "startup_ms": 149.226,
+    "receipt": {
+      "path": "wireless/ap-receipt.md",
+      "sha256": "9fad1b19691121ebb24f2fac31898797c03fb48cb2443a504471a185b5df0b05"
+    }
   },
   "bluez": {
-    "version": null,
-    "numeric_comparison_accepted": null,
-    "helper_bond_acknowledged": null,
+    "version": "5.72-0ubuntu5.8",
+    "numeric_comparison_accepted": true,
+    "helper_bond_acknowledged": true,
     "approval_persisted": null,
-    "approved_bond_reused": null,
-    "receipt": null
+    "approved_bond_reused": true,
+    "receipt": {
+      "path": "wireless/enrolment-receipt.md",
+      "sha256": "73d70258ff46e7901df41fa570ea841de804e67ee2166383a6ef6ce730c295cd"
+    }
   },
   "phone": {
-    "model": null,
-    "android_version": null,
+    "model": "Samsung Galaxy A26",
+    "android_version": "16",
     "android_auto_version": null
   },
   "session": {
-    "rfcomm_channel": null,
-    "bootstrap_completed": null,
-    "aap_tls_authenticated": null,
-    "confirmed_active": null,
-    "video_frames": null,
-    "audio_writes": null,
+    "rfcomm_channel": 8,
+    "bootstrap_completed": true,
+    "aap_tls_authenticated": true,
+    "confirmed_active": true,
+    "video_frames": 376645,
+    "audio_writes": 169198,
     "inputs_forwarded": null,
-    "receipt": null
+    "receipt": {
+      "path": "wireless/session-receipt.md",
+      "sha256": "1da2566a241e11e17a012e31105f20038125acd2737d50a8751c9a002dbf922f"
+    }
   },
   "performance": {
     "perf_30m": {
-      "result": null,
-      "receipt": null,
-      "ap_uptime_seconds": null,
-      "helper_rss_peak_mb": null,
-      "helper_crashes": null
+      "result": {
+        "path": "wireless/perf-30m-result.json",
+        "sha256": "a9fc488a0013e56d25fe35a5af1ad2430b0f4c5e84a87f46595afb7f87b7ea33"
+      },
+      "receipt": {
+        "path": "wireless/perf-30m-receipt.json",
+        "sha256": "b9ffbb87fecf9967abe2a7d138b9251a7538bee10164e51a418a1bea6d24135f"
+      },
+      "ap_uptime_seconds": 1840.046685,
+      "helper_rss_peak_mb": 12.6484375,
+      "helper_crashes": 0
     },
     "soak_2h": {
-      "result": null,
-      "receipt": null,
-      "ap_uptime_seconds": null,
-      "helper_rss_peak_mb": null,
-      "helper_crashes": null
+      "result": {
+        "path": "wireless/soak-2h-result.json",
+        "sha256": "58fdd74d97245af15fe347fa53d9f48c3310006cd4474e83718d2f8c6f1f9f00"
+      },
+      "receipt": {
+        "path": "wireless/soak-2h-receipt.json",
+        "sha256": "03d4c14d6ebf9d2aed6c99b8e28530d9df821fb20ee998c62d50ac603953edee"
+      },
+      "ap_uptime_seconds": 7240.597664,
+      "helper_rss_peak_mb": 12.8359375,
+      "helper_crashes": 0
     }
   },
   "recovery": {
     "receiver_restart": {
-      "elapsed_ms": null,
-      "confirmed_active": null,
-      "video_resumed": null,
-      "audio_resumed": null,
+      "elapsed_ms": 22343,
+      "confirmed_active": true,
+      "video_resumed": true,
+      "audio_resumed": true,
       "input_resumed": null,
-      "fresh_pairing": null
+      "fresh_pairing": false
     },
     "session_reconnect": {
       "elapsed_ms": null,
@@ -71,13 +92,84 @@
       "input_resumed": null,
       "fresh_pairing": null
     },
-    "receipt": null
+    "receipt": {
+      "path": "wireless/recovery-receipt.md",
+      "sha256": "3c2fd158aaecdc2c4f926bb8b58a2cdeb3faafc6d046ddefc946f256c18772b5"
+    }
   },
   "limitations": [
     {
-      "claim": "PENDING",
-      "detail": "PENDING"
+      "claim": "Enrolment was not shown on the evaluated build",
+      "detail": "The comparison and bond records come from a 2026-11-18 pairing with an older build. No record shows a new approval being saved after a comparison."
+    },
+    {
+      "claim": "Restart evidence comes from an older package",
+      "detail": "The 22.343 s restart was measured on package git149 (4a6e066), with the test script restarting the display. Input after the restart was not tested. https://github.com/zucch1/android-auto-jetson/issues/191"
+    },
+    {
+      "claim": "Reconnect after link loss was not measured",
+      "detail": "The only unplanned drop and recovery found in the saved receiver logs took 57.4 s to recover on an older build, against a 15 s limit. Its cause is unknown. https://github.com/zucch1/android-auto-jetson/issues/318"
+    },
+    {
+      "claim": "Nobody listened to the audio",
+      "detail": "Both performance runs played into a private null sink on the Jetson."
+    },
+    {
+      "claim": "A/V sync was measured in software",
+      "detail": "The figures compare software timestamps. Sync at the screen and speaker was not measured. https://github.com/zucch1/android-auto-jetson/issues/58"
+    },
+    {
+      "claim": "Logs were kept in RAM",
+      "detail": "An earlier attempt stopped when the Jetson's SSD stalled, so these runs do not show how projection copes with such a stall. https://github.com/zucch1/android-auto-jetson/issues/90"
+    },
+    {
+      "claim": "Video options were set explicitly",
+      "detail": "The runs asked for 1080p60 GPU zero copy by name. They do not test the automatic choice."
+    },
+    {
+      "claim": "One phone model",
+      "detail": "Only the Galaxy A26 was used, with a USB cable attached for power and adb."
+    },
+    {
+      "claim": "Not an installed package",
+      "detail": "The runs used a release build of commit 363a2573, which is not a commit on main. There is no package digest, so equivalence is provisional. https://github.com/zucch1/android-auto-jetson/issues/191"
+    },
+    {
+      "claim": "The access point restarted between the stages",
+      "detail": "Each stage has its own continuous uptime. The two stages are not one continuous access point session."
     }
   ],
-  "provenance": null
+  "provenance": {
+    "build_artifact_digest": "360e3c968e96dd0dff848a5c409ca54f6fed5b408db647ba6da87ccf9b553cae",
+    "configuration_digest": "5ef6440ffbc0b3eba7d5dc71e8848485e8696d54a2738b785639dae019eeb364",
+    "dependency_versions": {
+      "bluez": "5.72-0ubuntu5.8",
+      "gstreamer": "1.24.2-1ubuntu0.3",
+      "hostapd_or_nm_ap": "NetworkManager AP",
+      "kernel": "6.8.12-1029-tegra",
+      "network-manager": "1.46.0-1ubuntu2.9",
+      "openssl": "3.0.13-0ubuntu3.18",
+      "pipewire": "1.0.5-1ubuntu3.3",
+      "qt6": "6.4.2+dfsg-21.1build5",
+      "source_commit": "363a2573b7d10c99950c9aba462d11768d6e5356",
+      "wireplumber": "0.4.17-1ubuntu4.1"
+    },
+    "equivalence_status": "provisional",
+    "package_digest": null,
+    "service_definitions": [
+      {
+        "digest": "174910a5dcff82b1b4b70764e5f83a17f2aae35017d22669e53df2b9ed7f1ea2",
+        "name": "aa-system-helper.service"
+      }
+    ],
+    "source_digest": "0742081f5ae1be9afe9edb1954e3c5eb007f38fb70cc0fb9ae4061d8ead0f931",
+    "target_hardware_state": {
+      "cpufreq_governor": "schedutil",
+      "kernel_release": "6.8.12-1029-tegra",
+      "l4t_release": "# R39 (release), REVISION: 2.2, GCID: 48648412, BOARD: generic, EABI: aarch64, DATE: Fri Nov 13 07:17:33 AM UTC 2026",
+      "machine": "aarch64",
+      "model": "NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super",
+      "power_mode": "NV Power Mode: MAXN_SUPER\n2"
+    }
+  }
 }

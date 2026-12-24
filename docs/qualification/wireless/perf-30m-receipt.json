@@ -1,0 +1,6 @@
+{
+  "generated_at_utc": "2026-12-24T05:22:33Z",
+  "ap_before": null,
+  "ap_after": null,
+  "resource_observations": "Build 363a2573, 1800 s stage. Helper memory: a sampler on the Jetson read the helper process every 5 s; 363 samples fall while the access point was up, from 23:51:53 to 00:22:27 EST, with no gap over 5.2 s. The highest peak resident size was 12952 kB, which is 12.6484375 MB at 1024 kB per MB, as in the native result. The kernel's peak counter covers the time since the helper started, so nothing between samples is missed. Helper crashes: 0. The process ID was the same in every sample, and the system journal shows no helper exit during the stage. Access point: the journal shows AP-ENABLED at 2026-12-23 23:51:52.121337 and AP-DISABLED at 2026-12-24 00:22:32.168022 EST, 1840.046685 s of continuous uptime with no channel switch. That starts before the receiver's session became active and ends after it stopped, so it spans the measured window. Every sample showed channel 36 at 5180 MHz."
+}

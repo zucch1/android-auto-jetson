@@ -1,0 +1,1737 @@
+{
+ "ap_channel": 36,
+ "ap_interface": "wlP1p1s0",
+ "av_contract": {
+  "abs_max_ms": 23.46786,
+  "abs_p99_ms": 16.529196,
+  "clauses": {
+   "coverage": true,
+   "excursions": true,
+   "hard_cap": true,
+   "p99_abs": true,
+   "window_mean": true
+  },
+  "coverage": 0.9999301072365815,
+  "excursion_allowance": 1,
+  "excursion_pairs": [],
+  "excursion_pairs_truncated": false,
+  "excursions": 0,
+  "limits": {
+   "coverage_min": 0.9,
+   "excursion_ms": 90.0,
+   "excursion_period_s": 1800,
+   "excursions_per_s": 0.0005555555555555556,
+   "hard_cap_ms": 150.0,
+   "p99_abs_ms": 50.0,
+   "window_mean_abs_ms": 40.0,
+   "window_s": 5
+  },
+  "max_clause": "soak_rate",
+  "over_50_ms": 0,
+  "over_hard_cap": 0,
+  "pairs": 93951,
+  "passed": true,
+  "signed_max_ms": 23.46786,
+  "signed_min_ms": 5.604879,
+  "signed_p1_ms": 6.762925,
+  "signed_p50_ms": 11.721481,
+  "signed_p99_ms": 16.529196,
+  "valid": true,
+  "window_mean_max_ms": 13.149417221374216,
+  "window_mean_min_ms": 10.411985088461034,
+  "worst_window_mean_ms": 13.149417221374216
+ },
+ "av_same_content": {
+  "estimate_max_ms": -14.775508122743682,
+  "estimate_min_ms": -18.632136027237355,
+  "failing_windows": [],
+  "judged_windows": 359,
+  "limits": {
+   "max_abs_ms": 40.0,
+   "min_window_pairs": 30,
+   "startup_grace_s": 10,
+   "window_coverage_min": 0.8,
+   "window_s": 5
+  },
+  "pacing": "phone",
+  "passed": true,
+  "role_offset_max_ms": 30.4,
+  "role_offset_min_ms": 27.0,
+  "window_coverage": 0.9972067039106145,
+  "windows": 360,
+  "withheld_windows": 1
+ },
+ "blocked_on": null,
+ "budgets": {
+  "audio_latency_ms_max": 200.0,
+  "audio_latency_ms_max_wireless": 300.0,
+  "audio_loss_sources_max": 0,
+  "audio_playout_underruns_per_7200s": 2,
+  "av_coverage_pct_min": 90.0,
+  "av_excursion_ms": 90.0,
+  "av_excursions_per_s": 0.0005555555555555556,
+  "av_hard_cap_ms": 150.0,
+  "av_p99_abs_ms_max": 50.0,
+  "av_same_content_abs_ms_max": 40.0,
+  "av_same_content_coverage_pct_min": 80.0,
+  "av_window_mean_abs_ms_max": 40.0,
+  "crashes_max": 0,
+  "helper_rss_mb_max": 32.0,
+  "receiver_cpu_pct_one_core_max": 50.0,
+  "receiver_rss_mb_max": 250.0,
+  "rss_growth_pct_max": 10.0
+ },
+ "build": {
+  "allow_unoptimized_build": false,
+  "binaries": {
+   "display": {
+    "build_path": "/home/[REDACTED]/aa-build/g1080/build/host-release/aa-dummy-display",
+    "launched": "/home/[REDACTED]/aa-build/g1080/build/host-release/aa-dummy-display",
+    "verified": "in_build_dir"
+   },
+   "receiver": {
+    "build_path": "/home/[REDACTED]/aa-build/g1080/build/host-release/aa-wireless-receiver",
+    "launched": "/home/[REDACTED]/aa-build/g1080/build/host-release/aa-wireless-receiver",
+    "verified": "in_build_dir"
+   }
+  },
+  "build_dir": "/home/[REDACTED]/aa-build/g1080/build/host-release",
+  "build_type": "Release",
+  "non_qualifying": null,
+  "verified_on": "target"
+ },
+ "crashes": 0,
+ "duration_requested": "1800s",
+ "duration_seconds": 1801.044226085,
+ "generated_at_utc": "2026-12-24T05:22:33Z",
+ "invalid_telemetry": [],
+ "link": {
+  "adb_bound": true,
+  "adb_bound_after": true,
+  "after": {
+   "bluetooth_on": true,
+   "usb_aoa": false,
+   "usb_functions": [
+    "mtp",
+    "adb"
+   ],
+   "wifi": {
+    "channel": 36,
+    "connected": true,
+    "frequency_mhz": 5180,
+    "rssi_dbm": -41
+   }
+  },
+  "before": {
+   "bluetooth_on": true,
+   "usb_aoa": false,
+   "usb_functions": [
+    "mtp",
+    "adb"
+   ],
+   "wifi": {
+    "channel": 36,
+    "connected": true,
+    "frequency_mhz": 5180,
+    "rssi_dbm": -40
+   }
+  },
+  "host_usb": {
+   "after": {
+    "aoa_attached": false,
+    "phone_attached": true,
+    "readable": true
+   },
+   "before": {
+    "aoa_attached": false,
+    "phone_attached": true,
+    "readable": true
+   },
+   "during": [
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 0.004
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 10.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 20.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 30.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 40.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 50.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 60.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 70.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 80.16
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 90.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 100.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 110.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 120.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 130.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 140.51
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 150.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 160.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 170.007
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 180.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 190.15
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 200.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 210.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 220.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 230.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 240.353
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 250.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 260.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 270.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 280.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 290.519
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 300.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 310.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 320.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 330.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 340.253
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 350.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 360.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 370.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 380.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 390.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 400.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 410.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 420.265
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 430.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 440.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 450.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 460.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 470.389
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 480.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 490.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 500.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 510.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 520.594
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 530.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 540.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 550.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 560.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 570.357
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 580.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 590.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 600.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 610.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 620.465
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 630.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 640.007
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 650.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 660.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 670.316
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 680.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 690.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 700.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 710.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 720.338
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 730.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 740.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 750.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 760.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 770.39
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 780.007
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 790.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 800.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 810.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 820.373
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 830.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 840.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 850.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 860.007
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 870.141
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 880.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 890.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 900.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 910.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 920.024
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 930.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 940.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 950.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 960.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 970.072
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 980.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 990.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1000.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1010.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1020.052
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1030.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1040.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1050.208
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1060.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1070.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1080.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1090.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1100.258
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1110.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1120.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1130.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1140.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1150.576
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1160.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1170.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1180.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1190.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1200.574
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1210.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1220.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1230.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1240.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1250.295
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1260.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1270.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1280.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1290.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1300.336
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1310.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1320.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1330.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1340.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1350.124
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1360.007
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1370.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1380.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1390.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1400.05
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1410.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1420.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1430.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1440.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1450.107
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1460.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1470.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1480.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1490.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1500.01
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1510.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1520.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1530.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1540.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1550.183
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1560.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1570.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1580.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1590.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1600.085
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1610.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1620.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1630.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1640.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1650.007
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1660.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1670.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1680.495
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1690.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1700.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1710.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1720.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1730.254
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1740.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1750.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1760.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1770.007
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1780.425
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1790.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1800.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1810.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1820.006
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1830.539
+    },
+    {
+     "aoa_attached": false,
+     "phone_attached": true,
+     "readable": true,
+     "t_s": 1840.006
+    }
+   ],
+   "window_end_s": 1837.055,
+   "window_start_s": 36.011
+  },
+  "phone_power": {
+   "after": {
+    "level": 79,
+    "status": 2,
+    "temperature_c": 31.2,
+    "usb_powered": true
+   },
+   "before": {
+    "level": 79,
+    "status": 2,
+    "temperature_c": 31.5,
+    "usb_powered": true
+   }
+  },
+  "phone_usb_cabled": true
+ },
+ "measurement_coverage": {
+  "cpu": {
+   "baseline_valid": true,
+   "expected": 290,
+   "first_ns": 36010656321,
+   "last_ns": 1837054882406,
+   "max_gap_ns": 0,
+   "measured_interval_ns": 1801044226085,
+   "missing": 0,
+   "valid": 290
+  },
+  "decode": {
+   "begin_ns": 36024294847,
+   "bytes": 0,
+   "count": 93952,
+   "first_ns": 36028640395,
+   "last_ns": 1837048107582,
+   "max_gap_ns": 149183491
+  },
+  "ipc_consumption": {
+   "begin_ns": 36010656321,
+   "bytes": 76765170,
+   "count": 93952,
+   "first_ns": 36024128152,
+   "last_ns": 1837043652304,
+   "max_gap_ns": 149401452
+  },
+  "ipc_matches": {
+   "begin_ns": 36020029109,
+   "bytes": 0,
+   "count": 93952,
+   "first_ns": 36024128152,
+   "last_ns": 1837043652304,
+   "max_gap_ns": 149401452
+  },
+  "policy": "active-window-coverage/1",
+  "quantiles": {
+   "decode_retained": 4096,
+   "ipc_retained": 4096,
+   "limit": 4096,
+   "policy": "nearest-rank-last-4096-eligible-processing-order"
+  },
+  "rss": {
+   "expected": 291,
+   "first_ns": 36010656321,
+   "last_ns": 1837054882406,
+   "max_gap_ns": 6418141396,
+   "missing": 0,
+   "valid": 291
+  },
+  "sampling": {
+   "count": 291,
+   "first_ns": 36010656321,
+   "last_ns": 1837054882406,
+   "max_gap_ns": 6418141396
+  },
+  "thermal": {
+   "expected": 291,
+   "first_ns": 36010656321,
+   "last_ns": 1837054882406,
+   "max_gap_ns": 6418141396,
+   "missing": 0,
+   "valid": 291
+  },
+  "window": {
+   "end_ns": 1837054882406,
+   "start_ns": 36010656321
+  }
+ },
+ "measurement_origin": "live",
+ "metrics": {
+  "audio_catch_up_events": {
+   "budget_max": null,
+   "gated": false,
+   "note": "audio_catch_up events (#154): render steps that dropped a placement backlog past the 90 ms catch-up watermark; not sink stalls, so never in audio_stall_*; null when dropped media telemetry left the totals unconfirmed",
+   "status": "INFORMATIONAL",
+   "unit": "events",
+   "value": 0
+  },
+  "audio_catch_up_frames": {
+   "budget_max": null,
+   "gated": false,
+   "note": "output-rate frames catch-up dropped beyond the ordinary bounded (5 ms per run) drift trim; each run's ordinary drift-trim allowance is not included",
+   "status": "INFORMATIONAL",
+   "unit": "frames",
+   "value": 0
+  },
+  "audio_catch_up_ms": {
+   "budget_max": null,
+   "gated": false,
+   "note": "audio_catch_up_frames as audio duration at the logged output rate: audio the phone sent that is never played, invisible to the A/V metrics",
+   "status": "INFORMATIONAL",
+   "unit": "ms",
+   "value": 0.0
+  },
+  "audio_latency_ms": {
+   "budget_max": 300.0,
+   "gated": true,
+   "note": "lifetime max write lateness; wireless limit 300 ms; proven peak 189.958 ms",
+   "status": "PASS",
+   "unit": "ms",
+   "value": 189.958455
+  },
+  "audio_loss_sources": {
+   "budget_max": 0.0,
+   "gated": true,
+   "note": "loss components proven to have lost phone audio (stall dropouts 0, unrecovered stalls 0, catch-ups 0, playout overflows 0, stop discards 0, trimmed frames 0); a proven loss fails even with others unknown; zero needs every one known; wireless allows none",
+   "status": "PASS",
+   "unit": "sources",
+   "value": 0
+  },
+  "audio_playout_overflows": {
+   "budget_max": null,
+   "gated": false,
+   "note": "audio_playout_overflow records: lossless playout hit its emergency bound and cut phone audio; a loss source (gated on wireless)",
+   "status": "INFORMATIONAL",
+   "unit": "events",
+   "value": 0
+  },
+  "audio_playout_underruns": {
+   "budget_max": 1.0,
+   "gated": true,
+   "note": "playout re-anchors after a late chunk (silence, no audio lost); proven 0; wireless allows 1 (at most 2 per 7200 s, pro rata over the requested stage, rounded up)",
+   "status": "PASS",
+   "unit": "events",
+   "value": 0
+  },
+  "audio_scheduling_skew_ms": {
+   "budget_max": null,
+   "gated": false,
+   "note": "audio write completion minus scheduled audio presentation; not A/V sync",
+   "status": "INFORMATIONAL",
+   "unit": "ms",
+   "value": 0.0
+  },
+  "audio_stall_dropouts": {
+   "budget_max": null,
+   "gated": false,
+   "note": "audio sink stalls survived by dropping audio (#60); each is an audible gap",
+   "status": "INFORMATIONAL",
+   "unit": "events",
+   "value": 0
+  },
+  "audio_stall_dropped_chunks": {
+   "budget_max": null,
+   "gated": false,
+   "note": "phone audio chunks dropped or partly cut while the sink was stalled, survived or not; excludes in-flight chunks the blocked write fully delivered",
+   "status": "INFORMATIONAL",
+   "unit": "chunks",
+   "value": 0
+  },
+  "audio_stall_unrecovered": {
+   "budget_max": null,
+   "gated": false,
+   "note": "sink stalls whose recovery failed, was stopped, or had not ended (#60)",
+   "status": "INFORMATIONAL",
+   "unit": "events",
+   "value": 0
+  },
+  "audio_stop_discards": {
+   "budget_max": null,
+   "gated": false,
+   "note": "audio_stop_discarded records in the window: queued chunks dropped when a role or the worker stopped; a loss source (gated on wireless)",
+   "status": "INFORMATIONAL",
+   "unit": "events",
+   "value": 0
+  },
+  "audio_trimmed_frames": {
+   "budget_max": null,
+   "gated": false,
+   "note": "media_timing frames_trimmed lifetime total, certified at the window end: drift head trims (legacy arrival model) and overflow cuts; a loss source (gated on wireless)",
+   "status": "INFORMATIONAL",
+   "unit": "frames",
+   "value": 0
+  },
+  "av_coverage_pct": {
+   "budget_max": null,
+   "budget_min": 90.0,
+   "gated": true,
+   "note": "valid audio slots' scheduled union over the active window",
+   "op": "ge",
+   "status": "PASS",
+   "unit": "%",
+   "value": 99.99301072365814
+  },
+  "av_excursions": {
+   "budget_max": 1,
+   "gated": true,
+   "note": "pairs with |signed skew| > 90 ms; allowance floor(active s / 1800)",
+   "status": "PASS",
+   "unit": "pairs",
+   "value": 0
+  },
+  "av_hard_cap_pairs": {
+   "budget_max": 0,
+   "gated": true,
+   "note": "pairs with |signed skew| > 150 ms (hard cap)",
+   "status": "PASS",
+   "unit": "pairs",
+   "value": 0
+  },
+  "av_max_abs_ms": {
+   "budget_max": null,
+   "gated": false,
+   "note": "max |signed skew| in the active window; informational (the soak judges the excursion rate and the hard cap)",
+   "status": "INFORMATIONAL",
+   "unit": "ms",
+   "value": 23.46786
+  },
+  "av_p99_abs_ms": {
+   "budget_max": 50.0,
+   "gated": true,
+   "note": "nearest-rank p99 of |signed skew|",
+   "status": "PASS",
+   "unit": "ms",
+   "value": 16.529196
+  },
+  "av_same_content": {
+   "budget_max": 40.0,
+   "gated": true,
+   "note": "largest |mean signed skew minus mean role offset|",
+   "status": "PASS",
+   "unit": "ms",
+   "value": 18.632136027237355
+  },
+  "av_sync_ms": {
+   "budget_max": null,
+   "gated": false,
+   "note": "run-cumulative max |skew| through the measurement cutoff; v3 gates the signed contract (av_window_mean_abs_ms, av_p99_abs_ms, av_excursions, av_hard_cap_pairs, av_coverage_pct) instead",
+   "status": "INFORMATIONAL",
+   "unit": "ms",
+   "value": 29.426678
+  },
+  "av_window_mean_abs_ms": {
+   "budget_max": 40.0,
+   "gated": true,
+   "note": "largest |mean signed skew| over every full 5 s window of the active window",
+   "status": "PASS",
+   "unit": "ms",
+   "value": 13.149417221374216
+  },
+  "decode_fps": {
+   "budget_max": null,
+   "gated": false,
+   "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
+   "status": "INFORMATIONAL",
+   "unit": "fps",
+   "value": 52.16588439068238
+  },
+  "decode_frames": {
+   "budget_max": null,
+   "gated": false,
+   "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
+   "status": "INFORMATIONAL",
+   "unit": "frames",
+   "value": 93952
+  },
+  "decode_p50_ms": {
+   "budget_max": null,
+   "gated": false,
+   "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
+   "status": "INFORMATIONAL",
+   "unit": "ms",
+   "value": 4.320617
+  },
+  "decode_p95_ms": {
+   "budget_max": null,
+   "gated": false,
+   "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
+   "status": "INFORMATIONAL",
+   "unit": "ms",
+   "value": 5.386098
+  },
+  "frame_drops": {
+   "budget_max": null,
+   "gated": false,
+   "status": "INFORMATIONAL",
+   "unit": "frames",
+   "value": 0
+  },
+  "helper_rss_mb": {
+   "budget_max": 32.0,
+   "gated": false,
+   "note": "wired path does not require the helper before todo 34",
+   "status": "NOT_REQUIRED",
+   "unit": "MB",
+   "value": null
+  },
+  "ipc_p95_added_latency_ms": {
+   "budget_max": null,
+   "gated": false,
+   "status": "INFORMATIONAL",
+   "unit": "ms",
+   "value": 5.092359
+  },
+  "ipc_throughput_mbps": {
+   "budget_max": null,
+   "gated": false,
+   "status": "INFORMATIONAL",
+   "unit": "Mbps",
+   "value": 0.340982847826624
+  },
+  "receiver_cpu_peak_pct_one_core": {
+   "budget_max": null,
+   "gated": false,
+   "status": "INFORMATIONAL",
+   "unit": "% of one core",
+   "value": 11.250720264385352
+  },
+  "receiver_cpu_sustained_pct_one_core": {
+   "budget_max": 50.0,
+   "gated": true,
+   "status": "PASS",
+   "unit": "% of one core",
+   "value": 10.155775041549013
+  },
+  "receiver_rss_mean_mb": {
+   "budget_max": null,
+   "gated": false,
+   "status": "INFORMATIONAL",
+   "unit": "MB",
+   "value": 28.327225622852232
+  },
+  "receiver_rss_peak_mb": {
+   "budget_max": 250.0,
+   "gated": true,
+   "status": "PASS",
+   "unit": "MB",
+   "value": 28.375
+  },
+  "rss_growth_pct": {
+   "budget_max": 10.0,
+   "gated": true,
+   "op": "lt",
+   "status": "PASS",
+   "unit": "%",
+   "value": 1.3392857142857142
+  },
+  "thermal_peak_c": {
+   "budget_max": null,
+   "gated": false,
+   "status": "INFORMATIONAL",
+   "unit": "C",
+   "value": 58.062
+  }
+ },
+ "mode": "wireless",
+ "named_gaps": [],
+ "notes": [
+  "decode timing is recorded informationally; the p95 <=33 ms budget is WITHDRAWN by task-9 owner sign-off and is NOT asserted by this tool",
+  "helper RSS is null: the wired path does not require the helper before todo 34",
+  "provenance equivalence is provisional; post-package equivalence is todo 43"
+ ],
+ "provenance": {
+  "build_artifact_digest": "360e3c968e96dd0dff848a5c409ca54f6fed5b408db647ba6da87ccf9b553cae",
+  "configuration_digest": "5ef6440ffbc0b3eba7d5dc71e8848485e8696d54a2738b785639dae019eeb364",
+  "dependency_versions": {
+   "bluez": "5.72-0ubuntu5.8",
+   "gstreamer": "1.24.2-1ubuntu0.3",
+   "hostapd_or_nm_ap": "NetworkManager AP",
+   "kernel": "6.8.12-1029-tegra",
+   "network-manager": "1.46.0-1ubuntu2.9",
+   "openssl": "3.0.13-0ubuntu3.18",
+   "pipewire": "1.0.5-1ubuntu3.3",
+   "qt6": "6.4.2+dfsg-21.1build5",
+   "source_commit": "363a2573b7d10c99950c9aba462d11768d6e5356",
+   "wireplumber": "0.4.17-1ubuntu4.1"
+  },
+  "equivalence_status": "provisional",
+  "package_digest": null,
+  "service_definitions": [
+   {
+    "digest": "174910a5dcff82b1b4b70764e5f83a17f2aae35017d22669e53df2b9ed7f1ea2",
+    "name": "aa-system-helper.service"
+   }
+  ],
+  "source_digest": "0742081f5ae1be9afe9edb1954e3c5eb007f38fb70cc0fb9ae4061d8ead0f931",
+  "target_hardware_state": {
+   "cpufreq_governor": "schedutil",
+   "kernel_release": "6.8.12-1029-tegra",
+   "l4t_release": "# R39 (release), REVISION: 2.2, GCID: 48648412, BOARD: generic, EABI: aarch64, DATE: Fri Nov 13 07:17:33 AM UTC 2026",
+   "machine": "aarch64",
+   "model": "NVIDIA Jetson Orin Nano Engineering Reference Developer Kit Super",
+   "power_mode": "NV Power Mode: MAXN_SUPER\n2"
+  }
+ },
+ "provenance_gaps": [],
+ "qualification_status": "COMPLETE_LIVE",
+ "run_status": {
+  "active_projection_seconds": 1801.044226085,
+  "audio_chunks": 42401,
+  "concurrent_builds": [],
+  "display_connected": true,
+  "display_exit_code": 0,
+  "display_survived": true,
+  "early_exit": false,
+  "projection_failure": null,
+  "receiver_exit_code": 0,
+  "receiver_stopped_by_collector": true,
+  "startup_ms": 22235,
+  "startup_wait_seconds": 36.010656321,
+  "terminal_errors": [],
+  "video_units": 94441
+ },
+ "schema": "aa-projection-perf/4",
+ "startup_basis": "harness_launch_to_active",
+ "task": "32. Measure wired performance and two-hour soak",
+ "thermal_state": {
+  "peak_c": 58.062,
+  "zones": [
+   {
+    "temp_c": 58.062,
+    "zone": "thermal_zone0:cpu-thermal"
+   },
+   {
+    "temp_c": 57.375,
+    "zone": "thermal_zone1:gpu-thermal"
+   },
+   {
+    "temp_c": 56.781,
+    "zone": "thermal_zone2:soc0-thermal"
+   },
+   {
+    "temp_c": 57.218,
+    "zone": "thermal_zone3:soc1-thermal"
+   },
+   {
+    "temp_c": 56.5,
+    "zone": "thermal_zone4:soc2-thermal"
+   },
+   {
+    "temp_c": 58.031,
+    "zone": "thermal_zone5:tj-thermal"
+   }
+  ]
+ },
+ "verdict": "PASS",
+ "video_setup": {
+  "name": "gpu-1080p60",
+  "negotiated_profiles": [
+   "1920x1080@60:h264"
+  ],
+  "presented_paths": [
+   "gpu_zero_copy"
+  ]
+ },
+ "violations": [],
+ "workload": {
+  "cleanup_failures": [],
+  "drags": 1183,
+  "kind": "moving-map",
+  "max_drag_gap_s": 1.773220384,
+  "media_relaunches": 0,
+  "phone_failure": null,
+  "stimulus_started": true
+ }
+}
