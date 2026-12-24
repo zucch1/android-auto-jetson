@@ -2440,3 +2440,31 @@ TEST(BusBoundary, ReplyWaitingHandlesQueuedMessagesWithoutLosingOrReorderingSign
     EXPECT_EQ(final_reply.value().type, bus::MessageType::method_return);
     EXPECT_EQ(final_reply.value().reply_serial, final_serial.value());
 }
+
+// #479: a trickling peer with data always available must not hold read_full
+// open past its deadline.
+TEST_F(SocketBoundary, TricklingPeerCannotHoldReadFullPastDeadline) {
+    int pair[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair), 0);
+    std::atomic<bool> stop{false};
+    std::jthread trickler([&] {
+        const std::uint8_t byte = 0x42;
+        while (!stop.load(std::memory_order_relaxed)) {
+            static_cast<void>(::send(pair[1], &byte, 1, MSG_NOSIGNAL));
+            std::this_thread::sleep_for(std::chrono::microseconds{50});
+        }
+    });
+    std::vector<std::uint8_t> buffer(256U * 1024U, 0);
+    const auto start = std::chrono::steady_clock::now();
+    const auto result =
+        bus::bus_io::read_full(pair[0], buffer, start + std::chrono::milliseconds{50});
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    stop.store(true, std::memory_order_relaxed);
+    trickler.join();
+    ::close(pair[0]);
+    ::close(pair[1]);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_TRUE(result.error().code() == ErrorCode::timeout ||
+                result.error().code() == ErrorCode::transport_io);
+    EXPECT_LT(elapsed, std::chrono::milliseconds{250});
+}
