@@ -3,6 +3,7 @@
 
 #include <aa/ipc/VideoChannel.hpp>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -106,6 +107,46 @@ int raw_silent_connect(const std::string& path) {
     return fd;
 }
 } // namespace
+
+TEST(VideoPeer, OneTimeoutCoversTheWholeHandshake) {
+    // Given: a server that sends its limits after 300 ms and never acknowledges the deadlines
+    const std::string runtime = videotest::private_runtime_dir();
+    ASSERT_FALSE(runtime.empty());
+    const std::string path = runtime + "/slow.sock";
+    const int listener = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    ASSERT_GE(listener, 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    ASSERT_LT(path.size(), sizeof(address.sun_path));
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    ASSERT_EQ(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)), 0);
+    ASSERT_EQ(::listen(listener, 1), 0);
+
+    // When: the client allows 500 ms (the connection completes in the backlog)
+    std::atomic<int> peer{-1};
+    std::thread server([&] {
+        peer = ::accept(listener, nullptr, nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds{300});
+        std::array<std::uint8_t, kLimitsRecordBytes> record{};
+        encode_limits_record(record, NegotiatedLimits{});
+        static_cast<void>(::send(peer, record.data(), record.size(), MSG_NOSIGNAL));
+    });
+    const auto start = std::chrono::steady_clock::now();
+    const auto client = connect_video_consumer(
+        {path}, VideoClientOptions{{.presentation_deadlines = true}, current_uid(), aa::core::Milliseconds{500}});
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    server.join();
+
+    // Then: the wait for the acknowledgement gets only what is left, not another 500 ms
+    ASSERT_FALSE(client);
+    EXPECT_EQ(client.error().code(), aa::ErrorCode::timeout);
+    EXPECT_GE(elapsed, std::chrono::milliseconds{450});
+    EXPECT_LT(elapsed, std::chrono::milliseconds{750});
+    ::close(peer);
+    ::close(listener);
+    ::unlink(path.c_str());
+    ::rmdir(runtime.c_str());
+}
 
 TEST(VideoPeer, EndpointIsOwnerOnlyWithoutChangingTheProcessUmask) {
     // Given: a process umask that would make files world-readable, and another

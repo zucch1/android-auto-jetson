@@ -5700,6 +5700,12 @@ TEST(DummyDisplayContractRender, NegotiatedFrameDimensionsReplaceLegacyDisplaySi
     widget.on_frame(frame);
     static_cast<void>(widget.grab());
     EXPECT_EQ(widget.frames_painted(),1u);
+    static_cast<void>(widget.grab()); // each status request grabs: a frozen picture must not count
+    EXPECT_EQ(widget.frames_painted(),1u);
+    frame.frame = 2;
+    widget.on_frame(frame);
+    static_cast<void>(widget.grab());
+    EXPECT_EQ(widget.frames_painted(),2u);
 }
 
 TEST(DummyDisplayBackpressure, ConsumerAwaitingIdrTriggersRateLimitedDbusRecoveryAndEmitsLatency) {

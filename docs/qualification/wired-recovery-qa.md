@@ -108,7 +108,8 @@ normal operation.
   dip; unobservable stimuli record `BLOCKED` `dip_unobserved`, never `PASS`),
   session re-activation (the receiver's `active` event), and real media delivery
   after recovery - all three classes:
-  - **painted frames**: `frames_painted` growth with `render_ok` from the
+  - **painted frames**: `frames_painted` (new pictures only, not repaints of
+    the last one) growth with `render_ok` from the
     shipped dummy display's test-only status channel (`video_sent` alone only
     proves units crossed the channel, not that anything painted);
     all five media-recovery scenarios require a successfully probed, nonnegative

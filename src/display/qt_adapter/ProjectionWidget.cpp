@@ -715,7 +715,8 @@ void ProjectionWidget::paintEvent(QPaintEvent*) {
             painter.fillRect(rect(), Qt::black);
         }
         painter.drawImage(area, frame_, video_source_rect());
-        ++frames_painted_;
+        // A repaint of a picture already shown (a grab, an expose) is not a new frame.
+        if (presentation_pending_) { ++frames_painted_; }
         if (hud_visible_) {
             paint_hud(painter);
         }

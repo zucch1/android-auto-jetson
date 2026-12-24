@@ -182,6 +182,22 @@ core::Result<std::size_t> read_record(int fd, std::span<std::uint8_t> buffer,
     return static_cast<std::size_t>(size);
 }
 
+// What is left of one timeout that covers several waits. Negative blocks.
+class TimeBudget final {
+public:
+    explicit TimeBudget(core::Milliseconds timeout) noexcept : timeout_(timeout) {}
+    [[nodiscard]] core::Milliseconds left() const noexcept {
+        if (timeout_.count < 0) { return timeout_; }
+        const auto used = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started_).count();
+        return core::Milliseconds{std::max<std::int64_t>(0, timeout_.count - used)};
+    }
+
+private:
+    core::Milliseconds timeout_;
+    std::chrono::steady_clock::time_point started_{std::chrono::steady_clock::now()};
+};
+
 // The server sends its limits before it reads the client's. Only this
 // acknowledgement distinguishes acceptance from a legacy server that
 // sends valid limits and then closes on the nonzero reserved field.
@@ -189,13 +205,14 @@ constexpr std::array<std::uint8_t, 4> kDeadlineAck{'D', 'P', 'L', '1'};
 
 core::Result<NegotiatedLimits> exchange_limits(int fd, const NegotiatedLimits& local,
                                                core::Milliseconds timeout) noexcept {
+    const TimeBudget budget{timeout};
     std::array<std::uint8_t, kLimitsRecordBytes> record{};
     encode_limits_record(record, local);
     if (auto sent = write_record(fd, record); !sent) {
         return sent.error();
     }
     std::array<std::uint8_t, kLimitsRecordBytes> peer_record{};
-    auto got = read_record(fd, peer_record, timeout);
+    auto got = read_record(fd, peer_record, budget.left());
     if (!got) {
         return got.error();
     }
@@ -209,7 +226,7 @@ core::Result<NegotiatedLimits> exchange_limits(int fd, const NegotiatedLimits& l
     }
     if (local.presentation_deadlines) {
         std::array<std::uint8_t, 4> ack{};
-        auto received = read_record(fd, ack, timeout);
+        auto received = read_record(fd, ack, budget.left());
         if (!received) { return received.error(); }
         if (received.value() == 0) { return closed_error(); }
         if (received.value() != ack.size() || ack != kDeadlineAck) {
@@ -1713,6 +1730,7 @@ int VideoServer::native_handle() const noexcept { return impl_->fd; }
 
 core::Result<VideoConsumer> connect_video_consumer(const VideoSocketPath& path,
                                                    const VideoClientOptions& options) {
+    const TimeBudget budget{options.timeout};
     const auto connection_ns = video_monotonic_ns();
     const int fd = make_seqpacket();
     if (fd < 0) {
@@ -1732,14 +1750,14 @@ core::Result<VideoConsumer> connect_video_consumer(const VideoSocketPath& path,
         return authorized.error();
     }
     auto negotiated =
-        exchange_limits(fd, options.local_limits, bounded_handshake_timeout(options.timeout));
+        exchange_limits(fd, options.local_limits, bounded_handshake_timeout(budget.left()));
     if (!negotiated) {
         ::close(fd);
         return negotiated.error();
     }
-    if (auto budget = set_budget(fd, negotiated.value().socket_budget_bytes); !budget) {
+    if (auto sized = set_budget(fd, negotiated.value().socket_budget_bytes); !sized) {
         ::close(fd);
-        return budget.error();
+        return sized.error();
     }
     auto consumer_impl = std::make_unique<VideoConsumer::Impl>();
     consumer_impl->fd = fd;
