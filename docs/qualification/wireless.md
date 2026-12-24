@@ -2,17 +2,17 @@
 
 **Status PENDING.** Both performance runs passed on 2026-12-23/24 with the A26 at 1080p60, using GPU zero copy ([#186](https://github.com/zucch1/android-auto-jetson/issues/186)). The checker still exits 1 because some live observations are missing. Those fields are null in `wireless.json` and listed below.
 
-The evaluated build is a release build of commit `363a2573`. Rows marked "older build" use evidence from another build.
+The evaluated build is a release build of commit `363a2573`. `wireless.json` holds only evidence from that build. Results from older builds are described in the receipts as background, and their fields are null.
 
 | Evidence | Result | What is recorded |
 | --- | --- | --- |
 | Target and phone | Partly proven | Orin Nano, JetPack 7.2.2-b56 (package version read after the run), L4T R39.2.2, kernel 6.8.12-1029-tegra. A26 with Android 16. The Android Auto version is missing. |
 | Receiver-hosted AP | Proven | Channel 36 at 5180 MHz, US, up in at most 149 ms. [Receipt](wireless/ap-receipt.md). |
-| BlueZ and enrolment | Partly proven | Comparison accepted and bond recorded by the helper (older build). Bond reused in the evaluated run. A saved approval is not shown. [Receipt](wireless/enrolment-receipt.md). |
+| BlueZ and enrolment | Partly proven | Bond reused in the evaluated run. The comparison, the helper recording the bond and a saved approval are missing. An older build has a partial record. [Receipt](wireless/enrolment-receipt.md). |
 | Wireless projection | Partly proven | RFCOMM channel 8, bootstrap, TLS, ACTIVE, video and audio. The number of forwarded inputs is missing. [Receipt](wireless/session-receipt.md). |
 | 30-minute performance | Proven | PASS. AP up for 1840 s, helper peak 12.6 MB, no crashes. [Result](wireless/perf-30m-result.json), [receipt](wireless/perf-30m-receipt.json). |
 | Two-hour soak | Proven | PASS. AP up for 7240 s, helper peak 12.8 MB, no crashes. [Result](wireless/soak-2h-result.json), [receipt](wireless/soak-2h-receipt.json). |
-| Restart and reconnect | Not proven | Restart took 22.3 s, with video and audio back (older build). Input after the restart was not tested. Reconnect after link loss was never measured. [Receipt](wireless/recovery-receipt.md). |
+| Restart and reconnect | Not proven | Neither was tested on this build. An older build restarted in 22.3 s with video and audio back, but input was not tested. Reconnect after link loss was never measured. [Receipt](wireless/recovery-receipt.md). |
 | Limitations | Recorded | See `limitations` in `wireless.json`. |
 | Provenance | Recorded | Copied from the native results. Both runs carry the same object. |
 

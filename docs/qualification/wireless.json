@@ -20,13 +20,13 @@
   },
   "bluez": {
     "version": "5.72-0ubuntu5.8",
-    "numeric_comparison_accepted": true,
-    "helper_bond_acknowledged": true,
+    "numeric_comparison_accepted": null,
+    "helper_bond_acknowledged": null,
     "approval_persisted": null,
     "approved_bond_reused": true,
     "receipt": {
       "path": "wireless/enrolment-receipt.md",
-      "sha256": "73d70258ff46e7901df41fa570ea841de804e67ee2166383a6ef6ce730c295cd"
+      "sha256": "486c2fde005655e7b27078aba9a29baaf729bf1d29cb0ad86d86f4b55dee15bb"
     }
   },
   "phone": {
@@ -55,7 +55,7 @@
       },
       "receipt": {
         "path": "wireless/perf-30m-receipt.json",
-        "sha256": "b9ffbb87fecf9967abe2a7d138b9251a7538bee10164e51a418a1bea6d24135f"
+        "sha256": "1a1cbd5617e2dabe012e318f1a2f8e1fe34beb3179119bca3084c8f0d6beee6b"
       },
       "ap_uptime_seconds": 1840.046685,
       "helper_rss_peak_mb": 12.6484375,
@@ -68,7 +68,7 @@
       },
       "receipt": {
         "path": "wireless/soak-2h-receipt.json",
-        "sha256": "03d4c14d6ebf9d2aed6c99b8e28530d9df821fb20ee998c62d50ac603953edee"
+        "sha256": "da43aa8bd02380e7dfbf9b27124fd89ca8b31dfb9ed468cf5ecc1f8a4ebe03e0"
       },
       "ap_uptime_seconds": 7240.597664,
       "helper_rss_peak_mb": 12.8359375,
@@ -77,12 +77,12 @@
   },
   "recovery": {
     "receiver_restart": {
-      "elapsed_ms": 22343,
-      "confirmed_active": true,
-      "video_resumed": true,
-      "audio_resumed": true,
+      "elapsed_ms": null,
+      "confirmed_active": null,
+      "video_resumed": null,
+      "audio_resumed": null,
       "input_resumed": null,
-      "fresh_pairing": false
+      "fresh_pairing": null
     },
     "session_reconnect": {
       "elapsed_ms": null,
@@ -94,17 +94,17 @@
     },
     "receipt": {
       "path": "wireless/recovery-receipt.md",
-      "sha256": "3c2fd158aaecdc2c4f926bb8b58a2cdeb3faafc6d046ddefc946f256c18772b5"
+      "sha256": "b0598682e6ece81b13fca8f7ea87a96655faa5eb35cd6623718380452dba606b"
     }
   },
   "limitations": [
     {
       "claim": "Enrolment was not shown on the evaluated build",
-      "detail": "The comparison and bond records come from a 2026-11-18 pairing with an older build. No record shows a new approval being saved after a comparison."
+      "detail": "An older build has a partial record of a comparison and bond from 2026-11-18. No record shows a new approval being saved after a comparison."
     },
     {
-      "claim": "Restart evidence comes from an older package",
-      "detail": "The 22.343 s restart was measured on package git149 (4a6e066), with the test script restarting the display. Input after the restart was not tested. https://github.com/zucch1/android-auto-jetson/issues/191"
+      "claim": "Receiver restart was not shown on the evaluated build",
+      "detail": "An older package, git149 (4a6e066), restarted in 22.343 s with the test script also restarting the display. Input after that restart was not tested. https://github.com/zucch1/android-auto-jetson/issues/191"
     },
     {
       "claim": "Reconnect after link loss was not measured",

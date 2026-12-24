@@ -1,6 +1,6 @@
 # Restart and reconnect receipt
 
-**Neither recovery has been shown on the evaluated build (`363a2573`), and neither is complete.**
+**Neither recovery has been shown on the evaluated build (`363a2573`), and neither is complete.** The older restart below is background only, so every `recovery` field in `wireless.json` is null.
 
 ## Receiver restart: input missing
 
@@ -10,7 +10,7 @@ Packaged build `0.0.0+git149.g4a6e066791ef`, 2026-11-23 07:06 to 07:09 EST (#191
 | --- | --- |
 | Restart request to first repaint | 22.343 s |
 | New session reached `active` | Yes, with no earlier session in the new process |
-| Video | 856 pictures shown by the new display process |
+| Video | 856 pictures shown by the new display process in the saved log. #191 reports about 900 paints in the 30 s after the repaint. The difference was not explained. |
 | Audio | 686 completed writes after the restart |
 | Input | **Not tested.** All 300 touches were sent before the restart. |
 | New pairing | None. The Bluetooth trace has no pairing exchange or new link key. |

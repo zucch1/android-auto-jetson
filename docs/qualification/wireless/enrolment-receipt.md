@@ -2,7 +2,7 @@
 
 BlueZ is `5.72-0ubuntu5.8`, from the run's provenance record.
 
-**Enrolment has not been shown on the evaluated build.** The records below come from older builds. `approval_persisted` stays null.
+**Enrolment has not been shown on the evaluated build.** The records below come from older builds and are background only, so `numeric_comparison_accepted`, `helper_bond_acknowledged` and `approval_persisted` are null in `wireless.json`.
 
 ## Pairing on 2026-11-18 (receiver log labelled `c5ccfae`)
 
