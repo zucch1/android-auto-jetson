@@ -264,6 +264,10 @@ FAKEDEV2 device usb:1-2.3 product:fake model:FakeS9Edge device:fake transport_id
             printf '%s' "$FAKE_BASELINE_STATUS"
             exit "${FAKE_BASELINE_RC:-0}"
         fi
+        # A busy display: no answer yet, and its last line is still the old one.
+        if [ "$probe" -gt 1 ] && [ "$probe" -le "${FAKE_BUSY_UNTIL:-0}" ]; then
+            case "$cmd" in *'"request":"'*) exit 1 ;; *) printf '%s' "$FAKE_BASELINE_STATUS"; exit 0 ;; esac
+        fi
         if [ "$probe" -gt "${FAKE_POST_AFTER:-1}" ] && [ "${FAKE_POST_STATUS+x}" = x ]; then
             printf '%s' "$FAKE_POST_STATUS"; exit "${FAKE_POST_RC:-0}"
         fi
@@ -1261,10 +1265,11 @@ class RecoveryQaGates(unittest.TestCase):
 
     def test_pictures_up_to_the_disturbance_do_not_count(self) -> None:
         # Given: 100 at the first probe, 109 when the picture freezes; sound and input recover.
-        for scenario in self.recovery_scenarios[:-1]:
-            with self.subTest(scenario=scenario):
+        # A display still busy with the disturbance answers only the fourth probe.
+        for scenario, busy in ((s, b) for s in self.recovery_scenarios[:-1] for b in ("0", "3")):
+            with self.subTest(scenario=scenario, busy=busy):
                 env = self.passing_env() | {
-                    "FAKE_CLOCK": "1",
+                    "FAKE_CLOCK": "1", "FAKE_BUSY_UNTIL": busy,
                     "FAKE_BASELINE_STATUS": '{"event":"status","frames_painted":100,"render_ok":true}',
                     "FAKE_DISPLAY_STATUS": '{"event":"status","frames_painted":109,"render_ok":true}'}
                 # When: the scenario runs.

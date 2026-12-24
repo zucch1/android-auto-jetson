@@ -471,8 +471,10 @@ retry_delta() {
 # - a stuck counter is not post-recovery painting (video_sent alone only proves
 # units crossed the channel, not that anything painted).
 painted_frame_probe() {
-    local line
-    line="$(remote "printf 'status\n' > /tmp/aa-disp.in 2>/dev/null && sleep 0.3 && grep '\"event\":\"status\"' /tmp/aa-wired-display.log 2>/dev/null | tail -1" 2>/dev/null)" || return 1
+    # Only the reply to this request counts: a display that is busy reconnecting
+    # answers late, and its previous line would name an older count.
+    local line id="f${EPOCHREALTIME//[!0-9]/}-${RANDOM}"
+    line="$(remote "printf 'status ${id}\n' > /tmp/aa-disp.in 2>/dev/null && for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.05; grep -m1 '\"event\":\"status\".*\"request\":\"${id}\"}' /tmp/aa-wired-display.log 2>/dev/null && exit 0; done; exit 1" 2>/dev/null)" || return 1
     # Parse the whole JSON value, never an integer prefix; compare in Python so
     # unsigned display counters cannot overflow Bash's signed arithmetic.
     python3 -c '
@@ -496,6 +498,14 @@ print(count)
 
 frames_painted_baseline() {
     painted_frame_probe
+}
+
+# The baseline once more after the disturbance, from the first display that answers.
+frames_rebaseline() {
+    until FRAMES_BASELINE="$(frames_painted_baseline)"; do
+        before_deadline "$DEADLINE_NS" || { FRAMES_BASELINE=""; return 1; }
+        sleep 0.1
+    done
 }
 
 painted_frames_grew() {
@@ -843,7 +853,7 @@ scenario_receiver_restart() {
     start_receiver || { record receiver_restart FAILED "" "" "" "restart_failed"; return; }
     # The display keeps its counter, and playback went on until the kill. Only
     # pictures after the old session has ended may count.
-    FRAMES_BASELINE="$(frames_painted_baseline)" ||
+    frames_rebaseline ||
         { record receiver_restart FAILED "" "" "" frames_baseline_unavailable; return; }
     # From here every log record this row reads comes from the restarted
     # generation (the dip was observed by PID): only it can taint the row.
@@ -893,12 +903,8 @@ scenario_consumer_restart() {
         { record consumer_restart FAILED "" "" "" media_boundary_unavailable; return; }
     # The restarted display owns a new counter: require an observed baseline
     # again, not a fabricated zero or the previous process's counter.
-    # It needs a moment to start answering, so ask until it does.
-    until FRAMES_BASELINE="$(frames_painted_baseline)"; do
-        before_deadline "$DEADLINE_NS" ||
-            { FRAMES_BASELINE=""; record consumer_restart FAILED "" "" "" frames_baseline_unavailable; return; }
-        sleep 0.1
-    done
+    frames_rebaseline ||
+        { record consumer_restart FAILED "" "" "" frames_baseline_unavailable; return; }
     if wait_projecting "${BUDGET_MS}"; then
         if media_evidence "${media_offset}" "${FRAMES_BASELINE}"; then
             complete_scenario || true
@@ -936,7 +942,7 @@ scenario_usb_unplug_replug() {
     media_offset="$(log_offset)" ||
         { record usb_unplug_replug FAILED "" "" "" media_boundary_unavailable; return; }
     # Playback went on until the unbind, a second ago: count from here.
-    FRAMES_BASELINE="$(frames_painted_baseline)" ||
+    frames_rebaseline ||
         { record usb_unplug_replug FAILED "" "" "" frames_baseline_unavailable; return; }
     if wait_projecting "${BUDGET_MS}"; then
         if ! dip_observed "${offset}"; then
@@ -982,7 +988,7 @@ scenario_phone_lock_unlock() {
     media_offset="$(log_offset)" ||
         { record phone_lock_unlock FAILED "" "" "" media_boundary_unavailable; return; }
     # Pictures painted before or during the lock say nothing about the unlock.
-    FRAMES_BASELINE="$(frames_painted_baseline)" ||
+    frames_rebaseline ||
         { record phone_lock_unlock FAILED "" "" "" frames_baseline_unavailable; return; }
     if wait_projecting "${BUDGET_MS}"; then
         if ! dip_observed "${offset}"; then
@@ -1037,7 +1043,7 @@ scenario_phone_aa_restart() {
         # pictures and sound may still be playing out.
         media_offset="$(log_offset)" ||
             { record phone_aa_restart FAILED "" "" "" media_boundary_unavailable; return; }
-        FRAMES_BASELINE="$(frames_painted_baseline)" ||
+        frames_rebaseline ||
             { record phone_aa_restart FAILED "" "" "" frames_baseline_unavailable; return; }
         if media_evidence "${media_offset}" "${FRAMES_BASELINE}"; then
             complete_scenario || true
