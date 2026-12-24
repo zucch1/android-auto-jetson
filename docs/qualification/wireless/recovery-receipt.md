@@ -15,7 +15,7 @@ The script stopped only the receiver and started it again. The display kept runn
 | First audio write | 28.442 s |
 
 - **Video and audio:** 730 pictures and 349 audio writes during the 15 s of taps that followed.
-- **Input:** 8 touch events sent, none dropped. The operator saw the phone open the tapped app.
+- **Input:** 8 touch events sent, none dropped. The operator saw the phone open the tapped app. These are the test display's counts; [the session receipt](session-receipt.md#inputs) says what they do and don't show. The operator's notes are from screenshots that were then deleted.
 - **Not automatic:** the script sent the transport settings again and told the display to start projection. In a car that is the job of the infotainment software.
 
 ## Reconnect after a Wi-Fi drop
@@ -32,7 +32,7 @@ The script turned the phone's Wi-Fi off over USB adb, waited 3 s and turned it o
 
 - **Recorded value:** `elapsed_ms` is 10151.355, drop 2, the slowest of the five. The limit is 15 s.
 - **Which clock:** the specification starts at `reconnecting`, a state the wireless receiver never enters. It ends the session (`stopping`, then `disconnected`) and starts a new one. The recorded value starts at the drop itself. That is the earliest possible start, so the result passes under any later one too.
-- **Input:** 8 touch events sent after each drop, none dropped. The operator saw the phone open the tapped app after drops 1, 2 and 4, and did not look after drops 3 and 5.
+- **Input:** 8 touch events sent after each drop, none dropped. The operator saw the phone open the tapped app after drops 1, 2 and 4, and did not look after drops 3 and 5. The same limits apply as for the restart above.
 
 ## No new pairing
 
