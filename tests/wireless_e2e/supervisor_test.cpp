@@ -98,6 +98,7 @@ struct Harness final {
     std::function<void()> on_cycle{};
     std::function<bool()> on_worker_status{};
     std::function<void()> on_service_video{};
+    std::function<void()> on_worker_start{};
 
     wr::Supervisor supervisor;
 
@@ -118,6 +119,7 @@ struct Harness final {
               [this](const std::optional<wr::WiredCandidate>&) { return attached; },
               [this](const wr::WiredCandidate&) {
                   if (spawn_fails) return false;
+                  if (on_worker_start) on_worker_start();
                   ++worker_starts;
                   worker_running = true;
                   return true;
@@ -1005,6 +1007,316 @@ TEST(ManagedSupervisor, ControlledRestartEndsTheWirelessRunAndRunsItAgain) {
     EXPECT_EQ(h.wireless_runs, 1U);
     h.step();
     EXPECT_EQ(h.wireless_runs, 2U);  // no backoff after a controlled restart
+}
+
+// #495: a controlled restart in managed mode keeps the StartSession selection.
+const ipc::ResourceModePolicy kManaged{ipc::ResourceMode::managed, "org.custom.Consumer"};
+
+unsigned stopped_events(const Harness& h) {
+    return static_cast<unsigned>(std::count_if(h.events.events.begin(), h.events.events.end(), [](const auto& event) {
+        const auto* changed = std::get_if<ipc::StateChanged>(&event);
+        return changed && changed->projection == ipc::ProjectionState::stopped;
+    }));
+}
+
+TEST(ManagedRestart, WiredKeepsTheSelectionAndRetiresTheScreen) {
+    Harness h{fast_policy(), true, kManaged};
+    prepare_managed(h);
+    h.attach();
+    EXPECT_FALSE(h.supervisor.request_restart());  // nothing runs
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    const auto selection = h.service.selected_session();
+    h.step();
+    const auto grant = h.service.grant_resource(h.owner, 42, "screen", 0, 0, {});
+    ASSERT_TRUE(grant);
+    const auto attachment = h.service.on_screen_attached();
+    ASSERT_TRUE(h.service.try_activate_screen());
+    const auto stopped = stopped_events(h);
+
+    ASSERT_TRUE(h.supervisor.request_restart());
+    h.step();
+    EXPECT_FALSE(h.worker_running);
+    EXPECT_FALSE(h.policy.active_transport);
+    EXPECT_EQ(h.service.selected_session(), selection);
+    EXPECT_EQ(h.service.state().projection, ipc::ProjectionState::projecting);
+    // The old picture is retired like at any session end.
+    EXPECT_FALSE(h.service.screen_gate_open());
+    EXPECT_EQ(h.service.screen_retiring_attachment(), attachment);
+
+    h.step();
+    EXPECT_EQ(h.worker_starts, 2U);
+    EXPECT_EQ(h.policy.active_transport, ipc::ProjectionTransport::wired);
+    (void)h.service.on_screen_attached();
+    EXPECT_FALSE(h.service.try_activate_screen());
+    ASSERT_TRUE(h.service.confirm_screen_retired(h.owner, 42, grant.value(), attachment));
+    EXPECT_TRUE(h.service.try_activate_screen());
+
+    h.step(5);
+    EXPECT_EQ(h.worker_starts, 2U);  // one request, one restart
+    EXPECT_EQ(h.worker_stops, 1U);
+    EXPECT_EQ(stopped_events(h), stopped);
+}
+
+TEST(ManagedRestart, WirelessKeepsTheSelectionAndWaitsForBothProofs) {
+    for (const auto last : {ipc::ResourceKind::wifi, ipc::ResourceKind::bluetooth}) {
+        Harness h{fast_policy(), true, kManaged};
+        prepare_managed(h);
+        auto& grants = *h.service.resource_grants();
+        ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+        const auto selection = h.service.selected_session();
+        const auto stopped = stopped_events(h);
+        const auto now = std::chrono::steady_clock::now();
+        h.wireless = [&](const wr::WirelessKeep& keep) {
+            const auto wifi = grants.begin_acquire(ipc::ResourceKind::wifi, now);
+            const auto bluetooth = grants.begin_acquire(ipc::ResourceKind::bluetooth, now);
+            EXPECT_TRUE(wifi && bluetooth);
+            if (!wifi || !bluetooth) return 1;
+            EXPECT_TRUE(grants.confirm_acquired(wifi.value(), now));
+            EXPECT_TRUE(grants.confirm_acquired(bluetooth.value(), now));
+            EXPECT_TRUE(keep(h.service.state(), kWirelessA));
+            EXPECT_TRUE(h.supervisor.request_restart());
+            EXPECT_FALSE(keep(h.service.state(), kWirelessA));
+            EXPECT_FALSE(keep(h.service.state(), kWirelessA));  // stays ended while it unwinds
+            EXPECT_TRUE(grants.end_use(wifi.value(), now));
+            EXPECT_TRUE(grants.end_use(bluetooth.value(), now));
+            return 0;
+        };
+        h.step();
+        EXPECT_EQ(h.service.selected_session(), selection);
+        EXPECT_EQ(h.service.state().projection, ipc::ProjectionState::projecting);
+        EXPECT_FALSE(h.policy.active_transport);
+        h.wireless = [&](const wr::WirelessKeep& keep) {
+            EXPECT_TRUE(keep(h.service.state(), kWirelessA));  // the request is spent
+            EXPECT_EQ(stopped_events(h), stopped);
+            return 0;
+        };
+        h.step(3);
+        EXPECT_EQ(h.wireless_runs, 1U);
+        const auto first = last == ipc::ResourceKind::wifi ? ipc::ResourceKind::bluetooth : ipc::ResourceKind::wifi;
+        ASSERT_TRUE(grants.pending_retire_fence(first));
+        ASSERT_TRUE(grants.report_proof(*grants.pending_retire_fence(first), true, {}, now));
+        h.step(3);
+        EXPECT_EQ(h.wireless_runs, 1U);
+        ASSERT_TRUE(grants.report_proof(*grants.pending_retire_fence(last), true, {}, now));
+        h.step();
+        EXPECT_EQ(h.wireless_runs, 2U);
+        EXPECT_EQ(h.named, kWirelessA);
+        // The replacement ended by itself: an ordinary end.
+        EXPECT_FALSE(h.service.selected_session());
+        h.step(3);
+        EXPECT_EQ(h.wireless_runs, 2U);
+    }
+}
+
+TEST(ManagedRestart, WiredLosesToAReleaseSelectionChangeOrForgottenPhone) {
+    struct Case final {
+        const char* name;
+        std::function<void(Harness&)> act;
+        unsigned wireless_runs;
+    };
+    const std::vector<Case> cases{
+        {"release", [](Harness& h) { ASSERT_TRUE(h.service.release_all(h.owner, 42, 5000, "sleep"));
+                                     ASSERT_TRUE(h.service.resume_grants(h.owner, 42, 2)); }, 0},
+        {"clear", [](Harness& h) { ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {})); }, 0},
+        {"other phone", [](Harness& h) { ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8})); }, 1},
+        {"approval removed", [](Harness& h) { h.approved.erase(h.approved.begin()); }, 0},
+        {"unregister", [](Harness& h) { ASSERT_TRUE(h.service.unregister_consumer(h.owner)); }, 0},
+    };
+    for (const auto& test : cases) {
+        for (const bool in_gap : {false, true}) {
+            SCOPED_TRACE(std::string{test.name} + (in_gap ? " after the worker stopped" : " with the request"));
+            Harness h{fast_policy(), true, kManaged};
+            prepare_managed(h);
+            h.attach();
+            ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+            h.step();
+            ASSERT_TRUE(h.supervisor.request_restart());
+            if (in_gap) {
+                h.step();
+                ASSERT_FALSE(h.worker_running);
+                ASSERT_TRUE(h.service.selected_session());
+            }
+            test.act(h);
+            h.step(4);
+            EXPECT_FALSE(h.worker_running);
+            EXPECT_EQ(h.worker_starts, 1U);
+            EXPECT_EQ(h.wireless_runs, test.wireless_runs);
+            EXPECT_FALSE(h.service.selected_session());
+        }
+    }
+}
+
+TEST(ManagedRestart, WirelessLosesToARevokeSelectionChangeOrForgottenPhone) {
+    struct Case final {
+        const char* name;
+        std::function<void(Harness&)> act;
+        unsigned worker_starts;
+    };
+    const std::vector<Case> cases{
+        {"wifi revoked", [](Harness& h) { EXPECT_TRUE(h.service.revoke_resource(h.owner, 42, "wifi", 1, 100, "user")); }, 0},
+        {"bluetooth revoked", [](Harness& h) { EXPECT_TRUE(h.service.revoke_resource(h.owner, 42, "bluetooth", 1, 100, "user")); }, 0},
+        {"wifi lost", [](Harness& h) {
+             auto& grants = *h.service.resource_grants();
+             if (const auto fence = grants.pending_retire_fence(ipc::ResourceKind::wifi)) {
+                 EXPECT_TRUE(grants.report_proof(*fence, false, "helper_unavailable", std::chrono::steady_clock::now()));
+             } else {
+                 EXPECT_TRUE(h.service.revoke_resource(h.owner, 42, "wifi", 1, 0, "user"));
+             }
+         }, 0},
+        {"other phone", [](Harness& h) { EXPECT_TRUE(h.service.start_session(h.owner, 42, "wired", {7})); }, 1},
+        {"approval removed", [](Harness& h) { h.approved.erase(h.approved.begin() + 1); }, 0},
+    };
+    enum class When { with_request, unwinding, waiting_for_proof };
+    for (const auto& test : cases) {
+        for (const auto when : {When::with_request, When::unwinding, When::waiting_for_proof}) {
+            SCOPED_TRACE(std::string{test.name} + " at " + std::to_string(static_cast<int>(when)));
+            Harness h{fast_policy(), true, kManaged};
+            prepare_managed(h);
+            h.attach();
+            auto& grants = *h.service.resource_grants();
+            ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+            const auto now = std::chrono::steady_clock::now();
+            h.wireless = [&](const wr::WirelessKeep& keep) {
+                const auto wifi = grants.begin_acquire(ipc::ResourceKind::wifi, now);
+                EXPECT_TRUE(wifi);
+                if (!wifi) return 1;
+                EXPECT_TRUE(grants.confirm_acquired(wifi.value(), now));
+                EXPECT_TRUE(h.supervisor.request_restart());
+                if (when == When::with_request) test.act(h);
+                EXPECT_FALSE(keep(h.service.state(), kWirelessA));
+                if (when == When::unwinding) test.act(h);
+                if (!grants.pending_retire_fence(ipc::ResourceKind::wifi)) {
+                    EXPECT_TRUE(grants.end_use(wifi.value(), now));
+                }
+                return 0;
+            };
+            h.step();
+            if (when == When::waiting_for_proof) {
+                ASSERT_TRUE(h.service.selected_session());
+                test.act(h);
+            }
+            h.step(2);
+            if (const auto fence = grants.pending_retire_fence(ipc::ResourceKind::wifi)) {
+                ASSERT_TRUE(grants.report_proof(*fence, true, {}, now));
+            }
+            h.step(4);
+            EXPECT_EQ(h.wireless_runs, 1U);
+            EXPECT_EQ(h.worker_starts, test.worker_starts);
+            EXPECT_EQ(h.service.selected_session().has_value(), test.worker_starts == 1);
+        }
+    }
+}
+
+TEST(ManagedRestart, ARequestDiesWithItsRunAndAFailedReplacementIsNotRetried) {
+    Harness h{fast_policy(), true, kManaged};
+    prepare_managed(h);
+    h.attach();
+    // The worker ends by itself before the request is read.
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    ASSERT_TRUE(h.supervisor.request_restart());
+    h.worker_running = false;
+    h.step(3);
+    EXPECT_EQ(h.worker_starts, 1U);
+    EXPECT_FALSE(h.service.selected_session());
+    // The same phone again: the old request doesn't touch the new session.
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step(3);
+    EXPECT_TRUE(h.worker_running);
+    EXPECT_EQ(h.worker_starts, 2U);
+    EXPECT_EQ(h.worker_stops, 0U);
+
+    // A replacement that exits at once ends the session.
+    ASSERT_TRUE(h.supervisor.request_restart());
+    h.step(2);
+    EXPECT_EQ(h.worker_starts, 3U);
+    h.worker_running = false;
+    h.step(5);
+    EXPECT_EQ(h.worker_starts, 3U);
+    EXPECT_FALSE(h.service.selected_session());
+
+    // So does one that can't be spawned.
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wired", {7}));
+    h.step();
+    ASSERT_TRUE(h.supervisor.request_restart());
+    h.spawn_fails = true;
+    h.step(5);
+    EXPECT_EQ(h.reports.size(), 1U);
+    EXPECT_FALSE(h.service.selected_session());
+    h.spawn_fails = false;
+
+    // Wireless: a request the run never read doesn't reach the next one, and
+    // a failing replacement ends the session.
+    h.wireless = [&](const wr::WirelessKeep&) {
+        EXPECT_TRUE(h.supervisor.request_restart());
+        return 0;
+    };
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+    h.step(2);
+    EXPECT_EQ(h.wireless_runs, 1U);
+    EXPECT_FALSE(h.service.selected_session());
+    h.wireless = [&](const wr::WirelessKeep& keep) {
+        EXPECT_TRUE(keep(h.service.state(), kWirelessA));
+        if (h.wireless_runs == 3) return 1;
+        EXPECT_TRUE(h.supervisor.request_restart());
+        EXPECT_FALSE(keep(h.service.state(), kWirelessA));
+        return 0;
+    };
+    ASSERT_TRUE(h.service.start_session(h.owner, 42, "wireless", {8}));
+    h.step(5);
+    EXPECT_EQ(h.wireless_runs, 3U);
+    EXPECT_FALSE(h.service.selected_session());
+}
+
+TEST(ManagedRestart, AFailed1080p60DecoderGetsTheBaselineOffer) {
+    // The path of the issue: ReportVideoPath, LiveApply, request_restart(),
+    // a new phone session with a smaller offer, in the same projection.
+    for (const std::string transport : {"wired", "wireless"}) {
+        SCOPED_TRACE(transport);
+        const ApplyRig::Dir dir;
+        ipc::VideoSettings video{dir.path / "video-settings", aa::config::default_video_profiles(), false};
+        aa::config::ContentMargins margins{{}, video.margin_offers()};
+        ipc::DisplaySettings display{dir.path / "display-description", {}, false, margins};
+        Harness h{fast_policy(), true, kManaged};
+        ipc::LiveApply apply{video, display, margins, {{}, [&] { return h.supervisor.request_restart(); }}};
+        h.policy.video = &video;
+        h.policy.apply = &apply;
+        prepare_managed(h);
+        h.attach();
+        ASSERT_TRUE(h.service.set_video_choice(h.owner, true, "nvdec_cpu"));
+        ASSERT_TRUE(h.service.report_video_support(h.owner, "nvdec_cpu", ""));
+        std::vector<aa::protocol::VideoProfile> firsts;
+        const auto offer = [&] { firsts.push_back(video.begin_phone(std::nullopt).front()); };
+        h.on_worker_start = offer;
+        const auto fail_decoder = [&] {
+            const auto settings = h.service.video_settings(h.owner);
+            ASSERT_TRUE(settings);
+            EXPECT_EQ(settings.value().at("projection"), "1");
+            ASSERT_TRUE(h.service.report_video_path(h.owner, 1, "", "decode_failed", false));
+        };
+        h.wireless = [&](const wr::WirelessKeep& keep) {
+            offer();
+            fail_decoder();
+            apply.tick(std::nullopt, h.fake_now);
+            const bool kept = keep(h.service.state(), kWirelessA);
+            video.end_phone();
+            return h.wireless_runs == 1 && kept ? 1 : 0;
+        };
+        ASSERT_TRUE(h.service.start_session(h.owner, 42, transport, {transport == "wired" ? 7U : 8U}));
+        h.step();
+        if (transport == "wired") {
+            fail_decoder();
+            h.step(2);
+            ASSERT_EQ(firsts.size(), 2U);
+            fail_decoder();  // the retry fails too: no second restart
+        }
+        h.step(4);
+        ASSERT_EQ(firsts.size(), 2U);
+        EXPECT_EQ(firsts[0], aa::config::kZeroCopyVideoProfile);
+        EXPECT_NE(firsts[1], aa::config::kZeroCopyVideoProfile);
+        h.policy.video = nullptr;
+        h.policy.apply = nullptr;
+    }
 }
 
 TEST(ManagedSupervisor, StopProjectionAndOwnerLossReapTheWiredWorker) {

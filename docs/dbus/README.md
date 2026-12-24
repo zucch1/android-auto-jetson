@@ -110,7 +110,9 @@ Typed errors added with the method:
 
 `1.26.0` (#483) lets `ReportVideoSupport` take `nvdec_cpu`, under the extended capability `video.support.nvdec_cpu`. The `automatic` profile then offers 1080p60 first while that path is chosen explicitly. No signature changes. See [1080p60 with `nvdec_cpu`](../INTEGRATION-CONTRACT.md#1080p60-with-nvdec_cpu).
 
-`ContractSemVer` is `1.26.0`. The major version is carried in the interface
+`1.27.0` (#495) carries out the receiver's controlled phone-session restart in managed mode, keeping the `StartSession` selection. No D-Bus member changes. See [Controlled restart in managed mode](../INTEGRATION-CONTRACT.md#controlled-restart-in-managed-mode).
+
+`ContractSemVer` is `1.27.0`. The major version is carried in the interface
 name (`org.custom.AndroidAutoReceiver1`); the minor version grows when methods,
 signals, capability keys, or typed errors are added compatibly. `1.1.0` added
 `GetPairingCandidate` and the two errors above; `1.2.0` added `ListPhones`,

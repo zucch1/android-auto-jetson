@@ -268,7 +268,9 @@ transition (`IdrRecoveryCoordinator::force_transition`, handoff kind
 transition cooldown and failed sends until it goes out. Reconnect-class changes share one controlled
 restart: `Supervisor::request_restart` ends the wired worker (not counted as
 a failed attempt) or the wireless run, and the next turn starts a new session
-with the saved description and profile.
+with the saved description and profile. In managed mode the `StartSession`
+selection survives the restart, which waits for the same retirement proofs as
+any new session (#495).
 
 **Runtime settings (#221, contract 1.11.0).** `ipc::RuntimeSettings` (packaged
 supervisor, saved in `runtime-settings` in the state directory) holds the
