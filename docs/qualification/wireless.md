@@ -1,18 +1,38 @@
 # Wireless qualification evidence
 
-**Status PENDING.** The 30-minute performance run and two-hour soak on the A26 await [#186](https://github.com/zucch1/android-auto-jetson/issues/186). Fill in `wireless.json` and attach sanitized receipts once the measurements are available.
+**Status PENDING.** Both performance runs passed on 2026-12-23/24 with the A26 at 1080p60, using GPU zero copy ([#186](https://github.com/zucch1/android-auto-jetson/issues/186)). The checker still exits 1 because some live observations are missing. Those fields are null in `wireless.json` and listed below.
 
-| Evidence | Result | What to record |
+The evaluated build is a release build of commit `363a2573`. `wireless.json` holds only evidence from that build. Results from older builds are described in the receipts as background, and their fields are null.
+
+| Evidence | Result | What is recorded |
 | --- | --- | --- |
-| Target and phone | PENDING | Jetson model and software versions, A26 model, Android version, and Android Auto version. |
-| Receiver-hosted AP | PENDING | Actual interface and channel, effective per-radio regulatory domain, operator-confirmed jurisdiction, and AP startup timing. |
-| BlueZ and enrolment | PENDING | BlueZ version, explicit numeric-comparison acceptance, helper acknowledgement of the bond, persisted approval, and reuse of the approved bond. Omit the comparison digits. |
-| Wireless projection | PENDING | RFCOMM and bootstrap completion, authenticated AAP TLS, confirmed ACTIVE, rendered frames, audio writes, and forwarded inputs. |
-| 30-minute performance | PENDING | Native live result, continuous AP uptime and helper resource measurements for this run. |
-| Two-hour soak | PENDING | Independent native live result, continuous AP uptime and helper resource measurements for this run. |
-| Restart and reconnect | PENDING | Receiver restart with consumer re-registration, and link-loss recovery through renegotiation. Verify media and input after both. |
-| Limitations | PENDING | Scope limits, unresolved findings, and links to their supporting issues where applicable. |
-| Provenance | PENDING | Source, build, configuration, service and target state for the soak configuration. |
+| Target and phone | Partly proven | Orin Nano, JetPack 7.2.2-b56 (package version read after the run), L4T R39.2.2, kernel 6.8.12-1029-tegra. A26 with Android 16. The Android Auto version is missing. |
+| Receiver-hosted AP | Proven | Channel 36 at 5180 MHz, US, up in at most 149 ms. [Receipt](wireless/ap-receipt.md). |
+| BlueZ and enrolment | Partly proven | Bond reused in the evaluated run. The comparison, the helper recording the bond and a saved approval are missing. An older build has a partial record. [Receipt](wireless/enrolment-receipt.md). |
+| Wireless projection | Partly proven | RFCOMM channel 8, bootstrap, TLS, ACTIVE, video and audio. The number of forwarded inputs is missing. [Receipt](wireless/session-receipt.md). |
+| 30-minute performance | Proven | PASS. AP up for 1840 s, helper peak 12.6 MB, no crashes. [Result](wireless/perf-30m-result.json), [receipt](wireless/perf-30m-receipt.json). |
+| Two-hour soak | Proven | PASS. AP up for 7240 s, helper peak 12.8 MB, no crashes. [Result](wireless/soak-2h-result.json), [receipt](wireless/soak-2h-receipt.json). |
+| Restart and reconnect | Not proven | Neither was tested on this build. An older build restarted in 22.3 s with video and audio back, but input was not tested. Reconnect after link loss was never measured. [Receipt](wireless/recovery-receipt.md). |
+| Limitations | Recorded | See `limitations` in `wireless.json`. |
+| Provenance | Recorded | Copied from the native results. Both runs carry the same object. |
+
+## Live observations still needed
+
+Use the A26 on channel 36 and one build for all of these. The binaries from the performance runs have been deleted, so rebuild commit `363a2573` and compare the receiver and display digests with those in #186. If they differ, or another build is chosen, the performance runs may need repeating so that everything describes one build.
+
+One session covers the first three:
+
+1. **Android Auto version and inputs.** Read the Android Auto version over adb. Project with audio, send touches through the test display, then ask it for `status` before stopping. Record `input_sent`, `input_dropped` and a visible response on the phone.
+2. **Receiver restart.** While projecting, restart only the receiver. Let the display register again by itself. Record the time from the restart request to the first repaint (limit 60 s). Then send touches and check video, audio and input.
+3. **Reconnect after link loss.** While projecting, turn the phone's Wi-Fi off over USB adb, wait 3 s and turn it on. Record when the receiver logs the loss and when it is `active` again (limit 15 s). Then check video, audio and input. This may miss the limit: the one recovery on record took 57.4 s (#318).
+
+The last one needs the owner, because it removes the phone's existing pairing:
+
+4. **Enrolment.** Forget the phone in Android Auto and on both Bluetooth sides, then add it again. Someone compares the numbers on both screens and accepts. Keep the times for the acceptance, the helper's bond record and the write of the approved-phone file. Then reconnect once without pairing.
+
+## Proposed specification change
+
+`session_reconnect.elapsed_ms` starts when the session enters `reconnecting`, but the wireless receiver never enters that state. It ends the session and starts a new one. The smallest fix is to start the wireless clock at the old session's `stopping` event for a link loss, and stop it at the next `active`. The 15 s limit and the checker would not change. This needs the owner's agreement, so the specification below is unchanged.
 
 The installed-system observations in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) give context for the restart and consumer re-registration checks. Cite the evaluated build and retain the observations supporting each claim. The #191 short projection windows do not supply either #186 performance result.
 
@@ -107,4 +127,4 @@ python3 -B tools/qualification/check_wireless.py docs/qualification/wireless.jso
 python3 -B tools/qualification/check_privacy.py docs/qualification
 ```
 
-The wireless checker exits 0 on a complete passing package, 1 on pending, missing, invalid or unsafe evidence, and 2 on command-line usage errors. It checks evidence structure, integrity and recorded measurements. Hardware observations still require review of the sanitized receipts. The committed PENDING template exits 1.
+The wireless checker exits 0 on a complete passing package, 1 on pending, missing, invalid or unsafe evidence, and 2 on command-line usage errors. It checks evidence structure, integrity and recorded measurements. Hardware observations still require review of the sanitized receipts. The committed PENDING package exits 1.
