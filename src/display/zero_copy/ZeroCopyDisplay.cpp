@@ -91,6 +91,7 @@ private:
         report_.frames_discarded_awaiting_idr = source.discarded_awaiting_idr;
         report_.awaiting_idr = source.awaiting_idr;
         report_.worker_fault = source.worker_fault;
+        report_.deferred_open = true;
     }
 
     const std::unique_ptr<gpu::ZeroCopySession> session_;

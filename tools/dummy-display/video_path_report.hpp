@@ -24,11 +24,14 @@ public:
     static constexpr auto kRetryInterval = std::chrono::milliseconds{500};
 
     // Returns true on a new result, including a refusal with an empty path.
-    [[nodiscard]] bool update(std::uint64_t projection, std::string_view path, std::string_view cause) {
+    // `then_reopen`: once the receiver accepts this report it plans another
+    // path, and take_reopen() says so (automatic video's fallback, #487).
+    [[nodiscard]] bool update(std::uint64_t projection, std::string_view path, std::string_view cause,
+                              bool then_reopen = false) {
         if (projection == 0 || sealed_) return false;
         if (latest_ && latest_->projection != projection) clear();
         if (latest_ && latest_->path == path && latest_->cause == cause) return false;
-        latest_ = Report{projection, std::string{path}, std::string{cause}};
+        latest_ = Report{projection, std::string{path}, std::string{cause}, then_reopen};
         if (!next_attempt_) next_attempt_ = Clock::time_point::min();
         return true;
     }
@@ -59,6 +62,11 @@ public:
     void reset() noexcept {
         if (!sealed_) clear();
     }
+    // True once after a `then_reopen` report was accepted. A rejected,
+    // replaced or reset report never asks: the plan has not changed.
+    [[nodiscard]] bool take_reopen() noexcept {
+        return latest_ && !pending() && std::exchange(latest_->then_reopen, false);
+    }
     // Review of #366 round 7: the restart exit's terminal report is the last
     // one. Later updates and resets are ignored; flush still delivers it.
     void seal() noexcept { sealed_ = true; }
@@ -80,6 +88,7 @@ private:
         std::uint64_t projection;
         std::string path;
         std::string cause;
+        bool then_reopen;
     };
     std::optional<Report> latest_;
     std::optional<Clock::time_point> next_attempt_;

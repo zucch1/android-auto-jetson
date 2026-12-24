@@ -82,6 +82,7 @@ import aa_host_preflight
 from aa_measurement_coverage import thermal_policy_option
 from aa_projection_collect import ancestors, build_processes, startup_timeout_seconds
 from aa_transport import link_gap
+import aa_video_setup as video_setup
 
 STAGES = (1800, 7200)  # the 60 s stage is retired (#137)
 WATCH_PERIOD_S = 5
@@ -309,6 +310,9 @@ def stage_command(args: argparse.Namespace, seconds: int) -> list[str]:
                         ("--startup-timeout-seconds", getattr(args, "startup_timeout_seconds", None))):
         if value is not None and value != "":
             command += [flag, str(value)]
+    setup = getattr(args, "video_setup", video_setup.DEFAULT)
+    if setup != video_setup.DEFAULT:
+        command += ["--video-setup", setup]
     if getattr(args, "video_pacing", False):
         command.append("--video-pacing")
     return command
@@ -524,6 +528,8 @@ def main(argv: list[str]) -> int:
                         help="refuse a stage if an apt timer elapses within its duration plus this")
     parser.add_argument("--video-pacing", action="store_true",
                         help="opt-in: forward --video-pacing to each stage (off by default)")
+    parser.add_argument("--video-setup", choices=video_setup.SETUPS, default=video_setup.DEFAULT,
+                        help="named video setup of every stage; the drive smoke must be of the same one")
     parser.add_argument("--launcher", type=Path, default=LAUNCHER, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.transport == "wireless" and (not args.phone_id or args.phone_id <= 0 or not args.store

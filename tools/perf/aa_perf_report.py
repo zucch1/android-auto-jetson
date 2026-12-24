@@ -55,6 +55,7 @@ import aa_av_contract as av_contract  # noqa: E402
 import aa_av_same_content as av_same_content  # noqa: E402
 import aa_audio_gate as audio_gate  # noqa: E402
 import aa_video_pacing as video_pacing  # noqa: E402
+import aa_video_setup as video_setup  # noqa: E402
 from aa_moving_map import MAX_DRAG_GAP_S, MIN_DRAG_RATE_HZ, cleanup_gaps, max_drag_gap_s  # noqa: E402
 from aa_measurement_coverage import (
     CoverageError, Window, coverage_gaps, coverage_to_json, parse_capture, reduce_capture, thermal_policy_option,
@@ -382,7 +383,8 @@ def _build_record(capture: dict) -> dict:
 def build_result(capture: dict, *, duration_requested: str | None, now: str,
                  capture_path: str | None, capture_sha256: str | None,
                  provenance_override: dict | None = None,
-                 blocked_on_override: str | None = None) -> dict:
+                 blocked_on_override: str | None = None,
+                 requested_setup: str | None = None) -> dict:
     if not isinstance(capture, dict):
         raise ContractError("capture must be a JSON object")
     if capture.get("schema") not in RESULT_FOR_CAPTURE:
@@ -694,6 +696,14 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
     if provenance_numeric_errors:
         unavailable.append("invalid_telemetry")
 
+    # A setup the caller asked for, or the capture names, must be proven, live or
+    # replayed. A default stage asks for none and its capture names none.
+    if requested_setup is not None or "video_setup" in capture:
+        gap = video_setup.gap(capture.get("video_setup"), requested_setup
+                              or video_setup.normalized(capture["video_setup"])["name"])
+        if gap is not None:
+            unavailable.append("run_evidence:video_setup_" + gap)
+
     blocked_on: str | None = None
     if violations:
         verdict = "FAIL"
@@ -772,6 +782,8 @@ def build_result(capture: dict, *, duration_requested: str | None, now: str,
         "notes": notes,
         "build": build,
     }
+    if "video_setup" in capture:
+        result["video_setup"] = video_setup.normalized(capture["video_setup"])
     if signed_contract:
         result["av_contract"] = av_block
         result["workload"] = _workload_record(capture.get("workload"), window)
@@ -1208,6 +1220,8 @@ def _cli(argv: list[str]) -> int:
     parser.add_argument("--now", default=None, help="override generated_at_utc (determinism/tests)")
     parser.add_argument("--blocked-on", default=None,
                          help="force a BLOCKED verdict with this reason (pre-run prerequisites)")
+    parser.add_argument("--video-setup", choices=video_setup.SETUPS, default=None,
+                        help="the setup the caller asked for: a capture that does not prove it is BLOCKED")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--thermal-policy", type=thermal_policy_option,
                         help="thermal policy (strict-all-zones)")
@@ -1248,6 +1262,7 @@ def _cli(argv: list[str]) -> int:
             capture_sha256=args.capture_sha256,
             provenance_override=provenance_override,
             blocked_on_override=args.blocked_on,
+            requested_setup=args.video_setup,
         )
     except (ContractError, CoverageError) as exc:
         print(f"contract violation: {exc}", file=sys.stderr)

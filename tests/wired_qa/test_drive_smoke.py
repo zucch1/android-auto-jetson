@@ -1548,6 +1548,30 @@ class AnalyzerTests(unittest.TestCase):
         self.assertTrue(av["passed"])
         self.assertEqual(av["invalid_audio_slots"], 1)
 
+    def test_a_named_video_setup_must_be_in_the_logs(self) -> None:
+        def drive(width: int, height: int, fps: int, path: str) -> dict:
+            run = Run()
+            run.run["video_setup"] = "gpu-1080p60"
+            for event in run.receiver:
+                if isinstance(event, dict) and event.get("event") == "video_profile":
+                    event.update(width=width, height=height, fps=fps)
+            with tempfile.TemporaryDirectory(prefix="drive-smoke-setup-") as directory:
+                out = run.write(Path(directory))
+                log = out / "display.log"
+                log.write_text(log.read_text().replace(
+                    '"event":"video_presented"', f'"event":"video_presented","video_path":"{path}"'))
+                return smoke.analyze_dir(out)
+        proven = drive(1920, 1080, 60, "gpu_zero_copy")
+        self.assertEqual((proven["verdict"], proven["video_setup"]),
+                         ("PASS", {"name": "gpu-1080p60", "negotiated_profiles": ["1920x1080@60:h264"],
+                                   "presented_paths": ["gpu_zero_copy"]}))
+        for shape, gap in (((1280, 720, 30, "gpu_zero_copy"), "profile"),
+                           ((1920, 1080, 60, "software"), "path")):
+            with self.subTest(gap=gap):
+                other = drive(*shape)
+                self.assertEqual((other["verdict"], other["blocked_on"]),
+                                 ("BLOCKED", "video_setup_" + gap))
+
     def test_nonzero_receiver_exit_or_logger_error_is_not_pass(self) -> None:
         with tempfile.TemporaryDirectory(prefix="drive-smoke-exit-") as directory:
             root = Path(directory)
@@ -1719,6 +1743,32 @@ class GateTests(unittest.TestCase):
                 configuration = {**smoke.DEFAULT_CONFIGURATION, **change}
                 self.assertEqual(self.check(record(configuration=configuration)),
                                  "drive_smoke_configuration")
+
+    def test_a_named_video_setup_admits_only_its_own_stages(self) -> None:
+        setup = smoke.video_setup.SETUPS["gpu-1080p60"]
+        proof = {"name": setup.name, "negotiated_profiles": ["1920x1080@60:h264"],
+                 "presented_paths": ["gpu_zero_copy"]}
+
+        def gpu(**changes) -> dict:
+            return record(**{"video_profiles": setup.offer, "video_setup": proof,
+                             "configuration": smoke.setup_configuration(setup), **changes})
+
+        def check(doc: dict, setup_name: str) -> str | None:
+            return smoke.check_record(doc, receiver_sha256=A, display_sha256=B, phone_serial=PHONE,
+                                      now=NOW, setup_name=setup_name)[0]
+        self.assertIsNone(check(gpu(), "gpu-1080p60"))
+        self.assertEqual(check(gpu(), "default"), "drive_smoke_configuration")
+        self.assertEqual(check(record(), "gpu-1080p60"), "drive_smoke_configuration")
+        self.assertEqual(check(gpu(video_profiles="1280x720@60:h264"), "gpu-1080p60"),
+                         "drive_smoke_profile")
+        for bad in (None, {**proof, "name": "default"}, {**proof, "negotiated_profiles": []},
+                    {**proof, "negotiated_profiles": ["1280x720@30:h264"]},
+                    {**proof, "negotiated_profiles": ["1280x720@30:h264", "1920x1080@60:h264"]},
+                    {**proof, "presented_paths": ["None"]},
+                    {**proof, "presented_paths": ["gpu_zero_copy", "software"]}):
+            with self.subTest(bad=bad):
+                self.assertEqual(check(gpu(video_setup=bad), "gpu-1080p60"),
+                                 "drive_smoke_video_setup_unproven")
 
     def test_missing_phone_or_configuration_fails_closed(self) -> None:
         for field in ("phone_serial", "configuration"):
@@ -2919,6 +2969,24 @@ class VideoPacingTests(unittest.TestCase):
                 self.assertTrue(env_d.is_file(), f"display did not launch: {proc.stdout}\n{proc.stderr}")
                 return (json.loads((out_dir / "result.json").read_text()),
                         json.loads(env_r.read_text()), json.loads(env_d.read_text()))
+
+            # 0. A named video setup reaches both programs, run.json and the record (#186).
+            res_setup, _, _ = run_smoke(["--video-setup", "gpu-1080p60"], emit_pacing=False, tag="setup")
+            offer = ["--video-profiles", "1920x1080@60:h264"]
+            launched = json.loads((out_dir / "run.json").read_text())
+            self.assertEqual(launched["video_setup"], "gpu-1080p60")
+            self.assertIn(" ".join(offer), " ".join(launched["receiver_command"]))
+            self.assertEqual(launched["display_command"][-3:], ["--video-path=gpu_zero_copy", *offer])
+            self.assertEqual(res_setup["configuration"], smoke.setup_configuration(
+                smoke.video_setup.SETUPS["gpu-1080p60"]))
+            self.assertEqual((res_setup["video_profiles"], res_setup["qualified_profile"]),
+                             ("1920x1080@60:h264", "1920x1080@60:h264"))
+            both = subprocess.run([sys.executable, "-B", str(SMOKE), "run", "--serial", "S",
+                                   "--media-uri", "m", "--media-component", "p/a", "--out", str(root / "x"),
+                                   "--video-setup", "gpu-1080p60", "--video-profiles", offer[1]],
+                                  capture_output=True, text=True, check=False)
+            self.assertEqual(both.returncode, 2)
+            self.assertIn("not allowed with argument", both.stderr)
 
             # 1. Default run (no --video-pacing): strips ambient pacing env and reports disabled.
             res_default, env_r, env_d = run_smoke([], emit_pacing=True, tag="default")

@@ -439,6 +439,20 @@ A26 runs on 2026-11-16 painted 29.8–30.1 fps per window at 720p30 after the
 grace. A run with `--video-profiles` is analyzed and reported as usual, but it
 never satisfies the soak gate.
 
+**Another video setup is qualified by name.** `--video-setup gpu-1080p60` on the
+drive smoke, the soak chain and `aa-projection-perf.sh` offers the phone
+`1920x1080@60:h264` and runs the display with `--video-path=gpu_zero_copy`
+(`tools/perf/aa_video_setup.py`). It needs a build with
+`-DAA_ENABLE_GPU_V4L2=ON`. The limits are the same as for the default setup.
+
+- A smoke admits only stages of its own setup.
+- The smoke and stage results carry `video_setup`: the profiles the phone
+  negotiated and the paths that presented frames. Without that proof the smoke is
+  `BLOCKED video_setup_profile` or `..._path`, the gate refuses its record, and a
+  stage is `BLOCKED run_evidence:video_setup_*`.
+- The programs run with explicit options, so this qualifies the video path and
+  profile. It does not test how the control API's `automatic` picks them.
+
 The soak launcher enforces the gate. Every live `aa-projection-perf.sh` stage
 needs `--drive-smoke <result.json>` (or `AA_DRIVE_SMOKE`). Before the collector
 starts, the launcher hashes the receiver and display it is about to launch, on
@@ -461,11 +475,11 @@ the target, and requires:
   the stage is `BLOCKED phone_identity_mismatch`. A mid-stage reconnect from a
   different phone was already refused by the receiver's same-key rule; it now
   gets this named reason too;
-- **the default configuration**: the record's `configuration` (flags beyond
+- **the stage's configuration**: the record's `configuration` (flags beyond
   the harness's own sockets, port, store, lifetime and control channel, plus
-  the receiver and display decoder and the presentation mode) must be the
-  default, which is what every soak stage launches;
-- the default video offer and the full 600 s duration;
+  the receiver and display decoder and the presentation mode) must be the one
+  the stage's video setup launches, normally the default;
+- that setup's video offer and the full 600 s duration;
 - `finished_utc` within `RECORD_MAX_AGE_S` = 24 h **by the real clock**. The
   launcher's `--now` only dates the result document and is never used for
   this check; `aa_drive_smoke.py check --now` exists for tests and offline
@@ -474,7 +488,7 @@ the target, and requires:
 
 The record is strict JSON (`NaN` and `Infinity` are refused), and every field
 the gate reads must be present with the right type (`video_profiles` must be
-present and `null`; `phone_serial`, `display_exit` (integer `0`), and all
+present, and `null` for the default setup; `phone_serial`, `display_exit` (integer `0`), and all
 `configuration` keys must be present). The startup grace and excursion
 episodes use record schema `aa-drive-smoke/3`. The gate refuses older
 records as `drive_smoke_missing`. Both
