@@ -1193,6 +1193,26 @@ that exact evidence keyed by `t_ns` in `progress_evidence` so offline replay
 matches the live collector; older captures without `progress_evidence` remain
 loadable (falling back to `interference[*].logged_progress` when present).
 
+**Live logs stay in the target's RAM (#90).** A disk stall on the target used to
+block the display's log writer. The collector then saw no new A/V pairs and
+reported `media_stalled:av_pairs` for a healthy run. The launcher now puts the
+stage's logs in `/dev/shm/aa-perf-run-<random>-logs`, exports them after the
+stage and removes them. A log that goes silent is therefore still judged as
+media: the display hung, crashed or stopped painting, the receiver stopped
+sending, or the link died.
+
+- Before launch, `/dev/shm` must be a tmpfs and both its free space and the
+  target's available memory must hold 256 MiB plus 200 KiB per second of stage
+  (about 1.6 GiB for two hours, which writes about 0.6 GB). Otherwise the stage is
+  BLOCKED `live_log_ram_unavailable`.
+- If the export fails or the stop is unconfirmed, the logs stay in `/dev/shm`
+  and hold RAM until you remove them or the target reboots. The launcher prints
+  the host and path, the usual size, and the commands to save and remove them.
+  Make sure the receiver and display have stopped first.
+- A target reboot during a stage loses that stage's logs.
+- A direct `aa_projection_collect.py` run logs to its `--state-dir`. Give it a
+  directory under `/dev/shm` and move it afterwards.
+
 ### Measurement cutoff and cleanup diagnostics
 
 The window ends at the last accepted sample, which is stamped after that

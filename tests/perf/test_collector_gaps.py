@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/perf"))
 import aa_projection_collect as collector
 import aa_perf_report as reporter
+import test_build_guard as launcher_fixture
 from aa_measurement_coverage import Sample
 from test_v2_coverage import synthetic
 
@@ -61,16 +62,22 @@ def progress_sample(second: int, av_pairs: int) -> Sample:
 
 def run_gap(*, jumps: tuple[tuple[float, float], ...] = ((5, 30),), mode: str = "healthy",
             duration: int = 10, stop_after: int | None = None, interval: int = 1,
-            extra_stamps: tuple[int, ...] = ()) -> dict:
+            extra_stamps: tuple[int, ...] = (), silent_after: dict[str, int] | None = None,
+            display_crash_at: int | None = None, log_root: Path | None = None,
+            disk_stall_at: int | None = None) -> dict:
     """Freeze collector sleeps while the receiver logs on its own clock.
 
     ``catchup`` holds the frozen window's lines in a userspace buffer until 0.5 s
     after the first post-gap sample. ``silence`` logs only the first and last
-    seconds of that window. ``never`` stops logging at the gap.
+    seconds of that window. ``never`` stops logging at the gap. ``silent_after``
+    ends one program's log (its name) after that second while the other goes on.
+    From ``disk_stall_at`` on, a display write to a log outside RAM (/dev/shm)
+    never lands; ``log_root`` is where the run's log directory is made.
     """
     clock = [0]
     prev_clock = [0]
     logs: dict[str, object] = {}
+    processes: dict[str, Process] = {}
     jump_index = [0]
     last_second = [0]
     backlog: list[tuple[str, dict]] = []
@@ -84,8 +91,12 @@ def run_gap(*, jumps: tuple[tuple[float, float], ...] = ((5, 30),), mode: str = 
         def __init__(self, command=(), *, stdout=None, **kwargs) -> None:
             super().__init__(command, stdout=stdout, **kwargs)
             logs[command[0]] = stdout
+            processes[command[0]] = self
 
     def write(name: str, event: dict) -> None:
+        if (disk_stall_at is not None and name == "display" and clock[0] > disk_stall_at * NS
+                and not Path(logs[name].name).is_relative_to("/dev/shm")):
+            return
         logs[name].write(json.dumps(event) + "\n")
         logs[name].flush()
 
@@ -110,6 +121,8 @@ def run_gap(*, jumps: tuple[tuple[float, float], ...] = ((5, 30),), mode: str = 
             ("display", {"event": "video_presented", "frame": stamp,
                           "scheduled_ns": stamp, "completed_ns": stamp + 1000}),
         )
+        events = tuple((name, event) for name, event in events
+                       if stamp <= (silent_after or {}).get(name, stamp // NS + 1) * NS)
         if mode == "catchup" and second is not None and gap_start < second <= gap_end:
             backlog.extend(events)
         else:
@@ -129,6 +142,8 @@ def run_gap(*, jumps: tuple[tuple[float, float], ...] = ((5, 30),), mode: str = 
         for stamp, second in sorted(pending, key=lambda item: item[0]):
             emit_stamp(stamp, second=second)
         last_second[0] = max(last_second[0], target // NS)
+        if display_crash_at is not None and target >= display_crash_at * NS:
+            processes["display"].returncode = -11
         if backlog and target >= catchup_ns:
             for name, event in backlog:
                 write(name, event)
@@ -143,7 +158,7 @@ def run_gap(*, jumps: tuple[tuple[float, float], ...] = ((5, 30),), mode: str = 
         else:
             advance(clock[0] + round(seconds * NS))
 
-    with tempfile.TemporaryDirectory(prefix="perf-collector-gap-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="perf-collector-gap-", dir=log_root) as tmp:
         args = argparse.Namespace(receiver="receiver", display="display", port="fixture",
                                   no_display=False, duration_seconds=duration, interval=interval,
                                   startup_timeout_seconds=6, store=None, video_socket=None,
@@ -611,12 +626,63 @@ def gap_33_7s_followed_by_real_stall() -> None:
     assert doc["run_status"]["interference"] == capture["interference"]
 
 
+def launcher_state_dir() -> Path:
+    """The --state-dir the real launcher gives the collector on the target."""
+    with tempfile.TemporaryDirectory(prefix="live-log-dir-") as directory:
+        root = Path(directory)
+        stub_dir, log = launcher_fixture.stub_ssh(root)
+        env = {"PATH": f"{stub_dir}:/usr/bin:/bin", "AA_PERF_HOST": "fake.local", "AA_DISPLAY": ":0",
+               "STUB_CAPTURE": str(launcher_fixture.live_capture(root)),
+               "STUB_CACHE": str(launcher_fixture.release(root) / "CMakeCache.txt"),
+               "STUB_RECEIVER_SHA": "a" * 64, "STUB_DISPLAY_SHA": "b" * 64}
+        run = subprocess.run(
+            ["bash", str(launcher_fixture.SHELL), "--mode", "wired", "--duration", "1s",
+             "--out", str(root / "result.json"), "--phone-serial", "TESTPHONE01",
+             "--drive-smoke", str(launcher_fixture.drive_smoke_record(root)),
+             "--media-uri", "file:///sdcard/Music/fixture.opus",
+             "--media-component", "org.example.player/.Play",
+             "--build-dir", str(root / "build-release")],
+            capture_output=True, text=True, timeout=60, env=env, check=False)
+        commands = log.read_text(encoding="utf-8")
+        assert "--state-dir '" in commands, run.stderr
+        return Path(commands.split("--state-dir '")[1].split("'")[0])
+
+
+def disk_stall_during_a_healthy_stage() -> None:
+    # 2026-12-23 (#90): the target's disk stalls at 5 s and blocks the display's
+    # log writer, while the display paints and the receiver logs on. With the
+    # logs on that disk the healthy run is lost...
+    on_disk = run_gap(jumps=(), duration=30, disk_stall_at=5, log_root=Path("/tmp"))
+    assert on_disk["projection_failure"].startswith("media_stalled:"), on_disk
+    # ...and where the launcher really puts them, the same stall does not reach them.
+    capture = run_gap(jumps=(), duration=30, disk_stall_at=5, log_root=launcher_state_dir().parent)
+    assert capture["projection_failure"] is None, capture["projection_failure"]
+    assert capture["display_survived"] and capture["active_projection_seconds"] >= 30, capture
+
+
+def real_stalls_stay_media_failures() -> None:
+    # Logs in RAM cannot stall, so a log that ends is the program's own doing.
+    # The display hung or stopped painting; the receiver stopped sending while
+    # the display is alive; the link died and both fell silent.
+    for silent in ({"display": 5}, {"receiver": 5}, {"display": 5, "receiver": 5}):
+        capture = run_gap(jumps=(), duration=30, silent_after=silent)
+        assert capture["projection_failure"].startswith("media_stalled:"), (silent, capture)
+        assert capture["interference"] == [], (silent, capture["interference"])
+        assert capture["active_projection_seconds"] < 30, (silent, capture)
+        assert report(capture)["verdict"] == "FAIL", silent
+    # The display crashed: the run ends at once and is never excused.
+    crashed = run_gap(jumps=(), duration=30, silent_after={"display": 5}, display_crash_at=6)
+    assert crashed["display_survived"] is False and crashed["display_exit_code"] == -11, crashed
+    assert crashed["interference"] == [] and report(crashed)["verdict"] == "FAIL", crashed
+
+
 CASES = {name: globals()[name] for name in (
     "no_gap_late_recovery", "no_gap_matches_main", "gap_decision", "gap_progress",
     "gap_logged_silence", "gap_trailing_silence", "gap_trailing_silence_collect",
     "gap_reanchor_two_post_gap_samples", "gap_log_catches_up", "gap_log_never_catches_up",
     "stall_after_gap", "repeated_short_gaps", "repeated_long_gaps", "old_capture_replay",
-    "gap_33_7s_healthy_continues", "real_media_stall_on_time", "gap_33_7s_followed_by_real_stall")}
+    "gap_33_7s_healthy_continues", "real_media_stall_on_time", "gap_33_7s_followed_by_real_stall",
+    "disk_stall_during_a_healthy_stage", "real_stalls_stay_media_failures")}
 
 
 if __name__ == "__main__":

@@ -110,8 +110,9 @@ logs and any pacing JSONL. The soak chain stores these files in
 `<result-stem>-<run-id>-logs/` path and links the receiver log at
 `<result-stem>-receiver.log` when available. After a confirmed stop and
 durable local export, the launcher removes the target run's log directory.
-If export fails or cleanup is unconfirmed, the launcher reports the target
-directory for recovery.
+The logs live in the target's RAM (`/dev/shm`) during the stage. If export
+fails or cleanup is unconfirmed, they stay there and hold RAM. The launcher
+prints the directory and the commands to save and remove them.
 
 Both the standalone receiver and stage launcher accept
 `--audio-max-unacked N` and `--video-max-unacked N`. Each defaults
