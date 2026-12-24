@@ -64,7 +64,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_executable(aa_transport_io_test
         tests/transport/io_test.cpp tests/transport/cancellation_test.cpp
         tests/transport/lifetime_test.cpp tests/transport/pending_test.cpp
-        tests/transport/wireless_tcp_test.cpp)
+        tests/transport/wireless_tcp_test.cpp tests/transport/wireless_dead_peer_test.cpp)
     target_link_libraries(aa_transport_io_test PRIVATE aa_transport GTest::gtest_main)
     set_target_properties(aa_transport_io_test PROPERTIES
         CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
@@ -105,6 +105,13 @@ if(NOT CMAKE_CROSSCOMPILING)
     add_test(NAME transport_tcp COMMAND aa_transport_io_test --gtest_filter=TcpTransport.*)
     add_test(NAME wireless_e2e_tcp COMMAND aa_transport_io_test --gtest_filter=WirelessTcp.*)
     set_tests_properties(wireless_e2e_tcp PROPERTIES TIMEOUT 30)
+    # Each case waits out a real silence limit, so they run in parallel.
+    foreach(case IN ITEMS VanishedWhileIdle VanishedWithDataInFlight VanishedWhileSendIsBlocked
+            QuietButPresent StallWhileIdle StallWithDataInFlight)
+        add_test(NAME wireless_e2e_dead_peer_${case}
+            COMMAND aa_transport_io_test --gtest_filter=WirelessDeadPeer.${case})
+        set_tests_properties(wireless_e2e_dead_peer_${case} PROPERTIES TIMEOUT 30)
+    endforeach()
     add_test(NAME transport_usb COMMAND aa_transport_io_test --gtest_filter=UsbByteTransport.*)
     add_test(NAME transport_cancellation COMMAND aa_transport_io_test --gtest_filter=InFlightCancellation.*)
     add_test(NAME transport_tls COMMAND "${Python3_EXECUTABLE}" -B

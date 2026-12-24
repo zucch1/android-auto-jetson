@@ -892,8 +892,9 @@ struct ClockedReconnect {
         const auto observed = bluetooth.observe();
         return observed && bluetooth.reconnect_peer(observed.value().handle).has_value();
     }
-    std::string connect(Child& bluez) {
-        auto incoming = std::async(std::launch::async, [&] { return bluez.command("NewConnection"); });
+    std::string connect(Child& bluez) { return callback(bluez, "NewConnection"); }
+    std::string callback(Child& bluez, const char* method) {
+        auto incoming = std::async(std::launch::async, [&] { return bluez.command(method); });
         EXPECT_TRUE(eventually([&] { bluetooth.tick(); return incoming.wait_for(0ms) == std::future_status::ready; }));
         return incoming.get();
     }
@@ -949,6 +950,24 @@ TEST_F(NmDaemon, ConfirmedHandoffIsNeverCutByTheBackstop) {
     phone.elapsed = 41000; phone.bluetooth.tick();
     EXPECT_TRUE(phone.bluetooth.handoff());
     EXPECT_EQ(bluez.command("wire-read"), "open") << "the backstop cut a confirmed session";
+}
+// #500: the phone lost Wi-Fi, not Bluetooth, well into a session. Its retries are refused while the
+// receiver still holds that session, and admitted once the receiver has ended it and reconnects.
+TEST_F(NmDaemon, PhoneIsAdmittedAgainAfterTheReceiverEndsALongSession) {
+    seed_managed_phone(directory);
+    ClockedReconnect phone{address, directory}; ASSERT_NO_FATAL_FAILURE(phone.open(bluez));
+    phone.elapsed = 1000; ASSERT_EQ(phone.connect(bluez), "allowed");
+    const auto live = phone.bluetooth.handoff(); ASSERT_TRUE(live);
+    ASSERT_NO_FATAL_FAILURE(phone.complete(bluez, live.value().handle));
+    ASSERT_TRUE(phone.bluetooth.authorize_handoff(live.value().handle, true, false));
+    phone.elapsed = 600000; phone.bluetooth.tick();
+    EXPECT_EQ(phone.callback(bluez, "AuthorizeService"), "rejected");
+    ASSERT_TRUE(phone.bluetooth.handoff()) << "the refused retry ended the session";
+    // The receiver retires the hand-off with its session, then reconnects for the next one.
+    ASSERT_TRUE(phone.bluetooth.authorize_handoff(live.value().handle, false, false));
+    ASSERT_TRUE(phone.retry());
+    EXPECT_EQ(phone.callback(bluez, "AuthorizeService"), "allowed");
+    EXPECT_EQ(phone.connect(bluez), "allowed");
 }
 TEST_F(NmDaemon, UnconfirmedCompletionIsFreedByThePumpWhenTheReceiverIsGone) {
     // The receiver completed the exchange but never confirmed or denied it (it died or hung).
