@@ -166,6 +166,7 @@ struct DecodeHelper::Worker::State final {
         report.frames_lost_eos = backend.frames_lost_eos;
         report.frames_discarded_awaiting_idr = backend.frames_discarded_awaiting_idr;
         report.awaiting_idr = backend.awaiting_idr;
+        report.decoder_dpb = backend.decoder_dpb;
         report.upload_error_detail = backend.upload_error_detail;
         report.upload_colour_disagreement = backend.upload_colour_disagreement;
         if (!caps_saved && !backend.negotiated_caps.empty()) {
@@ -184,6 +185,7 @@ struct DecodeHelper::Worker::State final {
         result.frames_lost_eos = report.frames_lost_eos;
         result.frames_discarded_awaiting_idr = report.frames_discarded_awaiting_idr;
         result.awaiting_idr = report.awaiting_idr;
+        result.decoder_dpb = report.decoder_dpb;
         result.upload_error_detail = report.upload_error_detail;
         result.upload_colour_disagreement = report.upload_colour_disagreement;
         result.frames_delivered = delivered;

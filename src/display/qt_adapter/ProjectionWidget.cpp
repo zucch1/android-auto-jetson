@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "ProjectionWidget.hpp"
+
+#include "../I420ToRgb32.hpp"
 #include "qt_adapter/VideoItem.hpp"
 
 #include <QColor>
@@ -54,40 +56,22 @@ namespace {
     return 0;
 }
 
-[[nodiscard]] std::uint8_t clamp_channel(int value) noexcept {
-    return static_cast<std::uint8_t>(std::clamp(value, 0, 255));
-}
-
-// I420 (tight) -> RGB32, full-range BT.601 approximation: smoke-render
-// quality only, deterministic, no external converter dependency.
-[[nodiscard]] QImage i420_to_image(const consumer::DecodedFrame& frame) {
-    const auto width = static_cast<int>(frame.width);
-    const auto height = static_cast<int>(frame.height);
+// `image` keeps its memory between pictures: a new 1080p image is 8 MB of
+// fresh pages every time.
+void i420_to_image(const std::vector<std::uint8_t>& i420, int width, int height, QImage& image) {
     const std::size_t y_bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-    if (width <= 0 || height <= 0 || frame.i420.size() < y_bytes + y_bytes / 2) {
-        return {};
+    if (width <= 0 || height <= 0 || i420.size() < y_bytes + y_bytes / 2) {
+        image = QImage{};
+        return;
     }
-    const std::uint8_t* y_plane = frame.i420.data();
+    if (image.size() != QSize{width, height}) {
+        image = QImage(width, height, QImage::Format_RGB32);
+    }
+    const std::uint8_t* y_plane = i420.data();
     const std::uint8_t* u_plane = y_plane + y_bytes;
-    const std::uint8_t* v_plane = u_plane + y_bytes / 4;
-    QImage image(width, height, QImage::Format_RGB32);
-    const int half_width = width / 2;
-    for (int row = 0; row < height; ++row) {
-        auto* line = reinterpret_cast<QRgb*>(image.scanLine(row));
-        for (int column = 0; column < width; ++column) {
-            const int y = static_cast<int>(y_plane[static_cast<std::size_t>(row * width + column)]);
-            const int u = static_cast<int>(u_plane[static_cast<std::size_t>(
-                                      (row / 2) * half_width + column / 2)]) -
-                          128;
-            const int v = static_cast<int>(v_plane[static_cast<std::size_t>(
-                                      (row / 2) * half_width + column / 2)]) -
-                          128;
-            line[column] = qRgb(clamp_channel(y + ((359 * v) >> 8)),
-                                clamp_channel(y - ((88 * u + 183 * v) >> 8)),
-                                clamp_channel(y + ((454 * u) >> 8)));
-        }
-    }
-    return image;
+    i420_to_rgb32(y_plane, u_plane, u_plane + y_bytes / 4, static_cast<std::size_t>(width),
+                  static_cast<std::size_t>(height), reinterpret_cast<std::uint32_t*>(image.bits()),
+                  static_cast<std::size_t>(image.bytesPerLine()) / sizeof(std::uint32_t));
 }
 
 [[nodiscard]] int ui_unit(int widget_height) noexcept { return std::max(11, widget_height / 45); }
@@ -268,7 +252,7 @@ void ProjectionWidget::on_frame(const consumer::DecodedFrame& frame) {
         }
     }
     presentation_pending_ = true;
-    frame_ = QImage{};
+    frame_stale_ = true;
     update();
 }
 
@@ -722,12 +706,9 @@ void ProjectionWidget::place_upload() {
 
 void ProjectionWidget::paintEvent(QPaintEvent*) {
     QPainter painter(this);
-    if (frame_.isNull() && !pending_.empty()) {
-        consumer::DecodedFrame frame{};
-        frame.width = width_;
-        frame.height = height_;
-        frame.i420 = pending_;
-        frame_ = i420_to_image(frame);
+    if (!pending_.empty() && (frame_stale_ || frame_.isNull())) {
+        i420_to_image(pending_, width_, height_, frame_);
+        frame_stale_ = false;
     }
     if (frame_.isNull()) {
         paint_placeholder(painter);

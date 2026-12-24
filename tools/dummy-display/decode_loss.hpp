@@ -152,6 +152,10 @@ public:
     [[nodiscard]] core::Result<void> end_of_stream() override { return inner_->end_of_stream(); }
     [[nodiscard]] core::Result<std::size_t> pump(core::Milliseconds wait) override {
         auto result = inner_->pump(wait);
+        if (const auto dpb = inner_->report().decoder_dpb; dpb != dpb_reported_ && sink_) {
+            dpb_reported_ = dpb;
+            sink_("{\"event\":\"decoder_dpb\",\"state\":\"" + std::string{consumer::to_string(dpb)} + "\"}");
+        }
         if (colour_pending_) {
             const auto& disagreement = inner_->report().upload_colour_disagreement;
             if (disagreement && sink_) {
@@ -174,6 +178,8 @@ public:
     }
 
 private:
+    consumer::DecoderDpb dpb_reported_{consumer::DecoderDpb::not_applicable};
+
     void flush_on_teardown() noexcept {
         if (flushed_ || !inner_) {
             return;
