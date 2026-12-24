@@ -2382,6 +2382,37 @@ TEST(BusBoundary, RegisterConsumerRecoversAfterProcessFreezeWithQueuedCalls) {
     EXPECT_TRUE(registered) << "RegisterConsumer did not recover after SIGSTOP/SIGCONT";
 }
 
+// Runs the service on one thread, which also emits the diagnostics a test asks for.
+// ControlBusService is single-threaded: a test thread must not call into it meanwhile.
+class EmittingPump final {
+public:
+    EmittingPump(aa::ipc::ControlBusService& service, std::string event)
+        : thread_([this, &service, event = std::move(event)](std::stop_token stop) {
+              do {
+                  for (auto seq = emitted_.load() + 1; seq <= wanted_.load(); ++seq) {
+                      service.service().emit_diagnostic(aa::ipc::DiagnosticSeverity::info, event, seq);
+                      emitted_.store(seq);
+                  }
+              } while (!stop.stop_requested() && service.cycle(aa::core::Milliseconds{5}));
+          }) {}
+
+    // Emits every sequence number up to `last` that has not been emitted yet.
+    [[nodiscard]] bool emit_through(std::uint64_t last) {
+        wanted_.store(last);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (emitted_.load() < last) {
+            if (std::chrono::steady_clock::now() >= until) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        return true;
+    }
+
+private:
+    std::atomic<std::uint64_t> wanted_{0};
+    std::atomic<std::uint64_t> emitted_{0};
+    std::jthread thread_; // last: joins before the counters go away
+};
+
 // #479: reply waiting on both BusConnection::await_reply and ControlBusClient::exchange
 // handles more than 32 queued messages ahead of the reply without losing or reordering signals.
 TEST(BusBoundary, ReplyWaitingHandlesQueuedMessagesWithoutLosingOrReorderingSignals) {
@@ -2390,9 +2421,7 @@ TEST(BusBoundary, ReplyWaitingHandlesQueuedMessagesWithoutLosingOrReorderingSign
     auto service = aa::ipc::ControlBusService::start(
         {static_cast<std::uint32_t>(::getuid())}, {ids, phones});
     ASSERT_TRUE(service);
-    std::jthread pump([&](std::stop_token stop) {
-        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{5})) {}
-    });
+    EmittingPump pump{service.value(), "burst"};
 
     // 1) ControlBusClient::exchange with 48 DiagnosticEvent signals queued ahead of GetState.
     auto client = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
@@ -2408,9 +2437,7 @@ TEST(BusBoundary, ReplyWaitingHandlesQueuedMessagesWithoutLosingOrReorderingSign
     }
 
     constexpr std::uint64_t kBurstCount = 48;
-    for (std::uint64_t seq = 1; seq <= kBurstCount; ++seq) {
-        service.value().service().emit_diagnostic(aa::ipc::DiagnosticSeverity::info, "burst", seq);
-    }
+    ASSERT_TRUE(pump.emit_through(kBurstCount));
     // Give the daemon a brief moment to deliver the burst into the client socket before GetState.
     std::this_thread::sleep_for(std::chrono::milliseconds{50});
 
@@ -2494,9 +2521,7 @@ TEST(BusBoundary, ClientRefusesExchangeBeforeSendingWhenSignalQueueHasNoRoom) {
     auto service = aa::ipc::ControlBusService::start(
         {static_cast<std::uint32_t>(::getuid())}, {ids, phones});
     ASSERT_TRUE(service);
-    std::jthread pump([&](std::stop_token stop) {
-        while (!stop.stop_requested() && service.value().cycle(aa::core::Milliseconds{5})) {}
-    });
+    EmittingPump pump{service.value(), "flood"};
 
     auto client = aa::ipc::ControlBusClient::connect(aa::ipc::ControlBusClient::Signals::subscribe);
     ASSERT_TRUE(client);
@@ -2516,10 +2541,7 @@ TEST(BusBoundary, ClientRefusesExchangeBeforeSendingWhenSignalQueueHasNoRoom) {
     constexpr std::uint64_t kBatchSize = 200;
     bool hit_queue_full = false;
     for (std::uint64_t sent = 0; sent < kTotalSignals; sent += kBatchSize) {
-        for (std::uint64_t seq = sent + 1; seq <= sent + kBatchSize; ++seq) {
-            service.value().service().emit_diagnostic(aa::ipc::DiagnosticSeverity::info, "flood",
-                                                      seq);
-        }
+        ASSERT_TRUE(pump.emit_through(sent + kBatchSize));
         std::this_thread::sleep_for(std::chrono::milliseconds{30});
         const auto state = client.value().get_state();
         if (!state.has_value()) {
@@ -2534,8 +2556,6 @@ TEST(BusBoundary, ClientRefusesExchangeBeforeSendingWhenSignalQueueHasNoRoom) {
     const auto refused = client.value().start_projection();
     ASSERT_FALSE(refused.has_value());
     EXPECT_EQ(refused.error().code(), ErrorCode::transport_queue_full);
-    std::this_thread::sleep_for(std::chrono::milliseconds{30});
-    EXPECT_EQ(service.value().service().state().projection, ProjectionState::stopped);
 
     // Draining must deliver every single signal in order with zero loss.
     for (std::uint64_t expected = 1; expected <= kTotalSignals; ++expected) {
@@ -2546,7 +2566,16 @@ TEST(BusBoundary, ClientRefusesExchangeBeforeSendingWhenSignalQueueHasNoRoom) {
         EXPECT_EQ(sig.value().subject, expected);
     }
 
+    // The refused call never reached the receiver. Ask over the bus: the service's
+    // own state() belongs to the pump thread.
+    const auto before = client.value().get_state();
+    ASSERT_TRUE(before.has_value()) << to_string(before.error().code());
+    EXPECT_EQ(before.value().projection, ProjectionState::stopped);
+
     // Once drained, calls succeed again.
-    ASSERT_TRUE(client.value().start_projection());
-    EXPECT_EQ(service.value().service().state().projection, ProjectionState::projecting);
+    const auto started = client.value().start_projection();
+    ASSERT_TRUE(started.has_value()) << to_string(started.error().code());
+    const auto after = client.value().get_state();
+    ASSERT_TRUE(after.has_value()) << to_string(after.error().code());
+    EXPECT_EQ(after.value().projection, ProjectionState::projecting);
 }
