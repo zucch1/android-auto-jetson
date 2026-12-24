@@ -29,7 +29,9 @@ struct TcpTransport::Impl final {
           },
              [this](std::span<const std::byte> data, const core::CancellationToken& token) {
                   return bounded.write(this->fd, data, token);
-             }) {}
+             }) {
+        bounded.ends_on_silent_peer = true;
+    }
 };
 
 TcpTransport::TcpTransport(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
@@ -52,6 +54,10 @@ TcpTransport::connect(const char* host, std::uint16_t port) {
     const int fd = su::connect_socket(host, port);
     if (fd < 0) {
         return Error{ErrorCode::transport_unavailable};
+    }
+    if (!watch_peer(fd)) {
+        ::close(fd);
+        return Error{ErrorCode::transport_io};
     }
     return std::unique_ptr<TcpTransport>(new TcpTransport(std::make_unique<Impl>(fd)));
 }
@@ -140,7 +146,7 @@ TcpListener::accept(const core::Deadline& deadline, std::function<void()> checkp
         if (auto ready = bounded.wait(impl_->fd, POLLIN, deadline.cancellation); !ready) return ready.error();
         int fd = ::accept4(impl_->fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
         if (fd >= 0) {
-            if (!su::set_no_delay(fd)) {
+            if (!su::set_no_delay(fd) || !watch_peer(fd)) {
                 su::close_fd(fd);
                 return Error{ErrorCode::transport_io};
             }

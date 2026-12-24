@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../transport/vanishing_phone.hpp"
 #include "fixture.hpp"
 #include "phone.hpp"
 #include <atomic>
@@ -94,5 +95,27 @@ TEST(WirelessAttested, SilentAuthenticationHelperLossAndTeardownAreBounded) {
     ASSERT_TRUE(result) << static_cast<int>(result.error().code());
     EXPECT_NE(f.link.session(), nullptr);
     EXPECT_FALSE(f.link.listening());
+}
+
+// #500: the vanished phone ends the session with its own reason, and the next attempt is admitted.
+TEST(WirelessAttested, VanishedPhoneEndsTheSessionAndAFreshAttemptIsAdmitted) {
+    if (!transport_test::can_vanish()) GTEST_SKIP() << "needs a TCP socket filter, or user and network namespaces";
+    wireless_test::Fixture f;
+    f.start();
+    std::optional<transport_test::VanishingPhone> phone{std::in_place, static_cast<std::uint16_t>(f.snapshot.port)};
+    const auto accepted = f.link.poll(f.coordinator);
+    ASSERT_TRUE(accepted); ASSERT_TRUE(accepted.value());
+    phone->vanish();
+    const auto ended = f.link.poll(f.coordinator);
+    ASSERT_FALSE(ended);
+    EXPECT_EQ(ended.error().code(), aa::ErrorCode::transport_peer_silent) << aa::to_string(ended.error().code());
+    EXPECT_EQ(f.link.session(), nullptr);
+    EXPECT_FALSE(f.coordinator.valid_session());
+    f.peer.handle = 42;
+    ASSERT_NO_FATAL_FAILURE(f.start());
+    phone.emplace(static_cast<std::uint16_t>(f.snapshot.port));
+    const auto again = f.link.poll(f.coordinator);
+    ASSERT_TRUE(again); EXPECT_TRUE(again.value());
+    EXPECT_NE(f.link.session(), nullptr);
 }
 }

@@ -36,6 +36,8 @@ enum class ErrorCode : std::uint16_t {
     // A complete frame was discarded without desynchronizing the transport.
     transport_message_dropped = 107,
     transport_plaintext_after_tls = 108,
+    // The peer vanished without closing its connection: not even its kernel answers.
+    transport_peer_silent = 109,
 
     // protocol
     protocol_version_mismatch = 200,
