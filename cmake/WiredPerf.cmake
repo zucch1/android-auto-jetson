@@ -54,9 +54,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     # workload (alone and inside the collector), the in-repo soak chain and the
     # remote collector stop, the #154 host audio/maintenance preflight, the
     # informational #154 catch-up loss, the #266 cutoff poll, and the #85 PR 7
-    # presentation pacing join (aa_video_pacing), and the #186 per-transport audio gate.
+    # presentation pacing join (aa_video_pacing), and the #186 per-transport audio gate and named
+    # video setups.
     foreach(suite v3_av_contract cutoff_poll catch_up_loss moving_map soak_chain host_preflight
-                  video_pacing audio_gate)
+                  video_pacing audio_gate video_setup)
         add_test(NAME wired_perf_${suite} COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_SOURCE_DIR}/tests/perf/test_${suite}.py")
         set_tests_properties(wired_perf_${suite} PROPERTIES TIMEOUT 180)

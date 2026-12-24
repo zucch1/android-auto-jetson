@@ -26,7 +26,7 @@ Subcommands:
 ``check``    The soak gate. ``tools/perf/aa-projection-perf.sh`` calls it before
              any live stage: the record must be a PASS from the soak's own
              phone (serial, verified on its port), for the same receiver and
-             display bytes (sha256), for the default video offer and
+             display bytes (sha256), for the stage's video setup and its
              decode/presentation configuration, for the full duration, and no
              older than ``RECORD_MAX_AGE_S``.
 
@@ -35,6 +35,9 @@ receiver's **default video offer**, whose primary profile is
 ``QUALIFIED_PROFILE`` (1280x720@30 H.264), which is also what the soak stages
 negotiate. A smoke run with a ``--video-profiles`` override is a diagnostic
 override: it is analyzed and reported normally, but never satisfies the gate.
+``--video-setup`` picks another named setup (tools/perf/aa_video_setup.py), such
+as ``gpu-1080p60``. Such a smoke admits only stages of the same setup, and only
+when its logs show that setup's profile and display path.
 
 ``--transport wired|wireless`` (default wired) picks the session's transport
 (tools/perf/aa_transport.py). Wireless launches ``aa-wireless-receiver`` for
@@ -97,6 +100,7 @@ import aa_log_integrity as integrity  # noqa: E402
 import aa_moving_map as moving_map  # noqa: E402
 import aa_transport as transport  # noqa: E402
 import aa_video_pacing as video_pacing  # noqa: E402
+import aa_video_setup as video_setup  # noqa: E402
 from aa_build_guard import (  # noqa: E402
     BuildDirMismatchError, BuildGuardError, require_optimized_build, verify_launched_binaries)
 
@@ -204,7 +208,7 @@ _RECEIVER_MAX_LIFETIME_S = 86_400
 # same-day rule that an overnight phone app update cannot slip past.
 RECORD_MAX_AGE_S = 24 * 3600
 RECORD_FUTURE_SKEW_S = 300
-QUALIFIED_PROFILE = "1280x720@30:h264"
+QUALIFIED_PROFILE = video_setup.SETUPS[video_setup.DEFAULT].profile
 
 PER_FRAME = ("video_ingress", "video_ipc_send", "video_ipc_receive", "video_decode_completed",
              "video_presented", "audio_write_completed", "input_forwarded", "media_timing",
@@ -1112,6 +1116,15 @@ def analyze_dir(out: Path) -> dict:
                      read_jsonl(sidecar) if sidecar.is_file() else None, run,
                      malformed_receiver_lines=malformed_receiver_lines,
                      malformed_display_lines=malformed_display_lines)
+    evidence = video_setup.Evidence()
+    for event in (*receiver_events, *display_events):
+        evidence.observe(event)
+    setup_name = run.get("video_setup", video_setup.DEFAULT)
+    result["video_setup"] = evidence.record(setup_name)
+    if setup_name != video_setup.DEFAULT and result["verdict"] == "PASS":
+        gap = video_setup.gap(result["video_setup"], setup_name)
+        if gap is not None:  # the drive measured something else
+            result.update(verdict="BLOCKED", blocked_on="video_setup_" + gap)
     # Report-only pacing evidence (#283): never alters verdict or criteria.
     pacing_enabled = run.get("video_pacing_enabled")
     if isinstance(pacing_enabled, bool):
@@ -1158,6 +1171,12 @@ HARNESS_FLAGS = {
 }
 DEFAULT_CONFIGURATION = {"receiver_flags": [], "display_flags": [], "receiver_decoder": "default",
                          "display_decoder": "default", "presentation": "default"}
+
+
+def setup_configuration(setup: video_setup.VideoSetup) -> dict:
+    """The ``configuration()`` a smoke of ``setup`` records."""
+    return {**DEFAULT_CONFIGURATION, "receiver_flags": setup.receiver_flags,
+            "display_flags": setup.display_flags}
 
 
 def configuration(receiver_cmd: list[str], display_cmd: list[str]) -> dict:
@@ -1237,16 +1256,18 @@ def check_record(record: dict | None, *, receiver_sha256: str, display_sha256: s
                  transport_name: str = transport.DEFAULT_TRANSPORT,
                  phone_id: int | None = None,
                  ap_channel: int | None = None,
-                 ap_interface: str | None = None) -> tuple[str | None, str]:
+                 ap_interface: str | None = None,
+                 setup_name: str = video_setup.DEFAULT) -> tuple[str | None, str]:
     """Return (blocked reason, detail); reason None means the soak may start.
 
     Both launched binaries must have been hashed (64 lowercase hex digits) and
     both must match the smoke's. The smoke must come from the soak's own phone
     (``phone_serial``, verified on the soak's port by the launcher; empty when
-    it could not be) and must have run the default decode/presentation
-    configuration, which is the one every soak stage runs. Every field the gate
+    it could not be) and must have run the decode/presentation configuration of
+    ``setup_name``, the video setup the soak stage runs. Every field the gate
     uses must be present and well typed; anything missing fails closed.
     """
+    setup = video_setup.SETUPS[setup_name]
     if not isinstance(record, dict) or record.get("schema") != SCHEMA:
         return "drive_smoke_missing", f"no {SCHEMA} result document"
     for role, digest in (("receiver", receiver_sha256), ("display", display_sha256)):
@@ -1317,9 +1338,9 @@ def check_record(record: dict | None, *, receiver_sha256: str, display_sha256: s
         return "drive_smoke_phone_unverified", "the soak's phone serial is not verified on its port"
     if record["phone_serial"] != phone_serial:
         return "drive_smoke_phone_mismatch", "the smoke ran on a different phone than the soak's"
-    if record["configuration"] != DEFAULT_CONFIGURATION:
-        return "drive_smoke_configuration", ("the smoke ran a non-default decode/presentation "
-                                             "configuration; the soak runs the default")
+    if record["configuration"] != setup_configuration(setup):
+        return "drive_smoke_configuration", ("the smoke's decode/presentation configuration is not "
+                                             f"the soak's ({setup.name})")
     instrumentation = record.get("instrumentation")
     if instrumentation is not None:
         if (not isinstance(instrumentation, dict)
@@ -1335,8 +1356,13 @@ def check_record(record: dict | None, *, receiver_sha256: str, display_sha256: s
         return "drive_smoke_instrumented", (
             "the smoke recorded active video_pacing instrumentation; default soak admission "
             "requires an uninstrumented smoke")
-    if record["video_profiles"] is not None:
-        return "drive_smoke_profile", "the smoke overrode the default video offer"
+    if record["video_profiles"] != setup.offer:
+        return "drive_smoke_profile", f"the smoke's video offer is not the soak's ({setup.name})"
+    if setup.name != video_setup.DEFAULT:
+        missing = video_setup.gap(record.get("video_setup"), setup.name)
+        if missing is not None:
+            return "drive_smoke_video_setup_unproven", (
+                f"the smoke's logs do not prove its {setup.name} {missing}")
     if duration < DEFAULT_DURATION_S:
         return "drive_smoke_short", f"duration {duration} s < {DEFAULT_DURATION_S} s"
     try:
@@ -1368,7 +1394,8 @@ def _check_cli(args) -> int:
                                   display_sha256=args.display_sha256,
                                   phone_serial=args.phone_serial, now=now,
                                   transport_name=args.transport, phone_id=args.phone_id,
-                                  ap_channel=args.ap_channel, ap_interface=args.ap_interface)
+                                  ap_channel=args.ap_channel, ap_interface=args.ap_interface,
+                                  setup_name=args.video_setup)
     if malformed:
         reason, detail = "drive_smoke_malformed", "the result is not strict JSON"
     if reason:
@@ -1554,9 +1581,11 @@ def _run_cli(args) -> int:
     wireless = args.transport == "wireless"
     # The wireless receiver needs an absolute --store-dir.
     store = Path(args.store).absolute() if wireless else Path(args.store)
+    setup = video_setup.SETUPS[getattr(args, "video_setup", video_setup.DEFAULT)]
+    offer = args.video_profiles or setup.offer
     base: dict = {"schema": SCHEMA, "transport": args.transport, "duration_s": args.duration,
                   "port": None if wireless else args.port,
-                  "video_profiles": args.video_profiles, "criteria_constants": {
+                  "video_profiles": offer, "criteria_constants": {
                       "window_s": WINDOW_S,
                       "painted_delivery_min_ratio": PAINTED_DELIVERY_MIN_RATIO,
                       "arrival_fps_min_ratio": ARRIVAL_FPS_MIN_RATIO,
@@ -1578,7 +1607,7 @@ def _run_cli(args) -> int:
                       "av_max_episodes": av_contract.AV_MAX_EPISODES,
                       "av_hard_cap_ms": av_contract.AV_HARD_CAP_MS,
                       "av_coverage_min": AV_COVERAGE_MIN},
-                  "qualified_profile": QUALIFIED_PROFILE if args.video_profiles is None else None}
+                  "qualified_profile": setup.profile if args.video_profiles is None else None}
     if wireless:
         base["phone_id"] = args.phone_id
         base["ap_interface"] = args.ap_interface
@@ -1637,7 +1666,9 @@ def _run_cli(args) -> int:
         if xauth:
             env["XAUTHORITY"] = xauth
     socket = f"{env['XDG_RUNTIME_DIR']}/aa-drive-smoke-{os.getpid()}"
-    profiles = ["--video-profiles", args.video_profiles] if args.video_profiles else []
+    diagnostic = ["--video-profiles", args.video_profiles] if args.video_profiles else []
+    receiver_video = diagnostic or setup.receiver_flags
+    display_video = diagnostic or setup.display_flags
     active_timeout = startup_budget(
         args.transport, getattr(args, "startup_timeout_seconds", None), duration_s=args.duration
     )
@@ -1650,17 +1681,19 @@ def _run_cli(args) -> int:
                         "--phone-id", str(args.phone_id), "--diagnostics",
                         *(["--ap-channel", str(args.ap_channel)] if args.ap_channel else []),
                         "--video-socket", socket + ".video", "--input-socket", socket + ".input",
-                        *profiles, "--duration-ms", lifetime_ms]
+                        *receiver_video, "--duration-ms", lifetime_ms]
     else:
         receiver_cmd = [str(receiver_bin), "--port", args.port, "--store", str(store),
                         "--require-video-consumer", "--video-socket", socket + ".video",
-                        "--input-socket", socket + ".input", *profiles, "--duration-ms", lifetime_ms]
+                        "--input-socket", socket + ".input", *receiver_video,
+                        "--duration-ms", lifetime_ms]
     display_cmd = [str(display_bin), "--test-only-autostart", "--test-only-control-stdin",
-                   "--video-socket", socket + ".video", "--input-socket", socket + ".input", *profiles]
+                   "--video-socket", socket + ".video", "--input-socket", socket + ".input",
+                   *display_video]
     base["configuration"] = configuration(receiver_cmd, display_cmd)
     pacing_enabled = bool(getattr(args, "video_pacing", False))
     base["instrumentation"] = {"video_pacing": pacing_enabled}
-    run = {"duration_s": args.duration, "transport": args.transport,
+    run = {"duration_s": args.duration, "transport": args.transport, "video_setup": setup.name,
            "startup_budget_s": active_timeout,
            "receiver_command": receiver_cmd, "display_command": display_cmd,
            "started_utc": datetime.now(timezone.utc).isoformat(), "media_relaunches": 0,
@@ -2016,7 +2049,11 @@ def main(argv: list[str]) -> int:
                                             "approved-phones.json"))
     run.add_argument("--duration", type=int, default=DEFAULT_DURATION_S)
     run.add_argument("--display-env", help="DISPLAY[,XAUTHORITY] of the owner's session")
-    run.add_argument("--video-profiles", help="diagnostic override; such a run never satisfies the gate")
+    video = run.add_mutually_exclusive_group()
+    video.add_argument("--video-profiles",
+                       help="diagnostic override; such a run never satisfies the gate")
+    video.add_argument("--video-setup", choices=video_setup.SETUPS, default=video_setup.DEFAULT,
+                       help="named video setup to qualify; the soak stages must use the same one")
     run.add_argument("--geo-uri", default="geo:0,0?q=Atlanta")
     run.add_argument("--media-uri", required=True,
                      help="media to play on the phone for the whole drive (A/V coverage is gated)")
@@ -2043,6 +2080,8 @@ def main(argv: list[str]) -> int:
     check.add_argument("--ap-interface", help="wireless: the stage's AP interface")
     check.add_argument("--ap-channel", type=int, choices=transport.AP_CHANNELS,
                        help="wireless: the stage's AP channel (default 36)")
+    check.add_argument("--video-setup", choices=video_setup.SETUPS, default=video_setup.DEFAULT,
+                       help="the stage's video setup; a smoke of another setup is refused")
     args = parser.parse_args(argv)
     if args.command == "check":
         return _check_cli(args)
