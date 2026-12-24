@@ -324,6 +324,14 @@ core::Result<void> VideoSettings::report_path(std::uint64_t projection, std::str
         copy_.failure = cause;
         wide_offer_ = false;
         fell_back_ = true;
+        if (automatic_offer_stale()) {
+            // The result is still open until that retry reports;
+            // status() shows the cause meanwhile.
+            effective_path_.clear();
+            path_cause_.clear();
+            path_override_ = false;
+            return {};
+        }
     }
     effective_path_ = effective;
     path_cause_ = cause;

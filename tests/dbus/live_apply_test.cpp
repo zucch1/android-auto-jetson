@@ -1003,6 +1003,58 @@ TEST(AutomaticVideo, AFailedCopyPathRestartsTheSessionOnceAndNeverBecomesSoftwar
     EXPECT_EQ(rig.call(), Reply::nothing_to_apply);
 }
 
+// Review of #484: the batch waits for the retry on the replacement session.
+TEST(AutomaticVideo, ALiveSwitchToTheCopyPathIsDecidedByTheRetry) {
+    for (const bool retry_works : {true, false}) {
+        Rig rig{false};
+        ASSERT_TRUE(rig.video.report_support("nvdec_cpu", ""));
+        rig.project();
+        ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+        ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));
+        EXPECT_EQ(rig.call(), Reply::applying);
+        rig.end_session();
+        rig.session({1920, 1080});
+        rig.apply.tick(std::nullopt, rig.now);
+        ASSERT_EQ(rig.restarts, 1);
+
+        ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
+        rig.apply.tick(std::nullopt, rig.now);
+        rig.apply.tick(std::nullopt, rig.now);
+        EXPECT_EQ(rig.restarts, 2);  // the switch, then one fallback
+        EXPECT_EQ(rig.status("path"), "switching");
+        EXPECT_TRUE(rig.finished.empty());
+        EXPECT_EQ(rig.video.status(std::nullopt, true).at("path.cause"), "decode_failed");
+        EXPECT_EQ(rig.video.planned_route(), "nvdec_cpu");
+        rig.end_session();
+        rig.session({1280, 720});
+        rig.apply.tick(std::nullopt, rig.now);
+        EXPECT_TRUE(rig.finished.empty());
+
+        ASSERT_TRUE(rig.video.report_path(1, retry_works ? "nvdec_cpu" : "",
+                                          retry_works ? "" : "hardware_unavailable", false));
+        rig.apply.tick(std::nullopt, rig.now);
+        rig.apply.tick(std::nullopt, rig.now);
+        EXPECT_EQ(rig.restarts, 2);
+        EXPECT_EQ(rig.status("path"), retry_works ? "applied" : "failed");
+        EXPECT_EQ(rig.finished.size(), 1U);
+        EXPECT_EQ(rig.video.status(std::nullopt, true).at("path.cause"),
+                  retry_works ? "decode_failed" : "hardware_unavailable");
+    }
+    // An explicit profile gets no replacement session, so it fails at once.
+    Rig rig{false};
+    ASSERT_TRUE(rig.video.report_support("nvdec_cpu", ""));
+    ASSERT_TRUE(rig.video.set_profile("1280x720@30:h264"));
+    rig.project();
+    ASSERT_TRUE(rig.video.report_path(1, "software", "", false));
+    ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));
+    EXPECT_EQ(rig.call(), Reply::applying);
+    ASSERT_TRUE(rig.video.report_path(1, "", "decode_failed", false));
+    rig.apply.tick(std::nullopt, rig.now);
+    EXPECT_EQ(rig.restarts, 0);
+    EXPECT_EQ(rig.status("path"), "failed");
+    EXPECT_EQ(rig.finished.size(), 1U);
+}
+
 TEST(AutomaticVideo, ACopyPathWithoutTheOfferFailsAsBefore) {
     Rig rig{false};
     ASSERT_TRUE(rig.video.set_path("nvdec_cpu"));

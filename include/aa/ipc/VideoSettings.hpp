@@ -54,7 +54,8 @@ public:
     // A failed open took the 1080p60 offer back in this projection. Under
     // `automatic` the route is software now; nvdec_cpu keeps its route.
     [[nodiscard]] bool fell_back() const noexcept { return fell_back_; }
-    // `automatic` fell back, and software has not opened yet.
+    // It did, and neither software (`automatic`) nor the nvdec_cpu retry on
+    // the replacement session has reported yet.
     [[nodiscard]] bool fallback_waiting() const {
         return fell_back_ && effective_path_.empty() && path_cause_.empty();
     }
