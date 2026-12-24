@@ -12,10 +12,10 @@
     "channel": 36,
     "regulatory_domain": "US",
     "confirmed_jurisdiction": "US",
-    "startup_ms": 149.226,
+    "startup_ms": 141.398,
     "receipt": {
       "path": "wireless/ap-receipt.md",
-      "sha256": "9fad1b19691121ebb24f2fac31898797c03fb48cb2443a504471a185b5df0b05"
+      "sha256": "5743dc17a19bac6dfd788a1881355a65abd9683f8a3615dda5bfa04caef59c56"
     }
   },
   "bluez": {
@@ -26,75 +26,75 @@
     "approved_bond_reused": true,
     "receipt": {
       "path": "wireless/enrolment-receipt.md",
-      "sha256": "486c2fde005655e7b27078aba9a29baaf729bf1d29cb0ad86d86f4b55dee15bb"
+      "sha256": "b2b2fec286e24ea6ddf2e3f87b09b27234c6013c6125d2656009a702b4f426a5"
     }
   },
   "phone": {
     "model": "Samsung Galaxy A26",
     "android_version": "16",
-    "android_auto_version": null
+    "android_auto_version": "18.2.664664-release"
   },
   "session": {
     "rfcomm_channel": 8,
     "bootstrap_completed": true,
     "aap_tls_authenticated": true,
     "confirmed_active": true,
-    "video_frames": 376645,
-    "audio_writes": 169198,
-    "inputs_forwarded": null,
+    "video_frames": 375511,
+    "audio_writes": 169193,
+    "inputs_forwarded": 56,
     "receipt": {
       "path": "wireless/session-receipt.md",
-      "sha256": "1da2566a241e11e17a012e31105f20038125acd2737d50a8751c9a002dbf922f"
+      "sha256": "002d97deadc3775bf90ba3ab64efb0185267b60e7dda324de2323c083ca72642"
     }
   },
   "performance": {
     "perf_30m": {
       "result": {
         "path": "wireless/perf-30m-result.json",
-        "sha256": "a9fc488a0013e56d25fe35a5af1ad2430b0f4c5e84a87f46595afb7f87b7ea33"
+        "sha256": "28a06dc4be9b0abe01f88fbf7a5595bc700646924a6967dfd6eda76db7c24581"
       },
       "receipt": {
         "path": "wireless/perf-30m-receipt.json",
-        "sha256": "1a1cbd5617e2dabe012e318f1a2f8e1fe34beb3179119bca3084c8f0d6beee6b"
+        "sha256": "db4cfba955edbd8dcc9cce4f1ded0b3ec9d5b830f4e94bbb9398909a141c7123"
       },
-      "ap_uptime_seconds": 1840.046685,
-      "helper_rss_peak_mb": 12.6484375,
+      "ap_uptime_seconds": 1833.244557,
+      "helper_rss_peak_mb": 12.375,
       "helper_crashes": 0
     },
     "soak_2h": {
       "result": {
         "path": "wireless/soak-2h-result.json",
-        "sha256": "58fdd74d97245af15fe347fa53d9f48c3310006cd4474e83718d2f8c6f1f9f00"
+        "sha256": "c14878ce89a377982d4a34763caabb643cd3496b55153b72210b1e3c3fd83d16"
       },
       "receipt": {
         "path": "wireless/soak-2h-receipt.json",
-        "sha256": "da43aa8bd02380e7dfbf9b27124fd89ca8b31dfb9ed468cf5ecc1f8a4ebe03e0"
+        "sha256": "5070205bf856146af120bbd06b424713f767a12a0872d9997e85637f05c3b29a"
       },
-      "ap_uptime_seconds": 7240.597664,
-      "helper_rss_peak_mb": 12.8359375,
+      "ap_uptime_seconds": 7234.471398,
+      "helper_rss_peak_mb": 12.5,
       "helper_crashes": 0
     }
   },
   "recovery": {
     "receiver_restart": {
-      "elapsed_ms": null,
-      "confirmed_active": null,
-      "video_resumed": null,
-      "audio_resumed": null,
-      "input_resumed": null,
-      "fresh_pairing": null
+      "elapsed_ms": 26060,
+      "confirmed_active": true,
+      "video_resumed": true,
+      "audio_resumed": true,
+      "input_resumed": true,
+      "fresh_pairing": false
     },
     "session_reconnect": {
-      "elapsed_ms": null,
-      "confirmed_active": null,
-      "video_resumed": null,
-      "audio_resumed": null,
-      "input_resumed": null,
-      "fresh_pairing": null
+      "elapsed_ms": 10151.355,
+      "confirmed_active": true,
+      "video_resumed": true,
+      "audio_resumed": true,
+      "input_resumed": true,
+      "fresh_pairing": false
     },
     "receipt": {
       "path": "wireless/recovery-receipt.md",
-      "sha256": "b0598682e6ece81b13fca8f7ea87a96655faa5eb35cd6623718380452dba606b"
+      "sha256": "7018badd1208199b5872256c863fc5fb438413fb167eef3e2c9164e08f9fe83c"
     }
   },
   "limitations": [
@@ -103,28 +103,52 @@
       "detail": "An older build has a partial record of a comparison and bond from 2026-11-18. No record shows a new approval being saved after a comparison."
     },
     {
-      "claim": "Receiver restart was not shown on the evaluated build",
-      "detail": "An older package, git149 (4a6e066), restarted in 22.343 s with the test script also restarting the display. Input after that restart was not tested. https://github.com/zucch1/android-auto-jetson/issues/191"
+      "claim": "The start of the reconnect time is not agreed",
+      "detail": "The specification starts at a state the wireless receiver never enters. The recorded time starts when Wi-Fi was turned off, the earliest possible start. The owner has not yet agreed to a wording. https://github.com/zucch1/android-auto-jetson/issues/187"
     },
     {
-      "claim": "Reconnect after link loss was not measured",
-      "detail": "The only unplanned drop and recovery found in the saved receiver logs took 57.4 s to recover on an older build, against a 15 s limit. Its cause is unknown. https://github.com/zucch1/android-auto-jetson/issues/318"
+      "claim": "Reconnect was tested with short, deliberate drops only",
+      "detail": "The phone's Wi-Fi was turned off for about 3 s, five times. Driving out of range, longer drops, interference and a failing access point were not tested."
+    },
+    {
+      "claim": "The 5 s silence limit was not tested by a radio stall",
+      "detail": "It ended the session correctly in two of the five drops, with the phone's Wi-Fi off. No stall came near the limit in the performance runs: the longest gap between decoded pictures was 263 ms. So they do not show that a stall of a few seconds is survived. https://github.com/zucch1/android-auto-jetson/issues/500"
+    },
+    {
+      "claim": "One unplanned drop on an older build is unexplained",
+      "detail": "On 2026-12-06 a session dropped by itself and took 57.4 s to recover. It did not happen in the evaluated runs, but the cause is unknown. https://github.com/zucch1/android-auto-jetson/issues/318"
+    },
+    {
+      "claim": "Receiver restart was tested once, with help from the test script",
+      "detail": "The script sent the transport settings again and told the display to start projection. The display process kept running."
+    },
+    {
+      "claim": "Forwarded inputs were not counted by the receiver",
+      "detail": "The 56 is what the test display sent, with no failure reported by the receiver. The phone's response was seen in four of the seven rounds of taps: after the restart and after drops 1, 2 and 4."
+    },
+    {
+      "claim": "The evidence comes from two runs of one build",
+      "detail": "Inputs, restart and reconnect come from an 11-minute live check. Performance, access point and the other session figures come from the later performance runs. The receiver and display digests match. The helper's digest was not recorded for the performance runs."
     },
     {
       "claim": "Nobody listened to the audio",
-      "detail": "Both performance runs played into a private null sink on the Jetson."
+      "detail": "All runs played into a private null sink on the Jetson."
     },
     {
       "claim": "A/V sync was measured in software",
       "detail": "The figures compare software timestamps. Sync at the screen and speaker was not measured. https://github.com/zucch1/android-auto-jetson/issues/58"
     },
     {
+      "claim": "Phone calls were not tested",
+      "detail": "None of the runs made or received a call."
+    },
+    {
       "claim": "Logs were kept in RAM",
       "detail": "An earlier attempt stopped when the Jetson's SSD stalled, so these runs do not show how projection copes with such a stall. https://github.com/zucch1/android-auto-jetson/issues/90"
     },
     {
-      "claim": "Video options were set explicitly",
-      "detail": "The runs asked for 1080p60 GPU zero copy by name. They do not test the automatic choice."
+      "claim": "Performance was measured with a named video setup",
+      "detail": "The performance runs asked for 1080p60 GPU zero copy by name. The live checks used the automatic choice, which picked the same path and profile, but performance was not judged there."
     },
     {
       "claim": "One phone model",
@@ -132,7 +156,7 @@
     },
     {
       "claim": "Not an installed package",
-      "detail": "The runs used a release build of commit 363a2573, which is not a commit on main. There is no package digest, so equivalence is provisional. https://github.com/zucch1/android-auto-jetson/issues/191"
+      "detail": "The runs used a release build of commit 8db69a23 on main. There is no package digest, so equivalence is provisional. https://github.com/zucch1/android-auto-jetson/issues/191"
     },
     {
       "claim": "The access point restarted between the stages",
@@ -140,7 +164,7 @@
     }
   ],
   "provenance": {
-    "build_artifact_digest": "360e3c968e96dd0dff848a5c409ca54f6fed5b408db647ba6da87ccf9b553cae",
+    "build_artifact_digest": "396566d87fffc86d4590311a6cf840ee0e116bc4b8ba5c58e11d05123a8ceb82",
     "configuration_digest": "5ef6440ffbc0b3eba7d5dc71e8848485e8696d54a2738b785639dae019eeb364",
     "dependency_versions": {
       "bluez": "5.72-0ubuntu5.8",
@@ -151,7 +175,7 @@
       "openssl": "3.0.13-0ubuntu3.18",
       "pipewire": "1.0.5-1ubuntu3.3",
       "qt6": "6.4.2+dfsg-21.1build5",
-      "source_commit": "363a2573b7d10c99950c9aba462d11768d6e5356",
+      "source_commit": "8db69a23591b09cb3d9e2f058fe075422e7d12f8",
       "wireplumber": "0.4.17-1ubuntu4.1"
     },
     "equivalence_status": "provisional",
@@ -162,7 +186,7 @@
         "name": "aa-system-helper.service"
       }
     ],
-    "source_digest": "0742081f5ae1be9afe9edb1954e3c5eb007f38fb70cc0fb9ae4061d8ead0f931",
+    "source_digest": "b49377cbf2b93fe50a99c8238af7ab3ad074a30c55c0663c57e2c52cdea72298",
     "target_hardware_state": {
       "cpufreq_governor": "schedutil",
       "kernel_release": "6.8.12-1029-tegra",

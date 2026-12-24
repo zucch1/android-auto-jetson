@@ -87,20 +87,21 @@ and installed-system qualification tracked in
 
 ## Wireless evidence
 
-- **Status:** `PENDING` — [docs/qualification/wireless.json](qualification/wireless.json)
-  is currently a `PENDING` template and intentionally fails
-  [tools/qualification/check_wireless.py](../tools/qualification/check_wireless.py).
+- **Status:** `PENDING` — only the enrolment record is missing. Three fields in
+  [docs/qualification/wireless.json](qualification/wireless.json) are null, so
+  [tools/qualification/check_wireless.py](../tools/qualification/check_wireless.py)
+  still exits 1.
+- **Passed on 2026-12-24** with the A26 at 1080p60 and GPU zero-copy, on a
+  release build of `8db69a23`: the 30-minute run, the 2-hour soak, recovery from
+  a receiver restart, and five of five reconnects after a Wi-Fi drop.
 - **Documentation:** [docs/qualification/wireless.md](qualification/wireless.md)
   and [docs/qualification/wireless-recovery-qa.md](qualification/wireless-recovery-qa.md).
-- **Open blockers:**
-  - Live 30-minute and 2-hour wireless soak on current `main` at the video
-    profile v1.0 ships. The automatic video choice now uses GPU zero-copy with
-    1080p60 offered (owner decision, 2026-12-11), and no live 1080p60 run is
-    recorded yet
-    ([#186](https://github.com/zucch1/android-auto-jetson/issues/186)).
-  - Sanitized wireless evidence package populated with `#186` results and
-    passing `check_wireless.py`
-    ([#187](https://github.com/zucch1/android-auto-jetson/issues/187)).
+- **Open blockers**
+  ([#187](https://github.com/zucch1/android-auto-jetson/issues/187)):
+  - A fresh pairing of the A26 with the numbers compared on both screens. It
+    needs the owner.
+  - The owner's agreement on when the 15 s reconnect limit starts counting. The
+    recorded runs pass either way.
 
 ## Target qualification
 
@@ -114,7 +115,7 @@ recorded Jetson and phone evidence under `docs/qualification/` or
 | --- | --- | --- | --- |
 | `installed-jetson-e2e` | Installed Jetson E2E & service supervision | `PENDING` | Installed `.deb` on target lags `main`; log-retention sudo setup and post-package soak equivalence remain open in [#191](https://github.com/zucch1/android-auto-jetson/issues/191) and [docs/deploy.md](deploy.md) |
 | `gpu-zero-copy` | GPU zero-copy decode comparison matrix | `PENDING` | Hardware decode and GPU zero-copy paths are built; synthetic and live comparison runs (PRs 9–10) remain open in [#85](https://github.com/zucch1/android-auto-jetson/issues/85) and [docs/gpu-video.md](gpu-video.md) |
-| `video-profile-1080p60` | Shipped video profile (1080p60 target / 1440p60) | `PENDING` | 30-minute and 2-hour passes at 1080p60 remain open in [#79](https://github.com/zucch1/android-auto-jetson/issues/79) and [docs/video-pipeline.md](video-pipeline.md) |
+| `video-profile-1080p60` | Shipped video profile (1080p60 target / 1440p60) | `PENDING` | 1080p60 passed 30-minute and 2-hour runs on the A26 over Wi-Fi ([docs/qualification/wireless.md](qualification/wireless.md)) and over USB (reported in [#326](https://github.com/zucch1/android-auto-jetson/issues/326#issuecomment-8032392907), evidence package open in [#188](https://github.com/zucch1/android-auto-jetson/issues/188)). 1440p60 remains open in [#79](https://github.com/zucch1/android-auto-jetson/issues/79) and [docs/video-pipeline.md](video-pipeline.md) |
 | `managed-mode` | Managed mode (infotainment lends hardware) | `PENDING` | Rows 2–7 and 9 merged with host tests only; live phone checks (including [#455](https://github.com/zucch1/android-auto-jetson/issues/455)), row 8 (audio), and row 10 (production enablement) remain open in [#269](https://github.com/zucch1/android-auto-jetson/issues/269) and [docs/resource-handoff.md](resource-handoff.md) |
 | `audio-handoff` | Audio handoff to infotainment | `PENDING` | Test-only prototypes merged; production audio wiring and bench capture remain open in [#235](https://github.com/zucch1/android-auto-jetson/issues/235) and [docs/installation-modes.md](installation-modes.md) |
 | `navigation-focus` | Navigation focus dual-route guidance | `PENDING` | D-Bus and protocol landed; dual-route guidance muting depends on `#235` in [#430](https://github.com/zucch1/android-auto-jetson/issues/430) |

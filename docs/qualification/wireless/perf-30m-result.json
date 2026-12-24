@@ -2,8 +2,8 @@
  "ap_channel": 36,
  "ap_interface": "wlP1p1s0",
  "av_contract": {
-  "abs_max_ms": 23.46786,
-  "abs_p99_ms": 16.529196,
+  "abs_max_ms": 38.222421,
+  "abs_p99_ms": 16.494391,
   "clauses": {
    "coverage": true,
    "excursions": true,
@@ -11,7 +11,7 @@
    "p99_abs": true,
    "window_mean": true
   },
-  "coverage": 0.9999301072365815,
+  "coverage": 0.999929789441001,
   "excursion_allowance": 1,
   "excursion_pairs": [],
   "excursion_pairs_truncated": false,
@@ -29,23 +29,23 @@
   "max_clause": "soak_rate",
   "over_50_ms": 0,
   "over_hard_cap": 0,
-  "pairs": 93951,
+  "pairs": 94493,
   "passed": true,
-  "signed_max_ms": 23.46786,
-  "signed_min_ms": 5.604879,
-  "signed_p1_ms": 6.762925,
-  "signed_p50_ms": 11.721481,
-  "signed_p99_ms": 16.529196,
+  "signed_max_ms": 38.222421,
+  "signed_min_ms": 5.621161,
+  "signed_p1_ms": 6.719606,
+  "signed_p50_ms": 11.661955,
+  "signed_p99_ms": 16.494391,
   "valid": true,
-  "window_mean_max_ms": 13.149417221374216,
-  "window_mean_min_ms": 10.411985088461034,
-  "worst_window_mean_ms": 13.149417221374216
+  "window_mean_max_ms": 13.84913214785817,
+  "window_mean_min_ms": 10.435270332063473,
+  "worst_window_mean_ms": 13.84913214785817
  },
  "av_same_content": {
-  "estimate_max_ms": -14.775508122743682,
-  "estimate_min_ms": -18.632136027237355,
+  "estimate_max_ms": -15.356656180076628,
+  "estimate_min_ms": -19.19305062452107,
   "failing_windows": [],
-  "judged_windows": 359,
+  "judged_windows": 360,
   "limits": {
    "max_abs_ms": 40.0,
    "min_window_pairs": 30,
@@ -55,11 +55,11 @@
   },
   "pacing": "phone",
   "passed": true,
-  "role_offset_max_ms": 30.4,
-  "role_offset_min_ms": 27.0,
-  "window_coverage": 0.9972067039106145,
+  "role_offset_max_ms": 30.75,
+  "role_offset_min_ms": 27.25,
+  "window_coverage": 1.0,
   "windows": 360,
-  "withheld_windows": 1
+  "withheld_windows": 0
  },
  "blocked_on": null,
  "budgets": {
@@ -102,8 +102,8 @@
  },
  "crashes": 0,
  "duration_requested": "1800s",
- "duration_seconds": 1801.044226085,
- "generated_at_utc": "2026-12-24T05:22:33Z",
+ "duration_seconds": 1800.332682178,
+ "generated_at_utc": "2026-12-24T18:00:41Z",
  "invalid_telemetry": [],
  "link": {
   "adb_bound": true,
@@ -133,7 +133,7 @@
     "channel": 36,
     "connected": true,
     "frequency_mhz": 5180,
-    "rssi_dbm": -40
+    "rssi_dbm": -39
    }
   },
   "host_usb": {
@@ -170,7 +170,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 30.006
+     "t_s": 30.2
     },
     {
      "aoa_attached": false,
@@ -188,7 +188,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 60.006
+     "t_s": 60.007
     },
     {
      "aoa_attached": false,
@@ -200,13 +200,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 80.16
+     "t_s": 80.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 90.006
+     "t_s": 90.484
     },
     {
      "aoa_attached": false,
@@ -224,25 +224,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 120.006
+     "t_s": 120.43
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 130.006
+     "t_s": 130.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 140.51
+     "t_s": 140.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 150.006
+     "t_s": 150.373
     },
     {
      "aoa_attached": false,
@@ -254,7 +254,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 170.007
+     "t_s": 170.006
     },
     {
      "aoa_attached": false,
@@ -266,7 +266,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 190.15
+     "t_s": 190.006
     },
     {
      "aoa_attached": false,
@@ -296,7 +296,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 240.353
+     "t_s": 240.006
     },
     {
      "aoa_attached": false,
@@ -308,7 +308,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 260.006
+     "t_s": 260.335
     },
     {
      "aoa_attached": false,
@@ -326,7 +326,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 290.519
+     "t_s": 290.422
     },
     {
      "aoa_attached": false,
@@ -344,7 +344,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 320.006
+     "t_s": 320.565
     },
     {
      "aoa_attached": false,
@@ -356,7 +356,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 340.253
+     "t_s": 340.006
     },
     {
      "aoa_attached": false,
@@ -392,7 +392,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 400.006
+     "t_s": 400.112
     },
     {
      "aoa_attached": false,
@@ -404,13 +404,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 420.265
+     "t_s": 420.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 430.006
+     "t_s": 430.121
     },
     {
      "aoa_attached": false,
@@ -428,13 +428,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 460.006
+     "t_s": 460.402
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 470.389
+     "t_s": 470.006
     },
     {
      "aoa_attached": false,
@@ -458,13 +458,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 510.006
+     "t_s": 510.076
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 520.594
+     "t_s": 520.006
     },
     {
      "aoa_attached": false,
@@ -488,13 +488,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 560.006
+     "t_s": 560.068
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 570.357
+     "t_s": 570.036
     },
     {
      "aoa_attached": false,
@@ -512,31 +512,31 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 600.006
+     "t_s": 600.177
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 610.006
+     "t_s": 610.068
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 620.465
+     "t_s": 620.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 630.006
+     "t_s": 630.616
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 640.007
+     "t_s": 640.006
     },
     {
      "aoa_attached": false,
@@ -548,13 +548,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 660.006
+     "t_s": 660.017
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 670.316
+     "t_s": 670.006
     },
     {
      "aoa_attached": false,
@@ -578,25 +578,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 710.006
+     "t_s": 710.028
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 720.338
+     "t_s": 720.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 730.006
+     "t_s": 730.007
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 740.006
+     "t_s": 740.241
     },
     {
      "aoa_attached": false,
@@ -614,19 +614,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 770.39
+     "t_s": 770.516
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 780.007
+     "t_s": 780.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 790.006
+     "t_s": 790.007
     },
     {
      "aoa_attached": false,
@@ -644,7 +644,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 820.373
+     "t_s": 820.006
     },
     {
      "aoa_attached": false,
@@ -668,19 +668,19 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 860.007
+     "t_s": 860.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 870.141
+     "t_s": 870.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 880.006
+     "t_s": 880.375
     },
     {
      "aoa_attached": false,
@@ -698,13 +698,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 910.006
+     "t_s": 910.533
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 920.024
+     "t_s": 920.006
     },
     {
      "aoa_attached": false,
@@ -716,7 +716,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 940.006
+     "t_s": 940.438
     },
     {
      "aoa_attached": false,
@@ -734,7 +734,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 970.072
+     "t_s": 970.006
     },
     {
      "aoa_attached": false,
@@ -746,7 +746,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 990.006
+     "t_s": 990.008
     },
     {
      "aoa_attached": false,
@@ -764,7 +764,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1020.052
+     "t_s": 1020.369
     },
     {
      "aoa_attached": false,
@@ -782,7 +782,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1050.208
+     "t_s": 1050.551
     },
     {
      "aoa_attached": false,
@@ -812,13 +812,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1100.258
+     "t_s": 1100.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1110.006
+     "t_s": 1110.072
     },
     {
      "aoa_attached": false,
@@ -842,13 +842,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1150.576
+     "t_s": 1150.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1160.006
+     "t_s": 1160.335
     },
     {
      "aoa_attached": false,
@@ -866,13 +866,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1190.006
+     "t_s": 1190.665
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1200.574
+     "t_s": 1200.007
     },
     {
      "aoa_attached": false,
@@ -902,13 +902,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1250.295
+     "t_s": 1250.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1260.006
+     "t_s": 1260.007
     },
     {
      "aoa_attached": false,
@@ -932,7 +932,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1300.336
+     "t_s": 1300.236
     },
     {
      "aoa_attached": false,
@@ -950,7 +950,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1330.006
+     "t_s": 1330.466
     },
     {
      "aoa_attached": false,
@@ -962,13 +962,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1350.124
+     "t_s": 1350.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1360.007
+     "t_s": 1360.511
     },
     {
      "aoa_attached": false,
@@ -992,7 +992,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1400.05
+     "t_s": 1400.006
     },
     {
      "aoa_attached": false,
@@ -1010,7 +1010,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1430.006
+     "t_s": 1430.007
     },
     {
      "aoa_attached": false,
@@ -1022,7 +1022,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1450.107
+     "t_s": 1450.007
     },
     {
      "aoa_attached": false,
@@ -1034,7 +1034,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1470.006
+     "t_s": 1470.377
     },
     {
      "aoa_attached": false,
@@ -1052,7 +1052,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1500.01
+     "t_s": 1500.204
     },
     {
      "aoa_attached": false,
@@ -1064,7 +1064,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1520.006
+     "t_s": 1520.007
     },
     {
      "aoa_attached": false,
@@ -1082,7 +1082,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1550.183
+     "t_s": 1550.006
     },
     {
      "aoa_attached": false,
@@ -1100,7 +1100,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1580.006
+     "t_s": 1580.014
     },
     {
      "aoa_attached": false,
@@ -1112,13 +1112,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1600.085
+     "t_s": 1600.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1610.006
+     "t_s": 1610.351
     },
     {
      "aoa_attached": false,
@@ -1136,13 +1136,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1640.006
+     "t_s": 1640.521
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1650.007
+     "t_s": 1650.006
     },
     {
      "aoa_attached": false,
@@ -1160,7 +1160,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1680.495
+     "t_s": 1680.006
     },
     {
      "aoa_attached": false,
@@ -1184,13 +1184,13 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1720.006
+     "t_s": 1720.008
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1730.254
+     "t_s": 1730.006
     },
     {
      "aoa_attached": false,
@@ -1202,25 +1202,25 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1750.006
+     "t_s": 1750.32
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1760.006
+     "t_s": 1760.065
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1770.007
+     "t_s": 1770.006
     },
     {
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1780.425
+     "t_s": 1780.638
     },
     {
      "aoa_attached": false,
@@ -1238,7 +1238,7 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1810.006
+     "t_s": 1810.101
     },
     {
      "aoa_attached": false,
@@ -1250,28 +1250,22 @@
      "aoa_attached": false,
      "phone_attached": true,
      "readable": true,
-     "t_s": 1830.539
-    },
-    {
-     "aoa_attached": false,
-     "phone_attached": true,
-     "readable": true,
-     "t_s": 1840.006
+     "t_s": 1830.006
     }
    ],
-   "window_end_s": 1837.055,
-   "window_start_s": 36.011
+   "window_end_s": 1830.533,
+   "window_start_s": 30.201
   },
   "phone_power": {
    "after": {
-    "level": 79,
+    "level": 78,
     "status": 2,
-    "temperature_c": 31.2,
+    "temperature_c": 32.3,
     "usb_powered": true
    },
    "before": {
     "level": 79,
-    "status": 2,
+    "status": 4,
     "temperature_c": 31.5,
     "usb_powered": true
    }
@@ -1281,37 +1275,37 @@
  "measurement_coverage": {
   "cpu": {
    "baseline_valid": true,
-   "expected": 290,
-   "first_ns": 36010656321,
-   "last_ns": 1837054882406,
+   "expected": 298,
+   "first_ns": 30200550720,
+   "last_ns": 1830533232898,
    "max_gap_ns": 0,
-   "measured_interval_ns": 1801044226085,
+   "measured_interval_ns": 1800332682178,
    "missing": 0,
-   "valid": 290
+   "valid": 298
   },
   "decode": {
-   "begin_ns": 36024294847,
+   "begin_ns": 30206362400,
    "bytes": 0,
-   "count": 93952,
-   "first_ns": 36028640395,
-   "last_ns": 1837048107582,
-   "max_gap_ns": 149183491
+   "count": 94494,
+   "first_ns": 30211677133,
+   "last_ns": 1830519281840,
+   "max_gap_ns": 135372116
   },
   "ipc_consumption": {
-   "begin_ns": 36010656321,
-   "bytes": 76765170,
-   "count": 93952,
-   "first_ns": 36024128152,
-   "last_ns": 1837043652304,
-   "max_gap_ns": 149401452
+   "begin_ns": 30200550720,
+   "bytes": 87046756,
+   "count": 94495,
+   "first_ns": 30206297149,
+   "last_ns": 1830529670003,
+   "max_gap_ns": 134956996
   },
   "ipc_matches": {
-   "begin_ns": 36020029109,
+   "begin_ns": 30205832012,
    "bytes": 0,
-   "count": 93952,
-   "first_ns": 36024128152,
-   "last_ns": 1837043652304,
-   "max_gap_ns": 149401452
+   "count": 94495,
+   "first_ns": 30206297149,
+   "last_ns": 1830529670003,
+   "max_gap_ns": 134956996
   },
   "policy": "active-window-coverage/1",
   "quantiles": {
@@ -1321,30 +1315,30 @@
    "policy": "nearest-rank-last-4096-eligible-processing-order"
   },
   "rss": {
-   "expected": 291,
-   "first_ns": 36010656321,
-   "last_ns": 1837054882406,
-   "max_gap_ns": 6418141396,
+   "expected": 299,
+   "first_ns": 30200550720,
+   "last_ns": 1830533232898,
+   "max_gap_ns": 6188886562,
    "missing": 0,
-   "valid": 291
+   "valid": 299
   },
   "sampling": {
-   "count": 291,
-   "first_ns": 36010656321,
-   "last_ns": 1837054882406,
-   "max_gap_ns": 6418141396
+   "count": 299,
+   "first_ns": 30200550720,
+   "last_ns": 1830533232898,
+   "max_gap_ns": 6188886562
   },
   "thermal": {
-   "expected": 291,
-   "first_ns": 36010656321,
-   "last_ns": 1837054882406,
-   "max_gap_ns": 6418141396,
+   "expected": 299,
+   "first_ns": 30200550720,
+   "last_ns": 1830533232898,
+   "max_gap_ns": 6188886562,
    "missing": 0,
-   "valid": 291
+   "valid": 299
   },
   "window": {
-   "end_ns": 1837054882406,
-   "start_ns": 36010656321
+   "end_ns": 1830533232898,
+   "start_ns": 30200550720
   }
  },
  "measurement_origin": "live",
@@ -1376,10 +1370,10 @@
   "audio_latency_ms": {
    "budget_max": 300.0,
    "gated": true,
-   "note": "lifetime max write lateness; wireless limit 300 ms; proven peak 189.958 ms",
+   "note": "lifetime max write lateness; wireless limit 300 ms; proven peak 189.88 ms",
    "status": "PASS",
    "unit": "ms",
-   "value": 189.958455
+   "value": 189.879847
   },
   "audio_loss_sources": {
    "budget_max": 0.0,
@@ -1461,7 +1455,7 @@
    "op": "ge",
    "status": "PASS",
    "unit": "%",
-   "value": 99.99301072365814
+   "value": 99.9929789441001
   },
   "av_excursions": {
    "budget_max": 1,
@@ -1485,7 +1479,7 @@
    "note": "max |signed skew| in the active window; informational (the soak judges the excursion rate and the hard cap)",
    "status": "INFORMATIONAL",
    "unit": "ms",
-   "value": 23.46786
+   "value": 38.222421
   },
   "av_p99_abs_ms": {
    "budget_max": 50.0,
@@ -1493,7 +1487,7 @@
    "note": "nearest-rank p99 of |signed skew|",
    "status": "PASS",
    "unit": "ms",
-   "value": 16.529196
+   "value": 16.494391
   },
   "av_same_content": {
    "budget_max": 40.0,
@@ -1501,7 +1495,7 @@
    "note": "largest |mean signed skew minus mean role offset|",
    "status": "PASS",
    "unit": "ms",
-   "value": 18.632136027237355
+   "value": 19.19305062452107
   },
   "av_sync_ms": {
    "budget_max": null,
@@ -1509,7 +1503,7 @@
    "note": "run-cumulative max |skew| through the measurement cutoff; v3 gates the signed contract (av_window_mean_abs_ms, av_p99_abs_ms, av_excursions, av_hard_cap_pairs, av_coverage_pct) instead",
    "status": "INFORMATIONAL",
    "unit": "ms",
-   "value": 29.426678
+   "value": 54.863331
   },
   "av_window_mean_abs_ms": {
    "budget_max": 40.0,
@@ -1517,7 +1511,7 @@
    "note": "largest |mean signed skew| over every full 5 s window of the active window",
    "status": "PASS",
    "unit": "ms",
-   "value": 13.149417221374216
+   "value": 13.84913214785817
   },
   "decode_fps": {
    "budget_max": null,
@@ -1525,7 +1519,7 @@
    "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
    "status": "INFORMATIONAL",
    "unit": "fps",
-   "value": 52.16588439068238
+   "value": 52.4875420154142
   },
   "decode_frames": {
    "budget_max": null,
@@ -1533,7 +1527,7 @@
    "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
    "status": "INFORMATIONAL",
    "unit": "frames",
-   "value": 93952
+   "value": 94494
   },
   "decode_p50_ms": {
    "budget_max": null,
@@ -1541,7 +1535,7 @@
    "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
    "status": "INFORMATIONAL",
    "unit": "ms",
-   "value": 4.320617
+   "value": 4.318382
   },
   "decode_p95_ms": {
    "budget_max": null,
@@ -1549,14 +1543,14 @@
    "note": "informational only; p95 <=33 ms budget WITHDRAWN by task-9 owner sign-off",
    "status": "INFORMATIONAL",
    "unit": "ms",
-   "value": 5.386098
+   "value": 5.199602
   },
   "frame_drops": {
    "budget_max": null,
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "frames",
-   "value": 0
+   "value": 1
   },
   "helper_rss_mb": {
    "budget_max": 32.0,
@@ -1571,42 +1565,42 @@
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "ms",
-   "value": 5.092359
+   "value": 5.112782
   },
   "ipc_throughput_mbps": {
    "budget_max": null,
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "Mbps",
-   "value": 0.340982847826624
+   "value": 0.3868037463490777
   },
   "receiver_cpu_peak_pct_one_core": {
    "budget_max": null,
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "% of one core",
-   "value": 11.250720264385352
+   "value": 12.15553250056945
   },
   "receiver_cpu_sustained_pct_one_core": {
    "budget_max": 50.0,
    "gated": true,
    "status": "PASS",
    "unit": "% of one core",
-   "value": 10.155775041549013
+   "value": 9.974823085628172
   },
   "receiver_rss_mean_mb": {
    "budget_max": null,
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "MB",
-   "value": 28.327225622852232
+   "value": 28.02405152591973
   },
   "receiver_rss_peak_mb": {
    "budget_max": 250.0,
    "gated": true,
    "status": "PASS",
    "unit": "MB",
-   "value": 28.375
+   "value": 28.07421875
   },
   "rss_growth_pct": {
    "budget_max": 10.0,
@@ -1614,14 +1608,14 @@
    "op": "lt",
    "status": "PASS",
    "unit": "%",
-   "value": 1.3392857142857142
+   "value": 0.884334643458731
   },
   "thermal_peak_c": {
    "budget_max": null,
    "gated": false,
    "status": "INFORMATIONAL",
    "unit": "C",
-   "value": 58.062
+   "value": 59.375
   }
  },
  "mode": "wireless",
@@ -1632,7 +1626,7 @@
   "provenance equivalence is provisional; post-package equivalence is todo 43"
  ],
  "provenance": {
-  "build_artifact_digest": "360e3c968e96dd0dff848a5c409ca54f6fed5b408db647ba6da87ccf9b553cae",
+  "build_artifact_digest": "396566d87fffc86d4590311a6cf840ee0e116bc4b8ba5c58e11d05123a8ceb82",
   "configuration_digest": "5ef6440ffbc0b3eba7d5dc71e8848485e8696d54a2738b785639dae019eeb364",
   "dependency_versions": {
    "bluez": "5.72-0ubuntu5.8",
@@ -1643,7 +1637,7 @@
    "openssl": "3.0.13-0ubuntu3.18",
    "pipewire": "1.0.5-1ubuntu3.3",
    "qt6": "6.4.2+dfsg-21.1build5",
-   "source_commit": "363a2573b7d10c99950c9aba462d11768d6e5356",
+   "source_commit": "8db69a23591b09cb3d9e2f058fe075422e7d12f8",
    "wireplumber": "0.4.17-1ubuntu4.1"
   },
   "equivalence_status": "provisional",
@@ -1654,7 +1648,7 @@
     "name": "aa-system-helper.service"
    }
   ],
-  "source_digest": "0742081f5ae1be9afe9edb1954e3c5eb007f38fb70cc0fb9ae4061d8ead0f931",
+  "source_digest": "b49377cbf2b93fe50a99c8238af7ab3ad074a30c55c0663c57e2c52cdea72298",
   "target_hardware_state": {
    "cpufreq_governor": "schedutil",
    "kernel_release": "6.8.12-1029-tegra",
@@ -1667,8 +1661,8 @@
  "provenance_gaps": [],
  "qualification_status": "COMPLETE_LIVE",
  "run_status": {
-  "active_projection_seconds": 1801.044226085,
-  "audio_chunks": 42401,
+  "active_projection_seconds": 1800.332682178,
+  "audio_chunks": 42301,
   "concurrent_builds": [],
   "display_connected": true,
   "display_exit_code": 0,
@@ -1677,39 +1671,39 @@
   "projection_failure": null,
   "receiver_exit_code": 0,
   "receiver_stopped_by_collector": true,
-  "startup_ms": 22235,
-  "startup_wait_seconds": 36.010656321,
+  "startup_ms": 18717,
+  "startup_wait_seconds": 30.20055072,
   "terminal_errors": [],
-  "video_units": 94441
+  "video_units": 94861
  },
  "schema": "aa-projection-perf/4",
  "startup_basis": "harness_launch_to_active",
  "task": "32. Measure wired performance and two-hour soak",
  "thermal_state": {
-  "peak_c": 58.062,
+  "peak_c": 59.375,
   "zones": [
    {
-    "temp_c": 58.062,
+    "temp_c": 59.375,
     "zone": "thermal_zone0:cpu-thermal"
    },
    {
-    "temp_c": 57.375,
+    "temp_c": 58.625,
     "zone": "thermal_zone1:gpu-thermal"
    },
    {
-    "temp_c": 56.781,
+    "temp_c": 58.062,
     "zone": "thermal_zone2:soc0-thermal"
    },
    {
-    "temp_c": 57.218,
+    "temp_c": 58.437,
     "zone": "thermal_zone3:soc1-thermal"
    },
    {
-    "temp_c": 56.5,
+    "temp_c": 57.75,
     "zone": "thermal_zone4:soc2-thermal"
    },
    {
-    "temp_c": 58.031,
+    "temp_c": 59.375,
     "zone": "thermal_zone5:tj-thermal"
    }
   ]
@@ -1727,9 +1721,9 @@
  "violations": [],
  "workload": {
   "cleanup_failures": [],
-  "drags": 1183,
+  "drags": 1192,
   "kind": "moving-map",
-  "max_drag_gap_s": 1.773220384,
+  "max_drag_gap_s": 1.726264918,
   "media_relaunches": 0,
   "phone_failure": null,
   "stimulus_started": true
