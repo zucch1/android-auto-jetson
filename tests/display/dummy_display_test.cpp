@@ -5346,12 +5346,14 @@ public:
         auto connected = ControlBusClient::connect();
         if (!service || !connected) return false;
         client.emplace(std::move(connected.value()));
+        auto config = test_config(name);
+        config.clock = [this] { return now; };
         auto attached = DisplayController::attach(DisplayController::Deps{*client,
             [this](const aa::consumer::DecodeConfig& config) -> aa::core::Result<std::unique_ptr<DecodeSession>> {
                 opened.push_back({zero_copy, config.caps});
                 if (zero_copy) return std::unique_ptr<DecodeSession>(std::make_unique<DeferredOpenSession>(device, config));
                 return std::unique_ptr<DecodeSession>(std::make_unique<BackpressureSession>(software));
-            }, frames}, test_config(name));
+            }, frames}, std::move(config));
         if (!attached) return false;
         controller.emplace(std::move(attached.value()));
         if (managed) {
@@ -5372,10 +5374,11 @@ public:
         accept.join();
         return started && producer;
     }
-    [[nodiscard]] aa::core::Result<std::size_t> idr(VideoProfile caps) {
+    [[nodiscard]] aa::core::Result<std::size_t> idr(VideoProfile caps) { return send(caps, true); }
+    [[nodiscard]] aa::core::Result<std::size_t> send(VideoProfile caps, bool key) {
         ++frame;
         const std::vector<std::uint8_t> payload{0, 0, 1, 0x65, 0x11};
-        if (!producer->send_access_unit({frame, kTimestampBaseNs + frame * kFramePeriodNs, true, payload, caps})) {
+        if (!producer->send_access_unit({frame, kTimestampBaseNs + frame * kFramePeriodNs, key, payload, caps})) {
             return aa::Error{ErrorCode::transport_io};
         }
         return controller->pump(Milliseconds{1000});
@@ -5385,6 +5388,7 @@ public:
         bool zero_copy{};
         VideoProfile caps{};
     };
+    std::chrono::steady_clock::time_point now{std::chrono::steady_clock::now()};
     OwnedRuntime runtime{};
     std::unique_ptr<ServiceHarness> service{};
     std::optional<ControlBusClient> client{};
@@ -5411,7 +5415,6 @@ TEST(DummyDisplayContractRender, AZeroCopyFaultBeforeTheFirstPictureIsAFailedOpe
     EXPECT_EQ(failed.error().code(), ErrorCode::channel_decode_unavailable);
     // The projection and its video connection stay; nothing opens unasked.
     ASSERT_EQ(fixture.controller->state(), DisplayState::projecting);
-    EXPECT_TRUE(fixture.controller->decode_refused());
     EXPECT_EQ(fixture.device.closes, 1);
     ASSERT_TRUE(fixture.idr(kWide));
     EXPECT_EQ(fixture.opened.size(), 1U);
@@ -5425,7 +5428,6 @@ TEST(DummyDisplayContractRender, AZeroCopyFaultBeforeTheFirstPictureIsAFailedOpe
     EXPECT_FALSE(fixture.opened.back().zero_copy);
     EXPECT_EQ(fixture.opened.back().caps, kCaps);
     EXPECT_EQ(fixture.software.accepted.size(), 2U);
-    EXPECT_FALSE(fixture.controller->decode_refused());
     EXPECT_TRUE(fixture.controller->stop_projection());
 }
 
@@ -5438,7 +5440,6 @@ TEST(DummyDisplayContractRender, AZeroCopyFaultAfterAPictureStillStopsProjection
     fixture.device.fault = ErrorCode::channel_decode_failed;
     ASSERT_FALSE(fixture.idr(kWide));
     EXPECT_EQ(fixture.controller->state(), DisplayState::idle);
-    EXPECT_FALSE(fixture.controller->decode_refused());
 }
 
 TEST(DummyDisplayContractRender, AZeroCopyFaultThatNeedsARestartOrHasNoPlanStillStopsProjection) {
@@ -5449,7 +5450,6 @@ TEST(DummyDisplayContractRender, AZeroCopyFaultThatNeedsARestartOrHasNoPlanStill
         fixture.device.fault = managed ? ErrorCode::restart_required : ErrorCode::channel_decode_unavailable;
         ASSERT_FALSE(fixture.idr(kCaps));
         EXPECT_EQ(fixture.controller->state(), DisplayState::idle);
-        EXPECT_FALSE(fixture.controller->decode_refused());
     }
 }
 
@@ -5469,7 +5469,6 @@ TEST(DummyDisplayContractRender, ALiveSwitchToZeroCopyThatCannotOpenKeepsTheProj
     ASSERT_FALSE(fixture.idr(kCaps));
     ASSERT_EQ(fixture.opened.size(), 3U);
     EXPECT_EQ(fixture.controller->state(), DisplayState::projecting);
-    EXPECT_TRUE(fixture.controller->decode_refused());
 
     fixture.plan_zero_copy = false;
     static_cast<void>(fixture.controller->reopen_at_next_idr());
@@ -5479,18 +5478,103 @@ TEST(DummyDisplayContractRender, ALiveSwitchToZeroCopyThatCannotOpenKeepsTheProj
     EXPECT_TRUE(fixture.controller->stop_projection());
 }
 
-TEST(DummyDisplayContractRender, TheSoftwareFallbackReopensOnceAndOnlyAfterTheReceiverAccepts) {
-    SoftwareFallback fallback;
-    EXPECT_FALSE(fallback.take(true, false, true)); // nothing owed
-    fallback.owe();
-    EXPECT_FALSE(fallback.take(false, true, true)); // the report is retried
-    EXPECT_FALSE(fallback.take(true, false, false));
-    EXPECT_TRUE(fallback.take(true, false, true));
-    EXPECT_FALSE(fallback.take(true, false, true));
+TEST(DummyDisplayContractRender, AFailedOpenThatASwitchAlreadyReplacesIsNotReported) {
+    // The user applied another path before pump() saw the failure. Returning
+    // it would report the old plan's failure against the new path.
+    DeferredOpenFixture fixture;
+    ASSERT_TRUE(fixture.start("SupersededOpen"));
+    ASSERT_TRUE(fixture.idr(kWide));
+    fixture.plan_zero_copy = false;
+    static_cast<void>(fixture.controller->reopen_at_next_idr());
+    static_cast<void>(fixture.service->service->service().consume_idr_recovery_request());
+    fixture.device.fault = ErrorCode::channel_decode_unavailable;
+    const auto pumped = fixture.controller->pump(Milliseconds{0});
+    ASSERT_TRUE(pumped);
+    EXPECT_EQ(pumped.value(), 0U);
+    EXPECT_EQ(fixture.device.closes, 1);
+    ASSERT_EQ(fixture.controller->state(), DisplayState::projecting);
+    EXPECT_TRUE(fixture.service->service->service().consume_idr_recovery_request());
+
+    ASSERT_TRUE(fixture.idr(kCaps));
+    ASSERT_EQ(fixture.opened.size(), 2U);
+    EXPECT_FALSE(fixture.opened.back().zero_copy);
+    EXPECT_TRUE(fixture.controller->stop_projection());
+}
+
+TEST(DummyDisplayContractRender, AReopenWithoutADecoderKeepsAskingForAKeyframe) {
+    DeferredOpenFixture fixture;
+    ASSERT_TRUE(fixture.start("ReopenAsksAgain"));
+    fixture.device.fault = ErrorCode::channel_decode_unavailable;
+    ASSERT_FALSE(fixture.idr(kCaps));
+    auto& service = fixture.service->service->service();
+    fixture.now += std::chrono::seconds{10};
+    static_cast<void>(service.consume_idr_recovery_request());
+    ASSERT_TRUE(fixture.controller->pump(Milliseconds{0}));
+    EXPECT_FALSE(service.consume_idr_recovery_request()); // refused: nothing to open
+
+    fixture.plan_zero_copy = false;
+    ASSERT_TRUE(fixture.controller->reopen_at_next_idr());
+    EXPECT_TRUE(service.consume_idr_recovery_request());
+    // That keyframe never comes. Ask again at the coordinator's rate, with
+    // and without other video arriving.
+    ASSERT_TRUE(fixture.controller->pump(Milliseconds{0}));
+    EXPECT_FALSE(service.consume_idr_recovery_request());
+    fixture.now += aa::ipc::kIdrRequestMinInterval;
+    ASSERT_TRUE(fixture.controller->pump(Milliseconds{0}));
+    EXPECT_TRUE(service.consume_idr_recovery_request());
+    fixture.now += aa::ipc::kIdrRequestMinInterval;
+    ASSERT_FALSE(fixture.send(kCaps, false));
+    EXPECT_TRUE(service.consume_idr_recovery_request());
+
+    ASSERT_TRUE(fixture.idr(kCaps));
+    ASSERT_EQ(fixture.opened.size(), 2U);
+    fixture.now += std::chrono::seconds{10};
+    ASSERT_TRUE(fixture.controller->pump(Milliseconds{0}));
+    EXPECT_FALSE(service.consume_idr_recovery_request()); // open: no more requests
+    EXPECT_TRUE(fixture.controller->stop_projection());
+}
+
+TEST(DummyDisplayContractRender, ARefusalReportReopensOnceAndOnlyAfterTheReceiverAcceptsIt) {
+    constexpr std::uint64_t projection = 42;
+    VideoPathReportQueue::Clock::time_point now{std::chrono::seconds{100}};
+    const auto clock = [&] { return now; };
+    std::optional<ErrorCode> failure;
+    const auto send = [&](std::uint64_t, std::string_view, std::string_view) -> aa::core::Result<void> {
+        if (failure) return aa::Error{*failure};
+        return {};
+    };
+    const auto refuse = [&](VideoPathReportQueue& reports) {
+        return reports.update(projection, "", "runtime_missing", true);
+    };
+    VideoPathReportQueue reports;
+    ASSERT_TRUE(refuse(reports));
+    failure = ErrorCode::timeout;
+    ASSERT_FALSE(reports.flush(projection, clock, send));
+    EXPECT_FALSE(reports.take_reopen()); // the report is retried
+    failure.reset();
+    now += VideoPathReportQueue::kRetryInterval;
+    ASSERT_TRUE(reports.flush(projection, clock, send));
+    EXPECT_TRUE(reports.take_reopen());
+    EXPECT_FALSE(reports.take_reopen());
+
     // Rejected: the plan is still zero copy, so reopening would loop.
-    fallback.owe();
-    EXPECT_FALSE(fallback.take(false, false, true));
-    EXPECT_FALSE(fallback.take(true, false, true));
+    VideoPathReportQueue rejected;
+    ASSERT_TRUE(refuse(rejected));
+    failure = ErrorCode::session_illegal_transition;
+    ASSERT_FALSE(rejected.flush(projection, clock, send));
+    EXPECT_FALSE(rejected.take_reopen());
+    failure.reset();
+
+    // "Apply now" resets the queue. The old fallback must not reopen the
+    // decoder that the new path has just opened.
+    VideoPathReportQueue applied;
+    ASSERT_TRUE(refuse(applied));
+    applied.reset();
+    ASSERT_TRUE(applied.flush(projection, clock, send));
+    EXPECT_FALSE(applied.take_reopen());
+    ASSERT_TRUE(applied.update(projection, "software", ""));
+    ASSERT_TRUE(applied.flush(projection, clock, send));
+    EXPECT_FALSE(applied.take_reopen());
 }
 
 TEST(DummyDisplayContractRender, NegotiatedFrameDimensionsReplaceLegacyDisplaySize) {
