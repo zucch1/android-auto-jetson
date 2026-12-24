@@ -168,6 +168,36 @@ TEST(ZeroCopyDisplay, SessionsDeliverLeasedPicturesThroughTheDecodeSeam) {
     EXPECT_EQ(detached.size(), 1U);
 }
 
+// #487: the factory succeeds before the owner thread opens the device, so the
+// report has to tell the controller that a refusal can still follow.
+TEST(ZeroCopyDisplay, ADeviceThatCannotOpenFaultsAfterTheFactorySucceeded) {
+    auto decoder = std::make_shared<test::MockDecoder>(test::MockKnobs{.fail_open = true});
+    const auto value = runtime(decoder);
+    consumer::DecodeConfig config;
+    config.caps = protocol::VideoProfile{1280, 720, 30};
+    auto opened = decode_sessions(value, {}, {})(config);
+    ASSERT_TRUE(opened.has_value());
+    auto& session = *opened.value();
+    EXPECT_TRUE(session.report().deferred_open);
+    EXPECT_FALSE(session.report().worker_fault);
+    ipc::VideoAccessUnit unit;
+    unit.frame = 1;
+    unit.sequence = 1;
+    unit.timestamp_ns = 1000;
+    unit.payload = idr();
+    ASSERT_TRUE(session.submit(unit).has_value());
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!session.report().worker_fault && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(session.pump(core::Milliseconds{5}));
+    }
+    EXPECT_EQ(session.report().worker_fault, ErrorCode::channel_decode_unavailable);
+    EXPECT_TRUE(session.report().deferred_open);
+    EXPECT_EQ(session.report().frames_delivered, 0U);
+    session.close();
+    EXPECT_EQ(value.state->join_retired(5s), 0U);
+    EXPECT_FALSE(value.state->restart_required()); // software may follow in this process
+}
+
 TEST(ZeroCopyDisplay, ExpiredPictureReturnsItsUnusedBufferWithOneDisposition) {
     auto decoder = std::make_shared<test::MockDecoder>();
     const auto value = runtime(decoder);

@@ -120,6 +120,9 @@ struct DecodeReport final {
     std::optional<protocol::VideoCodec> codec{};
     // Worker watchdog/teardown fault, readable after close().
     std::optional<ErrorCode> worker_fault{};
+    // The session opens its device after open() returned (zero copy), so a
+    // worker_fault before the first shown picture is a failed open (#487).
+    bool deferred_open{};
     DecodeExecution execution{DecodeExecution::synchronous};
     // Present only for GPU upload. Immutable snapshots survive worker handoff.
     std::shared_ptr<const std::string> upload_error_detail{};

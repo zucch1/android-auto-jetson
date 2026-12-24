@@ -86,6 +86,24 @@ private:
     bool sealed_{};
 };
 
+// Automatic video's one move from a failed zero-copy open to software (#186,
+// #487). The receiver plans software only once it has accepted the refusal, so
+// a rejected report must not reopen: that would try zero copy again.
+class SoftwareFallback final {
+public:
+    void owe() noexcept { owed_ = true; }
+    void reset() noexcept { owed_ = false; }
+    // After each report flush. True once, when the decoder may reopen.
+    [[nodiscard]] bool take(bool sent, bool pending, bool projecting) noexcept {
+        if (!owed_ || pending || !projecting) return false;
+        owed_ = false;
+        return sent;
+    }
+
+private:
+    bool owed_{};
+};
+
 // Review of #366 rounds 5-6: the last report before a restart exit. The exit
 // itself never depends on the report: begin() arms a standalone timer that
 // exits at kDeadline, losing the receiver exits at once, and the pump only

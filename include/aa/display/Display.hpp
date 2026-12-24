@@ -166,6 +166,11 @@ public:
     [[nodiscard]] bool attached_to(const ipc::BusName& receiver) const noexcept;
     [[nodiscard]] std::uint64_t frames_presented() const noexcept;
     [[nodiscard]] bool helper_started() const noexcept;
+    // Projecting without a decoder because the planned one failed to open (with
+    // defer_decode_until_video). That includes a zero-copy decoder that faulted
+    // before it showed a picture (#487): pump() returns the fault, and the
+    // projection continues. reopen_at_next_idr() opens the next plan.
+    [[nodiscard]] bool decode_refused() const noexcept;
     // Zero report when no decode session is active. The reference is valid
     // until the next media-path release and is refreshed by decode pumping.
     [[nodiscard]] const consumer::DecodeReport& decode_report() const noexcept;

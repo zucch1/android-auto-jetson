@@ -581,13 +581,14 @@ int display_main(int argc, char** argv) {
     // Software may not take the larger automatic offer: the receiver is about
     // to replace that phone session with one it can sustain.
     bool software_waits_for_baseline = false;
-    bool fallback_reopen = false;
+    aa::display::SoftwareFallback software_fallback;
     bool fallback_shown = false;
     std::optional<std::string> zero_copy_support; // the probe's cause; empty: usable
     const auto report_path = [&](std::string_view actual, std::string_view cause) {
         if (!path_reports.update(video_projection, actual, cause)) return;
         if (actual.empty() && automatic_zero_copy && cause != "restart_required") {
-            fallback_reopen = fallback_shown = true;
+            software_fallback.owe();
+            fallback_shown = true;
             widget.set_error("Zero-copy video unavailable (" + std::string{cause} + "). Using software video.");
             static_cast<void>(telemetry.enqueue("{\"event\":\"video_path_fallback\",\"cause\":\"" +
                                                 std::string{cause} + "\"}"));
@@ -610,7 +611,8 @@ int display_main(int argc, char** argv) {
         planned_path.clear();
         recommended_path.clear();
         path_running = false;
-        automatic_zero_copy = software_waits_for_baseline = fallback_reopen = false;
+        automatic_zero_copy = software_waits_for_baseline = false;
+        software_fallback.reset();
     };
     const auto acquire_decode_plan = [&]() -> aa::core::Result<void> {
         auto fetched = client->get_video_settings();
@@ -1343,7 +1345,9 @@ int display_main(int argc, char** argv) {
                     if (path_running && code != aa::ErrorCode::ipc_consumer_rejected &&
                         code != aa::ErrorCode::channel_caps_unsupported) {
                         report_path({}, path_failure(code));
-                        if (automatic_zero_copy && client) {
+                        // A failed open keeps the projection and falls back by
+                        // the report above, as when the factory refuses (#487).
+                        if (automatic_zero_copy && client && !controller->decode_refused()) {
                             // A decoder fault also ends the projection, so the
                             // path report may not arrive. Later starts from
                             // this process use software.
@@ -1411,9 +1415,9 @@ int display_main(int argc, char** argv) {
                         return client->report_video_path(projection, path, cause, operator_path);
                     });
                 if (!sent) errors->report("report_video_path", sent.error().code());
-                if (fallback_reopen && !path_reports.pending() && state == DisplayState::projecting) {
+                if (software_fallback.take(sent.has_value(), path_reports.pending(),
+                                           state == DisplayState::projecting)) {
                     // The receiver now plans software: open it at the next IDR.
-                    fallback_reopen = false;
                     if (const auto reopened = controller->reopen_at_next_idr(); !reopened) {
                         errors->report("reopen_at_next_idr", reopened.error().code());
                     }

@@ -76,6 +76,7 @@ struct DisplayController::Impl final {
     DisplayState state{DisplayState::unavailable};
     core::ConsumerId consumer{};
     std::uint64_t frames_presented{0};
+    std::uint64_t presented_before_session{0};
     bool helper_started{false};
     bool eof{false};
     std::optional<ipc::VideoConsumer> video{};
@@ -177,6 +178,33 @@ struct DisplayController::Impl final {
         decode.backend = consumer::DecodeBackend::automatic;
         decode.on_frame = [this](const consumer::DecodedFrame& frame) { on_decoded(frame); };
         return decode_sessions(decode);
+    }
+
+    // The decoder failed to open under a managed plan. Keep audio and the
+    // phone session while the display shows the refusal. A different path
+    // needs a new user start or reopen_at_next_idr().
+    void refuse_decode() {
+        decode_refused = true;
+        reopen_requested = false;
+        drop_session();
+    }
+
+    void drop_session() {
+        if (!session) return;
+        deadlines.clear();
+        pending_unit.reset();
+        session->close();
+        session.reset();
+        frames.on_video_stream(0);
+    }
+
+    // A zero-copy session opens the decoder device on its own thread, after
+    // the factory returned. A fault before it showed a picture is a failed
+    // open (#487). An unresolved teardown still needs a restart.
+    [[nodiscard]] bool deferred_open_failed() const {
+        const auto& report = session->report();
+        return report.deferred_open && report.worker_fault != ErrorCode::restart_required && defer_decode &&
+               state == DisplayState::projecting && !eof && frames_presented == presented_before_session;
     }
 
     void release_media() noexcept {
@@ -305,6 +333,8 @@ bool DisplayController::helper_started() const noexcept {
     return impl_ && impl_->helper_started;
 }
 
+bool DisplayController::decode_refused() const noexcept { return impl_ && impl_->decode_refused; }
+
 const consumer::DecodeReport& DisplayController::decode_report() const noexcept {
     static const consumer::DecodeReport empty{};
     return impl_ && impl_->session ? impl_->session->report() : empty;
@@ -415,6 +445,14 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
     }
     const auto handle_worker_fault = [&] {
         if (impl_->session && impl_->session->report().worker_fault) {
+            if (impl_->deferred_open_failed()) {
+                if (impl_->reopen_requested) {
+                    impl_->drop_session(); // the replacement opens at the next IDR
+                } else {
+                    impl_->refuse_decode();
+                }
+                return;
+            }
             // A later Start must open a new owner and go through quarantine
             // admission. Release the faulted media even if the remote stop fails.
             impl_->release_media();
@@ -493,15 +531,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                     impl_->profile_reopen_pending = true;
                     impl_->observe_idr_recovery();
                 } else if (impl_->defer_decode) {
-                    // Keep audio and the phone session while the display shows
-                    // the refusal. A different path needs a new user start.
-                    impl_->decode_refused = true;
-                    impl_->reopen_requested = false;
-                    if (impl_->session) {
-                        impl_->session->close();
-                        impl_->session.reset();
-                        impl_->frames.on_video_stream(0);
-                    }
+                    impl_->refuse_decode();
                 }
                 return opened.error();
             }
@@ -518,6 +548,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                 }
             }
             impl_->session = std::move(opened.value());
+            impl_->presented_before_session = impl_->frames_presented;
             impl_->helper_started = true;
             impl_->begin_stream();
             impl_->active_caps = profile;
