@@ -936,9 +936,9 @@ by name.
 The worst case is the sum of those, 142 s on a signal. The script prints it
 with `--worst-case ACK APPEAR`, run locally. The launcher bounds the stop's
 ssh at that plus `REMOTE_STOP_SSH_MARGIN_S` (15 s: the 10 s connect timeout
-plus 5 s), so its limit is strictly larger (157 s). The chain's 480 s grace
+plus 5 s), so its limit is strictly larger (157 s). The chain's 560 s grace
 (`STOP_GRACE_S`) covers that 157 s remote stop plus up to 300 s of two-hour
-log export and SSH kill graces.
+log export, up to 60 s to move unexported logs out of RAM, and SSH kill graces.
 
 A media-stop attempt is a force-stop, a `pidof` that finds no player, and a
 second one `MEDIA_SETTLE_S` (2 s) later: an `am start` already delivered to
@@ -1192,6 +1192,25 @@ For every sample whose stall decision depended on receiver-logged evidence
 that exact evidence keyed by `t_ns` in `progress_evidence` so offline replay
 matches the live collector; older captures without `progress_evidence` remain
 loadable (falling back to `interference[*].logged_progress` when present).
+
+**Live logs stay in the target's RAM (#90).** A disk stall on the target used to
+block the display's log writer. The collector then saw no new A/V pairs and
+reported `media_stalled:av_pairs` for a healthy run. The launcher now puts the
+stage's logs in `/dev/shm/aa-perf-run-<random>-logs`, exports them after the
+stage and removes them. A log that goes silent is therefore still judged as
+media: the display hung, crashed or stopped painting, the receiver stopped
+sending, or the link died.
+
+- Before launch, `/dev/shm` must be a tmpfs and both its free space and the
+  target's available memory must hold 256 MiB plus 200 KiB per second of stage
+  (about 1.6 GiB for two hours, which writes about 0.6 GB). Otherwise the stage is
+  BLOCKED `live_log_ram_unavailable`.
+- If the export fails or the stop is unconfirmed, the launcher moves the logs to
+  `/tmp/aa-perf-run-<random>-logs` on the target and prints that path. If it
+  cannot reach the target, it says the logs may still hold RAM.
+- A target reboot during a stage loses that stage's logs.
+- A direct `aa_projection_collect.py` run logs to its `--state-dir`. Give it a
+  directory under `/dev/shm` and move it afterwards.
 
 ### Measurement cutoff and cleanup diagnostics
 

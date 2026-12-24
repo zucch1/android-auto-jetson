@@ -61,7 +61,14 @@ case "$cmd" in
         wait "$!"
         exit $? ;;
     "bash -s -- "*) eval "$cmd"; exit $? ;;
+    *"stat -f -c %T /dev/shm"*) printf '%s\n' "${FAKE_LIVE_RAM-tmpfs 4000000 6000000}"; exit 0 ;;
+    "if test -d "*"mv -T"*)
+        [[ "${FAKE_LOG_EXPORT:-}" != unreachable ]] || exit 255
+        state_dir="$(sed -n "s/.*--state-dir '\([^']*\)'.*/\1/p" "$SSH_LOG" | head -1)"
+        cmd="${cmd//"/tmp/${state_dir##*/}"/"$FAKE_REMOTE_MARKS/../target-disk-logs"}"
+        eval "${cmd//"$state_dir"/"$FAKE_REMOTE_MARKS/../target-logs"}"; exit $? ;;
     "test -d "*"printf 'end"*)
+        [[ "${FAKE_LOG_EXPORT:-}" != unreachable ]] || exit 255
         state_dir="$(sed -n "s/.*--state-dir '\([^']*\)'.*/\1/p" "$SSH_LOG" | head -1)"
         [[ -n "$state_dir" && "$cmd" == *"'$state_dir'"* ]] || exit 1
         target="$FAKE_REMOTE_MARKS/../target-logs"
@@ -245,7 +252,8 @@ def stop_launcher_mid_stage(mode: str, ack_seconds: str = "30", **extra_env: str
                     "receiver_log": receiver_log.read_text() if receiver_log.exists() else None,
                     "elapsed": time.monotonic() - started,
                     "logs": {f.name: f.read_text() for f in stage_logs.iterdir()},
-                    "target_logs_left": (root / "target-logs").exists(),
+                    "target_logs_left": (root / "target-disk-logs").exists(),
+                    "target_ram_held": (root / "target-logs").exists(),
                     "remote_alive": alive(remote_pid), "run_file": run_file,
                     "run_file_left": run_file is not None and Path(run_file).exists(),
                     "marks": sorted(path.name for path in marks.iterdir()),
@@ -421,6 +429,7 @@ def test_an_acknowledged_stop_relays_the_collectors_cleanup_failures() -> None:
     assert "the remote stop reported a failure (rc 1)" in seen["output"], seen["output"]
     assert not seen["remote_alive"] and seen["rc"] == 143, seen
     assert seen["target_logs_left"] and "stop unconfirmed" in seen["output"], seen
+    assert not seen["target_ram_held"], seen
     # A collector that acknowledges without any cleanup report is not clean either.
     seen = stop_launcher_mid_stage("clean", FAKE_REMOTE_NO_REPORT="1")
     assert "cleanup_not_reported" in seen["output"], seen["output"]
@@ -430,7 +439,7 @@ DIAGNOSTIC_OPTIONS = ("--diagnostic-timing", "--audio-max-unacked", "7", "--vide
 
 
 def finished_stage(root: Path, export: str = "", *, wireless: bool = False,
-                   pacing: bool = False) -> subprocess.Popen:
+                   pacing: bool = False, duration: str = "1s", **extra_env: str) -> subprocess.Popen:
     bin_dir = stubs(root)
     marks = root / "marks"
     marks.mkdir()
@@ -458,7 +467,8 @@ def finished_stage(root: Path, export: str = "", *, wireless: bool = False,
            "SSH_LOG": str(root / "ssh.log"), "FAKE_REMOTE": str(bin_dir / "fake-remote"),
            "FAKE_REMOTE_MARKS": str(marks), "FAKE_REMOTE_MODE": "finished",
            "FAKE_ADB_LOG": str(root / "adb.log"), "HASH_A": A, "HASH_B": B, "PHONE": PHONE,
-           "FAKE_LOG_EXPORT": export, "FAKE_LOCAL_LOG": str(root / "out-receiver.log")}
+           "FAKE_LOG_EXPORT": export, "FAKE_LOCAL_LOG": str(root / "out-receiver.log"),
+           **extra_env}
     launcher = LAUNCHER
     if export == "timeout":
         launcher = short_budget_launcher(root)
@@ -468,7 +478,7 @@ def finished_stage(root: Path, export: str = "", *, wireless: bool = False,
                                          "RUN_LOG_SSH_TIMEOUT_S=2\n"))
     return subprocess.Popen(
         ["bash", str(launcher), *transport_args, *(["--video-pacing"] if pacing else []),
-         "--duration", "1s",
+         "--duration", duration,
          "--out", str(root / "out.json"), "--media-uri", "file:///sdcard/Music/fixture.opus",
          "--media-component", "org.example.player/.Play", "--phone-serial", PHONE,
          "--drive-smoke", str(smoke_record)],
@@ -488,7 +498,9 @@ def test_a_failed_export_cannot_leave_a_previous_runs_sidecar() -> None:
             assert launcher.returncode == 3, output  # no capture from the fake collector
             assert message in output and "fake.local:/tmp/aa-perf-run-" in output, output
             assert not sidecar.exists() and not list(root.glob("out-receiver.log.*")), output
-            assert (root / "target-logs" / "display.log").exists(), output
+            # Kept on the target's disk, no longer in its RAM.
+            assert (root / "target-disk-logs" / "display.log").exists(), output
+            assert not (root / "target-logs").exists(), output
             if export == "missing":
                 logs, = root.glob("out-*-logs")
                 assert {f.name: f.read_text() for f in logs.iterdir()} == {
@@ -516,7 +528,35 @@ def test_a_retirement_failure_is_reported_after_the_local_save() -> None:
             output, _ = launcher.communicate(timeout=20)
         assert "target log removal unconfirmed (rc 10)" in output, output
         assert "fake.local:/tmp/aa-perf-run-" in output, output
-        assert (root / "target-logs" / "receiver.log").read_bytes() == (root / "out-receiver.log").read_bytes()
+        assert (root / "target-disk-logs" / "receiver.log").read_bytes() == (root / "out-receiver.log").read_bytes()
+        assert not (root / "target-logs").exists(), output
+
+
+def test_live_logs_go_to_ram_and_an_unreachable_target_is_reported() -> None:
+    with tempfile.TemporaryDirectory(prefix="remote-log-ram-") as directory:
+        root = Path(directory)
+        with finished_stage(root, "unreachable") as launcher:
+            output, _ = launcher.communicate(timeout=20)
+        command = next(line for line in (root / "ssh.log").read_text().splitlines() if "python3 -" in line)
+        assert "--state-dir '/dev/shm/aa-perf-run-" in command, command
+        assert "target logs may still hold RAM: move or remove fake.local:/dev/shm/aa-perf-run-" in output, output
+        assert (root / "target-logs" / "receiver.log").exists(), output
+
+
+def test_a_stage_without_ram_for_its_logs_is_blocked_before_launch() -> None:
+    # Two hours need 262144 + 7200 * 200 = 1702144 KiB, both free in the tmpfs
+    # and available as memory. An unreadable answer is not enough RAM.
+    for ram, blocked in (("tmpfs 1702143 9000000", True), ("tmpfs 9000000 1702143", True),
+                         ("ext2/ext3 9000000 9000000", True), ("", True), ("tmpfs  9000000", True),
+                         ("tmpfs 1702144 1702144", False)):
+        with tempfile.TemporaryDirectory(prefix="remote-log-space-") as directory:
+            root = Path(directory)
+            with finished_stage(root, duration="2h", FAKE_LIVE_RAM=ram) as launcher:
+                output, _ = launcher.communicate(timeout=20)
+            started = "python3 -" in (root / "ssh.log").read_text()
+            assert launcher.returncode == 3 and started is not blocked, (ram, output)
+            reason = json.loads((root / "out.json").read_text())["blocked_on"]
+            assert (reason == "live_log_ram_unavailable") is blocked, (ram, reason)
 
 
 def test_a_stop_during_log_export_is_latched_until_cleanup_finishes() -> None:
@@ -1200,6 +1240,8 @@ if __name__ == "__main__":
             "test_a_failed_export_cannot_leave_a_previous_runs_sidecar",
             "test_a_retirement_failure_is_reported_after_the_local_save",
             "test_all_standalone_logs_are_saved_before_target_retirement",
+            "test_live_logs_go_to_ram_and_an_unreachable_target_is_reported",
+            "test_a_stage_without_ram_for_its_logs_is_blocked_before_launch",
             "test_a_stop_during_log_export_is_latched_until_cleanup_finishes",
             "test_diagnostic_options_reach_the_wireless_collector",
             "test_each_diagnostic_option_requires_a_live_wireless_stage",

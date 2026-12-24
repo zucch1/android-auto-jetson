@@ -1859,6 +1859,7 @@ case "$*" in
                        exit 2
                    fi
                    exit 1 ;;
+    *"stat -f -c %T /dev/shm"*) printf 'tmpfs 4000000 6000000\\n'; exit 0 ;;
     *sha256sum*aa-wired-receiver*) printf '%s  r\\n' {A}; exit 0 ;;
     *sha256sum*aa-dummy-display*) [ -n "${{FAIL_DISPLAY_HASH:-}}" ] && exit 1
                                   printf '%s  d\\n' {B}; exit 0 ;;

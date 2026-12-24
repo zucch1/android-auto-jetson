@@ -520,6 +520,7 @@ printf '%s\\n' "$*" >> {str(log)!r}
 command_line="$*"
 case "$command_line" in
     *"bash -s -- "*) eval "${{@: -1}}"; exit $? ;;  # the remote stop, run on this "target"
+    *"stat -f -c %T /dev/shm"*) printf 'tmpfs 4000000 6000000\\n'; exit 0 ;;
     *CMakeCache*) [ -n "${{STUB_CACHE:-}}" ] && [ -f "$STUB_CACHE" ] && exit 0 || exit 1 ;;
     *"python3 -"*) [ -n "${{STUB_CAPTURE:-}}" ] || exit 1
                    cat "$STUB_CAPTURE"
