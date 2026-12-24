@@ -41,8 +41,8 @@ std::string_view LiveApply::state_name(State state, bool restart) noexcept {
 
 bool LiveApply::needs_restart(std::optional<Viewport> viewport) const {
     if (video_.requested_profile() != video_.session_profile()) return true;
-    // `automatic` offers 1080p60 only for the zero-copy path, so a path switch
-    // can change the offer too (#186).
+    // 1080p60 is offered only for the paths the display reported (#186, #483),
+    // so a path switch can change the offer too.
     if (video_.automatic_offer_stale()) return true;
     if (runtime_pending()) return true;
     // A content margin request the running session cannot take live (the
@@ -351,6 +351,11 @@ LiveApply::Reply LiveApply::apply(std::optional<Viewport> viewport, bool project
             // `automatic` resolves differently now: chosen again after a
             // fallback, or the display's support report changed.
             start_path_attempt();
+        } else if (path_.state != State::in_progress && !video_.effective_path().empty() &&
+                   !video_.path_overridden() && video_.offer_plan_stale()) {
+            // nvdec_cpu keeps running; only its offer changes, with the
+            // session restart needs_restart() asks for below.
+            video_.switch_path_now(/*keep_effective=*/true);
         }
     }
     bool waits_for_session = false;
@@ -511,9 +516,9 @@ void LiveApply::link_advertised(std::optional<config::ScreenInsets> content,
 
 void LiveApply::tick(std::optional<Viewport> viewport, Clock::time_point now) {
     flush_discovery();
-    // `automatic` fell back to software under a phone session that was offered
-    // 1080p60: replace that session, with or without a batch. Retried until
-    // the transport takes the request.
+    // The path failed to open under a phone session that was offered 1080p60:
+    // replace that session, with or without a batch. Retried until the
+    // transport takes the request.
     if (video_.fell_back() && video_.automatic_offer_stale() &&
         fallback_generation_ != video_.phone_generation() && ports_.restart && ports_.restart()) {
         fallback_generation_ = video_.phone_generation();

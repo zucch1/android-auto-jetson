@@ -55,6 +55,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <thread>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -998,13 +999,16 @@ TEST(WirelessAudioRuntime, ManagedNamedStartRetriesPendingBaselineAndKeepsGrant)
     ASSERT_EQ(f.runtime_exit.load(), 0);
 }
 
-// #186: over Wi-Fi the phone is offered 1080p60 first when the display has
-// reported a usable zero-copy path, and the baseline alone when it has not.
-TEST(WirelessAudioRuntime, AutomaticOffers1080p60FirstForAZeroCopyDisplay) {
-    for (const auto* cause : {"", "not_built"}) {
+// #186, #483: over Wi-Fi the phone is offered 1080p60 first when the display
+// has reported the path it uses usable, and the baseline alone when it has not.
+TEST(WirelessAudioRuntime, AutomaticOffers1080p60FirstForAReportedHardwarePath) {
+    for (const auto& [saved, reported, cause] : {std::tuple{"automatic", "gpu_zero_copy", ""},
+                                                 std::tuple{"automatic", "gpu_zero_copy", "not_built"},
+                                                 std::tuple{"nvdec_cpu", "nvdec_cpu", ""}}) {
         RuntimeFixture f;
         f.video_settings.emplace(f.dir.path / "video-settings", aa::config::default_video_profiles(), false);
-        ASSERT_TRUE(f.video_settings->report_support(ipc::kZeroCopyVideo, cause));
+        ASSERT_TRUE(f.video_settings->set_path(saved));
+        ASSERT_TRUE(f.video_settings->report_support(reported, cause));
         ASSERT_NO_FATAL_FAILURE(f.start());
         ASSERT_TRUE(f.backend->wait_authorized(1));
         auto phone = PhonePeer::connect(f.port);
@@ -1012,7 +1016,7 @@ TEST(WirelessAudioRuntime, AutomaticOffers1080p60FirstForAZeroCopyDisplay) {
         ASSERT_NO_FATAL_FAILURE(phone.value()->handshake_and_open_av());
         auto expected = aa::config::default_video_profiles();
         if (*cause == '\0') expected.insert(expected.begin(), aa::config::kZeroCopyVideoProfile);
-        EXPECT_EQ(phone.value()->offered_video, expected) << cause;
+        EXPECT_EQ(phone.value()->offered_video, expected) << reported << cause;
         EXPECT_TRUE(f.consumer_client->stop_projection());
         phone.value()->close();
         EXPECT_EQ(f.stop_and_join(), 0);

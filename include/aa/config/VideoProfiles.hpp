@@ -65,7 +65,8 @@ inline constexpr protocol::VideoProfile kFallbackVideoProfile{
     1280, 720, 30, protocol::VideoCodec::h264};
 
 // What the packaged receiver's `automatic` offers first when the display has
-// reported a usable zero-copy path (owner decision 2026-12-11, #186).
+// reported a usable zero-copy path (owner decision 2026-12-11, #186), or a
+// usable nvdec_cpu path that is chosen explicitly (#483).
 inline constexpr protocol::VideoProfile kZeroCopyVideoProfile{
     1920, 1080, 60, protocol::VideoCodec::h264};
 

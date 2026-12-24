@@ -499,9 +499,13 @@ TEST(ManagedWiredWorker, LaunchCarriesTheAutomaticOffer) {
     }
     ASSERT_EQ(::chmod(worker_script.c_str(), 0700), 0);
     const std::string baseline = "1280x720@30:h264,800x480@30:h264\n--exact-video-profiles\n";
-    for (const std::string cause : {"", "runtime_missing"}) {
+    using Case = std::array<std::string, 3>;  // saved path, reported path, cause
+    for (const auto& [saved, reported, cause] : {Case{"automatic", "gpu_zero_copy", ""},
+                                                 Case{"automatic", "gpu_zero_copy", "runtime_missing"},
+                                                 Case{"nvdec_cpu", "nvdec_cpu", ""}}) {
         aa::ipc::VideoSettings video{scratch.path / "video-settings", aa::config::default_video_profiles(), false};
-        ASSERT_TRUE(video.report_support(aa::ipc::kZeroCopyVideo, cause));
+        ASSERT_TRUE(video.set_path(saved));
+        ASSERT_TRUE(video.report_support(reported, cause));
         video.begin_projection();
         wr::WiredWorker worker;
         ASSERT_TRUE(worker.start(worker_script, {{17}, "1-2.3"}, scratch.path / "store",
