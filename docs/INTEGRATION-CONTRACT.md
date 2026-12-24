@@ -256,7 +256,7 @@ Since `1.26.0` (#483) a display that decodes in hardware but cannot draw with ze
 - **No retry loop.** After a failure `nvdec_cpu` keeps the baseline offer, across registrations and whatever the display reports, until `SetVideoPath` succeeds or the receiver restarts. Saving `nvdec_cpu` again and calling `ApplySettingsNow` offers 1080p60 again. When the decoder is already running, only the phone session restarts, and the path is not reported again as `switching`.
 - **`automatic.cause`** covers `gpu_zero_copy` only. While `nvdec_cpu` projects without 1080p60 after a failure, the reason is in `path.cause`.
 
-The reference display never reports `nvdec_cpu`. It has no quick probe that shows it can keep up. No live run with a phone has used this offer yet.
+The reference display never reports `nvdec_cpu`. It has no quick probe that shows it can keep up. The offer, the one restart after a failed open and choosing the path again were checked live with an A26 over USB and Wi-Fi on 2026-12-24, with the reference display made to report for the test. Measure your own display before it reports this path: the reference display narrowly missed one A/V limit in a 30-minute run at 1080p60 (#493).
 
 ### Content margins
 

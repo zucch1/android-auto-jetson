@@ -876,7 +876,8 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
     with the cause. So does a failure to open, which also replaces a phone session that was offered 1080p60.
     [Automatic video](INTEGRATION-CONTRACT.md#automatic-video) has the rules.
   - **`nvdec_cpu` is not `automatic`.** A display that reports it usable and has it chosen explicitly gets the same
-    1080p60 offer (#483), but `automatic` never plans it. No live run has used that offer.
+    1080p60 offer (#483), but `automatic` never plans it. It works live with an A26, but the reference display's
+    `nvdec_cpu` path is not qualified at 1080p60 (#493).
   - **Not run at the time of the decision.** None of these is claimed as passed: any live 1080p60 phone run, on USB
     or Wi-Fi (A/V, 1800 s and 7200 s soaks included); the synthetic gates and targets of §16; and the real-scene
     gates below.
