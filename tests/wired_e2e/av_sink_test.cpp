@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "control_fixture.hpp"
 
+#include <aa/protocol/InputReport.hpp>
+
 namespace {
 namespace p = aa::protocol;
 namespace tr = aa::transport;
@@ -140,6 +142,92 @@ TEST_F(WiredAvSink, VideoFocusGatesInputWithoutChangingServiceOpenControl) {
     ASSERT_TRUE(service(99, p::encode(p::VideoFocusRequest{p::VideoFocusMode::projected}).value()));
     ASSERT_TRUE(session.submit_input(aa::ipc::KeyEvent{66, false}));
     expect_ping();
+}
+
+// Every touch is checked as the bytes sent to the phone, against a report
+// encoded straight from the expected stream pixels.
+class WiredTouch : public WiredAvSink {
+protected:
+    // Offer order: 1080p, 720p, 480p.
+    void open(aa::app::WiredSession& owner) {
+        auto descriptors = wiredtest::golden_services();
+        descriptors[0].configuration =
+            p::VideoConfiguration{{{1920, 1080, 60}, {1280, 720, 30}, {800, 480, 30}}};
+        ASSERT_TRUE(owner.configure(std::move(descriptors)));
+        ASSERT_TRUE(owner.register_av_sink(p::ChannelRole::video, video));
+        link(owner);
+    }
+
+    void link(aa::app::WiredSession& owner) {
+        owner.attach_transport(&transport);
+        auto owned = std::make_unique<wiredtest::FakeHandshakeCipher>();
+        cipher = owned.get();
+        owner.attach_cipher(std::move(owned));
+        wiredtest::walk_auth(owner, transport);
+        ASSERT_TRUE(owner.authenticated());
+        ASSERT_TRUE(owner.announce_services());
+    }
+
+    void setup(aa::app::WiredSession& owner) {
+        ASSERT_TRUE(service_on(owner, 99, p::encode(p::AvSinkSetup{p::AvSinkCodec::h264}).value()));
+    }
+
+    void start(aa::app::WiredSession& owner, std::int32_t id, std::uint32_t profile) {
+        ASSERT_TRUE(service_on(owner, 99, p::encode(p::AvSinkStart{id, profile}).value()));
+    }
+
+    void expect_touch(aa::app::WiredSession& owner, aa::ipc::TouchEvent in, std::uint32_t x,
+                      std::uint32_t y) {
+        ASSERT_TRUE(owner.submit_input(in));
+        reply(101, p::encode_input_report(aa::input::NormalizedTouch{x, y, 0, in.action},
+                                          static_cast<std::uint64_t>(clock.now().count)).value());
+    }
+
+    void expect_refused(aa::app::WiredSession& owner) {
+        for (const auto action : {aa::ipc::TouchAction::down, aa::ipc::TouchAction::move,
+                                  aa::ipc::TouchAction::up}) {
+            const auto before = transport.sent_count();
+            EXPECT_FALSE(owner.submit_input(aa::ipc::TouchEvent{30, 382, action}));
+            EXPECT_EQ(transport.sent_count(), before);
+        }
+    }
+};
+
+TEST_F(WiredTouch, FollowsTheRunningStreamOnBothLinks) {
+    using aa::ipc::TouchAction;
+    for (const auto kind : {aa::session::LinkKind::wired, aa::session::LinkKind::wireless}) {
+        SCOPED_TRACE(static_cast<int>(kind));
+        aa::app::WiredSessionConfig config;
+        config.lifecycle.link = kind;
+        aa::app::WiredSession owner{{trust, clock, diagnostics}, config};
+        ASSERT_NO_FATAL_FAILURE(open(owner));
+        ASSERT_NO_FATAL_FAILURE(setup(owner));
+        expect_refused(owner); // focus is granted, but no size is selected yet
+        ASSERT_TRUE(owner.submit_input(aa::ipc::KeyEvent{66, true}));
+
+        start(owner, 1, 0);
+        expect_touch(owner, {30, 382, TouchAction::down}, 45, 573);
+        expect_touch(owner, {640, 360, TouchAction::move}, 960, 540);
+        expect_touch(owner, {1279, 719, TouchAction::up}, 1918, 1078);
+        expect_touch(owner, {5000, 5000, TouchAction::up}, 1918, 1078);
+
+        ASSERT_TRUE(service_on(owner, 99, p::encode(p::AvSinkStop{}).value()));
+        expect_refused(owner); // the stopped stream's size must not be used
+        start(owner, 2, 1);
+        expect_touch(owner, {30, 382, TouchAction::down}, 30, 382);
+        expect_touch(owner, {1279, 719, TouchAction::up}, 1279, 719);
+
+        start(owner, 3, 2); // a new selection with no stop in between
+        expect_touch(owner, {30, 382, TouchAction::down}, 18, 254);
+        expect_touch(owner, {1279, 719, TouchAction::up}, 799, 479);
+
+        ASSERT_NO_FATAL_FAILURE(link(owner));
+        expect_refused(owner);
+        ASSERT_NO_FATAL_FAILURE(setup(owner));
+        expect_refused(owner);
+        start(owner, 1, 0);
+        expect_touch(owner, {30, 382, TouchAction::down}, 45, 573);
+    }
 }
 
 TEST_F(WiredAvSink, RediscoveryBothPathsAndServiceCloseResetWithoutLosingRegistrations) {

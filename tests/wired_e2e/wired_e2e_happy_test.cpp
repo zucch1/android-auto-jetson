@@ -150,12 +150,15 @@ TEST(WiredE2eHappy, ApprovedPhoneReachesActiveProjection) {
 
     // Input: display events flow to the phone through the session transport.
     const auto before_input = transport.sent_count();
-    ASSERT_TRUE(
-        session.submit_input(ipc::InputEvent{ipc::TouchEvent{10, 20, ipc::TouchAction::down}})
-            .has_value());
+    // This session's raw video sink never selects a stream size, so a touch has
+    // no picture to be scaled to and is refused (#486; see av_sink_test.cpp).
+    const auto touch =
+        session.submit_input(ipc::InputEvent{ipc::TouchEvent{10, 20, ipc::TouchAction::down}});
+    ASSERT_FALSE(touch.has_value());
+    EXPECT_EQ(touch.error().code(), aa::ErrorCode::session_illegal_transition);
     ASSERT_TRUE(session.submit_input(ipc::InputEvent{ipc::KeyEvent{66, true}}).has_value());
-    EXPECT_EQ(transport.sent_count(), before_input + 2);
-    EXPECT_EQ(session.input_sends(), 2U);
+    EXPECT_EQ(transport.sent_count(), before_input + 1);
+    EXPECT_EQ(session.input_sends(), 1U);
 
     auto input_frame = tr::decode_frame(transport.last_sent());
     ASSERT_TRUE(input_frame.has_value());
@@ -180,7 +183,7 @@ TEST(WiredE2eHappy, ApprovedPhoneReachesActiveProjection) {
     auto gated = session.submit_input(ipc::InputEvent{ipc::KeyEvent{9999, true}});
     ASSERT_FALSE(gated.has_value());
     EXPECT_EQ(gated.error().code(), aa::ErrorCode::channel_unsupported_capability);
-    EXPECT_EQ(transport.sent_count(), before_input + 2);
+    EXPECT_EQ(transport.sent_count(), before_input + 1);
 
     // Diagnostics emitted along the path, redacted (no raw identity).
     EXPECT_GE(session.diagnostics_emitted(), 4U);

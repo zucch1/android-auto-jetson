@@ -26,7 +26,12 @@ namespace aa::ipc {
 //
 // Threading: caller-driven; one thread at a time per instance. Declared
 // contract signals are parked during method exchanges and drained by
-// wait_signal(), so interleaved signals are never lost.
+// wait_signal(), so interleaved signals are never lost. The local parked-signal
+// queue is bounded (1024 entries); if fewer than 512 slots remain (the maximum
+// one method exchange can park), method calls refuse before sending anything
+// with ErrorCode::transport_queue_full (distinct from the receiver's own
+// Error.QueueFull -> ErrorCode::ipc_queue_full) so no call executes on the
+// receiver and no signal is dropped. Drain via wait_signal() and retry.
 class ControlBusClient final {
 public:
     // One declared contract signal as received on the wire (the six members
@@ -143,7 +148,7 @@ public:
     [[nodiscard]] core::Result<std::vector<std::map<std::string, std::string>>> list_video_options();
     [[nodiscard]] core::Result<void> report_video_path(std::uint64_t projection, std::string_view effective,
                                                        std::string_view cause, bool operator_override);
-    // 1.24.0 (video.support): whether this display can run `path`
+    // 1.25.0 (video.support): whether this display can run `path`
     // (gpu_zero_copy), before StartProjection. An empty cause means usable.
     [[nodiscard]] core::Result<void> report_video_support(std::string_view path, std::string_view cause);
     [[nodiscard]] core::Result<void> set_projection_mode(std::string_view mode);

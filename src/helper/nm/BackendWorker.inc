@@ -2,7 +2,10 @@
     void run() {
         std::uint64_t attempted = 0;
         std::uint64_t observed_generation = 0;
+        // Commands and D-Bus calls for a held AP run on these two clocks, not on every sweep (#481).
+        constexpr auto health_period = std::chrono::milliseconds(500);
         auto next_regulatory = Clock::now();
+        auto next_health = Clock::now();
         auto next_revoke = Clock::now();
         for (;;) {
             std::shared_ptr<BaselineJob> baseline;
@@ -65,6 +68,8 @@
                     }
                     connection->collection_deadline({});
                 }
+                // A failed collection may mean a lost AP: check below, in this same pass.
+                if (!result) next_health = Clock::now();
                 job->result.set_value(std::move(result));
             }
             std::shared_ptr<FenceJob> fence;
@@ -88,6 +93,8 @@
                     }
                 }
                 connection->collection_deadline({});
+                // The fence has just made every periodic check except the regulatory one.
+                if (sent) next_health = Clock::now() + health_period;
                 fence->result.set_value(sent);
             }
             if (baseline && (request || pending_revocation)) finish_baseline({ApBaseline::pending, {}});
@@ -132,10 +139,15 @@
             }
             State observed;
             { const std::lock_guard lock{mutex}; observed = state; }
+            const bool regulatory_due = Clock::now() >= next_regulatory;
+            if (observed == State::active && !regulatory_due && Clock::now() < next_health) continue;
             bool regulatory_ok = true;
-            if (observed == State::active && Clock::now() >= next_regulatory) {
-                regulatory_ok = eligible(policy, *commands);
-                next_regulatory = Clock::now() + std::chrono::seconds(1);
+            if (observed == State::active) {
+                next_health = Clock::now() + health_period;
+                if (regulatory_due) {
+                    regulatory_ok = eligible(policy, *commands);
+                    next_regulatory = Clock::now() + std::chrono::seconds(1);
+                }
             }
             if (observed == State::active && (!regulatory_ok || !connection->healthy() || !connection->active() ||
                 !actual_channel(policy, *commands))) {

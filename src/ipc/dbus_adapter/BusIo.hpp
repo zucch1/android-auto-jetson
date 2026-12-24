@@ -40,7 +40,32 @@ inline int remaining(Deadline until) {
     // descriptors and would sleep for the whole timeout instead.
     if (fd < 0) return Error{ErrorCode::transport_closed};
     while (filled < out.size()) {
-        if (std::chrono::steady_clock::now() >= until) return Error{ErrorCode::timeout};
+        // Consume any bytes already buffered in the kernel socket before
+        // checking the deadline: after a process pause (SIGSTOP/SIGCONT), the
+        // rest of a frame may already be readable even though `until` elapsed.
+        // At most one non-blocking recv runs once `until` has passed, so a
+        // trickling peer with data always available still hits timeout in
+        // bounded time.
+        const bool expired = std::chrono::steady_clock::now() >= until;
+        const ssize_t count = ::recv(fd, out.data() + filled, out.size() - filled, MSG_DONTWAIT);
+        if (count > 0) {
+            filled += static_cast<std::size_t>(count);
+            if (filled_out != nullptr) *filled_out = filled;
+            if (filled == out.size()) return {};
+            if (expired) return Error{ErrorCode::timeout};
+            continue;
+        }
+        if (count == 0) {
+            return Error{ErrorCode::transport_closed};
+        }
+        if (errno == EINTR) {
+            if (expired) return Error{ErrorCode::timeout};
+            continue;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            return Error{errno == ECONNRESET ? ErrorCode::transport_closed : ErrorCode::transport_io};
+        }
+        if (expired) return Error{ErrorCode::timeout};
         ::pollfd descriptor{fd, POLLIN, 0};
         const int ready = ::poll(&descriptor, 1, remaining(until));
         if (ready < 0) {
@@ -52,18 +77,6 @@ inline int remaining(Deadline until) {
         if (ready == 0) {
             return Error{ErrorCode::transport_io};
         }
-        const ssize_t count = ::recv(fd, out.data() + filled, out.size() - filled, MSG_DONTWAIT);
-        if (count < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                continue;
-            }
-            return Error{errno == ECONNRESET ? ErrorCode::transport_closed : ErrorCode::transport_io};
-        }
-        if (count == 0) {
-            return Error{ErrorCode::transport_closed};
-        }
-        filled += static_cast<std::size_t>(count);
-        if (filled_out != nullptr) *filled_out = filled;
     }
     return {};
 }
@@ -88,8 +101,11 @@ inline int remaining(Deadline until) {
     return {};
 }
 
-[[nodiscard]] inline core::Result<void> write_full(int fd, std::span<const std::uint8_t> data, Deadline until = deadline()) {
+[[nodiscard]] inline core::Result<void> write_full(int fd, std::span<const std::uint8_t> data,
+                                                   Deadline until = deadline(),
+                                                   std::size_t* sent_out = nullptr) {
     std::size_t sent = 0;
+    if (sent_out != nullptr) *sent_out = 0;
     if (fd < 0) return Error{ErrorCode::transport_closed};
     while (sent < data.size()) {
         if (std::chrono::steady_clock::now() >= until) return Error{ErrorCode::timeout};
@@ -105,7 +121,7 @@ inline int remaining(Deadline until) {
             return Error{ErrorCode::transport_io};
         }
         const ssize_t count =
-             ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
+            ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (count < 0) {
             if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
@@ -114,6 +130,7 @@ inline int remaining(Deadline until) {
                                                                : ErrorCode::transport_io};
         }
         sent += static_cast<std::size_t>(count);
+        if (sent_out != nullptr) *sent_out = sent;
     }
     return {};
 }

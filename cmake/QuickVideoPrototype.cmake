@@ -22,7 +22,9 @@ target_link_libraries(aa_quick_video_prototype_test PRIVATE
 
 # Route A's zero-copy node (docs/gpu-video.md §5), where the EGL import builds.
 if(TARGET aa_gpu_import)
-    target_sources(aa_quick_video PRIVATE src/display/quick_video/qt_adapter/ZeroCopyNode.cpp)
+    target_sources(aa_quick_video PRIVATE
+        src/display/quick_video/qt_adapter/PassGate.cpp
+        src/display/quick_video/qt_adapter/ZeroCopyNode.cpp)
     target_link_libraries(aa_quick_video PUBLIC aa_gpu_import)
     target_compile_definitions(aa_quick_video PUBLIC AA_QUICK_VIDEO_ZERO_COPY=1)
 endif()

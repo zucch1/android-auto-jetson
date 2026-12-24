@@ -202,7 +202,9 @@ class WiredSession final {
 
     // ---- Input (task 26) ----
     // Capability-gate one display input event and forward the normalized event
-    // onto the input service channel over the transport.
+    // onto the input service channel over the transport. Touches are scaled to
+    // the running video stream's size, and refused (session_illegal_transition)
+    // while no stream is running. Both receivers send all input through here.
     [[nodiscard]] core::Result<void> submit_input(const ipc::InputEvent &event);
 
     // One encrypted SPECIFIC payload on the role's service channel. Refused

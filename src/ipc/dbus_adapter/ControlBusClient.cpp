@@ -27,7 +27,9 @@ using dbus_adapter::MessageWriter;
 using dbus_adapter::MessageType;
 using dbus_adapter::ParsedMessage;
 
-constexpr int kMaxSkippedMessages = 32;
+constexpr int kMaxSkippedMessages = 512;
+constexpr int kMaxForgedReplies = 32;
+constexpr std::size_t kMaxPendingSignals = 1024;
 constexpr int kMaxFramesPerNonBlockingWait = 16;
 constexpr int kPollCapMs = 2000;
 
@@ -330,6 +332,12 @@ struct ControlBusClient::Impl final {
     [[nodiscard]] core::Result<ParsedMessage> exchange(std::string_view member,
                                                        std::string_view signature,
                                                        const MessageWriter& body) {
+        // Refuse before sending if the local signal buffer cannot hold the worst-case
+        // number of signals this call may park, so no call is executed on the server
+        // and no signal read after send is ever dropped.
+        if (pending.size() + static_cast<std::size_t>(kMaxSkippedMessages) > kMaxPendingSignals) {
+            return Error{ErrorCode::transport_queue_full};
+        }
         const auto owner = owner_cache.has_value()
                                ? core::Result<BusName>{*owner_cache}
                                : resolve_owner();
@@ -341,16 +349,21 @@ struct ControlBusClient::Impl final {
         if (!serial.has_value()) {
             return serial.error();
         }
-        bool saw_forged = false;
+        int forged_count = 0;
+        connection->deadline(dbus_adapter::bus_io::deadline());
+        struct ClearDeadline {
+            BusConnection& target;
+            ~ClearDeadline() { target.clear_deadline(); }
+        } clear_deadline{*connection};
         for (int skipped = 0; skipped < kMaxSkippedMessages; ++skipped) {
             auto message = connection->read_message();
             if (!message.has_value()) {
                 if (message.error().code() == ErrorCode::transport_message_dropped) {
                     continue;
                 }
-                return saw_forged ? core::Result<ParsedMessage>{Error{
-                                        ErrorCode::transport_unauthorized_peer}}
-                                  : core::Result<ParsedMessage>{message.error()};
+                return forged_count > 0 ? core::Result<ParsedMessage>{Error{
+                                              ErrorCode::transport_unauthorized_peer}}
+                                        : core::Result<ParsedMessage>{message.error()};
             }
             if (message.value().type == MessageType::signal) {
                 park_signal(message.value());
@@ -365,12 +378,15 @@ struct ControlBusClient::Impl final {
             const bool from_expected = message.value().sender == owner.value().value;
             const bool to_us = message.value().destination == connection->unique_name().value;
             if (!from_expected || !to_us) {
-                saw_forged = true;
+                if (++forged_count >= kMaxForgedReplies) {
+                    return Error{ErrorCode::transport_unauthorized_peer};
+                }
                 continue;
             }
             return message;
         }
-        return Error{ErrorCode::transport_io};
+        return Error{forged_count > 0 ? ErrorCode::transport_unauthorized_peer
+                                      : ErrorCode::transport_io};
     }
 
     [[nodiscard]] core::Result<void> exchange_void(std::string_view member,

@@ -89,8 +89,11 @@ report the explicitly confirmed country for every reported regulatory domain;
 that wiphy's `iw phy phyN info` must advertise the configured channel/frequency without disabled,
 no-IR or radar restrictions. Unknown/missing/mixed country and unavailable
 channel evidence fail closed before profile activation. Regulatory eligibility
-is rechecked at least once per second while active; actual channel is monitored
-on every worker sweep. A CSA away from the configured channel is a failure, never a fallback.
+is rechecked about once per second while active. The actual channel, the NM owner and the
+activation state are rechecked 500 ms after the last complete check, on a worker sweep of at
+most 100 ms (#481), so a loss starts rollback within about 0.6 s plus the time the check takes.
+A credential fence is a complete check; a failed credential collection triggers one at once.
+A CSA away from the configured channel is a failure, never a fallback.
 
 Before NM activation, an atomic `nft -f -` transaction installs the exclusively
 reserved `inet aa_receiver_ap` table, tagged `aa-system-helper-v1`. On the fixed

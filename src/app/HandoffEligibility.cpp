@@ -7,6 +7,13 @@
 
 namespace aa::app {
 using namespace std::chrono_literals;
+namespace {
+// Evidence lasts kValidity from the start of its request. While authorized the next request
+// starts kRefreshPeriod after that same start (or when a slower one returns), which leaves it
+// 550 ms to finish: one helper snapshot step at its 400 ms limit, plus 150 ms (#481).
+constexpr auto kValidity = 950ms;
+constexpr auto kRefreshPeriod = 400ms;
+}
 struct HandoffEligibilityCoordinator::Impl {
     enum class Stage { retired, observing, clearing_retired, preparing, authorizing, authorized };
     enum class Operation { observe, authorize, refresh, deny, withdraw };
@@ -38,7 +45,7 @@ struct HandoffEligibilityCoordinator::Impl {
     std::uint64_t handle{}, retired_handle{};
     bool active{}, completed{}, confirming{};
     bool reactivated_parked_denial{};
-    // Evidence expires after 950 ms. Retirement closes admission before waiting
+    // Evidence expires after kValidity. Retirement closes admission before waiting
     // for helper work, whose reconnect budget is documented on retire().
     Clock::time_point expires{Clock::time_point::max()}, establishment{}, grace{Clock::time_point::max()};
     // From the first observation of `handle`: the bootstrap's own budget (#161).
@@ -136,7 +143,7 @@ struct HandoffEligibilityCoordinator::Impl {
                 return;
             retire(); return;
         }
-        const auto fresh_until = reply.job.started + 950ms;
+        const auto fresh_until = reply.job.started + kValidity;
         if (reply.job.operation == Operation::withdraw) {
             if (Clock::now() >= fresh_until || !trusted() || (!live_consumer() && !active)) { retire(); return; }
             expires = fresh_until; completed = true; confirming = false; return;
@@ -219,7 +226,7 @@ struct HandoffEligibilityCoordinator::Impl {
         if (withdrawal) { auto job = *withdrawal; withdrawal.reset(); launch(job); return; }
         if (stage == Stage::observing) launch({Operation::observe, epoch.load(), source, 0});
         if (stage == Stage::preparing) launch({Operation::refresh, epoch.load(), source, handle});
-        if (stage == Stage::authorized) {
+        if (stage == Stage::authorized && Clock::now() >= expires - (kValidity - kRefreshPeriod)) {
             launch({Operation::refresh, epoch.load(), source, handle, live_consumer()});
         }
     }

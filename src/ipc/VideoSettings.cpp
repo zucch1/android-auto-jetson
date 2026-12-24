@@ -271,7 +271,7 @@ VideoOption VideoSettings::status(std::optional<Viewport> viewport, bool project
         {"offered.profile", offered_.empty() ? "" : config::video_profile_name(offered_.front())},
         {"recommended.path", std::string{route(kAutomaticVideo)}}, {"preferred.profile", preferred},
         {"path.cause", path_cause_.empty() && fell_back_ ? automatic_failure_ : path_cause_},
-        // 1.24.0: why `automatic` does not use zero copy. Empty when it does,
+        // 1.25.0: why `automatic` does not use zero copy. Empty when it does,
         // or while the display has reported nothing.
         {"automatic.cause", !automatic_failure_.empty() ? automatic_failure_ : support_cause_.value_or("")},
         {"path.override", path_override_ ? "true" : "false"},

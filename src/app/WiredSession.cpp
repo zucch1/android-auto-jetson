@@ -1019,11 +1019,27 @@ core::Result<void> WiredSession::forward_input(const input::NormalizedInput &eve
         ++input_send_failures_;
         return Error{ErrorCode::transport_unauthorized_peer};
     }
+    auto outgoing = event;
+    if (auto *touch = std::get_if<input::NormalizedTouch>(&outgoing)) {
+        // The phone reads touch in the pixels of the picture it is sending
+        // (#486). The sink keeps its last profile after the phone stops the
+        // stream, so only a running stream's size counts. Without one there is
+        // no space to map into, and the touch is refused, not sent unscaled.
+        const auto video = av_sinks_.find(protocol::ChannelRole::video);
+        const auto stream = video != av_sinks_.end() && video->second->media_started()
+            ? video->second->selected_profile() : std::nullopt;
+        if (!stream) {
+            ++input_send_failures_;
+            return Error{ErrorCode::session_illegal_transition};
+        }
+        *touch = input::scale_touch(*touch, config_.input.touch_viewport(),
+                                    {stream->width, stream->height});
+    }
     // Finding F2: the phone-facing payload is the AAP InputReport protobuf
     // (message id 0x8001 + body), converted at this boundary - not the local
     // 24-byte IPC record. The normalized event is capability-gated upstream.
     auto payload =
-        protocol::encode_input_report(event, static_cast<std::uint64_t>(deps_.clock.now().count));
+        protocol::encode_input_report(outgoing, static_cast<std::uint64_t>(deps_.clock.now().count));
     if (!payload) {
         ++input_send_failures_;
         return payload.error();

@@ -11,18 +11,26 @@
 #include "../consumer/gpu/GpuFakes.hpp"
 
 #include "ProjectionWidget.hpp"
+#include "qt_adapter/PassGate.hpp"
 #include "qt_adapter/VideoItem.hpp"
 
 #include <aa/display/TelemetryWriter.hpp>
 #include <aa/ipc/InputSocket.hpp>
 
+#include "../../tools/dummy-display/pump_timer.hpp"
+
 #include <gtest/gtest.h>
 
 #include <QApplication>
 #include <QQuickWindow>
+#include <QThread>
 #include <QTimer>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <deque>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -516,6 +524,311 @@ TEST(ZeroCopyWindow, ATeardownFaultThatReturnsInTimeStillEndsRestartRequired) {
         EXPECT_NE(log.find("renderer_restart_required"), std::string::npos) << log;
         EXPECT_EQ(log.find("telemetry_complete"), std::string::npos) << log;
     }
+}
+
+// The gate alone, driven by its window's frame signals on a clock of its own.
+class GatedWindow final {
+public:
+    static constexpr std::chrono::nanoseconds kRefresh{16'666'667};
+
+    GatedWindow() : gate_(&window_, [this] { ++opened_; }, [this] { return now_; }) {}
+
+    void advance(std::chrono::nanoseconds by) { now_ += by; }
+    void begin() { emit window_.beforeFrameBegin(); }
+    void end(bool blocked) {
+        emit window_.afterRendering();
+        advance(blocked ? 10ms : 1ms);
+        emit window_.afterFrameEnd();
+    }
+    void deliver() { QCoreApplication::sendPostedEvents(&window_); }
+    void pass(bool blocked) {
+        begin();
+        end(blocked);
+        deliver();
+    }
+    // Blocked passes until the gate drains; 0: not within `limit`.
+    unsigned passes_to_drain(unsigned limit) {
+        for (unsigned count = 1; count <= limit; ++count) {
+            const auto opened = opened_;
+            pass(true);
+            if (opened_ == opened) { return count; }
+        }
+        return 0;
+    }
+    bool picture() { return gate_.picture(); }
+    [[nodiscard]] unsigned opened() const { return opened_; }
+
+private:
+    QQuickWindow window_; // never shown
+    quick_video::PassGate::Clock::time_point now_{1s};
+    unsigned opened_{};
+    quick_video::PassGate gate_;
+};
+
+constexpr unsigned kLimit = quick_video::PassGate::kBlockedPasses;
+
+// A drain that ends within the refresh it began in has drained nothing,
+// whatever was waiting when it began.
+TEST(ZeroCopyPassGate, ADrainLastsAtLeastOneRefresh) {
+    GatedWindow gated;
+    gated.begin();
+    EXPECT_FALSE(gated.picture()); // waits for the pass, as at a full queue
+    gated.end(true);
+    gated.deliver();
+    ASSERT_EQ(gated.passes_to_drain(kLimit), kLimit - 1);
+    gated.advance(6ms);
+    EXPECT_FALSE(gated.picture());
+    gated.advance(GatedWindow::kRefresh - 7ms);
+    EXPECT_FALSE(gated.picture());
+    gated.advance(1ms);
+    EXPECT_TRUE(gated.picture());
+}
+
+// With no picture the drain ends by itself.
+TEST(ZeroCopyPassGate, ADrainEndsWithoutAPicture) {
+    GatedWindow gated;
+    ASSERT_EQ(gated.passes_to_drain(kLimit), kLimit);
+    const auto opened = gated.opened();
+    EXPECT_TRUE(events_until([&] { return gated.opened() == opened + 1; }, 2s));
+    EXPECT_TRUE(gated.picture());
+}
+
+// Only the first pass that began after a drain shows whether it helped.
+TEST(ZeroCopyPassGate, ADrainIsJudgedByThePassAfterIt) {
+    for (const bool helped : {true, false}) {
+        SCOPED_TRACE(helped);
+        GatedWindow gated;
+        for (unsigned count = 1; count < kLimit; ++count) { gated.pass(true); }
+        // The next pass begins before the end of the last one is delivered.
+        gated.begin();
+        gated.end(true);
+        gated.begin();
+        gated.deliver();
+        gated.end(true);
+        const auto opened = gated.opened();
+        gated.deliver();
+        ASSERT_EQ(gated.opened(), opened); // drains
+        gated.pass(true);                  // Qt's own, such as an expose
+        gated.advance(GatedWindow::kRefresh);
+        ASSERT_TRUE(gated.picture());
+        gated.pass(!helped);
+        EXPECT_EQ(gated.passes_to_drain(3 * kLimit), helped ? kLimit : 2 * kLimit - 1);
+    }
+}
+
+// A 60 Hz screen behind Qt's threaded render loop (#490). A swap takes the next
+// free refresh and blocks while more than `queue` are waiting for theirs.
+class Screen final {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::nanoseconds kRefresh{16'666'667};
+    static constexpr std::int64_t kDriverQueue = 2; // behaves like the measured NVIDIA driver
+
+    explicit Screen(std::int64_t queue) : queue_(queue) {}
+    void fill() { filled_ = true; } // any thread: other passes take the queue
+
+    // Render thread. Returns when the picture reaches the glass.
+    Clock::time_point swap() {
+        const auto now = (Clock::now() - start_) / kRefresh;
+        last_ = std::max(now + 1, last_ + 1);
+        if (filled_.exchange(false)) { last_ = std::max(last_, now + 1 + queue_); }
+        const auto free = start_ + (last_ - queue_) * kRefresh;
+        blocked_ += free > Clock::now() + kRefresh / 8 ? 1U : 0U;
+        std::this_thread::sleep_until(free);
+        return start_ + last_ * kRefresh;
+    }
+
+    [[nodiscard]] std::size_t blocked() const { return blocked_; }
+    [[nodiscard]] Clock::time_point next_refresh() const {
+        return start_ + ((Clock::now() - start_) / kRefresh + 1) * kRefresh;
+    }
+
+private:
+    const std::int64_t queue_;
+    const Clock::time_point start_{Clock::now()};
+    std::int64_t last_{};
+    std::atomic<bool> filled_{};
+    std::atomic<std::size_t> blocked_{};
+};
+
+struct Playback {
+    std::size_t sent{};
+    std::size_t refused{};      // no free buffer
+    std::size_t blocked_swaps{};
+    std::uint64_t superseded{};
+    std::size_t late_reads{};   // read over 8 ms after they were sent
+    double read_p99_ms{};
+    double glass_ms{};          // median delay to the glass over the last second
+};
+
+double percentile(std::vector<double> values, double q) {
+    std::sort(values.begin(), values.end());
+    return values.empty() ? 0.0 : values[static_cast<std::size_t>(static_cast<double>(values.size() - 1) * q)];
+}
+
+// Plays `length` of steady video, one picture every `interval`, through the
+// display's own widget, HUD included, with the display's pump timer reading it.
+// The swap queue is filled once after `fill_at` (0: never).
+Playback play(std::chrono::nanoseconds interval, std::chrono::milliseconds length, std::int64_t queue,
+              std::chrono::milliseconds fill_at) {
+    namespace gpu = consumer::gpu;
+    using Clock = Screen::Clock;
+    ipc::InputSender input;
+    auto widget = std::make_unique<qt_adapter::ProjectionWidget>(input, protocol::VideoProfile{1280, 720, 60});
+    widget->enable_zero_copy([](std::string) {}, [](std::string_view, std::string_view cause) {
+        ADD_FAILURE() << cause;
+    });
+    auto* window = qt_adapter::ProjectionWidgetTestAccess::upload_window(*widget);
+    quick_video::VideoItem* item = nullptr;
+    for (QQuickItem* child : window->contentItem()->childItems()) {
+        item = item ? item : dynamic_cast<quick_video::VideoItem*>(child);
+    }
+    auto& presenter = item->zero_copy_scene()->presenter();
+    FakeGl gl;
+    Screen screen{queue};
+    std::atomic<bool> threaded{};
+    std::mutex mutex;
+    Clock::time_point start;
+    std::vector<std::pair<std::uint64_t, Clock::time_point>> shown; // picture, on the glass
+    std::uint64_t drawn = 0; // render thread
+    QObject::connect(window, &QQuickWindow::beforeRendering, window, [&] {
+        drawn = 0;
+        if (const auto draw = presenter.prepare(gl)) {
+            presenter.drawn(true);
+            drawn = draw->frame.identity.frame;
+        }
+        presenter.finish_pass(gl);
+    }, Qt::DirectConnection);
+    QObject::connect(window, &QQuickWindow::frameSwapped, window, [&] {
+        threaded = QThread::currentThread() != qApp->thread();
+        const auto glass = screen.swap();
+        const std::lock_guard lock{mutex};
+        if (drawn != 0) { shown.emplace_back(drawn, glass); }
+    }, Qt::DirectConnection);
+    widget->resize(320, 180);
+    widget->show();
+    static_cast<void>(events_until([] { return false; }, 200ms));
+
+    const auto pool = capture_pool(9);
+    Playback result;
+    std::vector<double> reads;
+    std::deque<std::pair<std::uint64_t, Clock::time_point>> decoding; // picture, decoded at
+    const auto total = static_cast<std::uint64_t>(length / interval);
+    std::uint64_t next = 1;
+    // A fixed phase: where passes fall right on a refresh, chance decides which
+    // side they land on. From here they start well inside one, also when a busy
+    // machine runs them some milliseconds late.
+    start = screen.next_refresh() + Screen::kRefresh - 2ms;
+    const auto sent_at = [&](std::uint64_t number) { return start + static_cast<std::int64_t>(number) * interval; };
+    QTimer reader;
+    pump::configure(reader);
+    QObject::connect(&reader, &QTimer::timeout, [&] {
+        pool->poll();
+        const auto now = Clock::now();
+        for (; next <= total && sent_at(next) <= now; ++next) {
+            reads.push_back(std::chrono::duration<double, std::milli>(now - sent_at(next)).count());
+            decoding.emplace_back(next, now + 4400us); // the measured decode time
+        }
+        for (; !decoding.empty() && decoding.front().second <= now; decoding.pop_front()) {
+            const auto number = decoding.front().first;
+            std::uint32_t index = 0;
+            while (index < 6 && pool->owner_of(index) != gpu::BufferOwner::decoder) { ++index; }
+            if (index == 6) {
+                ++result.refused;
+                continue;
+            }
+            auto acquired =
+                pool->acquire(gpu::FrameIdentity{1, 9, index, number, number, number}, gpu::ResolvedColour{});
+            auto* lease = std::get_if<gpu::FrameLease>(&acquired);
+            if (lease == nullptr) {
+                ++result.refused;
+                continue;
+            }
+            auto picture = std::make_shared<gpu::ZeroCopyPicture>();
+            picture->frame = number;
+            picture->capture_generation = 9;
+            picture->slot = std::make_shared<gpu::PictureSlot>(std::move(*lease));
+            consumer::DecodedFrame frame{};
+            frame.frame = number;
+            frame.width = 1280;
+            frame.height = 720;
+            frame.gpu = std::move(picture);
+            widget->on_frame(frame);
+        }
+    });
+    reader.start();
+    if (fill_at > 0ms) { QTimer::singleShot(fill_at, &reader, [&screen] { screen.fill(); }); }
+    static_cast<void>(events_until([&] { return next > total && decoding.empty(); }, length + 5s));
+    settle_events(100ms);
+    reader.stop();
+    const auto scene = item->zero_copy_scene();
+    widget->stop_gpu_upload(); // the render thread is gone
+    widget.reset();
+    std::vector<double> glass;
+    for (const auto& [number, at] : shown) {
+        if (sent_at(number) > sent_at(total) - 1s) {
+            glass.push_back(std::chrono::duration<double, std::milli>(at - sent_at(number)).count());
+        }
+    }
+    EXPECT_TRUE(threaded) << "needs QSG_RENDER_LOOP=threaded";
+    result.sent = total;
+    result.blocked_swaps = screen.blocked();
+    result.superseded = scene->presenter().counters().superseded;
+    result.late_reads = static_cast<std::size_t>(std::count_if(reads.begin(), reads.end(),
+                                                               [](double ms) { return ms > 8.0; }));
+    result.read_p99_ms = percentile(reads, 0.99);
+    result.glass_ms = percentile(glass, 0.5);
+    std::printf("sent %zu refused %zu blocked swaps %zu superseded %llu late reads %zu, read p99 %.1f ms, glass %.1f ms\n", result.sent,
+                result.refused, result.blocked_swaps, static_cast<unsigned long long>(result.superseded), result.late_reads,
+                result.read_p99_ms, result.glass_ms);
+    return result;
+}
+
+struct Expected {
+    std::size_t blocked_over{}; // or the run shows nothing
+    std::uint64_t superseded{};
+    double glass_ms{1000.0};
+};
+
+// Real time on a machine that may be busy: a run that misses is played again,
+// twice at most. Without the gate every run at a full queue misses, so this
+// hides no wait.
+void expect_steady(std::chrono::nanoseconds interval, std::chrono::milliseconds length, std::int64_t queue,
+                   std::chrono::milliseconds fill_at, const Expected& expected) {
+    Playback played;
+    std::size_t late = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        played = play(interval, length, queue, fill_at);
+        late = played.sent / 20;
+        if (played.blocked_swaps > expected.blocked_over && played.refused == 0 && played.late_reads <= late
+            && played.superseded <= expected.superseded && played.glass_ms < expected.glass_ms) {
+            break;
+        }
+    }
+    EXPECT_GT(played.blocked_swaps, expected.blocked_over);
+    EXPECT_EQ(played.refused, 0U);
+    EXPECT_LE(played.late_reads, late);
+    EXPECT_LE(played.superseded, expected.superseded);
+    EXPECT_LT(played.glass_ms, expected.glass_ms);
+}
+
+// #490: the phone runs a little faster than the screen and the swap queue is
+// full. The thread that reads video must not wait for the blocked swaps.
+TEST(ZeroCopyPacing, BlockedSwapsDoNotDelayReadingVideo) {
+    expect_steady(16'550us, 6s, Screen::kDriverQueue, 1s, {10, 7});
+}
+
+// A queue that filled once would hold every later picture back for good. Read,
+// decoded and drawn takes about two refreshes; a full queue adds two.
+TEST(ZeroCopyPacing, AFilledSwapQueueIsDrained) {
+    expect_steady(Screen::kRefresh, 5s, Screen::kDriverQueue, 1s, {10, 5, 45.0});
+}
+
+// Where every swap waits for its refresh there is nothing to drain, and trying
+// costs pictures each time: ever more rarely. (Guards the back-off only; reads
+// are on time here without the gate too.)
+TEST(ZeroCopyPacing, AScreenWhoseEverySwapBlocksLosesFewPictures) {
+    expect_steady(Screen::kRefresh, 6s, 0, 0ms, {180, 8});
 }
 
 } // namespace

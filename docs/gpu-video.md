@@ -932,6 +932,20 @@ Each path maps to one of #85's modes. The three GPU paths use the same Qt Quick 
 with the pacing logs off (the default) no output of the receiver or the display changes.
 - **No consumer hold.** The presenter keeps one pending frame and draws the newest at its next pass; nothing is
   delayed or dropped by pacing. The CPU raster path (`ProjectionWidget`) already behaved this way.
+- **Zero-copy passes never overlap (#490).** The GUI thread reads `video.sock`, and under Qt's threaded render loop
+  every window update makes it wait until the render thread has finished the pass before, swap included. With a full
+  swap queue that is a whole refresh. On the A26 at 1080p60, 382 of the 409 pictures read over 7 ms after they were
+  sent were read within 1.5 ms of a swap's end. Each such wait could also add a pass that redrew the old picture, and
+  the pictures around it replaced each other. `PassGate` holds the window's updates back while a pass is in flight
+  and asks for one when it ends. The presenter still keeps one pending picture and draws the newest.
+  - While pictures flow, the HUD's 500 ms refresh is drawn with the next picture. On its own it took two refreshes a
+    second, more than 60 Hz has at 60 pictures a second.
+  - A swap queue that has filled does not drain at one picture per refresh, and shows every later picture up to two
+    refreshes later in the simulated screen. After about half a second of mostly blocked swaps, passes stop for
+    one refresh and until the next picture after it, two refreshes at most. The newest picture is then drawn; the one
+    or two it replaced are the cost. If the first pass after that still blocks, the next try waits twice as long, up
+    to about 16 s.
+  - No picture is held otherwise, and no queue is added. `gpu_upload` shares the window code but not the gate.
 - **Opt-in, isolated evidence.** `AA_RECEIVER_PACING_LOG=PATH` and `AA_DISPLAY_PACING_LOG=PATH` each open a separate
   file written by its own bounded ring and writer thread (`include/aa/diagnostics/PacingLog.hpp`). The hot path
   copies a small fixed record under a short lock, with no I/O, formatting or allocation, and never waits: a full
@@ -1027,7 +1041,7 @@ with the pacing logs off (the default) no output of the receiver or the display 
 
 ## 14. Video preferences (#221)
 
-Contract 1.4.0 implements the phase 3 controls. See [Video preferences](INTEGRATION-CONTRACT.md#video-preferences) for the wire fields, timing and command-line precedence. Contract 1.24.0 lets `automatic` plan `gpu_zero_copy` and offer 1080p60 H.264 first when the display reports support (§10). Without that report it keeps the software path and the 720p30 and 480p30 profiles. Other paths and higher profiles still need the qualification work below. The display reports its path and refusal over D-Bus. Encoded pictures stay on the video socket. A path-by-profile qualification matrix, bitstream details and rates from real-scene measurements can extend the recommendations as evidence lands.
+Contract 1.4.0 implements the phase 3 controls. See [Video preferences](INTEGRATION-CONTRACT.md#video-preferences) for the wire fields, timing and command-line precedence. Contract 1.25.0 lets `automatic` plan `gpu_zero_copy` and offer 1080p60 H.264 first when the display reports support (§10). Without that report it keeps the software path and the 720p30 and 480p30 profiles. Other paths and higher profiles still need the qualification work below. The display reports its path and refusal over D-Bus. Encoded pictures stay on the video socket. A path-by-profile qualification matrix, bitstream details and rates from real-scene measurements can extend the recommendations as evidence lands.
 
 ## 15. Dependency and licensing boundary (the owner decides)
 
@@ -1192,7 +1206,7 @@ operator flags stay.
 
 Status on main: 1 to 4 and 7 have landed. 5 has landed in the reference display (prototype, `gpu_upload`, then
 route A presentation). 6's control API landed as receiver contract 1.4.0 (§14). 8 has the decoder open pre-warm
-(#309). 10's `automatic` switch landed with receiver contract 1.24.0 on the owner's decision (§10). 9 and 10's
+(#309). 10's `automatic` switch landed with receiver contract 1.25.0 on the owner's decision (§10). 9 and 10's
 phone runs remain.
 
 ## A. Evidence appendix [M]

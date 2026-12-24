@@ -57,6 +57,14 @@ struct NormalizedTouch final {
                                                    const NormalizedTouch&) noexcept = default;
 };
 
+// Maps a normalized touch from the input viewport to the pixels of the picture
+// the phone sends, which is the space the phone reads touch in (#486). Each
+// axis is coordinate * stream / viewport, rounded down: equal sizes change
+// nothing, the viewport centre lands on the stream centre, the last pixel stays
+// inside the stream, and a position inside a content-margin pane never leaves it.
+[[nodiscard]] NormalizedTouch scale_touch(NormalizedTouch touch, const TouchViewport& viewport,
+                                          const TouchViewport& stream) noexcept;
+
 using NormalizedInput = std::variant<NormalizedKey, NormalizedTouch>;
 
 // The todo-18 channel-services input channel seam (the AASDK input service
