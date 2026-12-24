@@ -15,6 +15,14 @@ namespace {
     return std::min(coordinate, extent - 1);
 }
 
+[[nodiscard]] std::uint32_t scale_axis(std::uint32_t coordinate, std::uint32_t viewport,
+                                       std::uint32_t stream) noexcept {
+    if (viewport == 0) {
+        return 0;
+    }
+    return static_cast<std::uint32_t>(std::uint64_t{coordinate} * stream / viewport);
+}
+
 // True when `source` is advertised in the descriptor's bench input set. The
 // descriptor is the single source of truth for event kinds: an event whose
 // source is not advertised is refused before any per-kind normalization.
@@ -58,6 +66,13 @@ struct NormalizeVisitor final {
 };
 
 } // namespace
+
+NormalizedTouch scale_touch(NormalizedTouch touch, const TouchViewport& viewport,
+                            const TouchViewport& stream) noexcept {
+    touch.x = scale_axis(touch.x, viewport.width, stream.width);
+    touch.y = scale_axis(touch.y, viewport.height, stream.height);
+    return touch;
+}
 
 core::Result<void> InputService::submit(const ipc::InputEvent& event) {
     const auto normalized = std::visit(NormalizeVisitor{descriptor_}, event);
