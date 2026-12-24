@@ -194,6 +194,12 @@ port. The NetworkManager owner, device, and channel are fenced through
 transmission. A generation, owner, device, channel, BSSID, or endpoint change
 invalidates that snapshot rather than substituting newer state.
 
+Once the receiver has confirmed the completed hand-off, the periodic request makes only the
+transmission fence's checks (#481): the receiver identity at entry and again before release,
+the phone before the fence and again inside it, and one read of the access point compared with
+the pinned snapshot. Before that, and on every path that sends to the phone, the snapshot is
+first collected and validated in full.
+
 For a new session, the D4 chain requires all of the following:
 
 1. The exact helper-connected peer or its completed live handoff authority.

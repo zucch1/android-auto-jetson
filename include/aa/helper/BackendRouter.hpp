@@ -71,6 +71,7 @@ public:
     core::Result<ApSnapshot> ap_snapshot() override { return ap_.ap_snapshot(); }
     core::Result<ApSnapshot> ap_snapshot(const SnapshotDeadline& deadline) override { return ap_.ap_snapshot(deadline); }
     SnapshotDeadline handoff_deadline() const override { return bluetooth_.handoff_deadline(); }
+    bool handoff_confirmed() const override { return bluetooth_.handoff_confirmed(); }
     bool snapshot_current(std::uint64_t generation) override { return ap_.snapshot_current(generation); }
     bool with_snapshot(std::uint64_t generation, const std::function<void()>& send) override { return ap_.with_snapshot(generation, send); }
     void rekey(std::uint64_t generation) override { ap_.rekey(generation); }

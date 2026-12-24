@@ -295,6 +295,7 @@ core::Result<ObservedPeer> BluezBackend::handoff() {
 SnapshotDeadline BluezBackend::handoff_deadline() const {
     return impl_->bootstrap ? impl_->bootstrap->deadline() : SnapshotDeadline{impl_->now(), impl_->now};
 }
+bool BluezBackend::handoff_confirmed() const { return impl_->bootstrap && impl_->bootstrap->confirmed(); }
 HandoffFailure BluezBackend::handoff_failure() const { return impl_->last_failure; }
 bool BluezBackend::awaiting_link() {
     // The window was closed by its phone's own link loss (Device1.Connected=false): still a

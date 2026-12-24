@@ -39,6 +39,7 @@ public:
     void tick() override;
     core::Result<ObservedPeer> handoff() override;
     SnapshotDeadline handoff_deadline() const override;
+    bool handoff_confirmed() const override;
     HandoffFailure handoff_failure() const override;
     bool awaiting_link() override;
     void fail_handoff(std::uint64_t, HandoffFailure) override;

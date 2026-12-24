@@ -11,7 +11,7 @@ public:
 };
 class HandoffBackend final : public Backend {
 public:
-    bool live{true}, allowed{}, ready{}, waiting{}; int snapshots{}, denies{};
+    bool live{true}, allowed{}, ready{}, waiting{}, confirmed{}; int snapshots{}, denies{};
     std::uint64_t handle{123}, rekeyed{};
     std::string address{"AA:BB:CC:DD:EE:FF"};
     HandoffFailure failed{HandoffFailure::none};
@@ -21,6 +21,7 @@ public:
     core::Result<State> reconnect_peer(std::uint64_t) override { return State::active; }
     core::Result<ObservedPeer> handoff() override { if (!live) return Error{ErrorCode::helper_rejected}; return ObservedPeer{handle, {address, "00:11:22:33:44:55"}}; }
     HandoffFailure handoff_failure() const override { return HandoffFailure::none; }
+    bool handoff_confirmed() const override { return confirmed && live; }
     bool awaiting_link() override { return waiting; }
     core::Result<ApSnapshot> ap_snapshot() override { ++snapshots; if (collecting) collecting(); return ApSnapshot{{"ssid", "secret", "02:ab:cd:ef:01:23", "10.42.0.1", 5277, 1}}; }
     void fail_handoff(std::uint64_t captured, HandoffFailure reason) override {
@@ -67,6 +68,25 @@ TEST(HandoffAuthority, ReconnectNeedsNoPendingAddPhoneAndOwnsExactSource) {
     EXPECT_FALSE(helper.authorize_handoff(":1.2", {8, 0}, 123, true, true));
     EXPECT_TRUE(helper.authorize_handoff(":1.2", {7, 0}, 123, true, true)); EXPECT_TRUE(backend.ready);
     ++ids.start; EXPECT_FALSE(helper.ap_credentials(":1.2", {7, 0}, 123));
+}
+// #481: a confirmed hand-off's reply skips the collection, never the owner, the binding or the fence.
+TEST(HandoffAuthority, ConfirmedReplyUsesThePinnedSnapshotOnlyForItsOwnerAndOnlyThroughTheFence) {
+    HandoffIds ids; HandoffBackend backend; SystemHelper helper{ids, backend};
+    ASSERT_TRUE(helper.reconnect_peer(":1.2", 9)); ASSERT_TRUE(helper.poll_handoff(":1.2", {7, 0}));
+    backend.confirmed = true;
+    ASSERT_TRUE(helper.reply_credentials(":1.2", {7, 0}, 123)); EXPECT_EQ(backend.snapshots, 1) << "nothing pinned yet";
+    ASSERT_TRUE(helper.reply_credentials(":1.2", {7, 0}, 123)); EXPECT_EQ(backend.snapshots, 1);
+    EXPECT_TRUE(helper.ap_credentials(":1.2", {7, 0}, 123)); EXPECT_EQ(backend.snapshots, 2) << "the phone's path collects";
+    EXPECT_FALSE(helper.reply_credentials(":1.3", {7, 0}, 123));
+    EXPECT_FALSE(helper.reply_credentials(":1.2", {8, 0}, 123));
+    EXPECT_FALSE(helper.reply_credentials(":1.2", {7, 0}, 999));
+    int sends{};
+    const auto send = [&] { return helper.transmit_snapshot(":1.2", {{7, 0}, 123, 1}, [&] { ++sends; }); };
+    EXPECT_TRUE(send()); EXPECT_EQ(sends, 1);
+    // A phone lost after the pinned snapshot was read gets nothing, and the pin goes with it.
+    ASSERT_TRUE(helper.reply_credentials(":1.2", {7, 0}, 123)); backend.live = false;
+    EXPECT_FALSE(send()); EXPECT_EQ(sends, 1);
+    EXPECT_FALSE(helper.reply_credentials(":1.2", {7, 0}, 123));
 }
 TEST(HandoffAuthority, RetiredHandleAndDenyCannotFetchSecrets) {
     HandoffIds ids; HandoffBackend backend; SystemHelper helper{ids, backend};

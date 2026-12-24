@@ -41,7 +41,12 @@ helper-owned RFCOMM handoff and TCP admission rules.
 `GetAPCredentialsV1` uses an activation snapshot that pins the
 activation generation, live BSSID/IP and provisioned port, and fences the NM
 owner, device and channel through credential transmission. Any change
-invalidates the snapshot rather than mixing generations. Committed ForgetPhone
+invalidates the snapshot rather than mixing generations. Until the receiver confirms the
+completed hand-off, each request collects the snapshot with two matching reads, rechecks it,
+and then passes the transmission fence. After that nothing more goes to the phone, so a
+request takes the pinned snapshot and makes only the fence's reads (#481): the owner, device,
+activation, channel, BSSID and IP once, compared with the pinned ones. A mismatch there also
+rolls the AP back. Committed ForgetPhone
 or error703 revocation rotates credentials and evicts all AP access by design;
 shared-AP disruption is expected even though unrelated trust and bindings
 survive.

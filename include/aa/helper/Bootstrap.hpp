@@ -47,6 +47,7 @@ public:
     void confirm();
     HandoffFailure failure() const { return failure_; }
     bool complete() const { return stage_ == Stage::complete; }
+    bool confirmed() const { return confirmed_ && complete(); }
     // The RFCOMM exchange is still running (the socket is read and written).
     bool live() const { return fd_ >= 0 && stage_ != Stage::complete; }
     // Completed and not yet confirmed: its socket is held, subject to the backstop.
