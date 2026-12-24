@@ -76,6 +76,7 @@ struct DisplayController::Impl final {
     DisplayState state{DisplayState::unavailable};
     core::ConsumerId consumer{};
     std::uint64_t frames_presented{0};
+    std::uint64_t presented_before_session{0};
     bool helper_started{false};
     bool eof{false};
     std::optional<ipc::VideoConsumer> video{};
@@ -113,6 +114,9 @@ struct DisplayController::Impl final {
         }
     }
 
+    // No decoder can play until an IDR opens one.
+    [[nodiscard]] bool open_owed() const { return profile_reopen_pending || (reopen_requested && !session); }
+
     void observe_idr_recovery() {
         const auto current_time = now();
         const bool awaiting = session && session->report().awaiting_idr;
@@ -122,8 +126,8 @@ struct DisplayController::Impl final {
         const bool socket_waiting =
             video.has_value() && video->waiting_idr() &&
             (saw_video_unit || video->rejected() > 0 || video->suppressed() > 0 || past_startup_grace);
-        if (awaiting || socket_waiting || profile_reopen_pending) {
-            const char* reason = profile_reopen_pending ? "profile_reopen_failed"
+        if (awaiting || socket_waiting || open_owed()) {
+            const char* reason = open_owed() ? "profile_reopen_failed"
                 : awaiting ? "decode_awaiting_idr" : "video_consumer_waiting_idr";
             if (!idr_recovery.waiting()) {
                 emit_diagnostic(ipc::idr_wait_started_json("consumer", reason));
@@ -177,6 +181,33 @@ struct DisplayController::Impl final {
         decode.backend = consumer::DecodeBackend::automatic;
         decode.on_frame = [this](const consumer::DecodedFrame& frame) { on_decoded(frame); };
         return decode_sessions(decode);
+    }
+
+    // The decoder failed to open under a managed plan. Keep audio and the
+    // phone session while the display shows the refusal. A different path
+    // needs a new user start or reopen_at_next_idr().
+    void refuse_decode() {
+        decode_refused = true;
+        reopen_requested = false;
+        drop_session();
+    }
+
+    void drop_session() {
+        if (!session) return;
+        deadlines.clear();
+        pending_unit.reset();
+        session->close();
+        session.reset();
+        frames.on_video_stream(0);
+    }
+
+    // A zero-copy session opens the decoder device on its own thread, after
+    // the factory returned. A fault before it showed a picture is a failed
+    // open (#487). An unresolved teardown still needs a restart.
+    [[nodiscard]] bool deferred_open_failed() const {
+        const auto& report = session->report();
+        return report.deferred_open && report.worker_fault != ErrorCode::restart_required && defer_decode &&
+               state == DisplayState::projecting && !eof && frames_presented == presented_before_session;
     }
 
     void release_media() noexcept {
@@ -401,6 +432,11 @@ core::Result<void> DisplayController::reopen_at_next_idr() {
     impl_->reopen_requested = true;
     // A path the display refused earlier may run now.
     impl_->decode_refused = false;
+    if (!impl_->session) {
+        // Nothing plays: the coordinator asks now and again until one opens.
+        impl_->observe_idr_recovery();
+        return {};
+    }
     return impl_->control.request_idr_recovery();
 }
 
@@ -413,13 +449,25 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
     if (!pumpable || !impl_->video.has_value()) {
         return Error{ErrorCode::session_illegal_transition};
     }
+    // True when the fault needs no report: a requested reopen already
+    // replaces the decoder that failed to open.
     const auto handle_worker_fault = [&] {
         if (impl_->session && impl_->session->report().worker_fault) {
+            if (impl_->deferred_open_failed()) {
+                if (impl_->reopen_requested) {
+                    impl_->drop_session();
+                    impl_->observe_idr_recovery();
+                    return true;
+                }
+                impl_->refuse_decode();
+                return false;
+            }
             // A later Start must open a new owner and go through quarantine
             // admission. Release the faulted media even if the remote stop fails.
             impl_->release_media();
             static_cast<void>(stop_projection());
         }
+        return false;
     };
     for (std::size_t step = 0; step < kReceiveBudget; ++step) {
         if (impl_->pending_unit.has_value()) {
@@ -434,7 +482,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                 // retryable backpressure; never replay this AU on later pumps.
                 impl_->pending_unit.reset();
                 impl_->observe_idr_recovery();
-                handle_worker_fault();
+                if (handle_worker_fault()) return std::size_t{0};
                 return retried.error();
             }
             impl_->pending_unit.reset();
@@ -451,7 +499,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                     impl_->eof = true;
                     const auto ended = impl_->session->end_of_stream();
                     if (!ended.has_value()) {
-                        handle_worker_fault();
+                        if (handle_worker_fault()) return std::size_t{0};
                         return ended.error();
                     }
                 }
@@ -475,7 +523,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
             // decoder opens or the path is refused, so a missing plan or a
             // decoder timeout retries it on the next IDR.
             if (!unit.idr) {
-                if (impl_->profile_reopen_pending) { impl_->observe_idr_recovery(); }
+                if (impl_->open_owed()) { impl_->observe_idr_recovery(); }
                 return Error{ErrorCode::channel_caps_unsupported};
             }
             if (impl_->acquire_decode_plan && !impl_->acquire_decode_plan()) {
@@ -493,15 +541,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                     impl_->profile_reopen_pending = true;
                     impl_->observe_idr_recovery();
                 } else if (impl_->defer_decode) {
-                    // Keep audio and the phone session while the display shows
-                    // the refusal. A different path needs a new user start.
-                    impl_->decode_refused = true;
-                    impl_->reopen_requested = false;
-                    if (impl_->session) {
-                        impl_->session->close();
-                        impl_->session.reset();
-                        impl_->frames.on_video_stream(0);
-                    }
+                    impl_->refuse_decode();
                 }
                 return opened.error();
             }
@@ -518,6 +558,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
                 }
             }
             impl_->session = std::move(opened.value());
+            impl_->presented_before_session = impl_->frames_presented;
             impl_->helper_started = true;
             impl_->begin_stream();
             impl_->active_caps = profile;
@@ -528,7 +569,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
         if (!submitted.has_value()) {
             if (submitted.error().code() != ErrorCode::ipc_queue_full) {
                 impl_->observe_idr_recovery();
-                handle_worker_fault();
+                if (handle_worker_fault()) return std::size_t{0};
                 return submitted.error();
             }
             // Copy before any subsequent receive can overwrite the consumer's
@@ -544,7 +585,7 @@ core::Result<std::size_t> DisplayController::pump(Milliseconds wait) {
     auto frames = impl_->session->pump(wait);
     impl_->observe_idr_recovery();
     if (!frames.has_value()) {
-        handle_worker_fault();
+        if (handle_worker_fault()) return std::size_t{0};
         return frames.error();
     }
     return frames.value();

@@ -172,8 +172,9 @@ public:
     // Apply now (#221, contract 1.10.0): close the decoder at the next IDR and
     // open one through the factory with a fresh decode plan, inside the same
     // projection, and ask the receiver for that IDR now (a receiver with a
-    // live path switch pending forces it with a focus transition). Projecting
-    // only.
+    // live path switch pending forces it with a focus transition). With no
+    // decoder running, pump() repeats that request until one opens.
+    // Projecting only.
     [[nodiscard]] core::Result<void> reopen_at_next_idr();
 
     // StartProjection through the contract, then connect the todo-22 video
@@ -212,6 +213,10 @@ public:
     // settles; stop/shutdown releases it with the rest of the media path.
     // Allowed in projecting and (media retained) stop_failed under the SAME
     // video/session preconditions; pump never creates a decoder or session.
+    // With defer_decode_until_video, a deferred open that fails before its
+    // first shown picture (#487) returns its fault and keeps the projection
+    // without a decoder until reopen_at_next_idr(). If that reopen was already
+    // requested the failure belongs to a replaced plan and is not returned.
     [[nodiscard]] core::Result<std::size_t> pump(core::Milliseconds wait);
 
     // Discard the local session after the receiver loses the contract name.
