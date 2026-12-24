@@ -16,13 +16,20 @@
 #include <aa/display/TelemetryWriter.hpp>
 #include <aa/ipc/InputSocket.hpp>
 
+#include "../../tools/dummy-display/pump_timer.hpp"
+
 #include <gtest/gtest.h>
 
 #include <QApplication>
 #include <QQuickWindow>
+#include <QThread>
 #include <QTimer>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <deque>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -516,6 +523,198 @@ TEST(ZeroCopyWindow, ATeardownFaultThatReturnsInTimeStillEndsRestartRequired) {
         EXPECT_NE(log.find("renderer_restart_required"), std::string::npos) << log;
         EXPECT_EQ(log.find("telemetry_complete"), std::string::npos) << log;
     }
+}
+
+// A 60 Hz screen behind Qt's threaded render loop (#490). A swap takes the next
+// free refresh and blocks while more than `queue` are waiting for theirs.
+class Screen final {
+public:
+    using Clock = std::chrono::steady_clock;
+    static constexpr std::chrono::nanoseconds kRefresh{16'666'667};
+    static constexpr std::int64_t kDriverQueue = 2; // behaves like the measured NVIDIA driver
+
+    explicit Screen(std::int64_t queue) : queue_(queue) {}
+    void fill() { filled_ = true; } // any thread: other passes take the queue
+
+    // Render thread. Returns when the picture reaches the glass.
+    Clock::time_point swap() {
+        const auto now = (Clock::now() - start_) / kRefresh;
+        last_ = std::max(now + 1, last_ + 1);
+        if (filled_.exchange(false)) { last_ = std::max(last_, now + 1 + queue_); }
+        const auto free = start_ + (last_ - queue_) * kRefresh;
+        blocked_ += free > Clock::now() + kRefresh / 8 ? 1U : 0U;
+        std::this_thread::sleep_until(free);
+        return start_ + last_ * kRefresh;
+    }
+
+    [[nodiscard]] std::size_t blocked() const { return blocked_; }
+
+private:
+    const std::int64_t queue_;
+    const Clock::time_point start_{Clock::now()};
+    std::int64_t last_{};
+    std::atomic<bool> filled_{};
+    std::atomic<std::size_t> blocked_{};
+};
+
+struct Playback {
+    std::size_t sent{};
+    std::size_t refused{};      // no free buffer
+    std::size_t blocked_swaps{};
+    std::uint64_t superseded{};
+    std::size_t late_reads{};   // read over 8 ms after they were sent
+    double read_p99_ms{};
+    double glass_ms{};          // median delay to the glass over the last second
+};
+
+double percentile(std::vector<double> values, double q) {
+    std::sort(values.begin(), values.end());
+    return values.empty() ? 0.0 : values[static_cast<std::size_t>(static_cast<double>(values.size() - 1) * q)];
+}
+
+// Plays `length` of steady video, one picture every `interval`, through the
+// display's own widget, HUD included, with the display's pump timer reading it.
+// The swap queue is filled once after `fill_at`.
+Playback play(std::chrono::nanoseconds interval, std::chrono::milliseconds length, std::int64_t queue,
+              std::chrono::milliseconds fill_at = 0ms) {
+    namespace gpu = consumer::gpu;
+    using Clock = Screen::Clock;
+    ipc::InputSender input;
+    auto widget = std::make_unique<qt_adapter::ProjectionWidget>(input, protocol::VideoProfile{1280, 720, 60});
+    widget->enable_zero_copy([](std::string) {}, [](std::string_view, std::string_view cause) {
+        ADD_FAILURE() << cause;
+    });
+    auto* window = qt_adapter::ProjectionWidgetTestAccess::upload_window(*widget);
+    quick_video::VideoItem* item = nullptr;
+    for (QQuickItem* child : window->contentItem()->childItems()) {
+        item = item ? item : dynamic_cast<quick_video::VideoItem*>(child);
+    }
+    auto& presenter = item->zero_copy_scene()->presenter();
+    FakeGl gl;
+    Screen screen{queue};
+    std::atomic<bool> threaded{};
+    std::mutex mutex;
+    Clock::time_point start;
+    std::vector<std::pair<std::uint64_t, Clock::time_point>> shown; // picture, on the glass
+    std::uint64_t drawn = 0; // render thread
+    QObject::connect(window, &QQuickWindow::beforeRendering, window, [&] {
+        drawn = 0;
+        if (const auto draw = presenter.prepare(gl)) {
+            presenter.drawn(true);
+            drawn = draw->frame.identity.frame;
+        }
+        presenter.finish_pass(gl);
+    }, Qt::DirectConnection);
+    QObject::connect(window, &QQuickWindow::frameSwapped, window, [&] {
+        threaded = QThread::currentThread() != qApp->thread();
+        const auto glass = screen.swap();
+        const std::lock_guard lock{mutex};
+        if (drawn != 0) { shown.emplace_back(drawn, glass); }
+    }, Qt::DirectConnection);
+    widget->resize(320, 180);
+    widget->show();
+    static_cast<void>(events_until([] { return false; }, 200ms));
+
+    const auto pool = capture_pool(9);
+    Playback result;
+    std::vector<double> reads;
+    std::deque<std::pair<std::uint64_t, Clock::time_point>> decoding; // picture, decoded at
+    const auto total = static_cast<std::uint64_t>(length / interval);
+    std::uint64_t next = 1;
+    start = Clock::now();
+    const auto sent_at = [&](std::uint64_t number) { return start + static_cast<std::int64_t>(number) * interval; };
+    QTimer reader;
+    pump::configure(reader);
+    QObject::connect(&reader, &QTimer::timeout, [&] {
+        pool->poll();
+        const auto now = Clock::now();
+        for (; next <= total && sent_at(next) <= now; ++next) {
+            reads.push_back(std::chrono::duration<double, std::milli>(now - sent_at(next)).count());
+            decoding.emplace_back(next, now + 4400us); // the measured decode time
+        }
+        for (; !decoding.empty() && decoding.front().second <= now; decoding.pop_front()) {
+            const auto number = decoding.front().first;
+            std::uint32_t index = 0;
+            while (index < 6 && pool->owner_of(index) != gpu::BufferOwner::decoder) { ++index; }
+            if (index == 6) {
+                ++result.refused;
+                continue;
+            }
+            auto acquired =
+                pool->acquire(gpu::FrameIdentity{1, 9, index, number, number, number}, gpu::ResolvedColour{});
+            auto* lease = std::get_if<gpu::FrameLease>(&acquired);
+            if (lease == nullptr) {
+                ++result.refused;
+                continue;
+            }
+            auto picture = std::make_shared<gpu::ZeroCopyPicture>();
+            picture->frame = number;
+            picture->capture_generation = 9;
+            picture->slot = std::make_shared<gpu::PictureSlot>(std::move(*lease));
+            consumer::DecodedFrame frame{};
+            frame.frame = number;
+            frame.width = 1280;
+            frame.height = 720;
+            frame.gpu = std::move(picture);
+            widget->on_frame(frame);
+        }
+    });
+    reader.start();
+    if (fill_at > 0ms) { QTimer::singleShot(fill_at, &reader, [&screen] { screen.fill(); }); }
+    static_cast<void>(events_until([&] { return next > total && decoding.empty(); }, length + 5s));
+    settle_events(100ms);
+    reader.stop();
+    const auto scene = item->zero_copy_scene();
+    widget->stop_gpu_upload(); // the render thread is gone
+    widget.reset();
+    std::vector<double> glass;
+    for (const auto& [number, at] : shown) {
+        if (sent_at(number) > sent_at(total) - 1s) {
+            glass.push_back(std::chrono::duration<double, std::milli>(at - sent_at(number)).count());
+        }
+    }
+    EXPECT_TRUE(threaded) << "needs QSG_RENDER_LOOP=threaded";
+    result.sent = total;
+    result.blocked_swaps = screen.blocked();
+    result.superseded = scene->presenter().counters().superseded;
+    result.late_reads = static_cast<std::size_t>(std::count_if(reads.begin(), reads.end(),
+                                                               [](double ms) { return ms > 8.0; }));
+    result.read_p99_ms = percentile(reads, 0.99);
+    result.glass_ms = percentile(glass, 0.5);
+    std::printf("sent %zu refused %zu blocked swaps %zu superseded %llu late reads %zu, read p99 %.1f ms, glass %.1f ms\n", result.sent,
+                result.refused, result.blocked_swaps, static_cast<unsigned long long>(result.superseded), result.late_reads,
+                result.read_p99_ms, result.glass_ms);
+    return result;
+}
+
+// #490: the phone runs a little faster than the screen, so the swap queue fills
+// and swaps block. The thread that reads video must not wait for them.
+TEST(ZeroCopyPacing, BlockedSwapsDoNotDelayReadingVideo) {
+    const auto played = play(16'550us, 6s, Screen::kDriverQueue);
+    EXPECT_GT(played.blocked_swaps, 20U); // or the run shows nothing
+    EXPECT_EQ(played.refused, 0U);
+    EXPECT_LE(played.late_reads, played.sent / 20);
+    EXPECT_LE(played.superseded, played.sent / 50);
+}
+
+// A queue that filled once would hold every later picture back for good.
+TEST(ZeroCopyPacing, AFilledSwapQueueIsDrainedForOnePicture) {
+    const auto played = play(Screen::kRefresh, 5s, Screen::kDriverQueue, 1s);
+    EXPECT_GT(played.blocked_swaps, 20U);
+    EXPECT_EQ(played.refused, 0U);
+    EXPECT_LE(played.late_reads, played.sent / 20);
+    EXPECT_LE(played.superseded, 5U);
+    // Read, decoded and drawn takes under two refreshes; a full queue adds two.
+    EXPECT_LT(played.glass_ms, 45.0);
+}
+
+// Where every swap waits for its refresh there is nothing to drain, and trying
+// costs a picture each time: ever more rarely.
+TEST(ZeroCopyPacing, AScreenWhoseEverySwapBlocksLosesFewPictures) {
+    const auto played = play(Screen::kRefresh, 6s, 0);
+    EXPECT_GT(played.blocked_swaps, played.sent / 2);
+    EXPECT_LE(played.late_reads, played.sent / 20);
+    EXPECT_LE(played.superseded, 8U);
 }
 
 } // namespace

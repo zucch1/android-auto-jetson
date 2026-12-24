@@ -233,7 +233,17 @@ void VideoItem::enable_zero_copy(gpu_import::ZeroCopyPresenter::Observer observe
     });
     connect(&zero_copy_progress_, &QTimer::timeout, this, &VideoItem::zero_copy_tick);
     zero_copy_progress_.start(100);
+    gate_passes();
     update_visibility();
+}
+
+void VideoItem::gate_passes() {
+    gate_.reset();
+    if (zero_copy_ && window()) {
+        gate_ = std::make_unique<PassGate>(window(), [this] {
+            if (zero_copy_->presenter().picture_pending()) { update(); }
+        });
+    }
 }
 
 // §9 step 2: the render thread releases a detached or hidden generation even
@@ -338,8 +348,11 @@ std::uint64_t VideoItem::publish(const consumer::DecodedFrame& frame) {
         update_visibility();
         std::uint64_t publication = 0;
         if (frame.gpu) {
+            // A picture handed over during a pass can still join it: asking
+            // for another one then would redraw it and cost a refresh (#490).
+            const bool replaced = zero_copy_->presenter().picture_pending();
             publication = zero_copy_->presenter().publish(*frame.gpu);
-            update();
+            if (!gate_ || gate_->picture(replaced)) { update(); }
         }
         return publication;
     }
@@ -409,6 +422,7 @@ void VideoItem::attach(QQuickWindow* window) {
     restore_persistent_scene_graph(); // the window being left keeps its setting
     if (zero_copy_) {
         zero_copy_->set_window(window);
+        gate_passes();
     }
 #endif
     observed_window_ = window;

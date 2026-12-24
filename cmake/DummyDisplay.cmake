@@ -156,10 +156,18 @@ if(NOT CMAKE_CROSSCOMPILING)
         set_target_properties(aa_zero_copy_window_test PROPERTIES
             CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
         list(APPEND AA_DISPLAY_WARN_TARGETS aa_zero_copy_window_test)
-        add_test(NAME dummy_display_zero_copy_window COMMAND aa_zero_copy_window_test)
+        add_test(NAME dummy_display_zero_copy_window COMMAND aa_zero_copy_window_test
+            --gtest_filter=-ZeroCopyPacing.*)
         set_tests_properties(dummy_display_zero_copy_window PROPERTIES
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
             TIMEOUT 60)
+        # #490: real time against a simulated 60 Hz screen, on Qt's threaded
+        # render loop with no GPU; the idle time is the display's own.
+        add_test(NAME dummy_display_zero_copy_pacing COMMAND aa_zero_copy_window_test
+            --gtest_filter=ZeroCopyPacing.*)
+        set_tests_properties(dummy_display_zero_copy_pacing PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=rhi;QSG_RHI_BACKEND=null;QSG_RENDER_LOOP=threaded;QT_QPA_UPDATE_IDLE_TIME=0;PULSE_SERVER=/nonexistent;PIPEWIRE_REMOTE=/nonexistent"
+            RUN_SERIAL TRUE TIMEOUT 60)
         if(AA_ENABLE_GPU_V4L2)
             # Jetson hardware test of the zero-copy node (skips elsewhere).
             add_executable(aa_zero_copy_quick_hw_test tests/quick_video/zero_copy_quick_hw_test.cpp)
