@@ -841,6 +841,10 @@ scenario_receiver_restart() {
     restart_ns="$(target_now_ns)" ||
         { record receiver_restart FAILED "" "" "" media_boundary_unavailable; return; }
     start_receiver || { record receiver_restart FAILED "" "" "" "restart_failed"; return; }
+    # The display keeps its counter, and playback went on until the kill. Only
+    # pictures after the old session has ended may count.
+    FRAMES_BASELINE="$(frames_painted_baseline)" ||
+        { record receiver_restart FAILED "" "" "" frames_baseline_unavailable; return; }
     # From here every log record this row reads comes from the restarted
     # generation (the dip was observed by PID): only it can taint the row.
     SCENARIO_GEN_LO="$RECEIVER_GENERATION"
@@ -931,6 +935,9 @@ scenario_usb_unplug_replug() {
     UNBOUND_PORT=""
     media_offset="$(log_offset)" ||
         { record usb_unplug_replug FAILED "" "" "" media_boundary_unavailable; return; }
+    # Playback went on until the unbind, a second ago: count from here.
+    FRAMES_BASELINE="$(frames_painted_baseline)" ||
+        { record usb_unplug_replug FAILED "" "" "" frames_baseline_unavailable; return; }
     if wait_projecting "${BUDGET_MS}"; then
         if ! dip_observed "${offset}"; then
             record usb_unplug_replug BLOCKED "${recovery}" "$(retry_delta "${retries_before}")" "dip_unobserved" "no_state_or_flow_dip_observed"

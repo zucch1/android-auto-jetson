@@ -264,7 +264,7 @@ FAKEDEV2 device usb:1-2.3 product:fake model:FakeS9Edge device:fake transport_id
             printf '%s' "$FAKE_BASELINE_STATUS"
             exit "${FAKE_BASELINE_RC:-0}"
         fi
-        if [ "$probe" -gt 1 ] && [ "${FAKE_POST_STATUS+x}" = x ]; then
+        if [ "$probe" -gt "${FAKE_POST_AFTER:-1}" ] && [ "${FAKE_POST_STATUS+x}" = x ]; then
             printf '%s' "$FAKE_POST_STATUS"; exit "${FAKE_POST_RC:-0}"
         fi
         if [ -n "${FAKE_DISPLAY_STATUS:-}" ]; then printf '%s\n' "$FAKE_DISPLAY_STATUS" >> "$state/frames_trace"; printf '%s' "${FAKE_DISPLAY_STATUS}"; exit 0; fi
@@ -331,7 +331,7 @@ class RecoveryQaGates(unittest.TestCase):
     script = Path(os.environ.get("AA_WIRED_RECOVERY_QA_SCRIPT") or DEFAULT_SCRIPT)
     # These take their baseline again after the disturbance: the fake display has
     # painted 2 more frames by then.
-    rebaselined = ("phone_lock_unlock", "phone_aa_restart")
+    rebaselined = ("receiver_restart", "usb_unplug_replug", "phone_lock_unlock", "phone_aa_restart")
     recovery_scenarios = ("receiver_restart", "consumer_restart", "usb_unplug_replug",
                           "phone_lock_unlock", "phone_aa_restart", "unknown_phone")
     # run-wired-receiver logs identifier/port values through the repository
@@ -1234,28 +1234,46 @@ class RecoveryQaGates(unittest.TestCase):
                  '{"frames_painted":-7,"render_ok":true}',
                  '{"frames_painted":7oops,"render_ok":true}',
                  '{"frames_painted":true,"render_ok":true}',
-                 '{"frames_painted":7,"render_ok":false}',
-                 '{"frames_painted":7,"render_ok":"true"}',
+                 '{"frames_painted":9,"render_ok":false}',
+                 '{"frames_painted":9,"render_ok":"true"}',
                  '{"frames_painted":5,"render_ok":true}')
         for status in cases:
             with self.subTest(status=status):
-                # Given: valid 5 baseline and bad/stale post status, audio/input good.
-                env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_POST_STATUS": status}
+                # Given: valid 7 baseline after the restart and bad/stale post status, audio/input good.
+                env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_POST_STATUS": status,
+                                            "FAKE_POST_AFTER": "2"}
                 # When: recover without restarting the display counter.
                 code, doc = self.run_qa(["--only", "receiver_restart"], **env)
                 # Then: malformed/negative/stale counters or missing rendering never pass.
                 self.assertEqual(code, 1, doc)
                 self.assertEqual(doc["scenarios"][0]["status"], "FAILED")
+                self.assertEqual(doc["scenarios"][0]["frames_painted_baseline"], 7)
 
     def test_baseline_valid_does_not_authorize_failed_post_command(self) -> None:
         # Given: valid-looking growth from a command that failed.
-        env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_POST_RC": "1",
-                                    "FAKE_POST_STATUS": '{"frames_painted":7,"render_ok":true}'}
+        env = self.passing_env() | {"FAKE_CLOCK": "1", "FAKE_POST_RC": "1", "FAKE_POST_AFTER": "2",
+                                    "FAKE_POST_STATUS": '{"frames_painted":9,"render_ok":true}'}
         # When: the media probe runs after recovery.
         code, doc = self.run_qa(["--only", "receiver_restart"], **env)
         # Then: command success is required as well as payload evidence.
         self.assertEqual(code, 1, doc)
         self.assertEqual(doc["scenarios"][0]["status"], "FAILED")
+
+    def test_pictures_up_to_the_disturbance_do_not_count(self) -> None:
+        # Given: 100 at the first probe, 109 when the picture freezes; sound and input recover.
+        for scenario in self.recovery_scenarios[:-1]:
+            with self.subTest(scenario=scenario):
+                env = self.passing_env() | {
+                    "FAKE_CLOCK": "1",
+                    "FAKE_BASELINE_STATUS": '{"event":"status","frames_painted":100,"render_ok":true}',
+                    "FAKE_DISPLAY_STATUS": '{"event":"status","frames_painted":109,"render_ok":true}'}
+                # When: the scenario runs.
+                code, doc = self.run_qa(["--only", scenario], **env)
+                # Then: the old session's last pictures are not recovery.
+                self.assertEqual(code, 1, doc)
+                row = doc["scenarios"][0]
+                self.assertEqual((row["status"], row["frames_painted_baseline"]), ("FAILED", 109))
+                self.assertIn("media_unobserved", row["evidence"])
 
     def test_consumer_restart_requires_process_death(self):
         code, doc = self.run_qa(["--only", "consumer_restart"], FAKE_DISP_ALIVE="1")

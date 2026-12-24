@@ -116,8 +116,9 @@ normal operation.
     integer baseline before disturbance. Missing/empty/malformed status or a
     failed probe records `FAILED` `frames_baseline_unavailable`, with
     `frames_painted_baseline: null` (never a fallback `0`) and no recovery-time
-    claim. A parsed `0` is valid. Consumer restart also requires a fresh baseline
-    from the new display process. Post-recovery status must come from a successful
+    claim. A parsed `0` is valid. Every scenario then takes the baseline again
+    after the disturbance, because playback goes on until it; consumer restart
+    takes it from the new display process. Post-recovery status must come from a successful
     probe and contain an integer counter strictly greater than that baseline,
     greater than zero, with JSON boolean `render_ok: true`; unchanged counters,
     negative values, numeric prefixes, and non-integer values cannot pass;
