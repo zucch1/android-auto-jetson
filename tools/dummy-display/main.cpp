@@ -816,9 +816,9 @@ int display_main(int argc, char** argv) {
     };
 
     // Tells the receiver, before any projection, whether `automatic` may plan
-    // zero copy here (1.24.0): the receiver makes the phone offer long before
+    // zero copy here (1.25.0): the receiver makes the phone offer long before
     // a decoder opens. The machine is probed once per process. nvdec_cpu is
-    // not reported (1.25.0): no probe short of decoding and painting 1080p60
+    // not reported (1.26.0): no probe short of decoding and painting 1080p60
     // here would show that this display keeps up on that path.
     const auto report_video_support = [&] {
         if (!zero_copy_support) {
@@ -1028,7 +1028,7 @@ int display_main(int argc, char** argv) {
                     contract_apply_now = extended_cap("settings.apply_now");
                     // 1.11.0: runtime settings (test-only `runtime` command).
                     contract_runtime_settings = extended_cap("settings.runtime");
-                    // 1.24.0: a command-line path keeps the baseline offer.
+                    // 1.25.0: a command-line path keeps the baseline offer.
                     if (extended_cap("video.support") && !operator_path && !test_autostart) report_video_support();
                 }
             }

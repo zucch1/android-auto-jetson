@@ -80,6 +80,55 @@ TEST(InputSensorsInput, MouseCoordinatesNormalizeIntoAdvertisedViewport) {
               (NormalizedInput{NormalizedTouch{1279, 719, 0, ipc::TouchAction::move}}));
 }
 
+constexpr TouchViewport kInput{1280, 720};
+
+NormalizedTouch at(std::uint32_t x, std::uint32_t y) {
+    return {x, y, 0, ipc::TouchAction::move};
+}
+
+TEST(InputSensorsInput, TouchScalesToTheStreamSize) {
+    struct Case final {
+        TouchViewport stream;
+        NormalizedTouch in, out;
+    };
+    for (const auto& c : {
+             Case{{1920, 1080}, at(0, 0), at(0, 0)},
+             Case{{1920, 1080}, at(30, 382), at(45, 573)}, // the live A26 tap in #486
+             Case{{1920, 1080}, at(640, 360), at(960, 540)},
+             Case{{1920, 1080}, at(1279, 719), at(1918, 1078)},
+             Case{{800, 480}, at(640, 360), at(400, 240)},
+             Case{{800, 480}, at(1279, 719), at(799, 479)},
+             Case{{3840, 2160}, at(1279, 719), at(3837, 2157)},
+             Case{{1080, 1920}, at(640, 360), at(540, 960)},
+             Case{{1080, 1920}, at(1279, 719), at(1079, 1917)},
+         }) {
+        SCOPED_TRACE(testing::Message() << c.stream.width << 'x' << c.stream.height);
+        EXPECT_EQ(scale_touch(c.in, kInput, c.stream), c.out);
+    }
+    for (std::uint32_t x = 0; x < kInput.width; ++x) {
+        const auto y = x * kInput.height / kInput.width;
+        ASSERT_EQ(scale_touch(at(x, y), kInput, kInput), at(x, y));
+    }
+    EXPECT_EQ(scale_touch(at(5, 5), {0, 0}, kInput), at(0, 0));
+}
+
+TEST(InputSensorsInput, ScaledTouchStaysInsideAContentMarginPane) {
+    // The consumer sends a pane-relative stream pixel times input / stream,
+    // rounded down (contract, "Touch limits and coordinate mapping"). Scaling
+    // back must return that pixel to within one input pixel, and never a
+    // larger one, which could fall outside the pane.
+    for (const std::uint32_t stream : {720U, 800U, 1080U, 1280U, 1920U, 2560U, 3840U}) {
+        for (const std::uint32_t pane : {stream, stream / 2, stream / 3}) {
+            for (std::uint32_t pixel = 0; pixel < pane; ++pixel) {
+                const auto sent = pixel * kInput.width / stream;
+                const auto got = scale_touch(at(sent, 0), kInput, {stream, 1}).x;
+                ASSERT_LE(got, pixel) << stream;
+                ASSERT_LE(pixel - got, (stream + kInput.width - 1) / kInput.width) << stream;
+            }
+        }
+    }
+}
+
 TEST(InputSensorsInput, EveryAdvertisedKeycodePassesTheCapabilityGate) {
     // Given: the bench service and the descriptor's advertised keycode set.
     PhoneFixture phone;

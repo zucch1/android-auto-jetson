@@ -14,9 +14,12 @@
 #include <unistd.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
+#include <sys/socket.h>
 
 #include <gtest/gtest.h>
 
@@ -171,7 +174,7 @@ TEST(BusFlow, RealBusHappyStartStopStateFlowWithDummyConsumer) {
     EXPECT_EQ(projecting.projection, ProjectionState::projecting);
     EXPECT_EQ(done.projection, ProjectionState::stopped);
     EXPECT_EQ(fixture.service->state().consumer, aa::core::ConsumerId{});
-    EXPECT_EQ(fixture.service->capabilities().at("contract.semver"), "1.25.0");
+    EXPECT_EQ(fixture.service->capabilities().at("contract.semver"), "1.26.0");
     EXPECT_GT(fixture.service->ping(), 0U);
 }
 
@@ -354,6 +357,60 @@ TEST(BusFlow, ConsumerNameTransferRequiresFreshRegistration) {
                                                               request.value());
     ASSERT_FALSE(stale.has_value());
     EXPECT_EQ(stale.error().code(), ErrorCode::ipc_consumer_rejected);
+}
+
+TEST(BusLookup, ReconnectsAfterLookupSocketShutdown) {
+    auto open_sockets = [] {
+        std::set<int> fds;
+        for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd")) {
+            const auto name = entry.path().filename().string();
+            int fd = -1;
+            try {
+                fd = std::stoi(name);
+            } catch (...) {
+                continue;
+            }
+            int type = 0;
+            socklen_t len = sizeof(type);
+            if (fd >= 0 && ::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0) {
+                fds.insert(fd);
+            }
+        }
+        return fds;
+    };
+
+    const auto before = open_sockets();
+    BusPeerLookup lookup;
+    ASSERT_TRUE(lookup.connected());
+    const auto after = open_sockets();
+
+    int lookup_fd = -1;
+    for (const int fd : after) {
+        if (!before.contains(fd)) {
+            lookup_fd = fd;
+            break;
+        }
+    }
+    ASSERT_GE(lookup_fd, 0) << "failed to locate BusPeerLookup socket fd";
+
+    const BusName original_name = lookup.unique_name();
+    ASSERT_FALSE(original_name.value.empty());
+    ASSERT_TRUE(lookup.unix_uid(BusName{"org.freedesktop.DBus"}).has_value());
+
+    // Shut down the underlying lookup socket to simulate connection loss.
+    ASSERT_EQ(::shutdown(lookup_fd, SHUT_RDWR), 0);
+
+    // Next lookup must reconnect transparently on a fresh bus connection and succeed.
+    const auto uid = lookup.unix_uid(BusName{"org.freedesktop.DBus"});
+    ASSERT_TRUE(uid.has_value()) << "lookup did not reconnect after socket shutdown: "
+                                 << static_cast<int>(uid.error().code());
+    EXPECT_EQ(uid.value(), static_cast<std::uint32_t>(::getuid()));
+    EXPECT_TRUE(lookup.connected());
+    EXPECT_NE(lookup.unique_name(), original_name);
+
+    const auto owner = lookup.name_owner(BusName{"org.freedesktop.DBus"});
+    ASSERT_TRUE(owner.has_value());
+    EXPECT_FALSE(owner.value().value.empty());
 }
 
 } // namespace

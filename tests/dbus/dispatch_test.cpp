@@ -444,7 +444,7 @@ TEST(CallBoundary, PropertiesGetReturnsStringVariant) {
     ASSERT_TRUE(reply.has_value());
     ASSERT_FALSE(reply->is_error);
     ASSERT_TRUE(std::holds_alternative<aa::ipc::StringPropertyValue>(reply->body));
-    EXPECT_EQ(std::get<aa::ipc::StringPropertyValue>(reply->body).value, "1.25.0");
+    EXPECT_EQ(std::get<aa::ipc::StringPropertyValue>(reply->body).value, "1.26.0");
     EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
 }
 
@@ -471,7 +471,7 @@ TEST(CallBoundary, PropertiesGetAllReturnsContractMetadata) {
         ASSERT_TRUE(std::holds_alternative<aa::ipc::PropertyDictionary>((*reply)->body));
         const auto& dictionary = std::get<aa::ipc::PropertyDictionary>((*reply)->body);
         ASSERT_EQ(dictionary.entries.size(), 1U);
-        EXPECT_EQ(dictionary.entries.at("ContractSemVer"), "1.25.0");
+        EXPECT_EQ(dictionary.entries.at("ContractSemVer"), "1.26.0");
     }
 }
 
@@ -493,7 +493,7 @@ TEST(CallBoundary, PropertiesSetRejectsReadOnlyProperty) {
     ASSERT_TRUE(reply.has_value());
     EXPECT_TRUE(reply->is_error);
     EXPECT_EQ(reply->error_name, "org.freedesktop.DBus.Error.PropertyReadOnly");
-    EXPECT_EQ(aa::ipc::contract_semver(), "1.25.0");
+    EXPECT_EQ(aa::ipc::contract_semver(), "1.26.0");
 }
 
 TEST(CallBoundary, PropertiesRejectInvalidArguments) {
@@ -866,6 +866,37 @@ TEST(CallBoundary, DispatchesListPhonesAndGetPairingOutcomeWithAuthorization) {
     ASSERT_TRUE(approved.has_value());
     ASSERT_FALSE(approved->is_error);
     EXPECT_EQ(std::get<std::string>(approved->body), "approved");
+}
+
+TEST(CallBoundary, IdentityLookupFailureReturnsDBusFailedInsteadOfPeerUnauthorized) {
+    BoundaryFixture fixture;
+    const BusName caller{":1.88"};
+    const BusName name{"org.custom.ConsumerRetry"};
+    fixture.credentials.add_connection(caller, kSessionUid);
+    fixture.credentials.set_owner(name, caller);
+    fixture.credentials.fail_uid_lookup(caller);
+
+    const auto lookup_failed = fixture.dispatcher.handle(
+        call_from(caller.value, "RegisterConsumer", "s", marshal_string(name.value)));
+    ASSERT_TRUE(lookup_failed.has_value());
+    ASSERT_TRUE(lookup_failed->is_error);
+    EXPECT_EQ(lookup_failed->error_name, "org.freedesktop.DBus.Error.Failed");
+    EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
+
+    // Real authorization refusal (unowned name) still returns PeerUnauthorized.
+    fixture.credentials.restore_uid_lookup(caller);
+    const auto refused = fixture.dispatcher.handle(
+        call_from(caller.value, "RegisterConsumer", "s", marshal_string("org.custom.Unowned")));
+    ASSERT_TRUE(refused.has_value());
+    ASSERT_TRUE(refused->is_error);
+    EXPECT_EQ(refused->error_name, "org.custom.AndroidAutoReceiver1.Error.PeerUnauthorized");
+    EXPECT_EQ(fixture.service.state().consumer, aa::core::ConsumerId{});
+
+    // Retry succeeds once lookup works.
+    const auto ok_reply = fixture.dispatcher.handle(
+        call_from(caller.value, "RegisterConsumer", "s", marshal_string(name.value)));
+    ASSERT_TRUE(ok_reply.has_value());
+    EXPECT_FALSE(ok_reply->is_error);
 }
 
 } // namespace
