@@ -62,6 +62,12 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_SOURCE_DIR}/tests/perf/test_${suite}.py")
         set_tests_properties(wired_perf_${suite} PROPERTIES TIMEOUT 180)
     endforeach()
+    # #85 PR 9: the synthetic video matrix against fake programs, one entry per class (real-time cells).
+    foreach(group Outcomes Runs Refusals Tegrastats)
+        add_test(NAME wired_perf_synthetic_matrix_${group} COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_SOURCE_DIR}/tests/perf/test_synthetic_matrix.py" "${group}")
+        set_tests_properties(wired_perf_synthetic_matrix_${group} PROPERTIES TIMEOUT 180)
+    endforeach()
     # Remote stop tests split into 3 entries; only production_budget runs the full
     # production stop budget (~100 s), while adb-stall regressions use shortened budgets.
     foreach(group launcher fallback production_budget)

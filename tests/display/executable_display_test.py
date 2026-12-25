@@ -14,6 +14,7 @@ Cases:
   reattach (#214): a display launched before the receiver survives a restart,
                 reports unavailable, and retries rejected registrations at
                 most once per second before autostarting on the new receiver.
+  paced (#85): the receiver's --pace mode sends on schedule and loops the fixture.
   owner-swap: the bus hands the name directly to a queued replacement. The
                 interactive display reattaches and waits for F5.
   owner-signal-burst: a broadcast burst leaves the live projection intact.
@@ -321,6 +322,38 @@ def case_replay(args):
         assert status["awaiting_idr"] is False, status
         assert display.stop() == 0
         assert receiver.stop(False) == 0
+
+
+def case_paced(args):
+    """#85 PR 9: --pace loops the fixture at the profile's rate, and each access
+    unit's timestamp is the time it is due."""
+    for extra in (["--pace", "1280x720@30:h264"], ["--duration-ms", "1000"],
+                  ["--pace", "1280x720@30:h264", "--duration-ms", "0"]):
+        refused = subprocess.run([args.receiver, "--video-socket", "v", "--input-socket", "i",
+                                  "--fixture", args.fixture, *extra], capture_output=True, timeout=15)
+        assert refused.returncode == 2, (extra, refused)
+    with tempfile.TemporaryDirectory(prefix="aa-disp-paced-") as runtime, ExitStack() as children:
+        os.chmod(runtime, 0o700)
+        video, input_sock = os.path.join(runtime, "v.sock"), os.path.join(runtime, "i.sock")
+        receiver = Driver([args.receiver, "--video-socket", video, "--input-socket", input_sock,
+                           "--fixture", args.fixture, "--pace", "1280x720@30:h264", "--duration-ms", "4000"])
+        children.callback(receiver.stop, False)
+        receiver.await_event("ready")
+        display = Driver([args.display, "--video-path=software", "--video-profiles", "1280x720@30:h264",
+                          "--video-socket", video, "--input-socket", input_sock, "--test-only-autostart"])
+        children.callback(display.stop, False)
+        start = receiver.await_event("pace_started")["start_ns"]
+        done = receiver.await_event("video_sent")
+        assert (done["offered"], done["connected"]) == (120, True), done
+        # 120 units of a 90-unit fixture: it looped.
+        sent = [event for event in receiver.events if event["event"] == "video_ipc_send"]
+        assert len(sent) == done["units"], done
+        for event in sent:
+            assert event["timestamp_ns"] == start + event["frame"] * 1_000_000_000 // 30, event
+            assert event["observed_ns"] >= event["timestamp_ns"], event
+        assert sent[-1]["observed_ns"] - sent[0]["observed_ns"] >= 3_800_000_000, "sent faster than the rate"
+        display.await_output(lambda event: event.get("event") == "video_presented"
+                             and event["scheduled_ns"] >= start + 3_000_000_000)
 
 
 def case_reattach(args):
@@ -947,7 +980,7 @@ def main():
     parser.add_argument("--case", required=True,
                         choices=("replay", "flow", "absent", "stalled", "stopfail",
                                  "stopreject", "diagnostics-bootstrap", "diagnostics-factory",
-                                 "diagnostics-connect", "sigterm", "reattach",
+                                 "diagnostics-connect", "sigterm", "reattach", "paced",
                                  "owner-swap", "owner-signal-burst", "owner-bus-restart",
                                  "slow-stop", "slow-quit", "open-wedge", "warm-wedge"))
     args = parser.parse_args()
@@ -955,7 +988,7 @@ def main():
      "stalled": case_stalled, "stopfail": case_stopfail,
      "stopreject": case_stopreject, "diagnostics-bootstrap": case_diagnostics,
      "diagnostics-factory": case_diagnostics, "diagnostics-connect": case_diagnostics,
-     "sigterm": case_sigterm, "reattach": case_reattach,
+     "sigterm": case_sigterm, "reattach": case_reattach, "paced": case_paced,
      "owner-swap": case_owner_swap, "owner-signal-burst": case_owner_signal_burst,
      "owner-bus-restart": case_owner_bus_restart,
      "slow-stop": case_worker_fault, "slow-quit": case_worker_fault,

@@ -7,6 +7,7 @@
 // from the task-24 input endpoint. It exists so the SHIPPED aa-dummy-display
 // can be exercised end-to-end outside the gtest harness - this is test-only
 // tooling, not the production receiver (that is later task scope).
+#include <aa/config/VideoProfiles.hpp>
 #include <aa/ipc/Contract.hpp>
 #include <aa/ipc/ControlBusService.hpp>
 #include <aa/ipc/InputChannel.hpp>
@@ -16,6 +17,7 @@
 #include <aa/ipc/VideoSocket.hpp>
 
 #include "annexb_units.hpp"
+#include "../media_playout_options.hpp"
 
 #include "../../src/ipc/dbus_adapter/BusConnection.hpp"
 
@@ -141,6 +143,77 @@ void serve_video(aa::ipc::VideoServer& server, const std::vector<aatestreceiver:
         producer.value().close();
         log_line("{\"event\":\"video_sent\",\"units\":" + std::to_string(sent) + "}");
     }
+}
+
+// --pace: the fixture looped at a fixed rate for a fixed time (#85's synthetic
+// matrix, tools/perf/aa_synthetic_matrix.py), instead of once at full speed.
+struct Pace final {
+    aa::protocol::VideoProfile profile{};
+    std::uint64_t duration_ms{};
+};
+
+// Serves one consumer and stops. The wire timestamp of an access unit is the
+// CLOCK_MONOTONIC time it is due, so a paint minus its timestamp is the whole
+// socket, decode and presentation delay. A full socket holds a unit within the
+// real receiver's backpressure budget, then drops to the next IDR.
+void serve_paced(aa::ipc::VideoServer& server, const std::vector<aatestreceiver::AnnexBUnit>& units,
+                 const Pace& pace) {
+    using Clock = std::chrono::steady_clock;
+    aa::core::Result<aa::ipc::VideoProducer> accepted{aa::Error{aa::ErrorCode::timeout}};
+    while (running.load() && !accepted) {
+        accepted = server.accept_consumer(Milliseconds{200});
+    }
+    if (!accepted) {
+        return;
+    }
+    auto& producer = accepted.value();
+    if (const auto sized = producer.configure_send_buffer(pace.profile)) {
+        log_line(aa::ipc::video_socket_buffer_json("send", sized.value(), pace.profile));
+    }
+    producer.set_observer([](const aa::ipc::VideoEndpoint& event) {
+        log_line(aa::ipc::video_endpoint_json(event));
+    });
+    const auto hold = aa::ipc::recommended_backpressure_budget(pace.profile).max_age;
+    const std::uint64_t fps = pace.profile.fps;
+    const std::uint64_t total = pace.duration_ms * fps / 1000;
+    const auto start = Clock::now() + std::chrono::milliseconds{200};
+    const auto ns = [](Clock::time_point at) {
+        return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count());
+    };
+    log_line("{\"event\":\"pace_started\",\"start_ns\":" + std::to_string(ns(start)) + ",\"fps\":" +
+             std::to_string(fps) + ",\"units\":" + std::to_string(total) + "}");
+    std::uint64_t offered = 0;
+    std::uint64_t sent = 0;
+    bool connected = true;
+    for (std::uint64_t frame = 0; frame < total && connected && running.load(); ++frame) {
+        const auto due = start + std::chrono::nanoseconds{frame * 1'000'000'000ULL / fps};
+        std::this_thread::sleep_until(due);
+        const auto& unit = units[frame % units.size()];
+        ++offered;
+        while (running.load()) {
+            const auto status = producer.try_send_access_unit(
+                aa::ipc::VideoSendRequest{frame, ns(due), unit.idr, unit.data, pace.profile});
+            if (!status) {
+                connected = false;
+                break;
+            }
+            if (status.value() != aa::ipc::TrySendStatus::would_block) {
+                sent += status.value() == aa::ipc::TrySendStatus::sent ? 1U : 0U;
+                break;
+            }
+            if (Clock::now() - due >= hold) {
+                producer.enter_waiting_idr_on_backpressure();
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+    }
+    const auto backpressure = producer.backpressure_events();
+    producer.close();
+    log_line("{\"event\":\"video_sent\",\"units\":" + std::to_string(sent) + ",\"offered\":" +
+             std::to_string(offered) + ",\"backpressure\":" + std::to_string(backpressure) +
+             ",\"connected\":" + (connected ? "true" : "false") + "}");
 }
 
 // Receives normalized input from the display-side sender: the typed endpoint
@@ -340,11 +413,14 @@ private:
 int main(int argc, char** argv) {
     static const char* const kUsage =
         "usage: aa-test-receiver --video-socket P --input-socket P --fixture P"
-        " [--mode reject-first-stop|reject-first-registrations|queue-for-owner]\n";
+        " [--mode reject-first-stop|reject-first-registrations|queue-for-owner]"
+        " [--pace WxH@FPS:CODEC --duration-ms N]\n";
     std::string video_socket;
     std::string input_socket;
     std::string fixture;
     std::string_view scripted_mode;
+    std::optional<aa::protocol::VideoProfile> pace_profile;
+    std::uint64_t duration_ms = 0;
     for (int index = 1; index < argc; ++index) {
         if (std::strcmp(argv[index], "--video-socket") == 0 && index + 1 < argc) {
             video_socket = argv[++index];
@@ -359,12 +435,27 @@ int main(int argc, char** argv) {
                 std::fputs(kUsage, stderr);
                 return 2;
             }
+        } else if (std::strcmp(argv[index], "--pace") == 0 && index + 1 < argc) {
+            const auto profiles = aa::config::parse_video_profiles(argv[++index]);
+            if (!profiles || profiles.value().size() != 1) {
+                std::fputs(kUsage, stderr);
+                return 2;
+            }
+            pace_profile = profiles.value().front();
+        } else if (std::strcmp(argv[index], "--duration-ms") == 0 && index + 1 < argc) {
+            // A day at most, which also keeps the frame arithmetic in range.
+            if (!aa::tools::parse_uint64_strict(argv[++index], duration_ms) || duration_ms == 0 ||
+                duration_ms > 86'400'000) {
+                std::fputs(kUsage, stderr);
+                return 2;
+            }
         } else {
             std::fputs(kUsage, stderr);
             return 2;
         }
     }
-    if (video_socket.empty() || input_socket.empty() || fixture.empty()) {
+    if (video_socket.empty() || input_socket.empty() || fixture.empty() ||
+        pace_profile.has_value() != (duration_ms != 0)) {
         std::fputs(kUsage, stderr);
         return 2;
     }
@@ -414,7 +505,13 @@ int main(int argc, char** argv) {
     ::signal(SIGINT, on_signal);
     ::signal(SIGTERM, on_signal);
 
-    std::thread video_thread(serve_video, std::ref(video.value()), std::cref(units));
+    std::thread video_thread([&] {
+        if (pace_profile) {
+            serve_paced(video.value(), units, Pace{*pace_profile, duration_ms});
+        } else {
+            serve_video(video.value(), units);
+        }
+    });
     std::thread input_thread(serve_input, std::ref(input.value()));
 
     std::uint64_t dispatched_total = 0;
