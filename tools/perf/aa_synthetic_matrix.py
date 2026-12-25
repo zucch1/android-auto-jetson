@@ -14,8 +14,9 @@ cell loops one generated H.264 clip through the real video socket
 (aa-test-receiver --pace) into the real aa-dummy-display on one explicit path,
 measures 1800 s after a 30 s warm-up, and writes cells/<cell>.json. table.md and
 summary.json are rewritten after every cell. Running the same command again
-continues at the first cell without a final result. The closing software cell runs
-again when another cell of its row ran after it.
+continues at the first cell without a final result. A row's software cells must run
+first and last: without a final first one the rest of the row is skipped, and a cell
+that ran out of that order runs again.
 
 The build must be this checkout's and up to date (``ninja -n`` has nothing to do),
 so the recorded commit is the one both programs were built from.
@@ -763,19 +764,29 @@ def load_results(out: Path, cells: list[Cell]) -> dict[str, dict]:
     return {cell.name: result for cell in cells if (result := load_result(out, cell))}
 
 
-def closing_is_stale(cell: Cell, cells: list[Cell], results: dict[str, dict]) -> bool:
-    """Whether ``cell`` is a closing software baseline that another cell of its row ran after."""
-    return cell.name.endswith("-again") and cell.name in results and any(
-        results[peer.name].get("started", 0) > results[cell.name].get("started", 0)
-        for peer in cells if peer.row == cell.row and peer.name in results)
+def is_opening(cell: Cell) -> bool:
+    return not cell.targets and cell.name == f"{cell.row}-software"
+
+
+def out_of_order(cell: Cell, cells: list[Cell], results: dict[str, dict]) -> str | None:
+    """Why ``cell`` must run again: its row's software baselines did not run first and last around it."""
+    if cell.name not in results or is_opening(cell):
+        return None
+    peers = [peer for peer in cells if peer.row == cell.row and peer.name in results]
+    started = {peer.name: results[peer.name].get("started", 0) for peer in peers}
+    if any(is_opening(peer) and started[peer.name] > started[cell.name] for peer in peers):
+        return "ran before the first software cell of its row"
+    if cell.name.endswith("-again") and max(started.values()) > started[cell.name]:
+        return "not the last cell run in its row"
+    return None
 
 
 def summarize(cells: list[Cell], results: dict[str, dict], terms: dict) -> dict:
     """What the whole set amounts to, and why it is not complete."""
     gaps = [f"{cell.name}: {'not run' if cell.name not in results else 'not final'}" for cell in cells
             if not results.get(cell.name, {}).get("final")]
-    stale = {cell.name for cell in cells if closing_is_stale(cell, cells, results)}
-    gaps += [f"{name}: not the last cell run in its row" for name in sorted(stale)]
+    disorder = {cell: why for cell in cells if (why := out_of_order(cell, cells, results))}
+    gaps += [f"{cell.name}: {why}" for cell, why in disorder.items()]
     if terms["seconds"] != FULL_SECONDS:
         gaps.append(f"trial: cells ran {terms['seconds']} s, not {FULL_SECONDS} s")
     if "tegra" not in (terms["hardware"]["kernel_release"] or "") and not terms["hardware"]["l4t_release"]:
@@ -788,7 +799,7 @@ def summarize(cells: list[Cell], results: dict[str, dict], terms: dict) -> dict:
         drift = {}
         for size in ("720p30", "1080p30"):
             first, last = (results.get(f"{size}-software{tail}", {}).get("metrics") for tail in ("", "-again"))
-            if first and last and f"{size}-software-again" not in stale:
+            if first and last and size not in {cell.row for cell in disorder}:
                 drift[size] = {name: [value(first), value(last)] for name, value in DRIFT.items()}
         summary["software_first_and_last"] = drift
     else:
@@ -930,11 +941,15 @@ def main(argv: list[str]) -> int:
     remove_leftovers()
     stop = StopFlag()
     previous = {number: signal.signal(number, stop) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    unopened = set()  # rows whose first software cell did not finish: their other cells would run out of order
     try:
         for cell in chosen:
+            if cell.row in unopened:
+                print(f"{cell.name}: skipped, {cell.row}-software is not final", flush=True)
+                continue
             results = load_results(args.out, cells)
             done = results.get(cell.name)
-            if done and done["final"] and not closing_is_stale(cell, cells, results):
+            if done and done["final"] and not out_of_order(cell, cells, results):
                 print(f"{cell.name}: {done['outcome']} (already done)", flush=True)
                 continue
             if difference := changed(terms, conditions(args)):
@@ -959,6 +974,8 @@ def main(argv: list[str]) -> int:
                       "started": began, "ended": time.time(), "stream_sha256": digest, **result}
             write_json(args.out / "cells" / f"{cell.name}.json", result)
             report(args, cells, terms)
+            if is_opening(cell) and not result["final"]:
+                unopened.add(cell.row)
             print(f"{cell.name}: {result['outcome']}{'' if result['final'] else ' (not final)'} "
                   + "; ".join(result["reasons"]), flush=True)
     except (BuildGuardError, ClipError) as error:

@@ -230,13 +230,36 @@ class Runs(Case):
         first = self.cell("720p30-software-again")["started"]
         self.run_matrix("--cells", "720p30-software")
         summary = json.loads((self.out / "summary.json").read_text())
-        self.assertIn("720p30-software-again: not the last cell run in its row", summary["gaps"])
+        self.assertIn("720p30-software-again: ran before the first software cell of its row", summary["gaps"])
         self.assertEqual(summary["software_first_and_last"], {})
         for _ in range(2):  # the second time, everything is in order and nothing runs
             self.run_matrix("--cells", both)
         self.assertGreater(self.cell("720p30-software-again")["started"], first)
         self.assertEqual((self.build / "launched").read_text().split(), ["software"] * 3)
         self.assertIn("720p30", json.loads((self.out / "summary.json").read_text())["software_first_and_last"])
+
+    def test_a_cell_that_ran_before_the_opening_baseline_runs_again(self) -> None:
+        for names in ("gpu_upload", "software", "software-again"):
+            self.run_matrix("--cells", f"720p30-{names}")
+        summary = json.loads((self.out / "summary.json").read_text())
+        self.assertIn("720p30-gpu_upload: ran before the first software cell of its row", summary["gaps"])
+        self.assertEqual(summary["software_first_and_last"], {})
+        for _ in range(2):  # the second time, everything is in order and nothing runs
+            self.run_matrix("--cells", "720p30-software,720p30-gpu_upload,720p30-software-again")
+        self.assertEqual((self.build / "launched").read_text().split(),
+                         ["gpu_upload", "software", "software", "gpu_upload", "software"])
+        summary = json.loads((self.out / "summary.json").read_text())
+        self.assertFalse([gap for gap in summary["gaps"] if "row" in gap])
+        self.assertIn("720p30", summary["software_first_and_last"])
+
+    def test_a_row_waits_for_its_opening_baseline(self) -> None:
+        seen = iter([[]])
+        with patch.object(matrix, "contention", lambda own=(): next(seen, ["build:1 ninja"])):
+            self.run_matrix("--cells", "720p30-software,720p30-gpu_upload")
+        self.assertFalse(self.cell("720p30-software")["final"])
+        self.assertEqual((self.build / "launched").read_text().split(), ["software"])
+        self.run_matrix("--cells", "720p30-software,720p30-gpu_upload")
+        self.assertEqual((self.build / "launched").read_text().split(), ["software", "software", "gpu_upload"])
 
     def test_children_cannot_reach_the_sound_server_the_system_bus_or_the_user_bus(self) -> None:
         with patch.dict(os.environ, {"AA_STRAY_SWITCH": "1", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/user"}):
